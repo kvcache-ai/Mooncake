@@ -339,6 +339,17 @@ uv build --wheel -Cwheel.py-api=cp312 -Ccmake.define.WITH_CONDUCTOR=OFF
 The resulting wheel has the `cp312-abi3` tag. If you need the EP, Conductor, or
 TENT Python extensions, build a regular wheel for each target CPython version.
 
+### KVCacheStore Low Level backend
+
+The CUDA 12, CUDA 13 and non-CUDA Linux wheels load the KVCS SDK only when
+you set `MOONCAKE_DFS_FS_ADAPTER=kvcs-lowlevel`. Install `libkvcs` 0.6.0 or
+later on Master and client hosts and deploy the node-local EFC service
+separately.
+
+For the same behavior from source, pass `-DKVCS_INCLUDE_DIR=/path/to/include`
+pointing to the directory containing `kvcs_capi.h`. By default, CMake links
+`kvcs >= 0.6.0` via `pkg-config` when available and builds a stub otherwise.
+
 ### Hardware Backend Setup
 
 Run `sudo bash dependencies.sh` before using any of these backend-specific build

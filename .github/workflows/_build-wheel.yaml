@@ -133,6 +133,7 @@ jobs:
           # so the wheel only needs the headers (fetched below) and still
           # imports on hosts without libfabric.
           cmake_args="$cmake_args -DUSE_EFA=ON -DLIBFABRIC_INCLUDE_DIR=$RUNNER_TEMP/libfabric-headers/include"
+          cmake_args="$cmake_args -DKVCS_INCLUDE_DIR=$RUNNER_TEMP/kvcs"
 
           # TENT runtime (off unless activated via MC_USE_TENT=1 at runtime).
           # liburing is provided by dependencies.sh / mooncake_provide_liburing().
@@ -204,6 +205,9 @@ jobs:
             "https://github.com/ofiwg/libfabric/archive/refs/tags/v${LIBFABRIC_HEADERS_VERSION}.tar.gz" |
             tar xz -C "$dest" --strip-components=1 "libfabric-${LIBFABRIC_HEADERS_VERSION}/include/rdma"
           test -f "$dest/include/rdma/fabric.h"
+
+      - name: Fetch KVCS header
+        run: bash scripts/ci/fetch_kvcs.sh "$RUNNER_TEMP/kvcs"
 
       - name: Install dependencies
         run: |
@@ -365,6 +369,19 @@ jobs:
           fi
           "$smoke_venv/bin/python" -c \
             'from mooncake import engine; assert engine.SUPPORT_EFA, "EFA support missing"'
+
+          # The Store extension and executables must work without libkvcs.
+          if find "$site_packages"/mooncake* -type f \
+              \( -name '*.so*' -o -name mooncake_master -o -name mooncake_client \) -print0 |
+              xargs -0 -r readelf -d 2>/dev/null | grep -E 'Shared library: \[libkvcs[.-]'; then
+            echo "::error::The KVCS adapter must load libkvcs at runtime"
+            exit 1
+          fi
+          # The unsupported stub would also pass the dependency check.
+          if ! grep -aFq 'kvcs_ll_mp_stat' "$site_packages"/mooncake/*store*.so; then
+            echo "::error::The wheel is missing the KVCS low-level adapter"
+            exit 1
+          fi
 
           if [ "${{ inputs.use-tent }}" = "true" ]; then
             # Resolve TENT from the wheel, not the build install under /usr/local/lib.

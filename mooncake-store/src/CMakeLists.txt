@@ -215,13 +215,23 @@ set(SPDK_STATIC_LIBS "")
 
 # KVCS is optional so community builds without the vendor SDK continue to work.
 # The C API driver supplies an explicit NOT_SUPPORTED stub in that case.
-set(MOONCAKE_KVCS_SDK_FOUND OFF)
 find_package(PkgConfig QUIET)
-if(PkgConfig_FOUND)
+if(PkgConfig_FOUND AND NOT KVCS_INCLUDE_DIR)
   pkg_check_modules(KVCS QUIET IMPORTED_TARGET "kvcs>=0.6.0")
 endif()
-if(TARGET PkgConfig::KVCS)
-  set(MOONCAKE_KVCS_SDK_FOUND ON)
+if(KVCS_INCLUDE_DIR)
+  if(NOT EXISTS "${KVCS_INCLUDE_DIR}/kvcs_capi.h")
+    message(FATAL_ERROR "KVCS_INCLUDE_DIR must contain kvcs_capi.h")
+  endif()
+  add_library(mooncake_kvcs_sdk INTERFACE)
+  target_include_directories(mooncake_kvcs_sdk INTERFACE "${KVCS_INCLUDE_DIR}")
+  target_compile_definitions(mooncake_kvcs_sdk INTERFACE MOONCAKE_KVCS_DLOPEN=1)
+  target_link_libraries(mooncake_kvcs_sdk INTERFACE ${CMAKE_DL_LIBS})
+  message(
+    STATUS "KVCS headers found: low-level adapter loads libkvcs at runtime")
+elseif(TARGET PkgConfig::KVCS)
+  add_library(mooncake_kvcs_sdk INTERFACE)
+  target_link_libraries(mooncake_kvcs_sdk INTERFACE PkgConfig::KVCS)
   message(STATUS "KVCS SDK 0.6.0+ found: low-level adapter enabled")
 else()
   message(
@@ -229,9 +239,6 @@ else()
       "KVCS SDK 0.6.0+ not found: low-level adapter builds with unsupported stub"
   )
 endif()
-set(MOONCAKE_KVCS_SDK_FOUND
-    ${MOONCAKE_KVCS_SDK_FOUND}
-    PARENT_SCOPE)
 
 # RISC-V toolchains may implement 16-byte atomic operations in libatomic rather
 # than emitting native instructions. Boost.Lockfree uses these operations in the
@@ -602,10 +609,10 @@ target_link_libraries(
           $<$<PLATFORM_ID:Linux>:numa>
           asio_shared
           yalantinglibs::yalantinglibs)
-if(MOONCAKE_KVCS_SDK_FOUND)
+if(TARGET mooncake_kvcs_sdk)
   target_compile_definitions(mooncake_store_shared_objects
                              PRIVATE MOONCAKE_HAVE_KVCS_SDK=1)
-  target_link_libraries(mooncake_store_shared_objects PRIVATE PkgConfig::KVCS)
+  target_link_libraries(mooncake_store_shared_objects PRIVATE mooncake_kvcs_sdk)
 endif()
 if(STORE_USE_ETCD)
   add_dependencies(mooncake_store_shared_objects build_etcd_wrapper)
@@ -811,8 +818,8 @@ endif()
 if(USE_UB)
   target_link_libraries(mooncake_store_master PRIVATE ub_allocator)
 endif()
-if(MOONCAKE_KVCS_SDK_FOUND)
-  target_link_libraries(mooncake_store_master PRIVATE PkgConfig::KVCS)
+if(TARGET mooncake_kvcs_sdk)
+  target_link_libraries(mooncake_store_master PRIVATE mooncake_kvcs_sdk)
 endif()
 if(USE_NOF)
   # The master-side NoF heartbeat probe path (master_service.cpp) goes through
@@ -851,8 +858,8 @@ if(USE_NOF)
   # propagating to every mooncake_store consumer.
   target_link_libraries(mooncake_store PRIVATE mooncake_nof_spdk)
 endif()
-if(MOONCAKE_KVCS_SDK_FOUND)
-  target_link_libraries(mooncake_store PRIVATE PkgConfig::KVCS)
+if(TARGET mooncake_kvcs_sdk)
+  target_link_libraries(mooncake_store PRIVATE mooncake_kvcs_sdk)
 endif()
 if(KV_EVENTS_ZMQ_FOUND)
   target_link_libraries(mooncake_store PRIVATE Mooncake::libzmq)
