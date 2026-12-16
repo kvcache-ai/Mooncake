@@ -22,6 +22,10 @@ DEFAULT_MASTER_ADDR = "127.0.0.1"
 DEFAULT_WAIT_TIMEOUT_S = 30.0
 DEFAULT_SPAWN_TIMEOUT_S = 30.0
 
+# Mooncake PG on ROCm requires the host transport; spawned ranks inherit it.
+if getattr(torch.version, "hip", None):
+    os.environ.setdefault("MC_HIP_HOST_TRANSPORT", "1")
+
 
 def parse_device_filters(raw: str | None) -> list[str] | None:
     if raw is None:
