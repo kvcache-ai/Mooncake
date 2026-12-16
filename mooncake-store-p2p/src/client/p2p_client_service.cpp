@@ -310,13 +310,14 @@ void P2PClientService::HeartbeatThreadMain() {
 std::optional<P2PClientService::ClientEvent>
 P2PClientService::HandleHeartbeatResponse(
     const P2PHeartbeatResponse& response) {
-    if (response.view_version != view_version_.load()) {
+    const auto previous_view_version = view_version_.load();
+    if (response.view_version != previous_view_version) {
         LOG(WARNING) << "P2P master view_version changed"
                      << ", client status in master: "
                      << static_cast<int>(response.status)
                      << ", master entry: " << master_server_entry_
                      << ", master version: " << response.view_version
-                     << ", client version: " << view_version_.load();
+                     << ", client version: " << previous_view_version;
     }
     bool registration_required = false;
     for (const auto& task_result : response.task_results) {
@@ -328,8 +329,16 @@ P2PClientService::HandleHeartbeatResponse(
         case P2PClientStatus::UNDEFINED:
             return ClientEvent::REGISTRATION_REQUIRED;
         case P2PClientStatus::HEALTH:
-            return registration_required ? ClientEvent::REGISTRATION_REQUIRED
-                                         : ClientEvent::HEARTBEAT_HEALTHY;
+            if (registration_required) {
+                return ClientEvent::REGISTRATION_REQUIRED;
+            }
+            // A promoted master may already have our registration. Only
+            // EnterOnline can reset the view to an earlier epoch.
+            if (response.view_version > previous_view_version &&
+                GetServiceState() == P2PClientServiceState::ONLINE) {
+                view_version_.store(response.view_version);
+            }
+            return ClientEvent::HEARTBEAT_HEALTHY;
         default:
             LOG(ERROR) << "P2P heartbeat did not report HEALTH or UNDEFINED: "
                        << static_cast<int>(response.status)
