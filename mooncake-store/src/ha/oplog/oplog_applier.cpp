@@ -143,8 +143,10 @@ bool OpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
 
     // Update metrics
     HAMetricManager::instance().inc_oplog_applied_entries();
-    HAMetricManager::instance().set_oplog_applied_sequence_id(
-        static_cast<int64_t>(entry.sequence_id));
+    if (publish_applied_sequence_) {
+        HAMetricManager::instance().set_oplog_applied_sequence_id(
+            static_cast<int64_t>(entry.sequence_id));
+    }
 
     return true;
 }
