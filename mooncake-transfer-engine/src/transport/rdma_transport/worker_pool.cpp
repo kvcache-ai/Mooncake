@@ -1124,7 +1124,8 @@ void WorkerPool::markContextSuccess() {
 
 bool WorkerPool::tryReactivateContext(uint64_t now_ns) {
     std::lock_guard<std::mutex> lock(context_state_lock_);
-    if (breaker_reactivate_after_ns_ == 0 ||
+    if (dct_recovery_pending_.load(std::memory_order_acquire) ||
+        breaker_reactivate_after_ns_ == 0 ||
         now_ns < breaker_reactivate_after_ns_ ||
         recovery_activate_after_ns_.load(std::memory_order_relaxed) != 0) {
         return false;
@@ -1152,6 +1153,49 @@ void WorkerPool::resetContextBreaker(bool context_active) {
     if (context_active)
         context_disabling_event_.store(-1, std::memory_order_relaxed);
     context_.set_active(context_active);
+}
+
+void WorkerPool::pauseContextForDctRecovery() {
+    {
+        std::lock_guard<std::mutex> lock(context_state_lock_);
+        dct_recovery_pending_.store(true, std::memory_order_release);
+        breaker_reactivate_after_ns_ = 0;
+        context_failure_count_.store(0, std::memory_order_relaxed);
+        context_.set_active(false);
+    }
+    refreshPublishedLocalTopology();
+    LOG(WARNING) << "Worker: Context " << context_.deviceName()
+                 << " marked unavailable until recovered DCT descriptor "
+                    "publication succeeds";
+}
+
+void WorkerPool::maybeRecoverLocalDct(uint64_t now_ns) {
+    if (!context_.dcEnabled() ||
+        !dct_recovery_pending_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto status = context_.dcContext()->processPendingDctRecovery(now_ns);
+    if (status != DctRecoveryStatus::kRecovered &&
+        status != DctRecoveryStatus::kIdle) {
+        return;
+    }
+
+    bool reactivated = false;
+    {
+        std::lock_guard<std::mutex> lock(context_state_lock_);
+        dct_recovery_pending_.store(false, std::memory_order_release);
+        if (context_disabling_event_.load(std::memory_order_relaxed) == -1 &&
+            recovery_activate_after_ns_.load(std::memory_order_relaxed) == 0 &&
+            breaker_reactivate_after_ns_ == 0) {
+            context_.set_active(true);
+            reactivated = true;
+        }
+    }
+    if (reactivated) {
+        refreshPublishedLocalTopology();
+        LOG(INFO) << "Worker: Context " << context_.deviceName()
+                  << " reactivated after publishing recovered DCT metadata";
+    }
 }
 
 void WorkerPool::trackPostedSlices(
@@ -2419,7 +2463,10 @@ int WorkerPool::doProcessContextEvents() {
                     event.element.qp ? event.element.qp->qp_num : 0;
                 ibv_ack_async_event(&event);
                 event_acked = true;
-                context_.dcContext()->onQpFatalAsyncEvent(qp_num);
+                if (context_.dcContext()->onQpFatalAsyncEvent(qp_num) ==
+                    QpFatalEventResult::kLocalDctRecoveryPending) {
+                    pauseContextForDctRecovery();
+                }
             } else {
                 auto endpoint_ptr =
                     (RdmaEndPoint *)event.element.qp->qp_context;
@@ -2530,6 +2577,16 @@ bool WorkerPool::handleContextEvent(ibv_event_type event_type,
                       << static_cast<int>(gid_refresh_result)
                       << ", disconnected all endpoints";
         }
+        if (gid_refresh_result == GidRefreshResult::FAILED &&
+            context_.dcEnabled()) {
+            resetContextBreaker(false);
+            refreshPublishedLocalTopology();
+            scheduleContextRecovery();
+        } else if (gid_refresh_result == GidRefreshResult::CHANGED &&
+                   context_.dcEnabled()) {
+            context_.dcContext()->clearPendingDctRecovery();
+            dct_recovery_pending_.store(false, std::memory_order_release);
+        }
     } else if (event_type == IBV_EVENT_PORT_ACTIVE) {
         // PORT_ACTIVE only means the link started coming back. Real mlx5/RoCE
         // data path can still reject RTR for a while after link-up, so delay
@@ -2588,8 +2645,27 @@ void WorkerPool::maybeActivateRecoveredContext() {
     if (gid_refresh_result == GidRefreshResult::CHANGED) {
         auto endpoint_lifecycle_locks = context_.lockAllEndpointLifecycles();
         context_.disconnectAllEndpoints();
+        if (context_.dcEnabled()) {
+            context_.dcContext()->clearPendingDctRecovery();
+            dct_recovery_pending_.store(false, std::memory_order_release);
+        }
         LOG(INFO) << "Worker: Context " << context_.deviceName()
                   << " GID changed during recovery, disconnected all endpoints";
+    } else if (context_.dcEnabled() &&
+               dct_recovery_pending_.load(std::memory_order_acquire)) {
+        const auto dct_status = context_.dcContext()->processPendingDctRecovery(
+            static_cast<uint64_t>(getCurrentTimeInNano()));
+        if (dct_status == DctRecoveryStatus::kRecovered ||
+            dct_status == DctRecoveryStatus::kIdle) {
+            dct_recovery_pending_.store(false, std::memory_order_release);
+        } else {
+            resetContextBreaker(false);
+            refreshPublishedLocalTopology();
+            if (dct_status != DctRecoveryStatus::kExhausted) {
+                scheduleContextRecovery();
+            }
+            return;
+        }
     }
 
     resetContextBreaker(true);
@@ -2720,6 +2796,7 @@ void WorkerPool::monitorWorker() {
         maybeActivateRecoveredContext();
         // Check short breaker TTLs on every loop, like GID recovery.
         maybeReactivateContext();
+        maybeRecoverLocalDct(current_ts);
         if (current_ts - last_reset_ts > 1000000000ll) {
             // Drain endpoint_store_->waiting_list_ even when no new
             // insertions are happening. Without this, reclaim only runs

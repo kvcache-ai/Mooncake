@@ -554,6 +554,56 @@ bool resolveCachedDcPeerInfo(TransferMetadata &meta,
     return false;
 }
 
+DctRecoveryController::DctRecoveryController(uint32_t max_attempts,
+                                             uint64_t initial_backoff_ns,
+                                             uint64_t max_backoff_ns)
+    : max_attempts_(max_attempts),
+      initial_backoff_ns_(initial_backoff_ns),
+      max_backoff_ns_(std::max(max_backoff_ns, initial_backoff_ns)) {}
+
+void DctRecoveryController::reset() {
+    needs_recreate_ = false;
+    needs_publish_ = false;
+    exhausted_ = false;
+    consecutive_failures_ = 0;
+    next_retry_ns_ = 0;
+}
+
+void DctRecoveryController::markPending(bool needs_recreate,
+                                        bool needs_publish) {
+    if (needs_recreate) needs_recreate_ = true;
+    if (needs_publish) needs_publish_ = true;
+    exhausted_ = false;
+    consecutive_failures_ = 0;
+    next_retry_ns_ = 0;
+}
+
+uint64_t DctRecoveryController::computeBackoffNs(uint32_t failures) const {
+    if (initial_backoff_ns_ == 0 || max_backoff_ns_ == 0) return 0;
+    const uint32_t shift =
+        failures > 1 ? std::min<uint32_t>(failures - 1, 20) : 0;
+    uint64_t delay = initial_backoff_ns_;
+    if (shift > 0 && delay <= (max_backoff_ns_ >> shift)) {
+        delay <<= shift;
+    } else if (shift > 0) {
+        delay = max_backoff_ns_;
+    }
+    return std::min(delay, max_backoff_ns_);
+}
+
+DctRecoveryStatus DctRecoveryController::recordFailure(uint64_t now_ns) {
+    ++consecutive_failures_;
+    if (max_attempts_ > 0 && consecutive_failures_ >= max_attempts_) {
+        next_retry_ns_ = 0;
+        exhausted_ = true;
+        return DctRecoveryStatus::kExhausted;
+    }
+    const uint64_t backoff = computeBackoffNs(consecutive_failures_);
+    next_retry_ns_ =
+        (UINT64_MAX - now_ns < backoff) ? UINT64_MAX : now_ns + backoff;
+    return DctRecoveryStatus::kPending;
+}
+
 #ifdef USE_MLX5DV
 
 struct RdmaDcContext::Impl {
@@ -887,6 +937,8 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
 
 int RdmaDcContext::deconstruct() {
     initialized_.store(false, std::memory_order_release);
+    dct_recovery_.reset();
+    dct_recovery_pending_.store(false, std::memory_order_release);
     int ret = 0;
 
     if (!impl_) return 0;
@@ -1400,8 +1452,64 @@ bool RdmaDcContext::hasPendingRecovery(int worker_id) const {
     return impl_->recovery_table.hasPendingRecovery(worker_id);
 }
 
-void RdmaDcContext::onQpFatalAsyncEvent(uint32_t qp_num) {
-    if (!initialized() || !impl_ || qp_num == 0) return;
+bool RdmaDcContext::hasPendingDctRecovery() const {
+    return dct_recovery_pending_.load(std::memory_order_acquire);
+}
+
+void RdmaDcContext::clearPendingDctRecovery() {
+    dct_recovery_.reset();
+    dct_recovery_pending_.store(false, std::memory_order_release);
+}
+
+DctRecoveryStatus RdmaDcContext::processPendingDctRecovery(uint64_t now_ns) {
+    if (!initialized() || !impl_) {
+        clearPendingDctRecovery();
+        return DctRecoveryStatus::kIdle;
+    }
+
+    const bool was_exhausted = dct_recovery_.isExhausted();
+    const DctRecoveryStatus status = dct_recovery_.step(
+        now_ns,
+        [this]() -> int {
+            const auto gid_snap = context_.gidSelection();
+            ibv_gid local_gid = {};
+            if (gid_snap.gid_index < 0 ||
+                parseRdmaGidString(gid_snap.gid, local_gid) != 0) {
+                LOG(ERROR) << "RDMA DC: invalid GID during DCT recovery on "
+                           << context_.deviceName()
+                           << " (gid_index=" << gid_snap.gid_index
+                           << ", gid=" << gid_snap.gid << ")";
+                return ERR_CONTEXT;
+            }
+            return refreshLocalDct(gid_snap.gid_index, local_gid);
+        },
+        [this]() -> int {
+            const auto g = context_.gidSelection();
+            const int ret = context_.engine().refreshLocalDeviceDesc(
+                context_.deviceName(), context_.lid(), g.gid, dctNum(),
+                dcKey());
+            if (ret != 0) {
+                LOG(ERROR) << "RDMA DC: failed to publish recovered DCT "
+                              "descriptor on "
+                           << context_.deviceName() << ", ret=" << ret;
+            }
+            return ret;
+        });
+
+    dct_recovery_pending_.store(dct_recovery_.hasPending(),
+                                std::memory_order_release);
+    if (!was_exhausted && status == DctRecoveryStatus::kExhausted) {
+        LOG(ERROR) << "RDMA DC: exhausted local DCT metadata recovery attempts "
+                      "on "
+                   << context_.deviceName() << "; keeping context unavailable";
+    }
+    return status;
+}
+
+QpFatalEventResult RdmaDcContext::onQpFatalAsyncEvent(uint32_t qp_num) {
+    if (!initialized() || !impl_ || qp_num == 0) {
+        return QpFatalEventResult::kIgnored;
+    }
 
     for (size_t w = 0; w < impl_->workers.size(); ++w) {
         const auto &worker = impl_->workers[w];
@@ -1412,7 +1520,7 @@ void RdmaDcContext::onQpFatalAsyncEvent(uint32_t qp_num) {
                            << qp_num << " (device=" << context_.deviceName()
                            << ", worker=" << w << ", dci=" << d << ")";
                 impl_->recovery_table.requestDrain(static_cast<int>(w), d);
-                return;
+                return QpFatalEventResult::kDciRecoveryScheduled;
             }
         }
     }
@@ -1421,19 +1529,15 @@ void RdmaDcContext::onQpFatalAsyncEvent(uint32_t qp_num) {
         LOG(ERROR) << "RDMA DC: async QP fatal event on local DCT dctn="
                    << qp_num << " on " << context_.deviceName()
                    << "; recreating DCT";
-        const auto gid_snap = context_.gidSelection();
-        ibv_gid local_gid = {};
-        if (gid_snap.gid_index >= 0 &&
-            parseRdmaGidString(gid_snap.gid, local_gid) == 0) {
-            const int ret = refreshLocalDct(gid_snap.gid_index, local_gid);
-            if (ret == 0) {
-                const auto g = context_.gidSelection();
-                context_.engine().refreshLocalDeviceDesc(context_.deviceName(),
-                                                         context_.lid(), g.gid,
-                                                         dctNum(), dcKey());
-            }
-        }
+        dct_recovery_.markPending(true, true);
+        dct_recovery_pending_.store(true, std::memory_order_release);
+        const DctRecoveryStatus status = processPendingDctRecovery(
+            static_cast<uint64_t>(getCurrentTimeInNano()));
+        return status == DctRecoveryStatus::kRecovered
+                   ? QpFatalEventResult::kLocalDctRecovered
+                   : QpFatalEventResult::kLocalDctRecoveryPending;
     }
+    return QpFatalEventResult::kIgnored;
 }
 
 #ifdef WITH_METRICS
@@ -1498,7 +1602,17 @@ void RdmaDcContext::processDciRecovery(int) {}
 
 bool RdmaDcContext::hasPendingRecovery(int) const { return false; }
 
-void RdmaDcContext::onQpFatalAsyncEvent(uint32_t) {}
+QpFatalEventResult RdmaDcContext::onQpFatalAsyncEvent(uint32_t) {
+    return QpFatalEventResult::kIgnored;
+}
+
+bool RdmaDcContext::hasPendingDctRecovery() const { return false; }
+
+DctRecoveryStatus RdmaDcContext::processPendingDctRecovery(uint64_t) {
+    return DctRecoveryStatus::kIdle;
+}
+
+void RdmaDcContext::clearPendingDctRecovery() {}
 
 #ifdef WITH_METRICS
 RailCounters *RdmaDcContext::railCountersForSlice(

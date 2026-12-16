@@ -379,6 +379,86 @@ class OwnedDciQp {
     Destroyer destroyer_{&ibv_destroy_qp};
 };
 
+inline constexpr uint32_t kDefaultDctMaxRecoveryAttempts = 10;
+inline constexpr uint64_t kDefaultDctInitialBackoffNs = 200'000'000ULL;
+inline constexpr uint64_t kDefaultDctMaxBackoffNs = 5'000'000'000ULL;
+
+enum class QpFatalEventResult : uint8_t {
+    kIgnored = 0,
+    kDciRecoveryScheduled = 1,
+    kLocalDctRecovered = 2,
+    kLocalDctRecoveryPending = 3,
+};
+
+enum class DctRecoveryStatus : uint8_t {
+    kIdle = 0,
+    kWaiting = 1,
+    kPending = 2,
+    kRecovered = 3,
+    kExhausted = 4,
+};
+
+// Coordinates local DCT recreation and metadata publication with exponential
+// backoff. If recreate succeeds and metadata publication fails, subsequent
+// retries invoke only publish_fn without tearing down the healthy DCT.
+class DctRecoveryController {
+   public:
+    explicit DctRecoveryController(
+        uint32_t max_attempts = kDefaultDctMaxRecoveryAttempts,
+        uint64_t initial_backoff_ns = kDefaultDctInitialBackoffNs,
+        uint64_t max_backoff_ns = kDefaultDctMaxBackoffNs);
+
+    void reset();
+    void markPending(bool needs_recreate, bool needs_publish);
+
+    bool hasPending() const { return needs_recreate_ || needs_publish_; }
+    bool isExhausted() const { return exhausted_; }
+    bool needsRecreate() const { return needs_recreate_; }
+    bool needsPublish() const { return needs_publish_; }
+    uint32_t consecutiveFailures() const { return consecutive_failures_; }
+
+    template <typename RecreateFn, typename PublishFn>
+    DctRecoveryStatus step(uint64_t now_ns, RecreateFn &&recreate_fn,
+                           PublishFn &&publish_fn) {
+        if (!hasPending()) return DctRecoveryStatus::kIdle;
+        if (exhausted_) return DctRecoveryStatus::kExhausted;
+        if (consecutive_failures_ > 0 && now_ns < next_retry_ns_) {
+            return DctRecoveryStatus::kWaiting;
+        }
+
+        if (needs_recreate_) {
+            if (recreate_fn() != 0) {
+                return recordFailure(now_ns);
+            }
+            needs_recreate_ = false;
+        }
+        if (needs_publish_) {
+            if (publish_fn() != 0) {
+                return recordFailure(now_ns);
+            }
+            needs_publish_ = false;
+        }
+
+        consecutive_failures_ = 0;
+        next_retry_ns_ = 0;
+        exhausted_ = false;
+        return DctRecoveryStatus::kRecovered;
+    }
+
+   private:
+    DctRecoveryStatus recordFailure(uint64_t now_ns);
+    uint64_t computeBackoffNs(uint32_t failures) const;
+
+    uint32_t max_attempts_{kDefaultDctMaxRecoveryAttempts};
+    uint64_t initial_backoff_ns_{kDefaultDctInitialBackoffNs};
+    uint64_t max_backoff_ns_{kDefaultDctMaxBackoffNs};
+    bool needs_recreate_{false};
+    bool needs_publish_{false};
+    bool exhausted_{false};
+    uint32_t consecutive_failures_{0};
+    uint64_t next_retry_ns_{0};
+};
+
 // Manages per-context mlx5 Dynamically Connected resources: one shared DCT
 // for incoming remote RDMA READ/WRITE requests and per-worker DCI QP pools.
 // Owned by RdmaContext.
@@ -416,7 +496,10 @@ class RdmaDcContext {
     int refreshLocalDct(int gid_index, const ibv_gid &local_gid);
     void invalidateAllPeers();
     int drainAllDcis();
-    void onQpFatalAsyncEvent(uint32_t qp_num);
+    QpFatalEventResult onQpFatalAsyncEvent(uint32_t qp_num);
+    bool hasPendingDctRecovery() const;
+    DctRecoveryStatus processPendingDctRecovery(uint64_t now_ns);
+    void clearPendingDctRecovery();
 
 #ifdef WITH_METRICS
     RailCounters *railCountersForSlice(const Transport::Slice *slice) const;
@@ -430,6 +513,9 @@ class RdmaDcContext {
     std::atomic<uint32_t> dct_num_{0};
     uint64_t dc_key_{0};
     std::atomic<uint64_t> peer_cache_generation_{0};
+    // Monitor-thread owned while workers run; cleared in deconstruct().
+    DctRecoveryController dct_recovery_;
+    std::atomic<bool> dct_recovery_pending_{false};
     mutable std::mutex
         dct_mutex_;  // Protects dct_qp_/dct_srq_/dct_cq_ lifecycle
     std::unique_ptr<Impl> impl_;

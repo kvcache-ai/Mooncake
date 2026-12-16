@@ -1067,6 +1067,102 @@ TEST(RdmaDcUnitTest, ResolveCachedDcPeerInfoIsCacheOnly) {
     EXPECT_EQ(plugin->getCallCount(), calls_before);
 }
 
+TEST(RdmaDcUnitTest, DctRecoveryControllerBackoffAndExhaustion) {
+    // Test 1: recreate succeeds once while metadata publication transiently
+    // fails -> retry loops ONLY retry publication without tearing down and
+    // recreating the healthy DCT.
+    DctRecoveryController ctrl(/*max_attempts=*/3, /*initial_backoff_ns=*/100,
+                               /*max_backoff_ns=*/250);
+    EXPECT_FALSE(ctrl.hasPending());
+    EXPECT_EQ(ctrl.step(
+                  0, []() { return 0; }, []() { return 0; }),
+              DctRecoveryStatus::kIdle);
+
+    int recreate_calls = 0;
+    int publish_calls = 0;
+    bool fail_recreate = false;
+    bool fail_publish = true;
+    auto recreate_fn = [&]() -> int {
+        ++recreate_calls;
+        return fail_recreate ? ERR_CONTEXT : 0;
+    };
+    auto publish_fn = [&]() -> int {
+        ++publish_calls;
+        return fail_publish ? ERR_METADATA : 0;
+    };
+
+    ctrl.markPending(true, true);
+    EXPECT_TRUE(ctrl.hasPending());
+    EXPECT_EQ(ctrl.step(1000, recreate_fn, publish_fn),
+              DctRecoveryStatus::kPending);
+    EXPECT_EQ(recreate_calls, 1);
+    EXPECT_EQ(publish_calls, 1);
+    EXPECT_FALSE(ctrl.needsRecreate());
+    EXPECT_TRUE(ctrl.needsPublish());
+    EXPECT_TRUE(ctrl.hasPending());
+    EXPECT_EQ(ctrl.consecutiveFailures(), 1u);
+
+    // Within 100ns backoff window, step() returns kWaiting and calls neither.
+    EXPECT_EQ(ctrl.step(1099, recreate_fn, publish_fn),
+              DctRecoveryStatus::kWaiting);
+    EXPECT_EQ(recreate_calls, 1);
+    EXPECT_EQ(publish_calls, 1);
+
+    // At t=1100, metadata recovery succeeds; recreate_calls stays at 1.
+    fail_publish = false;
+    EXPECT_EQ(ctrl.step(1100, recreate_fn, publish_fn),
+              DctRecoveryStatus::kRecovered);
+    EXPECT_EQ(recreate_calls, 1);
+    EXPECT_EQ(publish_calls, 2);
+    EXPECT_FALSE(ctrl.hasPending());
+    EXPECT_FALSE(ctrl.isExhausted());
+    EXPECT_EQ(ctrl.consecutiveFailures(), 0u);
+
+    // Test 2: recreate failure followed by clean recovery resets attempt count.
+    ctrl.markPending(true, true);
+    fail_recreate = true;
+    EXPECT_EQ(ctrl.step(2000, recreate_fn, publish_fn),
+              DctRecoveryStatus::kPending);
+    EXPECT_TRUE(ctrl.needsRecreate());
+    EXPECT_TRUE(ctrl.needsPublish());
+    fail_recreate = false;
+    EXPECT_EQ(ctrl.step(2050, recreate_fn, publish_fn),
+              DctRecoveryStatus::kWaiting);
+    EXPECT_EQ(ctrl.step(2100, recreate_fn, publish_fn),
+              DctRecoveryStatus::kRecovered);
+    EXPECT_FALSE(ctrl.hasPending());
+    EXPECT_EQ(ctrl.consecutiveFailures(), 0u);
+
+    // Test 3: repeated publish failures hit kExhausted after max_attempts=3
+    // with exponential backoff (100ns, 200ns) and stop calling callbacks.
+    recreate_calls = 0;
+    publish_calls = 0;
+    fail_publish = true;
+    ctrl.markPending(true, true);
+    EXPECT_EQ(ctrl.step(3000, recreate_fn, publish_fn),
+              DctRecoveryStatus::kPending);  // attempt 1 -> backoff 100
+    EXPECT_EQ(ctrl.step(3099, recreate_fn, publish_fn),
+              DctRecoveryStatus::kWaiting);
+    EXPECT_EQ(ctrl.step(3100, recreate_fn, publish_fn),
+              DctRecoveryStatus::kPending);  // attempt 2 -> backoff 200
+    EXPECT_EQ(ctrl.step(3299, recreate_fn, publish_fn),
+              DctRecoveryStatus::kWaiting);
+    EXPECT_EQ(ctrl.step(3300, recreate_fn, publish_fn),
+              DctRecoveryStatus::kExhausted);  // attempt 3 -> exhausted
+    EXPECT_TRUE(ctrl.hasPending());
+    EXPECT_TRUE(ctrl.isExhausted());
+    EXPECT_EQ(recreate_calls, 1);
+    EXPECT_EQ(publish_calls, 3);
+
+    EXPECT_EQ(ctrl.step(100000, recreate_fn, publish_fn),
+              DctRecoveryStatus::kExhausted);
+    EXPECT_EQ(publish_calls, 3);
+
+    ctrl.reset();
+    EXPECT_FALSE(ctrl.hasPending());
+    EXPECT_FALSE(ctrl.isExhausted());
+}
+
 #ifndef USE_MLX5DV
 TEST(RdmaDcBuildModeTest, ConstructReturnsNotImplementedWhenDisabled) {
     auto plugin = std::make_shared<InMemoryMetadataPlugin>();
