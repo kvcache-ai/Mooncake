@@ -55,6 +55,7 @@ set(MOONCAKE_STORE_P2P_CLIENT_SOURCES
     client/p2p_real_client.cpp
     client/p2p_real_client_runtime.cpp
     client/p2p_dummy_client.cpp
+    client/p2p_uds_transport.cpp
     client/p2p_client_metric.cpp
     client/peer_client.cpp
     client/client_rpc_service.cpp
