@@ -1,4 +1,4 @@
-"""Run the existing snapshot contract tests against the independent RS executor."""
+"""Run the shared snapshot contract tests against the RS backend."""
 
 from __future__ import annotations
 
@@ -16,6 +16,34 @@ sys.path.insert(0, str(ROOT / "mooncake-reshard" / "tests"))
 
 helpers = importlib.import_module("model_weight_store.helpers")
 CPP_GUARDED_WEIGHT_STORE = helpers.GuardedWeightStore
+
+
+def test_snapshot_flows_share_implementation_and_select_rs_backend():
+    from mooncake.reshard.weight.store import WeightStore as CppWeightStore
+    from mooncake.store.rs.weight.store import WeightStore as RsWeightStore
+    from mooncake.store.rs.weight.backend import StoreBackend
+
+    raw, weights = helpers.make_weight_store()
+    cpp = CppWeightStore(raw, config_factory=weights.config_factory)
+    rs = RsWeightStore(raw)
+    assert isinstance(rs.store, StoreBackend)
+    assert type(cpp.store) is not type(rs.store)
+    for name in (
+        "plan_upload",
+        "upload",
+        "commit_upload",
+        "load_manifest",
+        "plan_load",
+        "load",
+        "begin_weight_snapshot",
+    ):
+        assert getattr(RsWeightStore, name) is getattr(CppWeightStore, name)
+    for name in ("registration", "_payloads", "_transaction", "_upload", "_load"):
+        assert type(getattr(rs, name)) is type(getattr(cpp, name))
+    config = rs.config_factory(["snapshot"], "payload")
+    assert config.with_hard_pin is True
+    assert config.group_ids == ["snapshot"]
+    assert config.data_type == "weight"
 
 
 def test_snapshot_public_signatures_match():

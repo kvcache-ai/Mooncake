@@ -1,8 +1,8 @@
-"""Independent Store-RS snapshot execution with shared data contracts."""
+"""Shared weight snapshot execution with an independent Store-RS backend."""
 
 from .store import WeightStore
-from .writer import WeightStoreWriter
-from .registration import StoreRegistrationLease
+from mooncake.reshard.weight._store.writer import WeightStoreWriter
+from mooncake.reshard.weight._store.registration import StoreRegistrationLease
 from mooncake.reshard.weight._store.snapshot import (
     WeightSnapshotAdapter,
     WeightSnapshotDescriptor,
@@ -14,7 +14,7 @@ def begin_weight_snapshot(
     snapshot: WeightSnapshotDescriptor,
     adapter: WeightSnapshotAdapter,
 ) -> WeightStoreWriter:
-    """Open a snapshot with the RS executor and the caller's RS client."""
+    """Open a snapshot with the shared executor and the caller's RS client."""
     return WeightStore(store).begin_weight_snapshot(snapshot, adapter)
 
 
