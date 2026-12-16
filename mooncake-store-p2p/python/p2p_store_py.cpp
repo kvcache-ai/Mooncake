@@ -11,7 +11,6 @@
 #include "client/p2p_dummy_client.h"
 #include "client/p2p_pyclient.h"
 #include "client/p2p_real_client.h"
-#include "allocator.h"
 #include "client/shm_helper.h"
 #include "common/types.h"
 #include "python_buffer.h"
@@ -20,7 +19,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
+#include <span>
 #include <unordered_map>
 
 #include "p2p_store_py_internal.h"
@@ -195,21 +196,6 @@ inline int to_py_ret(ErrorCode error_code) {
     return static_cast<int>(error_code);
 }
 
-void apply_tensor_batch_results(std::vector<int>& results,
-                                const std::vector<size_t>& original_indices,
-                                const std::vector<int>& op_results,
-                                const char* operation_name) {
-    if (op_results.size() != original_indices.size()) {
-        LOG(ERROR) << operation_name << " returned unexpected result count";
-        for (size_t index : original_indices) {
-            results[index] = to_py_ret(ErrorCode::INTERNAL_ERROR);
-        }
-        return;
-    }
-    for (size_t i = 0; i < op_results.size(); ++i)
-        results[original_indices[i]] = op_results[i];
-}
-
 }  // namespace
 
 // Python-specific wrapper functions that handle the GIL and return Python
@@ -249,10 +235,11 @@ class MooncakeStorePyWrapper {
         const auto kNullString = py::bytes("\\0", 0);
 
         {
-            py::gil_scoped_release release_gil;
+            auto client = store_;
             if (use_dummy_client_) {
+                py::gil_scoped_release release_gil;
                 auto [buffer_base, buffer_size] =
-                    store_->get_buffer_info(key, config_opt);
+                    client->get_buffer_info(key, config_opt);
                 if (buffer_size == 0) {
                     py::gil_scoped_acquire acquire_gil;
                     return kNullString;
@@ -261,7 +248,8 @@ class MooncakeStorePyWrapper {
                 return py::bytes(reinterpret_cast<char*>(buffer_base),
                                  buffer_size);
             } else {
-                auto buffer_handle = store_->get_buffer(key, config_opt);
+                py::gil_scoped_release release_gil;
+                auto buffer_handle = client->get_buffer(key, config_opt);
                 if (!buffer_handle) {
                     py::gil_scoped_acquire acquire_gil;
                     return kNullString;
@@ -277,29 +265,32 @@ class MooncakeStorePyWrapper {
     std::vector<py::bytes> get_batch(
         const std::vector<std::string>& keys,
         const std::optional<ReadConfig>& config_opt = std::nullopt) {
-        const auto kNullString = py::bytes("\\0", 0);
+        if (keys.empty()) return {};
+
+        const py::bytes empty_value("", 0);
         if (!is_client_initialized()) {
-            LOG(ERROR) << "Client is not initialized";
-            py::gil_scoped_acquire acquire_gil;
-            return {kNullString};
+            LOG(ERROR) << "get_batch: client is not initialized";
+            return std::vector<py::bytes>(keys.size(), empty_value);
         }
 
         {
+            auto client = store_;
             py::gil_scoped_release release_gil;
-            auto batch_data = store_->batch_get_buffer(keys, config_opt);
-            if (batch_data.empty()) {
-                py::gil_scoped_acquire acquire_gil;
-                return {kNullString};
+            auto batch_data = client->batch_get_buffer(keys, config_opt);
+            py::gil_scoped_acquire acquire_gil;
+            if (batch_data.size() != keys.size()) {
+                LOG(ERROR) << "get_batch: expected " << keys.size()
+                           << " results, got " << batch_data.size();
+                return std::vector<py::bytes>(keys.size(), empty_value);
             }
 
-            py::gil_scoped_acquire acquire_gil;
             std::vector<py::bytes> results;
             results.reserve(batch_data.size());
 
             for (const auto& data : batch_data) {
                 results.emplace_back(
                     data ? py::bytes((char*)data->ptr(), data->size())
-                         : kNullString);
+                         : empty_value);
             }
 
             return results;
@@ -339,8 +330,9 @@ class MooncakeStorePyWrapper {
 
         std::shared_ptr<BufferHandle> buffer_handle;
         {
+            auto client = store_;
             py::gil_scoped_release release_gil;
-            buffer_handle = store_->get_buffer(key, config_opt);
+            buffer_handle = client->get_buffer(key, config_opt);
         }
         // Metadata parsing must happen with GIL held
         return buffer_to_tensor(buffer_handle.get(), NULL, 0);
@@ -359,8 +351,9 @@ class MooncakeStorePyWrapper {
 
         std::vector<std::shared_ptr<BufferHandle>> buffer_handles;
         {
+            auto client = store_;
             py::gil_scoped_release release_gil;
-            buffer_handles = store_->batch_get_buffer(keys, config_opt);
+            buffer_handles = client->batch_get_buffer(keys, config_opt);
         }
 
         py::list results_list;
@@ -391,8 +384,9 @@ class MooncakeStorePyWrapper {
 
         int64_t total_length;
         {
+            auto client = store_;
             py::gil_scoped_release release_gil;
-            total_length = store_->get_into(key, buffer, size, config_opt);
+            total_length = client->get_into(key, buffer, size, config_opt);
         }
 
         return buffer_to_tensor(NULL, buffer, total_length);
@@ -441,10 +435,11 @@ class MooncakeStorePyWrapper {
         // Phase 1: Batch Get Buffers (GIL Released)
         std::vector<int64_t> total_lengths;
         {
+            auto client = store_;
             py::gil_scoped_release release_gil;
             // This internal call already handles logging for query failures
             total_lengths =
-                store_->batch_get_into(keys, buffers, sizes, config_opt);
+                client->batch_get_into(keys, buffers, sizes, config_opt);
         }
 
         if (total_lengths.size() != keys.size()) {
@@ -531,44 +526,37 @@ class MooncakeStorePyWrapper {
                                      config_opt);
     }
 
-    int put_tensor_impl(const std::string& key, py::object tensor,
-                        const std::optional<WriteConfig>& config,
-                        WriteOperation operation = WriteOperation::Put) {
-        // Validation & Metadata extraction (GIL Held)
-        auto info = extract_tensor_info(tensor, key);
-        if (!info.valid()) return to_py_ret(ErrorCode::INVALID_PARAMS);
-        return put_tensor_info_impl(key, info, config, operation);
-    }
-
-    int put_tensor_info_impl(const std::string& key, const PyTensorInfo& info,
-                             const std::optional<WriteConfig>& config,
-                             WriteOperation operation) {
-        if (!info.valid()) return to_py_ret(ErrorCode::INVALID_PARAMS);
-        auto results = batch_put_tensor_infos_impl(
-            std::vector<std::string>{key}, std::vector<PyTensorInfo>{info},
-            config, operation);
-        if (results.size() != 1) {
-            LOG(ERROR) << "put returned unexpected result count for key "
-                       << key;
-            return to_py_ret(ErrorCode::RPC_FAIL);
-        }
-        return results[0];
-    }
-
-    int put_tensor(const std::string& key, py::object tensor) {
+    int put_tensor(const std::string& key, const py::object& tensor,
+                   const std::optional<WriteConfig>& config = std::nullopt) {
         if (!is_client_initialized() || use_dummy_client_) {
             LOG(ERROR) << "Client not initialized or Dummy client not "
                           "supported for tensors";
             return to_py_ret(ErrorCode::INVALID_PARAMS);
         }
-        return put_tensor_impl(key, tensor, std::nullopt);
+        // Tensor inspection can call back into Python and replace the store.
+        auto client = store_;
+        auto info = extract_tensor_info(tensor, key);
+        auto results =
+            batch_put_tensor_infos_impl(client, {&key, 1}, {&info, 1}, config);
+        if (results.size() != 1) {
+            LOG(ERROR) << "put returned unexpected result count for key "
+                       << key;
+            return to_py_ret(ErrorCode::RPC_FAIL);
+        }
+        return results.front();
     }
 
-    int put_tensor_with_tp_impl(
-        const std::string& key, py::object tensor,
-        const std::optional<WriteConfig>& config_opt = std::nullopt,
-        int tp_rank = 0, int tp_size = 1, int split_dim = 0,
-        WriteOperation operation = WriteOperation::Put) {
+    int put_tensor_with_tp(
+        const std::string& key, const py::object& tensor, int tp_size,
+        int split_dim,
+        const std::optional<WriteConfig>& config_opt = std::nullopt) {
+        if (tp_size <= 1) return put_tensor(key, tensor, config_opt);
+        if (!is_client_initialized() || use_dummy_client_) {
+            LOG(ERROR) << "Client not initialized or Dummy client not "
+                          "supported for tensors";
+            return to_py_ret(ErrorCode::INVALID_PARAMS);
+        }
+        auto client = store_;
         try {
             std::vector<std::string> tp_keys;
             tp_keys.reserve(tp_size);
@@ -581,8 +569,8 @@ class MooncakeStorePyWrapper {
             if (!infos.has_value()) {
                 return to_py_ret(ErrorCode::INVALID_PARAMS);
             }
-            auto results = batch_put_tensor_infos_impl(tp_keys, *infos,
-                                                       config_opt, operation);
+            auto results = batch_put_tensor_infos_impl(client, tp_keys, *infos,
+                                                       config_opt);
             for (int ret : results) {
                 if (ret != 0) return ret;
             }
@@ -594,26 +582,18 @@ class MooncakeStorePyWrapper {
         }
     }
 
-    int put_tensor_with_tp(const std::string& key, py::object tensor,
-                           int tp_rank = 0, int tp_size = 1,
-                           int split_dim = 0) {
-        if (!is_client_initialized() || use_dummy_client_) {
-            LOG(ERROR) << "Client not initialized or Dummy client not "
-                          "supported for tensors";
-            return to_py_ret(ErrorCode::INVALID_PARAMS);
-        }
-        if (tp_size <= 1) return put_tensor(key, tensor);
-
-        return put_tensor_with_tp_impl(key, tensor, std::nullopt, tp_rank,
-                                       tp_size, split_dim);
-    }
-
-    std::vector<int> batch_put_tensor_impl(
+    std::vector<int> batch_put_tensor(
         const std::vector<std::string>& keys, const py::list& tensors_list,
-        const std::optional<WriteConfig>& config_opt = std::nullopt,
-        WriteOperation operation = WriteOperation::Put) {
-        if (py::len(tensors_list) != keys.size()) {
-            LOG(ERROR) << "batch_put_tensor keys and tensors size mismatch";
+        const std::optional<WriteConfig>& config_opt = std::nullopt) {
+        if (!is_client_initialized() || use_dummy_client_) {
+            LOG(ERROR) << __func__ << " requires an initialized Real client";
+            return std::vector<int>(keys.size(),
+                                    to_py_ret(ErrorCode::INVALID_PARAMS));
+        }
+
+        auto client = store_;
+        if (keys.size() != tensors_list.size() || keys.empty()) {
+            if (!keys.empty()) LOG(ERROR) << "Size mismatch in batch_put";
             return std::vector<int>(keys.size(),
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
         }
@@ -621,14 +601,13 @@ class MooncakeStorePyWrapper {
         for (size_t i = 0; i < keys.size(); ++i) {
             infos[i] = extract_tensor_info(tensors_list[i], keys[i]);
         }
-        return batch_put_tensor_infos_impl(keys, infos, config_opt, operation);
+        return batch_put_tensor_infos_impl(client, keys, infos, config_opt);
     }
 
     std::vector<int> batch_put_tensor_infos_impl(
-        const std::vector<std::string>& keys,
-        const std::vector<PyTensorInfo>& infos,
-        const std::optional<WriteConfig>& config_opt,
-        WriteOperation operation) {
+        const std::shared_ptr<PyClient>& client,
+        std::span<const std::string> keys, std::span<const PyTensorInfo> infos,
+        const std::optional<WriteConfig>& config_opt) {
         if (keys.size() != infos.size()) {
             LOG(ERROR)
                 << "put: keys and tensor infos must have the same length";
@@ -638,108 +617,81 @@ class MooncakeStorePyWrapper {
 
         std::vector<int> results(keys.size(), 0);
 
-        // The P2P writer copies payloads from host memory.
+        std::vector<std::string> valid_keys;
+        std::vector<std::span<const char>> metadata;
+        std::vector<std::span<const char>> values;
+        std::vector<size_t> original_indices;
+        valid_keys.reserve(keys.size());
+        metadata.reserve(keys.size());
+        values.reserve(keys.size());
+        original_indices.reserve(keys.size());
+
+        // Keep the owners in infos alive until the synchronous copy completes.
         for (size_t i = 0; i < infos.size(); ++i) {
             const auto& info = infos[i];
+            if (!info.valid() ||
+                info.metadata.header.data_offset != sizeof(info.metadata)) {
+                LOG(ERROR) << "Invalid tensor metadata for " << keys[i];
+                results[i] = to_py_ret(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
             if (info.tensor_size != 0 &&
                 py::cast<std::string>(info.owner.attr("device").attr("type")) !=
                     "cpu") {
                 LOG(ERROR) << "Tensor for " << keys[i] << " must be on the CPU";
                 results[i] = to_py_ret(ErrorCode::INVALID_PARAMS);
+                continue;
             }
+
+            valid_keys.push_back(keys[i]);
+            metadata.emplace_back(reinterpret_cast<const char*>(&info.metadata),
+                                  sizeof(info.metadata));
+            values.emplace_back(reinterpret_cast<const char*>(info.data_ptr),
+                                info.tensor_size);
+            original_indices.push_back(i);
         }
 
-        // Prepare buffers and execute with the GIL released.
-        {
+        if (!valid_keys.empty()) {
+            auto real_client = std::static_pointer_cast<RealClient>(client);
             py::gil_scoped_release release_gil;
-
-            // Temporary containers for the batch operation
-            std::vector<std::string> valid_keys;
-            std::vector<void*> buffer_ptrs;
-            std::vector<size_t> buffer_sizes;
-            std::vector<size_t> original_indices;  // Map back to results
-
-            // Note: In batch mode, we need contiguous memory for Metadata +
-            // Data.
-            std::vector<std::unique_ptr<BufferHandle>> temp_allocations;
-            auto real_client = std::static_pointer_cast<RealClient>(store_);
-            auto allocator = real_client->GetBufferAllocator();
-            if (!allocator) {
-                LOG(ERROR) << "Failed to get buffer allocator";
-                return std::vector<int>(keys.size(),
-                                        to_py_ret(ErrorCode::INVALID_PARAMS));
+            auto writes = real_client->batch_put_with_metadata(
+                valid_keys, metadata, values, config_opt);
+            if (writes.size() != original_indices.size()) {
+                LOG(ERROR) << "Batch tensor put returned " << writes.size()
+                           << " results for " << original_indices.size()
+                           << " valid inputs";
+                for (size_t index : original_indices) {
+                    results[index] = to_py_ret(ErrorCode::INTERNAL_ERROR);
+                }
+                return results;
             }
-            for (size_t i = 0; i < infos.size(); ++i) {
-                if (results[i] != 0) continue;
-                if (!infos[i].valid()) {
-                    results[i] = to_py_ret(ErrorCode::INVALID_PARAMS);
-                    continue;
-                }
-
-                const size_t data_offset = infos[i].metadata.header.data_offset;
-                const size_t total_size = data_offset + infos[i].tensor_size;
-                auto alloc_result = allocator->allocate(total_size);
-
-                if (!alloc_result) {
-                    LOG(ERROR)
-                        << "Failed to allocate buffer for key: " << keys[i];
-                    results[i] = to_py_ret(ErrorCode::NO_AVAILABLE_HANDLE);
-                    continue;
-                }
-
-                // Copy Metadata & Data
-                char* dst = static_cast<char*>(alloc_result->ptr());
-                std::memcpy(dst, &infos[i].metadata, data_offset);
-                if (infos[i].tensor_size != 0) {
-                    std::memcpy(
-                        dst + data_offset,
-                        reinterpret_cast<const void*>(infos[i].data_ptr),
-                        infos[i].tensor_size);
-                }
-
-                valid_keys.push_back(keys[i]);
-                buffer_ptrs.push_back(alloc_result->ptr());
-                buffer_sizes.push_back(total_size);
-                original_indices.push_back(i);
-
-                // Transfer ownership to temp_allocations so it survives until
-                // the batch write returns
-                temp_allocations.push_back(
-                    std::make_unique<BufferHandle>(std::move(*alloc_result)));
-            }
-
-            if (!valid_keys.empty()) {
-                std::vector<int> op_results =
-                    store_->batch_put_from(valid_keys, buffer_ptrs,
-                                           buffer_sizes, config_opt, operation);
-                apply_tensor_batch_results(results, original_indices,
-                                           op_results, "put");
+            for (size_t i = 0; i < writes.size(); ++i) {
+                results[original_indices[i]] = writes[i];
             }
         }
 
         return results;
     }
 
-    std::vector<int> batch_put_tensor(const std::vector<std::string>& keys,
-                                      const py::list& tensors_list) {
-        if (!is_client_initialized() || use_dummy_client_)
-            return std::vector<int>(keys.size(),
-                                    to_py_ret(ErrorCode::INVALID_PARAMS));
-
-        if (keys.size() != tensors_list.size() || keys.empty()) {
-            if (!keys.empty()) LOG(ERROR) << "Size mismatch in batch_put";
-            return std::vector<int>(keys.size(),
+    std::vector<int> batch_put_tensor_with_tp(
+        const std::vector<std::string>& base_keys, const py::list& tensors_list,
+        int tp_size, int split_dim,
+        const std::optional<WriteConfig>& config_opt = std::nullopt) {
+        if (tp_size <= 1) {
+            return batch_put_tensor(base_keys, tensors_list, config_opt);
+        }
+        if (!is_client_initialized() || use_dummy_client_) {
+            LOG(ERROR) << __func__ << " requires an initialized Real client";
+            return std::vector<int>(base_keys.size(),
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
         }
 
-        return batch_put_tensor_impl(keys, tensors_list, std::nullopt);
-    }
-
-    std::vector<int> batch_put_tensor_with_tp_impl(
-        const std::vector<std::string>& base_keys, const py::list& tensors_list,
-        const std::optional<WriteConfig>& config_opt = std::nullopt,
-        int tp_rank = 0, int tp_size = 1, int split_dim = 0,
-        WriteOperation operation = WriteOperation::Put) {
+        auto client = store_;
+        if (base_keys.size() != tensors_list.size() || base_keys.empty()) {
+            if (!base_keys.empty()) LOG(ERROR) << "Size mismatch in batch_put";
+            return std::vector<int>(base_keys.size(),
+                                    to_py_ret(ErrorCode::INVALID_PARAMS));
+        }
         std::vector<std::string> all_chunk_keys;
         std::vector<PyTensorInfo> all_chunk_infos;
         std::vector<size_t> processed_indices;
@@ -775,7 +727,7 @@ class MooncakeStorePyWrapper {
             if (all_chunk_keys.empty()) return final_results;
 
             std::vector<int> chunk_results = batch_put_tensor_infos_impl(
-                all_chunk_keys, all_chunk_infos, config_opt, operation);
+                client, all_chunk_keys, all_chunk_infos, config_opt);
             if (chunk_results.size() != all_chunk_keys.size()) {
                 LOG(ERROR) << "Batch put with TP returned "
                            << chunk_results.size() << " results, expected "
@@ -808,91 +760,6 @@ class MooncakeStorePyWrapper {
 
         return final_results;
     }
-
-    std::vector<int> batch_put_tensor_with_tp(
-        const std::vector<std::string>& base_keys, const py::list& tensors_list,
-        int tp_rank = 0, int tp_size = 1, int split_dim = 0) {
-        if (tp_size <= 1) return batch_put_tensor(base_keys, tensors_list);
-        if (!is_client_initialized() || use_dummy_client_)
-            return std::vector<int>(base_keys.size(),
-                                    to_py_ret(ErrorCode::INVALID_PARAMS));
-
-        if (base_keys.size() != tensors_list.size() || base_keys.empty()) {
-            if (!base_keys.empty()) LOG(ERROR) << "Size mismatch in batch_put";
-            return std::vector<int>(base_keys.size(),
-                                    to_py_ret(ErrorCode::INVALID_PARAMS));
-        }
-
-        return batch_put_tensor_with_tp_impl(
-            base_keys, tensors_list, std::nullopt, tp_rank, tp_size, split_dim);
-    }
-
-    int pub_tensor(const std::string& key, py::object tensor,
-                   const std::optional<WriteConfig>& config_opt) {
-        if (!is_client_initialized() || use_dummy_client_) {
-            LOG(ERROR) << "Client not initialized or Dummy client not "
-                          "supported for tensors";
-            return to_py_ret(ErrorCode::INVALID_PARAMS);
-        }
-
-        return put_tensor_impl(key, tensor, config_opt,
-                               WriteOperation::Publish);
-    }
-
-    int pub_tensor_with_tp(
-        const std::string& key, py::object tensor,
-        const std::optional<WriteConfig>& config_opt = std::nullopt,
-        int tp_rank = 0, int tp_size = 1, int split_dim = 0) {
-        if (!is_client_initialized() || use_dummy_client_) {
-            LOG(ERROR) << "Client not initialized or Dummy client not "
-                          "supported for tensors";
-            return to_py_ret(ErrorCode::INVALID_PARAMS);
-        }
-
-        if (tp_size <= 1) return pub_tensor(key, tensor, config_opt);
-
-        return put_tensor_with_tp_impl(key, tensor, config_opt, tp_rank,
-                                       tp_size, split_dim,
-                                       WriteOperation::Publish);
-    }
-
-    std::vector<int> batch_pub_tensor(
-        const std::vector<std::string>& keys, const py::list& tensors_list,
-        const std::optional<WriteConfig>& config_opt = std::nullopt) {
-        if (!is_client_initialized() || use_dummy_client_)
-            return std::vector<int>(keys.size(),
-                                    to_py_ret(ErrorCode::INVALID_PARAMS));
-
-        if (keys.size() != tensors_list.size() || keys.empty()) {
-            if (!keys.empty()) LOG(ERROR) << "Size mismatch in batch_put";
-            return std::vector<int>(keys.size(),
-                                    to_py_ret(ErrorCode::INVALID_PARAMS));
-        }
-
-        return batch_put_tensor_impl(keys, tensors_list, config_opt,
-                                     WriteOperation::Publish);
-    }
-
-    std::vector<int> batch_pub_tensor_with_tp(
-        const std::vector<std::string>& base_keys, const py::list& tensors_list,
-        const std::optional<WriteConfig>& config_opt = std::nullopt,
-        int tp_rank = 0, int tp_size = 1, int split_dim = 0) {
-        if (!is_client_initialized() || use_dummy_client_)
-            return std::vector<int>(base_keys.size(),
-                                    to_py_ret(ErrorCode::INVALID_PARAMS));
-        if (tp_size <= 1)
-            return batch_pub_tensor(base_keys, tensors_list, config_opt);
-
-        if (base_keys.size() != tensors_list.size() || base_keys.empty()) {
-            if (!base_keys.empty()) LOG(ERROR) << "Size mismatch in batch_put";
-            return std::vector<int>(base_keys.size(),
-                                    to_py_ret(ErrorCode::INVALID_PARAMS));
-        }
-
-        return batch_put_tensor_with_tp_impl(
-            base_keys, tensors_list, config_opt, tp_rank, tp_size, split_dim,
-            WriteOperation::Publish);
-    }
 };
 
 class MooncakeHostMemAllocatorPyWrapper {
@@ -909,21 +776,6 @@ class MooncakeHostMemAllocatorPyWrapper {
 using StoreBinding = py::class_<MooncakeStorePyWrapper>;
 
 static void BindTypes(py::module_& m) {
-    py::class_<AllocatedBuffer::Descriptor>(
-        m, "Descriptor",
-        "Descriptor for allocated buffers. Only memory descriptors are "
-        "supported.")
-        .def(py::init<>())
-        .def_rw("size", &AllocatedBuffer::Descriptor::size_)
-        .def_rw("buffer_address", &AllocatedBuffer::Descriptor::buffer_address_)
-        .def_rw("transport_endpoint",
-                &AllocatedBuffer::Descriptor::transport_endpoint_)
-        .def("__repr__", [](const AllocatedBuffer::Descriptor& desc) {
-            return "<Descriptor size=" + std::to_string(desc.size_) +
-                   " buffer_address=" + std::to_string(desc.buffer_address_) +
-                   " transport_endpoint=" + desc.transport_endpoint_ + ">";
-        });
-
     static PyType_Slot buffer_handle_slots[] = {
         {Py_bf_getbuffer,
          reinterpret_cast<void*>(
@@ -1027,17 +879,16 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             },
             py::arg("mem_pool_size"), py::arg("local_buffer_size"),
             py::arg("server_address"))
-        .def("init_all",
-             [](MooncakeStorePyWrapper& self, const std::string& protocol,
-                const std::string& device_name,
-                size_t mount_segment_size = 1024 * 1024 * 16) {
-                 return self.store_->initAll(protocol, device_name,
-                                             mount_segment_size);
-             })
         .def("alloc_from_mem_pool",
              [](MooncakeStorePyWrapper& self, size_t size) {
+                 if (!self.is_client_initialized()) {
+                     LOG(ERROR)
+                         << "alloc_from_mem_pool: client is not initialized";
+                     return uint64_t{0};
+                 }
+                 auto client = self.store_;
                  py::gil_scoped_release release;
-                 return self.store_->alloc_from_mem_pool(size);
+                 return client->alloc_from_mem_pool(size);
              })
         .def("get", &mooncake::MooncakeStorePyWrapper::get, py::arg("key"),
              py::arg("config") = py::none())
@@ -1047,8 +898,13 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             "get_buffer",
             [](MooncakeStorePyWrapper& self, const std::string& key,
                const std::optional<ReadConfig>& config) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "get_buffer: client is not initialized";
+                    return std::shared_ptr<BufferHandle>{};
+                }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->get_buffer(key, config);
+                return client->get_buffer(key, config);
             },
             py::arg("key"), py::arg("config") = py::none(),
             py::rv_policy::take_ownership)
@@ -1057,8 +913,14 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             [](MooncakeStorePyWrapper& self,
                const std::vector<std::string>& keys,
                const std::optional<ReadConfig>& config) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "batch_get_buffer: client is not initialized";
+                    return std::vector<std::shared_ptr<BufferHandle>>(
+                        keys.size());
+                }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->batch_get_buffer(keys, config);
+                return client->batch_get_buffer(keys, config);
             },
             py::arg("keys"), py::arg("config") = py::none(),
             py::rv_policy::take_ownership)
@@ -1066,8 +928,13 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             "remove",
             [](MooncakeStorePyWrapper& self, const std::string& key,
                bool force) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "remove: client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->remove(key, force);
+                return client->remove(key, force);
             },
             py::arg("key"), py::arg("force") = false,
             "Remove an object from the store. If force=True, skip lease and "
@@ -1075,9 +942,14 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
         .def(
             "remove_by_regex",
             [](MooncakeStorePyWrapper& self, const std::string& str,
-               bool force) {
+               bool force) -> long {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "remove_by_regex: client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->removeByRegex(str, force);
+                return client->removeByRegex(str, force);
             },
             py::arg("regex_pattern"), py::arg("force") = false,
             "Removes objects from the store whose keys match the given "
@@ -1085,18 +957,28 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             "task checks.")
         .def(
             "remove_all",
-            [](MooncakeStorePyWrapper& self, bool force) {
+            [](MooncakeStorePyWrapper& self, bool force) -> long {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "remove_all: client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->removeAll(force);
+                return client->removeAll(force);
             },
             py::arg("force") = false,
             "Remove all objects from the store. If force=True, skip lease "
             "and replication task checks.")
         .def(
             "remove_all_local",
-            [](MooncakeStorePyWrapper& self) {
+            [](MooncakeStorePyWrapper& self) -> long {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "remove_all_local: client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->removeAllLocal();
+                return client->removeAllLocal();
             },
             "Remove all objects from THIS client's local tiered storage. Only "
             "supported in P2P deployment mode; returns NOT_IMPLEMENTED "
@@ -1104,8 +986,13 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
         .def(
             "remove_local",
             [](MooncakeStorePyWrapper& self, const std::string& key) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "remove_local: client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->removeLocal(key);
+                return client->removeLocal(key);
             },
             py::arg("key"),
             "Remove a single object from THIS client's local tiered storage. "
@@ -1113,15 +1000,26 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             "otherwise.")
         .def("is_exist",
              [](MooncakeStorePyWrapper& self, const std::string& key) {
+                 if (!self.is_client_initialized()) {
+                     LOG(ERROR) << "is_exist: client is not initialized";
+                     return to_py_ret(ErrorCode::INVALID_PARAMS);
+                 }
+                 auto client = self.store_;
                  py::gil_scoped_release release;
-                 return self.store_->isExist(key);
+                 return client->isExist(key);
              })
         .def(
             "batch_is_exist",
             [](MooncakeStorePyWrapper& self,
                const std::vector<std::string>& keys) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "batch_is_exist: client is not initialized";
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->batchIsExist(keys);
+                return client->batchIsExist(keys);
             },
             py::arg("keys"),
             "Check if multiple objects exist. Returns list of results: 1 if "
@@ -1129,15 +1027,23 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
         .def("close",
              [](MooncakeStorePyWrapper& self) {
                  if (!self.store_) return 0;
+                 auto client = std::move(self.store_);
                  py::gil_scoped_release release;
-                 int rc = self.store_->tearDownAll();
-                 self.store_.reset();
+                 int rc = client->tearDownAll();
+                 if (rc != 0) LOG(ERROR) << "Store close failed: " << rc;
+                 client.reset();
                  return rc;
              })
         .def("get_size",
              [](MooncakeStorePyWrapper& self, const std::string& key) {
+                 if (!self.is_client_initialized()) {
+                     LOG(ERROR) << "get_size: client is not initialized";
+                     return static_cast<int64_t>(
+                         to_py_ret(ErrorCode::INVALID_PARAMS));
+                 }
+                 auto client = self.store_;
                  py::gil_scoped_release release;
-                 return self.store_->getSize(key);
+                 return client->getSize(key);
              })
         .def(
             "get_tensor_with_tp", &MooncakeStorePyWrapper::get_tensor_with_tp,
@@ -1161,53 +1067,95 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
         .def("get_tensor", &MooncakeStorePyWrapper::get_tensor, py::arg("key"),
              py::arg("config") = py::none(),
              "Get a PyTorch tensor from the store")
-        .def("put_tensor_with_tp", &MooncakeStorePyWrapper::put_tensor_with_tp,
-             py::arg("key"), py::arg("tensor"), py::arg("tp_rank") = 0,
-             py::arg("tp_size") = 1, py::arg("split_dim") = 0,
-             "Put a PyTorch tensor into the store, split into shards for "
-             "tensor parallelism.\n"
-             "The tensor is chunked immediately and stored as separate keys "
-             "(e.g., key_tp_0).")
-        .def("batch_put_tensor_with_tp",
-             &MooncakeStorePyWrapper::batch_put_tensor_with_tp,
-             py::arg("base_keys"), py::arg("tensors_list"),
-             py::arg("tp_rank") = 0, py::arg("tp_size") = 1,
-             py::arg("split_dim") = 0,
-             "Put a batch of PyTorch tensors into the store, splitting each "
-             "into shards for tensor parallelism.")
-        .def("put_tensor", &MooncakeStorePyWrapper::put_tensor, py::arg("key"),
-             py::arg("tensor"), "Put a PyTorch tensor into the store")
+        // Writes emit every shard. Keep tp_rank in the Python signatures.
+        .def(
+            "put_tensor_with_tp",
+            [](MooncakeStorePyWrapper& self, const std::string& key,
+               const py::object& tensor, int /*tp_rank*/, int tp_size,
+               int split_dim) {
+                return self.put_tensor_with_tp(key, tensor, tp_size, split_dim);
+            },
+            py::arg("key"), py::arg("tensor"), py::arg("tp_rank") = 0,
+            py::arg("tp_size") = 1, py::arg("split_dim") = 0,
+            "Put a PyTorch tensor into the store, split into shards for "
+            "tensor parallelism.\n"
+            "The tensor is chunked immediately and stored as separate keys "
+            "(e.g., key_tp_0).")
+        .def(
+            "batch_put_tensor_with_tp",
+            [](MooncakeStorePyWrapper& self,
+               const std::vector<std::string>& base_keys,
+               const py::list& tensors_list, int /*tp_rank*/, int tp_size,
+               int split_dim) {
+                return self.batch_put_tensor_with_tp(base_keys, tensors_list,
+                                                     tp_size, split_dim);
+            },
+            py::arg("base_keys"), py::arg("tensors_list"),
+            py::arg("tp_rank") = 0, py::arg("tp_size") = 1,
+            py::arg("split_dim") = 0,
+            "Put a batch of PyTorch tensors into the store, splitting each "
+            "into shards for tensor parallelism.")
+        .def(
+            "put_tensor",
+            [](MooncakeStorePyWrapper& self, const std::string& key,
+               const py::object& tensor) {
+                return self.put_tensor(key, tensor);
+            },
+            py::arg("key"), py::arg("tensor"),
+            "Put a PyTorch tensor into the store")
         .def("batch_get_tensor", &MooncakeStorePyWrapper::batch_get_tensor,
              py::arg("keys"), py::arg("config") = py::none(),
              "Get a batch of PyTorch tensors from the store")
-        .def("batch_put_tensor", &MooncakeStorePyWrapper::batch_put_tensor,
-             py::arg("keys"), py::arg("tensors_list"),
-             "Put a batch of PyTorch tensors into the store")
-        .def("pub_tensor", &MooncakeStorePyWrapper::pub_tensor, py::arg("key"),
+        .def(
+            "batch_put_tensor",
+            [](MooncakeStorePyWrapper& self,
+               const std::vector<std::string>& keys,
+               const py::list& tensors_list) {
+                return self.batch_put_tensor(keys, tensors_list);
+            },
+            py::arg("keys"), py::arg("tensors_list"),
+            "Put a batch of PyTorch tensors into the store")
+        .def("pub_tensor", &MooncakeStorePyWrapper::put_tensor, py::arg("key"),
              py::arg("tensor"), py::arg("config") = py::none(),
              "Publish a PyTorch tensor with configurable replication settings")
-        .def("batch_pub_tensor", &MooncakeStorePyWrapper::batch_pub_tensor,
+        .def("batch_pub_tensor", &MooncakeStorePyWrapper::batch_put_tensor,
              py::arg("keys"), py::arg("tensors_list"),
              py::arg("config") = py::none(),
              "Publish a batch of PyTorch tensors into the store with "
              "configurable replication settings")
-        .def("pub_tensor_with_tp", &MooncakeStorePyWrapper::pub_tensor_with_tp,
-             py::arg("key"), py::arg("tensor"), py::arg("config") = py::none(),
-             py::arg("tp_rank") = 0, py::arg("tp_size") = 1,
-             py::arg("split_dim") = 0,
-             "Publish a PyTorch tensor into the store with configurable "
-             "replication settings, split into shards for "
-             "tensor parallelism.\n"
-             "The tensor is chunked immediately and stored as separate keys "
-             "(e.g., key_tp_0).")
-        .def("batch_pub_tensor_with_tp",
-             &MooncakeStorePyWrapper::batch_pub_tensor_with_tp,
-             py::arg("base_keys"), py::arg("tensors_list"),
-             py::arg("config") = py::none(), py::arg("tp_rank") = 0,
-             py::arg("tp_size") = 1, py::arg("split_dim") = 0,
-             "Publish a batch of PyTorch tensors into the store with "
-             "configurable replication settings, splitting each "
-             "into shards for tensor parallelism.")
+        .def(
+            "pub_tensor_with_tp",
+            [](MooncakeStorePyWrapper& self, const std::string& key,
+               const py::object& tensor,
+               const std::optional<WriteConfig>& config, int /*tp_rank*/,
+               int tp_size, int split_dim) {
+                return self.put_tensor_with_tp(key, tensor, tp_size, split_dim,
+                                               config);
+            },
+            py::arg("key"), py::arg("tensor"), py::arg("config") = py::none(),
+            py::arg("tp_rank") = 0, py::arg("tp_size") = 1,
+            py::arg("split_dim") = 0,
+            "Publish a PyTorch tensor into the store with configurable "
+            "replication settings, split into shards for "
+            "tensor parallelism.\n"
+            "The tensor is chunked immediately and stored as separate keys "
+            "(e.g., key_tp_0).")
+        .def(
+            "batch_pub_tensor_with_tp",
+            [](MooncakeStorePyWrapper& self,
+               const std::vector<std::string>& base_keys,
+               const py::list& tensors_list,
+               const std::optional<WriteConfig>& config, int /*tp_rank*/,
+               int tp_size, int split_dim) {
+                return self.batch_put_tensor_with_tp(
+                    base_keys, tensors_list, tp_size, split_dim, config);
+            },
+            py::arg("base_keys"), py::arg("tensors_list"),
+            py::arg("config") = py::none(), py::arg("tp_rank") = 0,
+            py::arg("tp_size") = 1, py::arg("split_dim") = 0,
+            "Publish a batch of PyTorch tensors into the store with "
+            "configurable replication settings, splitting each "
+            "into shards for tensor parallelism.")
         .def("get_tensor_into", &MooncakeStorePyWrapper::get_tensor_into,
              py::arg("key"), py::arg("buffer_ptr"), py::arg("size"),
              py::arg("config") = py::none(),
@@ -1248,20 +1196,31 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             "register_buffer",
             [](MooncakeStorePyWrapper& self, uintptr_t buffer_ptr,
                size_t size) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "register_buffer: client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 // Register memory buffer for RDMA operations
                 void* buffer = reinterpret_cast<void*>(buffer_ptr);
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->register_buffer(buffer, size);
+                return client->register_buffer(buffer, size);
             },
             py::arg("buffer_ptr"), py::arg("size"),
             "Register a memory buffer for direct access operations")
         .def(
             "unregister_buffer",
             [](MooncakeStorePyWrapper& self, uintptr_t buffer_ptr) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR)
+                        << "unregister_buffer: client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 // Unregister memory buffer
                 void* buffer = reinterpret_cast<void*>(buffer_ptr);
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->unregister_buffer(buffer);
+                return client->unregister_buffer(buffer);
             },
             py::arg("buffer_ptr"),
             "Unregister a previously registered memory "
@@ -1271,15 +1230,21 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             [](MooncakeStorePyWrapper& self, const std::string& key,
                uintptr_t buffer_ptr, size_t size,
                const std::optional<ReadConfig>& config) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "get_into: client is not initialized";
+                    return static_cast<int64_t>(
+                        to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 // Get data directly into user-provided buffer
                 void* buffer = reinterpret_cast<void*>(buffer_ptr);
-                py::gil_scoped_release release;
                 if (self.use_dummy_client_) {
                     LOG(ERROR) << "get_into is not supported for dummy client "
                                   "now";
                     return (int64_t)-1;
                 }
-                return self.store_->get_into(key, buffer, size, config);
+                auto client = self.store_;
+                py::gil_scoped_release release;
+                return client->get_into(key, buffer, size, config);
             },
             py::arg("key"), py::arg("buffer_ptr"), py::arg("size"),
             py::arg("config") = py::none(),
@@ -1291,14 +1256,19 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                const std::vector<uintptr_t>& buffer_ptrs,
                const std::vector<size_t>& sizes,
                const std::optional<ReadConfig>& config) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "batch_get_into: client is not initialized";
+                    return std::vector<int64_t>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 std::vector<void*> buffers;
                 buffers.reserve(buffer_ptrs.size());
                 for (uintptr_t ptr : buffer_ptrs) {
                     buffers.push_back(reinterpret_cast<void*>(ptr));
                 }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->batch_get_into(keys, buffers, sizes,
-                                                   config);
+                return client->batch_get_into(keys, buffers, sizes, config);
             },
             py::arg("keys"), py::arg("buffer_ptrs"), py::arg("sizes"),
             py::arg("config") = py::none(),
@@ -1310,15 +1280,20 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             [](MooncakeStorePyWrapper& self, const std::string& key,
                uintptr_t buffer_ptr, size_t size,
                const std::optional<WriteConfig>& config) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "put_from: client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 // Put data directly from user-provided buffer
                 void* buffer = reinterpret_cast<void*>(buffer_ptr);
-                py::gil_scoped_release release;
                 if (self.use_dummy_client_) {
                     LOG(ERROR) << "put_from is not supported for dummy client "
                                   "now";
                     return -1;
                 }
-                return self.store_->put_from(key, buffer, size, config);
+                auto client = self.store_;
+                py::gil_scoped_release release;
+                return client->put_from(key, buffer, size, config);
             },
             py::arg("key"), py::arg("buffer_ptr"), py::arg("size"),
             py::arg("config") = py::none(),
@@ -1328,19 +1303,25 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             [](MooncakeStorePyWrapper& self, const std::string& key,
                uintptr_t buffer_ptr, uintptr_t metadata_buffer_ptr, size_t size,
                size_t metadata_size, const std::optional<WriteConfig>& config) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR)
+                        << "put_from_with_metadata: client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 // Put data directly from user-provided buffer with
                 // metadata
                 void* buffer = reinterpret_cast<void*>(buffer_ptr);
                 void* metadata_buffer =
                     reinterpret_cast<void*>(metadata_buffer_ptr);
-                py::gil_scoped_release release;
                 if (self.use_dummy_client_) {
                     LOG(ERROR)
                         << "put_from_with_metadata is not supported for dummy "
                            "client now";
                     return -1;
                 }
-                return self.store_->put_from_with_metadata(
+                auto client = self.store_;
+                py::gil_scoped_release release;
+                return client->put_from_with_metadata(
                     key, buffer, metadata_buffer, size, metadata_size, config);
             },
             py::arg("key"), py::arg("buffer_ptr"),
@@ -1355,14 +1336,19 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                const std::vector<uintptr_t>& buffer_ptrs,
                const std::vector<size_t>& sizes,
                const std::optional<WriteConfig>& config) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "batch_put_from: client is not initialized";
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 std::vector<void*> buffers;
                 buffers.reserve(buffer_ptrs.size());
                 for (uintptr_t ptr : buffer_ptrs) {
                     buffers.push_back(reinterpret_cast<void*>(ptr));
                 }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->batch_put_from(keys, buffers, sizes,
-                                                   config);
+                return client->batch_put_from(keys, buffers, sizes, config);
             },
             py::arg("keys"), py::arg("buffer_ptrs"), py::arg("sizes"),
             py::arg("config") = py::none(),
@@ -1376,8 +1362,13 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 PythonBuffer buffer(buf);
                 const auto& info = buffer.view();
                 const auto value = contiguous_buffer_span(info);
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "put: client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->put(key, value, config);
+                return client->put(key, value, config);
             },
             py::arg("key"), py::arg("value"), py::arg("config") = py::none())
         .def(
@@ -1401,8 +1392,13 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 }
 
                 // 2) Call C++ function
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "put_parts: client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                auto client = self.store_;
                 py::gil_scoped_release unlock;
-                return self.store_->put_parts(key, spans, config);
+                return client->put_parts(key, spans, config);
             },
             py::arg("key"), py::arg("parts"), py::arg("config") = py::none())
         .def(
@@ -1423,12 +1419,21 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                         contiguous_buffer_span(infos.back().view()));
                 }
 
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "put_batch: client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->put_batch(keys, spans, config);
+                return client->put_batch(keys, spans, config);
             },
             py::arg("keys"), py::arg("values"), py::arg("config") = py::none())
         .def("get_hostname",
              [](MooncakeStorePyWrapper& self) {
+                 if (!self.is_client_initialized()) {
+                     LOG(ERROR) << "get_hostname: client is not initialized";
+                     return std::string{};
+                 }
                  return self.store_->get_hostname();
              })
         .def(
@@ -1438,7 +1443,12 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                const std::vector<std::vector<uintptr_t>>& all_buffer_ptrs,
                const std::vector<std::vector<size_t>>& all_sizes,
                const std::optional<WriteConfig>& config) {
-                py::gil_scoped_release release;
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "batch_put_from_multi_buffers: client is "
+                                  "not initialized";
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 // TODO(v6 S3-20): Review the Python Dummy multi-buffer put
                 // contract with the native path.
                 if (self.use_dummy_client_) {
@@ -1447,7 +1457,9 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                            "dummy client now";
                     return std::vector<int>{};
                 }
-                return self.store_->batch_put_from_multi_buffers(
+                auto client = self.store_;
+                py::gil_scoped_release release;
+                return client->batch_put_from_multi_buffers(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes, config);
             },
             py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
@@ -1463,7 +1475,12 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                const std::vector<std::vector<size_t>>& all_sizes,
                bool aggregate_same_segment_task = false,
                const std::optional<ReadConfig>& config = std::nullopt) {
-                py::gil_scoped_release release;
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "batch_get_into_multi_buffers: client is "
+                                  "not initialized";
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 // TODO(v6 S3-21): Review the Python Dummy multi-buffer get
                 // contract with the native path.
                 if (self.use_dummy_client_) {
@@ -1472,7 +1489,9 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                            "dummy client now";
                     return std::vector<int>{};
                 }
-                return self.store_->batch_get_into_multi_buffers(
+                auto client = self.store_;
+                py::gil_scoped_release release;
+                return client->batch_get_into_multi_buffers(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
                     aggregate_same_segment_task, config);
             },
@@ -1485,16 +1504,28 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
         .def(
             "get_replica_desc",
             [](MooncakeStorePyWrapper& self, const std::string& key) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "get_replica_desc: client is not initialized";
+                    return std::vector<ObjectDescriptor>{};
+                }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->get_replica_desc(key);
+                return client->get_replica_desc(key);
             },
             py::arg("key"))
         .def(
             "batch_get_replica_desc",
             [](MooncakeStorePyWrapper& self,
                const std::vector<std::string>& keys) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR)
+                        << "batch_get_replica_desc: client is not initialized";
+                    return std::map<std::string,
+                                    std::vector<ObjectDescriptor>>{};
+                }
+                auto client = self.store_;
                 py::gil_scoped_release release;
-                return self.store_->batch_get_replica_desc(keys);
+                return client->batch_get_replica_desc(keys);
             },
             py::arg("keys"));
 

@@ -30,6 +30,19 @@ void RealClient::register_dummy_rpc_handlers() {
 }
 
 tl::expected<std::shared_ptr<ClientServiceImpl>, ErrorCode>
+RealClient::GetService() const {
+    auto service =
+        std::atomic_load_explicit(&client_service_, std::memory_order_acquire);
+    if (service) return service;
+
+    const auto state = state_.load(std::memory_order_acquire);
+    const auto error = state == State::CLOSING || state == State::CLOSED
+                           ? ErrorCode::SHUTTING_DOWN
+                           : ErrorCode::INTERNAL_ERROR;
+    return tl::unexpected(error);
+}
+
+tl::expected<std::shared_ptr<ClientServiceImpl>, ErrorCode>
 RealClient::CreateService(const ClientConfig& config) {
     auto client = P2PClientService::Create(config);
     if (!client) {
@@ -51,24 +64,12 @@ DeploymentMode RealClient::deployment_mode() const {
 }
 
 std::string RealClient::get_hostname() const {
-    return client_service_ ? client_service_->local_endpoint() : "";
-}
-
-tl::expected<void, ErrorCode> RealClient::ValidateWriteOperation(
-    WriteOperation operation, const std::optional<WriteConfig>& /*config*/) {
-    if (operation != WriteOperation::Put &&
-        operation != WriteOperation::Publish) {
-        LOG(ERROR) << "Unknown write operation: "
-                   << static_cast<int>(operation);
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return "";
     }
-    return {};
-}
-
-tl::expected<void, ErrorCode> RealClient::ValidateWriteEntryConfig(
-    const std::optional<WriteConfig>& config) {
-    (void)config;
-    return {};
+    return (*service)->local_endpoint();
 }
 
 // Implementation of get_buffer_internal method
@@ -76,16 +77,13 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     const std::string& key,
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator,
     const std::optional<ReadConfig>& config) {
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return nullptr;
     }
-    if (!client_buffer_allocator) {
-        LOG(ERROR) << "Client buffer allocator is not provided";
-        return nullptr;
-    }
-
-    auto result = client_service_->Get(key, client_buffer_allocator, config);
+    auto result =
+        (*service)->Get(key, config, std::move(client_buffer_allocator));
     if (!result) {
         if (result.error() != ErrorCode::OBJECT_NOT_FOUND) {
             LOG(ERROR) << "Get failed for key: " << key
@@ -103,8 +101,9 @@ RealClient::batch_get_buffer_internal(const std::vector<std::string>& keys,
     std::vector<std::shared_ptr<BufferHandle>> final_results(keys.size(),
                                                              nullptr);
 
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return final_results;
     }
 
@@ -112,8 +111,7 @@ RealClient::batch_get_buffer_internal(const std::vector<std::string>& keys,
         return final_results;
     }
 
-    auto results = client_service_->BatchGet(
-        keys, client_service_->GetBufferAllocator(), config);
+    auto results = (*service)->BatchGet(keys, config);
 
     for (size_t i = 0; i < keys.size(); ++i) {
         if (results[i]) {
@@ -132,12 +130,13 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_internal(
     const std::optional<ReadConfig>& config) {
     // NOTE: The buffer address must be previously registered with
     // register_buffer() for zero-copy RDMA operations to work correctly
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
 
-    auto result = client_service_->Get(key, {buffer}, {size}, config);
+    auto result = (*service)->Get(key, {buffer}, {size}, config);
     if (!result && result.error() != ErrorCode::OBJECT_NOT_FOUND) {
         LOG(ERROR) << "Get failed, key=" << key << ", error=" << result.error();
     }
@@ -150,10 +149,11 @@ RealClient::batch_get_into_internal(const std::vector<std::string>& keys,
                                     const std::vector<size_t>& sizes,
                                     const std::optional<ReadConfig>& config) {
     // Validate preconditions
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            keys.size(), tl::unexpected(service.error()));
     }
 
     if (keys.size() != buffers.size() || keys.size() != sizes.size()) {
@@ -174,8 +174,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string>& keys,
         all_buffers[i] = {buffers[i]};
         all_sizes[i] = {sizes[i]};
     }
-    auto results =
-        client_service_->BatchGet(keys, all_buffers, all_sizes, config);
+    auto results = (*service)->BatchGet(keys, all_buffers, all_sizes, config);
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i] && results[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
             LOG(ERROR) << "BatchGet failed, key=" << keys[i]
@@ -192,10 +191,11 @@ RealClient::batch_get_into_multi_buffers_internal(
     const std::vector<std::vector<size_t>>& all_sizes,
     bool prefer_alloc_in_same_node, const std::optional<ReadConfig>& config) {
     // Validate preconditions
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            keys.size(), tl::unexpected(service.error()));
     }
 
     if (keys.size() != all_buffers.size() || keys.size() != all_sizes.size()) {
@@ -210,8 +210,8 @@ RealClient::batch_get_into_multi_buffers_internal(
         return {};
     }
 
-    auto results = client_service_->BatchGet(keys, all_buffers, all_sizes,
-                                             config, prefer_alloc_in_same_node);
+    auto results = (*service)->BatchGet(keys, all_buffers, all_sizes, config,
+                                        prefer_alloc_in_same_node);
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i] && results[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
             LOG(ERROR) << "BatchGet failed, key=" << keys[i]
@@ -223,13 +223,12 @@ RealClient::batch_get_into_multi_buffers_internal(
 
 std::vector<ObjectDescriptor> RealClient::get_replica_desc(
     const std::string& key) {
-    const auto state = state_.load(std::memory_order_acquire);
-    if (state == State::CLOSING || state == State::CLOSED) {
-        LOG(ERROR) << "get_replica_desc failed, error="
-                   << ErrorCode::SHUTTING_DOWN;
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return {};
     }
-    auto query_result = client_service_->Query(key);
+    auto query_result = (*service)->Query(key);
     if (!query_result) {
         std::vector<ObjectDescriptor> replica_list = {};
         if (query_result.error() != ErrorCode::OBJECT_NOT_FOUND) {
@@ -247,13 +246,12 @@ std::vector<ObjectDescriptor> RealClient::get_replica_desc(
 
 std::map<std::string, std::vector<ObjectDescriptor>>
 RealClient::batch_get_replica_desc(const std::vector<std::string>& keys) {
-    const auto state = state_.load(std::memory_order_acquire);
-    if (state == State::CLOSING || state == State::CLOSED) {
-        LOG(ERROR) << "batch_get_replica_desc failed, error="
-                   << ErrorCode::SHUTTING_DOWN;
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return {};
     }
-    auto query_results = client_service_->BatchQuery(keys);
+    auto query_results = (*service)->BatchQuery(keys);
     std::map<std::string, std::vector<ObjectDescriptor>> replica_map;
     if (query_results.size() != keys.size()) {
         LOG(ERROR) << "Batch query response size mismatch in "
@@ -274,17 +272,12 @@ RealClient::batch_get_replica_desc(const std::vector<std::string>& keys) {
 }
 
 tl::expected<int64_t, ErrorCode> RealClient::removeAllLocal_internal() {
-    const auto state = state_.load(std::memory_order_acquire);
-    if (state == State::CLOSING || state == State::CLOSED) {
-        LOG(ERROR) << "removeAllLocal_internal failed, error="
-                   << ErrorCode::SHUTTING_DOWN;
-        return tl::unexpected(ErrorCode::SHUTTING_DOWN);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    auto result = client_service_->RemoveAllLocal();
+    auto result = (*service)->RemoveAllLocal();
     if (!result) {
         LOG(ERROR) << "RemoveAllLocal failed, error=" << result.error();
     }
@@ -293,17 +286,12 @@ tl::expected<int64_t, ErrorCode> RealClient::removeAllLocal_internal() {
 
 tl::expected<void, ErrorCode> RealClient::removeLocal_internal(
     const std::string& key) {
-    const auto state = state_.load(std::memory_order_acquire);
-    if (state == State::CLOSING || state == State::CLOSED) {
-        LOG(ERROR) << "removeLocal_internal failed, error="
-                   << ErrorCode::SHUTTING_DOWN;
-        return tl::unexpected(ErrorCode::SHUTTING_DOWN);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    auto result = client_service_->RemoveLocal(key);
+    auto result = (*service)->RemoveLocal(key);
     if (!result) {
         LOG(ERROR) << "removeLocal_internal failed, error=" << result.error();
     }
@@ -312,17 +300,12 @@ tl::expected<void, ErrorCode> RealClient::removeLocal_internal(
 
 tl::expected<int64_t, ErrorCode> RealClient::getSize_internal(
     const std::string& key) {
-    const auto state = state_.load(std::memory_order_acquire);
-    if (state == State::CLOSING || state == State::CLOSED) {
-        LOG(ERROR) << "getSize_internal failed, error="
-                   << ErrorCode::SHUTTING_DOWN;
-        return tl::unexpected(ErrorCode::SHUTTING_DOWN);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    auto result = client_service_->Query(key);
+    auto result = (*service)->Query(key);
     if (!result) {
         if (result.error() != ErrorCode::OBJECT_NOT_FOUND) {
             LOG(ERROR) << "Query failed, key=" << key

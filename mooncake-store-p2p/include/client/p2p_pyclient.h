@@ -26,8 +26,6 @@ using WriteConfig = P2PWriteRouteConfig;
 using ReadConfig = P2PReadRouteConfig;
 using ObjectDescriptor = P2PRouteDescriptor;
 
-enum class WriteOperation { Put, Publish };
-
 // Python-specific wrapper class for client interface
 class PyClient {
    public:
@@ -77,8 +75,7 @@ class PyClient {
     virtual std::vector<int> batch_put_from(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
-        const std::optional<WriteConfig>& config = std::nullopt,
-        WriteOperation operation = WriteOperation::Put) = 0;
+        const std::optional<WriteConfig>& config = std::nullopt) = 0;
 
     virtual std::vector<int> batch_put_from_multi_buffers(
         const std::vector<std::string>& keys,
@@ -100,8 +97,7 @@ class PyClient {
 
     virtual int put_parts(
         const std::string& key, std::vector<std::span<const char>> values,
-        const std::optional<WriteConfig>& config = std::nullopt,
-        WriteOperation operation = WriteOperation::Put) = 0;
+        const std::optional<WriteConfig>& config = std::nullopt) = 0;
 
     virtual int put_batch(
         const std::vector<std::string>& keys,

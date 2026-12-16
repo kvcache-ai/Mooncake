@@ -18,6 +18,11 @@
 #include "transfer_engine.h"
 #include "client/p2p_client_config_builder.h"
 #include "client/peer_client.h"
+
+#define private public
+#include "client/p2p_client_service.h"
+#undef private
+
 #include "real_client_test_helper.h"
 #include "test_p2p_server_helpers.h"
 
@@ -125,7 +130,11 @@ class P2PRealClientTest : public ::testing::Test {
                   0);
         for (size_t reader = 0; reader < clients_.size(); ++reader) {
             SCOPED_TRACE(reader == 0 ? "local" : "remote");
-            auto allocator = clients_[reader]->GetBufferAllocator();
+            auto service =
+                RealClientTestHelper::NativeClient(*clients_[reader]);
+            ASSERT_NE(service, nullptr);
+            const auto& allocator = service->local_buffer_allocator_;
+            ASSERT_NE(allocator, nullptr);
             auto first = allocator->allocate(capacity);
             auto second = allocator->allocate(capacity);
             ASSERT_TRUE(first.has_value());
@@ -184,7 +193,11 @@ TEST_F(P2PRealClientTest, SetupAndIdempotentClose) {
     EXPECT_TRUE(client->is_initialized());
     EXPECT_EQ(client->deployment_mode(), DeploymentMode::P2P);
     EXPECT_FALSE(client->get_hostname().empty());
-    ASSERT_NE(client->GetBufferAllocator(), nullptr);
+    {
+        auto service = RealClientTestHelper::NativeClient(*client);
+        ASSERT_NE(service, nullptr);
+        ASSERT_NE(service->local_buffer_allocator_, nullptr);
+    }
     ASSERT_TRUE(client->service_ready_internal());
 
     EXPECT_EQ(client->tearDownAll(), 0);
@@ -304,7 +317,9 @@ TEST_F(P2PRealClientTest,
 
 TEST_F(P2PRealClientTest, RegisteredBufferSingleAndBatchRoundTrips) {
     ASSERT_NO_FATAL_FAILURE(StartClients());
-    auto allocator = clients_[0]->GetBufferAllocator();
+    auto service = RealClientTestHelper::NativeClient(*clients_[0]);
+    ASSERT_NE(service, nullptr);
+    const auto& allocator = service->local_buffer_allocator_;
     ASSERT_NE(allocator, nullptr);
     auto source = allocator->allocate(32);
     auto destination = allocator->allocate(32);
@@ -362,7 +377,10 @@ TEST_F(P2PRealClientTest, ScatterReadPreservesUnusedDestinationBytes) {
     ASSERT_EQ(clients_[0]->put(key, value, local), 0);
     for (size_t reader = 0; reader < clients_.size(); ++reader) {
         SCOPED_TRACE(reader == 0 ? "local" : "remote");
-        auto allocator = clients_[reader]->GetBufferAllocator();
+        auto service = RealClientTestHelper::NativeClient(*clients_[reader]);
+        ASSERT_NE(service, nullptr);
+        const auto& allocator = service->local_buffer_allocator_;
+        ASSERT_NE(allocator, nullptr);
         auto first = allocator->allocate(1024);
         auto second = allocator->allocate(8192);
         auto unused = allocator->allocate(256);
@@ -399,7 +417,10 @@ TEST_F(P2PRealClientTest, ScatterReadRejectsMismatchedInnerSizes) {
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
     ASSERT_EQ(clients_[0]->put(key, value, local), 0);
-    auto buffer = clients_[0]->GetBufferAllocator()->allocate(4096);
+    auto native = RealClientTestHelper::NativeClient(*clients_[0]);
+    ASSERT_NE(native, nullptr);
+    ASSERT_NE(native->local_buffer_allocator_, nullptr);
+    auto buffer = native->local_buffer_allocator_->allocate(4096);
     ASSERT_TRUE(buffer.has_value());
     std::memset(buffer->ptr(), 0x5a, buffer->size());
 
@@ -413,7 +434,6 @@ TEST_F(P2PRealClientTest, ScatterReadRejectsMismatchedInnerSizes) {
     }
 
     // Reject the entire batch before writing even the valid first entry.
-    auto native = RealClientTestHelper::NativeClient(*clients_[0]);
     auto results = native->BatchGet(
         {key, key}, {{buffer->ptr()}, {buffer->ptr()}}, {{4096}, {}});
     ASSERT_EQ(results.size(), 2);
@@ -480,7 +500,10 @@ TEST_F(P2PRealClientTest, StaleReadRouteCannotReportUnwrittenBytes) {
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
     ASSERT_EQ(clients_[0]->put(key, original, local), 0);
-    auto destination = clients_[1]->GetBufferAllocator()->allocate(4096);
+    auto service = RealClientTestHelper::NativeClient(*clients_[1]);
+    ASSERT_NE(service, nullptr);
+    ASSERT_NE(service->local_buffer_allocator_, nullptr);
+    auto destination = service->local_buffer_allocator_->allocate(4096);
     ASSERT_TRUE(destination.has_value());
     // Populate the reader's route cache before replacing the owner's object.
     ASSERT_EQ(

@@ -821,6 +821,11 @@ assert store._BACKEND == "p2p"
 assert store.MooncakeDistributedStore is MooncakeDistributedStore
 assert issubclass(MooncakeDistributedStore, _store_p2p.MooncakeDistributedStore)
 assert issubclass(async_store.MooncakeDistributedStoreAsync, MooncakeDistributedStore)
+assert not hasattr(MooncakeDistributedStore, "init_all")
+assert not hasattr(_store_p2p, "Descriptor")
+assert "Descriptor" not in store.__all__
+assert not hasattr(store, "Descriptor")
+assert store.P2PRouteDescriptor is _store_p2p.P2PRouteDescriptor
 for name, module in tuple(sys.modules.items()):
     path = getattr(module, "__file__", None)
     if path and (name == "mooncake" or name.startswith("mooncake.")):

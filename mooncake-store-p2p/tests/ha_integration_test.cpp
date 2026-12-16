@@ -88,6 +88,7 @@ extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr,
 #undef private
 
 #include "master/p2p_client_meta.h"
+#include "real_client_test_helper.h"
 #include "test_p2p_server_helpers.h"
 #include "common/types.h"
 
@@ -170,7 +171,7 @@ TEST(P2PClientEngineTest, FailedClassicSetupRollsBackBeforeRetry) {
         EXPECT_EQ(client.port_binder_, nullptr);
         EXPECT_EQ(client.local_endpoint(), before);
         EXPECT_TRUE(client.te_endpoint_.empty());
-        EXPECT_EQ(client.GetBufferAllocator(), nullptr);
+        EXPECT_EQ(client.local_buffer_allocator_, nullptr);
         EXPECT_TRUE(isPortAvailable(port));
 
         config.protocol = "tcp";
@@ -1520,6 +1521,85 @@ TEST_F(HAIntegrationTest, HeartbeatResponseCompletesBeforeUnregister) {
     EXPECT_TRUE(client->heartbeat_thread_.joinable());
 }
 
+TEST_F(HAIntegrationTest, RealPutDrainsWhileWaitingForPoolAllocation) {
+    for (const bool with_metadata : {false, true}) {
+        SCOPED_TRACE(with_metadata);
+        auto config = LifecycleConfig();
+        config.enable_metric_collection = true;
+        auto real = RealClient::create();
+        ASSERT_EQ(real->setup(config), 0);
+        auto client = RealClientTestHelper::NativeClient(*real);
+        ASSERT_NE(client, nullptr);
+        ASSERT_NE(client->GetMetrics(), nullptr);
+        ASSERT_TRUE(WaitForRoutableClient(client->GetMasterClient(),
+                                          client->GetClientID()));
+        const auto& pool = client->local_buffer_allocator_;
+        ASSERT_NE(pool, nullptr);
+        ASSERT_NE(pool->allocator_, nullptr);
+        auto& metrics = client->GetMetrics()->total_request;
+
+        // A gauge alone cannot detect two sequential admissions.
+        auto& tracker = client->local_inflight_tracker_;
+        std::atomic<int> entries{0};
+        const auto record = tracker.on_entering_;
+        tracker.on_entering_ = [&] {
+            ++entries;
+            record();
+        };
+
+        // Block the real allocation, without adding a production test hook.
+        std::unique_lock<Mutex> pause(pool->allocator_->m_mutex);
+        const std::string value = "write after admission";
+        const std::string prefix = "metadata";
+        auto write = std::async(std::launch::async, [&] {
+            if (!with_metadata) {
+                return real->put("blocked_alloc", value, LocalWriteConfig());
+            }
+            auto written = real->batch_put_with_metadata(
+                {"blocked_metadata"}, {prefix}, {value}, LocalWriteConfig());
+            EXPECT_EQ(written.size(), 1u);
+            return written.empty() ? -1 : written.front();
+        });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (metrics.inflight.value() != 1 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        EXPECT_EQ(metrics.inflight.value(), 1);
+        auto close =
+            std::async(std::launch::async, [&] { return real->tearDownAll(); });
+        const auto stop_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (tracker.is_running() &&
+               std::chrono::steady_clock::now() < stop_deadline) {
+            std::this_thread::yield();
+        }
+        EXPECT_FALSE(tracker.is_running());
+        EXPECT_EQ(client->GetServiceState(), P2PClientServiceState::STOPPING);
+        EXPECT_EQ(close.wait_for(std::chrono::milliseconds(0)),
+                  std::future_status::timeout);
+        EXPECT_EQ(tracker.inflight(), 1);
+        // Release the allocator even if a regression blocks late requests.
+        auto late = std::async(std::launch::async, [&] {
+            return real->put("late", value, LocalWriteConfig());
+        });
+        EXPECT_EQ(late.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        pause.unlock();
+        EXPECT_EQ(late.get(), toInt(ErrorCode::SHUTTING_DOWN));
+        EXPECT_EQ(write.get(), 0);
+        EXPECT_EQ(close.get(), 0);
+        tracker.on_entering_ = record;
+        EXPECT_EQ(entries.load(), 1);
+        EXPECT_EQ(metrics.inflight.value(), 0);
+        EXPECT_EQ(metrics.put_requests.value(), 1);
+        EXPECT_EQ(metrics.put_bytes.value(),
+                  value.size() + (with_metadata ? prefix.size() : 0));
+        EXPECT_EQ(tracker.inflight(), 0);
+    }
+}
+
 TEST_F(HAIntegrationTest, StopReleasesLifecycleLockBeforeJoiningHttp) {
     auto config = LifecycleConfig();
     config.enable_http_server = true;
@@ -1528,29 +1608,35 @@ TEST_F(HAIntegrationTest, StopReleasesLifecycleLockBeforeJoiningHttp) {
     ASSERT_TRUE(created.has_value());
     auto client = *created;
     StopHeartbeatForManualEvents(client);
-    const auto url =
-        "http://127.0.0.1:" + std::to_string(client->GetHttpPort()) +
-        "/register";
+    const auto base =
+        "http://127.0.0.1:" + std::to_string(client->GetHttpPort());
     std::optional<InflightTracker::Guard> request{
         client->AcquireInflightGuard()};
     auto stopped = std::async(std::launch::async, [&] { client->Stop(); });
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (client->GetServiceState() != P2PClientServiceState::STOPPING &&
+    while (client->local_inflight_tracker_.is_running() &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::yield();
     }
-    auto registration = std::async(std::launch::async, [&] {
+    EXPECT_FALSE(client->local_inflight_tracker_.is_running());
+    EXPECT_EQ(client->GetServiceState(), P2PClientServiceState::STOPPING);
+    auto late = std::async(std::launch::async, [&] {
         coro_http::coro_http_client http;
-        return http.post(url, "", coro_http::req_content_type::octet_stream)
-            .status;
+        const auto type = coro_http::req_content_type::octet_stream;
+        EXPECT_EQ(http.post(base + "/register", "", type).status, 503);
+        EXPECT_EQ(http.get(base + "/get?key=late").status, 503);
+        EXPECT_EQ(http.post(base + "/put?key=late", "x", type).status, 503);
+        auto read = client->Get("late");
+        ASSERT_FALSE(read);
+        EXPECT_EQ(read.error(), ErrorCode::SHUTTING_DOWN);
     });
-    auto response = registration.wait_for(std::chrono::seconds(2));
-    EXPECT_EQ(response, std::future_status::ready);
-    if (response == std::future_status::ready) {
-        EXPECT_EQ(registration.get(), 503);
-    }
+    EXPECT_EQ(late.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    EXPECT_EQ(client->local_inflight_tracker_.inflight(), 1);
+    // Unblock Stop before joining a late request even on timeout.
     request.reset();
+    late.get();
     stopped.get();
     EXPECT_EQ(client->GetServiceState(), P2PClientServiceState::STOPPED);
 }

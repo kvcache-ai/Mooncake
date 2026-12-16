@@ -368,10 +368,9 @@ int DummyClient::put_batch(const std::vector<std::string>& keys,
 
 int DummyClient::put_parts(const std::string& key,
                            std::vector<std::span<const char>> values,
-                           const std::optional<WriteConfig>& config,
-                           WriteOperation operation) {
+                           const std::optional<WriteConfig>& config) {
     return to_py_ret(invoke_rpc<&RealClient::put_parts_dummy_helper, void>(
-        key, values, config, client_id_, operation));
+        key, values, config, client_id_));
 }
 
 int DummyClient::remove(const std::string& key, bool force) {
@@ -478,15 +477,15 @@ std::string DummyClient::get_hostname() const {
 // remains unresolved and needs a future fix.
 std::vector<int> DummyClient::batch_put_from(
     const std::vector<std::string>& keys, const std::vector<void*>& buffer_ptrs,
-    const std::vector<size_t>& sizes, const std::optional<WriteConfig>& config,
-    WriteOperation operation) {
+    const std::vector<size_t>& sizes,
+    const std::optional<WriteConfig>& config) {
     std::vector<uint64_t> buffers;
     for (auto ptr : buffer_ptrs) {
         buffers.push_back(reinterpret_cast<uint64_t>(ptr));
     }
     auto internal_results =
         invoke_batch_rpc<&RealClient::batch_put_from_dummy_helper, void>(
-            keys.size(), keys, buffers, sizes, config, client_id_, operation);
+            keys.size(), keys, buffers, sizes, config, client_id_);
     std::vector<int> results;
     results.reserve(internal_results.size());
 

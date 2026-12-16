@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -122,6 +123,24 @@ class P2PClientService final {
         std::vector<std::vector<Slice>>& batched_slices,
         const std::optional<P2PWriteRouteConfig>& config = std::nullopt);
 
+    tl::expected<void, ErrorCode> Put(
+        const ObjectKey& key, std::span<const std::span<const char>> parts,
+        const std::optional<P2PWriteRouteConfig>& config = std::nullopt,
+        std::shared_ptr<ClientBufferAllocator> allocator = nullptr);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPut(
+        const std::vector<ObjectKey>& keys,
+        const std::vector<std::span<const char>>& values,
+        const std::optional<P2PWriteRouteConfig>& config = std::nullopt,
+        std::shared_ptr<ClientBufferAllocator> allocator = nullptr);
+
+    // Keep each key's ordered ranges and their data valid until BatchPut
+    // returns. If preparation fails for any key, no writes are submitted.
+    using ValueParts = std::span<const std::span<const char>>;
+    std::vector<tl::expected<void, ErrorCode>> BatchPut(
+        const std::vector<ObjectKey>& keys, std::span<const ValueParts> values,
+        const std::optional<P2PWriteRouteConfig>& config = std::nullopt);
+
     /**
      * @brief Gets object metadata without transferring data
      * @param object_key Key to query
@@ -147,13 +166,13 @@ class P2PClientService final {
 
     tl::expected<std::shared_ptr<BufferHandle>, ErrorCode> Get(
         const std::string& key,
-        std::shared_ptr<ClientBufferAllocator> allocator,
-        const std::optional<P2PReadRouteConfig>& config = std::nullopt);
+        const std::optional<P2PReadRouteConfig>& config = std::nullopt,
+        std::shared_ptr<ClientBufferAllocator> allocator = nullptr);
 
     std::vector<tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>>
     BatchGet(const std::vector<std::string>& keys,
-             std::shared_ptr<ClientBufferAllocator> allocator,
-             const std::optional<P2PReadRouteConfig>& config = std::nullopt);
+             const std::optional<P2PReadRouteConfig>& config = std::nullopt,
+             std::shared_ptr<ClientBufferAllocator> allocator = nullptr);
 
     tl::expected<int64_t, ErrorCode> Get(
         const std::string& key, const std::vector<void*>& buffers,
@@ -247,11 +266,6 @@ class P2PClientService final {
     uint16_t GetHttpPort() const { return http_port_; }
     uint16_t GetRpcPort() const { return client_rpc_port_; }
     bool IsHttpServerEnabled() const { return http_server_ != nullptr; }
-
-    // Buffers and defaults used by the shared deployment backend.
-    std::shared_ptr<ClientBufferAllocator> GetBufferAllocator() const {
-        return local_buffer_allocator_;
-    }
 
     RuntimeConfigStore& getRuntimeConfigStore() {
         return *runtime_config_store_;
@@ -372,11 +386,11 @@ class P2PClientService final {
     bool IsLocalWrite(const P2PWriteRouteConfig& cfg) const;
     bool IsBelowLocalWaterline(const P2PWriteRouteConfig& cfg) const;
 
-    std::vector<tl::expected<void, ErrorCode>> InnerBatchPut(
+    template <typename Prepare>
+    std::vector<tl::expected<void, ErrorCode>> BatchPutImpl(
         const std::vector<ObjectKey>& keys,
         std::vector<std::vector<Slice>>& batched_slices,
-        const std::vector<size_t>& sizes,
-        const P2PWriteRouteConfig& route_config);
+        const std::optional<P2PWriteRouteConfig>& config, Prepare&& prepare);
 
     std::vector<tl::expected<void, ErrorCode>> InnerBatchPutLocalOnly(
         const std::vector<ObjectKey>& keys,
