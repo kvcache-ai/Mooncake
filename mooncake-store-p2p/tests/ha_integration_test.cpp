@@ -15,6 +15,7 @@
 
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <array>
 #include <atomic>
 #include <functional>
@@ -24,7 +25,9 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -85,11 +88,125 @@ extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr,
 #undef private
 
 #include "master/p2p_client_meta.h"
+#include "real_client_test_helper.h"
 #include "test_p2p_server_helpers.h"
 #include "common/types.h"
 
 namespace mooncake {
 namespace testing {
+
+namespace {
+
+class ScopedEngineEnv {
+   public:
+    ScopedEngineEnv(const char* name, const char* value) : name_(name) {
+        if (const char* old = std::getenv(name)) original_ = old;
+        EXPECT_EQ(setenv(name, value, 1), 0) << name;
+    }
+
+    ~ScopedEngineEnv() {
+        const int rc =
+            original_ ? setenv(name_, original_->c_str(), 1) : unsetenv(name_);
+        EXPECT_EQ(rc, 0) << name_;
+    }
+
+   private:
+    const char* name_;
+    std::optional<std::string> original_;
+};
+
+// Release the only eligible port synchronously on the first failed attempt.
+// No racing timer or production fault-injection hook is needed.
+class ReleasePortOnFailure : public google::LogSink {
+   public:
+    explicit ReleasePortOnFailure(std::unique_ptr<AutoPortBinder> port)
+        : port_(std::move(port)) {
+        google::AddLogSink(this);
+    }
+    ~ReleasePortOnFailure() override { google::RemoveLogSink(this); }
+
+    void send(google::LogSeverity, const char*, const char*, int,
+              const struct ::tm*, const char* message, size_t length) override {
+        if (std::string_view(message, length)
+                .starts_with("Failed to reserve an automatic TE port")) {
+            port_.reset();
+        }
+    }
+
+   private:
+    std::unique_ptr<AutoPortBinder> port_;
+};
+
+TEST(P2PClientEngineTest, FailedClassicSetupRollsBackBeforeRetry) {
+    ScopedEngineEnv tent("MC_USE_TENT", "0");
+    ScopedEngineEnv tev1("MC_USE_TEV1", "off");
+    ScopedEngineEnv discovery("MC_MS_AUTO_DISC", "invalid");
+    ScopedEngineEnv retries("MC_STORE_CLIENT_SETUP_RETRIES", "2");
+    auto probe = std::make_unique<AutoPortBinder>();
+    const int port = probe->getPort();
+    ASSERT_GT(port, 0);
+    const auto number = std::to_string(port);
+    ScopedEngineEnv min_port("MC_STORE_CLIENT_MIN_PORT", number.c_str());
+    ScopedEngineEnv max_port("MC_STORE_CLIENT_MAX_PORT", number.c_str());
+    probe.reset();
+
+    auto parsed = P2PClientConfigBuilder::build_p2p_real_client(
+        "127.0.0.1:0", "P2PHANDSHAKE", "tcp", std::nullopt, "",
+        R"({"tiers":[{"type":"DRAM","capacity":67108864,"priority":100}]})",
+        4 * 1024 * 1024, nullptr, "", /*client_rpc_port=*/0);
+    ASSERT_TRUE(parsed.has_value());
+    auto& config = *parsed;
+    config.start_local_only = true;
+    config.async_sender_thread_count = 0;
+    config.te_async_poll_worker_num = 1;
+    config.business_coro_worker_num = 1;
+    config.local_io_worker_num = 1;
+    config.protocol = "rdma";
+    config.rdma_devices = "";
+    {
+        P2PClientService client("P2PHANDSHAKE", 0, false, {}, false);
+        const auto before = client.local_endpoint();
+        EXPECT_EQ(client.Init(config), ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(client.transfer_engine_, nullptr);
+        EXPECT_EQ(client.port_binder_, nullptr);
+        EXPECT_EQ(client.local_endpoint(), before);
+        EXPECT_TRUE(client.te_endpoint_.empty());
+        EXPECT_EQ(client.local_buffer_allocator_, nullptr);
+        EXPECT_TRUE(isPortAvailable(port));
+
+        config.protocol = "tcp";
+        config.rdma_devices.reset();
+        ASSERT_EQ(client.Init(config), ErrorCode::OK);
+        EXPECT_EQ(client.GetServiceState(), P2PClientServiceState::LOCAL_ONLY);
+        ASSERT_NE(client.transfer_engine_, nullptr);
+        EXPECT_FALSE(client.transfer_engine_->isUsingTent());
+        EXPECT_NE(client.transfer_engine_->getMetadata(), nullptr);
+        EXPECT_NE(client.transfer_engine_->getTransport("tcp"), nullptr);
+        EXPECT_EQ(client.local_endpoint(), "127.0.0.1:" + number);
+        EXPECT_EQ(client.te_endpoint_,
+                  client.transfer_engine_->getLocalIpAndPort());
+        EXPECT_FALSE(isPortAvailable(port));
+    }
+    EXPECT_TRUE(isPortAvailable(port));
+}
+
+TEST(P2PClientEngineTest, RetriesOccupiedPortWithinOneCall) {
+    auto occupied = std::make_unique<AutoPortBinder>();
+    ASSERT_GT(occupied->getPort(), 0);
+    const auto number = std::to_string(occupied->getPort());
+    ScopedEngineEnv min_port("MC_STORE_CLIENT_MIN_PORT", number.c_str());
+    ScopedEngineEnv max_port("MC_STORE_CLIENT_MAX_PORT", number.c_str());
+    ScopedEngineEnv retries("MC_STORE_CLIENT_SETUP_RETRIES", "2");
+    P2PClientConfig config;
+    config.local_hostname = "127.0.0.1";
+    P2PClientService client("P2PHANDSHAKE", 0, false, {}, false);
+    ReleasePortOnFailure release(std::move(occupied));
+    ASSERT_EQ(client.InitTransferEngine(config), ErrorCode::OK);
+    ASSERT_NE(client.port_binder_, nullptr);
+    EXPECT_EQ(client.local_endpoint(), "127.0.0.1:" + number);
+}
+
+}  // namespace
 
 // Test-only RPC endpoint: use the real master for state changes, while keeping
 // automatic heartbeats from racing assertions about Init's return state.
@@ -621,10 +738,8 @@ TEST_F(HAIntegrationTest, MetadataCallbacksStayLocalBeforeServicePublication) {
     auto config = LifecycleConfig();
     auto client = std::make_shared<P2PClientService>(
         config.metadata_connstring, config.http_port, false, config.labels);
-    ASSERT_EQ(client->resources_.InitTransferEngine("127.0.0.1", "P2PHANDSHAKE",
-                                                    "tcp", std::nullopt),
-              ErrorCode::OK);
-    client->initTeEndpoint();
+    config.local_hostname = "127.0.0.1";
+    ASSERT_EQ(client->InitTransferEngine(config), ErrorCode::OK);
     ASSERT_EQ(client->InitStorage(config), ErrorCode::OK);
     EXPECT_EQ(client->recovery_worker_, nullptr);
     EXPECT_NE(client->GetServiceState(), P2PClientServiceState::ONLINE);
@@ -1406,6 +1521,85 @@ TEST_F(HAIntegrationTest, HeartbeatResponseCompletesBeforeUnregister) {
     EXPECT_TRUE(client->heartbeat_thread_.joinable());
 }
 
+TEST_F(HAIntegrationTest, RealPutDrainsWhileWaitingForPoolAllocation) {
+    for (const bool with_metadata : {false, true}) {
+        SCOPED_TRACE(with_metadata);
+        auto config = LifecycleConfig();
+        config.enable_metric_collection = true;
+        auto real = RealClient::create();
+        ASSERT_EQ(real->setup(config), 0);
+        auto client = RealClientTestHelper::NativeClient(*real);
+        ASSERT_NE(client, nullptr);
+        ASSERT_NE(client->GetMetrics(), nullptr);
+        ASSERT_TRUE(WaitForRoutableClient(client->GetMasterClient(),
+                                          client->GetClientID()));
+        const auto& pool = client->local_buffer_allocator_;
+        ASSERT_NE(pool, nullptr);
+        ASSERT_NE(pool->allocator_, nullptr);
+        auto& metrics = client->GetMetrics()->total_request;
+
+        // A gauge alone cannot detect two sequential admissions.
+        auto& tracker = client->local_inflight_tracker_;
+        std::atomic<int> entries{0};
+        const auto record = tracker.on_entering_;
+        tracker.on_entering_ = [&] {
+            ++entries;
+            record();
+        };
+
+        // Block the real allocation, without adding a production test hook.
+        std::unique_lock<Mutex> pause(pool->allocator_->m_mutex);
+        const std::string value = "write after admission";
+        const std::string prefix = "metadata";
+        auto write = std::async(std::launch::async, [&] {
+            if (!with_metadata) {
+                return real->put("blocked_alloc", value, LocalWriteConfig());
+            }
+            auto written = real->batch_put_with_metadata(
+                {"blocked_metadata"}, {prefix}, {value}, LocalWriteConfig());
+            EXPECT_EQ(written.size(), 1u);
+            return written.empty() ? -1 : written.front();
+        });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (metrics.inflight.value() != 1 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        EXPECT_EQ(metrics.inflight.value(), 1);
+        auto close =
+            std::async(std::launch::async, [&] { return real->tearDownAll(); });
+        const auto stop_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (tracker.is_running() &&
+               std::chrono::steady_clock::now() < stop_deadline) {
+            std::this_thread::yield();
+        }
+        EXPECT_FALSE(tracker.is_running());
+        EXPECT_EQ(client->GetServiceState(), P2PClientServiceState::STOPPING);
+        EXPECT_EQ(close.wait_for(std::chrono::milliseconds(0)),
+                  std::future_status::timeout);
+        EXPECT_EQ(tracker.inflight(), 1);
+        // Release the allocator even if a regression blocks late requests.
+        auto late = std::async(std::launch::async, [&] {
+            return real->put("late", value, LocalWriteConfig());
+        });
+        EXPECT_EQ(late.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        pause.unlock();
+        EXPECT_EQ(late.get(), toInt(ErrorCode::SHUTTING_DOWN));
+        EXPECT_EQ(write.get(), 0);
+        EXPECT_EQ(close.get(), 0);
+        tracker.on_entering_ = record;
+        EXPECT_EQ(entries.load(), 1);
+        EXPECT_EQ(metrics.inflight.value(), 0);
+        EXPECT_EQ(metrics.put_requests.value(), 1);
+        EXPECT_EQ(metrics.put_bytes.value(),
+                  value.size() + (with_metadata ? prefix.size() : 0));
+        EXPECT_EQ(tracker.inflight(), 0);
+    }
+}
+
 TEST_F(HAIntegrationTest, StopReleasesLifecycleLockBeforeJoiningHttp) {
     auto config = LifecycleConfig();
     config.enable_http_server = true;
@@ -1414,29 +1608,35 @@ TEST_F(HAIntegrationTest, StopReleasesLifecycleLockBeforeJoiningHttp) {
     ASSERT_TRUE(created.has_value());
     auto client = *created;
     StopHeartbeatForManualEvents(client);
-    const auto url =
-        "http://127.0.0.1:" + std::to_string(client->GetHttpPort()) +
-        "/register";
+    const auto base =
+        "http://127.0.0.1:" + std::to_string(client->GetHttpPort());
     std::optional<InflightTracker::Guard> request{
         client->AcquireInflightGuard()};
     auto stopped = std::async(std::launch::async, [&] { client->Stop(); });
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (client->GetServiceState() != P2PClientServiceState::STOPPING &&
+    while (client->local_inflight_tracker_.is_running() &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::yield();
     }
-    auto registration = std::async(std::launch::async, [&] {
+    EXPECT_FALSE(client->local_inflight_tracker_.is_running());
+    EXPECT_EQ(client->GetServiceState(), P2PClientServiceState::STOPPING);
+    auto late = std::async(std::launch::async, [&] {
         coro_http::coro_http_client http;
-        return http.post(url, "", coro_http::req_content_type::octet_stream)
-            .status;
+        const auto type = coro_http::req_content_type::octet_stream;
+        EXPECT_EQ(http.post(base + "/register", "", type).status, 503);
+        EXPECT_EQ(http.get(base + "/get?key=late").status, 503);
+        EXPECT_EQ(http.post(base + "/put?key=late", "x", type).status, 503);
+        auto read = client->Get("late");
+        ASSERT_FALSE(read);
+        EXPECT_EQ(read.error(), ErrorCode::SHUTTING_DOWN);
     });
-    auto response = registration.wait_for(std::chrono::seconds(2));
-    EXPECT_EQ(response, std::future_status::ready);
-    if (response == std::future_status::ready) {
-        EXPECT_EQ(registration.get(), 503);
-    }
+    EXPECT_EQ(late.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    EXPECT_EQ(client->local_inflight_tracker_.inflight(), 1);
+    // Unblock Stop before joining a late request even on timeout.
     request.reset();
+    late.get();
     stopped.get();
     EXPECT_EQ(client->GetServiceState(), P2PClientServiceState::STOPPED);
 }
@@ -1665,13 +1865,13 @@ TEST_F(HAIntegrationTest, MemcpyLocalModePublishesForwardTransferEndpoints) {
     auto pin = rpc.PinKey({"forward-source", std::nullopt});
     ASSERT_TRUE(pin.has_value());
     EXPECT_FALSE(pin->remote_buffer.segment_endpoint.empty());
-    EXPECT_EQ(pin->remote_buffer.segment_endpoint, client->get_te_endpoint());
+    EXPECT_EQ(pin->remote_buffer.segment_endpoint, client->te_endpoint_);
     EXPECT_TRUE(
         rpc.UnPinKey({"forward-source", pin->read_operation_id}).has_value());
     auto write = rpc.PreWrite({"forward-destination", 5, std::nullopt});
     ASSERT_TRUE(write.has_value());
     EXPECT_FALSE(write->remote_buffer.segment_endpoint.empty());
-    EXPECT_EQ(write->remote_buffer.segment_endpoint, client->get_te_endpoint());
+    EXPECT_EQ(write->remote_buffer.segment_endpoint, client->te_endpoint_);
     EXPECT_TRUE(
         rpc.WriteRevoke({"forward-destination", write->write_operation_id})
             .has_value());
@@ -1965,7 +2165,7 @@ TEST_F(HAIntegrationTest, InvalidRuntimeFailsBeforeResourceCreation) {
         config.metadata_connstring, config.http_port, false, config.labels);
     EXPECT_EQ(client->Init(config), ErrorCode::INTERNAL_ERROR);
     EXPECT_EQ(client->GetServiceState(), P2PClientServiceState::INITIALIZING);
-    EXPECT_EQ(client->resources_.GetTransferEngine(), nullptr);
+    EXPECT_EQ(client->transfer_engine_, nullptr);
     EXPECT_EQ(client->data_manager_, nullptr);
     EXPECT_EQ(client->client_rpc_server_, nullptr);
     EXPECT_NE(client->GetServiceState(), P2PClientServiceState::ONLINE);
@@ -1974,18 +2174,22 @@ TEST_F(HAIntegrationTest, InvalidRuntimeFailsBeforeResourceCreation) {
 }
 
 TEST_F(HAIntegrationTest, InjectedEngineRemainsUsableAfterDestroy) {
-    ClientResources owner;
-    ASSERT_EQ(owner.InitTransferEngine("127.0.0.1", "P2PHANDSHAKE", "tcp",
-                                       std::nullopt),
-              ErrorCode::OK);
-    auto engine = owner.GetTransferEngine();
-    const auto endpoint = engine->getLocalIpAndPort();
     auto config = LifecycleConfig();
+    config.local_hostname = "127.0.0.1";
+    P2PClientService owner(config.metadata_connstring, 0, false, {}, false);
+    ASSERT_EQ(owner.InitTransferEngine(config), ErrorCode::OK);
+    auto engine = owner.transfer_engine_;
+    ASSERT_NE(engine, nullptr);
+    const auto endpoint = engine->getLocalIpAndPort();
+    config.metadata_connstring.clear();
     config.transfer_engine = engine;
     auto created = P2PClientService::Create(config);
     ASSERT_TRUE(created.has_value());
     auto client = *created;
-    EXPECT_EQ(client->resources_.GetTransferEngine(), engine);
+    EXPECT_EQ(client->transfer_engine_, engine);
+    EXPECT_EQ(client->metadata_connstring_, "P2PHANDSHAKE");
+    EXPECT_EQ(client->te_endpoint_, endpoint);
+    EXPECT_EQ(client->port_binder_, nullptr);
     // Production releases resources through the destructor's Stop -> Destroy.
     created.reset();
     client.reset();

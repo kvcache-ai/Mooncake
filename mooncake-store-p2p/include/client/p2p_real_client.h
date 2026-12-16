@@ -14,6 +14,7 @@
 
 #include "client/p2p_pyclient.h"
 #include "client/p2p_client_service.h"
+#include "client/p2p_uds_transport.h"
 #include "client_buffer.h"
 #include "common/mutex.h"
 #include "common/utils.h"
@@ -86,7 +87,6 @@ class RealClient : public PyClient {
     }
     // Compile-time architecture, independent of setup or shutdown.
     DeploymentMode deployment_mode() const override;
-    std::shared_ptr<ClientBufferAllocator> GetBufferAllocator() const;
 
     int put(const std::string& key, std::span<const char> value,
             const std::optional<WriteConfig>& config = std::nullopt) override;
@@ -194,8 +194,7 @@ class RealClient : public PyClient {
     std::vector<int> batch_put_from(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
-        const std::optional<WriteConfig>& config = std::nullopt,
-        WriteOperation operation = WriteOperation::Put) override;
+        const std::optional<WriteConfig>& config = std::nullopt) override;
 
     /**
      * @brief Put object data directly from multiple pre-allocated buffers for
@@ -216,10 +215,16 @@ class RealClient : public PyClient {
         const std::vector<std::vector<size_t>>& all_sizes,
         const std::optional<WriteConfig>& config = std::nullopt) override;
 
-    int put_parts(const std::string& key,
-                  std::vector<std::span<const char>> values,
-                  const std::optional<WriteConfig>& config = std::nullopt,
-                  WriteOperation operation = WriteOperation::Put) override;
+    int put_parts(
+        const std::string& key, std::vector<std::span<const char>> values,
+        const std::optional<WriteConfig>& config = std::nullopt) override;
+
+    // Copy each metadata prefix and payload into one registered buffer.
+    std::vector<int> batch_put_with_metadata(
+        const std::vector<std::string>& keys,
+        const std::vector<std::span<const char>>& metadata,
+        const std::vector<std::span<const char>>& values,
+        const std::optional<WriteConfig>& config);
 
     int put_batch(
         const std::vector<std::string>& keys,
@@ -309,8 +314,7 @@ class RealClient : public PyClient {
 
     tl::expected<void, ErrorCode> put_parts_dummy_helper(
         const std::string& key, std::vector<std::span<const char>> values,
-        const std::optional<WriteConfig>& config, const UUID& client_id,
-        WriteOperation operation = WriteOperation::Put);
+        const std::optional<WriteConfig>& config, const UUID& client_id);
 
     std::vector<tl::expected<int64_t, ErrorCode>> batch_get_into_dummy_helper(
         const std::vector<std::string>& keys,
@@ -321,8 +325,7 @@ class RealClient : public PyClient {
         const std::vector<std::string>& keys,
         const std::vector<uint64_t>& dummy_buffers,
         const std::vector<size_t>& sizes,
-        const std::optional<WriteConfig>& config, const UUID& client_id,
-        WriteOperation operation = WriteOperation::Put);
+        const std::optional<WriteConfig>& config, const UUID& client_id);
 
     tl::expected<void, ErrorCode> unmap_shm_internal(const UUID& client_id);
 
@@ -443,8 +446,7 @@ class RealClient : public PyClient {
     std::vector<tl::expected<void, ErrorCode>> batch_put_from_internal(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
-        const std::optional<WriteConfig>& config = std::nullopt,
-        WriteOperation operation = WriteOperation::Put);
+        const std::optional<WriteConfig>& config = std::nullopt);
 
     std::vector<tl::expected<void, ErrorCode>>
     batch_put_from_multi_buffers_internal(
@@ -457,8 +459,7 @@ class RealClient : public PyClient {
         const std::string& key, std::vector<std::span<const char>> values,
         const std::optional<WriteConfig>& config,
         std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
-            nullptr,
-        WriteOperation operation = WriteOperation::Put);
+            nullptr);
 
     tl::expected<void, ErrorCode> put_batch_internal(
         const std::vector<std::string>& keys,
@@ -467,7 +468,9 @@ class RealClient : public PyClient {
         std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
             nullptr);
 
-    tl::expected<void, ErrorCode> tearDownAll_internal();
+    tl::expected<void, ErrorCode> Destroy();
+    tl::expected<void, ErrorCode> DestroyLocked(
+        std::shared_ptr<ClientServiceImpl> service = nullptr);
 
     std::shared_ptr<BufferHandle> get_buffer_internal(
         const std::string& key,
@@ -487,17 +490,12 @@ class RealClient : public PyClient {
 
     ErrorCode start_ipc_server();
     ErrorCode stop_ipc_server();
-    void ipc_server_func(int server_sock);
 
     ErrorCode start_dummy_rpc_server(size_t thread_count, uint16_t port);
 
-    static tl::expected<void, ErrorCode> ValidateWriteOperation(
-        WriteOperation operation, const std::optional<WriteConfig>& config);
-
-    // Preserve the six legacy write-entry restrictions without constraining
-    // native Put/BatchPut or the multi-buffer write entry.
-    static tl::expected<void, ErrorCode> ValidateWriteEntryConfig(
-        const std::optional<WriteConfig>& config);
+    // Keep the service alive for the call. Service methods own admission.
+    tl::expected<std::shared_ptr<ClientServiceImpl>, ErrorCode> GetService()
+        const;
 
     static tl::expected<std::shared_ptr<ClientServiceImpl>, ErrorCode>
     CreateService(const ClientConfig& config);
@@ -527,10 +525,9 @@ class RealClient : public PyClient {
 
     // IPC Server members for receiving FD from Dummy Clients
     std::string ipc_socket_path_;
-    std::jthread ipc_thread_;
-    std::atomic<bool> ipc_running_{false};
+    p2p_uds::Acceptor ipc_acceptor_;
 
-    // The alias names the native class itself, not a forwarding wrapper.
+    // Use the shared_ptr atomic free functions for all access (GCC 11).
     std::shared_ptr<ClientServiceImpl> client_service_;
 
     // Serializes setup/teardown, including resource initialization and cleanup.

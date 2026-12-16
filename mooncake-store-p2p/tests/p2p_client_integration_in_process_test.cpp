@@ -177,7 +177,9 @@ TEST_F(P2PClientIntegrationTest, MissingTransferEngineFailsBeforePublication) {
     config.protocol = "rpc_only";
     EXPECT_EQ(pending.Init(config), ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(pending.GetRpcPort(), 0);
-    EXPECT_EQ(pending.GetBufferAllocator(), nullptr);
+    auto read = pending.Get("uninitialized");
+    ASSERT_FALSE(read);
+    EXPECT_EQ(read.error(), ErrorCode::INVALID_PARAMS);
     // The caller must stop the client after a failed direct Init.
     pending.Stop();
     EXPECT_EQ(pending.GetHealthStatus(), "STOPPED");
@@ -413,17 +415,14 @@ TEST_F(P2PClientIntegrationTest, RemoveLocalNonExistent) {
 TEST_F(P2PClientIntegrationTest, RemoveLocalObject) {
     const std::string key = "p2p_remove_local_object";
     const std::string data = "local-remove-data";
-    auto allocator = client_->GetBufferAllocator();
-    auto source = allocator->allocate(data.size());
-    ASSERT_TRUE(source.has_value());
-    std::memcpy(source->ptr(), data.data(), data.size());
-    std::vector<Slice> slices{{source->ptr(), data.size()}};
+    auto source = MakeBuffer(client_, data);
+    std::vector<Slice> slices{{source.data(), source.size()}};
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
 
     for (bool force : {false, true}) {
         ASSERT_TRUE(client_->Put(key, slices, local).has_value());
-        auto read = client_->Get(key, allocator);
+        auto read = client_->Get(key);
         ASSERT_TRUE(read.has_value()) << read.error();
         EXPECT_EQ(std::string(static_cast<const char*>((*read)->ptr()),
                               (*read)->size()),
@@ -431,7 +430,7 @@ TEST_F(P2PClientIntegrationTest, RemoveLocalObject) {
 
         auto removed = client_->Remove(key, force);
         ASSERT_TRUE(removed.has_value()) << removed.error();
-        auto missing = client_->Get(key, allocator);
+        auto missing = client_->Get(key);
         ASSERT_FALSE(missing.has_value());
         EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
         auto again = client_->Remove(key, force);
@@ -563,7 +562,7 @@ TEST_F(P2PClientIntegrationTest, LocalGetBufferHandleWithTeTransferMode) {
         allocator->getBase(), allocator->size(), "*", false, false);
     ASSERT_TRUE(reg_dst.has_value());
 
-    auto get_result = te_client->Get(key, allocator, P2PReadRouteConfig{});
+    auto get_result = te_client->Get(key, P2PReadRouteConfig{}, allocator);
     ASSERT_TRUE(get_result.has_value())
         << "Get(buffer) failed: " << static_cast<int>(get_result.error());
 

@@ -3,7 +3,13 @@
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <memory>
+#include <new>
+#include <stdexcept>
+#include <utility>
+
+#include "common/client_buffer_allocation.h"
 
 namespace mooncake {
 
@@ -36,24 +42,8 @@ AllocatedBuffer::Descriptor AllocatedBuffer::get_descriptor() const {
         LOG(ERROR) << "allocator=expired_or_null in get_descriptor";
     }
 
-    if (this->protocol == "cxl") {
-        endpoint = this->segment_name_;
-    }
-
     return {static_cast<uint64_t>(size()),
-            reinterpret_cast<uintptr_t>(buffer_ptr_), this->protocol, endpoint};
-}
-
-void AllocatedBuffer::change_to_cxl(std::string client_segment_name) {
-    uint64_t offset_raw = reinterpret_cast<uintptr_t>(buffer_ptr_);
-    buffer_ptr_ = reinterpret_cast<void*>(offset_raw - DEFAULT_CXL_BASE);
-    protocol = "cxl";
-    segment_name_ = client_segment_name;
-}
-
-void* AllocatedBuffer::get_vaddr_from_cxl() {
-    uint64_t offset_raw = reinterpret_cast<uintptr_t>(buffer_ptr_);
-    return reinterpret_cast<void*>(offset_raw + DEFAULT_CXL_BASE);
+            reinterpret_cast<uintptr_t>(buffer_ptr_), endpoint};
 }
 
 // Define operator<< using public accessors or get_descriptor if appropriate
@@ -66,96 +56,6 @@ std::ostream& operator<<(std::ostream& os, const AllocatedBuffer& buffer) {
               << ", "
               << "size: " << buffer.size() << ", "
               << "buffer_ptr: " << static_cast<void*>(buffer.data()) << " }";
-}
-
-// TODO(v6 S2-05): Check live-byte accounting during the allocator review.
-CachelibBufferAllocator::CachelibBufferAllocator(std::string segment_name,
-                                                 size_t base, size_t size,
-                                                 std::string transport_endpoint)
-    : segment_name_(segment_name),
-      base_(base),
-      total_size_(size),
-      cur_size_(0),
-      transport_endpoint_(std::move(transport_endpoint)) {
-    VLOG(1) << "initializing_buffer_allocator segment_name=" << segment_name
-            << " base_address=" << reinterpret_cast<void*>(base)
-            << " size=" << size;
-
-    // Calculate the size of the header region.
-    header_region_size_ =
-        sizeof(facebook::cachelib::SlabHeader) *
-            static_cast<unsigned int>(size / sizeof(facebook::cachelib::Slab)) +
-        1;
-    header_region_start_ = std::make_unique<char[]>(header_region_size_);
-
-    LOG_ASSERT(header_region_start_);
-
-    // Initialize the CacheLib MemoryAllocator.
-    memory_allocator_ = std::make_unique<facebook::cachelib::MemoryAllocator>(
-        facebook::cachelib::MemoryAllocator::Config(
-            facebook::cachelib::MemoryAllocator::generateAllocSizes()),
-        reinterpret_cast<void*>(header_region_start_.get()),
-        header_region_size_, reinterpret_cast<void*>(base), size);
-
-    if (!memory_allocator_) {
-        LOG(ERROR) << "status=failed_to_init_facebook_memory_allocator";
-    }
-
-    // Add the main pool to the allocator.
-    pool_id_ = memory_allocator_->addPool("main", size);
-    VLOG(1) << "buffer_allocator_initialized pool_id="
-            << static_cast<int>(pool_id_);
-}
-
-CachelibBufferAllocator::~CachelibBufferAllocator() {
-    if (on_deallocated_) on_deallocated_(cur_size_);
-};
-
-std::unique_ptr<AllocatedBuffer> CachelibBufferAllocator::allocate(
-    size_t size) {
-    void* buffer = nullptr;
-    try {
-        // Allocate memory using CacheLib.
-        size_t padding_size = std::max(size, kMinSliceSize);
-        buffer = memory_allocator_->allocate(pool_id_, padding_size);
-        if (!buffer) {
-            VLOG(1) << "allocation_failed size=" << size
-                    << " segment=" << segment_name_
-                    << " current_size=" << cur_size_;
-            return nullptr;
-        }
-    } catch (const std::exception& e) {
-        LOG(ERROR) << "allocation_exception error=" << e.what();
-        return nullptr;
-    } catch (...) {
-        LOG(ERROR) << "allocation_unknown_exception";
-        return nullptr;
-    }
-    VLOG(1) << "allocation_succeeded size=" << size
-            << " segment=" << segment_name_ << " address=" << buffer;
-    cur_size_.fetch_add(size);
-    if (on_allocated_) on_allocated_(size);
-    return std::make_unique<AllocatedBuffer>(shared_from_this(), buffer, size);
-}
-
-void CachelibBufferAllocator::deallocate(AllocatedBuffer* handle) {
-    try {
-        void* buffer = handle->get_descriptor().protocol_ == "cxl"
-                           ? handle->get_vaddr_from_cxl()
-                           : handle->buffer_ptr_;
-        // Deallocate memory using CacheLib.
-        memory_allocator_->free(buffer);
-        size_t freed_size =
-            handle->size_;  // Store size before handle might become invalid
-        cur_size_.fetch_sub(freed_size);
-        if (on_deallocated_) on_deallocated_(freed_size);
-        VLOG(1) << "deallocation_succeeded address=" << handle->buffer_ptr_
-                << " size=" << freed_size << " segment=" << segment_name_;
-    } catch (const std::exception& e) {
-        LOG(ERROR) << "deallocation_exception error=" << e.what();
-    } catch (...) {
-        LOG(ERROR) << "deallocation_unknown_exception";
-    }
 }
 
 // OffsetBufferAllocator implementation
@@ -280,91 +180,47 @@ size_t OffsetBufferAllocator::getLargestFreeRegion() const {
 }
 
 SimpleAllocator::SimpleAllocator(size_t size) {
-    LOG(INFO) << "initializing_simple_allocator size=" << size;
-
     try {
-        // Allocate the base memory region
-        base_ = std::aligned_alloc(facebook::cachelib::Slab::kSize, size);
+        if (size == 0 || size % kDefaultBufferAlignment != 0) {
+            throw std::invalid_argument("Invalid SimpleAllocator pool size");
+        }
+        base_.reset(std::aligned_alloc(kDefaultBufferAlignment, size));
         if (!base_) {
-            LOG(ERROR) << "base_memory_allocation_failed size=" << size;
             throw std::bad_alloc();
         }
-
-        // Calculate header region size similar to BufferAllocator
-        header_region_size_ = sizeof(facebook::cachelib::SlabHeader) *
-                                  static_cast<unsigned int>(
-                                      size / sizeof(facebook::cachelib::Slab)) +
-                              1;
-
-        header_region_start_ = std::make_unique<char[]>(header_region_size_);
-        if (!header_region_start_) {
-            std::free(base_);
-            LOG(ERROR) << "header_region_allocation_failed size="
-                       << header_region_size_;
-            throw std::bad_alloc();
-        }
-
-        // Initialize CacheLib memory allocator
-        memory_allocator_ =
-            std::make_unique<facebook::cachelib::MemoryAllocator>(
-                facebook::cachelib::MemoryAllocator::Config(
-                    facebook::cachelib::MemoryAllocator::generateAllocSizes()),
-                header_region_start_.get(), header_region_size_, base_, size);
-
-        if (!memory_allocator_) {
-            std::free(base_);
-            LOG(ERROR) << "cachelib_memory_allocator_init_failed";
-            throw std::runtime_error("Failed to initialize memory allocator");
-        }
-
-        // Add main memory pool
-        pool_id_ = memory_allocator_->addPool("main", size);
-        LOG(INFO) << "simple_allocator_initialized pool_id="
-                  << static_cast<int>(pool_id_);
-
+        allocator_ = offset_allocator::OffsetAllocator::create(
+            reinterpret_cast<uintptr_t>(base_.get()), size);
     } catch (const std::exception& e) {
-        if (base_) {
-            std::free(base_);
-            base_ = nullptr;
-        }
-        LOG(ERROR) << "simple_allocator_init_exception error=" << e.what();
+        LOG(ERROR) << "simple_allocator_init_exception size=" << size
+                   << " error=" << e.what();
         throw;
     }
 }
 
-SimpleAllocator::~SimpleAllocator() {
-    try {
-        if (memory_allocator_) {
-            memory_allocator_.reset();
-        }
-        if (base_) {
-            std::free(base_);
-            base_ = nullptr;
-        }
-        LOG(INFO) << "simple_allocator_destroyed status=success";
-    } catch (const std::exception& e) {
-        LOG(ERROR) << "simple_allocator_destruction_exception error="
-                   << e.what();
-    }
-}
+SimpleAllocator::~SimpleAllocator() = default;
 
 void* SimpleAllocator::allocate(size_t size) {
-    if (!memory_allocator_) {
-        LOG(ERROR) << "allocator_status=not_initialized";
+    // Keep the original per-allocation limit, even for larger pools.
+    constexpr size_t kMaxAllocationSize = 16 * 1024 * 1024;
+    if (size > kMaxAllocationSize) {
+        LOG(ERROR) << "allocation_too_large size=" << size;
         return nullptr;
     }
 
     try {
-        size_t padding_size = std::max(size, kMinSliceSize);
-        void* ptr = memory_allocator_->allocate(pool_id_, padding_size);
-        if (!ptr) {
-            // This allocator is used in client side. Though the failure will
-            // not cause any critical issue, it generally indicates the local
-            // buffer is not large enough. So we log it as warning.
+        const size_t padded =
+            align_up(std::max(size, kMinSliceSize), sizeof(void*));
+        auto handle = allocator_->allocate(padded);
+        if (!handle) {
             LOG(WARNING) << "allocation_failed size=" << size;
             return nullptr;
         }
-        VLOG(1) << "allocation_succeeded size=" << size << " address=" << ptr;
+        void* ptr = handle->ptr();
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!allocations_.try_emplace(ptr, std::move(*handle)).second) {
+            LOG(ERROR) << "duplicate_allocation address=" << ptr;
+            return nullptr;
+        }
         return ptr;
     } catch (const std::exception& e) {
         LOG(ERROR) << "allocation_exception error=" << e.what();
@@ -376,16 +232,12 @@ void* SimpleAllocator::allocate(size_t size) {
 }
 
 void SimpleAllocator::deallocate(void* ptr, size_t size) {
-    if (!memory_allocator_ || !ptr) {
-        LOG(WARNING) << "invalid_deallocation_request allocator="
-                     << (memory_allocator_ ? "valid" : "null")
-                     << " ptr=" << (ptr ? "valid" : "null");
-        return;
-    }
-
     try {
-        memory_allocator_->free(ptr);
-        VLOG(1) << "deallocation_succeeded size=" << size << " address=" << ptr;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (allocations_.erase(ptr) == 0) {
+            LOG(ERROR) << "invalid_deallocation_request ptr=" << ptr
+                       << " size=" << size;
+        }
     } catch (const std::exception& e) {
         LOG(ERROR) << "deallocation_exception error=" << e.what();
     } catch (...) {

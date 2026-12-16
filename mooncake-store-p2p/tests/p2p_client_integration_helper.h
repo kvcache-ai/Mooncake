@@ -16,7 +16,11 @@
 #include <vector>
 
 #include "client/p2p_client_config_builder.h"
+
+#define private public
 #include "client/p2p_client_service.h"
+#undef private
+
 #include "test_p2p_server_helpers.h"
 
 namespace mooncake::testing {
@@ -70,7 +74,12 @@ class P2PClientIntegrationTestBase : public ::testing::Test {
     // the per-test fixture is destroyed, including on assertion failures.
     std::span<char> MakeBuffer(const std::shared_ptr<P2PClientService>& client,
                                size_t size, char value = 0) {
-        auto buffer = client->GetBufferAllocator()->allocate(size);
+        const auto& pool = client->local_buffer_allocator_;
+        if (!pool) {
+            LOG(ERROR) << "Test client has no local buffer pool";
+            throw std::bad_alloc();
+        }
+        auto buffer = pool->allocate(size);
         if (!buffer) {
             LOG(ERROR) << "Failed to allocate test buffer, size=" << size;
             throw std::bad_alloc();

@@ -74,7 +74,6 @@ _CENTRALIZED_INTERNAL_EXPORTS = frozenset(
 
 _P2P_EXPORTS = frozenset(
     {
-        "Descriptor",
         "BufferHandle",
         "MooncakeHostMemAllocator",
         "MooncakeDistributedStore",

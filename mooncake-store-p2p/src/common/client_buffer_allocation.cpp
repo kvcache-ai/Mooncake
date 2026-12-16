@@ -110,9 +110,7 @@ size_t get_hugepage_size_from_env(unsigned int* out_flags, bool use_memfd) {
 void* allocate_buffer_allocator_memory(size_t total_size,
                                        const std::string& protocol,
                                        size_t alignment) {
-    const size_t default_alignment = facebook::cachelib::Slab::kSize;
-    // Ensure total_size is a multiple of alignment
-    if (alignment == default_alignment && total_size < alignment) {
+    if (alignment == kDefaultBufferAlignment && total_size < alignment) {
         LOG(ERROR) << "Total size must be at least " << alignment;
         return nullptr;
     }

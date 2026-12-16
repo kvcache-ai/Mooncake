@@ -8,6 +8,7 @@ import ctypes
 import json
 import logging
 import os
+import socket
 import unittest
 import uuid
 from array import array
@@ -16,6 +17,69 @@ from contextlib import contextmanager
 
 from mooncake.engine import TransferEngine
 from mooncake.store import MooncakeDistributedStore
+
+
+class TestP2PUninitializedStore(unittest.TestCase):
+    def assert_unavailable(self, store):
+        keys = ["one", "two"]
+        invalid_params = -600
+        self.assertEqual(store.get_size("one"), invalid_params)
+        self.assertEqual(store.put("one", b"value"), invalid_params)
+        self.assertEqual(store.remove("one"), invalid_params)
+        self.assertEqual(store.get_hostname(), "")
+        self.assertEqual(store.alloc_from_mem_pool(1), 0)
+        self.assertIsNone(store.get_buffer("one"))
+        self.assertEqual(store.batch_get_buffer(keys), [None, None])
+        self.assertEqual(store.get_replica_desc("one"), [])
+        self.assertEqual(store.batch_get_replica_desc(keys), {})
+        self.assertEqual(store.batch_is_exist(keys), [invalid_params] * 2)
+        self.assertEqual(store.batch_get_into(keys, [], []), [invalid_params] * 2)
+        self.assertEqual(store.batch_put_from(keys, [], []), [invalid_params] * 2)
+        self.assertEqual(store.batch_is_exist([]), [])
+
+    def test_new_and_failed_setup(self):
+        self.assertTrue(hasattr(MooncakeDistributedStore, "setup_p2p_real_client"))
+        store = MooncakeDistributedStore()
+        self.addCleanup(lambda: self.assertEqual(store.close(), 0))
+        self.assert_unavailable(store)
+
+        # Dictionary setup creates a Real client before validating the config.
+        self.assertLess(store.setup({"heartbeat_rpc_timeout_ms": 0}), 0)
+        self.assert_unavailable(store)
+        self.assertEqual(store.close(), 0)
+
+        # Reserve a local port without listening so Dummy setup cannot connect.
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            address = f"127.0.0.1:{unused.getsockname()[1]}"
+            self.assertLess(store.setup_dummy(0, 0, address), 0)
+        self.assert_unavailable(store)
+
+
+class TestP2PStoreLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.store = MooncakeDistributedStore()
+        self.addCleanup(lambda: self.assertEqual(self.store.close(), 0))
+        self.config = {
+            "local_hostname": "127.0.0.1",
+            "metadata_server": "P2PHANDSHAKE",
+            "client_rpc_port": 0,
+            "start_local_only": True,
+            "enable_http_server": False,
+            "enable_metric_collection": False,
+            "tiered_backend_config": {
+                "tiers": [{"type": "DRAM", "capacity": 64 << 20, "priority": 100}]
+            },
+        }
+
+    def test_buffer_handle_survives_close(self):
+        store = self.store
+        self.assertEqual(store.setup(self.config), 0)
+        self.assertEqual(store.put("live", b"data"), 0)
+        handle = store.get_buffer("live")
+        self.assertIsNotNone(handle)
+        self.assertEqual(store.close(), 0)
+        self.assertEqual(bytes(handle), b"data")
 
 
 class TestP2PDistributedObjectStore(unittest.TestCase):
@@ -142,6 +206,9 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
         if result != 0:
             logging.error("Store close failed: return code %s", result)
         self.assertEqual(result, 0)
+
+        self.assertLess(self.store.get_size(before), 0)
+        self.assertEqual(self.store.get_replica_desc(before), [])
 
         # Reuse the Python wrapper; setup creates a new native Real client.
         result = self.store.setup_p2p_real_client(
@@ -283,6 +350,27 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
                 bytes(buffer[spacing + len(values[1]) :]),
                 b"Z" * (spacing - len(values[1])),
             )
+
+    def test_get_batch_preserves_input_positions(self):
+        first, second, missing = [
+            self.key(name) for name in ("first", "second", "missing")
+        ]
+        first_value, second_value = b"first\x00value", b"second\xffvalue"
+        self.assertEqual(
+            self.store.put_batch([first, second], [first_value, second_value]), 0
+        )
+
+        self.assertEqual(self.store.get_batch([]), [])
+        self.assertEqual(self.store.get_batch([first]), [first_value])
+        self.assertEqual(
+            self.store.get_batch([second, first]), [second_value, first_value]
+        )
+        self.assertEqual(self.store.get_batch([missing]), [b""])
+        self.assertEqual(self.store.get_batch([missing, missing]), [b"", b""])
+        self.assertEqual(
+            self.store.get_batch([second, missing, first, second]),
+            [second_value, b"", first_value, second_value],
+        )
 
     def test_batch_get_buffer_preserves_missing_positions(self):
         first, second, missing = [

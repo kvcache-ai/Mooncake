@@ -12,7 +12,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
-#include "client/client_resources.h"
+#include "util/transfer_engine_utils.h"
 #include "transfer_engine.h"
 #include "transport/transport.h"
 #include "client/tiered_cache/tiered_backend.h"
@@ -1591,7 +1591,7 @@ DataManagerV1::SubmitTeTransferInternal(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    if (!ClientResources::IsTransferEngineReady(*transfer_engine_)) {
+    if (!IsTransferEngineReady(*transfer_engine_)) {
         LOG(ERROR) << "TransferEngine not initialized";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
@@ -1748,7 +1748,7 @@ DataManagerV1::SubmitTransferData(
                    << total_remote_size << " vs " << total_size << ")";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (!ClientResources::IsTransferEngineReady(*transfer_engine_)) {
+    if (!IsTransferEngineReady(*transfer_engine_)) {
         LOG(ERROR) << "SubmitTransferData: TransferEngine not initialized";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }

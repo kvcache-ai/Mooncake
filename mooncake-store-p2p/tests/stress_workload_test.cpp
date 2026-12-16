@@ -131,8 +131,7 @@ bool initialize_client() {
 
     g_client = client_opt.value();
 
-    // Pre-allocate the worker buffer per thread, bypassing the slab allocator
-    // (SimpleAllocator/CacheLib) to avoid fragmentation.
+    // Pre-allocate each worker's buffers in a single contiguous region.
     // Layout: [write_buffer | dst_0 | dst_1 | ... | dst_{batch_size-1}]
     // Stride = (1 + batch_size) * value_size.
     if (FLAGS_batch_size <= 0) {

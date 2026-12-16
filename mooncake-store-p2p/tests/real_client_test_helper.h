@@ -32,11 +32,11 @@ struct RealClientTestHelper {
     }
 
     static bool IpcThreadJoinable(const RealClient& client) {
-        return client.ipc_thread_.joinable();
+        return client.ipc_acceptor_.Joinable();
     }
 
     static bool IpcRunning(const RealClient& client) {
-        return client.ipc_running_.load();
+        return client.ipc_acceptor_.Running();
     }
 
     static bool DummyMonitorJoinable(const RealClient& client) {
@@ -44,7 +44,7 @@ struct RealClientTestHelper {
     }
 
     static auto NativeClient(const RealClient& client) {
-        return client.client_service_;
+        return std::atomic_load(&client.client_service_);
     }
 
     static uint16_t DummyRpcPort(const RealClient& client) {

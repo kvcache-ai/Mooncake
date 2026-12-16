@@ -6,12 +6,18 @@
 #include <csignal>
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <limits>
 #include <coroutine>
 #include <cstring>
 #include <cstdlib>
 #include <exception>
+#include <memory>
+#include <optional>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <async_simple/Try.h>
 #include <async_simple/coro/Collect.h>
@@ -19,8 +25,17 @@
 #include <async_simple/coro/SyncAwait.h>
 #include <ylt/coro_io/coro_io.hpp>
 
+#include "ascii_string.h"
+#include "client_auto_port_config.h"
 #include "common.h"
+#include "common/network.h"
 #include "common/scoped_vlog_timer.h"
+#include "common/utils.h"
+#include "config.h"
+#include "environ.h"
+#include "environment_variables.h"
+#include "transfer_engine.h"
+#include "util/transfer_engine_utils.h"
 
 namespace mooncake {
 
@@ -378,45 +393,87 @@ int P2PClientService::GetHeartbeatFailureThreshold() const {
                                           threshold / kHeartbeatIntervalMs));
 }
 
-void P2PClientService::initTeEndpoint() {
-    if (metadata_connstring_ == P2PHANDSHAKE) {
-        te_endpoint_ = resources_.GetTransferEngine()->getLocalIpAndPort();
-    } else {
-        te_endpoint_ = local_endpoint();
+namespace {
+
+// Compress comma runs only for manual RDMA. Both lists preserve entries
+// that become empty after ASCII trimming.
+std::vector<std::string> ParseDeviceList(const std::string& value,
+                                         bool keep_empty) {
+    auto devices = splitString(value, ',', /*trim_spaces=*/false, keep_empty);
+    for (auto& device : devices) {
+        device = std::string(TrimAsciiWhitespace(device));
     }
+    return devices;
 }
 
-ErrorCode P2PClientService::InitLocalBufferAllocator(
-    size_t pool_size, const std::string& protocol, bool use_hugepage) {
-    return resources_.InitLocalBufferAllocator(
-        pool_size, protocol, use_hugepage, TransferBuffersNeedRemoteAccess());
+bool ConfigureDiscovery(TransferEngine& engine, const P2PClientConfig& config) {
+    using DiscoveryEnv = ClientAutoDiscoveryEnvironmentVariables;
+    bool enabled = config.protocol == "rdma" && !config.rdma_devices;
+    const auto raw = Environ::Read(DiscoveryEnv::MC_MS_AUTO_DISC);
+    if (raw) {
+        // Match Store's MC_MS_AUTO_DISC syntax, including numeric prefixes.
+        try {
+            const int value = std::stoi(*raw);
+            if (value == 0 || value == 1) {
+                enabled = value == 1;
+                LOG(INFO) << "MC_MS_AUTO_DISC set to " << value;
+            } else {
+                LOG(WARNING) << "Invalid MC_MS_AUTO_DISC=" << *raw
+                             << ", expected 0 or 1, using protocol default";
+            }
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "Invalid MC_MS_AUTO_DISC=" << *raw << ": " << e.what()
+                       << ", using protocol default";
+        }
+    }
+    engine.setAutoDiscover({.enabled = enabled, .protocol = config.protocol});
+
+    const auto filters = Environ::Read(DiscoveryEnv::MC_MS_FILTERS);
+    if (enabled) {
+        LOG(INFO) << "Transfer engine auto discovery is enabled for protocol: "
+                  << config.protocol;
+        if (filters) {
+            LOG(INFO) << "whitelist filters: " << *filters;
+            engine.setWhitelistFilters(
+                ParseDeviceList(*filters, /*keep_empty=*/true));
+        }
+    } else if (filters && !filters->empty()) {
+        LOG(WARNING) << "MC_MS_FILTERS is set but auto discovery is disabled; "
+                        "ignoring whitelist: "
+                     << *filters;
+    }
+    return enabled;
 }
 
-bool P2PClientService::TransferBuffersNeedRemoteAccess() const {
-    // REVERSE uses the request buffer on the peer. Local TE copies also use
-    // it as a target on the local segment, which can require an RDMA rkey.
-    return transfer_direction_mode_ == TransferDirectionMode::REVERSE ||
-           local_transfer_mode_ == LocalTransferMode::TE;
+tl::expected<void, ErrorCode> CheckRegisterMemoryParams(const void* addr,
+                                                        size_t length) {
+    if (addr == nullptr) {
+        LOG(ERROR) << "addr is nullptr";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (length == 0) {
+        LOG(ERROR) << "length is 0";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    // Tcp is not limited by max_mr_size, but we ignore it for now.
+    auto max_mr_size = globalConfig().max_mr_size;  // Max segment size
+    if (length > max_mr_size) {
+        LOG(ERROR) << "length " << length
+                   << " is larger than max_mr_size: " << max_mr_size;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return {};
 }
 
-tl::expected<void, ErrorCode> P2PClientService::RegisterLocalMemory(
-    void* addr, size_t length, const std::string& location,
-    bool remote_accessible, bool update_metadata) {
-    return resources_.RegisterLocalMemory(addr, length, location,
-                                          remote_accessible, update_metadata);
-}
+}  // namespace
 
-tl::expected<void, ErrorCode> P2PClientService::RegisterTransferBuffer(
-    void* addr, size_t length, const std::string& location,
-    bool update_metadata) {
-    return RegisterLocalMemory(addr, length, location,
-                               TransferBuffersNeedRemoteAccess(),
-                               update_metadata);
-}
+// ============================================================================
+// Service lifecycle
+// ============================================================================
 
-tl::expected<void, ErrorCode> P2PClientService::unregisterLocalMemory(
-    void* addr, bool update_metadata) {
-    return resources_.unregisterLocalMemory(addr, update_metadata);
+P2PClientService::~P2PClientService() {
+    Stop();
+    Destroy();
 }
 
 void P2PClientService::Stop() {
@@ -441,12 +498,34 @@ void P2PClientService::Destroy() {
     }
     data_manager_.reset();
 
+    const auto error = ReleaseLocalBuffer();
+    if (error != ErrorCode::OK) {
+        LOG(ERROR) << "Destroy: local buffer release failed, error=" << error;
+    }
+
     LOG(INFO) << "P2PClientService::Destroy() — complete";
 }
 
-P2PClientService::~P2PClientService() {
-    Stop();
-    Destroy();
+ErrorCode P2PClientService::ReleaseLocalBuffer() {
+    if (!local_buffer_allocator_) {
+        return ErrorCode::OK;
+    }
+    try {
+        auto result = unregisterLocalMemory(local_buffer_allocator_->getBase(),
+                                            /*update_metadata=*/true);
+        local_buffer_allocator_.reset();
+        if (!result) {
+            LOG(ERROR) << "ReleaseLocalBuffer: unregister memory failed, error="
+                       << result.error();
+            return result.error();
+        }
+        return ErrorCode::OK;
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "ReleaseLocalBuffer failed: " << e.what();
+    } catch (...) {
+        LOG(ERROR) << "ReleaseLocalBuffer failed with unknown exception";
+    }
+    return ErrorCode::INTERNAL_ERROR;
 }
 
 ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
@@ -477,26 +556,8 @@ ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
     }
 
     // 1. Initialize transfer engine (local operation, no master dependency)
-    ErrorCode err;
-    if (config.transfer_engine == nullptr) {
-        err = resources_.InitTransferEngine(
-            config.local_hostname, metadata_connstring_, config.protocol,
-            config.rdma_devices);
-        if (err != ErrorCode::OK) {
-            LOG(ERROR) << "Failed to initialize transfer engine";
-            return err;
-        }
-    } else {
-        resources_.InitTransferEngine(config.local_hostname,
-                                      config.transfer_engine);
-        LOG(INFO) << "Use existing transfer engine instance. Skip its "
-                     "initialization.";
-    }
-    if (!resources_.GetTransferEngine()) {
-        LOG(ERROR) << "P2P data service requires a transfer engine";
-        return ErrorCode::INVALID_PARAMS;
-    }
-    initTeEndpoint();
+    auto err = InitTransferEngine(config);
+    if (err != ErrorCode::OK) return err;
 
     // 2. Initialize TieredBackend + DataManager.
     //    Callbacks stay local until registration is published below.
@@ -561,9 +622,8 @@ ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
     // 5. Start P2P client RPC service
     // Bind the peer listener before publishing its port to Master.
     client_rpc_service_.emplace(*data_manager_, client_id_, metrics_);
-    const auto& local_host = resources_.GetLocalIp();
     const auto rpc_bind_host =
-        isValidIpV6(local_host) ? local_host : std::string("0.0.0.0");
+        isValidIpV6(local_ip_) ? local_ip_ : std::string("0.0.0.0");
     client_rpc_server_ = std::make_unique<coro_rpc::coro_rpc_server>(
         config.rpc_thread_num,
         buildHostNameWithPort(rpc_bind_host, config.client_rpc_port));
@@ -596,6 +656,205 @@ ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
                                  : ClientEvent::INITIALIZE_ONLINE);
 }
 
+ErrorCode P2PClientService::InitTransferEngine(const P2PClientConfig& config) {
+    auto [host, port, device_suffix] =
+        ParseTransferEngineAddress(config.local_hostname);
+    std::unique_ptr<AutoPortBinder> binder;
+    auto engine = config.transfer_engine;
+    if (engine) {
+        if (!IsTransferEngineReady(*engine)) {
+            LOG(ERROR) << "Borrowed transfer engine is not initialized";
+            return ErrorCode::INVALID_PARAMS;
+        }
+        LOG(INFO) << "Using the existing transfer engine and its listener";
+    } else {
+        if (config.protocol == "rpc_only") {
+            LOG(ERROR) << "P2P data service requires a transfer engine";
+            return ErrorCode::INVALID_PARAMS;
+        }
+
+        const bool auto_port = port == 0;
+        const auto ports = auto_port ? ClientAutoPortConfig::FromEnvironment()
+                                     : ClientAutoPortConfig{};
+        const int attempts = auto_port ? ports.max_retries : 1;
+        ErrorCode last_error = ErrorCode::INTERNAL_ERROR;
+        for (int attempt = 0; attempt < attempts; ++attempt) {
+            if (attempt > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+
+            // Destroy the candidate before releasing its port and waiting.
+            std::unique_ptr<AutoPortBinder> reservation;
+            ErrorCode error;
+            engine = CreateTransferEngine(config, host, device_suffix,
+                                          auto_port ? &ports : nullptr,
+                                          reservation, error);
+            if (engine) {
+                binder = std::move(reservation);
+                break;
+            }
+            // Only retry attempts that reached automatic port selection.
+            if (!reservation) return error;
+            // A later bind failure must not mask the last engine error.
+            if (reservation->getPort() < 0) continue;
+            last_error = error;
+            LOG(ERROR) << "TE init failed on port " << reservation->getPort()
+                       << ", attempt " << (attempt + 1) << "/" << attempts
+                       << ", err=" << error;
+        }
+        if (!engine) {
+            LOG(ERROR) << "Failed to initialize transfer engine, attempts="
+                       << attempts << ", err=" << last_error;
+            return last_error;
+        }
+        if (binder) port = static_cast<uint16_t>(binder->getPort());
+    }
+
+    // Publish the resolved endpoint and resources together after success.
+    te_endpoint_ = metadata_connstring_ == P2PHANDSHAKE
+                       ? engine->getLocalIpAndPort()
+                       : buildHostNameWithPort(host, port);
+    local_ip_ = std::move(host);
+    te_port_ = port;
+    transfer_engine_ = std::move(engine);
+    port_binder_ = std::move(binder);
+    return ErrorCode::OK;
+}
+
+std::shared_ptr<TransferEngine> P2PClientService::CreateTransferEngine(
+    const P2PClientConfig& config, const std::string& host,
+    const std::string& device_suffix, const ClientAutoPortConfig* auto_ports,
+    std::unique_ptr<AutoPortBinder>& reservation, ErrorCode& error) const {
+    error = ErrorCode::OK;
+    auto engine = std::make_shared<TransferEngine>();
+    const auto& protocol = config.protocol;
+    const bool use_tent = engine->isUsingTent();
+    if (!use_tent && protocol != "tcp" && protocol != "rdma" &&
+        protocol != "ascend" && protocol != "cxl") {
+        LOG(ERROR) << "unsupported_protocol protocol=" << protocol;
+        error = ErrorCode::INVALID_PARAMS;
+        return nullptr;
+    }
+
+    auto server_name = config.local_hostname;
+    if (auto_ports) {
+        reservation = std::make_unique<AutoPortBinder>(auto_ports->min_port,
+                                                       auto_ports->max_port);
+        const int bound_port = reservation->getPort();
+        if (bound_port < 0) {
+            LOG(ERROR) << "Failed to reserve an automatic TE port";
+            error = ErrorCode::INTERNAL_ERROR;
+            return nullptr;
+        }
+        server_name =
+            buildHostNameWithPort(host, static_cast<uint16_t>(bound_port)) +
+            device_suffix;
+    }
+
+    const auto& devices = config.rdma_devices;
+    const bool auto_discover = !use_tent && ConfigureDiscovery(*engine, config);
+
+    // Ascend reads the process-wide Store role during init and installation.
+    // As in the TE, this assumes serialized initialization within the process.
+    struct StoreRoleGuard {
+        bool active;
+        ~StoreRoleGuard() {
+            if (active) globalConfig().ascend_store_te_init = false;
+        }
+    } store_role{protocol == "ascend"};
+    if (store_role.active) {
+        globalConfig().ascend_store_te_init = true;
+        const char* raw = getEnvWithFallback("MC_ASCEND_ENABLE_USE_FABRIC_MEM",
+                                             "ASCEND_ENABLE_USE_FABRIC_MEM");
+        if (raw) {
+            const auto value = AsciiToLower(raw);
+            if (value != "0" && value != "false" && value != "off" &&
+                value != "no") {
+                globalConfig().ascend_use_fabric_mem = true;
+            }
+        }
+    }
+
+    const int rc = engine->init(metadata_connstring_, server_name);
+    if (rc != 0) {
+        LOG(ERROR) << "Failed to initialize transfer engine, rc=" << rc;
+        error = ErrorCode::INTERNAL_ERROR;
+        return nullptr;
+    }
+    if (use_tent) {
+        if (devices) {
+            LOG(INFO) << "TENT ignores device_names. Configure devices via "
+                         "the TENT config file or environment.";
+        }
+        return engine;
+    }
+    if (auto_discover) return engine;
+
+    // Manual RDMA selects devices before installation. TCP, Ascend and CXL
+    // share the same installation and exception handling.
+    Transport* transport = nullptr;
+    if (protocol == "rdma") {
+        if (!devices || devices->empty()) {
+            LOG(ERROR) << "RDMA protocol requires device names when auto "
+                          "discovery is disabled";
+            error = ErrorCode::INVALID_PARAMS;
+            return nullptr;
+        }
+        if (auto topology = engine->getLocalTopology()) {
+            const auto names = ParseDeviceList(*devices, /*keep_empty=*/false);
+            const int discovery_rc = topology->discover(names);
+            if (discovery_rc != 0) {
+                LOG(ERROR) << "RDMA topology discovery failed, rc="
+                           << discovery_rc << ", devices=" << *devices;
+            }
+        }
+        transport = engine->installTransport("rdma", nullptr);
+    } else {
+        if (devices) {
+            LOG(WARNING) << protocol << " ignores device names";
+        }
+        try {
+            transport = engine->installTransport(protocol, nullptr);
+        } catch (const std::exception& e) {
+            LOG(ERROR) << protocol
+                       << "_transport_install_failed error_message=\""
+                       << e.what() << "\"";
+            error = ErrorCode::INTERNAL_ERROR;
+            return nullptr;
+        }
+    }
+    if (!transport) {
+        LOG(ERROR) << "Failed to install " << protocol << " transport";
+        error = ErrorCode::INTERNAL_ERROR;
+        return nullptr;
+    }
+    return engine;
+}
+
+std::tuple<std::string, uint16_t, std::string>
+P2PClientService::ParseTransferEngineAddress(const std::string& hostname) {
+    auto [is_ipv6, host, suffix] = extractIPv6HostAndPort(hostname);
+    if (!is_ipv6) {
+        const auto colon = hostname.find(':');
+        host = hostname.substr(0, colon);
+        if (colon != std::string::npos) {
+            suffix = std::string_view(hostname).substr(colon + 1);
+        }
+    }
+    const auto device_pos = suffix.find(':');
+    const uint16_t port =
+        suffix.empty() ? 0 : getPortFromString(suffix.substr(0, device_pos), 0);
+    std::string device_suffix;
+    if (device_pos != std::string_view::npos) {
+        device_suffix = suffix.substr(device_pos);
+    }
+    return {std::move(host), port, std::move(device_suffix)};
+}
+
+std::string P2PClientService::local_endpoint() const {
+    return buildHostNameWithPort(local_ip_, te_port_);
+}
+
 ErrorCode P2PClientService::InitStorage(const P2PClientConfig& config) {
     DataManagerConfig dm_config;
     auto parsed_version = ParseDataManagerVersion(config.data_manager_version);
@@ -610,7 +869,7 @@ ErrorCode P2PClientService::InitStorage(const P2PClientConfig& config) {
 
     local_transfer_mode_ = config.local_transfer_mode;
     dm_config.local_transfer.mode = config.local_transfer_mode;
-    dm_config.local_transfer.te_endpoint = get_te_endpoint();
+    dm_config.local_transfer.te_endpoint = te_endpoint_;
     dm_config.local_transfer.te_async_poll_worker_num =
         config.te_async_poll_worker_num;
     dm_config.local_transfer.business_coro_worker_num =
@@ -668,9 +927,8 @@ ErrorCode P2PClientService::InitStorage(const P2PClientConfig& config) {
         dm_metrics.key_retention = metrics_->key_retention;
     }
 
-    auto data_manager =
-        CreateDataManager(dm_config, resources_.GetTransferEngine(),
-                          std::move(callbacks), dm_metrics);
+    auto data_manager = CreateDataManager(dm_config, transfer_engine_,
+                                          std::move(callbacks), dm_metrics);
     if (!data_manager) {
         LOG(ERROR) << "Failed to create DataManager: "
                    << toString(data_manager.error());
@@ -686,6 +944,94 @@ ErrorCode P2PClientService::InitStorage(const P2PClientConfig& config) {
     }
 
     return ErrorCode::OK;
+}
+
+ErrorCode P2PClientService::InitLocalBufferAllocator(
+    size_t pool_size, const std::string& protocol, bool use_hugepage) {
+    if (pool_size == 0) {
+        LOG(INFO) << "Local buffer size is 0, skip registering local memory";
+        return ErrorCode::OK;
+    }
+    try {
+        local_buffer_allocator_ =
+            ClientBufferAllocator::create(pool_size, protocol, use_hugepage);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Failed to allocate local buffer, size=" << pool_size
+                   << ", protocol=" << protocol << ": " << e.what();
+        return ErrorCode::INTERNAL_ERROR;
+    }
+    if (local_buffer_allocator_) {
+        auto result = RegisterTransferBuffer(local_buffer_allocator_->getBase(),
+                                             local_buffer_allocator_->size(),
+                                             "*", /*update_metadata=*/true);
+        if (!result) {
+            LOG(ERROR) << "Failed to register buffer allocator memory: "
+                       << toString(result.error());
+            local_buffer_allocator_.reset();
+            return result.error();
+        }
+        LOG(INFO) << "Buffer allocator initialized: " << pool_size << " bytes";
+        return ErrorCode::OK;
+    }
+    LOG(ERROR) << "Failed to create local buffer allocator, size=" << pool_size
+               << ", protocol=" << protocol;
+    return ErrorCode::INTERNAL_ERROR;
+}
+
+// ============================================================================
+// Memory registration
+// ============================================================================
+
+tl::expected<void, ErrorCode> P2PClientService::RegisterTransferBuffer(
+    void* addr, size_t length, const std::string& location,
+    bool update_metadata) {
+    // REVERSE uses the request buffer on the peer. Local TE copies also use
+    // it as a target on the local segment, which can require an RDMA rkey.
+    const bool remote_accessible =
+        transfer_direction_mode_ == TransferDirectionMode::REVERSE ||
+        local_transfer_mode_ == LocalTransferMode::TE;
+    return RegisterLocalMemory(addr, length, location, remote_accessible,
+                               update_metadata);
+}
+
+tl::expected<void, ErrorCode> P2PClientService::RegisterLocalMemory(
+    void* addr, size_t length, const std::string& location,
+    bool remote_accessible, bool update_metadata) {
+    auto guard = AcquireInflightGuard();
+    if (!guard.is_valid()) {
+        LOG(ERROR) << "Cannot register memory during shutdown";
+        return tl::unexpected(ErrorCode::SHUTTING_DOWN);
+    }
+    auto check_result = CheckRegisterMemoryParams(addr, length);
+    if (!check_result) {
+        LOG(ERROR) << "RegisterLocalMemory param check failed, addr=" << addr
+                   << ", length=" << length << ", location=" << location
+                   << ", error=" << toString(check_result.error());
+        return tl::unexpected(check_result.error());
+    }
+    if (!transfer_engine_) {
+        LOG(ERROR) << "Memory registration requires a transfer engine";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (transfer_engine_->registerLocalMemory(
+            addr, length, location, remote_accessible, update_metadata) != 0) {
+        LOG(ERROR) << "transfer_engine registerLocalMemory failed, addr="
+                   << addr << ", length=" << length << ", location=" << location
+                   << ", remote_accessible=" << remote_accessible;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return {};
+}
+
+tl::expected<void, ErrorCode> P2PClientService::unregisterLocalMemory(
+    void* addr, bool update_metadata) {
+    // Cleanup (including SHM rollback) must still work after admission closes.
+    if (transfer_engine_->unregisterLocalMemory(addr, update_metadata) != 0) {
+        LOG(ERROR) << "transfer_engine unregisterLocalMemory failed, addr="
+                   << addr;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return {};
 }
 
 AddReplicaCallback P2PClientService::BuildAddReplicaCallback() {
@@ -880,7 +1226,7 @@ tl::expected<ViewVersionId, ErrorCode> P2PClientService::InnerRegisterClient() {
     P2PRegisterClientRequest req;
     req.client_id = client_id_;
     req.segments = CollectTierSegments();
-    req.ip_address = resources_.GetLocalIp();
+    req.ip_address = local_ip_;
     req.rpc_port = client_rpc_port_;
     auto result = master_client_.RegisterClient(req);
     if (!result) {
@@ -1296,15 +1642,6 @@ ErrorCode P2PClientService::HandleStopEvent() {
     if (data_manager_) {
         data_manager_->Stop();
     }
-    // Match U local-buffer teardown: unregister with metadata updates enabled.
-    auto buffer_error = resources_.ReleaseLocalBuffer(true);
-    if (buffer_error != ErrorCode::OK) {
-        LOG(ERROR) << "Stop event: local buffer release failed, error="
-                   << buffer_error;
-        if (error == ErrorCode::OK) {
-            error = buffer_error;
-        }
-    }
     {
         MutexLocker lk(&lifecycle_mutex_);
         PublishServiceState(P2PClientServiceState::STOPPED,
@@ -1348,6 +1685,46 @@ DummyClientStatus P2PClientService::GetServiceStatus() const {
 // Put Operations
 // ============================================================================
 
+namespace {
+
+// Copy the byte ranges in `parts` in order into one registered buffer from
+// `allocator`. Replace `slices` with non-owning views into that buffer and
+// append its handle to `buffers` to keep the views valid until the write
+// completes.
+ErrorCode CopyPutValue(std::span<const std::span<const char>> parts,
+                       ClientBufferAllocator& allocator,
+                       std::vector<BufferHandle>& buffers,
+                       std::vector<Slice>& slices) {
+    size_t size = 0;
+    for (const auto part : parts) {
+        if (part.size() > std::numeric_limits<size_t>::max() - size) {
+            LOG(ERROR) << "Put size overflow, size=" << part.size();
+            return ErrorCode::INVALID_PARAMS;
+        }
+        size += part.size();
+    }
+    if (size == 0 || size > allocator.size()) {
+        LOG(ERROR) << "Invalid put allocation, size=" << size;
+        return ErrorCode::NO_AVAILABLE_HANDLE;
+    }
+    auto buffer = allocator.allocate(size);
+    if (!buffer) {
+        LOG(ERROR) << "Failed to allocate put buffer size=" << size;
+        return ErrorCode::NO_AVAILABLE_HANDLE;
+    }
+    char* dst = static_cast<char*>(buffer->ptr());
+    for (const auto part : parts) {
+        if (part.empty()) continue;
+        std::memcpy(dst, part.data(), part.size());
+        dst += part.size();
+    }
+    slices = split_into_slices(*buffer);
+    buffers.emplace_back(std::move(*buffer));
+    return ErrorCode::OK;
+}
+
+}  // namespace
+
 tl::expected<void, ErrorCode> P2PClientService::Put(
     const ObjectKey& key, std::vector<Slice>& slices,
     const std::optional<P2PWriteRouteConfig>& config) {
@@ -1361,10 +1738,104 @@ tl::expected<void, ErrorCode> P2PClientService::Put(
     return result[0];
 }
 
+tl::expected<void, ErrorCode> P2PClientService::Put(
+    const ObjectKey& key, std::span<const std::span<const char>> parts,
+    const std::optional<P2PWriteRouteConfig>& config,
+    std::shared_ptr<ClientBufferAllocator> allocator) {
+    std::vector<std::vector<Slice>> slices(1);
+    auto prepare = [&](std::vector<BufferHandle>& buffers) {
+        const auto& pool = allocator ? allocator : local_buffer_allocator_;
+        if (!pool) {
+            LOG(ERROR) << "Client buffer allocator is not provided";
+            return ErrorCode::INVALID_PARAMS;
+        }
+        const auto error = CopyPutValue(parts, *pool, buffers, slices.front());
+        return error == ErrorCode::NO_AVAILABLE_HANDLE
+                   ? ErrorCode::INVALID_PARAMS
+                   : error;
+    };
+    return BatchPutImpl({key}, slices, config, prepare).front();
+}
+
 std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
     const std::vector<ObjectKey>& keys,
     std::vector<std::vector<Slice>>& batched_slices,
     const std::optional<P2PWriteRouteConfig>& config_opt) {
+    // The caller already owns registered slices. No allocation or copy.
+    return BatchPutImpl(keys, batched_slices, config_opt,
+                        [](auto&) { return ErrorCode::OK; });
+}
+
+std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
+    const std::vector<ObjectKey>& keys,
+    const std::vector<std::span<const char>>& values,
+    const std::optional<P2PWriteRouteConfig>& config,
+    std::shared_ptr<ClientBufferAllocator> allocator) {
+    std::vector<std::vector<Slice>> slices(values.size());
+    auto prepare = [&](std::vector<BufferHandle>& buffers) {
+        const auto& pool = allocator ? allocator : local_buffer_allocator_;
+        if (!pool) {
+            LOG(ERROR) << "Client buffer allocator is not provided";
+            return ErrorCode::INVALID_PARAMS;
+        }
+        buffers.reserve(keys.size());
+        // Preserve the existing first-value behavior for duplicate keys.
+        std::unordered_map<std::string_view, size_t> first;
+        first.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto error =
+                CopyPutValue({&values[i], 1}, *pool, buffers, slices[i]);
+            if (error != ErrorCode::OK) return ErrorCode::INVALID_PARAMS;
+            auto [it, inserted] = first.emplace(keys[i], i);
+            if (!inserted) slices[i] = slices[it->second];
+        }
+        return ErrorCode::OK;
+    };
+    return BatchPutImpl(keys, slices, config, prepare);
+}
+
+std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
+    const std::vector<ObjectKey>& keys, std::span<const ValueParts> values,
+    const std::optional<P2PWriteRouteConfig>& config) {
+    std::vector<std::vector<Slice>> slices(values.size());
+    auto prepare = [&](std::vector<BufferHandle>& buffers) {
+        if (!local_buffer_allocator_) {
+            LOG(ERROR) << "Client buffer allocator is not provided";
+            return ErrorCode::INVALID_PARAMS;
+        }
+        buffers.reserve(keys.size());
+        // Preserve the last value for duplicate keys in segmented batches.
+        std::unordered_map<std::string_view, size_t> last;
+        last.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto error = CopyPutValue(values[i], *local_buffer_allocator_,
+                                            buffers, slices[i]);
+            if (error != ErrorCode::OK) {
+                LOG(ERROR) << "BatchPut preparation failed, key=" << keys[i]
+                           << ", error=" << error;
+                return ErrorCode::INVALID_PARAMS;
+            }
+            last[keys[i]] = i;
+        }
+        if (last.size() != keys.size()) {
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const size_t source = last.at(keys[i]);
+                if (source != i) slices[i] = slices[source];
+            }
+        }
+        return ErrorCode::OK;
+    };
+    return BatchPutImpl(keys, slices, config, prepare);
+}
+
+template <typename Prepare>
+std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPutImpl(
+    const std::vector<ObjectKey>& keys,
+    std::vector<std::vector<Slice>>& batched_slices,
+    const std::optional<P2PWriteRouteConfig>& config_opt, Prepare&& prepare) {
+    auto guard = AcquireInflightGuard();
+    // Release the temporary buffers before retiring the request.
+    std::vector<BufferHandle> buffers;
     P2PWriteRouteConfig default_config;
     if (!config_opt) {
         default_config = runtime_config_store_->getDefaultWriteConfig();
@@ -1382,7 +1853,6 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
     // recording. Empty on invalid-input paths.
     std::vector<size_t> sizes;
 
-    auto guard = AcquireInflightGuard();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         std::fill(results.begin(), results.end(),
@@ -1395,12 +1865,24 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
         LOG(ERROR) << "invalid P2PWriteRouteConfig: " << config;
         std::fill(results.begin(), results.end(),
                   tl::unexpected(ErrorCode::INVALID_PARAMS));
+    } else if (GetServiceState() == P2PClientServiceState::INITIALIZING) {
+        LOG(ERROR) << "Client is not initialized";
+        std::fill(results.begin(), results.end(),
+                  tl::unexpected(ErrorCode::INVALID_PARAMS));
+    } else if (auto error = prepare(buffers); error != ErrorCode::OK) {
+        LOG(ERROR) << "BatchPut preparation failed, batch_size=" << keys.size()
+                   << ", error=" << error;
+        std::fill(results.begin(), results.end(), tl::unexpected(error));
     } else {
         sizes.resize(keys.size());
         for (size_t i = 0; i < keys.size(); ++i) {
             sizes[i] = CalculateSliceSize(batched_slices[i]);
         }
-        results = InnerBatchPut(keys, batched_slices, sizes, config);
+        if (IsLocalWrite(config)) {
+            results = InnerBatchPutLocalOnly(keys, batched_slices, sizes);
+        } else {
+            results = InnerBatchPutNormal(keys, batched_slices, sizes, config);
+        }
     }
 
     // Record batch-level metric and count successes in one pass.
@@ -1475,16 +1957,6 @@ bool P2PClientService::IsBelowLocalWaterline(
     if (total == 0) return false;
     const double utilization = 1.0 - static_cast<double>(free) / total;
     return utilization < cfg.local_write_waterline;
-}
-
-std::vector<tl::expected<void, ErrorCode>> P2PClientService::InnerBatchPut(
-    const std::vector<ObjectKey>& keys,
-    std::vector<std::vector<Slice>>& batched_slices,
-    const std::vector<size_t>& sizes, const P2PWriteRouteConfig& route_config) {
-    if (IsLocalWrite(route_config)) {
-        return InnerBatchPutLocalOnly(keys, batched_slices, sizes);
-    }
-    return InnerBatchPutNormal(keys, batched_slices, sizes, route_config);
 }
 
 std::vector<tl::expected<void, ErrorCode>>
@@ -1717,7 +2189,7 @@ auto P2PClientService::BuildWriteOps(std::string_view key,
     write_req->key = key;
     for (const auto& slice : slices) {
         RemoteBufferDesc buf;
-        buf.segment_endpoint = get_te_endpoint();
+        buf.segment_endpoint = te_endpoint_;
         buf.addr = reinterpret_cast<uintptr_t>(slice.ptr);
         buf.size = slice.size;
         write_req->src_buffers.push_back(buf);
@@ -1970,9 +2442,9 @@ async_simple::coro::Lazy<void> P2PClientService::RunWriteWithRetry(
 // ============================================================================
 
 tl::expected<std::shared_ptr<BufferHandle>, ErrorCode> P2PClientService::Get(
-    const std::string& key, std::shared_ptr<ClientBufferAllocator> allocator,
-    const std::optional<P2PReadRouteConfig>& config) {
-    return std::move(BatchGet({key}, allocator, config)[0]);
+    const std::string& key, const std::optional<P2PReadRouteConfig>& config,
+    std::shared_ptr<ClientBufferAllocator> allocator) {
+    return std::move(BatchGet({key}, config, std::move(allocator))[0]);
 }
 
 tl::expected<int64_t, ErrorCode> P2PClientService::Get(
@@ -1983,16 +2455,18 @@ tl::expected<int64_t, ErrorCode> P2PClientService::Get(
 }
 
 std::vector<tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>>
-P2PClientService::BatchGet(
-    const std::vector<std::string>& keys,
-    std::shared_ptr<ClientBufferAllocator> allocator,
-    const std::optional<P2PReadRouteConfig>& config_opt) {
+P2PClientService::BatchGet(const std::vector<std::string>& keys,
+                           const std::optional<P2PReadRouteConfig>& config_opt,
+                           std::shared_ptr<ClientBufferAllocator> allocator) {
     P2PReadRouteConfig default_config;
     if (!config_opt) {
         default_config = runtime_config_store_->getDefaultReadConfig();
     }
     const auto& config = config_opt ? *config_opt : default_config;
 
+    if (!allocator) {
+        allocator = local_buffer_allocator_;
+    }
     if (!allocator) {
         LOG(ERROR) << "Client buffer allocator is not provided";
         return std::vector<
@@ -2065,9 +2539,8 @@ std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::BatchGetImpl(
 
     std::vector<tl::expected<ResultT, ErrorCode>> results(
         keys.size(), tl::unexpected(ErrorCode::INTERNAL_ERROR));
-    std::vector<tl::expected<ReadTaskHandle, ErrorCode>> handles;
-
     auto guard = AcquireInflightGuard();
+    std::vector<tl::expected<ReadTaskHandle, ErrorCode>> handles;
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         std::fill(results.begin(), results.end(),
@@ -2454,7 +2927,7 @@ tl::expected<ReadTaskHandle, ErrorCode> P2PClientService::InnerGetViaRoute(
             std::min<uint64_t>(s.size, object_size - offset);
         if (length == 0) continue;
         RemoteBufferDesc buf;
-        buf.segment_endpoint = get_te_endpoint();
+        buf.segment_endpoint = te_endpoint_;
         buf.addr = reinterpret_cast<uintptr_t>(s.ptr);
         buf.size = length;
         req->dest_buffers.push_back(buf);
@@ -2962,7 +3435,7 @@ tl::expected<P2PRouteDescriptor, ErrorCode> P2PClientService::QueryLocalRoute(
     P2PRouteDescriptor route;
     route.client_id = client_id_;
     route.segment_id = local->first;
-    route.ip_address = resources_.GetLocalIp();
+    route.ip_address = local_ip_;
     route.rpc_port = client_rpc_port_;
     route.object_size = local->second;
     return route;
@@ -3639,13 +4112,7 @@ void P2PClientService::RegisterBusinessHttpMethods() {
             }
             std::string key(key_view);
 
-            if (!resources_.GetBufferAllocator()) {
-                resp.set_status_and_content(status_type::service_unavailable,
-                                            "buffer allocator not initialized");
-                return;
-            }
-
-            auto result = Get(key, resources_.GetBufferAllocator(), {});
+            auto result = Get(key);
             if (!result) {
                 resp.set_status_and_content(
                     ErrorToHttpStatus(result.error()),
@@ -3672,30 +4139,14 @@ void P2PClientService::RegisterBusinessHttpMethods() {
             std::string key(key_view);
             auto body = req.get_body();
 
-            if (!resources_.GetBufferAllocator()) {
-                resp.set_status_and_content(status_type::service_unavailable,
-                                            "buffer allocator not initialized");
-                return;
-            } else if (body.size() == 0) {
+            if (body.empty()) {
                 resp.set_status_and_content(status_type::bad_request,
                                             "Missing body");
                 return;
             }
 
-            auto alloc_result =
-                resources_.GetBufferAllocator()->allocate(body.size());
-            if (!alloc_result) {
-                resp.set_status_and_content(status_type::service_unavailable,
-                                            "buffer pool exhausted");
-                return;
-            }
-            auto& buf_handle = *alloc_result;
-            memcpy(buf_handle.ptr(), body.data(), body.size());
-
-            Slice slice{static_cast<char*>(buf_handle.ptr()), body.size()};
-            std::vector<Slice> slices{slice};
-            auto result = Put(key, slices, P2PWriteRouteConfig{});
-
+            const std::span<const char> bytes(body.data(), body.size());
+            auto result = Put(key, {&bytes, 1}, P2PWriteRouteConfig{});
             if (!result) {
                 resp.set_status_and_content(
                     ErrorToHttpStatus(result.error()),

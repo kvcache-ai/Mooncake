@@ -134,6 +134,11 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         for key in existing_keys:
             self.assertEqual(self.store.remove(key), 0)
 
+    def test_get_batch_preserves_missing_positions(self):
+        first, second = "dummy_batch_missing_first", "dummy_batch_missing_second"
+        self.assertEqual(self.store.get_batch([]), [])
+        self.assertEqual(self.store.get_batch([first, second, first]), [b"", b"", b""])
+
     def test_batch_get_into_operations(self):
         """Test batch_get_into operations for multiple keys."""
         import ctypes

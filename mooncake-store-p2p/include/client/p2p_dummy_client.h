@@ -73,8 +73,7 @@ class DummyClient : public PyClient {
     std::vector<int> batch_put_from(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
-        const std::optional<WriteConfig>& config = std::nullopt,
-        WriteOperation operation = WriteOperation::Put) override;
+        const std::optional<WriteConfig>& config = std::nullopt) override;
 
     std::vector<int> batch_put_from_multi_buffers(
         const std::vector<std::string>& keys,
@@ -94,10 +93,9 @@ class DummyClient : public PyClient {
         const std::vector<std::string>& keys,
         const std::optional<ReadConfig>& config = std::nullopt) override;
 
-    int put_parts(const std::string& key,
-                  std::vector<std::span<const char>> values,
-                  const std::optional<WriteConfig>& config = std::nullopt,
-                  WriteOperation operation = WriteOperation::Put) override;
+    int put_parts(
+        const std::string& key, std::vector<std::span<const char>> values,
+        const std::optional<WriteConfig>& config = std::nullopt) override;
 
     int put_batch(
         const std::vector<std::string>& keys,

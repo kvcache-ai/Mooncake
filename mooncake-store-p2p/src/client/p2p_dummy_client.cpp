@@ -8,9 +8,11 @@
 #include <fcntl.h>     // For O_CREAT, O_RDWR
 #include <unistd.h>    // For ftruncate, close, shm_unlink
 #include <cstdlib>
+#include <utility>
 
 #include "client/p2p_real_client.h"
 #include "client/p2p_dummy_client.h"
+#include "client/p2p_uds_transport.h"
 #include "common/client_buffer_allocation.h"
 #include "common/utils.h"
 #include "common/result.h"
@@ -19,31 +21,6 @@
 #include "default_config.h"
 
 namespace mooncake {
-
-static int send_fd(int socket, int fd, void* data, size_t data_len) {
-    struct msghdr msg;
-    memset(&msg, 0, sizeof(msg));
-    struct iovec iov;
-    char buf[CMSG_SPACE(sizeof(int))];
-    memset(buf, 0, sizeof(buf));
-
-    iov.iov_base = data;
-    iov.iov_len = data_len;
-
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = buf;
-    msg.msg_controllen = sizeof(buf);
-
-    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
-    cmsg->cmsg_level = SOL_SOCKET;
-    cmsg->cmsg_type = SCM_RIGHTS;
-    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
-
-    memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
-
-    return sendmsg(socket, &msg, MSG_NOSIGNAL);
-}
 
 template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
@@ -184,35 +161,8 @@ int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
         return -1;
     }
 
-    int sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (sock_fd < 0) {
-        LOG(ERROR) << "Failed to create IPC socket: " << strerror(errno);
-        return -1;
-    }
-
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-
-    // Use abstract namespace
-    std::string abstract_name = ipc_socket_path_;
-    if (abstract_name.size() > sizeof(addr.sun_path) - 2) {
-        LOG(ERROR) << "IPC socket path too long";
-        close(sock_fd);
-        return -1;
-    }
-    addr.sun_path[0] = '\0';
-    strncpy(addr.sun_path + 1, abstract_name.c_str(),
-            sizeof(addr.sun_path) - 2);
-    socklen_t addr_len = sizeof(sa_family_t) + 1 + abstract_name.length();
-    LOG(INFO) << "Connecting to IPC socket: " << abstract_name;
-
-    if (::connect(sock_fd, (struct sockaddr*)&addr, addr_len) < 0) {
-        LOG(WARNING) << "Failed to connect to RealClient IPC socket: "
-                     << strerror(errno);
-        close(sock_fd);
-        return -1;
-    }
+    auto connection = p2p_uds::Connect(ipc_socket_path_);
+    if (connection.Fd() < 0) return -1;
 
     ShmRegisterRequest req;
     req.client_id_first = client_id_.first;
@@ -221,21 +171,11 @@ int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
     req.shm_size = shm->requested_size;
     req.is_local_buffer = is_local;
 
-    if (send_fd(sock_fd, shm->fd, &req, sizeof(req)) < 0) {
-        LOG(ERROR) << "Failed to send FD to RealClient: " << strerror(errno);
-        close(sock_fd);
-        return -1;
-    }
-
     int status = -1;
-    if (recv(sock_fd, &status, sizeof(status), MSG_WAITALL) !=
-        static_cast<ssize_t>(sizeof(status))) {
-        LOG(ERROR) << "Failed to receive complete response from RealClient";
-        close(sock_fd);
+    if (!connection.SendRegistration(shm->fd, req) ||
+        !connection.ReceiveStatus(status)) {
         return -1;
     }
-
-    close(sock_fd);
 
     if (status != 0) {
         LOG(ERROR) << "RealClient failed to map shared memory, error code: "
@@ -425,10 +365,9 @@ int DummyClient::put_batch(const std::vector<std::string>& keys,
 
 int DummyClient::put_parts(const std::string& key,
                            std::vector<std::span<const char>> values,
-                           const std::optional<WriteConfig>& config,
-                           WriteOperation operation) {
+                           const std::optional<WriteConfig>& config) {
     return to_py_ret(invoke_rpc<&RealClient::put_parts_dummy_helper, void>(
-        key, values, config, client_id_, operation));
+        key, values, config, client_id_));
 }
 
 int DummyClient::remove(const std::string& key, bool force) {
@@ -535,15 +474,15 @@ std::string DummyClient::get_hostname() const {
 // remains unresolved and needs a future fix.
 std::vector<int> DummyClient::batch_put_from(
     const std::vector<std::string>& keys, const std::vector<void*>& buffer_ptrs,
-    const std::vector<size_t>& sizes, const std::optional<WriteConfig>& config,
-    WriteOperation operation) {
+    const std::vector<size_t>& sizes,
+    const std::optional<WriteConfig>& config) {
     std::vector<uint64_t> buffers;
     for (auto ptr : buffer_ptrs) {
         buffers.push_back(reinterpret_cast<uint64_t>(ptr));
     }
     auto internal_results =
         invoke_batch_rpc<&RealClient::batch_put_from_dummy_helper, void>(
-            keys.size(), keys, buffers, sizes, config, client_id_, operation);
+            keys.size(), keys, buffers, sizes, config, client_id_);
     std::vector<int> results;
     results.reserve(internal_results.size());
 
