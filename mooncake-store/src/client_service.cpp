@@ -6086,6 +6086,10 @@ Client::WriteMemoryAndNofReplicas(
     const std::vector<Replica::Descriptor>& replicas,
     std::vector<Slice>& slices, bool require_direct) {
     if (require_direct) {
+        // The strict Put preflight accepts only direct MEMORY replicas.
+        // One scatter submit covers all replicas so their writes overlap and
+        // wait for physical completion collectively. Each replica keeps its
+        // own entry so one failed replica does not mask another.
         std::vector<uint64_t> offsets;
         offsets.reserve(slices.size());
         uint64_t offset = 0;
@@ -6093,17 +6097,24 @@ Client::WriteMemoryAndNofReplicas(
             offsets.push_back(offset);
             offset += slice.size;
         }
-        std::vector<std::pair<ReplicaType, ErrorCode>> results;
-        results.reserve(replicas.size());
+        std::vector<std::vector<Replica::Descriptor>> replicas_per_entry;
+        std::vector<std::vector<Slice>> slices_per_entry;
+        std::vector<std::vector<uint64_t>> offsets_per_entry;
+        replicas_per_entry.reserve(replicas.size());
+        slices_per_entry.reserve(replicas.size());
+        offsets_per_entry.reserve(replicas.size());
         for (const auto& replica : replicas) {
-            // The strict Put preflight accepts only direct MEMORY replicas.
-            // This existing scatter WRITE waits for physical completion even
-            // on errors; TransferFuture's ordinary logical timeout cannot.
-            auto transferred =
-                BatchTransferWriteRanges({{replica}}, {slices}, {offsets});
-            results.emplace_back(
-                ReplicaType::MEMORY,
-                transferred[0] ? ErrorCode::OK : transferred[0].error());
+            replicas_per_entry.push_back({replica});
+            slices_per_entry.push_back(slices);
+            offsets_per_entry.push_back(offsets);
+        }
+        auto transferred = BatchTransferWriteRanges(
+            replicas_per_entry, slices_per_entry, offsets_per_entry);
+        std::vector<std::pair<ReplicaType, ErrorCode>> results;
+        results.reserve(transferred.size());
+        for (const auto& result : transferred) {
+            results.emplace_back(ReplicaType::MEMORY,
+                                 result ? ErrorCode::OK : result.error());
         }
         return results;
     }
