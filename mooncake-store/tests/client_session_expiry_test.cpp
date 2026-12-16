@@ -12,7 +12,7 @@
 
 #include "client_offboarding.h"
 #include "client_session/client_session_registry_test_peer.h"
-#include "master_metric_manager.h"
+#include "metrics/registry.h"
 #include "replica.h"
 
 namespace mooncake::test {
@@ -251,9 +251,10 @@ TEST(ClientSessionExpiryTest, WorkerStopDropsRetirementsAwaitingDelivery) {
         return true;
     });
     auto queue_depth_is = [](int depth) {
-        return MasterMetricManager::instance().serialize_metrics().find(
-                   "\nmaster_client_offboarding_queue_depth " +
-                   std::to_string(depth) + "\n") != std::string::npos;
+        return store::metrics::Registry::Default()
+                   .SerializePrometheusText()
+                   .find("\nmaster_client_offboarding_queue_depth " +
+                         std::to_string(depth) + "\n") != std::string::npos;
     };
 
     Register(registry);

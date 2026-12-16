@@ -7,7 +7,7 @@
 namespace mooncake {
 namespace eviction {
 
-// Eviction counters in MasterMetricManager: the bytes each tenant's runs
+// Eviction metrics: the bytes each tenant's runs released. A pool-wide run's
 // released. A pool-wide run's success or failure is counted by its caller,
 // which may also have freed memory outside the run.
 class MetricsObserver final : public EvictionObserver {

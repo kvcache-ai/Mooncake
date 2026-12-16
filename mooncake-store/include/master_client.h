@@ -25,7 +25,6 @@
 #include "types.h"
 #include "rpc_types.h"
 #include "engram_coordinator.h"
-#include "master_metric_manager.h"
 #include "store_rpc_client_io_context.h"
 #include "task_manager.h"
 
@@ -180,8 +179,7 @@ class MasterClient {
      * Store-side hits normalized by current cached object counts, not
      * end-to-end request/token hit ratios.
      */
-    [[nodiscard]] tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
-    CalcCacheStats();
+    [[nodiscard]] tl::expected<CacheHitStatDict, ErrorCode> CalcCacheStats();
 
     /**
      * @brief Batch query IP addresses for multiple client IDs.

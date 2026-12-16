@@ -41,7 +41,7 @@
 #include "dynamic_replication_controller.h"
 #include "eviction/coordinator.h"
 #include "lease.h"
-#include "master_metric_manager.h"
+#include "metrics/master_domain_metrics.h"
 #include "mutex.h"
 #include "segment/pool.h"
 #include "segment/pool_read_access.h"
@@ -1804,8 +1804,8 @@ class MasterService {
         if (state.promotion_task()) {
             state.ClearPromotionTask();
             promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
-            MasterMetricManager::instance().dec_promotion_in_flight();
-            MasterMetricManager::instance().inc_promotion_cancelled();
+            master_promotion_in_flight.Decrement(1);
+            master_promotion_cancelled_total.Increment(1);
         }
     }
     void CancelPromotionTaskForRemovedReplicas(
@@ -2329,13 +2329,11 @@ class MasterService {
                     mem_size_ += replica.get_memory_buffer_size();
                 }
             }
-            MasterMetricManager::instance().inc_put_start_discard_cnt(
-                1, mem_size_);
+            RecordPutStartDiscard(1, static_cast<int64_t>(mem_size_));
         }
 
         ~DiscardedReplicas() {
-            MasterMetricManager::instance().inc_put_start_release_cnt(
-                1, mem_size_);
+            RecordPutStartRelease(1, static_cast<int64_t>(mem_size_));
         }
 
         uint64_t memSize() const { return mem_size_; }

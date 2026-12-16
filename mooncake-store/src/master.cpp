@@ -31,6 +31,7 @@
 
 #include "http_metadata_server.h"
 #include "master_admin_service.h"
+#include "metrics/object_metrics.h"
 #include "rpc_worker_pool.h"
 #include "rpc_service.h"
 #include "sibling_rpc_services.h"
@@ -1686,8 +1687,7 @@ int main(int argc, char* argv[]) {
     try {
         master_config.metrics = mooncake::ResolveMetricsBootstrapConfig(
             loaded_default_config, GetMetricsBootstrapCommandLineOverrides());
-        mooncake::MasterMetricManager::instance().configure_key_groups(
-            FLAGS_metrics_key_groups);
+        mooncake::ConfigureKeyGroups(FLAGS_metrics_key_groups);
     } catch (const std::exception& error) {
         LOG(ERROR) << "Invalid metrics bootstrap configuration: "
                    << error.what();

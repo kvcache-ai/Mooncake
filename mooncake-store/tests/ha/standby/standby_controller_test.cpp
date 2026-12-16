@@ -1,5 +1,5 @@
 #include "ha/standby_controller.h"
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
 #include "standby_state_machine.h"
 
 #include <gtest/gtest.h>
@@ -578,11 +578,11 @@ TEST(StandbyControllerTest,
     const auto stopped_val = static_cast<int64_t>(StandbyState::STOPPED);
     const auto state_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (HAMetricManager::instance().get_standby_state() != stopped_val &&
+    while (ha_standby_state.Value() != stopped_val &&
            std::chrono::steady_clock::now() < state_deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    ASSERT_EQ(stopped_val, HAMetricManager::instance().get_standby_state());
+    ASSERT_EQ(stopped_val, ha_standby_state.Value());
     publish_gate.Release();
 
     ASSERT_EQ(std::future_status::ready,
@@ -622,11 +622,11 @@ TEST(StandbyControllerTest, BatchSnapshotStopAndDestroyDuringInFlightAttempt) {
         const auto stopped_val = static_cast<int64_t>(StandbyState::STOPPED);
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (HAMetricManager::instance().get_standby_state() != stopped_val &&
+        while (ha_standby_state.Value() != stopped_val &&
                std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        ASSERT_EQ(stopped_val, HAMetricManager::instance().get_standby_state());
+        ASSERT_EQ(stopped_val, ha_standby_state.Value());
         upload_gate.Release();
 
         ASSERT_EQ(std::future_status::ready,
@@ -660,11 +660,11 @@ TEST(StandbyControllerTest, BatchSnapshotStopAndDestroyDuringInFlightAttempt) {
     const auto stopped_val = static_cast<int64_t>(StandbyState::STOPPED);
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (HAMetricManager::instance().get_standby_state() != stopped_val &&
+    while (ha_standby_state.Value() != stopped_val &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    ASSERT_EQ(stopped_val, HAMetricManager::instance().get_standby_state());
+    ASSERT_EQ(stopped_val, ha_standby_state.Value());
     publish_gate.Release();
 
     ASSERT_EQ(std::future_status::ready,
@@ -743,11 +743,11 @@ TEST(StandbyControllerTest,
     const auto failed_val = static_cast<int64_t>(StandbyState::FAILED);
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (HAMetricManager::instance().get_standby_state() != failed_val &&
+    while (ha_standby_state.Value() != failed_val &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    ASSERT_EQ(failed_val, HAMetricManager::instance().get_standby_state());
+    ASSERT_EQ(failed_val, ha_standby_state.Value());
     controller->StopStandby();
 
     // 2. Restarting and cancelling inside HotStandbyService::Start() must roll

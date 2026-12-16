@@ -42,6 +42,7 @@
 #include "ha/oplog/oplog_batch_types.h"
 #include "ha/oplog/ordered_oplog_writer.h"
 #include "hot_standby_service.h"
+#include "metrics/storage_metrics.h"
 #include "rpc_worker_pool.h"
 #include "types.h"
 
@@ -1203,9 +1204,8 @@ class MasterServiceHATest : public ::testing::Test {
     // Allocated gauges are an observability projection, so refresh them from
     // the service snapshot before reading them in assertions.
     static int64_t ProjectedAllocatedMem(MasterService& service) {
-        auto& metrics = MasterMetricManager::instance();
-        metrics.project_storage_usage(service.GetStorageUsageSnapshot());
-        return metrics.get_allocated_mem_size();
+        ProjectStorageUsage(service.GetStorageUsageSnapshot());
+        return master_allocated_bytes.Value();
     }
 
     static void EraseObjectForTesting(MasterService& service,
@@ -2413,12 +2413,11 @@ TEST_F(MasterServiceHATest,
         service, std::make_shared<FakeBatchHaKvBackend>());
     ASSERT_NE(writer, nullptr);
 
-    auto& metrics = MasterMetricManager::instance();
-    const auto baseline_capacity = metrics.get_total_mem_capacity();
+    const auto baseline_capacity = master_total_capacity_bytes.Value();
     auto segment = MakeSegment("offboarding_reserved_segment_name");
     const UUID client_id = generate_uuid();
     ASSERT_TRUE(service.MountSegment(segment, client_id).has_value());
-    ASSERT_EQ(metrics.get_total_mem_capacity(),
+    ASSERT_EQ(master_total_capacity_bytes.Value(),
               baseline_capacity + static_cast<int64_t>(segment.size));
 
     const auto liveness = ClientRecordForTesting(service, client_id);
@@ -2439,7 +2438,7 @@ TEST_F(MasterServiceHATest,
     writer->RejectNextSegmentUnmount();
     ASSERT_FALSE(ProcessClientOffboardingForTesting(service, job));
     EXPECT_FALSE(service.QuerySegmentStatusById(segment.id).has_value());
-    EXPECT_EQ(metrics.get_total_mem_capacity(), baseline_capacity);
+    EXPECT_EQ(master_total_capacity_bytes.Value(), baseline_capacity);
 
     auto replacement = MakeSegment(segment.name, /*base=*/0x400000000);
     const UUID replacement_client = generate_uuid();
@@ -2448,7 +2447,7 @@ TEST_F(MasterServiceHATest,
     EXPECT_EQ(blocked_mount.error(), ErrorCode::INVALID_PARAMS);
 
     ASSERT_TRUE(ProcessClientOffboardingForTesting(service, job));
-    EXPECT_EQ(metrics.get_total_mem_capacity(), baseline_capacity);
+    EXPECT_EQ(master_total_capacity_bytes.Value(), baseline_capacity);
     ASSERT_TRUE(
         service.MountSegment(replacement, replacement_client).has_value());
 }

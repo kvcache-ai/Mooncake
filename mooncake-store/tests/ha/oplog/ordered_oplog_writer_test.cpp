@@ -24,7 +24,7 @@
 
 #include <unistd.h>
 
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
 
 namespace mooncake::test {
 namespace {
@@ -813,16 +813,16 @@ TEST(OrderedOpLogWriterMetricsTest, RuntimeSnapshotTracksAdmission) {
             return ErrorCode::OK;
         });
     writer.ActivateRuntimeMetrics();
-    auto snapshot = HAMetricManager::instance().get_writer_runtime();
+    auto snapshot = GetWriterRuntime();
     EXPECT_TRUE(snapshot.accepting);
     EXPECT_EQ(snapshot.waiting_slots, 0);
 
     auto reservation = writer.Reserve();
     ASSERT_TRUE(reservation.has_value());
-    snapshot = HAMetricManager::instance().get_writer_runtime();
+    snapshot = GetWriterRuntime();
     EXPECT_EQ(snapshot.waiting_slots, 1);
     writer.Abort(std::move(*reservation));
-    snapshot = HAMetricManager::instance().get_writer_runtime();
+    snapshot = GetWriterRuntime();
     EXPECT_EQ(snapshot.waiting_slots, 0);
 }
 
@@ -836,24 +836,23 @@ TEST(OrderedOpLogWriterMetricsTest,
             .initial_durable_prefix = {.batch_id = 1, .last_seq = 10}},
         write);
     old->ActivateRuntimeMetrics();
-    auto& metrics = HAMetricManager::instance();
     {
         OrderedOpLogWriter rejected({}, write);
-        EXPECT_EQ(metrics.get_writer_runtime().durable_sequence, 10);
+        EXPECT_EQ(GetWriterRuntime().durable_sequence, 10);
     }
-    EXPECT_TRUE(metrics.get_writer_runtime().accepting);
+    EXPECT_TRUE(GetWriterRuntime().accepting);
     OrderedOpLogWriter replacement(
         OrderedOpLogWriterConfig{
             .initial_durable_prefix = {.batch_id = 2, .last_seq = 20}},
         write);
-    EXPECT_EQ(metrics.get_writer_runtime().durable_sequence, 10);
+    EXPECT_EQ(GetWriterRuntime().durable_sequence, 10);
     replacement.ActivateRuntimeMetrics();
     old->Stop();
     old.reset();
-    EXPECT_TRUE(metrics.get_writer_runtime().accepting);
-    EXPECT_EQ(metrics.get_writer_runtime().durable_sequence, 20);
+    EXPECT_TRUE(GetWriterRuntime().accepting);
+    EXPECT_EQ(GetWriterRuntime().durable_sequence, 20);
     replacement.Stop();
-    EXPECT_FALSE(metrics.get_writer_runtime().accepting);
+    EXPECT_FALSE(GetWriterRuntime().accepting);
 }
 
 TEST(OrderedOpLogWriterAdmissionTest, AbortLeavesNoSequenceGap) {
@@ -913,12 +912,9 @@ TEST(OrderedOpLogWriterAdmissionTest, CommitAssignsContiguousSequences) {
 TEST(OrderedOpLogWriterMetricTest, RecordsDurabilityQueuesAndRetry) {
     FakeBatchWriter storage;
     storage.FailNextWrites(1, ErrorCode::PERSISTENT_FAIL);
-    auto& metrics = HAMetricManager::instance();
-    const auto batches_before =
-        metrics.get_batch_record_durable_batches_total();
-    const auto entries_before =
-        metrics.get_batch_record_durable_entries_total();
-    const auto retries_before = metrics.get_batch_record_retries_total();
+    const auto batches_before = ha_batch_record_durable_batches_total.Value();
+    const auto entries_before = ha_batch_record_durable_entries_total.Value();
+    const auto retries_before = ha_batch_record_retry_total.Value();
 
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
@@ -939,14 +935,14 @@ TEST(OrderedOpLogWriterMetricTest, RecordsDurabilityQueuesAndRetry) {
     writer.Stop();
 
     EXPECT_EQ(batches_before + 1,
-              metrics.get_batch_record_durable_batches_total());
+              ha_batch_record_durable_batches_total.Value());
     EXPECT_EQ(entries_before + 1,
-              metrics.get_batch_record_durable_entries_total());
-    EXPECT_EQ(retries_before + 1, metrics.get_batch_record_retries_total());
-    EXPECT_EQ(1, metrics.get_batch_record_last_batch_id());
-    EXPECT_EQ(1, metrics.get_batch_record_durable_sequence());
-    EXPECT_EQ(0, metrics.get_batch_record_committed_queue_depth());
-    EXPECT_EQ(0, metrics.get_batch_record_callback_queue_depth());
+              ha_batch_record_durable_entries_total.Value());
+    EXPECT_EQ(retries_before + 1, ha_batch_record_retry_total.Value());
+    EXPECT_EQ(1, ha_batch_record_last_batch_id.Value());
+    EXPECT_EQ(1, ha_batch_record_durable_sequence.Value());
+    EXPECT_EQ(0, ha_batch_record_committed_queue_depth.Value());
+    EXPECT_EQ(0, ha_batch_record_callback_queue_depth.Value());
 }
 #endif
 
@@ -1572,8 +1568,7 @@ TEST(OrderedOpLogWriterFailureTest, RetryTimeoutStopsFurtherAttempts) {
     EXPECT_EQ(OrderedOpLogWriterTerminalReason::kRetryTimeout, state->reason);
     EXPECT_NE(0u, state->occurred_at_ms);
     EXPECT_EQ(ErrorCode::PERSISTENT_FAIL, writer.LastError());
-    EXPECT_EQ(0u,
-              HAMetricManager::instance().get_writer_runtime().retry_delay_ms);
+    EXPECT_EQ(0u, GetWriterRuntime().retry_delay_ms);
     for (int i = 0; i < 100 && terminal_callbacks.load() != 1; ++i) {
         std::this_thread::sleep_for(10ms);
     }
@@ -1742,8 +1737,7 @@ TEST(OrderedOpLogWriterFailureTest, StopInterruptsRetryBackoff) {
     writer.Stop();
     EXPECT_LT(FakeBatchWriter::Clock::now() - started_at, 250ms);
     EXPECT_FALSE(writer.GetTerminalState().has_value());
-    EXPECT_EQ(0u,
-              HAMetricManager::instance().get_writer_runtime().retry_delay_ms);
+    EXPECT_EQ(0u, GetWriterRuntime().retry_delay_ms);
 }
 
 TEST_F(OrderedOpLogWriterAwaitTest,
@@ -1772,8 +1766,7 @@ TEST_F(OrderedOpLogWriterAwaitTest,
     ExpectResult(waiter, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     ExpectResult(timed, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     EXPECT_FALSE(writer_->GetTerminalState().has_value());
-    EXPECT_EQ(0u,
-              HAMetricManager::instance().get_writer_runtime().retry_delay_ms);
+    EXPECT_EQ(0u, GetWriterRuntime().retry_delay_ms);
 
     writer_->RequestStop();
     writer_->Stop();

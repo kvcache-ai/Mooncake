@@ -11,12 +11,28 @@
 
 #include "config/redis_connection_config.h"
 #include "ha/ha_types.h"
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
 
 #ifdef STORE_USE_REDIS
 #include <arpa/inet.h>
 #include <hiredis/hiredis.h>
 #endif
+
+namespace mooncake {
+
+MC_DEFINE_HISTOGRAM(
+    ha_redis_replica_acks, "ha_redis_replica_acks",
+    "Replica acknowledgements reported by WAIT",
+    store::metrics::Histogram::BucketLayout::Explicit({0, 1, 2, 3, 5, 10}));
+MC_DEFINE_HISTOGRAM(ha_redis_local_aof_acks, "ha_redis_local_aof_acks",
+                    "Local fsync acknowledgements reported by WAITAOF",
+                    store::metrics::Histogram::BucketLayout::Explicit({0, 1}));
+MC_DEFINE_HISTOGRAM(
+    ha_redis_replica_aof_acks, "ha_redis_replica_aof_acks",
+    "Replica fsync acknowledgements reported by WAITAOF",
+    store::metrics::Histogram::BucketLayout::Explicit({0, 1, 2, 3, 5, 10}));
+
+}  // namespace mooncake
 
 namespace mooncake::ha::common::redis {
 namespace {
@@ -1200,7 +1216,7 @@ tl::expected<size_t, ErrorCode> RedisClusterClient::Wait(
         lease.routing_error = RoutingError::InvalidDurabilityResponse;
         return tl::make_unexpected(kError);
     }
-    HAMetricManager::instance().observe_redis_replica_acks(reply->integer);
+    ::mooncake::ha_redis_replica_acks.Observe(reply->integer);
     if (!ValidateAcknowledgement(lease)) {
         topology_valid_ = false;
         return tl::make_unexpected(kError);
@@ -1250,8 +1266,10 @@ tl::expected<std::pair<size_t, size_t>, ErrorCode> RedisClusterClient::WaitAof(
         }
         return tl::make_unexpected(kError);
     }
-    HAMetricManager::instance().observe_redis_aof_acks(counts->first,
-                                                       counts->second);
+    ::mooncake::ha_redis_local_aof_acks.Observe(
+        static_cast<int64_t>(counts->first));
+    ::mooncake::ha_redis_replica_aof_acks.Observe(
+        static_cast<int64_t>(counts->second));
     if (!ValidateAcknowledgement(lease)) {
         topology_valid_ = false;
         return tl::make_unexpected(kError);

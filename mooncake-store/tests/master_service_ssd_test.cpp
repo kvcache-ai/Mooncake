@@ -16,7 +16,9 @@
 #include <thread>
 #include <vector>
 
-#include "master_metric_manager.h"
+#include "metrics/master_domain_metrics.h"
+#include "metrics/master_metrics_summary.h"
+#include "metrics/storage_metrics.h"
 #include "object_test_helpers.h"
 #include "types.h"
 #include "weight_management.h"
@@ -159,9 +161,7 @@ TEST_F(MasterServiceSSDTest,
 
 TEST_F(MasterServiceSSDTest, PutRevokeProcessingDiskKeepsSsdTotal) {
     auto service_ = CreateMasterServiceWithSSDFeat("/mnt/ssd");
-    auto& metrics = MasterMetricManager::instance();
-    using CacheHitStat = MasterMetricManager::CacheHitStat;
-    const auto base_stats = metrics.calculate_cache_stats();
+    const auto base_stats = CalculateCacheStats();
     const double base_memory_total = base_stats.at(CacheHitStat::MEMORY_TOTAL);
     const double base_ssd_total = base_stats.at(CacheHitStat::SSD_TOTAL);
 
@@ -187,7 +187,7 @@ TEST_F(MasterServiceSSDTest, PutRevokeProcessingDiskKeepsSsdTotal) {
             ->PutEnd(client_id, key, TenantId::Default(), ReplicaType::MEMORY)
             .has_value());
 
-    auto stats = metrics.calculate_cache_stats();
+    auto stats = CalculateCacheStats();
     EXPECT_EQ(stats[CacheHitStat::MEMORY_TOTAL], base_memory_total + 1);
     EXPECT_EQ(stats[CacheHitStat::SSD_TOTAL], base_ssd_total);
 
@@ -196,21 +196,21 @@ TEST_F(MasterServiceSSDTest, PutRevokeProcessingDiskKeepsSsdTotal) {
             ->PutRevoke(client_id, key, TenantId::Default(), ReplicaType::DISK)
             .has_value());
 
-    stats = metrics.calculate_cache_stats();
+    stats = CalculateCacheStats();
     EXPECT_EQ(stats[CacheHitStat::MEMORY_TOTAL], base_memory_total + 1);
     EXPECT_EQ(stats[CacheHitStat::SSD_TOTAL], base_ssd_total);
 
     ASSERT_TRUE(
         service_->Remove(key, TenantId::Default(), /*force=*/true).has_value());
-    stats = metrics.calculate_cache_stats();
+    stats = CalculateCacheStats();
     EXPECT_EQ(stats[CacheHitStat::MEMORY_TOTAL], base_memory_total);
     EXPECT_EQ(stats[CacheHitStat::SSD_TOTAL], base_ssd_total);
 }
 
 TEST_F(MasterServiceSSDTest, PutStartExpires) {
     // Reset storage space metrics.
-    MasterMetricManager::instance().reset_allocated_mem_size();
-    MasterMetricManager::instance().reset_total_mem_capacity();
+    master_allocated_bytes.Set(0);
+    master_total_capacity_bytes.Set(0);
 
     MasterServiceConfig master_config;
     master_config.root_fs_dir = "/mnt/ssd";
@@ -324,9 +324,7 @@ TEST_F(MasterServiceSSDTest, PutStartExpires) {
 
 TEST_F(MasterServiceSSDTest, RemoveDecrementsCacheTotalMetrics) {
     auto service_ = CreateMasterServiceWithSSDFeat("/mnt/ssd");
-    auto& metrics = MasterMetricManager::instance();
-    using CacheHitStat = MasterMetricManager::CacheHitStat;
-    const auto base_stats = metrics.calculate_cache_stats();
+    const auto base_stats = CalculateCacheStats();
     const double base_memory_total = base_stats.at(CacheHitStat::MEMORY_TOTAL);
     const double base_ssd_total = base_stats.at(CacheHitStat::SSD_TOTAL);
 
@@ -355,14 +353,14 @@ TEST_F(MasterServiceSSDTest, RemoveDecrementsCacheTotalMetrics) {
         service_->PutEnd(client_id, key, TenantId::Default(), ReplicaType::DISK)
             .has_value());
 
-    auto stats = metrics.calculate_cache_stats();
+    auto stats = CalculateCacheStats();
     EXPECT_EQ(stats[CacheHitStat::MEMORY_TOTAL], base_memory_total + 1);
     EXPECT_EQ(stats[CacheHitStat::SSD_TOTAL], base_ssd_total + 1);
 
     ASSERT_TRUE(
         service_->Remove(key, TenantId::Default(), /*force=*/true).has_value());
 
-    stats = metrics.calculate_cache_stats();
+    stats = CalculateCacheStats();
     EXPECT_EQ(stats[CacheHitStat::MEMORY_TOTAL], base_memory_total);
     EXPECT_EQ(stats[CacheHitStat::SSD_TOTAL], base_ssd_total);
 }
@@ -372,32 +370,31 @@ TEST_F(MasterServiceSSDTest, RemoveDecrementsCacheTotalMetrics) {
 // accessor.Erase() does not run). Without SyncCacheTotalAccounting in the
 // LOCAL_DISK eviction branch, the gauge would stay over-counted.
 TEST_F(MasterServiceSSDTest, EvictDiskReplicaDecrementsFileCacheNums) {
-    auto& metrics = MasterMetricManager::instance();
     auto service = CreateSsdAwareOffloadService();
     UUID client_id = generate_uuid();
     const std::string segment = "ssd_evict_cache_total_segment";
     MountMemoryAndLocalDisk(*service, client_id, segment, 0xc00000000);
 
-    const int64_t baseline = metrics.get_file_cache_nums();
-    const int64_t baseline_mem = metrics.get_mem_cache_nums();
+    const int64_t baseline = file_cache_nums.Value();
+    const int64_t baseline_mem = mem_cache_nums.Value();
 
     PutAndOffload(*service, client_id, "ssd_evict_cache_total_key", 128,
                   segment);
 
-    // After offload: file_cache_nums_ increments by 1 (LOCAL_DISK replica),
-    // mem_cache_nums_ also increments by 1 (MEMORY replica from PutEnd).
-    EXPECT_EQ(metrics.get_file_cache_nums(), baseline + 1);
-    EXPECT_EQ(metrics.get_mem_cache_nums(), baseline_mem + 1);
+    // After offload: file_cache_nums increments by 1 (LOCAL_DISK replica),
+    // mem_cache_nums also increments by 1 (MEMORY replica from PutEnd).
+    EXPECT_EQ(file_cache_nums.Value(), baseline + 1);
+    EXPECT_EQ(mem_cache_nums.Value(), baseline_mem + 1);
 
     auto evict_result =
         service->EvictDiskReplica(client_id, "ssd_evict_cache_total_key",
                                   TenantId::Default(), ReplicaType::LOCAL_DISK);
     ASSERT_TRUE(evict_result.has_value());
 
-    // After evicting LOCAL_DISK: file_cache_nums_ returns to baseline,
-    // mem_cache_nums_ unchanged (MEMORY replica still present).
-    EXPECT_EQ(metrics.get_file_cache_nums(), baseline);
-    EXPECT_EQ(metrics.get_mem_cache_nums(), baseline_mem + 1);
+    // After evicting LOCAL_DISK: file_cache_nums returns to baseline,
+    // mem_cache_nums unchanged (MEMORY replica still present).
+    EXPECT_EQ(file_cache_nums.Value(), baseline);
+    EXPECT_EQ(mem_cache_nums.Value(), baseline_mem + 1);
 }
 
 TEST_F(MasterServiceSSDTest, LocalDiskLeaseVetoesOnlyItsPhysicalBucket) {
@@ -408,7 +405,7 @@ TEST_F(MasterServiceSSDTest, LocalDiskLeaseVetoesOnlyItsPhysicalBucket) {
     const UUID owner = generate_uuid();
     const auto tenant = TenantId::Default();
     MountMemoryAndLocalDisk(service, owner, "bucket-node", 0x1800000000);
-    const auto baseline = MasterMetricManager::instance().get_file_cache_nums();
+    const auto baseline = file_cache_nums.Value();
     for (const auto* key : {"cold", "hot", "other"}) {
         // A rescan registers a disk-only object without a read lease.
         StorageObjectMetadata metadata;
@@ -433,8 +430,7 @@ TEST_F(MasterServiceSSDTest, LocalDiskLeaseVetoesOnlyItsPhysicalBucket) {
     EXPECT_TRUE(MasterServiceTestPeer::ReadObject(service, {tenant, "cold"}));
     EXPECT_TRUE(MasterServiceTestPeer::ReadObject(service, {tenant, "hot"}));
     EXPECT_FALSE(MasterServiceTestPeer::ReadObject(service, {tenant, "other"}));
-    EXPECT_EQ(MasterMetricManager::instance().get_file_cache_nums(),
-              baseline + 2);
+    EXPECT_EQ(file_cache_nums.Value(), baseline + 2);
 
     // The bucket is reclaimable again after expiry, without sleeping.
     {
@@ -446,7 +442,7 @@ TEST_F(MasterServiceSSDTest, LocalDiskLeaseVetoesOnlyItsPhysicalBucket) {
     results = service.BatchEvictLocalDiskBuckets(owner, {"cold", "hot"}, {2});
     ASSERT_EQ(results.size(), 1u);
     ASSERT_TRUE(results[0]);
-    EXPECT_EQ(MasterMetricManager::instance().get_file_cache_nums(), baseline);
+    EXPECT_EQ(file_cache_nums.Value(), baseline);
 }
 
 TEST_F(MasterServiceSSDTest, LocalDiskBucketChecksBoundsOwnerAndFallback) {
@@ -455,7 +451,7 @@ TEST_F(MasterServiceSSDTest, LocalDiskBucketChecksBoundsOwnerAndFallback) {
     const auto tenant = TenantId::Default();
     MountMemoryAndLocalDisk(*service, owner, "bucket-node", 0x1800000000);
     PutAndOffload(*service, owner, "both", 128, "bucket-node");
-    const auto baseline = MasterMetricManager::instance().get_file_cache_nums();
+    const auto baseline = file_cache_nums.Value();
     const auto evict = [&](const UUID& client,
                            const std::vector<std::string>& keys,
                            const std::vector<uint32_t>& ends) {
@@ -476,7 +472,7 @@ TEST_F(MasterServiceSSDTest, LocalDiskBucketChecksBoundsOwnerAndFallback) {
     ASSERT_FALSE(results[0]);
     EXPECT_EQ(results[0].error(), ErrorCode::INVALID_PARAMS);
     EXPECT_TRUE(evict(generate_uuid(), {"both"}, {1}).at(0));
-    EXPECT_EQ(MasterMetricManager::instance().get_file_cache_nums(), baseline);
+    EXPECT_EQ(file_cache_nums.Value(), baseline);
 
     // A live lease can lose the SSD copy if another replica is readable.
     {
@@ -487,8 +483,7 @@ TEST_F(MasterServiceSSDTest, LocalDiskBucketChecksBoundsOwnerAndFallback) {
     }
     const auto alias = TenantId("alias").MakeScopedKey("both");
     ASSERT_TRUE(evict(owner, {alias, "both", alias}, {3}).at(0));
-    EXPECT_EQ(MasterMetricManager::instance().get_file_cache_nums(),
-              baseline - 1);
+    EXPECT_EQ(file_cache_nums.Value(), baseline - 1);
     auto replicas = service->GetReplicaList("both", tenant);
     ASSERT_TRUE(replicas);
     ASSERT_EQ(replicas->replicas.size(), 1u);

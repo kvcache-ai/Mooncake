@@ -25,7 +25,9 @@
 #include "ha/ha_types.h"
 #include "master_admin_service.h"
 #include "master_config.h"
-#include "master_metric_manager.h"
+#include "metrics/master_metrics_summary.h"
+#include "metrics/object_metrics.h"
+#include "metrics/registry.h"
 #include "rpc_service.h"
 #include "tenant/quota_policy_store.h"
 #include "types.h"
@@ -1056,31 +1058,26 @@ TEST_F(MasterAdminServerWithServiceTest,
         std::string("{\"keys\":[\"") + kDefaultKey + "\"],\"ttl_ms\":60000}";
     const auto unpin = std::string("{\"keys\":[\"") + kDefaultKey + "\"]}";
     ASSERT_EQ(HttpPostJson("/api/v1/soft_unpin", unpin).http_status, 200);
-    const auto baseline =
-        MasterMetricManager::instance().get_soft_pin_key_count();
+    const auto baseline = master_soft_pin_key_count.Value();
     const std::vector<std::string> suffixes = {
         " trailing-garbage", " {}", "\n[]", std::string(1, '\0'), "\v"};
     for (const auto& suffix : suffixes) {
         EXPECT_EQ(HttpPostJson("/api/v1/soft_pin", pin + suffix).http_status,
                   400);
-        EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-                  baseline);
+        EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
     }
     ASSERT_EQ(HttpPostJson("/api/v1/soft_pin", pin + " \t\r\n").http_status,
               200);
-    ASSERT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline + 1);
+    ASSERT_EQ(master_soft_pin_key_count.Value(), baseline + 1);
     for (const auto& suffix : suffixes) {
         EXPECT_EQ(
             HttpPostJson("/api/v1/soft_unpin", unpin + suffix).http_status,
             400);
-        EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-                  baseline + 1);
+        EXPECT_EQ(master_soft_pin_key_count.Value(), baseline + 1);
     }
     ASSERT_EQ(HttpPostJson("/api/v1/soft_unpin", unpin + " \t\r\n").http_status,
               200);
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
 }
 
 TEST_F(MasterAdminServerWithServiceTest, BatchRemoveHttpReturnsPerKeyResults) {
@@ -1165,8 +1162,9 @@ TEST_F(MasterAdminServerWithServiceTest, QueryKeyReturnsDataForExistingKey) {
 
 TEST_F(MasterAdminServerWithServiceTest, QueryKeyDoesNotIncrementReadMetrics) {
     auto read_counter = [](const std::string& name) -> int64_t {
+        EnsureMasterMetricsRegistered();
         std::istringstream metrics(
-            MasterMetricManager::instance().serialize_metrics());
+            store::metrics::Registry::Default().SerializePrometheusText());
         std::string line;
         while (std::getline(metrics, line)) {
             if (line.starts_with(name + " ")) {

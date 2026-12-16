@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-#include "master_metric_manager.h"
+#include "metrics/storage_metrics.h"
 #include "segment/pool.h"
 
 namespace mooncake {
@@ -198,11 +198,11 @@ ErrorCode SegmentPool::WriteAccess::PublishNewRegion(
         segment_pool_.capacity_accounted_region_ids_.insert(mounted.segment.id)
             .second) {
         if (mounted.kind == RegionKind::NOF) {
-            MasterMetricManager::instance().inc_total_nof_capacity(
-                mounted.segment.name, mounted.segment.size);
+            IncTotalNofCapacity(mounted.segment.name,
+                                static_cast<int64_t>(mounted.segment.size));
         } else {
-            MasterMetricManager::instance().inc_total_mem_capacity(
-                mounted.segment.name, mounted.segment.size);
+            IncTotalMemCapacity(mounted.segment.name,
+                                static_cast<int64_t>(mounted.segment.size));
         }
     }
     return ErrorCode::OK;

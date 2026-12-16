@@ -21,6 +21,9 @@
 
 #include <unistd.h>
 
+#include "metrics/master_domain_metrics.h"
+#include "metrics/master_metrics_summary.h"
+#include "metrics/storage_metrics.h"
 #include "tenant/quota_policy_store.h"
 #include "types.h"
 
@@ -374,9 +377,8 @@ TEST_F(PromotionOnHitTest, BatchGetReplicaListPromotesLocalDiskOnlyObject) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, ctx.client_id, batch_key, 1024,
                                        ctx.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t admitted_pre = mm.get_promotion_admitted();
-    const int64_t in_flight_pre = mm.get_promotion_in_flight();
+    const int64_t admitted_pre = master_promotion_admitted_total.Value();
+    const int64_t in_flight_pre = master_promotion_in_flight.Value();
 
     auto single_result =
         service->GetReplicaList(single_key, TenantId::Default());
@@ -391,8 +393,8 @@ TEST_F(PromotionOnHitTest, BatchGetReplicaListPromotesLocalDiskOnlyObject) {
     ASSERT_EQ(batch_result[0]->replicas.size(), 1u);
     EXPECT_TRUE(batch_result[0]->replicas[0].is_local_disk_replica());
 
-    EXPECT_EQ(mm.get_promotion_admitted() - admitted_pre, 2);
-    EXPECT_EQ(mm.get_promotion_in_flight() - in_flight_pre, 2);
+    EXPECT_EQ(master_promotion_admitted_total.Value() - admitted_pre, 2);
+    EXPECT_EQ(master_promotion_in_flight.Value() - in_flight_pre, 2);
 
     auto pending = service->PromotionObjectHeartbeat(ctx.client_id);
     ASSERT_TRUE(pending.has_value());
@@ -425,9 +427,8 @@ TEST_F(PromotionOnHitTest,
     ASSERT_TRUE(InjectLocalDiskReplica(*service, ctx.client_id, key, 1024,
                                        ctx.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t admitted_pre = mm.get_promotion_admitted();
-    const int64_t in_flight_pre = mm.get_promotion_in_flight();
+    const int64_t admitted_pre = master_promotion_admitted_total.Value();
+    const int64_t in_flight_pre = master_promotion_in_flight.Value();
 
     auto result = service->BatchGetReplicaListForAdmin(
         std::vector<std::string>{key}, TenantId::Default());
@@ -437,8 +438,8 @@ TEST_F(PromotionOnHitTest,
     EXPECT_TRUE(result[0]->replicas[0].is_local_disk_replica());
 
     // No promotion admitted or enqueued by the read-only admin path.
-    EXPECT_EQ(mm.get_promotion_admitted() - admitted_pre, 0);
-    EXPECT_EQ(mm.get_promotion_in_flight() - in_flight_pre, 0);
+    EXPECT_EQ(master_promotion_admitted_total.Value() - admitted_pre, 0);
+    EXPECT_EQ(master_promotion_in_flight.Value() - in_flight_pre, 0);
     auto pending = service->PromotionObjectHeartbeat(ctx.client_id);
     ASSERT_TRUE(pending.has_value());
     EXPECT_EQ(pending->size(), 0u);
@@ -464,9 +465,8 @@ TEST_F(PromotionOnHitTest,
     const std::string key = "k_admin_no_metric";
     PutObject(*service, ctx.client_id, key, 1024);
 
-    using CacheHitStat = MasterMetricManager::CacheHitStat;
     auto mem_hits = []() {
-        auto stats = MasterMetricManager::instance().calculate_cache_stats();
+        auto stats = CalculateCacheStats();
         return stats[CacheHitStat::MEMORY_HITS];
     };
 
@@ -652,8 +652,7 @@ TEST_F(PromotionOnHitTest, StalePromotionReplicaCleanupErasesTask) {
     MarkReplicaCompleteForTesting(service.get(), TenantId::Default(), "k_cold",
                                   alloc->memory_descriptor.id);
 
-    auto& metrics = MasterMetricManager::instance();
-    const int64_t cancelled_before = metrics.get_promotion_cancelled();
+    const int64_t cancelled_before = master_promotion_cancelled_total.Value();
     ASSERT_EQ(GetPromotionInFlightForTesting(service.get()), 1u);
 
     ASSERT_TRUE(
@@ -671,7 +670,7 @@ TEST_F(PromotionOnHitTest, StalePromotionReplicaCleanupErasesTask) {
     ASSERT_FALSE(HasPromotionTaskForTesting(service.get(), TenantId::Default(),
                                             "k_cold"));
     EXPECT_EQ(GetPromotionInFlightForTesting(service.get()), 0u);
-    EXPECT_EQ(metrics.get_promotion_cancelled() - cancelled_before, 1);
+    EXPECT_EQ(master_promotion_cancelled_total.Value() - cancelled_before, 1);
     auto pending = service->PromotionObjectHeartbeat(holder_id);
     ASSERT_TRUE(pending.has_value());
     EXPECT_TRUE(pending->empty());
@@ -778,8 +777,7 @@ TEST_F(PromotionOnHitTest, StalePromotionReaper) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, ctx.client_id, "k_cold", 1024,
                                        ctx.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t expired_pre = mm.get_promotion_expired();
+    const int64_t expired_pre = master_promotion_expired_total.Value();
 
     // Trigger #1: enqueue, then drain the per-segment queue. Drain leaves
     // the key's PromotionTask intact (the heartbeat is best-effort GC,
@@ -822,7 +820,7 @@ TEST_F(PromotionOnHitTest, StalePromotionReaper) {
             << "After reap, a fresh read must re-enqueue the same key";
     }
 
-    EXPECT_EQ(mm.get_promotion_expired() - expired_pre, 1)
+    EXPECT_EQ(master_promotion_expired_total.Value() - expired_pre, 1)
         << "Reaper expiry must bump promotion_expired";
 
     service->RemoveAll();
@@ -850,8 +848,7 @@ TEST_F(PromotionOnHitTest, RemoveDuringPromotion) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, ctx.client_id, "k_cold", 1024,
                                        ctx.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t cancelled_pre = mm.get_promotion_cancelled();
+    const int64_t cancelled_pre = master_promotion_cancelled_total.Value();
 
     // Queue a promotion task.
     {
@@ -866,7 +863,7 @@ TEST_F(PromotionOnHitTest, RemoveDuringPromotion) {
     ASSERT_TRUE(rm.has_value())
         << "Remove on a LOCAL_DISK-only key with a queued promotion should "
         << "succeed (all replicas COMPLETE); error=" << rm.error();
-    EXPECT_EQ(mm.get_promotion_cancelled() - cancelled_pre, 1)
+    EXPECT_EQ(master_promotion_cancelled_total.Value() - cancelled_pre, 1)
         << "Remove of a key with an in-flight promotion task must bump "
         << "promotion_cancelled";
 
@@ -1020,8 +1017,7 @@ TEST_F(PromotionOnHitTest, QueueLimitRejectsBeyondCap) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, seg.client_id, k2, 1024,
                                        seg.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t cap_rej_pre = mm.get_promotion_rejected_cap();
+    const int64_t cap_rej_pre = master_promotion_rejected_cap_total.Value();
 
     // First read on k1 enqueues a task.
     auto r1 = service->GetReplicaList(k1, TenantId::Default());
@@ -1044,7 +1040,7 @@ TEST_F(PromotionOnHitTest, QueueLimitRejectsBeyondCap) {
         << "k1 was read first and should be the surviving task";
     EXPECT_EQ(CountPromotionTask(*heartbeat, k2), 0u)
         << "k2 was rejected by the cap gate; should not appear";
-    EXPECT_EQ(mm.get_promotion_rejected_cap() - cap_rej_pre, 1)
+    EXPECT_EQ(master_promotion_rejected_cap_total.Value() - cap_rej_pre, 1)
         << "k2's rejection must increment promotion_rejected_cap";
 
     service->RemoveAll();
@@ -1670,9 +1666,9 @@ TEST_F(PromotionOnHitTest, NotifyFailureReleasesStateImmediately) {
     ASSERT_TRUE(seg_baseline.has_value());
     const size_t used_baseline = seg_baseline->first;
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t failed_pre = mm.get_promotion_failed();
-    const int64_t recorded_pre = mm.get_promotion_candidate_recorded();
+    const int64_t failed_pre = master_promotion_failed_total.Value();
+    const int64_t recorded_pre =
+        master_promotion_candidate_recorded_total.Value();
 
     // Admit + stage k_a. promotion_in_flight_ goes 0 -> 1.
     {
@@ -1697,12 +1693,13 @@ TEST_F(PromotionOnHitTest, NotifyFailureReleasesStateImmediately) {
     ASSERT_TRUE(failure.has_value())
         << "NotifyPromotionFailure on a valid in-flight task from the "
         << "legitimate holder must succeed; error=" << failure.error();
-    EXPECT_EQ(mm.get_promotion_failed() - failed_pre, 1)
+    EXPECT_EQ(master_promotion_failed_total.Value() - failed_pre, 1)
         << "holder-reported failure must bump promotion_failed";
     // The failure must also re-record a retry candidate for k_a (metric
     // moves synchronously inside NotifyPromotionFailure; the background
     // retry loop can only consume the candidate, never un-record it).
-    EXPECT_EQ(mm.get_promotion_candidate_recorded() - recorded_pre, 1)
+    EXPECT_EQ(master_promotion_candidate_recorded_total.Value() - recorded_pre,
+              1)
         << "NotifyPromotionFailure must re-record k_a as a retry candidate "
         << "so transient execution errors are retried, not dropped";
 
@@ -1774,8 +1771,8 @@ TEST_F(PromotionOnHitTest, NotifyFailureRecordsCandidateAndRetries) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, seg.client_id, "k_a", 1024,
                                        seg.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t recorded_pre = mm.get_promotion_candidate_recorded();
+    const int64_t recorded_pre =
+        master_promotion_candidate_recorded_total.Value();
 
     {
         auto r = service->GetReplicaList("k_a", TenantId::Default());
@@ -1790,7 +1787,8 @@ TEST_F(PromotionOnHitTest, NotifyFailureRecordsCandidateAndRetries) {
     auto failure = service->NotifyPromotionFailure(seg.client_id, "k_a",
                                                    TenantId::Default());
     ASSERT_TRUE(failure.has_value());
-    EXPECT_EQ(mm.get_promotion_candidate_recorded() - recorded_pre, 1)
+    EXPECT_EQ(master_promotion_candidate_recorded_total.Value() - recorded_pre,
+              1)
         << "NotifyPromotionFailure must re-record a retry candidate";
 
     // Whether the eviction thread's retry loop or this explicit scan wins
@@ -1834,9 +1832,10 @@ TEST_F(PromotionOnHitTest, NotifyFailureGivesUpAfterMaxExecutionFailures) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, seg.client_id, "k_a", 1024,
                                        seg.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t recorded_pre = mm.get_promotion_candidate_recorded();
-    const int64_t gave_up_pre = mm.get_promotion_execution_gave_up();
+    const int64_t recorded_pre =
+        master_promotion_candidate_recorded_total.Value();
+    const int64_t gave_up_pre =
+        master_promotion_execution_gave_up_total.Value();
 
     // First admission is driven by a real read (fresh chain, count 0).
     {
@@ -1863,8 +1862,9 @@ TEST_F(PromotionOnHitTest, NotifyFailureGivesUpAfterMaxExecutionFailures) {
         auto failure = service->NotifyPromotionFailure(seg.client_id, "k_a",
                                                        TenantId::Default());
         ASSERT_TRUE(failure.has_value());
-        EXPECT_EQ(mm.get_promotion_candidate_recorded() - recorded_pre,
-                  static_cast<int64_t>(i))
+        EXPECT_EQ(
+            master_promotion_candidate_recorded_total.Value() - recorded_pre,
+            static_cast<int64_t>(i))
             << "failure " << i << " must re-record (still below the bound)";
         ResetCandidateBackoffsForTesting(service.get());
         RunPromotionCandidateRetryForTesting(service.get());
@@ -1882,10 +1882,10 @@ TEST_F(PromotionOnHitTest, NotifyFailureGivesUpAfterMaxExecutionFailures) {
     auto failure = service->NotifyPromotionFailure(seg.client_id, "k_a",
                                                    TenantId::Default());
     ASSERT_TRUE(failure.has_value());
-    EXPECT_EQ(mm.get_promotion_candidate_recorded() - recorded_pre,
+    EXPECT_EQ(master_promotion_candidate_recorded_total.Value() - recorded_pre,
               static_cast<int64_t>(MaxPromotionExecutionFailuresForTesting()))
         << "the bound-crossing failure must NOT re-record";
-    EXPECT_EQ(mm.get_promotion_execution_gave_up() - gave_up_pre, 1)
+    EXPECT_EQ(master_promotion_execution_gave_up_total.Value() - gave_up_pre, 1)
         << "give-up must bump promotion_execution_gave_up";
     EXPECT_EQ(
         CountPromotionCandidatesForTesting(service.get(), TenantId::Default()),
@@ -2110,8 +2110,7 @@ TEST_F(PromotionOnHitTest, ClientExpiryClearsPromotionTask) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, holder.client_id, "k_cold",
                                        1024, holder.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t cancelled_pre = mm.get_promotion_cancelled();
+    const int64_t cancelled_pre = master_promotion_cancelled_total.Value();
 
     // Admit the promotion. promotion_in_flight_ goes 0 -> 1.
     {
@@ -2176,7 +2175,7 @@ TEST_F(PromotionOnHitTest, ClientExpiryClearsPromotionTask) {
         << "saturated by the dead holder's task for "
         << "put_start_release_timeout_sec_ seconds, and this admission "
         << "is dropped.";
-    EXPECT_EQ(mm.get_promotion_cancelled() - cancelled_pre, 1)
+    EXPECT_EQ(master_promotion_cancelled_total.Value() - cancelled_pre, 1)
         << "Holder-client expiry mid-promotion must bump "
         << "promotion_cancelled";
 
@@ -2346,8 +2345,7 @@ TEST_F(PromotionOnHitTest, RemoveAllErasesPromotionTask) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, holder.client_id, "k_first",
                                        1024, holder.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t cancelled_pre = mm.get_promotion_cancelled();
+    const int64_t cancelled_pre = master_promotion_cancelled_total.Value();
 
     {
         auto r = service->GetReplicaList("k_first", TenantId::Default());
@@ -2362,7 +2360,7 @@ TEST_F(PromotionOnHitTest, RemoveAllErasesPromotionTask) {
     auto removed = service->RemoveAll(/*force=*/true);
     EXPECT_GE(removed, 1) << "RemoveAll should erase k_first";
 
-    EXPECT_EQ(mm.get_promotion_cancelled() - cancelled_pre, 1)
+    EXPECT_EQ(master_promotion_cancelled_total.Value() - cancelled_pre, 1)
         << "RemoveAll on a key with an in-flight promotion must route "
         << "through EraseMetadataEntry and bump promotion_cancelled_total.";
 
@@ -2401,8 +2399,7 @@ TEST_F(PromotionOnHitTest, BatchRemoveErasesPromotionTask) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, holder.client_id, "k_second",
                                        1024, holder.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t cancelled_pre = mm.get_promotion_cancelled();
+    const int64_t cancelled_pre = master_promotion_cancelled_total.Value();
 
     {
         auto r = service->GetReplicaList("k_first", TenantId::Default());
@@ -2420,7 +2417,7 @@ TEST_F(PromotionOnHitTest, BatchRemoveErasesPromotionTask) {
     EXPECT_TRUE(results[0].has_value())
         << "BatchRemove should succeed; error=" << results[0].error();
 
-    EXPECT_EQ(mm.get_promotion_cancelled() - cancelled_pre, 1)
+    EXPECT_EQ(master_promotion_cancelled_total.Value() - cancelled_pre, 1)
         << "BatchRemove normal path on a key with an in-flight promotion "
         << "must bump promotion_cancelled_total.";
 
@@ -2455,8 +2452,7 @@ TEST_F(PromotionOnHitTest, BatchRemoveStaleHandleErasesPromotionTask) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, holder.client_id, "k_first",
                                        1024, holder.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t cancelled_pre = mm.get_promotion_cancelled();
+    const int64_t cancelled_pre = master_promotion_cancelled_total.Value();
 
     {
         auto r = service->GetReplicaList("k_first", TenantId::Default());
@@ -2477,7 +2473,7 @@ TEST_F(PromotionOnHitTest, BatchRemoveStaleHandleErasesPromotionTask) {
         << "stale-handle path should report OBJECT_NOT_FOUND once the "
         << "LOCAL_DISK replica is wiped.";
 
-    EXPECT_EQ(mm.get_promotion_cancelled() - cancelled_pre, 1)
+    EXPECT_EQ(master_promotion_cancelled_total.Value() - cancelled_pre, 1)
         << "BatchRemove stale-handle path must also bump "
         << "promotion_cancelled_total.";
 
@@ -2520,19 +2516,18 @@ TEST_F(PromotionOnHitTest, MetricsFunnelTracksSuccessfulPromotion) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, seg.client_id, "k_hot",
                                        kObjBytes, seg.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t admitted_pre = mm.get_promotion_admitted();
-    const int64_t completed_pre = mm.get_promotion_completed();
-    const int64_t bytes_pre = mm.get_promotion_completed_bytes();
-    const int64_t in_flight_pre = mm.get_promotion_in_flight();
+    const int64_t admitted_pre = master_promotion_admitted_total.Value();
+    const int64_t completed_pre = master_promotion_completed_total.Value();
+    const int64_t bytes_pre = master_promotion_completed_bytes_total.Value();
+    const int64_t in_flight_pre = master_promotion_in_flight.Value();
 
     // Admit.
     {
         auto r = service->GetReplicaList("k_hot", TenantId::Default());
         ASSERT_TRUE(r.has_value());
     }
-    EXPECT_EQ(mm.get_promotion_admitted() - admitted_pre, 1);
-    EXPECT_EQ(mm.get_promotion_in_flight() - in_flight_pre, 1);
+    EXPECT_EQ(master_promotion_admitted_total.Value() - admitted_pre, 1);
+    EXPECT_EQ(master_promotion_in_flight.Value() - in_flight_pre, 1);
 
     // Drive AllocStart + NotifyPromotionSuccess.
     auto alloc = service->PromotionAllocStart(
@@ -2542,9 +2537,10 @@ TEST_F(PromotionOnHitTest, MetricsFunnelTracksSuccessfulPromotion) {
                                                   TenantId::Default());
     ASSERT_TRUE(notify.has_value());
 
-    EXPECT_EQ(mm.get_promotion_completed() - completed_pre, 1);
-    EXPECT_EQ(mm.get_promotion_completed_bytes() - bytes_pre, kObjBytes);
-    EXPECT_EQ(mm.get_promotion_in_flight() - in_flight_pre, 0);
+    EXPECT_EQ(master_promotion_completed_total.Value() - completed_pre, 1);
+    EXPECT_EQ(master_promotion_completed_bytes_total.Value() - bytes_pre,
+              kObjBytes);
+    EXPECT_EQ(master_promotion_in_flight.Value() - in_flight_pre, 0);
 
     service->RemoveAll();
 }
@@ -2568,16 +2564,15 @@ TEST_F(PromotionOnHitTest, MetricsRejectionCountersIncrementOnGateMiss) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, seg.client_id, "k_b", 1024,
                                        seg.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t freq_pre = mm.get_promotion_rejected_frequency();
-    const int64_t cap_pre = mm.get_promotion_rejected_cap();
+    const int64_t freq_pre = master_promotion_rejected_frequency_total.Value();
+    const int64_t cap_pre = master_promotion_rejected_cap_total.Value();
 
     // 1st Get on k_a: freq=1, threshold=2 → rejected on frequency.
     {
         auto r = service->GetReplicaList("k_a", TenantId::Default());
         ASSERT_TRUE(r.has_value());
     }
-    EXPECT_EQ(mm.get_promotion_rejected_frequency() - freq_pre, 1);
+    EXPECT_EQ(master_promotion_rejected_frequency_total.Value() - freq_pre, 1);
 
     // 2nd Get on k_a: freq=2, admits. Now in-flight = 1 == limit.
     {
@@ -2595,7 +2590,7 @@ TEST_F(PromotionOnHitTest, MetricsRejectionCountersIncrementOnGateMiss) {
         auto r = service->GetReplicaList("k_b", TenantId::Default());
         ASSERT_TRUE(r.has_value());
     }
-    EXPECT_EQ(mm.get_promotion_rejected_cap() - cap_pre, 1);
+    EXPECT_EQ(master_promotion_rejected_cap_total.Value() - cap_pre, 1);
 
     service->RemoveAll();
 
@@ -2617,12 +2612,12 @@ TEST_F(PromotionOnHitTest, MetricsRejectionCountersIncrementOnGateMiss) {
     ASSERT_TRUE(InjectLocalDiskReplica(*wm_service, wm_seg.client_id, "k_w",
                                        1024, wm_seg.segment_name));
 
-    const int64_t wm_pre = mm.get_promotion_rejected_watermark();
+    const int64_t wm_pre = master_promotion_rejected_watermark_total.Value();
     {
         auto r = wm_service->GetReplicaList("k_w", TenantId::Default());
         ASSERT_TRUE(r.has_value());
     }
-    EXPECT_EQ(mm.get_promotion_rejected_watermark() - wm_pre, 1);
+    EXPECT_EQ(master_promotion_rejected_watermark_total.Value() - wm_pre, 1);
 
     wm_service->RemoveAll();
 }
@@ -2648,25 +2643,26 @@ TEST_F(PromotionOnHitTest, WatermarkUsesAllocatorStateAfterMetricsReset) {
                                        "allocator_watermark_key", 1024,
                                        segment.segment_name));
 
-    auto& metrics = MasterMetricManager::instance();
-    metrics.reset_allocated_mem_size();
-    metrics.reset_total_mem_capacity();
-    metrics.reset_segment_allocated_mem_size(segment_name);
-    metrics.reset_segment_total_mem_capacity(segment_name);
-    EXPECT_EQ(metrics.get_allocated_mem_size(), 0);
-    EXPECT_EQ(metrics.get_total_mem_capacity(), 0);
+    master_allocated_bytes.Set(0);
+    master_total_capacity_bytes.Set(0);
+    master_segment_allocated_bytes.Add({segment_name}).Set(0);
+    master_segment_total_capacity_bytes.Add({segment_name}).Set(0);
+    EXPECT_EQ(master_allocated_bytes.Value(), 0);
+    EXPECT_EQ(master_total_capacity_bytes.Value(), 0);
 
-    const int64_t rejected_before = metrics.get_promotion_rejected_watermark();
+    const int64_t rejected_before =
+        master_promotion_rejected_watermark_total.Value();
     auto get_result =
         service->GetReplicaList("allocator_watermark_key", TenantId::Default());
     EXPECT_TRUE(get_result.has_value());
-    EXPECT_EQ(metrics.get_promotion_rejected_watermark() - rejected_before, 1);
+    EXPECT_EQ(
+        master_promotion_rejected_watermark_total.Value() - rejected_before, 1);
 
     // Restore the capacity gauge before normal teardown. The business
     // assertion above intentionally reset it, but the service destructor still
     // releases the mounted segment's capacity. Allocated bytes need no manual
     // compensation because allocation no longer writes that gauge.
-    metrics.inc_total_mem_capacity(segment_name, kSegmentSize);
+    IncTotalMemCapacity(segment_name, static_cast<int64_t>(kSegmentSize));
     allocated.reset();
     service->RemoveAll();
 }
@@ -2815,24 +2811,23 @@ TEST_F(PromotionOnHitTest, MetricsRemoveMidPromotionCountsAsCancelled) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, seg.client_id, "k_drop", 1024,
                                        seg.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t admitted_pre = mm.get_promotion_admitted();
-    const int64_t cancelled_pre = mm.get_promotion_cancelled();
-    const int64_t in_flight_pre = mm.get_promotion_in_flight();
+    const int64_t admitted_pre = master_promotion_admitted_total.Value();
+    const int64_t cancelled_pre = master_promotion_cancelled_total.Value();
+    const int64_t in_flight_pre = master_promotion_in_flight.Value();
 
     // Admit a promotion. in_flight goes from 0 to 1.
     {
         auto r = service->GetReplicaList("k_drop", TenantId::Default());
         ASSERT_TRUE(r.has_value());
     }
-    ASSERT_EQ(mm.get_promotion_admitted() - admitted_pre, 1);
-    ASSERT_EQ(mm.get_promotion_in_flight() - in_flight_pre, 1);
+    ASSERT_EQ(master_promotion_admitted_total.Value() - admitted_pre, 1);
+    ASSERT_EQ(master_promotion_in_flight.Value() - in_flight_pre, 1);
 
     auto rm = service->Remove("k_drop", TenantId::Default(), /*force=*/true);
     ASSERT_TRUE(rm.has_value()) << "error=" << rm.error();
 
-    EXPECT_EQ(mm.get_promotion_in_flight() - in_flight_pre, 0);
-    EXPECT_EQ(mm.get_promotion_cancelled() - cancelled_pre, 1);
+    EXPECT_EQ(master_promotion_in_flight.Value() - in_flight_pre, 0);
+    EXPECT_EQ(master_promotion_cancelled_total.Value() - cancelled_pre, 1);
 
     service->RemoveAll();
 }
@@ -2857,8 +2852,8 @@ TEST_F(PromotionOnHitTest, RetryCandidate_WatermarkRejectionRecordsCandidate) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, seg.client_id, "k_wm", 1024,
                                        seg.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t recorded_pre = mm.get_promotion_candidate_recorded();
+    const int64_t recorded_pre =
+        master_promotion_candidate_recorded_total.Value();
 
     // Get triggers frequency gate (threshold=1 → passes) then hits watermark=0.
     {
@@ -2866,7 +2861,8 @@ TEST_F(PromotionOnHitTest, RetryCandidate_WatermarkRejectionRecordsCandidate) {
         ASSERT_TRUE(r.has_value());
     }
 
-    EXPECT_EQ(mm.get_promotion_candidate_recorded() - recorded_pre, 1)
+    EXPECT_EQ(master_promotion_candidate_recorded_total.Value() - recorded_pre,
+              1)
         << "Expected one candidate recorded on watermark rejection";
     EXPECT_EQ(
         CountPromotionCandidatesForTesting(service.get(), TenantId::Default()),
@@ -2905,16 +2901,17 @@ TEST_F(PromotionOnHitTest, RetryCandidate_CapRejectedThenQueuedOnRetry) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, seg.client_id, "k_retry", 1024,
                                        seg.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
     const int64_t candidate_admitted_pre =
-        mm.get_promotion_candidate_admitted();
-    const int64_t promotion_admitted_pre = mm.get_promotion_admitted();
+        master_promotion_candidate_admitted_total.Value();
+    const int64_t promotion_admitted_pre =
+        master_promotion_admitted_total.Value();
 
     {
         auto r = service->GetReplicaList("k_busy", TenantId::Default());
         ASSERT_TRUE(r.has_value());
     }
-    ASSERT_EQ(mm.get_promotion_admitted() - promotion_admitted_pre, 1);
+    ASSERT_EQ(master_promotion_admitted_total.Value() - promotion_admitted_pre,
+              1);
     ASSERT_EQ(GetPromotionInFlightForTesting(service.get()), 1u);
 
     {
@@ -2945,7 +2942,8 @@ TEST_F(PromotionOnHitTest, RetryCandidate_CapRejectedThenQueuedOnRetry) {
         CountPromotionCandidatesForTesting(service.get(), TenantId::Default()),
         0u);
     EXPECT_EQ(GetPromotionInFlightForTesting(service.get()), 1u);
-    EXPECT_EQ(mm.get_promotion_candidate_admitted() - candidate_admitted_pre,
+    EXPECT_EQ(master_promotion_candidate_admitted_total.Value() -
+                  candidate_admitted_pre,
               1);
 
     auto heartbeat = service->PromotionObjectHeartbeat(seg.client_id);
@@ -3017,8 +3015,8 @@ TEST_F(PromotionOnHitTest, RetryCandidate_ExhaustedAfterMaxRetries) {
         CountPromotionCandidatesForTesting(service.get(), TenantId::Default()),
         1u);
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t expired_pre = mm.get_promotion_candidate_expired_evaluated();
+    const int64_t expired_pre =
+        master_promotion_candidate_expired_evaluated_total.Value();
 
     // Drive retries; each scan increments retry_count until exhausted.
     // Reset backoff timestamps before each scan so wall-clock time doesn't
@@ -3034,7 +3032,9 @@ TEST_F(PromotionOnHitTest, RetryCandidate_ExhaustedAfterMaxRetries) {
         CountPromotionCandidatesForTesting(service.get(), TenantId::Default()),
         0u)
         << "Candidate must be erased after max retries";
-    EXPECT_GT(mm.get_promotion_candidate_expired_evaluated() - expired_pre, 0);
+    EXPECT_GT(master_promotion_candidate_expired_evaluated_total.Value() -
+                  expired_pre,
+              0);
 
     service->RemoveAll();
 }
@@ -3056,8 +3056,8 @@ TEST_F(PromotionOnHitTest, RetryCandidate_ObjectRemovedMidRetry) {
     ASSERT_TRUE(InjectLocalDiskReplica(*service, seg.client_id, "k_rm", 1024,
                                        seg.segment_name));
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t admitted_pre = mm.get_promotion_candidate_admitted();
+    const int64_t admitted_pre =
+        master_promotion_candidate_admitted_total.Value();
 
     // Record candidate.
     {
@@ -3078,7 +3078,8 @@ TEST_F(PromotionOnHitTest, RetryCandidate_ObjectRemovedMidRetry) {
         CountPromotionCandidatesForTesting(service.get(), TenantId::Default()),
         0u);
 
-    EXPECT_EQ(mm.get_promotion_candidate_admitted() - admitted_pre, 0);
+    EXPECT_EQ(master_promotion_candidate_admitted_total.Value() - admitted_pre,
+              0);
 
     service->RemoveAll();
 }
@@ -3097,10 +3098,10 @@ TEST_F(PromotionOnHitTest, RetryCandidate_MultipleKeysTracked) {
     auto seg =
         PrepareSegment(*service, "multi_seg", kDefaultSegmentBase, seg_size);
 
-    auto& mm = MasterMetricManager::instance();
-    const int64_t recorded_pre = mm.get_promotion_candidate_recorded();
+    const int64_t recorded_pre =
+        master_promotion_candidate_recorded_total.Value();
     const int64_t unevaluated_pre =
-        mm.get_promotion_candidate_expired_unevaluated();
+        master_promotion_candidate_expired_unevaluated_total.Value();
 
     constexpr int kKeys = 5;
     for (int i = 0; i < kKeys; i++) {
@@ -3111,9 +3112,11 @@ TEST_F(PromotionOnHitTest, RetryCandidate_MultipleKeysTracked) {
         ASSERT_TRUE(r.has_value());
     }
 
-    EXPECT_EQ(mm.get_promotion_candidate_recorded() - recorded_pre, kKeys);
-    EXPECT_EQ(
-        mm.get_promotion_candidate_expired_unevaluated() - unevaluated_pre, 0);
+    EXPECT_EQ(master_promotion_candidate_recorded_total.Value() - recorded_pre,
+              kKeys);
+    EXPECT_EQ(master_promotion_candidate_expired_unevaluated_total.Value() -
+                  unevaluated_pre,
+              0);
     EXPECT_EQ(
         CountPromotionCandidatesForTesting(service.get(), TenantId::Default()),
         static_cast<size_t>(kKeys));

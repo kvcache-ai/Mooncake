@@ -8,9 +8,26 @@
 #include <glog/logging.h>
 
 #include "client_session_registry.h"
-#include "master_metric_manager.h"
+#include "metrics/client_session_metrics.h"
 
 namespace mooncake {
+
+MC_DEFINE_GAUGE(master_client_offboarding_queue_depth,
+                "master_client_offboarding_queue_depth",
+                "Queued or running Store Client offboarding jobs");
+MC_DEFINE_HISTOGRAM(
+    master_client_offboarding_duration_ms,
+    "master_client_offboarding_duration_ms",
+    "Asynchronous Store Client offboarding duration in milliseconds",
+    store::metrics::Histogram::BucketLayout::Explicit(
+        {1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000, 30000}));
+MC_DEFINE_COUNTER(master_client_offboarding_retries_total,
+                  "master_client_offboarding_retries_total",
+                  "Retried Store Client offboarding attempts");
+MC_DEFINE_COUNTER(
+    master_client_offboarding_alerts_total,
+    "master_client_offboarding_alerts_total",
+    "Offboarding retries at or above the operator alert threshold");
 
 ClientOffboardingWorker::~ClientOffboardingWorker() { Stop(); }
 
@@ -41,13 +58,12 @@ std::chrono::seconds ClientOffboardingWorker::RetryDelay(uint64_t retry_count) {
 }
 
 void ClientOffboardingWorker::CompleteJob(const ClientOffboardingJob& job) {
-    MasterMetricManager::instance().dec_client_offboarding_queue_depth();
+    master_client_offboarding_queue_depth.Decrement(1);
     const auto duration_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - job.enqueued_at)
             .count();
-    MasterMetricManager::instance().observe_client_offboarding_duration_ms(
-        duration_ms);
+    master_client_offboarding_duration_ms.Observe(duration_ms);
     LOG(INFO) << "client_id=" << job.client_id
               << ", action=client_offboarding_complete"
               << ", retries=" << job.retry_count
@@ -56,7 +72,7 @@ void ClientOffboardingWorker::CompleteJob(const ClientOffboardingJob& job) {
 
 void ClientOffboardingWorker::DropJob(const ClientOffboardingJob& job,
                                       const char* reason) {
-    MasterMetricManager::instance().dec_client_offboarding_queue_depth();
+    master_client_offboarding_queue_depth.Decrement(1);
     LOG(ERROR) << "client_id=" << job.client_id
                << ", action=client_offboarding_dropped"
                << ", reason=" << reason << ", retry_count=" << job.retry_count;
@@ -73,8 +89,7 @@ void ClientOffboardingWorker::ThreadFunc(std::stop_token stop) {
             job.client_id = retired->client_id;
             job.retired_session = std::move(retired->incarnation);
             job.enqueued_at = retired->published_at;
-            MasterMetricManager::instance()
-                .inc_client_offboarding_queue_depth();
+            master_client_offboarding_queue_depth.Increment(1);
             if (stop.stop_requested()) {
                 break;
             }
@@ -118,10 +133,10 @@ void ClientOffboardingWorker::ThreadFunc(std::stop_token stop) {
         }
 
         ++job.retry_count;
-        MasterMetricManager::instance().inc_client_offboarding_retry();
+        master_client_offboarding_retries_total.Increment(1);
         const bool alert = ShouldAlert(job.retry_count);
         if (alert) {
-            MasterMetricManager::instance().inc_client_offboarding_alert();
+            master_client_offboarding_alerts_total.Increment(1);
         }
         LOG(ERROR) << "client_id=" << job.client_id
                    << ", action=client_offboarding_retry"

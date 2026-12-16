@@ -55,8 +55,7 @@ class WrappedMasterService {
     tl::expected<bool, ErrorCode> ProbeKey(
         const std::string& key, const std::string& tenant_id = "default");
 
-    tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
-    CalcCacheStats();
+    tl::expected<CacheHitStatDict, ErrorCode> CalcCacheStats();
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& keys,
