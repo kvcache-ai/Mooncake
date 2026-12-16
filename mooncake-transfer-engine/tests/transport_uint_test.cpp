@@ -128,6 +128,11 @@ class TransferEngineImplTestPeer {
         engine.use_barex_ = use_barex;
     }
 
+    static void applyProtocolHint(TransferEngineImpl& engine,
+                                  const std::string& protocol) {
+        engine.applyProtocolHint(protocol);
+    }
+
     static size_t pendingNotifyCount(TransferEngineImpl& engine) {
         RWSpinlock::ReadGuard guard(engine.send_notifies_lock_);
         return engine.notifies_to_send_.size();
@@ -400,6 +405,33 @@ TEST(TransferEngineAutoDiscoverTest, UbProtocolUsesUbOnlyInUbBuilds) {
     EXPECT_FALSE(TransferEngineImplTestPeer::autoDiscoverUsesUb(engine));
 }
 
+// A USE_UB build keeps installing UB for an unconfigured protocol during
+// auto-discovery, so builds that relied on that before the protocol hint
+// existed are unaffected. Only an explicit hint to another transport opts out.
+#ifdef USE_UB
+// A USE_UB build keeps installing UB for an unconfigured protocol during
+// auto-discovery, so builds that relied on that before the protocol hint
+// existed are unaffected. Only an explicit hint to another transport opts out.
+// This goes end to end through init() -- the transport really is installed (or
+// not) -- instead of reading back the selection helper the branch consults.
+TEST(TransferEngineAutoDiscoverTest, UbInstallCoversEmptyProtocolInUbBuilds) {
+    {
+        // No protocol hint: the pre-hint behaviour, UB is installed.
+        TransferEngine engine(/*auto_discover=*/true);
+        (void)engine.init(P2PHANDSHAKE, "127.0.0.1:18471", "", 0);
+        EXPECT_NE(engine.getTransport("ub"), nullptr);
+    }
+    {
+        // An explicit hint to another transport opts out.
+        TransferEngine engine(/*auto_discover=*/true);
+        const std::string hint = "rdma";
+        (void)engine.init(P2PHANDSHAKE, "127.0.0.1:18472", "", 0, hint);
+        EXPECT_EQ(engine.getTransport("ub"), nullptr);
+    }
+}
+#endif
+
+
 TEST(TransferEngineAutoDiscoverTest, OtherProtocolsDoNotSelectUb) {
     for (const char* protocol : {"", "rdma", "tcp", "efa"}) {
         TransferEngineImpl engine(false);
@@ -407,6 +439,27 @@ TEST(TransferEngineAutoDiscoverTest, OtherProtocolsDoNotSelectUb) {
         EXPECT_FALSE(TransferEngineImplTestPeer::autoDiscoverUsesUb(engine))
             << "protocol=" << protocol;
     }
+}
+
+// An empty hint keeps whatever setAutoDiscover() was given, which is what
+// Store passes before init() installs the transports itself. Only a
+// non-empty hint may override that selection.
+TEST(TransferEngineAutoDiscoverTest, EmptyProtocolHintKeepsSelection) {
+    TransferEngineImpl engine(false);
+    engine.setAutoDiscover({.enabled = true, .protocol = "ub"});
+    TransferEngineImplTestPeer::applyProtocolHint(engine, "");
+#ifdef USE_UB
+    EXPECT_EQ(TransferEngineImplTestPeer::autoDiscoverConfig(engine).protocol,
+              "ub");
+    EXPECT_TRUE(TransferEngineImplTestPeer::autoDiscoverUsesUb(engine));
+#else
+    EXPECT_FALSE(TransferEngineImplTestPeer::autoDiscoverUsesUb(engine));
+#endif
+
+    TransferEngineImplTestPeer::applyProtocolHint(engine, "rdma");
+    EXPECT_EQ(TransferEngineImplTestPeer::autoDiscoverConfig(engine).protocol,
+              "rdma");
+    EXPECT_FALSE(TransferEngineImplTestPeer::autoDiscoverUsesUb(engine));
 }
 
 TEST(TransferEngineAutoDiscoverTest, BarexOverrideTakesPrecedence) {
