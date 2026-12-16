@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.18)
+cmake_minimum_required(VERSION 3.16)
 project(mooncake_cuda_driver_test LANGUAGES CXX)
 
 enable_testing()
@@ -9,7 +9,10 @@ find_package(
   REQUIRED)
 find_path(CUDA_DRIVER_INCLUDE_DIR cuda.h
           HINTS ${CUDAToolkit_INCLUDE_DIRS} "$ENV{CUDA_HOME}/include"
-                /usr/local/cuda/include REQUIRED)
+                /usr/local/cuda/include)
+if(NOT CUDA_DRIVER_INCLUDE_DIR)
+  message(FATAL_ERROR "CUDA driver tests require the CUDA Toolkit headers")
+endif()
 
 add_executable(cuda_driver_probe probe.cpp)
 add_library(cuda_driver_import SHARED import.cpp)

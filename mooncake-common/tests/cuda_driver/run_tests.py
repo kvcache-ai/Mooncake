@@ -27,7 +27,7 @@ def run_case(args, scenario, library_dir, work_dir):
     else:
         assert not loads, (scenario, loads)
     if scenario == "unavailable":
-        assert result.stderr.count("GPU features disabled (libcuda.so.1)") == 1
+        assert not result.stderr, result.stderr
     if scenario == "missing":
         assert result.stderr.count("symbol cuMemGetAddressRange_v2:") == 1
     print(f"PASS: {scenario}")

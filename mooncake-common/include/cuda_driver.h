@@ -23,21 +23,41 @@
 namespace mooncake {
 namespace cuda_driver_detail {
 
-// Do not close this handle: cached function pointers can be used during static
-// destruction. Including this header alone never loads the driver.
-inline void* driverLibrary() {
-    static void* const handle = []() -> void* {
-        void* library = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
-        if (!library) {
+struct DriverLibrary {
+    void* handle;
+    char error[512];
+};
+
+// Cached functions and diagnostics can be used during static destruction.
+// Keep the handle open and save dlerror() before the next loader call.
+inline const DriverLibrary& driverLibrary() noexcept {
+    static const DriverLibrary library = []() noexcept {
+        DriverLibrary driver{};
+        driver.handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!driver.handle) {
             const char* error = dlerror();
-            std::fprintf(stderr,
-                         "Mooncake: GPU features disabled (libcuda.so.1): %s\n",
-                         error ? error : "unknown dynamic loader error");
+            std::snprintf(driver.error, sizeof(driver.error), "%s",
+                          error ? error : "could not load libcuda.so.1");
         }
-        return library;
+        return driver;
     }();
-    return handle;
+    return library;
 }
+
+}  // namespace cuda_driver_detail
+
+// Loading the driver does not initialize it or require a visible device.
+inline bool isCudaDriverAvailable() noexcept {
+    return cuda_driver_detail::driverLibrary().handle != nullptr;
+}
+
+// Returns a stable diagnostic on load failure, or nullptr on success.
+inline const char* cudaDriverLoadError() noexcept {
+    const auto& driver = cuda_driver_detail::driverLibrary();
+    return driver.handle ? nullptr : driver.error;
+}
+
+namespace cuda_driver_detail {
 
 template <typename Function, CUresult Error>
 struct UnavailableFunction;
@@ -55,7 +75,7 @@ struct UnavailableFunction<CUresult (*)(CUresult, const char**), Error> {
     static CUresult call(CUresult, const char** message) {
         if (message) {
             *message = Error == CUDA_ERROR_SHARED_OBJECT_INIT_FAILED
-                           ? "CUDA driver library could not be loaded"
+                           ? cudaDriverLoadError()
                            : "CUDA driver symbol could not be loaded";
         }
         return Error;
@@ -63,8 +83,8 @@ struct UnavailableFunction<CUresult (*)(CUresult, const char**), Error> {
 };
 
 template <typename Function>
-inline Function resolve(const char* symbol) {
-    void* library = driverLibrary();
+inline Function resolve(const char* symbol) noexcept {
+    void* library = driverLibrary().handle;
     if (!library) {
         return &UnavailableFunction<Function,
                                     CUDA_ERROR_SHARED_OBJECT_INIT_FAILED>::call;
@@ -94,7 +114,7 @@ inline Function resolve(const char* symbol) {
 // function-pointer type, with thread-safe initialization since C++11.
 // Usage: MOONCAKE_CUDA_SYMBOL(cuInit)(0), or assign the result to an API table.
 #define MOONCAKE_CUDA_SYMBOL(symbol)                                      \
-    ([]() -> decltype(&::symbol) {                                        \
+    ([]() noexcept -> decltype(&::symbol) {                               \
         static const auto function =                                      \
             ::mooncake::cuda_driver_detail::resolve<decltype(&::symbol)>( \
                 MOONCAKE_CUDA_STRINGIFY(symbol));                         \

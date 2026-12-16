@@ -34,6 +34,7 @@ target_link_libraries(ep_jit_compile_failure_test
 add_test(
   NAME ep_jit_compile_failure_test
   COMMAND
-    ${CMAKE_COMMAND} -E env
-    "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:ep_jit_test_cuda>"
+    bash -c
+    "export LD_LIBRARY_PATH=\"$1\${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"; exec \"$2\""
+    -- $<TARGET_FILE_DIR:ep_jit_test_cuda>
     $<TARGET_FILE:ep_jit_compile_failure_test>)

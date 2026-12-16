@@ -583,7 +583,7 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
     // memory uses the plain ibv_reg_mr() path. GPU memory is exported once as a
     // dma_buf fd that every NIC then imports, so the driver keeps a single
     // BAR1 window for the buffer instead of one per NIC.
-    CUmemorytype memType;
+    CUmemorytype memType{};
     CUresult result = MOONCAKE_CUDA_SYMBOL(cuPointerGetAttribute)(
         &memType, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)addr);
 

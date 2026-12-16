@@ -490,6 +490,15 @@ jobs:
         sudo cmake --install .
       shell: bash
 
+    - name: Run TENT CUDA tests that do not need a GPU
+      if: matrix.need_cuda
+      run: |
+        cd build-tent
+        ctest --output-on-failure --no-tests=error \
+          -R '^tent_(cuda_plugin_context|cuda_pointer.*|nvlink_ipc_attr|transport_hint)_test$' \
+          -E '_gpu_test$'
+      shell: bash
+
     # Check the Transfer Engine Rust crate against the freshly built C++
     # libraries on cuda-on (the CPU legs run the full smoke script per profile).
     - name: Check Transfer Engine Rust bindings, examples, and tests

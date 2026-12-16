@@ -363,15 +363,17 @@ environment setup must be prepared separately.
 | Iluvatar CoreX | `-DUSE_COREX=ON` | Install CoreX SDK. | Set `COREX_HOME`, or pass `-DCOREX_ROOT=/path/to/corex`. Use `-DCOREX_INCLUDE_DIR` and `-DCOREX_LIB_DIR` for custom layouts. |
 | Biren GPU | `-DUSE_SUPA=ON` | Install Biren SUPA SDK. | Set `BIREN_HOME` to the SDK root containing `supa/include` and `supa/lib`, or pass `-DBIREN_HOME=/path/to/biren-sdk`. Uses a CUDA-compatible runtime. |
 
+```{admonition} CUDA Driver API loading
+:class: note
+CUDA builds require CUDA Toolkit headers and `libcudart`. Mooncake loads
+`libcuda.so.1` on the first driver request and resolves each API separately.
+CPU-only operations can proceed without a driver. GPU operations require a
+compatible NVIDIA driver and return a CUDA error if the library or a required
+symbol is missing.
+```
+
 ```{admonition} NCCL host RMA constraints
 :class: important
-CUDA builds require CUDA Toolkit headers and `libcudart`, but do not link against
-`libcuda.so` or CUDA driver stubs. The NVIDIA Driver API is loaded lazily from
-`libcuda.so.1` when a Driver API operation is requested. GPU operations still
-require a compatible NVIDIA driver at runtime; a missing driver library or API
-symbol produces a CUDA error and a diagnostic. Each API is resolved separately,
-so a missing optional API does not prevent resolving other Driver APIs.
-
 The first valid NCCL host WRITE freezes the ordered CUDA-buffer catalog before
 bootstrap. Registration and unregistration are not allowed afterward, even if
 bootstrap fails. Session initialization is attempted once for each

@@ -45,6 +45,8 @@ namespace {
 thread_local CUdeviceptr watched_pointer = 0;
 thread_local int pointer_queries = 0;
 thread_local int queries_before_failure = 0;
+using PointerGetAttributesFn = decltype(&::cuPointerGetAttributes);
+std::atomic<PointerGetAttributesFn> real_pointer_get_attributes{nullptr};
 }  // namespace
 
 extern "C" void* __real_dlsym(void* handle, const char* name);
@@ -55,18 +57,18 @@ extern "C" CUresult __wrap_cuPointerGetAttributes(
     if (watched_pointer && ptr == watched_pointer &&
         ++pointer_queries > queries_before_failure)
         return CUDA_ERROR_INVALID_CONTEXT;
-    static const auto real =
-        reinterpret_cast<decltype(&cuPointerGetAttributes)>(
-            __real_dlsym(mooncake::cuda_driver_detail::driverLibrary(),
-                         "cuPointerGetAttributes"));
+    const auto real = real_pointer_get_attributes.load();
     return real ? real(count, attributes, values, ptr)
                 : CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND;
 }
 
 extern "C" void* __wrap_dlsym(void* handle, const char* name) {
     void* symbol = __real_dlsym(handle, name);
-    if (symbol && std::strcmp(name, "cuPointerGetAttributes") == 0)
+    if (symbol && std::strcmp(name, "cuPointerGetAttributes") == 0) {
+        real_pointer_get_attributes.store(
+            reinterpret_cast<PointerGetAttributesFn>(symbol));
         return reinterpret_cast<void*>(&__wrap_cuPointerGetAttributes);
+    }
     return symbol;
 }
 #endif

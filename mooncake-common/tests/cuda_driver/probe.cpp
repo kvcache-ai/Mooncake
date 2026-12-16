@@ -26,6 +26,10 @@ static void checkErrorMessages(CUresult expected) {
         MOONCAKE_CUDA_SYMBOL(cuGetErrorString)(expected, &message) == expected,
         "error-string failure code");
     check(name && *name && message && *message, "safe fallback error messages");
+    if (expected == CUDA_ERROR_SHARED_OBJECT_INIT_FAILED) {
+        check(message == mooncake::cudaDriverLoadError() && name == message,
+              "fallback uses the saved loader diagnostic");
+    }
     check(MOONCAKE_CUDA_SYMBOL(cuGetErrorString)(expected, nullptr) == expected,
           "null error-string output is safe");
 }
@@ -41,6 +45,16 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (std::strcmp(argv[1], "unavailable") == 0) {
+        check(!mooncake::isCudaDriverAvailable(), "driver unavailable");
+        const char* error = mooncake::cudaDriverLoadError();
+        check(error &&
+                  std::strstr(error, "mooncake_test_missing_cuda_dependency"),
+              "dlopen failure describes the missing dependency");
+        // Exercise another loader error before asking for the original one.
+        dlopen("/nonexistent/mooncake-test-missing.so", RTLD_NOW);
+        dlerror();
+        check(std::strstr(error, "mooncake_test_missing_cuda_dependency"),
+              "loader diagnostic survives later dlerror calls");
         for (int i = 0; i < 10; ++i) {
             check(initialize() == CUDA_ERROR_SHARED_OBJECT_INIT_FAILED,
                   "unavailable driver returns a typed error");
@@ -49,6 +63,9 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (std::strcmp(argv[1], "missing") == 0) {
+        check(mooncake::isCudaDriverAvailable() &&
+                  !mooncake::cudaDriverLoadError(),
+              "a missing symbol does not make the driver unavailable");
         check(initialize() == CUDA_SUCCESS, "available symbol still works");
         CUdeviceptr base = 0;
         size_t size = 0;

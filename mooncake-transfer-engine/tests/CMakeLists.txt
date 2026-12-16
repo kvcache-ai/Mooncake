@@ -430,8 +430,12 @@ if(USE_CUDA
               ${WORKSPACE}/intranode_nvlink_fake_cuda.cpp)
   target_include_directories(intranode_nvlink_fake_cuda
                              PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-  set_target_properties(intranode_nvlink_fake_cuda PROPERTIES OUTPUT_NAME cuda
-                                                              SOVERSION 1)
+  set_target_properties(
+    intranode_nvlink_fake_cuda
+    PROPERTIES OUTPUT_NAME cuda
+               SOVERSION 1
+               LIBRARY_OUTPUT_DIRECTORY
+               "${CMAKE_CURRENT_BINARY_DIR}/intranode_nvlink_fake_cuda")
   add_executable(intranode_nvlink_local_registration_test
                  ${WORKSPACE}/intranode_nvlink_local_registration_test.cpp)
   target_compile_options(intranode_nvlink_local_registration_test
