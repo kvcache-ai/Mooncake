@@ -43,23 +43,6 @@ double gbPerSecond(uint64_t bytes, double duration_us) {
     return static_cast<double>(bytes) / (1000.0 * duration_us);
 }
 
-void applyLayoutData(uint64_t base, uint64_t block_size,
-                     const AddressLayout& layout, uint8_t seed, bool verify) {
-    if (!layout.isDiscrete()) {
-        verify ? verifyData((void*)base, layout.span_bytes, seed)
-               : fillData((void*)base, layout.span_bytes, seed);
-        return;
-    }
-    uint64_t idx = 0;
-    for (size_t run = 0; run < layout.run_lengths.size(); ++run) {
-        void* ptr = (void*)(base + layout.offsets[idx]);
-        const size_t len = layout.run_lengths[run] * block_size;
-        const uint8_t val = static_cast<uint8_t>(seed + run);
-        verify ? verifyData(ptr, len, val) : fillData(ptr, len, val);
-        idx += layout.run_lengths[run];
-    }
-}
-
 uint64_t pickTargetSlot(std::mt19937_64& rng, uint64_t slots, uint64_t prev) {
     if (prev == slots) return rng() % slots;
     const uint64_t slot = rng() % (slots - 1);
@@ -107,13 +90,13 @@ int processBatchSizes(
             std::this_thread::yield();
         }
     };
-    size_t address_stride_bytes = sweepSpanBytes();
+    size_t address_stride_bytes = 0;
     std::vector<AddressLayout> layouts(1);
     if (workload_classes.empty()) {
+        address_stride_bytes = sweepSpanBytes();
         LOG_ASSERT(buildAddressLayout(XferBenchConfig::addr_layout, block_size,
                                       batch_size, &layouts[0], nullptr));
     } else {
-        address_stride_bytes = 0;
         layouts.resize(workload_classes.size());
         for (size_t i = 0; i < workload_classes.size(); ++i) {
             LOG_ASSERT(buildAddressLayout(
@@ -240,11 +223,10 @@ int processBatchSizes(
                 if (XferBenchConfig::check_consistency) {
                     pattern =
                         static_cast<uint8_t>(SimpleRandom::Get().next(256));
-                    if (layout.isDiscrete()) {
-                        fillData((void*)local_addr, op_span, pattern ^ 0xFF);
-                    }
-                    applyLayoutData(local_addr, thread_block_size, layout,
-                                    pattern, false);
+                    fillOrVerifyLayoutGaps(local_addr, thread_block_size,
+                                           layout, pattern ^ 0xFF, false);
+                    fillOrVerifyLayoutRuns(local_addr, thread_block_size,
+                                           layout, pattern, false);
                 }
                 // Read back from where this iteration wrote.
                 const uint64_t op_target_addr = nextTargetAddr();
@@ -260,8 +242,8 @@ int processBatchSizes(
                 // back; a value distinct from pattern keeps a no-op READ
                 // from passing verification.
                 if (XferBenchConfig::check_consistency) {
-                    applyLayoutData(local_addr, thread_block_size, layout,
-                                    pattern ^ 0xFF, false);
+                    fillOrVerifyLayoutRuns(local_addr, thread_block_size,
+                                           layout, pattern ^ 0xFF, false);
                 }
                 paceRequest();
                 val = runner.runSingleTransfer(
@@ -271,17 +253,10 @@ int processBatchSizes(
                 if (val < 0) return failTask();
                 thread_instant_bandwidth.push_back(gbPerSecond(op_bytes, val));
                 if (XferBenchConfig::check_consistency) {
-                    applyLayoutData(local_addr, thread_block_size, layout,
-                                    pattern, true);
-                    for (size_t i = 0; i + 1 < layout.offsets.size(); ++i) {
-                        const uint64_t end =
-                            layout.offsets[i] + thread_block_size;
-                        if (layout.offsets[i + 1] > end) {
-                            verifyData((void*)(local_addr + end),
-                                       layout.offsets[i + 1] - end,
-                                       pattern ^ 0xFF);
-                        }
-                    }
+                    fillOrVerifyLayoutRuns(local_addr, thread_block_size,
+                                           layout, pattern, true);
+                    fillOrVerifyLayoutGaps(local_addr, thread_block_size,
+                                           layout, pattern ^ 0xFF, true);
                 }
                 transfer_duration.push_back(val);
             }
@@ -289,8 +264,9 @@ int processBatchSizes(
             while (timer.lap_us(false) <
                    XferBenchConfig::duration * 1000000ull) {
                 if (write_seed) {
-                    applyLayoutData(local_addr, thread_block_size, layout,
-                                    stableDataSeed(target_addr), false);
+                    fillOrVerifyLayoutRuns(local_addr, thread_block_size,
+                                           layout, stableDataSeed(target_addr),
+                                           false);
                 }
                 paceRequest();
                 auto val = runner.runSingleTransfer(
@@ -300,8 +276,9 @@ int processBatchSizes(
                 if (val < 0) return failTask();
                 thread_instant_bandwidth.push_back(gbPerSecond(op_bytes, val));
                 if (read_verify) {
-                    applyLayoutData(local_addr, thread_block_size, layout,
-                                    stableDataSeed(target_addr), true);
+                    fillOrVerifyLayoutRuns(local_addr, thread_block_size,
+                                           layout, stableDataSeed(target_addr),
+                                           true);
                 }
                 transfer_duration.push_back(val);
             }

@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <numeric>
 
 namespace mooncake::tent {
@@ -86,6 +87,34 @@ TEST(BenchConfigTest, RejectsInvalidSpecs) {
     std::string error;
     EXPECT_FALSE(buildAddressLayout("uniform:8", uint64_t{1} << 60, 64, &layout,
                                     &error));
+}
+
+TEST(BenchConfigTest, HpTcpDiscreteGapConsistency) {
+    const auto saved_transport = XferBenchConfig::xport_type;
+    const bool saved_check = XferBenchConfig::check_consistency;
+    XferBenchConfig::xport_type = "hp_tcp";
+    XferBenchConfig::check_consistency = true;
+
+    const auto layout = build("uniform:4", 16);
+    std::vector<uint8_t> buf(layout.span_bytes, 0);
+    const auto base = reinterpret_cast<uint64_t>(buf.data());
+    constexpr uint8_t kPattern = 0x5A;
+    constexpr uint8_t kGapSeed = static_cast<uint8_t>(kPattern ^ 0xFF);
+
+    fillOrVerifyLayoutGaps(base, kBlock, layout, kGapSeed, false);
+    fillOrVerifyLayoutRuns(base, kBlock, layout, kPattern, false);
+    fillOrVerifyLayoutRuns(base, kBlock, layout, kPattern, true);
+    fillOrVerifyLayoutGaps(base, kBlock, layout, kGapSeed, true);
+
+    std::vector<uint8_t> whole_span(layout.span_bytes, 0);
+    fillData(whole_span.data(), whole_span.size(), kGapSeed);
+    const uint64_t first_gap = layout.offsets[3] + kBlock;
+    EXPECT_NE(std::memcmp(buf.data() + first_gap, whole_span.data() + first_gap,
+                          kBlock),
+              0);
+
+    XferBenchConfig::xport_type = saved_transport;
+    XferBenchConfig::check_consistency = saved_check;
 }
 
 }  // namespace

@@ -77,8 +77,7 @@ DEFINE_uint64(target_window_size, 0,
               "Bytes of target each thread spreads its operations over, e.g. "
               "file size / thread count. Requires --target_access=random "
               "and a multiple of 4096. Threads' windows do not overlap. 0 "
-              "uses max_block_size x max_batch_size, which is also the "
-              "minimum.");
+              "uses the largest operation span, which is also the minimum.");
 DEFINE_string(addr_layout, "",
               "Per-batch address layout: \"\"|contiguous (default), "
               "uniform:<N>, skewed:<N>, random:<N>[:<seed>], or "
