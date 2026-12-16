@@ -1,4 +1,4 @@
-#include "kv_block_codec.h"
+#include "compression/block_codec.h"
 
 #include <zlib.h>
 
@@ -7,9 +7,9 @@
 #include <random>
 #include <stdexcept>
 
-using mooncake::kv::Backend;
-using mooncake::kv::Decode;
-using mooncake::kv::Encode;
+using mooncake::compression::Backend;
+using mooncake::compression::Decode;
+using mooncake::compression::Encode;
 
 namespace {
 void Require(bool condition, const char* what) {

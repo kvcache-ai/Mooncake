@@ -1,5 +1,5 @@
-#include "kv_block_codec.h"
-#include "kv_transform.h"
+#include "compression/block_codec.h"
+#include "transform.h"
 
 #include <array>
 #include <atomic>
@@ -19,7 +19,7 @@ extern "C" {
 #include <qae_mem.h>
 }
 
-namespace mooncake::kv {
+namespace mooncake::compression {
 namespace {
 void Check(CpaStatus status, const char* operation) {
     if (status != CPA_STATUS_SUCCESS) throw std::runtime_error(operation);
@@ -211,4 +211,4 @@ void QatTransform(std::span<CodecBlock> blocks, bool compress) {
                             result.produced);
     }
 }
-}  // namespace mooncake::kv
+}  // namespace mooncake::compression

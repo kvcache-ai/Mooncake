@@ -1,6 +1,6 @@
-# Experimental host KV DEFLATE codec
+# Lossless host object compression
 
-A client-side, lossless codec for complete host KV objects. It follows the
+A client-side, lossless codec for complete host byte buffers. It follows the
 boundary of the FP8 codec proposal (#4346 / #4347): the record is
 self-describing, sits above the Store `put` / `get` bytes API, and the master,
 Transfer Engine, `ObjectMetadata` and `GetReplicaListResponse` are unchanged.
@@ -8,16 +8,19 @@ Transfer Engine, `ObjectMetadata` and `GetReplicaListResponse` are unchanged.
 describe the stored (encoded) bytes. The logical length lives only in the
 record.
 
-Build with `-DWITH_STORE=ON` and `-DSTORE_USE_KV_CODEC=ON` (zlib only) or
+Build with `-DWITH_STORE=ON` and `-DSTORE_USE_COMPRESSION=ON` (zlib only) or
 `-DSTORE_USE_QAT=ON` (zlib plus qatlib). Both are off by default. QAT needs a
 provisioned DC-capable VF, qatlib headers, `libqat` and `libusdm`. A failed QAT
 operation raises; there is no silent software retry.
+
+The original `STORE_USE_KV_CODEC` flag and `put_kv`, `get_kv`, `put_kv_batch`,
+`get_kv_batch` and `kv_storage_key` names remain compatibility aliases.
 
 ## Namespace
 
 Encoded objects use `__mc_codec__/deflate-raw-v1/<key>`, the same reserved
 prefix as #4347. An uninstrumented `get` / `batch_get` of `<key>` therefore
-never resolves an encoded object. `MooncakeDistributedStore.kv_storage_key(key)`
+never resolves an encoded object. `MooncakeDistributedStore.compressed_storage_key(key)`
 returns the physical key for `remove` / `is_exist`. Empty keys are rejected.
 
 ## Record (`MCKD`, version 1)
@@ -55,7 +58,7 @@ length, decides how the reader handles it.
 
 ## Writer rules and scope
 
-- `put_kv` / `put_kv_batch` call the insert-only `put` / `put_batch`. An existing
+- `put_compressed` / `put_compressed_batch` call the insert-only `put` / `put_batch`. An existing
   key returns success without rewriting, so a later change in compression ratio
   never writes into old buffers. No `upsert_kv` is offered in v1.
 - Inputs must be contiguous host buffers. Device pointers are rejected instead of
@@ -65,7 +68,7 @@ length, decides how the reader handles it.
 - One batch may mix raw and deflate chunks and objects. Each object is decoded
   independently.
 - Out of scope for v1: range reads, zero-copy descriptors, `get_into` into caller
-  buffers, device buffers and P/D transfer. `get_kv` reads the whole stored
+  buffers, device buffers and P/D transfer. `get_compressed` reads the whole stored
   object through `get_buffer`, which also covers objects evicted to DISK,
   LOCAL_DISK or DFS. Do not use range or descriptor APIs on the physical key;
   they return stored bytes.
@@ -74,20 +77,20 @@ length, decides how the reader handles it.
 
 ```python
 payload = bytes(128 * 1024)
-assert store.put_kv("block-42", payload, backend="qat") == 0
-assert store.get_kv("block-42", max_output=len(payload), backend="cpu") == payload
-assert store.put_kv_batch(["a", "b"], [payload, b"x"], backend="cpu") == 0
-assert store.get_kv_batch(["a", "b"], max_output=len(payload)) == [payload, b"x"]
-store.remove(store.kv_storage_key("a"))
+assert store.put_compressed("block-42", payload, backend="qat") == 0
+assert store.get_compressed("block-42", max_output=len(payload), backend="cpu") == payload
+assert store.put_compressed_batch(["a", "b"], [payload, b"x"], backend="cpu") == 0
+assert store.get_compressed_batch(["a", "b"], max_output=len(payload)) == [payload, b"x"]
+store.remove(store.compressed_storage_key("a"))
 ```
 
-`get_kv` returns `None` when no object is returned. Malformed records raise,
+`get_compressed` returns `None` when no object is returned. Malformed records raise,
 including inside a batch.
 
 If a KV operation is active, `close()` raises `RuntimeError` without tearing
 down the client. Retry after all KV calls have returned.
 
-Both `put_kv` and `put_kv_batch` accept the optional `config` argument used
+Both `put_compressed` and `put_compressed_batch` accept the optional `config` argument used
 by `put`. For example, pass a `ReplicateConfig` with `replica_num = 2` to
 request two replicas of the encoded record.
 

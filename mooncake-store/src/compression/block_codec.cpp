@@ -1,5 +1,5 @@
-#include "kv_block_codec.h"
-#include "kv_transform.h"
+#include "compression/block_codec.h"
+#include "transform.h"
 
 #include <zlib.h>
 
@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace mooncake::kv {
+namespace mooncake::compression {
 namespace {
 constexpr size_t kChunk = 32768;
 constexpr std::string_view kMagic = "MCKD";
@@ -206,4 +206,4 @@ std::string Decode(std::string_view frame, Backend backend, size_t max_output) {
     return out;
 }
 
-}  // namespace mooncake::kv
+}  // namespace mooncake::compression

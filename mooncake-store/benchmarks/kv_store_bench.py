@@ -81,11 +81,14 @@ def worker(master, segment, pipe):
             action, *args = message
             if action == "mixed":
                 keys, values = args
-                assert store.get_kv_batch(keys, max(map(len, values)), "cpu") == values
+                assert (
+                    store.get_compressed_batch(keys, max(map(len, values)), "cpu")
+                    == values
+                )
                 pipe.send(True)
             elif action == "truncated":
                 try:
-                    store.get_kv(args[0], 65536, "cpu")
+                    store.get_compressed(args[0], 65536, "cpu")
                 except (ValueError, RuntimeError):
                     pipe.send(True)
                 else:
@@ -95,7 +98,7 @@ def worker(master, segment, pipe):
                 read = (
                     store.get
                     if mode == "raw"
-                    else lambda key: store.get_kv(key, len(value), mode)
+                    else lambda key: store.get_compressed(key, len(value), mode)
                 )
                 samples = []
                 count = completions()[1] if mode == "qat" and measure else 0
@@ -139,15 +142,15 @@ def check_mutable_inputs(store, prefix):
     thread = threading.Thread(target=mutate)
     thread.start()
     try:
-        assert store.put_kv(single, source, "cpu") == 0
-        assert store.put_kv_batch([batch], [view], "cpu") == 0
+        assert store.put_compressed(single, source, "cpu") == 0
+        assert store.put_compressed_batch([batch], [view], "cpu") == 0
     finally:
         stop.set()
         thread.join()
-    assert store.get_kv(single, len(source)) in patterns
-    assert store.get_kv_batch([batch], len(source))[0] in patterns
+    assert store.get_compressed(single, len(source)) in patterns
+    assert store.get_compressed_batch([batch], len(source))[0] in patterns
     for key in (single, batch):
-        assert store.remove(store.kv_storage_key(key), True) == 0
+        assert store.remove(store.compressed_storage_key(key), True) == 0
 
 
 def main():
@@ -178,13 +181,13 @@ def main():
         config.replica_num = 2
         values = [bytes(65536), payload("entropy", 65536)]
         keys = [prefix + "mixed0", prefix + "mixed1"]
-        assert store.put_kv_batch(keys, values, "qat", config) == 0
+        assert store.put_compressed_batch(keys, values, "qat", config) == 0
         reader.send(("mixed", keys, values))
         assert receive(reader)
-        frames = [store.get(store.kv_storage_key(key)) for key in keys]
+        frames = [store.get(store.compressed_storage_key(key)) for key in keys]
         assert frames[0][16] == 1 and frames[1][16] == 0
         bad = prefix + "truncated"
-        assert store.put(store.kv_storage_key(bad), frames[0][:-1], config) == 0
+        assert store.put(store.compressed_storage_key(bad), frames[0][:-1], config) == 0
         reader.send(("truncated", bad))
         assert receive(reader)
         writer = csv.writer(sys.stdout, lineterminator="\n")
@@ -204,7 +207,11 @@ def main():
                         put = (
                             (lambda key: store.put(key, value, config))
                             if mode == "raw"
-                            else (lambda key: store.put_kv(key, value, mode, config))
+                            else (
+                                lambda key: store.put_compressed(
+                                    key, value, mode, config
+                                )
+                            )
                         )
                         for key in keys[:5]:
                             assert put(key) == 0
@@ -223,7 +230,7 @@ def main():
                         physical = (
                             keys
                             if mode == "raw"
-                            else [store.kv_storage_key(key) for key in keys]
+                            else [store.compressed_storage_key(key) for key in keys]
                         )
                         descs = store.batch_get_replica_desc(physical)
                         sizes = set()

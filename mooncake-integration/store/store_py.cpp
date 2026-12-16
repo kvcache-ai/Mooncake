@@ -39,28 +39,28 @@
 #include "python_buffer.h"
 #include "store_py_internal.h"
 #include "store/store_key_py.h"
-#ifdef MOONCAKE_STORE_KV_CODEC
-#include "kv_block_codec.h"
+#ifdef MOONCAKE_STORE_COMPRESSION
+#include "compression/block_codec.h"
 #endif
 
 namespace py = nanobind;
 
 namespace mooncake {
 namespace {
-#ifdef MOONCAKE_STORE_KV_CODEC
-kv::Backend kv_backend(const std::string &name) {
-    if (name == "cpu") return kv::Backend::Cpu;
-    if (name == "qat") return kv::Backend::Qat;
+#ifdef MOONCAKE_STORE_COMPRESSION
+compression::Backend compression_backend(const std::string &name) {
+    if (name == "cpu") return compression::Backend::Cpu;
+    if (name == "qat") return compression::Backend::Qat;
     throw std::invalid_argument("KV backend must be 'cpu' or 'qat'");
 }
 
-std::string kv_storage_key(const std::string &key) {
+std::string compressed_storage_key(const std::string &key) {
     if (key.empty()) throw std::invalid_argument("KV key must be nonempty");
     return "__mc_codec__/deflate-raw-v1/" + key;
 }
 
-py::object decode_kv(const std::shared_ptr<BufferHandle> &handle,
-                     kv::Backend backend, size_t max_output) {
+py::object decode_compressed(const std::shared_ptr<BufferHandle> &handle,
+                             compression::Backend backend, size_t max_output) {
     if (!handle) return py::none();
     std::string decoded;
     {
@@ -68,8 +68,9 @@ py::object decode_kv(const std::shared_ptr<BufferHandle> &handle,
         if (device::GetAcceleratorRegistry()
                 .RuntimeAccelerators()
                 .FindDeviceForPointer(handle->ptr()))
-            throw std::invalid_argument("get_kv requires a host buffer");
-        decoded = kv::Decode(
+            throw std::invalid_argument(
+                "get_compressed requires a host buffer");
+        decoded = compression::Decode(
             {static_cast<const char *>(handle->ptr()), handle->size()}, backend,
             max_output);
     }
@@ -420,14 +421,14 @@ inline std::span<const char> contiguous_buffer_span(const Py_buffer &info) {
     }
     return {static_cast<const char *>(info.buf), static_cast<size_t>(info.len)};
 }
-#ifdef MOONCAKE_STORE_KV_CODEC
-std::string encode_kv(py::handle value, kv::Backend backend) {
+#ifdef MOONCAKE_STORE_COMPRESSION
+std::string encode_compressed(py::handle value, compression::Backend backend) {
     PythonBuffer buffer(value);
     const auto bytes = contiguous_buffer_span(buffer.view());
     if (device::GetAcceleratorRegistry()
             .RuntimeAccelerators()
             .FindDeviceForPointer(bytes.data()))
-        throw std::invalid_argument("put_kv requires a host buffer");
+        throw std::invalid_argument("put_compressed requires a host buffer");
     std::string_view input(bytes.data(), bytes.size());
     std::string snapshot;
     if (!PyBytes_CheckExact(value.ptr())) {
@@ -435,7 +436,7 @@ std::string encode_kv(py::handle value, kv::Backend backend) {
         input = snapshot;
     }
     py::gil_scoped_release release;
-    return kv::Encode(input, backend);
+    return compression::Encode(input, backend);
 }
 #endif
 
@@ -706,7 +707,7 @@ class MooncakeStorePyWrapper {
 
     MooncakeStorePyWrapper() = default;
 
-#ifdef MOONCAKE_STORE_KV_CODEC
+#ifdef MOONCAKE_STORE_COMPRESSION
     size_t active_kv_operations_{};
 
     struct KvOperation {
@@ -3000,8 +3001,9 @@ NB_MODULE(_store, m) {
 
     // Create a wrapper that exposes DistributedObjectStore with Python-specific
     // methods
-    py::class_<MooncakeStorePyWrapper>(m, "MooncakeDistributedStore")
-        .def(py::init<>())
+    auto store_type =
+        py::class_<MooncakeStorePyWrapper>(m, "MooncakeDistributedStore");
+    store_type.def(py::init<>())
         .def(
             "begin_weight_snapshot",
             [](MooncakeStorePyWrapper &self, py::object snapshot,
@@ -3170,46 +3172,50 @@ NB_MODULE(_store, m) {
                  return self.store_->alloc_from_mem_pool(size);
              })
         .def("get", &mooncake::MooncakeStorePyWrapper::get)
-#ifdef MOONCAKE_STORE_KV_CODEC
-        .def_static("kv_storage_key", &kv_storage_key, py::arg("key"))
+#ifdef MOONCAKE_STORE_COMPRESSION
+        .def_static("compressed_storage_key", &compressed_storage_key,
+                    py::arg("key"))
         .def(
-            "put_kv",
+            "put_compressed",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                py::handle value, const std::string &backend,
                const ReplicateConfig &config) {
                 MooncakeStorePyWrapper::KvOperation op(self);
-                auto frame = encode_kv(value, kv_backend(backend));
+                auto frame =
+                    encode_compressed(value, compression_backend(backend));
                 py::gil_scoped_release release;
-                return op.client->put(kv_storage_key(key), frame, config);
+                return op.client->put(compressed_storage_key(key), frame,
+                                      config);
             },
             py::arg("key"), py::arg("value"), py::arg("backend"),
             py::arg("config") = ReplicateConfig{})
         .def(
-            "get_kv",
+            "get_compressed",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                size_t max_output, const std::string &backend) {
                 MooncakeStorePyWrapper::KvOperation op(self);
-                auto engine = kv_backend(backend);
+                auto engine = compression_backend(backend);
                 py::gil_scoped_release release;
-                auto handle = op.client->get_buffer(kv_storage_key(key));
+                auto handle =
+                    op.client->get_buffer(compressed_storage_key(key));
                 py::gil_scoped_acquire acquire;
-                return decode_kv(handle, engine, max_output);
+                return decode_compressed(handle, engine, max_output);
             },
             py::arg("key"), py::arg("max_output"), py::arg("backend") = "cpu")
         .def(
-            "put_kv_batch",
+            "put_compressed_batch",
             [](MooncakeStorePyWrapper &self, std::vector<std::string> keys,
                const std::vector<py::object> &values,
                const std::string &backend, const ReplicateConfig &config) {
                 MooncakeStorePyWrapper::KvOperation op(self);
-                auto engine = kv_backend(backend);
+                auto engine = compression_backend(backend);
                 if (keys.size() != values.size())
                     throw std::invalid_argument("KV batch length mismatch");
-                for (auto &key : keys) key = kv_storage_key(key);
+                for (auto &key : keys) key = compressed_storage_key(key);
                 std::vector<std::string> frames;
                 frames.reserve(values.size());
                 for (const auto &value : values)
-                    frames.push_back(encode_kv(value, engine));
+                    frames.push_back(encode_compressed(value, engine));
                 std::vector<std::span<const char>> slices;
                 for (const auto &frame : frames) slices.emplace_back(frame);
                 py::gil_scoped_release release;
@@ -3218,12 +3224,12 @@ NB_MODULE(_store, m) {
             py::arg("keys"), py::arg("values"), py::arg("backend"),
             py::arg("config") = ReplicateConfig{})
         .def(
-            "get_kv_batch",
+            "get_compressed_batch",
             [](MooncakeStorePyWrapper &self, std::vector<std::string> keys,
                size_t max_output, const std::string &backend) {
                 MooncakeStorePyWrapper::KvOperation op(self);
-                auto engine = kv_backend(backend);
-                for (auto &key : keys) key = kv_storage_key(key);
+                auto engine = compression_backend(backend);
+                for (auto &key : keys) key = compressed_storage_key(key);
                 py::gil_scoped_release release;
                 auto handles = op.client->batch_get_buffer(keys);
                 if (handles.size() != keys.size())
@@ -3231,7 +3237,8 @@ NB_MODULE(_store, m) {
                 py::gil_scoped_acquire acquire;
                 py::list result;
                 for (const auto &handle : handles)
-                    result.append(decode_kv(handle, engine, max_output));
+                    result.append(
+                        decode_compressed(handle, engine, max_output));
                 return result;
             },
             py::arg("keys"), py::arg("max_output"), py::arg("backend") = "cpu")
@@ -3372,7 +3379,7 @@ NB_MODULE(_store, m) {
         .def(
             "close",
             [](MooncakeStorePyWrapper &self) {
-#ifdef MOONCAKE_STORE_KV_CODEC
+#ifdef MOONCAKE_STORE_COMPRESSION
                 if (self.active_kv_operations_)
                     throw std::runtime_error("Store has active KV operations");
 #endif
@@ -4372,6 +4379,14 @@ NB_MODULE(_store, m) {
         "Bind the current thread and memory allocation preference to the "
         "specified NUMA node");
 
+#ifdef MOONCAKE_STORE_COMPRESSION
+    store_type.attr("put_kv") = store_type.attr("put_compressed");
+    store_type.attr("get_kv") = store_type.attr("get_compressed");
+    store_type.attr("put_kv_batch") = store_type.attr("put_compressed_batch");
+    store_type.attr("get_kv_batch") = store_type.attr("get_compressed_batch");
+    store_type.def_static("kv_storage_key", &compressed_storage_key,
+                          py::arg("key"));
+#endif
     m.def("get_alloc_func_addr", &get_alloc_func_addr);
     m.def("get_free_func_addr", &get_free_func_addr);
 

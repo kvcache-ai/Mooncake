@@ -194,9 +194,9 @@ if(WITH_STORE)
     store/store_py.cpp
     store/buffer_pool.cpp
     integration_utils.h)
-  if(TARGET mooncake_kv_codec)
-    target_link_libraries(store PRIVATE mooncake_kv_codec)
-    target_compile_definitions(store PRIVATE MOONCAKE_STORE_KV_CODEC)
+  if(TARGET mooncake_compression)
+    target_link_libraries(store PRIVATE mooncake_compression)
+    target_compile_definitions(store PRIVATE MOONCAKE_STORE_COMPRESSION)
   endif()
   set_target_properties(store PROPERTIES OUTPUT_NAME "_store" INSTALL_RPATH
                                                               "$ORIGIN")

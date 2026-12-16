@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 
-namespace mooncake::kv {
+namespace mooncake::compression {
 inline constexpr size_t kMaxQatDepth = 16;
 struct CodecBlock {
     std::string_view input;
@@ -16,4 +16,4 @@ struct CodecBlock {
 };
 size_t QatDepth();
 void QatTransform(std::span<CodecBlock> blocks, bool compress);
-}  // namespace mooncake::kv
+}  // namespace mooncake::compression
