@@ -358,7 +358,18 @@ impl LocalRouteTable {
             _ => false,
         };
         let marker_blocked = self.delete_marker_blocks_insert(key, next);
-        if !matches || marker_blocked {
+        // A timed-out publish can be retried after its exact route is already installed.
+        let replayed = !matches
+            && next.is_some_and(|route| {
+                route.state != RouteState::Tombstone
+                    && expected.is_none_or(|version| version < route.version)
+                    && current.as_ref().is_some_and(|current| {
+                        current.version == route.version
+                            && current.replicas == route.replicas
+                            && current == route
+                    })
+            });
+        if (!matches && !replayed) || marker_blocked {
             if marker_blocked {
                 record_delete_marker_event("blocked_stale_route", 1);
             }
@@ -373,7 +384,11 @@ impl LocalRouteTable {
             return result;
         }
 
-        let applied_delete_version = self.apply_update(key, next, expected);
+        let applied_delete_version = if replayed {
+            None
+        } else {
+            self.apply_update(key, next, expected)
+        };
         let result = CasResult {
             applied: true,
             current: next
@@ -933,6 +948,128 @@ mod tests {
         assert_eq!(table.get(&key).unwrap().version, RouteVersion(4));
         table.replace(&key, None);
         assert!(table.get(&key).is_none());
+    }
+
+    #[test]
+    fn publish_cas_replay_accepts_identical_created_route() {
+        let key = ObjectKey::new("publish-replay-create");
+        let mut route = test_route(&key, 1);
+        route.replicas[0].allocation_id = Some(41);
+        let mut table = LocalRouteTable::default();
+        let applied = table.compare_and_swap(&key, None, Some(&route));
+        assert!(applied.applied);
+        let owner_epoch = table.owner_epochs.clone();
+        let gauges = table.gauge_snapshot().clone();
+
+        assert_eq!(table.compare_and_swap(&key, None, Some(&route)), applied);
+        assert_eq!(table.owner_epochs, owner_epoch);
+        assert_eq!(table.gauge_snapshot(), &gauges);
+        assert_gauges_match_routes(&table);
+    }
+
+    #[test]
+    fn publish_cas_replay_accepts_identical_updated_route() {
+        let key = ObjectKey::new("publish-replay-update");
+        let old = test_route(&key, 1);
+        let mut updated = test_route(&key, 2);
+        updated.replicas[0].allocation_id = Some(42);
+        let mut table = LocalRouteTable::default();
+        assert!(table.compare_and_swap(&key, None, Some(&old)).applied);
+        let applied = table.compare_and_swap(&key, Some(old.version), Some(&updated));
+        assert!(applied.applied);
+        let owner_epoch = table.owner_epochs.clone();
+        let gauges = table.gauge_snapshot().clone();
+
+        assert_eq!(
+            table.compare_and_swap(&key, Some(old.version), Some(&updated)),
+            applied
+        );
+        assert_eq!(table.owner_epochs, owner_epoch);
+        assert_eq!(table.gauge_snapshot(), &gauges);
+        assert_gauges_match_routes(&table);
+    }
+
+    #[test]
+    fn publish_cas_replay_preserves_conflicts_for_different_routes() {
+        let key = ObjectKey::new("publish-replay-conflict");
+        let mut route = test_route(&key, 2);
+        route.replicas[0].allocation_id = Some(42);
+        let mut table = LocalRouteTable::default();
+        assert!(table.compare_and_swap(&key, None, Some(&route)).applied);
+        let mut other_allocation = route.clone();
+        other_allocation.replicas[0].allocation_id = Some(43);
+        let mut other_payload = route.clone();
+        other_payload.replicas[0].checksum = Some(43);
+        let mut other_version = route.clone();
+        other_version.version = RouteVersion(3);
+        let mut other_compatibility = route.clone();
+        other_compatibility.compatibility.metadata_schema_version += 1;
+        let mut other_namespace = route.clone();
+        other_namespace.namespace = Some(NamespaceScope::new("other", "default", "default"));
+
+        for next in [
+            other_allocation,
+            other_payload,
+            other_version,
+            other_compatibility,
+            other_namespace,
+        ] {
+            for expected in [None, Some(RouteVersion(1))] {
+                let conflict = table.compare_and_swap(&key, expected, Some(&next));
+                assert!(!conflict.applied);
+                assert_eq!(conflict.current, Some(route.clone()));
+            }
+        }
+        assert!(
+            !table
+                .compare_and_swap(&key, Some(RouteVersion(3)), Some(&route))
+                .applied
+        );
+        assert_eq!(table.get(&key), Some(route));
+    }
+
+    #[test]
+    fn publish_cas_replay_preserves_delete_fences() {
+        let key = ObjectKey::new("publish-replay-delete");
+        let route = test_route(&key, 2);
+        let mut table = LocalRouteTable::default();
+        assert!(table.compare_and_swap(&key, None, Some(&route)).applied);
+        assert!(
+            !table
+                .compare_and_swap(&key, Some(RouteVersion(1)), None)
+                .applied
+        );
+
+        let mut tombstone = route.clone();
+        tombstone.state = RouteState::Tombstone;
+        tombstone.version = RouteVersion(3);
+        assert!(
+            table
+                .compare_and_swap(&key, Some(route.version), Some(&tombstone))
+                .applied
+        );
+        let owner_epochs = table.owner_epochs.clone();
+        let gauges = table.gauge_snapshot().clone();
+        for expected in [None, Some(RouteVersion(1)), Some(tombstone.version)] {
+            let stale = table.compare_and_swap(&key, expected, Some(&route));
+            assert!(!stale.applied);
+            assert_eq!(stale.delete_version, Some(tombstone.version));
+        }
+        assert!(
+            !table
+                .compare_and_swap(&key, Some(route.version), Some(&tombstone))
+                .applied
+        );
+        assert!(
+            !table
+                .compare_and_swap(&key, Some(route.version), None)
+                .applied
+        );
+        assert_eq!(table.get(&key), None);
+        assert_eq!(table.delete_marker(&key), Some(tombstone.version));
+        assert_eq!(table.owner_epochs, owner_epochs);
+        assert_eq!(table.gauge_snapshot(), &gauges);
+        assert_gauges_match_routes(&table);
     }
 
     #[test]
