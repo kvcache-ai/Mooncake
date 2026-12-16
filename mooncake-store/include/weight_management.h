@@ -592,6 +592,38 @@ inline bool IsTerminalWeightUpsertPhase(WeightUpsertPhase phase) {
            phase == WeightUpsertPhase::ABORTED;
 }
 
+inline bool SameWeightUpsertRequest(const WeightUpsertClaim& lhs,
+                                    const WeightUpsertClaim& rhs) {
+    return lhs.request_id == rhs.request_id &&
+           lhs.base_identity == rhs.base_identity &&
+           lhs.target_identity == rhs.target_identity && lhs.mode == rhs.mode &&
+           lhs.expected_base_metadata_generation ==
+               rhs.expected_base_metadata_generation &&
+           lhs.import == rhs.import;
+}
+
+inline bool IsValidUpsertPhaseTransition(WeightUpsertPhase from,
+                                         WeightUpsertPhase to,
+                                         WeightUpsertMode mode) {
+    if (from == to) {
+        return true;
+    }
+    if (to == WeightUpsertPhase::ABORTED &&
+        !IsTerminalWeightUpsertPhase(from)) {
+        return true;
+    }
+    if (mode == WeightUpsertMode::PUT_FIRST) {
+        return (from == WeightUpsertPhase::PREPARING_TARGET &&
+                to == WeightUpsertPhase::RETIRING_BASE) ||
+               (from == WeightUpsertPhase::RETIRING_BASE &&
+                to == WeightUpsertPhase::COMPLETED);
+    }
+    return (from == WeightUpsertPhase::DELETING_BASE &&
+            to == WeightUpsertPhase::TARGET_IMPORTING) ||
+           (from == WeightUpsertPhase::TARGET_IMPORTING &&
+            to == WeightUpsertPhase::COMPLETED);
+}
+
 inline WeightValidationResult ValidateWeightManifestReference(
     const WeightManifestReference& manifest) {
     if (!IsValidWeightComponent(manifest.manifest_key)) {

@@ -1603,6 +1603,35 @@ TEST_F(OpLogApplierTest, AppliesWeightLineageWithCasOrdering) {
                   MakeWeightLineageMetadataKey(lineage.identity),
                   SerializePayload(WeightLineageUpsertOp{.lineage = stale}));
     EXPECT_FALSE(applier_->ApplyOpLogEntry(entry));
+
+    auto check_transition = [&](const WeightLineageMetadata& from,
+                                const WeightLineageMetadata& to, bool valid) {
+        StandbyMetadataStore standby;
+        ASSERT_TRUE(standby.PutWeightLineage(from));
+        ASSERT_TRUE(ValidateWeightLineageMetadata(to).ok());
+        OpLogApplier applier(&standby, cluster_id_);
+        EXPECT_EQ(valid, applier.ApplyOpLogEntry(MakeEntry(
+                             1, OpType::WEIGHT_LINEAGE_UPSERT,
+                             MakeWeightLineageMetadataKey(to.identity),
+                             SerializePayload(WeightLineageUpsertOp{to}))));
+        EXPECT_EQ(valid ? to : from, standby.GetWeightLineage(from.identity));
+        EXPECT_EQ(valid ? 2u : 1u, applier.GetExpectedSequenceId());
+    };
+    check_transition(lineage, lineage, true);
+    auto next = lineage;
+    ++next.lineage_metadata_generation;
+    auto aborted = lineage;
+    aborted.latest_claim->phase = WeightUpsertPhase::ABORTED;
+    check_transition(aborted, next, false);
+    next.latest_claim->request_id = "request-2";
+    check_transition(lineage, next, false);
+    check_transition(aborted, next, true);
+    next.latest_claim->request_id = "request-1";
+    --next.latest_claim->created_at_ms;
+    check_transition(lineage, next, false);
+    next.latest_claim->created_at_ms = lineage.latest_claim->created_at_ms;
+    ++next.latest_claim->import.expected_logical_bytes;
+    check_transition(lineage, next, false);
 }
 
 }  // namespace mooncake::test

@@ -81,27 +81,6 @@ bool SameUpsertRequest(const WeightUpsertClaim& claim,
            claim.import.payload_layout == import.payload_layout;
 }
 
-bool IsValidUpsertPhaseTransition(WeightUpsertPhase from, WeightUpsertPhase to,
-                                  WeightUpsertMode mode) {
-    if (from == to) {
-        return true;
-    }
-    if (to == WeightUpsertPhase::ABORTED &&
-        !IsTerminalWeightUpsertPhase(from)) {
-        return true;
-    }
-    if (mode == WeightUpsertMode::PUT_FIRST) {
-        return (from == WeightUpsertPhase::PREPARING_TARGET &&
-                to == WeightUpsertPhase::RETIRING_BASE) ||
-               (from == WeightUpsertPhase::RETIRING_BASE &&
-                to == WeightUpsertPhase::COMPLETED);
-    }
-    return (from == WeightUpsertPhase::DELETING_BASE &&
-            to == WeightUpsertPhase::TARGET_IMPORTING) ||
-           (from == WeightUpsertPhase::TARGET_IMPORTING &&
-            to == WeightUpsertPhase::COMPLETED);
-}
-
 bool IsBaseLeaseFenced(const WeightLineageMetadata& lineage,
                        const WeightRevisionIdentity& identity) {
     if (!lineage.latest_claim.has_value() ||
@@ -1082,16 +1061,9 @@ WeightMetadataStore::Result<WeightLineageMetadata> WeightMetadataStore::Publish(
                 mutation.previous->latest_claim.has_value()
             ? &*mutation.previous->latest_claim
             : nullptr;
-    const bool new_claim =
-        claim.has_value() &&
-        (previous_claim == nullptr ||
-         claim->request_id != previous_claim->request_id ||
-         claim->base_identity != previous_claim->base_identity ||
-         claim->target_identity != previous_claim->target_identity ||
-         claim->mode != previous_claim->mode ||
-         claim->expected_base_metadata_generation !=
-             previous_claim->expected_base_metadata_generation ||
-         claim->import != previous_claim->import);
+    const bool new_claim = claim.has_value() &&
+                           (previous_claim == nullptr ||
+                            !SameWeightUpsertRequest(*claim, *previous_claim));
     if (new_claim) {
         const auto base = ValidateUpsertBaseLocked(
             claim->base_identity, claim->expected_base_metadata_generation);
