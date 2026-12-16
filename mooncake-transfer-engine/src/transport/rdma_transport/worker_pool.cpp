@@ -1310,6 +1310,46 @@ void WorkerPool::performPostSend(int thread_id) {
         }
         auto endpoint_lifecycle_lock =
             context_.lockEndpointLifecycle(entry.first);
+        // A descriptor observed under another path's gate can already be stale
+        // by the time this queue is admitted. Deduplicate only within this
+        // gate.
+        std::unordered_map<SegmentID, std::shared_ptr<Transport::SegmentDesc>>
+            targets;
+        // A queued slice can outlive its descriptor. Validate before even the
+        // thread-local endpoint cache; never perform metadata RPCs here.
+        auto &slices = entry.second;
+        size_t kept = 0;
+        SegmentID last_target = static_cast<SegmentID>(-1);
+        bool last_current = false;
+        for (size_t i = 0; i < slices.size(); ++i) {
+            auto *slice = slices[i];
+            const auto target = slice->target_id;
+            if (i == 0 || target != last_target) {
+                auto [cached, inserted] = targets.try_emplace(target);
+                if (inserted)
+                    cached->second =
+                        context_.engine().meta()->getCachedSegmentDescByID(
+                            target);
+                const auto &desc = cached->second;
+                last_current = false;
+                if (desc && desc->protocol == "rdma") {
+                    for (size_t device = 0; device < desc->devices.size();
+                         ++device) {
+                        if (desc->internedNicPath(device) == entry.first) {
+                            last_current = true;
+                            break;
+                        }
+                    }
+                }
+                last_target = target;
+            }
+            if (last_current)
+                slices[kept++] = slice;
+            else
+                failed_slice_list.push_back(slice);
+        }
+        slices.resize(kept);
+        if (slices.empty()) continue;
 #ifdef CONFIG_CACHE_ENDPOINT
         auto &endpoint = endpoint_map[entry.first];
         if (endpoint == nullptr || !endpoint->active())
@@ -1324,6 +1364,9 @@ void WorkerPool::performPostSend(int thread_id) {
             entry.second.clear();
             continue;
         }
+        // Admission observed this peer even if metadata disappears during
+        // creation.
+        endpoint->metadata_observed_.store(true, std::memory_order_relaxed);
         auto pending = pending_setups.find(entry.first);
         // Passive setup can connect an endpoint before active admission.
         // Only a submitted RPC needs to be consumed before using the QPs.
@@ -2626,7 +2669,7 @@ void WorkerPool::monitorWorker() {
             // insertions are happening. Without this, reclaim only runs
             // from RdmaContext::endpoint() and the waiting list grows
             // unboundedly under failure load. See issue #1845.
-            context_.reclaimEndpoints();
+            context_.reclaimEndpoints(this);
             // Drop expired active-connect pause entries so the map doesn't grow
             // for peers that are never re-attempted after their pause lapses.
             context_.pruneConnectPause();

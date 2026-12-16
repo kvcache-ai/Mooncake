@@ -254,7 +254,9 @@ class RdmaContext {
     // intended to be invoked periodically from monitorWorker so reclaim is
     // not gated on new endpoint insertions (which can stall under failure
     // load while evictions/deletions continue). See issue #1845.
-    void reclaimEndpoints();
+    // worker_pool, when provided, retires congestion-control endpoint
+    // bindings before metadata-stale endpoints are deleted.
+    void reclaimEndpoints(WorkerPool *worker_pool = nullptr);
 
     // Number of endpoints awaiting reclaim. For tests and operator
     // observability.

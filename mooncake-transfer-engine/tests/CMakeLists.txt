@@ -989,3 +989,11 @@ endif()
 if(COMMAND mooncake_set_heavy_compile_target)
   mooncake_set_heavy_compile_target(tcp_write_visibility_test)
 endif()
+
+# Metadata-to-endpoint retirement with fake verbs; no RDMA device required.
+add_executable(rdma_metadata_retirement_test
+               ${WORKSPACE}/rdma_metadata_retirement_test.cpp)
+target_link_libraries(rdma_metadata_retirement_test PRIVATE transfer_engine
+                                                            gtest gtest_main)
+add_test(NAME rdma_metadata_retirement_test
+         COMMAND rdma_metadata_retirement_test)

@@ -99,6 +99,17 @@ class RdmaContextTestPeer {
         context.transfer_worker_count_ = count;
     }
 
+    static void seedCompletionQueue(RdmaContext &context, ibv_cq *cq) {
+        context.cq_list_.emplace_back();
+        context.cq_list_.back().native = cq;
+        context.active_.store(true);
+    }
+
+    static void seedLifecycleLocks(RdmaContext &context) {
+        context.endpoint_lifecycle_locks_.push_back(
+            std::make_unique<std::mutex>());
+    }
+
     static void bindWorkerPool(RdmaContext &context,
                                std::shared_ptr<WorkerPool> pool) {
         context.worker_pool_ = std::move(pool);

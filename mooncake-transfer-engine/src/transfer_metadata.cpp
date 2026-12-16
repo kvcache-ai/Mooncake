@@ -1525,6 +1525,16 @@ bool TransferMetadata::SegmentDesc::operator==(const SegmentDesc &other) const {
            rdma_server_name == other.rdma_server_name;
 }
 
+std::unordered_set<std::string> TransferMetadata::cachedNicPaths() {
+    std::unordered_set<std::string> paths;
+    RWSpinlock::ReadGuard guard(segment_lock_);
+    for (const auto &[id, desc] : segment_id_to_desc_map_) {
+        if (desc->protocol != "rdma") continue;
+        for (size_t i = 0; i < desc->devices.size(); ++i)
+            paths.insert(desc->internedNicPath(i));
+    }
+    return paths;
+}
 int TransferMetadata::syncSegmentCache(const std::string &segment_name) {
     return syncSegmentCacheImpl(segment_name, false);
 }
@@ -1539,14 +1549,15 @@ int TransferMetadata::syncSegmentCacheImpl(const std::string &segment_name,
     const auto sync_start = std::chrono::steady_clock::now();
 
     // Collect segment names to sync first, then release lock before network I/O
-    std::vector<std::string> names_to_sync;
+    std::vector<std::pair<std::string, std::shared_ptr<SegmentDesc>>>
+        names_to_sync;
     {
         RWSpinlock::ReadGuard guard(segment_lock_);
         for (const auto &entry : segment_id_to_desc_map_) {
             if (entry.first == LOCAL_SEGMENT_ID) continue;
             if (!segment_name.empty() && entry.second->name != segment_name)
                 continue;
-            names_to_sync.push_back(entry.second->name);
+            names_to_sync.emplace_back(entry.second->name, entry.second);
         }
     }
 
@@ -1567,8 +1578,9 @@ int TransferMetadata::syncSegmentCacheImpl(const std::string &segment_name,
     // write lock below, so no shared state (segment_failure_counts_) is
     // touched during network I/O. Transient failures (kUnavailable) do NOT
     // enter this list -- they must not advance the streak.
-    std::vector<std::string> failed_names;
-    for (const auto &name : names_to_sync) {
+    std::vector<std::pair<std::string, std::shared_ptr<SegmentDesc>>>
+        failed_names;
+    for (const auto &[name, observed_desc] : names_to_sync) {
         GetResult status = GetResult::kUnavailable;
         auto segment_desc = getSegmentDescInternal(name, true, &status);
         if (segment_desc) {
@@ -1576,7 +1588,7 @@ int TransferMetadata::syncSegmentCacheImpl(const std::string &segment_name,
             ++fetched_count;
         } else if (status == GetResult::kNotFound) {
             ++failed_count;
-            failed_names.push_back(name);
+            failed_names.emplace_back(name, observed_desc);
             LOG(WARNING) << "segment " << name << " is now invalid";
         } else {
             // Transient backend failure (kUnavailable): the key may still
@@ -1671,7 +1683,16 @@ int TransferMetadata::syncSegmentCacheImpl(const std::string &segment_name,
         // across sync cycles is the signal that the segment is genuinely
         // gone; only then do we drop the cached entry, mirroring the erase
         // pattern in removeSegmentDesc() (segment_id_to_desc_map_ + name map).
-        for (const auto &name : failed_names) {
+        for (const auto &[name, observed_desc] : failed_names) {
+            auto it = segment_name_to_id_map_.find(name);
+            if (it == segment_name_to_id_map_.end()) continue;
+            auto desc_it = segment_id_to_desc_map_.find(it->second);
+            if (desc_it == segment_id_to_desc_map_.end() ||
+                desc_it->second != observed_desc) {
+                // An old absence must not invalidate an accepted replacement.
+                segment_failure_counts_.erase(name);
+                continue;
+            }
             ++segment_failure_counts_[name];
         }
         for (auto fit = segment_failure_counts_.begin();
