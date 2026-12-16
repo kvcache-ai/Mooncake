@@ -5,9 +5,30 @@
 #include <algorithm>
 #include <new>
 
-#include "master_metric_manager.h"
+#include "metrics/client_session_metrics.h"
 
 namespace mooncake {
+
+MC_DEFINE_GAUGE(master_active_clients, "master_active_clients",
+                "Total number of active clients");
+MC_DEFINE_GAUGE(master_client_liveness_active_clients,
+                "master_client_liveness_active_clients",
+                "Store Client liveness records currently Active");
+MC_DEFINE_GAUGE(master_client_liveness_suspected_clients,
+                "master_client_liveness_suspected_clients",
+                "Store Client liveness records currently Suspected");
+MC_DEFINE_GAUGE(master_client_liveness_offline_clients,
+                "master_client_liveness_offline_clients",
+                "Store Client liveness records currently Offline");
+MC_DEFINE_COUNTER(master_client_liveness_suspected_transitions_total,
+                  "master_client_liveness_suspected_transitions_total",
+                  "Store Client Active to Suspected transitions");
+MC_DEFINE_COUNTER(master_client_liveness_recoveries_total,
+                  "master_client_liveness_recoveries_total",
+                  "Store Client Suspected to Active recoveries");
+MC_DEFINE_COUNTER(master_client_liveness_offline_transitions_total,
+                  "master_client_liveness_offline_transitions_total",
+                  "Store Client Suspected to Offline transitions");
 namespace {
 
 // Passes a busy slot may be skipped before expiry closes its admission gate.
@@ -344,7 +365,7 @@ void ClientSessionRegistry::Registration::Commit() {
         if (kind_ == RegistrationKind::Remount &&
             slot_->liveness->ShouldRetainResources() &&
             !std::exchange(slot_->remount_completed, true)) {
-            MasterMetricManager::instance().inc_active_clients();
+            master_active_clients.Increment(1);
         }
         if (pending_host_id_) {
             registry_.SetSlotHostIdLocked(slot_, std::move(*pending_host_id_));
@@ -395,7 +416,9 @@ ClientLivenessObservation ClientSessionRegistry::ObserveSlot(
         slot->CancelExpiryDrain();
     }
     if (observation == ClientLivenessObservation::RECOVERED_ACTIVE) {
-        MasterMetricManager::instance().client_liveness_recovered();
+        master_client_liveness_suspected_clients.Decrement(1);
+        master_client_liveness_active_clients.Increment(1);
+        master_client_liveness_recoveries_total.Increment(1);
     }
     return observation;
 }
@@ -448,7 +471,7 @@ void ClientSessionRegistry::AdoptSlot(const UUID& client_id, const Slot& slot) {
     CHECK(slot->liveness->ClientId() == client_id);
     CHECK(!slots_.contains(client_id));
     slots_.emplace(client_id, slot);
-    MasterMetricManager::instance().client_liveness_record_created();
+    master_client_liveness_active_clients.Increment(1);
 }
 
 void ClientSessionRegistry::SetSlotHostIdLocked(const Slot& slot,
@@ -460,7 +483,7 @@ void ClientSessionRegistry::SetSlotHostIdLocked(const Slot& slot,
 
 void ClientSessionRegistry::ClearSlotStateLocked(const Slot& slot) {
     if (std::exchange(slot->remount_completed, false)) {
-        MasterMetricManager::instance().dec_active_clients();
+        master_active_clients.Decrement(1);
     }
     slot->host_id.clear();
 }
@@ -483,7 +506,7 @@ void ClientSessionRegistry::EraseSlot(const UUID& client_id, const Slot& slot,
     std::unique_lock lock(mutex_);
     CHECK(FindSlotLocked(client_id) == slot);
     const auto state = slot->liveness->state();
-    MasterMetricManager::instance().on_client_liveness_record_removed(state);
+    RecordClientLivenessRemoved(state);
     ClearSlotStateLocked(slot);
     if (state == ClientLivenessState::OFFLINE) {
         std::lock_guard retirement_lock(retirement_mutex_);
@@ -548,8 +571,9 @@ void ClientSessionRegistry::ExpireSessions(Clock::time_point now) {
             case ClientLivenessTransition::NONE:
                 break;
             case ClientLivenessTransition::BECAME_SUSPECTED:
-                MasterMetricManager::instance()
-                    .client_liveness_became_suspected();
+                master_client_liveness_active_clients.Decrement(1);
+                master_client_liveness_suspected_clients.Increment(1);
+                master_client_liveness_suspected_transitions_total.Increment(1);
                 transitions.emplace_back(client_id,
                                          ClientLivenessState::SUSPECTED);
                 break;
@@ -561,8 +585,9 @@ void ClientSessionRegistry::ExpireSessions(Clock::time_point now) {
                     std::unique_lock lock(mutex_);
                     ClearSlotStateLocked(slot);
                 }
-                MasterMetricManager::instance()
-                    .client_liveness_became_offline();
+                master_client_liveness_suspected_clients.Decrement(1);
+                master_client_liveness_offline_clients.Increment(1);
+                master_client_liveness_offline_transitions_total.Increment(1);
                 // OFFLINE is terminal, so each incarnation publishes once.
                 try {
                     std::lock_guard lock(retirement_mutex_);

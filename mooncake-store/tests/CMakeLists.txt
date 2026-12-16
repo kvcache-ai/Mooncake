@@ -293,6 +293,7 @@ add_store_test(rpc_error_mapping_test rpc_error_mapping_test.cpp)
 if(USE_CXL)
   add_store_test(cxl_client_integration_test cxl_client_integration_test.cpp)
 endif()
+add_store_test(metrics_test metrics_test.cpp)
 add_store_test(master_metrics_test master_metrics_test.cpp)
 add_store_test(master_admin_server_test master_admin_server_test.cpp)
 add_store_test(posix_file_test posix_file_test.cpp)
@@ -715,6 +716,8 @@ add_ha_test(batch_oplog_pruning_worker_test
 add_ha_test(ordered_oplog_writer_test ha/oplog/ordered_oplog_writer_test.cpp)
 add_ha_test(ha_journal_test ha/oplog/ha_journal_test.cpp)
 if(MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
+  target_compile_definitions(metrics_test
+                             PRIVATE MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
   target_compile_definitions(ha_metric_manager_test
                              PRIVATE MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
   target_compile_definitions(oplog_batch_storage_test

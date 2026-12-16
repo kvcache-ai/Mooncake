@@ -27,7 +27,7 @@
 #include "local_ssd/mount_state.h"
 #include "types.h"
 #include "allocator.h"
-#include "master_metric_manager.h"
+#include "metrics/storage_metrics.h"
 
 namespace mooncake {
 
@@ -712,11 +712,11 @@ class Replica {
         }
         if (status_ == ReplicaStatus::UNDEFINED) return;
         if (is_disk_replica()) {
-            MasterMetricManager::instance().dec_allocated_file_size(
-                DiskData(data_).object_size);
+            master_allocated_file_size_bytes.Decrement(
+                static_cast<int64_t>(DiskData(data_).object_size));
         } else if (is_local_disk_replica()) {
-            MasterMetricManager::instance().dec_allocated_file_size(
-                LocalDiskData(data_).object_size);
+            master_allocated_file_size_bytes.Decrement(
+                static_cast<int64_t>(LocalDiskData(data_).object_size));
         }
     }
 
@@ -745,11 +745,11 @@ class Replica {
         // Decrement metric for the current object before overwriting.
         if (status_ != ReplicaStatus::UNDEFINED) {
             if (is_disk_replica()) {
-                MasterMetricManager::instance().dec_allocated_file_size(
-                    DiskData(data_).object_size);
+                master_allocated_file_size_bytes.Decrement(
+                    static_cast<int64_t>(DiskData(data_).object_size));
             } else if (is_local_disk_replica()) {
-                MasterMetricManager::instance().dec_allocated_file_size(
-                    LocalDiskData(data_).object_size);
+                master_allocated_file_size_bytes.Decrement(
+                    static_cast<int64_t>(LocalDiskData(data_).object_size));
             }
         }
 
@@ -1011,11 +1011,12 @@ class Replica {
                         static_cast<int64_t>(old_size),
                     std::memory_order_relaxed);
             }
-            auto& metrics = MasterMetricManager::instance();
             if (new_size > old_size) {
-                metrics.inc_allocated_file_size(new_size - old_size);
+                master_allocated_file_size_bytes.Increment(
+                    static_cast<int64_t>(new_size - old_size));
             } else {
-                metrics.dec_allocated_file_size(old_size - new_size);
+                master_allocated_file_size_bytes.Decrement(
+                    static_cast<int64_t>(old_size - new_size));
             }
             local->object_size = new_size;
         }
@@ -1342,7 +1343,8 @@ class Replica {
           data_(std::make_unique<DiskReplicaData>(
               DiskReplicaData{std::move(file_path), object_size})),
           status_(status) {
-        MasterMetricManager::instance().inc_allocated_file_size(object_size);
+        master_allocated_file_size_bytes.Increment(
+            static_cast<int64_t>(object_size));
     }
 
     Replica(ReplicaID id, UUID client_id, uint64_t object_size,
@@ -1355,7 +1357,8 @@ class Replica {
               client_id, object_size, std::move(transport_endpoint),
               std::move(owner_session), std::move(mount), usage_accounted)),
           status_(status) {
-        MasterMetricManager::instance().inc_allocated_file_size(object_size);
+        master_allocated_file_size_bytes.Increment(
+            static_cast<int64_t>(object_size));
     }
 
     Replica(ReplicaID id, DistributedFSDescriptor descriptor,

@@ -14,7 +14,7 @@
 #include <ylt/easylog/record.hpp>
 
 #include "client_service.h"
-#include "master_metric_manager.h"
+#include "metrics/rpc_metrics.h"
 #include "common/client_buffer_allocation.h"
 #include "test_server_helpers.h"
 #include "default_config.h"
@@ -28,8 +28,7 @@ TEST(NonHAReconnectTest, ZeroSegmentClientStartsHeartbeatOnlyAfterMount) {
 
     std::string local_hostname = "127.0.0.1:18011";
     std::string master_addr = master.master_address();
-    const auto ping_before =
-        MasterMetricManager::instance().get_ping_requests();
+    const auto ping_before = master_ping_requests_total.Value();
 
     auto client_opt = Client::Create(local_hostname, "P2PHANDSHAKE", "tcp",
                                      std::nullopt, master_addr);
@@ -38,8 +37,7 @@ TEST(NonHAReconnectTest, ZeroSegmentClientStartsHeartbeatOnlyAfterMount) {
 
     // Zero-segment clients should not start storage heartbeat immediately.
     std::this_thread::sleep_for(std::chrono::milliseconds(2200));
-    const auto ping_without_mount =
-        MasterMetricManager::instance().get_ping_requests();
+    const auto ping_without_mount = master_ping_requests_total.Value();
     EXPECT_EQ(ping_without_mount, ping_before);
 
     size_t ram_buffer_size = 16 * 1024 * 1024;
@@ -50,8 +48,7 @@ TEST(NonHAReconnectTest, ZeroSegmentClientStartsHeartbeatOnlyAfterMount) {
     ASSERT_TRUE(mount_res.has_value()) << toString(mount_res.error());
 
     std::this_thread::sleep_for(std::chrono::milliseconds(2200));
-    const auto ping_after_mount =
-        MasterMetricManager::instance().get_ping_requests();
+    const auto ping_after_mount = master_ping_requests_total.Value();
     EXPECT_GT(ping_after_mount, ping_without_mount);
 
     auto unmount_res = client->UnmountSegment(seg_ptr, ram_buffer_size);
@@ -75,8 +72,7 @@ TEST(NonHAReconnectTest, ZeroSegmentClientStartsHeartbeatAfterLocalDiskMount) {
 
     std::string local_hostname = "127.0.0.1:18012";
     std::string master_addr = master.master_address();
-    const auto ping_before =
-        MasterMetricManager::instance().get_ping_requests();
+    const auto ping_before = master_ping_requests_total.Value();
 
     auto client_opt = Client::Create(local_hostname, "P2PHANDSHAKE", "tcp",
                                      std::nullopt, master_addr);
@@ -84,16 +80,14 @@ TEST(NonHAReconnectTest, ZeroSegmentClientStartsHeartbeatAfterLocalDiskMount) {
     auto client = client_opt.value();
 
     std::this_thread::sleep_for(std::chrono::milliseconds(2200));
-    const auto ping_without_mount =
-        MasterMetricManager::instance().get_ping_requests();
+    const auto ping_without_mount = master_ping_requests_total.Value();
     EXPECT_EQ(ping_without_mount, ping_before);
 
     auto mount_res = client->MountLocalDiskSegment(false);
     ASSERT_TRUE(mount_res.has_value()) << toString(mount_res.error());
 
     std::this_thread::sleep_for(std::chrono::milliseconds(2200));
-    const auto ping_after_mount =
-        MasterMetricManager::instance().get_ping_requests();
+    const auto ping_after_mount = master_ping_requests_total.Value();
     EXPECT_GT(ping_after_mount, ping_without_mount);
 
     client.reset();

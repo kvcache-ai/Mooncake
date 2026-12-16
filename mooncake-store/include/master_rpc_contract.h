@@ -12,7 +12,6 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "cold_write.h"
-#include "master_metric_manager.h"
 #include "rpc_types.h"
 #include "segment/status.h"
 
@@ -37,8 +36,7 @@ class MasterRpcContract {
     tl::expected<bool, ErrorCode> ProbeKey(
         const std::string& key, const std::string& tenant_id = "default");
 
-    tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
-    CalcCacheStats();
+    tl::expected<CacheHitStatDict, ErrorCode> CalcCacheStats();
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& keys,

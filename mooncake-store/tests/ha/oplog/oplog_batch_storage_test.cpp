@@ -20,7 +20,8 @@
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_types.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
+#include "metrics/registry.h"
 
 namespace mooncake::test {
 namespace {
@@ -196,7 +197,9 @@ OpLogBatchRecord MakeBatch(uint64_t batch_id, uint64_t first_seq,
 
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
 uint64_t HistogramCount(const std::string& name) {
-    std::istringstream lines(HAMetricManager::instance().serialize_metrics());
+    EnsureHaMetricsRegistered();
+    std::istringstream lines(
+        store::metrics::Registry::Default().SerializePrometheusText());
     std::string line;
     const auto prefix = name + "_count ";
     while (std::getline(lines, line)) {

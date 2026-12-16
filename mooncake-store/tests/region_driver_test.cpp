@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "master_metric_manager.h"
+#include "metrics/storage_metrics.h"
 
 namespace mooncake {
 namespace {
@@ -129,24 +129,22 @@ TEST(RegionDriverTest, CxlCandidateProducesCxlDescriptors) {
 
 TEST(RegionDriverTest, CxlDriverOwnsCapacityMetricLifetime) {
     constexpr char kCxlPath[] = "region-driver-cxl-metric";
-    auto& metrics = MasterMetricManager::instance();
-    const int64_t total_before = metrics.get_total_mem_capacity();
-    const int64_t segment_before =
-        metrics.get_segment_total_mem_capacity(kCxlPath);
+    const int64_t total_before = master_total_capacity_bytes.Value();
+    const int64_t segment_before = GetSegmentTotalMemCapacity(kCxlPath);
 
     {
         RegionDriverConfig config;
         config.cxl = CxlRegionDriverConfig{kCxlPath, kRegionSize};
         auto drivers = CreateRegionDrivers(config);
         ASSERT_TRUE(drivers.has_value());
-        EXPECT_EQ(metrics.get_total_mem_capacity(),
+        EXPECT_EQ(master_total_capacity_bytes.Value(),
                   total_before + static_cast<int64_t>(kRegionSize));
-        EXPECT_EQ(metrics.get_segment_total_mem_capacity(kCxlPath),
+        EXPECT_EQ(GetSegmentTotalMemCapacity(kCxlPath),
                   segment_before + static_cast<int64_t>(kRegionSize));
     }
 
-    EXPECT_EQ(metrics.get_total_mem_capacity(), total_before);
-    EXPECT_EQ(metrics.get_segment_total_mem_capacity(kCxlPath), segment_before);
+    EXPECT_EQ(master_total_capacity_bytes.Value(), total_before);
+    EXPECT_EQ(GetSegmentTotalMemCapacity(kCxlPath), segment_before);
 }
 
 TEST(RegionDriverTest, InvalidCxlConfigIsReturnedExplicitly) {
