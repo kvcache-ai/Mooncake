@@ -16,9 +16,11 @@
 #include <dlfcn.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <initializer_list>
 #include <iterator>
@@ -37,6 +39,7 @@
 #ifdef WITH_METRICS
 #include "rail_metrics.h"
 #endif
+#include "transfer_engine_impl.h"
 #include "transfer_metadata.h"
 #include "transfer_metadata_plugin.h"
 #include "topology.h"
@@ -84,6 +87,10 @@ class RdmaTransportTestPeer {
     static void addContext(RdmaTransport &transport,
                            std::shared_ptr<RdmaContext> context) {
         transport.context_list_.push_back(std::move(context));
+    }
+
+    static int allocateLocalSegmentID(RdmaTransport &transport) {
+        return transport.allocateLocalSegmentID();
     }
 };
 
@@ -145,6 +152,28 @@ class RdmaContextTestPeer {
 
     static void clearCompletionQueues(RdmaContext &context) {
         context.cq_list_.clear();
+    }
+
+    // Gives the context a protection domain and notification CQ of fake
+    // verbs, and a GID, LID and GID index of `address` to tell ends apart.
+    static void bindFakeVerbs(RdmaContext &context, ibv_pd *pd,
+                              ibv_cq *notify_cq, uint8_t address) {
+        context.pd_ = pd;
+        context.notify_cq_ = notify_cq;
+        context.native_notify_enabled_ = true;
+        context.gid_ = {};
+        context.gid_.raw[15] = address;
+        context.lid_ = address;
+        context.gid_index_ = address;
+    }
+
+    static void setNativeNotify(RdmaContext &context, bool enabled) {
+        context.native_notify_enabled_ = enabled;
+    }
+
+    static void dispatch(RdmaContext &context, const ibv_wc &wc,
+                         std::vector<TransferMetadata::NotifyDesc> &received) {
+        context.dispatchNotificationCompletion(wc, received);
     }
 
     static std::shared_ptr<WorkerPool> bindWorkerPool(
@@ -380,6 +409,39 @@ class RdmaEndPointTestPeer {
         return endpoint.reconstruct();
     }
 
+    static uint32_t notifyQpNum(RdmaEndPoint &endpoint) {
+        return endpoint.notificationQpNum();
+    }
+
+    static std::vector<uint32_t> dataQps(RdmaEndPoint &endpoint) {
+        RWSpinlock::ReadGuard guard(endpoint.lock_);
+        return endpoint.qpNum();
+    }
+
+    static bool lockIsFree(RdmaEndPoint &endpoint) {
+        if (!endpoint.lock_.tryLock()) return false;
+        endpoint.lock_.unlock();
+        return true;
+    }
+
+    // Completes a receive of `message` on the notification QP.
+    static std::vector<TransferMetadata::NotifyDesc> receiveNotification(
+        RdmaEndPoint &endpoint, const TransferMetadata::NotifyDesc &message) {
+        ibv_wc wc{};
+        wc.status = IBV_WC_SUCCESS;
+        wc.opcode = IBV_WC_RECV;
+        {
+            std::lock_guard<std::mutex> guard(endpoint.notify_.mutex);
+            if (!endpoint.notify_.qp) return {};
+            wc.qp_num = endpoint.notify_.qp->qp_num;
+            wc.byte_len = RdmaEndPoint::encodeNotification(
+                endpoint.notify_.recv_buffer.get(), message);
+        }
+        std::vector<TransferMetadata::NotifyDesc> received;
+        RdmaContextTestPeer::dispatch(endpoint.context_, wc, received);
+        return received;
+    }
+
 #ifdef WITH_METRICS
     static void bindRailCounters(RdmaEndPoint &endpoint, RailCounters *rail) {
         endpoint.rail_counters_.store(rail, std::memory_order_relaxed);
@@ -393,16 +455,153 @@ class RdmaEndPointTestPeer {
 #endif
 };
 
+class TransferEngineImplTestPeer {
+   public:
+    // An engine over an existing transport, which the caller keeps.
+    static void bind(TransferEngineImpl &engine,
+                     std::shared_ptr<TransferMetadata> metadata,
+                     const std::string &server_name, Transport *transport) {
+        engine.metadata_ = metadata;
+        engine.local_server_name_ = server_name;
+        engine.multi_transports_ =
+            std::make_unique<MultiTransport>(metadata, server_name);
+        engine.multi_transports_->transport_map_["rdma"] =
+            std::shared_ptr<Transport>(metadata, transport);
+    }
+};
+
 }  // namespace mooncake
 
 namespace {
+
+// Verbs for contexts without a device. The definitions at the end of this file
+// send calls on `pd`, and on the QPs and MRs made from it, here and the rest
+// to libibverbs. QPs on `notify_cq` are notification QPs, the others data QPs.
+struct FakeVerbs {
+    FakeVerbs() {
+        verbs.abi_compat = this;
+        verbs.ops.post_recv = postRecv;
+        verbs.ops.post_send = postSend;
+        pd.context = &verbs;
+    }
+
+    static FakeVerbs *of(const ibv_pd *pd) {
+        return pd && pd->context && pd->context->ops.post_recv == postRecv
+                   ? static_cast<FakeVerbs *>(pd->context->abi_compat)
+                   : nullptr;
+    }
+
+    // Runs before each QP creation, QP state change and registration.
+    void call() {
+        if (on_call) on_call();
+    }
+
+    ibv_qp *createQp(const ibv_qp_init_attr &attr) {
+        call();
+        std::lock_guard<std::mutex> guard(mutex);
+        auto &qp = *qps.emplace_back(std::make_unique<ibv_qp>());
+        qp.context = &verbs;
+        qp.pd = &pd;
+        qp.send_cq = attr.send_cq;
+        qp.recv_cq = attr.recv_cq;
+        qp.qp_context = attr.qp_context;
+        qp.qp_num = static_cast<uint32_t>(qps.size());
+        if (qp.send_cq == &notify_cq) {
+            ++notify_qps;
+            ++live_notify_qps;
+        }
+        return &qp;
+    }
+
+    void destroyQp(const ibv_qp &qp) {
+        if (qp.send_cq == &notify_cq) --live_notify_qps;
+    }
+
+    // Where RTR pointed a QP.
+    struct Route {
+        uint32_t dest_qp_num = 0;
+        ibv_gid dgid{};
+        uint8_t sgid_index = 0;
+        uint16_t dlid = 0;
+    };
+
+    int modifyQp(const ibv_qp &qp, const ibv_qp_attr &attr, int mask) {
+        call();
+        if (mask & IBV_QP_DEST_QPN) {
+            std::lock_guard<std::mutex> guard(mutex);
+            routes[qp.qp_num] = {attr.dest_qp_num, attr.ah_attr.grh.dgid,
+                                 attr.ah_attr.grh.sgid_index,
+                                 attr.ah_attr.dlid};
+        }
+        return 0;
+    }
+
+    Route route(uint32_t qp_num) {
+        std::lock_guard<std::mutex> guard(mutex);
+        return routes[qp_num];
+    }
+
+    ibv_mr *registerMr() {
+        call();
+        std::lock_guard<std::mutex> guard(mutex);
+        if (fail_registrations_from &&
+            ++registration_calls >= fail_registrations_from) {
+            errno = ENOMEM;
+            return nullptr;
+        }
+        auto &mr = *mrs.emplace_back(std::make_unique<ibv_mr>());
+        mr.pd = &pd;
+        ++registrations;
+        ++live_mrs;
+        return &mr;
+    }
+
+    ibv_context verbs{};
+    ibv_pd pd{};
+    ibv_cq notify_cq{};
+    std::atomic<int> notify_qps{0}, live_notify_qps{0};
+    std::atomic<int> registrations{0}, live_mrs{0}, sends{0};
+    // From this registration on, ibv_reg_mr() fails; 0 never.
+    int fail_registrations_from = 0;
+    std::function<void()> on_call;
+
+   private:
+    static int postRecv(ibv_qp *, ibv_recv_wr *, ibv_recv_wr **) { return 0; }
+    static int postSend(ibv_qp *qp, ibv_send_wr *, ibv_send_wr **) {
+        ++of(qp->pd)->sends;
+        return 0;
+    }
+
+    std::mutex mutex;
+    int registration_calls = 0;
+    std::vector<std::unique_ptr<ibv_qp>> qps;
+    std::vector<std::unique_ptr<ibv_mr>> mrs;
+    std::unordered_map<uint32_t, Route> routes;
+};
 
 class InProcessRdmaTransport : public RdmaTransport {
    public:
     int sendHandshake(const std::string &peer_server_name,
                       const HandShakeDesc &local_desc,
                       HandShakeDesc &peer_desc) override {
-        (void)peer_server_name;
+        if (use_wire_) {
+            if (local_desc.peer_qp_num.empty()) {
+                const bool data = !local_desc.ready_ack;
+                if (data) data_request_ = local_desc;
+                if (data && around_data_rpc_) around_data_rpc_(false);
+                int rc = RdmaTransport::sendHandshake(peer_server_name,
+                                                      local_desc, peer_desc);
+                if (data && around_data_rpc_) around_data_rpc_(true);
+                return rc;
+            }
+            ++notify_rpcs_;
+            if (before_notify_rpc_) before_notify_rpc_(local_desc);
+            HandShakeDesc request = local_desc;
+            if (peer_predates_lazy_) request.peer_qp_num.clear();
+            int rc = RdmaTransport::sendHandshake(peer_server_name, request,
+                                                  peer_desc);
+            return after_notify_rpc_ ? after_notify_rpc_(rc, peer_desc) : rc;
+        }
         if (!local_desc.ready_ack) {
             auto lifecycle_lock = RdmaContextTestPeer::tryLockEndpointLifecycle(
                 *local_context_, local_desc.peer_nic_path);
@@ -455,6 +654,32 @@ class InProcessRdmaTransport : public RdmaTransport {
     std::shared_ptr<Barrier> barrier_;
     bool fail_after_barrier_ = false;
     int failure_code_ = ERR_ENDPOINT;
+    // Send through the JSON encoding to the peer's handshake daemon.
+    bool use_wire_ = false;
+    // The peer does not read peer_qp_num, as a release before it existed.
+    bool peer_predates_lazy_ = false;
+    std::atomic<int> notify_rpcs_{0};  // Requests for a notification QP.
+    HandShakeDesc data_request_;
+    // Run on the sending thread, with no endpoint lock held: before (false)
+    // and after (true) a data handshake, and around a request for a
+    // notification QP. The last returns the result the sender sees and may
+    // change the reply.
+    std::function<void(bool)> around_data_rpc_;
+    std::function<void(const HandShakeDesc &)> before_notify_rpc_;
+    std::function<int(int, HandShakeDesc &)> after_notify_rpc_;
+
+    // Data completes at once: the tests are about the notification after it.
+    Status submitTransferTask(
+        const std::vector<TransferTask *> &task_list) override {
+        for (auto *task : task_list) {
+            task->slice_count = 1;
+            Slice slice{};
+            slice.task = task;
+            slice.length = task->request[0].length;
+            slice.markSuccess();
+        }
+        return Status::OK();
+    }
 
    private:
     std::atomic<bool> lifecycle_gate_was_free_{true};
@@ -1774,6 +1999,539 @@ TEST_F(RdmaEndPointStateTest, ActiveAdvisoryAdvancesOnceAndBindsSelectedGid) {
     EXPECT_EQ(context_->gid(), initial.selection.gid);
 }
 
+// Two engines without devices: fake verbs for every QP and registration, the
+// real endpoint factory, and the real handshake daemon between them.
+class LazyNotifyTest : public ::testing::Test {
+   protected:
+    using Desc = RdmaEndPoint::HandShakeDesc;
+    static constexpr uint8_t kAddressA = 1, kAddressB = 2;
+
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(
+            initPeer(a_, verbs_a_, "mlx5_lazy_a", kAddressA));
+        ASSERT_NO_FATAL_FAILURE(
+            initPeer(b_, verbs_b_, "mlx5_lazy_b", kAddressB));
+        a_to_b_ = MakeNicPath(b_.server_name, b_.device_name);
+        b_to_a_ = MakeNicPath(a_.server_name, a_.device_name);
+        // Each publishes its segment as install() does, and the other finds
+        // it in its cache, as after openSegment().
+        ASSERT_NO_FATAL_FAILURE(publish(a_, b_));
+        ASSERT_NO_FATAL_FAILURE(publish(b_, a_));
+    }
+
+    void TearDown() override {
+        globalConfig().rdma_notify_lazy = saved_lazy_;
+        // The hooks capture test locals; endpoints are torn down later.
+        verbs_a_.on_call = verbs_b_.on_call = nullptr;
+        for (auto *peer : {&a_, &b_}) {
+            if (!peer->transport) continue;
+            peer->transport->around_data_rpc_ = nullptr;
+            peer->transport->before_notify_rpc_ = nullptr;
+            peer->transport->after_notify_rpc_ = nullptr;
+        }
+    }
+
+    static void initPeer(FakeRdmaPeer &peer, FakeVerbs &verbs,
+                         const std::string &device_name, uint8_t address) {
+        int sockfd = -1;
+        const uint16_t port = findAvailableTcpPort(sockfd);
+        ASSERT_NE(port, 0);
+        const std::string host = globalConfig().use_ipv6 ? "::1" : "127.0.0.1";
+        ASSERT_NO_FATAL_FAILURE(
+            initFakePeer(peer, maybeWrapIpV6(host) + ":" + std::to_string(port),
+                         device_name, nullptr));
+        peer.transport->use_wire_ = true;
+        RdmaContextTestPeer::bindFakeVerbs(*peer.context, &verbs.pd,
+                                           &verbs.notify_cq, address);
+        auto *transport = peer.transport.get();
+        ASSERT_EQ(peer.metadata->startHandshakeDaemon(
+                      [transport](const Desc &request, Desc &reply) {
+                          return transport->onSetupRdmaConnections(request,
+                                                                   reply);
+                      },
+                      port, sockfd),
+                  0);
+    }
+
+    static void publish(FakeRdmaPeer &from, FakeRdmaPeer &to) {
+        ASSERT_EQ(
+            RdmaTransportTestPeer::allocateLocalSegmentID(*from.transport), 0);
+        auto local = from.metadata->getSegmentDescByID(LOCAL_SEGMENT_ID);
+        ASSERT_NE(local, nullptr);
+        ASSERT_EQ(to.metadata->addLocalSegment(
+                      1, from.server_name,
+                      std::make_shared<TransferMetadata::SegmentDesc>(*local)),
+                  0);
+    }
+
+    // a opens the data connection, as its first transfer would.
+    void connect() {
+        ea_ = a_.context->endpoint(a_to_b_);
+        ASSERT_NE(ea_, nullptr);
+        ASSERT_EQ(ea_->setupConnectionsByActive(), 0);
+        eb_ = b_.context->findEndpoint(b_to_a_);
+        ASSERT_NE(eb_, nullptr);
+        ASSERT_TRUE(ea_->readyToSend());
+        ASSERT_TRUE(eb_->readyToSend());
+    }
+
+    // As connect(), with b on a release that predates MC_RDMA_NOTIFY_LAZY: its
+    // endpoint creates the QP at connection setup and it does not read
+    // peer_qp_num.
+    void connectToOlderPeer() {
+        ea_ = a_.context->endpoint(a_to_b_);
+        globalConfig().rdma_notify_lazy = false;
+        ASSERT_NO_FATAL_FAILURE(connect());
+        globalConfig().rdma_notify_lazy = true;
+        a_.transport->peer_predates_lazy_ = true;
+    }
+
+    // What a sees when b has no on-demand QP for it: every notification may
+    // use TCP, after one request, and both data connections stay.
+    void expectTcpFallback() {
+        const auto data = RdmaEndPointTestPeer::dataQps(*eb_);
+        // ERR_NOT_IMPLEMENTED is the one code sendNotifyByName() sends over
+        // TCP instead.
+        EXPECT_EQ(ea_->sendNotification(message_), ERR_NOT_IMPLEMENTED);
+        EXPECT_EQ(ea_->sendNotification(message_), ERR_NOT_IMPLEMENTED);
+        EXPECT_EQ(a_.transport->notify_rpcs_.load(), 1);
+        EXPECT_EQ(verbs_a_.sends.load(), 0);
+        EXPECT_EQ(verbs_a_.live_notify_qps.load(), 0);
+        EXPECT_EQ(verbs_a_.live_mrs.load(), 0);
+        EXPECT_FALSE(ea_->notificationNeedsReconnect());
+        EXPECT_TRUE(ea_->readyToSend());
+        EXPECT_TRUE(eb_->readyToSend());
+        EXPECT_EQ(RdmaEndPointTestPeer::dataQps(*eb_), data);
+    }
+
+    // What a sees when b no longer has the data connection: this notification
+    // may use TCP and sendNativeNotify() replaces a's endpoint.
+    void expectStaleEndpoint() {
+        EXPECT_EQ(ea_->sendNotification(message_), ERR_NOT_IMPLEMENTED);
+        EXPECT_TRUE(ea_->notificationNeedsReconnect());
+        EXPECT_EQ(verbs_a_.sends.load(), 0);
+        for (auto *verbs : {&verbs_a_, &verbs_b_}) {
+            EXPECT_EQ(verbs->live_notify_qps.load(), 0);
+            EXPECT_EQ(verbs->live_mrs.load(), 0);
+        }
+    }
+
+    static void retire(FakeRdmaPeer &peer, RdmaEndPoint &endpoint,
+                       const std::string &path) {
+        auto gate = peer.context->lockEndpointLifecycle(path);
+        EXPECT_EQ(peer.context->deleteEndpointByPtr(&endpoint), 0);
+    }
+
+    // Checks from another thread, since the caller may hold the mutex.
+    static bool unlocked(FakeRdmaPeer &peer, RdmaEndPoint &endpoint,
+                         const std::string &path) {
+        return std::async(
+                   std::launch::async,
+                   [&] {
+                       return RdmaEndPointTestPeer::lockIsFree(endpoint) &&
+                              RdmaContextTestPeer::tryLockEndpointLifecycle(
+                                  *peer.context, path)
+                                  .owns_lock();
+                   })
+            .get();
+    }
+
+    const bool saved_lazy_ = globalConfig().rdma_notify_lazy;
+    FakeVerbs verbs_a_, verbs_b_;
+    FakeRdmaPeer a_, b_;
+    std::string a_to_b_, b_to_a_;
+    std::shared_ptr<RdmaEndPoint> ea_, eb_;
+    const TransferMetadata::NotifyDesc message_{"name", "payload"};
+};
+
+TEST_F(LazyNotifyTest, FirstNotificationCreatesTheQpOnBothSides) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    EXPECT_EQ(a_.transport->data_request_.notify_qp_num, 0u);
+    EXPECT_EQ(verbs_a_.notify_qps + verbs_b_.notify_qps, 0);
+    EXPECT_EQ(verbs_a_.registrations + verbs_b_.registrations, 0);
+
+    ASSERT_EQ(ea_->sendNotification(message_), 0);
+    ASSERT_EQ(ea_->sendNotification(message_), 0);
+    EXPECT_EQ(a_.transport->notify_rpcs_.load(), 1);
+    EXPECT_EQ(verbs_a_.sends.load(), 2);
+    for (auto *verbs : {&verbs_a_, &verbs_b_}) {
+        EXPECT_EQ(verbs->notify_qps.load(), 1);
+        EXPECT_EQ(verbs->registrations.load(), 2);
+    }
+
+    // Each QP points at the other, at the address of the data handshake.
+    const uint32_t qa = RdmaEndPointTestPeer::notifyQpNum(*ea_);
+    const uint32_t qb = RdmaEndPointTestPeer::notifyQpNum(*eb_);
+    const auto ra = verbs_a_.route(qa), rb = verbs_b_.route(qb);
+    EXPECT_EQ(ra.dest_qp_num, qb);
+    EXPECT_EQ(rb.dest_qp_num, qa);
+    EXPECT_EQ(ra.dgid.raw[15], kAddressB);
+    EXPECT_EQ(rb.dgid.raw[15], kAddressA);
+    EXPECT_EQ(ra.dlid, kAddressB);
+    EXPECT_EQ(rb.dlid, kAddressA);
+    EXPECT_EQ(ra.sgid_index, kAddressA);
+    EXPECT_EQ(rb.sgid_index, kAddressB);
+
+    // A replay of the data handshake neither shows nor resets the new QP.
+    Desc reply;
+    ASSERT_EQ(b_.transport->onSetupRdmaConnections(a_.transport->data_request_,
+                                                   reply),
+              0);
+    EXPECT_EQ(reply.notify_qp_num, 0u);
+    EXPECT_EQ(b_.context->findEndpoint(b_to_a_), eb_);
+    EXPECT_EQ(verbs_b_.live_notify_qps.load(), 1);
+}
+
+TEST_F(LazyNotifyTest, SetsUpWithoutEndpointLocks) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    // Data submission takes lock_ for every post and the lifecycle gate for
+    // every batch, so no QP creation, QP state change or registration of the
+    // setup may run under either.
+    std::atomic<int> calls{0}, held{0};
+    verbs_a_.on_call = [&] {
+        ++calls;
+        if (!unlocked(a_, *ea_, a_to_b_)) ++held;
+    };
+    verbs_b_.on_call = [&] {
+        ++calls;
+        if (!unlocked(b_, *eb_, b_to_a_)) ++held;
+    };
+    ASSERT_EQ(ea_->sendNotification(message_), 0);
+    EXPECT_GT(calls.load(), 0);
+    EXPECT_EQ(held.load(), 0);
+}
+
+// b's first notification finds the QP that a's request made b create, but not
+// yet whether a has read the reply and connected: it asks a once.
+TEST_F(LazyNotifyTest, PassiveEndAsksBeforeItsFirstSend) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    ASSERT_EQ(ea_->sendNotification(message_), 0);
+
+    ASSERT_EQ(eb_->sendNotification(message_), 0);
+    ASSERT_EQ(eb_->sendNotification(message_), 0);
+    EXPECT_EQ(b_.transport->notify_rpcs_.load(), 1);
+    EXPECT_EQ(verbs_b_.notify_qps.load(), 1);
+    EXPECT_EQ(verbs_b_.sends.load(), 2);
+}
+
+// A notification from a shows that a has connected, so b asks nothing.
+TEST_F(LazyNotifyTest, ReceiverRepliesWithoutARequest) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    ASSERT_EQ(ea_->sendNotification(message_), 0);
+
+    auto received = RdmaEndPointTestPeer::receiveNotification(*eb_, message_);
+    ASSERT_EQ(received.size(), 1u);
+    EXPECT_EQ(received[0].name, message_.name);
+    EXPECT_EQ(received[0].notify_msg, message_.notify_msg);
+
+    ASSERT_EQ(eb_->sendNotification(message_), 0);
+    EXPECT_EQ(verbs_b_.sends.load(), 1);
+    EXPECT_EQ(b_.transport->notify_rpcs_.load(), 0);
+}
+
+// Both ends send their first notification at once. Each keeps one QP and
+// both send afterwards without another request.
+TEST_F(LazyNotifyTest, SimultaneousFirstSendsShareOneQpPerEnd) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    bool crossed = false;
+    a_.transport->before_notify_rpc_ = [&](const Desc &) {
+        if (std::exchange(crossed, true)) return;
+        EXPECT_EQ(eb_->sendNotification(message_), 0);
+    };
+
+    ASSERT_EQ(ea_->sendNotification(message_), 0);
+    ASSERT_EQ(ea_->sendNotification(message_), 0);
+    ASSERT_EQ(eb_->sendNotification(message_), 0);
+    EXPECT_EQ(verbs_a_.notify_qps.load(), 1);
+    EXPECT_EQ(verbs_b_.notify_qps.load(), 1);
+    EXPECT_EQ(a_.transport->notify_rpcs_.load(), 1);
+    EXPECT_EQ(b_.transport->notify_rpcs_.load(), 1);
+}
+
+// A second sender on the same end waits for the first one's request.
+TEST_F(LazyNotifyTest, ConcurrentFirstSendsMakeOneRequest) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    std::future<int> second;
+    a_.transport->before_notify_rpc_ = [&](const Desc &) {
+        second = std::async(std::launch::async,
+                            [&] { return ea_->sendNotification(message_); });
+    };
+
+    ASSERT_EQ(ea_->sendNotification(message_), 0);
+    ASSERT_EQ(second.get(), 0);
+    EXPECT_EQ(a_.transport->notify_rpcs_.load(), 1);
+    EXPECT_EQ(verbs_a_.notify_qps.load(), 1);
+    EXPECT_EQ(verbs_a_.sends.load(), 2);
+}
+
+TEST_F(LazyNotifyTest, LoopbackOpensWithoutARequest) {
+    auto self = a_.context->endpoint(b_to_a_);
+    ASSERT_NE(self, nullptr);
+    ASSERT_EQ(self->setupConnectionsByActive(), 0);
+    EXPECT_EQ(verbs_a_.notify_qps.load(), 0);
+
+    ASSERT_EQ(self->sendNotification(message_), 0);
+    EXPECT_EQ(a_.transport->notify_rpcs_.load(), 0);
+    const uint32_t qp = RdmaEndPointTestPeer::notifyQpNum(*self);
+    EXPECT_EQ(verbs_a_.route(qp).dest_qp_num, qp);
+}
+
+TEST_F(LazyNotifyTest, SwitchedOffCreatesTheQpInTheDataHandshake) {
+    globalConfig().rdma_notify_lazy = false;
+    ASSERT_NO_FATAL_FAILURE(connect());
+    EXPECT_NE(a_.transport->data_request_.notify_qp_num, 0u);
+    for (auto *verbs : {&verbs_a_, &verbs_b_}) {
+        EXPECT_EQ(verbs->notify_qps.load(), 1);
+        EXPECT_EQ(verbs->registrations.load(), 2);
+    }
+
+    ASSERT_EQ(ea_->sendNotification(message_), 0);
+    ASSERT_EQ(eb_->sendNotification(message_), 0);
+    EXPECT_EQ(a_.transport->notify_rpcs_ + b_.transport->notify_rpcs_, 0);
+}
+
+// The older peer reads a's request as a ready ACK that names a notification
+// QP it never saw, and rejects it. Its own notifications to a use TCP too,
+// because a offered no QP in the data handshake.
+TEST_F(LazyNotifyTest, OlderPeerFallsBackToTcp) {
+    ASSERT_NO_FATAL_FAILURE(connectToOlderPeer());
+    EXPECT_EQ(verbs_a_.notify_qps.load(), 0);
+    EXPECT_EQ(verbs_b_.notify_qps.load(), 1);
+
+    expectTcpFallback();
+    EXPECT_EQ(eb_->sendNotification(message_), ERR_NOT_IMPLEMENTED);
+    EXPECT_EQ(b_.transport->notify_rpcs_.load(), 0);
+}
+
+// With notifications off, the older peer accepts a's request as a repeated
+// ready ACK and answers without a QP.
+TEST_F(LazyNotifyTest, OlderPeerWithNotificationsOffFallsBackToTcp) {
+    RdmaContextTestPeer::setNativeNotify(*b_.context, false);
+    ASSERT_NO_FATAL_FAILURE(connectToOlderPeer());
+
+    expectTcpFallback();
+    EXPECT_EQ(verbs_b_.notify_qps.load(), 0);
+}
+
+TEST_F(LazyNotifyTest, PeerWithTheSwitchOffFallsBackToTcp) {
+    ea_ = a_.context->endpoint(a_to_b_);
+    globalConfig().rdma_notify_lazy = false;
+    ASSERT_NO_FATAL_FAILURE(connect());
+
+    expectTcpFallback();
+    EXPECT_EQ(verbs_b_.notify_qps.load(), 1);
+}
+
+TEST_F(LazyNotifyTest, PeerWithNotificationsOffFallsBackToTcp) {
+    RdmaContextTestPeer::setNativeNotify(*b_.context, false);
+    ASSERT_NO_FATAL_FAILURE(connect());
+
+    expectTcpFallback();
+    EXPECT_EQ(verbs_b_.notify_qps.load(), 0);
+}
+
+TEST_F(LazyNotifyTest, PeerRegistrationFailureFallsBackToTcp) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    verbs_b_.fail_registrations_from = 2;  // b's receive buffer.
+
+    expectTcpFallback();
+    EXPECT_EQ(verbs_b_.live_notify_qps.load(), 0);
+    EXPECT_EQ(verbs_b_.live_mrs.load(), 0);
+    // The failure is sticky on b, like a failed post.
+    EXPECT_EQ(eb_->sendNotification(message_), ERR_MEMORY);
+    EXPECT_EQ(b_.transport->notify_rpcs_.load(), 0);
+}
+
+// Both ends open the data connection at once while b still exchanges its
+// notification QP there, as an older release does.
+TEST_F(LazyNotifyTest, SimultaneousDataHandshakesWithAnOlderPeerConnect) {
+    ea_ = a_.context->endpoint(a_to_b_);
+    globalConfig().rdma_notify_lazy = false;
+    eb_ = b_.context->endpoint(b_to_a_);
+    globalConfig().rdma_notify_lazy = true;
+    ASSERT_NE(ea_, nullptr);
+    ASSERT_NE(eb_, nullptr);
+    // Both requests leave before either end has handled one, and both
+    // replies are read after both ends have.
+    struct Rendezvous {
+        void arrive() {
+            std::unique_lock<std::mutex> lock(mutex);
+            ++arrived;
+            cv.notify_all();
+            EXPECT_TRUE(cv.wait_for(lock, std::chrono::seconds(5),
+                                    [this] { return arrived >= 2; }));
+        }
+        std::mutex mutex;
+        std::condition_variable cv;
+        int arrived = 0;
+    } sent, replied;
+    for (auto *peer : {&a_, &b_}) {
+        peer->transport->around_data_rpc_ = [&](bool done) {
+            (done ? replied : sent).arrive();
+        };
+    }
+
+    auto active_a = std::async(std::launch::async,
+                               [&] { return ea_->setupConnectionsByActive(); });
+    EXPECT_EQ(eb_->setupConnectionsByActive(), 0);
+    EXPECT_EQ(active_a.get(), 0);
+    EXPECT_TRUE(ea_->readyToSend());
+    EXPECT_TRUE(eb_->readyToSend());
+    EXPECT_EQ(a_.context->findEndpoint(a_to_b_), ea_);
+    EXPECT_EQ(b_.context->findEndpoint(b_to_a_), eb_);
+}
+
+// b handled the request but a never read the reply. That notification may use
+// TCP; the next one offers the same QP, which b accepts again.
+TEST_F(LazyNotifyTest, LostReplyOffersTheSameQpAgain) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    bool lost = false;
+    a_.transport->after_notify_rpc_ = [&](int rc, Desc &reply) {
+        if (std::exchange(lost, true)) return rc;
+        reply = {};
+        return ERR_SOCKET;
+    };
+
+    EXPECT_EQ(ea_->sendNotification(message_), ERR_NOT_IMPLEMENTED);
+    EXPECT_FALSE(ea_->notificationNeedsReconnect());
+    EXPECT_EQ(verbs_a_.sends.load(), 0);
+    ASSERT_EQ(ea_->sendNotification(message_), 0);
+    EXPECT_EQ(a_.transport->notify_rpcs_.load(), 2);
+    EXPECT_EQ(verbs_a_.notify_qps.load(), 1);
+    EXPECT_EQ(verbs_b_.notify_qps.load(), 1);
+    EXPECT_EQ(verbs_a_.sends.load(), 1);
+}
+
+// The same loss under submitTransferWithNotify(): the notification of the
+// completed batch is delivered once, over TCP.
+TEST_F(LazyNotifyTest, BatchNotificationSurvivesALostReply) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    a_.transport->after_notify_rpc_ = [](int, Desc &reply) {
+        reply = {};
+        return ERR_SOCKET;
+    };
+    TransferEngineImpl engine(false);
+    TransferEngineImplTestPeer::bind(engine, a_.metadata, a_.server_name,
+                                     a_.transport.get());
+    char byte{};
+    Transport::TransferRequest request{};
+    request.opcode = Transport::TransferRequest::WRITE;
+    request.source = &byte;
+    request.target_id = 1;
+    request.length = 1;
+    const auto batch = engine.allocateBatchID(1);
+    ASSERT_TRUE(
+        engine.submitTransferWithNotify(batch, {request}, message_).ok());
+
+    std::vector<TransferMetadata::NotifyDesc> delivered;
+    for (int poll = 0; poll < 2; ++poll) {
+        Transport::TransferStatus status{};
+        ASSERT_TRUE(engine.getBatchTransferStatus(batch, status).ok());
+        ASSERT_EQ(status.s, Transport::TransferStatusEnum::COMPLETED);
+        std::vector<TransferMetadata::NotifyDesc> inbox;
+        b_.metadata->getNotifies(inbox);
+        delivered.insert(delivered.end(), inbox.begin(), inbox.end());
+    }
+    ASSERT_EQ(delivered.size(), 1u);
+    EXPECT_EQ(delivered[0].notify_msg, message_.notify_msg);
+    EXPECT_EQ(verbs_a_.sends.load(), 0);
+    a_.transport->after_notify_rpc_ = nullptr;
+    EXPECT_TRUE(engine.freeBatchID(batch).ok());
+}
+
+TEST_F(LazyNotifyTest, MissingPeerEndpointIsStale) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    retire(b_, *eb_, b_to_a_);
+
+    expectStaleEndpoint();
+    EXPECT_EQ(verbs_b_.notify_qps.load(), 0);
+}
+
+// b replaced its endpoint; the new one has no connection to a's data QPs.
+TEST_F(LazyNotifyTest, ReplacedPeerEndpointIsStale) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    retire(b_, *eb_, b_to_a_);
+    ASSERT_NE(b_.context->endpoint(b_to_a_), nullptr);
+
+    expectStaleEndpoint();
+    EXPECT_EQ(verbs_b_.notify_qps.load(), 0);
+}
+
+// Requests that reach b's endpoint but name other data QPs on either side are
+// stale. One without a notification QP is refused. b creates nothing.
+TEST_F(LazyNotifyTest, RequestsForAnotherConnectionAreRefused) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    Desc request;
+    a_.transport->before_notify_rpc_ = [&](const Desc &sent) {
+        request = sent;
+    };
+    ASSERT_EQ(ea_->sendNotification(message_), 0);
+
+    const std::vector<std::pair<std::function<void(Desc &)>, bool>> changes = {
+        {[](Desc &r) { ++r.qp_num.front(); }, true},
+        {[](Desc &r) { ++r.peer_qp_num.front(); }, true},
+        {[](Desc &r) { r.notify_qp_num = 0; }, false},
+    };
+    for (size_t i = 0; i < changes.size(); ++i) {
+        auto refused = request;
+        changes[i].first(refused);
+        Desc reply;
+        EXPECT_NE(b_.transport->onSetupRdmaConnections(refused, reply), 0) << i;
+        EXPECT_FALSE(reply.reply_msg.empty()) << i;
+        EXPECT_EQ(reply.notify_stale_endpoint, changes[i].second) << i;
+    }
+    EXPECT_EQ(verbs_b_.notify_qps.load(), 1);
+    EXPECT_EQ(verbs_b_.live_notify_qps.load(), 1);
+    EXPECT_TRUE(eb_->readyToSend());
+}
+
+// A reply that names other data QPs comes from a connection a no longer has.
+TEST_F(LazyNotifyTest, ReplyForAnotherConnectionIsStale) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    a_.transport->after_notify_rpc_ = [](int rc, Desc &reply) {
+        ++reply.qp_num.front();
+        return rc;
+    };
+
+    EXPECT_EQ(ea_->sendNotification(message_), ERR_NOT_IMPLEMENTED);
+    EXPECT_TRUE(ea_->notificationNeedsReconnect());
+    EXPECT_EQ(verbs_a_.sends.load(), 0);
+    EXPECT_EQ(verbs_a_.live_notify_qps.load(), 0);
+    EXPECT_EQ(verbs_a_.live_mrs.load(), 0);
+}
+
+// b's endpoint retires while b builds the QP for a's request: b installs
+// nothing and a sends nothing on its own QP.
+TEST_F(LazyNotifyTest, ReceiverRetiringDuringSetupInstallsNothing) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    bool retired = false;
+    verbs_b_.on_call = [&] {
+        if (!std::exchange(retired, true)) retire(b_, *eb_, b_to_a_);
+    };
+
+    expectStaleEndpoint();
+    EXPECT_TRUE(retired);
+    EXPECT_EQ(verbs_b_.notify_qps.load(), 1);
+}
+
+// a's endpoint retires while a builds its QP: a releases it and asks b for
+// nothing.
+TEST_F(LazyNotifyTest, SenderRetiringDuringSetupSendsNoRequest) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    bool retired = false;
+    verbs_a_.on_call = [&] {
+        if (!std::exchange(retired, true)) retire(a_, *ea_, a_to_b_);
+    };
+
+    EXPECT_EQ(ea_->sendNotification(message_), ERR_ENDPOINT);
+    EXPECT_TRUE(retired);
+    EXPECT_EQ(a_.transport->notify_rpcs_.load(), 0);
+    EXPECT_EQ(verbs_a_.notify_qps.load(), 1);
+    EXPECT_EQ(verbs_a_.live_notify_qps.load(), 0);
+    EXPECT_EQ(verbs_a_.live_mrs.load(), 0);
+    EXPECT_EQ(verbs_b_.notify_qps.load(), 0);
+}
+
 }  // namespace
 
 #undef ibv_query_port
@@ -1808,5 +2566,67 @@ int _ibv_query_gid_ex(ibv_context *context, uint32_t port, uint32_t index,
     entry->gid.raw[15] = index + 1;
     entry->gid_type = IBV_GID_TYPE_ROCE_V2;
     return 0;
+}
+ibv_qp *ibv_create_qp(ibv_pd *pd, ibv_qp_init_attr *attr) {
+    if (auto *fake = FakeVerbs::of(pd)) return fake->createQp(*attr);
+    using CreateQp = ibv_qp *(*)(ibv_pd *, ibv_qp_init_attr *);
+    static auto real =
+        reinterpret_cast<CreateQp>(dlsym(RTLD_NEXT, "ibv_create_qp"));
+    return real ? real(pd, attr) : nullptr;
+}
+int ibv_modify_qp(ibv_qp *qp, ibv_qp_attr *attr, int mask) {
+    if (auto *fake = FakeVerbs::of(qp->pd))
+        return fake->modifyQp(*qp, *attr, mask);
+    using ModifyQp = int (*)(ibv_qp *, ibv_qp_attr *, int);
+    static auto real =
+        reinterpret_cast<ModifyQp>(dlsym(RTLD_NEXT, "ibv_modify_qp"));
+    return real ? real(qp, attr, mask) : ENOSYS;
+}
+int ibv_query_qp(ibv_qp *qp, ibv_qp_attr *attr, int mask,
+                 ibv_qp_init_attr *init) {
+    if (FakeVerbs::of(qp->pd)) {
+        attr->qp_state = IBV_QPS_RESET;
+        return 0;
+    }
+    using QueryQp = int (*)(ibv_qp *, ibv_qp_attr *, int, ibv_qp_init_attr *);
+    static auto real =
+        reinterpret_cast<QueryQp>(dlsym(RTLD_NEXT, "ibv_query_qp"));
+    return real ? real(qp, attr, mask, init) : ENOSYS;
+}
+int ibv_destroy_qp(ibv_qp *qp) {
+    if (auto *fake = FakeVerbs::of(qp->pd)) {
+        fake->destroyQp(*qp);
+        return 0;
+    }
+    using DestroyQp = int (*)(ibv_qp *);
+    static auto real =
+        reinterpret_cast<DestroyQp>(dlsym(RTLD_NEXT, "ibv_destroy_qp"));
+    return real ? real(qp) : ENOSYS;
+}
+// <infiniband/verbs.h> turns ibv_reg_mr() into one of these two calls.
+#undef ibv_reg_mr
+ibv_mr *ibv_reg_mr(ibv_pd *pd, void *addr, size_t length, int access) {
+    if (auto *fake = FakeVerbs::of(pd)) return fake->registerMr();
+    using RegMr = ibv_mr *(*)(ibv_pd *, void *, size_t, int);
+    static auto real = reinterpret_cast<RegMr>(dlsym(RTLD_NEXT, "ibv_reg_mr"));
+    return real ? real(pd, addr, length, access) : nullptr;
+}
+ibv_mr *ibv_reg_mr_iova2(ibv_pd *pd, void *addr, size_t length, uint64_t iova,
+                         unsigned int access) {
+    if (auto *fake = FakeVerbs::of(pd)) return fake->registerMr();
+    using RegMr = ibv_mr *(*)(ibv_pd *, void *, size_t, uint64_t, unsigned int);
+    static auto real =
+        reinterpret_cast<RegMr>(dlsym(RTLD_NEXT, "ibv_reg_mr_iova2"));
+    return real ? real(pd, addr, length, iova, access) : nullptr;
+}
+int ibv_dereg_mr(ibv_mr *mr) {
+    if (auto *fake = FakeVerbs::of(mr->pd)) {
+        --fake->live_mrs;
+        return 0;
+    }
+    using DeregMr = int (*)(ibv_mr *);
+    static auto real =
+        reinterpret_cast<DeregMr>(dlsym(RTLD_NEXT, "ibv_dereg_mr"));
+    return real ? real(mr) : ENOSYS;
 }
 }

@@ -161,8 +161,21 @@ int RdmaEndPoint::construct(ibv_cq *cq, size_t num_qp_list,
         }
     }
 
-    if (context_.nativeNotifyEnabled()) {
-        int ret = constructNotification();
+    // deconstructLocked() leaves an error that stops a notification QP still
+    // being created. Only an endpoint that never connected is constructed
+    // again, and it starts clean.
+    {
+        auto &s = notify_;
+        std::lock_guard<std::mutex> guard(s.mutex);
+        s.error = 0;
+        s.connected = s.send_ready = s.reconnect_needed = false;
+        s.pending = s.next_send = s.peer_qp = 0;
+        s.enabled =
+            context_.nativeNotifyEnabled() && !globalConfig().rdma_notify_lazy;
+    }
+    if (notify_.enabled) {
+        uint32_t qp_num;
+        int ret = openNotification(qp_num);
         if (ret) {
             LOG(ERROR) << "Notification QP initialization failed: " << ret;
         }
@@ -211,10 +224,9 @@ int RdmaEndPoint::deconstruct() {
 }
 
 int RdmaEndPoint::deconstructLocked() {
-    if (notify_.enabled) {
-        int ret = closeNotification();
-        if (ret) return ret;
-    }
+    // Also without a QP: the error stops one that is still being created.
+    int ret = closeNotification();
+    if (ret) return ret;
     peer_notify_qp_num_ = 0;
     // Adjust cq_outstanding_ before destroying QPs, so the counter is
     // always corrected even if ibv_destroy_qp fails and we return early.
@@ -277,7 +289,8 @@ void RdmaEndPoint::beginDestroyLocked() {
     inactive_time_.store(getCurrentTimeInNano(), std::memory_order_relaxed);
     active_.store(false, std::memory_order_release);
     status_.store(DESTROYING, std::memory_order_release);
-    if (notify_.enabled) stopNotification();
+    // Also without a QP: the error stops one that is still being created.
+    stopNotification();
     ready_wait_start_ts_.store(0, std::memory_order_relaxed);
 
     // Only endpoints that reached CONNECTED can have user WRs to flush. For
@@ -471,44 +484,73 @@ int RdmaEndPoint::postNotificationReceive(size_t slot) {
     wr.num_sge = 1;
     return ibv_post_recv(s.qp, &wr, &bad) ? ERR_ENDPOINT : 0;
 }
-int RdmaEndPoint::constructNotification() {
-    auto &s = notify_;
-    std::lock_guard<std::mutex> guard(s.mutex);
-    s.enabled = true;
-    s.error = 0;
-    s.connected = s.reconnect_needed = false;
-    s.pending = s.next_send = s.peer_qp = 0;
-    if (!context_.notify_cq_) return s.fail(ERR_CONTEXT);
+RdmaEndPoint::NotifyResources::~NotifyResources() {
+    // The QP goes first: its posted receives point into recv_buffer.
+    bool released = !(qp && ibv_destroy_qp(qp));
+    if (send_mr && ibv_dereg_mr(send_mr)) released = false;
+    if (recv_mr && ibv_dereg_mr(recv_mr)) released = false;
+    if (released) return;
+    LOG(ERROR) << "Retaining notification buffers after teardown failure";
+    (void)send_buffer.release();
+    (void)recv_buffer.release();
+}
+int RdmaEndPoint::createNotification(NotifyResources &res) const {
+    if (!context_.notify_cq_) return ERR_CONTEXT;
     ibv_qp_init_attr init{};
     init.send_cq = init.recv_cq = context_.notify_cq_;
     init.qp_type = IBV_QPT_RC;
     init.cap.max_send_wr = init.cap.max_recv_wr = kNotifySlots;
     init.cap.max_send_sge = init.cap.max_recv_sge = 1;
     init.cap.max_inline_data = globalConfig().max_inline;
-    s.qp = ibv_create_qp(context_.pd(), &init);
-    if (!s.qp) return s.fail(ERR_ENDPOINT);
-    s.inline_bytes = init.cap.max_inline_data;
+    res.qp = ibv_create_qp(context_.pd(), &init);
+    if (!res.qp) return ERR_ENDPOINT;
+    res.inline_bytes = init.cap.max_inline_data;
     ibv_qp_attr attr{};
     attr.qp_state = IBV_QPS_INIT;
     attr.port_num = context_.portNum();
     attr.pkey_index = globalConfig().pkey_index;
     attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE;
-    if (ibv_modify_qp(s.qp, &attr,
+    if (ibv_modify_qp(res.qp, &attr,
                       IBV_QP_STATE | IBV_QP_PORT | IBV_QP_PKEY_INDEX |
                           IBV_QP_ACCESS_FLAGS))
-        return s.fail(ERR_ENDPOINT);
-    s.send_buffer = std::make_unique<char[]>(kNotifySlots * kNotifySlotBytes);
-    s.recv_buffer = std::make_unique<char[]>(kNotifySlots * kNotifySlotBytes);
-    s.send_mr =
-        ibv_reg_mr(context_.pd(), s.send_buffer.get(),
-                   kNotifySlots * kNotifySlotBytes, IBV_ACCESS_LOCAL_WRITE);
-    s.recv_mr =
-        ibv_reg_mr(context_.pd(), s.recv_buffer.get(),
-                   kNotifySlots * kNotifySlotBytes, IBV_ACCESS_LOCAL_WRITE);
-    if (!s.send_mr || !s.recv_mr) return s.fail(ERR_MEMORY);
-    for (size_t slot = 0; slot < kNotifySlots; ++slot)
-        if (postNotificationReceive(slot)) return s.fail(ERR_ENDPOINT);
-    context_.registerNotifyQp(s.qp->qp_num, weak_from_this());
+        return ERR_ENDPOINT;
+    constexpr size_t bytes = kNotifySlots * kNotifySlotBytes;
+    res.send_buffer = std::make_unique<char[]>(bytes);
+    res.recv_buffer = std::make_unique<char[]>(bytes);
+    res.send_mr = ibv_reg_mr(context_.pd(), res.send_buffer.get(), bytes,
+                             IBV_ACCESS_LOCAL_WRITE);
+    res.recv_mr = ibv_reg_mr(context_.pd(), res.recv_buffer.get(), bytes,
+                             IBV_ACCESS_LOCAL_WRITE);
+    return res.send_mr && res.recv_mr ? 0 : ERR_MEMORY;
+}
+// Installs a notification QP unless one is installed, and returns its number.
+// The QP is built with no lock held; an endpoint teardown meanwhile leaves the
+// error that stops the install. A failure here is sticky, like a failed post.
+int RdmaEndPoint::openNotification(uint32_t &qp_num) {
+    auto &s = notify_;
+    NotifyResources res;  // Destroyed after `guard` below unless installed.
+    bool create;
+    {
+        std::lock_guard<std::mutex> guard(s.mutex);
+        if (s.error) return s.error;
+        create = !s.qp;
+    }
+    int rc = create ? createNotification(res) : 0;
+    std::lock_guard<std::mutex> guard(s.mutex);
+    if (s.error) return s.error;
+    if (!s.qp) {
+        if (rc) return s.fail(rc);
+        s.qp = std::exchange(res.qp, nullptr);
+        s.send_mr = std::exchange(res.send_mr, nullptr);
+        s.recv_mr = std::exchange(res.recv_mr, nullptr);
+        s.send_buffer = std::move(res.send_buffer);
+        s.recv_buffer = std::move(res.recv_buffer);
+        s.inline_bytes = res.inline_bytes;
+        for (size_t slot = 0; slot < kNotifySlots; ++slot)
+            if (postNotificationReceive(slot)) return s.fail(ERR_ENDPOINT);
+        context_.registerNotifyQp(s.qp->qp_num, weak_from_this());
+    }
+    qp_num = s.qp->qp_num;
     return 0;
 }
 uint32_t RdmaEndPoint::notificationQpNum() const {
@@ -516,12 +558,16 @@ uint32_t RdmaEndPoint::notificationQpNum() const {
     return notify_.qp && !notify_.error ? notify_.qp->qp_num : 0;
 }
 int RdmaEndPoint::connectNotification(const ibv_gid &gid, uint32_t lid,
-                                      uint32_t peer_qp, int local_gid_index) {
+                                      uint32_t peer_qp, int local_gid_index,
+                                      bool peer_ready) {
     auto &s = notify_;
     std::lock_guard<std::mutex> guard(s.mutex);
     if (s.error) return s.error;
-    if (s.connected)
-        return s.peer_qp == peer_qp ? 0 : s.fail(ERR_ENDPOINT, true);
+    if (s.connected) {
+        if (s.peer_qp != peer_qp) return s.fail(ERR_ENDPOINT, true);
+        s.send_ready = s.send_ready || peer_ready;
+        return 0;
+    }
     if (!peer_qp) return s.fail(ERR_NOT_IMPLEMENTED);
     auto &cfg = globalConfig();
     ibv_qp_attr attr{};
@@ -563,9 +609,119 @@ int RdmaEndPoint::connectNotification(const ibv_gid &gid, uint32_t lid,
                           IBV_QP_MAX_QP_RD_ATOMIC))
         return s.fail(ERR_ENDPOINT);
     s.peer_qp = peer_qp;
+    s.send_ready = peer_ready;
     s.connected = true;
     return 0;
 }
+// A request for a notification QP names both sides' data QPs. A peer that
+// predates on-demand setup reads it as a ready ACK, which never sets up or
+// replaces a data connection, and answers without a notification QP.
+void RdmaEndPoint::fillNotificationRequest(HandShakeDesc &desc) const {
+    desc.local_nic_path = context_.nicPath();
+    desc.peer_nic_path = peer_nic_path_;
+    desc.qp_num = qpNum();
+    desc.peer_qp_num = peer_qp_num_list_;
+    desc.ready_ack = true;
+}
+
+// Whether the peer's request or reply names this endpoint's data connection.
+bool RdmaEndPoint::matchesNotification(const HandShakeDesc &desc) const {
+    return connected() && desc.peer_nic_path == context_.nicPath() &&
+           desc.local_nic_path == peer_nic_path_ &&
+           desc.qp_num == peer_qp_num_list_ && desc.peer_qp_num == qpNum();
+}
+
+int RdmaEndPoint::acceptNotification(const HandShakeDesc &request,
+                                     HandShakeDesc &reply) {
+    if (!context_.nativeNotifyEnabled() || !globalConfig().rdma_notify_lazy ||
+        !request.notify_qp_num) {
+        reply.reply_msg = "On-demand notification QP unavailable";
+        return ERR_NOT_IMPLEMENTED;
+    }
+    HandShakeDesc accepted;
+    ibv_gid gid;
+    uint32_t lid;
+    int gid_index;
+    {
+        RWSpinlock::ReadGuard guard(lock_);
+        if (!matchesNotification(request)) {
+            reply.notify_stale_endpoint = true;
+            reply.reply_msg = "No such data connection for a notification QP";
+            return ERR_REJECT_HANDSHAKE;
+        }
+        fillNotificationRequest(accepted);
+        gid = notify_gid_;
+        lid = notify_lid_;
+        gid_index = notify_gid_index_;
+    }
+    int rc = openNotification(accepted.notify_qp_num);
+    // This side can receive now, but the requester connects only after it
+    // reads the reply, so nothing is sent yet (peer_ready = false).
+    if (!rc)
+        rc = connectNotification(gid, lid, request.notify_qp_num, gid_index,
+                                 false);
+    if (rc) {
+        reply.notify_stale_endpoint = retired();
+        reply.reply_msg = "Notification QP setup failed: " + std::to_string(rc);
+        return rc;
+    }
+    reply = accepted;
+    return 0;
+}
+
+// First notification on this endpoint: create the QP and ask the peer for its
+// own. No endpoint, lifecycle or notification lock is held across the RPC.
+// Nothing is sent on the QP before both exist, so the caller may deliver the
+// message over TCP whenever this returns ERR_NOT_IMPLEMENTED.
+int RdmaEndPoint::ensureNotification() {
+    HandShakeDesc request, reply;
+    ibv_gid gid;
+    uint32_t lid;
+    int gid_index;
+    {
+        RWSpinlock::ReadGuard guard(lock_);
+        if (!readyToSend()) return ERR_ENDPOINT;
+        fillNotificationRequest(request);
+        gid = notify_gid_;
+        lid = notify_lid_;
+        gid_index = notify_gid_index_;
+    }
+    int rc = openNotification(request.notify_qp_num);
+    if (rc) return rc;
+    if (request.peer_nic_path == request.local_nic_path)
+        return connectNotification(gid, lid, request.notify_qp_num, gid_index);
+    rc = context_.engine().sendHandshake(
+        getServerNameFromNicPath(request.peer_nic_path), request, reply);
+    if (rc && reply.reply_msg.empty()) {
+        // No answer. The QP stays, and the next notification offers it again.
+        LOG(WARNING) << "Notification QP request to " << request.peer_nic_path
+                     << " failed: " << rc;
+        return ERR_NOT_IMPLEMENTED;
+    }
+    bool stale = reply.notify_stale_endpoint;
+    if (reply.reply_msg.empty() && reply.notify_qp_num) {
+        RWSpinlock::ReadGuard guard(lock_);
+        stale = !matchesNotification(reply);
+    }
+    if (stale || !reply.reply_msg.empty() || !reply.notify_qp_num) {
+        // The peer has no on-demand QP for this endpoint: it predates them,
+        // has them off, or could not create one. Release ours and keep this
+        // endpoint on TCP. If the peer dropped the data connection instead,
+        // the endpoint is also replaced after this call.
+        NotifyResources res;  // Released after `state` below.
+        auto &s = notify_;
+        std::lock_guard<std::mutex> state(s.mutex);
+        if (s.qp) context_.unregisterNotifyQp(s.qp->qp_num);
+        res.qp = std::exchange(s.qp, nullptr);
+        res.send_mr = std::exchange(s.send_mr, nullptr);
+        res.recv_mr = std::exchange(s.recv_mr, nullptr);
+        res.send_buffer = std::move(s.send_buffer);
+        res.recv_buffer = std::move(s.recv_buffer);
+        return s.fail(ERR_NOT_IMPLEMENTED, stale);
+    }
+    return connectNotification(gid, lid, reply.notify_qp_num, gid_index);
+}
+
 int RdmaEndPoint::sendNotification(
     const TransferMetadata::NotifyDesc &message) {
     if (!notificationFits(message)) return ERR_NOT_IMPLEMENTED;
@@ -583,7 +739,24 @@ int RdmaEndPoint::sendNotification(
         if (!readyToSend()) return ERR_ENDPOINT;
         lock.lock();
     }
-    if (!s.enabled) return ERR_NOT_IMPLEMENTED;
+    if (s.error) return s.error;
+    if (!s.send_ready) {
+        if (s.enabled) return ERR_NOT_IMPLEMENTED;
+        // One sender sets up the QP; the others wait for it.
+        if (s.opening) {
+            s.cv.wait(lock, [&s] { return s.error || !s.opening; });
+        } else {
+            s.opening = true;
+            lock.unlock();
+            int ret = ensureNotification();
+            lock.lock();
+            s.opening = false;
+            s.cv.notify_all();
+            if (ret) return ret;
+        }
+        if (s.error) return s.error;
+        if (!s.send_ready) return ERR_NOT_IMPLEMENTED;
+    }
     // Retirement needs the endpoint write lock; do not hold it while waiting.
     s.cv.wait(lock, [&s] {
         return s.error || !s.connected || s.pending < kNotifySlots;
@@ -631,6 +804,8 @@ void RdmaEndPoint::handleNotificationCompletion(
             s.fail(ERR_ENDPOINT);
             return;
         }
+        // The peer has connected its QP: it just sent on it.
+        s.send_ready = true;
         received.push_back(std::move(message));
         if (postNotificationReceive(slot)) s.fail(ERR_ENDPOINT);
     } else {
@@ -674,7 +849,8 @@ bool RdmaEndPoint::notificationNeedsReconnect() const {
 }
 
 void RdmaEndPoint::describeNotification(HandShakeDesc &desc) const {
-    desc.notify_qp_num = notificationQpNum();
+    // A QP created on demand is never part of the data handshake.
+    desc.notify_qp_num = notify_.enabled ? notificationQpNum() : 0;
     desc.ctrl_channel = false;
 }
 
@@ -1577,6 +1753,9 @@ int RdmaEndPoint::doSetupConnection(
             LOG(ERROR) << "Notification connection setup failed: "
                        << notify_ret;
     }
+    notify_gid_ = peer_gid_raw;
+    notify_lid_ = peer_lid;
+    notify_gid_index_ = local_gid_index;
     peer_notify_qp_num_ = notify_qp_num;
     peer_qp_num_list_ = std::move(peer_qp_num_list);
     has_connected_ = true;

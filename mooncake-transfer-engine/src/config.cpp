@@ -765,6 +765,11 @@ void loadGlobalConfig(GlobalConfig& config) {
                            "MC_RDMA_NOTIFY_OOB_FALLBACK",
                            config.rdma_notify_oob_fallback);
     }
+    const char* rdma_notify_lazy_env = std::getenv("MC_RDMA_NOTIFY_LAZY");
+    if (rdma_notify_lazy_env) {
+        parseBoolConfigEnv(rdma_notify_lazy_env, "MC_RDMA_NOTIFY_LAZY",
+                           config.rdma_notify_lazy);
+    }
     const char* rdma_notify_connect_timeout_env =
         std::getenv("MC_RDMA_NOTIFY_CONNECT_TIMEOUT_MS");
     if (rdma_notify_connect_timeout_env) {
@@ -1096,6 +1101,8 @@ void dumpGlobalConfig() {
               << config.rdma_notify_max_pending_sends;
     LOG(INFO) << "rdma_notify_oob_fallback = "
               << (config.rdma_notify_oob_fallback ? "true" : "false");
+    LOG(INFO) << "rdma_notify_lazy = "
+              << (config.rdma_notify_lazy ? "true" : "false");
 }
 
 GlobalConfig& globalConfig() {

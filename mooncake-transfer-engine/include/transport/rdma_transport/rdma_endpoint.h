@@ -167,9 +167,25 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
         char *slot, const TransferMetadata::NotifyDesc &notify);
     static bool decodeNotification(const char *slot, size_t bytes,
                                    TransferMetadata::NotifyDesc &notify);
-    int constructNotification();
+    // A notification QP with its buffers and their registrations. Built with
+    // no lock held: the registrations take milliseconds, the verbs calls
+    // block, and every data submission needs lock_. Released on destruction
+    // unless installed.
+    struct NotifyResources {
+        ibv_qp *qp = nullptr;
+        ibv_mr *send_mr = nullptr, *recv_mr = nullptr;
+        std::unique_ptr<char[]> send_buffer, recv_buffer;
+        uint32_t inline_bytes = 0;
+        ~NotifyResources();
+    };
+    int createNotification(NotifyResources &res) const;
+    int openNotification(uint32_t &qp_num);
+    int ensureNotification();
+    int acceptNotification(const HandShakeDesc &request, HandShakeDesc &reply);
+    void fillNotificationRequest(HandShakeDesc &desc) const;
+    bool matchesNotification(const HandShakeDesc &desc) const;
     int connectNotification(const ibv_gid &gid, uint32_t lid, uint32_t peer_qp,
-                            int local_gid_index);
+                            int local_gid_index, bool peer_ready = true);
     uint32_t notificationQpNum() const;
     int postNotificationReceive(size_t slot);
     void handleNotificationCompletion(
@@ -294,9 +310,21 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
         size_t pending = 0;
         uint32_t peer_qp = 0, inline_bytes = 0;
         int error = 0;
+        // `enabled`: the QP is created with the endpoint and exchanged in the
+        // data handshake (MC_RDMA_NOTIFY_LAZY=0). Otherwise it is created on
+        // the first notification: `opening` is set while one sender creates
+        // it and asks the peer for its own, and a QP that only answered the
+        // peer's request is connected but not `send_ready` until the peer
+        // has read the reply and connected.
         bool enabled = false, connected = false, reconnect_needed = false;
+        bool opening = false, send_ready = false;
     } notify_;
     uint32_t peer_notify_qp_num_ = 0;
+    // Guarded by lock_. The data handshake's path to the peer, kept for a
+    // notification QP created later.
+    ibv_gid notify_gid_{};
+    uint32_t notify_lid_ = 0;
+    int notify_gid_index_ = 0;
 
     std::string peer_nic_path_;
 #ifdef WITH_METRICS
