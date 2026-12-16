@@ -141,6 +141,17 @@ What it provides:
 - mirrored-authority publication plus ranked authority reads for repair and convergence
 - drain, migration, and shrink route updates through the object route CRUD/CAS facade once the affected key is known
 
+### SSD fallback with retained hot replicas
+
+Reads prefer readable hot replicas. When hot replicas are unavailable, an
+owner-routed materialized SSD backing can serve single and batch reads while
+the route retains its hot replica records and version. These mixed-route SSD
+reads use staging without promoting another hot copy; existing reader pins and
+acknowledgements protect and release the staging buffers. Reads resume using
+the retained hot replicas after their owners become readable and republish
+their segment metadata through the existing recovery flow. Cold-only routes
+keep their existing restore promotion behavior.
+
 ### Metadata-only routing
 
 For simpler bring-up or debugging, the runtime can store and resolve routes directly through the metadata backend.

@@ -452,6 +452,7 @@ class MasterServiceHATest : public ::testing::Test {
                 .metadata_generation = abandoned_import ? 1u : 2u,
                 .created_at_ms = 100,
                 .updated_at_ms = 200,
+                .last_accessed_at_ms = 150,
             }},
             .leases = {},
             .operations = {},
@@ -4116,6 +4117,7 @@ TEST_F(MasterServiceHATest,
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = 200,
+            .last_accessed_at_ms = 200,
         }},
         .next_lease_id = 1,
         .next_operation_id = 1,
@@ -4677,6 +4679,7 @@ TEST_F(MasterServiceHATest,
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = 200,
+            .last_accessed_at_ms = 150,
         }},
         .leases = {},
         .operations = {},
@@ -4760,6 +4763,7 @@ TEST_F(MasterServiceHATest,
             .metadata_generation = 4,
             .created_at_ms = 100,
             .updated_at_ms = 200,
+            .last_accessed_at_ms = 150,
         }},
         .leases = {WeightRevisionLease{
             .lease_id = 5,
@@ -8343,7 +8347,7 @@ TEST_F(MasterServiceBatchRecordE2ETest,
                       .build();
     config.offload_config.enable_offload = true;
     MasterService service(config);
-    MasterServiceTestPeer::ReplicaCleanupWorker(service).Stop();
+    MasterServiceTestPeer::PauseReplicaCleanup(service);
     auto* writer = InstallGatedWriter(service, backend);
     struct ResumeOnExit {
         GatedOrderedOpLogWriter& writer;
@@ -8563,6 +8567,7 @@ TEST_F(MasterServiceHATest, WeightLeaseShorterTtlRenewalReplaysThroughReader) {
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = 200,
+            .last_accessed_at_ms = 150,
         }},
         .leases = {},
         .operations = {},
@@ -8644,6 +8649,7 @@ TEST_F(MasterServiceHATest, WeightLeaseRenewalRechecksExpiryAfterGroupWait) {
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = 200,
+            .last_accessed_at_ms = 150,
         }},
         .leases = {},
         .operations = {},
@@ -8765,6 +8771,7 @@ TEST_F(MasterServiceHATest, PinnedPolicyRetryAndClockRollbackPreserveReplay) {
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = previous_time,
+            .last_accessed_at_ms = 100,
         }},
     };
     ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, baseline));
