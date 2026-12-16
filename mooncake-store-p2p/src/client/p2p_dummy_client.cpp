@@ -220,7 +220,7 @@ int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
     req.client_id_first = client_id_.first;
     req.client_id_second = client_id_.second;
     req.dummy_base_addr = reinterpret_cast<uintptr_t>(shm->base_addr);
-    req.shm_size = shm->size;
+    req.shm_size = shm->requested_size;
     req.is_local_buffer = is_local;
 
     if (send_fd(sock_fd, shm->fd, &req, sizeof(req)) < 0) {

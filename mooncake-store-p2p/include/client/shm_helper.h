@@ -15,7 +15,8 @@ class ShmHelper {
     struct ShmSegment {
         int fd = -1;
         void* base_addr = nullptr;
-        size_t size = 0;
+        size_t size = 0;            // Backing length, including page padding.
+        size_t requested_size = 0;  // Bytes requested by the caller.
         std::string name;
         bool registered = false;
         bool is_local = false;

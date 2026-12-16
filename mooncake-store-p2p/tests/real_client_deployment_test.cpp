@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -673,6 +674,118 @@ TEST_F(RealClientDeploymentTest,
     EXPECT_EQ(ping->status, DummyClientStatus::HEALTH);
     EXPECT_EQ(ping->mapped_shm_count, 0);
     EXPECT_EQ(client->tearDownAll(), 0);
+}
+
+TEST_F(RealClientDeploymentTest, CompetingShmPoolsPublishExactlyOne) {
+    SharedFile file;
+    ASSERT_NO_FATAL_FAILURE(file.Init());
+    ClientOwner owner;
+    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
+    const auto id = generate_uuid();
+    auto attempt = [&](uint64_t base) {
+        return RealClientTestHelper::MapShm(*owner.client, dup(file.fd()), base,
+                                            SharedFile::kSize, true, id);
+    };
+    auto first = std::async(std::launch::async, attempt, 0x100000);
+    auto second = attempt(0x200000);
+    auto result = first.get();
+    ASSERT_NE(result.has_value(), second.has_value());
+    EXPECT_EQ(result ? second.error() : result.error(),
+              ErrorCode::OBJECT_ALREADY_EXISTS);
+    const uint64_t winner = result ? 0x100000 : 0x200000;
+    // A duplicate is idempotent. A different pool must fail before TE checks.
+    ScopedMaxMrSize limit(1);
+    EXPECT_TRUE(attempt(winner));
+    const auto conflict = attempt(0x300000);
+    ASSERT_FALSE(conflict);
+    EXPECT_EQ(conflict.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+    auto context = RealClientTestHelper::FindShmContext(*owner.client, id);
+    ASSERT_NE(context, nullptr);
+    SharedMutexLocker lock(&context->mutex_, shared_lock);
+    ASSERT_EQ(context->mapped_shms_.size(), 1u);
+    EXPECT_EQ(context->mapped_shms_.front().dummy_base_addr_, winner);
+}
+
+TEST_F(RealClientDeploymentTest, ShmBatchBoundsOnFirstLookupAndCacheHit) {
+    SharedFile file;
+    ASSERT_NO_FATAL_FAILURE(file.Init());
+    ClientOwner owner;
+    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
+    const auto id = generate_uuid();
+    constexpr uint64_t base = 0x100000;
+    constexpr size_t requested = 3073;
+    // Probe extreme ranges before exercising them through the batch calls.
+    // A regression must not submit huge transfers or touch invalid memory.
+    RealClientTestHelper::MappedShm range;
+    range.shm_buffer_ = file.data;
+    range.shm_size_ = SharedFile::kSize;
+    range.requested_size_ = requested;
+    range.dummy_base_addr_ = base;
+    ASSERT_EQ(range.translate(std::numeric_limits<uint64_t>::max() - 1, 4),
+              nullptr);
+    ASSERT_EQ(range.translate(base + 1, std::numeric_limits<size_t>::max()),
+              nullptr);
+    ASSERT_TRUE(RealClientTestHelper::MapShm(*owner.client, dup(file.fd()),
+                                             base, requested, false, id));
+    const std::vector<std::string> keys{"shm_first", "shm_cached"};
+    const std::vector<uint64_t> addresses{base, base + requested - 16};
+    const std::vector<size_t> sizes{16, 16};
+    auto* data = static_cast<char*>(file.data);
+    std::memset(data + requested - 16, 'z', 16);
+    auto writes = owner.client->batch_put_from_dummy_helper(
+        keys, addresses, sizes, LocalWriteConfig(), id);
+    ASSERT_EQ(writes.size(), keys.size());
+    ASSERT_TRUE(writes[0]);
+    ASSERT_TRUE(writes[1]);
+    std::memset(data, 0, requested);
+    auto reads = owner.client->batch_get_into_dummy_helper(
+        keys, addresses, sizes, std::nullopt, id);
+    ASSERT_EQ(reads.size(), keys.size());
+    ASSERT_TRUE(reads[0]);
+    ASSERT_TRUE(reads[1]);
+    EXPECT_EQ(std::string(data, 16), std::string(16, 0x5a));
+    EXPECT_EQ(std::string(data + requested - 16, 16), std::string(16, 'z'));
+
+    auto expect_rejected = [&](const auto& results) {
+        ASSERT_EQ(results.size(), keys.size());
+        for (const auto& result : results) {
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+        }
+    };
+    for (size_t index : {0u, 1u}) {
+        auto reject = [&](uint64_t address, size_t length) {
+            auto bad_addresses = addresses;
+            auto bad_sizes = sizes;
+            bad_addresses[index] = address;
+            bad_sizes[index] = length;
+            expect_rejected(owner.client->batch_put_from_dummy_helper(
+                keys, bad_addresses, bad_sizes, LocalWriteConfig(), id));
+            expect_rejected(owner.client->batch_get_into_dummy_helper(
+                keys, bad_addresses, bad_sizes, std::nullopt, id));
+        };
+        reject(base - 1, 1);
+        reject(base + requested - 16, 17);
+        reject(base + requested, 1);
+        reject(std::numeric_limits<uint64_t>::max() - 1, 4);
+        reject(base + 1, std::numeric_limits<size_t>::max());
+    }
+    EXPECT_EQ(std::string(data + requested, SharedFile::kSize - requested),
+              std::string(SharedFile::kSize - requested, 0x5a));
+
+    // The cached segment can miss while another segment satisfies the range.
+    SharedFile other;
+    ASSERT_NO_FATAL_FAILURE(other.Init());
+    constexpr uint64_t other_base = 0x200000;
+    ASSERT_TRUE(RealClientTestHelper::MapShm(*owner.client, dup(other.fd()),
+                                             other_base, requested, false, id));
+    auto cross = owner.client->batch_get_into_dummy_helper(
+        keys, {base, other_base + requested - 16}, sizes, std::nullopt, id);
+    ASSERT_EQ(cross.size(), keys.size());
+    ASSERT_TRUE(cross[0]);
+    ASSERT_TRUE(cross[1]);
+    EXPECT_EQ(std::string(static_cast<char*>(other.data) + requested - 16, 16),
+              std::string(16, 'z'));
 }
 
 TEST_F(RealClientDeploymentTest, FailedLocalPoolRegistrationRejectsSetup) {

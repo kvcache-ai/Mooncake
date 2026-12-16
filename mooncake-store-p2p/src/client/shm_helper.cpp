@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -60,11 +61,21 @@ bool ShmHelper::cleanup() {
 void* ShmHelper::allocate(size_t size) {
     std::lock_guard<std::mutex> lock(shm_mutex_);
 
+    const size_t requested_size = size;
     unsigned int flags = MFD_CLOEXEC;
     if (use_hugepage_) {
-        bool use_memfd = true;
-        size = align_up(size, get_hugepage_size_from_env(&flags, use_memfd));
+        const auto page = get_hugepage_size_from_env(&flags, true);
+        if (page && size > SIZE_MAX - (page - 1)) {
+            LOG(ERROR) << "SHM alignment overflow, size=" << size
+                       << ", page=" << page;
+            throw std::overflow_error("SHM alignment overflow");
+        }
+        size = align_up(size, page);
         LOG(INFO) << "Using huge pages for shared memory, size: " << size;
+    }
+    if (size == 0 || !std::in_range<off_t>(size)) {
+        LOG(ERROR) << "Invalid SHM file length: " << size;
+        throw std::invalid_argument("Invalid SHM file length");
     }
 
     // Create memfd
@@ -97,6 +108,7 @@ void* ShmHelper::allocate(size_t size) {
     shm->fd = fd;
     shm->base_addr = base_addr;
     shm->size = size;
+    shm->requested_size = requested_size;
     shm->name = MOONCAKE_SHM_NAME;
     shm->registered = false;
     shms_.push_back(shm);
@@ -106,10 +118,10 @@ void* ShmHelper::allocate(size_t size) {
 
 std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::get_shm(void* addr) {
     std::lock_guard<std::mutex> lock(shm_mutex_);
-    for (auto& shm : shms_) {
-        if (addr >= shm->base_addr &&
-            reinterpret_cast<uint8_t*>(addr) <
-                reinterpret_cast<uint8_t*>(shm->base_addr) + shm->size) {
+    const auto address = reinterpret_cast<uintptr_t>(addr);
+    for (const auto& shm : shms_) {
+        const auto base = reinterpret_cast<uintptr_t>(shm->base_addr);
+        if (address >= base && address - base < shm->requested_size) {
             return shm;
         }
     }
