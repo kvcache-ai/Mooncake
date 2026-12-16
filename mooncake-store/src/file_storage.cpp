@@ -341,8 +341,14 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
             shutdown_error_ = result.error();
             LOG(ERROR) << "Retaining FileStorage staging arena after "
                           "unregister failure";
-            (void)new std::shared_ptr<ClientBufferAllocator>(
-                std::move(client_buffer_allocator_));
+            // Keep the intentionally retained arena reachable from a static
+            // root so LeakSanitizer does not report it as an unintentional
+            // leak, while never destroying the vector at process exit.
+            static std::mutex retained_arenas_mutex;
+            static auto* retained_arenas =
+                new std::vector<std::shared_ptr<ClientBufferAllocator>>();
+            std::lock_guard arena_lock(retained_arenas_mutex);
+            retained_arenas->push_back(std::move(client_buffer_allocator_));
         }
         staging_registered_ = false;
     }

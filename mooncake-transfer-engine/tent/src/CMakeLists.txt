@@ -23,6 +23,11 @@ if(TARGET asio_shared)
   target_link_libraries(tent_interface INTERFACE asio_shared)
 endif()
 
+if(UNIX AND NOT APPLE)
+  # shm_open/shm_unlink live in librt on glibc < 2.34 (e.g. manylinux_2_28).
+  target_link_libraries(tent_interface INTERFACE rt)
+endif()
+
 # CUDA
 if(USE_CUDA)
   find_package(CUDAToolkit REQUIRED)
@@ -264,6 +269,9 @@ if(TARGET mooncake_common)
                         INTERFACE "$<TARGET_FILE:mooncake_common>")
 endif()
 target_link_libraries(tent_link_group INTERFACE "-Wl,--end-group")
+if(UNIX AND NOT APPLE)
+  target_link_libraries(tent_link_group INTERFACE rt)
+endif()
 install(
   TARGETS tent_shared
   ARCHIVE DESTINATION lib

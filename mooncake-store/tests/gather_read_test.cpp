@@ -536,8 +536,12 @@ TEST_P(StoreGatherReadTest, InterleavedKeysSnapshotAndScatterFallback) {
         GTEST_SKIP()
             << "Set MC_GATHER_TEST_DEVICE to run the RDMA Store integration";
     setenv("MC_STORE_MEMCPY", "0", 1);
+    // Pin a comfortable lease TTL: CI sets DEFAULT_KV_LEASE_TTL=500ms globally,
+    // and get_into_ranges_from_snapshot deliberately never renews the snapshot
+    // lease across the four 512-fragment transfer passes below.
     mooncake::testing::InProcMaster master;
-    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    ASSERT_TRUE(master.Start(
+        InProcMasterConfigBuilder().set_default_kv_lease_ttl(5000).build()));
     auto owner = RealClient::create(), reader = RealClient::create();
     ASSERT_EQ(owner->setup_real("127.0.0.1:0", P2PHANDSHAKE, 16 << 20, 8 << 20,
                                 protocol, device ? device : "",
@@ -722,7 +726,8 @@ TEST(StoreGatherFailureTest, CompletedChunksKeepPerFragmentResults) {
     setenv("MC_STORE_MEMCPY", "0", 1);
     setenv("MC_STORE_GATHER_READ", "1", 1);
     mooncake::testing::InProcMaster master;
-    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    ASSERT_TRUE(master.Start(
+        InProcMasterConfigBuilder().set_default_kv_lease_ttl(5000).build()));
     auto owner = RealClient::create(), reader = RealClient::create();
     ASSERT_EQ(owner->setup_real("127.0.0.1:0", P2PHANDSHAKE, 16 << 20, 8 << 20,
                                 "rdma", device, master.master_address()),
