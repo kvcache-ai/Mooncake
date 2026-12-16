@@ -6,10 +6,11 @@ import ctypes
 import hashlib
 from collections import OrderedDict
 from collections.abc import Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import pairwise
-from threading import Lock
+from threading import Condition, Lock
 from typing import NamedTuple, Protocol
 
 from .manifest import ObjectGeometry, disjoint, integer
@@ -70,6 +71,15 @@ class _Plan(NamedTuple):
     useful: int
 
 
+class _Scratch(NamedTuple):
+    view: memoryview
+    address: int
+
+
+class _PageError(ValueError):
+    """An individual page cannot be decoded, planned or served within budget."""
+
+
 class GatherPageReader:
     """Synchronously restore opaque physical keys. Keep the scratch and targets registered.
 
@@ -94,7 +104,11 @@ class GatherPageReader:
         additional_targets: Sequence[StoreReadTarget] = (),
         max_batch_operations: int = 4096,
         max_batch_bytes: int = 64 << 20,
+        max_inflight_batches: int = 1,
     ):
+        self.max_inflight_batches = integer(
+            max_inflight_batches, "max_inflight_batches", 1
+        )
         self._store = store
         self._max_batch_ops = integer(max_batch_operations, "batch operations", 1)
         self._max_batch_bytes = integer(max_batch_bytes, "batch bytes", 1)
@@ -113,21 +127,33 @@ class GatherPageReader:
         self._plans: OrderedDict[tuple[bytes, StoreReadTarget], _Plan] = OrderedDict()
         self._cached_ranges = 0
         self._lock = Lock()
+        self._plan_ready = Condition()
+        self._loading: set[bytes] = set()
+        self._workers: ThreadPoolExecutor | None = None
+        self._last_ranges: dict[StoreReadTarget, int] = {}
+        self._closed = False
 
-    def _manifest(
-        self, key: str, prefix: bytes, snapshot: object
+    def close(self) -> None:
+        """Drain pending reads before the caller unregisters its buffers."""
+        with self._lock:
+            self._closed = True
+            if self._workers is not None:
+                self._workers.shutdown(wait=True)
+                self._workers = None
+
+    def _read_manifest(
+        self, key: str, prefix: bytes, snapshot: object, scratch: _Scratch
     ) -> ObjectGeometry | None:
-        cached = self._cache.get(prefix)
-        if cached is not None:
-            self._cache.move_to_end(prefix)
-            return cached
-        n, fingerprint = unpack_gather_prefix(prefix)
+        try:
+            n, fingerprint = unpack_gather_prefix(prefix)
+        except ValueError as exc:
+            raise _PageError(str(exc)) from exc
         body = bytearray()
         while len(body) < n:
-            length = min(n - len(body), len(self._scratch), self._max_batch_bytes)
+            length = min(n - len(body), len(scratch.view), self._max_batch_bytes)
             got = self._store.get_into_ranges_from_snapshot(
                 snapshot,
-                [self._address],
+                [scratch.address],
                 [[key]],
                 [[[0]]],
                 [[[_PREFIX.size + len(body)]]],
@@ -135,15 +161,15 @@ class GatherPageReader:
             )
             if got != [[[length]]]:
                 return None
-            body.extend(self._scratch[:length])
+            body.extend(scratch.view[:length])
         if hashlib.sha256(body).digest() != fingerprint:
             return None
-        manifest = decode_geometry(bytes(body))
+        try:
+            manifest = decode_geometry(bytes(body))
+        except ValueError as exc:
+            raise _PageError(str(exc)) from exc
         if len(manifest.part_sizes) != 1:
-            raise ValueError("Gather requires one payload")
-        self._cache[prefix] = manifest
-        if len(self._cache) > 64:
-            self._cache.popitem(last=False)
+            raise _PageError("Gather requires one payload")
         return manifest
 
     def _plan(
@@ -194,46 +220,140 @@ class GatherPageReader:
             if len(offsets) * len(spans) > 10_000_000:
                 raise ValueError("Gather alias validation budget exceeded")
             disjoint([(lo + off, hi + off) for off in offsets for lo, hi in spans])
-        result: list[int] = []
         with self._lock:
-            n = min(
-                len(self._scratch) // _PREFIX.size,
-                self._max_batch_ops,
-                self._max_batch_bytes // _PREFIX.size,
-            )
-            if n < 1:
-                raise ValueError("Gather prefix exceeds transfer budget")
-            for start in range(0, len(keys), n):
-                batch = list(keys[start : start + n])
-                snapshot = self._store.prepare_get_into_ranges_snapshot(
-                    list(dict.fromkeys(batch))
+            if self._closed:
+                raise RuntimeError("GatherPageReader is closed")
+            width = 1
+            # Use the previous plan only as a cost hint. Every page still
+            # resolves its own prefix and plan in the current snapshot.
+            if (
+                self.max_inflight_batches > 1
+                and len(keys) >= 32
+                and self._last_ranges.get(entry, 0) >= 64
+                and len(set(keys)) == len(keys)
+            ):
+                width = min(
+                    self.max_inflight_batches,
+                    len(keys) // 8,
+                    len(self._scratch) // GATHER_HEADER_BYTES,
                 )
-                selected = self._resolve_plans(entry, batch, snapshot)
-                completed = self._copy_pages(
-                    entry.address,
-                    batch,
-                    offsets[start : start + len(selected)],
-                    selected,
-                    snapshot,
+            if width == 1:
+                result, ranges = self._read_pages(
+                    entry, keys, offsets, _Scratch(self._scratch, self._address)
                 )
-                result.extend(completed)
-                if len(completed) != len(selected):
-                    break
-                if len(selected) != len(batch):
-                    break
+            else:
+                result, ranges = self._read_parallel(entry, keys, offsets, width)
+            if self.max_inflight_batches > 1 and result:
+                self._last_ranges[entry] = ranges // len(result)
         return result + [-1] * (len(keys) - len(result))
+
+    def _read_parallel(
+        self,
+        entry: StoreReadTarget,
+        keys: Sequence[str],
+        offsets: list[int],
+        width: int,
+    ) -> tuple[list[int], int]:
+        if self._workers is None:
+            self._workers = ThreadPoolExecutor(max_workers=self.max_inflight_batches)
+        capacity = len(self._scratch) // width
+        futures: list[Future[tuple[list[int], int]]] = []
+        try:
+            for i in range(width):
+                start = i * len(keys) // width
+                stop = (i + 1) * len(keys) // width
+                base = i * capacity
+                scratch = _Scratch(
+                    self._scratch[base : base + capacity], self._address + base
+                )
+                futures.append(
+                    self._workers.submit(
+                        self._read_pages,
+                        entry,
+                        keys[start:stop],
+                        offsets[start:stop],
+                        scratch,
+                    )
+                )
+
+            result: list[int] = []
+            ranges = 0
+            # Drain every worker. Only page-local errors beyond a known gap
+            # are irrelevant; backend and execution failures still propagate.
+            for i, future in enumerate(futures):
+                in_prefix = len(result) == i * len(keys) // width
+                try:
+                    pages, count = future.result()
+                except _PageError:
+                    if in_prefix:
+                        raise
+                    continue
+                if in_prefix:
+                    result.extend(pages)
+                    ranges += count
+        except BaseException:
+            # A failed submission or worker must not leave sibling reads
+            # writing into buffers that the caller may now unregister.
+            self._workers.shutdown(wait=True, cancel_futures=True)
+            self._workers = None
+            raise
+        return result, ranges
+
+    def _read_pages(
+        self,
+        entry: StoreReadTarget,
+        keys: Sequence[str],
+        offsets: list[int],
+        scratch: _Scratch,
+    ) -> tuple[list[int], int]:
+        n = min(
+            len(scratch.view) // _PREFIX.size,
+            self._max_batch_ops,
+            self._max_batch_bytes // _PREFIX.size,
+        )
+        if n < 1:
+            raise ValueError("Gather prefix exceeds transfer budget")
+        result: list[int] = []
+        ranges = 0
+        for start in range(0, len(keys), n):
+            batch = list(keys[start : start + n])
+            snapshot = self._store.prepare_get_into_ranges_snapshot(
+                list(dict.fromkeys(batch))
+            )
+            selected, error = self._resolve_plans(entry, batch, snapshot, scratch)
+            completed = self._copy_pages(
+                entry.address,
+                batch,
+                offsets[start : start + len(selected)],
+                selected,
+                snapshot,
+                scratch,
+            )
+            result.extend(completed)
+            if self.max_inflight_batches > 1:
+                ranges += sum(len(plan.src) for _, plan in selected[: len(completed)])
+            # Header resolution can run ahead of payload verification.
+            # An earlier short read takes precedence over a later bad page.
+            if len(completed) != len(selected):
+                break
+            if error is not None:
+                raise error
+            if len(completed) != len(batch):
+                break
+        return result, ranges
 
     def _resolve_plans(
         self,
         entry: StoreReadTarget,
         batch: list[str],
         snapshot: object,
-    ) -> list[tuple[bytes, _Plan]]:
+        scratch: _Scratch,
+    ) -> tuple[list[tuple[bytes, _Plan]], _PageError | None]:
         """Read all prefixes first; body fetches may reuse the same scratch."""
         sizes = [[_PREFIX.size] for _ in batch]
         received = self._store.get_into_ranges_from_snapshot(
             snapshot,
-            [self._address],
+            [scratch.address],
             [batch],
             [[[i * _PREFIX.size] for i in range(len(batch))]],
             [[[0] for _ in batch]],
@@ -241,31 +361,75 @@ class GatherPageReader:
         )
         if len(received) != 1 or len(received[0]) != len(batch):
             raise ValueError("invalid prefix result shape")
-        prefixes = bytes(self._scratch[: len(batch) * _PREFIX.size])
+        prefixes = bytes(scratch.view[: len(batch) * _PREFIX.size])
         selected: list[tuple[bytes, _Plan]] = []
         for i, key in enumerate(batch):
             if received[0][i] != sizes[i]:
                 break
             prefix = prefixes[i * _PREFIX.size : (i + 1) * _PREFIX.size]
-            cache_key = (prefix, entry)
-            plan = self._plans.get(cache_key)
+            # Reuse the previous plan without taking a cache lock per page.
+            if selected and selected[-1][0] == prefix:
+                selected.append(selected[-1])
+                continue
+            try:
+                plan = self._page_plan(entry, key, prefix, snapshot, scratch)
+            except _PageError as exc:
+                return selected, exc
             if plan is None:
-                manifest = self._manifest(key, prefix, snapshot)
+                break
+            selected.append((prefix, plan))
+        return selected, None
+
+    def _page_plan(
+        self,
+        entry: StoreReadTarget,
+        key: str,
+        prefix: bytes,
+        snapshot: object,
+        scratch: _Scratch,
+    ) -> _Plan | None:
+        cache_key = (prefix, entry)
+        with self._plan_ready:
+            # A failed read is specific to its key and snapshot. Waiters
+            # recheck the caches and can retry with their own object.
+            while prefix in self._loading:
+                self._plan_ready.wait()
+            plan = self._plans.get(cache_key)
+            if plan is not None:
+                self._plans.move_to_end(cache_key)
+                return plan
+            manifest = self._cache.get(prefix)
+            if manifest is not None:
+                self._cache.move_to_end(prefix)
+            self._loading.add(prefix)
+
+        try:
+            if manifest is None:
+                manifest = self._read_manifest(key, prefix, snapshot, scratch)
                 if manifest is None:
-                    break
+                    return None
+                with self._plan_ready:
+                    self._cache[prefix] = manifest
+                    if len(self._cache) > 64:
+                        self._cache.popitem(last=False)
+            try:
                 plan = self._plan(
                     entry, manifest, _payload_start(_PREFIX.unpack(prefix)[1])
                 )
-                if len(plan.src) <= 100_000:
+            except ValueError as exc:
+                raise _PageError(str(exc)) from exc
+            if len(plan.src) <= 100_000:
+                with self._plan_ready:
                     self._plans[cache_key] = plan
                     self._cached_ranges += len(plan.src)
                     while self._cached_ranges > 100_000 or len(self._plans) > 64:
                         _, removed = self._plans.popitem(last=False)
                         self._cached_ranges -= len(removed.src)
-            else:
-                self._plans.move_to_end(cache_key)
-            selected.append((prefix, plan))
-        return selected
+            return plan
+        finally:
+            with self._plan_ready:
+                self._loading.remove(prefix)
+                self._plan_ready.notify_all()
 
     def _copy_pages(
         self,
@@ -274,6 +438,7 @@ class GatherPageReader:
         offsets: list[int],
         selected: list[tuple[bytes, _Plan]],
         snapshot: object,
+        scratch: _Scratch,
     ) -> list[int]:
         """Read a whole page and its layout proof in the same snapshot call."""
         result: list[int] = []
@@ -290,13 +455,13 @@ class GatherPageReader:
                 ops, byte_count = next_ops, next_bytes
                 stop += 1
             if stop == pos:
-                raise ValueError("one Gather page exceeds the transfer budget")
+                raise _PageError("one Gather page exceeds the transfer budget")
             group = selected[pos:stop]
             names = keys[pos:stop]
             lengths = [plan.lengths for _, plan in group]
             got = self._store.get_into_ranges_from_snapshot(
                 snapshot,
-                [address, self._address],
+                [address, scratch.address],
                 [names, names],
                 [
                     [
@@ -316,7 +481,7 @@ class GatherPageReader:
                 if (
                     got[0][j] != pl.lengths
                     or got[1][j] != [_PREFIX.size]
-                    or bytes(self._scratch[j * _PREFIX.size : (j + 1) * _PREFIX.size])
+                    or bytes(scratch.view[j * _PREFIX.size : (j + 1) * _PREFIX.size])
                     != tag
                 ):
                     return result
