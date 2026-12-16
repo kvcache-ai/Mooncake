@@ -527,10 +527,13 @@ bool OpLogApplier::ApplyWeightLineageUpsert(const OpLogEntry& entry) {
                    << entry.object_key;
         return false;
     }
+    const auto& next = *upsert.lineage.latest_claim;
+    const bool initial = next.phase == WeightUpsertPhase::PREPARING_TARGET ||
+                         next.phase == WeightUpsertPhase::DELETING_BASE;
     const auto current =
         metadata_store_->GetWeightLineage(upsert.lineage.identity);
     if (!current.has_value()) {
-        return upsert.lineage.lineage_metadata_generation == 1 &&
+        return initial && upsert.lineage.lineage_metadata_generation == 1 &&
                metadata_store_->PutWeightLineage(upsert.lineage);
     }
     if (*current == upsert.lineage) {
@@ -544,6 +547,21 @@ bool OpLogApplier::ApplyWeightLineageUpsert(const OpLogEntry& entry) {
             current->committed_weight_generation) {
         LOG(ERROR) << "OpLogApplier: stale weight lineage upsert, key="
                    << entry.object_key;
+        return false;
+    }
+    if (!current->latest_claim) {
+        return false;
+    }
+    const auto& previous = *current->latest_claim;
+    if (SameWeightUpsertRequest(previous, next)) {
+        if (previous.created_at_ms != next.created_at_ms ||
+            !IsValidUpsertPhaseTransition(previous.phase, next.phase,
+                                          next.mode)) {
+            return false;
+        }
+    } else if (!IsTerminalWeightUpsertPhase(previous.phase) || !initial ||
+               next.base_identity.weight_generation !=
+                   current->committed_weight_generation) {
         return false;
     }
     return metadata_store_->PutWeightLineage(upsert.lineage);
