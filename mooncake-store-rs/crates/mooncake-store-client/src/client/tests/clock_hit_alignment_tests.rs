@@ -5,6 +5,7 @@ use mooncake_store_core::{ReplicaTier, RouteState};
 
 fn clock_hit_route(runtime: &ClientRuntimeId) -> ObjectRoute {
     ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("clock-hit"),
         namespace: None,
         logical_key: None,

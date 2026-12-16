@@ -181,6 +181,8 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     device/xpu_accelerator_device.cpp
     local_hot_cache.cpp
     store_c.cpp
+    # The native ABI is also used by external Rust builds without WITH_STORE_RUST.
+    ../rust/native/master_rpc.cpp
     memory_alloc.cpp
     ssd_register_client.cpp)
 
@@ -911,7 +913,7 @@ endif()
 install(TARGETS mooncake_client DESTINATION bin)
 
 # ---------------------------------------------------------------------------
-# Optional: a self-contained libmooncake_store.so exporting only the store_c.h C
+# Optional: a self-contained libmooncake_store.so exporting only the Store C
 # ABI, for consumers that dlopen the store (e.g. the Rust crate's `dlopen`
 # feature). Whole-archives the static mooncake_store + asio_static (objects are
 # -fPIC, see mooncake-common/common.cmake) and localizes everything else via the
