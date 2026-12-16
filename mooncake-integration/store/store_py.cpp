@@ -3190,10 +3190,9 @@ NB_MODULE(_store, m) {
                size_t max_output, const std::string &backend) {
                 MooncakeStorePyWrapper::KvOperation op(self);
                 auto engine = kv_backend(backend);
-                auto handle = [&] {
-                    py::gil_scoped_release release;
-                    return op.client->get_buffer(kv_storage_key(key));
-                }();
+                py::gil_scoped_release release;
+                auto handle = op.client->get_buffer(kv_storage_key(key));
+                py::gil_scoped_acquire acquire;
                 return decode_kv(handle, engine, max_output);
             },
             py::arg("key"), py::arg("max_output"), py::arg("backend") = "cpu")
@@ -3225,12 +3224,11 @@ NB_MODULE(_store, m) {
                 MooncakeStorePyWrapper::KvOperation op(self);
                 auto engine = kv_backend(backend);
                 for (auto &key : keys) key = kv_storage_key(key);
-                auto handles = [&] {
-                    py::gil_scoped_release release;
-                    return op.client->batch_get_buffer(keys);
-                }();
+                py::gil_scoped_release release;
+                auto handles = op.client->batch_get_buffer(keys);
                 if (handles.size() != keys.size())
                     throw std::runtime_error("KV batch read failed");
+                py::gil_scoped_acquire acquire;
                 py::list result;
                 for (const auto &handle : handles)
                     result.append(decode_kv(handle, engine, max_output));
