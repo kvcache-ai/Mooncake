@@ -16,8 +16,10 @@
 #define RDMA_TRANSPORT_H_
 
 #include <infiniband/verbs.h>
+#include <poll.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -191,6 +193,21 @@ class RdmaTransport : public Transport {
     int startHandshakeDaemon(std::string &local_server_name);
 
     void notifyWorkerThread();
+    void stopNotifyWorker();
+
+   protected:
+    // The notification workers of rdma and rdma_twosided keep their polling
+    // loop for kNotifyPollWindow after a completion, so notifications that
+    // follow each other are served as before; 100 ms is also the data
+    // workers' default idle spin (MC_RDMA_WORKER_IDLE_SPIN_US). Then they
+    // sleep until a CQ event, the eventfd written on stop, or
+    // kNotifyWaitTimeoutMs.
+    static constexpr auto kNotifyPollWindow = std::chrono::milliseconds(100);
+    static constexpr int kNotifyWaitTimeoutMs = 100;
+    // Waits in poll() until one of `fds` is readable or kNotifyWaitTimeoutMs
+    // passes. False when the worker has to poll its CQs from now on: poll()
+    // failed with an error other than EINTR, or reported one on an fd.
+    static bool waitForNotifyEvents(pollfd *fds, size_t count);
 
    public:
     // MC_RDMA_WRITE_PREFER_DEST_NIC: selectDevice() on the peer for a WRITE's
@@ -240,6 +257,7 @@ class RdmaTransport : public Transport {
     std::vector<std::shared_ptr<RdmaContext>> context_list_;
     std::atomic<bool> notify_running_{false};
     std::thread notify_worker_;
+    int notify_wakeup_fd_ = -1;
     std::optional<bool> notify_enabled_;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
     enum class ClassicCongestionControlMode {

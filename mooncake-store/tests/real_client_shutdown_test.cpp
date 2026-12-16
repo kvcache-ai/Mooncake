@@ -63,10 +63,8 @@ class FileStorageShutdownTestPeer {
         storage.rescan_future_ = std::move(future);
     }
     static void StopHeartbeat(FileStorage& storage) {
-        storage.heartbeat_running_ = false;
-        storage.WakeHeartbeat();
-        if (storage.heartbeat_thread_.joinable()) {
-            storage.heartbeat_thread_.join();
+        if (storage.background_scheduler_) {
+            storage.background_scheduler_->Stop();
         }
     }
 };

@@ -31,12 +31,13 @@
 #include <ylt/util/expected.hpp>
 #include <ylt/util/tl/expected.hpp>
 
-#include "background_worker.h"
+#include "aborted_piece_write_fence.h"
 #include "client_liveness.h"
 #include "client_offboarding.h"
 #include "client_session_registry.h"
+#include "deadline_queue.h"
+#include "timer_scheduler.h"
 #include "count_min_sketch.h"
-#include "deadline_scheduler.h"
 #include "dynamic_replication_controller.h"
 #include "eviction/coordinator.h"
 #include "lease.h"
@@ -46,6 +47,8 @@
 #include "segment/pool_read_access.h"
 #include "segment/pool_write_access.h"
 #include "local_ssd/manager.h"
+#include "local_ssd/mount_lock.h"
+#include "local_ssd/task_dispatcher.h"
 #include "tenant/quota_policy.h"
 #include "types.h"
 #include "weight_store_manager.h"
@@ -95,10 +98,12 @@ class PrefetchTaskMasterTest;
  * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
  *    the tenant quota policy's policy lock)
  * 3. master_state_mutex_
- * 4. one key of a namespace (see metadata::Namespace)
- * 5. the tenant quota policy's recompute lock
- * 6. the quota table's shard locks or SegmentPool::pool_mutex_
- * 7. soft_pin_deadline_index_ mutex
+ * 4. local_ssd_mount_lock_ (per-client shared/exclusive mount lock)
+ * 5. one key of a namespace (see metadata::Namespace)
+ * 6. the tenant quota policy's recompute lock
+ * 7. the quota table's shard locks or SegmentPool::pool_mutex_ (and leaf
+ *    Tier 5 locks such as LocalSsdManager / LocalSsdTaskDispatcher)
+ * 8. soft_pin_deadline_index_ mutex
  *
  * Strict tenant admission and policy mutation paths that need both the
  * quota policy lock and master_state_mutex_ must acquire the policy lock
@@ -109,6 +114,8 @@ class PrefetchTaskMasterTest;
  * Under SSD_FREE_RATIO_FIRST placement, SsdFreeRatioRanker::Score may read
  * LocalSsdManager while holding SegmentPool::pool_mutex_ (shared);
  * LocalSsdManager never acquires SegmentPool::pool_mutex_.
+ * LocalSsdMountLock must always be acquired before KeySlot and
+ * released before sweeping namespaces (ClearLocalDiskHandlesOwnedBy).
  */
 
 class MasterService {
@@ -434,6 +441,19 @@ class MasterService {
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
                                 const TenantId& tenant_id);
+
+    // Multi-producer PiecePut batch write RPCs. Unlike whole-object
+    // PutStart/PutEnd/PutRevoke, each PieceTarget item claims a byte piece
+    // within a shared write_id and settles it via commit or abort in
+    // BatchPiecePutFinish.
+    std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+    BatchPiecePutStart(const UUID& client_id, const TenantId& tenant_id,
+                       const std::vector<PiecePutStartItem>& items,
+                       const ReplicateConfig& config);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPiecePutFinish(
+        const UUID& client_id, const TenantId& tenant_id,
+        const std::vector<PiecePutFinishRequest>& items);
 
     /**
      * @brief Start a put operation for an object
@@ -776,12 +796,14 @@ class MasterService {
      * MountLocalDiskSegment/NotifyOffloadSuccess path, which recreates them.
      *
      * The replica sweep targets exactly this owner (see
-     * ClearLocalDiskHandlesOwnedBy), and the deregistration runs under the
-     * exclusive master_state_mutex_ so no registration admitted against the old
-     * one can land after the sweep: NotifyOffloadSuccess checks the
-     * registration and writes the replica inside one shared-lock section,
-     * which therefore falls entirely before the deregistration (registered,
-     * then swept) or entirely after (refused with SEGMENT_NOT_FOUND).
+     * ClearLocalDiskHandlesOwnedBy), and the deregistration runs under
+     * master_state_mutex_ (shared) and
+     * local_ssd_mount_lock_.LockExclusive(client_id) so no registration
+     * admitted against the old mount can land after the sweep:
+     * NotifyOffloadSuccess checks the registration and writes the replica
+     * inside one local_ssd_mount_lock_.LockShared(client_id) section, which
+     * therefore falls entirely before the deregistration (registered, then
+     * swept) or entirely after (refused with SEGMENT_NOT_FOUND).
      */
     auto UnmountLocalDiskSegment(const UUID& client_id)
         -> tl::expected<void, ErrorCode>;
@@ -1247,11 +1269,13 @@ class MasterService {
     tl::expected<void, ErrorCode> ClearStaleHandles(
         const std::function<bool(const Replica&)>& is_stale);
     bool ProcessClientOffboardingJob(ClientOffboardingJob& job);
+    bool AbortAffiliatedPieceWritesAndCheckProcessingLocked(
+        const ClientOffboardingJob& job);
     // We need to clean up finished tasks periodically to avoid memory leak
     // And also we can add some task ttl mechanism in the future
-    void TaskCleanupThreadFunc();
-    void WeightReconciliationThreadFunc();
-    void JobDispatchThreadFunc();
+    void RunTaskCleanupTick();
+    void RunWeightReconciliationTick();
+    void RunJobDispatchTick();
 
     // Internal data structures
     struct ObjectIdentity {
@@ -1522,19 +1546,34 @@ class MasterService {
     // Momentarily takes the LocalSsdManager registry lock, so callers must not
     // hold it; call before taking a key's lock. Callers that need the
     // answer to stay true across a later metadata write must hold
-    // master_state_mutex_ (shared) across both -- UnmountLocalDiskSegment
-    // deregisters the client under the exclusive lock, so the check and the
+    // master_state_mutex_ (shared) and
+    // local_ssd_mount_lock_.LockShared(client_id) across both --
+    // UnmountLocalDiskSegment deregisters the client under
+    // local_ssd_mount_lock_.LockExclusive(client_id), so the check and the
     // write cannot straddle a deregistration.
     bool HasMountedLocalDiskSegment(const UUID& client_id);
+
+    // Internal write-admission error carrying optional DFS bucket exhaustion
+    // context so AdmitWithDfsRecovery can reclaim after releasing key locks.
+    struct AllocationError {
+        ErrorCode code{ErrorCode::OK};
+        std::optional<uint64_t> dfs_exhaustion_epoch;
+
+        constexpr AllocationError(
+            ErrorCode c, std::optional<uint64_t> epoch = std::nullopt) noexcept
+            : code(c), dfs_exhaustion_epoch(epoch) {}
+        constexpr AllocationError(const DfsManager::AllocateError& err) noexcept
+            : code(err.code), dfs_exhaustion_epoch(err.exhaustion_epoch) {}
+    };
 
     // Allocate the physical replicas without changing object metadata.  This
     // is used by leased upserts to prove that replacement storage is available
     // before the old metadata is removed.
-    auto AllocateReplicas(
-        const std::string& key, uint64_t value_length,
-        const ReplicateConfig& config, const std::string& writer_host_id,
-        std::optional<uint64_t>* dfs_exhaustion_epoch = nullptr)
-        -> tl::expected<std::vector<Replica>, ErrorCode>;
+    auto AllocateReplicas(const std::string& key, uint64_t value_length,
+                          const ReplicateConfig& config,
+                          const std::string& writer_host_id,
+                          bool require_exact_memory_replicas = false)
+        -> tl::expected<std::vector<Replica>, AllocationError>;
 
     // Publishes a new object under the key `accessor` holds, which must hold
     // none.
@@ -1560,9 +1599,8 @@ class MasterService {
         const std::chrono::system_clock::time_point& now,
         const ResolvedSoftPinRequest& soft_pin_request,
         std::optional<std::chrono::system_clock::time_point>
-            committed_soft_pin_timeout = std::nullopt,
-        std::optional<uint64_t>* dfs_exhaustion_epoch = nullptr)
-        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
+            committed_soft_pin_timeout = std::nullopt)
+        -> tl::expected<std::vector<Replica::Descriptor>, AllocationError>;
 
     // What PutStart and UpsertStart settle before they take the key.
     struct WriteStartPlan {
@@ -1572,6 +1610,44 @@ class MasterService {
         std::string group_id;
         std::string residency_affinity_id;
     };
+
+    // PiecePut write lifecycle helpers. Active assembly state lives in
+    // ObjectState::piece_write under the key write guard while
+    // ObjectState::is_processing is true.
+    bool IsProcessingWriteExpired(
+        const std::chrono::system_clock::time_point& put_start_time,
+        const std::chrono::system_clock::time_point& now) const noexcept;
+    void DiscardProcessingReplicasLocked(
+        MetadataAccessorRW& accessor,
+        std::chrono::system_clock::time_point release_deadline);
+    void RecordAbortedPieceWriteLocked(
+        MetadataAccessorRW& accessor, ErrorCode reason,
+        std::chrono::system_clock::time_point now);
+    void AbortPieceWriteLocked(
+        MetadataAccessorRW& accessor,
+        std::chrono::system_clock::time_point release_deadline,
+        std::optional<ErrorCode> abort_reason = std::nullopt);
+    void PublishPieceWriteLocked(
+        MetadataAccessorRW& accessor,
+        const std::chrono::system_clock::time_point& now);
+    auto BeginPieceWriteLocked(MetadataAccessorRW& accessor,
+                               const UUID& client_id,
+                               const PiecePutStartItem& item,
+                               const ReplicateConfig& config,
+                               const WriteStartPlan& plan,
+                               const PieceWriteSpec& spec,
+                               const std::chrono::system_clock::time_point& now)
+        -> tl::expected<PieceWriteState*, ErrorCode>;
+    auto StartPiecePut(const UUID& client_id, const PiecePutStartItem& item,
+                       const ReplicateConfig& config, const TenantId& tenant_id)
+        -> tl::expected<PiecePutStartResponse, ErrorCode>;
+    auto FinishPiecePut(const UUID& client_id,
+                        const PiecePutFinishRequest& request,
+                        const TenantId& tenant_id)
+        -> tl::expected<void, ErrorCode>;
+    void DiscardExpiredProcessingObjectLocked(MetadataAccessorRW& accessor);
+    void FinishWritePublicationLocked(MetadataAccessorRW& accessor,
+                                      ReplicaType replica_type);
     // The checks and setup PutStart and UpsertStart share before they take the
     // key: validates `config` for a write of `slice_length` bytes, records the
     // client's host, resolves the soft pin, the writer's host and the group,
@@ -1662,19 +1738,32 @@ class MasterService {
     // Async, under the key's lock, as the object (or the replica the copy
     // reads) goes: cancels a copy still queued, or, when a store already
     // took it, hands its source replica to the copies in flight
-    // (LocalSsdManager::DetachOffloadSource), so its memory is not reused
-    // while a store reads it. Either way the task goes.
+    // (LocalSsdTaskDispatcher::DetachOffloadSource), so its memory is not
+    // reused while a store reads it. Either way the task goes.
     void DetachOrCancelOffload(ObjectMetadata& metadata,
                                route::ObjectState& state,
                                const ObjectIdentity& object_id);
     // Under master_state_mutex_: the tracked offloads in `ended` ended
     // without a report (their client went, or they expired); each takes its
     // client off its task, and the task goes with its last one.
-    void EndOffloads(const std::vector<LocalSsdManager::EndedOffload>& ended);
+    void EndOffloads(
+        const std::vector<LocalSsdTaskDispatcher::EndedOffload>& ended);
     // Async, under master_state_mutex_: ends the tracked offloads no report
     // ended by their deadline (EndOffloads). Returns how many.
     size_t EndExpiredOffloads(std::chrono::system_clock::time_point now);
-    void NofHeartbeatThreadFunc();
+
+    struct LocalSsdUnregisterResult {
+        int64_t reported_capacity = 0;
+        std::vector<LocalSsdTaskDispatcher::EndedOffload> ended_offloads;
+    };
+    // Caller holds master_state_mutex_ (shared or unique). Atomically
+    // registers/unregisters a client across LocalSsdManager and
+    // LocalSsdTaskDispatcher under local_ssd_mount_lock_.LockExclusive.
+    void RegisterLocalSsdClient(const UUID& client_id, bool enable_offloading,
+                                const std::string& write_endpoint);
+    std::optional<LocalSsdUnregisterResult> UnregisterLocalSsdClient(
+        const UUID& client_id);
+    TimerScheduler::Duration RunNofHeartbeatTick();
     bool TryUnmountNoFSegmentByHeartbeat(
         const MountedNoFSegmentSnapshot& snapshot,
         const std::string& error_reason);
@@ -1703,12 +1792,6 @@ class MasterService {
     bool CancelQueuedOffloadTask(route::ObjectState& state,
                                  const ObjectIdentity& object_id);
 
-    struct GracefulUnmountDeadlineRecord {
-        UUID segment_id;
-        UUID client_id;
-        uint64_t generation{0};
-    };
-
     auto UnmountSegmentImpl(
         const UUID& segment_id, const UUID& client_id,
         std::optional<uint64_t> expected_graceful_generation)
@@ -1717,9 +1800,20 @@ class MasterService {
                                  uint64_t generation)
         -> tl::expected<void, ErrorCode>;
 
-    DeadlineScheduler<GracefulUnmountDeadlineRecord>
-        graceful_unmount_scheduler_;
-    BackgroundWorker replica_cleanup_worker_;
+    struct GracefulUnmountRecord {
+        UUID segment_id;
+        UUID client_id;
+        uint64_t generation{0};
+    };
+
+    void StartReplicaCleanupWorker();
+    void StopReplicaCleanupWorker();
+    void ScheduleReplicaCleanup();
+
+    TimerScheduler graceful_unmount_scheduler_{1};
+    DeadlineQueue<GracefulUnmountRecord> graceful_unmount_deadlines_;
+    TimerScheduler replica_cleanup_scheduler_{1};
+    TimerScheduler::TimerPtr replica_cleanup_timer_;
     const bool enable_async_segment_cleanup_;
 
     /**
@@ -1795,20 +1889,14 @@ class MasterService {
 
     SharedNvmeKvIdAllocator shared_kv_id_allocator_;
 
-    // Task cleanup thread related members
-    std::thread task_cleanup_thread_;
-    std::atomic<bool> task_cleanup_running_{false};
+    // Shared lightweight periodic timers (drain dispatch + task cleanup)
+    // and isolated blocking-capable periodic timers.
     static constexpr uint64_t kTaskCleanupThreadSleepMs =
         30000;  // 30000 ms sleep between task cleanup checks
-
-    // Used to wake task cleanup thread immediately during shutdown.
-    std::mutex task_cleanup_mutex_;
-    std::condition_variable task_cleanup_cv_;
-
-    std::thread weight_reconciliation_thread_;
-    std::atomic<bool> weight_reconciliation_running_{false};
-    std::mutex weight_reconciliation_mutex_;
-    std::condition_variable weight_reconciliation_cv_;
+    TimerScheduler periodic_scheduler_{1};
+    TimerScheduler::TimerPtr task_cleanup_timer_;
+    TimerScheduler weight_reconciliation_scheduler_{1};
+    TimerScheduler::TimerPtr weight_reconciliation_timer_;
 
     // Helper class for accessing metadata with automatic locking and cleanup
     //
@@ -1883,6 +1971,10 @@ class MasterService {
             return IsPublished() && guard_->state().is_processing;
         }
 
+        PieceWriteState* GetPieceWrite() {
+            return IsPublished() ? guard_->state().piece_write() : nullptr;
+        }
+
         bool HasReplicationTask() const {
             return IsPublished() && guard_->state().replication_task();
         }
@@ -1950,6 +2042,7 @@ class MasterService {
         void EraseFromProcessing() {
             if (IsPublished()) {
                 guard_->state().is_processing = false;
+                guard_->state().ClearPieceWrite();
             }
         }
 
@@ -2098,8 +2191,9 @@ class MasterService {
     std::mutex nof_heartbeat_mutex_;
     std::unordered_map<UUID, NoFHeartbeatState, boost::hash<UUID>>
         nof_heartbeat_states_;
-    std::thread nof_heartbeat_thread_;
-    std::atomic<bool> nof_heartbeat_running_{false};
+    TimerScheduler nof_heartbeat_scheduler_{1};
+    TimerScheduler::TimerPtr nof_heartbeat_timer_;
+    size_t nof_next_probe_index_{0};
     static constexpr uint64_t kNoFHeartbeatThreadSleepMs = 100;
     mutable std::mutex nof_probe_fn_mutex_;
     NoFProbeFn nof_probe_fn_;
@@ -2118,7 +2212,7 @@ class MasterService {
 
     // offload_on_evict_async with its prerequisites met (offload on,
     // offload_on_evict, no OpLog). Its eviction settings and round live in
-    // MemoryEviction; its copies in flight in local_ssd_manager_.
+    // MemoryEviction; its copies in flight in local_ssd_task_dispatcher_.
     bool offload_async_{false};
     // A key whose offload failed is passed over this long by eviction.
     static constexpr std::chrono::seconds kOffloadNackBackoff{10};
@@ -2225,12 +2319,15 @@ class MasterService {
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
     SegmentPool segment_pool_;
+    LocalSsdMountLock local_ssd_mount_lock_;
     LocalSsdManager local_ssd_manager_;
-    // Protected by master_state_mutex_; never restored across incarnations.
-    std::unordered_map<UUID, std::string, boost::hash<UUID>>
-        cold_write_endpoints_;
+    LocalSsdTaskDispatcher local_ssd_task_dispatcher_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
+    // Non-empty when the master's immutable runtime mode (OpLog, disk replica,
+    // or CXL) does not support BatchPiecePutStart.
+    std::optional<std::string> piece_put_unsupported_reason_;
+    AbortedPieceWriteFence aborted_piece_writes_;
 
     tl::expected<std::vector<Replica>, ErrorCode> AllocateMemoryReplicas(
         const ReplicaAllocationRequest& request,
@@ -2409,13 +2506,13 @@ class MasterService {
         const std::string& source_segment, const CreateDrainJobRequest& request,
         const std::unordered_set<std::string>* failed_targets);
 
-    std::thread job_dispatch_thread_;
-    std::atomic<bool> job_dispatch_running_{false};
-    DeadlineScheduler<std::weak_ptr<DrainJob>> drain_job_deadline_scheduler_;
+    std::atomic<bool> job_dispatch_active_{false};
+    TimerScheduler::TimerPtr job_dispatch_timer_;
     static constexpr uint64_t kJobDispatchThreadSleepMs = 500;
     std::mutex job_mutex_;
     std::map<UUID, std::shared_ptr<DrainJob>> drain_jobs_
         GUARDED_BY(job_mutex_);
+    DeadlineQueue<std::weak_ptr<DrainJob>> drain_job_deadlines_;
 
     std::unique_ptr<KvEventPublisher> kv_event_publisher_;
     bool kv_events_enabled_{false};
