@@ -4155,7 +4155,7 @@ void P2PClientService::RegisterBusinessHttpMethods() {
             }
 
             const std::span<const char> bytes(body.data(), body.size());
-            auto result = Put(key, {&bytes, 1}, P2PWriteRouteConfig{});
+            auto result = Put(key, {&bytes, 1});
             if (!result) {
                 resp.set_status_and_content(
                     ErrorToHttpStatus(result.error()),
