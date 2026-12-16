@@ -67,6 +67,11 @@ inline bool ForceReadViaWriteNoFallback() {
 // land. Override with MC_STORE_OWNER_PUSH_EXEC_MS.
 std::chrono::milliseconds OwnerPushExecTimeout();
 
+// Clears the process-wide cached gather-read environment. Production resolves
+// the configuration once; tests that intentionally mutate the process
+// environment use this hook between cases.
+void ResetGatherReadConfigForTest();
+
 enum class GatherReadCompletion : uint8_t {
     Completed,
     Rejected,
@@ -138,6 +143,8 @@ struct GatherReadOptions {
     size_t pipeline_depth = 2;
     size_t max_ranges = 131072;
     size_t max_bytes = 8ULL * 1024 * 1024 * 1024;
+    // Unset uses MC_STORE_OWNER_PUSH_QUEUE_MS (default 3000 ms).
+    std::optional<std::chrono::milliseconds> queue_timeout;
     // Upper bound on targets accepted in one batch RPC and on the aggregate
     // range count / byte budget across all targets. Prevents a single client
     // from turning one owner queue slot into an unbounded request.

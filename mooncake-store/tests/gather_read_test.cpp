@@ -197,6 +197,16 @@ TEST_F(GatherReadRdmaTest, ConcatenatesUnalignedDuplicateAndCrossChunkRanges) {
     EXPECT_TRUE(result.drained());
     verify(ranges);
 }
+
+TEST_F(GatherReadRdmaTest, DirectModeSkipsZeroLengthRanges) {
+    std::vector<GatherReadRange> ranges{
+        {0, 0}, {123, 64}, {size, 0}, {500, 32}};
+    auto result = submit(ranges, size - 64, /*direct=*/true).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_TRUE(result.drained());
+    verify(ranges);
+}
+
 TEST_F(GatherReadRdmaTest, ReusesConnectionWithChangingRanges) {
     for (size_t i = 0; i < 20; ++i) {
         std::vector<GatherReadRange> ranges{{i * 997, 264}, {size - 513, 513}};
@@ -567,12 +577,14 @@ class ScopedGatherEnv {
             setenv(name_, value, 1);
         else
             unsetenv(name_);
+        ResetGatherReadConfigForTest();
     }
     ~ScopedGatherEnv() {
         if (had_)
             setenv(name_, old_.c_str(), 1);
         else
             unsetenv(name_);
+        ResetGatherReadConfigForTest();
     }
     ScopedGatherEnv(const ScopedGatherEnv&) = delete;
     ScopedGatherEnv& operator=(const ScopedGatherEnv&) = delete;
@@ -591,12 +603,20 @@ TEST(GatherReadPolicyTest, NoFallbackRequiresBothSwitches) {
     ScopedGatherEnv strict("MC_STORE_READ_VIA_WRITE_STRICT", nullptr);
     EXPECT_FALSE(ForceReadViaWriteNoFallback());
     setenv("MC_STORE_READ_VIA_WRITE", "1", 1);
+    ResetGatherReadConfigForTest();
     EXPECT_TRUE(ForceReadViaWrite());
     EXPECT_FALSE(ForceReadViaWriteNoFallback());
     setenv("MC_STORE_READ_VIA_WRITE_STRICT", "1", 1);
+    ResetGatherReadConfigForTest();
     EXPECT_TRUE(ForceReadViaWriteNoFallback());
     setenv("MC_STORE_READ_VIA_WRITE", "0", 1);
+    ResetGatherReadConfigForTest();
     EXPECT_FALSE(ForceReadViaWriteNoFallback());
+}
+
+TEST(GatherReadPolicyTest, InvalidTimeoutUsesDefault) {
+    ScopedGatherEnv exec("MC_STORE_OWNER_PUSH_EXEC_MS", "999999999999999999");
+    EXPECT_EQ(OwnerPushExecTimeout(), std::chrono::milliseconds(30000));
 }
 
 // A failed owner-push submission must surface as a terminal error future, not
@@ -605,6 +625,57 @@ TEST(GatherReadPolicyTest, FailedFutureCarriesError) {
     auto future = MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
     ASSERT_TRUE(future.has_value());
     EXPECT_EQ(future->get(), ErrorCode::TRANSFER_FAIL);
+}
+
+namespace {
+class ControlledOperationState : public mooncake::OperationState {
+   public:
+    bool is_completed() override { return completed_.load(); }
+    void wait_for_completion() override {
+        while (!completed_.load()) std::this_thread::yield();
+    }
+    mooncake::TransferStrategy get_strategy() const override {
+        return mooncake::TransferStrategy::TRANSFER_ENGINE;
+    }
+    void Complete(mooncake::ErrorCode code) {
+        {
+            std::lock_guard lock(mutex_);
+            result_ = code;
+        }
+        completed_.store(true);
+    }
+
+   private:
+    std::atomic<bool> completed_{false};
+};
+}  // namespace
+
+TEST_F(GatherReadTest, SharedFallbackRunsOnlyOnce) {
+    auto operation = client->submitGatherRead(
+        addresses({{0, 64}}), destination.get(), 1, destination);
+    ASSERT_EQ(operation.wait().completion, GatherReadCompletion::Rejected);
+
+    auto fallback_state = std::make_shared<ControlledOperationState>();
+    std::atomic<int> fallback_calls{0};
+    auto future = MakeWriteReadFuture(std::move(operation),
+                                      [&]() -> std::optional<TransferFuture> {
+                                          ++fallback_calls;
+                                          return TransferFuture(fallback_state);
+                                      });
+    ASSERT_TRUE(future.has_value());
+    auto shared = future->share();
+
+    // Neither waiter may block inside isReady(), and only one may submit the
+    // fallback READ for a shared future.
+    std::thread first([&] { EXPECT_FALSE(future->isReady()); });
+    std::thread second([&] { EXPECT_FALSE(shared.isReady()); });
+    first.join();
+    second.join();
+    EXPECT_EQ(fallback_calls.load(), 1);
+
+    fallback_state->Complete(ErrorCode::OK);
+    EXPECT_TRUE(future->isReady());
+    EXPECT_EQ(future->get(), ErrorCode::OK);
 }
 
 TEST(GatherReadResultTest,
@@ -632,6 +703,53 @@ TEST(GatherReadResultTest,
     ASSERT_TRUE(downgraded.has_value());
     EXPECT_EQ(downgraded->completion, GatherReadCompletion::FailedDrained);
     EXPECT_EQ(downgraded->bytes, 8192);
+}
+
+namespace {
+struct LegacyGatherRequest {
+    std::string session;
+    uint64_t sequence;
+    std::string destination_segment;
+    uint64_t destination;
+    uint64_t capacity;
+    std::vector<GatherReadRange> ranges;
+};
+
+struct CurrentGatherRequest {
+    std::string session;
+    uint64_t sequence;
+    std::string destination_segment;
+    uint64_t destination;
+    uint64_t capacity;
+    std::vector<GatherReadRange> ranges;
+    struct_pack::compatible<uint8_t, 1> strategy;
+};
+}  // namespace
+
+TEST(GatherReadWireTest, StrategyFieldIsRollingUpgradeCompatible) {
+    LegacyGatherRequest legacy{"session", 7,    "destination",
+                               0x1000,    4096, {{0, 64}}};
+    auto upgraded = struct_pack::deserialize<CurrentGatherRequest>(
+        struct_pack::serialize(legacy));
+    ASSERT_TRUE(upgraded.has_value());
+    EXPECT_EQ(upgraded->session, "session");
+    EXPECT_EQ(upgraded->sequence, 7u);
+    EXPECT_EQ(upgraded->destination, 0x1000u);
+    EXPECT_EQ(upgraded->capacity, 4096u);
+    ASSERT_EQ(upgraded->ranges.size(), 1u);
+    EXPECT_EQ(upgraded->ranges[0].length, 64u);
+    EXPECT_FALSE(upgraded->strategy.has_value());
+    EXPECT_EQ(upgraded->strategy.value_or(0), 0);
+
+    CurrentGatherRequest current{"session", 8,    "destination",
+                                 0x2000,    8192, {{0, 128}}};
+    current.strategy = 1;
+    auto downgraded = struct_pack::deserialize<LegacyGatherRequest>(
+        struct_pack::serialize(current));
+    ASSERT_TRUE(downgraded.has_value());
+    EXPECT_EQ(downgraded->sequence, 8u);
+    ASSERT_EQ(downgraded->ranges.size(), 1u);
+    EXPECT_EQ(downgraded->ranges[0].length, 128u);
 }
 
 struct OwnedRanges {
@@ -782,6 +900,7 @@ TEST_P(StoreGatherReadTest, InterleavedKeysSnapshotAndScatterFallback) {
         }
     for (const char* mode : {"1", "0"}) {
         setenv("MC_STORE_GATHER_READ", mode, 1);
+        ResetGatherReadConfigForTest();
         for (bool cached : {false, true}) {
             std::fill(output.begin(), output.end(), 'z');
             auto results =
@@ -806,6 +925,7 @@ TEST_P(StoreGatherReadTest, InterleavedKeysSnapshotAndScatterFallback) {
         }
     }
     setenv("MC_STORE_GATHER_READ", "1", 1);
+    ResetGatherReadConfigForTest();
     // One invalid fragment must retain the existing per-fragment error API.
     src[0][0][7] = a.size();
     auto results = reader->get_into_ranges(
@@ -850,6 +970,7 @@ TEST(StoreGatherLeaseTest, RenewsAllOwnersDuringDelayedSessionOpen) {
     if (!device) GTEST_SKIP() << "Set MC_GATHER_TEST_DEVICE for RDMA";
     setenv("MC_STORE_MEMCPY", "0", 1);
     setenv("MC_STORE_GATHER_READ", "1", 1);
+    ResetGatherReadConfigForTest();
     // Long enough that one missed scheduler slice does not expire the lease,
     // and short enough that the stall is the thing the renewal has to cover.
     constexpr uint64_t lease_ttl_ms = 1000;
@@ -922,6 +1043,7 @@ TEST(StoreGatherFailureTest, CompletedChunksKeepPerFragmentResults) {
     if (!device) GTEST_SKIP() << "Set MC_GATHER_TEST_DEVICE for RDMA";
     setenv("MC_STORE_MEMCPY", "0", 1);
     setenv("MC_STORE_GATHER_READ", "1", 1);
+    ResetGatherReadConfigForTest();
     mooncake::testing::InProcMaster master;
     ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
     auto owner = RealClient::create(), reader = RealClient::create();
