@@ -60,7 +60,7 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         wms_cfg.metrics.http_port = 0;
 
         wrapped_ = std::make_unique<P2PMasterRpcService>(wms_cfg);
-        wrapped_->init();
+        ASSERT_TRUE(wrapped_->init().has_value());
         const uint16_t http_port = wrapped_->GetHttpPort();
         ASSERT_NE(http_port, 0);
 
@@ -296,6 +296,25 @@ TEST_F(P2PMasterHttpEndpointsTest, HealthEndpointReturnsOk) {
     EXPECT_EQ(resp.resp_body, "OK");
 }
 
+TEST_F(P2PMasterHttpEndpointsTest, StandaloneExitsWhenHttpPortIsOccupied) {
+    HAStatusResetGuard reset_guard;
+    P2PMasterConfig config;
+    config.rpc.address = "127.0.0.1";
+    config.rpc.port = 0;
+    config.rpc.thread_num = 1;
+    config.metrics.http_port = wrapped_->GetHttpPort();
+
+    P2PMaster master(config);
+    auto run = std::async(std::launch::async, [&] { return master.Run(); });
+    if (run.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        // Unblock the RPC loop if startup incorrectly succeeded.
+        P2PMaster::RequestShutdown();
+        FAIL() << "Master did not exit after HTTP startup failed";
+    }
+    EXPECT_EQ(run.get(), -1);
+    EXPECT_EQ(HttpGet(http_base_url_ + "/health").status, 200);
+}
+
 #ifdef STORE_USE_REDIS
 TEST_F(P2PMasterHttpEndpointsTest,
        RunWithHAPublishesLocalIdentityAndDetectsViewMismatch) {
@@ -355,7 +374,7 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointInvokesCallback) {
             drain_timeout_ms.store(request.drain_timeout_ms);
             accepted_request.set_value(request);
         });
-    service.init();
+    ASSERT_TRUE(service.init().has_value());
 
     const auto before_ms = UnixTimeMs();
     const auto steady_before = std::chrono::steady_clock::now();
@@ -402,7 +421,7 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointValidatesCooldown) {
             cooldown_sec.store(request.cooldown_sec);
             callback_count.fetch_add(1);
         });
-    service.init();
+    ASSERT_TRUE(service.init().has_value());
     const std::string url =
         "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
         "/ha/stepdown?cooldown_sec=";
@@ -459,7 +478,7 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointValidatesDrainTimeout) {
             drain_timeout_ms.store(request.drain_timeout_ms);
             callback_count.fetch_add(1);
         });
-    service.init();
+    ASSERT_TRUE(service.init().has_value());
     const std::string url =
         "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
         "/ha/stepdown?cooldown_sec=7&drain_timeout_ms=";
@@ -524,7 +543,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
             }
             released.wait();
         });
-    service.init();
+    ASSERT_TRUE(service.init().has_value());
     const std::string base_url =
         "http://127.0.0.1:" + std::to_string(service.GetHttpPort());
     const std::string url = base_url + "/ha/stepdown";
@@ -625,7 +644,7 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointAcceptsParameterBounds) {
                 cooldown_sec.store(request.cooldown_sec);
                 drain_timeout_ms.store(request.drain_timeout_ms);
             });
-        service.init();
+        ASSERT_TRUE(service.init().has_value());
         const auto before_ms = UnixTimeMs();
         const auto response = HttpPost(
             "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
@@ -662,7 +681,7 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointRequiresRunningPrimary) {
         [&](const P2PMasterRpcService::StepdownRequest&) {
             callback_count.fetch_add(1);
         });
-    service.init();
+    ASSERT_TRUE(service.init().has_value());
     const std::string url =
         "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
         "/ha/stepdown";
@@ -1483,7 +1502,7 @@ TEST_F(P2PMasterHttpEndpointsTest, StatusServerServesStandbyDiagnostics) {
     active_config.metrics.http_port = status_port;
     active_config.metrics.host = "127.0.0.1";
     P2PMasterRpcService active(active_config);
-    active.init();
+    ASSERT_TRUE(active.init().has_value());
     ASSERT_EQ(HttpGet(status_base_url + "/health").status, 200);
     ASSERT_NO_FATAL_FAILURE(expect_scoped_binding());
 }
