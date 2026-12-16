@@ -45,6 +45,8 @@
 #endif  // USE_ETCD
 
 #include <cassert>
+#include <cerrno>
+#include <cstdlib>
 #include <set>
 
 #include "common.h"
@@ -502,6 +504,11 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
     }
 
     bool set(const std::string &key, const Json::Value &value) override {
+        return setWithStatus(key, value) == MetadataSetResult::kSuccess;
+    }
+
+    MetadataSetResult setWithStatus(const std::string &key,
+                                    const Json::Value &value) override {
         CURL *h = tl_easy();
         curl_easy_reset(h);
 
@@ -532,7 +539,7 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
         auto *without_expect = curl_slist_append(headers, "Expect:");
         if (!without_expect) {
             curl_slist_free_all(headers);
-            return false;
+            return MetadataSetResult::kFailure;
         }
         headers = appendAuthHeader(without_expect);
         curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
@@ -543,17 +550,24 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
         if (rc != CURLE_OK) {
             LOG(ERROR) << "PUT " << url << " curl: " << curl_easy_strerror(rc)
                        << " err: " << errbuf;
-            return false;
+            return MetadataSetResult::kFailure;
         }
 
         long code = 0;
         curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
         if (!is_200(code)) {
+            if (code == 400 && key.find("rpc_meta") != std::string::npos &&
+                readBody == "Duplicate rpc_meta key not allowed") {
+                LOG(WARNING) << "PUT " << url
+                             << " rejected because the rpc_meta key already "
+                                "contains a different value";
+                return MetadataSetResult::kRpcMetaConflict;
+            }
             LOG(ERROR) << "PUT " << url << " http=" << code
                        << " body: " << readBody;
-            return false;
+            return MetadataSetResult::kFailure;
         }
-        return true;
+        return MetadataSetResult::kSuccess;
     }
 
     // ---- DELETE ----
@@ -917,7 +931,9 @@ struct SocketHandShakePlugin : public HandShakePlugin {
 
     virtual int startDaemon(uint16_t listen_port, int sockfd) {
         if (listener_running_) {
-            // LOG(INFO) << "SocketHandShakePlugin: listener already running";
+            // A supplied reservation is consumed even if no new daemon is
+            // needed.
+            if (sockfd >= 0 && sockfd != listen_fd_) close(sockfd);
             return 0;
         }
 
@@ -1577,34 +1593,51 @@ std::vector<std::string> findLocalIpAddresses() {
 
 uint16_t findAvailableTcpPort(int &sockfd, bool set_range) {
     static std::random_device rand_gen;
-    std::uniform_int_distribution rand_dist;
+    sockfd = -1;
     int min_port = globalConfig().rpc_min_port;
     int max_port = globalConfig().rpc_max_port;
 #ifdef USE_BAREX
     if (set_range) {
         min_port = 17000;
         max_port = 35000;
+        auto parse_barex_port_env = [](const char *env_val,
+                                       int &target) -> bool {
+            if (!env_val || env_val[0] == '\0') {
+                return true;
+            }
+            char *end = nullptr;
+            errno = 0;
+            long val = std::strtol(env_val, &end, 10);
+            if (errno != 0 || end == env_val || *end != '\0' || val <= 1024 ||
+                val >= 65536) {
+                return false;
+            }
+            target = static_cast<int>(val);
+            return true;
+        };
         const char *min_port_env = std::getenv("ACCL_MIN_PORT");
         const char *max_port_env = std::getenv("ACCL_MAX_PORT");
-        if (min_port_env) {
-            int val = atoi(min_port_env);
-            if (val > 1024 && val < 65536) {
-                min_port = val;
-            }
+        if (!parse_barex_port_env(min_port_env, min_port)) {
+            LOG(WARNING) << "Barex: Ignoring invalid ACCL_MIN_PORT=\""
+                         << min_port_env << "\"";
         }
-        if (max_port_env) {
-            int val = atoi(max_port_env);
-            if (val > 1024 && val < 65536 && val > min_port) {
-                max_port = val;
-            }
+        if (!parse_barex_port_env(max_port_env, max_port)) {
+            LOG(WARNING) << "Barex: Ignoring invalid ACCL_MAX_PORT=\""
+                         << max_port_env << "\"";
         }
     }
 #endif
+    if (min_port <= 0 || max_port > 65535 || min_port > max_port) {
+        LOG(ERROR) << "Invalid TCP port range [" << min_port << ", " << max_port
+                   << "]";
+        return 0;
+    }
+    std::uniform_int_distribution<int> port_dist(min_port, max_port);
     const int max_attempts = 500;
     bool use_ipv6 = globalConfig().use_ipv6;
 
     for (int attempt = 0; attempt < max_attempts; ++attempt) {
-        int port = min_port + rand_dist(rand_gen) % (max_port - min_port + 1);
+        int port = port_dist(rand_gen);
         sockfd = socket(use_ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
         if (sockfd == -1) {
             continue;

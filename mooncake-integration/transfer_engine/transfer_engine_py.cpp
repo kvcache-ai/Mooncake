@@ -540,8 +540,7 @@ char* TransferEnginePy::allocateRawBuffer(size_t capacity) {
     if (!buffer) return nullptr;
     int ret = engine_->registerLocalMemory(buffer, capacity, kWildcardLocation);
     if (ret) {
-        // A failed rollback leaves the engine tracking the buffer.
-        if (!engine_->checkOverlap(buffer, capacity)) freeMemory(buffer);
+        engine_->releaseFailedRegistrationBuffer({buffer, freeMemory});
         return nullptr;
     }
     return (char*)buffer;
@@ -1601,7 +1600,7 @@ int TransferEnginePy::disconnectAllPeers() {
         return -1;
     }
     auto* transport = static_cast<AscendDirectTransport*>(base_transport);
-    pybind11::gil_scoped_release release;
+    py::gil_scoped_release release;
     return transport->disconnectAllPeers();
 #else
     LOG(ERROR) << "Mooncake was built without Ascend Direct transport";

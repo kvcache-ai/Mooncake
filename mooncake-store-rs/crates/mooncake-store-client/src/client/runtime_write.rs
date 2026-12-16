@@ -70,7 +70,47 @@ impl<'a> BatchPutItem<'a> {
     }
 }
 
+struct PreparedPutSource<'a> {
+    source: &'a [u8],
+    // Transfer requests borrow raw addresses; keep staged bytes reserved for
+    // as long as the prepared source is used by any transfer chunk.
+    _scratch: Option<ScratchReservation>,
+}
+
+impl PreparedPutSource<'_> {
+    fn as_slice(&self) -> &[u8] {
+        self.source
+    }
+}
+
 impl StoreClient {
+    fn prepare_put_source<'a>(
+        &'a self,
+        value: &'a [u8],
+        registered_source: Option<*mut c_void>,
+    ) -> Result<PreparedPutSource<'a>> {
+        if let Some(source) = registered_source {
+            debug_assert_eq!(source.cast_const().cast::<u8>(), value.as_ptr());
+            return Ok(PreparedPutSource {
+                source: value,
+                _scratch: None,
+            });
+        }
+
+        let scratch = {
+            let state = self.state.lock();
+            state.memory_ref()?.plan_scratch(&[value.len()])?
+        };
+        copy_into_region(scratch[0], value);
+        // SAFETY: the reservation covers these initialized bytes and moves
+        // with the slice. Borrowing self keeps the backing local memory alive.
+        let source = unsafe { slice::from_raw_parts(scratch[0].addr.cast::<u8>(), value.len()) };
+        Ok(PreparedPutSource {
+            source,
+            _scratch: Some(scratch),
+        })
+    }
+
     fn batch_put_reserve_needs_current_routes(&self, requests: &[BatchPutItem<'_>]) -> Result<bool> {
         if self.namespace_quota.is_some() {
             return Ok(true);
@@ -223,40 +263,20 @@ impl StoreClient {
                 let tracker =
                     OperationTracker::new("put_remote_batch_write").input_bytes(remote_bytes);
                 let result = (|| {
-                    let requests = if let Some(source) = registered_source {
-                        let mut requests = Vec::new();
-                        for (handle, target_offset, info) in &remote_requests {
-                            requests.extend(Self::target_buffer_transfer_requests(
-                                Opcode::Write,
-                                *handle,
-                                *target_offset,
-                                source,
-                                value.len() as u64,
-                                info,
-                                transport.max_registration_bytes(),
-                            )?);
-                        }
-                        requests
-                    } else {
-                        let scratch = {
-                            let state = self.state.lock();
-                            state.memory_ref()?.plan_scratch(&[value.len()])?
-                        };
-                        copy_into_region(scratch[0], value);
-                        let mut requests = Vec::new();
-                        for (handle, target_offset, info) in &remote_requests {
-                            requests.extend(Self::target_buffer_transfer_requests(
-                                Opcode::Write,
-                                *handle,
-                                *target_offset,
-                                scratch[0].addr,
-                                value.len() as u64,
-                                info,
-                                transport.max_registration_bytes(),
-                            )?);
-                        }
-                        requests
-                    };
+                    let prepared_source = self.prepare_put_source(value, registered_source)?;
+                    let source = prepared_source.as_slice();
+                    let mut requests = Vec::new();
+                    for (handle, target_offset, info) in &remote_requests {
+                        requests.extend(Self::target_buffer_transfer_requests(
+                            Opcode::Write,
+                            *handle,
+                            *target_offset,
+                            source.as_ptr().cast_mut().cast(),
+                            source.len() as u64,
+                            info,
+                            transport.max_registration_bytes(),
+                        )?);
+                    }
                     let chunk_size = self.remote_write_chunk_limit(value.len(), requests.len());
                     for chunk in requests.chunks(chunk_size) {
                         let batch_id = transport.allocate_batch(chunk.len())?;
@@ -453,6 +473,73 @@ impl StoreClient {
         policy: Option<&ReplicationPolicy>,
         conflict_policy: BatchPutRouteConflictPolicy,
     ) -> Result<Vec<Result<ObjectRoute>>> {
+        let Some(storage_policy) = policy
+            .map(|policy| &policy.storage_policy)
+            .filter(|policy| policy.with_hard_pin)
+        else {
+            return self.batch_put_scoped_routed_publish_statuses(
+                requests,
+                policy,
+                conflict_policy,
+            );
+        };
+        self.validate_unique_requests(requests)?;
+        let mut keys = Vec::with_capacity(requests.len());
+        for request in requests {
+            let tenant = request.tenant.unwrap_or(self.default_tenant());
+            self.ensure_control_plane_tenant(tenant)?;
+            let object = LogicalObjectId::new(
+                NamespaceScope::with_defaults(Some(tenant), request.domain, request.object_set),
+                request.key,
+            );
+            keys.push(ObjectKey::from_logical_id(&object));
+        }
+        let existing = self.route_ops().load_routes(&keys)?;
+        let mut statuses = vec![None; requests.len()];
+        let mut missing = Vec::new();
+        let mut missing_indices = Vec::new();
+        for (index, (request, route)) in requests.iter().zip(existing).enumerate() {
+            match route {
+                Some(route)
+                    if self.existing_snapshot_matches(
+                        &route,
+                        storage_policy,
+                        request.value_len,
+                    ) =>
+                {
+                    statuses[index] = Some(Ok(route));
+                }
+                Some(_) => {
+                    statuses[index] = Some(Err(StoreError::Conflict(format!(
+                        "snapshot object policy or size differs for key {}",
+                        request.key,
+                    ))));
+                }
+                None => {
+                    missing_indices.push(index);
+                    missing.push(request.clone());
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let results =
+                self.batch_put_scoped_routed_publish_statuses(&missing, policy, conflict_policy)?;
+            for (index, result) in missing_indices.into_iter().zip(results) {
+                statuses[index] = Some(result);
+            }
+        }
+        Ok(statuses
+            .into_iter()
+            .map(|status| status.expect("each snapshot request has a result"))
+            .collect())
+    }
+
+    fn batch_put_scoped_routed_publish_statuses(
+        &self,
+        requests: &[BatchPutItem<'_>],
+        policy: Option<&ReplicationPolicy>,
+        conflict_policy: BatchPutRouteConflictPolicy,
+    ) -> Result<Vec<Result<ObjectRoute>>> {
         for request in requests {
             self.ensure_control_plane_tenant(
                 request.tenant.unwrap_or(self.default_tenant()),
@@ -464,10 +551,15 @@ impl StoreClient {
         let transport = self.transport()?;
         let planner = self.request_placement_planner();
         let resolved_policy = self.resolve_replication_policy(policy)?;
+        let conflict_policy = if resolved_policy.storage_policy.with_hard_pin {
+            BatchPutRouteConflictPolicy::AcceptExistingActiveRoute
+        } else {
+            conflict_policy
+        };
         let reserve_needs_current_routes = self.batch_put_reserve_needs_current_routes(requests)?;
-        let skip_publish_route_preload = conflict_policy
-            == BatchPutRouteConflictPolicy::AcceptExistingActiveRoute
-            && !reserve_needs_current_routes;
+        let skip_publish_route_preload = resolved_policy.storage_policy.with_hard_pin
+            || (conflict_policy == BatchPutRouteConflictPolicy::AcceptExistingActiveRoute
+                && !reserve_needs_current_routes);
         let mut write_attempt = 0usize;
 
         let object_refs = requests
@@ -1176,7 +1268,12 @@ impl StoreClient {
                             });
                         }
 
-                        let expected_version = current.as_ref().map(|route| route.version);
+                        // A protected route must conflict instead of authorizing an overwrite.
+                        // Reuse the preloaded route and the existing create-only CAS path.
+                        let expected_version = current
+                            .as_ref()
+                            .filter(|route| !route.is_hard_pinned())
+                            .map(|route| route.version);
                         let next_version = current
                             .as_ref()
                             .map(|route| route.version.next())
@@ -1194,7 +1291,10 @@ impl StoreClient {
                             replicas,
                             cold_backing: None,
 
-                            nof_backing: None,};
+                            nof_backing: None,
+                            storage_policy: (!resolved_policy.storage_policy.is_default())
+                                .then(|| Box::new(resolved_policy.storage_policy.clone())),
+                        };
                         mooncake_store_core::apply_route_identity(&mut route, &entry.object_id);
                         route.qos_tier = Some(
                             entry
@@ -1555,7 +1655,9 @@ impl StoreClient {
                 Ok(cas) if !cas.applied && routes[index].expected_version.is_none() => {
                     cas.current.as_ref().and_then(|current| {
                         stale_conflict_count += 1;
-                        if !mooncake_store_route::route_has_readable_replicas(
+                        if !current.is_hard_pinned()
+                            && !resolved_policy.storage_policy.with_hard_pin
+                            && !mooncake_store_route::route_has_readable_replicas(
                             &route_namespace,
                             current,
                         ) {
@@ -1700,6 +1802,13 @@ impl StoreClient {
                         BatchPutRouteConflictPolicy::AcceptExistingActiveRoute => {
                             if let Some(current) = cas.current.filter(|route| {
                                 route.state == RouteState::Active
+                                    && (!(route.is_hard_pinned()
+                                        || resolved_policy.storage_policy.with_hard_pin)
+                                        || self.existing_snapshot_matches(
+                                            route,
+                                            &resolved_policy.storage_policy,
+                                            prepared[index].value_len,
+                                        ))
                                     && mooncake_store_route::route_has_readable_replicas(
                                         &route_namespace,
                                         route,
@@ -1716,6 +1825,13 @@ impl StoreClient {
                                     }) {
                                     Ok(Some(current))
                                         if current.state == RouteState::Active
+                                            && (!(current.is_hard_pinned()
+                                                || resolved_policy.storage_policy.with_hard_pin)
+                                                || self.existing_snapshot_matches(
+                                                    &current,
+                                                    &resolved_policy.storage_policy,
+                                                    prepared[index].value_len,
+                                                ))
                                             && mooncake_store_route::route_has_readable_replicas(
                                                 &route_namespace,
                                                 &current,

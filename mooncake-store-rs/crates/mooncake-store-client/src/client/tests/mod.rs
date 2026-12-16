@@ -4255,6 +4255,7 @@ fn remove_retries_after_route_delete_conflict_with_partial_multi_replica_handoff
     let owner_a_v2 = ClientRuntimeId::new("multi-replica-store-a", ClientEpoch(2));
     let owner_b_v1 = ClientRuntimeId::new("multi-replica-store-b", ClientEpoch(1));
     let mut route_v1 = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::from_logical_id(&object_id),
         namespace: None,
         logical_key: None,
@@ -6928,6 +6929,7 @@ fn request_deadline_failure_does_not_quarantine_remote_runtime() {
         tenant: "default".to_string(),
         key: "deadline-key".to_string(),
         route: mooncake_store_core::ObjectRoute {
+            storage_policy: None,
             key: reader.scoped_key("default", "deadline-key"),
             version: RouteVersion(1),
             state: mooncake_store_core::RouteState::Active,
@@ -9354,6 +9356,7 @@ fn routed_batch_put_from_uses_bounded_recheck_for_empty_conflict() {
         .segment_name()
         .expect("storage segment should exist");
     let mut route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::from_logical_id(&object_id),
         namespace: None,
         logical_key: None,
@@ -12457,6 +12460,7 @@ fn eviction_stale_prepass_keeps_same_key_pending_stale_tracked() {
         length_bytes: pending_reservation.length_bytes,
     };
     let local_route = |version: u64, reservation: &SegmentReservation| ObjectRoute {
+        storage_policy: None,
         key: key.clone(),
         namespace: None,
         logical_key: Some("mixed-pending-key".to_string()),
@@ -12490,6 +12494,7 @@ fn eviction_stale_prepass_keeps_same_key_pending_stale_tracked() {
         .mark_pending_reservation(&pending_reservation, now_ms().saturating_add(60_000));
 
     let successor_route = ObjectRoute {
+        storage_policy: None,
         key: key.clone(),
         namespace: None,
         logical_key: Some("mixed-pending-key".to_string()),
@@ -16585,6 +16590,7 @@ fn pending_reclaims_split_cold_backing_from_hot_replica_releases() {
     let hot_owner = client.runtime_id().clone();
     let cold_owner = ClientRuntimeId::new("split-reclaim-cold-owner", ClientEpoch(7));
     let route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("tenant-a::cold-delete"),
         namespace: None,
         logical_key: None,
@@ -18191,6 +18197,7 @@ fn local_read_prefers_replica_target_offset_over_segment_offset() {
 
     let object_id = LogicalObjectId::new(NamespaceScope::default(), key);
     let mut route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::from_logical_id(&object_id),
         namespace: None,
         logical_key: None,
@@ -19328,6 +19335,7 @@ fn readable_replica_selection_prefers_local_survivor() {
     let remote_segment = remote.segment_name().expect("remote segment should exist");
     let local_segment = local.segment_name().expect("local segment should exist");
     let route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("default::local-survivor-key"),
         namespace: None,
         logical_key: None,
@@ -19763,6 +19771,7 @@ fn evacuate_owned_replicas_reads_the_draining_replica_source() {
     store_a_replica.priority = 1;
     store_a_replica.checksum = None;
     let mut route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::from_logical_id(&target_id),
         namespace: None,
         logical_key: None,
@@ -20325,6 +20334,7 @@ fn internal_allocator_and_store_state_cover_edge_cases() {
             length_bytes: reused.length_bytes,
         }));
     let pending_route = mooncake_store_core::ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("default::allocator-pending"),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("allocator-pending".to_string()),
@@ -20543,6 +20553,7 @@ fn local_allocator_pending_window_respects_publish_and_timeout() {
         "fresh pending allocation should not be stale"
     );
     let route = mooncake_store_core::ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("default::pending-route"),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("pending-route".to_string()),
@@ -21367,6 +21378,8 @@ mod review_gc_starvation;
 mod route_migration_tests;
 mod routing_prop;
 mod routing_tests;
+mod snapshot_cold_retention_tests;
+mod snapshot_routed_retention_tests;
 mod store_client_tests;
 mod transport_prop;
 mod unit_tests;
@@ -21952,6 +21965,7 @@ fn pending_publication_recovery_finalizes_exact_identity_without_candidate_scan(
         .reserve_any_with_pending_publication(client.runtime_id(), 16, 0)
         .expect("reservation should create a tracked pending publication");
     let route = ObjectRoute {
+        storage_policy: None,
         key: route_key,
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("pending-publication-exact".to_string()),
@@ -22041,6 +22055,7 @@ fn pending_publication_recovery_prepares_cold_backing_before_releasing_fence() {
         .reserve_any_with_pending_publication(client.runtime_id(), 16, 0)
         .expect("reservation should create a tracked pending publication");
     let route = ObjectRoute {
+        storage_policy: None,
         key: route_key.clone(),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("pending-publication-cold".to_string()),
@@ -22397,6 +22412,7 @@ fn delete_pending_retains_republished_exact_identity() {
         .reserve_any_with_pending_publication(client.runtime_id(), 16, 0)
         .expect("reservation should succeed");
     let route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("default::delete-pending-referenced"),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("delete-pending-referenced".to_string()),
@@ -22491,6 +22507,7 @@ fn delete_reclaim_does_not_downgrade_unknown_owner_to_legacy_release() {
         .expect("client should build");
     let owner = ClientRuntimeId::new("delete-unknown-remote-owner", ClientEpoch(1));
     let route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("default::delete-unknown-owner"),
         namespace: None,
         logical_key: None,
@@ -23714,6 +23731,7 @@ fn background_watermark_batch_retains_all_tokens_when_complete_reply_is_lost() {
 }
 
 mod batch_put_status_tests;
+mod multi_buffer_direct_metrics_tests;
 
 struct AppliedMigrationReplyLossDirectory {
     inner: Arc<dyn RouteDirectory>,
@@ -23846,3 +23864,4 @@ mod pinned_reconcile_review_tests;
 mod public_placement_rollback_tests;
 mod publication_failure_tests;
 mod readable_filter_baseline_tests;
+mod write_scratch_lifetime_tests;

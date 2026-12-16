@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <utility>
 
 using namespace mooncake::tent;
 
@@ -37,8 +38,8 @@ struct Attributes {
     CUresult error = CUDA_SUCCESS;
 };
 std::map<CUdeviceptr, Attributes> pointers;
-int copies, frees, host_frees, numa_probes, stream_creates;
-bool fail_copy;
+int copies, frees, host_frees, numa_probes, stream_creates, stream_destroys;
+bool fail_copy, fail_next_stream_create, fail_next_restore_device;
 bool fail_set_device, fail_free;
 bool fail_restore_context;
 CUcontext current_context;
@@ -49,8 +50,9 @@ class CudaPointerTest : public testing::Test {
    protected:
     void SetUp() override {
         pointers.clear();
-        copies = frees = host_frees = numa_probes = stream_creates = 0;
-        fail_copy = false;
+        copies = frees = host_frees = numa_probes = stream_creates =
+            stream_destroys = 0;
+        fail_copy = fail_next_stream_create = fail_next_restore_device = false;
         fail_set_device = fail_free = false;
         fail_restore_context = false;
         current_context = reinterpret_cast<CUcontext>(0x1234);
@@ -58,6 +60,28 @@ class CudaPointerTest : public testing::Test {
     }
 };
 }  // namespace
+
+TEST(CudaPeerMemoryTest, DetectsPeerMemoryProvidersAndHonorsOverride) {
+    std::string dir = testing::TempDir() + "/tent-peermem-XXXXXX";
+    ASSERT_NE(mkdtemp(dir.data()), nullptr);
+    const std::filesystem::path modules(dir);
+    for (bool no_dmabuf : {false, true}) {
+        EXPECT_FALSE(useCudaPeerMemoryModule(no_dmabuf, modules, nullptr));
+        EXPECT_TRUE(useCudaPeerMemoryModule(no_dmabuf, modules, "1"));
+    }
+    for (const auto* name :
+         {"nvidia_peermem", "nv_peer_mem", "alixpu_peermem"}) {
+        SCOPED_TRACE(name);
+        EXPECT_TRUE(std::filesystem::create_directory(modules / name));
+        // Only the NVIDIA providers take precedence over DMA-BUF.
+        EXPECT_EQ(useCudaPeerMemoryModule(false, modules, nullptr),
+                  std::string(name) != "alixpu_peermem");
+        EXPECT_TRUE(useCudaPeerMemoryModule(true, modules, nullptr));
+        EXPECT_FALSE(useCudaPeerMemoryModule(true, modules, "0"));
+        EXPECT_TRUE(std::filesystem::remove(modules / name));
+    }
+    EXPECT_TRUE(std::filesystem::remove(modules));
+}
 
 extern "C" {
 CUresult __wrap_cuInit(unsigned int) {
@@ -126,6 +150,8 @@ cudaError_t __wrap_cudaGetDevice(int* device) {
     return cudaSuccess;
 }
 cudaError_t __wrap_cudaSetDevice(int device) {
+    if (device == 0 && std::exchange(fail_next_restore_device, false))
+        return cudaErrorUnknown;
     current_device = device;
     current_context = reinterpret_cast<CUcontext>(0x2000 + device);
     return fail_set_device ? cudaErrorUnknown : cudaSuccess;
@@ -133,10 +159,15 @@ cudaError_t __wrap_cudaSetDevice(int device) {
 cudaError_t __wrap_cudaStreamCreateWithFlags(cudaStream_t* stream,
                                              unsigned int) {
     ++stream_creates;
+    if (std::exchange(fail_next_stream_create, false))
+        return cudaErrorMemoryAllocation;
     *stream = reinterpret_cast<cudaStream_t>(0x3000);
     return cudaSuccess;
 }
-cudaError_t __wrap_cudaStreamDestroy(cudaStream_t) { return cudaSuccess; }
+cudaError_t __wrap_cudaStreamDestroy(cudaStream_t) {
+    ++stream_destroys;
+    return cudaSuccess;
+}
 cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
 cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t size,
                                    cudaMemcpyKind, cudaStream_t) {
@@ -174,6 +205,46 @@ TEST_F(CudaPointerTest, HostControl) {
     EXPECT_EQ(0, stream_creates);
     EXPECT_TRUE(platform.free(dst, sizeof(dst)).ok());
     EXPECT_EQ(1, host_frees);
+}
+
+TEST_F(CudaPointerTest, StreamCreationFailureRestoresCallerDevice) {
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+    CUDAStreamPool pool;
+    CUDAStreamHandle stream;
+    fail_next_stream_create = true;
+
+    const auto failure = pool.acquire(stream, 1);
+    EXPECT_TRUE(failure.IsInternalError()) << failure;
+    EXPECT_NE(
+        failure.message().find(cudaGetErrorString(cudaErrorMemoryAllocation)),
+        std::string::npos);
+    EXPECT_EQ(nullptr, stream.get());
+    EXPECT_EQ(1, stream_creates);
+    int device = -1;
+    ASSERT_EQ(cudaSuccess, cudaGetDevice(&device));
+    EXPECT_EQ(0, device);
+
+    const auto retry = pool.acquire(stream, 1);
+    ASSERT_TRUE(retry.ok()) << retry;
+    EXPECT_NE(nullptr, stream.get());
+    EXPECT_EQ(2, stream_creates);
+    ASSERT_EQ(cudaSuccess, cudaGetDevice(&device));
+    EXPECT_EQ(0, device);
+}
+
+TEST_F(CudaPointerTest, StreamCreationRestoreFailureDestroysStream) {
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+    CUDAStreamPool pool;
+    CUDAStreamHandle stream;
+    fail_next_restore_device = true;
+
+    const auto failure = pool.acquire(stream, 1);
+    EXPECT_TRUE(failure.IsInternalError()) << failure;
+    EXPECT_NE(failure.message().find(cudaGetErrorString(cudaErrorUnknown)),
+              std::string::npos);
+    EXPECT_EQ(nullptr, stream.get());
+    EXPECT_EQ(1, stream_creates);
+    EXPECT_EQ(1, stream_destroys);
 }
 
 #ifdef TENT_TEST_SEGMENT_TRACKER

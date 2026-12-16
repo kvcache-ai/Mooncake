@@ -143,7 +143,7 @@ weights = np.frombuffer(store.get("weights"), dtype=np.float32).reshape(1000, 10
 
 print("Config OK:", config["model"])
 print("Weights OK, mean =", round(float(weights.mean()), 4))
-print("Cache exists?", bool(store.is_exist("cache")))
+print("Cache exists?", store.is_exist("cache") == 1)
 
 # 4. Close
 store.close()
@@ -1576,6 +1576,9 @@ def remove_by_regex(self, regex: str) -> int
 **Returns:**
 - `int`: The number of objects removed, or a negative value on error.
 
+With HA OpLog enabled, the regex API returns the count of successful removals
+when an individual deletion fails to persist.
+
 **Example:**
 ```python
 # Remove all keys starting with "user_session_"
@@ -1583,6 +1586,37 @@ count = store.remove_by_regex("^user_session_.*")
 if count >= 0:
     print(f"Removed {count} objects")
 ```
+
+---
+
+#### remove_by_prefixes()
+
+Delete objects whose keys start with any of the supplied literal prefixes in
+the direct C++ Store client's tenant. For example, one call can remove the KV
+blocks of several completed sessions. The master scans the tenant once and
+counts each removed object once, including when prefixes overlap. It keeps one
+temporary object reference per removable match while it rechecks and deletes
+the candidates. A broad prefix can therefore use memory proportional to the
+number of matches.
+
+```python
+count = store.remove_by_prefixes(["session/17/", "session/23/"], force=False)
+```
+
+Each request accepts up to 4,096 prefixes and 1 MiB of prefix bytes in total,
+including duplicates. An empty list returns zero. An empty prefix or a request
+over either limit returns `INVALID_PARAMS` before deletion. `force=True`
+bypasses leases. Incomplete replicas and active replication tasks still
+protect their objects. The return value is the number removed or a negative
+error code. If an HA OpLog write fails, the call returns the first persistence
+error. Other matches may already have been deleted, so callers can retry the
+same prefixes.
+
+Prefix deletion requires the direct C++ backend and a compatible master.
+Dummy clients and KVCS return `NOT_SUPPORTED` for nonempty lists. Upgrade the
+master before enabling this RPC on clients. Existing clients can continue
+using their deletion APIs. Rebuild native C++ callers when replacing the
+client library because the layout of `QueryResult` has changed.
 
 ---
 
@@ -1987,8 +2021,8 @@ def init_all(self, protocol: str, device_name: str, mount_segment_size: int = 16
 ---
 
 #### mount_segment()
-Mount a local file or shared-memory region as one or more Mooncake store
-segments.
+Mount a local file or shared-memory region, or a buffer the caller allocated,
+as one or more Mooncake store segments.
 
 ```python
 def mount_segment(
@@ -1999,13 +2033,26 @@ def mount_segment(
     protocol: str = "tcp",
     location: str = "",
 ) -> dict
+
+def mount_segment(
+    self,
+    buffer_ptr: int,
+    size: int,
+    protocol: str,
+    location: str = "",
+) -> dict
 ```
 
 **Parameters:**
 - `path` (str): File or shared-memory path to map and mount.
+- `buffer_ptr` (int): Address of a buffer the caller allocated and keeps
+  owning, such as device memory an inference engine lends to the pool. Keep it
+  allocated until `unmount_segment()` returns for every returned segment id.
 - `size` (int): Number of bytes to mount.
 - `offset` (int, optional): File offset in bytes. Defaults to `0`.
-- `protocol` (str, optional): Transfer protocol. Defaults to `"tcp"`.
+- `protocol` (str): Transfer protocol. Defaults to `"tcp"` for a path.
+  Protocols with a registration limit (`efa`, `cxi`) split the region into
+  several segments.
 - `location` (str, optional): Device or locality hint. Defaults to an empty
   string.
 
@@ -2053,7 +2100,9 @@ def unmount_segment(
 - `grace_period_seconds` (int, optional): Grace period before the segment is
   fully unmounted. Defaults to `0`, which keeps the existing immediate unmount
   behavior. During a positive grace period, the segment remains readable but no
-  longer accepts new allocations.
+  longer accepts new allocations. Segments mounted from a caller-owned buffer
+  reject a positive grace period, because the caller would free the buffer
+  while it can still be read.
 
 **Returns:**
 - `int`: Status code (0 = success, non-zero = error code)

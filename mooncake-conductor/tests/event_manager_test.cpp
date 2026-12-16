@@ -3041,13 +3041,18 @@ class ConfigEnvGuard {
 
 TEST(ParseConfig, MissingFileReturnsEmptyList) {
     ConfigEnvGuard guard;
-    guard.SetPath("/nonexistent/conductor_config.json");
-    int port = 13333;
-    int rpc_port = 0;
-    const auto services =
-        mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
-    EXPECT_TRUE(services.empty());
-    EXPECT_EQ(port, 13333);
+    for (const char* path : {"/nonexistent/conductor_config.json",
+                             "/nonexistent/conductor_config.yaml"}) {
+        SCOPED_TRACE(path);
+        guard.SetPath(path);
+        int port = 13333;
+        int rpc_port = 13334;
+        const auto services =
+            mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
+        EXPECT_TRUE(services.empty());
+        EXPECT_EQ(port, 13333);
+        EXPECT_EQ(rpc_port, 13334);
+    }
 }
 
 TEST(ParseConfig, LoadsProfilesAndSkipsInvalidEntries) {
@@ -3069,6 +3074,7 @@ TEST(ParseConfig, LoadsProfilesAndSkipsInvalidEntries) {
                              "python_hash_seed": "0",
                              "index_projection": "low64_be"}},
             "inst-moon": {"endpoint": "tcp://127.0.0.1:6557",
+                           "engine_http_base_url": "http://127.0.0.1:8000",
                            "type": "Mooncake", "modelname": "m1",
                            "block_size": 16, "dp_rank": 0,
                            "hash_profile": {
@@ -3102,14 +3108,17 @@ TEST(ParseConfig, LoadsProfilesAndSkipsInvalidEntries) {
     ASSERT_EQ(services.size(), 2u);
     std::sort(services.begin(), services.end(),
               [](const auto& left, const auto& right) {
-                  return left.instance_id < right.instance_id;
+                  return left.service.instance_id < right.service.instance_id;
               });
-    EXPECT_EQ(services[0].instance_id, "inst-moon");
-    EXPECT_EQ(services[1].instance_id, "inst-vllm");
-    EXPECT_EQ(services[1].tenant_id, "default");
-    EXPECT_EQ(services[1].dp_rank, 2);
-    EXPECT_EQ(services[1].cache_group, std::optional<int64_t>(0));
-    EXPECT_EQ(services[1].hash_profile, TestProfile());
+    EXPECT_EQ(services[0].service.instance_id, "inst-moon");
+    EXPECT_FALSE(services[0].engine_http_base_url.has_value());
+    const auto& engine = services[1];
+    EXPECT_EQ(engine.service.instance_id, "inst-vllm");
+    EXPECT_EQ(engine.service.tenant_id, "default");
+    EXPECT_EQ(engine.service.dp_rank, 2);
+    EXPECT_EQ(engine.service.cache_group, std::optional<int64_t>(0));
+    EXPECT_EQ(engine.service.hash_profile, TestProfile());
+    EXPECT_FALSE(engine.engine_http_base_url.has_value());
     std::remove(path.c_str());
 }
 
@@ -3168,9 +3177,10 @@ TEST(ParseConfig, RejectsLegacyMissingMalformedAndUnknownProfiles) {
     const auto services =
         mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
     ASSERT_EQ(services.size(), 1u);
-    EXPECT_EQ(services[0].instance_id, "valid");
-    EXPECT_EQ(services[0].hash_profile, TestProfile("00"));
-    EXPECT_NE(services[0].hash_profile.root_digest, kRootDigest);
+    const auto& service = services.front().service;
+    EXPECT_EQ(service.instance_id, "valid");
+    EXPECT_EQ(service.hash_profile, TestProfile("00"));
+    EXPECT_NE(service.hash_profile.root_digest, kRootDigest);
     std::remove(path.c_str());
 }
 
@@ -3210,11 +3220,12 @@ TEST(ParseConfig, AcceptsPickleAlgorithmAndRejectsUnsupportedAlgorithms) {
     const auto services =
         mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
     ASSERT_EQ(services.size(), 1u);
-    EXPECT_EQ(services[0].instance_id, "pickle");
+    const auto& service = services.front().service;
+    EXPECT_EQ(service.instance_id, "pickle");
     // Static configuration and HTTP registration must resolve identical
     // profiles from identical fields.
-    EXPECT_EQ(services[0].hash_profile, TestProfile("0", "sha256"));
-    EXPECT_EQ(services[0].hash_profile.root_digest, kPickleRootDigest);
+    EXPECT_EQ(service.hash_profile, TestProfile("0", "sha256"));
+    EXPECT_EQ(service.hash_profile.root_digest, kPickleRootDigest);
     std::remove(path.c_str());
 }
 
@@ -3228,6 +3239,7 @@ TEST(ParseConfig, ExplicitInstanceIdSupportsMultipleStaticRanks) {
           "kvevent_instance": {
             "stream-rank-0": {
               "endpoint": "tcp://127.0.0.1:5557", "type": "vLLM",
+              "engine_http_base_url": "http://127.0.0.1:8000",
               "modelname": "m1", "instance_id": "engine-a",
               "block_size": 16, "dp_rank": 0,
               "hash_profile": {
@@ -3236,6 +3248,7 @@ TEST(ParseConfig, ExplicitInstanceIdSupportsMultipleStaticRanks) {
                 "index_projection": "low64_be"}},
             "stream-rank-1": {
               "endpoint": "tcp://127.0.0.1:5558", "type": "vLLM",
+              "engine_http_base_url": 8000,
               "modelname": "m1", "instance_id": "engine-a",
               "block_size": 16, "dp_rank": 1,
               "hash_profile": {
@@ -3253,14 +3266,17 @@ TEST(ParseConfig, ExplicitInstanceIdSupportsMultipleStaticRanks) {
     ASSERT_EQ(services.size(), 2u);
     std::sort(services.begin(), services.end(),
               [](const auto& left, const auto& right) {
-                  return left.dp_rank < right.dp_rank;
+                  return left.service.dp_rank < right.service.dp_rank;
               });
-    EXPECT_EQ(services[0].instance_id, "engine-a");
-    EXPECT_EQ(services[1].instance_id, "engine-a");
-    EXPECT_EQ(services[0].dp_rank, 0);
-    EXPECT_EQ(services[1].dp_rank, 1);
-    EXPECT_EQ(services[0].tenant_id, "default");
-    EXPECT_EQ(services[1].tenant_id, "default");
+    for (int rank = 0; rank < 2; ++rank) {
+        const auto& service = services[rank].service;
+        EXPECT_EQ(service.instance_id, "engine-a");
+        EXPECT_EQ(service.dp_rank, rank);
+        EXPECT_EQ(service.tenant_id, "default");
+    }
+    EXPECT_EQ(services[0].engine_http_base_url, "http://127.0.0.1:8000");
+    // A wrong-typed address is configured but invalid, not an old config.
+    EXPECT_EQ(services[1].engine_http_base_url, std::optional<std::string>(""));
     std::remove(path.c_str());
 }
 
@@ -3290,10 +3306,102 @@ TEST(ParseConfig, SglangSeedMayBeOmittedWithoutWeakeningVllm) {
         mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
     std::remove(path.c_str());
     ASSERT_EQ(services.size(), 2u);
-    for (const auto& service : services) {
-        EXPECT_EQ(service.publisher_kind, PublisherKind::kSglang);
-        EXPECT_EQ(service.hash_profile.python_hash_seed, "0");
+    for (const auto& entry : services) {
+        EXPECT_EQ(entry.service.publisher_kind, PublisherKind::kSglang);
+        EXPECT_EQ(entry.service.hash_profile.python_hash_seed, "0");
     }
+}
+
+TEST(ParseConfig, ExampleConfiguresEnginesAndMooncakeStore) {
+    ConfigEnvGuard guard;
+    guard.SetPath(CONDUCTOR_EXAMPLE_CONFIG_DIR
+                  "/conductor_config.example.jsonc");
+    int port = 0;
+    int rpc_port = 0;
+    size_t max_blocks = 0;
+    const auto services = mooncake::conductor::kvevent::ParseConfig(
+        &port, &rpc_port, &max_blocks);
+    ASSERT_EQ(services.size(), 3u);
+    const auto& store = services[0];
+    const auto& sglang = services[1];
+    const auto& vllm = services[2];
+    EXPECT_EQ(store.service.publisher_kind, PublisherKind::kMooncake);
+    EXPECT_FALSE(store.engine_http_base_url);
+    EXPECT_EQ(ContextFor(store.service), ContextFor(vllm.service));
+    EXPECT_EQ(store.service.hash_profile, vllm.service.hash_profile);
+    EXPECT_EQ(sglang.service.publisher_kind, PublisherKind::kSglang);
+    EXPECT_EQ(sglang.engine_http_base_url, "http://127.0.0.1:30000");
+    EXPECT_EQ(vllm.service.publisher_kind, PublisherKind::kVllm);
+    EXPECT_EQ(vllm.engine_http_base_url, "http://127.0.0.1:8000");
+
+    guard.SetPath(CONDUCTOR_EXAMPLE_CONFIG_DIR
+                  "/conductor_config.example.yaml");
+    int yaml_port = 0;
+    int yaml_rpc_port = 0;
+    size_t yaml_max_blocks = 0;
+    const auto yaml_services = mooncake::conductor::kvevent::ParseConfig(
+        &yaml_port, &yaml_rpc_port, &yaml_max_blocks);
+    EXPECT_EQ(yaml_port, port);
+    EXPECT_EQ(yaml_rpc_port, rpc_port);
+    EXPECT_EQ(yaml_max_blocks, max_blocks);
+    ASSERT_EQ(yaml_services.size(), services.size());
+    for (size_t i = 0; i < services.size(); ++i) {
+        SCOPED_TRACE(services[i].service.instance_id);
+        EXPECT_EQ(yaml_services[i].service, services[i].service);
+        EXPECT_EQ(yaml_services[i].engine_http_base_url,
+                  services[i].engine_http_base_url);
+    }
+}
+
+TEST(ParseConfig, YmlPreservesQuotedSeedsAndRejectsWrongFieldTypes) {
+    ConfigEnvGuard guard;
+    const std::string path = ::testing::TempDir() + "conductor_cfg_scalars.yml";
+    {
+        std::ofstream out(path);
+        out << R"(kvevent_instance:
+  valid:
+    type: vLLM
+    endpoint: tcp://127.0.0.1:5551
+    modelname: m1
+    block_size: 16
+    dp_rank: 0
+    cache_group: null
+    engine_http_base_url: false
+    hash_profile: {strategy: vllm_v1, algorithm: sha256_cbor,
+                   python_hash_seed: "00", index_projection: low64_be}
+  numeric-seed:
+    type: vLLM
+    endpoint: tcp://127.0.0.1:5552
+    modelname: m1
+    block_size: 16
+    dp_rank: 0
+    hash_profile: {strategy: vllm_v1, algorithm: sha256_cbor,
+                   python_hash_seed: 00, index_projection: low64_be}
+  quoted-block-size:
+    type: vLLM
+    endpoint: tcp://127.0.0.1:5553
+    modelname: m1
+    block_size: "16"
+    dp_rank: 0
+    hash_profile: {strategy: vllm_v1, algorithm: sha256_cbor,
+                   python_hash_seed: "0", index_projection: low64_be}
+)";
+    }
+    guard.SetPath(path);
+    int port = 13333;
+    int rpc_port = 13334;
+    const auto services =
+        mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
+    std::remove(path.c_str());
+    EXPECT_EQ(port, 0);
+    EXPECT_EQ(rpc_port, 13334);
+    ASSERT_EQ(services.size(), 1u);
+    const auto& engine = services.front();
+    EXPECT_EQ(engine.service.instance_id, "valid");
+    EXPECT_FALSE(engine.service.cache_group.has_value());
+    EXPECT_EQ(engine.service.hash_profile, TestProfile("00"));
+    EXPECT_NE(engine.service.hash_profile.root_digest, kRootDigest);
+    EXPECT_EQ(engine.engine_http_base_url, std::optional<std::string>(""));
 }
 
 TEST(ParseConfig, MissingPortFieldZeroesPort) {
@@ -3324,6 +3432,29 @@ TEST(ParseConfigDeathTest, MalformedJsonExits) {
     int rpc_port = 0;
     EXPECT_EXIT(mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port),
                 ::testing::ExitedWithCode(1), "");
+    std::remove(path.c_str());
+}
+
+TEST(ParseConfigDeathTest, InvalidYamlExits) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ConfigEnvGuard guard;
+    const std::string path = ::testing::TempDir() + "conductor_cfg_bad.yaml";
+    guard.SetPath(path);
+    int port = 0;
+    int rpc_port = 0;
+    for (const char* yaml : {"kvevent_instance: [", "- not-a-mapping",
+                             "kvevent_instance: {}\n---\nkvevent_instance: {}",
+                             "rpc_server_port: 0\nrpc_server_port: 13334",
+                             "kvevent_instance: &loop {loop: *loop}"}) {
+        SCOPED_TRACE(yaml);
+        {
+            std::ofstream out(path);
+            out << yaml;
+        }
+        EXPECT_EXIT(mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port),
+                    ::testing::ExitedWithCode(1),
+                    "Failed to parse YAML config");
+    }
     std::remove(path.c_str());
 }
 
