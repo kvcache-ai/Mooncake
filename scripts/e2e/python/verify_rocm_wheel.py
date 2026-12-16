@@ -3,6 +3,7 @@
 """Verify ROCm wheel provenance and required compiled capabilities."""
 
 import base64
+import ctypes
 import hashlib
 import importlib
 import importlib.metadata as metadata
@@ -11,6 +12,11 @@ from pathlib import Path
 
 
 LEGACY_MULTI_PROTOCOL_MARKER = b"MC_DISABLE_HIP"
+PG_FILES = (
+    "mooncake/libmooncake_pg.so",
+    "mooncake/libmooncake_pg_device.so",
+    "mooncake/_pg_jit/pg_py.cpp",
+)
 
 
 def record_digest(path: Path, algorithm: str) -> str:
@@ -55,6 +61,18 @@ def verify_multi_protocol_support(engine_module: object, engine_path: Path) -> N
         "ROCm wheel does not advertise multi-protocol support and its engine "
         "binary lacks the ENABLE_MULTI_PROTOCOL marker"
     )
+
+
+def verify_pg_payload(records: dict[str, object], package_dir: Path) -> None:
+    """Check that a wheel built with Mooncake PG ships all of its files."""
+    missing = [name for name in PG_FILES if name not in records]
+    # Older tags ship mooncake/pg.py without a PG build, so pg.py is no marker.
+    if len(missing) == len(PG_FILES):
+        return
+    if missing:
+        raise RuntimeError(f"ROCm wheel ships Mooncake PG without {missing}")
+    # Loading the core resolves the device library and the HIP runtime.
+    ctypes.CDLL(str(package_dir / "libmooncake_pg.so"))
 
 
 def find_extension_record(records: dict[str, object], module_stem: str) -> str:
@@ -111,6 +129,8 @@ def main() -> None:
                 verify_multi_protocol_support(module, installed_path)
 
         print(relative_path, installed_path, f"{record.hash.mode}={digest}")
+
+    verify_pg_payload(records, package_dir)
 
     store = importlib.import_module("mooncake.store")
     private_store = importlib.import_module("mooncake._store")
