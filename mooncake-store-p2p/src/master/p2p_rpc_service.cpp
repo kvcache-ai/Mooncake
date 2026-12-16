@@ -90,8 +90,19 @@ void P2PMasterRpcService::SetStepdownCallback(StepdownCallback callback) {
     stepdown_callback_ = std::move(callback);
 }
 
-void P2PMasterRpcService::init() {
-    init_http_server();
+tl::expected<void, std::string> P2PMasterRpcService::init() {
+    RegisterHttpHandlers();
+    // Binding is synchronous. The future completes when the server exits.
+    auto result = http_server_.async_start();
+    if (result.hasResult()) {
+        const std::string error =
+            "Failed to start P2P master HTTP server on port " +
+            std::to_string(http_server_.port()) + ": " +
+            result.value().message();
+        LOG(ERROR) << error;
+        return tl::make_unexpected(error);
+    }
+    LOG(INFO) << "HTTP metrics server started on port " << http_server_.port();
 
     if (metric_report_running_) {
         metric_report_thread_ = std::thread([this]() {
@@ -105,9 +116,10 @@ void P2PMasterRpcService::init() {
             }
         });
     }
+    return {};
 }
 
-void P2PMasterRpcService::init_http_server() {
+void P2PMasterRpcService::RegisterHttpHandlers() {
     using namespace coro_http;
 
     RegisterStatusHttpHandlers(http_server_);
@@ -297,9 +309,6 @@ void P2PMasterRpcService::init_http_server() {
             resp.set_status_and_content(status_type::ok,
                                         Json::writeString(writer, response));
         });
-
-    http_server_.async_start();
-    LOG(INFO) << "HTTP metrics server started on port " << http_server_.port();
 }
 
 tl::expected<bool, ErrorCode> P2PMasterRpcService::ExistKey(

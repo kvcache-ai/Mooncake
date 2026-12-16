@@ -4291,16 +4291,25 @@ void P2PClientService::RegisterBusinessHttpMethods() {
 
 void P2PClientService::StartHttpServer() {
     if (!http_server_) return;
+    std::string error;
     try {
         RegisterHttpMethods();
-        http_server_->async_start();
-        http_port_ = http_server_->port();
-        LOG(INFO) << "Client HTTP server started on port " << http_port_;
+        // Binding is synchronous. The future completes when the server exits.
+        auto result = http_server_->async_start();
+        if (!result.hasResult()) {
+            http_port_ = http_server_->port();
+            LOG(INFO) << "Client HTTP server started on port " << http_port_;
+            return;
+        }
+        error = result.value().message();
     } catch (const std::exception& e) {
-        LOG(ERROR) << "Failed to start client HTTP server: " << e.what();
-        http_server_.reset();
-        http_port_ = 0;
+        error = e.what();
     }
+    LOG(ERROR) << "Failed to start client HTTP server on port " << http_port_
+               << ": " << error;
+    http_server_.reset();
+    http_port_ = 0;
+    LOG(WARNING) << "Continuing without client HTTP endpoints";
 }
 
 void P2PClientService::StopHttpServer() {
