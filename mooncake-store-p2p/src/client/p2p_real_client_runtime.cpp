@@ -183,8 +183,6 @@ std::shared_ptr<RealClient> RealClient::create() {
     return sp;
 }
 
-// TODO(v6 S1-07): Verify the deployment mode, startup error, and shutdown
-// error returned to Dummy.
 tl::expected<DeploymentMode, ErrorCode> RealClient::service_ready_internal() {
     const auto state = state_.load(std::memory_order_acquire);
     if (state != State::READY) {
@@ -308,8 +306,6 @@ int RealClient::initAll(const std::string& protocol_,
         initAll_internal(protocol_, device_name, mount_segment_size));
 }
 
-// TODO(v6 S2-02): Preserve RPC drain and worker shutdown before releasing
-// the mappings when replacing the UDS acceptor.
 tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     std::lock_guard lifecycle_lock(lifecycle_mutex_);
     if (state_.load(std::memory_order_acquire) == State::CLOSED) {
@@ -1543,7 +1539,6 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
     return results;
 }
 
-// TODO(v6 S1-07): Verify the typed shutdown error and per-client SHM count.
 tl::expected<DummyHeartbeatResponse, ErrorCode> RealClient::ping(
     const UUID& client_id) {
     const auto state = state_.load(std::memory_order_acquire);

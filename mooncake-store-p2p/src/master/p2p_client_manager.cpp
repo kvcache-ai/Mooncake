@@ -214,7 +214,6 @@ P2PClientManager::QuerySegments(const std::string& segment) {
     return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
 }
 
-// TODO: wanyue-wy
 // To ensure the compatibility of the code,
 // currently we assume that segment_name is globally unique among all clients.
 // However, the actual code does not guarantee this premise

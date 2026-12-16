@@ -1439,7 +1439,7 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                const std::vector<std::vector<size_t>>& all_sizes,
                const std::optional<WriteConfig>& config) {
                 py::gil_scoped_release release;
-                // TODO(v6 S3-20): Review the Python Dummy multi-buffer put
+                // TODO(v6 S3-18): Review the Python Dummy multi-buffer put
                 // contract with the native path.
                 if (self.use_dummy_client_) {
                     LOG(ERROR)
@@ -1464,7 +1464,7 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                bool aggregate_same_segment_task = false,
                const std::optional<ReadConfig>& config = std::nullopt) {
                 py::gil_scoped_release release;
-                // TODO(v6 S3-21): Review the Python Dummy multi-buffer get
+                // TODO(v6 S3-19): Review the Python Dummy multi-buffer get
                 // contract with the native path.
                 if (self.use_dummy_client_) {
                     LOG(ERROR)

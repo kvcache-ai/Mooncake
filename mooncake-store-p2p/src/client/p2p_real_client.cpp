@@ -4,7 +4,6 @@
 
 namespace mooncake {
 
-// TODO(v6 S1-07): Verify the existing Dummy RPCs and unsupported entry points.
 void RealClient::register_dummy_rpc_handlers() {
     auto& server = *dummy_rpc_server_;
     server.register_handler<&RealClient::put_dummy_helper>(this);
