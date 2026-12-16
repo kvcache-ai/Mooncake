@@ -470,6 +470,22 @@ void loadGlobalConfig(GlobalConfig& config) {
                             "MC_HANDSHAKE_CONNECT_TIMEOUT";
     }
 
+    const char* handshake_recv_timeout =
+        std::getenv("MC_HANDSHAKE_RECV_TIMEOUT");
+    if (handshake_recv_timeout) {
+        uint16_t seconds = 0;
+        const char* end =
+            handshake_recv_timeout + strlen(handshake_recv_timeout);
+        auto [ptr, ec] = std::from_chars(handshake_recv_timeout, end, seconds);
+        if (ec == std::errc() && ptr == end && seconds > 0 && seconds < 3600) {
+            config.handshake_recv_timeout = seconds;
+        } else {
+            LOG(WARNING) << "Ignoring MC_HANDSHAKE_RECV_TIMEOUT="
+                         << handshake_recv_timeout
+                         << ". Expected an integer from 1 to 3599 seconds";
+        }
+    }
+
     const char* rdma_rail_pause_seconds =
         std::getenv("MC_RDMA_RAIL_PAUSE_SECONDS");
     if (rdma_rail_pause_seconds) {
