@@ -1370,6 +1370,10 @@ class MooncakeStorePyWrapper {
                 tp_config.residency_affinity_ids = std::vector<std::string>(
                     tp_size, config.residency_affinity_ids->front());
             }
+            if (config.prefix_positions) {
+                tp_config.prefix_positions =
+                    std::vector<uint64_t>(tp_size, config.PrefixPosition());
+            }
             if (!tp_config.HasValidKeyHints(tp_size))
                 return to_py_ret(ErrorCode::INVALID_PARAMS);
             std::vector<std::string> tp_keys;
@@ -1386,10 +1390,6 @@ class MooncakeStorePyWrapper {
             if (config.session_ids) {
                 tp_config.session_ids =
                     std::vector<std::string>(tp_size, config.SessionId());
-            }
-            if (config.prefix_positions) {
-                tp_config.prefix_positions =
-                    std::vector<uint64_t>(tp_size, config.PrefixPosition());
             }
             auto results =
                 batch_put_tensor_infos_impl(tp_keys, *infos, tp_config);

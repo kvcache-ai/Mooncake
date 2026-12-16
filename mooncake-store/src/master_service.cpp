@@ -5583,8 +5583,7 @@ auto MasterService::InsertMetadata(
                      residency_affinity_id, config.KVCacheKindForKey(0));
     auto& metadata = accessor.Get();
     metadata.shared_kv_allocation_id = shared_allocation_id;
-    accessor.Guard().owner_state().eviction_age_ms =
-        PrefixEvictionAgeMs(config);
+    accessor.SetEvictionAgeMs(PrefixEvictionAgeMs(config));
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
     metadata.BeginSoftPinAction(soft_pin_request,
                                 std::move(eligible_replica_ids));
@@ -7369,8 +7368,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     // no replica may advertise the contents being overwritten.
                     accessor.GetState().kv_content_invalidated =
                         !eligible_replica_ids.empty();
-                    accessor.Guard().owner_state().eviction_age_ms =
-                        PrefixEvictionAgeMs(config);
+                    accessor.SetEvictionAgeMs(PrefixEvictionAgeMs(config));
                     metadata.BeginSessionTag(config.SessionId(),
                                              eligible_replica_ids);
                     metadata.BeginSoftPinAction(

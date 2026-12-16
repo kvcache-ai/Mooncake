@@ -822,7 +822,9 @@ Master metadata is lost; preserve the metadata recovery artifacts as well.
 **Default:** `None`
 
 Supply one non-negative token offset per input key, including for a single
-Put or Upsert. A different number of entries returns `INVALID_PARAMS`.
+Put or Upsert. For `pub_tensor_with_tp`, supply one position for the source
+tensor. All its shards inherit that position. A different number of entries
+returns `INVALID_PARAMS`.
 
 This hint affects **memory eviction only**. For an ungrouped, eligible KV page,
 the Master subtracts `position × eviction_age_ms_per_prefix_token` milliseconds

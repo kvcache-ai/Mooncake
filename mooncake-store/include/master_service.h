@@ -2018,6 +2018,11 @@ class MasterService {
         // Get metadata (only call when IsPublished() is true)
         ObjectMetadata& Get() { return guard_->metadata(); }
 
+        void SetEvictionAgeMs(uint32_t age_ms) {
+            assert(IsPublished());
+            guard_->owner_state().eviction_age_ms = age_ms;
+        }
+
         // The held key's guard and namespace, for eviction's index and
         // reclaimers (only call when IsPublished() is true).
         const route::WriteGuard& Guard() const { return *guard_; }

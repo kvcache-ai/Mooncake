@@ -233,14 +233,14 @@ DEFINE_double(eviction_age_ms_per_prefix_token,
               "Memory eviction ranks eligible ungrouped objects this many ms "
               "older per prefix token. Must be finite and non-negative. "
               "Set 0 to disable prefix ranking.");
-DEFINE_validator(eviction_age_ms_per_prefix_token, [](const char* flagname,
-                                                      double value) {
+static bool ValidatePrefixEvictionAge(const char* flagname, double value) {
     if (!(value >= 0.0) || !std::isfinite(value)) {
         LOG(ERROR) << flagname << " must be finite and non-negative";
         return false;
     }
     return true;
-});
+}
+DEFINE_validator(eviction_age_ms_per_prefix_token, ValidatePrefixEvictionAge);
 DEFINE_double(nof_eviction_ratio, mooncake::DEFAULT_NOF_EVICTION_RATIO,
               "Ratio of objects to evict when NoF SSD space is full");
 DEFINE_double(nof_eviction_high_watermark_ratio,
@@ -1720,6 +1720,13 @@ int main(int argc, char* argv[]) {
         InitClientLivenessConf(loaded_default_config, master_config);
     } catch (const std::invalid_argument& error) {
         LOG(ERROR) << "Invalid Client liveness configuration: " << error.what();
+        return 1;
+    }
+    // HA standbys only construct MasterService on promotion. Check the
+    // effective value from the config file and flag overrides at startup.
+    if (!ValidatePrefixEvictionAge(
+            "eviction_age_ms_per_prefix_token",
+            master_config.eviction_age_ms_per_prefix_token)) {
         return 1;
     }
     if (master_config.weight_migration_max_members_per_round == 0 ||

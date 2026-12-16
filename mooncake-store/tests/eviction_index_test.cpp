@@ -250,6 +250,37 @@ TEST_F(LeaseEvictionIndexTest, ANewLeaseCanKeepTheSameAdjustedRank) {
     EXPECT_EQ(DueKeys(t0_ + seconds(10)), std::vector<std::string>{"k"});
 }
 
+TEST_F(LeaseEvictionIndexTest, LiveRefileDoesNotRevisitAMixedBucket) {
+    Publish("due", t0_ + seconds(1));
+    SetEvictionAge("due", seconds(1));
+    Publish("renewed", t0_);
+    const auto cutoff = t0_ + seconds(1);
+    auto cursor = ns_.eviction_index().ScanRanges(cutoff, 2);
+    ASSERT_TRUE(cursor);
+    size_t visited = 0;
+    cursor->VisitRange(0, cursor->Limit(), [&](const auto& entry) {
+        visited += entry.keys.size();
+        return true;
+    });
+    ASSERT_EQ(visited, 2u);
+
+    // The adjusted rank is unchanged. The only refile is still leased, so
+    // the other key at that rank should not cause another wave.
+    {
+        auto guard = ns_.objects.Write("renewed");
+        ASSERT_TRUE(guard);
+        SetDeadline(guard->metadata(), t0_ + seconds(5));
+        guard->owner_state().eviction_age_ms = 5000;
+    }
+    EXPECT_FALSE(cursor->Widen());
+    EXPECT_EQ(DueKeys(cutoff), std::vector<std::string>{"due"});
+    EXPECT_EQ(DueKeys(t0_ + seconds(5)).size(), 2u);
+    Hold("due");
+    EXPECT_TRUE(DueKeys(cutoff).empty());
+    EXPECT_EQ(DueKeys(t0_ + seconds(5)), std::vector<std::string>{"renewed"});
+    LetGo("due");
+}
+
 TEST_F(LeaseEvictionIndexTest, PrefixAgeNeverSplitsAGroup) {
     PublishInGroup("head", "g", t0_ + seconds(5));
     PublishInGroup("tail", "g", t0_ + seconds(5));
