@@ -6,7 +6,9 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -57,6 +59,24 @@ TEST_F(ClientBufferTest, ZeroSizeAllocator) {
 
     auto handle_opt = allocator->allocate(1024);
     EXPECT_FALSE(handle_opt.has_value());
+}
+
+TEST_F(ClientBufferTest, ExternalPoolRejectsInvalidExtents) {
+    char buffer[64];
+    auto* high =
+        reinterpret_cast<void*>(std::numeric_limits<uintptr_t>::max() - 15);
+    for (const auto& result : {ClientBufferAllocator::create(nullptr, 1),
+                               ClientBufferAllocator::create(buffer, 0),
+                               ClientBufferAllocator::create(high, 32)}) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    }
+    auto pool = ClientBufferAllocator::create(buffer, sizeof(buffer));
+    ASSERT_TRUE(pool);
+    EXPECT_FALSE((*pool)->allocate(std::numeric_limits<size_t>::max()));
+    auto all = (*pool)->allocate(sizeof(buffer));
+    ASSERT_TRUE(all);
+    EXPECT_EQ(all->ptr(), buffer);
 }
 
 // Test multiple allocations

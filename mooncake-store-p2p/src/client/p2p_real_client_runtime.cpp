@@ -1,5 +1,6 @@
 #include <netinet/in.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <numa.h>
 #include <pthread.h>
@@ -14,6 +15,7 @@
 #include <array>
 #include <cerrno>
 #include <cctype>
+#include <cstdint>
 #include <cstring>
 #include <optional>
 #include <exception>
@@ -183,8 +185,6 @@ std::shared_ptr<RealClient> RealClient::create() {
     return sp;
 }
 
-// TODO(v6 S1-07): Verify the deployment mode, startup error, and shutdown
-// error returned to Dummy.
 tl::expected<DeploymentMode, ErrorCode> RealClient::service_ready_internal() {
     const auto state = state_.load(std::memory_order_acquire);
     if (state != State::READY) {
@@ -297,8 +297,6 @@ int RealClient::initAll(const std::string& protocol_,
         initAll_internal(protocol_, device_name, mount_segment_size));
 }
 
-// TODO(v6 S2-02): Preserve RPC drain and worker shutdown before releasing
-// the mappings when replacing the UDS acceptor.
 tl::expected<void, ErrorCode> RealClient::Destroy() {
     std::lock_guard lock(lifecycle_mutex_);
     return DestroyLocked();
@@ -664,8 +662,8 @@ int64_t RealClient::getSize(const std::string& key) {
 }
 
 tl::expected<void, ErrorCode> RealClient::map_shm_internal(
-    int fd, uint64_t dummy_base_addr, size_t shm_size, bool is_local_buffer,
-    const UUID& client_id) {
+    int fd, uint64_t dummy_base_addr, size_t requested_size,
+    bool is_local_buffer, const UUID& client_id) {
     auto service = GetService();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
@@ -682,7 +680,9 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
         std::string(MOONCAKE_SHM_NAME) + "_" + std::to_string(client_id.first) +
         "_" + std::to_string(client_id.second) + "_" + addr_stream.str();
 
-    // Skip the mmap/registration below if this segment is already mapped.
+    // Only the registration path installs a new pool. Keep the check valid
+    // until publication without holding the global context lock across TE.
+    MutexLocker registration_lock(&shm_registration_mutex_);
     if (auto context_ptr = find_shm_context(client_id)) {
         auto& context = *context_ptr;
         SharedMutexLocker lock(&context.mutex_, shared_lock);
@@ -700,13 +700,43 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
                 return {};
             }
         }
+        if (is_local_buffer && context.client_buffer_allocator_) {
+            LOG(ERROR) << "Local SHM pool already mapped, client_id="
+                       << client_id;
+            if (fd >= 0 && close(fd) != 0) {
+                LOG(ERROR) << "Failed to close rejected SHM descriptor: "
+                           << strerror(errno);
+            }
+            return tl::unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+        }
     }
 
-    if (fd < 0) {
-        LOG(ERROR) << "Invalid file descriptor: " << fd
-                   << ", client_id=" << client_id << ", name=" << shm_name;
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    // The request carries the usable length. The fd gives the full mapping.
+    struct stat backing{};
+    if (fstat(fd, &backing) != 0) {
+        LOG(ERROR) << "Failed to inspect SHM, fd=" << fd
+                   << ", client_id=" << client_id << ": " << strerror(errno);
+        if (fd >= 0 && close(fd) != 0) {
+            LOG(ERROR) << "Failed to close rejected SHM descriptor: "
+                       << strerror(errno);
+        }
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+    if (dummy_base_addr == 0 || !std::in_range<uintptr_t>(dummy_base_addr) ||
+        requested_size == 0 || requested_size > UINTPTR_MAX - dummy_base_addr ||
+        !std::in_range<size_t>(backing.st_size) ||
+        requested_size > static_cast<size_t>(backing.st_size)) {
+        LOG(ERROR) << "Invalid SHM range, client_id=" << client_id
+                   << ", dummy_base_addr=" << dummy_base_addr
+                   << ", requested_size=" << requested_size
+                   << ", backing_size=" << backing.st_size;
+        if (close(fd) != 0) {
+            LOG(ERROR) << "Failed to close rejected SHM descriptor: "
+                       << strerror(errno);
+        }
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const size_t shm_size = static_cast<size_t>(backing.st_size);
 
     // Map shared memory from FD
     void* shm_buffer =
@@ -725,6 +755,7 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
     shm.shm_name_ = shm_name;
     shm.shm_buffer_ = shm_buffer;
     shm.shm_size_ = shm_size;
+    shm.requested_size_ = requested_size;
     shm.dummy_base_addr_ = static_cast<uintptr_t>(dummy_base_addr);
     shm.shm_addr_offset_ = reinterpret_cast<uintptr_t>(shm_buffer) -
                            reinterpret_cast<uintptr_t>(dummy_base_addr);
@@ -733,8 +764,8 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
     // lock.
     std::shared_ptr<ClientBufferAllocator> new_allocator;
     if (is_local_buffer) {
-        auto allocator = ClientBufferAllocator::create(shm_buffer, shm_size,
-                                                       this->protocol_);
+        auto allocator = ClientBufferAllocator::create(
+            shm_buffer, requested_size, this->protocol_);
         if (!allocator) {
             LOG(ERROR) << "Failed to create SHM allocator: "
                        << allocator.error();
@@ -767,21 +798,6 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
         ShmContext& context = *slot;
         SharedMutexLocker ctx_lock(&context.mutex_);
         if (is_local_buffer) {
-            if (context.client_buffer_allocator_) {
-                // A client may map at most one local buffer; roll back ours.
-                LOG(ERROR)
-                    << "A local buffer is already mapped for this client "
-                       "shared memory, client_id="
-                    << client_id;
-                if (shm_size > 0) {
-                    (*service)->unregisterLocalMemory(shm_buffer, true);
-                }
-                if (munmap(shm_buffer, shm_size) != 0) {
-                    LOG(ERROR) << "Failed to unmap duplicate local SHM: "
-                               << strerror(errno);
-                }
-                return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
-            }
             context.client_buffer_allocator_ = std::move(new_allocator);
         }
         context.mapped_shms_.push_back(std::move(shm));
@@ -1057,6 +1073,46 @@ std::vector<int> RealClient::batch_put_from(
     return results;
 }
 
+void* RealClient::MappedShm::translate(uint64_t address, size_t size) const {
+    if (address < dummy_base_addr_) return nullptr;
+    const uint64_t offset = address - dummy_base_addr_;
+    if (offset > requested_size_ || size > requested_size_ - offset) {
+        return nullptr;
+    }
+    return static_cast<char*>(shm_buffer_) + offset;
+}
+
+tl::expected<std::vector<void*>, ErrorCode> RealClient::translate_dummy_buffers(
+    const std::vector<MappedShm>& mappings,
+    const std::vector<uint64_t>& addresses, const std::vector<size_t>& sizes,
+    const UUID& client_id) {
+    // Both callers validate the vector lengths and hold the context read lock.
+    std::vector<void*> buffers;
+    buffers.reserve(addresses.size());
+    const MappedShm* last_hit = nullptr;
+    for (size_t i = 0; i < addresses.size(); ++i) {
+        void* buffer =
+            last_hit ? last_hit->translate(addresses[i], sizes[i]) : nullptr;
+        if (!buffer) {
+            for (const auto& shm : mappings) {
+                buffer = shm.translate(addresses[i], sizes[i]);
+                if (buffer) {
+                    last_hit = &shm;
+                    break;
+                }
+            }
+        }
+        if (!buffer) {
+            LOG(ERROR) << "Dummy buffer outside requested SHM range, client_id="
+                       << client_id << ", index=" << i
+                       << ", address=" << addresses[i] << ", size=" << sizes[i];
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        buffers.push_back(buffer);
+    }
+    return buffers;
+}
+
 std::vector<tl::expected<void, ErrorCode>>
 RealClient::batch_put_from_dummy_helper(
     const std::vector<std::string>& keys,
@@ -1084,44 +1140,13 @@ RealClient::batch_put_from_dummy_helper(
     ShmContext& context = *context_ptr;
     SharedMutexLocker lock(&context.mutex_, shared_lock);
 
-    std::vector<void*> buffers;
-    buffers.reserve(dummy_buffers.size());
-    const MappedShm* last_hit_shm = nullptr;
-
-    for (size_t i = 0; i < dummy_buffers.size(); ++i) {
-        uint64_t dummy_addr = dummy_buffers[i];
-        size_t size = sizes[i];
-        bool found = false;
-
-        if (last_hit_shm && dummy_addr >= last_hit_shm->dummy_base_addr_ &&
-            dummy_addr + size <=
-                last_hit_shm->dummy_base_addr_ + last_hit_shm->shm_size_) {
-            buffers.push_back(reinterpret_cast<void*>(
-                dummy_addr + last_hit_shm->shm_addr_offset_));
-            found = true;
-        } else {
-            for (const auto& shm : context.mapped_shms_) {
-                if (dummy_addr >= shm.dummy_base_addr_ &&
-                    dummy_addr + size <= shm.dummy_base_addr_ + shm.shm_size_) {
-                    buffers.push_back(reinterpret_cast<void*>(
-                        dummy_addr + shm.shm_addr_offset_));
-                    found = true;
-                    last_hit_shm = &shm;
-                    break;
-                }
-            }
-        }
-
-        if (!found) {
-            LOG(ERROR) << "Dummy buffer at " << dummy_addr << " (0x" << std::hex
-                       << dummy_addr << std::dec << ", size " << size << ") "
-                       << "not found in any mapped shared memory for client "
-                       << client_id;
-            return std::vector<tl::expected<void, ErrorCode>>(
-                keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-        }
+    auto buffers = translate_dummy_buffers(context.mapped_shms_, dummy_buffers,
+                                           sizes, client_id);
+    if (!buffers) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(buffers.error()));
     }
-    return batch_put_from_internal(keys, buffers, sizes, config);
+    return batch_put_from_internal(keys, *buffers, sizes, config);
 }
 
 std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
@@ -1270,44 +1295,13 @@ RealClient::batch_get_into_dummy_helper(
     ShmContext& context = *context_ptr;
     SharedMutexLocker lock(&context.mutex_, shared_lock);
 
-    std::vector<void*> buffers;
-    buffers.reserve(dummy_buffers.size());
-    const MappedShm* last_hit_shm = nullptr;
-
-    for (size_t i = 0; i < dummy_buffers.size(); ++i) {
-        uint64_t dummy_addr = dummy_buffers[i];
-        size_t size = sizes[i];
-        bool found = false;
-
-        if (last_hit_shm && dummy_addr >= last_hit_shm->dummy_base_addr_ &&
-            dummy_addr + size <=
-                last_hit_shm->dummy_base_addr_ + last_hit_shm->shm_size_) {
-            buffers.push_back(reinterpret_cast<void*>(
-                dummy_addr + last_hit_shm->shm_addr_offset_));
-            found = true;
-        } else {
-            for (const auto& shm : context.mapped_shms_) {
-                if (dummy_addr >= shm.dummy_base_addr_ &&
-                    dummy_addr + size <= shm.dummy_base_addr_ + shm.shm_size_) {
-                    buffers.push_back(reinterpret_cast<void*>(
-                        dummy_addr + shm.shm_addr_offset_));
-                    found = true;
-                    last_hit_shm = &shm;
-                    break;
-                }
-            }
-        }
-
-        if (!found) {
-            LOG(ERROR) << "Dummy buffer at " << dummy_addr << " (0x" << std::hex
-                       << dummy_addr << std::dec << ", size " << size << ") "
-                       << "not found in any mapped shared memory for client "
-                       << client_id;
-            return std::vector<tl::expected<int64_t, ErrorCode>>(
-                keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-        }
+    auto buffers = translate_dummy_buffers(context.mapped_shms_, dummy_buffers,
+                                           sizes, client_id);
+    if (!buffers) {
+        return std::vector<tl::expected<int64_t, ErrorCode>>(
+            keys.size(), tl::unexpected(buffers.error()));
     }
-    return batch_get_into_internal(keys, buffers, sizes, config);
+    return batch_get_into_internal(keys, *buffers, sizes, config);
 }
 
 std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
@@ -1469,7 +1463,6 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
     return results;
 }
 
-// TODO(v6 S1-07): Verify the typed shutdown error and per-client SHM count.
 tl::expected<DummyHeartbeatResponse, ErrorCode> RealClient::ping(
     const UUID& client_id) {
     auto service = GetService();

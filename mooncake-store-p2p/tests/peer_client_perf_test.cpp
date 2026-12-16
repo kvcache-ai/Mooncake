@@ -44,8 +44,6 @@ static bool parseJsonString(const std::string& json_str, Json::Value& value,
 }
 
 // Compare sync/async RPC overhead on failure paths; TE is uninitialized.
-// TODO(v6 S1-07): Verify native Put/Get including batches, matching bytes,
-// and error counts before using this fixture for throughput measurements.
 class PeerClientPerfTest : public ::testing::Test {
    protected:
     void SetUp() override {

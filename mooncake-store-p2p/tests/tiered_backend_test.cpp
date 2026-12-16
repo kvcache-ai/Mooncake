@@ -133,6 +133,7 @@ class TieredBackendTest : public ::testing::Test {
         std::filesystem::remove_all("/tmp/mooncake_test_storage");
         std::filesystem::remove_all("/tmp/mooncake_test_bucket");
         std::filesystem::remove_all("/tmp/mooncake_test_multitier");
+        std::filesystem::remove_all("/tmp/mooncake_test_metric_eviction");
     }
 
     // Helper: Create test buffer with specified size
@@ -1798,8 +1799,6 @@ TEST_F(TieredBackendTest, TierMetricCountsStorageSelfEviction) {
     EXPECT_EQ(tier_metric->key_count.value(label_array) +
                   tier_metric->evicted_keys.value(label_array),
               20);
-
-    fs::remove_all(storage_path);
 }
 
 namespace {

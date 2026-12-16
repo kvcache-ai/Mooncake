@@ -373,8 +373,11 @@ class RealClient : public PyClient {
         // Offset = real_base - dummy_base
         uintptr_t shm_addr_offset_ = 0;
         void* shm_buffer_ = nullptr;
-        size_t shm_size_ = 0;
+        size_t shm_size_ = 0;        // Actual mapping length for munmap.
+        size_t requested_size_ = 0;  // Accessible bytes from dummy_base_addr_.
         uintptr_t dummy_base_addr_ = 0;
+
+        void* translate(uint64_t address, size_t size) const;
     };
 
     struct ShmContext {
@@ -395,9 +398,14 @@ class RealClient : public PyClient {
     // Modified: map_shm_internal now takes fd instead of just name
     tl::expected<void, ErrorCode> map_shm_internal(int fd,
                                                    uint64_t shm_base_addr,
-                                                   size_t shm_size,
+                                                   size_t requested_size,
                                                    bool is_local_buffer,
                                                    const UUID& client_id);
+
+    static tl::expected<std::vector<void*>, ErrorCode> translate_dummy_buffers(
+        const std::vector<MappedShm>& mappings,
+        const std::vector<uint64_t>& addresses,
+        const std::vector<size_t>& sizes, const UUID& client_id);
 
     tl::expected<void, ErrorCode> initAll_internal(
         const std::string& protocol, const std::string& device_name,
@@ -497,6 +505,8 @@ class RealClient : public PyClient {
    private:
     std::string protocol_;
 
+    // Serialize competing registrations without blocking readers during mmap.
+    Mutex shm_registration_mutex_;
     mutable SharedMutex dummy_client_mutex_;
     std::unordered_map<UUID, std::shared_ptr<ShmContext>, boost::hash<UUID>>
         shm_contexts_ GUARDED_BY(dummy_client_mutex_);

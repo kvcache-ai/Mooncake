@@ -1,8 +1,10 @@
 #include "client_buffer.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <limits>
 #include <vector>
 #include <sys/mman.h>  // For shm_open, mmap, munmap
 #include <sys/stat.h>  // For S_IRUSR, S_IWUSR
@@ -21,11 +23,16 @@ std::shared_ptr<ClientBufferAllocator> ClientBufferAllocator::create(
 }
 
 // The caller retains ownership of the external buffer.
-// TODO(v6 S2-02): Verify the caller validates the SHM extent and rolls back
-// the mapping on factory failure.
 tl::expected<std::shared_ptr<ClientBufferAllocator>, ErrorCode>
 ClientBufferAllocator::create(void* addr, size_t size,
                               const std::string& protocol) {
+    const auto base = reinterpret_cast<uintptr_t>(addr);
+    if (!addr || size == 0 ||
+        size > std::numeric_limits<uintptr_t>::max() - base) {
+        LOG(ERROR) << "Invalid external buffer, addr=" << addr
+                   << ", size=" << size;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     try {
         return std::shared_ptr<ClientBufferAllocator>(
             new ClientBufferAllocator(addr, size, protocol));
@@ -81,7 +88,8 @@ ClientBufferAllocator::~ClientBufferAllocator() {
 }
 
 std::optional<BufferHandle> ClientBufferAllocator::allocate(size_t size) {
-    if (allocator_ == nullptr) {
+    // Reject oversized requests before the offset allocator rounds them up.
+    if (allocator_ == nullptr || size > buffer_size_) {
         return std::nullopt;
     }
     auto handle = allocator_->allocate(size);

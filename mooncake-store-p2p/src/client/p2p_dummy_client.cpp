@@ -137,8 +137,6 @@ ErrorCode DummyClient::connect(const std::string& server_address) {
     auto pool = client_accessor_.GetClientPool();
     // The client pool does not have native connection check method, so we need
     // to use custom ServiceReady API.
-    // TODO(v6 S1-07): Verify typed readiness failures and rejection of an
-    // incompatible deployment mode.
     auto result =
         invoke_rpc<&RealClient::service_ready_internal, DeploymentMode>();
     if (!result.has_value()) {
@@ -170,7 +168,7 @@ int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
     req.client_id_first = client_id_.first;
     req.client_id_second = client_id_.second;
     req.dummy_base_addr = reinterpret_cast<uintptr_t>(shm->base_addr);
-    req.shm_size = shm->size;
+    req.shm_size = shm->requested_size;
     req.is_local_buffer = is_local;
 
     int status = -1;
@@ -249,7 +247,6 @@ int DummyClient::setup(DummyClientConfig& config) {
     return 0;
 }
 
-// TODO(v6 S1-07): Verify that shutdown joins the heartbeat before unmapping.
 int DummyClient::tearDownAll() {
     // Stop and join the heartbeat before unmapping so it cannot re-register
     // SHM.
@@ -453,14 +450,14 @@ std::tuple<uint64_t, size_t> DummyClient::get_buffer_info(
     return result.value();
 }
 
-// TODO(v6 S3-22): Evaluate owning buffer handles for Dummy batch reads.
+// TODO(v6 S3-20): Evaluate owning buffer handles for Dummy batch reads.
 std::vector<std::shared_ptr<BufferHandle>> DummyClient::batch_get_buffer(
     const std::vector<std::string>& keys,
     const std::optional<ReadConfig>& config) {
     return std::vector<std::shared_ptr<BufferHandle>>();
 }
 
-// TODO(v6 S3-17): Evaluate whole-object reads into a Dummy SHM buffer.
+// TODO(v6 S2-14): Evaluate whole-object reads into a Dummy SHM buffer.
 int64_t DummyClient::get_into(const std::string& key, void* buffer, size_t size,
                               const std::optional<ReadConfig>& config) {
     return -1;
@@ -496,7 +493,7 @@ std::vector<int> DummyClient::batch_put_from(
     return results;
 }
 
-// TODO(v6 S3-18): Evaluate single-key writes from a Dummy SHM buffer.
+// TODO(v6 S2-15): Evaluate single-key writes from a Dummy SHM buffer.
 int DummyClient::put_from(const std::string& key, void* buffer, size_t size,
                           const std::optional<WriteConfig>& config) {
     return -1;
@@ -526,7 +523,7 @@ std::vector<int64_t> DummyClient::batch_get_into(
     return results;
 }
 
-// TODO(v6 S3-19): Evaluate Dummy writes from separate data and metadata
+// TODO(v6 S3-17): Evaluate Dummy writes from separate data and metadata
 // buffers.
 int DummyClient::put_from_with_metadata(
     const std::string& key, void* buffer, void* metadata_buffer, size_t size,
@@ -534,7 +531,7 @@ int DummyClient::put_from_with_metadata(
     return -1;
 }
 
-// TODO(v6 S3-20): Evaluate Dummy batch writes from multiple SHM buffers.
+// TODO(v6 S3-18): Evaluate Dummy batch writes from multiple SHM buffers.
 std::vector<int> DummyClient::batch_put_from_multi_buffers(
     const std::vector<std::string>& keys,
     const std::vector<std::vector<void*>>& all_buffer_ptrs,
@@ -544,7 +541,7 @@ std::vector<int> DummyClient::batch_put_from_multi_buffers(
     return vec;
 }
 
-// TODO(v6 S3-21): Evaluate Dummy batch reads into multiple SHM buffers.
+// TODO(v6 S3-19): Evaluate Dummy batch reads into multiple SHM buffers.
 std::vector<int> DummyClient::batch_get_into_multi_buffers(
     const std::vector<std::string>& keys,
     const std::vector<std::vector<void*>>& all_buffer_ptrs,
@@ -583,8 +580,6 @@ std::vector<ObjectDescriptor> DummyClient::get_replica_desc(
     return replica_list;
 }
 
-// TODO(v6 S1-07): Verify that SHM re-registration uses the registered snapshot
-// and preserves the local-buffer flag after Real restarts.
 bool DummyClient::reregister_all_shms() {
     bool all_registered = true;
     for (const auto& shm_ptr : shm_helper_->get_registered_snapshot()) {
@@ -598,8 +593,6 @@ bool DummyClient::reregister_all_shms() {
     return all_registered;
 }
 
-// TODO(v6 S1-07): Verify heartbeat errors and recovery when Real reports
-// fewer SHM mappings than Dummy expects.
 void DummyClient::ping_thread_main() {
     const int max_ping_fail_count = 3;
     const int success_ping_interval_ms = 1000;
