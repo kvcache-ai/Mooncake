@@ -78,6 +78,8 @@ constexpr int64_t kGroupPollCacheNs = 200000;
 // window skip the group map and its lock entirely. The timestamps come from
 // the monotonic clock, never CLOCK_REALTIME: a wall-clock jump would either
 // freeze the cache window or make it expire instantly.
+thread_local const AscendDirectTransport* t_last_polled_transport = nullptr;
+thread_local size_t t_last_polled_engine = 0;
 thread_local void* t_last_polled_handle = nullptr;
 thread_local int64_t t_last_polled_ns = 0;
 
@@ -680,7 +682,8 @@ Status AscendDirectTransport::freeSubBatch(SubBatchRef& batch) {
     // recycling the sub-batch slab.
     if (hixl_batch->active_groups.load(std::memory_order_acquire) > 0) {
         std::lock_guard<std::mutex> lock(req_mutex_);
-        for (auto& [handle, group] : groups_) {
+        for (auto& [key, group] : groups_) {
+            (void)key;
             if (group.owner_batch == hixl_batch) {
                 group.tasks.clear();
                 group.owner_batch = nullptr;
@@ -1287,6 +1290,8 @@ void AscendDirectTransport::issueGroup(HixlSubBatch* batch,
                     task->start_time_ns = task->accepted_time_ns > 0
                                               ? task->accepted_time_ns
                                               : now;
+                    task->local_copy = false;
+                    task->local_engine_idx = local_engine_idx;
                 }
                 group.tasks = std::move(published);
                 const std::pair<size_t, std::string> route_key{local_engine_idx,
@@ -1306,8 +1311,10 @@ void AscendDirectTransport::issueGroup(HixlSubBatch* batch,
                 try {
                     route.push_back(req);
                     pushed_route = true;
+                    const GroupKey group_key{req, local_engine_idx,
+                                             /*local_copy=*/false};
                     std::tie(inserted_it, inserted) =
-                        groups_.emplace(req, std::move(group));
+                        groups_.emplace(group_key, std::move(group));
                     if (!inserted) {
                         undo_route();
                     }
@@ -1361,7 +1368,8 @@ void AscendDirectTransport::issueGroup(HixlSubBatch* batch,
     }
 }
 
-void AscendDirectTransport::markGroupHandles(const std::vector<void*>& handles,
+void AscendDirectTransport::markGroupHandles(size_t engine_idx,
+                                             const std::vector<void*>& handles,
                                              TransferStatusEnum status) {
     int inflight_dec = 0;
     std::vector<std::pair<size_t, void*>> local_releases;
@@ -1370,7 +1378,9 @@ void AscendDirectTransport::markGroupHandles(const std::vector<void*>& handles,
         for (void* handle : handles) {
             void* rel_handle = nullptr;
             size_t rel_engine = 0;
-            if (finalizeGroupLocked(handle, status, &rel_handle, &rel_engine)) {
+            const GroupKey group_key{handle, engine_idx, /*local_copy=*/true};
+            if (finalizeGroupLocked(group_key, status, &rel_handle,
+                                    &rel_engine)) {
                 inflight_dec++;
             }
             if (rel_handle != nullptr) {
@@ -1378,9 +1388,10 @@ void AscendDirectTransport::markGroupHandles(const std::vector<void*>& handles,
             }
         }
     }
-    for (const auto& [engine_idx, rel_handle] : local_releases) {
-        if (engine_idx < local_copies_.size() && local_copies_[engine_idx]) {
-            local_copies_[engine_idx]->release(rel_handle);
+    for (const auto& [rel_engine_idx, rel_handle] : local_releases) {
+        if (rel_engine_idx < local_copies_.size() &&
+            local_copies_[rel_engine_idx]) {
+            local_copies_[rel_engine_idx]->release(rel_handle);
         }
     }
     releaseInflight(inflight_dec);
@@ -1392,7 +1403,7 @@ void AscendDirectTransport::failLocalCopyStream(size_t engine_idx,
         return;
     }
     auto handles = local_copies_[engine_idx]->failAndRecreate();
-    markGroupHandles(handles, status);
+    markGroupHandles(engine_idx, handles, status);
 }
 
 void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
@@ -1581,7 +1592,8 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
     auto status = local_copies_[local_engine_idx]->submit(
         write, op_descs, req, failed_handles, uniform_kind);
     if (!failed_handles.empty()) {
-        markGroupHandles(failed_handles, TransferStatusEnum::FAILED);
+        markGroupHandles(local_engine_idx, failed_handles,
+                         TransferStatusEnum::FAILED);
     }
     if (!status.ok() || req == nullptr) {
         releaseInflight();
@@ -1623,8 +1635,10 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
             } else {
                 try {
                     bool inserted = false;
+                    const GroupKey group_key{req, local_engine_idx,
+                                             /*local_copy=*/true};
                     std::tie(inserted_it, inserted) =
-                        groups_.emplace(req, std::move(group));
+                        groups_.emplace(group_key, std::move(group));
                     if (!inserted) {
                         publish_failed = true;
                     }
@@ -1677,7 +1691,7 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
         // LocalCopyEngine mutex before req_mutex_, so the opposite order could
         // deadlock.
         auto handles = local_copies_[local_engine_idx]->failAndRecreate();
-        markGroupHandles(handles, TransferStatusEnum::FAILED);
+        markGroupHandles(local_engine_idx, handles, TransferStatusEnum::FAILED);
         local_copies_[local_engine_idx]->release(req);
         // On the normal failure path no GroupState holds this submission's
         // reservation; in the defensive branch markGroupHandles() returned it
@@ -1719,7 +1733,9 @@ void AscendDirectTransport::failEntireRoute(size_t engine_idx,
                 handles = it->second;
             }
             for (void* handle : handles) {
-                if (finalizeGroupLocked(handle, status)) {
+                const GroupKey group_key{handle, engine_idx,
+                                         /*local_copy=*/false};
+                if (finalizeGroupLocked(group_key, status)) {
                     inflight_dec++;
                 }
             }
@@ -1740,7 +1756,9 @@ void AscendDirectTransport::failEntireRoute(size_t engine_idx,
         auto it = route_groups_.find({engine_idx, remote});
         if (it != route_groups_.end()) {
             for (void* handle : it->second) {
-                auto git = groups_.find(handle);
+                const GroupKey group_key{handle, engine_idx,
+                                         /*local_copy=*/false};
+                auto git = groups_.find(group_key);
                 if (git != groups_.end() && !git->second.disconnecting) {
                     git->second.disconnecting = true;
                     to_finalize.push_back(handle);
@@ -1761,7 +1779,8 @@ void AscendDirectTransport::failEntireRoute(size_t engine_idx,
         // disconnectOnTimeout() ran; any group newly submitted on a fresh
         // post-disconnect session was not aborted by that disconnect.
         for (void* handle : to_finalize) {
-            if (finalizeGroupLocked(handle, status,
+            const GroupKey group_key{handle, engine_idx, /*local_copy=*/false};
+            if (finalizeGroupLocked(group_key, status,
                                     /*local_release_handle=*/nullptr,
                                     /*local_release_engine=*/nullptr,
                                     /*allow_disconnecting=*/true)) {
@@ -1773,10 +1792,10 @@ void AscendDirectTransport::failEntireRoute(size_t engine_idx,
 }
 
 bool AscendDirectTransport::finalizeGroupLocked(
-    void* handle, TransferStatusEnum terminal_status,
+    const GroupKey& key, TransferStatusEnum terminal_status,
     void** local_release_handle, size_t* local_release_engine,
     bool allow_disconnecting) {
-    auto git = groups_.find(handle);
+    auto git = groups_.find(key);
     if (git == groups_.end()) {
         return false;
     }
@@ -1817,18 +1836,21 @@ bool AscendDirectTransport::finalizeGroupLocked(
                                                    std::memory_order_acq_rel);
         group.owner_batch = nullptr;
     }
-    auto route_it = route_groups_.find({group.engine_idx, group.remote});
-    if (route_it != route_groups_.end()) {
-        auto& handles = route_it->second;
-        handles.erase(std::remove(handles.begin(), handles.end(), handle),
-                      handles.end());
-        if (handles.empty()) {
-            route_groups_.erase(route_it);
+    if (!group.local_copy) {
+        auto route_it = route_groups_.find({group.engine_idx, group.remote});
+        if (route_it != route_groups_.end()) {
+            auto& handles = route_it->second;
+            handles.erase(
+                std::remove(handles.begin(), handles.end(), key.handle),
+                handles.end());
+            if (handles.empty()) {
+                route_groups_.erase(route_it);
+            }
         }
     }
     if (local_release_handle != nullptr && local_release_engine != nullptr &&
         group.local_copy) {
-        *local_release_handle = handle;
+        *local_release_handle = key.handle;
         *local_release_engine = group.engine_idx;
     }
     groups_.erase(git);
@@ -1894,6 +1916,8 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         return Status::OK();
     }
 
+    const GroupKey group_key{handle, task.local_engine_idx, task.local_copy};
+
     if (task.start_time_ns > 0 &&
         (now - task.start_time_ns) > transfer_timeout_ns_) {
         if (task.local_copy) {
@@ -1912,7 +1936,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
                             TransferStatusEnum::TIMEOUT, /*disconnect=*/true);
             if (LoadTaskStatus(task) == TransferStatusEnum::PENDING) {
                 std::lock_guard<std::mutex> lock(req_mutex_);
-                auto git = groups_.find(handle);
+                auto git = groups_.find(group_key);
                 if (git == groups_.end() &&
                     LoadTaskStatus(task) == TransferStatusEnum::PENDING) {
                     StoreTaskStatus(task, TransferStatusEnum::TIMEOUT);
@@ -1926,8 +1950,10 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
     // The thread-local poll cache skips the lock and HIXL query while the
     // group is still pending; completed/failed sibling tasks return lock-free
     // via LoadTaskStatus() at the top of getTransferStatus().
-    if (!task.local_copy && handle == t_last_polled_handle &&
-        t_last_polled_ns != 0 && now - t_last_polled_ns < kGroupPollCacheNs) {
+    if (!task.local_copy && this == t_last_polled_transport &&
+        task.local_engine_idx == t_last_polled_engine &&
+        handle == t_last_polled_handle && t_last_polled_ns != 0 &&
+        now - t_last_polled_ns < kGroupPollCacheNs) {
         status = TransferStatus{LoadTaskStatus(task), LoadTaskBytes(task)};
         return Status::OK();
     }
@@ -1937,7 +1963,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         // short window: HIXL serializes status queries per peer, and a group
         // can hold thousands of tasks that all read the same completion.
         std::lock_guard<std::mutex> lock(req_mutex_);
-        auto git = groups_.find(handle);
+        auto git = groups_.find(group_key);
         if (git == groups_.end()) {
             // Another poller already finalized and retired this group; do not
             // query HIXL on a retired TransferReq handle.
@@ -1948,6 +1974,8 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
             status = TransferStatus{TransferStatusEnum::PENDING, 0};
             return Status::OK();
         }
+        t_last_polled_transport = this;
+        t_last_polled_engine = task.local_engine_idx;
         t_last_polled_handle = handle;
         t_last_polled_ns = now;
         if (git->second.last_poll_ns != 0 &&
@@ -1976,12 +2004,12 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
                 size_t local_engine = 0;
                 {
                     std::lock_guard<std::mutex> lock(req_mutex_);
-                    auto git = groups_.find(handle);
+                    auto git = groups_.find(group_key);
                     if (LoadTaskStatus(task) == TransferStatusEnum::PENDING &&
                         git != groups_.end() &&
                         git->second.owner_batch == hixl_batch) {
                         release = finalizeGroupLocked(
-                            handle, mapped, &local_handle, &local_engine);
+                            group_key, mapped, &local_handle, &local_engine);
                     }
                 }
                 if (local_handle != nullptr &&
@@ -2021,7 +2049,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         bool still_live = false;
         {
             std::lock_guard<std::mutex> lock(req_mutex_);
-            auto git = groups_.find(handle);
+            auto git = groups_.find(group_key);
             still_live = LoadTaskStatus(task) == TransferStatusEnum::PENDING &&
                          git != groups_.end() &&
                          git->second.owner_batch == hixl_batch &&
@@ -2036,7 +2064,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         bool still_live = false;
         {
             std::lock_guard<std::mutex> lock(req_mutex_);
-            auto git = groups_.find(handle);
+            auto git = groups_.find(group_key);
             still_live = LoadTaskStatus(task) == TransferStatusEnum::PENDING &&
                          git != groups_.end() &&
                          git->second.owner_batch == hixl_batch &&
@@ -2051,11 +2079,11 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         bool release = false;
         {
             std::lock_guard<std::mutex> lock(req_mutex_);
-            auto git = groups_.find(handle);
+            auto git = groups_.find(group_key);
             if (LoadTaskStatus(task) == TransferStatusEnum::PENDING &&
                 git != groups_.end() && git->second.owner_batch == hixl_batch) {
-                release =
-                    finalizeGroupLocked(handle, TransferStatusEnum::COMPLETED);
+                release = finalizeGroupLocked(group_key,
+                                              TransferStatusEnum::COMPLETED);
             }
         }
         if (release) {

@@ -121,6 +121,7 @@ std::vector<SelectionPolicy> TransportSelector::getDefaultPolicies() {
 
 void TransportSelector::loadPolicies() {
     policies_.clear();
+    has_size_constraint_ = false;
 
     // Try to load from configuration - read from "policy" subtree
     auto policies_array = config_->getArray<json>("policy");
@@ -296,6 +297,9 @@ void TransportSelector::loadPolicies() {
         LOG(INFO) << "Loaded transport policy: " << policy.name
                   << " (segment_type=" << segment_type_str
                   << ", transports_count=" << policy.transports.size() << ")";
+        if (policy.min_size.has_value() || policy.max_size.has_value()) {
+            has_size_constraint_ = true;
+        }
         policies_.push_back(std::move(policy));
     }
 }
