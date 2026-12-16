@@ -219,7 +219,8 @@ PGResult<GroupView> AgentHost::waitUntilGroupReady(
 
     PG_TRY(executor_.post([this, group_id, promise]() {
         auto view = agent_.getGroupView(group_id);
-        if (view.status == GroupStatus::Ready) {
+        if (view.status == GroupStatus::Ready ||
+            view.status == GroupStatus::BootstrapRejected) {
             promise->set_value(view);
         } else {
             group_ready_promises_[group_id].push_back(promise);
@@ -241,7 +242,12 @@ PGResult<GroupView> AgentHost::waitUntilGroupReady(
             PGErrorCode::Timeout,
             "waitUntilGroupReady timed out for group " + group_id);
     }
-    return future.get();
+    auto view = future.get();
+    if (view.status == GroupStatus::BootstrapRejected) {
+        return makePGError(PGErrorCode::InvalidArgument,
+                           "group " + group_id + ": " + view.bootstrap_error);
+    }
+    return view;
 }
 
 PGResult<void> AgentHost::waitUntilRankActive(
@@ -813,7 +819,7 @@ void AgentHost::runEffects(const AgentApplyResult& effects) {
                             e.activatable);
                     });
                 },
-                [this](const NotifyGroupReady& e) {
+                [this](const NotifyGroupBootstrapFinished& e) {
                     auto it = group_ready_promises_.find(e.group_id);
                     if (it == group_ready_promises_.end()) return;
                     auto view = agent_.getGroupView(e.group_id);

@@ -17,6 +17,7 @@ const std::unordered_map<std::string_view, DeviceCollectiveAlgorithm>
         {"oneshot", DeviceCollectiveAlgorithm::OneShot},
         {"tree", DeviceCollectiveAlgorithm::Tree},
         {"twoshot", DeviceCollectiveAlgorithm::TwoShot},
+        {"recursive_doubling", DeviceCollectiveAlgorithm::RecursiveDoubling},
     };
 
 std::string_view algorithmName(DeviceCollectiveAlgorithm algorithm) {
@@ -33,6 +34,8 @@ bool algorithmSupportsOperation(DeviceCollectiveAlgorithm algorithm,
         case DeviceCollectiveAlgorithm::OneShot:
             return operation == OpType::AllReduce ||
                    operation == OpType::AllGather;
+        case DeviceCollectiveAlgorithm::RecursiveDoubling:
+            return operation == OpType::AllGather;
         case DeviceCollectiveAlgorithm::Tree:
         case DeviceCollectiveAlgorithm::TwoShot:
             return operation == OpType::AllReduce;
@@ -206,7 +209,7 @@ std::optional<GpuCollectiveBackend> selectGpuCollectiveBackend(
 PGResult<void> validateAlgorithmChoices(
     const GroupView& view,
     std::span<const DeviceCollectiveAlgorithmChoice> choices,
-    const DeviceTransferRouteTable* installed_routes) {
+    const DeviceTransferRouteTable* installed_routes, bool initial_selection) {
     std::vector<size_t> active;
     for (size_t rank = 0; rank < view.members.size(); ++rank) {
         const auto& member = view.members[rank];
@@ -241,6 +244,52 @@ PGResult<void> validateAlgorithmChoices(
                                    "algorithm '" + name +
                                        "' is not supported by every active "
                                        "rank");
+            }
+        }
+        if (choice.algorithm == DeviceCollectiveAlgorithm::RecursiveDoubling) {
+            if (initial_selection &&
+                (active.size() != view.rank_order.size() ||
+                 (active.size() & (active.size() - 1)) != 0)) {
+                return makePGError(
+                    PGErrorCode::InvalidArgument,
+                    "recursive doubling requires a full power-of-two group");
+            }
+            if (installed_routes == nullptr) continue;
+
+            std::vector<size_t> ordered_active;
+            ordered_active.reserve(active.size());
+            bool dense = true;
+            for (size_t index = 0; index < view.rank_order.size(); ++index) {
+                const auto rank = static_cast<size_t>(view.rank_order[index]);
+                if (!view.members[rank].isActive()) continue;
+                dense &= index == ordered_active.size();
+                ordered_active.push_back(rank);
+            }
+            const size_t count = ordered_active.size();
+            const auto reachable = [&](size_t source, size_t destination) {
+                return source < installed_routes->size() &&
+                       destination < (*installed_routes)[source].size() &&
+                       (*installed_routes)[source][destination].reachable;
+            };
+            const bool use_ring = !dense || (count & (count - 1)) != 0;
+            for (size_t index = 0; index < count; ++index) {
+                const auto rank = ordered_active[index];
+                if (use_ring) {
+                    if (count > 1 &&
+                        !reachable(rank, ordered_active[(index + 1) % count])) {
+                        return makePGError(PGErrorCode::NotSupported,
+                                           "recursive doubling Ring fallback "
+                                           "requires reachable neighbors");
+                    }
+                    continue;
+                }
+                for (size_t span = 1; span < count; span <<= 1) {
+                    if (!reachable(rank, ordered_active[index ^ span])) {
+                        return makePGError(
+                            PGErrorCode::NotSupported,
+                            "recursive doubling requires reachable XOR peers");
+                    }
+                }
             }
         }
         if (requiresDirectAtomics(choice.algorithm) && active.size() > 1 &&
@@ -377,7 +426,7 @@ PGResult<std::optional<GpuCollectiveSelection>> selectGpuCollective(
 
     auto choices = selectDeviceCollectiveAlgorithms(view, installed_routes,
                                                     algorithm_choices_override);
-    PG_TRY(validateAlgorithmChoices(view, choices, &installed_routes));
+    PG_TRY(validateAlgorithmChoices(view, choices, &installed_routes, true));
     selection.algorithm_choices = std::move(choices);
     return std::optional{std::move(selection)};
 }
@@ -395,7 +444,7 @@ PGResult<void> validateCollectiveSelection(
         }
     }
     return validateAlgorithmChoices(view, view.collective_algorithm_choices,
-                                    installed_routes);
+                                    installed_routes, false);
 }
 
 }  // namespace mooncake

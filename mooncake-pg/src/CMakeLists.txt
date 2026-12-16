@@ -16,6 +16,7 @@ if(USE_CUDA)
       "${_pg_device_source}"
       "${CMAKE_CURRENT_SOURCE_DIR}/device_comm/device_collective/algorithms/ring/ring_all_reduce.cu"
       "${CMAKE_CURRENT_SOURCE_DIR}/device_comm/device_collective/algorithms/ring/ring_all_gather.cu"
+      "${CMAKE_CURRENT_SOURCE_DIR}/device_comm/device_collective/algorithms/recursive_doubling/recursive_doubling_all_gather.cu"
       "${CMAKE_CURRENT_SOURCE_DIR}/device_comm/device_collective/algorithms/one_shot/one_shot_all_reduce.cu"
       "${CMAKE_CURRENT_SOURCE_DIR}/device_comm/device_collective/algorithms/one_shot/one_shot_all_gather.cu"
       "${CMAKE_CURRENT_SOURCE_DIR}/device_comm/device_collective/algorithms/tree/tree_all_reduce.cu"
@@ -180,6 +181,7 @@ if(USE_CUDA)
       device_comm/device_collective/protocols/simple/simple_protocol.cpp
       device_comm/device_collective/protocols/ll/ll_protocol.cpp
       device_comm/device_collective/algorithms/ring/ring_algorithm.cpp
+      device_comm/device_collective/algorithms/recursive_doubling/recursive_doubling_algorithm.cpp
       device_comm/device_collective/algorithms/one_shot/one_shot_algorithm.cpp
       device_comm/device_collective/algorithms/tree/tree_topology.cpp
       device_comm/device_collective/algorithms/tree/tree_algorithm.cpp
