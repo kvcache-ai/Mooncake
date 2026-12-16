@@ -78,26 +78,44 @@ size_t Depth(Backend backend) {
     return 1;
 }
 
-void Transform(std::span<CodecBlock> blocks, bool compress, Backend backend) {
+tl::expected<void, ErrorCode> Transform(std::span<CodecBlock> blocks,
+                                        bool compress, Backend backend) {
     if (backend == Backend::Qat) {
         if (std::all_of(blocks.begin(), blocks.end(),
                         [](const auto& block) { return block.raw; }))
-            return;
+            return {};
 #ifdef MOONCAKE_STORE_QAT
-        return QatTransform(blocks, compress);
+        QatTransform(blocks, compress);
+        return {};
 #else
-        throw std::runtime_error("Mooncake built without QAT");
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
 #endif
     }
     for (auto& block : blocks)
         if (!block.raw)
             block.output = ZlibTransform(block.input, block.capacity, compress);
+    return {};
 }
 }  // namespace
 
-std::string Encode(std::string_view input, Backend backend) {
+template <typename Operation>
+Result RunCodec(Operation operation) {
+    try {
+        return operation();
+    } catch (const std::invalid_argument&) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    } catch (const std::length_error&) {
+        return tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
+    } catch (const std::bad_alloc&) {
+        return tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    } catch (const std::runtime_error&) {
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+}
+
+static Result EncodeImpl(std::string_view input, Backend backend) {
     if (input.size() > UINT32_MAX)
-        throw std::length_error("KV object too large");
+        return tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
     const size_t chunks = (input.size() + kChunk - 1) / kChunk;
     std::string table, payload;
     std::array<CodecBlock, kMaxQatDepth> storage;
@@ -109,7 +127,8 @@ std::string Encode(std::string_view input, Backend backend) {
             blocks[index].input = chunk;
             blocks[index].capacity = compressBound(chunk.size());
         }
-        Transform(blocks, true, backend);
+        auto status = Transform(blocks, true, backend);
+        if (!status) return tl::unexpected(status.error());
         for (const auto& block : blocks) {
             auto chunk = block.input;
             const auto& encoded = block.output;
@@ -132,24 +151,25 @@ std::string Encode(std::string_view input, Backend backend) {
     return out;
 }
 
-std::string Decode(std::string_view frame, Backend backend, size_t max_output) {
+static Result DecodeImpl(std::string_view frame, Backend backend,
+                         size_t max_output) {
     if (frame.size() < kHeader || !frame.starts_with(kMagic))
-        throw std::invalid_argument("unknown KV format");
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
     frame.remove_prefix(kMagic.size());
     const auto flags = static_cast<uint8_t>(frame[2]);
     if (static_cast<uint8_t>(frame[0]) != kVersion ||
         static_cast<uint8_t>(frame[1]) != kCodecRawDeflate || flags != 0 ||
         frame[3])
-        throw std::invalid_argument("unsupported KV codec");
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
     frame.remove_prefix(4);
     const size_t size = Read32(frame);
     const auto checksum = Read32(frame);
-    if (size > max_output) throw std::length_error("KV output exceeds limit");
+    if (size > max_output) return tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
 
     // Validate the whole chunk table before inflating anything.
     const size_t chunks = (size + kChunk - 1) / kChunk;
     if (frame.size() / kChunkEntry < chunks)
-        throw std::invalid_argument("truncated KV chunk table");
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
     std::vector<std::pair<bool, size_t>> table(chunks);
     size_t payload = 0;
     for (size_t index = 0; index < chunks; ++index) {
@@ -160,12 +180,12 @@ std::string Decode(std::string_view frame, Backend backend, size_t max_output) {
         if ((kind == kChunkRaw && stored != logical) ||
             (kind == kChunkDeflate && (stored == 0 || stored >= logical)) ||
             kind > kChunkDeflate)
-            throw std::invalid_argument("invalid KV chunk entry");
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
         table[index] = {kind == kChunkDeflate, stored};
         payload += stored;
     }
     if (payload != frame.size())
-        throw std::invalid_argument("KV payload length mismatch");
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
 
     std::string out;
     out.reserve(size);
@@ -182,7 +202,8 @@ std::string Decode(std::string_view frame, Backend backend, size_t max_output) {
             block.raw = !deflated;
             frame.remove_prefix(stored);
         }
-        Transform(blocks, false, backend);
+        auto status = Transform(blocks, false, backend);
+        if (!status) return tl::unexpected(status.error());
         for (const auto& block : blocks) {
             out.append(block.raw ? block.input
                                  : std::string_view(block.output));
@@ -202,8 +223,15 @@ std::string Decode(std::string_view frame, Backend backend, size_t max_output) {
         actual_checksum =
             crc32_z(0, reinterpret_cast<const Bytef*>(out.data()), size);
     if (actual_checksum != checksum)
-        throw std::invalid_argument("KV original-byte checksum mismatch");
+        return tl::unexpected(ErrorCode::CHECKSUM_MISMATCH);
     return out;
 }
 
+Result Encode(std::string_view input, Backend backend) {
+    return RunCodec([&] { return EncodeImpl(input, backend); });
+}
+
+Result Decode(std::string_view frame, Backend backend, size_t max_output) {
+    return RunCodec([&] { return DecodeImpl(frame, backend, max_output); });
+}
 }  // namespace mooncake::compression

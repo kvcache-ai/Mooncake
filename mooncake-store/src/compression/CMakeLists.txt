@@ -13,7 +13,10 @@ set_target_properties(mooncake_compression PROPERTIES POSITION_INDEPENDENT_CODE
                                                       ON)
 target_include_directories(mooncake_compression
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
-target_link_libraries(mooncake_compression PRIVATE ZLIB::ZLIB)
+target_link_libraries(
+  mooncake_compression
+  PUBLIC yalantinglibs::yalantinglibs cachelib_memory_allocator
+  PRIVATE ZLIB::ZLIB)
 if(BUILD_UNIT_TESTS)
   add_executable(store_kv_codec_test
                  ../../tests/compression/block_codec_test.cpp)

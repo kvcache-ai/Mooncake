@@ -59,6 +59,25 @@ std::string compressed_storage_key(const std::string &key) {
     return "__mc_codec__/deflate-raw-v1/" + key;
 }
 
+std::string compression_result(compression::Result result) {
+    if (result) return std::move(*result);
+    switch (result.error()) {
+        case ErrorCode::CHECKSUM_MISMATCH:
+            throw std::invalid_argument("compressed object checksum mismatch");
+        case ErrorCode::BUFFER_OVERFLOW:
+            throw std::length_error("compressed object exceeds limit");
+        case ErrorCode::INVALID_PARAMS:
+            throw std::invalid_argument(
+                "invalid compressed record or codec parameters");
+        case ErrorCode::NOT_SUPPORTED:
+            throw std::runtime_error("Mooncake built without QAT");
+        case ErrorCode::NO_AVAILABLE_HANDLE:
+            throw std::bad_alloc();
+        default:
+            throw std::runtime_error("compression backend failed");
+    }
+}
+
 py::object decode_compressed(const std::shared_ptr<BufferHandle> &handle,
                              compression::Backend backend, size_t max_output) {
     if (!handle) return py::none();
@@ -70,9 +89,9 @@ py::object decode_compressed(const std::shared_ptr<BufferHandle> &handle,
                 .FindDeviceForPointer(handle->ptr()))
             throw std::invalid_argument(
                 "get_compressed requires a host buffer");
-        decoded = compression::Decode(
+        decoded = compression_result(compression::Decode(
             {static_cast<const char *>(handle->ptr()), handle->size()}, backend,
-            max_output);
+            max_output));
     }
     return py::bytes(decoded.data(), decoded.size());
 }
@@ -436,7 +455,7 @@ std::string encode_compressed(py::handle value, compression::Backend backend) {
         input = snapshot;
     }
     py::gil_scoped_release release;
-    return compression::Encode(input, backend);
+    return compression_result(compression::Encode(input, backend));
 }
 #endif
 

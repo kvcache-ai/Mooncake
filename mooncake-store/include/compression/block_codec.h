@@ -3,12 +3,15 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <ylt/util/tl/expected.hpp>
+#include "types.h"
 
 namespace mooncake::compression {
 
 enum class Backend { Cpu, Qat };
 
-std::string Encode(std::string_view input, Backend backend);
-std::string Decode(std::string_view frame, Backend backend, size_t max_output);
+using Result = tl::expected<std::string, ErrorCode>;
+Result Encode(std::string_view input, Backend backend);
+Result Decode(std::string_view frame, Backend backend, size_t max_output);
 
 }  // namespace mooncake::compression

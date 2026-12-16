@@ -7,9 +7,9 @@
 #include <random>
 #include <stdexcept>
 
+using mooncake::ErrorCode;
 using mooncake::compression::Backend;
 using mooncake::compression::Decode;
-using mooncake::compression::Encode;
 
 namespace {
 void Require(bool condition, const char* what) {
@@ -18,12 +18,7 @@ void Require(bool condition, const char* what) {
 
 void RequireInvalid(std::string_view frame, size_t limit, Backend backend,
                     const char* what) {
-    try {
-        Decode(frame, backend, limit);
-    } catch (const std::exception&) {
-        return;
-    }
-    throw std::runtime_error(what);
+    Require(!Decode(frame, backend, limit), what);
 }
 
 std::string RawDeflate(std::string_view input) {
@@ -78,7 +73,7 @@ int main(int argc, char** argv) {
             value.push_back(static_cast<char>(random()));
         value.append("partial block");
 
-        const auto frame = Encode(value, backend);
+        const auto frame = Encode(value, backend).value();
         Require(frame[6] == 0, "unexpected checksum flag");
         auto legacy = frame;
         legacy[6] = 0;
@@ -94,17 +89,17 @@ int main(int argc, char** argv) {
         Require(frame.size() < value.size(), "mixed frame did not shrink");
         Require(Decode(frame, Backend::Cpu, value.size()) == value,
                 "encoded frame not readable by zlib");
-        Require(
-            Decode(Encode(value, Backend::Cpu), backend, value.size()) == value,
-            "zlib frame not readable by selected backend");
-        Require(Decode(Encode("", backend), backend, 0).empty(),
+        Require(Decode(Encode(value, Backend::Cpu).value(), backend,
+                       value.size()) == value,
+                "zlib frame not readable by selected backend");
+        Require(Decode(Encode("", backend).value(), backend, 0).value().empty(),
                 "empty object round trip");
 
         std::string waves;
         for (int index = 0; index < 17; ++index)
             waves.append(32768, static_cast<char>(index));
         waves.append("short final chunk");
-        const auto wave_frame = Encode(waves, backend);
+        const auto wave_frame = Encode(waves, backend).value();
         auto broken_wave = wave_frame;
         broken_wave[16 + 18 * 5] = static_cast<char>(0xff);
         RequireInvalid(broken_wave, waves.size(), backend,
@@ -114,14 +109,15 @@ int main(int argc, char** argv) {
 
         std::string entropy(65536, '\0');
         for (auto& byte : entropy) byte = static_cast<char>(random());
-        const auto stored = Encode(entropy, backend);
+        const auto stored = Encode(entropy, backend).value();
         Require(stored.size() == 16 + 2 * 5 + entropy.size(),
                 "high-entropy object did not take the raw path");
         Require(Decode(stored, backend, entropy.size()) == entropy,
                 "raw path round trip");
 
-        RequireInvalid(frame, value.size() - 1, backend,
-                       "accepted output above max_output");
+        const auto overflow = Decode(frame, backend, value.size() - 1);
+        Require(!overflow && overflow.error() == ErrorCode::BUFFER_OVERFLOW,
+                "wrong output limit error");
         RequireInvalid(frame + "x", value.size(), backend,
                        "accepted trailing bytes");
         for (size_t length = 0; length < frame.size(); ++length)
@@ -132,10 +128,11 @@ int main(int argc, char** argv) {
 
         auto corrupt = frame;
         corrupt[12] ^= 1;
-        RequireInvalid(corrupt, value.size(), backend,
-                       "accepted wrong original-byte CRC");
+        const auto mismatch = Decode(corrupt, backend, value.size());
+        Require(!mismatch && mismatch.error() == ErrorCode::CHECKSUM_MISMATCH,
+                "wrong checksum error");
         auto short_tail = value + std::string(4096, 'z');
-        Require(Decode(Encode(short_tail, Backend::Cpu), backend,
+        Require(Decode(Encode(short_tail, Backend::Cpu).value(), backend,
                        short_tail.size()) == short_tail,
                 "compressed partial chunk following raw chunk");
         corrupt = frame;
