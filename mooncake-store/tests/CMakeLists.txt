@@ -702,9 +702,13 @@ add_ha_test(master_service_ha_test ha/master_service_ha_test.cpp)
 
 foreach(
   target
-  hot_standby_service_test oplog_applier_test oplog_batch_codec_test
-  oplog_batch_standby_reader_test oplog_batch_storage_test
-  ordered_oplog_writer_test ha_journal_test)
+  hot_standby_service_test
+  oplog_applier_test
+  oplog_batch_codec_test
+  oplog_batch_standby_reader_test
+  oplog_batch_storage_test
+  ordered_oplog_writer_test
+  ha_journal_test)
   target_link_libraries(${target} PRIVATE Mooncake::xxhash)
 endforeach()
 
@@ -730,3 +734,11 @@ set_tests_properties(weight_cold_import_e2e_test PROPERTIES TIMEOUT 420)
 add_store_test(cold_write_journal_test cold_write_journal_test.cpp)
 add_store_test(weight_cold_write_test weight_cold_write_test.cpp)
 target_link_options(weight_cold_write_test PRIVATE "-Wl,--wrap=pwrite")
+
+# Throttle the largest single-TU Store tests via heavy_compile_pool so Ninja
+# does not compile multiple multi-GB test units simultaneously on CI runners.
+if(COMMAND mooncake_set_heavy_compile_target)
+  mooncake_set_heavy_compile_target(
+    storage_backend_test master_service_ha_test master_service_test
+    pybind_client_test file_storage_test)
+endif()

@@ -14,7 +14,7 @@ jobs:
       github.event.comment.user.type == 'User' &&
       !endsWith(github.event.comment.user.login, '[bot]') &&
       startsWith(github.event.comment.body, '/ci')
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -80,7 +80,7 @@ jobs:
   report:
     needs: [request, ci]
     if: always() && needs.request.outputs.accepted == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: read
