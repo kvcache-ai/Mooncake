@@ -9473,17 +9473,14 @@ RealClient::batch_get_into_multi_buffers_internal(
 
     // ---- LOCAL_DISK / file-backed replica read paths ----
     if (!valid_local_disk_ops.empty()) {
+        std::unordered_map<std::string, LocalDiskOffloadObjects>
+            offload_objects;
         // LOCAL_DISK: pass user GPU buffers directly as scatter-gather slices.
         // vLLM pre-registers all GPU KV-cache memory with TransferEngine via
         // register_buffer(), so the offload RDMA can scatter the on-disk blob
         // into non-contiguous per-layer GPU destinations natively — no temp
         // CPU buffer or H2D copy needed.
         {
-            std::unordered_map<
-                std::string,
-                std::unordered_map<std::string, std::vector<Slice>>>
-                offload_objects;
-
             for (auto &[key, op] : valid_local_disk_ops) {
                 if (!op.is_local_disk) continue;
                 const auto &replica = op.replica;
@@ -9513,73 +9510,10 @@ RealClient::batch_get_into_multi_buffers_internal(
                                     .transport_endpoint]
                     .emplace(key, std::move(user_slices));
             }
-
-            const auto lease_expired =
-                [&valid_local_disk_ops](const std::string &key) {
-                    return IsLocalDiskMasterLeaseExpired(
-                        valid_local_disk_ops.at(key).query_result, key);
-                };
-            for (auto &[endpoint, objects] : offload_objects) {
-                if (objects.empty()) continue;
-                const auto read =
-                    read_local_disk_objects(endpoint, objects, lease_expired);
-                // On success: results[original_index] was already pre-filled
-                // with total_size when valid_local_disk_ops was built; nothing
-                // to update. Only overwrite on failure.
-                for (auto &[key, slices] : objects) {
-                    auto disk_it = valid_local_disk_ops.find(key);
-                    if (disk_it == valid_local_disk_ops.end()) continue;
-                    auto &op = disk_it->second;
-                    if (auto failed = read.failed_keys.find(key);
-                        failed != read.failed_keys.end()) {
-                        LOG(ERROR) << "SSD read failed for key '" << key
-                                   << "': " << toString(failed->second);
-                        results[op.original_index] =
-                            tl::make_unexpected(failed->second);
-                        continue;
-                    }
-                    auto checksum_result = client_->VerifyObjectChecksum(
-                        key, slices, op.total_size,
-                        op.query_result.object_checksum);
-                    if (!checksum_result) {
-                        results[op.original_index] =
-                            tl::make_unexpected(checksum_result.error());
-                        continue;
-                    }
-                    if (!read.lease_checked &&
-                        IsLocalDiskMasterLeaseExpired(op.query_result, key)) {
-                        results[op.original_index] =
-                            tl::make_unexpected(ErrorCode::LEASE_EXPIRED);
-                    }
-                }
-            }
-
-            // Fan verified LOCAL_DISK primary bytes out to duplicate
-            // destination buffer lists.
-            std::vector<DuplicateFanOutJob> dup_jobs;
-            for (const auto &dup : duplicate_disk_ops) {
-                const auto &primary_op = valid_local_disk_ops.at(dup.key);
-                if (!primary_op.is_local_disk) continue;
-                dup_jobs.push_back(DuplicateFanOutJob{
-                    .dup_result_index = dup.original_index,
-                    .primary_result_index = primary_op.original_index,
-                    .key = dup.key,
-                    .dup_bytes = dup.total_size,
-                    .primary_bytes = primary_op.total_size,
-                    .copy = [dst = SlicesFromBuffers(dup.buffers, dup.sizes),
-                             src = SlicesFromBuffers(primary_op.buffers,
-                                                     primary_op.sizes),
-                             size = dup.total_size, key = dup.key]() {
-                        return CopySlicesMaybeDevice(
-                            dst, src, size,
-                            "duplicate SSD fan-out, key: " + key);
-                    }});
-            }
-            FanOutDuplicates(dup_jobs, results);
         }
 
         // DISK/DFS: one batched BatchGet into temp buffers, then scatter.
-        {
+        auto read_staged = [&] {
             // Scatter temp buffer -> user multi_buffers (GPU or host).
             // Returns false and sets results[original_index] on error.
             auto scatter_to_buffers = [&](const std::string &key, char *src,
@@ -9702,6 +9636,75 @@ RealClient::batch_get_into_multi_buffers_internal(
             }
             FanOutDuplicates(dup_jobs, results);
             // temp_handles: BufferHandle RAII releases allocator memory
+        };
+
+        {
+            const auto lease_expired =
+                [&valid_local_disk_ops](const std::string &key) {
+                    return IsLocalDiskMasterLeaseExpired(
+                        valid_local_disk_ops.at(key).query_result, key);
+                };
+            // Finalize each first read before spending any lease time on
+            // optional recovery. A retry must pass the same checks.
+            auto read = [&](const std::string &endpoint,
+                            LocalDiskOffloadObjects &objects) {
+                auto result =
+                    read_local_disk_objects(endpoint, objects, lease_expired);
+                for (const auto &[key, slices] : objects) {
+                    if (result.failed_keys.contains(key)) continue;
+                    const auto &op = valid_local_disk_ops.at(key);
+                    auto checksum = client_->VerifyObjectChecksum(
+                        key, slices, op.total_size,
+                        op.query_result.object_checksum);
+                    if (!checksum) {
+                        result.failed_keys.emplace(key, checksum.error());
+                    } else if (!result.lease_checked && lease_expired(key)) {
+                        result.failed_keys.emplace(key,
+                                                   ErrorCode::LEASE_EXPIRED);
+                    }
+                }
+                return std::move(result.failed_keys);
+            };
+            auto probe = [&](const std::string &endpoint,
+                             const std::vector<std::string> &keys) {
+                // No replica IDs: probe presence without evicting metadata.
+                auto verified = client_requester_->verify_disk_replica(
+                    endpoint, {std::string(client_->tenant_id()), keys});
+                return verified ? std::move(verified->states)
+                                : std::vector<uint8_t>{};
+            };
+            const auto failures = ReadOffloadOwnersWithRecovery(
+                offload_objects, offload_read_chunk_config_.chunk_bytes, read,
+                read_staged, probe, lease_expired);
+            for (const auto &[key, error] : failures) {
+                LOG(ERROR) << "SSD read failed for key '" << key
+                           << "': " << toString(error);
+                results[valid_local_disk_ops.at(key).original_index] =
+                    tl::make_unexpected(error);
+            }
+
+            // Fan verified LOCAL_DISK primary bytes out to duplicate
+            // destination buffer lists.
+            std::vector<DuplicateFanOutJob> dup_jobs;
+            for (const auto &dup : duplicate_disk_ops) {
+                const auto &primary_op = valid_local_disk_ops.at(dup.key);
+                if (!primary_op.is_local_disk) continue;
+                dup_jobs.push_back(DuplicateFanOutJob{
+                    .dup_result_index = dup.original_index,
+                    .primary_result_index = primary_op.original_index,
+                    .key = dup.key,
+                    .dup_bytes = dup.total_size,
+                    .primary_bytes = primary_op.total_size,
+                    .copy = [dst = SlicesFromBuffers(dup.buffers, dup.sizes),
+                             src = SlicesFromBuffers(primary_op.buffers,
+                                                     primary_op.sizes),
+                             size = dup.total_size, key = dup.key]() {
+                        return CopySlicesMaybeDevice(
+                            dst, src, size,
+                            "duplicate SSD fan-out, key: " + key);
+                    }});
+            }
+            FanOutDuplicates(dup_jobs, results);
         }
     }
 

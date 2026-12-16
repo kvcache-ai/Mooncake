@@ -431,4 +431,79 @@ inline OffloadReadResult ReadOffloadObjectsInChunks(
     return read;
 }
 
+// All replicas in a multi-buffer batch share the original query's lease
+// budget. Complete the first reads in their usual order before spending
+// time probing or retrying failed chunks. Each key belongs to one owner.
+template <class Read, class ReadStaged, class Probe, class Expired>
+std::unordered_map<std::string, ErrorCode> ReadOffloadOwnersWithRecovery(
+    std::unordered_map<std::string, OffloadReadObjects> &owners,
+    uint64_t chunk_bytes, Read read, ReadStaged read_staged, Probe probe,
+    Expired expired) {
+    std::unordered_map<std::string, ErrorCode> failures;
+    std::vector<decltype(owners.begin())> pending;
+    auto stopped = [](const auto &errors) {
+        return std::any_of(errors.begin(), errors.end(), [](const auto &entry) {
+            return !OffloadReadErrorIsKeyLocal(entry.second);
+        });
+    };
+    for (auto it = owners.begin(); it != owners.end(); ++it) {
+        if (it->second.empty()) continue;
+        auto errors = read(it->first, it->second);
+        if (errors.empty()) continue;
+        if (errors.size() > 1 && !stopped(errors)) pending.push_back(it);
+        failures.merge(errors);
+    }
+
+    // DISK and staged DFS reads must also run for batches with no SSD keys.
+    read_staged();
+
+    for (auto it : pending) {
+        const auto &[endpoint, objects] = *it;
+        // Reconstruct boundaries from the full batch only on failure.
+        // Splitting just the failed or present keys could mix chunks.
+        std::vector<OffloadReadChunk> chunks;
+        if (OffloadReadIsSplit(objects, chunk_bytes)) {
+            chunks = SplitOffloadReadChunks(objects, chunk_bytes);
+            std::erase_if(chunks, [&](const auto &chunk) {
+                return chunk.objects.size() < 2 ||
+                       !std::all_of(
+                           chunk.objects.begin(), chunk.objects.end(),
+                           [&](const auto &entry) {
+                               return failures.contains(entry.first);
+                           });
+            });
+            if (chunks.empty()) continue;
+        } else {
+            chunks.push_back({objects});
+        }
+        std::vector<std::string> keys;
+        for (const auto &chunk : chunks) {
+            for (const auto &[key, _] : chunk.objects) keys.push_back(key);
+        }
+        if (std::any_of(keys.begin(), keys.end(), expired)) continue;
+        const auto states = probe(endpoint, keys);
+        if (states.size() != keys.size()) continue;
+
+        size_t i = 0;
+        for (auto &chunk : chunks) {
+            OffloadReadObjects retry;
+            for (auto &[key, slices] : chunk.objects) {
+                if (states[i++] == 1) retry.emplace(key, std::move(slices));
+            }
+            // Presence alone cannot isolate a short read in an intact chunk.
+            if (retry.empty() || retry.size() == chunk.objects.size()) continue;
+            if (std::any_of(retry.begin(), retry.end(), [&](const auto &entry) {
+                    return expired(entry.first);
+                }))
+                break;
+            auto errors = read(endpoint, retry);
+            for (const auto &[key, _] : retry) {
+                if (!errors.contains(key)) failures.erase(key);
+            }
+            if (stopped(errors)) break;
+        }
+    }
+    return failures;
+}
+
 }  // namespace mooncake
