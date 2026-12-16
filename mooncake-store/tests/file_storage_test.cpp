@@ -6126,7 +6126,7 @@ TEST_F(FileStorageTest,
     // ~40 KiB) still hold blocks on disk (~80 KiB). Writing bucket 3 (~40 KiB)
     // would push real physical usage to ~120 KiB > 96 KiB max_physical_bytes
     // even if bucket 2 were unlinked, so BatchOffload must fail closed with
-    // FILE_WRITE_FAIL AND preserve bucket 2 intact!
+    // NO_AVAILABLE_DISK AND preserve bucket 2 intact!
     std::vector<std::string> notified_evictions;
     auto blocked_write = backend->BatchOffload(
         {{"phys-k3", {{p3.data(), p3.size()}}}}, nullptr,
@@ -6137,7 +6137,7 @@ TEST_F(FileStorageTest,
             return {};
         });
     ASSERT_FALSE(blocked_write.has_value());
-    EXPECT_EQ(blocked_write.error(), ErrorCode::FILE_WRITE_FAIL);
+    EXPECT_EQ(blocked_write.error(), ErrorCode::NO_AVAILABLE_DISK);
     EXPECT_TRUE(notified_evictions.empty());
     EXPECT_TRUE(*backend->IsExist("phys-k2"));
 
