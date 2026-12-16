@@ -1400,6 +1400,7 @@ fn sample_owner() -> ClientRuntimeId {
 
 fn sample_route(key: &str, version: u64, owner: &ClientRuntimeId) -> ObjectRoute {
     ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new(key),
         namespace: None,
         logical_key: None,
@@ -2378,6 +2379,11 @@ fn cold_backing_route_round_trip_preserves_replicas() {
 fn object_route_round_trip_preserves_namespace_fields() {
     let owner = sample_owner();
     let route = ObjectRoute {
+        storage_policy: Some(Box::new(mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: true,
+            group_ids: vec!["weights/wire".into()],
+            data_type: "weight".into(),
+        })),
         key: ObjectKey::new("tenant-a::key-a"),
         namespace: Some(NamespaceScope::with_defaults(Some("tenant-a"), None, None)),
         logical_key: Some("key-a".to_string()),
@@ -2952,6 +2958,7 @@ fn control_plane_server_direct_paths_cover_validation_and_stream_dispatch() {
         assert!(valid_cas_reply.error.is_none());
 
         let invalid_route = pb::ObjectRoute {
+            storage_policy: None,
             key: "broken".to_string(),
             version: 9,
             state: pb_route_state(RouteState::Active),

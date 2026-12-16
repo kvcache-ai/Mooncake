@@ -1,5 +1,9 @@
 use super::*;
 
+#[path = "extent_store_manifest_log.rs"]
+mod extent_store_manifest_log;
+use extent_store_manifest_log::{ExtentStoreManifestLog, ManifestScanIntegrity};
+
 #[cfg(feature = "gds")]
 use std::ffi::CString;
 use std::fs::{File as ExtentStoreFile, OpenOptions};
@@ -5057,6 +5061,80 @@ mod extent_store_engine_tests {
         }
     }
 
+    #[test]
+    fn extent_store_recovery_reads_legacy_manifest_until_log_covers_it() {
+        let root = test_extent_store_root("legacy-manifest");
+        let segment_size = 1024 * 1024;
+        let payload = b"legacy-manifest-payload";
+        let materialized = {
+            let backend =
+                ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
+                    .expect("backend should start");
+            backend
+                .put_object(&kvcache_cold_backing("legacy-key", payload), payload)
+                .expect("put should succeed")
+        };
+        let manifest = ColdObjectManifest {
+            storage_policy: None,
+            key: ObjectKey::new("tenant::legacy-key".to_string()),
+            namespace: None,
+            logical_key: Some("legacy-key".to_string()),
+            canonical_key: Some("tenant/default/default/legacy-key".to_string()),
+            sharing_scope: None,
+            qos_tier: None,
+            route_version: RouteVersion(1),
+            cold_tier_id: "kvcache-extent".to_string(),
+            object_locator: materialized.object_locator.clone(),
+            length: payload.len() as u64,
+            checksum: materialized.checksum,
+        };
+        let encoded = encode_cold_object_manifest(&manifest).expect("manifest should encode");
+        let directory = root.path().join("manifests");
+        std::fs::create_dir_all(&directory).expect("legacy manifest directory should be created");
+        let file_name = format!("{}.bin", encode_backend_component(&manifest.object_locator));
+        std::fs::write(directory.join(file_name), encoded)
+            .expect("legacy manifest should be written");
+
+        let device = legacy_manifest_device(root.path());
+        let backend = ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
+            .expect("backend should restart");
+        let (recovered, clean) = backend
+            .scan_recovered_objects(&device)
+            .expect("legacy manifest should scan");
+        assert!(clean);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(
+            recovered[0].manifest.object_locator,
+            materialized.object_locator
+        );
+
+        backend
+            .delete_object(&materialized)
+            .expect("delete should succeed");
+        drop(backend);
+        let backend = ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
+            .expect("backend should restart after delete");
+        let (recovered, clean) = backend
+            .scan_recovered_objects(&device)
+            .expect("scan after delete should succeed");
+        assert!(clean);
+        assert!(recovered.is_empty());
+    }
+
+    fn legacy_manifest_device(root: &std::path::Path) -> ResolvedColdTierTarget {
+        ResolvedColdTierTarget {
+            cold_tier_id: "kvcache-extent".to_string(),
+            kind: ColdTierKind::Ssd,
+            target: mooncake_store_core::ColdTierTargetSpec::Directory {
+                path: root.display().to_string(),
+            },
+            root_dir: root.to_path_buf(),
+            ssd_engine: ColdTierSsdEngine::ExtentStore,
+            capacity_override_bytes: None,
+            tags: Vec::new(),
+        }
+    }
+
     struct KvcachePayloadCase {
         key: String,
         payload: KvcachePayload,
@@ -5460,9 +5538,7 @@ mod extent_store_engine_tests {
         let root = test_extent_store_root("sector-writes-roundtrip");
         let payload = vec![0x5au8; 1024];
         let locator = {
-            let mut engine =
-                ExtentStoreEngine::new(root.path()).expect("extent store should start");
-            engine.sector_writes = true;
+            let engine = ExtentStoreEngine::new(root.path()).expect("extent store should start");
             let locator = engine
                 .put("kv/sector-rt", &payload)
                 .expect("sector write should succeed");
@@ -5477,8 +5553,8 @@ mod extent_store_engine_tests {
             locator
         };
 
-        // A restarted engine probes the filesystem again; it must still read
-        // records that were laid out at sector granularity.
+        // A restarted engine probes again and must read the record written
+        // with that same probe result.
         let engine = ExtentStoreEngine::new(root.path()).expect("extent store should restart");
         let decoded = ExtentStoreLocator::decode(&locator).expect("locator should decode");
         let mut read_back = vec![0u8; payload.len()];

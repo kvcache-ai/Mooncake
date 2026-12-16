@@ -677,6 +677,7 @@ mod tests {
 
     fn test_route(key: &ObjectKey, version: u64) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: key.clone(),
             namespace: None,
             logical_key: None,
