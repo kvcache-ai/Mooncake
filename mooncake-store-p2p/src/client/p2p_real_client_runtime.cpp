@@ -1,8 +1,5 @@
 #include <netinet/in.h>
-#include <sys/socket.h>
-#include <sys/time.h>
 #include <sys/mman.h>
-#include <sys/un.h>
 #include <unistd.h>
 #include <numa.h>
 #include <pthread.h>
@@ -15,13 +12,17 @@
 #include <cstdlib>  // for atexit
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cctype>
+#include <cstring>
 #include <optional>
 #include <exception>
+#include <utility>
 #include <vector>
 
 #include "client/p2p_client_config_builder.h"
 #include "client/p2p_real_client.h"
+#include "client/p2p_uds_transport.h"
 #include "client_buffer.h"
 #include "common/mutex.h"
 #include "client/shm_helper.h"
@@ -29,6 +30,7 @@
 #include "common/utils.h"
 #include "common/result.h"
 #include "default_config.h"
+#include "environ.h"
 
 namespace mooncake {
 
@@ -1552,87 +1554,28 @@ ErrorCode RealClient::start_dummy_client_monitor() {
 }
 
 ErrorCode RealClient::start_ipc_server() {
-    int server_sock = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (server_sock < 0) {
-        LOG(ERROR) << "Failed to create IPC socket: " << strerror(errno);
-        return ErrorCode::INTERNAL_ERROR;
-    }
-
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    // Using abstract namespace, so we don't need to unlink.
-    strncpy(&addr.sun_path[1], ipc_socket_path_.c_str(),
-            sizeof(addr.sun_path) - 2);
-
-    if (bind(server_sock, (struct sockaddr*)&addr,
-             sizeof(sa_family_t) + strlen(&addr.sun_path[1]) + 1) < 0) {
-        LOG(ERROR) << "Failed to bind IPC socket: " << strerror(errno);
-        if (close(server_sock) != 0) {
-            LOG(ERROR) << "Failed to close IPC listener: " << strerror(errno);
+    const int backlog = p2p_uds::ListenBacklog(Environ::Process());
+    auto handle = [this](const p2p_uds::Connection& connection) {
+        ShmRegisterRequest req{};
+        int fd = connection.ReceiveRegistration(req);
+        int status = -1;
+        if (fd >= 0) {
+            // The local mapper consumes the descriptor on success and error.
+            const UUID client_id{req.client_id_first, req.client_id_second};
+            auto ret =
+                map_shm_internal(std::exchange(fd, -1), req.dummy_base_addr,
+                                 req.shm_size, req.is_local_buffer, client_id);
+            status = ret ? 0 : toInt(ret.error());
         }
-        return ErrorCode::INTERNAL_ERROR;
-    }
-    if (listen(server_sock, 5) < 0) {
-        LOG(ERROR) << "Failed to listen on IPC socket: " << strerror(errno);
-        if (close(server_sock) != 0) {
-            LOG(ERROR) << "Failed to close IPC listener: " << strerror(errno);
-        }
-        return ErrorCode::INTERNAL_ERROR;
-    }
-
-    ipc_running_ = true;
-    try {
-        ipc_thread_ =
-            std::jthread(&RealClient::ipc_server_func, this, server_sock);
-    } catch (const std::exception& e) {
-        ipc_running_ = false;
-        LOG(ERROR) << "Failed to start IPC worker: " << e.what();
-        if (close(server_sock) != 0) {
-            LOG(ERROR) << "Failed to close IPC listener: " << strerror(errno);
-        }
-        return ErrorCode::INTERNAL_ERROR;
-    }
-    LOG(INFO) << "IPC server is listening at " << ipc_socket_path_;
-    return ErrorCode::OK;
+        if (ipc_acceptor_.Running()) connection.SendStatus(status);
+    };
+    return ipc_acceptor_.Start(ipc_socket_path_, backlog, handle)
+               ? ErrorCode::OK
+               : ErrorCode::INTERNAL_ERROR;
 }
 
 ErrorCode RealClient::stop_ipc_server() {
-    ipc_running_ = false;
-    if (ipc_thread_.joinable()) {
-        // Connect to self to unblock accept, as in the original IPC server.
-        if (!ipc_socket_path_.empty()) {
-            int sock = socket(AF_UNIX, SOCK_STREAM, 0);
-            if (sock >= 0) {
-                struct sockaddr_un addr;
-                memset(&addr, 0, sizeof(addr));
-                addr.sun_family = AF_UNIX;
-                strncpy(&addr.sun_path[1], ipc_socket_path_.c_str(),
-                        sizeof(addr.sun_path) - 2);
-                if (connect(sock, (struct sockaddr*)&addr,
-                            sizeof(sa_family_t) + strlen(&addr.sun_path[1]) +
-                                1) != 0) {
-                    LOG(ERROR)
-                        << "Failed to wake IPC listener: " << strerror(errno);
-                }
-                if (close(sock) != 0) {
-                    LOG(ERROR) << "Failed to close IPC wakeup socket: "
-                               << strerror(errno);
-                }
-            } else {
-                LOG(ERROR) << "Failed to create IPC wakeup socket: "
-                           << strerror(errno);
-            }
-        }
-        // Finish registrations before releasing SHM and the native object.
-        try {
-            ipc_thread_.join();
-        } catch (const std::exception& e) {
-            LOG(ERROR) << "Failed to join IPC worker: " << e.what();
-            return ErrorCode::INTERNAL_ERROR;
-        }
-    }
-    return ErrorCode::OK;
+    return ipc_acceptor_.Stop() ? ErrorCode::OK : ErrorCode::INTERNAL_ERROR;
 }
 
 ErrorCode RealClient::stop_dummy_client_monitor() {
@@ -1646,108 +1589,6 @@ ErrorCode RealClient::stop_dummy_client_monitor() {
         }
     }
     return ErrorCode::OK;
-}
-
-static int recv_fd(int socket, void* data, size_t data_len) {
-    struct msghdr msg;
-    memset(&msg, 0, sizeof(msg));
-    struct iovec iov;
-    char buf[CMSG_SPACE(sizeof(int))];
-    memset(buf, 0, sizeof(buf));
-
-    iov.iov_base = data;
-    iov.iov_len = data_len;
-
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = buf;
-    msg.msg_controllen = sizeof(buf);
-
-    ssize_t received = recvmsg(socket, &msg, MSG_WAITALL);
-    if (received < 0) {
-        LOG(ERROR) << "Failed to receive IPC registration: " << strerror(errno);
-        return -1;
-    }
-
-    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
-    if (cmsg && cmsg->cmsg_level == SOL_SOCKET &&
-        cmsg->cmsg_type == SCM_RIGHTS) {
-        int fd;
-        memcpy(&fd, CMSG_DATA(cmsg), sizeof(int));
-        if (received != static_cast<ssize_t>(data_len)) {
-            LOG(ERROR) << "Incomplete IPC registration: " << received << "/"
-                       << data_len;
-            close(fd);
-            return -1;
-        }
-        return fd;
-    }
-    LOG(ERROR) << "IPC registration is missing an SCM_RIGHTS descriptor";
-    return -1;
-}
-
-void RealClient::ipc_server_func(int server_sock) {
-    while (ipc_running_) {
-        int client_sock = accept(server_sock, nullptr, nullptr);
-        if (client_sock < 0) {
-            if (ipc_running_) {
-                LOG(ERROR) << "Accept failed: " << strerror(errno);
-            }
-            continue;
-        }
-
-        if (!ipc_running_) {
-            if (close(client_sock) != 0) {
-                LOG(ERROR) << "Failed to close IPC connection: "
-                           << strerror(errno);
-            }
-            break;
-        }
-
-        // Bound an incomplete request so close can join this worker.
-        const timeval receive_timeout{5, 0};
-        if (setsockopt(client_sock, SOL_SOCKET, SO_RCVTIMEO, &receive_timeout,
-                       sizeof(receive_timeout)) != 0) {
-            LOG(ERROR) << "Failed to set IPC receive timeout: "
-                       << strerror(errno);
-            if (close(client_sock) != 0) {
-                LOG(ERROR) << "Failed to close IPC connection: "
-                           << strerror(errno);
-            }
-            continue;
-        }
-
-        ShmRegisterRequest req{};
-        int fd = recv_fd(client_sock, &req, sizeof(req));
-
-        int status = 0;
-        if (fd < 0) {
-            LOG(ERROR) << "Failed to receive FD from client";
-            status = -1;
-        } else {
-            UUID client_id = {req.client_id_first, req.client_id_second};
-            auto ret = map_shm_internal(fd, req.dummy_base_addr, req.shm_size,
-                                        req.is_local_buffer, client_id);
-            if (!ret) {
-                status = toInt(ret.error());
-                // FD is closed inside map_shm_internal
-            }
-        }
-
-        // Send response
-        if (send(client_sock, &status, sizeof(status), MSG_NOSIGNAL) !=
-            static_cast<ssize_t>(sizeof(status))) {
-            LOG(ERROR) << "Failed to send response to client";
-        }
-        if (close(client_sock) != 0) {
-            LOG(ERROR) << "Failed to close IPC connection: " << strerror(errno);
-        }
-    }
-
-    if (close(server_sock) != 0) {
-        LOG(ERROR) << "Failed to close IPC listener: " << strerror(errno);
-    }
-    LOG(INFO) << "IPC server stopped";
 }
 
 }  // namespace mooncake

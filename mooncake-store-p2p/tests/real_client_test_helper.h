@@ -32,11 +32,11 @@ struct RealClientTestHelper {
     }
 
     static bool IpcThreadJoinable(const RealClient& client) {
-        return client.ipc_thread_.joinable();
+        return client.ipc_acceptor_.Joinable();
     }
 
     static bool IpcRunning(const RealClient& client) {
-        return client.ipc_running_.load();
+        return client.ipc_acceptor_.Running();
     }
 
     static bool DummyMonitorJoinable(const RealClient& client) {

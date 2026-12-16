@@ -1,6 +1,10 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -8,6 +12,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -32,6 +37,8 @@
 
 #include "real_client_test_helper.h"
 #include "client/p2p_dummy_client.h"
+#include "client/p2p_uds_transport.h"
+#include "environ.h"
 #include "test_p2p_server_helpers.h"
 
 namespace mooncake::testing {
@@ -103,6 +110,289 @@ struct Socket {
     }
     int fd;
 };
+
+TEST(P2PUdsTransportTest, TransfersOneDescriptorAndPreservesIntegerStatus) {
+    int sockets[2], pipe_fds[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
+    p2p_uds::Connection dummy(sockets[0]), real(sockets[1]);
+    ASSERT_EQ(pipe2(pipe_fds, O_CLOEXEC | O_NONBLOCK), 0);
+    Socket reader(pipe_fds[0]), writer(pipe_fds[1]);
+    ShmRegisterRequest sent{1, 2, 0x100000, 4096, true}, received{};
+    ASSERT_TRUE(dummy.SendRegistration(writer.fd, sent));
+    Socket transferred(real.ReceiveRegistration(received));
+    ASSERT_GE(transferred.fd, 0);
+    EXPECT_NE(transferred.fd, writer.fd);
+    EXPECT_EQ(received.client_id_first, sent.client_id_first);
+    EXPECT_EQ(received.client_id_second, sent.client_id_second);
+    EXPECT_EQ(received.dummy_base_addr, sent.dummy_base_addr);
+    EXPECT_EQ(received.shm_size, sent.shm_size);
+    EXPECT_EQ(received.is_local_buffer, sent.is_local_buffer);
+    ASSERT_EQ(write(transferred.fd, "a", 1), 1);
+    ASSERT_EQ(write(writer.fd, "b", 1), 1);
+    char bytes[2];
+    ASSERT_EQ(read(reader.fd, bytes, sizeof(bytes)), 2);
+    EXPECT_EQ(std::string(bytes, 2), "ab");
+
+    real.SendStatus(-37);
+    int status = 0;
+    ASSERT_TRUE(dummy.ReceiveStatus(status));
+    EXPECT_EQ(status, -37);
+    auto moved = std::move(real);
+    EXPECT_EQ(real.Fd(), -1);
+    moved.Close();
+    EXPECT_EQ(moved.Fd(), -1);
+    moved.Close();
+    EXPECT_FALSE(dummy.SendRegistration(writer.fd, sent));
+}
+
+void CheckRejectedRegistration(size_t length, size_t rights, int socket_type) {
+    SCOPED_TRACE(::testing::Message()
+                 << "bytes=" << length << " fds=" << rights);
+    int sockets[2], pipe_fds[2];
+    ASSERT_EQ(socketpair(AF_UNIX, socket_type, 0, sockets), 0);
+    Socket sender(sockets[0]);
+    p2p_uds::Connection receiver(sockets[1]);
+    ASSERT_EQ(pipe2(pipe_fds, O_CLOEXEC | O_NONBLOCK), 0);
+    Socket reader(pipe_fds[0]), writer(pipe_fds[1]);
+    char payload[sizeof(ShmRegisterRequest) + 1]{};
+    ASSERT_LE(length, sizeof(payload));
+    iovec iov{payload, length};
+    msghdr message{};
+    message.msg_iov = &iov;
+    message.msg_iovlen = 1;
+    int fds[] = {writer.fd, writer.fd, writer.fd};
+    ASSERT_LE(rights, sizeof(fds) / sizeof(int));
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(fds))]{};
+    if (rights > 0) {
+        const size_t bytes = rights * sizeof(int);
+        message.msg_control = control;
+        message.msg_controllen = CMSG_SPACE(bytes);
+        auto* header = CMSG_FIRSTHDR(&message);
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN(bytes);
+        std::memcpy(CMSG_DATA(header), fds, bytes);
+    }
+    ASSERT_EQ(sendmsg(sender.fd, &message, MSG_NOSIGNAL), length);
+    ASSERT_EQ(close(std::exchange(writer.fd, -1)), 0);
+    // Keep the sender connected. A short request must not wait for EOF.
+    ShmRegisterRequest request{};
+    Socket unexpected(receiver.ReceiveRegistration(request));
+    EXPECT_EQ(unexpected.fd, -1);
+    // Any leaked copy of the write end would give EAGAIN instead of EOF.
+    char byte;
+    EXPECT_EQ(read(reader.fd, &byte, 1), 0);
+}
+
+TEST(P2PUdsTransportTest, RejectsInvalidFramesAndClosesAllDeliveredRights) {
+    constexpr size_t size = sizeof(ShmRegisterRequest);
+    CheckRejectedRegistration(size, 0, SOCK_STREAM);
+    CheckRejectedRegistration(size - 1, 1, SOCK_STREAM);
+    CheckRejectedRegistration(size, 2, SOCK_STREAM);
+    CheckRejectedRegistration(size, 3, SOCK_STREAM);         // MSG_CTRUNC
+    CheckRejectedRegistration(size + 1, 1, SOCK_SEQPACKET);  // MSG_TRUNC
+}
+
+TEST(P2PUdsTransportTest, AccumulatesStatusButRejectsEarlyEof) {
+    int sockets[2];
+    // Force distinct reads for the two parts of the first acknowledgement.
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets), 0);
+    p2p_uds::Connection dummy(sockets[0]), real(sockets[1]);
+    const int status = -1234;
+    const auto* bytes = reinterpret_cast<const char*>(&status);
+    ASSERT_EQ(send(real.Fd(), bytes, 1, MSG_NOSIGNAL), 1);
+    ASSERT_EQ(send(real.Fd(), bytes + 1, sizeof(status) - 1, MSG_NOSIGNAL),
+              sizeof(status) - 1);
+    ASSERT_EQ(send(real.Fd(), bytes, 1, MSG_NOSIGNAL), 1);
+    real.Close();
+    int received = 0;
+    ASSERT_TRUE(dummy.ReceiveStatus(received));
+    EXPECT_EQ(received, status);
+    EXPECT_FALSE(dummy.ReceiveStatus(received));
+}
+
+TEST(P2PUdsTransportTest, ResolvesOnlyPositiveListenBacklogs) {
+    MapEnvironSource source;
+    const Environ env(source);
+    EXPECT_EQ(p2p_uds::ListenBacklog(env), 128);
+    for (const auto* value : {"", "0", "-1", "8junk", "2147483648"}) {
+        source.Set("MOONCAKE_UDS_LISTEN_BACKLOG", value);
+        EXPECT_EQ(p2p_uds::ListenBacklog(env), 128) << value;
+    }
+    source.Set("MOONCAKE_UDS_LISTEN_BACKLOG", "7");
+    EXPECT_EQ(p2p_uds::ListenBacklog(env), 7);
+}
+
+TEST(P2PUdsTransportTest, RetriesInterruptedRegistrationAndStatusReads) {
+    using namespace std::chrono_literals;
+    int sockets[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets), 0);
+    p2p_uds::Connection sender(sockets[0]), receiver(sockets[1]);
+    Socket file(open("/dev/null", O_RDONLY | O_CLOEXEC));
+    ASSERT_GE(file.fd, 0);
+    const timeval timeout{2, 0};
+    ASSERT_EQ(setsockopt(receiver.Fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout)),
+              0);
+
+    // Interrupt the blocking reads without SA_RESTART. Keep the target
+    // thread alive until the last signal has been sent.
+    static std::atomic_flag interrupted{};
+    struct sigaction action{}, previous{};
+    action.sa_handler = [](int) { interrupted.test_and_set(); };
+    sigemptyset(&action.sa_mask);
+    ASSERT_EQ(sigaction(SIGURG, &action, &previous), 0);
+    sigset_t mask, original;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGURG);
+    const int unblocked = pthread_sigmask(SIG_UNBLOCK, &mask, &original);
+    if (unblocked != 0) {
+        EXPECT_EQ(sigaction(SIGURG, &previous, nullptr), 0);
+        FAIL() << "Cannot unblock SIGURG: " << strerror(unblocked);
+    }
+    const auto target = pthread_self();
+    auto interrupt_read = [target](auto read, auto write) {
+        interrupted.clear();
+        std::jthread writer([&] {
+            std::this_thread::sleep_for(20ms);
+            EXPECT_EQ(pthread_kill(target, SIGURG), 0);
+            std::this_thread::sleep_for(20ms);
+            write();
+        });
+        read();
+        writer.join();
+        EXPECT_TRUE(interrupted.test());
+    };
+    interrupt_read(
+        [&] {
+            ShmRegisterRequest request{};
+            Socket received(receiver.ReceiveRegistration(request));
+            EXPECT_GE(received.fd, 0);
+        },
+        [&] {
+            ShmRegisterRequest request{};
+            EXPECT_TRUE(sender.SendRegistration(file.fd, request));
+        });
+    interrupt_read(
+        [&] {
+            int status = 0;
+            EXPECT_TRUE(receiver.ReceiveStatus(status));
+            EXPECT_EQ(status, -9);
+        },
+        [&] { sender.SendStatus(-9); });
+    EXPECT_EQ(pthread_sigmask(SIG_SETMASK, &original, nullptr), 0);
+    EXPECT_EQ(sigaction(SIGURG, &previous, nullptr), 0);
+}
+
+TEST(P2PUdsTransportTest, ReceiveTimeoutLetsNextRegistrationProceed) {
+    using namespace std::chrono_literals;
+    const auto name = "ipc_recv_timeout_" + std::to_string(getpid());
+    p2p_uds::Acceptor server;
+    ASSERT_TRUE(server.Start(name, 2, [](const p2p_uds::Connection& peer) {
+        ShmRegisterRequest request{};
+        Socket received(peer.ReceiveRegistration(request));
+        peer.SendStatus(received.fd < 0 ? -1 : 0);
+    }));
+    const auto start = std::chrono::steady_clock::now();
+    auto idle = p2p_uds::Connect(name);
+    ASSERT_GE(idle.Fd(), 0);
+    auto next = p2p_uds::Connect(name);
+    ASSERT_GE(next.Fd(), 0);
+    Socket file(open("/dev/null", O_RDONLY | O_CLOEXEC));
+    ASSERT_GE(file.fd, 0);
+    ShmRegisterRequest request{};
+    ASSERT_TRUE(next.SendRegistration(file.fd, request));
+    pollfd watch{next.Fd(), POLLIN, 0};
+    ASSERT_EQ(poll(&watch, 1, 10000), 1);
+    EXPECT_GE(std::chrono::steady_clock::now() - start, 4s);
+    int status = 0;
+    ASSERT_TRUE(idle.ReceiveStatus(status));
+    EXPECT_EQ(status, -1);
+    ASSERT_TRUE(next.ReceiveStatus(status));
+    EXPECT_EQ(status, 0);
+    EXPECT_TRUE(server.Stop());
+}
+
+TEST(P2PUdsTransportTest, StopWakesPublishedConnectionAndReleasesListener) {
+    using namespace std::chrono_literals;
+    const auto name = "ipc_recv_stop_" + std::to_string(getpid());
+    std::promise<void> entered;
+    p2p_uds::Acceptor server;
+    auto handler = [&](const p2p_uds::Connection& connection) {
+        timeval timeout{};
+        socklen_t len = sizeof(timeout);
+        EXPECT_EQ(getsockopt(connection.Fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                             &len),
+                  0);
+        EXPECT_EQ(timeout.tv_sec, 5);
+        EXPECT_EQ(timeout.tv_usec, 0);
+        entered.set_value();
+        ShmRegisterRequest request{};
+        Socket received(connection.ReceiveRegistration(request));
+        EXPECT_EQ(received.fd, -1);
+    };
+    ASSERT_TRUE(server.Start(name, 1, handler));
+    auto peer = p2p_uds::Connect(name);
+    ASSERT_GE(peer.Fd(), 0);
+    ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
+    for (int option : {SO_SNDTIMEO, SO_RCVTIMEO}) {
+        timeval timeout{};
+        socklen_t len = sizeof(timeout);
+        ASSERT_EQ(getsockopt(peer.Fd(), SOL_SOCKET, option, &timeout, &len), 0);
+        EXPECT_EQ(timeout.tv_sec, 0);
+        EXPECT_EQ(timeout.tv_usec, 0);
+    }
+    auto stop = std::async(std::launch::async, [&] { return server.Stop(); });
+    const auto result = stop.wait_for(2s);
+    EXPECT_EQ(result, std::future_status::ready);
+    if (result != std::future_status::ready) peer.Close();
+    EXPECT_TRUE(stop.get());
+    EXPECT_FALSE(server.Joinable());
+    EXPECT_FALSE(server.Running());
+    EXPECT_TRUE(server.Stop());
+    ASSERT_TRUE(server.Start(name, 1, handler));
+    EXPECT_TRUE(server.Stop());
+}
+
+TEST(P2PUdsTransportTest, FullQueueBoundsConnectAndStopDrainsHandler) {
+    using namespace std::chrono_literals;
+    const auto name = "ipc_queue_" + std::to_string(getpid());
+    std::promise<void> entered, release;
+    auto resume = release.get_future();
+    p2p_uds::Acceptor server;
+    ASSERT_TRUE(server.Start(name, 1, [&](const p2p_uds::Connection&) {
+        entered.set_value();
+        EXPECT_EQ(resume.wait_for(15s), std::future_status::ready);
+    }));
+    auto active = p2p_uds::Connect(name);
+    ASSERT_GE(active.Fd(), 0);
+    ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
+
+    // Linux may allow backlog + 1 queued connections. Keep them open until
+    // Stop so that a self-connect wakeup would also hit the full queue.
+    std::vector<p2p_uds::Connection> queued;
+    for (int i = 0; i < 4; ++i) {
+        const auto start = std::chrono::steady_clock::now();
+        auto peer = p2p_uds::Connect(name);
+        if (peer.Fd() < 0) {
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            EXPECT_GE(elapsed, 4s);
+            EXPECT_LT(elapsed, 10s);
+            break;
+        }
+        queued.push_back(std::move(peer));
+    }
+    EXPECT_GE(queued.size(), 1u);
+    EXPECT_LE(queued.size(), 2u);
+    auto stop = std::async(std::launch::async, [&] { return server.Stop(); });
+    pollfd watch{active.Fd(), POLLIN, 0};
+    EXPECT_EQ(poll(&watch, 1, 2000), 1);
+    EXPECT_NE(watch.revents & (POLLIN | POLLHUP), 0);
+    EXPECT_EQ(stop.wait_for(0s), std::future_status::timeout);
+    release.set_value();
+    EXPECT_TRUE(stop.get());
+    EXPECT_FALSE(server.Joinable());
+}
 
 struct ClientOwner {
     std::shared_ptr<RealClient> client = RealClient::create();
@@ -766,8 +1056,8 @@ void CheckIpcStop(ClientConfig config, bool connect_peer,
     // connect/send completion does not prove the worker has entered recvmsg.
     auto closed = std::async(std::launch::async,
                              [&] { return owner.client->tearDownAll(); });
-    // IPC receive alone may take five seconds; allow time for native/monitor
-    // shutdown and thread scheduling as well.
+    // Allow time for native/monitor shutdown and thread scheduling. The
+    // transport suite separately checks the active connection wakeup.
     const auto status = closed.wait_for(std::chrono::seconds(15));
     EXPECT_EQ(status, std::future_status::ready);
     if (status != std::future_status::ready && peer.fd >= 0) {
