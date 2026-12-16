@@ -88,11 +88,17 @@ size_t planDciBatchStriping(RdmaDcDciSelection policy,
                             int cq_remaining, DciBatchAssignment *out,
                             size_t max_out);
 
+inline constexpr uint32_t kDefaultDciMaxRecoveryAttempts = 5;
+inline constexpr uint64_t kDefaultDciInitialBackoffNs = 10'000'000ULL;
+inline constexpr uint64_t kDefaultDciMaxBackoffNs = 1'000'000'000ULL;
+
 enum class DciState : uint8_t {
     HEALTHY = 0,
     NEEDS_DRAIN = 1,
     DRAINING = 2,
     RECOVERING = 3,
+    BACKOFF = 4,
+    QUARANTINED = 5,
 };
 
 struct DcPeerKey {
@@ -191,24 +197,31 @@ class DcPeerCache {
 class DciRecoveryTable {
    public:
     DciRecoveryTable() = default;
-    DciRecoveryTable(int num_workers, size_t num_dci_per_worker);
+    DciRecoveryTable(int num_workers, size_t num_dci_per_worker,
+                     uint32_t max_attempts = kDefaultDciMaxRecoveryAttempts,
+                     uint64_t initial_backoff_ns = kDefaultDciInitialBackoffNs,
+                     uint64_t max_backoff_ns = kDefaultDciMaxBackoffNs);
 
     DciRecoveryTable(const DciRecoveryTable &) = delete;
     DciRecoveryTable &operator=(const DciRecoveryTable &) = delete;
 
-    void reset(int num_workers, size_t num_dci_per_worker);
+    void reset(int num_workers, size_t num_dci_per_worker,
+               uint32_t max_attempts = kDefaultDciMaxRecoveryAttempts,
+               uint64_t initial_backoff_ns = kDefaultDciInitialBackoffNs,
+               uint64_t max_backoff_ns = kDefaultDciMaxBackoffNs);
 
     int numWorkers() const { return static_cast<int>(num_workers_); }
     size_t numDciPerWorker() const { return num_dci_; }
 
     DciState state(int worker_id, size_t dci_idx) const;
     bool isHealthy(int worker_id, size_t dci_idx) const;
+    bool isQuarantined(int worker_id, size_t dci_idx) const;
     bool requestDrain(int worker_id, size_t dci_idx);
     void requestDrainAll();
     bool hasPendingRecovery(int worker_id) const;
 
     template <typename MoveToErrFn, typename ResetToRtsFn>
-    int processWorker(int worker_id,
+    int processWorker(int worker_id, uint64_t now_ns,
                       const std::function<int(size_t)> &get_depth,
                       MoveToErrFn &&move_to_err, ResetToRtsFn &&reset_to_rts) {
         if (worker_id < 0 || static_cast<size_t>(worker_id) >= num_workers_) {
@@ -216,12 +229,20 @@ class DciRecoveryTable {
         }
         int ret = 0;
         for (size_t d = 0; d < num_dci_; ++d) {
-            auto &cell = states_[index(worker_id, d)];
+            const size_t slot_idx = index(worker_id, d);
+            auto &cell = states_[slot_idx];
+            auto &slot_meta = meta_[slot_idx];
             const DciState st =
                 static_cast<DciState>(cell.load(std::memory_order_acquire));
-            if (st == DciState::HEALTHY) continue;
+            if (st == DciState::HEALTHY || st == DciState::QUARANTINED) {
+                continue;
+            }
 
-            if (st == DciState::NEEDS_DRAIN) {
+            if (st == DciState::BACKOFF && now_ns < slot_meta.next_retry_ns) {
+                continue;
+            }
+
+            if (st == DciState::NEEDS_DRAIN || st == DciState::BACKOFF) {
                 if (get_depth(d) > 0) {
                     move_to_err(d);
                     cell.store(static_cast<uint8_t>(DciState::DRAINING),
@@ -231,26 +252,28 @@ class DciRecoveryTable {
                 cell.store(static_cast<uint8_t>(DciState::RECOVERING),
                            std::memory_order_release);
                 const int rc = reset_to_rts(d);
-                if (rc == 0) {
+                if (rc != 0) {
+                    recordResetFailure(cell, slot_meta, now_ns);
+                    ret = rc < 0 ? rc : ERR_ENDPOINT;
+                } else {
+                    slot_meta.consecutive_failures = 0;
+                    slot_meta.next_retry_ns = 0;
                     cell.store(static_cast<uint8_t>(DciState::HEALTHY),
                                std::memory_order_release);
-                } else {
-                    cell.store(static_cast<uint8_t>(DciState::NEEDS_DRAIN),
-                               std::memory_order_release);
-                    ret = rc < 0 ? rc : ERR_ENDPOINT;
                 }
             } else if (st == DciState::DRAINING) {
                 if (get_depth(d) == 0) {
                     cell.store(static_cast<uint8_t>(DciState::RECOVERING),
                                std::memory_order_release);
                     const int rc = reset_to_rts(d);
-                    if (rc == 0) {
+                    if (rc != 0) {
+                        recordResetFailure(cell, slot_meta, now_ns);
+                        ret = rc < 0 ? rc : ERR_ENDPOINT;
+                    } else {
+                        slot_meta.consecutive_failures = 0;
+                        slot_meta.next_retry_ns = 0;
                         cell.store(static_cast<uint8_t>(DciState::HEALTHY),
                                    std::memory_order_release);
-                    } else {
-                        cell.store(static_cast<uint8_t>(DciState::NEEDS_DRAIN),
-                                   std::memory_order_release);
-                        ret = rc < 0 ? rc : ERR_ENDPOINT;
                     }
                 }
             } else if (st == DciState::RECOVERING) {
@@ -260,13 +283,14 @@ class DciRecoveryTable {
                     continue;
                 }
                 const int rc = reset_to_rts(d);
-                if (rc == 0) {
+                if (rc != 0) {
+                    recordResetFailure(cell, slot_meta, now_ns);
+                    ret = rc < 0 ? rc : ERR_ENDPOINT;
+                } else {
+                    slot_meta.consecutive_failures = 0;
+                    slot_meta.next_retry_ns = 0;
                     cell.store(static_cast<uint8_t>(DciState::HEALTHY),
                                std::memory_order_release);
-                } else {
-                    cell.store(static_cast<uint8_t>(DciState::NEEDS_DRAIN),
-                               std::memory_order_release);
-                    ret = rc < 0 ? rc : ERR_ENDPOINT;
                 }
             }
         }
@@ -274,6 +298,42 @@ class DciRecoveryTable {
     }
 
    private:
+    struct SlotMeta {
+        uint32_t consecutive_failures{0};
+        uint64_t next_retry_ns{0};
+    };
+
+    uint64_t computeBackoffNs(uint32_t failures) const {
+        if (initial_backoff_ns_ == 0 || max_backoff_ns_ == 0) return 0;
+        const uint32_t shift =
+            failures > 1 ? std::min<uint32_t>(failures - 1, 20) : 0;
+        uint64_t delay = initial_backoff_ns_;
+        if (shift > 0 && delay <= (max_backoff_ns_ >> shift)) {
+            delay <<= shift;
+        } else if (shift > 0) {
+            delay = max_backoff_ns_;
+        }
+        return std::min(delay, max_backoff_ns_);
+    }
+
+    void recordResetFailure(std::atomic<uint8_t> &cell, SlotMeta &slot_meta,
+                            uint64_t now_ns) {
+        ++slot_meta.consecutive_failures;
+        if (max_recovery_attempts_ > 0 &&
+            slot_meta.consecutive_failures >= max_recovery_attempts_) {
+            slot_meta.next_retry_ns = 0;
+            cell.store(static_cast<uint8_t>(DciState::QUARANTINED),
+                       std::memory_order_release);
+            return;
+        }
+        const uint64_t backoff =
+            computeBackoffNs(slot_meta.consecutive_failures);
+        slot_meta.next_retry_ns =
+            (UINT64_MAX - now_ns < backoff) ? UINT64_MAX : now_ns + backoff;
+        cell.store(static_cast<uint8_t>(DciState::BACKOFF),
+                   std::memory_order_release);
+    }
+
     bool validIndices(int worker_id, size_t dci_idx) const {
         return worker_id >= 0 &&
                static_cast<size_t>(worker_id) < num_workers_ &&
@@ -286,7 +346,11 @@ class DciRecoveryTable {
 
     size_t num_workers_{0};
     size_t num_dci_{0};
+    uint32_t max_recovery_attempts_{kDefaultDciMaxRecoveryAttempts};
+    uint64_t initial_backoff_ns_{kDefaultDciInitialBackoffNs};
+    uint64_t max_backoff_ns_{kDefaultDciMaxBackoffNs};
     std::unique_ptr<std::atomic<uint8_t>[]> states_;
+    std::vector<SlotMeta> meta_;
 };
 
 // Non-copyable RAII guard for a DCI verbs QP handle. Ensures partial worker

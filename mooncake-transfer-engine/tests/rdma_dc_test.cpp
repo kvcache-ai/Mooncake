@@ -590,28 +590,44 @@ TEST(RdmaDcUnitTest, DciRecoveryTableTransitions) {
     };
 
     // With wr_depth > 0: NEEDS_DRAIN -> move_to_err -> DRAINING.
-    EXPECT_EQ(table.processWorker(0, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(
+        table.processWorker(0, 1'000'000ULL, get_depth, move_err, reset_rts),
+        0);
     EXPECT_EQ(move_err_calls, 1);
     EXPECT_EQ(reset_calls, 0);
     EXPECT_EQ(table.state(0, 1), DciState::DRAINING);
 
     // Partial drain: wr_depth == 1 -> stays DRAINING.
     depths[1] = 1;
-    EXPECT_EQ(table.processWorker(0, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(
+        table.processWorker(0, 2'000'000ULL, get_depth, move_err, reset_rts),
+        0);
     EXPECT_EQ(reset_calls, 0);
     EXPECT_EQ(table.state(0, 1), DciState::DRAINING);
 
-    // Complete drain while reset fails -> returns error and reverts
-    // NEEDS_DRAIN.
+    // Complete drain while reset fails -> returns error and enters BACKOFF.
     depths[1] = 0;
     fail_next_reset = true;
-    EXPECT_NE(table.processWorker(0, get_depth, move_err, reset_rts), 0);
+    EXPECT_NE(
+        table.processWorker(0, 3'000'000ULL, get_depth, move_err, reset_rts),
+        0);
     EXPECT_EQ(reset_calls, 1);
-    EXPECT_EQ(table.state(0, 1), DciState::NEEDS_DRAIN);
+    EXPECT_EQ(table.state(0, 1), DciState::BACKOFF);
+    EXPECT_TRUE(table.hasPendingRecovery(0));
 
-    // Retry with depth == 0 and reset succeeding -> RECOVERING -> HEALTHY.
+    // Before backoff deadline, retry is skipped; after deadline with reset
+    // succeeding -> RECOVERING -> HEALTHY.
     fail_next_reset = false;
-    EXPECT_EQ(table.processWorker(0, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(
+        table.processWorker(0, 3'000'000ULL + kDefaultDciInitialBackoffNs - 1,
+                            get_depth, move_err, reset_rts),
+        0);
+    EXPECT_EQ(reset_calls, 1);
+    EXPECT_EQ(table.state(0, 1), DciState::BACKOFF);
+
+    EXPECT_EQ(table.processWorker(0, 3'000'000ULL + kDefaultDciInitialBackoffNs,
+                                  get_depth, move_err, reset_rts),
+              0);
     EXPECT_EQ(reset_calls, 2);
     EXPECT_EQ(table.state(0, 1), DciState::HEALTHY);
     EXPECT_FALSE(table.hasPendingRecovery(0));
@@ -621,6 +637,84 @@ TEST(RdmaDcUnitTest, DciRecoveryTableTransitions) {
     EXPECT_EQ(table.state(0, 0), DciState::NEEDS_DRAIN);
     EXPECT_EQ(table.state(1, 0), DciState::NEEDS_DRAIN);
     EXPECT_EQ(table.state(1, 1), DciState::NEEDS_DRAIN);
+}
+
+TEST(RdmaDcUnitTest, DciRecoveryTableBackoffAndQuarantine) {
+    DciRecoveryTable table(1, 2, /*max_attempts=*/3, /*initial_backoff_ns=*/100,
+                           /*max_backoff_ns=*/250);
+
+    std::vector<int> depths = {0, 0};
+    std::vector<int> reset_counts = {0, 0};
+    std::vector<bool> fail_slot = {false, true};
+
+    auto get_depth = [&](size_t d) { return depths[d]; };
+    auto move_err = [&](size_t) {};
+    auto reset_rts = [&](size_t d) -> int {
+        ++reset_counts[d];
+        return fail_slot[d] ? ERR_ENDPOINT : 0;
+    };
+
+    ASSERT_TRUE(table.requestDrain(0, 1));
+    EXPECT_TRUE(table.isHealthy(0, 0));
+    EXPECT_FALSE(table.isHealthy(0, 1));
+
+    // Attempt 1 fails at t=1000 -> BACKOFF until t=1100 (100ns).
+    EXPECT_NE(table.processWorker(0, 1000, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(reset_counts[1], 1);
+    EXPECT_EQ(table.state(0, 1), DciState::BACKOFF);
+    EXPECT_TRUE(table.hasPendingRecovery(0));
+
+    // Sibling DCI 0 remains healthy throughout and no retry runs before t=1100.
+    EXPECT_EQ(table.processWorker(0, 1050, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(table.processWorker(0, 1099, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(reset_counts[1], 1);
+    EXPECT_TRUE(table.isHealthy(0, 0));
+
+    // Attempt 2 fails at t=1100 -> exponential backoff 200ns until t=1300.
+    EXPECT_NE(table.processWorker(0, 1100, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(reset_counts[1], 2);
+    EXPECT_EQ(table.state(0, 1), DciState::BACKOFF);
+
+    EXPECT_EQ(table.processWorker(0, 1299, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(reset_counts[1], 2);
+
+    // Attempt 3 fails at t=1300 -> reaches max_attempts=3 -> QUARANTINED.
+    EXPECT_NE(table.processWorker(0, 1300, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(reset_counts[1], 3);
+    EXPECT_EQ(table.state(0, 1), DciState::QUARANTINED);
+    EXPECT_TRUE(table.isQuarantined(0, 1));
+    EXPECT_FALSE(table.hasPendingRecovery(0));
+
+    // Subsequent ticks and requestDrain() never touch a quarantined DCI again.
+    EXPECT_FALSE(table.requestDrain(0, 1));
+    EXPECT_EQ(table.processWorker(0, 100000, get_depth, move_err, reset_rts),
+              0);
+    EXPECT_EQ(reset_counts[1], 3);
+    EXPECT_TRUE(table.isHealthy(0, 0));
+
+    // A transient failure on sibling DCI 0 backs off once, then recovers and
+    // clears its consecutive-failure counter so a later failure restarts
+    // cleanly.
+    ASSERT_TRUE(table.requestDrain(0, 0));
+    fail_slot[0] = true;
+    EXPECT_NE(table.processWorker(0, 2000, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(table.state(0, 0), DciState::BACKOFF);
+    fail_slot[0] = false;
+    EXPECT_EQ(table.processWorker(0, 2100, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(table.state(0, 0), DciState::HEALTHY);
+    EXPECT_TRUE(table.isQuarantined(0, 1));
+
+    // Triggering another failure on DCI 0 waits the initial 100ns (not 200ns).
+    ASSERT_TRUE(table.requestDrain(0, 0));
+    fail_slot[0] = true;
+    EXPECT_NE(table.processWorker(0, 3000, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(reset_counts[0], 3);
+    fail_slot[0] = false;
+    EXPECT_EQ(table.processWorker(0, 3099, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(reset_counts[0], 3);
+    EXPECT_EQ(table.processWorker(0, 3100, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(reset_counts[0], 4);
+    EXPECT_EQ(table.state(0, 0), DciState::HEALTHY);
 }
 
 TEST(RdmaDcUnitTest, PeerCacheFastPathFindActiveAndTargetIdCheck) {

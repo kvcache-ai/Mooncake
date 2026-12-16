@@ -402,15 +402,25 @@ void DcPeerCache::clearForce() {
     retired_.clear();
 }
 
-DciRecoveryTable::DciRecoveryTable(int num_workers, size_t num_dci_per_worker) {
-    reset(num_workers, num_dci_per_worker);
+DciRecoveryTable::DciRecoveryTable(int num_workers, size_t num_dci_per_worker,
+                                   uint32_t max_attempts,
+                                   uint64_t initial_backoff_ns,
+                                   uint64_t max_backoff_ns) {
+    reset(num_workers, num_dci_per_worker, max_attempts, initial_backoff_ns,
+          max_backoff_ns);
 }
 
-void DciRecoveryTable::reset(int num_workers, size_t num_dci_per_worker) {
+void DciRecoveryTable::reset(int num_workers, size_t num_dci_per_worker,
+                             uint32_t max_attempts, uint64_t initial_backoff_ns,
+                             uint64_t max_backoff_ns) {
+    max_recovery_attempts_ = max_attempts;
+    initial_backoff_ns_ = initial_backoff_ns;
+    max_backoff_ns_ = std::max(max_backoff_ns, initial_backoff_ns);
     if (num_workers <= 0 || num_dci_per_worker == 0) {
         num_workers_ = 0;
         num_dci_ = 0;
         states_.reset();
+        meta_.clear();
         return;
     }
     num_workers_ = static_cast<size_t>(num_workers);
@@ -421,6 +431,7 @@ void DciRecoveryTable::reset(int num_workers, size_t num_dci_per_worker) {
         states_[i].store(static_cast<uint8_t>(DciState::HEALTHY),
                          std::memory_order_relaxed);
     }
+    meta_.assign(total, SlotMeta{});
 }
 
 DciState DciRecoveryTable::state(int worker_id, size_t dci_idx) const {
@@ -433,6 +444,10 @@ DciState DciRecoveryTable::state(int worker_id, size_t dci_idx) const {
 
 bool DciRecoveryTable::isHealthy(int worker_id, size_t dci_idx) const {
     return state(worker_id, dci_idx) == DciState::HEALTHY;
+}
+
+bool DciRecoveryTable::isQuarantined(int worker_id, size_t dci_idx) const {
+    return state(worker_id, dci_idx) == DciState::QUARANTINED;
 }
 
 bool DciRecoveryTable::requestDrain(int worker_id, size_t dci_idx) {
@@ -458,8 +473,10 @@ bool DciRecoveryTable::hasPendingRecovery(int worker_id) const {
         return false;
     }
     for (size_t d = 0; d < num_dci_; ++d) {
-        if (states_[index(worker_id, d)].load(std::memory_order_acquire) !=
-            static_cast<uint8_t>(DciState::HEALTHY)) {
+        const uint8_t raw =
+            states_[index(worker_id, d)].load(std::memory_order_acquire);
+        if (raw != static_cast<uint8_t>(DciState::HEALTHY) &&
+            raw != static_cast<uint8_t>(DciState::QUARANTINED)) {
             return true;
         }
     }
@@ -557,7 +574,6 @@ struct RdmaDcContext::Impl {
         mlx5dv_qp_ex *mqpx{nullptr};
         uint32_t qp_num{0};
         std::atomic<int> wr_depth{0};
-        bool last_recovery_failed{false};
     };
 
     struct WorkerDcState {
@@ -1161,8 +1177,9 @@ int RdmaDcContext::submitPostSend(
     bool any_recoverable = false;
     for (size_t offset = 0; offset < num_dci; ++offset) {
         const size_t idx = (start_dci + offset) % num_dci;
-        if (!impl_->recovery_table.isHealthy(worker_id, idx)) {
-            if (!worker->dcis[idx]->last_recovery_failed) {
+        const DciState st = impl_->recovery_table.state(worker_id, idx);
+        if (st != DciState::HEALTHY) {
+            if (st != DciState::QUARANTINED) {
                 any_recoverable = true;
             }
             continue;
@@ -1327,8 +1344,15 @@ void RdmaDcContext::processDciRecovery(int worker_id) {
     auto &worker = impl_->workers[static_cast<size_t>(worker_id)];
     if (!worker) return;
 
+    bool already_quarantined[kMaxDciPerWorker] = {};
+    const size_t tracked_dcis = std::min(worker->dcis.size(), kMaxDciPerWorker);
+    for (size_t d = 0; d < tracked_dcis; ++d) {
+        already_quarantined[d] =
+            impl_->recovery_table.isQuarantined(worker_id, d);
+    }
+
     impl_->recovery_table.processWorker(
-        worker_id,
+        worker_id, static_cast<uint64_t>(getCurrentTimeInNano()),
         [&worker](size_t dci_idx) -> int {
             if (dci_idx >= worker->dcis.size() || !worker->dcis[dci_idx]) {
                 return 0;
@@ -1356,11 +1380,19 @@ void RdmaDcContext::processDciRecovery(int worker_id) {
                 !worker->dcis[dci_idx]->qp) {
                 return ERR_INVALID_ARGUMENT;
             }
-            const int rc = transitionDciToRts(
-                context_, worker->dcis[dci_idx]->qp.get(), dci_idx);
-            worker->dcis[dci_idx]->last_recovery_failed = (rc != 0);
-            return rc;
+            return transitionDciToRts(context_, worker->dcis[dci_idx]->qp.get(),
+                                      dci_idx);
         });
+
+    for (size_t d = 0; d < tracked_dcis; ++d) {
+        if (!already_quarantined[d] &&
+            impl_->recovery_table.isQuarantined(worker_id, d)) {
+            LOG(ERROR) << "RDMA DC: quarantining DCI qpn="
+                       << worker->dcis[d]->qp_num << " on "
+                       << context_.deviceName() << " (worker=" << worker_id
+                       << ", dci=" << d << ") after repeated recovery failures";
+        }
+    }
 }
 
 bool RdmaDcContext::hasPendingRecovery(int worker_id) const {
