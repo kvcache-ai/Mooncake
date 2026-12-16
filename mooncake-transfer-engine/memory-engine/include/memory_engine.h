@@ -11,8 +11,8 @@
 
 namespace mooncake {
 
-enum class MemoryEngineMemType { Host, Device };
-enum class MemoryEngineTransport { DeviceSdma, DeviceRdma, DeviceUrma };
+enum class MemoryEngineMemType { HOST, DEVICE };
+enum class MemoryEngineTransport { DEVICE_SDMA, DEVICE_RDMA, DEVICE_URMA };
 
 struct MemoryEngineConfig {
     // All ranks connect to the same ConfigStore. For MemoryEngineServer,
@@ -29,7 +29,7 @@ struct MemoryEngineConfig {
     // Local physical memory in GiB. Set both to zero to only consume memory.
     uint32_t hostMemSizeGiB = 0;
     uint32_t deviceMemSizeGiB = 0;
-    MemoryEngineTransport transport = MemoryEngineTransport::DeviceSdma;
+    MemoryEngineTransport transport = MemoryEngineTransport::DEVICE_SDMA;
 };
 
 struct MemoryEngineCopyEntry {
