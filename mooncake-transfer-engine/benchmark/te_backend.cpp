@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include <cstdio>
-#include <fstream>
 #include <limits>
 
 #include "te_backend.h"
@@ -23,6 +22,7 @@
 #include "common.h"
 #include "char_util.h"
 #include "numa_first_touch.h"
+#include "pci_numa.h"
 
 #include <linux/mman.h>
 #include <sys/mman.h>
@@ -42,15 +42,6 @@ namespace mooncake {
 namespace tent {
 
 #ifdef USE_CUDA
-static inline int getNumaNodeFromPciDevice(const std::string& pci_bdf) {
-    std::string sysfs_path = "/sys/bus/pci/devices/" + pci_bdf + "/numa_node";
-    std::ifstream numa_file(sysfs_path);
-    if (!numa_file.is_open()) return -1;
-    int numa_node = -1;
-    numa_file >> numa_node;
-    if (numa_file.fail()) return -1;
-    return numa_node;
-}
 static inline int getCudaDeviceNumaID(int cuda_id) {
     char pci_bus_id[20];
     auto err = cudaDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), cuda_id);
@@ -72,14 +63,7 @@ static inline int getSunriseDeviceNumaID(int dev_id) {
         return 0;
     }
     for (char* ch = pci_bus_id; (*ch = to_lower(*ch)); ch++);
-    std::string sysfs_path =
-        "/sys/bus/pci/devices/" + std::string(pci_bus_id) + "/numa_node";
-    std::ifstream numa_file(sysfs_path);
-    if (!numa_file.is_open()) return -1;
-    int numa_node = -1;
-    numa_file >> numa_node;
-    if (numa_file.fail()) return -1;
-    return numa_node;
+    return getNumaNodeFromPciDevice(pci_bus_id);
 }
 #else
 static inline int getCudaDeviceNumaID(int cuda_id) { return 0; }
