@@ -141,6 +141,29 @@ What it provides:
 - mirrored-authority publication plus ranked authority reads for repair and convergence
 - drain, migration, and shrink route updates through the object route CRUD/CAS facade once the affected key is known
 
+### Suspect routes after existence checks
+
+Existence checks use the cached readable membership snapshot. If no hot or
+materialized cold copy has a readable owner, the check returns false and marks
+the route suspect instead of immediately deleting it. A later check clears the
+mark when membership recovers. The route and its version remain available to
+the existing read and recovery paths.
+
+Each authority keeps a FIFO with a 128 MiB estimated retained-route budget,
+using the existing route indexes and delete-marker mechanism. Repeated failures
+and identical mirrored updates do not renew an entry's position. When the
+budget is exceeded, the oldest entry is removed only if its version still
+matches and it remains unreadable in the current sampled membership. Readable
+cold copies, NoF backing and hard-pinned objects are protected from this
+eviction. A readable successor of a cold owner's stable identity can serve its
+persistent copy; hot replicas still require the exact owner epoch.
+
+This is bounded cache retention, not proof that an owner has permanently left.
+Capacity pressure can evict a still-recoverable route, and an oversized entry
+can be evicted immediately. Only routes observed by existence checks enter the
+FIFO; this budget does not bound the whole route table or provide a background
+scan or a retention timeout.
+
 ### SSD fallback with retained hot replicas
 
 Reads prefer readable hot replicas. When hot replicas are unavailable, an

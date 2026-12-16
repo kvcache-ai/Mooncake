@@ -4,8 +4,8 @@ use std::sync::{Arc, OnceLock};
 use dashmap::DashMap;
 use mooncake_store_core::{
     AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, CasResult,
-    ClientRuntimeId, ClientStableId, ColdBackingState, NamespaceScope, ObjectKey, ObjectRoute,
-    Result, ReuseIdentity, RouteCasRequest, RouteVersion, StoreError,
+    ClientRuntimeId, ClientStableId, NamespaceScope, ObjectKey, ObjectRoute, Result, ReuseIdentity,
+    RouteCasRequest, RouteVersion, StoreError,
 };
 use parking_lot::Mutex as ParkingMutex;
 
@@ -114,35 +114,29 @@ pub(crate) fn authority_contains_many(
     keys: &[ObjectKey],
 ) -> Result<Vec<bool>> {
     let mesh = route_mesh(namespace);
+    let mut slot = mesh
+        .authorities
+        .get_mut(&authority.0)
+        .ok_or_else(|| not_attached(authority))?;
+    if slot.ref_count == 0 {
+        return Err(not_attached(authority));
+    }
+    // Sample membership after acquiring the table, not before waiting for it.
     let filter = mesh.readable_filter.lock().clone();
     match filter {
         None => {
-            let slot = mesh
-                .authorities
-                .get(&authority.0)
-                .ok_or_else(|| not_attached(authority))?;
-            if slot.ref_count == 0 {
-                return Err(not_attached(authority));
-            }
+            slot.table.clear_suspects(keys);
             Ok(slot.table.contains_many(keys))
         }
         Some(readable) => {
-            let mut slot = mesh
-                .authorities
-                .get_mut(&authority.0)
-                .ok_or_else(|| not_attached(authority))?;
-            if slot.ref_count == 0 {
-                return Err(not_attached(authority));
-            }
             let results = slot.table.contains_readable_many(keys, &readable);
-            if results.iter().any(|r| !r) {
-                let evict_keys: Vec<_> = keys
-                    .iter()
-                    .zip(results.iter())
-                    .filter(|(_, &r)| !r)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                slot.table.evict_unreadable_routes(&evict_keys, &readable);
+            for (key, is_readable) in keys.iter().zip(&results) {
+                let key = std::slice::from_ref(key);
+                if *is_readable {
+                    slot.table.clear_suspects(key);
+                } else {
+                    slot.table.quarantine_unreadable_routes(key, &readable);
+                }
             }
             Ok(results)
         }
@@ -394,13 +388,7 @@ pub fn route_has_readable_replicas(namespace: &str, route: &ObjectRoute) -> bool
     let filter = mesh.readable_filter.lock().clone();
     match filter {
         None => true,
-        Some(readable) => {
-            route.replicas.iter().any(|r| readable.contains(&r.owner))
-                || route
-                    .cold_backing
-                    .as_ref()
-                    .is_some_and(|cb| cb.state == ColdBackingState::Materialized)
-        }
+        Some(readable) => crate::table::route_has_readable_replicas(route, &readable),
     }
 }
 
