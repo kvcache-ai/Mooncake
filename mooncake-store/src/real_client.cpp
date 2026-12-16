@@ -9578,7 +9578,7 @@ RealClient::batch_get_into_multi_buffers_internal(
             FanOutDuplicates(dup_jobs, results);
         }
 
-        // DISK/DFS: one batched BatchGet into temp buffers, then scatter.
+        // DISK/DFS: read and scatter as many objects as fit per wave.
         {
             // Scatter temp buffer -> user multi_buffers (GPU or host).
             // Returns false and sets results[original_index] on error.
@@ -9611,71 +9611,17 @@ RealClient::batch_get_into_multi_buffers_internal(
             std::vector<QueryResult> disk_batch_qrs;
             std::unordered_map<std::string, std::vector<Slice>>
                 disk_batch_slices;
-            std::vector<std::string> disk_key_order;
             std::unordered_map<std::string, std::unique_ptr<BufferHandle>>
                 temp_handles;
 
-            for (auto &[key, op] : valid_local_disk_ops) {
-                if (op.is_local_disk) continue;
-                const auto &replica = op.replica;
-                const char *replica_type =
-                    replica.is_dfs_replica() ? "DFS" : "DISK";
-                auto alloc_result =
-                    client_buffer_allocator_->allocate(op.total_size);
-                if (!alloc_result) {
-                    LOG(ERROR)
-                        << "Failed to allocate temp buffer for " << replica_type
-                        << " read, key: " << key << ", size: " << op.total_size;
-                    results[op.original_index] =
-                        tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-                    continue;
-                }
-                auto handle =
-                    std::make_unique<BufferHandle>(std::move(*alloc_result));
-                std::vector<Slice> disk_slices;
-                allocateSlices(disk_slices, replica, handle->ptr());
-                disk_batch_keys.push_back(key);
-                disk_batch_qrs.push_back(
-                    FilterQueryResult(op.query_result, replica));
-                disk_batch_slices[key] = std::move(disk_slices);
-                disk_key_order.push_back(key);
-                temp_handles.emplace(key, std::move(handle));
-            }
-
-            if (!disk_batch_keys.empty()) {
-                auto disk_results =
-                    client_->BatchGet(disk_batch_keys, disk_batch_qrs,
-                                      disk_batch_slices, group_by_target);
-
-                for (size_t di = 0; di < disk_key_order.size(); ++di) {
-                    const auto &key = disk_key_order[di];
-                    auto &op = valid_local_disk_ops.at(key);
-                    auto handle_it = temp_handles.find(key);
-                    const char *replica_type =
-                        op.replica.is_dfs_replica() ? "DFS" : "DISK";
-                    if (!disk_results[di]) {
-                        LOG(ERROR)
-                            << replica_type << " BatchGet failed for key '"
-                            << key
-                            << "': " << toString(disk_results[di].error());
-                        results[op.original_index] =
-                            tl::make_unexpected(disk_results[di].error());
-                        continue;
-                    }
-                    if (!scatter_to_buffers(
-                            key, static_cast<char *>(handle_it->second->ptr()),
-                            op))
-                        continue;
-                }
-            }
-
             // Fan the primary's verified temp bytes out to duplicate
             // destination buffer lists (device-aware, same as primaries).
-            std::vector<DuplicateFanOutJob> dup_jobs;
+            std::unordered_map<std::string, std::vector<DuplicateFanOutJob>>
+                duplicate_jobs;
             for (const auto &dup : duplicate_disk_ops) {
                 const auto &primary_op = valid_local_disk_ops.at(dup.key);
                 if (primary_op.is_local_disk) continue;
-                dup_jobs.push_back(DuplicateFanOutJob{
+                duplicate_jobs[dup.key].push_back(DuplicateFanOutJob{
                     .dup_result_index = dup.original_index,
                     .primary_result_index = primary_op.original_index,
                     .key = dup.key,
@@ -9700,8 +9646,94 @@ RealClient::batch_get_into_multi_buffers_internal(
                                 " duplicate read, key: " + key);
                     }});
             }
-            FanOutDuplicates(dup_jobs, results);
-            // temp_handles: BufferHandle RAII releases allocator memory
+
+            auto fan_out = [&](const std::string &key) {
+                auto it = duplicate_jobs.find(key);
+                if (it != duplicate_jobs.end()) {
+                    FanOutDuplicates(it->second, results);
+                }
+            };
+
+            auto flush = [&]() {
+                if (disk_batch_keys.empty()) return;
+                auto disk_results =
+                    client_->BatchGet(disk_batch_keys, disk_batch_qrs,
+                                      disk_batch_slices, group_by_target);
+
+                for (size_t di = 0; di < disk_batch_keys.size(); ++di) {
+                    const auto &key = disk_batch_keys[di];
+                    auto &op = valid_local_disk_ops.at(key);
+                    auto handle_it = temp_handles.find(key);
+                    const char *replica_type =
+                        op.replica.is_dfs_replica() ? "DFS" : "DISK";
+                    if (disk_results.size() != disk_batch_keys.size()) {
+                        results[op.original_index] =
+                            tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+                        continue;
+                    }
+                    if (!disk_results[di]) {
+                        LOG(ERROR)
+                            << replica_type << " BatchGet failed for key '"
+                            << key
+                            << "': " << toString(disk_results[di].error());
+                        results[op.original_index] =
+                            tl::make_unexpected(disk_results[di].error());
+                        continue;
+                    }
+                    if (!scatter_to_buffers(
+                            key, static_cast<char *>(handle_it->second->ptr()),
+                            op))
+                        continue;
+                }
+
+                // Duplicate targets must be filled before we reuse the arena.
+                if (!duplicate_jobs.empty()) {
+                    for (const auto &key : disk_batch_keys) fan_out(key);
+                }
+                disk_batch_keys.clear();
+                disk_batch_qrs.clear();
+                disk_batch_slices.clear();
+                temp_handles.clear();
+            };
+
+            // Preserve input order, processing each primary exactly once.
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const auto &key = keys[i];
+                auto it = valid_local_disk_ops.find(key);
+                if (it == valid_local_disk_ops.end()) continue;
+                auto &op = it->second;
+                if (op.is_local_disk || op.original_index != i) continue;
+                const auto &replica = op.replica;
+                const char *replica_type =
+                    replica.is_dfs_replica() ? "DFS" : "DISK";
+                auto alloc_result =
+                    client_buffer_allocator_->allocate(op.total_size);
+                // Flush our own allocations before reporting arena pressure.
+                if (!alloc_result && !disk_batch_keys.empty()) {
+                    flush();
+                    alloc_result =
+                        client_buffer_allocator_->allocate(op.total_size);
+                }
+                if (!alloc_result) {
+                    LOG(ERROR)
+                        << "Failed to allocate temp buffer for " << replica_type
+                        << " read, key: " << key << ", size: " << op.total_size;
+                    results[op.original_index] =
+                        tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                    fan_out(key);
+                    continue;
+                }
+                auto handle =
+                    std::make_unique<BufferHandle>(std::move(*alloc_result));
+                std::vector<Slice> disk_slices;
+                allocateSlices(disk_slices, replica, handle->ptr());
+                disk_batch_keys.push_back(key);
+                disk_batch_qrs.push_back(
+                    FilterQueryResult(op.query_result, replica));
+                disk_batch_slices[key] = std::move(disk_slices);
+                temp_handles.emplace(key, std::move(handle));
+            }
+            flush();
         }
     }
 
