@@ -205,7 +205,7 @@ A single pre-allocated file (`kv_cache.data`) is shared by all objects. Space wi
 `BucketBackendConfig` and `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY` default to **`lru`**. Supported values are `lru`, `fifo`, and `none`.
 
 - **Per-disk logical quota**: Each configured disk has its own `DiskState::max_total_size`, set from `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE_LIST` (one entry per disk) or falling back to scalar `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE`. When the effective policy is `lru` or `fifo` and a disk's configured quota is `<= 0`, `Init()` automatically sets that disk's quota to **90% of its filesystem capacity**. Setting `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=none` disables write-time eviction and skips this 90% auto-quota.
-- **Per-disk candidate selection**: Eviction runs at **whole-bucket** granularity against the target disk's index, skipping buckets whose master notification is still pending (`offload_notification_pending_`):
+- **Per-disk candidate selection**: Eviction runs at **whole-bucket** granularity against the target disk's index. It skips buckets while the master notification is in flight. If the completion RPC for a streaming write fails with `RPC_FAIL` or `RPC_TIMEOUT`, the bucket remains readable and protected until a subsequent metadata scan successfully registers that key or the periodic reclaim query confirms a complete local replica. Eviction still requires the usual master approval.
 
 | Policy | Candidate selection (per disk) |
 |--------|--------------------------------|
