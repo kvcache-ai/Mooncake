@@ -3752,6 +3752,23 @@ Status TransferEngineImpl::submitTransfer(
                           QueueOwnerKind::User);
 }
 
+Status TransferEngineImpl::cancelBatch(BatchID batch_id) {
+    std::lock_guard<std::recursive_mutex> lock(progressLockFor(batch_id));
+    if (!isBatchAlive(batch_id))
+        return Status::InvalidArgument("Batch is not alive" LOC_MARK);
+    auto* batch = reinterpret_cast<Batch*>(batch_id);
+    for (auto& task : batch->task_list) task.cancel_requested = true;
+    CHECK_STATUS(cancelQueuedOwners(batch_id));
+    Status first_error;
+    // All aliases are already marked. Cancel each physical owner once.
+    for (auto& task : batch->task_list) {
+        if (task.derived || task.status != PENDING) continue;
+        auto status = cancelOwnerTask(*batch, task);
+        if (!status.ok() && first_error.ok()) first_error = std::move(status);
+    }
+    return first_error;
+}
+
 Status TransferEngineImpl::cancelTransfer(BatchID batch_id, size_t task_id) {
     if (!batch_id) return Status::InvalidArgument("Invalid batch ID" LOC_MARK);
     std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
@@ -3800,6 +3817,21 @@ Status TransferEngineImpl::cancelTransfer(BatchID batch_id, size_t task_id) {
     }
 
     auto& owner = batch->task_list[owner_task_id];
+    CHECK_STATUS(cancelOwnerTask(*batch, owner));
+    if (owner.status != PENDING) return Status::OK();
+    // Merged public tasks share one physical transport task. Mark every alias
+    // so polling any of them cannot trigger failover after cancellation.
+    for (size_t alias_id = 0; alias_id < batch->task_list.size(); ++alias_id) {
+        auto& task = batch->task_list[alias_id];
+        if (alias_id == owner_task_id ||
+            (task.derived && task.physical_owner_task_id == owner_task_id)) {
+            task.cancel_requested = true;
+        }
+    }
+    return Status::OK();
+}
+
+Status TransferEngineImpl::cancelOwnerTask(Batch& batch, TaskInfo& owner) {
     if (owner.status != PENDING) return Status::OK();
     if (owner.staging) {
         return Status::NotImplemented(
@@ -3812,7 +3844,7 @@ Status TransferEngineImpl::cancelTransfer(BatchID batch_id, size_t task_id) {
         return Status::OK();
     }
     auto& transport = transport_list_[owner.type];
-    auto& sub_batch = batch->sub_batch[owner.type];
+    auto& sub_batch = batch.sub_batch[owner.type];
     if (!transport || !sub_batch) {
         return Status::InvalidArgument("Transport not available" LOC_MARK);
     }
@@ -3821,17 +3853,7 @@ Status TransferEngineImpl::cancelTransfer(BatchID batch_id, size_t task_id) {
             "selected transport does not support cancellation" LOC_MARK);
     }
 
-    CHECK_STATUS(transport->cancelTransferTask(sub_batch, owner.sub_task_id));
-    // Merged public tasks share one physical transport task. Mark every alias
-    // so polling any of them cannot trigger failover after cancellation.
-    for (size_t alias_id = 0; alias_id < batch->task_list.size(); ++alias_id) {
-        auto& task = batch->task_list[alias_id];
-        if (alias_id == owner_task_id ||
-            (task.derived && task.physical_owner_task_id == owner_task_id)) {
-            task.cancel_requested = true;
-        }
-    }
-    return Status::OK();
+    return transport->cancelTransferTask(sub_batch, owner.sub_task_id);
 }
 
 Status TransferEngineImpl::resubmitTransferTask(Batch* batch, size_t task_id) {
