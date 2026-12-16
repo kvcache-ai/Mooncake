@@ -38,7 +38,23 @@
 namespace mooncake {
 
 class RdmaContext;
+class TransferMetadata;
 struct RailCounters;
+
+struct CachedDcPeerInfo {
+    uint32_t lid{0};
+    std::string gid;
+    uint32_t dct_num{0};
+    uint64_t dc_key{0};
+};
+
+// Resolves peer DCT metadata strictly from local in-memory metadata caches
+// without performing network I/O on the transfer worker thread.
+bool resolveCachedDcPeerInfo(TransferMetadata &meta,
+                             Transport::SegmentID target_id,
+                             const std::string &peer_nic_path,
+                             CachedDcPeerInfo &out,
+                             bool *segment_found = nullptr);
 
 // Parses a colon-separated 16-byte GID string (e.g. "0000:0000:...").
 // Returns 0 on success, ERR_INVALID_ARGUMENT on malformed input.

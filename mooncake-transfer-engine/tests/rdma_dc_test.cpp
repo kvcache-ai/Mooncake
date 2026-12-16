@@ -88,6 +88,7 @@ class GlobalConfigGuard {
 class InMemoryMetadataPlugin : public MetadataStoragePlugin {
    public:
     bool get(const std::string &key, Json::Value &value) override {
+        ++get_calls_;
         auto it = store_.find(key);
         if (it == store_.end()) return false;
         value = it->second;
@@ -96,6 +97,7 @@ class InMemoryMetadataPlugin : public MetadataStoragePlugin {
 
     GetResult getWithStatus(const std::string &key,
                             Json::Value &value) override {
+        ++get_calls_;
         auto it = store_.find(key);
         if (it == store_.end()) return GetResult::kNotFound;
         value = it->second;
@@ -116,11 +118,13 @@ class InMemoryMetadataPlugin : public MetadataStoragePlugin {
 
     const std::string &lastKey() const { return last_key_; }
     const Json::Value &lastValue() const { return last_value_; }
+    int getCallCount() const { return get_calls_; }
 
    private:
     std::map<std::string, Json::Value> store_;
     std::string last_key_;
     Json::Value last_value_;
+    int get_calls_{0};
 };
 
 class TestableTransferMetadata : public TransferMetadata {
@@ -912,6 +916,61 @@ TEST(RdmaDcUnitTest, OwnedDciQpReleasesOnPartialInitFailure) {
     ASSERT_EQ(destroyed.size(), 3u);
     EXPECT_EQ(destroyed[2], 501u);
     g_destroyed_dci_qps = nullptr;
+}
+
+TEST(RdmaDcUnitTest, ResolveCachedDcPeerInfoIsCacheOnly) {
+    GlobalConfigGuard guard;
+    globalConfig().metacache = false;
+
+    auto plugin = std::make_shared<InMemoryMetadataPlugin>();
+    TestableTransferMetadata meta(plugin);
+
+    // Put a remote segment in backing plugin storage ONLY (not in memory cache)
+    // and ensure cache-only lookup does not perform metadata plugin I/O.
+    auto uncached_desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    uncached_desc->name = "remote_uncached";
+    uncached_desc->protocol = "rdma";
+    uncached_desc->devices.push_back(
+        {"mlx5_0", 1, "gid_remote", {}, 9999, 0x1234});
+    ASSERT_EQ(meta.updateSegmentDesc("remote_uncached", *uncached_desc), 0);
+    const int calls_before = plugin->getCallCount();
+
+    CachedDcPeerInfo info;
+    bool segment_found = true;
+    EXPECT_FALSE(resolveCachedDcPeerInfo(meta, 42, "remote_uncached@mlx5_0",
+                                         info, &segment_found));
+    EXPECT_FALSE(segment_found);
+    EXPECT_EQ(plugin->getCallCount(), calls_before);
+
+    // Populate in-memory segment cache directly and verify DC vs RC device
+    // resolution works both by SegmentID and by cached server name.
+    auto cached_desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    cached_desc->name = "peer_cached";
+    cached_desc->protocol = "rdma";
+    cached_desc->devices.push_back({"mlx5_rc", 1, "gid_rc", {}, 0, 0});
+    cached_desc->devices.push_back({"mlx5_dc", 7, "gid_dc", {}, 4321, 0xabcd});
+    meta.addLocalSegment(9, "peer_cached", std::move(cached_desc));
+
+    EXPECT_FALSE(resolveCachedDcPeerInfo(meta, 9, "peer_cached@mlx5_rc", info,
+                                         &segment_found));
+    EXPECT_TRUE(segment_found);
+    EXPECT_EQ(plugin->getCallCount(), calls_before);
+
+    EXPECT_TRUE(resolveCachedDcPeerInfo(meta, 9, "peer_cached@mlx5_dc", info,
+                                        &segment_found));
+    EXPECT_TRUE(segment_found);
+    EXPECT_EQ(info.lid, 7u);
+    EXPECT_EQ(info.gid, "gid_dc");
+    EXPECT_EQ(info.dct_num, 4321u);
+    EXPECT_EQ(info.dc_key, 0xabcdULL);
+
+    // Fallback by cached server name when target_id does not match directly.
+    CachedDcPeerInfo fallback_info;
+    EXPECT_TRUE(resolveCachedDcPeerInfo(meta, 777, "peer_cached@mlx5_dc",
+                                        fallback_info, &segment_found));
+    EXPECT_TRUE(segment_found);
+    EXPECT_EQ(fallback_info.dct_num, 4321u);
+    EXPECT_EQ(plugin->getCallCount(), calls_before);
 }
 
 #ifndef USE_MLX5DV

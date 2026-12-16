@@ -502,6 +502,41 @@ int OwnedDciQp::reset(ibv_qp *new_qp) {
     return ret;
 }
 
+bool resolveCachedDcPeerInfo(TransferMetadata &meta,
+                             Transport::SegmentID target_id,
+                             const std::string &peer_nic_path,
+                             CachedDcPeerInfo &out, bool *segment_found) {
+    out = CachedDcPeerInfo{};
+    if (segment_found) *segment_found = false;
+
+    const std::string peer_nic_name = getNicNameFromNicPath(peer_nic_path);
+    auto segment_desc = meta.getCachedSegmentDescByID(target_id);
+    if (!segment_desc) {
+        const Transport::SegmentID cached_id =
+            meta.getCachedSegmentID(getServerNameFromNicPath(peer_nic_path));
+        if (cached_id != static_cast<Transport::SegmentID>(-1)) {
+            segment_desc = meta.getCachedSegmentDescByID(cached_id);
+        }
+    }
+    if (!segment_desc) {
+        return false;
+    }
+    if (segment_found) *segment_found = true;
+
+    for (const auto &dev : segment_desc->devices) {
+        if (dev.name != peer_nic_name) continue;
+        if (dev.dct_num == 0 || dev.dc_key == 0) {
+            return false;
+        }
+        out.lid = dev.lid;
+        out.gid = dev.gid;
+        out.dct_num = dev.dct_num;
+        out.dc_key = dev.dc_key;
+        return true;
+    }
+    return false;
+}
+
 #ifdef USE_MLX5DV
 
 struct RdmaDcContext::Impl {
@@ -547,16 +582,6 @@ ibv_mtu effectiveDcMtu(const RdmaContext &context) {
         mtu = globalConfig().mtu_length;
     }
     return mtu;
-}
-
-const TransferMetadata::DeviceDesc *findDeviceInSegment(
-    const std::shared_ptr<TransferMetadata::SegmentDesc> &segment_desc,
-    const std::string &nic_name) {
-    if (!segment_desc) return nullptr;
-    for (const auto &dev : segment_desc->devices) {
-        if (dev.name == nic_name) return &dev;
-    }
-    return nullptr;
 }
 
 int transitionDciToRts(RdmaContext &context, ibv_qp *qp, size_t dci_idx) {
@@ -1066,33 +1091,29 @@ int RdmaDcContext::submitPostSend(
     DcPeerTarget *target =
         worker->peer_cache->findActive(peer_nic_path, target_id);
     if (!target) {
-        const std::string peer_nic_name = getNicNameFromNicPath(peer_nic_path);
         auto meta = context_.engine().meta();
-        auto segment_desc = meta->getSegmentDescByID(target_id);
-        if (!segment_desc) {
-            segment_desc = meta->getSegmentDescByName(
-                getServerNameFromNicPath(peer_nic_path));
-        }
-
-        const TransferMetadata::DeviceDesc *peer_dev =
-            findDeviceInSegment(segment_desc, peer_nic_name);
-        if ((!peer_dev || peer_dev->dct_num == 0 || peer_dev->dc_key == 0) &&
-            target_id != LOCAL_SEGMENT_ID) {
-            segment_desc = meta->getSegmentDescByID(target_id, true);
-            peer_dev = findDeviceInSegment(segment_desc, peer_nic_name);
-        }
-
-        if (!peer_dev || peer_dev->dct_num == 0 || peer_dev->dc_key == 0) {
-            LOG_EVERY_N(ERROR, 100)
-                << "RDMA DC: peer NIC " << peer_nic_path
-                << " does not advertise valid DCT metadata (dct_num/dc_key); "
-                   "ensure remote peer enables MC_USE_RDMA_DC";
+        CachedDcPeerInfo peer_info;
+        bool segment_found = false;
+        if (!meta || !resolveCachedDcPeerInfo(*meta, target_id, peer_nic_path,
+                                              peer_info, &segment_found)) {
+            if (!segment_found) {
+                LOG_EVERY_N(WARNING, 100)
+                    << "RDMA DC: cached metadata missing for peer NIC "
+                    << peer_nic_path
+                    << "; failing slice for asynchronous metadata refresh";
+            } else {
+                LOG_EVERY_N(ERROR, 100)
+                    << "RDMA DC: peer NIC " << peer_nic_path
+                    << " does not advertise valid DCT metadata "
+                       "(dct_num/dc_key); ensure remote peer enables "
+                       "MC_USE_RDMA_DC";
+            }
             failSliceList(slice_list, failed_slice_list, requested);
             return ERR_ENDPOINT;
         }
 
         ibv_gid peer_gid = {};
-        if (parseRdmaGidString(peer_dev->gid, peer_gid) != 0) {
+        if (parseRdmaGidString(peer_info.gid, peer_gid) != 0) {
             failSliceList(slice_list, failed_slice_list, requested);
             return ERR_INVALID_ARGUMENT;
         }
@@ -1106,8 +1127,8 @@ int RdmaDcContext::submitPostSend(
             return ERR_CONTEXT;
         }
 
-        const DcPeerKey peer_key{peer_dev->lid, peer_dev->gid,
-                                 peer_dev->dct_num, peer_dev->dc_key,
+        const DcPeerKey peer_key{peer_info.lid, peer_info.gid,
+                                 peer_info.dct_num, peer_info.dc_key,
                                  local_gid_index};
         RailCounters *rail_counters = nullptr;
 #ifdef WITH_METRICS
