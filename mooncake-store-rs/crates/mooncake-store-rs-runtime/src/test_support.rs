@@ -26,10 +26,9 @@ use mooncake_store_core::{
     CasResult, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
     CompatibilityDescriptor, HandoffPlan, MetadataBackend, ObjectKey, ObjectRoute, RoutePolicy,
     RoutePolicyDomain, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
-    SegmentReservation, StoreError, TenantObjectAccounting, TenantPolicy, TenantPolicyScope,
-    TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest,
-    TenantQuotaReservation, TenantQuotaReservationOutcome, TenantQuotaReservationRequest,
-    TenantQuotaState,
+    StoreError, TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
+    TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest, TenantQuotaReservation,
+    TenantQuotaReservationOutcome, TenantQuotaReservationRequest, TenantQuotaState,
 };
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 use mooncake_store_rs_transport::{
@@ -680,26 +679,6 @@ impl MetadataBackend for BlockingHealthMetadata {
         self.inner.update_segment_state(owner, segment, next)
     }
 
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<SegmentReservation> {
-        self.inner.reserve_segment(owner, segment, length_bytes)
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<()> {
-        self.inner
-            .release_segment(owner, segment, offset_bytes, length_bytes)
-    }
-
     fn get_object_route(
         &self,
         key: &ObjectKey,
@@ -946,26 +925,6 @@ impl MetadataBackend for RecoveryCountingMetadata {
         next: SegmentLifecycleState,
     ) -> mooncake_store_core::Result<()> {
         self.inner.update_segment_state(owner, segment, next)
-    }
-
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<SegmentReservation> {
-        self.inner.reserve_segment(owner, segment, length_bytes)
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<()> {
-        self.inner
-            .release_segment(owner, segment, offset_bytes, length_bytes)
     }
 
     fn get_object_route(
