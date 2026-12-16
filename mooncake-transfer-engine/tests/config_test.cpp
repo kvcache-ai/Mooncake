@@ -97,6 +97,22 @@ TEST(AscendPairwiseConfigTest, DefaultsOffAndParsesExplicitBoolean) {
     unsetenv("ASCEND_STANDALONE_PAIRWISE");
 }
 
+TEST(RdmaNotifyLazyConfigTest, DefaultsOnAndParsesExplicitBoolean) {
+    unsetenv("MC_RDMA_NOTIFY_LAZY");
+    GlobalConfig defaults;
+    loadGlobalConfig(defaults);
+    EXPECT_TRUE(defaults.rdma_notify_lazy);
+    for (const char* value : {"0", "false", "1", "true", "invalid"}) {
+        SCOPED_TRACE(value);
+        setenv("MC_RDMA_NOTIFY_LAZY", value, 1);
+        GlobalConfig config;
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.rdma_notify_lazy,
+                  std::string(value) != "0" && std::string(value) != "false");
+    }
+    unsetenv("MC_RDMA_NOTIFY_LAZY");
+}
+
 // --- MC_PKEY_INDEX (stoi with try-catch, range 0-65535) ---
 
 class PkeyIndexEnvTest : public ::testing::Test {
