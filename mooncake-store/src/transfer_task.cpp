@@ -900,86 +900,119 @@ bool TransferEngineOperationState::is_completed() {
 }
 
 void TransferEngineOperationState::check_task_status() {
-    // Check all transfers in the batch.
-    // Wait for ALL tasks to reach a terminal state before setting the result,
-    // even if some have already failed. This prevents the caller from seeing
-    // "completed" while background transfers are still in progress, which
-    // could cause issues when freeBatchID is called in the destructor.
-    bool all_terminated = true;
-    std::vector<size_t> failed_task_ids;
-
-    for (size_t i = 0; i < batch_size_; ++i) {
-        TransferStatus status;
-        Status s;
+    if (result_.has_value()) {
+        return;
+    }
 #ifdef USE_TENT
-        if (tent_engine_) {
-            tent::TransferStatus tent_status;
-            auto tent_s =
-                tent_engine_->getTransferStatus(batch_id_, i, tent_status);
-            if (!tent_s.ok()) {
-                LOG(ERROR) << "Failed to get transfer status for batch "
-                           << batch_id_ << " task " << i << " with error "
-                           << tent_s.message();
+    if (tent_engine_) {
+        // Use TENT's batch-level status API so all pending physical tasks
+        // continue to be polled across peers (avoiding head-of-line blocking
+        // on AscendDirectTransport timeouts, failover, and runtime_queue)
+        // while acquiring the batch progress lock once per poll.
+        tent::TransferStatus overall_status;
+        auto tent_s =
+            tent_engine_->getTransferStatus(batch_id_, overall_status);
+        if (!tent_s.ok()) {
+            LOG(ERROR) << "Failed to get transfer status for batch "
+                       << batch_id_ << " with error " << tent_s.message();
+            set_result_internal(ErrorCode::TRANSFER_FAIL);
+            return;
+        }
+        auto classic_status = ToClassicTransferStatus(overall_status.s);
+        if (!classic_status) {
+            LOG(ERROR) << "Unknown TENT transfer status for batch " << batch_id_
+                       << " with status " << static_cast<int>(overall_status.s);
+            set_result_internal(ErrorCode::TRANSFER_FAIL);
+            return;
+        }
+        switch (*classic_status) {
+            case TransferStatusEnum::COMPLETED:
+                set_result_internal(ErrorCode::OK);
+                return;
+            case TransferStatusEnum::FAILED:
+            case TransferStatusEnum::CANCELED:
+            case TransferStatusEnum::INVALID:
+            case TransferStatusEnum::TIMEOUT: {
+                std::vector<tent::TransferStatus> task_statuses;
+                auto list_s =
+                    tent_engine_->getTransferStatus(batch_id_, task_statuses);
+                if (list_s.ok()) {
+                    for (size_t i = 0; i < task_statuses.size(); ++i) {
+                        if (task_statuses[i].s != tent::COMPLETED) {
+                            failed_task_ids_.push_back(i);
+                        }
+                    }
+                }
+                if (!failed_task_ids_.empty()) {
+                    std::ostringstream oss;
+                    for (size_t j = 0; j < failed_task_ids_.size(); ++j) {
+                        if (j > 0) oss << ", ";
+                        oss << failed_task_ids_[j];
+                    }
+                    LOG(ERROR) << "Batch " << batch_id_
+                               << " completed with task failures: task_ids=["
+                               << oss.str() << "]";
+                } else {
+                    LOG(ERROR) << "Batch " << batch_id_
+                               << " completed with failure status "
+                               << static_cast<int>(*classic_status);
+                }
                 set_result_internal(ErrorCode::TRANSFER_FAIL);
                 return;
             }
-            auto classic_status = ToClassicTransferStatus(tent_status.s);
-            if (!classic_status) {
-                LOG(ERROR) << "Unknown TENT transfer status for batch "
-                           << batch_id_ << " task " << i << " with status "
-                           << static_cast<int>(tent_status.s);
-                set_result_internal(ErrorCode::TRANSFER_FAIL);
+            default:
+                // Transfer is still in progress (WAITING, PENDING, etc.)
                 return;
-            }
-            status.s = *classic_status;
-            status.transferred_bytes = tent_status.transferred_bytes;
-            s = Status::OK();
-        } else
+        }
+    }
 #endif
-        {
-            s = engine_.getTransferStatus(batch_id_, i, status);
-            if (!s.ok()) {
-                LOG(ERROR) << "Failed to get transfer status for batch "
-                           << batch_id_ << " task " << i << " with error "
-                           << s.message();
-                set_result_internal(ErrorCode::TRANSFER_FAIL);
-                return;
-            }
+
+    // Classic TE path: check all transfers in the batch using a monotonic
+    // cursor so already-terminal tasks are never re-polled and we stop
+    // immediately at the first WAITING task instead of scanning thousands of
+    // tasks every poll loop. Still waits for ALL tasks to reach a terminal
+    // state before setting the result, even if some have already failed.
+    while (next_pending_task_ < batch_size_) {
+        const size_t i = next_pending_task_;
+        TransferStatus status;
+        Status s = engine_.getTransferStatus(batch_id_, i, status);
+        if (!s.ok()) {
+            LOG(ERROR) << "Failed to get transfer status for batch "
+                       << batch_id_ << " task " << i << " with error "
+                       << s.message();
+            set_result_internal(ErrorCode::TRANSFER_FAIL);
+            return;
         }
 
         switch (status.s) {
             case TransferStatusEnum::COMPLETED:
                 // This transfer is done successfully
+                ++next_pending_task_;
                 break;
             case TransferStatusEnum::FAILED:
             case TransferStatusEnum::CANCELED:
             case TransferStatusEnum::INVALID:
+            case TransferStatusEnum::TIMEOUT:
 #ifndef USE_ASCEND_DIRECT
                 VLOG(1) << "Transfer failed for batch " << batch_id_ << " task "
                         << i << " with status " << static_cast<int>(status.s);
 #endif
-                failed_task_ids.push_back(i);
+                failed_task_ids_.push_back(i);
+                ++next_pending_task_;
                 break;
             default:
                 // Transfer is still in progress (WAITING, PENDING, etc.)
-                all_terminated = false;
-                break;
+                return;
         }
-    }
-
-    if (!all_terminated) {
-        // Some tasks are still in progress; wait for next poll iteration.
-        // Do NOT set result yet, even if some tasks have already failed.
-        return;
     }
 
     // All tasks have reached a terminal state.
     ErrorCode ec = ErrorCode::OK;
-    if (!failed_task_ids.empty()) {
+    if (!failed_task_ids_.empty()) {
         std::ostringstream oss;
-        for (size_t j = 0; j < failed_task_ids.size(); ++j) {
+        for (size_t j = 0; j < failed_task_ids_.size(); ++j) {
             if (j > 0) oss << ", ";
-            oss << failed_task_ids[j];
+            oss << failed_task_ids_[j];
         }
         LOG(ERROR) << "Batch " << batch_id_
                    << " completed with task failures: task_ids=[" << oss.str()

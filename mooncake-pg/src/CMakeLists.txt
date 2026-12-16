@@ -147,6 +147,7 @@ add_library(
   control_plane/agent.cpp
   control_plane/agent_host.cpp
   control_plane/rpc_runtime.cpp
+  collective_peer_mappings.cpp
   gpu_runtime.cpp
   mooncake_communicator.cpp
   mooncake_pg.cpp

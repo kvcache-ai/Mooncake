@@ -434,6 +434,7 @@ mod state_core_tests {
         allocator.mark_pending_publication(&reused, current_time_ms().saturating_add(10_000));
 
         let delayed_old_route = ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("default::delayed-old-route"),
             namespace: None,
             logical_key: None,
@@ -656,6 +657,7 @@ mod state_core_tests {
         );
         assert_eq!(allocator.pending_publication_ready.len(), 1);
         let route = ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("default::finalize-pending"),
             namespace: None,
             logical_key: None,
@@ -1556,6 +1558,19 @@ impl LocalAllocatorState {
         Ok(())
     }
 
+    /// Whether `owner` already released `identity` and the physical release is
+    /// only waiting for the last borrower to unpin. Releasing it again is a
+    /// no-op, so callers must not count it as a new reclaim.
+    fn release_deferred_until_unpin(
+        &self,
+        owner: &ClientRuntimeId,
+        identity: &AllocationIdentity,
+    ) -> bool {
+        self.allocation_pins.get(identity).is_some_and(|pin| {
+            pin.refs != 0 && pin.deferred_release_owner.as_ref() == Some(owner)
+        })
+    }
+
     #[cfg(test)]
     fn allocation_is_pinned(&self, identity: &AllocationIdentity) -> bool {
         self.allocation_pins
@@ -2343,6 +2358,7 @@ struct PendingRoutePublish {
 
 #[derive(Clone, Debug)]
 struct ResolvedReplicationPolicy {
+    storage_policy: mooncake_store_core::ObjectStoragePolicy,
     replica_count: usize,
     required_preferred_segments: Vec<SegmentName>,
     hint_preferred_segments: Vec<SegmentName>,

@@ -322,6 +322,8 @@ class TransferEngineOperationState : public OperationState {
     BatchID batch_id_;
     size_t batch_size_;
     const int64_t timeout_milliseconds_;
+    size_t next_pending_task_{0};
+    std::vector<size_t> failed_task_ids_;
     const int64_t start_ts_;
     // Set once the deadline has passed while tasks were still in flight;
     // forces the final result to TRANSFER_FAIL. Guarded by mutex_.
