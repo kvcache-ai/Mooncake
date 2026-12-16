@@ -447,5 +447,71 @@ TEST_F(PgXpuRuntimeTest, StreamDestroyLeavesAnAbandonedEnqueueGateHeld) {
         ::testing::ExitedWithCode(0), "");
 }
 
+// Two ranks' float contributions, summed as the host worker reduces a chunk.
+// Returns how many elements are wrong.
+size_t wrongSumOfTwoRanks(xpuStream_t stream) {
+    constexpr size_t kElems = 4096;
+    constexpr size_t kRanks = 2;
+    float* src = nullptr;
+    float* dst = nullptr;
+    bool* active = nullptr;
+    if (xpuHostAlloc(reinterpret_cast<void**>(&src),
+                     kRanks * kElems * sizeof(float), 0) != xpuSuccess ||
+        xpuHostAlloc(reinterpret_cast<void**>(&dst), kElems * sizeof(float),
+                     0) != xpuSuccess ||
+        xpuHostAlloc(reinterpret_cast<void**>(&active), kRanks * sizeof(bool),
+                     0) != xpuSuccess) {
+        return kElems;
+    }
+    for (size_t rank = 0; rank < kRanks; ++rank) {
+        active[rank] = true;
+        for (size_t i = 0; i < kElems; ++i) {
+            src[rank * kElems + i] = static_cast<float>(i + 1000 * rank);
+        }
+    }
+    launchReduceKernel_float(dst, src, kElems, kRanks, /*op=SUM*/ 0, active,
+                             stream);
+    size_t wrong = kElems;
+    if (xpuStreamSynchronize(stream) == xpuSuccess) {
+        wrong = 0;
+        for (size_t i = 0; i < kElems; ++i) {
+            if (dst[i] != static_cast<float>(2 * i + 1000)) ++wrong;
+        }
+    }
+    xpuFreeHost(src);
+    xpuFreeHost(dst);
+    xpuFreeHost(active);
+    return wrong;
+}
+
+// A GPU communicator preloads every reduction when it is created. GPUs without
+// fp64, such as the Arc A-series, or without fp16 run the integer and float
+// collectives, but SYCL rejects the double or half reduction there even with
+// no elements, so the preload must not stop the process for it. A collective
+// of that dtype still stops at its own launch. Needs such a GPU, and skips on
+// one with both.
+TEST_F(PgXpuRuntimeTest, PreloadSkipsReductionsTheDeviceCannotRun) {
+    const sycl::device device = pgXpuQueue(stream_).get_device();
+    const bool fp64 = device.has(sycl::aspect::fp64);
+    const bool fp16 = device.has(sycl::aspect::fp16);
+    if (fp64 && fp16) {
+        GTEST_SKIP() << "the device has fp64 and fp16; needs one without "
+                        "either, such as an Arc A-series GPU";
+    }
+    preloadReduceKernels();
+    EXPECT_EQ(wrongSumOfTwoRanks(stream_), 0u);
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    if (!fp64) {
+        EXPECT_DEATH(launchReduceKernel_double(nullptr, nullptr, 0, 0, 0,
+                                               nullptr, stream_),
+                     "launching reduceKernel failed");
+    }
+    if (!fp16) {
+        EXPECT_DEATH(launchReduceKernel_fp16(nullptr, nullptr, 0, 0, 0, nullptr,
+                                             stream_),
+                     "launching reduceKernel failed");
+    }
+}
+
 }  // namespace
 }  // namespace mooncake

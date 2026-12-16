@@ -401,10 +401,18 @@ void preloadReduceKernels() {
     launchReduce<int>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
     launchReduce<int64_t>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
     launchReduce<float>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
-    launchReduce<double>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
     launchReduce<bool>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
-    launchReduce<sycl::half>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
     launchReduce<bf16>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+    // SYCL rejects the double or half kernel on a device without fp64 (such as
+    // the Arc A-series) or fp16, even with no elements, and a rejected launch
+    // stops the process. Collectives of other types still run there.
+    const sycl::device device = queue.get_device();
+    if (device.has(sycl::aspect::fp64)) {
+        launchReduce<double>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+    }
+    if (device.has(sycl::aspect::fp16)) {
+        launchReduce<sycl::half>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+    }
     // A failed preload is not an error, and wait_and_throw() takes its errors
     // off the queue, where they would fail a later, unrelated call.
     try {
