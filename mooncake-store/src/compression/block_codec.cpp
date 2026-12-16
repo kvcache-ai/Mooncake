@@ -47,29 +47,55 @@ uint32_t Read32(std::string_view& in) {
     return value;
 }
 
-std::string ZlibTransform(std::string_view input, size_t capacity,
-                          bool compress) {
-    std::string out(capacity, '\0');
+class ZlibStream {
     z_stream stream{};
-    int status = compress ? deflateInit2(&stream, 1, Z_DEFLATED, -15, 8,
-                                         Z_DEFAULT_STRATEGY)
-                          : inflateInit2(&stream, -15);
-    if (status != Z_OK) throw std::runtime_error("zlib initialization failed");
-    stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
-    stream.avail_in = input.size();
-    stream.next_out = reinterpret_cast<Bytef*>(out.data());
-    stream.avail_out = out.size();
-    status = compress ? deflate(&stream, Z_FINISH) : inflate(&stream, Z_FINISH);
-    if (compress)
-        deflateEnd(&stream);
-    else
-        inflateEnd(&stream);
-    if (status != Z_STREAM_END || stream.avail_in != 0 ||
-        (!compress && stream.total_out != capacity))
-        throw std::runtime_error("invalid KV DEFLATE stream");
-    out.resize(stream.total_out);
-    return out;
-}
+    bool initialized{};
+
+   public:
+    const bool compress;
+    explicit ZlibStream(bool encode) : compress(encode) {}
+    ZlibStream(const ZlibStream&) = delete;
+    ~ZlibStream() {
+        if (!initialized) return;
+        if (compress)
+            deflateEnd(&stream);
+        else
+            inflateEnd(&stream);
+    }
+
+    void Apply(CodecBlock& block, std::string& out) {
+        int status;
+        if (initialized) {
+            status = compress ? deflateReset(&stream) : inflateReset(&stream);
+        } else {
+            status = compress ? deflateInit2(&stream, 1, Z_DEFLATED, -15, 8,
+                                             Z_DEFAULT_STRATEGY)
+                              : inflateInit2(&stream, -15);
+            initialized = status == Z_OK;
+        }
+        if (status != Z_OK)
+            throw std::runtime_error("zlib initialization failed");
+        const auto input = block.input;
+        const size_t offset = out.size();
+        out.resize(offset + block.capacity);
+        stream.next_in =
+            reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+        stream.avail_in = input.size();
+        stream.next_out = reinterpret_cast<Bytef*>(out.data() + offset);
+        stream.avail_out = block.capacity;
+        status =
+            compress ? deflate(&stream, Z_FINISH) : inflate(&stream, Z_FINISH);
+        if (status != Z_STREAM_END || stream.avail_in != 0 ||
+            (!compress && stream.total_out != block.capacity))
+            throw std::invalid_argument("invalid DEFLATE stream");
+        block.produced = stream.total_out;
+        if (compress && block.produced >= input.size()) {
+            out.resize(offset);
+            out.append(input);
+        } else
+            out.resize(offset + block.produced);
+    }
+};
 
 size_t Depth(Backend backend) {
 #ifdef MOONCAKE_STORE_QAT
@@ -79,21 +105,27 @@ size_t Depth(Backend backend) {
 }
 
 tl::expected<void, ErrorCode> Transform(std::span<CodecBlock> blocks,
-                                        bool compress, Backend backend) {
+                                        ZlibStream& stream, Backend backend,
+                                        std::string& out) {
     if (backend == Backend::Qat) {
         if (std::all_of(blocks.begin(), blocks.end(),
-                        [](const auto& block) { return block.raw; }))
+                        [](const auto& block) { return block.raw; })) {
+            for (const auto& block : blocks) out.append(block.input);
             return {};
+        }
 #ifdef MOONCAKE_STORE_QAT
-        QatTransform(blocks, compress);
+        QatTransform(blocks, stream.compress, out);
         return {};
 #else
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
 #endif
     }
-    for (auto& block : blocks)
-        if (!block.raw)
-            block.output = ZlibTransform(block.input, block.capacity, compress);
+    for (auto& block : blocks) {
+        if (block.raw)
+            out.append(block.input);
+        else
+            stream.Apply(block, out);
+    }
     return {};
 }
 }  // namespace
@@ -117,7 +149,18 @@ static Result EncodeImpl(std::string_view input, Backend backend) {
     if (input.size() > UINT32_MAX)
         return tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
     const size_t chunks = (input.size() + kChunk - 1) / kChunk;
-    std::string table, payload;
+    ZlibStream stream(true);
+    std::string out(kMagic);
+    out.reserve(kHeader + chunks * kChunkEntry + input.size() +
+                (compressBound(kChunk) - kChunk));
+    out.push_back(static_cast<char>(kVersion));
+    out.push_back(static_cast<char>(kCodecRawDeflate));
+    out.append(2, '\0');
+    Append32(out, input.size());
+    Append32(out, crc32_z(0, reinterpret_cast<const Bytef*>(input.data()),
+                          input.size()));
+    out.resize(kHeader + chunks * kChunkEntry);
+    size_t entry = kHeader;
     std::array<CodecBlock, kMaxQatDepth> storage;
     const auto depth = Depth(backend);
     for (size_t first = 0; first < chunks; first += depth) {
@@ -127,27 +170,16 @@ static Result EncodeImpl(std::string_view input, Backend backend) {
             blocks[index].input = chunk;
             blocks[index].capacity = compressBound(chunk.size());
         }
-        auto status = Transform(blocks, true, backend);
+        auto status = Transform(blocks, stream, backend, out);
         if (!status) return tl::unexpected(status.error());
         for (const auto& block : blocks) {
-            auto chunk = block.input;
-            const auto& encoded = block.output;
-            bool raw = encoded.size() >= chunk.size();
-            table.push_back(static_cast<char>(raw ? kChunkRaw : kChunkDeflate));
-            Append32(table, raw ? chunk.size() : encoded.size());
-            payload.append(raw ? chunk : std::string_view(encoded));
+            const bool raw = block.produced >= block.input.size();
+            out[entry++] = static_cast<char>(raw ? kChunkRaw : kChunkDeflate);
+            const uint32_t stored = raw ? block.input.size() : block.produced;
+            for (unsigned shift = 0; shift < 32; shift += 8)
+                out[entry++] = static_cast<char>(stored >> shift);
         }
     }
-    std::string out(kMagic);
-    out.push_back(static_cast<char>(kVersion));
-    out.push_back(static_cast<char>(kCodecRawDeflate));
-    out.append(2, '\0');
-    Append32(out, input.size());
-    Append32(out, crc32_z(0, reinterpret_cast<const Bytef*>(input.data()),
-                          input.size()));
-    out.reserve(kHeader + chunks * kChunkEntry + payload.size());
-    out += table;
-    out += payload;
     return out;
 }
 
@@ -189,6 +221,7 @@ static Result DecodeImpl(std::string_view frame, Backend backend,
 
     std::string out;
     out.reserve(size);
+    ZlibStream stream(false);
     uint32_t actual_checksum = 0;
     std::array<CodecBlock, kMaxQatDepth> storage;
     const auto depth = Depth(backend);
@@ -202,11 +235,9 @@ static Result DecodeImpl(std::string_view frame, Backend backend,
             block.raw = !deflated;
             frame.remove_prefix(stored);
         }
-        auto status = Transform(blocks, false, backend);
+        auto status = Transform(blocks, stream, backend, out);
         if (!status) return tl::unexpected(status.error());
         for (const auto& block : blocks) {
-            out.append(block.raw ? block.input
-                                 : std::string_view(block.output));
             if (backend == Backend::Qat) {
                 if (block.raw)
                     actual_checksum = crc32_z(

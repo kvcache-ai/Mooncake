@@ -199,7 +199,8 @@ size_t QatDepth() {
     return depth;
 }
 
-void QatTransform(std::span<CodecBlock> blocks, bool compress) {
+void QatTransform(std::span<CodecBlock> blocks, bool compress,
+                  std::string& out) {
     static Pool pool;
     auto lease = pool.Acquire();
     auto& engine = lease.session;
@@ -253,7 +254,10 @@ void QatTransform(std::span<CodecBlock> blocks, bool compress) {
     Check(status, "QAT submission failed");
     for (size_t index = 0; index < blocks.size(); ++index) {
         auto& block = blocks[index];
-        if (block.raw) continue;
+        if (block.raw) {
+            out.append(block.input);
+            continue;
+        }
         auto& slot = engine->slots[index];
         Check(slot.completion.load(), "QAT completion failed");
         const auto& result = slot.result;
@@ -264,8 +268,11 @@ void QatTransform(std::span<CodecBlock> blocks, bool compress) {
              (!result.endOfLastBlock || result.produced != block.capacity)))
             throw std::runtime_error("QAT invalid DEFLATE result");
         block.checksum = result.checksum;
-        block.output.assign(static_cast<const char*>(slot.dest.ptr),
-                            result.produced);
+        block.produced = result.produced;
+        if (compress && block.produced >= block.input.size())
+            out.append(block.input);
+        else
+            out.append(static_cast<const char*>(slot.dest.ptr), block.produced);
     }
 }
 }  // namespace mooncake::compression

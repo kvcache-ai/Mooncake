@@ -12,8 +12,9 @@ struct CodecBlock {
     size_t capacity{};
     bool raw{};
     uint32_t checksum{};
-    std::string output;
+    size_t produced{};
 };
 size_t QatDepth();
-void QatTransform(std::span<CodecBlock> blocks, bool compress);
+void QatTransform(std::span<CodecBlock> blocks, bool compress,
+                  std::string& out);
 }  // namespace mooncake::compression
