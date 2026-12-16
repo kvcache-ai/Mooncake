@@ -27,8 +27,8 @@
 
 #include "transport/device/nccl_device_transport.h"
 
-#if NCCL_VERSION_CODE < 23102
-#error "Mooncake NCCL DeviceTransport requires NCCL 2.31.2 or newer"
+#if NCCL_VERSION_CODE < 23004
+#error "Mooncake NCCL DeviceTransport requires NCCL 2.30.4 or newer"
 #endif
 
 // NCCL device code uses version-specific Device API definitions and layouts
@@ -282,6 +282,7 @@ class NcclGinHandle {
             .readSignal(window_, pointerOffset(signal_ptr));
     }
 
+#if NCCL_VERSION_CODE >= 23102
     template <NcclGinTeam Team>
     __device__ __forceinline__ void flushAsyncPeer(
         int peer, ncclGinRequest_t* request) const {
@@ -293,6 +294,7 @@ class NcclGinHandle {
         return gin_.wait(request, ncclCoopThread{}, ncclGin_None{},
                          cuda::memory_order_acquire, uint64_t{0});
     }
+#endif
 
     __device__ __forceinline__ void flushWarp() const {
         gin_.flush(ncclCoopWarp{});

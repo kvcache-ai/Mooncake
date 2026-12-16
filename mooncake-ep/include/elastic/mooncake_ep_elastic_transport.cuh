@@ -10,6 +10,9 @@
 #include <transport/device/comm_device.cuh>
 #ifdef USE_NCCL_DEVICE
 #include <transport/device/nccl_device.cuh>
+#if NCCL_VERSION_CODE < 23102
+#error "Mooncake EP NCCL ElasticBuffer requires NCCL 2.31.2 or newer"
+#endif
 #endif
 
 namespace mooncake::elastic::fault_detail {

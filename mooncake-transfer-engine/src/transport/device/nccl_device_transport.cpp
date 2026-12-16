@@ -28,8 +28,8 @@
 #include <unordered_set>
 #include <utility>
 
-#if NCCL_VERSION_CODE < 23102
-#error "Mooncake NCCL DeviceTransport requires NCCL 2.31.2 or newer"
+#if NCCL_VERSION_CODE < 23004
+#error "Mooncake NCCL DeviceTransport requires NCCL 2.30.4 or newer"
 #endif
 
 namespace mooncake {
