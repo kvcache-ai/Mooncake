@@ -175,15 +175,19 @@ size_t planDciBatchStriping(RdmaDcDciSelection policy,
     return out_count;
 }
 
-DcPeerCache::DcPeerCache()
+DcPeerCache::DcPeerCache(size_t max_entries)
     : ah_creator_([](const DcPeerKey &, const ibv_gid &) -> ibv_ah * {
           return nullptr;
       }),
       ah_destroyer_(
-          [](ibv_ah *ah) -> int { return ah ? ibv_destroy_ah(ah) : 0; }) {}
+          [](ibv_ah *ah) -> int { return ah ? ibv_destroy_ah(ah) : 0; }),
+      max_entries_(max_entries) {}
 
-DcPeerCache::DcPeerCache(AhCreator creator, AhDestroyer destroyer)
-    : ah_creator_(std::move(creator)), ah_destroyer_(std::move(destroyer)) {
+DcPeerCache::DcPeerCache(AhCreator creator, AhDestroyer destroyer,
+                         size_t max_entries)
+    : ah_creator_(std::move(creator)),
+      ah_destroyer_(std::move(destroyer)),
+      max_entries_(max_entries) {
     if (!ah_creator_) {
         ah_creator_ = [](const DcPeerKey &, const ibv_gid &) -> ibv_ah * {
             return nullptr;
@@ -209,6 +213,16 @@ void DcPeerCache::destroyAh(ibv_ah *ah) const {
 void DcPeerCache::retireEntry(ActiveMap::iterator it) {
     auto &entry = it->second;
     if (entry) {
+        if (entry->in_fifo) {
+            if (hand_.has_value() && *hand_ == entry->fifo_it) {
+                hand_ = (entry->fifo_it == fifo_list_.begin())
+                            ? std::nullopt
+                            : std::optional<FifoList::iterator>(
+                                  std::prev(entry->fifo_it));
+            }
+            fifo_list_.erase(entry->fifo_it);
+            entry->in_fifo = false;
+        }
         if (entry->inflight == 0) {
             destroyAh(entry->ah);
             entry->ah = nullptr;
@@ -220,8 +234,48 @@ void DcPeerCache::retireEntry(ActiveMap::iterator it) {
     active_.erase(it);
 }
 
+void DcPeerCache::evictOne() {
+    if (fifo_list_.empty()) return;
+
+    auto it = hand_.has_value() ? *hand_ : std::prev(fifo_list_.end());
+    while (!fifo_list_.empty()) {
+        auto map_it = active_.find(*it);
+        if (map_it == active_.end() || !map_it->second) {
+            auto dead = it;
+            it = (dead == fifo_list_.begin()) ? std::prev(fifo_list_.end())
+                                              : std::prev(dead);
+            if (hand_.has_value() && *hand_ == dead) {
+                hand_ =
+                    (dead == fifo_list_.begin())
+                        ? std::nullopt
+                        : std::optional<FifoList::iterator>(std::prev(dead));
+            }
+            fifo_list_.erase(dead);
+            if (fifo_list_.empty()) {
+                hand_ = std::nullopt;
+                return;
+            }
+            if (it == dead) {
+                it = std::prev(fifo_list_.end());
+            }
+            continue;
+        }
+        if (map_it->second->visited) {
+            map_it->second->visited = false;
+            it = (it == fifo_list_.begin()) ? std::prev(fifo_list_.end())
+                                            : std::prev(it);
+            continue;
+        }
+        hand_ = (it == fifo_list_.begin())
+                    ? std::nullopt
+                    : std::optional<FifoList::iterator>(std::prev(it));
+        retireEntry(map_it);
+        return;
+    }
+}
+
 DcPeerTarget *DcPeerCache::findActive(const std::string &peer_nic_path,
-                                      Transport::SegmentID target_id) const {
+                                      Transport::SegmentID target_id) {
     auto it = active_.find(peer_nic_path);
     if (it == active_.end() || !it->second || it->second->retired ||
         !it->second->ah) {
@@ -231,6 +285,7 @@ DcPeerTarget *DcPeerCache::findActive(const std::string &peer_nic_path,
     if (!entry->has_target_id || entry->target_id != target_id) {
         return nullptr;
     }
+    entry->visited = true;
     return entry;
 }
 
@@ -245,6 +300,7 @@ DcPeerTarget *DcPeerCache::getOrResolve(const std::string &peer_nic_path,
             it->second->rail_counters = rail_counters;
             it->second->target_id = target_id;
             it->second->has_target_id = true;
+            it->second->visited = true;
             return it->second.get();
         }
         retireEntry(it);
@@ -255,15 +311,27 @@ DcPeerTarget *DcPeerCache::getOrResolve(const std::string &peer_nic_path,
         return nullptr;
     }
 
+    while (max_entries_ > 0 && active_.size() >= max_entries_) {
+        const size_t before = active_.size();
+        evictOne();
+        if (active_.size() >= before) {
+            break;
+        }
+    }
+
     auto entry = std::make_unique<DcPeerTarget>();
     entry->peer_nic_path = peer_nic_path;
     entry->key = key;
     entry->ah = ah;
     entry->inflight = 0;
     entry->retired = false;
+    entry->visited = false;
     entry->rail_counters = rail_counters;
     entry->target_id = target_id;
     entry->has_target_id = true;
+    fifo_list_.push_front(peer_nic_path);
+    entry->fifo_it = fifo_list_.begin();
+    entry->in_fifo = true;
 
     DcPeerTarget *raw = entry.get();
     active_.emplace(peer_nic_path, std::move(entry));
@@ -323,6 +391,8 @@ void DcPeerCache::clearForce() {
         }
     }
     active_.clear();
+    fifo_list_.clear();
+    hand_ = std::nullopt;
     for (auto &entry : retired_) {
         if (entry && entry->ah) {
             destroyAh(entry->ah);
@@ -606,6 +676,14 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
         return dct_ret;
     }
 
+    const size_t max_ep =
+        globalConfig().max_ep_per_ctx > 0
+            ? static_cast<size_t>(globalConfig().max_ep_per_ctx)
+            : kDefaultMaxPeerCacheEntries;
+    const size_t per_worker_limit =
+        std::max<size_t>(1, (max_ep + static_cast<size_t>(num_workers) - 1) /
+                                static_cast<size_t>(num_workers));
+
     impl_->workers.resize(static_cast<size_t>(num_workers));
     for (int w = 0; w < num_workers; ++w) {
         auto worker = std::make_unique<Impl::WorkerDcState>();
@@ -638,7 +716,8 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
                 }
                 return ah;
             },
-            [](ibv_ah *ah) -> int { return ah ? ibv_destroy_ah(ah) : 0; });
+            [](ibv_ah *ah) -> int { return ah ? ibv_destroy_ah(ah) : 0; },
+            per_worker_limit);
 
         ibv_cq *cq = context_.cq(context_.cqIndexForPostingThread(w));
         if (!cq) {

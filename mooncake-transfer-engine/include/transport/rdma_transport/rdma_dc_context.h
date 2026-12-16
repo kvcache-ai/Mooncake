@@ -22,8 +22,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -52,6 +54,7 @@ size_t selectDciIndex(RdmaDcDciSelection policy,
                       uint64_t &rr_counter);
 
 inline constexpr size_t kMaxDciPerWorker = 64;
+inline constexpr size_t kDefaultMaxPeerCacheEntries = 4096;
 
 struct DciBatchAssignment {
     size_t dci_index{0};
@@ -92,24 +95,28 @@ struct DcPeerTarget {
     ibv_ah *ah{nullptr};
     uint64_t inflight{0};
     bool retired{false};
+    bool visited{false};
     RailCounters *rail_counters{nullptr};
     Transport::SegmentID target_id{0};
     bool has_target_id{false};
+    std::list<std::string>::iterator fifo_it{};
+    bool in_fifo{false};
 };
 
 // Per-worker peer AH cache. Accessed exclusively from the owning transfer
 // worker thread during normal operation and torn down in deconstruct() after
 // workers have joined, so no internal mutex is required. An ibv_ah is never
-// destroyed while inflight > 0; superseded entries move to retired_ until
-// their last outstanding WR completes.
+// destroyed while inflight > 0; superseded or evicted entries move to retired_
+// until their last outstanding WR completes.
 class DcPeerCache {
    public:
     using AhCreator =
         std::function<ibv_ah *(const DcPeerKey &, const ibv_gid &)>;
     using AhDestroyer = std::function<int(ibv_ah *)>;
 
-    DcPeerCache();
-    DcPeerCache(AhCreator creator, AhDestroyer destroyer);
+    explicit DcPeerCache(size_t max_entries = kDefaultMaxPeerCacheEntries);
+    DcPeerCache(AhCreator creator, AhDestroyer destroyer,
+                size_t max_entries = kDefaultMaxPeerCacheEntries);
     ~DcPeerCache();
 
     DcPeerCache(const DcPeerCache &) = delete;
@@ -117,12 +124,14 @@ class DcPeerCache {
 
     // Hot-path lookup: returns the active non-retired target for
     // peer_nic_path when its cached target_id matches (zero locks, zero
-    // metadata or GID parsing). Returns nullptr on miss.
+    // metadata or GID parsing). Marks the entry visited for SIEVE eviction.
+    // Returns nullptr on miss.
     DcPeerTarget *findActive(const std::string &peer_nic_path,
-                             Transport::SegmentID target_id) const;
+                             Transport::SegmentID target_id);
 
     // Returns a cached target matching key, or creates a new ibv_ah (retiring
-    // any stale entry for peer_nic_path). Returns nullptr on AH failure.
+    // any stale entry for peer_nic_path and evicting via SIEVE if at
+    // capacity). Returns nullptr on AH failure.
     DcPeerTarget *getOrResolve(const std::string &peer_nic_path,
                                const DcPeerKey &key, const ibv_gid &peer_gid,
                                RailCounters *rail_counters = nullptr,
@@ -136,6 +145,7 @@ class DcPeerCache {
     void syncGeneration(uint64_t global_generation);
     void clearForce();
 
+    size_t maxEntries() const { return max_entries_; }
     size_t activeCount() const { return active_.size(); }
     size_t retiredCount() const { return retired_.size(); }
     uint64_t observedGeneration() const { return observed_generation_; }
@@ -143,13 +153,18 @@ class DcPeerCache {
    private:
     using ActiveMap =
         std::unordered_map<std::string, std::unique_ptr<DcPeerTarget>>;
+    using FifoList = std::list<std::string>;
 
     void retireEntry(ActiveMap::iterator it);
+    void evictOne();
     void destroyAh(ibv_ah *ah) const;
 
     AhCreator ah_creator_;
     AhDestroyer ah_destroyer_;
+    size_t max_entries_{kDefaultMaxPeerCacheEntries};
     ActiveMap active_;
+    FifoList fifo_list_;
+    std::optional<FifoList::iterator> hand_;
     std::vector<std::unique_ptr<DcPeerTarget>> retired_;
     uint64_t observed_generation_{0};
 };

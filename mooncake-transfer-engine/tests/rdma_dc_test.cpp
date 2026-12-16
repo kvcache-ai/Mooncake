@@ -800,6 +800,72 @@ TEST(RdmaDcUnitTest, PlanDciBatchStripingModes) {
     EXPECT_EQ(out[1].count, 5u);
 }
 
+TEST(RdmaDcUnitTest, PeerCacheBoundedEvictionDefersInflightAh) {
+    uintptr_t next_id = 300;
+    std::vector<uintptr_t> created_ids;
+    std::vector<uintptr_t> destroyed_ids;
+
+    DcPeerCache cache(
+        [&](const DcPeerKey &, const ibv_gid &) -> ibv_ah * {
+            uintptr_t id = next_id++;
+            created_ids.push_back(id);
+            return fakeAhHandle(id);
+        },
+        [&](ibv_ah *ah) -> int {
+            destroyed_ids.push_back(reinterpret_cast<uintptr_t>(ah));
+            return 0;
+        },
+        /*max_entries=*/2);
+    EXPECT_EQ(cache.maxEntries(), 2u);
+
+    ibv_gid peer_gid = {};
+    ASSERT_EQ(parseRdmaGidString(
+                  "00:00:00:00:00:00:00:00:00:00:ff:ff:0a:00:00:03", peer_gid),
+              0);
+
+    const DcPeerKey kA{1, "gidA", 3001, 0x1111, 3};
+    const DcPeerKey kB{1, "gidB", 3002, 0x2222, 3};
+    const DcPeerKey kC{1, "gidC", 3003, 0x3333, 3};
+    const DcPeerKey kD{1, "gidD", 3004, 0x4444, 3};
+
+    auto *tA = cache.getOrResolve("peerA@mlx5_0", kA, peer_gid, nullptr, 1);
+    auto *tB = cache.getOrResolve("peerB@mlx5_0", kB, peer_gid, nullptr, 2);
+    ASSERT_NE(tA, nullptr);
+    ASSERT_NE(tB, nullptr);
+    EXPECT_EQ(cache.activeCount(), 2u);
+
+    // Touch peerA via hot-path lookup so SIEVE preserves it over unvisited
+    // peerB, and mark peerB inflight so eviction defers AH destruction.
+    EXPECT_EQ(cache.findActive("peerA@mlx5_0", 1), tA);
+    cache.onPost(tB);
+
+    auto *tC = cache.getOrResolve("peerC@mlx5_0", kC, peer_gid, nullptr, 3);
+    ASSERT_NE(tC, nullptr);
+    EXPECT_EQ(cache.activeCount(), 2u);
+    EXPECT_EQ(cache.retiredCount(), 1u);
+    EXPECT_TRUE(destroyed_ids.empty());
+    EXPECT_EQ(cache.findActive("peerB@mlx5_0", 2), nullptr);
+    EXPECT_EQ(cache.findActive("peerC@mlx5_0", 3), tC);
+
+    // peerA had its visited bit cleared during the previous sweep, while peerC
+    // was touched above, so inserting peerD evicts and destroys peerA
+    // immediately (inflight == 0).
+    auto *tD = cache.getOrResolve("peerD@mlx5_0", kD, peer_gid, nullptr, 4);
+    ASSERT_NE(tD, nullptr);
+    EXPECT_EQ(cache.activeCount(), 2u);
+    EXPECT_EQ(cache.findActive("peerA@mlx5_0", 1), nullptr);
+    EXPECT_EQ(cache.findActive("peerC@mlx5_0", 3), tC);
+    EXPECT_EQ(cache.findActive("peerD@mlx5_0", 4), tD);
+    ASSERT_EQ(destroyed_ids.size(), 1u);
+    EXPECT_EQ(destroyed_ids[0], created_ids[0]);
+
+    // Completing the last inflight WR on retired peerB destroys its AH.
+    cache.onComplete(tB);
+    EXPECT_EQ(cache.retiredCount(), 0u);
+    ASSERT_EQ(destroyed_ids.size(), 2u);
+    EXPECT_EQ(destroyed_ids[1], created_ids[1]);
+}
+
 #ifndef USE_MLX5DV
 TEST(RdmaDcBuildModeTest, ConstructReturnsNotImplementedWhenDisabled) {
     auto plugin = std::make_shared<InMemoryMetadataPlugin>();
