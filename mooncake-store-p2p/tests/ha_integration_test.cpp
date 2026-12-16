@@ -1285,6 +1285,13 @@ TEST_F(HAIntegrationTest, StoppingRejectsLateEventsBeforeResourcesAreReleased) {
     }
     EXPECT_EQ(client->GetHealthStatus(), "STOPPING");
     EXPECT_FALSE(client->RegisterClient().has_value());
+    const auto registered_view = client->view_version_.load();
+    P2PHeartbeatResponse late;
+    late.status = P2PClientStatus::HEALTH;
+    late.view_version = registered_view + 1;
+    EXPECT_EQ(client->HandleHeartbeatResponse(late),
+              ClientEvent::HEARTBEAT_HEALTHY);
+    EXPECT_EQ(client->view_version_.load(), registered_view);
     for (auto event :
          {ClientEvent::MASTER_UNREACHABLE, ClientEvent::REGISTRATION_REQUIRED,
           ClientEvent::HEARTBEAT_HEALTHY}) {
@@ -1294,32 +1301,83 @@ TEST_F(HAIntegrationTest, StoppingRejectsLateEventsBeforeResourcesAreReleased) {
     call.reset();
     stopped.get();
     EXPECT_EQ(client->GetHealthStatus(), "STOPPED");
+    EXPECT_EQ(client->HandleHeartbeatResponse(late),
+              ClientEvent::HEARTBEAT_HEALTHY);
+    EXPECT_EQ(client->view_version_.load(), registered_view);
     EXPECT_EQ(HandleEvent(client, ClientEvent::REGISTRATION_REQUIRED),
               ErrorCode::OK);
     EXPECT_EQ(client->GetServiceState(), P2PClientServiceState::STOPPED);
     EXPECT_FALSE(client->heartbeat_thread_.joinable());
 }
 
-TEST_F(HAIntegrationTest, HeartbeatResponseOnlyMapsCommunicationEvents) {
+TEST_F(HAIntegrationTest, HealthyHeartbeatAdvancesViewWithoutReregistering) {
+    StartupMaster endpoint(master_.GetWrapped());
+    ASSERT_TRUE(endpoint.Start());
+    endpoint.forward_heartbeats = true;
+    auto config = LifecycleConfig();
+    config.master_server_entry = endpoint.Address();
+    auto created = P2PClientService::Create(config);
+    ASSERT_TRUE(created.has_value());
+    auto client = *created;
+    StopHeartbeatForManualEvents(client);
+    ASSERT_EQ(client->GetServiceState(), P2PClientServiceState::ONLINE);
+
+    // Simulate promotions that preserve the registered client and its tiers.
+    auto response =
+        client->GetMasterClient().Heartbeat(client->build_heartbeat_request());
+    ASSERT_TRUE(response.has_value());
+    ASSERT_EQ(response->status, P2PClientStatus::HEALTH);
+    const auto first = response->view_version + 1;
+    const auto second = first + 1;
+    auto check_view = [&](ViewVersionId reported, ViewVersionId expected) {
+        response->view_version = reported;
+        auto event = client->HandleHeartbeatResponse(*response);
+        ASSERT_EQ(event, ClientEvent::HEARTBEAT_HEALTHY);
+        EXPECT_EQ(HandleEvent(client, *event), ErrorCode::OK);
+        EXPECT_EQ(client->view_version_.load(), expected);
+    };
+    check_view(first, first);
+    check_view(first, first);  // Same view.
+    check_view(second, second);
+    check_view(first, second);  // Late reply from the previous master.
+
+    ASSERT_EQ(client->GetServiceState(), P2PClientServiceState::ONLINE);
+    auto current = client->RegisterClient();
+    ASSERT_TRUE(current.has_value());
+    EXPECT_EQ(*current, second);
+    EXPECT_EQ(endpoint.registration_calls.load(), 1);
+    EXPECT_EQ(client->recovery_worker_->GetStatus(),
+              MetadataRecoveryWorker::Status::IDLE);
+}
+
+TEST_F(HAIntegrationTest, HeartbeatRespectsRegistrationRequirements) {
     auto created = P2PClientService::Create(LifecycleConfig());
     ASSERT_TRUE(created.has_value());
     auto client = *created;
     StopHeartbeatForManualEvents(client);
     P2PHeartbeatResponse response;
-    response.view_version = client->view_version_.load();
+    const auto registered_view = client->view_version_.load();
+    response.view_version = registered_view;
     response.status = P2PClientStatus::HEALTH;
     EXPECT_EQ(client->HandleHeartbeatResponse(response),
               ClientEvent::HEARTBEAT_HEALTHY);
+    ++response.view_version;
     client->service_state_.store(P2PClientServiceState::DEGRADED);
     EXPECT_EQ(client->HandleHeartbeatResponse(response),
               ClientEvent::HEARTBEAT_HEALTHY);
+    EXPECT_EQ(client->view_version_.load(), registered_view);
     response.status = P2PClientStatus::UNDEFINED;
     EXPECT_EQ(client->HandleHeartbeatResponse(response),
               ClientEvent::REGISTRATION_REQUIRED);
+    EXPECT_EQ(client->view_version_.load(), registered_view);
     EXPECT_EQ(client->GetServiceState(), P2PClientServiceState::DEGRADED);
     EXPECT_EQ(client->recovery_worker_->GetStatus(),
               MetadataRecoveryWorker::Status::IDLE);
     client->service_state_.store(P2PClientServiceState::ONLINE);
+    EXPECT_EQ(client->HandleHeartbeatResponse(response),
+              ClientEvent::REGISTRATION_REQUIRED);
+    EXPECT_EQ(client->view_version_.load(), registered_view);
+
     HeartbeatTaskResult task;
     task.type = HeartbeatTaskType::SYNC_SEGMENT_META;
     task.detail =
@@ -1328,17 +1386,29 @@ TEST_F(HAIntegrationTest, HeartbeatResponseOnlyMapsCommunicationEvents) {
     response.status = P2PClientStatus::HEALTH;
     EXPECT_EQ(client->HandleHeartbeatResponse(response),
               ClientEvent::HEARTBEAT_HEALTHY);
+    const auto accepted_view = response.view_version;
+    EXPECT_EQ(client->view_version_.load(), accepted_view);
+
+    // A later task must not cancel the registration request.
+    response.task_results.push_back(task);
     auto& sub = std::get<SyncSegmentMetaResult>(response.task_results[0].detail)
                     .sub_results[0];
     sub.error = ErrorCode::SEGMENT_NOT_FOUND;
-    EXPECT_EQ(client->HandleHeartbeatResponse(response),
-              ClientEvent::REGISTRATION_REQUIRED);
+    ++response.view_version;
+    const auto event = client->HandleHeartbeatResponse(response);
+    ASSERT_EQ(event, ClientEvent::REGISTRATION_REQUIRED);
+    EXPECT_EQ(client->view_version_.load(), accepted_view);
     EXPECT_EQ(client->GetServiceState(), P2PClientServiceState::ONLINE);
+    ASSERT_EQ(HandleEvent(client, *event), ErrorCode::OK);
+    EXPECT_EQ(client->view_version_.load(), registered_view);
+
+    response.task_results.clear();
     for (auto status :
          {P2PClientStatus::DISCONNECTION, P2PClientStatus::CRASHED,
           static_cast<P2PClientStatus>(-1)}) {
         response.status = status;
         EXPECT_FALSE(client->HandleHeartbeatResponse(response).has_value());
+        EXPECT_EQ(client->view_version_.load(), registered_view);
     }
 }
 
