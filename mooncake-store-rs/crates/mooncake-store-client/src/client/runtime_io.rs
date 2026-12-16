@@ -4799,39 +4799,35 @@ impl StoreClient {
         lengths: &[usize],
         start: usize,
     ) -> Result<Option<(usize, ScratchReservation)>> {
-        let mut chunk_lengths = Vec::new();
-        let mut best = None;
-        for end in start..remote_indices.len() {
-            chunk_lengths.push(lengths[remote_indices[end]]);
-            let planned = {
-                let state = self.state.lock();
-                state.memory_ref()?.plan_scratch(&chunk_lengths)
-            };
-            match planned {
-                Ok(scratch) => best = Some((end + 1, scratch)),
-                Err(StoreError::Allocator(_)) if best.is_some() => break,
-                Err(StoreError::Allocator(_)) => {
-                    debug!(
-                        runtime = %self.lease.runtime,
-                        remote_index = remote_indices[start],
-                        requested_bytes = lengths[remote_indices[start]],
-                        "remote get request exceeds scratch window; falling back to direct path"
-                    );
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
-            }
+        if start >= remote_indices.len() {
+            return Ok(None);
         }
-        if let Some((end, _)) = best.as_ref() {
+        let planned = {
+            let state = self.state.lock();
+            state.memory_ref()?.plan_scratch_prefix(
+                remote_indices[start..]
+                    .iter()
+                    .map(|&index| lengths[index]),
+            )?
+        };
+        let Some(scratch) = planned else {
             debug!(
                 runtime = %self.lease.runtime,
-                start,
-                end = *end,
-                items = end.saturating_sub(start),
-                "planned remote batch get scratch window"
+                remote_index = remote_indices[start],
+                requested_bytes = lengths[remote_indices[start]],
+                "remote get request exceeds scratch window; falling back to direct path"
             );
-        }
-        Ok(best)
+            return Ok(None);
+        };
+        let end = start + scratch.len();
+        debug!(
+            runtime = %self.lease.runtime,
+            start,
+            end,
+            items = scratch.len(),
+            "planned remote batch get scratch window"
+        );
+        Ok(Some((end, scratch)))
     }
 
     fn segment_info_covers_target(info: &SegmentInfo, target_offset: u64, length: u64) -> bool {

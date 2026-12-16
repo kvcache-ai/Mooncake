@@ -1314,181 +1314,183 @@ impl StoreClient {
             remote_order.sort_by(|left, right| {
                 remote_writes[*left].tenant.cmp(remote_writes[*right].tenant)
             });
-            let mut cursor = 0usize;
-            while cursor < remote_order.len() {
-                let tenant = remote_writes[remote_order[cursor]].tenant;
-                let same_tenant_end = remote_order[cursor..]
+            let mut group_start = 0usize;
+            while group_start < remote_order.len() {
+                let tenant = remote_writes[remote_order[group_start]].tenant;
+                let same_tenant_end = remote_order[group_start..]
                     .iter()
                     .position(|index| remote_writes[*index].tenant != tenant)
-                    .map(|offset| cursor + offset)
+                    .map(|offset| group_start + offset)
                     .unwrap_or(remote_order.len());
-                let remaining_items = same_tenant_end - cursor;
-                let item_limit = self
-                    .fairness_max_remote_batch_items_per_tenant()
-                    .unwrap_or(remaining_items)
-                    .min(
-                        self.shaping_max_remote_batch_burst_items()
-                            .unwrap_or(remaining_items),
-                    )
-                    .max(1)
-                    .min(remaining_items);
+                let fairness_item_limit = self.fairness_max_remote_batch_items_per_tenant();
+                let burst_item_limit = self.shaping_max_remote_batch_burst_items();
                 let byte_limit = self.shaping_max_remote_batch_bytes();
-                let mut selected = Vec::new();
-                let mut scratch_lengths = Vec::new();
-                let mut remote_bytes = 0u64;
-                for index in &remote_order[cursor..same_tenant_end] {
-                    if selected.len() >= item_limit {
-                        break;
-                    }
-                    let write = &remote_writes[*index];
-                    let write_remote_bytes =
-                        write.requests.iter().map(|request| request.length).sum::<u64>();
-                    if let Some(max_bytes) = byte_limit {
-                        if !selected.is_empty()
-                            && remote_bytes.saturating_add(write_remote_bytes) > max_bytes as u64
-                        {
-                            break;
-                        }
-                    }
-                    if write.registered_source.is_none() {
-                        scratch_lengths.push(write.value_len);
-                        let planned = {
-                            let state = self.state.lock();
-                            state.memory_ref()?.plan_scratch(&scratch_lengths)
-                        };
-                        match planned {
-                            Ok(scratch) => drop(scratch),
-                            Err(StoreError::Allocator(_)) if !selected.is_empty() => {
-                                scratch_lengths.pop();
-                                break;
+                let mut cursor = group_start;
+                while cursor < same_tenant_end {
+                    let remaining_items = same_tenant_end - cursor;
+                    let item_limit = fairness_item_limit
+                        .unwrap_or(remaining_items)
+                        .min(burst_item_limit.unwrap_or(remaining_items))
+                        .max(1)
+                        .min(remaining_items);
+                    let window = &remote_order[cursor..cursor + item_limit];
+                    let mut planned_bytes = 0u64;
+                    let mut yielded = 0usize;
+                    let mut scratch_items = window.iter().map_while(|&index| {
+                        let write = &remote_writes[index];
+                        let write_remote_bytes = write
+                            .requests
+                            .iter()
+                            .map(|request| request.length)
+                            .sum::<u64>();
+                        if let Some(max_bytes) = byte_limit {
+                            if yielded > 0
+                                && planned_bytes.saturating_add(write_remote_bytes)
+                                    > max_bytes as u64
+                            {
+                                return None;
                             }
-                            Err(error) => return Err(error),
                         }
-                    }
-                    selected.push(*index);
-                    remote_bytes = remote_bytes.saturating_add(write_remote_bytes);
-                }
-                let scratch = if scratch_lengths.is_empty() {
-                    None
-                } else {
-                    let state = self.state.lock();
-                    Some(state.memory_ref()?.plan_scratch(&scratch_lengths)?)
-                };
-                let mut transfer_requests = Vec::new();
-                let mut scratch_position = 0usize;
-                for index in &selected {
-                    let write = &remote_writes[*index];
-                    if let Some(source) = write.registered_source {
-                        for request in &write.requests {
-                            transfer_requests.extend(Self::target_buffer_transfer_requests(
-                                Opcode::Write,
-                                request.segment,
-                                request.offset,
-                                source,
-                                request.length,
-                                &request.info,
-                                transport.max_registration_bytes(),
-                            )?);
-                        }
+                        yielded += 1;
+                        planned_bytes = planned_bytes.saturating_add(write_remote_bytes);
+                        Some(write.registered_source.is_none().then_some(write.value_len))
+                    });
+                    let (accepted_count, scratch) = {
+                        let state = self.state.lock();
+                        state.memory_ref()?.plan_scratch_batch(&mut scratch_items)?
+                    };
+                    let selected = &window[..accepted_count];
+                    let remote_bytes: u64 = if accepted_count == yielded {
+                        planned_bytes
                     } else {
-                        let allocation = scratch
-                            .as_ref()
-                            .expect("scratch reservation should exist for staged writes")
-                            [scratch_position];
-                        let value = write.value.ok_or_else(|| {
-                            StoreError::Unsupported(format!(
-                                "tenant={tenant} non-host-readable registered source requires direct registered transfer"
-                            ))
-                        })?;
-                        copy_into_region(allocation, value);
-                        for request in &write.requests {
-                            transfer_requests.extend(Self::target_buffer_transfer_requests(
-                                Opcode::Write,
-                                request.segment,
-                                request.offset,
-                                allocation.addr,
-                                request.length,
-                                &request.info,
-                                transport.max_registration_bytes(),
-                            )?);
+                        selected
+                            .iter()
+                            .map(|&index| {
+                                remote_writes[index]
+                                    .requests
+                                    .iter()
+                                    .map(|request| request.length)
+                                    .sum::<u64>()
+                            })
+                            .sum()
+                    };
+                    let mut transfer_requests = Vec::new();
+                    let mut scratch_position = 0usize;
+                    for index in selected {
+                        let write = &remote_writes[*index];
+                        if let Some(source) = write.registered_source {
+                            for request in &write.requests {
+                                transfer_requests.extend(Self::target_buffer_transfer_requests(
+                                    Opcode::Write,
+                                    request.segment,
+                                    request.offset,
+                                    source,
+                                    request.length,
+                                    &request.info,
+                                    transport.max_registration_bytes(),
+                                )?);
+                            }
+                        } else {
+                            let allocation = scratch
+                                .as_ref()
+                                .expect("scratch reservation should exist for staged writes")
+                                [scratch_position];
+                            let value = write.value.ok_or_else(|| {
+                                StoreError::Unsupported(format!(
+                                    "tenant={tenant} non-host-readable registered source requires direct registered transfer"
+                                ))
+                            })?;
+                            copy_into_region(allocation, value);
+                            for request in &write.requests {
+                                transfer_requests.extend(Self::target_buffer_transfer_requests(
+                                    Opcode::Write,
+                                    request.segment,
+                                    request.offset,
+                                    allocation.addr,
+                                    request.length,
+                                    &request.info,
+                                    transport.max_registration_bytes(),
+                                )?);
+                            }
+                            scratch_position += 1;
                         }
-                        scratch_position += 1;
                     }
-                }
-                let mut target_parts = selected
-                    .iter()
-                    .flat_map(|index| {
-                        remote_writes[*index].requests.iter().map(|request| {
-                            format!("{}:{}", request.owner, request.segment_name.0)
+                    let mut target_parts = selected
+                        .iter()
+                        .flat_map(|index| {
+                            remote_writes[*index].requests.iter().map(|request| {
+                                format!("{}:{}", request.owner, request.segment_name.0)
+                            })
                         })
-                    })
-                    .take(8)
-                    .collect::<Vec<_>>();
-                let target_count = selected
-                    .iter()
-                    .map(|index| remote_writes[*index].requests.len())
-                    .sum::<usize>();
-                if target_count > target_parts.len() {
-                    target_parts.push(format!("+{} more", target_count - target_parts.len()));
-                }
-                let target_summary = target_parts.join(",");
-                let batch_id = transport.allocate_batch(transfer_requests.len())?;
-                let request_deadline =
-                    self.request_deadline_for_transfer(remote_bytes, transfer_requests.len());
-                let hints = self.remote_batch_hints(
-                    tenant,
-                    remote_bytes,
-                    TransferPacingMode::ThroughputOptimized,
-                );
-                let submit_result =
-                    transport.submit_with_hints(batch_id, &transfer_requests, &hints);
-                if let Err(error) = submit_result {
-                    eprintln!(
-                        "[mooncake-store] remote batch put submit failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} targets={} error={}",
-                        self.lease.runtime,
-                        batch_id,
+                        .take(8)
+                        .collect::<Vec<_>>();
+                    let target_count = selected
+                        .iter()
+                        .map(|index| remote_writes[*index].requests.len())
+                        .sum::<usize>();
+                    if target_count > target_parts.len() {
+                        target_parts.push(format!("+{} more", target_count - target_parts.len()));
+                    }
+                    let target_summary = target_parts.join(",");
+                    let batch_id = transport.allocate_batch(transfer_requests.len())?;
+                    let request_deadline =
+                        self.request_deadline_for_transfer(remote_bytes, transfer_requests.len());
+                    let hints = self.remote_batch_hints(
                         tenant,
-                        selected.len(),
-                        transfer_requests.len(),
                         remote_bytes,
-                        target_summary,
-                        error
+                        TransferPacingMode::ThroughputOptimized,
                     );
-                    let _ = transport.free_batch(batch_id);
-                    return Err(error);
-                }
-                let request_timeout_ms = request_deadline
-                    .instant()
-                    .saturating_duration_since(Instant::now())
-                    .as_millis();
-                let wait_result = wait_for_batch_completion_detailed(
-                    transport,
-                    batch_id,
-                    self.transfer_stall_timeout,
-                    request_deadline.instant(),
-                );
-                let free_result = transport.free_batch(batch_id);
-                if let Err(error) = wait_result {
-                    let store_error = StoreError::from(error.clone());
-                    eprintln!(
-                        "[mooncake-store] remote batch put wait failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} targets={} error={}",
-                        self.lease.runtime,
+                    let submit_result =
+                        transport.submit_with_hints(batch_id, &transfer_requests, &hints);
+                    if let Err(error) = submit_result {
+                        eprintln!(
+                            "[mooncake-store] remote batch put submit failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} targets={} error={}",
+                            self.lease.runtime,
+                            batch_id,
+                            tenant,
+                            selected.len(),
+                            transfer_requests.len(),
+                            remote_bytes,
+                            target_summary,
+                            error
+                        );
+                        let _ = transport.free_batch(batch_id);
+                        return Err(error);
+                    }
+                    let request_timeout_ms = request_deadline
+                        .instant()
+                        .saturating_duration_since(Instant::now())
+                        .as_millis();
+                    let wait_result = wait_for_batch_completion_detailed(
+                        transport,
                         batch_id,
-                        tenant,
-                        selected.len(),
-                        transfer_requests.len(),
-                        remote_bytes,
-                        self.transfer_stall_timeout.as_millis(),
-                        request_timeout_ms,
-                        error.marks_runtime_suspect(),
-                        target_summary,
-                        store_error
+                        self.transfer_stall_timeout,
+                        request_deadline.instant(),
                     );
-                    return Err(store_error);
+                    let free_result = transport.free_batch(batch_id);
+                    if let Err(error) = wait_result {
+                        let store_error = StoreError::from(error.clone());
+                        eprintln!(
+                            "[mooncake-store] remote batch put wait failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} targets={} error={}",
+                            self.lease.runtime,
+                            batch_id,
+                            tenant,
+                            selected.len(),
+                            transfer_requests.len(),
+                            remote_bytes,
+                            self.transfer_stall_timeout.as_millis(),
+                            request_timeout_ms,
+                            error.marks_runtime_suspect(),
+                            target_summary,
+                            store_error
+                        );
+                        return Err(store_error);
+                    }
+                    free_result?;
+                    registry::record_transport_bytes("write", "storage", remote_bytes);
+                    cursor += selected.len();
                 }
-                free_result?;
-                registry::record_transport_bytes("write", "storage", remote_bytes);
-                cursor += selected.len();
+                group_start = same_tenant_end;
             }
                     Ok(routes)
                 })();
