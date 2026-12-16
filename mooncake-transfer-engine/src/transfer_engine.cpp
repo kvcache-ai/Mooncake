@@ -235,6 +235,12 @@ int TransferEngine::freeSharedMemory(void* addr) {
 
 Status TransferEngine::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
+    return submitTransfer(batch_id, entries, false);
+}
+
+Status TransferEngine::submitTransfer(
+    BatchID batch_id, const std::vector<TransferRequest>& entries,
+    bool /*source_ready*/) {
     if (hasProducerEvent(entries))
         return Status::NotImplemented("producer_event requires TENT");
     return impl_->submitTransfer(batch_id, entries);
@@ -250,6 +256,13 @@ Status TransferEngine::submitScatterTransfer(
 Status TransferEngine::submitTransferWithNotify(
     BatchID batch_id, const std::vector<TransferRequest>& entries,
     TransferMetadata::NotifyDesc notify_msg) {
+    return submitTransferWithNotify(batch_id, entries, std::move(notify_msg),
+                                    false);
+}
+
+Status TransferEngine::submitTransferWithNotify(
+    BatchID batch_id, const std::vector<TransferRequest>& entries,
+    TransferMetadata::NotifyDesc notify_msg, bool /*source_ready*/) {
     if (hasProducerEvent(entries))
         return Status::NotImplemented("producer_event requires TENT");
     return impl_->submitTransferWithNotify(batch_id, entries, notify_msg);
@@ -1012,6 +1025,12 @@ Status TransferEngine::freeBatchID(BatchID batch_id) {
 
 Status TransferEngine::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
+    return submitTransfer(batch_id, entries, false);
+}
+
+Status TransferEngine::submitTransfer(
+    BatchID batch_id, const std::vector<TransferRequest>& entries,
+    bool source_ready) {
     if (use_tent_) {
         std::vector<mooncake::tent::Request> requests;
         for (auto& item : entries) {
@@ -1030,6 +1049,7 @@ Status TransferEngine::submitTransfer(
                 mooncake::tent::c_to_transport_hint(item.transport_hint);
             req.intent_type = *intent;
             req.producer_event = item.producer_event;
+            req.source_ready = source_ready;
             requests.push_back(req);
         }
         auto status = impl_tent_->submitTransfer(batch_id, requests);
@@ -1047,6 +1067,13 @@ Status TransferEngine::submitTransfer(
 Status TransferEngine::submitTransferWithNotify(
     BatchID batch_id, const std::vector<TransferRequest>& entries,
     TransferMetadata::NotifyDesc notify_msg) {
+    return submitTransferWithNotify(batch_id, entries, std::move(notify_msg),
+                                    false);
+}
+
+Status TransferEngine::submitTransferWithNotify(
+    BatchID batch_id, const std::vector<TransferRequest>& entries,
+    TransferMetadata::NotifyDesc notify_msg, bool source_ready) {
     if (use_tent_) {
         std::vector<mooncake::tent::Request> requests;
         for (auto& item : entries) {
@@ -1065,6 +1092,7 @@ Status TransferEngine::submitTransferWithNotify(
                 mooncake::tent::c_to_transport_hint(item.transport_hint);
             req.intent_type = *intent;
             req.producer_event = item.producer_event;
+            req.source_ready = source_ready;
             requests.push_back(req);
         }
         mooncake::tent::Notification notifi;
@@ -1484,6 +1512,14 @@ std::optional<Status> TransferEngine::tryParallelBatchTransfer(
     SegmentID peer, size_t count, const SubBatchRequestBuilder& builder,
     std::chrono::nanoseconds timeout,
     ParallelBatchTransferFailureInfo* failure_info) {
+    return tryParallelBatchTransfer(peer, count, builder, timeout, failure_info,
+                                    false);
+}
+
+std::optional<Status> TransferEngine::tryParallelBatchTransfer(
+    SegmentID peer, size_t count, const SubBatchRequestBuilder& builder,
+    std::chrono::nanoseconds timeout,
+    ParallelBatchTransferFailureInfo* failure_info, bool source_ready) {
     using Executor = BatchSubmitExecutor;
     if (failure_info) *failure_info = {};
     if (!isBatchSubmitEligible(count)) return std::nullopt;
@@ -1520,6 +1556,7 @@ std::optional<Status> TransferEngine::tryParallelBatchTransfer(
                     request.transport_hint =
                         static_cast<tent::TransportType>(entry.transport_hint);
                     request.producer_event = entry.producer_event;
+                    request.source_ready = source_ready;
                     converted.push_back(std::move(request));
                 }
                 return converted;
@@ -1533,6 +1570,7 @@ std::optional<Status> TransferEngine::tryParallelBatchTransfer(
                             : Status::Context(status->ToString());
     }
 #endif
+    (void)source_ready;  // Classic TE retains its original synchronization.
     auto& executor = *batch_submit_executor_;
     const auto deadline = Executor::Clock::now() + timeout;
     if (!supportsParallelBatchSubmit(peer)) {

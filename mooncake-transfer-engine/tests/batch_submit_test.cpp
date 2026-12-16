@@ -943,6 +943,45 @@ TEST_F(TentBatchSubmit, FacadePreservesFieldsThroughNativeBatch) {
     EXPECT_EQ(total, 4u * 16);
 }
 
+TEST_F(TentBatchSubmit, FacadePreservesSourceReadinessOnAllSubmitPaths) {
+    TransferEngine facade(false);
+    TransferEngineImplTestPeer::facade(facade, engine);
+    for (bool ready : {false, true}) {
+        for (bool notify : {false, true}) {
+            SCOPED_TRACE(ready);
+            SCOPED_TRACE(notify);
+            transport->observed.clear();
+            auto batch = facade.allocateBatchID(2);
+            ASSERT_NE(batch, INVALID_BATCH_ID);
+            auto entries = requests<TransferRequest>(0, 2, tt::TCP);
+            auto status =
+                notify ? facade.submitTransferWithNotify(
+                             batch, entries, {"ready-test", "done"}, ready)
+                       : facade.submitTransfer(batch, entries, ready);
+            ASSERT_TRUE(status.ok()) << status.ToString();
+            Transport::TransferStatus completion;
+            ASSERT_TRUE(facade.getBatchTransferStatus(batch, completion).ok());
+            EXPECT_EQ(completion.s, Transport::COMPLETED);
+            ASSERT_FALSE(transport->observed.empty());
+            for (const auto& request : transport->observed)
+                EXPECT_EQ(request.source_ready, ready);
+            EXPECT_TRUE(facade.freeBatchID(batch).ok());
+        }
+        transport->observed.clear();
+        auto result = facade.tryParallelBatchTransfer(
+            LOCAL_SEGMENT_ID, 4,
+            [&](auto begin, auto end) {
+                return requests<TransferRequest>(begin, end, tt::TCP);
+            },
+            10s, nullptr, ready);
+        ASSERT_TRUE(result.has_value());
+        ASSERT_TRUE(result->ok()) << result->ToString();
+        ASSERT_FALSE(transport->observed.empty());
+        for (const auto& request : transport->observed)
+            EXPECT_EQ(request.source_ready, ready);
+    }
+}
+
 TEST_F(TentBatchSubmit, AdmissionRespectsLocalityAndMemoryCapabilities) {
     tt::SegmentID peer_id = 0;
     auto peer = remote(peer_id);

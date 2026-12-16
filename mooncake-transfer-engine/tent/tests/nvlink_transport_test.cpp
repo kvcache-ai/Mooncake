@@ -44,6 +44,14 @@ namespace tent {
 
 class NVLinkTransportTestPeer {
    public:
+    static void configureLocalCopies(NVLinkTransport& transport,
+                                     std::shared_ptr<ControlService> metadata) {
+        transport.metadata_ = std::move(metadata);
+        transport.platform_ =
+            dynamic_cast<CudaPlatform*>(&Platform::getLoader());
+        transport.installed_ = true;
+    }
+
     static Status relocate(NVLinkTransport& transport, uint64_t& address,
                            uint64_t length, SegmentID target_id) {
         // Open the mapping on the calling thread's current device, matching
@@ -536,6 +544,85 @@ TEST(NVLinkVmmMemoryTest, FailedFixedMappingCanBeRetriedOnSameObject) {
     ASSERT_TRUE(owner->release().ok());
     ASSERT_TRUE(retry->map(access, cuda_memory_test::kAddress).ok());
     EXPECT_EQ(retry->address(), cuda_memory_test::kAddress);
+}
+
+TEST(NVLinkTransportTest, ReadySourceDoesNotWaitForUnrelatedCallerWork) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0)
+        GTEST_SKIP() << "CUDA device required";
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    void* source = nullptr;
+    void* target = nullptr;
+    ASSERT_EQ(cudaMalloc(&source, kBufferLength), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&target, 2 * kBufferLength), cudaSuccess);
+    ASSERT_EQ(cudaMemset(source, 0x5a, kBufferLength), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    auto metadata = std::make_shared<ControlService>("p2p", "", nullptr);
+    ASSERT_TRUE(metadata->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) {
+                        segment.type = SegmentType::Memory;
+                        auto& memory =
+                            std::get<MemorySegmentDesc>(segment.detail);
+                        BufferDesc buffer;
+                        buffer.addr = reinterpret_cast<uint64_t>(source);
+                        buffer.length = kBufferLength;
+                        buffer.location = "cuda:0";
+                        buffer.permission = kLocalReadWrite;
+                        memory.buffers = {buffer};
+                        return Status::OK();
+                    })
+                    .ok());
+    NVLinkTransport transport;
+    NVLinkTransportTestPeer::configureLocalCopies(transport, metadata);
+    Transport::SubBatchRef batch = nullptr;
+    ASSERT_TRUE(transport.allocateSubBatch(batch, 2).ok());
+    struct Gate {
+        std::atomic<bool> released{false};
+        ~Gate() {
+            released.store(true);
+            cudaStreamSynchronize(cudaStreamPerThread);
+        }
+    } gate;
+    ASSERT_EQ(cudaLaunchHostFunc(
+                  cudaStreamPerThread,
+                  [](void* data) {
+                      auto& gate = *static_cast<Gate*>(data);
+                      const auto deadline = std::chrono::steady_clock::now() +
+                                            std::chrono::seconds(3);
+                      while (!gate.released.load() &&
+                             std::chrono::steady_clock::now() < deadline)
+                          std::this_thread::yield();
+                      gate.released.store(true);
+                  },
+                  &gate),
+              cudaSuccess);
+    Request request{Request::WRITE, source, LOCAL_SEGMENT_ID,
+                    reinterpret_cast<uint64_t>(target), kBufferLength};
+    request.source_ready = true;
+    auto second = request;
+    second.target_offset += kBufferLength;
+    ASSERT_TRUE(transport.submitTransferTasks(batch, {request, second}).ok());
+    TransferStatus status{};
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        ASSERT_TRUE(transport.getTransferStatus(batch, 1, status).ok());
+        if (status.s != PENDING) break;
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    EXPECT_EQ(status.s, COMPLETED);
+    EXPECT_FALSE(gate.released.load())
+        << "copy waited for unrelated caller work";
+    gate.released.store(true);
+    EXPECT_TRUE(transport.freeSubBatch(batch).ok());
+    std::vector<uint8_t> output(2 * kBufferLength);
+    ASSERT_EQ(cudaMemcpy(output.data(), target, output.size(),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_TRUE(std::all_of(output.begin(), output.end(),
+                            [](uint8_t value) { return value == 0x5a; }));
+    EXPECT_EQ(cudaFree(target), cudaSuccess);
+    EXPECT_EQ(cudaFree(source), cudaSuccess);
 }
 
 TEST(NVLinkTransportTest, FreeSubBatchWaitsForPendingCudaWork) {

@@ -182,6 +182,12 @@ class FakeTransport : public Transport {
                    : nullptr;
     }
 
+    bool lastSourceReady() const {
+        auto* batch = static_cast<FakeSubBatch*>(last_batch_);
+        return batch && !batch->requests.empty() &&
+               batch->requests.back().source_ready;
+    }
+
     Status cancelTransferTask(SubBatchRef batch, int task_id) override {
         auto* fake = static_cast<FakeSubBatch*>(batch);
         if (task_id < 0 || task_id >= (int)fake->statuses.size()) {
@@ -333,6 +339,34 @@ TEST(RuntimeQueueDispatch, PreservesSupportedProducerEventOnSubmission) {
         TransferStatus task_status{};
         ASSERT_TRUE(engine.getTransferStatus(batch, 0, task_status).ok());
         EXPECT_EQ(task_status.s, COMPLETED);
+        EXPECT_TRUE(engine.freeBatch(batch).ok());
+        EXPECT_TRUE(
+            engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+    }
+}
+
+TEST(RuntimeQueueDispatch, SourceReadySurvivesDirectAndQueuedSubmission) {
+    for (bool queued : {false, true}) {
+        SCOPED_TRACE(queued);
+        auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+        cfg->set("enable_runtime_queue", queued);
+        TransferEngineImpl engine(cfg);
+        ASSERT_TRUE(engine.available());
+        auto fake = std::make_shared<FakeTransport>(RDMA);
+        installFakeRdma(engine, fake);
+        std::vector<uint8_t> buffer(4096);
+        ASSERT_TRUE(
+            engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+        auto batch = engine.allocateBatch(1);
+        ASSERT_NE(batch, (BatchID)0);
+        auto request = makeLocalWrite(buffer.data(), buffer.size());
+        request.source_ready = true;
+        ASSERT_TRUE(engine.submitTransfer(batch, {request}).ok());
+        EXPECT_EQ(fake->submit_calls.load(), 1);
+        EXPECT_TRUE(fake->lastSourceReady());
+        TransferStatus status{};
+        ASSERT_TRUE(engine.getTransferStatus(batch, 0, status).ok());
+        EXPECT_EQ(status.s, COMPLETED);
         EXPECT_TRUE(engine.freeBatch(batch).ok());
         EXPECT_TRUE(
             engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());

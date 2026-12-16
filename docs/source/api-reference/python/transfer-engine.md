@@ -334,7 +334,7 @@ Performs a read operation to transfer data from remote buffer to local buffer on
 #### batch_transfer_sync_write()
 
 ```python
-batch_transfer_sync_write(target_hostname, buffers, peer_buffer_addresses, lengths, transport_hint="", nic_hint="")
+batch_transfer_sync_write(target_hostname, buffers, peer_buffer_addresses, lengths, transport_hint="", nic_hint="", source_ready=False)
 ```
 
 Performs a batch synchronous write operation to transfer multiple data chunks from local buffers to remote buffers.
@@ -345,9 +345,35 @@ Performs a batch synchronous write operation to transfer multiple data chunks fr
 - `peer_buffer_addresses` (List[int]): List of remote buffer addresses
 - `lengths` (List[int]): List of byte lengths for each transfer
 - `transport_hint` (str, optional): TENT-only per-batch transport pin. Default `""` (policy-driven).
+- `source_ready` (bool, optional): All WRITE producers have already completed and been fenced. Default `False`.
 
 **Returns:**
 - `int`: 0 on success, negative value on failure
+
+With `source_ready=True`, the caller asserts that **all source buffers have
+already been produced and fenced before the call**. TENT NVLink/MNNVL can then
+skip their implicit caller-stream barrier, avoiding a dependency on unrelated
+later GPU work. This does not wait for a producer event on the caller's behalf.
+The default preserves the existing ordering. READ operations do not support this
+option; other transports retain their existing behavior.
+
+For CUDA producers, record the event immediately after the actual producing
+forward, before submitting unrelated work. Keep the source buffers alive and
+unchanged until the synchronous transfer returns:
+
+```python
+ready = torch.cuda.Event()
+ready.record(torch.cuda.current_stream())  # Immediately after producing this KV.
+# A sending thread can now wait on this exact boundary.
+ready.synchronize()
+ret = engine.batch_transfer_sync_write(
+    peer, source_ptrs, destination_ptrs, lengths, source_ready=True
+)
+```
+
+An `asyncio.Event`, merely recording a CUDA event, or waiting on an unrelated
+stream is not a completed producer fence. This option does not bypass transfer
+completion or change the runtime queue, request merging, or fallback contract.
 
 #### batch_transfer_sync_read()
 
@@ -423,7 +449,7 @@ mechanism; retain tickets with unknown completion for explicit recovery.
 #### batch_transfer_sync()
 
 ```python
-batch_transfer_sync(target_hostname, buffers, peer_buffer_addresses, lengths, opcode, notify=None, transport_hint="", nic_hint="")
+batch_transfer_sync(target_hostname, buffers, peer_buffer_addresses, lengths, opcode, notify=None, transport_hint="", nic_hint="", source_ready=False)
 ```
 
 Performs a batch synchronous transfer operation with specified opcode and optional notification.
@@ -436,6 +462,7 @@ Performs a batch synchronous transfer operation with specified opcode and option
 - `opcode` (TransferOpcode): The transfer operation type (READ or WRITE)
 - `notify` (TransferNotify, optional): Notification object to send after transfer completion
 - `transport_hint` (str, optional): TENT-only per-batch transport pin. Default `""` (policy-driven).
+- `source_ready` (bool, optional): Completed-producer assertion for WRITE only; see `batch_transfer_sync_write()`. Default `False`.
 
 **Returns:**
 - `int`: 0 on success, negative value on failure

@@ -186,6 +186,11 @@ struct Request {
     // whose route cannot honor it (including staged routes) is rejected
     // rather than submitted without the dependency.
     void* producer_event = nullptr;
+    // WRITE sources have already been fenced by the caller. This only skips
+    // the transport's implicit caller-stream barrier; the buffers must remain
+    // valid and unchanged until transfer completion. READ ordering is
+    // unchanged.
+    bool source_ready = false;
 };
 
 enum TransferStatusEnum {

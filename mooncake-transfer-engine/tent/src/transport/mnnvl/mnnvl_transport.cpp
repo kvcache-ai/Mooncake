@@ -772,12 +772,13 @@ Status MnnvlTransport::submitTransferTasks(
     }
     mnnvl_batch->completion_groups.reserve(
         mnnvl_batch->completion_groups.size() + 1);
-    // Requests carrying a producer_event are ordered on the device by
-    // startTransfer, so the caller-stream sync is skipped when every request
-    // has one.
+    // Producer events are ordered on the device by startTransfer. WRITE
+    // sources explicitly fenced by the caller are already ready. Keep the
+    // caller-stream barrier if any request has neither guarantee.
     const bool need_caller_sync = std::any_of(
         request_list.begin(), request_list.end(), [](const Request &request) {
-            return request.producer_event == nullptr;
+            return request.producer_event == nullptr &&
+                   (request.opcode != Request::WRITE || !request.source_ready);
         });
     if (need_caller_sync)
         CHECK_STATUS(

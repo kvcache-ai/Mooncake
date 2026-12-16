@@ -416,9 +416,13 @@ Status NVLinkTransport::submitTransferTasks(
 
     // Producer work already queued on the caller's per-thread stream must be
     // visible before the batched copy runs on the transport's internal
-    // stream; without this the copy races with (and can read the source
-    // before) that work. Same contract as IntraNodeNvlinkTransport.
-    CHECK_STATUS(syncWithCallerStream());
+    // stream unless every WRITE source was already fenced externally.
+    // Otherwise the copy could read unfinished data.
+    const bool need_caller_sync = std::any_of(
+        request_list.begin(), request_list.end(), [](const Request& request) {
+            return request.opcode != Request::WRITE || !request.source_ready;
+        });
+    if (need_caller_sync) CHECK_STATUS(syncWithCallerStream());
 
     // Get local segment for buffer lookup
     auto& segment_manager = metadata_->segmentManager();
