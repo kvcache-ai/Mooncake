@@ -25,6 +25,7 @@
 #include <random>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "tent/common/config.h"
@@ -1864,6 +1865,7 @@ bool TransferEngineImpl::producerEventHonored(const Request& req,
 
 SelectionResult TransferEngineImpl::getTransportType(const Request& request,
                                                      int transport_index) {
+    transport_resolve_calls_.fetch_add(1, std::memory_order_relaxed);
     bool device_direct = false;
     auto result =
         planTransport(request, transport_index, true, true, &device_direct);
@@ -2937,6 +2939,16 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
     }
 }
 
+void TransferEngineImpl::publishSegmentSnapshotForTest(bool local) {
+    if (local) {
+        (void)metadata_->segmentManager().updateLocal(
+            [](SegmentDesc&) { return Status::OK(); });
+        return;
+    }
+    (void)metadata_->segmentManager().invalidateAllCacheForRemote(
+        "route-cache-test");
+}
+
 SelectionResult TransferEngineImpl::resolveTransport(const Request& req,
                                                      int transport_index,
                                                      bool invalidate_on_fail,
@@ -2976,11 +2988,15 @@ Status TransferEngineImpl::prepareSubmit(
     }
     const size_t start_task_id = batch->task_list.size();
     prepared.submit_time = std::chrono::steady_clock::now();
-    auto merge_boundaries =
-        merge_requests_
-            ? resolveRequestBoundaries(metadata_.get(), request_list,
-                                       hp_tcp_transport_config_, unreachable)
-            : std::vector<RequestBoundaryInfo>{};
+    // Sample before findBuffer. A publication during or after that pass makes
+    // the copied BufferKeys name a snapshot resolveTransport no longer reads.
+    auto& segments = metadata_->segmentManager();
+    const uint64_t route_local_epoch = segments.localDescVersion();
+    const uint64_t route_remote_epoch = segments.remoteCacheVersion();
+    // Boundaries are also the route-cache keys, so resolve them even when
+    // merging is off.
+    auto merge_boundaries = resolveRequestBoundaries(
+        metadata_.get(), request_list, hp_tcp_transport_config_, unreachable);
     // Queue admission observes the sorted owner order even without merges.
     const bool pass_through =
         !merge_requests_ || merge_boundaries.size() != request_list.size() ||
@@ -3040,18 +3056,31 @@ Status TransferEngineImpl::prepareSubmit(
             }
         }
     }
-    const bool key_by_length =
-        transport_selector_ && transport_selector_->hasSizeConstraint();
-    DirectRouteCache route_cache(key_by_length);
-    bool route_cache_disabled = false;
+    // SelectionResult depends on req.length; keep it in the key even without a
+    // size-constrained selector policy.
+    DirectRouteCache route_cache(true);
     prepared.owners.reserve(requests.size());
+
+    // Keys are the findBuffer hits from the epochs sampled above. Skip the
+    // cache after a peer refresh, or for the rest of the submit once either
+    // epoch moves, so an old BufferKey cannot select a new MR's route.
+    auto routeSnapshotsCurrent = [&]() {
+        return segments.localDescVersion() == route_local_epoch &&
+               segments.remoteCacheVersion() == route_remote_epoch;
+    };
+    bool route_cache_live = routeSnapshotsCurrent();
+
     for (size_t owner_idx = 0; owner_idx < requests.size(); ++owner_idx) {
         const auto& request = requests[owner_idx];
         PreparedSubmit::Owner owner;
         owner.request = request;
         owner.unreachable = unreachable.count(owner.request.target_id) != 0;
+        if (route_cache_live && !routeSnapshotsCurrent()) {
+            route_cache.clear();
+            route_cache_live = false;
+        }
         const RequestBoundaryInfo* boundary = nullptr;
-        if (has_boundaries && !route_cache_disabled) {
+        if (has_boundaries && route_cache_live) {
             const size_t pub_idx =
                 pass_through ? owner_idx : owner_sample_public_idx[owner_idx];
             if (pub_idx < merge_boundaries.size()) {
@@ -3068,12 +3097,12 @@ Status TransferEngineImpl::prepareSubmit(
             bool invalidated = false;
             owner.route =
                 resolveTransport(owner.request, 0, true, &invalidated);
-            if (invalidated) {
-                // Remote segment metadata was refreshed; disable the batch
-                // route cache because pre-computed merge_boundaries may refer
-                // to the stale snapshot.
+            if (invalidated || !routeSnapshotsCurrent()) {
+                // Remote segment metadata was refreshed or a snapshot moved;
+                // disable the batch route cache because pre-computed
+                // merge_boundaries may refer to the stale snapshot.
                 route_cache.clear();
-                route_cache_disabled = true;
+                route_cache_live = false;
             }
         }
         if (require_post_submit_cancellation) {
@@ -3094,7 +3123,7 @@ Status TransferEngineImpl::prepareSubmit(
             findStagingPolicy(owner.request, owner.staging_params);
         }
         owner.staging = !owner.staging_params.empty() && staging_proxy_;
-        if (!owner.unreachable && !route_cache_hit && !route_cache_disabled &&
+        if (!owner.unreachable && !route_cache_hit && route_cache_live &&
             boundary != nullptr) {
             route_cache.store(owner.request, *boundary, cached_local_mtype,
                               owner.route, owner.staging, owner.staging_params);
