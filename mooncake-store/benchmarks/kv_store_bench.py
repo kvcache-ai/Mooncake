@@ -62,13 +62,20 @@ def timed(keys, operation):
 
 def completions():
     library = ctypes.CDLL(os.environ.get("MC_BENCH_QAT_LIBRARY", "libqat.so"))
-    instance = ctypes.c_void_p()
-    counters = (ctypes.c_uint64 * 9)()
-    if library.cpaDcGetInstances(1, ctypes.byref(instance)) or library.cpaDcGetStats(
-        instance, counters
-    ):
-        raise RuntimeError("could not read CPA DC instance statistics")
-    return counters[2], counters[7]
+    count = int(os.environ.get("MC_QAT_NUM_INSTANCES", "1"))
+    if not 1 <= count <= 65535:
+        raise ValueError("invalid QAT instance count")
+    instances = (ctypes.c_void_p * count)()
+    if library.cpaDcGetInstances(count, instances):
+        raise RuntimeError("could not enumerate CPA DC instances")
+    compressed = decompressed = 0
+    for instance in instances:
+        counters = (ctypes.c_uint64 * 9)()
+        if library.cpaDcGetStats(ctypes.c_void_p(instance), counters):
+            raise RuntimeError("could not read CPA DC instance statistics")
+        compressed += counters[2]
+        decompressed += counters[7]
+    return compressed, decompressed
 
 
 def worker(master, segment, pipe):

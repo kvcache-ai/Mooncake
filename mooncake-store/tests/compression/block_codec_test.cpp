@@ -3,6 +3,7 @@
 #include <zlib.h>
 
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -106,6 +107,19 @@ int main(int argc, char** argv) {
                        "accepted invalid stream in first batch");
         Require(Decode(wave_frame, backend, waves.size()) == waves,
                 "multi-batch decode after failed request");
+        if (backend == Backend::Qat) {
+            std::vector<std::future<bool>> results;
+            for (int index = 0; index < 8; ++index) {
+                results.emplace_back(std::async(std::launch::async, [&, index] {
+                    auto data = waves + std::to_string(index);
+                    auto encoded = Encode(data, backend);
+                    return encoded &&
+                           Decode(*encoded, backend, data.size()) == data;
+                }));
+            }
+            for (auto& result : results)
+                Require(result.get(), "concurrent QAT round trip");
+        }
 
         std::string entropy(65536, '\0');
         for (auto& byte : entropy) byte = static_cast<char>(random());

@@ -5,12 +5,14 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 extern "C" {
 #include <cpa_dc.h>
@@ -48,17 +50,12 @@ struct Slot {
 struct Session {
     static constexpr size_t capacity = 65536;
     CpaInstanceHandle instance{};
-    bool service{}, started{}, initialized{};
+    bool started{}, initialized{}, quarantined{};
     Dma session;
     std::array<Slot, kMaxQatDepth> slots;
 
-    void Init() {
-        const char* section = std::getenv("MC_QAT_PROCESS_SECTION");
-        Check(icp_sal_userStartMultiProcess(
-                  section && *section ? section : "SHIM", CPA_FALSE),
-              "QAT service unavailable");
-        service = true;
-        Check(cpaDcGetInstances(1, &instance), "no QAT DC instance");
+    void Init(CpaInstanceHandle handle) {
+        instance = handle;
         CpaInstanceInfo2 info{};
         Check(cpaDcInstanceGetInfo2(instance, &info),
               "QAT instance info failed");
@@ -117,35 +114,95 @@ struct Session {
     ~Session() {
         if (initialized) cpaDcRemoveSession(instance, session.ptr);
         if (started) cpaDcStopInstance(instance);
-        if (service) icp_sal_userStop();
+    }
+};
+
+size_t Setting(const char* name, size_t maximum) {
+    const char* text = std::getenv(name);
+    if (!text) return 1;
+    const char* end = text + std::strlen(text);
+    size_t value{};
+    const auto parsed = std::from_chars(text, end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || value < 1 ||
+        value > maximum)
+        throw std::invalid_argument(name);
+    return value;
+}
+
+struct Service {
+    bool quarantined{};
+    Service() {
+        const char* section = std::getenv("MC_QAT_PROCESS_SECTION");
+        Check(icp_sal_userStartMultiProcess(
+                  section && *section ? section : "SHIM", CPA_FALSE),
+              "QAT service unavailable");
+    }
+    ~Service() {
+        if (!quarantined) icp_sal_userStop();
+    }
+};
+
+class Pool {
+    Service service;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::vector<std::unique_ptr<Session>> idle;
+    size_t healthy{};
+
+   public:
+    Pool() {
+        Cpa16U available{};
+        Check(cpaDcGetNumInstances(&available), "QAT instance query failed");
+        if (!available) throw std::runtime_error("no QAT DC instance");
+        healthy = Setting("MC_QAT_NUM_INSTANCES", available);
+        std::vector<CpaInstanceHandle> handles(healthy);
+        Check(cpaDcGetInstances(healthy, handles.data()),
+              "QAT instance discovery failed");
+        idle.reserve(healthy);
+        for (auto handle : handles) {
+            auto session = std::make_unique<Session>();
+            session->Init(handle);
+            idle.push_back(std::move(session));
+        }
+    }
+
+    struct Lease {
+        Pool& pool;
+        std::unique_ptr<Session> session;
+        ~Lease() {
+            std::lock_guard lock(pool.mutex);
+            if (session->quarantined) {
+                pool.service.quarantined = true;
+                session.release();
+                --pool.healthy;
+                pool.ready.notify_all();
+            } else {
+                pool.idle.push_back(std::move(session));
+                pool.ready.notify_one();
+            }
+        }
+    };
+
+    Lease Acquire() {
+        std::unique_lock lock(mutex);
+        ready.wait(lock, [&] { return !idle.empty() || !healthy; });
+        if (!healthy) throw std::runtime_error("QAT unavailable until restart");
+        auto session = std::move(idle.back());
+        idle.pop_back();
+        return {*this, std::move(session)};
     }
 };
 }  // namespace
 
 size_t QatDepth() {
-    static const size_t depth = []() -> size_t {
-        const char* text = std::getenv("MC_QAT_QUEUE_DEPTH");
-        if (!text) return 1;
-        const char* end = text + std::strlen(text);
-        size_t value{};
-        const auto parsed = std::from_chars(text, end, value);
-        if (parsed.ec != std::errc{} || parsed.ptr != end || value < 1 ||
-            value > kMaxQatDepth)
-            throw std::invalid_argument("MC_QAT_QUEUE_DEPTH must be 1..16");
-        return value;
-    }();
+    static const size_t depth = Setting("MC_QAT_QUEUE_DEPTH", kMaxQatDepth);
     return depth;
 }
 
 void QatTransform(std::span<CodecBlock> blocks, bool compress) {
-    static std::mutex mutex;
-    std::lock_guard lock(mutex);
-    static auto engine = [] {
-        auto state = std::make_unique<Session>();
-        state->Init();
-        return state;
-    }();
-    if (!engine) throw std::runtime_error("QAT unavailable until restart");
+    static Pool pool;
+    auto lease = pool.Acquire();
+    auto& engine = lease.session;
     if (blocks.size() > QatDepth())
         throw std::length_error("QAT batch too large");
     for (const auto& block : blocks) {
@@ -185,7 +242,7 @@ void QatTransform(std::span<CodecBlock> blocks, bool compress) {
                            std::chrono::steady_clock::now() >= deadline)) {
                 // In-flight DMA and callback tags must stay valid until process
                 // exit.
-                engine.release();
+                engine->quarantined = true;
                 throw std::runtime_error(
                     failed ? "QAT polling failed; restart required"
                            : "QAT completion timed out; restart required");
