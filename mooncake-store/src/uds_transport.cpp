@@ -152,8 +152,12 @@ tl::expected<void, std::string> removeStaleSocketFile(
 tl::expected<int, std::string> acquireOwnershipLock(
     const std::string &socket_path) {
     const std::string lock_path = socket_path + ".lock";
+    // Read-only open suffices: the file is only ever flock()'ed, and flock
+    // does not require write access. A later starter running as a different
+    // uid in the file's group may only have read permission (the open mode
+    // is masked by the process umask, e.g. 0660 -> 0640 with umask 022).
     int fd = ::open(lock_path.c_str(),
-                    O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0660);
+                    O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0660);
     if (fd < 0) {
         return tl::make_unexpected(
             errnoMessage("Failed to open UDS lock file '" + lock_path + "'"));
