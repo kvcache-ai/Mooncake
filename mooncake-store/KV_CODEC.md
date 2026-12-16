@@ -59,7 +59,9 @@ length, decides how the reader handles it.
   key returns success without rewriting, so a later change in compression ratio
   never writes into old buffers. No `upsert_kv` is offered in v1.
 - Inputs must be contiguous host buffers. Device pointers are rejected instead of
-  being staged through D2H.
+  being staged through D2H. The Python bindings read immutable `bytes` directly
+  and snapshot other buffers per object before releasing the GIL for encoding.
+  Synchronize native writers that can modify the buffer without the GIL.
 - One batch may mix raw and deflate chunks and objects. Each object is decoded
   independently.
 - Out of scope for v1: range reads, zero-copy descriptors, `get_into` into caller

@@ -428,8 +428,14 @@ std::string encode_kv(py::handle value, kv::Backend backend) {
             .RuntimeAccelerators()
             .FindDeviceForPointer(bytes.data()))
         throw std::invalid_argument("put_kv requires a host buffer");
+    std::string_view input(bytes.data(), bytes.size());
+    std::string snapshot;
+    if (!PyBytes_CheckExact(value.ptr())) {
+        snapshot.assign(input);
+        input = snapshot;
+    }
     py::gil_scoped_release release;
-    return kv::Encode({bytes.data(), bytes.size()}, backend);
+    return kv::Encode(input, backend);
 }
 #endif
 

@@ -12,6 +12,7 @@ import multiprocessing
 import os
 import random
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -123,6 +124,32 @@ def percentiles(samples):
     ]
 
 
+def check_mutable_inputs(store, prefix):
+    patterns = (b"a" * (4 << 20), b"b" * (4 << 20))
+    source = bytearray(patterns[0])
+    view = memoryview(source).toreadonly()
+    stop = threading.Event()
+
+    def mutate():
+        while not stop.is_set():
+            for pattern in patterns:
+                source[:] = pattern
+
+    single, batch = prefix + "mutable", prefix + "alias"
+    thread = threading.Thread(target=mutate)
+    thread.start()
+    try:
+        assert store.put_kv(single, source, "cpu") == 0
+        assert store.put_kv_batch([batch], [view], "cpu") == 0
+    finally:
+        stop.set()
+        thread.join()
+    assert store.get_kv(single, len(source)) in patterns
+    assert store.get_kv_batch([batch], len(source))[0] in patterns
+    for key in (single, batch):
+        assert store.remove(store.kv_storage_key(key), True) == 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--master", required=True)
@@ -137,6 +164,7 @@ def main():
     store = connect(args.master, 512 << 20)
     workers = []
     try:
+        check_mutable_inputs(store, prefix)
         for segment in (512 << 20, 0):
             parent, child = ctx.Pipe()
             process = ctx.Process(target=worker, args=(args.master, segment, child))
