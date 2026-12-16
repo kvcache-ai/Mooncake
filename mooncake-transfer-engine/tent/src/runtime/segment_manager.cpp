@@ -122,6 +122,7 @@ Status SegmentManager::getRemoteCached(SegmentDescRef &desc, SegmentID handle) {
         cache.id_to_desc_map.clear();
         cache.last_refresh = current_ts;
         cache.version = current_version;
+        ++cache.refresh_count;
     }
     if (!cache.id_to_desc_map.count(handle)) {
         SegmentDescRef desc_ref;

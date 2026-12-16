@@ -404,10 +404,15 @@ class TransferEngineImpl {
         transport_resolve_calls_.store(0, std::memory_order_relaxed);
     }
 
-    // Publish an empty local snapshot, or bump the remote-cache generation,
-    // without changing buffer contents. Route-cache tests use this from inside
-    // one submit to show a newer generation is not reused.
-    void publishSegmentSnapshotForTest(bool local);
+    // Move one segment generation without changing buffer contents. Route-cache
+    // tests fire these from inside one submit to show the newer generation is
+    // not reused.
+    enum class SegmentSnapshotEventForTest {
+        kLocalPublish,   // updateLocal() with no edits
+        kRemoteVersion,  // invalidateAllCacheForRemote()
+        kRemoteTtl,      // thread-local remote cache TTL expiry
+    };
+    void publishSegmentSnapshotForTest(SegmentSnapshotEventForTest event);
 
     Status publishRuntimeConfigForTest(
         std::shared_ptr<const RuntimeConfigSnapshot> snapshot) {

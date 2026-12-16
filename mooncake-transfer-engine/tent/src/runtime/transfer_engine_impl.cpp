@@ -2939,14 +2939,26 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
     }
 }
 
-void TransferEngineImpl::publishSegmentSnapshotForTest(bool local) {
-    if (local) {
-        (void)metadata_->segmentManager().updateLocal(
-            [](SegmentDesc&) { return Status::OK(); });
-        return;
+void TransferEngineImpl::publishSegmentSnapshotForTest(
+    SegmentSnapshotEventForTest event) {
+    auto& segments = metadata_->segmentManager();
+    switch (event) {
+        case SegmentSnapshotEventForTest::kLocalPublish:
+            (void)segments.updateLocal(
+                [](SegmentDesc&) { return Status::OK(); });
+            return;
+        case SegmentSnapshotEventForTest::kRemoteVersion:
+            (void)segments.invalidateAllCacheForRemote("route-cache-test");
+            return;
+        case SegmentSnapshotEventForTest::kRemoteTtl: {
+            // Expire, then take the TTL path the way a real lookup would.
+            segments.expireRemoteCacheForTest();
+            SegmentDescRef unused;
+            (void)segments.getRemoteCached(
+                unused, std::numeric_limits<SegmentID>::max());
+            return;
+        }
     }
-    (void)metadata_->segmentManager().invalidateAllCacheForRemote(
-        "route-cache-test");
 }
 
 SelectionResult TransferEngineImpl::resolveTransport(const Request& req,
@@ -2991,8 +3003,7 @@ Status TransferEngineImpl::prepareSubmit(
     // Sample before findBuffer. A publication during or after that pass makes
     // the copied BufferKeys name a snapshot resolveTransport no longer reads.
     auto& segments = metadata_->segmentManager();
-    const uint64_t route_local_epoch = segments.localDescVersion();
-    const uint64_t route_remote_epoch = segments.remoteCacheVersion();
+    const auto route_epochs = segments.descEpochs();
     // Boundaries are also the route-cache keys, so resolve them even when
     // merging is off.
     auto merge_boundaries = resolveRequestBoundaries(
@@ -3062,11 +3073,10 @@ Status TransferEngineImpl::prepareSubmit(
     prepared.owners.reserve(requests.size());
 
     // Keys are the findBuffer hits from the epochs sampled above. Skip the
-    // cache after a peer refresh, or for the rest of the submit once either
+    // cache after a peer refresh, or for the rest of the submit once any
     // epoch moves, so an old BufferKey cannot select a new MR's route.
     auto routeSnapshotsCurrent = [&]() {
-        return segments.localDescVersion() == route_local_epoch &&
-               segments.remoteCacheVersion() == route_remote_epoch;
+        return segments.descEpochs() == route_epochs;
     };
     bool route_cache_live = routeSnapshotsCurrent();
 

@@ -295,23 +295,54 @@ TEST_P(TransportRouteCacheTest, UnspecMissIsNotCached) {
     EXPECT_EQ(rdma_->submitted_tasks.load() + tcp_->submitted_tasks.load(), 0);
 }
 
+using SnapshotEvent = TransferEngineImpl::SegmentSnapshotEventForTest;
+
+constexpr SnapshotEvent kSnapshotEvents[] = {SnapshotEvent::kLocalPublish,
+                                             SnapshotEvent::kRemoteVersion,
+                                             SnapshotEvent::kRemoteTtl};
+
 TEST_P(TransportRouteCacheTest, SnapshotPublishSkipsRouteCache) {
     uint8_t* base = registerBytes(2 * kStride, 0xb1);
     auto reqs = stridedWrites(base, 2);
-    for (const char* which : {"local", "remote"}) {
-        SCOPED_TRACE(which);
+    for (SnapshotEvent event : kSnapshotEvents) {
+        SCOPED_TRACE(static_cast<int>(event));
         bool published = false;
         auto publish_once = [&]() {
             if (published) return;
             published = true;
-            engine_->publishSegmentSnapshotForTest(std::string(which) ==
-                                                   "local");
+            engine_->publishSegmentSnapshotForTest(event);
         };
         rdma_->on_capabilities = publish_once;
         tcp_->on_capabilities = publish_once;
         // Same MR would resolve once. The publication moves a generation the
         // key was drawn from, so the second owner resolves again.
         EXPECT_EQ(submitAndCountResolves(reqs), 2u);
+        rdma_->on_capabilities = nullptr;
+        tcp_->on_capabilities = nullptr;
+    }
+}
+
+// A/B/A on one MR where B has a different length. The segment generation
+// moves while B resolves; the second A must not take A's cached route.
+TEST_P(TransportRouteCacheTest, AbaAcrossSnapshotEventResolvesAgain) {
+    uint8_t* base = registerBytes(3 * kStride, 0xb2);
+    Request a = makeLocalWrite(base, kChunk);
+    Request b = makeLocalWrite(base + kStride, kChunk / 2);
+    Request a_again = makeLocalWrite(base + 2 * kStride, kChunk);
+    for (SnapshotEvent event : kSnapshotEvents) {
+        SCOPED_TRACE(static_cast<int>(event));
+        bool published = false;
+        // Resolve calls count from entry, so 2 means B is being resolved.
+        auto publish_during_b = [&]() {
+            if (published || engine_->transportResolveCallsForTest() != 2)
+                return;
+            published = true;
+            engine_->publishSegmentSnapshotForTest(event);
+        };
+        rdma_->on_capabilities = publish_during_b;
+        tcp_->on_capabilities = publish_during_b;
+        EXPECT_EQ(submitAndCountResolves({a, b, a_again}), 3u);
+        EXPECT_TRUE(published);
         rdma_->on_capabilities = nullptr;
         tcp_->on_capabilities = nullptr;
     }
