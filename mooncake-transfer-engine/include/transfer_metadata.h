@@ -226,6 +226,12 @@ class TransferMetadata {
         uint32_t notify_qp_num = 0;
         uint16_t notify_rq_depth = 0;
         bool ctrl_channel = false;
+        // Classic rdma, on-demand notification QP. A request that names the
+        // receiver's data QPs here asks only for a notification QP on the
+        // data connection that qp_num and peer_qp_num identify.
+        std::vector<uint32_t> peer_qp_num;
+        // In the reply: that data connection no longer exists here.
+        bool notify_stale_endpoint = false;
         std::string reply_msg;  // on error
 #ifdef USE_EFA
         std::string efa_addr;  // EFA endpoint address (hex encoded)

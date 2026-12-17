@@ -249,6 +249,11 @@ struct GlobalConfig {
     // Allow OOB RPC fallback when the RDMA notification path is unavailable.
     // MC_RDMA_NOTIFY_OOB_FALLBACK.
     bool rdma_notify_oob_fallback = true;
+    // Classic rdma: create an endpoint's notification QP and buffers on its
+    // first notification. Off, they are created at connection setup and
+    // exchanged in the data handshake, as before this option; peers that
+    // differ here notify each other over TCP. MC_RDMA_NOTIFY_LAZY.
+    bool rdma_notify_lazy = true;
     // Upper bound for waiting on an in-flight CtrlChannel connect to the same
     // peer. On expiry the notify falls back to OOB instead of blocking on a
     // handshake that may never complete.

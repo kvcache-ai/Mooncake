@@ -2444,6 +2444,18 @@ int RdmaTransport::onSetupRdmaConnections(const HandShakeDesc &peer_desc,
     // Use existing endpoint or create new one.
     auto endpoint_lifecycle_lock =
         context->lockEndpointLifecycle(peer_desc.local_nic_path);
+    if (!peer_desc.peer_qp_num.empty()) {
+        // Only a notification QP is requested. This never creates, replaces
+        // or retires a data endpoint, and does not hold the lifecycle gate
+        // while the QP is built: every data submission takes that gate.
+        auto existing = context->findEndpoint(peer_desc.local_nic_path);
+        endpoint_lifecycle_lock.unlock();
+        if (existing)
+            return existing->acceptNotification(peer_desc, local_desc);
+        local_desc.notify_stale_endpoint = true;
+        local_desc.reply_msg = "No data endpoint for a notification QP";
+        return ERR_REJECT_HANDSHAKE;
+    }
     auto endpoint = context->endpoint(peer_desc.local_nic_path);
     if (!endpoint) {
         local_desc.reply_msg = "Local RDMA endpoint unavailable for " +

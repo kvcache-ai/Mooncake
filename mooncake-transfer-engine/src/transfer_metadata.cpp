@@ -231,6 +231,12 @@ struct TransferHandshakeUtil {
             root["notify_rq_depth"] = Json::UInt(desc.notify_rq_depth);
             root["ctrl_channel"] = desc.ctrl_channel;
         }
+        if (!desc.peer_qp_num.empty()) {
+            Json::Value peerQpNums(Json::arrayValue);
+            for (const auto &qp : desc.peer_qp_num) peerQpNums.append(qp);
+            root["peer_qp_num"] = peerQpNums;
+        }
+        if (desc.notify_stale_endpoint) root["notify_stale_endpoint"] = true;
         root["reply_msg"] = desc.reply_msg;
 #ifdef USE_EFA
         root["efa_addr"] = desc.efa_addr;  // EFA endpoint address
@@ -297,6 +303,12 @@ struct TransferHandshakeUtil {
         if (root.isMember("ctrl_channel") && root["ctrl_channel"].isBool()) {
             desc.ctrl_channel = root["ctrl_channel"].asBool();
         }
+        if (root.isMember("peer_qp_num") && root["peer_qp_num"].isArray()) {
+            for (const auto &qp : root["peer_qp_num"])
+                desc.peer_qp_num.push_back(qp.asUInt());
+        }
+        desc.notify_stale_endpoint = root["notify_stale_endpoint"].isBool() &&
+                                     root["notify_stale_endpoint"].asBool();
         desc.reply_msg = root["reply_msg"].asString();
 #ifdef USE_EFA
         desc.efa_addr = root["efa_addr"].asString();  // EFA endpoint address
