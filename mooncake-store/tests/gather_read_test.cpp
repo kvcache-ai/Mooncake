@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gather_read.h"
 #include "gather_read_directory.h"
+#include "gather_read_wire.h"
 #include "real_client.h"
 #include "http_metadata_server.h"
 #include "test_server_helpers.h"
@@ -447,6 +448,23 @@ TEST_F(GatherReadRdmaTest, OperationRetainsClientAndDestinationRegistration) {
     EXPECT_TRUE(operation.wait().ok());
     EXPECT_FALSE(weak.expired());
 }
+TEST_F(GatherReadRdmaTest, DestroyedClientDoesNotAbortFencing) {
+    // A gather client handle may be dropped (the pool clears it when the
+    // owner endpoint moves) while its operation is still in flight. Recovery
+    // must still fence and report the drained result instead of quarantining
+    // a destination the owner already settled.
+    client = std::make_unique<GatherReadClient>(
+        reader, "127.0.0.1:" + std::to_string(service->port()),
+        std::chrono::milliseconds(1));
+    std::vector<GatherReadRange> ranges{{0, 3 << 20}};
+    auto operation = submit(ranges);
+    client.reset();
+    auto result = operation.waitFor(std::chrono::seconds(10));
+    ASSERT_NE(result.completion, GatherReadCompletion::Pending)
+        << "recovery fence did not finish";
+    ASSERT_TRUE(result.drained()) << result.error;
+    if (result.ok()) verify(ranges);
+}
 TEST_F(GatherReadRdmaTest, IndependentClientsRunConcurrently) {
     GatherReadClient other(reader,
                            "127.0.0.1:" + std::to_string(service->port()));
@@ -715,22 +733,15 @@ struct LegacyGatherRequest {
     std::vector<GatherReadRange> ranges;
 };
 
-struct CurrentGatherRequest {
-    std::string session;
-    uint64_t sequence;
-    std::string destination_segment;
-    uint64_t destination;
-    uint64_t capacity;
-    std::vector<GatherReadRange> ranges;
-    struct_pack::compatible<uint8_t, 1> strategy;
-};
 }  // namespace
 
+// The upgraded side must be the real request type: a mirror struct in the
+// test would drift from gather_read_wire.h without failing.
 TEST(GatherReadWireTest, StrategyFieldIsRollingUpgradeCompatible) {
     LegacyGatherRequest legacy{"session", 7,    "destination",
                                0x1000,    4096, {{0, 64}}};
-    auto upgraded = struct_pack::deserialize<CurrentGatherRequest>(
-        struct_pack::serialize(legacy));
+    auto upgraded =
+        struct_pack::deserialize<GatherRequest>(struct_pack::serialize(legacy));
     ASSERT_TRUE(upgraded.has_value());
     EXPECT_EQ(upgraded->session, "session");
     EXPECT_EQ(upgraded->sequence, 7u);
@@ -741,8 +752,8 @@ TEST(GatherReadWireTest, StrategyFieldIsRollingUpgradeCompatible) {
     EXPECT_FALSE(upgraded->strategy.has_value());
     EXPECT_EQ(upgraded->strategy.value_or(0), 0);
 
-    CurrentGatherRequest current{"session", 8,    "destination",
-                                 0x2000,    8192, {{0, 128}}};
+    GatherRequest current{"session", 8,    "destination",
+                          0x2000,    8192, {{0, 128}}};
     current.strategy = 1;
     auto downgraded = struct_pack::deserialize<LegacyGatherRequest>(
         struct_pack::serialize(current));

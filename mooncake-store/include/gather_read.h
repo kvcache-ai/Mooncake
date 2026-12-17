@@ -135,9 +135,10 @@ struct GatherReadBatchResult {
 
 struct GatherReadOptions {
     size_t workers = 8;
-    // RPC threads are intentionally decoupled from data workers so a busy
-    // owner can queue a WRITE instead of rejecting it. Zero selects
-    // max(workers, 16).
+    // Control-plane RPC threads. Data handlers suspend on the worker pool, so
+    // these only serve open/fence/close; but a fence blocks while its read
+    // still holds the session, so one thread per worker keeps the worst case
+    // covered. Zero selects max(workers, 8).
     size_t rpc_threads = 0;
     size_t chunk_bytes = 512 * 1024;
     size_t pipeline_depth = 2;
@@ -216,6 +217,9 @@ class GatherReadClient {
         const std::string& service_endpoint,
         std::chrono::milliseconds rpc_timeout = std::chrono::seconds(60),
         const std::string& expected_owner = "");
+    // Destroying the handle does not cancel an operation that was already
+    // submitted: the operation keeps the session, connection and destination
+    // registration alive until it drains or the fence budget quarantines it.
     ~GatherReadClient();
     bool available() const;
     bool retired() const;

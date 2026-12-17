@@ -1,6 +1,7 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 #include "gather_read.h"
+#include "gather_read_wire.h"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -236,28 +237,6 @@ std::vector<GatherReadPlan> PlanGatherReads(
 }
 
 namespace {
-struct GatherRequest {
-    std::string session;
-    uint64_t sequence = 0;
-    std::string destination_segment;
-    uint64_t destination = 0;
-    uint64_t capacity = 0;
-    std::vector<GatherReadRange> ranges;
-    // 0 = pack small fragments through staging, 1 = write directly from the
-    // owner's registered source memory. Compatibility tag 1 keeps the
-    // existing get_into_ranges wire hash stable during rolling upgrades.
-    struct_pack::compatible<uint8_t, 1> strategy;
-};
-
-// read_batch is a new RPC, so it has its own request shape instead of
-// duplicating the first target into the legacy single-target fields.
-struct GatherBatchRequest {
-    std::string session;
-    uint64_t sequence = 0;
-    std::string destination_segment;
-    std::vector<GatherReadTarget> targets;
-};
-
 GatherReadResult rejected(std::string error) {
     return {GatherReadCompletion::Rejected, std::move(error), 0};
 }
@@ -271,10 +250,16 @@ bool contains(uint64_t base, uint64_t size, uint64_t address, uint64_t bytes) {
 // forever; callers already receive Unknown and must not reuse the buffer.
 void QuarantineDestination(std::shared_ptr<void> lifetime) {
     if (!lifetime) return;
-    static std::mutex mutex;
-    static std::vector<std::shared_ptr<void>> destinations;
-    std::lock_guard lock(mutex);
-    destinations.push_back(std::move(lifetime));
+    // Intentionally immortal. A quarantined lifetime usually owns a
+    // TransferEngine or an MR-unregistering deleter, and a detached fence
+    // thread may still be running while the process tears statics down.
+    // Letting static destruction free them would race that ordering.
+    static auto* mutex = new std::mutex();
+    static auto* destinations = new std::vector<std::shared_ptr<void>>();
+    std::lock_guard lock(*mutex);
+    destinations->push_back(std::move(lifetime));
+    LOG(WARNING) << "destination quarantined; " << destinations->size()
+                 << " unreclaimable registration(s) held";
 }
 
 using SessionOpenHook = void (*)();
@@ -924,7 +909,7 @@ void GatherReadService::start(const std::string& address, uint16_t port) {
     impl_->server_ = std::make_unique<coro_rpc::coro_rpc_server>(
         impl_->options_.rpc_threads
             ? impl_->options_.rpc_threads
-            : std::max<size_t>(impl_->options_.workers, 16),
+            : std::max<size_t>(impl_->options_.workers, 8),
         port, address);
     // Data-plane handlers run on a fixed pool, not on the coro_rpc IO threads.
     // A read that is waiting for a worker or draining DMA therefore cannot
@@ -1031,50 +1016,61 @@ class GatherReadClient::Impl {
                           "writes before return";
             // The data RPC already timed out, possibly while its handler
             // still holds the session lock. Recovery must outlive that
-            // critical section, but it must also be bounded.
+            // critical section, but it must also be bounded. The budget is a
+            // hard ceiling: every attempt is clamped to the time left, so one
+            // slow attempt cannot overrun it.
             const auto recovery_timeout =
                 std::max(self->timeout, std::chrono::milliseconds(1000));
             const auto deadline =
                 std::chrono::steady_clock::now() + OwnerPushFenceBudget();
-            bool reported = false;
             while (true) {
-                if (self->cancelled.load(std::memory_order_acquire)) {
-                    if (!reported)
-                        on_unknown(
-                            "gather fence cancelled; destination "
-                            "quarantined");
+                const auto remaining =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now());
+                if (remaining <= std::chrono::milliseconds(0)) {
+                    // An unreachable/restarted owner cannot authorize reuse
+                    // of the destination. Report once, quarantine the
+                    // lifetime, and stop the thread instead of leaking it.
+                    LOG(ERROR) << "Gather fence budget exhausted; "
+                                  "destination quarantined";
+                    on_unknown(
+                        "gather fence timed out; destination quarantined");
                     QuarantineDestination(std::move(lifetime));
                     self->release();
                     return;
                 }
+                const auto attempt_timeout =
+                    std::max(std::min(recovery_timeout, remaining),
+                             std::chrono::milliseconds(1));
                 coro_rpc::coro_rpc_client recovery(
                     GetStoreRpcClientIoContextPool().get_executor());
                 auto connected = async_simple::coro::syncAwait(
                     recovery.connect(self->endpoint));
                 if (!connected) {
                     auto fenced =
-                        fence(recovery, recovery_timeout, session_id, sequence);
+                        fence(recovery, attempt_timeout, session_id, sequence);
                     if (fenced && fenced->drained()) {
                         async_simple::coro::syncAwait(
                             recovery.call_for<&GatherReadService::Impl::close>(
-                                recovery_timeout, self->session));
+                                attempt_timeout, self->session));
                         self->release();
-                        if (!reported) on_success(std::move(*fenced));
+                        on_success(std::move(*fenced));
                         return;
                     }
-                }
-                // An unreachable/restarted owner cannot authorize reuse of
-                // the destination. Report once, quarantine the lifetime,
-                // and stop the thread instead of leaking it forever.
-                if (!reported && std::chrono::steady_clock::now() >= deadline) {
-                    LOG(ERROR) << "Gather fence budget exhausted; "
-                                  "destination quarantined";
-                    on_unknown(
-                        "gather fence timed out; destination quarantined");
-                    reported = true;
-                    QuarantineDestination(std::move(lifetime));
-                    self->release();
-                    return;
+                    // A restarted owner no longer knows this session, so no
+                    // retry can drain it: fail fast instead of burning the
+                    // remaining budget on fence calls that cannot succeed.
+                    if (fenced &&
+                        fenced->completion == GatherReadCompletion::Unknown) {
+                        LOG(ERROR) << "Gather owner lost the session; "
+                                      "destination quarantined";
+                        on_unknown(
+                            "gather session lost on owner restart; destination "
+                            "quarantined");
+                        QuarantineDestination(std::move(lifetime));
+                        self->release();
+                        return;
+                    }
                 }
                 std::this_thread::sleep_for(std::chrono::seconds(1));
             }
@@ -1095,7 +1091,7 @@ class GatherReadClient::Impl {
     std::shared_ptr<TransferEngine> engine;
     std::shared_ptr<coro_rpc::coro_rpc_client> client;
     std::chrono::milliseconds timeout;
-    std::atomic<bool> busy{false}, poisoned{false}, cancelled{false};
+    std::atomic<bool> busy{false}, poisoned{false};
     std::mutex on_release_mutex_;
     std::function<void()> on_release;
 };
@@ -1106,7 +1102,13 @@ GatherReadClient::GatherReadClient(std::shared_ptr<TransferEngine> engine,
     : impl_(std::make_shared<Impl>(std::move(engine), endpoint, timeout,
                                    expected_owner)) {}
 GatherReadClient::~GatherReadClient() {
-    impl_->cancelled.store(true, std::memory_order_release);
+    // Destroying the handle must not cancel an operation that is already in
+    // flight: it keeps impl_ alive (and with it the session and connection)
+    // until it drains or the fence budget quarantines the destination. Only
+    // the release callback belongs to this handle, so drop it here; an
+    // in-flight release() may still race with this destructor.
+    std::lock_guard lock(impl_->on_release_mutex_);
+    impl_->on_release = nullptr;
 }
 bool GatherReadClient::available() const {
     return !impl_->busy.load() && !impl_->poisoned.load();
@@ -1356,15 +1358,10 @@ class WriteReadOperationState : public mooncake::OperationState {
             auto result = operation_.waitFor(std::chrono::milliseconds(0));
             if (result.completion == GatherReadCompletion::Pending)
                 return false;
-            if (!StartFallback(result)) {
-                std::lock_guard lock(mutex_);
-                return result_.has_value();
-            }
-            {
-                std::lock_guard lock(mutex_);
-                if (result_) return true;
-                fallback = fallback_future_;
-            }
+            if (StartFallback(result) == FallbackState::Terminal) return true;
+            std::lock_guard lock(mutex_);
+            if (result_) return true;
+            fallback = fallback_future_;
             if (!fallback) return false;
         }
         if (!fallback->isReady()) return false;
@@ -1416,30 +1413,40 @@ class WriteReadOperationState : public mooncake::OperationState {
         return result;
     }
 
-    // Returns true when execution reached a terminal result (success or
-    // failure without fallback). Returns false when a fallback was started or
-    // is already being started; the caller must poll/wait on fallback_future_.
-    bool StartFallback(const Result& result) {
+    enum class FallbackState {
+        // result_ is set: the operation is finished, nothing left to wait for.
+        Terminal,
+        // A fallback future is being started by this or another thread, or is
+        // already stored: poll or wait on fallback_future_.
+        Pending,
+    };
+
+    // Records the terminal result, or transitions into the fallback read.
+    // Mutex is never held across fallback_(); exactly one thread starts it.
+    FallbackState StartFallback(const Result& result) {
         std::optional<mooncake::TransferFuture> started;
         {
             std::lock_guard lock(mutex_);
-            if (result_) return true;
+            if (result_) return FallbackState::Terminal;
             if (result.ok()) {
                 result_ = mooncake::ErrorCode::OK;
-                return true;
+                cv_.notify_all();
+                return FallbackState::Terminal;
             }
             if (result.completion == GatherReadCompletion::Unknown) {
                 // Control was lost: owner writes may still land.
                 result_ = mooncake::ErrorCode::TRANSFER_FAIL;
-                return true;
+                cv_.notify_all();
+                return FallbackState::Terminal;
             }
             if (!result.rejected() || !fallback_) {
                 // FailedDrained means a write may already have landed. The
                 // header/RFC promise that such a request is never replayed.
                 result_ = mooncake::ErrorCode::TRANSFER_FAIL;
-                return true;
+                cv_.notify_all();
+                return FallbackState::Terminal;
             }
-            if (fallback_started_) return false;
+            if (fallback_started_) return FallbackState::Pending;
             fallback_started_ = true;
         }
 
@@ -1449,22 +1456,19 @@ class WriteReadOperationState : public mooncake::OperationState {
             std::lock_guard lock(mutex_);
             if (!result_) result_ = mooncake::ErrorCode::TRANSFER_FAIL;
             cv_.notify_all();
-            return true;
+            return FallbackState::Terminal;
         }
-        {
-            std::lock_guard lock(mutex_);
-            if (!result_) {
-                if (started) {
-                    fallback_future_ =
-                        std::make_shared<mooncake::TransferFuture>(
-                            std::move(*started));
-                } else {
-                    result_ = mooncake::ErrorCode::TRANSFER_FAIL;
-                }
+        std::lock_guard lock(mutex_);
+        if (!result_) {
+            if (started) {
+                fallback_future_ = std::make_shared<mooncake::TransferFuture>(
+                    std::move(*started));
+            } else {
+                result_ = mooncake::ErrorCode::TRANSFER_FAIL;
             }
-            cv_.notify_all();
         }
-        return false;
+        cv_.notify_all();
+        return result_ ? FallbackState::Terminal : FallbackState::Pending;
     }
 
     Operation operation_;
