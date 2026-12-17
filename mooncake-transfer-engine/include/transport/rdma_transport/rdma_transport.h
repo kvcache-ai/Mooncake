@@ -251,6 +251,9 @@ class RdmaTransport : public Transport {
         return context_list_;
     }
 
+    // After publishing cancellation, wait out workers already posting to a QP.
+    void synchronizePosts() const;
+
     bool supportsParallelBatchSubmit() const override { return true; }
 
    private:

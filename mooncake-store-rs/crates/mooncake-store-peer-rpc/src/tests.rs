@@ -13,20 +13,20 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use super::server::control_plane_incoming;
 use super::{
-    control_address, control_address_label, control_plane_server_threads_from_env, decode_error,
-    ensure_batch_len, fail_stream_session, handle_control_stream_request, normalize_control_uri,
-    pb_cas_result, pb_cold_backing_route, pb_compatibility, pb_error, pb_object_route,
-    pb_replica_route, pb_replica_tier, pb_route_state, pb_runtime_id, pb_segment_reservation,
-    status_to_store_error, store_error_from_pb, try_cas_result, try_cold_backing_route,
-    try_compatibility, try_object_route, try_replica_route, try_replica_tier, try_route_state,
-    try_runtime_id, try_segment_reservation, AllocatorService, AuthorityService,
-    ControlPlaneClient, ControlPlaneHandle, ControlStreamSession, EvictionService,
-    GrpcControlPlaneService, ReleaseOp, ReserveSpecificOp, RouteTrafficReport,
-    CONTROL_PLANE_SERVER_THREADS_ENV, CONTROL_PLANE_THREADS_ENV,
+    control_address, control_plane_server_threads_from_env, decode_error, ensure_batch_len,
+    fail_stream_session, handle_control_stream_request, normalize_control_uri, pb_cas_result,
+    pb_cold_backing_route, pb_compatibility, pb_error, pb_object_route, pb_replica_route,
+    pb_replica_tier, pb_route_state, pb_runtime_id, pb_segment_reservation, status_to_store_error,
+    store_error_from_pb, try_cas_result, try_cold_backing_route, try_compatibility,
+    try_object_route, try_replica_route, try_replica_tier, try_route_state, try_runtime_id,
+    try_segment_reservation, AllocatorService, ControlPlaneClient, ControlPlaneHandle,
+    ControlStreamSession, EvictionService, GrpcControlPlaneService, ReleaseOp, ReserveSpecificOp,
+    RouteAuthorityService, RouteTrafficReport, CONTROL_PLANE_SERVER_THREADS_ENV,
+    CONTROL_PLANE_THREADS_ENV,
 };
-use crate::control_plane::pb;
-use crate::control_plane::pb::control_plane_service_server::ControlPlaneService as _;
-use crate::observability::{metrics_test_lock, render_prometheus_metrics, reset_metrics};
+use crate::pb;
+use crate::pb::control_plane_service_server::ControlPlaneService as _;
+use crate::{init_peer_rpc_metrics_sink, MetricEvent, PeerRpcMetricsSink};
 use mooncake_store_core::{
     AllocationRouteIdentity, CasResult, ClientEndpointSet, ClientEpoch, ClientLease,
     ClientLifecycleState, ClientRuntimeId, ClientStableId, ColdBackingReplica, ColdBackingRoute,
@@ -660,7 +660,7 @@ struct ClosingStreamHandle {
 
 impl ClosingStreamHandle {
     fn spawn(
-        authority: Arc<dyn AuthorityService>,
+        authority: Arc<dyn RouteAuthorityService>,
         allocator: Arc<dyn AllocatorService>,
         eviction: Arc<dyn EvictionService>,
     ) -> mooncake_store_core::Result<Self> {
@@ -977,7 +977,7 @@ struct DelayedUnaryHandle {
 
 impl DelayedUnaryHandle {
     fn spawn(
-        authority: Arc<dyn AuthorityService>,
+        authority: Arc<dyn RouteAuthorityService>,
         allocator: Arc<dyn AllocatorService>,
         eviction: Arc<dyn EvictionService>,
         batch_get_delay: Duration,
@@ -1302,7 +1302,7 @@ struct InvalidMigrationStatusHandle {
 
 impl InvalidMigrationStatusHandle {
     fn spawn(
-        authority: Arc<dyn AuthorityService>,
+        authority: Arc<dyn RouteAuthorityService>,
         allocator: Arc<dyn AllocatorService>,
         eviction: Arc<dyn EvictionService>,
         invalid_state: i32,
@@ -1380,7 +1380,8 @@ impl Drop for InvalidMigrationStatusHandle {
 }
 
 fn with_env_var<T>(key: &str, value: Option<&str>, f: impl FnOnce() -> T) -> T {
-    let _guard = crate::observability::test_process_lock().lock();
+    static PROCESS_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = PROCESS_LOCK.lock();
     let previous = std::env::var(key).ok();
     match value {
         Some(value) => std::env::set_var(key, value),
@@ -1434,7 +1435,7 @@ fn sample_lease(address: &str) -> ClientLease {
     };
     endpoints
         .labels
-        .insert(control_address_label().to_string(), address.to_string());
+        .insert(super::CONTROL_ADDR_LABEL.to_string(), address.to_string());
     ClientLease {
         runtime: ClientRuntimeId::new("authority", ClientEpoch(1)),
         state: ClientLifecycleState::Active,
@@ -1470,29 +1471,8 @@ fn pending_publication_reservation_requires_explicit_allocator_support() {
     );
 }
 
-fn prometheus_sample_value(metrics: &str, sample: &str) -> u64 {
-    metrics
-        .lines()
-        .find_map(|line| {
-            let value = line.strip_prefix(sample)?.strip_prefix(' ')?;
-            value.parse::<u64>().ok()
-        })
-        .unwrap_or(0)
-}
-
-fn assert_metric_delta_at_least(before: &str, after: &str, sample: &str, expected: u64) {
-    let previous = prometheus_sample_value(before, sample);
-    let current = prometheus_sample_value(after, sample);
-    assert!(
-        current >= previous.saturating_add(expected),
-        "expected {sample} to increase by at least {expected}, before={previous}, after={current}"
-    );
-}
-
 #[test]
 fn control_plane_client_round_trips_routes_and_allocator_calls() {
-    let _guard = metrics_test_lock().lock();
-    reset_metrics();
     let authority = Arc::new(TestAuthority::default());
     let allocator = Arc::new(TestAllocator::default());
     let eviction = Arc::new(TestEviction::default());
@@ -2770,154 +2750,7 @@ fn legacy_contains_stream_reply_is_unsupported_for_presence() {
 }
 
 #[test]
-fn versioned_delete_markers_cross_control_plane_without_tombstone_routes() {
-    use mooncake_store_core::MetadataBackend;
-    use mooncake_store_route::{
-        RouteAuthorityPresence, RouteControlRequest, RouteControlResponse, RouteControlTransport,
-    };
-    use mooncake_store_rs_metadata::InMemoryMetadataBackend;
-    use mooncake_store_test_utils::transport::TestTransport;
-
-    let metadata = Arc::new(InMemoryMetadataBackend::new());
-    let store = crate::StoreClientBuilder::new(metadata.clone(), "marker-wire-authority")
-        .state(ClientLifecycleState::Active)
-        .transport(Arc::new(TestTransport::new("marker-wire-segment")))
-        .build(u64::MAX)
-        .expect("route authority should build");
-    let lease = store.lease();
-    let namespace = metadata.route_namespace();
-    let authority = lease.runtime.stable_id.clone();
-    let client = ControlPlaneClient::new().expect("control plane client should build");
-    let keys = [
-        ObjectKey::new("missing-marker"),
-        ObjectKey::new("stale-marker"),
-    ];
-    let replace = |requests| {
-        let response = client
-            .send_route_control(
-                &lease,
-                RouteControlRequest::BatchReplace {
-                    namespace: namespace.clone(),
-                    authority: authority.clone(),
-                    requests,
-                },
-            )
-            .expect("replacement should cross the control plane");
-        let RouteControlResponse::BatchReplace(results) = response else {
-            panic!("expected replacement results");
-        };
-        for result in results {
-            result.expect("authority should accept replacement");
-        }
-    };
-    let read = || {
-        let response = client
-            .send_route_control(
-                &lease,
-                RouteControlRequest::BatchGet {
-                    namespace: namespace.clone(),
-                    authority: authority.clone(),
-                    keys: keys.to_vec(),
-                },
-            )
-            .expect("records should cross the control plane");
-        let RouteControlResponse::BatchGet(records) = response else {
-            panic!("expected authority records");
-        };
-        records
-            .into_iter()
-            .map(|record| record.expect("record should decode"))
-            .collect::<Vec<_>>()
-    };
-    let read_presence = || {
-        let response = client
-            .send_route_control(
-                &lease,
-                RouteControlRequest::BatchContains {
-                    namespace: namespace.clone(),
-                    authority: authority.clone(),
-                    keys: keys.to_vec(),
-                    include_presence: true,
-                },
-            )
-            .expect("presence should cross the control plane");
-        let RouteControlResponse::BatchGetPresence(records) = response else {
-            panic!("expected authority presence records");
-        };
-        records
-            .into_iter()
-            .map(|record| record.expect("presence should decode"))
-            .collect::<Vec<_>>()
-    };
-    for presence in read_presence() {
-        assert_eq!(presence, RouteAuthorityPresence::default());
-    }
-    replace(vec![RouteCasRequest {
-        key: keys[1].clone(),
-        expected: None,
-        next: Some(sample_route(&keys[1].0, 1, &lease.runtime)),
-    }]);
-    replace(
-        keys.iter()
-            .map(|key| RouteCasRequest {
-                key: key.clone(),
-                expected: Some(RouteVersion(43)),
-                next: None,
-            })
-            .collect(),
-    );
-    for record in read() {
-        assert!(record.route.is_none());
-        assert_eq!(record.delete_version, Some(RouteVersion(43)));
-    }
-    for presence in read_presence() {
-        assert_eq!(presence.live_version, None);
-        assert_eq!(presence.delete_version, Some(RouteVersion(43)));
-    }
-    for version in [42, 43] {
-        replace(
-            keys.iter()
-                .map(|key| RouteCasRequest {
-                    key: key.clone(),
-                    expected: None,
-                    next: Some(sample_route(&key.0, version, &lease.runtime)),
-                })
-                .collect(),
-        );
-        for record in read() {
-            assert!(record.route.is_none());
-            assert_eq!(record.delete_version, Some(RouteVersion(43)));
-        }
-    }
-    replace(
-        keys.iter()
-            .map(|key| {
-                let mut route = sample_route(&key.0, 44, &lease.runtime);
-                route.replicas[0].allocation_id = Some(71);
-                RouteCasRequest {
-                    key: key.clone(),
-                    expected: None,
-                    next: Some(route),
-                }
-            })
-            .collect(),
-    );
-    for record in read() {
-        let route = record.route.expect("newer live route must be retained");
-        assert_eq!(route.version, RouteVersion(44));
-        assert_eq!(route.replicas[0].allocation_id, Some(71));
-        assert_eq!(record.delete_version, None);
-    }
-    for presence in read_presence() {
-        assert_eq!(presence.live_version, Some(RouteVersion(44)));
-        assert_eq!(presence.delete_version, None);
-    }
-}
-
-#[test]
 fn control_plane_server_direct_paths_cover_validation_and_stream_dispatch() {
-    let _guard = metrics_test_lock().lock();
-    reset_metrics();
     let authority = Arc::new(TestAuthority::default());
     let allocator = Arc::new(TestAllocator::default());
     let eviction = Arc::new(TestEviction::default());
@@ -2930,7 +2763,8 @@ fn control_plane_server_direct_paths_cover_validation_and_stream_dispatch() {
         .expect("runtime should start");
 
     runtime.block_on(async {
-        let metrics_before = render_prometheus_metrics();
+        let metrics = Arc::new(RecordingMetrics::default());
+        init_peer_rpc_metrics_sink(|| metrics.clone());
 
         let get_reply = service
             .get_route(Request::new(pb::GetRouteRequest {
@@ -3170,55 +3004,27 @@ fn control_plane_server_direct_paths_cover_validation_and_stream_dispatch() {
         assert_eq!(track_reply.accepted, 1);
         assert_eq!(eviction.reported.lock().len(), 3);
 
-        let metrics = render_prometheus_metrics();
-        assert_metric_delta_at_least(
-            &metrics_before,
-            &metrics,
-            "mooncake_store_request_bytes_total{tenant=\"default\",operation=\"storage_owner_report_route_hits\",direction=\"read\",scope=\"control\"}",
-            32,
-        );
-        assert_metric_delta_at_least(
-            &metrics_before,
-            &metrics,
-            "mooncake_store_request_bytes_total{tenant=\"default\",operation=\"storage_owner_track_replica_routes\",direction=\"write\",scope=\"control\"}",
-            16,
-        );
-        assert_metric_delta_at_least(
-            &metrics_before,
-            &metrics,
-            "mooncake_store_transport_bytes_total{tenant=\"default\",direction=\"read\",peer_kind=\"client\"}",
-            32,
-        );
-        assert_metric_delta_at_least(
-            &metrics_before,
-            &metrics,
-            "mooncake_store_transport_bytes_total{tenant=\"default\",direction=\"write\",peer_kind=\"client\"}",
-            16,
-        );
-        assert_metric_delta_at_least(
-            &metrics_before,
-            &metrics,
-            "mooncake_store_transport_operation_total{tenant=\"default\",direction=\"read\",peer_kind=\"client\",result=\"ok\"}",
-            1,
-        );
-        assert_metric_delta_at_least(
-            &metrics_before,
-            &metrics,
-            "mooncake_store_transport_operation_total{tenant=\"default\",direction=\"write\",peer_kind=\"client\",result=\"ok\"}",
-            1,
-        );
-        assert_metric_delta_at_least(
-            &metrics_before,
-            &metrics,
-            "mooncake_store_checksum_validation_total{tenant=\"default\",result=\"ok\"}",
-            2,
-        );
-        assert_metric_delta_at_least(
-            &metrics_before,
-            &metrics,
-            "mooncake_store_replication_publish_duration_seconds_count{tenant=\"default\",result=\"ok\"}",
-            1,
-        );
+        {
+            let events = metrics.events.lock();
+            assert!(events.contains(&MetricEvent::RequestBytes(
+                "storage_owner_report_route_hits",
+                "read",
+                32
+            )));
+            assert!(events.contains(&MetricEvent::RequestBytes(
+                "storage_owner_track_replica_routes",
+                "write",
+                16
+            )));
+            assert!(events.contains(&MetricEvent::TransportBytes("read", 32)));
+            assert!(events.contains(&MetricEvent::TransportBytes("write", 16)));
+            assert!(events.contains(&MetricEvent::TransportOperation("read", "ok")));
+            assert!(events.contains(&MetricEvent::TransportOperation("write", "ok")));
+            assert!(events.contains(&MetricEvent::ChecksumValidations(2)));
+            assert!(events
+                .iter()
+                .any(|event| matches!(event, MetricEvent::ReplicationPublish("ok", _))));
+        }
 
         let stream_reply = handle_control_stream_request(
             &service,
@@ -3321,8 +3127,6 @@ fn owner_route_rpc_defaults_and_clamps_page_limit() {
 
 #[test]
 fn control_plane_client_falls_back_to_unary_when_streaming_is_disabled() {
-    let _guard = metrics_test_lock().lock();
-    reset_metrics();
     let authority = Arc::new(TestAuthority::default());
     let allocator = Arc::new(TestAllocator::default());
     let eviction = Arc::new(TestEviction::default());
@@ -3670,4 +3474,23 @@ fn allocator_reservation_rpcs_preserve_unrelated_route_rpc_progress() {
             "allocator RPCs must not block unrelated real route RPCs: {observed:?}"
         );
     });
+}
+
+#[derive(Default)]
+struct RecordingMetrics {
+    events: Mutex<Vec<MetricEvent>>,
+}
+
+impl PeerRpcMetricsSink for RecordingMetrics {
+    fn capture_batch(&self) -> Option<crate::BatchOperationStarter> {
+        None
+    }
+
+    fn start_operation(&self, _name: &'static str) -> Option<crate::OperationCompletion> {
+        None
+    }
+
+    fn record(&self, event: MetricEvent) {
+        self.events.lock().push(event);
+    }
 }

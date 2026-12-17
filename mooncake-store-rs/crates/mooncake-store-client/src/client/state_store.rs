@@ -32,21 +32,7 @@ impl Drop for StaleCandidateReconcileGuard<'_> {
     }
 }
 
-impl RouteWriteGate {
-    fn lock(&self) -> RouteWritePermit<'_> {
-        RouteWritePermit {
-            guard: Some(self.state.lock()),
-        }
-    }
-}
 
-impl Drop for RouteWritePermit<'_> {
-    fn drop(&mut self) {
-        if let Some(guard) = self.guard.take() {
-            parking_lot::MutexGuard::unlock_fair(guard);
-        }
-    }
-}
 
 impl StoreState {
     fn memory_ref(&self) -> Result<&LocalMemoryState> {
