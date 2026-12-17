@@ -212,6 +212,54 @@ TEST_F(ObjectStorageAdapterTest, DefaultPutBatchForwardsIovecArrayAndCount) {
     EXPECT_EQ(adapter.putv_calls, 3);
 }
 
+TEST_F(ObjectStorageAdapterTest, DefaultReadCompletionKeepsNativeBatchResults) {
+    FakeObjectStorageAdapter adapter;
+    adapter.objects["short"] = "abc";
+    std::array<char, 4> first{}, missing{};
+    std::vector<tl::expected<size_t, ErrorCode>> completed;
+    adapter.GetBatchWithCompletion(
+        {{"short", first.data(), first.size()},
+         {"missing", missing.data(), missing.size()}},
+        [&](size_t index, const auto& result) {
+            EXPECT_EQ(adapter.get_batch_calls, 1);
+            EXPECT_EQ(adapter.get_calls, 2);  // Native batch has finished.
+            EXPECT_EQ(index, completed.size());
+            completed.push_back(result);
+        });
+    ASSERT_EQ(completed.size(), 2u);
+    ASSERT_TRUE(completed[0]);
+    EXPECT_EQ(*completed[0],
+              3u);  // Retain the adapter's native short-read result.
+    ASSERT_FALSE(completed[1]);
+    EXPECT_EQ(completed[1].error(), ErrorCode::FILE_NOT_FOUND);
+    EXPECT_EQ(std::string(first.data(), 3), "abc");
+    const auto without_callback = adapter.GetBatchWithCompletion(
+        {{"short", first.data(), first.size()}}, {});
+    ASSERT_EQ(without_callback.size(), 1u);
+    EXPECT_EQ(without_callback[0].value(), 3u);
+    EXPECT_EQ(adapter.get_batch_calls, 2);
+}
+
+TEST_F(ObjectStorageAdapterTest, DefaultReadCompletionRejectsWrongResultCount) {
+    class ShortBatchAdapter : public FakeObjectStorageAdapter {
+       public:
+        std::vector<tl::expected<size_t, ErrorCode>> GetBatch(
+            const std::vector<ObjectGetRequest>&) override {
+            return {1};
+        }
+    } adapter;
+    std::array<char, 2> buffers{};
+    size_t completed = 0;
+    adapter.GetBatchWithCompletion(
+        {{"first", &buffers[0], 1}, {"second", &buffers[1], 1}},
+        [&](size_t index, const auto& result) {
+            EXPECT_EQ(index, completed++);
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
+        });
+    EXPECT_EQ(completed, 2u);
+}
+
 TEST_F(ObjectStorageAdapterTest, ObjectStorageModeInitSkipsDirectories) {
     FakeObjectStorageAdapter* adapter = nullptr;
     auto backend = MakeObjectStorageBackend(adapter);
@@ -219,6 +267,7 @@ TEST_F(ObjectStorageAdapterTest, ObjectStorageModeInitSkipsDirectories) {
     EXPECT_EQ(backend->GetStorageMode(),
               DistributedStorageMode::kObjectStorage);
     EXPECT_TRUE(backend->UsesObjectStorage());
+    EXPECT_FALSE(backend->SupportsArbitraryHostReadBuffers());
     ASSERT_TRUE(backend->Init());
     EXPECT_TRUE(adapter->initialized);
     EXPECT_EQ(adapter->init_calls, 1);
@@ -229,7 +278,7 @@ TEST_F(ObjectStorageAdapterTest, ObjectStorageModeInitSkipsDirectories) {
     EXPECT_EQ(adapter->init_calls, 1);
 }
 
-TEST_F(ObjectStorageAdapterTest, ObjectStorageModeRejectsDfsRequests) {
+TEST_F(ObjectStorageAdapterTest, ObjectStorageModeValidatesDfsRequests) {
     FakeObjectStorageAdapter* adapter = nullptr;
     auto backend = MakeObjectStorageBackend(adapter);
     ASSERT_TRUE(backend->Init());
@@ -237,12 +286,12 @@ TEST_F(ObjectStorageAdapterTest, ObjectStorageModeRejectsDfsRequests) {
     auto write_results = backend->BatchWrite({DfsWriteRequest{}});
     ASSERT_EQ(write_results.size(), 1);
     ASSERT_FALSE(write_results.front());
-    EXPECT_EQ(write_results.front().error(), ErrorCode::NOT_SUPPORTED);
+    EXPECT_EQ(write_results.front().error(), ErrorCode::INVALID_PARAMS);
 
     auto read_results = backend->BatchRead({DfsReadRequest{}});
     ASSERT_EQ(read_results.size(), 1);
     ASSERT_FALSE(read_results.front());
-    EXPECT_EQ(read_results.front().error(), ErrorCode::NOT_SUPPORTED);
+    EXPECT_EQ(read_results.front().error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(ObjectStorageAdapterTest, ObjectStorageModeRunsEnabledHealthCheck) {
@@ -558,6 +607,7 @@ TEST_F(ObjectStorageAdapterTest, FileSystemModeKeepsDfsOnlyContract) {
 
     EXPECT_EQ(backend.GetStorageMode(), DistributedStorageMode::kFileSystem);
     EXPECT_FALSE(backend.UsesObjectStorage());
+    EXPECT_FALSE(backend.SupportsArbitraryHostReadBuffers());
 
     std::unordered_map<std::string, std::vector<Slice>> offload_batch;
     auto offload_result = backend.BatchOffload(

@@ -1,6 +1,6 @@
 use mooncake_store_core::{
-    ClientRuntimeId, ClientStableId, ColdBackingState, ObjectKey, RoutePolicyDomain, SegmentName,
-    TenantPolicyScope,
+    ClientRuntimeId, ClientStableId, ColdBackingState, ObjectKey, Result, RoutePolicyDomain,
+    SegmentName, StoreError, TenantPolicyScope,
 };
 use std::borrow::Cow;
 
@@ -16,6 +16,8 @@ use std::borrow::Cow;
 pub struct MetadataKeyspace {
     raw_prefix: String,
     slot_tag: String,
+    bound_tenant: Option<String>,
+    tenant_root_prefix: Option<String>,
 }
 
 impl MetadataKeyspace {
@@ -25,6 +27,8 @@ impl MetadataKeyspace {
         Self {
             raw_prefix,
             slot_tag,
+            bound_tenant: None,
+            tenant_root_prefix: None,
         }
     }
 
@@ -326,6 +330,22 @@ impl MetadataKeyspace {
         }
     }
 
+    pub fn tenant_index(&self) -> String {
+        format!("{}/indexes/tenants", self.slot_tag)
+    }
+
+    pub fn tenant_index_prefix(&self) -> String {
+        format!("{}/indexes/tenants/", self.slot_tag)
+    }
+
+    pub fn tenant_index_entry(&self, tenant: &str) -> String {
+        format!(
+            "{}{}",
+            self.tenant_index_prefix(),
+            encode_key_component(tenant)
+        )
+    }
+
     pub fn tenant_policy_index(&self, tenant: &str) -> String {
         format!(
             "{}/system/tenant-policy-index/by-tenant/{}",
@@ -427,12 +447,37 @@ impl MetadataKeyspace {
         &self.raw_prefix
     }
 
+    pub fn bound_tenant(&self) -> Option<&str> {
+        self.bound_tenant.as_deref()
+    }
+
+    pub fn validate_tenant(&self, tenant: &str) -> Result<()> {
+        if let Some(bound_tenant) = self.bound_tenant() {
+            if bound_tenant != tenant {
+                return Err(StoreError::InvalidState(format!(
+                    "metadata backend is bound to tenant {bound_tenant}, but the operation targets tenant {tenant}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn tenant_prefixed(&self, tenant: &str) -> Self {
-        Self::new(format!(
+        if self.bound_tenant() == Some(tenant) {
+            return self.clone();
+        }
+        let root_prefix = self
+            .tenant_root_prefix
+            .as_deref()
+            .unwrap_or(self.raw_prefix.as_str());
+        let mut keyspace = Self::new(format!(
             "{}/tenants/{}",
-            self.raw_prefix,
+            root_prefix,
             encode_key_component(tenant)
-        ))
+        ));
+        keyspace.bound_tenant = Some(tenant.to_string());
+        keyspace.tenant_root_prefix = Some(root_prefix.to_string());
+        keyspace
     }
 }
 
@@ -500,6 +545,14 @@ pub fn parse_tenant_policy_scope(
     Some(scope)
 }
 
+pub fn parse_tenant_index_entry(keyspace: &MetadataKeyspace, key: &str) -> Option<String> {
+    let encoded = key.strip_prefix(&keyspace.tenant_index_prefix())?;
+    if encoded.is_empty() || encoded.contains('/') {
+        return None;
+    }
+    Some(decode_key_component_checked(encoded)?.into_owned())
+}
+
 pub(crate) fn encode_key_component(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len() * 2);
     for byte in value.as_bytes() {
@@ -516,6 +569,15 @@ pub(crate) fn encode_key_component(value: &str) -> String {
     encoded
 }
 
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn decode_key_component_checked(value: &str) -> Option<Cow<'_, str>> {
     if !value.contains('%') {
         return Some(Cow::Borrowed(value));
@@ -525,16 +587,11 @@ fn decode_key_component_checked(value: &str) -> Option<Cow<'_, str>> {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' {
-            if index + 2 >= bytes.len() {
-                return None;
-            }
-            let hex = &value[index + 1..index + 3];
-            if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                decoded.push(byte);
-                index += 3;
-                continue;
-            }
-            return None;
+            let hi = decode_hex_nibble(*bytes.get(index + 1)?)?;
+            let lo = decode_hex_nibble(*bytes.get(index + 2)?)?;
+            decoded.push((hi << 4) | lo);
+            index += 3;
+            continue;
         }
         decoded.push(bytes[index]);
         index += 1;
@@ -569,6 +626,17 @@ mod tests {
     #[test]
     fn tenant_prefixed_keyspace_roots_control_plane_under_tenant() {
         let keyspace = MetadataKeyspace::new("mc/store-rs/v2").tenant_prefixed("tenant/a");
+        assert_eq!(keyspace.bound_tenant(), Some("tenant/a"));
+        assert!(keyspace.validate_tenant("tenant/a").is_ok());
+        assert!(keyspace.validate_tenant("tenant-b").is_err());
+        assert_eq!(
+            keyspace.tenant_prefixed("tenant/a").prefix(),
+            keyspace.prefix(),
+            "rebinding the same tenant must not nest the tenant prefix"
+        );
+        let rebound = keyspace.tenant_prefixed("tenant-b");
+        assert_eq!(rebound.prefix(), "mc/store-rs/v2/tenants/tenant-b");
+        assert_eq!(rebound.bound_tenant(), Some("tenant-b"));
         let runtime = ClientRuntimeId::new("writer", ClientEpoch(9));
         let stable = ClientStableId::new("writer");
         let object = ObjectKey::new("alpha");
@@ -933,6 +1001,36 @@ mod tests {
     fn decode_rejects_non_hex_after_percent() {
         assert!(decode_key_component_checked("%XY").is_none());
         assert!(decode_key_component_checked("%0G").is_none());
+    }
+
+    #[test]
+    fn decode_rejects_non_ascii_after_percent_without_panicking() {
+        assert!(decode_key_component_checked("%中").is_none());
+        assert!(decode_key_component_checked("%aé").is_none());
+
+        let keyspace = MetadataKeyspace::new("ns");
+        assert_eq!(
+            parse_route_policy_domain(&keyspace, "{ns}/system/route-policy/tenants/%中"),
+            None
+        );
+    }
+
+    #[test]
+    fn decode_rejects_signed_hex_escapes() {
+        assert!(decode_key_component_checked("%+A").is_none());
+        assert!(decode_key_component_checked("%+0").is_none());
+
+        let keyspace = MetadataKeyspace::new("ns");
+        assert_eq!(
+            parse_route_policy_domain(&keyspace, "{ns}/system/route-policy/tenants/%+A"),
+            None
+        );
+    }
+
+    #[test]
+    fn decode_accepts_lowercase_hex_escapes() {
+        assert_eq!(decode_key_component_checked("%2f").as_deref(), Some("/"));
+        assert_eq!(decode_key_component_checked("%c3%a9").as_deref(), Some("é"));
     }
 
     #[test]

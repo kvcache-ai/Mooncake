@@ -30,8 +30,8 @@ inline route::Generation PublishEnvelope(const route::WriteGuard& guard,
     const auto write_time =
         std::chrono::system_clock::time_point(std::chrono::seconds(1));
     return guard.Publish(UUID{1, 2}, write_time, 128, std::vector<Replica>{},
-                         std::nullopt, false, ObjectDataType::UNKNOWN, group_id,
-                         TenantId(), guard.key());
+                         std::nullopt, false, ObjectDataType::UNKNOWN,
+                         group_id);
 }
 
 // Publishes that envelope under `key` and returns its generation, or 0 when
@@ -66,11 +66,32 @@ struct ObjectRouteTestPeer {
         return route::ObjectRoute::StripeIndex(key);
     }
 
+    // The bucket count of one stripe's map.
+    static size_t StripeBucketCount(const route::ObjectRoute& route,
+                                    size_t stripe_idx) {
+        const route::Stripe& stripe = route.stripes_[stripe_idx];
+        std::shared_lock<std::shared_mutex> lock(stripe.lock);
+        return stripe.slots.bucket_count();
+    }
+
     // A handle on `key`'s slot, empty when the route has none. Holding it
     // keeps an empty slot in the map.
     static route::SlotHandle SlotRef(const route::ObjectRoute& route,
                                      std::string_view key) {
         return route.FindSlot(key);
+    }
+
+    // Whether `key`'s lock could be taken exclusively right now; a key the
+    // route has no slot for is free.
+    static bool KeyLockFree(const route::ObjectRoute& route,
+                            std::string_view key) {
+        const route::SlotHandle slot = route.FindSlot(key);
+        if (!slot) {
+            return true;
+        }
+        std::unique_lock<std::shared_mutex> lock(slot->mutex_,
+                                                 std::try_to_lock);
+        return lock.owns_lock();
     }
 
     // `key`'s stripe locked exclusively, as a release that drops a slot holds

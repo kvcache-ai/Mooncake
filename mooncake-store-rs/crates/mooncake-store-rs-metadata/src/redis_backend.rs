@@ -11,11 +11,11 @@ use mooncake_store_core::{
     ColdBackingRouteFilter, ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate,
     ColdTierPutDeviceResult, ColdTierUsageDelta, HandoffPlan, MetadataBackend,
     NofBackingRouteFilter, ObjectKey, ObjectRoute, Result, RoutePolicy, RoutePolicyDomain,
-    RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentReservation,
-    StoreError, TenantObjectAccounting, TenantObjectAccountingState, TenantPolicy,
-    TenantPolicyScope, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
-    TenantQuotaFinalizeRequest, TenantQuotaReservation, TenantQuotaReservationOutcome,
-    TenantQuotaReservationRequest, TenantQuotaState,
+    RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+    TenantObjectAccounting, TenantObjectAccountingState, TenantPolicy, TenantPolicyScope,
+    TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest,
+    TenantQuotaReservation, TenantQuotaReservationOutcome, TenantQuotaReservationRequest,
+    TenantQuotaState,
 };
 use parking_lot::{Mutex, MutexGuard};
 use redis::cmd;
@@ -85,163 +85,6 @@ for i = 1, new_nof_index_count do
     redis.call('SADD', KEYS[new_nof_index_offset + i], key)
 end
 return {1, payload}
-"#;
-
-const RESERVE_SEGMENT_SCRIPT: &str = r#"
-local key = KEYS[1]
-local field = ARGV[1]
-local requested = tonumber(ARGV[2])
-
-local payload = redis.call('HGET', key, field)
-if not payload then
-    return {0, -1}
-end
-
-local state = cjson.decode(payload)
-local announcement = state["announcement"]
-if announcement["state"] ~= "Active" then
-    return {0, -2}
-end
-
-local alignment = tonumber(announcement["alignment_bytes"] or 1)
-if alignment < 1 then
-    alignment = 1
-end
-
-local function align_up(value, align)
-    if align <= 1 then
-        return value
-    end
-    local rem = value % align
-    if rem == 0 then
-        return value
-    end
-    return value + (align - rem)
-end
-
-local reserved = align_up(requested, alignment)
-local offset = nil
-local free_spans = state["free_spans"] or {}
-for index, span in ipairs(free_spans) do
-    if tonumber(span["length_bytes"]) >= reserved then
-        offset = tonumber(span["offset_bytes"])
-        local remaining = tonumber(span["length_bytes"]) - reserved
-        if remaining > 0 then
-            span["offset_bytes"] = offset + reserved
-            span["length_bytes"] = remaining
-        else
-            table.remove(free_spans, index)
-        end
-        break
-    end
-end
-
-if offset == nil then
-    local cursor = tonumber(state["cursor_bytes"] or 0)
-    offset = align_up(cursor, alignment)
-    local next_cursor = offset + reserved
-    local capacity = tonumber(announcement["capacity_bytes"])
-    if next_cursor > capacity then
-        return {0, capacity - offset}
-    end
-    state["cursor_bytes"] = next_cursor
-end
-
-announcement["used_bytes"] = tonumber(announcement["used_bytes"] or 0) + reserved
-state["announcement"] = announcement
-state["free_spans"] = free_spans
-
-local next_payload = cjson.encode(state)
-redis.call('HSET', key, field, next_payload)
-return {1, offset}
-"#;
-
-const RELEASE_SEGMENT_SCRIPT: &str = r#"
-local key = KEYS[1]
-local field = ARGV[1]
-local offset = tonumber(ARGV[2])
-local requested = tonumber(ARGV[3])
-
-local payload = redis.call('HGET', key, field)
-if not payload then
-    return {0, -1}
-end
-
-local state = cjson.decode(payload)
-local announcement = state["announcement"]
-local alignment = tonumber(announcement["alignment_bytes"] or 1)
-if alignment < 1 then
-    alignment = 1
-end
-
-local function align_up(value, align)
-    if align <= 1 then
-        return value
-    end
-    local rem = value % align
-    if rem == 0 then
-        return value
-    end
-    return value + (align - rem)
-end
-
-local reserved = align_up(requested, alignment)
-local capacity = tonumber(announcement["capacity_bytes"])
-if offset + reserved > capacity then
-    return {0, -2}
-end
-
-local free_spans = state["free_spans"] or {}
-table.insert(free_spans, { offset_bytes = offset, length_bytes = reserved })
-table.sort(free_spans, function(left, right)
-    return tonumber(left["offset_bytes"]) < tonumber(right["offset_bytes"])
-end)
-
-local merged = {}
-for _, span in ipairs(free_spans) do
-    local current_offset = tonumber(span["offset_bytes"])
-    local current_length = tonumber(span["length_bytes"])
-    local previous = merged[#merged]
-    if previous then
-        local previous_end = tonumber(previous["offset_bytes"]) + tonumber(previous["length_bytes"])
-        if previous_end >= current_offset then
-            local merged_end = math.max(previous_end, current_offset + current_length)
-            previous["length_bytes"] = merged_end - tonumber(previous["offset_bytes"])
-        else
-            table.insert(merged, { offset_bytes = current_offset, length_bytes = current_length })
-        end
-    else
-        table.insert(merged, { offset_bytes = current_offset, length_bytes = current_length })
-    end
-end
-
-local cursor = tonumber(state["cursor_bytes"] or 0)
-while #merged > 0 do
-    local last = merged[#merged]
-    local last_end = tonumber(last["offset_bytes"]) + tonumber(last["length_bytes"])
-    if last_end ~= cursor then
-        break
-    end
-    cursor = tonumber(last["offset_bytes"])
-    table.remove(merged, #merged)
-end
-
-local used = tonumber(announcement["used_bytes"] or 0) - reserved
-if used < 0 then
-    used = 0
-end
-announcement["used_bytes"] = used
-if used == 0 then
-    cursor = 0
-    merged = {}
-end
-
-state["announcement"] = announcement
-state["cursor_bytes"] = cursor
-state["free_spans"] = merged
-local next_payload = cjson.encode(state)
-redis.call('HSET', key, field, next_payload)
-return {1, used}
 "#;
 
 const PRUNE_MISSING_TENANT_POLICY_INDEX_SCRIPT: &str = r#"
@@ -544,6 +387,9 @@ local existing_reservation_payload = redis.call('GET', reservation_key)
 if existing_reservation_payload then
     local reservation = cjson.decode(existing_reservation_payload)
     local existing_expected = reservation['expected_object_version']
+    if existing_expected == cjson.null then
+        existing_expected = nil
+    end
     if reservation['state'] == 'Pending'
         and reservation['scope']['tenant'] == cjson.decode(scope_payload)['tenant']
         and reservation['key'] == object_storage_key
@@ -554,7 +400,7 @@ if existing_reservation_payload then
         local object_payload = redis.call('GET', object_key)
         return {1, quota_payload or '', object_payload or '', existing_reservation_payload}
     end
-    return {-2, existing_reservation_payload}
+    return {-2, existing_reservation_payload, '', ''}
 end
 
 local object_payload = redis.call('GET', object_key)
@@ -687,11 +533,11 @@ end
 
 local reservation_payload = redis.call('GET', reservation_key)
 if not reservation_payload then
-    return {-1, ''}
+    return {-1, '', '', ''}
 end
 local reservation = cjson.decode(reservation_payload)
 if reservation['reservation_id'] ~= reservation_id then
-    return {-2, reservation_payload}
+    return {-2, reservation_payload, '', ''}
 end
 if reservation['state'] == 'Finalized' then
     local quota_payload = redis.call('GET', quota_key)
@@ -699,7 +545,7 @@ if reservation['state'] == 'Finalized' then
     return {1, quota_payload or '', object_payload or '', reservation_payload}
 end
 if reservation['state'] == 'Aborted' then
-    return {-3, reservation_payload}
+    return {-3, reservation_payload, '', ''}
 end
 
 local object_payload = redis.call('GET', object_key)
@@ -714,17 +560,20 @@ end
 local expected_object = parse_optional_number(expected_object_version)
 if expected_object == nil then
     expected_object = reservation['expected_object_version']
+    if expected_object == cjson.null then
+        expected_object = nil
+    end
 end
 if actual_object_version ~= expected_object then
-    return {-4, object_payload or ''}
+    return {-4, object_payload or '', '', ''}
 end
 if object and object['scope']['tenant'] ~= reservation['scope']['tenant'] then
-    return {-5, object_payload}
+    return {-5, object_payload, '', ''}
 end
 
 local quota_payload = redis.call('GET', quota_key)
 if not quota_payload then
-    return {-6, ''}
+    return {-6, '', '', ''}
 end
 local quota = cjson.decode(quota_payload)
 local positive_bytes = positive(tonumber(reservation['delta_bytes']))
@@ -734,7 +583,7 @@ quota['pending_reserved_objects'] = apply_signed(tonumber(quota['pending_reserve
 quota['used_bytes'] = apply_signed(tonumber(quota['used_bytes']), tonumber(reservation['delta_bytes']))
 quota['used_objects'] = apply_signed(tonumber(quota['used_objects']), tonumber(reservation['delta_objects']))
 if quota['pending_reserved_bytes'] == nil or quota['pending_reserved_objects'] == nil or quota['used_bytes'] == nil or quota['used_objects'] == nil then
-    return {-7, quota_payload}
+    return {-7, quota_payload, '', ''}
 end
 quota['version'] = tonumber(quota['version']) + 1
 quota['updated_at_ms'] = updated_at_ms
@@ -862,6 +711,7 @@ const MAX_REDIS_CONNECTION_POOL_SIZE: usize = 256;
 const MAX_REDIS_LIST_ITEMS: usize = 4096;
 const MAX_REDIS_SCAN_PAGES: usize = 64;
 const REDIS_SCAN_COUNT: usize = 256;
+const ROUTE_READ_PIPELINE_SIZE: usize = 256;
 const DEFAULT_TENANT_QUOTA_TERMINAL_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Debug)]
@@ -968,9 +818,12 @@ struct RedisConnectionLease<'a> {
 
 impl RedisConnectionPool {
     fn new(client: redis::Client) -> Self {
-        let slots = (0..redis_connection_pool_size())
-            .map(|_| Mutex::new(None))
-            .collect();
+        Self::with_size(client, redis_connection_pool_size())
+    }
+
+    fn with_size(client: redis::Client, size: usize) -> Self {
+        assert!(size > 0, "redis connection pool must not be empty");
+        let slots = (0..size).map(|_| Mutex::new(None)).collect();
         Self {
             client,
             slots,
@@ -1050,6 +903,7 @@ pub struct RedisMetadataBackend {
     connection_diagnostic_events: Arc<AtomicU64>,
     url: String,
     keyspace: MetadataKeyspace,
+    tenant_index_keyspace: MetadataKeyspace,
     route_namespace: String,
     tenant_quota_terminal_ttl: Duration,
 }
@@ -1097,6 +951,7 @@ impl RedisMetadataBackend {
             .map_err(|error| metadata_error("redis client open legacy auth", error))?
             .map(RedisConnectionPool::new)
             .map(Box::new);
+        let tenant_index_keyspace = config.keyspace.clone();
         Ok(Self {
             connection_pool: Arc::new(RedisConnectionPool::new(client)),
             legacy_auth_pool: legacy_auth_pool.map(Arc::from),
@@ -1104,6 +959,7 @@ impl RedisMetadataBackend {
             connection_diagnostic_events: Arc::new(AtomicU64::new(0)),
             url: config.url,
             keyspace: config.keyspace,
+            tenant_index_keyspace,
             route_namespace,
             tenant_quota_terminal_ttl: config.tenant_quota_terminal_ttl,
         })
@@ -1600,31 +1456,13 @@ fn scan_keys_bounded(
     )))
 }
 
-fn legacy_tenant_policy_keys(
-    keyspace: &MetadataKeyspace,
-    tenant: &str,
-    connection: &mut redis::Connection,
-) -> Result<Vec<String>> {
-    let root_key = keyspace.tenant_policy(&TenantPolicyScope::new(
-        tenant,
-        None::<String>,
-        None::<String>,
-    ));
-    let mut keys = Vec::from([root_key.clone()]);
-    keys.extend(scan_keys_bounded(
-        connection,
-        &format!("{}/*", root_key),
-        MAX_REDIS_LIST_ITEMS.saturating_sub(keys.len()),
-        MAX_REDIS_SCAN_PAGES,
-    )?);
-    keys.sort();
-    keys.dedup();
-    Ok(keys)
-}
-
 impl MetadataBackend for RedisMetadataBackend {
     fn route_namespace(&self) -> String {
         self.route_namespace.clone()
+    }
+
+    fn bound_tenant(&self) -> Option<&str> {
+        self.keyspace.bound_tenant()
     }
 
     fn backend_kind(&self) -> &'static str {
@@ -1632,6 +1470,12 @@ impl MetadataBackend for RedisMetadataBackend {
     }
 
     fn for_tenant(&self, tenant: &str) -> Option<Arc<dyn MetadataBackend>> {
+        if self
+            .bound_tenant()
+            .is_some_and(|bound_tenant| bound_tenant != tenant)
+        {
+            return None;
+        }
         let keyspace = self.keyspace.tenant_prefixed(tenant);
         let route_namespace = format!(
             "{}#{}",
@@ -1645,6 +1489,7 @@ impl MetadataBackend for RedisMetadataBackend {
             connection_diagnostic_events: self.connection_diagnostic_events.clone(),
             url: self.url.clone(),
             keyspace,
+            tenant_index_keyspace: self.tenant_index_keyspace.clone(),
             route_namespace,
             tenant_quota_terminal_ttl: self.tenant_quota_terminal_ttl,
         }))
@@ -2014,67 +1859,6 @@ impl MetadataBackend for RedisMetadataBackend {
         })
     }
 
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> Result<SegmentReservation> {
-        let mut connection = self.connection("redis reserve segment")?;
-        let key = self.keyspace.client(owner);
-        let field = self.keyspace.client_segment_field(segment);
-        let result = Script::new(RESERVE_SEGMENT_SCRIPT)
-            .key(&key)
-            .arg(field)
-            .arg(length_bytes)
-            .invoke::<(i32, i64)>(&mut connection)
-            .map_err(|error| metadata_error("redis reserve segment", error))?;
-        match result.0 {
-            1 => Ok(SegmentReservation {
-                owner: owner.clone(),
-                segment_name: segment.clone(),
-                offset_bytes: result.1 as u64,
-                length_bytes,
-            }),
-            _ if result.1 == -1 => Err(StoreError::NotFound(key)),
-            _ if result.1 == -2 => Err(StoreError::InvalidState(format!(
-                "segment {}:{} is not active",
-                owner, segment.0
-            ))),
-            _ => Err(StoreError::Allocator(format!(
-                "segment capacity exhausted for {}:{} requested={} remaining={}",
-                owner, segment.0, length_bytes, result.1
-            ))),
-        }
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> Result<()> {
-        let mut connection = self.connection("redis release segment")?;
-        let key = self.keyspace.client(owner);
-        let field = self.keyspace.client_segment_field(segment);
-        let result = Script::new(RELEASE_SEGMENT_SCRIPT)
-            .key(&key)
-            .arg(field)
-            .arg(offset_bytes)
-            .arg(length_bytes)
-            .invoke::<(i32, i64)>(&mut connection)
-            .map_err(|error| metadata_error("redis release segment", error))?;
-        match result.0 {
-            1 => Ok(()),
-            _ if result.1 == -1 => Err(StoreError::NotFound(key)),
-            _ => Err(StoreError::Allocator(format!(
-                "segment release rejected for {}:{} offset={} len={}",
-                owner, segment.0, offset_bytes, length_bytes
-            ))),
-        }
-    }
-
     fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
         let key = self.keyspace.object(key);
         let payload: Option<String> =
@@ -2087,6 +1871,38 @@ impl MetadataBackend for RedisMetadataBackend {
         payload
             .map(|payload| serde_json::from_str(&payload).map_err(json_error))
             .transpose()
+    }
+
+    fn get_object_routes(&self, keys: &[ObjectKey]) -> Result<Vec<Option<ObjectRoute>>> {
+        let mut routes = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(ROUTE_READ_PIPELINE_SIZE) {
+            let mut pipeline = redis::pipe();
+            for key in chunk {
+                pipeline
+                    .cmd("HGET")
+                    .arg(self.keyspace.object(key))
+                    .arg("payload");
+            }
+            let payloads: Vec<Option<String>> = self
+                .query_readonly("redis hget route payloads", |connection| {
+                    pipeline.query(connection)
+                })?;
+            if payloads.len() != chunk.len() {
+                return Err(StoreError::Metadata(format!(
+                    "Redis route pipeline returned {} replies for {} keys",
+                    payloads.len(),
+                    chunk.len()
+                )));
+            }
+            for payload in payloads {
+                routes.push(
+                    payload
+                        .map(|value| serde_json::from_str(&value).map_err(json_error))
+                        .transpose()?,
+                );
+            }
+        }
+        Ok(routes)
     }
 
     fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {
@@ -2249,6 +2065,20 @@ impl MetadataBackend for RedisMetadataBackend {
     }
 
     fn get_tenant_policy(&self, scope: &TenantPolicyScope) -> Result<Option<TenantPolicy>> {
+        if self.bound_tenant().is_none() {
+            let scoped = self
+                .for_tenant(&scope.tenant)
+                .ok_or_else(|| {
+                    StoreError::Unsupported(
+                        "redis metadata backend does not support tenant binding".to_string(),
+                    )
+                })?
+                .get_tenant_policy(scope)?;
+            if scoped.is_some() {
+                return Ok(scoped);
+            }
+        }
+        self.keyspace.validate_tenant(&scope.tenant)?;
         let mut connection = self.connection("redis get tenant policy")?;
         let key = self.keyspace.tenant_policy(scope);
         let payload: Option<String> = connection
@@ -2263,6 +2093,15 @@ impl MetadataBackend for RedisMetadataBackend {
         &self,
         scopes: &[TenantPolicyScope],
     ) -> Result<Vec<Option<TenantPolicy>>> {
+        if self.bound_tenant().is_none() {
+            return scopes
+                .iter()
+                .map(|scope| self.get_tenant_policy(scope))
+                .collect();
+        }
+        for scope in scopes {
+            self.keyspace.validate_tenant(&scope.tenant)?;
+        }
         if scopes.is_empty() {
             return Ok(Vec::new());
         }
@@ -2285,126 +2124,96 @@ impl MetadataBackend for RedisMetadataBackend {
             .collect()
     }
 
-    fn list_tenant_policies(&self, tenant: Option<&str>) -> Result<Vec<TenantPolicy>> {
-        let mut connection = self.connection("redis list tenant policies")?;
-        let keys = if let Some(tenant) = tenant {
-            let index_key = self.keyspace.tenant_policy_index(tenant);
-            let ready_key = self.keyspace.tenant_policy_index_ready(tenant);
-            if connection
-                .exists(&ready_key)
-                .map_err(|error| metadata_error("redis check tenant policy index ready", error))?
-            {
-                bounded_set_members(
-                    &mut connection,
-                    &index_key,
-                    "redis list tenant policy index",
-                )?
-            } else {
-                let lock_key = format!("{ready_key}:lock");
-                let acquired_lock = redis::cmd("SET")
-                    .arg(&lock_key)
-                    .arg("1")
-                    .arg("NX")
-                    .arg("EX")
-                    .arg(60)
-                    .query::<Option<String>>(&mut connection)
-                    .map_err(|error| {
-                        metadata_error("redis acquire tenant policy index backfill lock", error)
-                    })?
-                    .is_some();
+    fn list_tenants(&self) -> Result<Vec<String>> {
+        let mut connection = self.connection("redis list tenants")?;
+        let mut tenants = bounded_set_members(
+            &mut connection,
+            &self.tenant_index_keyspace.tenant_index(),
+            "redis sscan tenant index",
+        )?;
+        tenants.retain(|tenant| !tenant.is_empty());
+        tenants.sort();
+        tenants.dedup();
+        Ok(tenants)
+    }
 
-                if acquired_lock {
-                    if connection.exists(&ready_key).map_err(|error| {
-                        metadata_error("redis recheck tenant policy index ready", error)
-                    })? {
-                        bounded_set_members(
-                            &mut connection,
-                            &index_key,
-                            "redis list tenant policy index",
-                        )?
-                    } else {
-                        // The first scoped list migrates legacy Redis tenant-policy keys into the
-                        // per-tenant index. After the ready marker is set, tenant-policy writers
-                        // are expected to go through this backend so CAS writes maintain the index.
-                        let keys =
-                            legacy_tenant_policy_keys(&self.keyspace, tenant, &mut connection)?;
-                        let mut pipe = redis::pipe();
-                        pipe.atomic();
-                        if !keys.is_empty() {
-                            pipe.cmd("SADD").arg(&index_key).arg(&keys).ignore();
-                        }
-                        pipe.cmd("SET").arg(&ready_key).arg("1").ignore();
-                        pipe.cmd("DEL").arg(&lock_key).ignore();
-                        pipe.query::<()>(&mut connection).map_err(|error| {
-                            metadata_error("redis mark tenant policy index ready", error)
-                        })?;
-                        keys
-                    }
-                } else if connection.exists(&ready_key).map_err(|error| {
-                    metadata_error("redis recheck tenant policy index ready", error)
-                })? {
-                    bounded_set_members(
-                        &mut connection,
-                        &index_key,
-                        "redis list tenant policy index",
-                    )?
-                } else {
-                    legacy_tenant_policy_keys(&self.keyspace, tenant, &mut connection)?
+    fn list_tenant_policies(&self, tenant: Option<&str>) -> Result<Vec<TenantPolicy>> {
+        let tenant = match (self.bound_tenant(), tenant) {
+            (Some(bound_tenant), None) => Some(bound_tenant),
+            (_, tenant) => tenant,
+        };
+        if let Some(tenant) = tenant {
+            self.keyspace.validate_tenant(tenant)?;
+        }
+        if tenant.is_none() {
+            let mut by_scope = std::collections::BTreeMap::<TenantPolicyScope, TenantPolicy>::new();
+            for tenant in self.list_tenants()? {
+                for policy in self.list_tenant_policies(Some(&tenant))? {
+                    by_scope.insert(policy.scope.clone(), policy);
                 }
             }
-        } else {
-            let prefix = self.keyspace.tenant_policy_prefix(None);
-            scan_keys(&mut connection, &format!("{}*", prefix))?
-        };
+            return Ok(by_scope.into_values().collect());
+        }
+        if self.bound_tenant().is_none() {
+            let tenant = tenant.expect("tenant policy listing without tenant returned above");
+            return self
+                .for_tenant(tenant)
+                .ok_or_else(|| {
+                    StoreError::Unsupported(
+                        "redis metadata backend does not support tenant binding".to_string(),
+                    )
+                })?
+                .list_tenant_policies(Some(tenant));
+        }
+        let mut connection = self.connection("redis list tenant policies")?;
+        let tenant = tenant.expect("tenant policy listing without tenant returned above");
+        let index_key = self.keyspace.tenant_policy_index(tenant);
+        let keys = bounded_set_members(
+            &mut connection,
+            &index_key,
+            "redis sscan tenant policy index",
+        )?;
         let mut policies: Vec<TenantPolicy> = Vec::new();
         for key in keys {
             let Some(scope) = parse_tenant_policy_scope(&self.keyspace, &key) else {
-                if let Some(tenant) = tenant {
-                    connection
-                        .srem::<_, _, ()>(self.keyspace.tenant_policy_index(tenant), &key)
-                        .map_err(|error| {
-                            metadata_error("redis prune malformed tenant policy index", error)
-                        })?;
-                }
+                connection
+                    .srem::<_, _, ()>(&index_key, &key)
+                    .map_err(|error| {
+                        metadata_error("redis prune malformed tenant policy index", error)
+                    })?;
                 continue;
             };
-            if let Some(tenant) = tenant {
-                if scope.tenant != tenant {
-                    connection
-                        .srem::<_, _, ()>(self.keyspace.tenant_policy_index(tenant), &key)
-                        .map_err(|error| {
-                            metadata_error("redis prune mismatched tenant policy index", error)
-                        })?;
-                    continue;
-                }
+            if scope.tenant != tenant {
+                connection
+                    .srem::<_, _, ()>(&index_key, &key)
+                    .map_err(|error| {
+                        metadata_error("redis prune mismatched tenant policy index", error)
+                    })?;
+                continue;
             }
             let payload: Option<String> = connection
                 .get(&key)
                 .map_err(|error| metadata_error("redis get tenant policy", error))?;
             let Some(payload) = payload else {
-                if let Some(tenant) = tenant {
-                    Script::new(PRUNE_MISSING_TENANT_POLICY_INDEX_SCRIPT)
-                        .key(self.keyspace.tenant_policy_index(tenant))
-                        .key(&key)
-                        .invoke::<usize>(&mut connection)
-                        .map_err(|error| {
-                            metadata_error("redis prune stale tenant policy index", error)
-                        })?;
-                }
+                Script::new(PRUNE_MISSING_TENANT_POLICY_INDEX_SCRIPT)
+                    .key(&index_key)
+                    .key(&key)
+                    .invoke::<usize>(&mut connection)
+                    .map_err(|error| {
+                        metadata_error("redis prune stale tenant policy index", error)
+                    })?;
                 continue;
             };
             let policy = parse_tenant_policy_payload(&payload, &key)?;
             if policy.scope != scope {
-                if let Some(tenant) = tenant {
-                    Script::new(PRUNE_UNCHANGED_TENANT_POLICY_INDEX_SCRIPT)
-                        .key(self.keyspace.tenant_policy_index(tenant))
-                        .key(&key)
-                        .arg(&payload)
-                        .invoke::<usize>(&mut connection)
-                        .map_err(|error| {
-                            metadata_error("redis prune inconsistent tenant policy index", error)
-                        })?;
-                }
+                Script::new(PRUNE_UNCHANGED_TENANT_POLICY_INDEX_SCRIPT)
+                    .key(&index_key)
+                    .key(&key)
+                    .arg(&payload)
+                    .invoke::<usize>(&mut connection)
+                    .map_err(|error| {
+                        metadata_error("redis prune inconsistent tenant policy index", error)
+                    })?;
                 continue;
             }
             policies.push(policy);
@@ -2418,8 +2227,25 @@ impl MetadataBackend for RedisMetadataBackend {
         policy: &TenantPolicy,
         expected_version: Option<u64>,
     ) -> Result<TenantPolicy> {
+        if self.bound_tenant().is_none() {
+            return self
+                .for_tenant(&policy.scope.tenant)
+                .ok_or_else(|| {
+                    StoreError::Unsupported(
+                        "redis metadata backend does not support tenant binding".to_string(),
+                    )
+                })?
+                .put_tenant_policy(policy, expected_version);
+        }
+        self.keyspace.validate_tenant(&policy.scope.tenant)?;
         policy.validate()?;
         let mut connection = self.connection("redis cas tenant policy")?;
+        connection
+            .sadd::<_, _, ()>(
+                self.tenant_index_keyspace.tenant_index(),
+                &policy.scope.tenant,
+            )
+            .map_err(|error| metadata_error("redis add tenant index", error))?;
         let key = self.keyspace.tenant_policy(&policy.scope);
         let index_key = self.keyspace.tenant_policy_index(&policy.scope.tenant);
         let payload = serde_json::to_string(policy).map_err(json_error)?;
@@ -2470,6 +2296,17 @@ impl MetadataBackend for RedisMetadataBackend {
         scope: &TenantPolicyScope,
         expected_version: Option<u64>,
     ) -> Result<bool> {
+        if self.bound_tenant().is_none() {
+            return self
+                .for_tenant(&scope.tenant)
+                .ok_or_else(|| {
+                    StoreError::Unsupported(
+                        "redis metadata backend does not support tenant binding".to_string(),
+                    )
+                })?
+                .delete_tenant_policy(scope, expected_version);
+        }
+        self.keyspace.validate_tenant(&scope.tenant)?;
         let mut connection = self.connection("redis delete tenant policy")?;
         let key = self.keyspace.tenant_policy(scope);
         let index_key = self.keyspace.tenant_policy_index(&scope.tenant);
@@ -2721,71 +2558,7 @@ impl MetadataBackend for RedisMetadataBackend {
             .invoke::<(i32, String, String, String)>(&mut connection)
             .map_err(|error| metadata_error("redis reserve tenant quota", error))?;
 
-        match result.0 {
-            1 | 2 => Ok(TenantQuotaReservationOutcome {
-                quota: parse_tenant_quota_state_payload(&result.1, "redis reserve tenant quota")?,
-                object: parse_optional_tenant_object_accounting_payload(
-                    &result.2,
-                    "redis reserve tenant quota",
-                )?,
-                reservation: parse_tenant_quota_reservation_payload(
-                    &result.3,
-                    "redis reserve tenant quota",
-                )?,
-            }),
-            -2 => Err(StoreError::Conflict(format!(
-                "tenant quota reservation {} already exists with different parameters",
-                normalized.reservation_id
-            ))),
-            -3 => Err(version_conflict(
-                "tenant object accounting",
-                &scope,
-                normalized.expected_object_version,
-                parse_optional_tenant_object_accounting_payload(
-                    &result.1,
-                    "redis reserve tenant quota conflict",
-                )?
-                .as_ref()
-                .map(|object| object.version),
-            )),
-            -4 => Err(StoreError::InvalidState(format!(
-                "tenant object accounting scope mismatch for key {}",
-                normalized.key.0
-            ))),
-            -5 => {
-                let quota =
-                    parse_tenant_quota_state_payload(&result.1, "redis reserve tenant quota")?;
-                Err(StoreError::QuotaExceeded {
-                    kind: QuotaKind::Bytes,
-                    message: format!(
-                        "tenant quota bytes exceeded for {}: used={} pending={} requested={} limit={}",
-                        scope.tenant,
-                        quota.used_bytes,
-                        quota.pending_reserved_bytes,
-                        normalized.delta_bytes.max(0),
-                        normalized.limit.max_bytes.unwrap_or_default()
-                    ),
-                })
-            }
-            -6 => {
-                let quota =
-                    parse_tenant_quota_state_payload(&result.1, "redis reserve tenant quota")?;
-                Err(StoreError::QuotaExceeded {
-                    kind: QuotaKind::Objects,
-                    message: format!(
-                        "tenant quota objects exceeded for {}: used={} pending={} requested={} limit={}",
-                        scope.tenant,
-                        quota.used_objects,
-                        quota.pending_reserved_objects,
-                        normalized.delta_objects.max(0),
-                        normalized.limit.max_objects.unwrap_or_default()
-                    ),
-                })
-            }
-            code => Err(StoreError::Metadata(format!(
-                "redis reserve tenant quota: unexpected status code {code}"
-            ))),
-        }
+        decode_reserve_tenant_quota_result(result, &normalized, &scope)
     }
 
     fn finalize_tenant_quota(
@@ -2876,51 +2649,7 @@ impl MetadataBackend for RedisMetadataBackend {
             .invoke::<(i32, String, String, String)>(&mut connection)
             .map_err(|error| metadata_error("redis finalize tenant quota", error))?;
 
-        match result.0 {
-            1 | 2 => Ok(TenantQuotaFinalizeOutcome {
-                quota: parse_tenant_quota_state_payload(&result.1, "redis finalize tenant quota")?,
-                object: parse_optional_tenant_object_accounting_payload(
-                    &result.2,
-                    "redis finalize tenant quota",
-                )?,
-                reservation: parse_tenant_quota_reservation_payload(
-                    &result.3,
-                    "redis finalize tenant quota",
-                )?,
-            }),
-            -3 => Err(StoreError::Conflict(format!(
-                "tenant quota reservation {} is already aborted",
-                request.reservation_id
-            ))),
-            -4 => Err(version_conflict(
-                "tenant object accounting",
-                &scope,
-                request
-                    .expected_object_version
-                    .or(reservation.expected_object_version),
-                parse_optional_tenant_object_accounting_payload(
-                    &result.1,
-                    "redis finalize tenant quota conflict",
-                )?
-                .as_ref()
-                .map(|object| object.version),
-            )),
-            -5 => Err(StoreError::InvalidState(format!(
-                "tenant object accounting scope mismatch for key {}",
-                reservation.key.0
-            ))),
-            -6 => Err(StoreError::InvalidState(format!(
-                "tenant quota state missing for {} while finalizing reservation {}",
-                scope.tenant, request.reservation_id
-            ))),
-            -7 => Err(StoreError::InvalidState(format!(
-                "tenant quota state underflow while finalizing reservation {}",
-                request.reservation_id
-            ))),
-            code => Err(StoreError::Metadata(format!(
-                "redis finalize tenant quota: unexpected status code {code}"
-            ))),
-        }
+        decode_finalize_tenant_quota_result(result, request, &reservation, &scope)
     }
 
     fn abort_tenant_quota(&self, reservation_id: &str) -> Result<TenantQuotaAbortOutcome> {
@@ -2954,30 +2683,7 @@ impl MetadataBackend for RedisMetadataBackend {
             .arg(self.tenant_quota_terminal_ttl.as_millis().max(1) as u64)
             .invoke::<(i32, String, String)>(&mut connection)
             .map_err(|error| metadata_error("redis abort tenant quota", error))?;
-        match result.0 {
-            1 | 2 => Ok(TenantQuotaAbortOutcome {
-                quota: parse_tenant_quota_state_payload(&result.1, "redis abort tenant quota")?,
-                reservation: parse_tenant_quota_reservation_payload(
-                    &result.2,
-                    "redis abort tenant quota",
-                )?,
-            }),
-            -3 => Err(StoreError::Conflict(format!(
-                "tenant quota reservation {} is already finalized",
-                reservation_id
-            ))),
-            -4 => Err(StoreError::InvalidState(format!(
-                "tenant quota state missing for {} while aborting reservation {}",
-                scope.tenant, reservation_id
-            ))),
-            -5 => Err(StoreError::InvalidState(format!(
-                "tenant quota state underflow while aborting reservation {}",
-                reservation_id
-            ))),
-            code => Err(StoreError::Metadata(format!(
-                "redis abort tenant quota: unexpected status code {code}"
-            ))),
-        }
+        decode_abort_tenant_quota_result(result, reservation_id, &scope)
     }
 
     fn put_handoff(&self, handoff: &HandoffPlan) -> Result<()> {
@@ -2995,6 +2701,174 @@ impl MetadataBackend for RedisMetadataBackend {
         payload
             .map(|payload| serde_json::from_str(&payload).map_err(json_error))
             .transpose()
+    }
+}
+
+fn decode_reserve_tenant_quota_result(
+    result: (i32, String, String, String),
+    normalized: &TenantQuotaReservationRequest,
+    scope: &TenantPolicyScope,
+) -> Result<TenantQuotaReservationOutcome> {
+    match result.0 {
+        1 | 2 => Ok(TenantQuotaReservationOutcome {
+            quota: parse_tenant_quota_state_payload(&result.1, "redis reserve tenant quota")?,
+            object: parse_optional_tenant_object_accounting_payload(
+                &result.2,
+                "redis reserve tenant quota",
+            )?,
+            reservation: parse_tenant_quota_reservation_payload(
+                &result.3,
+                "redis reserve tenant quota",
+            )?,
+        }),
+        -2 => Err(StoreError::Conflict(format!(
+            "tenant quota reservation {} already exists with different parameters",
+            normalized.reservation_id
+        ))),
+        -3 => Err(version_conflict(
+            "tenant object accounting",
+            scope,
+            normalized.expected_object_version,
+            parse_optional_tenant_object_accounting_payload(
+                &result.1,
+                "redis reserve tenant quota conflict",
+            )?
+            .as_ref()
+            .map(|object| object.version),
+        )),
+        -4 => Err(StoreError::InvalidState(format!(
+            "tenant object accounting scope mismatch for key {}",
+            normalized.key.0
+        ))),
+        -5 => {
+            let quota = parse_tenant_quota_state_payload(&result.1, "redis reserve tenant quota")?;
+            Err(StoreError::QuotaExceeded {
+                kind: QuotaKind::Bytes,
+                message: format!(
+                    "tenant quota bytes exceeded for {}: used={} pending={} requested={} limit={}",
+                    scope.tenant,
+                    quota.used_bytes,
+                    quota.pending_reserved_bytes,
+                    normalized.delta_bytes.max(0),
+                    normalized.limit.max_bytes.unwrap_or_default()
+                ),
+            })
+        }
+        -6 => {
+            let quota = parse_tenant_quota_state_payload(&result.1, "redis reserve tenant quota")?;
+            Err(StoreError::QuotaExceeded {
+                kind: QuotaKind::Objects,
+                message: format!(
+                    "tenant quota objects exceeded for {}: used={} pending={} requested={} limit={}",
+                    scope.tenant,
+                    quota.used_objects,
+                    quota.pending_reserved_objects,
+                    normalized.delta_objects.max(0),
+                    normalized.limit.max_objects.unwrap_or_default()
+                ),
+            })
+        }
+        code => Err(StoreError::Metadata(format!(
+            "redis reserve tenant quota: unexpected status code {code}"
+        ))),
+    }
+}
+
+fn decode_finalize_tenant_quota_result(
+    result: (i32, String, String, String),
+    request: &TenantQuotaFinalizeRequest,
+    reservation: &TenantQuotaReservation,
+    scope: &TenantPolicyScope,
+) -> Result<TenantQuotaFinalizeOutcome> {
+    match result.0 {
+        1 | 2 => Ok(TenantQuotaFinalizeOutcome {
+            quota: parse_tenant_quota_state_payload(&result.1, "redis finalize tenant quota")?,
+            object: parse_optional_tenant_object_accounting_payload(
+                &result.2,
+                "redis finalize tenant quota",
+            )?,
+            reservation: parse_tenant_quota_reservation_payload(
+                &result.3,
+                "redis finalize tenant quota",
+            )?,
+        }),
+        // Pre-script GET already returns NotFound (matching in_memory/etcd);
+        // Lua -1 only triggers if the reservation disappears between GET and EVAL.
+        -1 => Err(StoreError::NotFound(request.reservation_id.clone())),
+        -2 => Err(StoreError::InvalidState(format!(
+            "tenant quota reservation {} id mismatch",
+            request.reservation_id
+        ))),
+        -3 => Err(StoreError::Conflict(format!(
+            "tenant quota reservation {} is already aborted",
+            request.reservation_id
+        ))),
+        -4 => Err(version_conflict(
+            "tenant object accounting",
+            scope,
+            request
+                .expected_object_version
+                .or(reservation.expected_object_version),
+            parse_optional_tenant_object_accounting_payload(
+                &result.1,
+                "redis finalize tenant quota conflict",
+            )?
+            .as_ref()
+            .map(|object| object.version),
+        )),
+        -5 => Err(StoreError::InvalidState(format!(
+            "tenant object accounting scope mismatch for key {}",
+            reservation.key.0
+        ))),
+        -6 => Err(StoreError::InvalidState(format!(
+            "tenant quota state missing for {} while finalizing reservation {}",
+            scope.tenant, request.reservation_id
+        ))),
+        -7 => Err(StoreError::InvalidState(format!(
+            "tenant quota state underflow while finalizing reservation {}",
+            request.reservation_id
+        ))),
+        code => Err(StoreError::Metadata(format!(
+            "redis finalize tenant quota: unexpected status code {code}"
+        ))),
+    }
+}
+
+fn decode_abort_tenant_quota_result(
+    result: (i32, String, String),
+    reservation_id: &str,
+    scope: &TenantPolicyScope,
+) -> Result<TenantQuotaAbortOutcome> {
+    match result.0 {
+        1 | 2 => Ok(TenantQuotaAbortOutcome {
+            quota: parse_tenant_quota_state_payload(&result.1, "redis abort tenant quota")?,
+            reservation: parse_tenant_quota_reservation_payload(
+                &result.2,
+                "redis abort tenant quota",
+            )?,
+        }),
+        // Pre-script GET already returns NotFound (matching in_memory/etcd);
+        // Lua -1 only triggers if the reservation disappears between GET and EVAL.
+        -1 => Err(StoreError::NotFound(reservation_id.to_string())),
+        -2 => Err(StoreError::InvalidState(format!(
+            "tenant quota reservation {} id mismatch",
+            reservation_id
+        ))),
+        -3 => Err(StoreError::Conflict(format!(
+            "tenant quota reservation {} is already finalized",
+            reservation_id
+        ))),
+        -4 => Err(StoreError::InvalidState(format!(
+            "tenant quota state missing for {} while aborting reservation {}",
+            scope.tenant, reservation_id
+        ))),
+        -5 => Err(StoreError::InvalidState(format!(
+            "tenant quota state underflow while aborting reservation {}",
+            reservation_id
+        ))),
+        code => Err(StoreError::Metadata(format!(
+            "redis abort tenant quota: unexpected status code {code}"
+        ))),
     }
 }
 
@@ -3203,9 +3077,10 @@ mod tests {
         ClientStableId, CompatibilityDescriptor, HandoffKind, HandoffPlan, MetadataBackend,
         ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier, RouteControlMode, RoutePolicy,
         RoutePolicyDomain, RouteState, RouteVersion, SegmentAnnouncement, SegmentLifecycleState,
-        SegmentName, StoreError, TenantObjectAccountingState, TenantPolicy, TenantPolicyScope,
-        TenantPolicySpec, TenantQuotaFinalizeRequest, TenantQuotaPolicy,
-        TenantQuotaReservationRequest, TenantQuotaReservationState,
+        SegmentName, StoreError, TenantObjectAccounting, TenantObjectAccountingState, TenantPolicy,
+        TenantPolicyScope, TenantPolicySpec, TenantQuotaFinalizeRequest, TenantQuotaPolicy,
+        TenantQuotaReservation, TenantQuotaReservationRequest, TenantQuotaReservationState,
+        TenantQuotaState,
     };
     use redis::Commands;
 
@@ -3216,7 +3091,7 @@ mod tests {
         redis_connection_pool_size, redis_error_diagnostic_hint, redis_io_timeout,
         redis_retry_attempts, redis_retry_delay, resolve_redis_auth, scan_keys_bounded,
         should_log_redis_diagnostic_occurrence, should_retry_readonly_redis_error,
-        MetadataKeyspace, RedisMetadataBackend, RedisMetadataConfig,
+        MetadataKeyspace, RedisConnectionPool, RedisMetadataBackend, RedisMetadataConfig,
         DEFAULT_REDIS_AUTH_PROBE_TIMEOUT, DEFAULT_REDIS_CONNECTION_POOL_SIZE,
         DEFAULT_REDIS_CONNECT_TIMEOUT, DEFAULT_REDIS_IO_TIMEOUT, DEFAULT_REDIS_RETRY_ATTEMPTS,
         DEFAULT_REDIS_RETRY_DELAY, DEFAULT_TENANT_QUOTA_TERMINAL_TTL,
@@ -3374,6 +3249,7 @@ mod tests {
 
     fn sample_route(version: u64) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("object-a"),
             namespace: None,
             logical_key: None,
@@ -3386,6 +3262,7 @@ mod tests {
             replicas: vec![ReplicaRoute {
                 owner: sample_runtime(),
                 segment_name: SegmentName::new("segment-a"),
+                allocation_id: None,
                 offset: Some(32),
                 segment_offset: 32,
                 length: 12,
@@ -3396,6 +3273,130 @@ mod tests {
             cold_backing: None,
             nof_backing: None,
         }
+    }
+
+    #[test]
+    fn redis_backing_scan_fallback_returns_empty_without_recursion() {
+        use mooncake_store_core::{ColdBackingRouteFilter, NofBackingRouteFilter};
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(RedisMetadataConfig::new(server.url()))
+            .expect("redis backend");
+        for with_hot_route in [false, true] {
+            if with_hot_route {
+                let route = sample_route(1);
+                assert!(
+                    backend
+                        .compare_and_swap_object_route(&route.key, None, Some(&route))
+                        .unwrap()
+                        .applied
+                );
+            }
+            assert!(backend
+                .list_object_routes_by_cold_backing(&ColdBackingRouteFilter::default())
+                .unwrap()
+                .is_empty());
+            for target_id in [None, Some("missing".to_string())] {
+                assert!(backend
+                    .list_object_routes_by_nof_backing(&NofBackingRouteFilter {
+                        target_id,
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn redis_backing_scan_fallback_filters_routes_and_honors_limits() {
+        use mooncake_store_core::{
+            ColdBackingRoute, ColdBackingRouteFilter, ColdBackingState, NofBackingReplica,
+            NofBackingRoute, NofBackingRouteFilter,
+        };
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(RedisMetadataConfig::new(server.url()))
+            .expect("redis backend");
+        let backing = ColdBackingRoute {
+            owner: sample_runtime(),
+            cold_tier_id: "ssd".to_string(),
+            object_locator: "locator".to_string(),
+            length: 12,
+            checksum: Some(7),
+            state: ColdBackingState::Materialized,
+            replicas: Vec::new(),
+        };
+        let mut cold = sample_route(1);
+        cold.key = ObjectKey::new("cold");
+        cold.cold_backing = Some(backing.clone());
+        let mut nof = sample_route(1);
+        nof.key = ObjectKey::new("nof");
+        let mut nof_backing = NofBackingRoute::from_cold(&backing);
+        nof_backing.target_id = "nof-a".to_string();
+        nof_backing.replicas = vec![NofBackingReplica {
+            target_id: "nof-b".to_string(),
+            owner: sample_runtime(),
+            object_locator: "replica".to_string(),
+        }];
+        nof.nof_backing = Some(nof_backing);
+        for route in [&cold, &nof, &sample_route(1)] {
+            assert!(
+                backend
+                    .compare_and_swap_object_route(&route.key, None, Some(route))
+                    .unwrap()
+                    .applied
+            );
+        }
+        assert_eq!(
+            backend
+                .list_object_routes_by_cold_backing(&ColdBackingRouteFilter::default())
+                .unwrap(),
+            vec![cold]
+        );
+        assert_eq!(
+            backend
+                .list_object_routes_by_nof_backing(&NofBackingRouteFilter::default())
+                .unwrap(),
+            vec![nof.clone()]
+        );
+        // Force the indexed query through the legacy/missing-index fallback.
+        backend
+            .connection("test remove NoF index")
+            .unwrap()
+            .del::<_, ()>(backend.keyspace.object_nof_target_index("nof-b"))
+            .unwrap();
+        let filter = NofBackingRouteFilter {
+            target_id: Some("nof-b".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            backend.list_object_routes_by_nof_backing(&filter).unwrap(),
+            vec![nof]
+        );
+        assert!(backend
+            .list_object_routes_by_nof_backing(&NofBackingRouteFilter {
+                state: Some(ColdBackingState::PendingOffload),
+                ..filter
+            })
+            .unwrap()
+            .is_empty());
+        assert!(backend
+            .list_object_routes_by_cold_backing(&ColdBackingRouteFilter {
+                limit: Some(0),
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
+        assert!(backend
+            .list_object_routes_by_nof_backing(&NofBackingRouteFilter {
+                limit: Some(0),
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
     }
 
     struct EnvLockGuard;
@@ -3471,19 +3472,6 @@ mod tests {
             .expect("segment listing should succeed");
         assert_eq!(listed, vec![segment.clone()]);
 
-        let reservation = backend
-            .reserve_segment(&segment.owner, &segment.segment_name, 13)
-            .expect("segment reservation should succeed");
-        assert_eq!(reservation.offset_bytes, 0);
-        backend
-            .release_segment(
-                &segment.owner,
-                &segment.segment_name,
-                reservation.offset_bytes,
-                reservation.length_bytes,
-            )
-            .expect("segment release should succeed");
-
         backend
             .update_segment_state(
                 &segment.owner,
@@ -3491,10 +3479,11 @@ mod tests {
                 SegmentLifecycleState::Draining,
             )
             .expect("segment state update should succeed");
-        assert!(matches!(
-            backend.reserve_segment(&segment.owner, &segment.segment_name, 8),
-            Err(StoreError::InvalidState(_))
-        ));
+        let draining = backend
+            .get_segment(&segment.owner, &segment.segment_name)
+            .expect("segment lookup should succeed")
+            .expect("segment should still exist");
+        assert_eq!(draining.state, SegmentLifecycleState::Draining);
         backend
             .unpublish_segment(&segment.owner, &segment.segment_name)
             .expect("segment unpublish should succeed");
@@ -3502,10 +3491,6 @@ mod tests {
             .list_segments(Some(&segment.owner))
             .expect("segment listing after delete should succeed")
             .is_empty());
-        assert!(matches!(
-            backend.release_segment(&segment.owner, &segment.segment_name, 0, 1),
-            Err(StoreError::NotFound(_))
-        ));
 
         let route_key = ObjectKey::new("object-a");
         assert!(backend
@@ -3755,31 +3740,10 @@ mod tests {
             .publish_segment(&segment)
             .expect("segment publish should succeed");
 
-        let reservation = backend
-            .reserve_segment(&segment.owner, &segment.segment_name, 13)
-            .expect("segment reservation should succeed");
-        assert_eq!(reservation.offset_bytes, 0);
-
-        let reserved_segments = backend
+        let listed = backend
             .list_segments(Some(&segment.owner))
-            .expect("segment listing after reserve should succeed");
-        assert_eq!(reserved_segments.len(), 1);
-        assert!(reserved_segments[0].tags.is_empty());
-        assert_eq!(reserved_segments[0].used_bytes, 16);
-
-        backend
-            .release_segment(
-                &segment.owner,
-                &segment.segment_name,
-                reservation.offset_bytes,
-                reservation.length_bytes,
-            )
-            .expect("segment release should succeed");
-
-        let released_segments = backend
-            .list_segments(Some(&segment.owner))
-            .expect("segment listing after release should succeed");
-        assert_eq!(released_segments, vec![segment]);
+            .expect("segment listing should succeed");
+        assert_eq!(listed, vec![segment]);
     }
 
     #[test]
@@ -4164,6 +4128,84 @@ mod tests {
             .zrange(keyspace.client_lease_expiry_index(), 0, -1)
             .expect("expiry index read should succeed");
         assert_eq!(expiry_members, vec![keyspace.client(&lease.runtime)]);
+    }
+
+    #[test]
+    fn redis_cold_backing_continuation_survives_index_backfill_and_cursor_delete() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let keyspace = MetadataKeyspace::new("test/redis-cold-continuation");
+        let backend = RedisMetadataBackend::new(
+            RedisMetadataConfig::new(server.url()).keyspace(keyspace.clone()),
+        )
+        .unwrap();
+        for key in ["c-cold", "a-cold", "b-cold"] {
+            let mut route = sample_route(1);
+            route.key = ObjectKey::new(key);
+            route.cold_backing = Some(mooncake_store_core::ColdBackingRoute {
+                owner: sample_runtime(),
+                cold_tier_id: "cold-device".to_string(),
+                object_locator: key.to_string(),
+                length: 12,
+                checksum: None,
+                state: mooncake_store_core::ColdBackingState::Materialized,
+                replicas: vec![],
+            });
+            assert!(
+                backend
+                    .compare_and_swap_object_route(&route.key, None, Some(&route))
+                    .unwrap()
+                    .applied
+            );
+        }
+        let client = redis::Client::open(server.url()).unwrap();
+        let mut connection = client.get_connection().unwrap();
+        // Exercise normal indexing and missing-index repair separately.
+        for repair in [false, true] {
+            if repair {
+                connection
+                    .del::<_, ()>(keyspace.object_cold_tier_device_index("cold-device"))
+                    .unwrap();
+            }
+            let mut filter = mooncake_store_core::ColdBackingRouteFilter {
+                device_id: Some("cold-device".to_string()),
+                limit: Some(1),
+                ..Default::default()
+            };
+            for key in ["a-cold", "b-cold", "c-cold"] {
+                let page = backend.list_object_routes_by_cold_backing(&filter).unwrap();
+                assert_eq!(page.len(), 1);
+                assert_eq!(page[0].key, ObjectKey::new(key));
+                filter.after_key = Some(page[0].key.clone());
+            }
+            assert!(backend
+                .list_object_routes_by_cold_backing(&filter)
+                .unwrap()
+                .is_empty());
+        }
+        // The global path has no device/owner/state index and must also page.
+        let first = backend
+            .list_object_routes_by_cold_backing(&mooncake_store_core::ColdBackingRouteFilter {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(first[0].key, ObjectKey::new("a-cold"));
+        assert!(
+            backend
+                .compare_and_swap_object_route(&first[0].key, Some(first[0].version), None)
+                .unwrap()
+                .applied
+        );
+        let next = backend
+            .list_object_routes_by_cold_backing(&mooncake_store_core::ColdBackingRouteFilter {
+                after_key: Some(first[0].key.clone()),
+                limit: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(next[0].key, ObjectKey::new("b-cold"));
     }
 
     #[test]
@@ -4608,10 +4650,11 @@ mod tests {
             .expect("redis client should open")
             .get_connection()
             .expect("redis connection should succeed");
+        let tenant_keyspace = backend.keyspace.tenant_prefixed("tenant/a");
         let tenant_index: Vec<String> = connection
-            .smembers(backend.keyspace.tenant_policy_index("tenant/a"))
+            .smembers(tenant_keyspace.tenant_policy_index("tenant/a"))
             .expect("tenant policy index should load");
-        assert_eq!(tenant_index, vec![backend.keyspace.tenant_policy(&scope)]);
+        assert_eq!(tenant_index, vec![tenant_keyspace.tenant_policy(&scope)]);
 
         assert!(backend
             .delete_tenant_policy(&scope, Some(2))
@@ -4623,13 +4666,58 @@ mod tests {
             None
         );
         let tenant_index: Vec<String> = connection
-            .smembers(backend.keyspace.tenant_policy_index("tenant/a"))
+            .smembers(tenant_keyspace.tenant_policy_index("tenant/a"))
             .expect("tenant policy index should load after delete");
         assert!(tenant_index.is_empty());
     }
 
     #[test]
-    fn redis_backend_backfills_legacy_tenant_policy_indexes_on_first_scoped_list() {
+    fn redis_backend_lists_tenant_prefixed_policies_from_root_tenant_index() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(RedisMetadataConfig::new(server.url()).keyspace(
+            MetadataKeyspace::new("test/redis-tenant-policy-prefixed-list"),
+        ))
+        .expect("redis backend should initialize");
+        let tenant_backend = backend
+            .for_tenant("tenant-hard")
+            .expect("tenant backend should be available");
+        let scope = TenantPolicyScope::new("tenant-hard", None::<String>, None::<String>);
+        let policy = TenantPolicy {
+            scope,
+            spec: TenantPolicySpec::default(),
+            version: 1,
+            updated_at_ms: 10,
+            updated_by: "admin".to_string(),
+        };
+
+        tenant_backend
+            .put_tenant_policy(&policy, None)
+            .expect("tenant-prefixed policy insert should succeed");
+        let mismatched_policy = TenantPolicy {
+            scope: TenantPolicyScope::new("tenant-other", None::<String>, None::<String>),
+            ..policy.clone()
+        };
+        assert!(matches!(
+            tenant_backend.put_tenant_policy(&mismatched_policy, None),
+            Err(StoreError::InvalidState(_))
+        ));
+        assert!(tenant_backend.for_tenant("tenant-other").is_none());
+        assert_eq!(
+            backend.list_tenants().expect("tenant index should list"),
+            vec!["tenant-hard".to_string()]
+        );
+        assert_eq!(
+            backend
+                .list_tenant_policies(None)
+                .expect("root policy listing should follow tenant index"),
+            vec![policy]
+        );
+    }
+
+    #[test]
+    fn redis_backend_does_not_scan_for_unindexed_legacy_tenant_policies() {
         let Some(server) = RedisTestServer::start() else {
             return;
         };
@@ -4665,21 +4753,13 @@ mod tests {
             backend
                 .list_tenant_policies(Some("tenant-a"))
                 .expect("tenant-scoped policy listing should succeed"),
-            vec![policy]
+            Vec::<TenantPolicy>::new()
         );
-        assert_eq!(
-            connection
-                .smembers::<_, Vec<String>>(keyspace.tenant_policy_index("tenant-a"))
-                .expect("tenant policy index should load after backfill"),
-            vec![keyspace.tenant_policy(&scope)]
-        );
-        assert!(connection
-            .exists::<_, bool>(keyspace.tenant_policy_index_ready("tenant-a"))
-            .expect("tenant policy index ready marker should exist"));
+        assert_eq!(backend.get_tenant_policy(&scope).unwrap(), Some(policy));
     }
 
     #[test]
-    fn redis_backend_backfills_legacy_tenant_policy_indexes_even_after_new_write() {
+    fn redis_backend_lists_only_maintained_tenant_policy_indexes() {
         let Some(server) = RedisTestServer::start() else {
             return;
         };
@@ -4722,7 +4802,7 @@ mod tests {
             backend
                 .list_tenant_policies(Some("tenant-a"))
                 .expect("tenant-scoped policy listing should succeed"),
-            vec![legacy_policy, new_policy]
+            vec![new_policy]
         );
     }
 
@@ -4768,11 +4848,6 @@ mod tests {
             .expect("redis client should open")
             .get_connection()
             .expect("redis connection should succeed");
-        redis::cmd("CONFIG")
-            .arg("RESETSTAT")
-            .query::<()>(&mut connection)
-            .expect("redis stats should reset");
-
         assert_eq!(
             backend
                 .list_tenant_policies(Some("tenant-a"))
@@ -4780,36 +4855,20 @@ mod tests {
             vec![target_policy.clone()]
         );
         if let Some(scan_calls) = scan_command_calls(&mut connection) {
-            assert!(
-                scan_calls > 0,
-                "first tenant-scoped policy listing may scan once to mark the index ready"
+            assert_eq!(
+                scan_calls, 0,
+                "tenant-scoped policy listing must use SSCAN on its maintained index"
             );
         }
 
-        redis::cmd("CONFIG")
-            .arg("RESETSTAT")
-            .query::<()>(&mut connection)
-            .expect("redis stats should reset");
-        assert_eq!(
-            backend
-                .list_tenant_policies(Some("tenant-a"))
-                .expect("tenant-scoped policy listing should succeed"),
-            vec![target_policy]
-        );
+        let all = backend
+            .list_tenant_policies(None)
+            .expect("all-tenant policy listing should succeed");
+        assert_eq!(all.len(), 33);
         if let Some(scan_calls) = scan_command_calls(&mut connection) {
             assert_eq!(
                 scan_calls, 0,
-                "tenant-scoped policy listing must use the ready per-tenant index instead of SCAN MATCH"
-            );
-        }
-
-        backend
-            .list_tenant_policies(None)
-            .expect("all-tenant policy listing should succeed");
-        if let Some(scan_calls) = scan_command_calls(&mut connection) {
-            assert!(
-                scan_calls > 0,
-                "all-tenant policy listing still uses SCAN for full keyspace enumeration"
+                "all-tenant policy listing must start from the tenant index instead of SCAN"
             );
         }
     }
@@ -4850,9 +4909,10 @@ mod tests {
             .expect("redis client should open")
             .get_connection()
             .expect("redis connection should succeed");
-        let tenant_index = backend.keyspace.tenant_policy_index("tenant-a");
-        let other_key = backend.keyspace.tenant_policy(&other_scope);
-        let missing_key = backend.keyspace.tenant_policy(&TenantPolicyScope::new(
+        let tenant_keyspace = backend.keyspace.tenant_prefixed("tenant-a");
+        let tenant_index = tenant_keyspace.tenant_policy_index("tenant-a");
+        let other_key = tenant_keyspace.tenant_policy(&other_scope);
+        let missing_key = tenant_keyspace.tenant_policy(&TenantPolicyScope::new(
             "tenant-a",
             Some("missing"),
             None::<String>,
@@ -4866,10 +4926,6 @@ mod tests {
         connection
             .sadd::<_, _, ()>(&tenant_index, "not-a-tenant-policy-key")
             .expect("malformed index entry should be added");
-        connection
-            .set::<_, _, ()>(backend.keyspace.tenant_policy_index_ready("tenant-a"), "1")
-            .expect("tenant policy index should be marked ready");
-
         assert_eq!(
             backend
                 .list_tenant_policies(Some("tenant-a"))
@@ -4882,7 +4938,7 @@ mod tests {
         index_members.sort();
         assert_eq!(
             index_members,
-            vec![backend.keyspace.tenant_policy(&target_scope)]
+            vec![tenant_keyspace.tenant_policy(&target_scope)]
         );
     }
 
@@ -5642,6 +5698,686 @@ mod tests {
     }
 
     #[test]
+    fn tenant_quota_lua_scripts_match_expected_return_tuple_arities() {
+        fn parse_return_table_arities(script: &str) -> Vec<usize> {
+            let bytes = script.as_bytes();
+            let mut arities = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i..].starts_with(b"--") {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes[i] == b'\'' || bytes[i] == b'"' {
+                    let quote = bytes[i];
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == quote {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                let at_word_boundary =
+                    i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                if at_word_boundary && bytes[i..].starts_with(b"return") {
+                    let mut j = i + b"return".len();
+                    if j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                        i += 1;
+                        continue;
+                    }
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'{' {
+                        j += 1;
+                        let mut brace_depth = 1usize;
+                        let mut paren_depth = 0usize;
+                        let mut elements = 1usize;
+                        let mut has_content = false;
+                        while j < bytes.len() && brace_depth > 0 {
+                            match bytes[j] {
+                                b'\'' | b'"' => {
+                                    has_content = true;
+                                    let quote = bytes[j];
+                                    j += 1;
+                                    while j < bytes.len() {
+                                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                            j += 2;
+                                            continue;
+                                        }
+                                        if bytes[j] == quote {
+                                            j += 1;
+                                            break;
+                                        }
+                                        j += 1;
+                                    }
+                                }
+                                b'{' => {
+                                    has_content = true;
+                                    brace_depth += 1;
+                                    j += 1;
+                                }
+                                b'}' => {
+                                    brace_depth -= 1;
+                                    j += 1;
+                                }
+                                b'(' => {
+                                    has_content = true;
+                                    paren_depth += 1;
+                                    j += 1;
+                                }
+                                b')' => {
+                                    paren_depth = paren_depth.saturating_sub(1);
+                                    j += 1;
+                                }
+                                b',' if brace_depth == 1 && paren_depth == 0 => {
+                                    elements += 1;
+                                    j += 1;
+                                }
+                                c if !c.is_ascii_whitespace() => {
+                                    has_content = true;
+                                    j += 1;
+                                }
+                                _ => j += 1,
+                            }
+                        }
+                        assert_eq!(brace_depth, 0, "unterminated Lua return table");
+                        arities.push(if has_content { elements } else { 0 });
+                        i = j;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            arities
+        }
+
+        fn assert_script_arities(
+            script_name: &str,
+            script: &str,
+            expected_returns: usize,
+            expected_arity: usize,
+        ) {
+            let arities = parse_return_table_arities(script);
+            assert_eq!(
+                arities.len(),
+                expected_returns,
+                "{script_name} should contain exactly {expected_returns} table returns, found {arities:?}"
+            );
+            for (idx, arity) in arities.iter().enumerate() {
+                assert_eq!(
+                    *arity, expected_arity,
+                    "{script_name} return #{idx} must have arity {expected_arity}"
+                );
+            }
+        }
+
+        assert_script_arities(
+            "RESERVE_TENANT_QUOTA_SCRIPT",
+            super::RESERVE_TENANT_QUOTA_SCRIPT,
+            7,
+            4,
+        );
+        assert_script_arities(
+            "FINALIZE_TENANT_QUOTA_SCRIPT",
+            super::FINALIZE_TENANT_QUOTA_SCRIPT,
+            9,
+            4,
+        );
+        assert_script_arities(
+            "ABORT_TENANT_QUOTA_SCRIPT",
+            super::ABORT_TENANT_QUOTA_SCRIPT,
+            7,
+            3,
+        );
+    }
+
+    #[test]
+    fn redis_tenant_quota_decode_maps_every_status_code() {
+        let scope = TenantPolicyScope::new("tenant-decode", None::<String>, None::<String>);
+        let key = ObjectKey::new("tenant-decode::k");
+        let writer = ClientRuntimeId::new("writer", ClientEpoch(1));
+
+        let quota = TenantQuotaState {
+            scope: scope.clone(),
+            version: 1,
+            used_bytes: 64,
+            used_objects: 1,
+            pending_reserved_bytes: 32,
+            pending_reserved_objects: 1,
+            updated_at_ms: 10,
+            updated_by: writer.to_string(),
+        };
+        let object = TenantObjectAccounting {
+            key: key.clone(),
+            scope: scope.clone(),
+            version: 2,
+            committed_length: 64,
+            route_version: None,
+            state: TenantObjectAccountingState::Active,
+            last_writer: "writer".to_string(),
+            updated_at_ms: 10,
+        };
+        let reservation = TenantQuotaReservation {
+            reservation_id: "resv-decode".to_string(),
+            scope: scope.clone(),
+            key: key.clone(),
+            version: 1,
+            expected_object_version: Some(1),
+            delta_bytes: 32,
+            delta_objects: 1,
+            state: TenantQuotaReservationState::Pending,
+            expires_at_ms: 100,
+            created_at_ms: 10,
+            writer_runtime: writer.clone(),
+        };
+        let quota_json = serde_json::to_string(&quota).expect("quota json");
+        let object_json = serde_json::to_string(&object).expect("object json");
+        let reservation_json = serde_json::to_string(&reservation).expect("reservation json");
+
+        let reserve_req = TenantQuotaReservationRequest {
+            reservation_id: "resv-decode".to_string(),
+            scope: scope.clone(),
+            key: key.clone(),
+            expected_object_version: Some(1),
+            delta_bytes: 32,
+            delta_objects: 1,
+            limit: TenantQuotaPolicy {
+                max_bytes: Some(64),
+                max_objects: Some(1),
+            },
+            expires_at_ms: 100,
+            created_at_ms: 10,
+            writer_runtime: writer,
+        };
+        for ok_code in [1, 2] {
+            let outcome = super::decode_reserve_tenant_quota_result(
+                (
+                    ok_code,
+                    quota_json.clone(),
+                    object_json.clone(),
+                    reservation_json.clone(),
+                ),
+                &reserve_req,
+                &scope,
+            )
+            .expect("reserve success code should decode");
+            assert_eq!(outcome.quota, quota);
+            assert_eq!(outcome.object, Some(object.clone()));
+            assert_eq!(outcome.reservation, reservation);
+        }
+        assert!(matches!(
+            super::decode_reserve_tenant_quota_result(
+                (-2, reservation_json.clone(), String::new(), String::new()),
+                &reserve_req,
+                &scope,
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            super::decode_reserve_tenant_quota_result(
+                (-3, object_json.clone(), String::new(), String::new()),
+                &reserve_req,
+                &scope,
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            super::decode_reserve_tenant_quota_result(
+                (-4, object_json.clone(), String::new(), String::new()),
+                &reserve_req,
+                &scope,
+            ),
+            Err(StoreError::InvalidState(_))
+        ));
+        assert!(matches!(
+            super::decode_reserve_tenant_quota_result(
+                (-5, quota_json.clone(), String::new(), String::new()),
+                &reserve_req,
+                &scope,
+            ),
+            Err(StoreError::QuotaExceeded {
+                kind: QuotaKind::Bytes,
+                ..
+            })
+        ));
+        assert!(matches!(
+            super::decode_reserve_tenant_quota_result(
+                (-6, quota_json.clone(), String::new(), String::new()),
+                &reserve_req,
+                &scope,
+            ),
+            Err(StoreError::QuotaExceeded {
+                kind: QuotaKind::Objects,
+                ..
+            })
+        ));
+        assert!(matches!(
+            super::decode_reserve_tenant_quota_result(
+                (-99, String::new(), String::new(), String::new()),
+                &reserve_req,
+                &scope,
+            ),
+            Err(StoreError::Metadata(_))
+        ));
+
+        let finalize_req = TenantQuotaFinalizeRequest {
+            reservation_id: "resv-decode".to_string(),
+            expected_object_version: Some(1),
+            committed_length: Some(64),
+            route_version: None,
+            state: TenantObjectAccountingState::Active,
+            updated_at_ms: 20,
+            updated_by: "writer".to_string(),
+        };
+        for ok_code in [1, 2] {
+            let outcome = super::decode_finalize_tenant_quota_result(
+                (
+                    ok_code,
+                    quota_json.clone(),
+                    object_json.clone(),
+                    reservation_json.clone(),
+                ),
+                &finalize_req,
+                &reservation,
+                &scope,
+            )
+            .expect("finalize success code should decode");
+            assert_eq!(outcome.quota, quota);
+            assert_eq!(outcome.object, Some(object.clone()));
+            assert_eq!(outcome.reservation, reservation);
+        }
+        assert!(matches!(
+            super::decode_finalize_tenant_quota_result(
+                (-1, String::new(), String::new(), String::new()),
+                &finalize_req,
+                &reservation,
+                &scope,
+            ),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            super::decode_finalize_tenant_quota_result(
+                (-2, reservation_json.clone(), String::new(), String::new()),
+                &finalize_req,
+                &reservation,
+                &scope,
+            ),
+            Err(StoreError::InvalidState(_))
+        ));
+        assert!(matches!(
+            super::decode_finalize_tenant_quota_result(
+                (-3, reservation_json.clone(), String::new(), String::new()),
+                &finalize_req,
+                &reservation,
+                &scope,
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            super::decode_finalize_tenant_quota_result(
+                (-4, object_json.clone(), String::new(), String::new()),
+                &finalize_req,
+                &reservation,
+                &scope,
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            super::decode_finalize_tenant_quota_result(
+                (-5, object_json, String::new(), String::new()),
+                &finalize_req,
+                &reservation,
+                &scope,
+            ),
+            Err(StoreError::InvalidState(_))
+        ));
+        assert!(matches!(
+            super::decode_finalize_tenant_quota_result(
+                (-6, String::new(), String::new(), String::new()),
+                &finalize_req,
+                &reservation,
+                &scope,
+            ),
+            Err(StoreError::InvalidState(_))
+        ));
+        assert!(matches!(
+            super::decode_finalize_tenant_quota_result(
+                (-7, quota_json.clone(), String::new(), String::new()),
+                &finalize_req,
+                &reservation,
+                &scope,
+            ),
+            Err(StoreError::InvalidState(_))
+        ));
+        assert!(matches!(
+            super::decode_finalize_tenant_quota_result(
+                (-99, String::new(), String::new(), String::new()),
+                &finalize_req,
+                &reservation,
+                &scope,
+            ),
+            Err(StoreError::Metadata(_))
+        ));
+
+        for ok_code in [1, 2] {
+            let outcome = super::decode_abort_tenant_quota_result(
+                (ok_code, quota_json.clone(), reservation_json.clone()),
+                "resv-decode",
+                &scope,
+            )
+            .expect("abort success code should decode");
+            assert_eq!(outcome.quota, quota);
+            assert_eq!(outcome.reservation, reservation);
+        }
+        assert!(matches!(
+            super::decode_abort_tenant_quota_result(
+                (-1, String::new(), String::new()),
+                "resv-decode",
+                &scope,
+            ),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            super::decode_abort_tenant_quota_result(
+                (-2, String::new(), reservation_json.clone()),
+                "resv-decode",
+                &scope,
+            ),
+            Err(StoreError::InvalidState(_))
+        ));
+        assert!(matches!(
+            super::decode_abort_tenant_quota_result(
+                (-3, String::new(), reservation_json.clone()),
+                "resv-decode",
+                &scope,
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            super::decode_abort_tenant_quota_result(
+                (-4, String::new(), reservation_json.clone()),
+                "resv-decode",
+                &scope,
+            ),
+            Err(StoreError::InvalidState(_))
+        ));
+        assert!(matches!(
+            super::decode_abort_tenant_quota_result(
+                (-5, quota_json, reservation_json),
+                "resv-decode",
+                &scope,
+            ),
+            Err(StoreError::InvalidState(_))
+        ));
+        assert!(matches!(
+            super::decode_abort_tenant_quota_result(
+                (-99, String::new(), String::new()),
+                "resv-decode",
+                &scope,
+            ),
+            Err(StoreError::Metadata(_))
+        ));
+    }
+
+    #[test]
+    fn redis_backend_abort_tenant_quota_rejects_empty_reservation_id() {
+        let backend = RedisMetadataBackend::new(RedisMetadataConfig::new("redis://127.0.0.1:6379"))
+            .expect("redis backend client should initialize");
+        let err = backend
+            .abort_tenant_quota("")
+            .expect_err("empty reservation_id must be rejected before Redis GET");
+        assert!(matches!(err, StoreError::InvalidState(_)));
+    }
+
+    #[test]
+    fn redis_backend_tenant_quota_error_paths_return_typed_errors() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(
+            RedisMetadataConfig::new(server.url())
+                .keyspace(MetadataKeyspace::new("test/redis-tenant-quota-errors")),
+        )
+        .expect("redis backend should initialize");
+        let scope = TenantPolicyScope::new("tenant-errors", None::<String>, None::<String>);
+        let key = ObjectKey::new("tenant-errors::alpha");
+        let writer = ClientRuntimeId::new("writer", ClientEpoch(1));
+
+        // 1. Conflicting reserve_tenant_quota (-2) must decode as StoreError::Conflict.
+        backend
+            .reserve_tenant_quota(&TenantQuotaReservationRequest {
+                reservation_id: "resv-conflict".to_string(),
+                scope: scope.clone(),
+                key: key.clone(),
+                expected_object_version: None,
+                delta_bytes: 32,
+                delta_objects: 1,
+                limit: TenantQuotaPolicy {
+                    max_bytes: Some(256),
+                    max_objects: Some(8),
+                },
+                expires_at_ms: 100,
+                created_at_ms: 10,
+                writer_runtime: writer.clone(),
+            })
+            .expect("initial reserve should succeed");
+        let conflict_err = backend
+            .reserve_tenant_quota(&TenantQuotaReservationRequest {
+                reservation_id: "resv-conflict".to_string(),
+                scope: scope.clone(),
+                key: key.clone(),
+                expected_object_version: None,
+                delta_bytes: 64,
+                delta_objects: 1,
+                limit: TenantQuotaPolicy {
+                    max_bytes: Some(256),
+                    max_objects: Some(8),
+                },
+                expires_at_ms: 100,
+                created_at_ms: 11,
+                writer_runtime: writer.clone(),
+            })
+            .expect_err("mismatched replay must return conflict");
+        assert!(matches!(conflict_err, StoreError::Conflict(_)));
+
+        // 2. Finalizing an already-aborted reservation (-3) must return StoreError::Conflict.
+        backend
+            .abort_tenant_quota("resv-conflict")
+            .expect("abort should succeed");
+        let aborted_err = backend
+            .finalize_tenant_quota(&TenantQuotaFinalizeRequest {
+                reservation_id: "resv-conflict".to_string(),
+                expected_object_version: None,
+                committed_length: Some(32),
+                route_version: None,
+                state: TenantObjectAccountingState::Active,
+                updated_at_ms: 20,
+                updated_by: "writer".to_string(),
+            })
+            .expect_err("finalize after abort must return conflict");
+        assert!(matches!(aborted_err, StoreError::Conflict(_)));
+
+        // 3. Finalizing with stale expected_object_version (-4) must return StoreError::Conflict.
+        backend
+            .reserve_tenant_quota(&TenantQuotaReservationRequest {
+                reservation_id: "resv-ver".to_string(),
+                scope: scope.clone(),
+                key: key.clone(),
+                expected_object_version: None,
+                delta_bytes: 16,
+                delta_objects: 1,
+                limit: TenantQuotaPolicy {
+                    max_bytes: Some(256),
+                    max_objects: Some(8),
+                },
+                expires_at_ms: 100,
+                created_at_ms: 25,
+                writer_runtime: writer.clone(),
+            })
+            .expect("version test reserve should succeed");
+        let version_err = backend
+            .finalize_tenant_quota(&TenantQuotaFinalizeRequest {
+                reservation_id: "resv-ver".to_string(),
+                expected_object_version: Some(99),
+                committed_length: Some(16),
+                route_version: None,
+                state: TenantObjectAccountingState::Active,
+                updated_at_ms: 30,
+                updated_by: "writer".to_string(),
+            })
+            .expect_err("version mismatch must return conflict");
+        assert!(matches!(version_err, StoreError::Conflict(_)));
+        backend
+            .abort_tenant_quota("resv-ver")
+            .expect("cleanup abort should succeed");
+
+        // 4. Finalizing with used_bytes underflow (-7) must return StoreError::InvalidState
+        // and leave the reservation Pending and abortable.
+        backend
+            .reserve_tenant_quota(&TenantQuotaReservationRequest {
+                reservation_id: "resv-underflow".to_string(),
+                scope: scope.clone(),
+                key: key.clone(),
+                expected_object_version: None,
+                delta_bytes: -64,
+                delta_objects: 1,
+                limit: TenantQuotaPolicy {
+                    max_bytes: Some(256),
+                    max_objects: Some(8),
+                },
+                expires_at_ms: 100,
+                created_at_ms: 35,
+                writer_runtime: writer,
+            })
+            .expect("underflow test reserve should succeed");
+        let underflow_err = backend
+            .finalize_tenant_quota(&TenantQuotaFinalizeRequest {
+                reservation_id: "resv-underflow".to_string(),
+                expected_object_version: None,
+                committed_length: Some(16),
+                route_version: None,
+                state: TenantObjectAccountingState::Active,
+                updated_at_ms: 40,
+                updated_by: "writer".to_string(),
+            })
+            .expect_err("underflow must return invalid state");
+        assert!(matches!(underflow_err, StoreError::InvalidState(_)));
+        let aborted = backend
+            .abort_tenant_quota("resv-underflow")
+            .expect("abort after failed finalize should succeed");
+        assert_eq!(aborted.quota.pending_reserved_objects, 0);
+
+        // 5. Finalizing when the object accounting belongs to another tenant (-5)
+        // must return StoreError::InvalidState.
+        let scope_mismatch_key = ObjectKey::new("tenant-errors::scope-mismatch");
+        let writer2 = ClientRuntimeId::new("writer", ClientEpoch(2));
+        backend
+            .reserve_tenant_quota(&TenantQuotaReservationRequest {
+                reservation_id: "resv-scope-mismatch".to_string(),
+                scope: scope.clone(),
+                key: scope_mismatch_key.clone(),
+                expected_object_version: None,
+                delta_bytes: 16,
+                delta_objects: 1,
+                limit: TenantQuotaPolicy {
+                    max_bytes: Some(256),
+                    max_objects: Some(8),
+                },
+                expires_at_ms: 100,
+                created_at_ms: 45,
+                writer_runtime: writer2.clone(),
+            })
+            .expect("scope mismatch test reserve should succeed");
+        {
+            let mut conn = backend
+                .connection("test inject foreign object")
+                .expect("redis connection");
+            let foreign_object = TenantObjectAccounting {
+                key: scope_mismatch_key.clone(),
+                scope: TenantPolicyScope::new("other-tenant", None::<String>, None::<String>),
+                version: 1,
+                committed_length: 16,
+                route_version: None,
+                state: TenantObjectAccountingState::Active,
+                last_writer: "other".to_string(),
+                updated_at_ms: 46,
+            };
+            let object_key = backend
+                .keyspace
+                .tenant_object_accounting(&scope_mismatch_key);
+            conn.set::<_, _, ()>(
+                &object_key,
+                serde_json::to_string(&foreign_object).expect("foreign object json"),
+            )
+            .expect("inject foreign object");
+        }
+        let scope_err = backend
+            .finalize_tenant_quota(&TenantQuotaFinalizeRequest {
+                reservation_id: "resv-scope-mismatch".to_string(),
+                expected_object_version: Some(1),
+                committed_length: Some(16),
+                route_version: None,
+                state: TenantObjectAccountingState::Active,
+                updated_at_ms: 50,
+                updated_by: "writer".to_string(),
+            })
+            .expect_err("scope mismatch must return invalid state");
+        assert!(matches!(scope_err, StoreError::InvalidState(_)));
+        backend
+            .abort_tenant_quota("resv-scope-mismatch")
+            .expect("cleanup abort should succeed");
+
+        // 6. Finalizing when the quota state key is missing (-6) must return StoreError::InvalidState.
+        backend
+            .reserve_tenant_quota(&TenantQuotaReservationRequest {
+                reservation_id: "resv-missing-quota".to_string(),
+                scope: scope.clone(),
+                key: ObjectKey::new("tenant-errors::missing-quota"),
+                expected_object_version: None,
+                delta_bytes: 16,
+                delta_objects: 1,
+                limit: TenantQuotaPolicy {
+                    max_bytes: Some(256),
+                    max_objects: Some(8),
+                },
+                expires_at_ms: 100,
+                created_at_ms: 55,
+                writer_runtime: writer2,
+            })
+            .expect("missing quota test reserve should succeed");
+        {
+            let mut conn = backend
+                .connection("test delete quota state")
+                .expect("redis connection");
+            let quota_key = backend.keyspace.tenant_quota_state(&scope);
+            conn.del::<_, ()>(&quota_key)
+                .expect("delete quota state key");
+        }
+        let missing_quota_err = backend
+            .finalize_tenant_quota(&TenantQuotaFinalizeRequest {
+                reservation_id: "resv-missing-quota".to_string(),
+                expected_object_version: None,
+                committed_length: Some(16),
+                route_version: None,
+                state: TenantObjectAccountingState::Active,
+                updated_at_ms: 60,
+                updated_by: "writer".to_string(),
+            })
+            .expect_err("missing quota state must return invalid state");
+        assert!(matches!(missing_quota_err, StoreError::InvalidState(_)));
+    }
+
+    #[test]
     fn redis_connection_info_injects_env_auth_when_url_has_no_credentials() {
         let _guard = env_lock();
         std::env::set_var("MC_REDIS_USERNAME", "cloud-user");
@@ -5956,6 +6692,44 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn redis_batch_route_lookup_preserves_order_duplicates_and_misses() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(RedisMetadataConfig::new(server.url())).unwrap();
+        let mut inputs = vec![ObjectKey::new("missing"); super::ROUTE_READ_PIPELINE_SIZE + 2];
+        for (index, name) in [(0, "first"), (1, "second")] {
+            let key = ObjectKey::new(name);
+            let mut route = sample_route(1);
+            route.key = key.clone();
+            assert!(
+                backend
+                    .compare_and_swap_object_route(&key, None, Some(&route))
+                    .unwrap()
+                    .applied
+            );
+            inputs[index] = key;
+        }
+        *inputs.last_mut().unwrap() = inputs[0].clone();
+        assert!(backend.get_object_routes(&[]).unwrap().is_empty());
+        let other = RedisMetadataBackend::new(
+            RedisMetadataConfig::new(server.url()).keyspace(MetadataKeyspace::new("other")),
+        )
+        .unwrap();
+        assert_eq!(
+            other.get_object_routes(&inputs[..2]).unwrap(),
+            vec![None, None]
+        );
+        for keys in [&inputs[..1], inputs.as_slice()] {
+            let expected: Vec<_> = keys
+                .iter()
+                .map(|key| backend.get_object_route(key).unwrap())
+                .collect();
+            assert_eq!(backend.get_object_routes(keys).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn redis_backend_concurrent_route_cas_only_one_wins() {
         let Some(server) = RedisTestServer::start() else {
             return;
@@ -5997,6 +6771,33 @@ mod tests {
             wins.load(std::sync::atomic::Ordering::Relaxed),
             1,
             "exactly one insert CAS must win"
+        );
+    }
+
+    #[test]
+    fn redis_backend_route_cas_completes_with_single_connection() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let mut backend = RedisMetadataBackend::new(
+            RedisMetadataConfig::new(server.url())
+                .keyspace(MetadataKeyspace::new("test/redis-single-connection-cas")),
+        )
+        .expect("redis backend");
+        let client = redis::Client::open(server.url()).expect("redis client");
+        backend.connection_pool = Arc::new(RedisConnectionPool::with_size(client, 1));
+
+        let key = ObjectKey::new("single-connection-key");
+        let mut route = sample_route(1);
+        route.key = key.clone();
+        let result = backend
+            .compare_and_swap_object_route(&key, None, Some(&route))
+            .expect("CAS must not require a second pooled connection");
+
+        assert!(result.applied);
+        assert_eq!(
+            backend.get_object_route(&key).unwrap().unwrap().version,
+            RouteVersion(1)
         );
     }
 
@@ -6245,7 +7046,7 @@ mod tests {
     }
 
     #[test]
-    fn redis_backend_segment_draining_rejects_new_reservations() {
+    fn redis_backend_update_segment_state_persists_draining() {
         let Some(server) = RedisTestServer::start() else {
             return;
         };
@@ -6276,55 +7077,10 @@ mod tests {
         backend
             .update_segment_state(&owner, &segment_name, SegmentLifecycleState::Draining)
             .unwrap();
-
-        let err = backend
-            .reserve_segment(&owner, &segment_name, 64)
-            .expect_err("draining segment must reject new reservations");
-        assert!(matches!(
-            err,
-            StoreError::InvalidState(_) | StoreError::NotFound(_)
-        ));
-    }
-
-    #[test]
-    fn redis_backend_segment_exhaustion_returns_error() {
-        let Some(server) = RedisTestServer::start() else {
-            return;
-        };
-        let backend = RedisMetadataBackend::new(
-            RedisMetadataConfig::new(server.url())
-                .keyspace(MetadataKeyspace::new("test/redis-seg-exhaust")),
-        )
-        .expect("redis backend");
-
-        let owner = sample_runtime();
-        backend
-            .upsert_client_lease(&active_lease_for(&owner))
-            .unwrap();
-        backend
-            .publish_segment(&SegmentAnnouncement {
-                owner: owner.clone(),
-                segment_name: SegmentName::new("tiny-seg"),
-                transport_endpoint: None,
-                transport_segment_descriptor: None,
-                capacity_bytes: 64,
-                used_bytes: 0,
-                target_chunks: Vec::new(),
-                state: SegmentLifecycleState::Active,
-                alignment_bytes: 1,
-                tags: vec![],
-            })
-            .unwrap();
-
-        backend
-            .reserve_segment(&owner, &SegmentName::new("tiny-seg"), 32)
-            .unwrap();
-        backend
-            .reserve_segment(&owner, &SegmentName::new("tiny-seg"), 32)
-            .unwrap();
-        let err = backend
-            .reserve_segment(&owner, &SegmentName::new("tiny-seg"), 1)
-            .expect_err("must reject reserve past capacity");
-        assert!(matches!(err, StoreError::Allocator(_)));
+        let updated = backend
+            .get_segment(&owner, &segment_name)
+            .unwrap()
+            .expect("segment should exist");
+        assert_eq!(updated.state, SegmentLifecycleState::Draining);
     }
 }

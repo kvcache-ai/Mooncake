@@ -5,9 +5,7 @@
 #include <limits>
 #include <mutex>
 
-#ifdef USE_NOF
-#include "spdk/spdk_wrapper.h"
-#endif
+#include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 
 namespace mooncake::test {
 
@@ -15,20 +13,25 @@ ErrorCode MasterServiceTestPeer::SetBatchOpLogBackendForTesting(
     std::shared_ptr<HaKvBackend> backend) {
     // Explicit test injection keeps the zero-view fixture API. A configured
     // view still exercises the production fenced path.
-    return service_.InitializeBatchOpLogWriter(std::move(backend),
-                                               service_.view_version_ > 0);
+    return service_.ha_journal_.Initialize(std::move(backend));
 }
 
 void MasterServiceTestPeer::SetBatchOpLogWriterFactoryForTesting(
     MasterService::BatchOpLogWriterFactory factory) {
-    assert(factory);
-    assert(!service_.ordered_oplog_writer_);
-    service_.batch_oplog_writer_factory_ = std::move(factory);
+    service_.ha_journal_.SetWriterFactory(std::move(factory));
 }
 
 std::string MasterServiceTestPeer::SerializeMetadataForOpLogForTesting(
     MasterService& service, const ObjectMetadata& metadata) {
     return service.SerializeMetadataForOpLog(metadata);
+}
+
+std::string MasterServiceTestPeer::
+    SerializeMetadataForOpLogFromReplicaDescriptorsForTesting(
+        MasterService& service, const ObjectMetadata& metadata,
+        const std::vector<Replica::Descriptor>& replicas) {
+    return service.SerializeMetadataForOpLogFromReplicaDescriptors(metadata,
+                                                                   replicas);
 }
 
 void MasterServiceTestPeer::RunBatchEvictForTesting(
@@ -42,20 +45,43 @@ void MasterServiceTestPeer::RunNoFBatchEvictForTesting(
 }
 
 void MasterServiceTestPeer::RunDfsEvictionForTesting() {
-    service_.RunDfsEviction();
+    service_.dfs_manager_.RunEvictionForTesting();
+}
+
+void MasterServiceTestPeer::ConfigureKvcsCapacityForTesting(
+    std::unique_ptr<KvcsCapacityProvider> provider, bool eviction_enabled,
+    double high_watermark, double low_watermark) {
+    service_.ConfigureKvcsForTesting(std::move(provider), eviction_enabled,
+                                     high_watermark, low_watermark);
+}
+
+void MasterServiceTestPeer::RefreshKvcsDfsUsageForTesting() {
+    service_.kvcs_manager_.RefreshAndEvictForTesting();
+}
+
+void MasterServiceTestPeer::CleanupHttpMetadataForTesting(
+    const std::string& segment_name) {
+    service_.cleanupHttpMetadata(segment_name);
+}
+
+size_t MasterServiceTestPeer::HttpMetadataCleanupQueueSizeForTesting() const {
+    std::lock_guard<std::mutex> lk(service_.http_metadata_cleanup_mutex_);
+    return service_.http_metadata_cleanup_queue_.size();
 }
 
 void MasterServiceTestPeer::RunTenantEvictForTesting() {
-    service_.EvictTenantsOverWatermark();
+    // The policy throttles its pass; a test asks for one now.
+    service_.tenant_quota_policy_->next_eviction_check_ = {};
+    service_.tenant_quota_policy_->OnMaintenance();
 }
 
 void MasterServiceTestPeer::SetKvTenantEpochTrackingForTesting(bool enabled) {
     service_.kv_track_tenant_epochs_ = enabled;
 }
 
-void MasterServiceTestPeer::SetRemoveAllShardHookForTesting(
-    std::function<void(size_t)> hook) {
-    service_.kv_remove_all_shard_hook_ = std::move(hook);
+void MasterServiceTestPeer::SetRemoveAllTenantHookForTesting(
+    std::function<void(const TenantId&)> hook) {
+    service_.kv_remove_all_tenant_hook_ = std::move(hook);
 }
 
 uint64_t MasterServiceTestPeer::GetKvClearedPublishedForTesting() const {
@@ -75,27 +101,22 @@ void MasterServiceTestPeer::SetNoFProbeFnForTesting(
         service_.nof_probe_fn_ = std::move(fn);
         return;
     }
-    service_.nof_probe_fn_ = [](const std::string& te_endpoint,
-                                uint32_t timeout_ms,
-                                std::string* error_reason) {
-        return SpdkWrapper::GetInstance().ProbeNofSegment(
-            te_endpoint, timeout_ms, error_reason);
-    };
+    service_.nof_probe_fn_ = &MasterService::DefaultProbeNofSegment;
 #else
     (void)fn;
 #endif
 }
 
 size_t MasterServiceTestPeer::GetMountedNoFSegmentCountForTesting() {
-    std::vector<MountedNoFSegmentSnapshot> mounted_segments;
-    service_.nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_segments);
-    return mounted_segments.size();
+    return service_.segment_pool_.AcquireReadAccess()
+        .SnapshotNoFRegions()
+        .size();
 }
 
 bool MasterServiceTestPeer::IsNoFSegmentMountedForTesting(
     const UUID& segment_id) {
-    std::vector<MountedNoFSegmentSnapshot> mounted_segments;
-    service_.nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_segments);
+    const auto mounted_segments =
+        service_.segment_pool_.AcquireReadAccess().SnapshotNoFRegions();
     return std::any_of(
         mounted_segments.begin(), mounted_segments.end(),
         [&segment_id](const MountedNoFSegmentSnapshot& snapshot) {
@@ -141,8 +162,8 @@ void MasterServiceTestPeer::ResetCandidateBackoffsForTesting() {
         MasterService::MetadataAccessorRW accessor(
             &service_, MasterService::ObjectIdentity{.tenant_id = tenant_id,
                                                      .user_key = key});
-        if (accessor.Exists() && accessor.GetState().promotion_candidate) {
-            accessor.GetState().promotion_candidate->retry_after = epoch;
+        if (accessor.Exists() && accessor.GetState().promotion_candidate()) {
+            accessor.GetState().promotion_candidate()->retry_after = epoch;
             tracker.File(tenant_id, key, epoch);
         }
     }
@@ -158,6 +179,88 @@ size_t MasterServiceTestPeer::SoftPinRegistrationCount() const {
     const auto& index = service_.soft_pin_deadline_index_;
     std::lock_guard lock(index.mutex_);
     return index.registrations_.size();
+}
+
+tl::expected<void, ErrorCode>
+MasterServiceTestPeer::RunTwoPhaseRemountForTesting(
+    const std::vector<Segment>& segments, const UUID& client_id,
+    const std::function<void()>& after_import_before_commit) {
+    auto remount = service_.client_sessions_.BeginRemount(client_id);
+    if (!remount) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    std::vector<MasterService::RemountSegmentPlan> plans;
+    auto status =
+        service_.PrepareRemountPlans(segments, client_id, *remount, plans);
+    if (!status) {
+        return tl::make_unexpected(status.error());
+    }
+    if (*status != MasterService::RemountPrepareStatus::kNeedsImport) {
+        return {};
+    }
+    for (auto& plan : plans) {
+        auto err = MasterService::ImportRemountAllocator(
+            plan, service_.memory_allocator_type_);
+        if (err != ErrorCode::OK) {
+            return tl::make_unexpected(err);
+        }
+    }
+    if (after_import_before_commit) {
+        after_import_before_commit();
+    }
+    auto committed = service_.CommitRemountPlans(segments, *remount, plans);
+    if (!committed) {
+        return tl::make_unexpected(committed.error());
+    }
+    if (!*committed) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    return {};
+}
+
+void MasterServiceTestPeer::TriggerDrainJobTimeoutForTesting(
+    MasterService& service, const UUID& job_id) {
+    std::shared_ptr<MasterService::DrainJob> job;
+    {
+        std::lock_guard<std::mutex> lock(service.job_mutex_);
+        auto it = service.drain_jobs_.find(job_id);
+        if (it == service.drain_jobs_.end()) {
+            return;
+        }
+        job = it->second;
+    }
+    (void)service.ApplyDrainJobTimeout(*job);
+}
+
+void MasterServiceTestPeer::RescheduleDrainJobDeadlineForTesting(
+    MasterService& service, const UUID& job_id,
+    std::chrono::steady_clock::time_point deadline) {
+    std::shared_ptr<MasterService::DrainJob> job;
+    {
+        std::lock_guard<std::mutex> lock(service.job_mutex_);
+        auto it = service.drain_jobs_.find(job_id);
+        if (it == service.drain_jobs_.end()) {
+            return;
+        }
+        job = it->second;
+    }
+    service.drain_job_deadlines_.RemoveIf(
+        [&](const std::weak_ptr<MasterService::DrainJob>& weak_job) {
+            return weak_job.lock() == job;
+        });
+    service.drain_job_deadlines_.Schedule(job, deadline);
+}
+
+bool MasterServiceTestPeer::SetPutStartTimeForTesting(
+    const TenantId& tenant_id, const std::string& key,
+    std::chrono::system_clock::time_point put_start_time) {
+    auto guard = WriteObject(
+        service_, ObjectIdentity{.tenant_id = tenant_id, .user_key = key});
+    if (!guard.has_value() || !guard->has_object()) {
+        return false;
+    }
+    guard->metadata().put_start_time = put_start_time;
+    return true;
 }
 
 }  // namespace mooncake::test

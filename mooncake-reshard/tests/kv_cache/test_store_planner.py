@@ -1,0 +1,79 @@
+from dataclasses import replace
+
+import pytest
+from _store_test_utils import ORDERS, SOURCE, build
+from mooncake.reshard.kv_cache import (
+    ByteSlice,
+    ObjectGeometry,
+    decode_geometry,
+    encode_geometry,
+    plan_byte_ranges,
+)
+
+
+def test_unlabelled_boxes_and_column_major_subset():
+    geometry = ObjectGeometry(
+        (2, 4),
+        1,
+        (8,),
+        (ByteSlice((0, 0), (2, 2), 0, (2, 1)), ByteSlice((0, 2), (2, 2), 4, (2, 1))),
+    )
+    target = ObjectGeometry((2, 4), 1, (4,), (ByteSlice((0, 1), (2, 2), 0, (1, 2)),))
+    result = bytearray(4)
+    for _, s, _, d, n in plan_byte_ranges(geometry, target):
+        result[d : d + n] = b"abefcdgh"[s : s + n]
+    assert result == b"bfcg"
+    with pytest.raises(ValueError, match="budget|limit"):
+        plan_byte_ranges(geometry, target, max_ranges=1)
+
+
+@pytest.mark.parametrize(
+    "box",
+    [
+        ((0, 0), (2, 3), 0, (2, 1)),  # logical out of bounds
+        ((0, 0), (2, 2), 3, (2, 1)),  # physical out of bounds
+        ((0, 0), (2, 2), 0, (1, 1)),  # overlapping bytes
+        ((0, 0), (2, 2), 0, (-2, 1)),  # underflow
+        ((0, 0), (2, 2), 0, (0, 1)),  # alias
+    ],
+)
+def test_invalid_slice_rejected(box):
+    with pytest.raises(ValueError):
+        ObjectGeometry((2, 2), 1, (4,), (ByteSlice(*box),))
+
+
+def test_logical_alias_and_partial_source_rejected():
+    b = ByteSlice((0,), (2,), 0, (1,))
+    with pytest.raises(ValueError, match="logical"):
+        ObjectGeometry((4,), 1, (4,), (b, replace(b, offset=2)))
+    partial = ObjectGeometry((4,), 1, (2,), (b,))
+    with pytest.raises(ValueError, match="cover"):
+        encode_geometry(partial)
+    with pytest.raises(ValueError, match="cover"):
+        plan_byte_ranges(partial, partial)
+
+
+def test_signed_strides_and_multipart_serde():
+    full = ObjectGeometry((4,), 1, (4,), (ByteSlice((0,), (4,), 3, (-1,)),))
+    native = ObjectGeometry((4,), 1, (4,), (ByteSlice((0,), (4,), 0, (1,)),))
+    assert [
+        r.source_offset
+        for r in sorted(plan_byte_ranges(full, native), key=lambda r: r.target_offset)
+    ] == [3, 2, 1, 0]
+    assert plan_byte_ranges(full, full) == ((0, 0, 0, 0, 4),)
+    src, _ = build(ORDERS[1], SOURCE)
+    restored = decode_geometry(encode_geometry(src))
+    assert encode_geometry(restored) == encode_geometry(src)
+    assert plan_byte_ranges(src, restored) == plan_byte_ranges(src, src)
+    assert encode_geometry(src) == encode_geometry(
+        replace(src, slices=tuple(reversed(src.slices)))
+    )
+    with pytest.raises(ValueError, match="differ"):
+        plan_byte_ranges(full, replace(native, shape=(5,)))
+
+
+def test_bounds_work_before_expanding_irregular_cells():
+    with pytest.raises(ValueError, match="limit"):
+        ObjectGeometry(
+            (1_000_001,), 1, (2_000_002,), (ByteSlice((0,), (1_000_001,), 0, (2,)),)
+        )

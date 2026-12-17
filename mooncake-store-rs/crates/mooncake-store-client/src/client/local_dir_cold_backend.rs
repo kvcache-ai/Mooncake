@@ -451,6 +451,7 @@ fn route_from_recovered_cold_object(
         replicas: Vec::new(),
     };
     let mut route = ObjectRoute {
+        storage_policy: recovered.manifest.storage_policy.clone(),
         key: recovered.manifest.key.clone(),
         namespace: recovered.manifest.namespace.clone(),
         logical_key: recovered.manifest.logical_key.clone(),
@@ -1400,6 +1401,7 @@ mod tests {
         let payload = b"manifest payload";
         let checksum = payload_checksum(payload);
         let manifest = ColdObjectManifest {
+            storage_policy: None,
             key: ObjectKey::new("tenant::key"),
             namespace: Some(NamespaceScope {
                 tenant: "tenant".to_string(),
@@ -1635,6 +1637,7 @@ mod tests {
             replicas: Vec::new(),
         };
         let route = ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("recover-key"),
             namespace: Some(NamespaceScope {
                 tenant: "tenant".to_string(),
@@ -1688,6 +1691,7 @@ mod tests {
         );
         let recovered = RecoveredColdObject {
             manifest: ColdObjectManifest {
+                storage_policy: None,
                 key: ObjectKey::new("recover-nof-key"),
                 namespace: Some(NamespaceScope {
                     tenant: "tenant".to_string(),
@@ -1745,6 +1749,7 @@ mod tests {
         replacement
             .replicas
             .push(mooncake_store_core::ReplicaRoute {
+                allocation_id: None,
                 owner: nof.owner.clone(),
                 segment_name: mooncake_store_core::SegmentName::new("replacement"),
                 offset: None,

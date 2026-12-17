@@ -131,10 +131,25 @@ class FileSystemAdapter {
     // not perform a pointless close/reopen/retry under the shard lock.
     virtual bool SupportsFdReopen() const { return false; }
 
+    // Whether ReadAt calls may run concurrently on one cached fd. Writes and
+    // close/reopen remain exclusive. Adapters with shared per-read state keep
+    // the default serialized path.
+    virtual bool SupportsConcurrentReadAt() const { return false; }
+
     // Opt in to backend batching and concurrent positional I/O on cached
-    // shard fds. Other adapters retain per-request bucket handles and
-    // serialized shard I/O.
+    // shard fds. Other adapters retain serialized shard I/O; bucket reads may
+    // share a request-scoped handle while still completing each read in order.
+    // Cached shard reads stay serialized unless SupportsConcurrentReadAt() is
+    // enabled.
     virtual bool SupportsBatchIo() const { return false; }
+
+    // Whether ReadAt/BatchReadAt accept iovecs pointing at arbitrary writable
+    // host memory, with any length and file offset, without caller-side
+    // alignment, padding or buffer registration. Callers may then read
+    // straight into user destinations instead of an intermediate buffer.
+    // Adapters with such constraints (e.g. O_DIRECT, registered iov memory)
+    // must leave this false unless they satisfy them internally.
+    virtual bool SupportsArbitraryHostReadBuffers() const { return false; }
 
     // Batched positional I/O. Adapters may override these to keep several
     // requests in flight; the defaults issue one WriteAt/ReadAt per request,

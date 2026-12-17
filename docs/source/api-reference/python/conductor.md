@@ -7,7 +7,7 @@ hits for request routing. `ConductorClient` connects to the Conductor RPC servic
 cache events arrive separately through the registered ZMQ publishers.
 
 For the HTTP interface and event format, see the
-[Conductor / Global KV Indexer API](../http/conductor-indexer.md).
+[Conductor Indexer API](../http/conductor-indexer.md).
 
 ## Installation
 
@@ -24,7 +24,8 @@ If the native extension is absent, importing `mooncake.conductor` raises an
 package with Conductor support or a rebuild with `WITH_CONDUCTOR=ON`.
 
 The client requires a running `mooncake_conductor` service. Connect to its
-`rpc_server_port`, using `host:port` without an HTTP URL scheme.
+`rpc_server_port` (default `13334`), using `host:port` without an HTTP URL
+scheme.
 
 ## Quick Start
 
@@ -229,7 +230,7 @@ combinations are:
 
 | `strategy` | `algorithm` | `index_projection` | `python_hash_seed` |
 |------------|-------------|--------------------|--------------------|
-| `vllm_v1` | `sha256` or `sha256_cbor` | `low64_be` | Publisher's seed as decimal text in `0..4294967295`, or `"random"`. |
+| `vllm_v1` | `sha256` or `sha256_cbor` | `low64_be` | Publisher's seed as decimal text in `0..4294967295`, `"random"`, or `"vllm-none-hash"`. |
 | `sglang` or `sglang_bigram` | `sha256_raw` | `first64_be` | Optional; normalized to `"0"`. |
 
 The recipe must match the publisher. Conductor derives `root_digest` on the

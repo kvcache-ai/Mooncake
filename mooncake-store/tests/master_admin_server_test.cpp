@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -24,6 +25,7 @@
 #include "ha/ha_types.h"
 #include "master_admin_service.h"
 #include "master_config.h"
+#include "master_metric_manager.h"
 #include "rpc_service.h"
 #include "tenant/quota_policy_store.h"
 #include "types.h"
@@ -1020,6 +1022,107 @@ Segment MasterAdminServerWithServiceTest::segment_;
 // GET /get_all_keys
 // -----------------------------------------------------------------------
 
+TEST_F(MasterAdminServerWithServiceTest, StandaloneSoftPinHttp) {
+    auto pin = HttpPostJson("/api/v1/soft_pin",
+                            std::string("{\"keys\":[\"") + kDefaultKey +
+                                "\",\"absent-pin-key\"],\"ttl_ms\":60000}");
+    ASSERT_EQ(pin.http_status, 200);
+    EXPECT_NE(pin.body.find("\"error_code\":0"), std::string::npos);
+    EXPECT_NE(pin.body.find("-704"), std::string::npos);
+    auto unpin =
+        HttpPostJson("/api/v1/soft_unpin",
+                     std::string("{\"keys\":[\"") + kDefaultKey + "\"]}");
+    ASSERT_EQ(unpin.http_status, 200);
+    EXPECT_NE(unpin.body.find("\"error_code\":0"), std::string::npos);
+    EXPECT_TRUE(service_->ExistKey(kDefaultKey).value());
+    for (const auto& body :
+         {"not-json", "{}", "{\"keys\":[\"a\"]}", "{\"keys\":[],\"ttl_ms\":1}",
+          "{\"keys\":[\"a\"],\"ttl_ms\":-1}"}) {
+        EXPECT_EQ(HttpPostJson("/api/v1/soft_pin", body).http_status, 400);
+    }
+    EXPECT_EQ(
+        HttpPostJson("/api/v1/soft_unpin", "{\"keys\":[\"a\"],\"ttl_ms\":1}")
+            .http_status,
+        400);
+}
+
+TEST_F(MasterAdminServerWithServiceTest,
+       SoftPinRejectsTrailingContentWithoutChangingState) {
+    const auto pin =
+        std::string("{\"keys\":[\"") + kDefaultKey + "\"],\"ttl_ms\":60000}";
+    const auto unpin = std::string("{\"keys\":[\"") + kDefaultKey + "\"]}";
+    ASSERT_EQ(HttpPostJson("/api/v1/soft_unpin", unpin).http_status, 200);
+    const auto baseline =
+        MasterMetricManager::instance().get_soft_pin_key_count();
+    const std::vector<std::string> suffixes = {
+        " trailing-garbage", " {}", "\n[]", std::string(1, '\0'), "\v"};
+    for (const auto& suffix : suffixes) {
+        EXPECT_EQ(HttpPostJson("/api/v1/soft_pin", pin + suffix).http_status,
+                  400);
+        EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
+                  baseline);
+    }
+    ASSERT_EQ(HttpPostJson("/api/v1/soft_pin", pin + " \t\r\n").http_status,
+              200);
+    ASSERT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
+              baseline + 1);
+    for (const auto& suffix : suffixes) {
+        EXPECT_EQ(
+            HttpPostJson("/api/v1/soft_unpin", unpin + suffix).http_status,
+            400);
+        EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
+                  baseline + 1);
+    }
+    ASSERT_EQ(HttpPostJson("/api/v1/soft_unpin", unpin + " \t\r\n").http_status,
+              200);
+    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
+              baseline);
+}
+
+TEST_F(MasterAdminServerWithServiceTest, BatchRemoveHttpReturnsPerKeyResults) {
+    const auto client_id = generate_uuid();
+    ReplicateConfig config;
+    for (const std::string key :
+         {"batch-remove-deletable", "batch-remove-leased"}) {
+        ASSERT_TRUE(
+            service_->PutStart(client_id, key, 1024, config).has_value());
+        ASSERT_TRUE(service_
+                        ->PutEnd(client_id, ObjectMeta{key, std::nullopt},
+                                 ReplicaType::MEMORY)
+                        .has_value());
+    }
+    ASSERT_TRUE(service_->GetReplicaList("batch-remove-leased").has_value());
+
+    const auto response = HttpPostJson(
+        "/api/v1/batch_remove?force=true",
+        R"({"keys":["batch-remove-missing","batch-remove-deletable","batch-remove-leased"]})");
+    ASSERT_EQ(response.http_status, 200);
+    EXPECT_EQ(
+        response.body,
+        R"({"results":[{"key":"batch-remove-missing","error_code":-704},{"key":"batch-remove-deletable","error_code":0},{"key":"batch-remove-leased","error_code":-706}]})");
+    EXPECT_FALSE(service_->ExistKey("batch-remove-deletable").value());
+    EXPECT_TRUE(service_->ExistKey("batch-remove-leased").value());
+}
+
+TEST_F(MasterAdminServerWithServiceTest,
+       BatchRemoveHttpRejectsInvalidRequests) {
+    for (const auto* body :
+         {"not-json", "{}", R"({"keys":[]})",
+          R"({"tenant_id":"_reserved","keys":["admin_test_key"]})",
+          R"({"keys":["admin_test_key"]} {})"}) {
+        EXPECT_EQ(HttpPostJson("/api/v1/batch_remove", body).http_status, 400)
+            << body;
+    }
+
+    std::string oversized = R"({"keys":["admin_test_key")";
+    for (size_t i = 0; i < 4096; ++i) {
+        oversized += R"(,"extra")";
+    }
+    oversized += "]}";
+    EXPECT_EQ(HttpPostJson("/api/v1/batch_remove", oversized).http_status, 400);
+    EXPECT_TRUE(service_->ExistKey(kDefaultKey).value());
+}
+
 TEST_F(MasterAdminServerWithServiceTest, GetAllKeysReturnsKeys) {
     auto resp = HttpGet("/get_all_keys");
     EXPECT_EQ(resp.http_status, 200);
@@ -1054,6 +1157,29 @@ TEST_F(MasterAdminServerWithServiceTest, QueryKeyReturnsDataForExistingKey) {
     auto resp = HttpGet("/query_key?key=" + std::string(kDefaultKey));
     EXPECT_EQ(resp.http_status, 200);
     EXPECT_NE(resp.body.find("\"buffer_address_\""), std::string::npos);
+}
+
+TEST_F(MasterAdminServerWithServiceTest, QueryKeyDoesNotIncrementReadMetrics) {
+    auto read_counter = [](const std::string& name) -> int64_t {
+        std::istringstream metrics(
+            MasterMetricManager::instance().serialize_metrics());
+        std::string line;
+        while (std::getline(metrics, line)) {
+            if (line.starts_with(name + " ")) {
+                return std::stoll(line.substr(name.size() + 1));
+            }
+        }
+        ADD_FAILURE() << "Missing metric: " << name;
+        return -1;
+    };
+    const int64_t total_before = read_counter("total_get_nums_");
+    const int64_t valid_before = read_counter("valid_get_nums_");
+
+    auto resp = HttpGet("/query_key?key=" + std::string(kDefaultKey));
+    EXPECT_EQ(resp.http_status, 200);
+    EXPECT_NE(resp.body.find("\"buffer_address_\""), std::string::npos);
+    EXPECT_EQ(read_counter("total_get_nums_"), total_before);
+    EXPECT_EQ(read_counter("valid_get_nums_"), valid_before);
 }
 
 TEST_F(MasterAdminServerWithServiceTest, QueryKeyReturns404ForNonexistentKey) {
@@ -1229,6 +1355,76 @@ TEST_F(MasterAdminServerWithServiceTest, CancelDrainJobSucceeds) {
     EXPECT_TRUE(cancel_parsed.success);
     EXPECT_EQ(cancel_parsed.job_id, create_parsed.job_id);
     EXPECT_EQ(cancel_parsed.status, "CANCELED");
+}
+
+TEST_F(MasterAdminServerTest, CancelDrainJobReportsInFlightStatus) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.enable_metric_reporting = false;
+    config.client_active_ttl_sec = 3600;
+    auto service = std::make_shared<WrappedMasterService>(config);
+    const UUID source_client = generate_uuid();
+    Segment source;
+    source.id = generate_uuid();
+    source.name = "admin_cancel_source";
+    source.te_endpoint = source.name;
+    source.base = 0x300000000;
+    source.size = 8 * 1024 * 1024;
+    Segment target;
+    target.id = generate_uuid();
+    target.name = "admin_cancel_target";
+    target.te_endpoint = target.name;
+    target.base = 0x400000000;
+    target.size = 8 * 1024 * 1024;
+    ASSERT_TRUE(service->MountSegment(source, source_client));
+    ASSERT_TRUE(service->MountSegment(target, generate_uuid()));
+    ReplicateConfig replica_config;
+    replica_config.replica_num = 1;
+    replica_config.preferred_segments = {source.name};
+    ASSERT_TRUE(service->PutStart(source_client, "admin_cancel_key", 1024,
+                                  replica_config));
+    ASSERT_TRUE(service->PutEnd(source_client,
+                                ObjectMeta{"admin_cancel_key", std::nullopt},
+                                ReplicaType::MEMORY));
+
+    CreateDrainJobRequest request;
+    request.segments = {source.name};
+    request.target_segments = {target.name};
+    request.max_concurrency = 1;
+    auto job_id = service->CreateDrainJob(request);
+    ASSERT_TRUE(job_id);
+    std::vector<TaskAssignment> assignments;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (assignments.empty() && std::chrono::steady_clock::now() < deadline) {
+        auto fetched = service->FetchTasks(source_client, 1);
+        ASSERT_TRUE(fetched);
+        assignments = std::move(*fetched);
+        if (assignments.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+    ASSERT_EQ(assignments.size(), 1u);
+
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+    auto response = HttpPostJson(
+        port, "/api/v1/drain_jobs/cancel?job_id=" + UuidToString(*job_id), "");
+    ASSERT_EQ(response.http_status, 200);
+    HttpCancelDrainJobResponse parsed;
+    struct_json::from_json(parsed, response.body);
+    EXPECT_TRUE(parsed.success);
+    EXPECT_EQ(parsed.status, "CANCELING");
+
+    TaskCompleteRequest completion;
+    completion.id = assignments.front().id;
+    completion.status = TaskStatus::CANCELED;
+    ASSERT_TRUE(service->MarkTaskToComplete(source_client, completion));
+    admin.Stop();
 }
 
 TEST_F(MasterAdminServerWithServiceTest, CancelDrainJobFailsWithInvalidJobId) {
@@ -1608,10 +1804,11 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
     segment.base = 0x600000000;
     segment.size = 8 * 1024 * 1024;
     ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
-    ASSERT_TRUE(service->MountLocalDiskSegment(client_id, true).has_value());
+    const std::string endpoint = "127.0.0.1:9999";
+    ASSERT_TRUE(
+        service->MountLocalDiskSegment(client_id, true, endpoint).has_value());
 
     const std::string key = "ld_only_key";
-    const std::string endpoint = "127.0.0.1:9999";
     StorageObjectMetadata sm;
     sm.bucket_id = 0;
     sm.offset = 0;
@@ -1638,6 +1835,55 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
     EXPECT_NE(resp.body.find("\"values\":[]"), std::string::npos);
 
     admin.Stop();
+}
+
+TEST_F(MasterAdminServerTest,
+       RuntimeStateProviderPullsDynamicStateAndClearsOnOverrideOrStop) {
+    int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+
+    std::atomic<ha::MasterRuntimeState> dynamic_state{
+        ha::MasterRuntimeState::kStandby};
+    std::atomic<int> provider_calls{0};
+    admin.SetRuntimeState(ha::MasterRuntimeState::kStarting);
+    admin.SetRuntimeStateProvider([&] {
+        provider_calls.fetch_add(1, std::memory_order_relaxed);
+        return dynamic_state.load(std::memory_order_acquire);
+    });
+
+    auto resp = HttpGet(port, "/ha_status");
+    EXPECT_EQ(resp.http_status, 200);
+    EXPECT_EQ(resp.body, "standby");
+
+    dynamic_state.store(ha::MasterRuntimeState::kRecovering,
+                        std::memory_order_release);
+    resp = HttpGet(port, "/ha_status");
+    EXPECT_EQ(resp.http_status, 200);
+    EXPECT_EQ(resp.body, "recovering");
+    EXPECT_GE(provider_calls.load(std::memory_order_relaxed), 2);
+
+    // Explicit SetRuntimeState clears the provider and returns the static
+    // state.
+    const int calls_before_override =
+        provider_calls.load(std::memory_order_relaxed);
+    admin.SetRuntimeState(ha::MasterRuntimeState::kCandidate);
+    resp = HttpGet(port, "/ha_status");
+    EXPECT_EQ(resp.http_status, 200);
+    EXPECT_EQ(resp.body, "candidate");
+    EXPECT_EQ(calls_before_override,
+              provider_calls.load(std::memory_order_relaxed));
+
+    // Re-registering a provider and calling Stop() clears it cleanly.
+    auto canary = std::make_shared<int>(42);
+    std::weak_ptr<int> weak_canary = canary;
+    admin.SetRuntimeStateProvider([canary = std::move(canary)] {
+        (void)canary;
+        return ha::MasterRuntimeState::kStandby;
+    });
+    EXPECT_FALSE(weak_canary.expired());
+    admin.Stop();
+    EXPECT_TRUE(weak_canary.expired());
 }
 
 }  // namespace test

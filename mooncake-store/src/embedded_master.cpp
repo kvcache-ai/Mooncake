@@ -4,7 +4,6 @@
 #include <cstdlib>
 #include <exception>
 #include <string_view>
-#include <thread>
 
 #include <glog/logging.h>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
@@ -87,6 +86,17 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         wms_cfg.enable_offload = config.enable_offload.has_value()
                                      ? config.enable_offload.value()
                                      : false;
+        if (config.offload_on_evict.has_value()) {
+            wms_cfg.offload_on_evict = config.offload_on_evict.value();
+        }
+        if (config.offload_on_evict_async.has_value()) {
+            wms_cfg.offload_on_evict_async =
+                config.offload_on_evict_async.value();
+        }
+        if (config.offload_ordered_buckets.has_value()) {
+            wms_cfg.offload_ordered_buckets =
+                config.offload_ordered_buckets.value();
+        }
         wms_cfg.eviction_ratio = DEFAULT_EVICTION_RATIO;
         wms_cfg.eviction_high_watermark_ratio =
             config.eviction_high_watermark_ratio.has_value()
@@ -136,7 +146,21 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         admin_server_->SetRuntimeState(ha::MasterRuntimeState::kServing);
         admin_server_->SetServiceDelegate(wrapped_);
         admin_server_->SetServiceAvailable(true);
+
+        // Commit the restore lifecycle before the RPC service is registered,
+        // exactly as the non-HA master path does (RFC #4700, slice 1). The
+        // embedded master runs no restore, so it opens the lifecycle
+        // directly: Constructed -> Ready -> Serving. Leaving it in
+        // Constructed while it served RPCs would make the "Serving means
+        // committed to normal operation" contract depend on which startup
+        // path was taken, which is what the follow-up admission work must
+        // not have to special-case.
+        wrapped_->MarkReadyForServing();
+        wrapped_->ActivateServing();
+
+        sibling_services_ = std::make_unique<SiblingRpcServices>();
         RegisterRpcService(*server_, *wrapped_);
+        RegisterSiblingRpcServices(*server_, *sibling_services_);
 
         auto ec = server_->async_start();
         if (ec.hasResult()) {
@@ -146,7 +170,6 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
             return false;
         }
         rpc_port_ = server_->port();
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         LOG(INFO) << "Embedded master started on " << master_address()
                   << ", metrics_port=" << http_metrics_port_
                   << ", metadata_port=" << http_metadata_port_;
@@ -172,6 +195,7 @@ void EmbeddedMaster::Stop() {
         server_.reset();
     }
     wrapped_.reset();
+    sibling_services_.reset();
     if (meta_server_) {
         meta_server_->stop();
         meta_server_.reset();

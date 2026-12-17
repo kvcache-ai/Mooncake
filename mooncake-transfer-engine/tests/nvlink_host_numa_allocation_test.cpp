@@ -5,6 +5,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -30,6 +33,14 @@ class NvlinkHostNumaAllocationTestPeer {
         std::unique_ptr<NvlinkHostNumaAllocation>& allocation) {
         return NvlinkHostNumaAllocation::CreateWithDriverApi(
             node, length, alignment, api, allocation);
+    }
+
+    using HostNumaReclaimPlan = NvlinkHostNumaAllocation::HostNumaReclaimPlan;
+
+    static Status PlanReclaim(int node, const std::string& meminfo,
+                              size_t length, HostNumaReclaimPlan& plan) {
+        return NvlinkHostNumaAllocation::PlanHostNumaReclaim(node, meminfo,
+                                                             length, plan);
     }
 
     static bool IsExact(void* base, size_t length) {
@@ -191,6 +202,23 @@ class FakeCudaDriver {
         api.mem_export_to_shareable_handle =
             [](void*, CUmemGenericAllocationHandle, CUmemAllocationHandleType,
                unsigned long long) { return CUDA_SUCCESS; };
+        api.device_primary_ctx_retain = [this](CUcontext* context,
+                                               CUdevice device) {
+            retained_devices.push_back(device);
+            *context =
+                reinterpret_cast<CUcontext>(static_cast<uintptr_t>(device) + 1);
+            return CUDA_SUCCESS;
+        };
+        api.device_primary_ctx_release = [this](CUdevice device) {
+            ++released_devices[device];
+            return CUDA_SUCCESS;
+        };
+        api.make_host_numa_pages_free = [this](int node, size_t length) {
+            operations.push_back("free_pages");
+            freed_node = node;
+            freed_length = length;
+            return free_pages_status;
+        };
         return api;
     }
 
@@ -212,11 +240,30 @@ class FakeCudaDriver {
     int address_free_calls = 0;
     int release_calls = 0;
     size_t created_size = 0;
+    std::vector<CUdevice> retained_devices;
+    std::map<CUdevice, int> released_devices;
     size_t reserved_alignment = 0;
     CUmemAllocationProp last_prop = {};
     std::vector<CUmemAccessDesc> accesses;
     std::vector<std::string> operations;
+    Status free_pages_status = Status::OK();
+    int freed_node = -1;
+    size_t freed_length = 0;
 };
+
+std::string NodeMeminfo(size_t free_kib, size_t file_kib, size_t shmem_kib) {
+    return "Node 1 MemTotal:       501759808 kB\n"
+           "Node 1 MemFree:        " +
+           std::to_string(free_kib) +
+           " kB\n"
+           "Node 1 FilePages:      " +
+           std::to_string(file_kib) +
+           " kB\n"
+           "Node 1 Shmem:          " +
+           std::to_string(shmem_kib) + " kB\n";
+}
+
+constexpr size_t kGiB = size_t{1} << 30;
 
 TEST(NvlinkHostNumaAllocationTest, DiscoversSortedGpuLocalNodes) {
     FakeCudaDriver driver;
@@ -228,6 +275,22 @@ TEST(NvlinkHostNumaAllocationTest, DiscoversSortedGpuLocalNodes) {
     driver.fabric_supported = 0;
     EXPECT_TRUE(NvlinkHostNumaAllocationTestPeer::Discover(driver.api(), nodes)
                     .IsNotSupportedTransport());
+    EXPECT_TRUE(nodes.empty());
+}
+
+TEST(NvlinkHostNumaAllocationTest, NvlinkIpcZeroKeepsFabricAllocations) {
+    FakeCudaDriver driver;
+    std::vector<int> nodes;
+    setenv("MC_USE_NVLINK_IPC", "0", 1);
+    auto zero = NvlinkHostNumaAllocationTestPeer::Discover(driver.api(), nodes);
+    unsetenv("MC_USE_NVLINK_IPC");
+    ASSERT_TRUE(zero.ok());
+    EXPECT_EQ(nodes, (std::vector<int>{0, 2}));
+
+    setenv("MC_USE_NVLINK_IPC", "1", 1);
+    auto one = NvlinkHostNumaAllocationTestPeer::Discover(driver.api(), nodes);
+    unsetenv("MC_USE_NVLINK_IPC");
+    EXPECT_TRUE(one.IsNotSupportedTransport());
     EXPECT_TRUE(nodes.empty());
 }
 
@@ -263,6 +326,34 @@ TEST(NvlinkHostNumaAllocationTest, AlignsAndGrantsCpuAndGpuAccess) {
     EXPECT_EQ(driver.handles, 0);
     EXPECT_EQ(driver.reservations, 0);
     EXPECT_EQ(driver.mappings, 0);
+}
+
+TEST(NvlinkHostNumaAllocationTest, KeepsAContextOnTheNodesOwnSocket) {
+    FakeCudaDriver driver;
+    std::unique_ptr<NvlinkHostNumaAllocation> allocation;
+    ASSERT_TRUE(NvlinkHostNumaAllocationTestPeer::Create(
+                    0, 64 * 1024, 0, driver.api(), allocation)
+                    .ok());
+    EXPECT_EQ(driver.retained_devices, (std::vector<CUdevice>{1}));
+    EXPECT_TRUE(driver.released_devices.empty());
+    EXPECT_TRUE(allocation->Release().ok());
+    EXPECT_EQ(driver.released_devices[1], 1);
+
+    allocation.reset();
+    ASSERT_TRUE(NvlinkHostNumaAllocationTestPeer::Create(
+                    2, 64 * 1024, 0, driver.api(), allocation)
+                    .ok());
+    EXPECT_EQ(driver.retained_devices, (std::vector<CUdevice>{1, 0}));
+    EXPECT_TRUE(allocation->Release().ok());
+    EXPECT_EQ(driver.released_devices[0], 1);
+
+    allocation.reset();
+    ASSERT_TRUE(NvlinkHostNumaAllocationTestPeer::Create(
+                    5, 64 * 1024, 0, driver.api(), allocation)
+                    .ok());
+    EXPECT_EQ(driver.retained_devices, (std::vector<CUdevice>{1, 0}));
+    EXPECT_TRUE(allocation->Release().ok());
+    EXPECT_EQ(driver.released_devices.size(), 2U);
 }
 
 TEST(NvlinkHostNumaAllocationTest,
@@ -305,6 +396,78 @@ TEST(NvlinkHostNumaAllocationTest,
                     .IsNotSupportedTransport());
     EXPECT_EQ(allocation, nullptr);
     EXPECT_TRUE(driver.operations.empty());
+}
+
+TEST(NvlinkHostNumaAllocationTest, PlansNoReclaimWhenTheNodeHasFreePages) {
+    NvlinkHostNumaAllocationTestPeer::HostNumaReclaimPlan plan;
+    ASSERT_TRUE(NvlinkHostNumaAllocationTestPeer::PlanReclaim(
+                    1, NodeMeminfo(200 * 1024 * 1024, 0, 0), 100 * kGiB, plan)
+                    .ok());
+    EXPECT_EQ(plan.free_bytes, 200 * kGiB);
+    EXPECT_EQ(plan.reclaim_bytes, 0U);
+}
+
+TEST(NvlinkHostNumaAllocationTest, PlansTheShortfallFromReclaimablePageCache) {
+    NvlinkHostNumaAllocationTestPeer::HostNumaReclaimPlan plan;
+    ASSERT_TRUE(
+        NvlinkHostNumaAllocationTestPeer::PlanReclaim(
+            1,
+            NodeMeminfo(20 * 1024 * 1024, 300 * 1024 * 1024, 10 * 1024 * 1024),
+            100 * kGiB, plan)
+            .ok());
+    EXPECT_EQ(plan.free_bytes, 20 * kGiB);
+    EXPECT_EQ(plan.reclaimable_bytes, 290 * kGiB);
+    EXPECT_EQ(plan.reclaim_bytes, 81 * kGiB);
+}
+
+TEST(NvlinkHostNumaAllocationTest,
+     RefusesWhenPageCacheCannotCoverTheAllocation) {
+    NvlinkHostNumaAllocationTestPeer::HostNumaReclaimPlan plan;
+    Status status = NvlinkHostNumaAllocationTestPeer::PlanReclaim(
+        1, NodeMeminfo(20 * 1024 * 1024, 90 * 1024 * 1024, 30 * 1024 * 1024),
+        100 * kGiB, plan);
+    EXPECT_TRUE(status.IsMemory());
+    EXPECT_NE(status.ToString().find("NUMA node 1"), std::string::npos);
+    EXPECT_NE(status.ToString().find(std::to_string(60 * kGiB)),
+              std::string::npos);
+    EXPECT_EQ(plan.reclaim_bytes, 0U);
+}
+
+TEST(NvlinkHostNumaAllocationTest, RejectsMeminfoWithoutPageCounts) {
+    NvlinkHostNumaAllocationTestPeer::HostNumaReclaimPlan plan;
+    EXPECT_TRUE(NvlinkHostNumaAllocationTestPeer::PlanReclaim(
+                    1, "Node 1 MemFree: 1024 kB\n", kGiB, plan)
+                    .IsInvalidArgument());
+}
+
+TEST(NvlinkHostNumaAllocationTest, FreesNodePagesBeforeCreating) {
+    FakeCudaDriver driver;
+    std::unique_ptr<NvlinkHostNumaAllocation> allocation;
+    ASSERT_TRUE(NvlinkHostNumaAllocationTestPeer::Create(
+                    2, 100000, 256 * 1024, driver.api(), allocation)
+                    .ok());
+    EXPECT_EQ(driver.freed_node, 2);
+    EXPECT_EQ(driver.freed_length, 256U * 1024);
+    auto free_pages = std::find(driver.operations.begin(),
+                                driver.operations.end(), "free_pages");
+    ASSERT_NE(free_pages, driver.operations.end());
+    EXPECT_EQ(*std::next(free_pages), "create");
+    EXPECT_TRUE(allocation->Release().ok());
+}
+
+TEST(NvlinkHostNumaAllocationTest, StopsBeforeCreateWhenNodePagesStayShort) {
+    FakeCudaDriver driver;
+    driver.free_pages_status = Status::Memory("node too full");
+    std::unique_ptr<NvlinkHostNumaAllocation> allocation;
+    EXPECT_TRUE(NvlinkHostNumaAllocationTestPeer::Create(
+                    2, 64 * 1024, 0, driver.api(), allocation)
+                    .IsMemory());
+    EXPECT_EQ(allocation, nullptr);
+    EXPECT_EQ(std::count(driver.operations.begin(), driver.operations.end(),
+                         "create"),
+              0);
+    ASSERT_EQ(driver.retained_devices.size(), 1U);
+    EXPECT_EQ(driver.released_devices[driver.retained_devices.front()], 1);
 }
 
 TEST(NvlinkHostNumaAllocationTest, RollsBackEveryCreateStage) {

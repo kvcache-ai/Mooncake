@@ -14,11 +14,10 @@
 
 //! Runtime `dlopen` bindings for the Mooncake Store C API (`store_c.h`).
 //!
-//! The raw loader (types, layout checks, all `mooncake_store_*` symbols) is
-//! bindgen-generated from `store_c.h` (`dynamic_library_name`, see build.rs), so
-//! the ABI is never hand-maintained; this module wraps it in a process-global
-//! plus free-function shims so `crate::store` is backend-agnostic. The library
-//! loads lazily on first store creation from `MOONCAKE_STORE_LIBRARY` (default
+//! Bindgen generates the loader from `native/master_rpc.h` and `store_c.h`.
+//! The original Store functions are required at load time. The Master RPC
+//! extension is resolved on first use for compatibility with older libraries.
+//! The library loads on first client or store creation from `MOONCAKE_STORE_LIBRARY` (default
 //! `libmooncake_store.so`), or eagerly via [`load_library`].
 
 use std::ffi::{OsStr, OsString};
@@ -35,10 +34,41 @@ mod sys {
     #![allow(dead_code)]
     #![allow(clippy::all)] // generated code
     include!("generated/ffi_dlopen_bindings.rs");
+
+    // Resolve each optional extension on first use. Store I/O must still
+    // work with libraries predating either connection API.
+    macro_rules! connect_symbol {
+        ($name:ident, $ty:ty, $symbol:literal) => {
+            pub(crate) fn $name() -> Result<$ty, super::StoreError> {
+                static CONNECT: super::OnceLock<Result<$ty, String>> = super::OnceLock::new();
+                super::ensure_loaded()?;
+                CONNECT
+                    .get_or_init(|| {
+                        // SAFETY: each versioned symbol uses its bindgen-derived
+                        // signature. The owning library lives for the entire process.
+                        unsafe { super::api().__library.get::<$ty>($symbol) }
+                            .map(|sym| *sym)
+                            .map_err(|err| err.to_string())
+                    })
+                    .clone()
+                    .map_err(super::StoreError::LibraryLoad)
+            }
+        };
+    }
+    connect_symbol!(
+        master_connect,
+        mooncake_master_connect_fn,
+        b"mooncake_store_master_connect_v1\0"
+    );
+    connect_symbol!(
+        rpc_only_connect,
+        mooncake_rpc_only_connect_fn,
+        b"mooncake_store_rpc_only_connect_v1\0"
+    );
 }
 
-// Re-export the C types so `crate::store` can name them backend-agnostically.
-pub use sys::{mooncake_replicate_config_t, mooncake_store_t};
+pub(crate) use sys::{master_connect, mooncake_rpc_only_store_t, rpc_only_connect};
+pub use sys::{mooncake_master_client_t, mooncake_replicate_config_t, mooncake_store_t};
 
 /// Environment variable naming the shared library to load.
 const LIBRARY_ENV: &str = "MOONCAKE_STORE_LIBRARY";
@@ -64,13 +94,13 @@ fn library_path() -> OsString {
 }
 
 /// Open the library and resolve every symbol up front (`dynamic_link_require_all`
-/// makes this fail if any `mooncake_store_*` symbol is missing).
+/// makes this fail if a required C symbol is missing).
 fn load(path: &OsStr) -> Result<sys::MooncakeStoreLib, StoreError> {
     unsafe { sys::MooncakeStoreLib::new(path) }.map_err(|e| StoreError::LibraryLoad(e.to_string()))
 }
 
 /// Load `libmooncake_store.so` from an explicit `path`. Optional; otherwise the
-/// library loads lazily on first store creation. Must be called before any store
+/// library loads lazily on first client or store creation. Must be called before any store
 /// exists, and returns [`StoreError::LibraryAlreadyLoaded`] if one is loaded.
 pub fn load_library(path: impl AsRef<Path>) -> Result<(), StoreError> {
     // Recover on poison rather than panic a library call (the section only loads).
@@ -89,7 +119,7 @@ pub fn load_library(path: impl AsRef<Path>) -> Result<(), StoreError> {
 }
 
 /// Load the library from the default path on first use. Called by
-/// `MooncakeStore::new()` before any other C call.
+/// both client constructors before any C call.
 pub fn ensure_loaded() -> Result<(), StoreError> {
     if API.get().is_some() {
         return Ok(());
@@ -109,12 +139,10 @@ pub fn ensure_loaded() -> Result<(), StoreError> {
     Ok(())
 }
 
-/// The loaded loader. `MooncakeStore::new()` calls [`ensure_loaded`] first, so
-/// this never fires in practice.
+/// Both constructors call [`ensure_loaded`] before accessing the library.
 #[inline]
 fn api() -> &'static sys::MooncakeStoreLib {
-    API.get()
-        .expect("Mooncake library not loaded; create a MooncakeStore first")
+    API.get().expect("Mooncake library not loaded")
 }
 
 /// Emits a free-function shim per entry that forwards to the generated loader
@@ -183,6 +211,26 @@ shims! {
         buffers: *mut *mut c_void,
         sizes: *const usize,
         count: usize,
+        results_out: *mut i64,
+    ) -> c_int;
+    fn mooncake_store_batch_put_from_multi_buffers(
+        store: mooncake_store_t,
+        keys: *mut *const c_char,
+        buffers: *mut *mut c_void,
+        sizes: *const usize,
+        counts: *const usize,
+        count: usize,
+        config: *const mooncake_replicate_config_t,
+        results_out: *mut c_int,
+    ) -> c_int;
+    fn mooncake_store_batch_get_into_multi_buffers(
+        store: mooncake_store_t,
+        keys: *mut *const c_char,
+        buffers: *mut *mut c_void,
+        sizes: *const usize,
+        counts: *const usize,
+        count: usize,
+        prefer_alloc_in_same_node: c_int,
         results_out: *mut i64,
     ) -> c_int;
     fn mooncake_store_is_exist(store: mooncake_store_t, key: *const c_char) -> c_int;

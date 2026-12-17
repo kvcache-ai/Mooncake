@@ -4,7 +4,9 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -12,7 +14,9 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -126,6 +130,10 @@ void ConfigurePosixDfs(EnvGuard& env) {
     env.Set("MOONCAKE_DFS_EVICTION_ENABLED", "0");
     env.Set("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
 }
+
+// Small-shard tests use objects that reserve two 4 KiB pages, so a few of
+// them fill a shard and cross the eviction watermarks.
+constexpr uint64_t kTwoPageObject = 8 * 1024;
 
 DistributedStorageConfig MakeAllocatorConfig(const std::string& mount_path,
                                              int shard_count,
@@ -359,26 +367,181 @@ TEST(ShardAllocatorTest, InitReturnsSpecificErrors) {
     EXPECT_EQ(file_error_result.error(), ErrorCode::FILE_WRITE_FAIL);
 }
 
-TEST(ShardAllocatorTest, AllocateReservesAlignmentPadding) {
+TEST(ShardAllocatorTest, AllocateReservesOnlyAlignedSize) {
     EnvGuard env;
     ConfigurePosixDfs(env);
-    TempDir tmp("dfs_alloc_padding");
+    TempDir tmp("dfs_alloc_exact_fit");
 
     ShardAllocator alloc;
     ASSERT_TRUE(alloc.Init(MakeAllocatorConfig(tmp.path(), 1, 8 * 1024, 4096)));
 
-    auto desc = alloc.Allocate("key1", 100);
-    ASSERT_TRUE(desc.has_value());
-    EXPECT_EQ(desc->aligned_size, 4096);
-    EXPECT_EQ(desc->offset % 4096, 0);
+    auto first = alloc.Allocate("key1", 100);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(first->aligned_size, 4096);
+    EXPECT_EQ(first->offset, 0);
+    auto second = alloc.Allocate("key2", 100);
+    ASSERT_TRUE(second.has_value());
+    EXPECT_EQ(second->offset, 4096);
+    EXPECT_EQ(alloc.GetUsedBytes(), 8 * 1024);
 
-    auto exhausted = alloc.Allocate("key2", 100);
+    auto exhausted = alloc.Allocate("key3", 100);
     EXPECT_FALSE(exhausted.has_value());
     EXPECT_EQ(exhausted.error(), ErrorCode::NO_AVAILABLE_HANDLE);
 
-    alloc.Free(desc->offset, desc->aligned_size, desc->shard_idx, "key1");
-    auto after_free = alloc.Allocate("key3", 100);
-    EXPECT_TRUE(after_free.has_value());
+    alloc.Free(first->offset, first->aligned_size, first->shard_idx, "key1");
+    auto after_free = alloc.Allocate("key4", 100);
+    ASSERT_TRUE(after_free.has_value());
+    EXPECT_EQ(after_free->offset, 0);
+
+    // A payload whose aligned size equals the whole shard fits exactly.
+    TempDir whole_tmp("dfs_alloc_whole_shard");
+    ShardAllocator whole;
+    ASSERT_TRUE(
+        whole.Init(MakeAllocatorConfig(whole_tmp.path(), 1, 8 * 1024, 4096)));
+    auto full = whole.Allocate("full", 8 * 1024 - 1);
+    ASSERT_TRUE(full.has_value());
+    EXPECT_EQ(full->offset, 0);
+    EXPECT_EQ(full->aligned_size, 8 * 1024);
+    auto too_large = whole.Allocate("too_large", 8 * 1024 + 1);
+    EXPECT_FALSE(too_large.has_value());
+}
+
+TEST(ShardAllocatorTest, MegabytePayloadsPackWithoutAlignmentHeadroom) {
+    EnvGuard env;
+    ConfigurePosixDfs(env);
+    constexpr uint64_t kMiB = 1024 * 1024;
+    constexpr uint64_t kShardCapacity = 32 * kMiB;
+
+    struct Case {
+        uint64_t size;
+        uint64_t reserved;
+        size_t count;
+    };
+    // Reservations follow the allocator's size classes (eight per power of
+    // two), so only payloads off a class boundary reserve extra bytes.
+    const std::vector<Case> cases{
+        {kMiB, kMiB, 32},
+        {kMiB + 1, kMiB + kMiB / 8, 28},
+        {kMiB + kMiB / 2, kMiB + kMiB / 2, 21},
+        {2 * kMiB, 2 * kMiB, 16},
+        {3 * kMiB - 123, 3 * kMiB, 10},
+        {4 * kMiB, 4 * kMiB, 8},
+        {8 * kMiB, 8 * kMiB, 4},
+    };
+
+    for (const auto& c : cases) {
+        SCOPED_TRACE("size=" + std::to_string(c.size));
+        TempDir tmp("dfs_alloc_mib");
+        ShardAllocator alloc;
+        ASSERT_TRUE(alloc.Init(
+            MakeAllocatorConfig(tmp.path(), 1, kShardCapacity, 4096)));
+        FileStorageConfig file_config;
+        file_config.storage_backend_type = StorageBackendType::kDistributed;
+        file_config.storage_filepath = tmp.path();
+        DistributedStorageBackend client(
+            file_config,
+            MakeAllocatorConfig(tmp.path(), 1, kShardCapacity, 4096),
+            std::make_unique<PosixFsAdapter>());
+        ASSERT_TRUE(client.Init());
+
+        std::vector<DistributedFSDescriptor> descs;
+        while (true) {
+            auto desc =
+                alloc.Allocate("k" + std::to_string(descs.size()), c.size);
+            if (!desc) {
+                EXPECT_EQ(desc.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+                break;
+            }
+            EXPECT_EQ(desc->offset % 4096, 0);
+            EXPECT_EQ(desc->offset, descs.size() * c.reserved);
+            descs.push_back(*desc);
+        }
+        ASSERT_EQ(descs.size(), c.count);
+        EXPECT_EQ(alloc.GetUsedBytes(), c.count * c.reserved);
+
+        // Write a distinct pattern into every object, then read all of them
+        // back: overlapping extents would clobber a neighbour's bytes.
+        std::vector<std::string> values;
+        for (size_t i = 0; i < descs.size(); ++i) {
+            values.emplace_back(c.size, static_cast<char>('a' + i % 26));
+            values.back().back() = static_cast<char>('A' + i % 26);
+            auto writes =
+                client.BatchWrite({{"k" + std::to_string(i),
+                                    descs[i],
+                                    {{values[i].data(), values[i].size()}}}});
+            ASSERT_EQ(writes.size(), 1);
+            ASSERT_TRUE(writes[0]) << "write " << i;
+        }
+        for (size_t i = 0; i < descs.size(); ++i) {
+            std::string output(c.size, '\0');
+            auto reads = client.BatchRead({{"k" + std::to_string(i),
+                                            descs[i],
+                                            {{output.data(), output.size()}}}});
+            ASSERT_EQ(reads.size(), 1);
+            ASSERT_TRUE(reads[0]) << "read " << i;
+            EXPECT_TRUE(output == values[i]) << "readback mismatch " << i;
+        }
+    }
+}
+
+TEST(ShardAllocatorTest, MixedMegabytePayloadsStayAlignedAcrossReuse) {
+    EnvGuard env;
+    ConfigurePosixDfs(env);
+    constexpr uint64_t kMiB = 1024 * 1024;
+    const std::vector<uint64_t> sizes{kMiB,         kMiB + 1, kMiB + kMiB / 3,
+                                      2 * kMiB - 7, 3 * kMiB, 5 * kMiB + 4097,
+                                      7 * kMiB / 2};
+
+    for (uint64_t alignment : {uint64_t{4096}, uint64_t{64 * 1024}, kMiB}) {
+        SCOPED_TRACE("alignment=" + std::to_string(alignment));
+        TempDir tmp("dfs_alloc_mixed_mib");
+        ShardAllocator alloc;
+        ASSERT_TRUE(alloc.Init(
+            MakeAllocatorConfig(tmp.path(), 1, 256 * kMiB, alignment)));
+
+        std::map<uint64_t, std::pair<std::string, DistributedFSDescriptor>>
+            live;
+        auto check_live = [&]() {
+            uint64_t previous_end = 0;
+            for (const auto& [offset, entry] : live) {
+                const auto& desc = entry.second;
+                EXPECT_EQ(offset % alignment, 0);
+                EXPECT_GE(offset, previous_end);
+                previous_end = offset + desc.aligned_size;
+                EXPECT_LE(previous_end, 256 * kMiB);
+            }
+        };
+
+        for (int round = 0; round < 4; ++round) {
+            size_t allocated = 0;
+            for (size_t i = 0;; ++i) {
+                const std::string key =
+                    "r" + std::to_string(round) + "_" + std::to_string(i);
+                auto desc = alloc.Allocate(key, sizes[i % sizes.size()]);
+                if (!desc) break;
+                ASSERT_TRUE(
+                    live.emplace(desc->offset, std::make_pair(key, *desc))
+                        .second);
+                ++allocated;
+            }
+            EXPECT_GT(allocated, round == 0 ? 50u : 10u);
+            check_live();
+            // Free every other live object to create aligned holes of mixed
+            // sizes, which the next round refills.
+            bool drop = true;
+            for (auto it = live.begin(); it != live.end();) {
+                if (drop) {
+                    const auto& [key, desc] = it->second;
+                    alloc.Free(key, desc);
+                    it = live.erase(it);
+                } else {
+                    ++it;
+                }
+                drop = !drop;
+            }
+        }
+        check_live();
+    }
 }
 
 TEST(ShardAllocatorTest, ExhaustionAndEviction) {
@@ -394,14 +557,14 @@ TEST(ShardAllocatorTest, ExhaustionAndEviction) {
 
     std::vector<DistributedFSDescriptor> descs;
     for (int i = 0; i < 4; ++i) {
-        auto desc = alloc.Allocate("k" + std::to_string(i), 100);
+        auto desc = alloc.Allocate("k" + std::to_string(i), kTwoPageObject);
         ASSERT_TRUE(desc.has_value()) << "allocation " << i;
         alloc.UpdateAccess("k" + std::to_string(i), desc->shard_idx,
                            desc->offset);
         descs.push_back(*desc);
     }
 
-    auto exhausted = alloc.Allocate("k_exhausted", 100);
+    auto exhausted = alloc.Allocate("k_exhausted", kTwoPageObject);
     EXPECT_FALSE(exhausted.has_value());
     EXPECT_EQ(exhausted.error(), ErrorCode::NO_AVAILABLE_HANDLE);
 
@@ -412,12 +575,12 @@ TEST(ShardAllocatorTest, ExhaustionAndEviction) {
 
     // Prepare only reserves candidates; their extents are not reusable until
     // the master accepts and commits the transaction.
-    auto before_commit = alloc.Allocate("k_before_commit", 100);
+    auto before_commit = alloc.Allocate("k_before_commit", kTwoPageObject);
     EXPECT_FALSE(before_commit.has_value());
 
     alloc.CommitPreparedEviction(std::move(pending));
 
-    auto after_evict = alloc.Allocate("k_after_evict", 100);
+    auto after_evict = alloc.Allocate("k_after_evict", kTwoPageObject);
     EXPECT_TRUE(after_evict.has_value());
 }
 
@@ -434,7 +597,7 @@ TEST(ShardAllocatorTest, RestorePreparedEvictionPreservesCandidateOrder) {
 
     for (int i = 0; i < 4; ++i) {
         const std::string key = "k" + std::to_string(i);
-        auto desc = alloc.Allocate(key, 100);
+        auto desc = alloc.Allocate(key, kTwoPageObject);
         ASSERT_TRUE(desc.has_value()) << "allocation " << i;
         alloc.UpdateAccess(key, desc->shard_idx, desc->offset);
     }
@@ -466,7 +629,7 @@ TEST(ShardAllocatorTest, PartialResolutionContinuesToLowWatermark) {
     std::vector<DistributedFSDescriptor> descs;
     for (int i = 0; i < 4; ++i) {
         const std::string key = "k" + std::to_string(i);
-        auto desc = alloc.Allocate(key, 100);
+        auto desc = alloc.Allocate(key, kTwoPageObject);
         ASSERT_TRUE(desc.has_value()) << "allocation " << i;
         alloc.UpdateAccess(key, desc->shard_idx, desc->offset);
         descs.push_back(*desc);
@@ -506,7 +669,7 @@ TEST(ShardAllocatorTest, EvictionCountsPendingFreeTowardWatermarks) {
 
     for (int i = 0; i < 4; ++i) {
         const std::string key = "k" + std::to_string(i);
-        auto desc = alloc.Allocate(key, 100);
+        auto desc = alloc.Allocate(key, kTwoPageObject);
         ASSERT_TRUE(desc.has_value()) << "allocation " << i;
         alloc.UpdateAccess(key, desc->shard_idx, desc->offset);
     }
@@ -519,7 +682,7 @@ TEST(ShardAllocatorTest, EvictionCountsPendingFreeTowardWatermarks) {
     auto repeated = PrepareAndCommitPreparedEviction(alloc);
     EXPECT_TRUE(repeated.empty());
 
-    auto before_release = alloc.Allocate("k_before_release", 100);
+    auto before_release = alloc.Allocate("k_before_release", kTwoPageObject);
     EXPECT_FALSE(before_release.has_value());
     EXPECT_EQ(before_release.error(), ErrorCode::NO_AVAILABLE_HANDLE);
 }
@@ -532,13 +695,13 @@ TEST(ShardAllocatorTest, FreeRemovesLruEntryBeforeOffsetReuse) {
     ShardAllocator alloc;
     ASSERT_TRUE(alloc.Init(MakeAllocatorConfig(tmp.path(), 1, 8 * 1024, 4096)));
 
-    auto desc_a = alloc.Allocate("A", 100);
+    auto desc_a = alloc.Allocate("A", kTwoPageObject);
     ASSERT_TRUE(desc_a.has_value());
     alloc.UpdateAccess("A", desc_a->shard_idx, desc_a->offset);
 
     alloc.Free(desc_a->offset, desc_a->aligned_size, desc_a->shard_idx, "A");
 
-    auto desc_b = alloc.Allocate("B", 100);
+    auto desc_b = alloc.Allocate("B", kTwoPageObject);
     ASSERT_TRUE(desc_b.has_value());
     ASSERT_EQ(desc_b->offset, desc_a->offset);
     alloc.UpdateAccess("B", desc_b->shard_idx, desc_b->offset);
@@ -546,6 +709,49 @@ TEST(ShardAllocatorTest, FreeRemovesLruEntryBeforeOffsetReuse) {
     auto evicted = PrepareAndCommitPreparedEviction(alloc);
     ASSERT_EQ(evicted.size(), 1);
     EXPECT_EQ(evicted.front().key, "B");
+}
+
+TEST(ShardAllocatorTest, LruIndexOutlivesCallerKeys) {
+    EnvGuard env;
+    ConfigurePosixDfs(env);
+    env.Set("MOONCAKE_DFS_EVICTION_HIGH_WATERMARK", "0.9");
+    env.Set("MOONCAKE_DFS_EVICTION_LOW_WATERMARK", "0.7");
+    TempDir tmp("dfs_lru_long_keys");
+
+    ShardAllocator alloc;
+    ASSERT_TRUE(
+        alloc.Init(MakeAllocatorConfig(tmp.path(), 1, 32 * 1024, 4096)));
+
+    // Keys longer than the small-string buffer live on the heap, so a view
+    // into a destroyed caller string would be caught by ASan.
+    auto long_key = [](int i) {
+        return std::string(64, 'k') + std::to_string(i);
+    };
+    std::vector<DistributedFSDescriptor> descs;
+    for (int i = 0; i < 4; ++i) {
+        auto desc = alloc.Allocate(long_key(i), 8192);
+        ASSERT_TRUE(desc.has_value()) << "allocation " << i;
+        alloc.UpdateAccess(long_key(i), desc->shard_idx, desc->offset);
+        descs.push_back(*desc);
+    }
+
+    // Restore explicitly, by PendingEviction destruction, and by rejecting
+    // every candidate; each path re-inserts the keys into the index.
+    auto initial = alloc.PrepareEviction();
+    ASSERT_EQ(initial.Candidates().size(), 2u);
+    alloc.RestorePreparedEviction(std::move(initial));
+    {
+        auto dropped = alloc.PrepareEviction();
+    }
+    alloc.ResolvePreparedEviction(alloc.PrepareEviction(), {false, false});
+
+    alloc.Free(descs[0].offset, descs[0].aligned_size, descs[0].shard_idx,
+               long_key(0));
+
+    auto pending = alloc.PrepareEviction();
+    ASSERT_FALSE(pending.Empty());
+    EXPECT_EQ(pending.Candidates().front().key, long_key(1));
+    alloc.CommitPreparedEviction(std::move(pending));
 }
 
 TEST(ShardAllocatorTest, StaleFreeDoesNotReleaseReusedOffset) {
@@ -556,13 +762,13 @@ TEST(ShardAllocatorTest, StaleFreeDoesNotReleaseReusedOffset) {
     ShardAllocator alloc;
     ASSERT_TRUE(alloc.Init(MakeAllocatorConfig(tmp.path(), 1, 8 * 1024, 4096)));
 
-    auto desc_a = alloc.Allocate("A", 100);
+    auto desc_a = alloc.Allocate("A", kTwoPageObject);
     ASSERT_TRUE(desc_a.has_value());
     alloc.UpdateAccess("A", desc_a->shard_idx, desc_a->offset);
 
     alloc.Free(desc_a->offset, desc_a->aligned_size, desc_a->shard_idx, "A");
 
-    auto desc_b = alloc.Allocate("B", 100);
+    auto desc_b = alloc.Allocate("B", kTwoPageObject);
     ASSERT_TRUE(desc_b.has_value());
     ASSERT_EQ(desc_b->offset, desc_a->offset);
     alloc.UpdateAccess("B", desc_b->shard_idx, desc_b->offset);
@@ -613,9 +819,9 @@ TEST(ShardAllocatorTest, ExpansionValidatesCountAndUsesEmptyShards) {
     TempDir tmp("dfs_expand_capacity");
     ShardAllocator alloc;
     ASSERT_TRUE(alloc.Init(MakeAllocatorConfig(tmp.path(), 1, 8192, 4096)));
-    auto old = alloc.Allocate("old", 100);
+    auto old = alloc.Allocate("old", kTwoPageObject);
     ASSERT_TRUE(old);
-    ASSERT_FALSE(alloc.Allocate("full", 100));
+    ASSERT_FALSE(alloc.Allocate("full", kTwoPageObject));
 
     for (int count : {-1, 0}) {
         auto result = alloc.ExpandShards(count);
@@ -644,7 +850,7 @@ TEST(ShardAllocatorTest, ExpansionValidatesCountAndUsesEmptyShards) {
         if (std::hash<std::string>{}(key) % 2 == 0) break;
     }
     ASSERT_EQ(std::hash<std::string>{}(key) % 2, 0);
-    auto added = alloc.Allocate(key, 100);
+    auto added = alloc.Allocate(key, kTwoPageObject);
     ASSERT_TRUE(added);
     EXPECT_EQ(added->shard_idx, 1);
     alloc.Free(old->offset, old->aligned_size, old->shard_idx, "old");
@@ -821,10 +1027,10 @@ TEST(ShardAllocatorTest, FailedExpansionDoesNotPublishPartialCapacity) {
     ASSERT_FALSE(result);
     EXPECT_EQ(alloc.GetShardCount(), 1);
     EXPECT_FALSE(std::filesystem::exists(tmp.file("dfs_shard_01.data")));
-    auto old = alloc.Allocate("still_usable", 100);
+    auto old = alloc.Allocate("still_usable", kTwoPageObject);
     ASSERT_TRUE(old);
     EXPECT_EQ(old->shard_idx, 0);
-    EXPECT_FALSE(alloc.Allocate("not_published", 100));
+    EXPECT_FALSE(alloc.Allocate("not_published", kTwoPageObject));
     ASSERT_TRUE(std::filesystem::remove(blocked));
     ASSERT_TRUE(alloc.ExpandShards(3));
     EXPECT_EQ(alloc.GetShardCount(), 3);
@@ -836,14 +1042,14 @@ TEST(ShardAllocatorTest, PreparedEvictionRemainsValidAcrossExpansion) {
     TempDir tmp("dfs_expand_eviction");
     ShardAllocator alloc;
     ASSERT_TRUE(alloc.Init(MakeAllocatorConfig(tmp.path(), 1, 8192, 4096)));
-    auto old = alloc.Allocate("old", 100);
+    auto old = alloc.Allocate("old", kTwoPageObject);
     ASSERT_TRUE(old);
     alloc.UpdateAccess("old", old->shard_idx, old->offset);
     auto pending = alloc.PrepareEviction();
     ASSERT_EQ(pending.Candidates().size(), 1);
     ASSERT_TRUE(alloc.ExpandShards(2));
     alloc.CommitPreparedEviction(std::move(pending));
-    auto after = alloc.Allocate("after", 100);
+    auto after = alloc.Allocate("after", kTwoPageObject);
     ASSERT_TRUE(after);
     alloc.Free(after->offset, after->aligned_size, after->shard_idx, "after");
     EXPECT_TRUE(alloc.PrepareEviction().Empty());
@@ -918,11 +1124,18 @@ TEST(ReplicaDfsTest, HelpersAndDescriptor) {
     replica.mark_processing();
     EXPECT_TRUE(replica.is_processing());
 
-    EXPECT_EQ(replica.get_refcnt(), 0);
-    replica.inc_refcnt();
-    EXPECT_TRUE(replica.is_busy());
-    replica.dec_refcnt();
-    EXPECT_FALSE(replica.is_busy());
+    EXPECT_EQ(replica.get_refcnt(), 0u);
+    {
+        auto pin = replica.Pin();
+        EXPECT_TRUE(pin.Active());
+        EXPECT_EQ(pin.replica_id(), replica.id());
+        EXPECT_EQ(replica.get_refcnt(), 1u);
+        EXPECT_TRUE(replica.is_busy());
+        pin.Reset();
+        EXPECT_FALSE(pin.Active());
+        EXPECT_EQ(replica.get_refcnt(), 0u);
+        EXPECT_FALSE(replica.is_busy());
+    }
 
     ReplicateConfig config;
     config.replica_num = 1;
@@ -1013,6 +1226,18 @@ class ControlledPosixFsAdapter : public PosixFsAdapter {
     void SetSupportsFdReopen(bool v) { supports_reopen_ = v; }
     bool SupportsFdReopen() const override { return supports_reopen_; }
 
+    void SetSupportsConcurrentReadAt(bool v) { concurrent_reads_ = v; }
+    bool SupportsConcurrentReadAt() const override { return concurrent_reads_; }
+
+    // Models an adapter that keeps the "posix" name but constrains read
+    // buffers (e.g. an O_DIRECT mode).
+    void SetSupportsArbitraryHostReadBuffers(bool v) {
+        arbitrary_host_read_buffers_ = v;
+    }
+    bool SupportsArbitraryHostReadBuffers() const override {
+        return arbitrary_host_read_buffers_;
+    }
+
     std::vector<tl::expected<size_t, ErrorCode>> BatchWriteAt(
         std::span<const FdIoRequest> requests) override {
         ADD_FAILURE() << "POSIX shard writes must retain per-request I/O";
@@ -1078,6 +1303,77 @@ class ControlledPosixFsAdapter : public PosixFsAdapter {
     int64_t short_read_offset_ = -1;
     std::atomic<int64_t> fail_write_offset_once_{-1};
     bool supports_reopen_ = true;
+    bool concurrent_reads_ = true;
+    bool arbitrary_host_read_buffers_ = true;
+};
+
+class BlockingReadFsAdapter : public ControlledPosixFsAdapter {
+   public:
+    explicit BlockingReadFsAdapter(bool block_all = true)
+        : block_all_(block_all) {}
+
+    bool WaitForReads(size_t count, std::chrono::milliseconds timeout =
+                                        std::chrono::seconds(5)) {
+        std::unique_lock lock(mutex_);
+        return cv_.wait_for(lock, timeout,
+                            [&] { return reads_started_ >= count; });
+    }
+
+    bool WaitForReadFailure() {
+        std::unique_lock lock(mutex_);
+        return cv_.wait_for(lock, std::chrono::seconds(5),
+                            [&] { return read_failed_; });
+    }
+
+    void ReleaseReads() {
+        std::lock_guard lock(mutex_);
+        released_ = true;
+        cv_.notify_all();
+    }
+
+    bool ClosedWhileReading() const { return closed_while_reading_.load(); }
+    int CloseCallCount() const { return close_calls_.load(); }
+
+    tl::expected<size_t, ErrorCode> ReadAt(int fd, iovec* iov, int iovcnt,
+                                           int64_t offset) override {
+        {
+            std::unique_lock lock(mutex_);
+            ++reads_started_;
+            ++active_reads_;
+            cv_.notify_all();
+            if (block_all_ || offset == 0) {
+                cv_.wait(lock, [&] { return released_; });
+            }
+        }
+        auto result = ControlledPosixFsAdapter::ReadAt(fd, iov, iovcnt, offset);
+        {
+            std::lock_guard lock(mutex_);
+            --active_reads_;
+            read_failed_ |= !result;
+            cv_.notify_all();
+        }
+        return result;
+    }
+
+    tl::expected<void, ErrorCode> CloseFile(int fd) override {
+        {
+            std::lock_guard lock(mutex_);
+            if (active_reads_ != 0) closed_while_reading_ = true;
+        }
+        ++close_calls_;
+        return PosixFsAdapter::CloseFile(fd);
+    }
+
+   private:
+    const bool block_all_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    size_t reads_started_ = 0;
+    size_t active_reads_ = 0;
+    bool released_ = false;
+    bool read_failed_ = false;
+    std::atomic<bool> closed_while_reading_{false};
+    std::atomic<int> close_calls_{0};
 };
 
 // Builds a backend backed by a ControlledPosixFsAdapter pointed at an existing
@@ -1086,7 +1382,9 @@ class ControlledPosixFsAdapter : public PosixFsAdapter {
 // adapter pointer so the caller can program fault injection. The caller owns
 // Init() so it can ASSERT.
 std::unique_ptr<DistributedStorageBackend> MakeControlledBackend(
-    const std::string& dir, ControlledPosixFsAdapter** out_adapter) {
+    const std::string& dir, ControlledPosixFsAdapter** out_adapter,
+    std::unique_ptr<ControlledPosixFsAdapter> adapter =
+        std::make_unique<ControlledPosixFsAdapter>()) {
     FileStorageConfig file_config;
     file_config.storage_backend_type = StorageBackendType::kDistributed;
     file_config.storage_filepath = dir;
@@ -1098,10 +1396,398 @@ std::unique_ptr<DistributedStorageBackend> MakeControlledBackend(
     distributed_config.shard_capacity = 64 * 1024 * 1024;
     distributed_config.alignment = 4096;
 
-    auto adapter = std::make_unique<ControlledPosixFsAdapter>();
-    *out_adapter = adapter.get();
+    if (out_adapter) *out_adapter = adapter.get();
     return std::make_unique<DistributedStorageBackend>(
         file_config, distributed_config, std::move(adapter));
+}
+
+// Opt into native batches while retaining real positional file I/O. The
+// first read snapshots its bytes before it blocks, allowing mutation tests
+// to distinguish the old source from a later allocation.
+class SharedReadFsAdapter : public ControlledPosixFsAdapter {
+   public:
+    ~SharedReadFsAdapter() override { Release(); }
+    bool SupportsBatchIo() const override { return true; }
+    bool SupportsFdReopen() const override { return false; }
+    bool fail_first = false;
+
+    bool WaitUntilBlocked() {
+        return blocked_.wait_for(std::chrono::seconds(5)) ==
+               std::future_status::ready;
+    }
+    bool WaitForReadCount(size_t count) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (read_calls.load() >= count) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
+    void Release() {
+        if (!released_once_.exchange(true)) release_signal_.set_value();
+    }
+    std::vector<size_t> BatchSizes() {
+        std::lock_guard lock(records_mutex_);
+        return batch_sizes_;
+    }
+    void* FirstReadBuffer() {
+        std::lock_guard lock(records_mutex_);
+        return read_buffers_.empty() ? nullptr : read_buffers_.front();
+    }
+    std::vector<tl::expected<size_t, ErrorCode>> BatchReadAt(
+        std::span<const FdIoRequest> requests) override {
+        {
+            std::lock_guard lock(records_mutex_);
+            batch_sizes_.push_back(requests.size());
+        }
+        return FileSystemAdapter::BatchReadAt(requests);
+    }
+    std::vector<tl::expected<size_t, ErrorCode>> BatchWriteAt(
+        std::span<const FdIoRequest> requests) override {
+        return FileSystemAdapter::BatchWriteAt(requests);
+    }
+    tl::expected<size_t, ErrorCode> ReadAt(int fd, iovec* iov, int count,
+                                           int64_t offset) override {
+        const size_t call = ++read_calls;
+        {
+            std::lock_guard lock(records_mutex_);
+            read_buffers_.push_back(count ? iov[0].iov_base : nullptr);
+        }
+        auto result = call == 1 && fail_first
+                          ? tl::expected<size_t, ErrorCode>(
+                                tl::make_unexpected(ErrorCode::FILE_READ_FAIL))
+                          : PosixFsAdapter::ReadAt(fd, iov, count, offset);
+        if (call == 1) {
+            blocked_signal_.set_value();
+            released_.wait();
+        }
+        return result;
+    }
+    std::atomic<size_t> read_calls{0};
+
+   private:
+    std::mutex records_mutex_;
+    std::vector<size_t> batch_sizes_;
+    std::vector<void*> read_buffers_;
+    std::atomic<bool> released_once_{false};
+    std::promise<void> blocked_signal_;
+    std::future<void> blocked_{blocked_signal_.get_future()};
+    std::promise<void> release_signal_;
+    std::shared_future<void> released_{release_signal_.get_future().share()};
+};
+
+struct ReleaseSharedRead {
+    SharedReadFsAdapter* adapter;
+    ~ReleaseSharedRead() { adapter->Release(); }
+};
+
+class DfsSharedReadTest : public DfsBackendTest {
+   protected:
+    void SetUp() override {
+        DfsBackendTest::SetUp();
+        auto adapter = std::make_unique<SharedReadFsAdapter>();
+        controlled_ = adapter.get();
+        ControlledPosixFsAdapter* unused = nullptr;
+        backend_ =
+            MakeControlledBackend(tmp_->path(), &unused, std::move(adapter));
+        ASSERT_TRUE(backend_->Init());
+        const std::array<std::string, 3> values{
+            "abcdefghijklmnop", "ABCDEFGHIJKLMNOP", "0123456789abcdef"};
+        for (size_t i = 0; i < values.size(); ++i) {
+            auto write = backend_->BatchWrite(
+                {{std::string(1, 'a' + i),
+                  Describe(i * 4096),
+                  {{const_cast<char*>(values[i].data()), values[i].size()}}}});
+            ASSERT_TRUE(write[0]);
+        }
+    }
+    DistributedFSDescriptor Describe(uint64_t offset = 0) const {
+        return {.file_path = ShardPath(0),
+                .offset = offset,
+                .object_size = 16,
+                .aligned_size = 4096,
+                .shard_idx = 0};
+    }
+    DfsReadRequest Request(std::string key, uint64_t offset,
+                           std::vector<Slice> slices,
+                           ReplicaID replica_id = 41) const {
+        return {.key = std::move(key),
+                .descriptor = Describe(offset),
+                .slices = std::move(slices),
+                .source_replica_id = replica_id};
+    }
+    SharedReadFsAdapter* controlled_ = nullptr;
+};
+
+TEST_F(DfsSharedReadTest, UncontendedReadKeepsCallerDestination) {
+    controlled_->Release();
+    std::array<char, 16> output{};
+    ASSERT_TRUE(
+        backend_->BatchRead({Request("a", 0, {{output.data(), 16}})})[0]);
+    EXPECT_EQ(controlled_->FirstReadBuffer(), output.data());
+    EXPECT_EQ(controlled_->read_calls, 1U);
+}
+
+TEST_F(DfsSharedReadTest, OverlappingScatterDoesNotPublishOverwrittenBytes) {
+    std::array<char, 8> aliased{};
+    std::array<char, 16> follower{};
+    std::vector<std::future<std::vector<tl::expected<void, ErrorCode>>>> reads;
+    ReleaseSharedRead release{controlled_};
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead(
+            {Request("a", 0, {{aliased.data(), 8}, {aliased.data(), 8}})});
+    }));
+    ASSERT_TRUE(controlled_->WaitUntilBlocked());
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead({Request("a", 0, {{follower.data(), 16}})});
+    }));
+    const auto ready = reads.back().wait_for(std::chrono::seconds(5));
+    controlled_->Release();
+    ASSERT_EQ(ready, std::future_status::ready);
+    for (auto& read : reads) ASSERT_TRUE(read.get()[0]);
+    EXPECT_EQ(std::string(aliased.data(), 8), "ijklmnop");
+    EXPECT_EQ(std::string(follower.data(), 16), "abcdefghijklmnop");
+    EXPECT_EQ(controlled_->read_calls, 2U);
+}
+
+TEST_F(DfsSharedReadTest, CrossRequestAliasesKeepOriginalBatchWrites) {
+    std::array<char, 16> shared{}, follower{};
+    std::vector<std::future<std::vector<tl::expected<void, ErrorCode>>>> reads;
+    ReleaseSharedRead release{controlled_};
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead(
+            {Request("a", 0, {{shared.data(), 16}}, 41),
+             Request("b", 4096, {{shared.data(), 16}}, 42)});
+    }));
+    ASSERT_TRUE(controlled_->WaitUntilBlocked());
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead({Request("a", 0, {{follower.data(), 16}})});
+    }));
+    const auto ready = reads.back().wait_for(std::chrono::seconds(5));
+    controlled_->Release();
+    ASSERT_EQ(ready, std::future_status::ready);
+    for (auto& read : reads)
+        for (const auto& result : read.get()) EXPECT_TRUE(result);
+    EXPECT_EQ(std::string(shared.data(), 16), "ABCDEFGHIJKLMNOP");
+    EXPECT_EQ(std::string(follower.data(), 16), "abcdefghijklmnop");
+    EXPECT_EQ(controlled_->read_calls, 3U);
+}
+
+TEST_F(DfsSharedReadTest, EightConsumersShareOneReadAcrossScatterLayouts) {
+    std::array<std::array<char, 16>, 8> output{};
+    std::barrier start(9);
+    std::vector<std::future<std::vector<tl::expected<void, ErrorCode>>>> reads;
+    ReleaseSharedRead release{controlled_};
+    for (size_t i = 0; i < output.size(); ++i) {
+        reads.push_back(std::async(std::launch::async, [&, i] {
+            const size_t split = i + 1;
+            auto request = Request("a", 0,
+                                   {{output[i].data(), split},
+                                    {output[i].data() + split, 16 - split}});
+            request.range_read = (i % 2) != 0;
+            start.arrive_and_wait();
+            return backend_->BatchRead({request});
+        }));
+    }
+    start.arrive_and_wait();
+    ASSERT_TRUE(controlled_->WaitUntilBlocked());
+    for (auto& read : reads)
+        EXPECT_EQ(read.wait_for(std::chrono::milliseconds(20)),
+                  std::future_status::timeout);
+    controlled_->Release();
+    for (auto& read : reads) ASSERT_TRUE(read.get()[0]);
+    EXPECT_EQ(controlled_->read_calls, 1U);
+    for (const auto& value : output)
+        EXPECT_EQ(std::string(value.data(), value.size()), "abcdefghijklmnop");
+
+    std::array<char, 16> later{};
+    ASSERT_TRUE(
+        backend_->BatchRead({Request("a", 0, {{later.data(), 16}})})[0]);
+    EXPECT_EQ(controlled_->read_calls, 2U);  // no completed-result cache
+}
+
+TEST_F(DfsSharedReadTest, PartialBatchOverlapSubmitsLeadersBeforeWaiting) {
+    std::array<char, 16> a{}, first_b{}, second_b{}, c{};
+    std::vector<std::future<std::vector<tl::expected<void, ErrorCode>>>> reads;
+    ReleaseSharedRead release{controlled_};
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead(
+            {Request("a", 0, {{a.data(), 16}}, 41),
+             Request("b", 4096, {{first_b.data(), 16}}, 42)});
+    }));
+    ASSERT_TRUE(controlled_->WaitUntilBlocked());
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead(
+            {Request("b", 4096, {{second_b.data(), 16}}, 42),
+             Request("c", 8192, {{c.data(), 16}}, 43)});
+    }));
+    EXPECT_TRUE(controlled_->WaitForReadCount(2));  // C can run while A blocks
+    controlled_->Release();
+    for (auto& read : reads)
+        for (const auto& result : read.get()) EXPECT_TRUE(result);
+    EXPECT_EQ(controlled_->read_calls, 3U);
+    auto batches = controlled_->BatchSizes();
+    std::sort(batches.begin(), batches.end());
+    EXPECT_EQ(batches, (std::vector<size_t>{1, 2}));
+    EXPECT_EQ(a,
+              (std::array<char, 16>{'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i',
+                                    'j', 'k', 'l', 'm', 'n', 'o', 'p'}));
+    EXPECT_EQ(first_b, second_b);
+    EXPECT_EQ(std::string(c.data(), c.size()), "0123456789abcdef");
+}
+
+TEST_F(DfsSharedReadTest, InvalidConsumerDoesNotWaitForOrReuseAValidRead) {
+    std::array<char, 16> good{};
+    std::array<char, 15> small{};
+    std::vector<std::future<std::vector<tl::expected<void, ErrorCode>>>> reads;
+    ReleaseSharedRead release{controlled_};
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead({Request("a", 0, {{good.data(), 16}})});
+    }));
+    ASSERT_TRUE(controlled_->WaitUntilBlocked());
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead({Request("a", 0, {{small.data(), 15}})});
+    }));
+    const auto ready = reads.back().wait_for(std::chrono::seconds(5));
+    controlled_->Release();
+    ASSERT_EQ(ready, std::future_status::ready);
+    auto invalid = reads.back().get();
+    ASSERT_FALSE(invalid[0]);
+    EXPECT_EQ(invalid[0].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_TRUE(reads.front().get()[0]);
+    EXPECT_EQ(controlled_->read_calls, 1U);
+}
+
+TEST_F(DfsSharedReadTest, SourceIdAndWindowSeparateConcurrentReads) {
+    std::array<char, 16> first{}, other{};
+    std::vector<std::future<std::vector<tl::expected<void, ErrorCode>>>> reads;
+    ReleaseSharedRead release{controlled_};
+    reads.push_back(std::async(std::launch::async, [&] {
+        auto request = Request("a", 0, {{first.data(), 4}});
+        request.range_read = true;
+        return backend_->BatchRead({request});
+    }));
+    ASSERT_TRUE(controlled_->WaitUntilBlocked());
+    auto check_separate = [&](const DfsReadRequest& request) {
+        auto read = std::async(std::launch::async,
+                               [&] { return backend_->BatchRead({request}); });
+        const auto ready = read.wait_for(std::chrono::seconds(5));
+        if (ready != std::future_status::ready) controlled_->Release();
+        EXPECT_EQ(ready, std::future_status::ready);
+        EXPECT_TRUE(read.get()[0]);
+    };
+    auto different_window = Request("a", 0, {{other.data(), 4}});
+    different_window.range_read = true;
+    different_window.value_offset = 4;
+    check_separate(different_window);
+    EXPECT_EQ(std::string(other.data(), 4), "efgh");
+    auto different_id = Request("a", 0, {{other.data(), 4}}, 42);
+    different_id.range_read = true;
+    check_separate(different_id);
+    auto different_source = Request("a", 4096, {{other.data(), 4}}, 41);
+    different_source.range_read = true;
+    check_separate(different_source);
+    EXPECT_EQ(std::string(other.data(), 4), "ABCD");
+    auto different_key = Request("other-namespace/a", 0, {{other.data(), 4}});
+    different_key.range_read = true;
+    check_separate(different_key);
+    controlled_->Release();
+    EXPECT_TRUE(reads.front().get()[0]);
+    EXPECT_EQ(controlled_->read_calls, 5U);
+}
+
+TEST_F(DfsSharedReadTest, MutationDetachesTheOldInFlightSource) {
+    std::array<char, 16> before{}, after{};
+    std::vector<std::future<std::vector<tl::expected<void, ErrorCode>>>> reads;
+    ReleaseSharedRead release{controlled_};
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead({Request("a", 0, {{before.data(), 16}})});
+    }));
+    ASSERT_TRUE(controlled_->WaitUntilBlocked());
+    std::string replacement = "replacement-data";
+    ASSERT_EQ(replacement.size(), 16U);
+    ASSERT_TRUE(backend_->BatchWrite(
+        {{"a", Describe(), {{replacement.data(), replacement.size()}}}})[0]);
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead({Request("a", 0, {{after.data(), 16}})});
+    }));
+    const auto ready = reads.back().wait_for(std::chrono::seconds(5));
+    controlled_->Release();
+    ASSERT_EQ(ready, std::future_status::ready);
+    for (auto& read : reads) ASSERT_TRUE(read.get()[0]);
+    EXPECT_EQ(std::string(before.data(), 16), "abcdefghijklmnop");
+    EXPECT_EQ(std::string(after.data(), 16), replacement);
+    EXPECT_EQ(controlled_->read_calls, 2U);
+}
+
+TEST_F(DfsSharedReadTest, FailedSourceIsSharedAndNextReadRetries) {
+    controlled_->fail_first = true;
+    std::array<char, 16> first{}, second{};
+    std::vector<std::future<std::vector<tl::expected<void, ErrorCode>>>> reads;
+    ReleaseSharedRead release{controlled_};
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead({Request("a", 0, {{first.data(), 16}})});
+    }));
+    ASSERT_TRUE(controlled_->WaitUntilBlocked());
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead({Request("a", 0, {{second.data(), 16}})});
+    }));
+    EXPECT_EQ(reads.back().wait_for(std::chrono::milliseconds(50)),
+              std::future_status::timeout);
+    controlled_->Release();
+    for (auto& read : reads) {
+        const auto result = read.get();
+        ASSERT_FALSE(result[0]);
+        EXPECT_EQ(result[0].error(), ErrorCode::FILE_READ_FAIL);
+    }
+    EXPECT_EQ(controlled_->read_calls, 1U);
+    ASSERT_TRUE(
+        backend_->BatchRead({Request("a", 0, {{first.data(), 16}})})[0]);
+    EXPECT_EQ(controlled_->read_calls, 2U);
+}
+
+TEST_F(DfsSharedReadTest, UnknownIdentityAndAliasedScatterKeepDirectReads) {
+    std::array<char, 16> first{}, second{};
+    std::vector<std::future<std::vector<tl::expected<void, ErrorCode>>>> reads;
+    ReleaseSharedRead release{controlled_};
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead({Request("a", 0, {{first.data(), 16}}, 0)});
+    }));
+    ASSERT_TRUE(controlled_->WaitUntilBlocked());
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead({Request("a", 0, {{second.data(), 16}}, 0)});
+    }));
+    const auto ready = reads.back().wait_for(std::chrono::seconds(5));
+    controlled_->Release();
+    ASSERT_EQ(ready, std::future_status::ready);
+    for (auto& read : reads) ASSERT_TRUE(read.get()[0]);
+    EXPECT_EQ(controlled_->read_calls, 2U);
+
+    auto aliased = Request("a", 0, {{first.data(), 8}, {first.data(), 8}});
+    ASSERT_TRUE(backend_->BatchRead({aliased})[0]);
+    EXPECT_EQ(std::string(first.data(), 8), "ijklmnop");
+    EXPECT_EQ(controlled_->FirstReadBuffer(), first.data());
+    EXPECT_EQ(controlled_->read_calls, 3U);
+}
+
+TEST_F(DfsSharedReadTest, RangeConsumerStillChecksTruncatedWholeValue) {
+    std::array<char, 16> first{}, second{};
+    std::vector<std::future<std::vector<tl::expected<void, ErrorCode>>>> reads;
+    ReleaseSharedRead release{controlled_};
+    reads.push_back(std::async(std::launch::async, [&] {
+        return backend_->BatchRead({Request("a", 0, {{first.data(), 16}})});
+    }));
+    ASSERT_TRUE(controlled_->WaitUntilBlocked());
+    ASSERT_EQ(::truncate(ShardPath(0).c_str(), 8), 0);
+    auto window = Request("a", 0, {{second.data(), 4}});
+    window.range_read = true;
+    const auto result = backend_->BatchRead({window});
+    ASSERT_FALSE(result[0]);
+    EXPECT_EQ(result[0].error(), ErrorCode::FILE_READ_FAIL);
+    controlled_->Release();
+    EXPECT_TRUE(reads.front().get()[0]);
+    EXPECT_EQ(controlled_->read_calls, 1U);
 }
 
 class BlockingShardFsAdapter : public PosixFsAdapter {
@@ -1150,6 +1836,22 @@ class BlockingShardFsAdapter : public PosixFsAdapter {
     std::promise<void> release_signal_;
     std::shared_future<void> released_{release_signal_.get_future().share()};
 };
+
+TEST_F(DfsBackendTest, PosixAdapterAcceptsArbitraryHostReadBuffers) {
+    EXPECT_TRUE(PosixFsAdapter().SupportsArbitraryHostReadBuffers());
+    EXPECT_TRUE(backend_->SupportsArbitraryHostReadBuffers());
+}
+
+TEST_F(DfsBackendTest, HostReadBufferCapabilityIgnoresAdapterName) {
+    ControlledPosixFsAdapter* controlled = nullptr;
+    auto backend = MakeControlledBackend(tmp_->path(), &controlled);
+    ASSERT_TRUE(backend->Init().has_value());
+    ASSERT_STREQ(controlled->GetName(), "posix");
+    EXPECT_TRUE(backend->SupportsArbitraryHostReadBuffers());
+
+    controlled->SetSupportsArbitraryHostReadBuffers(false);
+    EXPECT_FALSE(backend->SupportsArbitraryHostReadBuffers());
+}
 
 TEST_F(DfsBackendTest, SlowShardInitializationDoesNotBlockOtherShards) {
     for (bool block_file_size : {false, true}) {
@@ -1425,6 +2127,42 @@ TEST_F(DfsBackendTest, LazyOpenRejectsMissingAndMalformedShardFiles) {
     EXPECT_EQ(write[0].error(), ErrorCode::INVALID_PARAMS);
 }
 
+// Once a shard is open, only the exact path validated at open time skips
+// normalization. Aliases and changed descriptors must still be validated
+// against the cached shard without reopening it.
+TEST_F(DfsBackendTest, CachedShardRevalidatesChangedDescriptors) {
+    ControlledPosixFsAdapter* controlled = nullptr;
+    auto backend = MakeControlledBackend(tmp_->path(), &controlled);
+    ASSERT_TRUE(backend->Init().has_value());
+
+    AlignedBuffer buf(4096);
+    ASSERT_NE(buf.data(), nullptr);
+    const auto read = [&](const std::string& path, int shard_idx) {
+        auto results = backend->BatchRead({{"cached",
+                                            {path, 0, 4096, 4096, shard_idx},
+                                            {{buf.data(), buf.size()}}}});
+        return results.at(0);
+    };
+    const std::filesystem::path root(tmp_->path());
+    const auto name = std::filesystem::path(ShardPath(0)).filename();
+
+    ASSERT_TRUE(read(ShardPath(0), 0));
+    ASSERT_TRUE(read(ShardPath(0), 0));
+    EXPECT_TRUE(read((root / "." / name).string(), 0));
+
+    for (const auto& [path, shard_idx] :
+         std::vector<std::pair<std::string, int>>{
+             {ShardPath(1), 0},
+             {ShardPath(0), 1},
+             {(root / ".." / name).string(), 0}}) {
+        SCOPED_TRACE(path + " shard_idx=" + std::to_string(shard_idx));
+        auto result = read(path, shard_idx);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    }
+    EXPECT_EQ(controlled->OpenCallCount(), 1);
+}
+
 TEST_F(DfsBackendTest, ConcurrentLazyOpenPreservesIndependentWrites) {
     PosixFsAdapter adapter;
     ASSERT_TRUE(adapter.Init(tmp_->path()));
@@ -1655,6 +2393,165 @@ TEST_F(DfsBackendTest, BatchReadPreservesPerKeyErrors) {
     EXPECT_EQ(controlled_adapter->OpenCallCount(), 2);
 }
 
+TEST_F(DfsBackendTest, RangeReadRejectsTruncatedObjectWithoutReadingTail) {
+    AlignedBuffer write_buf(4096);
+    ASSERT_NE(write_buf.data(), nullptr);
+    write_buf.Fill('T');
+    const DistributedFSDescriptor desc{ShardPath(0), 0, 4096, 4096, 0};
+    auto write_results = backend_->BatchWrite(
+        {{"key", desc, {{write_buf.data(), write_buf.size()}}}});
+    ASSERT_EQ(write_results.size(), 1);
+    ASSERT_TRUE(write_results[0].has_value());
+
+    AlignedBuffer window(512);
+    ASSERT_NE(window.data(), nullptr);
+    const DfsReadRequest request{
+        "key", desc, {{window.data(), window.size()}}, 0, true};
+    auto intact = backend_->BatchRead({request});
+    ASSERT_EQ(intact.size(), 1);
+    ASSERT_TRUE(intact[0].has_value());
+    EXPECT_EQ(std::memcmp(write_buf.data(), window.data(), window.size()), 0);
+
+    // The requested 512 bytes are still present. The object is not.
+    std::error_code ec;
+    std::filesystem::resize_file(desc.file_path,
+                                 desc.offset + desc.object_size / 2, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    window.Fill('Z');
+    auto truncated = backend_->BatchRead({request});
+    ASSERT_EQ(truncated.size(), 1);
+    ASSERT_FALSE(truncated[0].has_value());
+    EXPECT_EQ(truncated[0].error(), ErrorCode::FILE_READ_FAIL);
+    EXPECT_EQ(window.data()[0], 'Z');
+}
+
+TEST_F(DfsBackendTest, ConcurrentReadsShareOneCachedShard) {
+    for (bool concurrent : {false, true}) {
+        SCOPED_TRACE(concurrent);
+        auto adapter = std::make_unique<BlockingReadFsAdapter>();
+        auto* controlled = adapter.get();
+        controlled->SetSupportsConcurrentReadAt(concurrent);
+        auto backend =
+            MakeControlledBackend(tmp_->path(), nullptr, std::move(adapter));
+        ASSERT_TRUE(backend->Init());
+
+        AlignedBuffer source(4096), first(4096), second(4096);
+        source.Fill('R');
+        const DistributedFSDescriptor desc{ShardPath(0), 0, 4096, 4096, 0};
+        ASSERT_TRUE(backend->BatchWrite(
+            {{"key", desc, {{source.data(), source.size()}}}})[0]);
+
+        auto read = [&](AlignedBuffer& out) {
+            return backend->BatchRead(
+                {{"key", desc, {{out.data(), out.size()}}}});
+        };
+        auto first_read =
+            std::async(std::launch::async, [&] { return read(first); });
+        const bool first_entered = controlled->WaitForReads(1);
+        std::promise<void> second_started;
+        auto second_read = std::async(std::launch::async, [&] {
+            second_started.set_value();
+            return read(second);
+        });
+        second_started.get_future().wait();
+        const bool both_entered = controlled->WaitForReads(
+            2, concurrent ? std::chrono::seconds(5)
+                          : std::chrono::milliseconds(100));
+        controlled->ReleaseReads();
+
+        EXPECT_TRUE(first_entered);
+        EXPECT_EQ(both_entered, concurrent);
+        EXPECT_TRUE(first_read.get()[0]);
+        EXPECT_TRUE(second_read.get()[0]);
+        EXPECT_EQ(controlled->OpenCallCount(), 1);
+        EXPECT_EQ(std::memcmp(source.data(), first.data(), source.size()), 0);
+        EXPECT_EQ(std::memcmp(source.data(), second.data(), source.size()), 0);
+    }
+}
+
+TEST_F(DfsBackendTest, ShardWriteWaitsForActiveRead) {
+    auto adapter = std::make_unique<BlockingReadFsAdapter>();
+    auto* controlled = adapter.get();
+    auto backend =
+        MakeControlledBackend(tmp_->path(), nullptr, std::move(adapter));
+    ASSERT_TRUE(backend->Init());
+
+    AlignedBuffer source(4096), out(4096);
+    source.Fill('W');
+    const DistributedFSDescriptor desc{ShardPath(0), 0, 4096, 4096, 0};
+    const std::vector<DfsWriteRequest> writes{
+        {"key", desc, {{source.data(), source.size()}}}};
+    ASSERT_TRUE(backend->BatchWrite(writes)[0]);
+
+    auto reader = std::async(std::launch::async, [&] {
+        return backend->BatchRead({{"key", desc, {{out.data(), out.size()}}}});
+    });
+    const bool read_entered = controlled->WaitForReads(1);
+    std::promise<void> writer_started;
+    auto writer = std::async(std::launch::async, [&] {
+        writer_started.set_value();
+        return backend->BatchWrite(writes);
+    });
+    writer_started.get_future().wait();
+    const auto write_status = writer.wait_for(std::chrono::milliseconds(50));
+    const int write_calls = controlled->WriteCallCount();
+    controlled->ReleaseReads();
+
+    EXPECT_TRUE(read_entered);
+    EXPECT_EQ(write_status, std::future_status::timeout);
+    EXPECT_EQ(write_calls, 1);
+    EXPECT_TRUE(reader.get()[0]);
+    EXPECT_TRUE(writer.get()[0]);
+    EXPECT_EQ(std::memcmp(source.data(), out.data(), source.size()), 0);
+}
+
+TEST_F(DfsBackendTest, ShardReopenWaitsForOtherReaders) {
+    auto adapter = std::make_unique<BlockingReadFsAdapter>(false);
+    auto* controlled = adapter.get();
+    auto backend =
+        MakeControlledBackend(tmp_->path(), nullptr, std::move(adapter));
+    ASSERT_TRUE(backend->Init());
+
+    AlignedBuffer source(4096), first(4096), second(4096);
+    source.Fill('F');
+    const DistributedFSDescriptor first_desc{ShardPath(0), 0, 4096, 4096, 0};
+    const DistributedFSDescriptor second_desc{ShardPath(0), 4096, 4096, 4096,
+                                              0};
+    const auto writes = backend->BatchWrite(
+        {{"first", first_desc, {{source.data(), source.size()}}},
+         {"second", second_desc, {{source.data(), source.size()}}}});
+    ASSERT_TRUE(writes[0]);
+    ASSERT_TRUE(writes[1]);
+    // The offset-zero reader blocks before calling the real read; the other
+    // reader fails first and must wait for that reader before reopening.
+    controlled->FailReadCall(1);
+    auto first_read = std::async(std::launch::async, [&] {
+        return backend->BatchRead(
+            {{"first", first_desc, {{first.data(), first.size()}}}});
+    });
+    const bool first_entered = controlled->WaitForReads(1);
+    auto second_read = std::async(std::launch::async, [&] {
+        return backend->BatchRead(
+            {{"second", second_desc, {{second.data(), second.size()}}}});
+    });
+    const bool failure_observed = controlled->WaitForReadFailure();
+    const auto repair_status =
+        second_read.wait_for(std::chrono::milliseconds(50));
+    const int closes_before_release = controlled->CloseCallCount();
+    controlled->ReleaseReads();
+
+    EXPECT_TRUE(first_entered);
+    EXPECT_TRUE(failure_observed);
+    EXPECT_EQ(repair_status, std::future_status::timeout);
+    EXPECT_EQ(closes_before_release, 0);
+    EXPECT_TRUE(first_read.get()[0]);
+    EXPECT_TRUE(second_read.get()[0]);
+    EXPECT_FALSE(controlled->ClosedWhileReading());
+    EXPECT_EQ(controlled->OpenCallCount(), 2);
+    EXPECT_EQ(std::memcmp(source.data(), first.data(), source.size()), 0);
+    EXPECT_EQ(std::memcmp(source.data(), second.data(), source.size()), 0);
+}
+
 TEST_F(DfsBackendTest, WriteReopensStaleDescriptorAndSucceeds) {
     ControlledPosixFsAdapter* controlled = nullptr;
     auto backend = MakeControlledBackend(tmp_->path(), &controlled);
@@ -1872,8 +2769,8 @@ TEST_F(DfsBackendTest, ConcurrentWritesWithReopenPreserveData) {
     constexpr int kThreads = 8;
     constexpr int64_t kBlock = 4096;
     // One thread's write fails exactly once and must recover via a single
-    // reopen. Because all shard I/O is serialized by the per-shard mutex, the
-    // close+reopen cannot race the other threads' concurrent writes.
+    // reopen. Shard writes and reopen are exclusive, so close+reopen cannot
+    // race the other threads' writes.
     controlled->FailWriteAtOffsetOnce(3 * kBlock);
 
     std::vector<std::unique_ptr<AlignedBuffer>> buffers(kThreads);
@@ -1887,8 +2784,9 @@ TEST_F(DfsBackendTest, ConcurrentWritesWithReopenPreserveData) {
     std::atomic<int> failures{0};
     for (int i = 0; i < kThreads; ++i) {
         threads.emplace_back([&, i]() {
-            const DistributedFSDescriptor desc{ShardPath(0), i * kBlock, kBlock,
-                                               kBlock, 0};
+            const DistributedFSDescriptor desc{
+                ShardPath(0), static_cast<uint64_t>(i * kBlock), kBlock, kBlock,
+                0};
             auto results = backend->BatchWrite(
                 {{"key_" + std::to_string(i),
                   desc,
@@ -1906,8 +2804,8 @@ TEST_F(DfsBackendTest, ConcurrentWritesWithReopenPreserveData) {
     for (int i = 0; i < kThreads; ++i) {
         AlignedBuffer read_buf(kBlock);
         ASSERT_NE(read_buf.data(), nullptr);
-        const DistributedFSDescriptor desc{ShardPath(0), i * kBlock, kBlock,
-                                           kBlock, 0};
+        const DistributedFSDescriptor desc{
+            ShardPath(0), static_cast<uint64_t>(i * kBlock), kBlock, kBlock, 0};
         auto read_results =
             backend->BatchRead({{"key_" + std::to_string(i),
                                  desc,

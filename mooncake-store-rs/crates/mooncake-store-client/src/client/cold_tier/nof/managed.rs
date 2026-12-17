@@ -58,7 +58,7 @@ impl NofManagedLocator {
             ));
         }
         let mut bytes = Vec::with_capacity(encoded.len() / 2);
-        for pair in encoded.as_bytes().chunks_exact(2) {
+        for pair in encoded.as_bytes().as_chunks::<2>().0 {
             let high = hex_digit(pair[0])?;
             let low = hex_digit(pair[1])?;
             bytes.push((high << 4) | low);
@@ -80,6 +80,7 @@ fn hex_digit(byte: u8) -> Result<u8> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NofManagedRouteIdentity {
+    pub storage_policy: Option<Box<mooncake_store_core::ObjectStoragePolicy>>,
     pub key: ObjectKey,
     pub namespace: Option<NamespaceScope>,
     pub logical_key: Option<String>,
@@ -98,6 +99,7 @@ impl NofManagedRouteIdentity {
         checksum: Option<u64>,
     ) -> ColdObjectManifest {
         ColdObjectManifest {
+            storage_policy: self.storage_policy.clone(),
             key: self.key.clone(),
             namespace: self.namespace.clone(),
             logical_key: self.logical_key.clone(),
