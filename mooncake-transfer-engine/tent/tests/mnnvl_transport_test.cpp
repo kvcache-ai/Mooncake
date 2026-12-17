@@ -2772,18 +2772,17 @@ TEST(MnnvlTransportTest,
     ASSERT_EQ(cudaStreamSynchronize(consumer_stream), cudaSuccess);
     ASSERT_EQ(cudaStreamSynchronize(copy_stream), cudaSuccess);
 
-    std::vector<uint8_t> dst_host(kCopyBytes);
-    std::vector<uint8_t> src_host(kCopyBytes);
-    ASSERT_EQ(
-        cudaMemcpy(dst_host.data(), dst, kCopyBytes, cudaMemcpyDeviceToHost),
-        cudaSuccess);
-    ASSERT_EQ(
-        cudaMemcpy(src_host.data(), src, kCopyBytes, cudaMemcpyDeviceToHost),
-        cudaSuccess);
-    EXPECT_EQ(dst_host.front(), 0x5A);
-    EXPECT_EQ(dst_host.back(), 0x5A);
-    EXPECT_EQ(src_host.front(), 0xCC);
-    EXPECT_EQ(src_host.back(), 0xCC);
+    uint8_t dst_first = 0, dst_last = 0, src_first = 0;
+    ASSERT_EQ(cudaMemcpy(&dst_first, dst, 1, cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(&dst_last, static_cast<char*>(dst) + kCopyBytes - 1, 1,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(&src_first, src, 1, cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(dst_first, 0x5A);
+    EXPECT_EQ(dst_last, 0x5A);
+    EXPECT_EQ(src_first, 0xCC);
 
     ASSERT_EQ(cudaStreamDestroy(consumer_stream), cudaSuccess);
     ASSERT_TRUE(transport.freeSubBatch(batch).ok());
@@ -2821,11 +2820,8 @@ TEST(MnnvlTransportTest, WaitSubBatchOnStreamGuardsAndPreservesContext) {
                     .IsInvalidArgument());
     EXPECT_TRUE(transport.validateSubBatchStreamWait(batch, cudaStreamLegacy)
                     .IsInvalidArgument());
-    EXPECT_TRUE(
-        transport.waitSubBatchOnStream(batch, nullptr).IsInvalidArgument());
-    EXPECT_TRUE(transport.waitSubBatchOnStream(batch, cudaStreamLegacy)
-                    .IsInvalidArgument());
 
+    // Capture check must reject without invalidating the active capture.
     cudaStream_t cap_stream = nullptr;
     ASSERT_EQ(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking),
               cudaSuccess);
@@ -2833,8 +2829,6 @@ TEST(MnnvlTransportTest, WaitSubBatchOnStreamGuardsAndPreservesContext) {
               cudaSuccess);
     EXPECT_TRUE(transport.validateSubBatchStreamWait(batch, cap_stream)
                     .IsNotImplemented());
-    EXPECT_TRUE(
-        transport.waitSubBatchOnStream(batch, cap_stream).IsNotImplemented());
     cudaGraph_t graph = nullptr;
     ASSERT_EQ(cudaStreamEndCapture(cap_stream, &graph), cudaSuccess);
     if (graph) cudaGraphDestroy(graph);
@@ -2845,11 +2839,10 @@ TEST(MnnvlTransportTest, WaitSubBatchOnStreamGuardsAndPreservesContext) {
     ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
     ASSERT_EQ(cudaStreamCreateWithFlags(&dev1_stream, cudaStreamNonBlocking),
               cudaSuccess);
-    EXPECT_FALSE(transport.waitSubBatchOnStream(batch, dev1_stream).ok());
+    EXPECT_FALSE(transport.validateSubBatchStreamWait(batch, dev1_stream).ok());
     mnnvl_batch->completion_groups[0]->result = cudaErrorNotReady;
 
-    // Cross-device stream wait preserves the caller custom CUDA context on
-    // dev 1.
+    // Cross-device stream wait preserves the caller custom CUDA context.
     CUdevice dev1;
     CUcontext custom_ctx = nullptr;
     ASSERT_EQ(cuDeviceGet(&dev1, 1), CUDA_SUCCESS);

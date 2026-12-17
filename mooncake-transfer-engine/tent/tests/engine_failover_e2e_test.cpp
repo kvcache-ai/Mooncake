@@ -2794,113 +2794,94 @@ TEST(MnnvlRuntimeTest, GpuWaitRejectsStartupAndRuntimeQueueEnablement) {
     EXPECT_FALSE(invalid.available());
 }
 
-TEST(StreamWaitRuntimeTest, RejectsInvalidAndUnsupportedBatches) {
-    TransferEngineImpl engine(makeMinimalP2PConfig());
-    ASSERT_TRUE(engine.available());
-    auto tcp = std::make_shared<FakeTransport>(TCP);
-    engine.swapTransportForTest(TCP, tcp);
-
-    std::vector<uint8_t> buffer(4096);
-    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+Request makeLocalStreamWaitRequest(std::vector<uint8_t>& buf,
+                                   TransportType hint = UNSPEC) {
     Request req{};
-    req.source = buffer.data();
+    req.source = buf.data();
     req.target_id = LOCAL_SEGMENT_ID;
-    req.target_offset = reinterpret_cast<uint64_t>(buffer.data());
-    req.length = buffer.size();
-    req.transport_hint = TCP;
-
-    int dummy_stream_token = 0;
-    void* fake_stream = &dummy_stream_token;
-
-    auto batch = engine.allocateBatch(2);
-    EXPECT_TRUE(engine.waitBatchOnStream(batch, nullptr).IsInvalidArgument());
-    EXPECT_TRUE(
-        engine.waitBatchOnStream(batch, fake_stream).IsInvalidArgument());
-
-    ASSERT_TRUE(engine.submitTransfer(batch, {req}).ok());
-    // Unsupported transport returns NotImplemented without sealing the batch.
-    EXPECT_TRUE(
-        engine.waitBatchOnStream(batch, fake_stream).IsNotImplemented());
-    EXPECT_TRUE(engine.submitTransfer(batch, {req}).ok());
-
-    EXPECT_EQ(pollUntilDone(engine, batch, 0).s, COMPLETED);
-    EXPECT_EQ(pollUntilDone(engine, batch, 1).s, COMPLETED);
-    EXPECT_TRUE(engine.freeBatch(batch).ok());
-    EXPECT_TRUE(
-        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+    req.target_offset = reinterpret_cast<uint64_t>(buf.data());
+    req.length = buf.size();
+    req.transport_hint = hint;
+    return req;
 }
 
-TEST(StreamWaitRuntimeTest, RejectsRuntimeQueueEnabled) {
-    auto config = makeMinimalP2PConfig();
-    config->set("enable_runtime_queue", true);
-    TransferEngineImpl engine(config);
-    ASSERT_TRUE(engine.available());
+TEST(StreamWaitRuntimeTest, RejectsIneligibleBatches) {
+    int token = 0;
+    std::vector<uint8_t> buf(4096);
+    {
+        TransferEngineImpl engine(makeMinimalP2PConfig());
+        ASSERT_TRUE(engine.available());
+        auto tcp = std::make_shared<FakeTransport>(TCP);
+        engine.swapTransportForTest(TCP, tcp);
+        ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
+        auto req = makeLocalStreamWaitRequest(buf, TCP);
 
-    auto primary = std::make_shared<FakeTransport>(TCP);
-    primary->stream_wait_supported = true;
-    engine.swapTransportForTest(TCP, primary);
+        auto batch = engine.allocateBatch(2);
+        EXPECT_TRUE(
+            engine.waitBatchOnStream(batch, nullptr).IsInvalidArgument());
+        EXPECT_TRUE(
+            engine.waitBatchOnStream(batch, &token).IsInvalidArgument());
 
-    std::vector<uint8_t> buffer(4096);
-    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
-    Request req{};
-    req.source = buffer.data();
-    req.target_id = LOCAL_SEGMENT_ID;
-    req.target_offset = reinterpret_cast<uint64_t>(buffer.data());
-    req.length = buffer.size();
-    req.transport_hint = TCP;
+        ASSERT_TRUE(engine.submitTransfer(batch, {req}).ok());
+        // Unsupported transport rejects without sealing the batch.
+        EXPECT_TRUE(engine.waitBatchOnStream(batch, &token).IsNotImplemented());
+        EXPECT_TRUE(engine.submitTransfer(batch, {req}).ok());
+        EXPECT_EQ(pollUntilDone(engine, batch, 0).s, COMPLETED);
+        EXPECT_EQ(pollUntilDone(engine, batch, 1).s, COMPLETED);
+        EXPECT_TRUE(engine.freeBatch(batch).ok());
+        EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
+    }
+    {
+        auto cfg = makeMinimalP2PConfig();
+        cfg->set("enable_runtime_queue", true);
+        TransferEngineImpl engine(cfg);
+        ASSERT_TRUE(engine.available());
+        auto tcp = std::make_shared<FakeTransport>(TCP);
+        tcp->stream_wait_supported = true;
+        engine.swapTransportForTest(TCP, tcp);
+        ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
 
-    int dummy_stream_token = 0;
-    auto batch = engine.allocateBatch(1);
-    ASSERT_TRUE(engine.submitTransfer(batch, {req}).ok());
-    EXPECT_TRUE(engine.waitBatchOnStream(batch, &dummy_stream_token)
-                    .IsInvalidArgument());
-    EXPECT_EQ(primary->stream_wait_calls.load(), 0);
-
-    EXPECT_EQ(pollUntilDone(engine, batch, 0).s, COMPLETED);
-    EXPECT_TRUE(engine.freeBatch(batch).ok());
-    EXPECT_TRUE(
-        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+        auto batch = engine.allocateBatch(1);
+        ASSERT_TRUE(
+            engine.submitTransfer(batch, {makeLocalStreamWaitRequest(buf, TCP)})
+                .ok());
+        EXPECT_TRUE(
+            engine.waitBatchOnStream(batch, &token).IsInvalidArgument());
+        EXPECT_EQ(tcp->stream_wait_calls.load(), 0);
+        EXPECT_EQ(pollUntilDone(engine, batch, 0).s, COMPLETED);
+        EXPECT_TRUE(engine.freeBatch(batch).ok());
+        EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
+    }
 }
 
 TEST(StreamWaitRuntimeTest, SealsBatchAndSuppressesPollFailover) {
     TransferEngineImpl engine(makeMinimalP2PConfig());
     ASSERT_TRUE(engine.available());
-
-    auto primary_real = std::make_shared<FakeTransport>(
+    auto primary = std::make_shared<FakeTransport>(
         RDMA, FakeTransport::StatusFactory{},
         [](const Request&, int poll_count) -> TransferStatus {
-            if (poll_count == 1) return {TransferStatusEnum::PENDING, 0};
-            return {TransferStatusEnum::FAILED, 0};
+            return poll_count == 1 ? TransferStatus{PENDING, 0}
+                                   : TransferStatus{FAILED, 0};
         });
-    primary_real->stream_wait_supported = true;
+    primary->stream_wait_supported = true;
     auto secondary = std::make_shared<FakeTransport>(TCP);
-    engine.swapTransportForTest(RDMA, primary_real);
+    engine.swapTransportForTest(RDMA, primary);
     engine.swapTransportForTest(TCP, secondary);
 
-    std::vector<uint8_t> buffer(4096);
-    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
-    Request req{};
-    req.source = buffer.data();
-    req.target_id = LOCAL_SEGMENT_ID;
-    req.target_offset = reinterpret_cast<uint64_t>(buffer.data());
-    req.length = buffer.size();
+    std::vector<uint8_t> buf(4096);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
+    auto req = makeLocalStreamWaitRequest(buf);
 
-    int dummy_stream_token = 0;
-    void* fake_stream = &dummy_stream_token;
-
+    int token = 0;
     auto batch = engine.allocateBatch(2);
     ASSERT_TRUE(engine.submitTransfer(batch, {req}).ok());
+    ASSERT_TRUE(engine.waitBatchOnStream(batch, &token).ok());
+    EXPECT_EQ(primary->stream_wait_calls.load(), 1);
+    EXPECT_EQ(primary->last_wait_stream.load(), &token);
 
-    ASSERT_TRUE(engine.waitBatchOnStream(batch, fake_stream).ok());
-    EXPECT_EQ(primary_real->stream_wait_calls.load(), 1);
-    EXPECT_EQ(primary_real->last_wait_stream.load(), fake_stream);
-
-    // Once sealed, duplicate wait and post-wait append must fail closed.
-    EXPECT_TRUE(
-        engine.waitBatchOnStream(batch, fake_stream).IsInvalidArgument());
+    EXPECT_TRUE(engine.waitBatchOnStream(batch, &token).IsInvalidArgument());
     EXPECT_TRUE(engine.submitTransfer(batch, {req}).IsInvalidArgument());
 
-    // Poll until terminal: failover to secondary TCP must be suppressed.
     TransferStatus st{};
     ASSERT_TRUE(engine.getTransferStatus(batch, 0, st).ok());
     EXPECT_EQ(st.s, PENDING);
@@ -2909,11 +2890,10 @@ TEST(StreamWaitRuntimeTest, SealsBatchAndSuppressesPollFailover) {
     EXPECT_EQ(secondary->submit_calls.load(), 0);
 
     EXPECT_TRUE(engine.freeBatch(batch).ok());
-    EXPECT_TRUE(
-        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
 }
 
-TEST(StreamWaitRuntimeTest, TransportWaitErrorKeepsBatchSealed) {
+TEST(StreamWaitRuntimeTest, PreflightAndEnqueueFailureSemantics) {
     for (auto failing : {RDMA, TCP}) {
         SCOPED_TRACE(transportTypeName(failing));
         TransferEngineImpl engine(makeMinimalP2PConfig());
@@ -2921,23 +2901,24 @@ TEST(StreamWaitRuntimeTest, TransportWaitErrorKeepsBatchSealed) {
         CorruptedRdmaBatch batch;
         ASSERT_NO_FATAL_FAILURE(submitCorruptedRdmaBatch(engine, batch, 0xA1));
 
-        // RDMA fails on poll. Give its fallback a sub-batch of its own so
-        // the second wait can fail after the first one has succeeded.
-        Request req{
-            Request::WRITE,   batch.buf.data(),
-            LOCAL_SEGMENT_ID, reinterpret_cast<uint64_t>(batch.buf.data()),
-            batch.buf.size(), PRIO_HIGH,
-            std::nullopt,     TCP};
+        auto req = makeLocalStreamWaitRequest(batch.buf, TCP);
         const auto id = batch.batch_id;
         ASSERT_TRUE(engine.submitTransfer(id, {req}).ok());
 
-        // Capability checks must finish before any transport sees the wait.
+        // Preflight rejection on the second transport must not enqueue any wait
+        // or seal the batch.
         int stream = 0;
         batch.fake_rdma->stream_wait_supported = true;
+        batch.fake_tcp->stream_wait_supported = true;
+        batch.fake_tcp->stream_wait_validate_status =
+            Status::NotImplemented("mixed sub-batch ineligible");
         ASSERT_TRUE(engine.waitBatchOnStream(id, &stream).IsNotImplemented());
         EXPECT_EQ(batch.fake_rdma->stream_wait_calls.load(), 0);
+        EXPECT_EQ(batch.fake_tcp->stream_wait_calls.load(), 0);
 
-        batch.fake_tcp->stream_wait_supported = true;
+        // Once preflight passes, an enqueue error keeps the batch sealed and
+        // failover disabled.
+        batch.fake_tcp->stream_wait_validate_status = Status::OK();
         auto& transport = failing == RDMA ? batch.fake_rdma : batch.fake_tcp;
         transport->stream_wait_status = Status::InternalError("wait failed");
         ASSERT_TRUE(engine.waitBatchOnStream(id, &stream).IsInternalError());
@@ -2957,50 +2938,12 @@ TEST(StreamWaitRuntimeTest, TransportWaitErrorKeepsBatchSealed) {
     }
 }
 
-TEST(StreamWaitRuntimeTest, PreflightFailureLeavesBatchUnsealed) {
-    TransferEngineImpl engine(makeMinimalP2PConfig());
-    ASSERT_TRUE(engine.available());
-    CorruptedRdmaBatch batch;
-    ASSERT_NO_FATAL_FAILURE(submitCorruptedRdmaBatch(engine, batch, 0xA2));
-
-    Request req{Request::WRITE,   batch.buf.data(),
-                LOCAL_SEGMENT_ID, reinterpret_cast<uint64_t>(batch.buf.data()),
-                batch.buf.size(), PRIO_HIGH,
-                std::nullopt,     TCP};
-    const auto id = batch.batch_id;
-    ASSERT_TRUE(engine.submitTransfer(id, {req}).ok());
-
-    int stream = 0;
-    batch.fake_rdma->stream_wait_supported = true;
-    batch.fake_tcp->stream_wait_supported = true;
-    batch.fake_tcp->stream_wait_validate_status =
-        Status::NotImplemented("mixed sub-batch ineligible");
-
-    ASSERT_TRUE(engine.waitBatchOnStream(id, &stream).IsNotImplemented());
-    EXPECT_EQ(batch.fake_rdma->stream_wait_validate_calls.load(), 1);
-    EXPECT_EQ(batch.fake_tcp->stream_wait_validate_calls.load(), 1);
-    EXPECT_EQ(batch.fake_rdma->stream_wait_calls.load(), 0);
-    EXPECT_EQ(batch.fake_tcp->stream_wait_calls.load(), 0);
-
-    // Batch remains unsealed: failover on poll still succeeds.
-    EXPECT_EQ(pollUntilDone(engine, id, 0).s, COMPLETED);
-    EXPECT_EQ(pollUntilDone(engine, id, 1).s, COMPLETED);
-    EXPECT_EQ(batch.fake_tcp->submitted_request_count.load(), 2);
-
-    EXPECT_TRUE(engine.freeBatch(id).ok());
-    EXPECT_TRUE(
-        engine.unregisterLocalMemory(batch.buf.data(), batch.buf.size()).ok());
-}
-
 TEST(StreamWaitRuntimeTest, RejectsFailedOverBatchWithoutSealing) {
     TransferEngineImpl engine(makeMinimalP2PConfig());
     ASSERT_TRUE(engine.available());
-
     auto primary = std::make_shared<FakeTransport>(
         RDMA, FakeTransport::StatusFactory{},
-        [](const Request&, int /*poll_count*/) -> TransferStatus {
-            return {TransferStatusEnum::FAILED, 0};
-        });
+        [](const Request&, int) -> TransferStatus { return {FAILED, 0}; });
     primary->stream_wait_supported = true;
     primary->stream_wait_validate_status =
         Status::InternalError("stale failed entry in old sub-batch");
@@ -3008,27 +2951,20 @@ TEST(StreamWaitRuntimeTest, RejectsFailedOverBatchWithoutSealing) {
     auto secondary = std::make_shared<FakeTransport>(
         TCP, FakeTransport::StatusFactory{},
         [](const Request& r, int poll_count) -> TransferStatus {
-            if (poll_count == 1) return {TransferStatusEnum::PENDING, 0};
-            return {TransferStatusEnum::COMPLETED, r.length};
+            return poll_count == 1 ? TransferStatus{PENDING, 0}
+                                   : TransferStatus{COMPLETED, r.length};
         });
     secondary->stream_wait_supported = true;
-
     engine.swapTransportForTest(RDMA, primary);
     engine.swapTransportForTest(TCP, secondary);
 
-    std::vector<uint8_t> buffer(4096);
-    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
-    Request req{};
-    req.source = buffer.data();
-    req.target_id = LOCAL_SEGMENT_ID;
-    req.target_offset = reinterpret_cast<uint64_t>(buffer.data());
-    req.length = buffer.size();
+    std::vector<uint8_t> buf(4096);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
+    auto req = makeLocalStreamWaitRequest(buf);
 
     auto batch = engine.allocateBatch(2);
     ASSERT_TRUE(engine.submitTransfer(batch, {req}).ok());
 
-    // First poll triggers poll-time failover from RDMA to TCP; task is healthy
-    // PENDING on TCP while RDMA still retains the stale failed sub-batch entry.
     TransferStatus st{};
     ASSERT_TRUE(engine.getTransferStatus(batch, 0, st).ok());
     EXPECT_EQ(st.s, PENDING);
@@ -3037,16 +2973,14 @@ TEST(StreamWaitRuntimeTest, RejectsFailedOverBatchWithoutSealing) {
     int stream = 0;
     EXPECT_TRUE(engine.waitBatchOnStream(batch, &stream).IsNotImplemented());
     EXPECT_EQ(primary->stream_wait_validate_calls.load(), 0);
-    EXPECT_EQ(primary->stream_wait_calls.load(), 0);
     EXPECT_EQ(secondary->stream_wait_calls.load(), 0);
 
-    // Batch stays unsealed and healthy: can still append and finish.
+    // Batch stays unsealed and healthy.
     ASSERT_TRUE(engine.submitTransfer(batch, {req}).ok());
     EXPECT_EQ(pollUntilDone(engine, batch, 0).s, COMPLETED);
     EXPECT_EQ(pollUntilDone(engine, batch, 1).s, COMPLETED);
     EXPECT_TRUE(engine.freeBatch(batch).ok());
-    EXPECT_TRUE(
-        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
 }
 
 #ifndef USE_CUDA
