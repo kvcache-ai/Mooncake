@@ -169,8 +169,10 @@ class XpuTransport : public Transport {
 
     const char *getName() const override { return "xpu"; }
 
-    // USM pointer resolution, Level Zero IPC mappings, and explicit SYCL queue
-    // submission do not depend on caller-thread device or stream state.
+    // USM pointer resolution, Level Zero IPC mappings, and pooled per-sub-batch
+    // SYCL queues/error counters do not depend on caller-thread device or
+    // stream state. As on RDMA, TCP, and SHM, descriptors within a single batch
+    // are independent.
     bool supportsParallelBatchSubmit() const override { return true; }
 
     // Cheap pre-check, with no import: true when `entry`, a buffer of

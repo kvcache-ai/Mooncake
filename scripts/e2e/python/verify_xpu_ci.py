@@ -315,7 +315,8 @@ PLATFORM = case_names(
     HostPointerIsNotExportable DeviceAllocationExportsAsDmabuf SeparateAllocationsExportDistinctDmabufs
     DeviceToDeviceCopyOnSameDevice DeviceToDeviceCopyAcrossDevices CopyRejectsRangePastAllocationEnd
     IpcImportOnSameDevice IpcImportOnPeerDevice HostPointerIsNotIpcExportable ImportRejectsBadArguments
-    ConcurrentHostDeviceCopiesKeepTheirData SubmitCopiesReportsAndCompletesEachCopy""",
+    ConcurrentHostDeviceCopiesKeepTheirData SubmitCopiesReportsAndCompletesEachCopy
+    InFlightSubmitCopiesIsolateQueuesAndErrors""",
 )
 
 

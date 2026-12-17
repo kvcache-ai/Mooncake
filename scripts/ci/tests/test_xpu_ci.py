@@ -1097,7 +1097,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(len(VERIFY.IPC), 10)
         self.assertEqual(len(VERIFY.INAPPLICABLE), 10)
         self.assertEqual(
-            sum(len(selected) for _, selected in VERIFY.SUITES.values()), 165
+            sum(len(selected) for _, selected in VERIFY.SUITES.values()), 166
         )
         selected_engine = VERIFY.SUITES["tent_xpu_engine_test"][1]
         self.assertFalse(selected_engine & VERIFY.RDMA)
