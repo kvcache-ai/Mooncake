@@ -74,56 +74,6 @@ struct ObjectRouteTestPeer {
         return stripe.slots.bucket_count();
     }
 
-    // Active split count (number of currently split buckets) of one stripe.
-    static size_t StripeSplitCount(const route::ObjectRoute& route,
-                                   size_t stripe_idx) {
-        const route::Stripe& stripe = route.stripes_[stripe_idx];
-        std::shared_lock<std::shared_mutex> lock(stripe.lock);
-        return stripe.slots.split_count();
-    }
-
-    // Per-stripe growth threshold numerator (out of SlotMap::kLoadDenom).
-    static uint16_t StripeGrowLoadNum(const route::ObjectRoute& route,
-                                      size_t stripe_idx) {
-        return route.stripes_[stripe_idx].slots.grow_load_num();
-    }
-
-    // Per-stripe shrink threshold numerator (out of SlotMap::kLoadDenom).
-    static uint16_t StripeShrinkLoadNum(const route::ObjectRoute& route,
-                                        size_t stripe_idx) {
-        return route.stripes_[stripe_idx].slots.shrink_load_num();
-    }
-
-    // Arms a stripe's grow OOM backoff counter (for testing grow/shrink
-    // backoff isolation).
-    static void SetStripeGrowBackoff(route::ObjectRoute& route,
-                                     size_t stripe_idx, uint8_t value) {
-        route::Stripe& stripe = route.stripes_[stripe_idx];
-        std::unique_lock<std::shared_mutex> lock(stripe.lock);
-        stripe.grow_backoff = value;
-    }
-
-    // Returns {non_empty_buckets, max_chain_len} for one stripe to verify hash
-    // mixing prevents stripe-bit correlation collisions.
-    static std::pair<size_t, size_t> StripeBucketStats(
-        const route::ObjectRoute& route, size_t stripe_idx) {
-        const route::Stripe& stripe = route.stripes_[stripe_idx];
-        std::shared_lock<std::shared_mutex> lock(stripe.lock);
-        const size_t bc = stripe.slots.bucket_count();
-        size_t non_empty = 0;
-        size_t max_chain = 0;
-        for (size_t b = 0; b < bc; ++b) {
-            const size_t len = stripe.slots.bucket_size(b);
-            if (len > 0) {
-                ++non_empty;
-                if (len > max_chain) {
-                    max_chain = len;
-                }
-            }
-        }
-        return {non_empty, max_chain};
-    }
-
     // A handle on `key`'s slot, empty when the route has none. Holding it
     // keeps an empty slot in the map.
     static route::SlotHandle SlotRef(const route::ObjectRoute& route,
@@ -158,7 +108,7 @@ struct ObjectRouteTestPeer {
         route::Stripe& stripe = route.StripeOf(key);
         const auto it = stripe.slots.find(key);
         return it == stripe.slots.end() ? route::SlotHandle()
-                                        : route::SlotHandle(stripe, it.node());
+                                        : route::SlotHandle(stripe, it->second);
     }
 
     // Drops every grouped object's membership from the group index, leaving
@@ -170,9 +120,8 @@ struct ObjectRouteTestPeer {
         std::vector<route::SlotHandle> slots;
         for (auto& stripe : route.stripes_) {
             std::shared_lock<std::shared_mutex> lock(stripe.lock);
-            for (auto it = stripe.slots.begin(); it != stripe.slots.end();
-                 ++it) {
-                slots.emplace_back(stripe, it.node());
+            for (auto& entry : stripe.slots) {
+                slots.emplace_back(stripe, entry.second);
             }
         }
         for (const auto& slot : slots) {

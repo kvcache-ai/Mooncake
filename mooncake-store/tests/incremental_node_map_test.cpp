@@ -2,672 +2,391 @@
 
 #include <gtest/gtest.h>
 
-#include <cstdint>
-#include <mutex>
+#include <algorithm>
+#include <cstddef>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "common/transparent_string_hash.h"
+#include "random.h"
 
 namespace mooncake::test {
 namespace {
 
-struct NonMovableValue {
-    std::mutex mu;
-    int value = 0;
-
-    explicit NonMovableValue(int v = 0) : value(v) {}
-    NonMovableValue(const NonMovableValue&) = delete;
-    NonMovableValue& operator=(const NonMovableValue&) = delete;
-    NonMovableValue(NonMovableValue&&) = delete;
-    NonMovableValue& operator=(NonMovableValue&&) = delete;
+struct TransparentIdentityHash {
+    using is_transparent = void;
+    size_t operator()(size_t key) const noexcept { return key; }
 };
 
-struct CollidingHash {
-    size_t operator()(const std::string&) const noexcept { return 42; }
-    size_t operator()(std::string_view) const noexcept { return 42; }
+struct TransparentCollidingHash {
+    using is_transparent = void;
+    size_t operator()(size_t) const noexcept { return 0; }
 };
 
-// Deterministic hash so the insertion that triggers a split and moves the new
-// node is the same on every standard library.
-struct FnvHash {
-    size_t operator()(std::string_view value) const noexcept {
-        uint64_t hash = 1469598103934665603ULL;
-        for (unsigned char c : value) {
-            hash ^= c;
-            hash *= 1099511628211ULL;
-        }
-        return static_cast<size_t>(hash);
+struct Immovable {
+    int value;
+    explicit Immovable(int v) noexcept : value(v) {}
+    Immovable(const Immovable&) = delete;
+    Immovable& operator=(const Immovable&) = delete;
+    Immovable(Immovable&&) = delete;
+    Immovable& operator=(Immovable&&) = delete;
+};
+
+using StringMap = IncrementalNodeMap<std::string, int, TransparentStringHash,
+                                     std::equal_to<>>;
+
+void VerifyIterationMatches(const StringMap& map,
+                            const std::unordered_map<std::string, int>& ref) {
+    EXPECT_EQ(map.size(), ref.size());
+    EXPECT_EQ(map.empty(), ref.empty());
+    size_t seen = 0;
+    for (const auto& [k, v] : map) {
+        const auto it = ref.find(k);
+        ASSERT_NE(it, ref.end());
+        EXPECT_EQ(v, it->second);
+        ++seen;
     }
-};
-
-TEST(IncrementalNodeMapTest, EmptyStateAndDropInOperations) {
-    IncrementalNodeMap<std::string, int, TransparentStringHash, std::equal_to<>>
-        map;
-    EXPECT_TRUE(map.empty());
-    EXPECT_EQ(map.size(), 0u);
-    EXPECT_EQ(map.bucket_count(), 0u);
-    EXPECT_EQ(map.split_count(), 0u);
-    EXPECT_EQ(map.begin(), map.end());
-    EXPECT_EQ(map.find(std::string_view("missing")), map.end());
-    EXPECT_EQ(map.erase(std::string_view("missing")), 0u);
-
-    auto [it1, inserted1] = map.try_emplace("alpha", 10);
-    ASSERT_TRUE(inserted1);
-    EXPECT_EQ(it1->first, "alpha");
-    EXPECT_EQ(it1->second, 10);
-
-    auto [it2, inserted2] = map.try_emplace("alpha", 99);
-    EXPECT_FALSE(inserted2);
-    EXPECT_EQ(it2, it1);
-    EXPECT_EQ(it2->second, 10);
-
-    // Transparent lookup via string_view and PrehashedStringView.
-    const std::string_view alpha_sv = "alpha";
-    EXPECT_EQ(map.find(alpha_sv)->second, 10);
-    const PrehashedStringView prehashed{alpha_sv,
-                                        TransparentStringHash{}(alpha_sv)};
-    EXPECT_EQ(map.find(prehashed)->second, 10);
-
-    EXPECT_EQ(map.erase(alpha_sv), 1u);
-    EXPECT_TRUE(map.empty());
-    EXPECT_EQ(map.find(alpha_sv), map.end());
+    EXPECT_EQ(seen, ref.size());
 }
 
-TEST(IncrementalNodeMapTest,
-     NonMovableValuesPreserveAddressesAcrossGrowAndShrink) {
-    IncrementalNodeMap<std::string, NonMovableValue, TransparentStringHash,
-                       std::equal_to<>>
-        map;
-    constexpr int kCount = 4500;
-    std::unordered_map<std::string,
-                       std::pair<const std::string*, const NonMovableValue*>>
+TEST(IncrementalNodeMapTest, DifferentialAndAddressStabilityMatchesStdMap) {
+    StringMap map;
+    std::unordered_map<std::string, int> ref;
+    std::unordered_map<std::string, std::pair<const std::string*, const int*>>
         addrs;
+    RandomEngine rng(42);
 
-    bool saw_partial_split = false;
-    for (int i = 0; i < kCount; ++i) {
-        std::string key = "node_" + std::to_string(i);
-        auto [it, ok] = map.try_emplace(key, i);
-        ASSERT_TRUE(ok);
-        addrs.emplace(key, std::make_pair(&it->first, &it->second));
-        if (map.bucket_count() >= 1024 &&
-            map.split_count() < map.bucket_count()) {
-            saw_partial_split = true;
-        }
-    }
-    EXPECT_TRUE(saw_partial_split);
-    EXPECT_EQ(map.size(), static_cast<size_t>(kCount));
-    const size_t high_water = map.bucket_count();
-    EXPECT_GE(high_water, 4096u);
-
-    // Every surviving key keeps its exact Key and Value addresses.
-    for (int i = 0; i < kCount; ++i) {
-        std::string key = "node_" + std::to_string(i);
-        auto it = map.find(key);
-        ASSERT_NE(it, map.end());
-        EXPECT_EQ(&it->first, addrs.at(key).first);
-        EXPECT_EQ(&it->second, addrs.at(key).second);
-        EXPECT_EQ(it->second.value, i);
-    }
-
-    // Shrink down to 64 live keys and verify bucket reclamation + stability.
-    constexpr int kKeep = 64;
-    for (int i = kKeep; i < kCount; ++i) {
-        EXPECT_EQ(map.erase("node_" + std::to_string(i)), 1u);
-    }
-    EXPECT_EQ(map.size(), static_cast<size_t>(kKeep));
-    EXPECT_LE(map.bucket_count(), decltype(map)::kDefaultMinShrinkBuckets);
-    EXPECT_LT(map.bucket_count(), high_water / 2);
-
-    for (int i = 0; i < kKeep; ++i) {
-        std::string key = "node_" + std::to_string(i);
-        auto it = map.find(key);
-        ASSERT_NE(it, map.end());
-        EXPECT_EQ(&it->first, addrs.at(key).first);
-        EXPECT_EQ(&it->second, addrs.at(key).second);
-        EXPECT_EQ(it->second.value, i);
-    }
-
-    // Draining to 0 reclaims buckets completely.
-    for (int i = 0; i < kKeep; ++i) {
-        EXPECT_EQ(map.erase("node_" + std::to_string(i)), 1u);
-    }
+    // Empty map starts with zero buckets and empty iterators.
     EXPECT_TRUE(map.empty());
     EXPECT_EQ(map.bucket_count(), 0u);
-}
+    EXPECT_EQ(map.begin(), map.end());
+    EXPECT_EQ(map.find("missing"), map.end());
+    EXPECT_EQ(map.erase("missing"), 0u);
 
-TEST(IncrementalNodeMapTest, OffLockHooksAndNodeHandleExtraction) {
-    using Map = IncrementalNodeMap<std::string, NonMovableValue,
-                                   TransparentStringHash, std::equal_to<>>;
-    Map map(/*grow_load_num=*/768, /*shrink_load_num=*/192);
+    constexpr size_t kKeySpace = 4096;
+    auto check_live = [&](std::string_view key) {
+        const auto it = map.find(key);
+        const auto ref_it = ref.find(std::string(key));
+        ASSERT_EQ(it == map.end(), ref_it == ref.end());
+        if (it != map.end()) {
+            EXPECT_EQ(it->second, ref_it->second);
+            const auto& [kp, vp] = addrs.at(ref_it->first);
+            EXPECT_EQ(&it->first, kp);
+            EXPECT_EQ(&it->second, vp);
+            const size_t h = TransparentStringHash{}(key);
+            const auto pit = map.find(PrehashedStringView{key, h});
+            ASSERT_NE(pit, map.end());
+            EXPECT_EQ(&pit->second, vp);
+        }
+    };
 
-    std::vector<Map::Node*> nodes;
-    constexpr size_t kCount = 2600;
-    size_t grow_swaps = 0;
-    for (size_t i = 0; i < kCount; ++i) {
-        const std::string key = "offlock_" + std::to_string(i);
-        if (const auto plan = map.PlannedGrow()) {
-            auto buf = Map::AllocateBuckets(plan);
-            auto retired = map.CommitBuckets(std::move(buf));
-            if (i > 0) {
-                EXPECT_FALSE(retired.empty());
-                EXPECT_EQ(retired.bucket_count() * 2, map.bucket_count());
-                ++grow_swaps;
+    // Wave 1: grow heavily past 4096 buckets, churn, then drain to 0.
+    for (int step = 0; step < 30000; ++step) {
+        const size_t id = randomIndex(kKeySpace, rng);
+        const std::string key = "k_" + std::to_string(id);
+        const size_t op = randomIndex(10, rng);
+        if (op < 6) {
+            const auto [it, inserted] = map.try_emplace(key, step);
+            const auto [ref_it, ref_inserted] = ref.try_emplace(key, step);
+            EXPECT_EQ(inserted, ref_inserted);
+            EXPECT_EQ(it->second, ref_it->second);
+            if (inserted) {
+                addrs.emplace(key, std::make_pair(&it->first, &it->second));
+            } else {
+                EXPECT_EQ(&it->first, addrs.at(key).first);
+                EXPECT_EQ(&it->second, addrs.at(key).second);
             }
+        } else if (op < 9) {
+            // Exercise self-referencing erase(it->first) on hits.
+            const auto it = map.find(key);
+            const size_t erased =
+                it != map.end() ? map.erase(it->first) : map.erase(key);
+            const size_t ref_erased = ref.erase(key);
+            EXPECT_EQ(erased, ref_erased);
+            if (erased != 0) {
+                addrs.erase(key);
+            }
+        } else {
+            check_live(key);
         }
-        const PrehashedStringView ph{key, TransparentStringHash{}(key)};
-        auto [it, created] = map.try_emplace_no_resize(ph, key, int(i));
-        ASSERT_TRUE(created);
-        nodes.push_back(&it.node());
-    }
-    EXPECT_GT(grow_swaps, 0u);
-    EXPECT_EQ(map.size(), kCount);
-
-    // Committing a stale/mismatched buffer is rejected cleanly and returned.
-    {
-        auto stale =
-            Map::AllocateBuckets({map.bucket_count(), Map::ResizeKind::kGrow});
-        const size_t stale_bc = stale.bucket_count();
-        auto rejected = map.CommitBuckets(std::move(stale));
-        EXPECT_FALSE(rejected.empty());
-        EXPECT_EQ(rejected.bucket_count(), stale_bc);
+        ASSERT_EQ(map.size(), ref.size());
     }
 
-    // Extract via Node& (O(1) iterator_to) and shrink backing buckets off-lock.
-    size_t shrink_swaps = 0;
-    const size_t peak_buckets = map.bucket_count();
-    for (size_t i = 0; i + 32 < kCount; ++i) {
-        auto nh = map.extract_node(*nodes[i]);
-        EXPECT_EQ(nh.get(), nodes[i]);
-        if (const auto plan = map.PlannedShrink()) {
-            auto buf = Map::AllocateBuckets(plan);
-            auto retired = map.CommitBuckets(std::move(buf));
-            EXPECT_FALSE(retired.empty());
-            EXPECT_EQ(retired.bucket_count(), map.bucket_count() * 2);
-            ++shrink_swaps;
-        }
+    EXPECT_GE(map.bucket_count(), 2048u);
+    VerifyIterationMatches(map, ref);
+    for (const auto& [k, _] : ref) {
+        check_live(k);
     }
-    EXPECT_GT(shrink_swaps, 0u);
-    EXPECT_LT(map.bucket_count(), peak_buckets);
 
-    // Drain remaining and verify ReleaseIfEmpty returns the last buffer.
-    for (size_t i = kCount - 32; i < kCount; ++i) {
-        auto nh = map.extract_node(*nodes[i]);
-        EXPECT_EQ(nh.get(), nodes[i]);
+    // Drain every remaining key via erase() and confirm buckets reclaim to 0.
+    std::vector<std::string> remaining;
+    remaining.reserve(ref.size());
+    for (const auto& [k, _] : ref) {
+        remaining.push_back(k);
+    }
+    for (const auto& k : remaining) {
+        EXPECT_EQ(map.erase(std::string_view(k)), 1u);
+        ref.erase(k);
+        addrs.erase(k);
     }
     EXPECT_TRUE(map.empty());
-    auto final_buf = map.ReleaseIfEmpty();
-    EXPECT_FALSE(final_buf.empty());
     EXPECT_EQ(map.bucket_count(), 0u);
-}
+    EXPECT_EQ(map.begin(), map.end());
 
-TEST(IncrementalNodeMapTest, IteratorEraseAndHeavyHashCollisions) {
-    IncrementalNodeMap<std::string, int, CollidingHash, std::equal_to<>> map;
-    constexpr int kCount = 120;
-    for (int i = 0; i < kCount; ++i) {
-        auto [it, ok] = map.try_emplace("c_" + std::to_string(i), i);
+    // Reuse after drain and after clear().
+    for (int i = 0; i < 128; ++i) {
+        const auto [it, ok] = map.try_emplace("r_" + std::to_string(i), i);
         ASSERT_TRUE(ok);
+        EXPECT_EQ(it->second, i);
     }
-    EXPECT_EQ(map.size(), static_cast<size_t>(kCount));
-
-    // Standard erase-while-iterating loop must visit every entry exactly once.
-    std::unordered_set<std::string> visited;
-    for (auto it = map.begin(); it != map.end();) {
-        EXPECT_TRUE(visited.insert(it->first).second);
-        if (it->second % 2 == 0) {
-            it = map.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    EXPECT_EQ(visited.size(), static_cast<size_t>(kCount));
-    EXPECT_EQ(map.size(), static_cast<size_t>(kCount / 2));
-    for (int i = 0; i < kCount; ++i) {
-        auto it = map.find("c_" + std::to_string(i));
-        if (i % 2 == 0) {
-            EXPECT_EQ(it, map.end());
-        } else {
-            ASSERT_NE(it, map.end());
-            EXPECT_EQ(it->second, i);
-        }
-    }
-}
-
-TEST(IncrementalNodeMapTest, NoHysteresisOscillationAcrossThresholds) {
-    IncrementalNodeMap<std::string, int, TransparentStringHash, std::equal_to<>>
-        map(/*grow_load_num=*/768, /*shrink_load_num=*/256);
-
-    // Grow to 2048 fully split buckets, then drop to exactly the 25% shrink
-    // boundary (512 keys) without triggering merges.
-    std::vector<std::string> keys;
-    while (!(map.bucket_count() == 2048 &&
-             map.split_count() == map.bucket_count())) {
-        keys.push_back("h_" + std::to_string(keys.size()));
-        ASSERT_TRUE(map.try_emplace(keys.back(), 1).second);
-    }
-    while (map.size() > 512) {
-        ASSERT_EQ(map.erase(keys.back()), 1u);
-        keys.pop_back();
-    }
-    ASSERT_EQ(map.size(), 512u);
-    ASSERT_EQ(map.bucket_count(), 2048u);
-    ASSERT_EQ(map.split_count(), 2048u);
-
-    // Inserting at 512 keys must stay below the split deadband; otherwise
-    // every delete/insert pair would move buckets in opposite directions.
-    for (int rep = 0; rep < 8; ++rep) {
-        ASSERT_EQ(map.erase("h_" + std::to_string(rep)), 1u);
-        const size_t split_after_erase = map.split_count();
-        const std::string osc = "osc_" + std::to_string(rep);
-        ASSERT_TRUE(map.try_emplace(osc, rep).second);
-        EXPECT_EQ(map.split_count(), split_after_erase);
-
-        ASSERT_EQ(map.erase(osc), 1u);
-        const size_t split_after_second_erase = map.split_count();
-        ASSERT_TRUE(
-            map.try_emplace("h_" + std::to_string(512 + rep), rep).second);
-        EXPECT_EQ(map.split_count(), split_after_second_erase);
-        EXPECT_EQ(map.bucket_count(), 2048u);
-    }
-}
-
-TEST(IncrementalNodeMapTest,
-     CustomMinShrinkBucketsAndDuplicateTryEmplaceDoNotChurnOrInvalidate) {
-    using Map = IncrementalNodeMap<std::string, int, TransparentStringHash,
-                                   std::equal_to<>>;
-    Map map;
-    for (int i = 0; i < 900; ++i) {
-        ASSERT_TRUE(map.try_emplace("k_" + std::to_string(i), i).second);
-    }
-    EXPECT_GE(map.bucket_count(), 1024u);
-
-    // Duplicate try_emplace must neither rehash/split nor invalidate iterators,
-    // even when PlannedGrow() is active or split_count() < bucket_count().
-    while (!map.PlannedGrow()) {
-        const size_t next_id = map.size();
-        ASSERT_TRUE(
-            map.try_emplace("k_" + std::to_string(next_id), int(next_id))
-                .second);
-    }
-    const size_t bc_before = map.bucket_count();
-    const size_t sc_before = map.split_count();
-    auto begin_it = map.begin();
-    const Map& cmap = map;
-    auto cbegin_it = cmap.cbegin();
-    EXPECT_EQ(begin_it, cbegin_it);
-    EXPECT_TRUE(cmap.contains(std::string_view("k_0")));
-    EXPECT_FALSE(cmap.contains(std::string_view("absent")));
-
-    auto [dup_it, inserted] = map.try_emplace("k_0", 999);
-    EXPECT_FALSE(inserted);
-    EXPECT_EQ(dup_it->second, 0);
-    EXPECT_EQ(map.bucket_count(), bc_before);
-    EXPECT_EQ(map.split_count(), sc_before);
-    // Iterators remained valid and traverse all elements cleanly.
-    size_t walked = 0;
-    for (auto it = begin_it; it != map.end(); ++it) {
-        ++walked;
-    }
-    EXPECT_EQ(walked, map.size());
-
-    // Custom min_shrink_buckets < 1024 must commit down to 128.
-    map.set_thresholds(Map::kDefaultGrowLoadNum, Map::kDefaultShrinkLoadNum,
-                       /*min_shrink_buckets=*/128);
-    const size_t total = map.size();
-    for (size_t i = 20; i < total; ++i) {
-        EXPECT_EQ(map.erase("k_" + std::to_string(i)), 1u);
-    }
-    EXPECT_EQ(map.size(), 20u);
-    EXPECT_EQ(map.bucket_count(), 128u);
-
-    // min_shrink_buckets < kDefaultInitialBuckets (e.g., 0) clamps to 16
-    // without rejecting buffers or getting stuck.
-    map.set_thresholds(Map::kDefaultGrowLoadNum, Map::kDefaultShrinkLoadNum,
-                       /*min_shrink_buckets=*/0);
-    for (size_t i = 2; i < 20; ++i) {
-        EXPECT_EQ(map.erase("k_" + std::to_string(i)), 1u);
-    }
-    EXPECT_EQ(map.size(), 2u);
-    EXPECT_EQ(map.bucket_count(), Map::kDefaultInitialBuckets);
-    EXPECT_FALSE(map.PlannedShrink());
-
-    // Moved-from BucketBuffer reports empty() and bucket_count() == 0, and
-    // CommitBuckets rejects oversized buffers on an empty map.
     map.clear();
     EXPECT_TRUE(map.empty());
     EXPECT_EQ(map.bucket_count(), 0u);
-    EXPECT_EQ(map.extract("k_0"), nullptr);
+    EXPECT_EQ(map.find("r_0"), map.end());
+}
 
-    auto big = Map::AllocateBuckets({2048, Map::ResizeKind::kInit});
-    auto rejected = map.CommitBuckets(std::move(big));
-    EXPECT_TRUE(big.empty());
-    EXPECT_EQ(big.bucket_count(), 0u);
-    EXPECT_FALSE(rejected.empty());
-    EXPECT_EQ(rejected.bucket_count(), 2048u);
+TEST(IncrementalNodeMapTest, NonMovableValuesPreserveAddressesAndShrinkFloor) {
+    IncrementalNodeMap<std::string, Immovable, TransparentStringHash,
+                       std::equal_to<>>
+        map;
+    map.set_thresholds(960, 224, 128);
+
+    constexpr size_t kKeys = 3200;
+    std::vector<std::string> keys;
+    std::unordered_map<std::string,
+                       std::pair<const std::string*, const Immovable*>>
+        addrs;
+    keys.reserve(kKeys);
+    for (size_t i = 0; i < kKeys; ++i) {
+        keys.push_back("im_" + std::to_string(i));
+        const auto [it, inserted] =
+            map.try_emplace(std::string_view(keys.back()), static_cast<int>(i));
+        ASSERT_TRUE(inserted);
+        addrs.emplace(keys.back(), std::make_pair(&it->first, &it->second));
+    }
+    const size_t high_water = map.bucket_count();
+    ASSERT_GE(high_water, 4096u);
+
+    constexpr size_t kKeep = 16;
+    for (size_t i = kKeep; i < kKeys; ++i) {
+        ASSERT_EQ(map.erase(std::string_view(keys[i])), 1u);
+    }
+    EXPECT_EQ(map.size(), kKeep);
+    EXPECT_LT(map.bucket_count(), high_water / 2);
+    EXPECT_GE(map.bucket_count(), 128u);
+
+    for (size_t i = 0; i < kKeep; ++i) {
+        const auto it = map.find(keys[i]);
+        ASSERT_NE(it, map.end());
+        EXPECT_EQ(it->second.value, static_cast<int>(i));
+        EXPECT_EQ(&it->first, addrs.at(keys[i]).first);
+        EXPECT_EQ(&it->second, addrs.at(keys[i]).second);
+    }
+
+    for (size_t i = 0; i < kKeep; ++i) {
+        ASSERT_EQ(map.erase(keys[i]), 1u);
+    }
+    EXPECT_TRUE(map.empty());
     EXPECT_EQ(map.bucket_count(), 0u);
-
-    auto tiny = Map::AllocateBuckets(map.PlannedGrow());
-    auto retired = map.CommitBuckets(std::move(tiny));
-    EXPECT_TRUE(retired.empty());
-    EXPECT_TRUE(tiny.empty());
-    EXPECT_EQ(tiny.bucket_count(), 0u);
-    EXPECT_EQ(map.bucket_count(), Map::kDefaultInitialBuckets);
 }
 
-TEST(IncrementalNodeMapTest, MinShrinkFloorRoundsUpToPowerOfTwo) {
-    using Map = IncrementalNodeMap<std::string, int, TransparentStringHash,
-                                   std::equal_to<>>;
-    Map map(/*grow_load_num=*/768, /*shrink_load_num=*/256,
-            /*min_shrink_buckets=*/100);
-    EXPECT_EQ(map.min_shrink_buckets(), 128u);
-    constexpr size_t kCount = 80;
-    for (size_t i = 0; i < kCount; ++i) {
-        ASSERT_TRUE(
-            map.try_emplace("floor_" + std::to_string(i), int(i)).second);
-    }
-    ASSERT_EQ(map.bucket_count(), 128u);
-    for (size_t i = 20; i < kCount; ++i) {
-        ASSERT_EQ(map.erase("floor_" + std::to_string(i)), 1u);
-    }
-    EXPECT_EQ(map.size(), 20u);
-    EXPECT_EQ(map.bucket_count(), 128u);
-}
-
-TEST(IncrementalNodeMapTest, ReturnedIteratorRemainsValidAfterStepGrow) {
-    using Map = IncrementalNodeMap<std::string, int, FnvHash, std::equal_to<>>;
-    Map map;
-    for (int i = 0; i < 200; ++i) {
-        const std::string key = "key_" + std::to_string(i);
-        auto [it, inserted] = map.try_emplace(key, i);
+TEST(IncrementalNodeMapTest, Stride1024KeysDoNotClusterBuckets) {
+    // Keys with identical low 10 bits simulate a single ObjectRoute stripe.
+    // Without hash mixing, all 2000 keys would cluster into at most 4 buckets
+    // (at bucket_count == 4096), yielding <= 3 residue transitions and long
+    // monotonic runs during iteration.
+    IncrementalNodeMap<size_t, size_t, TransparentIdentityHash> map;
+    constexpr size_t kKeys = 2000;
+    for (size_t i = 0; i < kKeys; ++i) {
+        const size_t k = i * 1024;
+        const auto [it, inserted] = map.try_emplace(k, i);
         ASSERT_TRUE(inserted);
-
-        auto expected = map.begin();
-        while (expected != map.end() && &*expected != &*it) {
-            ++expected;
-        }
-        ASSERT_NE(expected, map.end());
-
-        auto current = it;
-        while (expected != map.end()) {
-            ASSERT_NE(current, map.end());
-            ASSERT_EQ(&*current, &*expected);
-            ++expected;
-            ++current;
-        }
-        ASSERT_EQ(current, map.end());
+        EXPECT_EQ(it->second, i);
     }
-    EXPECT_EQ(map.size(), 200u);
-}
+    EXPECT_GE(map.bucket_count(), 2048u);
 
-TEST(IncrementalNodeMapTest, EraseReturnedIteratorAfterStepGrow) {
-    using Map = IncrementalNodeMap<std::string, int, FnvHash, std::equal_to<>>;
-    Map map;
-    for (int i = 0; i <= 4; ++i) {
-        const std::string key = "key_" + std::to_string(i);
-        auto [it, inserted] =
-            map.try_emplace_no_resize(key, std::string(key), i);
-        ASSERT_TRUE(inserted);
-        if (i == 4) {
-            map.erase(it);
+    size_t ascending = 0;
+    size_t descending = 0;
+    size_t residue_changes = 0;
+    size_t cur_run = 1;
+    size_t max_run = 1;
+    int last_dir = 0;
+    size_t prev_key = 0;
+    size_t count = 0;
+    for (const auto& [k, v] : map) {
+        EXPECT_EQ(k, v * 1024);
+        if (count > 0) {
+            const int dir = k > prev_key ? 1 : -1;
+            if (dir > 0) {
+                ++ascending;
+            } else {
+                ++descending;
+            }
+            if (((k / 1024) & 3u) != ((prev_key / 1024) & 3u)) {
+                ++residue_changes;
+            }
+            cur_run = (dir == last_dir) ? (cur_run + 1) : 1;
+            max_run = std::max(max_run, cur_run);
+            last_dir = dir;
         }
+        prev_key = k;
+        ++count;
     }
-    EXPECT_EQ(map.size(), 4u);
-    EXPECT_EQ(map.find(std::string("key_4")), map.end());
-    for (int i = 0; i < 4; ++i) {
-        auto it = map.find("key_" + std::to_string(i));
+    EXPECT_EQ(count, kKeys);
+    EXPECT_GT(ascending, kKeys / 4);
+    EXPECT_GT(descending, kKeys / 4);
+    EXPECT_GT(residue_changes, kKeys / 2);
+    EXPECT_LT(max_run, 32u);
+
+    for (size_t i = 0; i < kKeys; ++i) {
+        const auto it = map.find(i * 1024);
         ASSERT_NE(it, map.end());
         EXPECT_EQ(it->second, i);
     }
 }
 
-TEST(IncrementalNodeMapTest, ConstIteratorTraitsAndEmptyShortCircuit) {
-    using Map = IncrementalNodeMap<std::string, int, TransparentStringHash,
-                                   std::equal_to<>>;
-    static_assert(std::is_same_v<Map::iterator::value_type, Map::value_type>);
-    static_assert(
-        std::is_same_v<Map::const_iterator::value_type, Map::value_type>);
-    static_assert(std::is_same_v<decltype(*std::declval<Map::iterator>()),
-                                 Map::value_type&>);
-    static_assert(std::is_same_v<decltype(*std::declval<Map::const_iterator>()),
-                                 const Map::value_type&>);
+TEST(IncrementalNodeMapTest, TransparentLookupAndDuplicateTryEmplace) {
+    StringMap map;
+    const auto [it1, ok1] = map.try_emplace(std::string_view("alpha"), 10);
+    ASSERT_TRUE(ok1);
+    const auto [it2, ok2] = map.try_emplace(std::string_view("alpha"), 99);
+    EXPECT_FALSE(ok2);
+    EXPECT_EQ(it2, it1);
+    EXPECT_EQ(it2->second, 10);
 
-    Map map;
-    auto init = Map::AllocateBuckets(map.PlannedGrow());
-    auto retired = map.CommitBuckets(std::move(init));
-    ASSERT_TRUE(retired.empty());
-    ASSERT_TRUE(map.empty());
-    ASSERT_EQ(map.bucket_count(), 16u);
-    EXPECT_EQ(map.begin(), map.end());
-    const Map& cmap = map;
-    EXPECT_EQ(cmap.begin(), cmap.end());
-    EXPECT_EQ(map.find("only"), map.end());
-    EXPECT_FALSE(map.contains("only"));
-    EXPECT_EQ(map.extract("only"), nullptr);
+    const StringMap& cmap = map;
+    const StringMap::const_iterator cit = it1;
+    EXPECT_EQ(cmap.find("alpha"), cit);
+    EXPECT_EQ(cmap.find(std::string_view("alpha")), cit);
+    const size_t h = TransparentStringHash{}("alpha");
+    EXPECT_EQ(cmap.find(PrehashedStringView{"alpha", h}), cit);
+    EXPECT_EQ(map.erase("alpha"), 1u);
+    EXPECT_EQ(map.find("alpha"), map.end());
 }
 
-TEST(IncrementalNodeMapTest, TryEmplaceNoResizeViewIntoMovedKey) {
-    using Map = IncrementalNodeMap<std::string, int, TransparentStringHash,
-                                   std::equal_to<>>;
-    Map map;
-    std::string key = "x";
-    const std::string_view view(key);
-    auto [it, inserted] = map.try_emplace_no_resize(view, std::move(key), 1);
-    ASSERT_TRUE(inserted);
-    EXPECT_EQ(it->first, "x");
-    EXPECT_EQ(it->second, 1);
-}
-
-TEST(IncrementalNodeMapTest, ExtractAndIteratorTo) {
-    using Map = IncrementalNodeMap<std::string, int, TransparentStringHash,
-                                   std::equal_to<>>;
-    Map map;
-    auto [it, inserted] = map.try_emplace("a", 7);
-    ASSERT_TRUE(inserted);
-    EXPECT_EQ(map.iterator_to(it.node()), it);
-    const Map& cmap = map;
-    EXPECT_EQ(cmap.iterator_to(it.node()), cmap.begin());
-    auto removed = map.extract(std::string_view("a"));
-    ASSERT_NE(removed, nullptr);
-    EXPECT_EQ(removed->entry.first, "a");
-    EXPECT_EQ(removed->entry.second, 7);
-    EXPECT_TRUE(map.empty());
-}
-
-TEST(IncrementalNodeMapTest, CommitBucketsAcceptsSlightlyStaleGrowBuffer) {
-    using Map = IncrementalNodeMap<std::string, int, TransparentStringHash,
-                                   std::equal_to<>>;
-    Map map;
-    std::vector<std::string> keys;
-    while (true) {
-        const auto plan = map.PlannedGrow();
-        if (map.bucket_count() != 0 &&
-            plan.target_buckets == map.bucket_count() * 2) {
-            break;
+TEST(IncrementalNodeMapTest,
+     TryEmplaceIteratorIncrementDuplicateAtGrowAndThrowingValue) {
+    // 1. Verify incrementing the iterator returned by try_emplace() never
+    // revisits the newly inserted key even when StepGrow() relocates it across
+    // buckets (a stale bucket pointer in Boost's iterator walks through the
+    // old bucket and hits the relocated node a second time).
+    StringMap map;
+    for (int i = 0; i < 1024; ++i) {
+        const auto [it, inserted] =
+            map.try_emplace("s_" + std::to_string(i), i);
+        ASSERT_TRUE(inserted);
+        ASSERT_EQ(it->second, i);
+        size_t tail_steps = 0;
+        for (auto cur = std::next(it); cur != map.end(); ++cur) {
+            ASSERT_NE(cur->first, it->first);
+            ASSERT_LE(++tail_steps, map.size());
         }
-        keys.push_back("g_" + std::to_string(keys.size()));
-        ASSERT_TRUE(map.try_emplace(keys.back(), 1).second);
     }
-    const size_t old_bc = map.bucket_count();
-    const auto plan = map.PlannedGrow();
-    ASSERT_EQ(plan.target_buckets, old_bc * 2);
-    auto buf = Map::AllocateBuckets(plan);
-    ASSERT_EQ(map.erase(keys.back()), 1u);
-    keys.pop_back();
-    EXPECT_FALSE(map.PlannedGrow());
-    auto retired = map.CommitBuckets(std::move(buf));
-    EXPECT_FALSE(retired.empty());
-    EXPECT_EQ(retired.bucket_count(), old_bc);
-    EXPECT_EQ(map.bucket_count(), plan.target_buckets);
-}
 
-TEST(IncrementalNodeMapTest, IteratorEraseDrainsWholeMap) {
-    using Map = IncrementalNodeMap<std::string, int, TransparentStringHash,
-                                   std::equal_to<>>;
-    Map map;
-    constexpr int kCount = 200;
-    for (int i = 0; i < kCount; ++i) {
-        ASSERT_TRUE(map.try_emplace("drain_" + std::to_string(i), i).second);
+    // 2. Duplicate try_emplace right at the NeedsGrow threshold must not
+    // resize.
+    StringMap exact;
+    exact.set_thresholds(768, 256, 64);
+    for (int i = 0; i < 11; ++i) {
+        ASSERT_TRUE(exact.try_emplace("g_" + std::to_string(i), i).second);
     }
-    int erased = 0;
-    for (auto it = map.begin(); it != map.end();) {
-        it = map.erase(it);
-        ++erased;
-    }
-    EXPECT_EQ(erased, kCount);
-    EXPECT_TRUE(map.empty());
-    EXPECT_EQ(map.begin(), map.end());
-    EXPECT_GT(map.bucket_count(), 0u);
-    auto retired = map.ReleaseIfEmpty();
-    EXPECT_FALSE(retired.empty());
-    EXPECT_EQ(map.bucket_count(), 0u);
-}
-
-TEST(IncrementalNodeMapTest, StaleShrinkCommitCannotReinitializeReleasedMap) {
-    using Map = IncrementalNodeMap<std::string, int, TransparentStringHash,
-                                   std::equal_to<>>;
-    Map map(Map::kDefaultGrowLoadNum, Map::kDefaultShrinkLoadNum,
-            /*min_shrink_buckets=*/0);
-    std::vector<std::string> keys;
-    while (map.PlannedGrow().target_buckets != 32) {
-        keys.push_back("stale_" + std::to_string(keys.size()));
-        ASSERT_TRUE(map.try_emplace(keys.back(), int(keys.size())).second);
-    }
-    auto grow = Map::AllocateBuckets(map.PlannedGrow());
-    auto grow_retired = map.CommitBuckets(std::move(grow));
-    ASSERT_FALSE(grow_retired.empty());
-    ASSERT_EQ(map.bucket_count(), 32u);
-    ASSERT_EQ(map.split_count(), 16u);
-    for (size_t i = 3; i < keys.size(); ++i) {
-        ASSERT_NE(map.extract(keys[i]), nullptr);
-    }
-    ASSERT_EQ(map.size(), 3u);
-    const auto shrink_plan = map.PlannedShrink();
-    ASSERT_EQ(shrink_plan.target_buckets, 16u);
-
-    auto shrink = Map::AllocateBuckets(shrink_plan);
-    map.clear();
-    auto rejected = map.CommitBuckets(std::move(shrink));
-    EXPECT_FALSE(rejected.empty());
-    EXPECT_EQ(rejected.bucket_count(), 16u);
-    EXPECT_EQ(map.bucket_count(), 0u);
-}
-
-TEST(IncrementalNodeMapTest, LowShrinkThresholdMakesProgress) {
-    using Map = IncrementalNodeMap<std::string, int, TransparentStringHash,
-                                   std::equal_to<>>;
-    Map map(/*grow_load_num=*/768, /*shrink_load_num=*/32);
-    while (map.bucket_count() < 2048) {
-        ASSERT_TRUE(map.try_emplace("low_" + std::to_string(map.size()),
-                                    int(map.size()))
-                        .second);
-    }
-    while (map.size() > 32) {
-        auto it = map.begin();
-        const std::string key = it->first;
-        ASSERT_EQ(map.erase(key), 1u);
-    }
-    EXPECT_LE(map.bucket_count(), 1024u);
-}
-
-TEST(IncrementalNodeMapTest, SparseIteratorDrainStillShrinks) {
-    using Map = IncrementalNodeMap<std::string, int, TransparentStringHash,
-                                   std::equal_to<>>;
-    Map map;
-    size_t next = 0;
-    while (map.bucket_count() < 2048) {
-        ASSERT_TRUE(
-            map.try_emplace("sparse_" + std::to_string(next++), 1).second);
-    }
-    const size_t before = map.bucket_count();
-    while (map.size() > 40) {
-        (void)map.erase(map.begin());
-    }
-    while (map.size() > 1) {
-        const std::string key = map.begin()->first;
-        const size_t split_before = map.split_count();
-        ASSERT_EQ(map.erase(key), 1u);
-        const size_t split_after = map.split_count();
-        const size_t merged =
-            split_before >= split_after ? split_before - split_after : 0;
-        EXPECT_LE(merged, Map::kMaxAdaptiveShrinkSteps);
-    }
-    EXPECT_LT(map.bucket_count(), before);
-    EXPECT_LE(map.bucket_count(), 1024u);
-}
-
-TEST(IncrementalNodeMapTest, EraseLastReleasesTinyTable) {
-    using Map = IncrementalNodeMap<std::string, int, TransparentStringHash,
-                                   std::equal_to<>>;
-    Map map(Map::kDefaultGrowLoadNum, Map::kDefaultShrinkLoadNum,
-            /*min_shrink_buckets=*/0);
-    std::vector<std::string> keys;
-    while (map.bucket_count() < 128) {
-        keys.push_back("tiny_" + std::to_string(keys.size()));
-        ASSERT_TRUE(map.try_emplace(keys.back(), int(keys.size())).second);
-    }
-    for (size_t i = 1; i < keys.size(); ++i) {
-        ASSERT_EQ(map.erase(keys[i]), 1u);
-    }
-    ASSERT_EQ(map.size(), 1u);
-    ASSERT_EQ(map.bucket_count(), 16u);
-    ASSERT_EQ(map.erase(keys[0]), 1u);
-    EXPECT_EQ(map.bucket_count(), 0u);
-}
-
-TEST(IncrementalNodeMapTest, DefaultHashTryEmplaceConvertsKeyOnce) {
-    IncrementalNodeMap<std::string, int> map;
-    auto [sv_it, sv_ok] = map.try_emplace(std::string_view("a"), 1);
-    ASSERT_TRUE(sv_ok);
-    EXPECT_EQ(sv_it->first, "a");
-    auto [lit_it, lit_ok] = map.try_emplace("b", 2);
-    ASSERT_TRUE(lit_ok);
-    EXPECT_EQ(lit_it->first, "b");
-    auto [dup_it, dup_ok] = map.try_emplace(std::string_view("a"), 3);
+    ASSERT_EQ(exact.bucket_count(), 16u);
+    const auto [dup_it, dup_ok] = exact.try_emplace("g_0", 999);
     EXPECT_FALSE(dup_ok);
-    EXPECT_EQ(dup_it->second, 1);
-    // Non-transparent find/contains/extract/erase convert const char* once via
-    // the const Key& overload.
-    EXPECT_TRUE(map.contains("a"));
-    ASSERT_NE(map.find("b"), map.end());
-    EXPECT_EQ(map.find("b")->second, 2);
-    EXPECT_EQ(map.erase("b"), 1u);
-    auto nh = map.extract("a");
-    ASSERT_NE(nh, nullptr);
-    EXPECT_EQ(nh->entry.second, 1);
+    EXPECT_EQ(dup_it->second, 0);
+    EXPECT_EQ(exact.bucket_count(), 16u);
+
+    // 3. Throwing Value constructor leaves an empty map at 0 buckets (strong
+    // exception safety).
+    struct ThrowingValue {
+        int v;
+        explicit ThrowingValue(int x, bool fail) : v(x) {
+            if (fail) {
+                throw std::runtime_error("boom");
+            }
+        }
+    };
+    IncrementalNodeMap<std::string, ThrowingValue, TransparentStringHash,
+                       std::equal_to<>>
+        tmap;
+    EXPECT_THROW((void)tmap.try_emplace("bad", 1, true), std::runtime_error);
+    EXPECT_TRUE(tmap.empty());
+    EXPECT_EQ(tmap.bucket_count(), 0u);
+    ASSERT_TRUE(tmap.try_emplace("good", 7, false).second);
+    EXPECT_EQ(tmap.find("good")->second.v, 7);
+
+    // 4. Conditional noexcept: noexcept transparent keys stay noexcept, while a
+    // throwing heterogeneous key propagates its exception cleanly instead of
+    // terminating.
+    static_assert(noexcept(map.find(std::string_view{})));
+    static_assert(noexcept(map.find(PrehashedStringView{"", 0})));
+    static_assert(noexcept(map.erase(std::declval<const std::string&>())));
+
+    struct ThrowingKey {
+        std::string_view sv;
+        bool throw_on_eq = false;
+    };
+    struct MixedHash {
+        using is_transparent = void;
+        size_t operator()(const std::string& s) const noexcept {
+            return TransparentStringHash{}(s);
+        }
+        size_t operator()(const ThrowingKey& k) const {
+            return TransparentStringHash{}(k.sv);
+        }
+    };
+    struct MixedEqual {
+        using is_transparent = void;
+        bool operator()(const std::string& a,
+                        const std::string& b) const noexcept {
+            return a == b;
+        }
+        bool operator()(const std::string& a, const ThrowingKey& b) const {
+            if (b.throw_on_eq) {
+                throw std::runtime_error("eq boom");
+            }
+            return a == b.sv;
+        }
+        bool operator()(const ThrowingKey& a, const std::string& b) const {
+            return (*this)(b, a);
+        }
+    };
+    IncrementalNodeMap<std::string, int, MixedHash, MixedEqual> hmap;
+    static_assert(!noexcept(hmap.find(ThrowingKey{"k", false})));
+    static_assert(!noexcept(hmap.erase(ThrowingKey{"k", false})));
+    ASSERT_TRUE(hmap.try_emplace(std::string("k"), 1).second);
+    EXPECT_THROW((void)hmap.find(ThrowingKey{"k", true}), std::runtime_error);
+    EXPECT_THROW((void)hmap.erase(ThrowingKey{"k", true}), std::runtime_error);
+    EXPECT_EQ(hmap.size(), 1u);
+    EXPECT_EQ(hmap.find(ThrowingKey{"k", false})->second, 1);
 }
 
-TEST(IncrementalNodeMapTest, KeyEqualThrowingBoolConversionPropagates) {
-    struct BoolProxy {
-        bool value;
-        bool should_throw;
-        operator bool() const {
-            if (should_throw) {
-                throw std::runtime_error("bool conversion failed");
-            }
-            return value;
+TEST(IncrementalNodeMapTest, CollidingHashPreservesOtherKeys) {
+    IncrementalNodeMap<size_t, size_t, TransparentCollidingHash> map;
+    constexpr size_t kKeys = 512;
+    for (size_t i = 0; i < kKeys; ++i) {
+        ASSERT_TRUE(map.try_emplace(i, i).second);
+    }
+    for (size_t k : {size_t{0}, size_t{256}, kKeys - 1}) {
+        ASSERT_EQ(map.erase(k), 1u);
+    }
+    for (size_t i = 0; i < kKeys; ++i) {
+        if (i == 0 || i == 256 || i == kKeys - 1) {
+            EXPECT_EQ(map.find(i), map.end());
+            continue;
         }
-    };
-    static bool throw_on_convert = false;
-    struct ProxyEqual {
-        BoolProxy operator()(int a, int b) const noexcept {
-            return {a == b, throw_on_convert};
-        }
-    };
-
-    throw_on_convert = false;
-    IncrementalNodeMap<int, int, std::hash<int>, ProxyEqual> map;
-    ASSERT_TRUE(map.try_emplace(1, 2).second);
-    static_assert(!noexcept(map.find(1)));
-
-    throw_on_convert = true;
-    EXPECT_THROW((void)map.find(1), std::runtime_error);
-    throw_on_convert = false;
+        const auto it = map.find(i);
+        ASSERT_NE(it, map.end());
+        EXPECT_EQ(it->second, i);
+        ASSERT_EQ(map.erase(i), 1u);
+    }
+    EXPECT_TRUE(map.empty());
+    EXPECT_EQ(map.bucket_count(), 0u);
 }
 
 }  // namespace

@@ -230,113 +230,12 @@ using SlotMap = IncrementalNodeMap<std::string, KeySlot, TransparentStringHash,
                                    std::equal_to<>>;
 
 // One of a route's stripes: a share of its slots under one lock.
-// Cacheline-aligned so adjacent stripes do not false-share their shared_mutex.
+// Cacheline-aligned so adjacent stripes do not false-share their shared_mutex,
+// and `slots` sits on its own cache line away from the lock.
 struct alignas(64) Stripe {
-    static constexpr size_t kMinOffLockBucketCount = 1024;
-    static constexpr size_t kMinShrinkBuckets = 64;
-    // Per-stripe staggered grow thresholds (out of SlotMap::kLoadDenom = 1024):
-    // 0.75..0.98 so bucket-array swaps across the 1024 stripes do not cluster.
-    static constexpr uint16_t kGrowLoadNumMin = 768;
-    static constexpr uint16_t kGrowLoadNumMax = 1004;
-    // Per-stripe staggered shrink thresholds: 0.1875..0.25, keeping wide
-    // hysteresis below `kGrowLoadNumMin`.
-    static constexpr uint16_t kShrinkLoadNumMin = 192;
-    static constexpr uint16_t kShrinkLoadNumMax = 256;
-    static constexpr uint8_t kOomBackoffOps = 64;
-
     mutable std::shared_mutex lock;
-    // Protected strictly by exclusive `lock`: prevents concurrent unlocked
-    // bucket allocations on the same stripe, and backs off independently on
-    // grow vs shrink OOM so grow OOM never blocks memory-reclaiming shrinks.
-    bool rehash_preparing = false;
-    uint8_t grow_backoff = 0;
-    uint8_t shrink_backoff = 0;
     alignas(64) SlotMap slots;
-
-    [[nodiscard]] static bool ConsumeBackoffLocked(uint8_t& backoff) noexcept {
-        if (backoff == 0) {
-            return false;
-        }
-        --backoff;
-        return true;
-    }
-
-    static void LogBucketAllocFailure(size_t target_buckets) noexcept {
-        try {
-            static std::atomic<uint64_t> oom_log_count{0};
-            if ((oom_log_count.fetch_add(1, std::memory_order_relaxed) % 100) ==
-                0) {
-                LOG(WARNING) << "ObjectRoute bucket allocation failed for "
-                             << target_buckets << " buckets; backing off";
-            }
-        } catch (...) {
-        }
-    }
-
-    // Logs a small-bucket inline allocation failure after `lock` is released.
-    struct PendingAllocLog {
-        size_t target_buckets = 0;
-        ~PendingAllocLog() {
-            if (target_buckets != 0) {
-                LogBucketAllocFailure(target_buckets);
-            }
-        }
-    };
-
-    // Allocates and commits `plan`. Arrays >= kMinOffLockBucketCount release
-    // and re-acquire `guard` around allocation (callers must not retain
-    // iterators, references, or prior lookup results across this call); smaller
-    // arrays allocate inline. Retired or unused buffers go into `dead_buckets`
-    // for off-lock free. OOM on large contiguous bucket arrays degrades by
-    // arming `backoff` rather than failing writes or terminating `noexcept`
-    // slot teardown.
-    void ResizeBucketsMayUnlock(std::unique_lock<std::shared_mutex>& guard,
-                                SlotMap::ResizePlan plan, uint8_t& backoff,
-                                SlotMap::BucketBuffer& dead_buckets,
-                                PendingAllocLog& pending_log) noexcept {
-        assert(dead_buckets.empty());
-        if (rehash_preparing || ConsumeBackoffLocked(backoff)) {
-            return;
-        }
-        const size_t expected_bc = slots.bucket_count();
-        const bool off_lock = plan.target_buckets >= kMinOffLockBucketCount;
-        if (off_lock) {
-            rehash_preparing = true;
-            guard.unlock();
-        }
-        SlotMap::BucketBuffer next;
-        bool allocated = false;
-        try {
-            next = SlotMap::AllocateBuckets(plan);
-            allocated = true;
-        } catch (...) {
-            next = {};
-            if (off_lock) {
-                LogBucketAllocFailure(plan.target_buckets);
-            }
-        }
-        if (off_lock) {
-            guard.lock();
-            rehash_preparing = false;
-        }
-        if (!allocated) {
-            if (slots.bucket_count() >= expected_bc) {
-                backoff = kOomBackoffOps;
-            }
-            if (!off_lock) {
-                pending_log.target_buckets = plan.target_buckets;
-            }
-            return;
-        }
-        dead_buckets = slots.CommitBuckets(std::move(next));
-    }
 };
-
-#if defined(__GLIBCXX__) && defined(__GLIBC__) && defined(__x86_64__)
-static_assert(
-    sizeof(Stripe) <= 128,
-    "Stripe should stay within 2 cache lines on glibc/libstdc++ x86-64");
-#endif
 
 // A counted hold on a slot. A slot that holds no object stays in the route's
 // map while any handle holds it, so a holder can still lock it; the release of
@@ -346,24 +245,22 @@ static_assert(
 class SlotHandle {
    public:
     SlotHandle() = default;
-    SlotHandle(Stripe& stripe, SlotMap::Node& node) noexcept
-        : stripe_(&stripe), node_(&node) {
-        node.entry.second.state_.fetch_add(1, std::memory_order_relaxed);
+    SlotHandle(Stripe& stripe, KeySlot& slot) noexcept
+        : stripe_(&stripe), slot_(&slot) {
+        slot.state_.fetch_add(1, std::memory_order_relaxed);
     }
     SlotHandle(SlotHandle&& other) noexcept
         : stripe_(std::exchange(other.stripe_, nullptr)),
-          node_(std::exchange(other.node_, nullptr)) {}
+          slot_(std::exchange(other.slot_, nullptr)) {}
     SlotHandle(const SlotHandle&) = delete;
     SlotHandle& operator=(const SlotHandle&) = delete;
     SlotHandle& operator=(SlotHandle&&) = delete;
     ~SlotHandle() { reset(); }
 
-    KeySlot* get() const noexcept {
-        return node_ == nullptr ? nullptr : &node_->entry.second;
-    }
-    KeySlot& operator*() const noexcept { return node_->entry.second; }
-    KeySlot* operator->() const noexcept { return &node_->entry.second; }
-    explicit operator bool() const noexcept { return node_ != nullptr; }
+    KeySlot* get() const noexcept { return slot_; }
+    KeySlot& operator*() const noexcept { return *slot_; }
+    KeySlot* operator->() const noexcept { return slot_; }
+    explicit operator bool() const noexcept { return slot_ != nullptr; }
 
     // Lets go of the slot, and drops it from the map when this was its last
     // handle and it holds no object. That takes the stripe lock and destroys
@@ -373,16 +270,15 @@ class SlotHandle {
 
    private:
     Stripe* stripe_ = nullptr;
-    SlotMap::Node* node_ = nullptr;
+    KeySlot* slot_ = nullptr;
 };
 
 inline void SlotHandle::reset() noexcept {
-    if (node_ == nullptr) {
+    if (slot_ == nullptr) {
         return;
     }
     Stripe* const stripe = std::exchange(stripe_, nullptr);
-    SlotMap::Node* const node = std::exchange(node_, nullptr);
-    KeySlot* const slot = &node->entry.second;
+    KeySlot* const slot = std::exchange(slot_, nullptr);
     // Anything but a sole holder of an empty slot only counts down. The
     // compare-exchange decides on the value it replaces, so an object
     // published or torn down by another holder meanwhile is not missed.
@@ -399,22 +295,11 @@ inline void SlotHandle::reset() noexcept {
     // waited is seen in the count, so the slot goes only if it is still the
     // last. Until then this handle keeps it alive. The acquire orders the
     // other holders' accesses before the slot is destroyed.
-    // Declare retired handles before the lock so node destruction and bucket
-    // array deallocation run outside `stripe->lock`.
-    SlotMap::NodeHandle erased_node;
-    SlotMap::BucketBuffer dead_buckets;
-    Stripe::PendingAllocLog pending_log;
     std::unique_lock<std::shared_mutex> lock(stripe->lock);
     if (slot->state_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        erased_node = stripe->slots.extract_node(*node);
-        if (stripe->slots.empty()) {
-            dead_buckets = stripe->slots.ReleaseIfEmpty();
-            stripe->grow_backoff = 0;
-            stripe->shrink_backoff = 0;
-        } else if (const auto plan = stripe->slots.PlannedShrink()) {
-            stripe->ResizeBucketsMayUnlock(lock, plan, stripe->shrink_backoff,
-                                           dead_buckets, pending_log);
-        }
+        // IncrementalNodeMap::erase() steps linear merges and reclaims sparse
+        // or empty bucket arrays without moving remaining nodes.
+        stripe->slots.erase(slot->key());
     }
 }
 
@@ -544,9 +429,9 @@ class Guard {
 
 class ObjectRoute {
    public:
-    // A stripe's map can swap its backing bucket array under its exclusive
-    // lock, which stalls every reader of the stripe, and a batch read touches
-    // every stripe. Many small stripes keep each stall short.
+    // A stripe's map rehashes under its exclusive lock, which stalls every
+    // reader of the stripe, and a batch read touches every stripe. Many
+    // small stripes keep each stall short.
     static constexpr size_t kStripeCount = 1024;
 
     // `observer`, when set, outlives the route; it hears of read releases
@@ -555,31 +440,27 @@ class ObjectRoute {
                          bool report_reads = false)
         : observer_(observer),
           report_reads_(observer != nullptr && report_reads) {
-        // Assign staggered grow and shrink thresholds across stripes using a
-        // bit-reversed permutation so bucket-array swaps do not cluster.
-        constexpr size_t kGrowSpread =
-            Stripe::kGrowLoadNumMax - Stripe::kGrowLoadNumMin;
-        constexpr size_t kShrinkSpread =
-            Stripe::kShrinkLoadNumMax - Stripe::kShrinkLoadNumMin;
+        // Stagger grow (0.75..0.98) and shrink (0.1875..0.25) thresholds across
+        // stripes using bit-reversed indices so bucket-array swaps do not
+        // cluster.
+        static_assert(SlotMap::kLoadDenom == 1024,
+                      "Staggered threshold numerators assume kLoadDenom==1024");
         constexpr int kStripeBits = std::countr_zero(kStripeCount);
-        auto reverse_stripe_bits = [](size_t v) constexpr -> size_t {
-            size_t r = 0;
-            for (int b = 0; b < kStripeBits; ++b) {
-                r = (r << 1) | (v & 1u);
-                v >>= 1;
-            }
-            return r;
-        };
+        constexpr uint16_t kGrowMin = 768;
+        constexpr uint16_t kGrowMax = 1004;
+        constexpr uint16_t kShrinkMin = 192;
+        constexpr uint16_t kShrinkMax = 256;
         for (size_t i = 0; i < kStripeCount; ++i) {
-            const size_t rank = reverse_stripe_bits(i);
-            const auto grow_num = static_cast<uint16_t>(
-                Stripe::kGrowLoadNumMin +
-                (rank * kGrowSpread) / (kStripeCount - 1));
-            const auto shrink_num = static_cast<uint16_t>(
-                Stripe::kShrinkLoadNumMin +
-                (rank * kShrinkSpread) / (kStripeCount - 1));
-            stripes_[i].slots.set_thresholds(grow_num, shrink_num,
-                                             Stripe::kMinShrinkBuckets);
+            size_t rank = 0;
+            for (int b = 0; b < kStripeBits; ++b) {
+                rank = (rank << 1) | ((i >> b) & 1u);
+            }
+            const uint16_t grow = static_cast<uint16_t>(
+                kGrowMin + (rank * (kGrowMax - kGrowMin)) / (kStripeCount - 1));
+            const uint16_t shrink = static_cast<uint16_t>(
+                kShrinkMin +
+                (rank * (kShrinkMax - kShrinkMin)) / (kStripeCount - 1));
+            stripes_[i].slots.set_thresholds(grow, shrink);
         }
     }
     ObjectRoute(const ObjectRoute&) = delete;
@@ -705,9 +586,6 @@ class ObjectRoute {
     struct DeferredRead {
         size_t index;
         SlotHandle slot;
-
-        DeferredRead(size_t index, Stripe& stripe, SlotMap::Node& node)
-            : index(index), slot(stripe, node) {}
     };
     struct HashedKeyIndex {
         uint32_t index;
@@ -923,18 +801,13 @@ class ObjectRoute::Cursor {
                 AssertNotInCursor();
                 stripe_lock_ = std::shared_lock<std::shared_mutex>(stripe.lock);
                 ++cursor_stripes_;
-                if (stripe.slots.empty()) {
-                    UnlockStripe();
-                    continue;
-                }
                 slot_it_ = stripe.slots.begin();
             }
             while (slot_it_ != stripe.slots.end()) {
-                auto cur = slot_it_++;
-                KeySlot& slot = cur->second;
+                KeySlot& slot = (slot_it_++)->second;
                 Lock lock(slot.mutex_, std::try_to_lock);
                 if (!lock.owns_lock()) {
-                    deferred_.emplace_back(stripe, cur.node());
+                    deferred_.emplace_back(stripe, slot);
                     continue;
                 }
                 if (slot.record_.has_value()) {
@@ -1033,50 +906,26 @@ inline SlotHandle ObjectRoute::FindSlot(std::string_view key) const {
     std::shared_lock<std::shared_mutex> lock(stripe.lock);
     const auto it = stripe.slots.find(PrehashedStringView{key, hash});
     return it == stripe.slots.end() ? SlotHandle()
-                                    : SlotHandle(stripe, it.node());
+                                    : SlotHandle(stripe, it->second);
 }
 
 inline SlotHandle ObjectRoute::FindOrCreateSlot(std::string_view key) {
     AssertNotInCursor();
     const size_t hash = TransparentStringHash{}(key);
-    const PrehashedStringView prehashed{key, hash};
     Stripe& stripe = stripes_[StripeIndexFromHash(hash)];
     {
         std::shared_lock<std::shared_mutex> lock(stripe.lock);
-        const auto it = stripe.slots.find(prehashed);
+        const auto it = stripe.slots.find(PrehashedStringView{key, hash});
         if (it != stripe.slots.end()) {
-            return SlotHandle(stripe, it.node());
+            return SlotHandle(stripe, it->second);
         }
     }
-
-    SlotMap::BucketBuffer dead_buckets;
-    Stripe::PendingAllocLog pending_log;
-    bool consume_grow_backoff = false;
     std::unique_lock<std::shared_mutex> lock(stripe.lock);
-    if (stripe.slots.bucket_count() > 0 && !stripe.rehash_preparing) {
-        if (const auto plan = stripe.slots.PlannedGrow()) {
-            if (stripe.grow_backoff != 0) {
-                consume_grow_backoff = true;
-            } else {
-                if (const auto it = stripe.slots.find(prehashed);
-                    it != stripe.slots.end()) {
-                    return SlotHandle(stripe, it.node());
-                }
-                stripe.ResizeBucketsMayUnlock(lock, plan, stripe.grow_backoff,
-                                              dead_buckets, pending_log);
-            }
-        }
-    }
-
-    const auto [it, created] =
-        stripe.slots.try_emplace_no_resize(prehashed, key);
+    const auto [it, created] = stripe.slots.try_emplace(key);
     if (created) {
         it->second.key_ = &it->first;
-        if (consume_grow_backoff) {
-            (void)Stripe::ConsumeBackoffLocked(stripe.grow_backoff);
-        }
     }
-    return SlotHandle(stripe, it.node());
+    return SlotHandle(stripe, it->second);
 }
 
 template <LockMode kMode>
@@ -1112,7 +961,7 @@ void ObjectRoute::ReadKeyInLockedStripe(Stripe& stripe, size_t index,
     std::shared_lock<std::shared_mutex> slot_lock(slot.mutex_,
                                                   std::try_to_lock);
     if (!slot_lock.owns_lock()) [[unlikely]] {
-        deferred.emplace_back(index, stripe, it.node());
+        deferred.push_back({index, SlotHandle(stripe, slot)});
         return;
     }
     if (slot.record_.has_value()) {
