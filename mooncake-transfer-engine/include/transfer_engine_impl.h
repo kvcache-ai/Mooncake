@@ -43,6 +43,7 @@
 #include "transport/device/nccl_device_transport.h"
 #endif
 #ifdef WITH_METRICS
+#include "timer_scheduler.h"
 #include "ylt/metric/counter.hpp"
 #include "ylt/metric/histogram.hpp"
 #endif
@@ -135,6 +136,8 @@ class TransferEngineImpl {
     int removeLocalSegment(const std::string& segment_name);
 
     int enableMemoryRegistrationReuse();
+
+    void releaseFailedRegistrationBuffer(TransferEngine::OwnedBuffer buffer);
 
     int registerLocalMemory(void* addr, size_t length,
                             const std::string& location = kWildcardLocation,
@@ -234,6 +237,10 @@ class TransferEngineImpl {
             RWSpinlock::WriteGuard guard(send_notifies_lock_);
             notifies_to_send_.erase(batch_id);
         });
+    }
+
+    Status cancelBatch(BatchID batch_id) {
+        return multi_transports_->cancelBatch(batch_id);
     }
 
     int getNotifies(std::vector<TransferMetadata::NotifyDesc>& notifies);
@@ -521,6 +528,9 @@ class TransferEngineImpl {
     std::mutex registration_reuse_mutex_;
     std::map<uintptr_t, size_t> registration_users_;
     std::vector<void*> failed_rollbacks_;
+    // Declared before multi_transports_ so any outstanding allocations
+    // outlive the transports during engine destruction.
+    std::vector<TransferEngine::OwnedBuffer> failed_rollback_buffers_;
 
     bool hasOverlapLocked(uintptr_t addr, uint64_t length) const;
 
@@ -540,6 +550,7 @@ class TransferEngineImpl {
     void clearSkipRegistrationLocked(void* addr);
 
     std::shared_ptr<TransferMetadata> metadata_;
+    bool rpc_meta_entry_conflict_ = false;
     std::string local_server_name_;
     std::shared_mutex mutex_;
     MemoryRegionMap local_memory_regions_;
@@ -609,8 +620,8 @@ class TransferEngineImpl {
     std::vector<int64_t> prev_bucket_counts_;
     std::mutex metrics_snapshot_mutex_;
 
-    std::thread metrics_reporting_thread_;
-    std::atomic<bool> should_stop_metrics_thread_{false};
+    TimerScheduler metrics_reporting_scheduler_{1};
+    TimerScheduler::TimerPtr metrics_reporting_timer_;
     bool metrics_enabled_{false};
     uint64_t metrics_interval_seconds_{5};
 

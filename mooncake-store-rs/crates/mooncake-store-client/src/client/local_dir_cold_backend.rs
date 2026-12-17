@@ -451,6 +451,7 @@ fn route_from_recovered_cold_object(
         replicas: Vec::new(),
     };
     let mut route = ObjectRoute {
+        storage_policy: recovered.manifest.storage_policy.clone(),
         key: recovered.manifest.key.clone(),
         namespace: recovered.manifest.namespace.clone(),
         logical_key: recovered.manifest.logical_key.clone(),
@@ -1337,32 +1338,6 @@ impl PersistentStorageBackend for LocalDirPersistentStorageBackend {
 mod tests {
     use super::*;
 
-    struct TestTempDir(std::path::PathBuf);
-    impl TestTempDir {
-        fn new(path: std::path::PathBuf) -> Self {
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("test temp dir should be creatable");
-            Self(path)
-        }
-        fn path(&self) -> &std::path::Path {
-            &self.0
-        }
-    }
-    impl Drop for TestTempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-            if let Some(parent) = self.0.parent() {
-                if parent
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("mooncake-store-client-cold-backend-"))
-                {
-                    let _ = std::fs::remove_dir(parent);
-                }
-            }
-        }
-    }
-
     #[test]
     fn encode_backend_payload_roundtrips_with_checksum() {
         let payload = b"hello cold tier";
@@ -1400,6 +1375,7 @@ mod tests {
         let payload = b"manifest payload";
         let checksum = payload_checksum(payload);
         let manifest = ColdObjectManifest {
+            storage_policy: None,
             key: ObjectKey::new("tenant::key"),
             namespace: Some(NamespaceScope {
                 tenant: "tenant".to_string(),
@@ -1585,7 +1561,7 @@ mod tests {
 
     #[test]
     fn local_dir_backend_put_get_delete_cycle() {
-        let root = TestTempDir::new(default_cold_tier_root().join("local-dir-put-get-delete"));
+        let root = TestTempDir::new("local-dir-put-get-delete");
         let backend = LocalDirPersistentStorageBackend::new_with_root(root.path());
         let payload = b"cycle-payload";
         let checksum = payload_checksum(payload);
@@ -1617,7 +1593,7 @@ mod tests {
 
     #[test]
     fn local_dir_scan_recovered_objects_reads_self_describing_bin() {
-        let root = TestTempDir::new(default_cold_tier_root().join("local-dir-scan-manifest"));
+        let root = TestTempDir::new("local-dir-scan-manifest");
         let backend = LocalDirPersistentStorageBackend::new_with_root(root.path());
         let payload = b"recover-me";
         let checksum = payload_checksum(payload);
@@ -1635,6 +1611,7 @@ mod tests {
             replicas: Vec::new(),
         };
         let route = ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("recover-key"),
             namespace: Some(NamespaceScope {
                 tenant: "tenant".to_string(),
@@ -1688,6 +1665,7 @@ mod tests {
         );
         let recovered = RecoveredColdObject {
             manifest: ColdObjectManifest {
+                storage_policy: None,
                 key: ObjectKey::new("recover-nof-key"),
                 namespace: Some(NamespaceScope {
                     tenant: "tenant".to_string(),
@@ -1784,7 +1762,7 @@ mod tests {
 
     #[test]
     fn local_dir_backend_pending_source_lifecycle() {
-        let root = TestTempDir::new(default_cold_tier_root().join("local-dir-pending-source"));
+        let root = TestTempDir::new("local-dir-pending-source");
         let backend = LocalDirPersistentStorageBackend::new_with_root(root.path());
         let payload = b"pending-src";
         let checksum = payload_checksum(payload);
@@ -1810,7 +1788,7 @@ mod tests {
 
     #[test]
     fn collect_local_dir_file_stats_counts_recursive_files() {
-        let root = TestTempDir::new(default_cold_tier_root().join("file-stats-recursive"));
+        let root = TestTempDir::new("file-stats-recursive");
         let sub = root.path().join("a").join("b");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(root.path().join("top.bin"), b"12345").unwrap();
@@ -1823,7 +1801,7 @@ mod tests {
 
     #[test]
     fn collect_local_dir_file_stats_returns_zero_for_missing_dir() {
-        let root = TestTempDir::new(default_cold_tier_root().join("file-stats-missing"));
+        let root = TestTempDir::new("file-stats-missing");
         let missing = root.path().join("nonexistent");
         let (count, bytes) =
             LocalDirPersistentStorageBackend::collect_file_stats(&missing).unwrap();
@@ -1847,7 +1825,7 @@ mod tests {
 
     #[test]
     fn remove_file_optional_removes_existing_file() {
-        let root = TestTempDir::new(default_cold_tier_root().join("remove-optional-existing"));
+        let root = TestTempDir::new("remove-optional-existing");
         let path = root.path().join("to-remove.bin");
         std::fs::write(&path, b"removable").unwrap();
         let result = remove_file_optional(&path, "test").unwrap();

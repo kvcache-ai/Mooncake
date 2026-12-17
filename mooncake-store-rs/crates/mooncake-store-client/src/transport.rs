@@ -2790,25 +2790,6 @@ mod tests {
             Err(StoreError::Unsupported("unused in test".to_string()))
         }
 
-        fn reserve_segment(
-            &self,
-            _owner: &mooncake_store_core::ClientRuntimeId,
-            _segment: &mooncake_store_core::SegmentName,
-            _length_bytes: u64,
-        ) -> Result<mooncake_store_core::SegmentReservation> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
-        fn release_segment(
-            &self,
-            _owner: &mooncake_store_core::ClientRuntimeId,
-            _segment: &mooncake_store_core::SegmentName,
-            _offset_bytes: u64,
-            _length_bytes: u64,
-        ) -> Result<()> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
         fn get_object_route(
             &self,
             _key: &mooncake_store_core::ObjectKey,

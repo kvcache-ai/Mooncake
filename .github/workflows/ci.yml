@@ -32,7 +32,7 @@ concurrency:
 jobs:
   fast-checks:
     name: Fast lint, format, contract, and path checks
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
       src: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.src }}
@@ -176,7 +176,7 @@ jobs:
         status=0
         for py in python3.10 python3.12; do
           echo "=== Running Engram CPU contracts with ${py} ==="
-          "${py}" -m pytest -q scripts/test_engram_tables.py python/tests/store/test_facade.py python/tests/store/test_structured_ranges_properties.py || status=1
+          "${py}" -m pytest -q scripts/test_engram_tables.py python/tests/store/test_facade.py python/tests/store/test_structured_ranges_properties.py python/tests/store/rs/test_is_exist_contract.py || status=1
         done
         exit "$status"
       shell: bash
@@ -242,7 +242,7 @@ jobs:
     name: Check Sphinx docs build
     needs: [fast-checks]
     if: needs.fast-checks.outputs.docs == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
     - uses: actions/checkout@v4
@@ -267,7 +267,7 @@ jobs:
     name: Automatic Ordinary CI
     if: github.event_name != 'push' && always()
     needs: [fast-checks, docs-check]
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require completed ordinary checks
