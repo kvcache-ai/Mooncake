@@ -781,7 +781,8 @@ class StorageBackend {
     tl::expected<void, ErrorCode> AuthorizeEviction(
         std::vector<FileRecord>& pending, std::vector<std::string>& keys,
         const StorageBackendInterface::EvictionHandler& handler,
-        size_t* out_rotated = nullptr);
+        size_t* out_rotated = nullptr,
+        ErrorCode* out_notification_error = nullptr);
     void RestoreFileToWriteQueueFront(const FileRecord& record);
     void RestoreFileToWriteQueue(const FileRecord& record, bool to_front);
 

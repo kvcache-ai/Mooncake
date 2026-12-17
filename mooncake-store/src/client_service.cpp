@@ -2962,6 +2962,10 @@ void Client::healDanglingLocalDiskBatchStarts(
                 master_client_.tenant_id()));
         evict_replica_ids.push_back(*replica_id);
         evict_positions.emplace_back(j);
+        auto& op = ops[active_indices[already_exists[j]]];
+        op.SetTerminalError(
+            ErrorCode::OBJECT_NOT_FOUND, PutOperationState::MASTER_FAILED,
+            "Local disk backing file is missing and replica was not healed");
     }
     if (evict_keys.empty()) {
         return;
@@ -3013,14 +3017,14 @@ void Client::healDanglingLocalDiskBatchStarts(
         if (!retry_responses[r]) {
             // OBJECT_ALREADY_EXISTS again means another writer won the race;
             // the idempotent skip applies. Any other error is reported as is.
-            if (retry_responses[r].error() !=
-                ErrorCode::OBJECT_ALREADY_EXISTS) {
-                op.SetTerminalError(retry_responses[r].error(),
-                                    PutOperationState::MASTER_FAILED,
-                                    "Master failed to start put operation");
-            }
+            op.SetTerminalError(retry_responses[r].error(),
+                                PutOperationState::MASTER_FAILED,
+                                "Master failed to start put operation");
             continue;
         }
+        op.state = PutOperationState::PENDING;
+        op.result = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        op.failure_context.reset();
         op.replicas = std::move(retry_responses[r].value());
         op.RecordAllocatedReplicas();
         if (std::none_of(op.replicas.begin(), op.replicas.end(),

@@ -1120,8 +1120,11 @@ tl::expected<void, ErrorCode> StorageBackend::DeleteEvictedFile(
 tl::expected<void, ErrorCode> StorageBackend::AuthorizeEviction(
     std::vector<FileRecord>& pending, std::vector<std::string>& keys,
     const StorageBackendInterface::EvictionHandler& handler,
-    size_t* out_rotated) {
+    size_t* out_rotated, ErrorCode* out_notification_error) {
     if (out_rotated != nullptr) *out_rotated = 0;
+    if (out_notification_error != nullptr) {
+        *out_notification_error = ErrorCode::OK;
+    }
     auto restore_all = [&] {
         for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
             RestoreFileToWriteQueueFront(*it);
@@ -1140,22 +1143,11 @@ tl::expected<void, ErrorCode> StorageBackend::AuthorizeEviction(
             for (const auto& key : keys) {
                 auto result = handler({key});
                 if (!result) {
-                    if (result.error() !=
-                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
-                        restore_all();
-                        return tl::make_unexpected(result.error());
-                    }
                     decisions.emplace_back(tl::make_unexpected(result.error()));
                 } else if (result->size() != 1) {
-                    restore_all();
-                    return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+                    decisions.emplace_back(
+                        tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
                 } else {
-                    if (!(*result)[0] &&
-                        (*result)[0].error() !=
-                            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
-                        restore_all();
-                        return tl::make_unexpected((*result)[0].error());
-                    }
                     decisions.emplace_back(std::move((*result)[0]));
                 }
             }
@@ -1173,9 +1165,10 @@ tl::expected<void, ErrorCode> StorageBackend::AuthorizeEviction(
     for (const auto& result : *results) {
         if (!result) {
             all_ok = false;
-            if (result.error() != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
-                restore_all();
-                return tl::make_unexpected(result.error());
+            if (result.error() != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS &&
+                out_notification_error != nullptr &&
+                *out_notification_error == ErrorCode::OK) {
+                *out_notification_error = result.error();
             }
         }
     }
@@ -1183,20 +1176,26 @@ tl::expected<void, ErrorCode> StorageBackend::AuthorizeEviction(
         return {};
     }
 
-    std::vector<FileRecord> approved, anonymous, protected_files;
+    std::vector<FileRecord> approved, anonymous, protected_files, failed;
     size_t index = 0;
     for (const auto& file : pending) {
         if (file.key.empty()) {
             anonymous.push_back(file);
             continue;
         }
-        if ((*results)[index++]) {
+        const auto& result = (*results)[index++];
+        if (result) {
             approved.push_back(file);
-        } else {
+        } else if (result.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
             protected_files.push_back(file);
+        } else {
+            failed.push_back(file);
         }
     }
     for (auto it = anonymous.rbegin(); it != anonymous.rend(); ++it) {
+        RestoreFileToWriteQueueFront(*it);
+    }
+    for (auto it = failed.rbegin(); it != failed.rend(); ++it) {
         RestoreFileToWriteQueueFront(*it);
     }
     for (const auto& file : protected_files) {
@@ -1211,7 +1210,11 @@ tl::expected<void, ErrorCode> StorageBackend::AuthorizeEviction(
         if (!file.key.empty()) keys.push_back(file.key);
     }
     if (pending.empty()) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        const auto error = out_notification_error != nullptr &&
+                                   *out_notification_error != ErrorCode::OK
+                               ? *out_notification_error
+                               : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        return tl::make_unexpected(error);
     }
     return {};
 }
@@ -1277,9 +1280,11 @@ StorageBackend::EnsureDiskSpace(
         }
 
         size_t rotated = 0;
+        ErrorCode notification_error = ErrorCode::OK;
         if (eviction_handler && !pass_keys.empty()) {
             auto authorized = AuthorizeEviction(pending_evictions, pass_keys,
-                                                eviction_handler, &rotated);
+                                                eviction_handler, &rotated,
+                                                &notification_error);
             total_rotated += rotated;
             if (!authorized) {
                 if (authorized.error() ==
@@ -1304,6 +1309,9 @@ StorageBackend::EnsureDiskSpace(
         }
         if (deletion_failed) {
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
+        if (notification_error != ErrorCode::OK) {
+            return tl::make_unexpected(notification_error);
         }
 
         if (CheckDiskSpace(required_size)) {
@@ -1379,9 +1387,11 @@ StorageBackend::EvictAboveDiskWatermark(
         attempts++;
     }
 
+    ErrorCode notification_error = ErrorCode::OK;
     if (eviction_handler && !evicted_keys.empty()) {
-        auto authorized = AuthorizeEviction(pending_evictions, evicted_keys,
-                                            eviction_handler);
+        auto authorized =
+            AuthorizeEviction(pending_evictions, evicted_keys, eviction_handler,
+                              nullptr, &notification_error);
         if (!authorized) return tl::make_unexpected(authorized.error());
     }
 
@@ -1407,6 +1417,9 @@ StorageBackend::EvictAboveDiskWatermark(
     }
     if (deletion_failed) {
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+    }
+    if (notification_error != ErrorCode::OK) {
+        return tl::make_unexpected(notification_error);
     }
     return evicted_keys;
 }
@@ -4496,13 +4509,13 @@ BucketStorageBackend::ReserveAndEvict(
 
         // A successful decision already removed the master's records. Never
         // replay it or roll it back when another bucket failed.
-        PendingEviction approved, retained;
-        approved.disk_index = retained.disk_index = pending.disk_index;
+        PendingEviction approved, protected_buckets, retained;
+        approved.disk_index = protected_buckets.disk_index =
+            retained.disk_index = pending.disk_index;
         size_t throttled = 0;
-        bool rotate_protected = false;
         size_t next = 0;
         for (size_t i = 0; i < decisions.size(); ++i) {
-            auto& dst = decisions[i] ? approved : retained;
+            auto* dst = decisions[i] ? &approved : &retained;
             if (!decisions[i]) {
                 const auto error = decisions[i].error();
                 if (error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
@@ -4516,7 +4529,7 @@ BucketStorageBackend::ReserveAndEvict(
                            error == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
                     auto& [id, meta] = pending.buckets[i];
                     excluded.insert(id);
-                    rotate_protected = true;
+                    dst = &protected_buckets;
                     const auto now = std::chrono::steady_clock::now();
                     meta->last_access_ns_.store(now.time_since_epoch().count(),
                                                 std::memory_order_relaxed);
@@ -4525,19 +4538,22 @@ BucketStorageBackend::ReserveAndEvict(
                 }
             }
             while (next < pending.bucket_ends[i]) {
-                dst.keys.push_back(std::move(pending.keys[next++]));
+                dst->keys.push_back(std::move(pending.keys[next++]));
             }
-            dst.bucket_ends.push_back(static_cast<uint32_t>(dst.keys.size()));
-            dst.evicted_size += pending.bucket_bytes[i];
-            dst.buckets.push_back(std::move(pending.buckets[i]));
+            dst->bucket_ends.push_back(static_cast<uint32_t>(dst->keys.size()));
+            dst->evicted_size += pending.bucket_bytes[i];
+            dst->buckets.push_back(std::move(pending.buckets[i]));
         }
 
         // Release the write reservation with the rollback. A retry must
         // reserve again under mutex_ against the restored quota and keys.
-        retained.write_keys = std::move(pending.write_keys);
-        retained.write_size = pending.write_size;
-        retained.write_bucket_id = pending.write_bucket_id;
-        RestorePreparedEviction(std::move(retained), rotate_protected);
+        auto& write_rollback =
+            retained.buckets.empty() ? protected_buckets : retained;
+        write_rollback.write_keys = std::move(pending.write_keys);
+        write_rollback.write_size = pending.write_size;
+        write_rollback.write_bucket_id = pending.write_bucket_id;
+        RestorePreparedEviction(std::move(protected_buckets), true);
+        RestorePreparedEviction(std::move(retained));
         if (!approved.buckets.empty()) commit(approved);
         if (failure != ErrorCode::OK) return tl::make_unexpected(failure);
 
@@ -6868,13 +6884,15 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                                 batch_keys, pending_eviction);
                 if (pending_eviction.objects.empty()) break;
                 // Notify before allocation: committed records may set
-                // tombstones.
-                proactive_evicted += pending_eviction.objects.size();
+                // tombstones. Protected entries restored by rotation do not
+                // consume the successful eviction budget.
+                const size_t prepared = pending_eviction.objects.size();
                 auto notify_result = NotifyAndCommitPreparedEviction(
                     eviction_handler, pending_eviction);
                 if (!notify_result) {
                     return tl::make_unexpected(notify_result.error());
                 }
+                proactive_evicted += prepared - pending_eviction.rotated;
                 rotated_so_far += pending_eviction.rotated;
                 if (pending_eviction.rotated == 0 ||
                     rotated_so_far >= max_rotations) {

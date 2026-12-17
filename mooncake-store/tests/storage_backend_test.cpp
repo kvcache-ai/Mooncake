@@ -4427,7 +4427,7 @@ TEST_F(StorageBackendTest,
     EXPECT_TRUE(std::filesystem::exists(test_dir + "/f3"));
 }
 
-TEST_F(StorageBackendTest, WatermarkPerFileRetryRollsBackOnTransportFailure) {
+TEST_F(StorageBackendTest, WatermarkPerFileRetryCommitsBeforeTransportFailure) {
     const auto test_dir = data_path + "/watermark_retry_failure";
     std::filesystem::create_directories(test_dir);
     StorageBackend backend(test_dir, "", true);
@@ -4440,28 +4440,27 @@ TEST_F(StorageBackendTest, WatermarkPerFileRetryRollsBackOnTransportFailure) {
     auto result = backend.EvictAboveDiskWatermark(
         0.70, 0.40,
         [](const std::vector<std::string>& keys)
-            -> tl::expected<void, ErrorCode> {
-            if (keys.size() > 1) {
-                return tl::make_unexpected(
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-            }
-            if (keys.front() == "key_1") return {};
-            return tl::make_unexpected(ErrorCode::RPC_FAIL);
+            -> tl::expected<StorageBackendInterface::EvictionResults,
+                            ErrorCode> {
+            StorageBackendInterface::EvictionResults results(keys.size());
+            results.back() = tl::make_unexpected(ErrorCode::RPC_FAIL);
+            return results;
         });
     ASSERT_FALSE(result);
     EXPECT_EQ(ErrorCode::RPC_FAIL, result.error());
-    for (const auto& key : {"key_1", "key_2", "key_3"}) {
+    EXPECT_FALSE(std::filesystem::exists(test_dir + "/key_1"));
+    for (const auto& key : {"key_2", "key_3"}) {
         EXPECT_TRUE(std::filesystem::exists(test_dir + "/" + key));
     }
 
-    // The restored queue remains usable after a partially acknowledged RPC.
+    // The failed file remains usable after the approved file is committed.
     auto retry = backend.EvictAboveDiskWatermark(
-        0.70, 0.40,
+        0.40, 0.40,
         [](const std::vector<std::string>&) -> tl::expected<void, ErrorCode> {
             return {};
         });
     ASSERT_TRUE(retry);
-    EXPECT_EQ((std::vector<std::string>{"key_1", "key_2"}), *retry);
+    EXPECT_EQ((std::vector<std::string>{"key_2"}), *retry);
     EXPECT_FALSE(std::filesystem::exists(test_dir + "/key_1"));
     EXPECT_FALSE(std::filesystem::exists(test_dir + "/key_2"));
     EXPECT_TRUE(std::filesystem::exists(test_dir + "/key_3"));
@@ -5815,6 +5814,44 @@ TEST_F(StorageBackendTest, BucketEvictionCommitsSuccessOnPartialError) {
     EXPECT_TRUE(ReadsBack(backend, 1));
     EXPECT_TRUE(ReadsBack(backend, 2));
     ASSERT_TRUE(OffloadEvictReadKey(backend, 3, nullptr).has_value());
+}
+
+TEST_F(StorageBackendTest, BucketEvictionRotatesOnlyProtectedBuckets) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    size_t calls = 0;
+    std::vector<std::string> retry_keys;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        ++calls;
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        if (calls == 1) {
+            EXPECT_EQ(ends, (std::vector<uint32_t>{1, 2, 3}));
+            results[0] =
+                tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            results[1] = tl::make_unexpected(ErrorCode::RPC_FAIL);
+        } else {
+            retry_keys = keys;
+        }
+        return results;
+    });
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr).has_value());
+    }
+
+    auto failed = backend.EvictAboveDiskWatermark(0, 0);
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::RPC_FAIL);
+    EXPECT_TRUE(ReadsBack(backend, 0));
+    EXPECT_TRUE(ReadsBack(backend, 1));
+    EXPECT_EQ(LoadError(backend, 2), ErrorCode::INVALID_KEY);
+
+    // Only key 0 was protected. The failed key 1 retains its older position.
+    auto retry = backend.EvictAboveDiskWatermark(0, 0);
+    ASSERT_TRUE(retry.has_value());
+    EXPECT_EQ(retry_keys,
+              (std::vector<std::string>{EvictReadKey(1), EvictReadKey(0)}));
 }
 
 TEST_F(StorageBackendTest, BucketEvictionServesReadsUntilMasterAnswers) {
