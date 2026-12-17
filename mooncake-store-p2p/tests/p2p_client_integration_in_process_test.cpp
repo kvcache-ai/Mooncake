@@ -186,6 +186,23 @@ TEST_F(P2PClientIntegrationTest, MissingTransferEngineFailsBeforePublication) {
     pending.Destroy();
 }
 
+TEST_F(P2PClientIntegrationTest, RejectsInvalidProtocolBeforeBorrowingEngine) {
+    P2PClientConfig config;
+    config.local_hostname = "localhost";
+    config.transfer_engine = client_->transfer_engine_;
+    ASSERT_NE(config.transfer_engine, nullptr);
+    for (const auto* protocol : {"rpc_only", "unknown"}) {
+        SCOPED_TRACE(protocol);
+        config.protocol = protocol;
+        P2PClientService pending("P2PHANDSHAKE", 0, false, {}, false);
+        EXPECT_EQ(pending.Init(config), ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(pending.transfer_engine_, nullptr);
+        EXPECT_EQ(pending.GetRpcPort(), 0);
+        pending.Stop();
+        pending.Destroy();
+    }
+}
+
 TEST_F(P2PClientIntegrationTest, QueryReturnsReplicas) {
     const std::string key = "p2p_query_replica";
     const auto data = MakeBuffer(client_, "replica_data");

@@ -491,7 +491,7 @@ struct DummyDeployment {
             config, /*enable_dummy_service=*/true, 4, 0));
         const auto port = RealClientTestHelper::DummyRpcPort(*real.client);
         ASSERT_NE(port, 0);
-        auto dummy_config = ClientConfigBuilder::build_dummy(
+        auto dummy_config = P2PClientConfigBuilder::build_dummy(
             4 * 1024 * 1024, 4 * 1024 * 1024,
             "127.0.0.1:" + std::to_string(port), config.ipc_socket_path);
         ASSERT_EQ(dummy.setup(dummy_config), 0);

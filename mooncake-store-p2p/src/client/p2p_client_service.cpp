@@ -552,6 +552,11 @@ ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
         // SetHeartbeatRpcTimeoutMs already logs the configuration error.
         return heartbeat_config_result;
     }
+    // Native callers can pass a config directly, including a borrowed engine.
+    if (!IsP2PDataProtocol(config.protocol)) {
+        LOG(ERROR) << "unsupported_protocol protocol=" << config.protocol;
+        return ErrorCode::INVALID_PARAMS;
+    }
     transfer_direction_mode_ = config.transfer_direction_mode;
     master_client_.SetHeartbeatRpcPort(config.heartbeat_rpc_port);
     // Reuse this entry when a LOCAL_ONLY service rejoins the cluster.
@@ -678,11 +683,6 @@ ErrorCode P2PClientService::InitTransferEngine(const P2PClientConfig& config) {
         }
         LOG(INFO) << "Using the existing transfer engine and its listener";
     } else {
-        if (config.protocol == "rpc_only") {
-            LOG(ERROR) << "P2P data service requires a transfer engine";
-            return ErrorCode::INVALID_PARAMS;
-        }
-
         const bool auto_port = port == 0;
         const auto ports = auto_port ? ClientAutoPortConfig::FromEnvironment()
                                      : ClientAutoPortConfig{};
@@ -739,12 +739,6 @@ std::shared_ptr<TransferEngine> P2PClientService::CreateTransferEngine(
     auto engine = std::make_shared<TransferEngine>();
     const auto& protocol = config.protocol;
     const bool use_tent = engine->isUsingTent();
-    if (!use_tent && protocol != "tcp" && protocol != "rdma" &&
-        protocol != "ascend" && protocol != "cxl") {
-        LOG(ERROR) << "unsupported_protocol protocol=" << protocol;
-        error = ErrorCode::INVALID_PARAMS;
-        return nullptr;
-    }
 
     auto server_name = config.local_hostname;
     if (auto_ports) {
@@ -800,8 +794,8 @@ std::shared_ptr<TransferEngine> P2PClientService::CreateTransferEngine(
     }
     if (auto_discover) return engine;
 
-    // Manual RDMA selects devices before installation. TCP, Ascend and CXL
-    // share the same installation and exception handling.
+    // Manual RDMA selects devices before installation. TCP and Ascend share
+    // the same installation and exception handling.
     Transport* transport = nullptr;
     if (protocol == "rdma") {
         if (!devices || devices->empty()) {

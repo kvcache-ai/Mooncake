@@ -22,7 +22,6 @@
 #include <utility>
 #include <vector>
 
-#include "client/p2p_client_config_builder.h"
 #include "client/p2p_real_client.h"
 #include "client/p2p_uds_transport.h"
 #include "client_buffer.h"
