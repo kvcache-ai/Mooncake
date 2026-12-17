@@ -291,13 +291,20 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     }
 
     storage_backend_ = create_storage_backend_result.value();
+    auto bucket_backend =
+        std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
     streaming_bucket_ready_ =
         config_.streaming_read.enabled && client_buffer_allocator_ != nullptr &&
         config_.local_buffer_size > 0 &&
         config_.streaming_read.Validate(
             static_cast<uint64_t>(config_.local_buffer_size)) &&
-        std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_) !=
-            nullptr;
+        bucket_backend != nullptr;
+    if (bucket_backend && client_) {
+        bucket_backend->SetBucketEvictionHandler(
+            [this](const auto& keys, const auto& ends) {
+                return client_->BatchEvictLocalDiskBuckets(keys, ends);
+            });
+    }
     if (auto distributed_backend =
             std::dynamic_pointer_cast<DistributedStorageBackend>(
                 storage_backend_)) {

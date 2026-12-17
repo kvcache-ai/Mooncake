@@ -421,6 +421,20 @@ pub(in crate::client) fn manifest_from_route(
     }
 }
 
+/// Manifest record for a route that is already published. Unlike
+/// `manifest_from_route`, this keeps the current route version: the route was
+/// not published again, and a later clean scan must not treat the rebuilt
+/// index entry as a newer route.
+pub(in crate::client) fn manifest_from_live_route(
+    route: &ObjectRoute,
+    cold_backing: &mooncake_store_core::ColdBackingRoute,
+) -> ColdObjectManifest {
+    ColdObjectManifest {
+        route_version: route.version,
+        ..manifest_from_route(route, cold_backing)
+    }
+}
+
 /// A batched cold tier write request: route (for manifest embedding), backing descriptor, and
 /// the raw payload bytes.
 pub(super) struct ColdObjectWrite<'a> {
@@ -905,6 +919,19 @@ fn reconcile_extent_store_startup(
                 ..mooncake_store_core::ColdBackingRouteFilter::default()
             },
         )?;
+        match backend.rebuild_missing_manifests(&device.cold_tier_id, &routes) {
+            Ok(0) => {}
+            Ok(rebuilt) => tracing::info!(
+                cold_tier_id = %device.cold_tier_id,
+                rebuilt,
+                "extent store startup recovery: rebuilt missing manifest records"
+            ),
+            Err(error) => tracing::warn!(
+                cold_tier_id = %device.cold_tier_id,
+                %error,
+                "extent store startup recovery: skipped rebuilding missing manifest records"
+            ),
+        }
         let mut routes_used_bytes = 0u64;
         for route in &routes {
             let route_result: Result<()> = (|| {

@@ -578,6 +578,41 @@ class TestConverter(unittest.TestCase):
         # the plan writes, not a share of the keys that were hit.
         self.assertEqual(CONVERTER.hot_fraction({1: 90, 2: 10}, 1000), 0.001)
 
+    def test_hot_fraction_counts_pages_in_expanded_blocks(self):
+        with tempfile.TemporaryDirectory() as td:
+            trace = Path(td) / "trace.jsonl"
+            trace.write_text('{"hash_ids": [0, 1, 2, 3, 4]}\n' * 2, encoding="utf-8")
+            out = Path(td) / "profiles"
+            completed = self.run_converter(
+                trace, out, "--global-share", "1.0", "--trace-block-tokens", "512"
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            profile = json.loads((out / "tiny-trace.json").read_text(encoding="utf-8"))
+            self.assertEqual(profile["provenance"]["replay_write_keys"], 40)
+            self.assertEqual(profile["hot_key_fraction"], 0.8)
+
+    def test_hot_fraction_can_stop_inside_a_block(self):
+        # 26 of 32 hits need all eight pages with frequency 3 and two with 1.
+        self.assertEqual(CONVERTER.hot_fraction({1: 3, 2: 1}, 16, 8.0), 0.625)
+        self.assertEqual(CONVERTER.hot_fraction({}, 16, 8.0), 0.15)
+        self.assertEqual(CONVERTER.hot_fraction({1: 0}, 16), 0.15)
+
+    def test_hot_counts_preserve_large_block_ids_in_both_replays(self):
+        for blocks in ([0, 1], [2**53, 2**53 + 1]):
+            for replay in (
+                CONVERTER.GatewayReplay(1.0, 2),
+                CONVERTER.FilteredReplay(2, 0.5, 1.0, 1.0, 2, 42),
+            ):
+                rows = [({}, blocks)] * 2
+                stats = CONVERTER.summarize(rows, replay, 1, 0, 0, 1.0)
+                self.assertEqual(stats["read_access"], dict.fromkeys(blocks, 1))
+
+    def test_fractional_scale_keeps_existing_buckets(self):
+        rows = [({}, [0, 1, 2, 3, 4])] * 2
+        replay = CONVERTER.GatewayReplay(1.0, 5)
+        stats = CONVERTER.summarize(rows, replay, 1, 0, 0, 0.25)
+        self.assertEqual(stats["read_access"], {0: 4, 1: 1})
+
     def test_l3_filter_requires_a_session_field_on_a_flat_trace(self):
         with tempfile.TemporaryDirectory() as td:
             trace = self.write_trace(td)

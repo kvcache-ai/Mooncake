@@ -3686,6 +3686,59 @@ TEST_F(FileStorageTest, OffloadObjects_deferred_tail_tasks_carried) {
     // PartitionUnbucketedTasks_redrained_then_skipped.
 }
 
+TEST_F(FileStorageTest, BucketEvictionRpcProtectsOnlyTheLeasedBucket) {
+    ScopedEnv quota("MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE", "1000000000");
+    ScopedEnv policy("MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY", "fifo");
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                 .set_enable_offload(true)
+                                 .set_default_kv_lease_ttl(60 * 1000)
+                                 .set_root_fs_dir("")
+                                 .build()));
+    const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                  std::nullopt, master.master_address());
+    ASSERT_TRUE(created);
+    auto client = *created;
+    ASSERT_TRUE(client->MountLocalDiskSegment(true));
+
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 4 * 1024 * 1024;
+    // Both buckets must be candidates to reach the 100-byte low watermark.
+    config.enable_disk_watermark_eviction = true;
+    config.disk_eviction_high_watermark_ratio = 1e-6;
+    config.disk_eviction_low_watermark_ratio = 1e-7;
+    FileStorage storage(config, client, endpoint);
+    auto backend = GetBackend(storage);
+    ASSERT_TRUE(backend->Init());
+    auto notify = [&](const auto& keys, auto& metadata) {
+        for (auto& item : metadata) item.transport_endpoint = endpoint;
+        auto result = client->NotifyOffloadSuccess(keys, metadata);
+        return result ? ErrorCode::OK : result.error();
+    };
+    char data[512]{};
+    const std::vector<Slice> value{{data, sizeof(data)}};
+    ASSERT_TRUE(
+        backend->BatchOffload({{"hot", value}, {"sibling", value}}, notify));
+    ASSERT_TRUE(backend->BatchOffload({{"cold", value}}, notify));
+
+    // Lease only one key. ProbeKey checks registration without leasing cold.
+    ASSERT_TRUE(client->ProbeKey("cold").value_or(false));
+    auto hits = client->BatchIsExist({"hot"});
+    ASSERT_EQ(hits.size(), 1u);
+    ASSERT_TRUE(hits[0].value_or(false));
+    ASSERT_TRUE(FileStorageHeartbeat(storage));
+
+    for (const auto* key : {"hot", "sibling"}) {
+        EXPECT_TRUE(backend->IsExist(key).value_or(false)) << key;
+        EXPECT_TRUE(client->ProbeKey(key).value_or(false)) << key;
+    }
+    EXPECT_FALSE(backend->IsExist("cold").value_or(true));
+    EXPECT_FALSE(client->ProbeKey("cold").value_or(true));
+}
+
 TEST_F(FileStorageTest, HeartbeatRunsDiskWatermarkEvictionWithoutOffloadWork) {
     std::filesystem::path master_root =
         std::filesystem::path(data_path) / "heartbeat_master";

@@ -1935,6 +1935,8 @@ Status RdmaTransport::submitTransferTask(
         target_segment_descs;
     auto local_segment_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
     assert(local_segment_desc.get());
+    // One per local device, only for a submission that takes several flushes.
+    std::vector<LastPeerDevice> last_peer_devices;
     const auto &local_hca_list = local_segment_desc->topology.getHcaList();
     auto nic_hint_name = [&local_hca_list](int nic_hint) -> std::string_view {
         if (nic_hint < 0 ||
@@ -1953,7 +1955,9 @@ Status RdmaTransport::submitTransferTask(
         for (size_t dev = 0; dev < slices_by_device.size(); ++dev) {
             auto &bucket = slices_by_device[dev];
             if (bucket.empty()) continue;
-            context_list_[dev]->submitPostSend(bucket);
+            context_list_[dev]->submitPostSend(
+                bucket,
+                last_peer_devices.empty() ? nullptr : &last_peer_devices[dev]);
             bucket.clear();
         }
         pending_slice_count = 0;
@@ -2289,13 +2293,31 @@ Status RdmaTransport::submitTransferTask(
 
             // Flush prepared slices so TE worker post can overlap with slice
             // preparation
-            if (++pending_slice_count >= kSubmitWatermark)
+            if (++pending_slice_count >= kSubmitWatermark) {
+                // Picking a peer HCA again at every flush would advance the
+                // peer's round-robin counter several times per submission.
+                if (local_segment_desc->topology.isRoundRobin())
+                    last_peer_devices.resize(context_list_.size());
                 flush_pending_slices();
+            }
         }
     }
 
     flush_pending_slices();
     return Status::OK();
+}
+
+void RdmaTransport::synchronizePosts() const {
+    // The worker holds its lifecycle lock from the final cancellation check
+    // through ibv_post_send. An earlier post has left by the time we acquire
+    // the lock. A later one observes cancellation via the same lock. Cover
+    // every source RNIC because a retry can move between workers.
+    for (const auto &context : context_list_) {
+        if (!context) continue;
+        for (const auto &gate : context->endpoint_lifecycle_locks_) {
+            std::lock_guard<std::mutex> lock(*gate);
+        }
+    }
 }
 
 Status RdmaTransport::getTransferStatus(BatchID batch_id,
