@@ -4009,15 +4009,17 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbySnapshot(
     uint64_t initial_oplog_sequence_id,
     const std::vector<StandbySegmentInfo>& segments,
     const WeightMetadataSnapshot& weight_metadata) {
-    return RestoreFromStandbyState(&objects, nullptr, initial_oplog_sequence_id,
-                                   &segments, objects.size(), std::nullopt,
-                                   &weight_metadata);
+    return RestoreFromStandbyState(
+        LegacyRestoreSource{objects, segments, weight_metadata},
+        initial_oplog_sequence_id);
 }
 
 tl::expected<void, ErrorCode> MasterService::RestoreFromPromotionContext(
     const ha::PromotionContext& context, size_t chunk_object_count) {
     if (!context.metadata_store) {
-        if (context.is_batch_oplog) {
+        if (context.applied_cursor.batch_id != 0 ||
+            context.applied_cursor.last_seq != 0 ||
+            context.max_replica_id.has_value()) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
         return RestoreFromStandbySnapshot({}, context.applied_seq_id, {}, {});
@@ -4025,19 +4027,17 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromPromotionContext(
     if (chunk_object_count == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (context.is_batch_oplog) {
-        if ((context.applied_cursor.batch_id == 0) !=
-            (context.applied_cursor.last_seq == 0)) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        return RestoreFromStandbyState(nullptr, context.metadata_store.get(),
-                                       context.applied_cursor.last_seq, nullptr,
-                                       chunk_object_count,
-                                       context.max_replica_id, nullptr);
+    if ((context.applied_cursor.batch_id == 0) !=
+        (context.applied_cursor.last_seq == 0)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return RestoreFromStandbyState(nullptr, context.metadata_store.get(),
-                                   context.applied_seq_id, nullptr,
-                                   chunk_object_count, std::nullopt, nullptr);
+    const uint64_t initial_seq = context.applied_cursor.last_seq != 0
+                                     ? context.applied_cursor.last_seq
+                                     : context.applied_seq_id;
+    return RestoreFromStandbyState(
+        StoreRestoreSource{*context.metadata_store, chunk_object_count,
+                           context.max_replica_id},
+        initial_seq);
 }
 
 // Restore lifecycle (RFC #4700, slice 1). Defined next to the restore
@@ -4064,12 +4064,7 @@ const char* RestoreLifecycleStateToString(
 }  // namespace
 
 tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
-    const std::vector<StandbyObjectEntry>* legacy_objects,
-    const StandbyMetadataStore* metadata_store,
-    uint64_t initial_oplog_sequence_id,
-    const std::vector<StandbySegmentInfo>* legacy_segments,
-    size_t chunk_object_count, std::optional<ReplicaID> expected_max_replica_id,
-    const WeightMetadataSnapshot* legacy_weight_metadata) {
+    const StandbyRestoreSource& source, uint64_t initial_oplog_sequence_id) {
     // Lifecycle bookkeeping around the restore (RFC #4700, slice 1). The
     // restore itself keeps its existing retry semantics: a replacement
     // restore from Ready or Failed is still allowed and is exercised by
@@ -4107,10 +4102,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
-    auto result = RestoreFromStandbyStateCore(
-        legacy_objects, metadata_store, initial_oplog_sequence_id,
-        legacy_segments, chunk_object_count, expected_max_replica_id,
-        legacy_weight_metadata);
+    auto result =
+        RestoreFromStandbyStateCore(source, initial_oplog_sequence_id);
 
     lifecycle_state_.store(result.has_value() ? RestoreLifecycleState::kReady
                                               : RestoreLifecycleState::kFailed,
@@ -4169,21 +4162,15 @@ bool MasterService::AdmitsBusinessWorkers() const {
 }
 
 tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
-    const std::vector<StandbyObjectEntry>* legacy_objects,
-    const StandbyMetadataStore* metadata_store,
-    uint64_t initial_oplog_sequence_id,
-    const std::vector<StandbySegmentInfo>* legacy_segments,
-    size_t chunk_object_count, std::optional<ReplicaID> expected_max_replica_id,
-    const WeightMetadataSnapshot* legacy_weight_metadata) {
+    const StandbyRestoreSource& source, uint64_t initial_oplog_sequence_id) {
     if (dfs_manager_.IsEnabled()) {
         LOG(ERROR) << "RestoreFromStandbySnapshot: DFS allocator state "
                       "restoration is not supported";
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
-    if ((legacy_objects == nullptr) == (metadata_store == nullptr) ||
-        (metadata_store && chunk_object_count == 0) ||
-        (legacy_objects &&
-         (legacy_segments == nullptr || legacy_weight_metadata == nullptr))) {
+    const auto* legacy_source = std::get_if<LegacyRestoreSource>(&source);
+    const auto* store_source = std::get_if<StoreRestoreSource>(&source);
+    if (store_source != nullptr && store_source->chunk_object_count == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     // Exclude registration/removal before taking the snapshot lock. Restore
@@ -4195,12 +4182,13 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // validation, and chunked object streaming so the restore observes one
     // consistent store view.
     std::optional<StandbyMetadataStore::ScopedSnapshotReader> snapshot_reader;
-    if (metadata_store) {
-        snapshot_reader.emplace(metadata_store->OpenSnapshotReader());
+    if (store_source != nullptr) {
+        snapshot_reader.emplace(
+            store_source->metadata_store.OpenSnapshotReader());
     }
     const WeightMetadataSnapshot weight_metadata =
         snapshot_reader ? snapshot_reader->WeightMetadata()
-                        : *legacy_weight_metadata;
+                        : legacy_source->weight_metadata;
     if (!ValidateWeightMetadataSnapshot(weight_metadata)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -4209,19 +4197,19 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         owned_segments = snapshot_reader->Segments();
     }
     const std::vector<StandbySegmentInfo>& segments =
-        snapshot_reader ? owned_segments : *legacy_segments;
+        snapshot_reader ? owned_segments : legacy_source->segments;
     // The ordered writer initializes its sequence from durable_prefix.
     const auto& resolve_standby_object = ResolveStandbyObject;
 
     ReplicaID max_live_id = 0;
     if (snapshot_reader) {
         if (!snapshot_reader->ValidateReplicaIds(max_live_id) ||
-            (expected_max_replica_id &&
-             max_live_id != *expected_max_replica_id)) {
+            (store_source->expected_max_replica_id &&
+             max_live_id != *store_source->expected_max_replica_id)) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
     } else {
-        for (const auto& entry : *legacy_objects) {
+        for (const auto& entry : legacy_source->objects) {
             auto [tenant_id, user_key] = resolve_standby_object(entry);
             std::unordered_set<ReplicaID> object_replica_ids;
             for (const auto& desc : entry.metadata.replicas) {
@@ -4522,8 +4510,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         return {};
     };
 
-    if (legacy_objects) {
-        LegacyRestoreContext legacy_ctx{*legacy_objects,
+    if (legacy_source != nullptr) {
+        LegacyRestoreContext legacy_ctx{legacy_source->objects,
                                         orphan_by_alias,
                                         restored_nof_allocators_map,
                                         restored_accounted_memory_bytes,
@@ -4550,7 +4538,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         // can still PreservePromotionBaseline from the applied cursor.
         std::vector<StandbyObjectEntry> objects;
         for (;;) {
-            if (!snapshot_reader->NextChunk(chunk_object_count, objects)) {
+            if (!snapshot_reader->NextChunk(store_source->chunk_object_count,
+                                            objects)) {
                 return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
             if (objects.empty()) {

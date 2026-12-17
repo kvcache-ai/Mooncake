@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 #include <ylt/util/expected.hpp>
 #include <ylt/util/tl/expected.hpp>
@@ -66,7 +67,7 @@
 #include "storage/kvcs_manager.h"
 #include "ha/ha_types.h"
 #include "ha/orphaned_segments.h"
-#include "ha/snapshot/batch_oplog/promotion.h"
+#include "ha/promotion_context.h"
 #include "task_manager.h"
 #include "kv_event/kv_event_publisher.h"
 #include "ha/oplog/ha_journal.h"
@@ -1008,9 +1009,11 @@ class MasterService {
         uint64_t initial_oplog_sequence_id,
         const std::vector<StandbySegmentInfo>& segments,
         const WeightMetadataSnapshot& weight_metadata = {});
-    // Copies objects out of the promotion context's StandbyMetadataStore. The
-    // caller keeps ownership so a failed restore or a later lease loss can
-    // still PreservePromotionBaseline.
+    // Streams objects in bounded chunks out of the promotion context's
+    // StandbyMetadataStore (fail-fast per chunk; unlike legacy in-memory
+    // RestoreFromStandbySnapshot(), which performs tolerant ambiguity-discard
+    // and durable conflict-repair for #3760). The caller keeps ownership so a
+    // failed restore or a later lease loss can still PreservePromotionBaseline.
     tl::expected<void, ErrorCode> RestoreFromPromotionContext(
         const ha::PromotionContext& context,
         size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
@@ -1144,6 +1147,21 @@ class MasterService {
     void StopHttpMetadataCleanup();
 
    private:
+    struct LegacyRestoreSource {
+        const std::vector<StandbyObjectEntry>& objects;
+        const std::vector<StandbySegmentInfo>& segments;
+        const WeightMetadataSnapshot& weight_metadata;
+    };
+
+    struct StoreRestoreSource {
+        const StandbyMetadataStore& metadata_store;
+        size_t chunk_object_count;
+        std::optional<ReplicaID> expected_max_replica_id;
+    };
+
+    using StandbyRestoreSource =
+        std::variant<LegacyRestoreSource, StoreRestoreSource>;
+
     // Lifecycle wrapper around the restore implementation: performs the
     // {Constructed, Ready, Failed} -> Recovering -> {Ready, Failed}
     // transitions so a promotion restore has an explicit lifecycle
@@ -1152,24 +1170,12 @@ class MasterService {
     // restore retry semantics (replacement restore from Ready or Failed)
     // are unchanged and remain covered by the HA tests.
     tl::expected<void, ErrorCode> RestoreFromStandbyState(
-        const std::vector<StandbyObjectEntry>* legacy_objects,
-        const StandbyMetadataStore* metadata_store,
-        uint64_t initial_oplog_sequence_id,
-        const std::vector<StandbySegmentInfo>* legacy_segments,
-        size_t chunk_object_count,
-        std::optional<ReplicaID> expected_max_replica_id,
-        const WeightMetadataSnapshot* legacy_weight_metadata);
+        const StandbyRestoreSource& source, uint64_t initial_oplog_sequence_id);
 
     // The restore implementation itself; entered only through
     // RestoreFromStandbyState above.
     tl::expected<void, ErrorCode> RestoreFromStandbyStateCore(
-        const std::vector<StandbyObjectEntry>* legacy_objects,
-        const StandbyMetadataStore* metadata_store,
-        uint64_t initial_oplog_sequence_id,
-        const std::vector<StandbySegmentInfo>* legacy_segments,
-        size_t chunk_object_count,
-        std::optional<ReplicaID> expected_max_replica_id,
-        const WeightMetadataSnapshot* legacy_weight_metadata);
+        const StandbyRestoreSource& source, uint64_t initial_oplog_sequence_id);
 
     // Tolerant legacy snapshot restore (#3760), one phase per method so each
     // stays single-purpose.

@@ -261,13 +261,13 @@ class RebootstrapTest : public ::testing::Test {
         EXPECT_EQ(ha::StandbyPhase::kFollowing, service_->GetPhase());
         auto handoff = service_->PromoteAndDetach();
         ASSERT_TRUE(handoff);
-        EXPECT_TRUE(handoff->is_batch_oplog);
         EXPECT_EQ(4u, handoff->applied_cursor.batch_id);
         EXPECT_EQ(4u, handoff->applied_cursor.last_seq);
         EXPECT_EQ(1u, handoff->metadata_store->GetKeyCount());
         EXPECT_TRUE(
             handoff->metadata_store->GetObject("default", "new").has_value());
-        const auto segments = handoff->Segments();
+        const auto segments =
+            handoff->metadata_store->OpenSnapshotReader().Segments();
         ASSERT_EQ(1u, segments.size());
         EXPECT_EQ("new", segments[0].segment_name);
     }
@@ -330,7 +330,8 @@ TEST_F(RebootstrapTest, RebootstrapWithoutSuffixSetsAppliedMetric) {
     auto handoff = service_->PromoteAndDetach();
     ASSERT_TRUE(handoff);
     EXPECT_EQ(4u, handoff->applied_cursor.last_seq);
-    const auto segments = handoff->Segments();
+    const auto segments =
+        handoff->metadata_store->OpenSnapshotReader().Segments();
     ASSERT_EQ(1u, segments.size());
     EXPECT_EQ("new", segments[0].segment_name);
 }
@@ -399,7 +400,8 @@ TEST_F(RebootstrapTest,
     EXPECT_EQ(ha::StandbyPhase::kFollowing, service_->GetPhase());
     auto handoff = service_->PromoteAndDetach();
     ASSERT_TRUE(handoff);
-    const auto segments = handoff->Segments();
+    const auto segments =
+        handoff->metadata_store->OpenSnapshotReader().Segments();
     ASSERT_EQ(1u, segments.size());
     EXPECT_EQ("new", segments[0].segment_name);
 }

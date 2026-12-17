@@ -10,7 +10,6 @@
 #include <optional>
 #include <string>
 #include <thread>
-#include <vector>
 
 #include <ylt/util/tl/expected.hpp>
 
@@ -18,9 +17,8 @@
 #include "ha/oplog/oplog_applier.h"
 #include "ha/oplog/oplog_batch_config.h"
 #include "ha/oplog/oplog_batch_types.h"
-#include "ha/oplog/oplog_types.h"
+#include "ha/promotion_context.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
-#include "ha/snapshot/batch_oplog/promotion.h"
 #include "ha/standby_metadata_store.h"
 #include "types.h"
 
@@ -36,8 +34,6 @@ struct OpLogBatchStandbyPollResult;
  * @brief Configuration for HotStandbyService
  */
 struct HotStandbyConfig {
-    std::string standby_id;
-    std::string primary_address;
     uint32_t max_replication_lag_entries{1000};
 
     // Snapshot bootstrap phase (optional): Standby will try to load the latest
@@ -125,8 +121,6 @@ class HotStandbyService {
         std::unique_ptr<StandbyMetadataStore> metadata_store,
         DurablePrefix applied_cursor, ViewVersionId producer_view_version);
 
-    bool IsBatchOpLogSnapshotMode() const;
-
     /**
      * @brief Get the number of metadata entries in the local store.
      */
@@ -145,15 +139,27 @@ class HotStandbyService {
 
     // Inject the batch-OpLog bootstrap provider. It owns no running state;
     // Start() gives it temporary stores and installs them only on success.
+    // Precondition: must only be called when standby is stopped or failed
+    // (ignored with an error log if running).
     void SetBatchOpLogSnapshotProvider(
         std::unique_ptr<BatchOpLogSnapshotProvider> provider);
 
     // Injects a HaKvBackend used for Start()/replication and promotion
     // catch-up instead of opening one via CreateHaKvBackend().
+    // Precondition: must only be called when standby is stopped or failed
+    // (ignored with an error log if running).
     void SetBatchKvBackend(std::shared_ptr<HaKvBackend> backend);
 
     // Selects the durable OpLog backend opened by Start(). Defaults to etcd.
+    // Precondition: must only be called when standby is stopped or failed
+    // (ignored with an error log if running).
     void SetOpLogBackendType(ha::HABackendType type);
+
+    // Records a start-time failure detected by StandbyController before
+    // Start() runs (e.g. failing to open the shared KV backend in snapshot
+    // mode) so RuntimeStateCell() reports kRecovering and PromoteAndDetach()
+    // returns the actual backend error.
+    void RecordExternalStartFailure(ErrorCode err);
 
     // Downward signal from StandbyController indicating whether a leader view
     // is currently observed (used to publish kCatchingUp vs kStandby).
@@ -173,7 +179,7 @@ class HotStandbyService {
    private:
     void RecordPhaseTransition(ha::StandbyPhase prev, ha::StandbyPhase next);
     ha::StandbyPhase TransitionPhase(ha::StandbyPhase next);
-    void PublishRuntimeState() const;
+    void PublishRuntimeState(bool publish_phase_metric = false) const;
     void ClearBatchCursor();
 
     bool IsRunning() const;
@@ -181,7 +187,8 @@ class HotStandbyService {
     ErrorCode PrepareBootstrapBaselineLocked(
         uint64_t& baseline_seq_id, const std::function<bool()>& cancelled);
     ErrorCode LoadBatchOpLogSnapshotBaselineLocked(
-        uint64_t& baseline_seq_id, const std::function<bool()>& cancelled);
+        BatchOpLogSnapshotProvider& provider, uint64_t& baseline_seq_id,
+        const std::function<bool()>& cancelled);
     bool WaitForRestoreCancellation(std::chrono::milliseconds delay,
                                     const std::function<bool()>& cancelled);
     void WaitForNextPoll(std::chrono::milliseconds delay);
@@ -189,6 +196,8 @@ class HotStandbyService {
     void ActivateSnapshotOnlyStandbyLocked(uint64_t baseline_seq_id);
     uint64_t GetLocalLastAppliedSequenceIdLocked() const;
     ErrorCode FinalCatchUpLocked();
+    tl::expected<ha::PromotionContext, ErrorCode> FailPromotionLocked(
+        ErrorCode err);
     void StopReplicationLoop();
     void MaybeTakeBatchOpLogSnapshot(const OpLogBatchStandbyPollResult& result);
 

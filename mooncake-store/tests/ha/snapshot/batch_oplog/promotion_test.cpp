@@ -1,4 +1,4 @@
-#include "ha/snapshot/batch_oplog/promotion.h"
+#include "ha/promotion_context.h"
 
 #include <gtest/gtest.h>
 
@@ -88,12 +88,6 @@ std::unique_ptr<HotStandbyService> MakeBatchSnapshotStandby(
     return standby;
 }
 
-StandbyObjectMetadata MakeMetadata(uint64_t size) {
-    StandbyObjectMetadata metadata;
-    metadata.size = size;
-    return metadata;
-}
-
 }  // namespace
 
 static_assert(std::is_move_constructible_v<ha::PromotionContext>);
@@ -103,7 +97,6 @@ TEST(BatchOpLogPromotionTest, EmptyStoreContextIsMoveOnly) {
     ha::PromotionContext context;
     context.metadata_store = std::make_unique<StandbyMetadataStore>();
     context.applied_cursor = {.batch_id = 0, .last_seq = 0};
-    context.is_batch_oplog = true;
 
     auto moved = std::move(context);
     ASSERT_TRUE(moved.metadata_store);
@@ -127,9 +120,9 @@ TEST(BatchOpLogPromotionTest, DetachesStoreWithFinalCursorAndProducerView) {
 
     ASSERT_TRUE(handoff.has_value());
     ASSERT_TRUE(handoff->metadata_store);
-    EXPECT_TRUE(handoff->is_batch_oplog);
     EXPECT_EQ(DurablePrefix(), handoff->applied_cursor);
     EXPECT_EQ(7, handoff->producer_view_version);
+    EXPECT_EQ(std::optional<ReplicaID>(0), handoff->max_replica_id);
     EXPECT_EQ(0u, standby->GetMetadataCount());
 }
 
@@ -143,8 +136,8 @@ TEST(BatchOpLogPromotionTest, EmptyStoreWithoutDurablePrefixUsesZeroCursor) {
     auto handoff = standby->PromoteAndDetach();
 
     ASSERT_TRUE(handoff.has_value());
-    EXPECT_TRUE(handoff->is_batch_oplog);
     EXPECT_EQ(DurablePrefix(), handoff->applied_cursor);
+    EXPECT_EQ(std::optional<ReplicaID>(0), handoff->max_replica_id);
     ASSERT_TRUE(handoff->metadata_store);
     EXPECT_EQ(ha::StandbyPhase::kStopped, standby->GetPhase());
     EXPECT_EQ(0u, standby->GetMetadataCount());
@@ -158,10 +151,10 @@ TEST(BatchOpLogPromotionTest, SnapshotOnlyProviderPromotesThroughUnifiedPath) {
                                             /*enable_oplog_following=*/false);
     ASSERT_EQ(ErrorCode::OK, standby->Start("", "", "promotion-test"));
 
-    EXPECT_FALSE(standby->IsBatchOpLogSnapshotMode());
     auto promoted = standby->PromoteAndDetach();
     ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
-    EXPECT_FALSE(promoted->is_batch_oplog);
+    EXPECT_EQ(DurablePrefix(), promoted->applied_cursor);
+    EXPECT_FALSE(promoted->max_replica_id.has_value());
     EXPECT_EQ(0u, promoted->applied_seq_id);
     ASSERT_NE(nullptr, promoted->metadata_store);
     EXPECT_EQ(0u, promoted->metadata_store->GetKeyCount());
@@ -186,7 +179,6 @@ TEST(BatchOpLogPromotionTest, EmptyStoreRestoresWithoutChunks) {
     ha::PromotionContext context;
     context.metadata_store = std::make_unique<StandbyMetadataStore>();
     context.applied_cursor = {.batch_id = 0, .last_seq = 0};
-    context.is_batch_oplog = true;
 
     EXPECT_TRUE(service.RestoreFromPromotionContext(context, 1).has_value());
     ASSERT_TRUE(context.metadata_store);
@@ -216,7 +208,6 @@ TEST(BatchOpLogPromotionTest,
     context.applied_seq_id = 1;
     context.applied_cursor = {.batch_id = 1, .last_seq = 1};
     context.max_replica_id = 11;
-    context.is_batch_oplog = true;
     const auto result = service.RestoreFromPromotionContext(context, 1);
     ASSERT_TRUE(result.has_value()) << toString(result.error());
 
@@ -251,7 +242,6 @@ TEST(BatchOpLogPromotionTest,
     ha::PromotionContext context;
     context.metadata_store = std::move(metadata);
     context.applied_seq_id = 5;
-    context.is_batch_oplog = false;
     const auto result = service.RestoreFromPromotionContext(context, 1);
     ASSERT_TRUE(result.has_value()) << toString(result.error());
 
@@ -260,6 +250,50 @@ TEST(BatchOpLogPromotionTest,
                                                         "k-stream"});
     ASSERT_TRUE(accessor.IsPublished());
     EXPECT_EQ(object.client_id, accessor.Get().client_id);
+}
+
+TEST(BatchOpLogPromotionTest, RejectsInvalidDuplicateOrMismatchedReplicaIds) {
+    auto make_context = [](const std::vector<ReplicaID>& ids,
+                           std::optional<ReplicaID> expected_max) {
+        auto metadata = std::make_unique<StandbyMetadataStore>();
+        StandbyObjectMetadata object;
+        object.client_id = {1, 2};
+        object.size = 1024;
+        for (ReplicaID id : ids) {
+            object.replicas.push_back(
+                {.id = id,
+                 .descriptor_variant =
+                     DiskDescriptor{.file_path = "disk-" + std::to_string(id),
+                                    .object_size = object.size},
+                 .status = ReplicaStatus::COMPLETE});
+        }
+        metadata->PutObject("tenant", "obj", object);
+        ha::PromotionContext ctx;
+        ctx.metadata_store = std::move(metadata);
+        ctx.applied_seq_id = 1;
+        ctx.applied_cursor = {.batch_id = 1, .last_seq = 1};
+        ctx.max_replica_id = expected_max;
+        return ctx;
+    };
+
+    ha::PromotionContext bad_contexts[] = {
+        make_context({0}, std::nullopt),
+        make_context({7, 7}, 7),
+        make_context({11}, 12),
+    };
+    for (const auto& bad_ctx : bad_contexts) {
+        MasterService service(
+            MasterServiceConfig::builder().set_enable_ha(false).build());
+        const auto result = service.RestoreFromPromotionContext(bad_ctx, 1);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
+    }
+
+    MasterService valid_service(
+        MasterServiceConfig::builder().set_enable_ha(false).build());
+    const auto valid_ctx = make_context({11}, 11);
+    EXPECT_TRUE(
+        valid_service.RestoreFromPromotionContext(valid_ctx, 1).has_value());
 }
 
 }  // namespace mooncake::test

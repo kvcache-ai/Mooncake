@@ -3,11 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <vector>
+#include <optional>
 
-#include "ha/oplog/oplog_batch_storage.h"
+#include "ha/oplog/oplog_batch_types.h"
 #include "ha/standby_metadata_store.h"
-#include "metadata_store.h"
 #include "types.h"
 
 namespace mooncake {
@@ -19,7 +18,7 @@ namespace ha {
 /**
  * Unified context detached from standby at promotion time.
  * Always transfers ownership of StandbyMetadataStore (objects + segments +
- * weight/object-storage state) for both batch-OpLog and non-snapshot modes.
+ * weight/object-storage state) for both snapshot and non-snapshot OpLog modes.
  */
 struct PromotionContext {
     PromotionContext() = default;
@@ -32,16 +31,10 @@ struct PromotionContext {
     uint64_t applied_seq_id{0};
     DurablePrefix applied_cursor;
     ViewVersionId producer_view_version{0};
-    ReplicaID max_replica_id{0};
-    bool is_batch_oplog{false};
+    std::optional<ReplicaID> max_replica_id;
 
     bool HasObjectReplicaState() const {
         return metadata_store && metadata_store->HasObjectReplicaState();
-    }
-
-    std::vector<StandbySegmentInfo> Segments() const {
-        return metadata_store ? metadata_store->OpenSnapshotReader().Segments()
-                              : std::vector<StandbySegmentInfo>{};
     }
 };
 

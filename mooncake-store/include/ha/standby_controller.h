@@ -4,14 +4,12 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <vector>
 
 #include <ylt/util/tl/expected.hpp>
 
 #include "ha/ha_types.h"
-#include "ha/snapshot/batch_oplog/promotion.h"
+#include "ha/promotion_context.h"
 #include "master_config.h"
-#include "metadata_store.h"
 #include "types.h"
 
 namespace mooncake {
@@ -43,7 +41,9 @@ class StandbyController {
     virtual void UpdateObservedLeader(
         const std::optional<MasterView>& observed_leader) = 0;
 
-    virtual MasterRuntimeState GetStandbyRuntimeState() const = 0;
+    MasterRuntimeState GetStandbyRuntimeState() const {
+        return RuntimeStateCell()->load(std::memory_order_acquire);
+    }
 
     // Shared atomic runtime state cell safe to observe from MasterAdminServer
     // without raw references or callbacks.

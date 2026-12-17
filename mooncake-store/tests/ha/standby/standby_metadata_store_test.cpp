@@ -156,7 +156,7 @@ TEST(StandbyMetadataStoreTest, RestoreSegmentsIsAtomicUnderConcurrentReads) {
          .capacity = 2048,
          .is_memory_segment = true},
     };
-    store.Restore(set_a);
+    ASSERT_TRUE(store.Restore(set_a));
 
     std::atomic<bool> stop{false};
     std::atomic<bool> saw_torn{false};
@@ -179,26 +179,90 @@ TEST(StandbyMetadataStoreTest, RestoreSegmentsIsAtomicUnderConcurrentReads) {
     });
 
     for (int i = 0; i < 200; ++i) {
-        store.Restore((i % 2 == 0) ? set_b : set_a);
+        ASSERT_TRUE(store.Restore((i % 2 == 0) ? set_b : set_a));
     }
     stop.store(true, std::memory_order_release);
     reader.join();
     EXPECT_FALSE(saw_torn.load(std::memory_order_acquire));
 }
 
-TEST(StandbyMetadataStoreTest, RestoreChunkRejectsDuplicateWithoutOverwrite) {
+TEST(StandbyMetadataStoreTest,
+     RestoreSegmentsRejectsEmptyOrDuplicateEndpointsWithoutMutation) {
     StandbyMetadataStore store;
-    ASSERT_TRUE(store.Restore(
-        std::vector<StandbyObjectEntry>{{"tenant", "key", MakeMetadata(1)}}));
+    const std::vector<StandbySegmentInfo> baseline{
+        {.segment_name = "seg-1",
+         .transport_endpoint = "10.0.0.1:1001",
+         .capacity = 1024,
+         .is_memory_segment = true},
+    };
+    ASSERT_TRUE(store.Restore(baseline));
 
-    EXPECT_FALSE(store.Restore(std::vector<StandbyObjectEntry>{
+    EXPECT_FALSE(store.Restore(std::vector<StandbySegmentInfo>{
+        {.segment_name = "seg-good",
+         .transport_endpoint = "10.0.0.2:1002",
+         .capacity = 2048,
+         .is_memory_segment = true},
+        {.segment_name = "seg-empty-endpoint",
+         .transport_endpoint = "",
+         .capacity = 2048,
+         .is_memory_segment = true},
+    }));
+    EXPECT_FALSE(store.Restore(std::vector<StandbySegmentInfo>{
+        {.segment_name = "seg-dup-1",
+         .transport_endpoint = "10.0.0.3:1003",
+         .capacity = 2048,
+         .is_memory_segment = true},
+        {.segment_name = "seg-dup-2",
+         .transport_endpoint = "10.0.0.3:1003",
+         .capacity = 4096,
+         .is_memory_segment = true},
+    }));
+
+    const auto current = store.OpenSnapshotReader().Segments();
+    ASSERT_EQ(1u, current.size());
+    EXPECT_EQ("seg-1", current[0].segment_name);
+    EXPECT_EQ("10.0.0.1:1001", current[0].transport_endpoint);
+}
+
+TEST(StandbyMetadataStoreTest,
+     RestoreObjectChunkRollsBackIntraAndCrossChunkDuplicates) {
+    StandbyMetadataStore store;
+    const std::vector<StandbyObjectEntry> initial{
+        {"tenant", "key", MakeMetadata(1)}};
+    ASSERT_TRUE(store.RestoreObjectChunk(initial));
+
+    // Cross-chunk duplicate after inserting into both a new tenant and an
+    // existing tenant must roll back completely (including the new tenant map).
+    std::vector<StandbyObjectEntry> cross_dup{
+        {"new-tenant", "orphan", MakeMetadata(5)},
         {"tenant", "fresh", MakeMetadata(3)},
         {"tenant", "key", MakeMetadata(2)},
-    }));
+    };
+    EXPECT_FALSE(store.RestoreObjectChunk(std::move(cross_dup)));
+    EXPECT_FALSE(store.GetObject("new-tenant", "orphan").has_value());
     EXPECT_FALSE(store.GetObject("tenant", "fresh").has_value());
-    auto restored = store.GetObject("tenant", "key");
-    ASSERT_TRUE(restored.has_value());
-    EXPECT_EQ(1u, restored->size);
+    EXPECT_EQ(1u, store.GetKeyCount());
+
+    // Intra-chunk duplicate (including normalized default tenant alias) via
+    // lvalue overload must also roll back atomically.
+    const std::vector<StandbyObjectEntry> intra_dup{
+        {"new-tenant", "k1", MakeMetadata(7)},
+        {"", "same-key", MakeMetadata(8)},
+        {"default", "same-key", MakeMetadata(9)},
+    };
+    EXPECT_FALSE(store.RestoreObjectChunk(intra_dup));
+    EXPECT_FALSE(store.GetObject("new-tenant", "k1").has_value());
+    EXPECT_FALSE(store.GetObject("default", "same-key").has_value());
+    EXPECT_EQ(1u, store.GetKeyCount());
+
+    // Verify no empty tenant map leaked into snapshot iteration.
+    auto reader = store.OpenSnapshotReader();
+    std::vector<StandbyObjectEntry> drained;
+    ASSERT_TRUE(reader.NextChunk(10, drained));
+    ASSERT_EQ(1u, drained.size());
+    EXPECT_EQ("key", drained[0].key);
+    EXPECT_EQ(1u, drained[0].metadata.size);
+    EXPECT_TRUE(reader.done());
 }
 
 TEST(StandbyMetadataStoreTest, WeightMetadataSnapshotRoundTripsCompleteState) {

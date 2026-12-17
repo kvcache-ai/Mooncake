@@ -299,7 +299,8 @@ ErrorCode BatchOpLogSnapshotCoordinator::MaybeTakeSnapshot(
         std::lock_guard<std::mutex> lock(mutex_);
         // If StopStandby() cancelled the replay thread right after Stage()
         // finished (and before coordinator->Stop() ran), demote to cleanup
-        // instead of publishing while still allowing Promote() to publish.
+        // instead of publishing while still allowing PromoteAndDetach() to
+        // publish.
         if (job->staged &&
             (cancelled.load(std::memory_order_acquire) || stop_requested_) &&
             !promotion_requested_) {

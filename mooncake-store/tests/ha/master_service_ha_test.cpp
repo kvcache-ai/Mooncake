@@ -1411,14 +1411,13 @@ TEST_F(MasterServiceHATest, PromotionRestoresObjectChecksum) {
     auto source = std::make_unique<StandbyMetadataStore>();
     source->PutObject(batch_object.tenant_id, batch_object.key,
                       batch_object.metadata);
-    source->Restore(
-        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)});
+    ASSERT_TRUE(source->Restore(
+        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
     ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
     handoff.applied_seq_id = 7;
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = batch_object.metadata.replicas.front().id;
-    handoff.is_batch_oplog = true;
 
     MasterService batch_service(
         MasterServiceConfig::builder().set_enable_ha(false).build());
@@ -1490,14 +1489,13 @@ TEST_F(MasterServiceHATest, BatchPromotionCopiesMultipleChunksAndPreservesIds) {
     auto source = std::make_unique<StandbyMetadataStore>();
     source->PutObject(first.tenant_id, first.key, first.metadata);
     source->PutObject(second.tenant_id, second.key, second.metadata);
-    source->Restore(
-        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)});
+    ASSERT_TRUE(source->Restore(
+        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
     ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
     handoff.applied_seq_id = 7;
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = 42;
-    handoff.is_batch_oplog = true;
 
     ASSERT_TRUE(service.RestoreFromPromotionContext(handoff, 1).has_value());
     ASSERT_TRUE(handoff.metadata_store);
@@ -1534,14 +1532,13 @@ TEST_F(MasterServiceHATest, BatchPromotionRejectsCrossChunkOverlap) {
     auto source = std::make_unique<StandbyMetadataStore>();
     source->PutObject(first.tenant_id, first.key, first.metadata);
     source->PutObject(second.tenant_id, second.key, second.metadata);
-    source->Restore(
-        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)});
+    ASSERT_TRUE(source->Restore(
+        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
     ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
     handoff.applied_seq_id = 7;
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = 52;
-    handoff.is_batch_oplog = true;
 
     auto result = service.RestoreFromPromotionContext(handoff, 1);
 
@@ -1572,14 +1569,13 @@ TEST_F(MasterServiceHATest,
 
     auto source = std::make_unique<StandbyMetadataStore>();
     source->PutObject(object.tenant_id, object.key, object.metadata);
-    source->Restore(
-        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)});
+    ASSERT_TRUE(source->Restore(
+        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
     ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
     handoff.applied_seq_id = 11;
     handoff.applied_cursor = {.batch_id = 11, .last_seq = 11};
     handoff.max_replica_id = 61;
-    handoff.is_batch_oplog = true;
 
     ASSERT_TRUE(service.RestoreFromPromotionContext(handoff, 1).has_value());
     ASSERT_TRUE(handoff.metadata_store);
@@ -1755,14 +1751,13 @@ TEST_F(MasterServiceHATest, BatchPromotionDropsReplicasOnUnloadedSegments) {
 
     auto source = std::make_unique<StandbyMetadataStore>();
     source->PutObject(object.tenant_id, object.key, object.metadata);
-    source->Restore(
-        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)});
+    ASSERT_TRUE(source->Restore(
+        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
     ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
     handoff.applied_seq_id = 7;
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = 3;
-    handoff.is_batch_oplog = true;
 
     ASSERT_TRUE(service.RestoreFromPromotionContext(handoff, 1).has_value());
 
@@ -1796,14 +1791,13 @@ TEST_F(MasterServiceHATest, BatchPromotionSkipsObjectWhenAllReplicasAreStale) {
     source->PutObject(stale_only.tenant_id, stale_only.key,
                       stale_only.metadata);
     source->PutObject(empty.tenant_id, empty.key, empty.metadata);
-    source->Restore(
-        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)});
+    ASSERT_TRUE(source->Restore(
+        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
     ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
     handoff.applied_seq_id = 7;
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = 2;
-    handoff.is_batch_oplog = true;
 
     ASSERT_TRUE(service.RestoreFromPromotionContext(handoff, 1).has_value());
 

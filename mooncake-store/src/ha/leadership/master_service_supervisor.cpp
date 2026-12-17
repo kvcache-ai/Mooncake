@@ -654,14 +654,19 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             continue;
         }
 
+        auto promotion_applied_seq = [&]() -> uint64_t {
+            return promotion_ctx->applied_cursor.last_seq != 0
+                       ? promotion_ctx->applied_cursor.last_seq
+                       : promotion_ctx->applied_seq_id;
+        };
+
         auto return_to_standby =
             [&](const std::optional<MasterView>& leader_view) {
                 if (ShutdownObserved(shutdown_requested)) {
                     shutdown_exit("standby_reentry",
                                   term_lease);  // Does not return.
                 }
-                if (promotion_ctx->is_batch_oplog &&
-                    promotion_ctx->metadata_store &&
+                if (promotion_ctx->metadata_store &&
                     promotion_ctx->applied_cursor.last_seq != 0) {
                     const uint64_t applied_seq =
                         promotion_ctx->applied_cursor.last_seq;
@@ -682,8 +687,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         if (renewal.Lost()) {
             LOG(WARNING) << "Leadership expired during oplog catch-up, "
-                         << "applied_seq="
-                         << promotion_ctx->applied_cursor.last_seq;
+                         << "applied_seq=" << promotion_applied_seq();
             return_to_standby(std::nullopt);
             LogLeadershipReleaseWarning("catch-up lease loss",
                                         release_term("catch_up_loss"));
@@ -839,7 +843,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // endpoint, otherwise a lease lost mid-restore keeps recovering.
         if (renewal.Lost()) {
             LOG(WARNING) << "Leadership expired during restore, applied_seq="
-                         << promotion_ctx->applied_cursor.last_seq;
+                         << promotion_applied_seq();
             release_service();
             DeactivateServingState(admin_server, label_reconciler);
             return_to_standby(std::nullopt);

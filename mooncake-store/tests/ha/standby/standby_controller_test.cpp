@@ -511,8 +511,9 @@ TEST(StandbyControllerTest, HaWithoutOplogPromotesWithEmptyContext) {
     auto result = controller->PromoteStandbyAndExport();
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(0u, result->applied_seq_id);
+    EXPECT_EQ(DurablePrefix(), result->applied_cursor);
+    EXPECT_FALSE(result->max_replica_id.has_value());
     EXPECT_EQ(nullptr, result->metadata_store);
-    EXPECT_TRUE(result->Segments().empty());
 }
 
 TEST(StandbyControllerTest,
@@ -845,6 +846,78 @@ TEST(StandbyControllerTest,
     EXPECT_EQ(ha::MasterRuntimeState::kRecovering,
               controller->GetStandbyRuntimeState());
     controller->StopStandby();
+}
+
+TEST(StandbyControllerTest,
+     NonSnapshotPromotePopulatesCursorAndResumesWarmAcrossRestart) {
+    BatchSnapshotHarness h("ctrl-non-snapshot-warm-resume", 2);
+    h.config.enable_oplog_snapshot = false;
+
+    ha::StandbyControllerDependencies deps{.kv_backend = h.backend};
+    auto controller =
+        ha::CreateStandbyController(h.spec, h.config, {}, std::move(deps));
+    ASSERT_EQ(ErrorCode::OK, controller->StartStandby(std::nullopt));
+
+    auto promoted = controller->PromoteStandbyAndExport();
+    ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
+    EXPECT_EQ(2u, promoted->applied_seq_id);
+    EXPECT_EQ((DurablePrefix{.batch_id = 1, .last_seq = 2}),
+              promoted->applied_cursor);
+    EXPECT_EQ(7, promoted->producer_view_version);
+    EXPECT_EQ(std::optional<ReplicaID>(0), promoted->max_replica_id);
+    ASSERT_NE(nullptr, promoted->metadata_store);
+
+    // Return the detached handoff to standby (simulating restore failure or
+    // lease loss before serving) and delete batch 1 from KV so restart can
+    // succeed only by resuming from the preserved cursor {1, 2}.
+    ASSERT_EQ(ErrorCode::OK,
+              controller->RestorePromotionBaseline(std::move(*promoted)));
+    const std::string batch1_key = BuildBatchRecordKey(h.cluster_id, 1);
+    ASSERT_EQ(ErrorCode::OK,
+              h.backend->DeleteRange(batch1_key, batch1_key + '\0'));
+    h.Seed(2, 3, 3);
+
+    ASSERT_EQ(ErrorCode::OK, controller->StartStandby(std::nullopt));
+    auto re_promoted = controller->PromoteStandbyAndExport();
+    ASSERT_TRUE(re_promoted.has_value()) << toString(re_promoted.error());
+    EXPECT_EQ((DurablePrefix{.batch_id = 2, .last_seq = 3}),
+              re_promoted->applied_cursor);
+    ASSERT_NE(nullptr, re_promoted->metadata_store);
+    EXPECT_TRUE(re_promoted->metadata_store->GetObject("tenant", "ctrl-obj-1")
+                    .has_value());
+    EXPECT_TRUE(re_promoted->metadata_store->GetObject("tenant", "ctrl-obj-3")
+                    .has_value());
+}
+
+TEST(StandbyControllerTest,
+     SnapshotModeBackendOpenFailurePublishesRecoveringAndPropagatesError) {
+    ha::HABackendSpec spec{};
+    spec.type = ha::HABackendType::ETCD;
+    spec.connstring = "";
+    MasterServiceSupervisorConfig config;
+    config.cluster_id = "ctrl-snapshot-backend-open-failure";
+    config.enable_oplog = true;
+    config.enable_oplog_snapshot = true;
+    config.snapshot_chunk_object_count = 1;
+
+    ha::StandbyControllerDependencies deps{
+        .snapshot_object_store = std::make_shared<InMemoryObjectStore>(),
+    };
+    auto controller =
+        ha::CreateStandbyController(spec, config, {}, std::move(deps));
+    ASSERT_NE(nullptr, controller);
+
+    const ErrorCode start_err = controller->StartStandby(std::nullopt);
+    ASSERT_NE(ErrorCode::OK, start_err);
+    EXPECT_NE(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, start_err);
+    EXPECT_EQ(ha::MasterRuntimeState::kRecovering,
+              controller->GetStandbyRuntimeState());
+    EXPECT_EQ(ha::MasterRuntimeState::kRecovering,
+              controller->RuntimeStateCell()->load(std::memory_order_acquire));
+
+    auto promoted = controller->PromoteStandbyAndExport();
+    ASSERT_FALSE(promoted.has_value());
+    EXPECT_EQ(start_err, promoted.error());
 }
 
 }  // namespace mooncake::test

@@ -224,6 +224,10 @@ inline bool IsStandbyPhaseActive(StandbyPhase phase) {
            phase == StandbyPhase::kRebootstrapping;
 }
 
+inline bool IsStandbyPhaseRunning(StandbyPhase phase) {
+    return IsStandbyPhaseActive(phase) || phase == StandbyPhase::kPromoting;
+}
+
 inline MasterRuntimeState MapStandbyPhaseToRuntimeState(
     StandbyPhase phase, bool has_lag, bool has_observed_leader,
     bool has_oplog_following) {

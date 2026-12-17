@@ -627,13 +627,16 @@ TEST_F(HotStandbyServiceTest, TestPromoteAndDetach_WhenReady) {
 
     auto result = service_->PromoteAndDetach();
     ASSERT_TRUE(result.has_value()) << toString(result.error());
-    EXPECT_FALSE(result->is_batch_oplog);
+    EXPECT_EQ((DurablePrefix{.batch_id = 1, .last_seq = 1}),
+              result->applied_cursor);
     EXPECT_EQ(1u, result->applied_seq_id);
+    EXPECT_EQ(std::optional<ReplicaID>(0), result->max_replica_id);
     ASSERT_NE(nullptr, result->metadata_store);
     auto meta = result->metadata_store->GetObject("default", "batch_key_1");
     ASSERT_TRUE(meta.has_value());
     EXPECT_EQ(1024u, meta->size);
-    EXPECT_TRUE(result->Segments().empty());
+    EXPECT_TRUE(
+        result->metadata_store->OpenSnapshotReader().Segments().empty());
     EXPECT_EQ(ha::StandbyPhase::kStopped, service_->GetPhase());
     EXPECT_EQ(1u, service_->GetLatestAppliedSequenceId());
 }
@@ -929,7 +932,6 @@ TEST_F(HotStandbyServiceTest, PromotionCancelsInFlightPhase2SnapshotStage) {
               promote_future.wait_for(std::chrono::seconds(5)));
     auto handoff = promote_future.get();
     ASSERT_TRUE(handoff.has_value()) << toString(handoff.error());
-    EXPECT_TRUE(handoff->is_batch_oplog);
     EXPECT_EQ(3u, handoff->applied_cursor.last_seq);
     service.Stop();
 
@@ -1147,7 +1149,6 @@ TEST_F(HotStandbyServiceTest,
     auto handoff = service_->PromoteAndDetach();
 
     ASSERT_TRUE(handoff.has_value());
-    EXPECT_TRUE(handoff->is_batch_oplog);
     EXPECT_GE(handoff->applied_cursor.batch_id, 2u);
     EXPECT_EQ(handoff->applied_cursor.batch_id,
               handoff->applied_cursor.last_seq);
@@ -1425,16 +1426,18 @@ TEST_F(PromotionCatchUpTest, PersistentSuffixGapBacksOffInsteadOfBusySpinning) {
     // Both SERIALIZABLE and LINEARIZABLE reads observe a missing batch suffix;
     // promotion catch-up must escalate once and then respect retry backoff and
     // no-progress timeout instead of tight-looping for 30s.
-    ASSERT_EQ(ErrorCode::OK,
-              batch_backend_->Put(
-                  BuildDurablePrefixKey(cluster_id_),
-                  EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
     config_.oplog_poll_interval_ms = 50;
     config_.batch_oplog_retry_timeout_sec = 1;
     service_ = std::make_unique<HotStandbyService>(config_);
     service_->SetBatchKvBackend(batch_backend_);
     ASSERT_EQ(ErrorCode::OK,
               service_->Start("", oplog_endpoints_, cluster_id_));
+    // Publish the missing-batch durable prefix only after Start() so the
+    // background ReplicationLoop cannot time out before PromoteAndDetach().
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
 
     const int range_calls_before = batch_backend_->range_calls();
     auto promoted = service_->PromoteAndDetach();
@@ -1502,7 +1505,8 @@ TEST_F(PromotionCatchUpTest,
 
     auto promoted = service_->PromoteAndDetach();
     ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
-    EXPECT_FALSE(promoted->is_batch_oplog);
+    EXPECT_EQ((DurablePrefix{.batch_id = 3, .last_seq = 3}),
+              promoted->applied_cursor);
     EXPECT_EQ(3u, promoted->applied_seq_id);
     ASSERT_NE(nullptr, promoted->metadata_store);
     EXPECT_TRUE(
@@ -1549,6 +1553,8 @@ TEST_F(HotStandbyServiceTest,
     config_.batch_oplog_retry_timeout_sec = 1;
     // Reverse destruction order: release_gate unblocks the backend before
     // stop_future and service tear down even on early ASSERT failure.
+    const std::string latest_key =
+        ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_);
     HotStandbyService service(config_);
     std::future<void> stop_future;
     struct GateGuard {
@@ -1572,9 +1578,9 @@ TEST_F(HotStandbyServiceTest,
     ASSERT_TRUE(WaitForAppliedSequence(service, 1));
 
     // Pause RebootstrapBatchOpLog when it reads the snapshot latest pointer.
-    const std::string latest_key =
-        ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_);
-    blocking_backend->on_get = [&](std::string_view key) {
+    blocking_backend->on_get = [&gate_mu, &gate_cv, &rebootstrap_entered,
+                                &gate_released,
+                                latest_key](std::string_view key) {
         if (key != latest_key) return;
         std::unique_lock<std::mutex> lock(gate_mu);
         if (!rebootstrap_entered) {
@@ -1616,6 +1622,100 @@ TEST_F(HotStandbyServiceTest,
     EXPECT_EQ(ha::StandbyPhase::kStopped, service.GetPhase());
     EXPECT_EQ(ha::MasterRuntimeState::kStandby,
               service.RuntimeStateCell()->load(std::memory_order_acquire));
+}
+
+TEST(StandbyPhaseMappingTest, MapsFollowingLagWithObservedLeaderToCatchingUp) {
+    using ha::MapStandbyPhaseToRuntimeState;
+    using ha::MasterRuntimeState;
+    using ha::StandbyPhase;
+
+    EXPECT_EQ(MasterRuntimeState::kCatchingUp,
+              MapStandbyPhaseToRuntimeState(StandbyPhase::kFollowing,
+                                            /*has_lag=*/true,
+                                            /*has_observed_leader=*/true,
+                                            /*has_oplog_following=*/true));
+    EXPECT_EQ(MasterRuntimeState::kStandby,
+              MapStandbyPhaseToRuntimeState(StandbyPhase::kFollowing,
+                                            /*has_lag=*/false,
+                                            /*has_observed_leader=*/true,
+                                            /*has_oplog_following=*/true));
+    EXPECT_EQ(MasterRuntimeState::kStandby,
+              MapStandbyPhaseToRuntimeState(StandbyPhase::kFollowing,
+                                            /*has_lag=*/true,
+                                            /*has_observed_leader=*/false,
+                                            /*has_oplog_following=*/true));
+    EXPECT_EQ(MasterRuntimeState::kStandby,
+              MapStandbyPhaseToRuntimeState(StandbyPhase::kFollowing,
+                                            /*has_lag=*/true,
+                                            /*has_observed_leader=*/true,
+                                            /*has_oplog_following=*/false));
+    EXPECT_EQ(MasterRuntimeState::kRecovering,
+              MapStandbyPhaseToRuntimeState(StandbyPhase::kBootstrapping, false,
+                                            false, true));
+    EXPECT_EQ(MasterRuntimeState::kRecovering,
+              MapStandbyPhaseToRuntimeState(StandbyPhase::kRebootstrapping,
+                                            false, false, true));
+    EXPECT_EQ(MasterRuntimeState::kRecovering,
+              MapStandbyPhaseToRuntimeState(StandbyPhase::kFailed, false, false,
+                                            true));
+    EXPECT_EQ(MasterRuntimeState::kLeaderWarmup,
+              MapStandbyPhaseToRuntimeState(StandbyPhase::kPromoting, false,
+                                            true, true));
+    EXPECT_EQ(MasterRuntimeState::kStandby,
+              MapStandbyPhaseToRuntimeState(StandbyPhase::kStopped, true, true,
+                                            true));
+}
+
+TEST_F(HotStandbyServiceTest,
+       PreservePromotionBaselineReapsFailedWorkerAndResumes) {
+    auto backend = std::make_shared<FakeHaKvBackend>();
+    backend->SetGetError(ErrorCode::ETCD_OPERATION_ERROR);
+
+    config_.enable_snapshot_bootstrap = false;
+    config_.enable_oplog_following = true;
+    config_.oplog_poll_interval_ms = 1;
+    config_.batch_oplog_retry_timeout_sec = 0;
+
+    service_ = CreateOplogFollowingStandby(config_, cluster_id_, backend);
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    ASSERT_TRUE(WaitForPhase(*service_, ha::StandbyPhase::kFailed));
+
+    // Reinstall a detached promotion baseline directly from kFailed (without
+    // Stop()) to verify the joinable failed worker thread is reaped cleanly.
+    auto preserved = std::make_unique<StandbyMetadataStore>();
+    StandbyObjectMetadata preserved_meta;
+    preserved_meta.size = 512;
+    preserved->PutObject("tenant", "preserved_key", preserved_meta);
+    ASSERT_EQ(ErrorCode::OK,
+              service_->PreservePromotionBaseline(
+                  std::move(preserved), {.batch_id = 2, .last_seq = 2},
+                  /*producer_view_version=*/5));
+    EXPECT_EQ(1u, service_->GetMetadataCount());
+    EXPECT_EQ(2u, service_->GetLatestAppliedSequenceId());
+
+    backend->SetGetError(ErrorCode::OK);
+    ASSERT_EQ(ErrorCode::OK,
+              backend->Put(BuildBatchRecordKey(cluster_id_, 3),
+                           EncodeOpLogBatchRecord(MakeCaptureBatch(
+                               3, 3, OpType::PUT_END, "after_key",
+                               MakeValidPayload()))));
+    ASSERT_EQ(
+        ErrorCode::OK,
+        backend->Put(BuildDurablePrefixKey(cluster_id_),
+                     EncodeDurablePrefix({.batch_id = 3, .last_seq = 3})));
+
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    ASSERT_TRUE(WaitForAppliedSequence(*service_, 3));
+    auto promoted = service_->PromoteAndDetach();
+    ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
+    EXPECT_EQ((DurablePrefix{.batch_id = 3, .last_seq = 3}),
+              promoted->applied_cursor);
+    EXPECT_TRUE(promoted->metadata_store->GetObject("tenant", "preserved_key")
+                    .has_value());
+    EXPECT_TRUE(
+        promoted->metadata_store->GetObject("tenant", "after_key").has_value());
 }
 
 }  // namespace mooncake::test

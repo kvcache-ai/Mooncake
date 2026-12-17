@@ -114,17 +114,6 @@ AttemptResult ReadDescriptorObject(SnapshotObjectStore& object_store,
     return {AttemptDisposition::kSuccess, ErrorCode::OK, {}};
 }
 
-bool ValidateSegments(const std::vector<StandbySegmentInfo>& segments) {
-    std::unordered_set<std::string> endpoints;
-    for (const auto& segment : segments) {
-        if (segment.transport_endpoint.empty() ||
-            !endpoints.insert(segment.transport_endpoint).second) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool WaitForCancellation(
     std::chrono::milliseconds delay, const std::function<bool()>& cancelled,
     const BatchOpLogSnapshotProvider::CancellationWait& wait_cancelled) {
@@ -298,7 +287,7 @@ AttemptResult RestorePointer(
     }
     auto decoded_segments = DecodeBatchOpLogSnapshotSegments(segments_bytes);
     std::vector<uint8_t>().swap(segments_bytes);
-    if (!decoded_segments || !ValidateSegments(*decoded_segments)) {
+    if (!decoded_segments || !metadata.Restore(*decoded_segments)) {
         return Invalid();
     }
 
@@ -344,7 +333,6 @@ AttemptResult RestorePointer(
         owned_applier = std::make_unique<OpLogApplier>(&metadata, cluster_id);
         applier = owned_applier.get();
     }
-    metadata.Restore(*decoded_segments);
     const DurablePrefix baseline{.batch_id = descriptor.last_included_batch_id,
                                  .last_seq = descriptor.last_included_seq};
     applier->Recover(baseline.last_seq);
@@ -369,6 +357,7 @@ AttemptResult RestorePointer(
         }
         auto decoded_chunk = DecodeBatchOpLogSnapshotObjectChunk(
             chunk_bytes, i, chunk.object_count);
+        std::vector<uint8_t>().swap(chunk_bytes);
         if (!decoded_chunk) {
             return Invalid();
         }
@@ -389,7 +378,7 @@ AttemptResult RestorePointer(
         if (cancelled && cancelled()) {
             return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
         }
-        if (!metadata.Restore(decoded_chunk->objects)) {
+        if (!metadata.RestoreObjectChunk(std::move(decoded_chunk->objects))) {
             return Invalid();
         }
     }
@@ -443,7 +432,6 @@ AttemptResult RestoreCompleteOpLog(
         applier = owned_applier.get();
     }
     applier->Recover(0);
-    metadata.Restore(std::vector<StandbySegmentInfo>{});
     OpLogBatchStorage storage(cluster_id, backend);
     DurablePrefix durable_prefix;
     const ErrorCode init_error = storage.InitDurablePrefix(durable_prefix);

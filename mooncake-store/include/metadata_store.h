@@ -108,22 +108,6 @@ struct MetadataPayload {
              hard_pinned, session_id, object_checksum, residency_affinity_id,
              kv_cache_kind);
 
-    static MetadataPayload FromStandbyMetadata(
-        const StandbyObjectMetadata& meta) {
-        MetadataPayload payload;
-        payload.client_id = meta.client_id;
-        payload.size = meta.size;
-        payload.replicas = meta.replicas;
-        payload.group_id = meta.group_id;
-        payload.data_type = meta.data_type;
-        payload.hard_pinned = meta.hard_pinned;
-        payload.session_id = meta.session_id;
-        payload.object_checksum = meta.object_checksum;
-        payload.residency_affinity_id = meta.residency_affinity_id;
-        payload.kv_cache_kind = meta.kv_cache_kind;
-        return payload;
-    }
-
     // Convert to StandbyObjectMetadata
     StandbyObjectMetadata ToStandbyMetadata() const {
         StandbyObjectMetadata meta;

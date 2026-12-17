@@ -31,6 +31,7 @@ class StandbyMetadataStore final {
               tenant_(other.tenant_),
               tenant_end_(other.tenant_end_),
               object_(other.object_),
+              remaining_(std::exchange(other.remaining_, 0)),
               done_(std::exchange(other.done_, true)) {}
         ScopedSnapshotReader& operator=(ScopedSnapshotReader&& other) noexcept {
             if (this != &other) {
@@ -39,6 +40,7 @@ class StandbyMetadataStore final {
                 tenant_ = other.tenant_;
                 tenant_end_ = other.tenant_end_;
                 object_ = other.object_;
+                remaining_ = std::exchange(other.remaining_, 0);
                 done_ = std::exchange(other.done_, true);
             }
             return *this;
@@ -64,6 +66,7 @@ class StandbyMetadataStore final {
         TenantStore::const_iterator tenant_;
         TenantStore::const_iterator tenant_end_;
         ObjectStore::const_iterator object_;
+        size_t remaining_{0};
         bool done_{true};
     };
 
@@ -81,8 +84,9 @@ class StandbyMetadataStore final {
                const ObjectReplicaMutation& mutation);
 
     // Bulk snapshot baseline restore (single unique_lock per domain/chunk).
-    bool Restore(const std::vector<StandbyObjectEntry>& objects);
-    void Restore(const std::vector<StandbySegmentInfo>& segments);
+    bool RestoreObjectChunk(const std::vector<StandbyObjectEntry>& objects);
+    bool RestoreObjectChunk(std::vector<StandbyObjectEntry>&& objects);
+    bool Restore(const std::vector<StandbySegmentInfo>& segments);
     bool Restore(const WeightMetadataSnapshot& snapshot);
     bool Restore(const ObjectReplicaSnapshot& snapshot);
 

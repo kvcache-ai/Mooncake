@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <limits>
 #include <mutex>
+#include <string_view>
+#include <type_traits>
 #include <unordered_set>
 
 namespace mooncake {
@@ -62,6 +64,114 @@ bool SameImmutableWeightReference(const WeightRevisionMetadata& lhs,
     return lhs.manifest == rhs.manifest;
 }
 
+bool ValidateWeightOperationEnvelope(const WeightMetadataUpsertOp& upsert) {
+    const auto& next = upsert.metadata;
+    if (next.operation_id.has_value()) {
+        return upsert.operation.has_value() &&
+               upsert.operation->identity == next.identity &&
+               upsert.operation->operation_id == *next.operation_id &&
+               upsert.operation->fenced_metadata_generation ==
+                   next.metadata_generation &&
+               IsValidWeightOperationShape(*upsert.operation);
+    }
+    if (!upsert.operation.has_value()) {
+        return true;
+    }
+    const auto& op = *upsert.operation;
+    if (op.identity != next.identity ||
+        !IsWeightOperationTerminal(op.message) ||
+        op.fenced_metadata_generation >= next.metadata_generation) {
+        return false;
+    }
+    if (op.message == kWeightOperationCompletedMessage &&
+        op.target_residency != next.residency) {
+        return false;
+    }
+    if (op.message == kWeightOperationCancelledMessage &&
+        next.availability != WeightAvailabilityState::DELETING) {
+        return false;
+    }
+    return true;
+}
+
+bool ValidateCancelledOperationLineage(
+    const WeightRevisionMetadata& current, const WeightResidencyOperation& op,
+    const std::unordered_map<uint64_t, WeightResidencyOperation>& operations) {
+    const auto prev_it = operations.find(op.operation_id);
+    if (prev_it == operations.end() ||
+        current.operation_id != op.operation_id ||
+        current.metadata_generation !=
+            prev_it->second.fenced_metadata_generation ||
+        IsWeightOperationTerminal(prev_it->second.message) ||
+        op.updated_at_ms < prev_it->second.updated_at_ms) {
+        LOG(ERROR) << "StandbyMetadataStore: cancellation prior lineage "
+                      "mismatch, key="
+                   << MakeWeightRevisionMetadataKey(current.identity)
+                   << ", operation_id=" << op.operation_id;
+        return false;
+    }
+    // Cancellation changes only the terminal message and update time.
+    // Preserve the exact operation lineage, target and progress on replay.
+    auto unchanged = op;
+    unchanged.message = prev_it->second.message;
+    unchanged.updated_at_ms = prev_it->second.updated_at_ms;
+    if (unchanged != prev_it->second) {
+        LOG(ERROR) << "StandbyMetadataStore: cancellation changes "
+                      "operation fields, key="
+                   << MakeWeightRevisionMetadataKey(current.identity)
+                   << ", operation_id=" << op.operation_id;
+        return false;
+    }
+    return true;
+}
+
+template <typename EntryVector>
+bool RestoreObjectChunkImpl(
+    std::unordered_map<std::string,
+                       std::unordered_map<std::string, StandbyObjectMetadata>>&
+        tenant_store,
+    EntryVector&& objects) {
+    using ObjectStore = std::unordered_map<std::string, StandbyObjectMetadata>;
+    constexpr bool kMoveMetadata = !std::is_lvalue_reference_v<EntryVector>;
+
+    std::optional<std::string_view> last_raw_tenant;
+    ObjectStore* last_tenant_store = nullptr;
+
+    for (size_t i = 0; i < objects.size(); ++i) {
+        auto& entry = objects[i];
+        if (!last_raw_tenant || *last_raw_tenant != entry.tenant_id) {
+            last_raw_tenant = entry.tenant_id;
+            last_tenant_store =
+                &tenant_store[NormalizeTenantId(entry.tenant_id)];
+        }
+        bool inserted = false;
+        if constexpr (kMoveMetadata) {
+            inserted =
+                last_tenant_store->emplace(entry.key, std::move(entry.metadata))
+                    .second;
+        } else {
+            inserted =
+                last_tenant_store->emplace(entry.key, entry.metadata).second;
+        }
+        if (!inserted) {
+            // Roll back indices 0..i-1 so intra-chunk and cross-chunk
+            // duplicates leave the store completely unchanged.
+            for (size_t j = 0; j < i; ++j) {
+                auto tenant_it =
+                    tenant_store.find(NormalizeTenantId(objects[j].tenant_id));
+                if (tenant_it != tenant_store.end()) {
+                    tenant_it->second.erase(objects[j].key);
+                    if (tenant_it->second.empty()) {
+                        tenant_store.erase(tenant_it);
+                    }
+                }
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 StandbyMetadataStore::ScopedSnapshotReader::ScopedSnapshotReader(
@@ -69,6 +179,10 @@ StandbyMetadataStore::ScopedSnapshotReader::ScopedSnapshotReader(
     : store_(&store), lock_(store.mutex_) {
     tenant_ = store.state_.objects.cbegin();
     tenant_end_ = store.state_.objects.cend();
+    for (const auto& [tenant_id, objects] : store.state_.objects) {
+        (void)tenant_id;
+        remaining_ += objects.size();
+    }
     done_ = tenant_ == tenant_end_;
     if (!done_) {
         object_ = tenant_->second.cbegin();
@@ -81,8 +195,11 @@ bool StandbyMetadataStore::ScopedSnapshotReader::NextChunk(
     if (count == 0 || store_ == nullptr || !lock_.owns_lock()) {
         return false;
     }
+    if (done_) {
+        return true;
+    }
 
-    out.reserve(count);
+    out.reserve(std::min(count, remaining_));
     while (!done_ && out.size() < count) {
         const auto& objects = tenant_->second;
         while (object_ != objects.cend() && out.size() < count) {
@@ -97,6 +214,7 @@ bool StandbyMetadataStore::ScopedSnapshotReader::NextChunk(
             }
         }
     }
+    remaining_ -= out.size();
     return true;
 }
 
@@ -168,22 +286,7 @@ bool StandbyMetadataStore::Apply(const WeightMetadataUpsertOp& upsert) {
         return false;
     }
     const auto& next = upsert.metadata;
-    if ((next.operation_id.has_value() &&
-         (!upsert.operation.has_value() ||
-          upsert.operation->identity != next.identity ||
-          upsert.operation->operation_id != *next.operation_id ||
-          upsert.operation->fenced_metadata_generation !=
-              next.metadata_generation ||
-          !IsValidWeightOperationShape(*upsert.operation))) ||
-        (!next.operation_id.has_value() && upsert.operation.has_value() &&
-         (upsert.operation->identity != next.identity ||
-          !IsWeightOperationTerminal(upsert.operation->message) ||
-          upsert.operation->fenced_metadata_generation >=
-              next.metadata_generation ||
-          (upsert.operation->message == kWeightOperationCompletedMessage &&
-           upsert.operation->target_residency != next.residency) ||
-          (upsert.operation->message == kWeightOperationCancelledMessage &&
-           next.availability != WeightAvailabilityState::DELETING)))) {
+    if (!ValidateWeightOperationEnvelope(upsert)) {
         LOG(ERROR) << "StandbyMetadataStore: inconsistent weight operation "
                       "payload, key="
                    << MakeWeightRevisionMetadataKey(next.identity);
@@ -251,37 +354,17 @@ bool StandbyMetadataStore::Apply(const WeightMetadataUpsertOp& upsert) {
             }
             return true;
         }
-        return same_op || publish();
+        if (!same_op) {
+            return publish();
+        }
+        return true;
     }
 
     if (upsert.operation.has_value() &&
-        upsert.operation->message == kWeightOperationCancelledMessage) {
-        const auto prev_it =
-            state_.weight_operations.find(upsert.operation->operation_id);
-        if (prev_it == state_.weight_operations.end() ||
-            current.operation_id != upsert.operation->operation_id ||
-            current.metadata_generation !=
-                prev_it->second.fenced_metadata_generation ||
-            IsWeightOperationTerminal(prev_it->second.message) ||
-            upsert.operation->updated_at_ms < prev_it->second.updated_at_ms) {
-            LOG(ERROR) << "StandbyMetadataStore: cancellation prior lineage "
-                          "mismatch, key="
-                       << MakeWeightRevisionMetadataKey(next.identity)
-                       << ", operation_id=" << upsert.operation->operation_id;
-            return false;
-        }
-        // Cancellation changes only the terminal message and update time.
-        // Preserve the exact operation lineage, target and progress on replay.
-        auto unchanged = *upsert.operation;
-        unchanged.message = prev_it->second.message;
-        unchanged.updated_at_ms = prev_it->second.updated_at_ms;
-        if (unchanged != prev_it->second) {
-            LOG(ERROR) << "StandbyMetadataStore: cancellation changes "
-                          "operation fields, key="
-                       << MakeWeightRevisionMetadataKey(next.identity)
-                       << ", operation_id=" << upsert.operation->operation_id;
-            return false;
-        }
+        upsert.operation->message == kWeightOperationCancelledMessage &&
+        !ValidateCancelledOperationLineage(current, *upsert.operation,
+                                           state_.weight_operations)) {
+        return false;
     }
 
     if (!CanAdvanceWeightMetadataGeneration(current.metadata_generation) ||
@@ -522,44 +605,31 @@ bool StandbyMetadataStore::Apply(const std::string& tenant_id,
     return true;
 }
 
-bool StandbyMetadataStore::Restore(
+bool StandbyMetadataStore::RestoreObjectChunk(
     const std::vector<StandbyObjectEntry>& objects) {
-    // Validate intra-chunk uniqueness before acquiring the store lock so a
-    // malformed chunk leaves existing state untouched.
-    std::vector<std::string> normalized_tenants;
-    normalized_tenants.reserve(objects.size());
-    std::unordered_map<std::string, std::unordered_set<std::string>> seen;
-    for (const auto& entry : objects) {
-        normalized_tenants.push_back(NormalizeTenantId(entry.tenant_id));
-        if (!seen[normalized_tenants.back()].insert(entry.key).second) {
-            return false;
-        }
-    }
-
     std::unique_lock lock(mutex_);
-    for (size_t i = 0; i < objects.size(); ++i) {
-        const auto tenant_it = state_.objects.find(normalized_tenants[i]);
-        if (tenant_it != state_.objects.end() &&
-            tenant_it->second.contains(objects[i].key)) {
-            return false;
-        }
-    }
-    for (size_t i = 0; i < objects.size(); ++i) {
-        state_.objects[normalized_tenants[i]].emplace(objects[i].key,
-                                                      objects[i].metadata);
-    }
-    return true;
+    return RestoreObjectChunkImpl(state_.objects, objects);
 }
 
-void StandbyMetadataStore::Restore(
+bool StandbyMetadataStore::RestoreObjectChunk(
+    std::vector<StandbyObjectEntry>&& objects) {
+    std::unique_lock lock(mutex_);
+    return RestoreObjectChunkImpl(state_.objects, std::move(objects));
+}
+
+bool StandbyMetadataStore::Restore(
     const std::vector<StandbySegmentInfo>& segments) {
     std::unordered_map<std::string, StandbySegmentInfo> next;
     next.reserve(segments.size());
     for (const auto& segment : segments) {
-        next[segment.transport_endpoint] = segment;
+        if (segment.transport_endpoint.empty() ||
+            !next.emplace(segment.transport_endpoint, segment).second) {
+            return false;
+        }
     }
     std::unique_lock lock(mutex_);
     state_.segments = std::move(next);
+    return true;
 }
 
 bool StandbyMetadataStore::Restore(const WeightMetadataSnapshot& snapshot) {

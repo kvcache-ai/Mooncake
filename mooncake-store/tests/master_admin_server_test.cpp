@@ -1894,6 +1894,16 @@ TEST_F(MasterAdminServerTest,
             }
         }
     });
+    struct PollerGuard {
+        std::atomic<bool>& stop;
+        std::thread& thread;
+        ~PollerGuard() {
+            stop.store(true, std::memory_order_release);
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } poller_guard{stop_polling, poller};
 
     ASSERT_EQ(std::future_status::ready,
               first_poll_done.get_future().wait_for(std::chrono::seconds(5)));

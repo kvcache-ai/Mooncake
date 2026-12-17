@@ -32,8 +32,6 @@ std::unique_ptr<HotStandbyService> CreateStandbyService(
     const MasterServiceSupervisorConfig& config,
     const StandbyRuntimeCapabilities& capabilities) {
     return std::make_unique<HotStandbyService>(HotStandbyConfig{
-        .standby_id = config.local_hostname,
-        .primary_address = "",
         .max_replication_lag_entries = 1000,
         .enable_snapshot_bootstrap = config.enable_oplog_snapshot,
         .enable_oplog_following = capabilities.has_oplog_following,
@@ -69,10 +67,6 @@ class NoopStandbyController final : public StandbyController {
     }
 
     void UpdateObservedLeader(const std::optional<MasterView>&) override {}
-
-    MasterRuntimeState GetStandbyRuntimeState() const override {
-        return runtime_state_cell_->load(std::memory_order_acquire);
-    }
 
     std::shared_ptr<const std::atomic<MasterRuntimeState>> RuntimeStateCell()
         const override {
@@ -147,7 +141,7 @@ class CapabilityDrivenStandbyController final : public StandbyController {
         const std::optional<MasterView>& observed_leader) override {
         standby_service_->SetObservedLeaderPresent(observed_leader.has_value());
         const StandbyPhase phase = standby_service_->GetPhase();
-        if (IsStandbyPhaseActive(phase) || phase == StandbyPhase::kPromoting) {
+        if (IsStandbyPhaseRunning(phase)) {
             return ErrorCode::OK;
         }
         if (startup_cancelled_ && startup_cancelled_()) {
@@ -176,18 +170,13 @@ class CapabilityDrivenStandbyController final : public StandbyController {
         standby_service_->SetObservedLeaderPresent(observed_leader.has_value());
     }
 
-    MasterRuntimeState GetStandbyRuntimeState() const override {
-        return standby_service_->RuntimeStateCell()->load(
-            std::memory_order_acquire);
-    }
-
     std::shared_ptr<const std::atomic<MasterRuntimeState>> RuntimeStateCell()
         const override {
         return standby_service_->RuntimeStateCell();
     }
 
     ErrorCode RestorePromotionBaseline(PromotionContext context) override {
-        if (!context.metadata_store || !context.is_batch_oplog) {
+        if (!context.metadata_store || context.applied_cursor.last_seq == 0) {
             return ErrorCode::OK;
         }
         return standby_service_->PreservePromotionBaseline(
@@ -197,8 +186,11 @@ class CapabilityDrivenStandbyController final : public StandbyController {
 
    private:
     ErrorCode EnsureKvBackendAndSnapshotPipeline() {
+        if (!config_.enable_oplog_snapshot) {
+            return ErrorCode::OK;
+        }
         std::lock_guard<std::mutex> lock(init_mutex_);
-        if (capabilities_.has_oplog_following && !batch_backend_) {
+        if (!batch_backend_) {
             HABackendSpec kv_spec = spec_;
             if (kv_spec.connstring.empty()) {
                 kv_spec.connstring = oplog_connstring_;
@@ -212,12 +204,13 @@ class CapabilityDrivenStandbyController final : public StandbyController {
             if (!backend) {
                 LOG(ERROR) << "Failed to open batch OpLog KV backend: "
                            << toString(backend.error());
+                standby_service_->RecordExternalStartFailure(backend.error());
                 return backend.error();
             }
             batch_backend_ = std::move(*backend);
             standby_service_->SetBatchKvBackend(batch_backend_);
         }
-        if (config_.enable_oplog_snapshot && !snapshot_pipeline_wired_) {
+        if (!snapshot_pipeline_wired_) {
             WireBatchSnapshotPipelineLocked();
         }
         return ErrorCode::OK;

@@ -7,7 +7,7 @@
 #include <limits>
 #include <string>
 
-#include "ha/snapshot/batch_oplog/promotion.h"
+#include "ha/promotion_context.h"
 #include "master_service.h"
 
 DEFINE_uint64(objects, 100000, "Synthetic standby object count");
@@ -60,7 +60,6 @@ int main(int argc, char** argv) {
     handoff.applied_seq_id = 1;
     handoff.applied_cursor = {.batch_id = 1, .last_seq = 1};
     handoff.max_replica_id = FLAGS_objects;
-    handoff.is_batch_oplog = true;
     mooncake::MasterService primary(
         mooncake::MasterServiceConfig::builder().set_enable_ha(false).build());
 
