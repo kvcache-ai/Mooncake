@@ -129,14 +129,13 @@ static bool peerMemoryModuleLoaded() {
 }
 
 void loadGlobalConfig(GlobalConfig& config) {
-    if (const char* value = std::getenv("MC_ASCEND_STANDALONE_SINGLE_SEGMENT");
+    if (const char* value = std::getenv("MC_ASCEND_STANDALONE_PAIRWISE");
         value != nullptr && value[0] != '\0') {
-        parseBoolConfigEnv(value, "MC_ASCEND_STANDALONE_SINGLE_SEGMENT",
-                           config.ascend_standalone_single_segment);
-    } else if (const char* legacy =
-                   std::getenv("ASCEND_STANDALONE_SINGLE_SEGMENT")) {
-        parseBoolConfigEnv(legacy, "ASCEND_STANDALONE_SINGLE_SEGMENT",
-                           config.ascend_standalone_single_segment);
+        parseBoolConfigEnv(value, "MC_ASCEND_STANDALONE_PAIRWISE",
+                           config.ascend_standalone_pairwise);
+    } else if (const char* legacy = std::getenv("ASCEND_STANDALONE_PAIRWISE")) {
+        parseBoolConfigEnv(legacy, "ASCEND_STANDALONE_PAIRWISE",
+                           config.ascend_standalone_pairwise);
     }
     // Without a peer-memory module, ibv_reg_mr() fails with EFAULT at the
     // first GPU buffer, so the dma_buf export is the default there;
@@ -487,6 +486,22 @@ void loadGlobalConfig(GlobalConfig& config) {
         else
             LOG(WARNING) << "Ignore value from environment variable "
                             "MC_HANDSHAKE_CONNECT_TIMEOUT";
+    }
+
+    const char* handshake_recv_timeout =
+        std::getenv("MC_HANDSHAKE_RECV_TIMEOUT");
+    if (handshake_recv_timeout) {
+        uint16_t seconds = 0;
+        const char* end =
+            handshake_recv_timeout + strlen(handshake_recv_timeout);
+        auto [ptr, ec] = std::from_chars(handshake_recv_timeout, end, seconds);
+        if (ec == std::errc() && ptr == end && seconds > 0 && seconds < 3600) {
+            config.handshake_recv_timeout = seconds;
+        } else {
+            LOG(WARNING) << "Ignoring MC_HANDSHAKE_RECV_TIMEOUT="
+                         << handshake_recv_timeout
+                         << ". Expected an integer from 1 to 3599 seconds";
+        }
     }
 
     const char* rdma_rail_pause_seconds =

@@ -15,7 +15,9 @@
 #include "rpc_types.h"
 #include "master_config.h"
 #include "kv_event/kv_event_publisher.h"
-#include "segment.h"
+#include "segment/mounted_region.h"
+#include "segment/status.h"
+#include "segment/usage.h"
 
 namespace mooncake {
 
@@ -106,6 +108,15 @@ class WrappedMasterService {
     tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListForAdmin(
         const std::string& key, const std::string& tenant_id = "default");
 
+    std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+    BatchPiecePutStart(const UUID& client_id, const std::string& tenant_id,
+                       const std::vector<PiecePutStartItem>& items,
+                       const ReplicateConfig& config);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPiecePutFinish(
+        const UUID& client_id, const std::string& tenant_id,
+        const std::vector<PiecePutFinishRequest>& items);
+
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> PutStart(
         const UUID& client_id, const std::string& key,
         const uint64_t slice_length, const ReplicateConfig& config,
@@ -176,6 +187,10 @@ class WrappedMasterService {
 
     tl::expected<void, ErrorCode> Remove(
         const std::string& key, bool force = false,
+        const std::string& tenant_id = "default");
+
+    tl::expected<long, ErrorCode> RemoveByPrefixes(
+        const std::vector<std::string>& prefixes, bool force = false,
         const std::string& tenant_id = "default");
 
     tl::expected<long, ErrorCode> RemoveByRegex(

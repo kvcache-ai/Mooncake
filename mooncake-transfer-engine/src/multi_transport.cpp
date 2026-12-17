@@ -20,6 +20,8 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <typeinfo>
+#include <unordered_set>
 #ifdef __linux__
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -30,6 +32,7 @@
 #ifdef WITH_METRICS
 #include "transfer_engine_metrics.h"
 #endif
+#include "transport/rdma_transport/rdma_slice_pool.h"
 #include "transport/rdma_transport/rdma_transport.h"
 #include "transport/rdma_twosided/rdma_twosided_transport.h"
 #ifdef USE_BAREX
@@ -95,6 +98,18 @@
 #include <cassert>
 
 namespace mooncake {
+namespace {
+// RdmaTransport::submitTransferTask() seals every submitted task itself,
+// letting MultiTransport skip redundant per-task unseal/seal passes without
+// extending Transport's public vtable. Match exact types so a future subclass
+// overriding submitTransferTask() keeps the default unseal/seal bracketing.
+bool isClassicRdma(Transport* transport) {
+    if (transport == nullptr) return false;
+    const auto& ti = typeid(*transport);
+    return ti == typeid(RdmaTransport) || ti == typeid(RdmaTwoSidedTransport);
+}
+}  // namespace
+
 MultiTransport::MultiTransport(std::shared_ptr<TransferMetadata> metadata,
                                std::string& local_server_name)
     : metadata_(metadata), local_server_name_(local_server_name) {
@@ -163,6 +178,31 @@ MultiTransport::BatchID MultiTransport::allocateBatchID(size_t batch_size) {
     return batch_desc->id;
 }
 
+namespace {
+// A terminal transfer status becomes visible to pollers before the CQ thread
+// drops its CompletionCallbackPin (see Slice::markSuccess in transport.h), so
+// an eager freeBatchID() can observe "still busy" for a microsecond-scale
+// window. Owner-push gather reads free the batch the moment the status turns
+// terminal, which made that race show up as a burst of "Batch ... is still
+// busy; cleanup has been deferred" warnings after every transport hiccup.
+// Wait the pin out briefly so the deferred path stays reserved for batches
+// that are genuinely still in flight.
+std::chrono::microseconds batchFreeGraceWindow() {
+    constexpr auto kDefaultGrace = std::chrono::microseconds(100);
+    constexpr long long kMaxGraceUs = 1'000'000;
+    const char* raw = std::getenv("MC_BATCH_FREE_GRACE_US");
+    if (raw == nullptr || *raw == '\0') return kDefaultGrace;
+    char* end = nullptr;
+    errno = 0;
+    const long long value = std::strtoll(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || value < 0 ||
+        value > kMaxGraceUs) {
+        return kDefaultGrace;
+    }
+    return std::chrono::microseconds(value);
+}
+}  // namespace
+
 Status MultiTransport::freeBatchID(BatchID batch_id) {
     return freeBatchID(batch_id, std::function<void()>());
 }
@@ -172,15 +212,46 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
     if (!Transport::isValidBatchID(batch_id)) {
         return Status::InvalidArgument("Invalid batch ID");
     }
+    {
+        std::lock_guard<std::mutex> guard(deferred_cleanup_mutex_);
+        if (deferred_cleanup_batches_.count(batch_id) != 0) {
+            return Status::BatchCleanupDeferred(
+                "BatchID is invalid because cleanup has already been "
+                "deferred");
+        }
+    }
+
+    bool pin_pending = false;
+    Status status = tryFreeBatchID(batch_id, before_delete, &pin_pending);
+    if (status.IsBatchBusy() && pin_pending) {
+        // Every task already published a terminal status; only the CQ
+        // thread's CompletionCallbackPin is still unwinding. The pin is
+        // dropped a few instructions after the terminal publish (one
+        // eventfd write), so watching the counter for a bounded grace is
+        // far cheaper than re-walking the task list, and it keeps the
+        // batch off the deferred-cleanup path entirely.
+        const auto grace = batchFreeGraceWindow();
+        const auto deadline = std::chrono::steady_clock::now() + grace;
+        auto& batch_desc = Transport::toBatchDesc(batch_id);
+        while (batch_desc.active_completion_callbacks.load(
+                   std::memory_order_acquire) != 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        if (batch_desc.active_completion_callbacks.load(
+                std::memory_order_acquire) == 0) {
+            status = tryFreeBatchID(batch_id, before_delete, &pin_pending);
+            if (status.ok()) recordBatchFreeGraceRecovered();
+        }
+    }
+    if (!status.IsBatchBusy()) {
+        return status;
+    }
+
     std::lock_guard<std::mutex> guard(deferred_cleanup_mutex_);
     if (deferred_cleanup_batches_.count(batch_id) != 0) {
         return Status::BatchCleanupDeferred(
             "BatchID is invalid because cleanup has already been deferred");
-    }
-
-    Status status = tryFreeBatchID(batch_id, before_delete);
-    if (!status.IsBatchBusy()) {
-        return status;
     }
 
     // The handle is already invalid for the caller. A later publish must
@@ -195,14 +266,48 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
             std::thread(&MultiTransport::deferredCleanupLoop, this);
     }
     deferred_cleanup_cv_.notify_one();
-    LOG(WARNING) << "Batch " << batch_id
-                 << " is still busy; cleanup has been deferred";
+    recordBatchFreeDeferred(pin_pending);
+    if (pin_pending) {
+        // Expected on the owner-push path when a completion callback is
+        // unusually slow to unwind (preemption, CPU oversubscription). Keep it
+        // off the default log level: one line per completion race at WARNING
+        // is what flooded the customer logs.
+        VLOG(1) << "Batch " << batch_id
+                << " is terminal but its completion pin is still pending; "
+                   "cleanup has been deferred";
+    } else {
+        // A task is genuinely still in flight: the caller freed the batch
+        // before its transfers drained. Surface it, but rate-limit so a burst
+        // of timeouts cannot flood the log.
+        LOG_EVERY_N(WARNING, 100)
+            << "Batch " << batch_id
+            << " is still busy (task in flight); cleanup has been deferred ["
+            << google::COUNTER << "]";
+    }
     return Status::BatchCleanupDeferred(
         "BatchID is invalid because cleanup has been deferred");
 }
 
+Status MultiTransport::cancelBatch(BatchID batch_id) {
+    if (!Transport::isValidBatchID(batch_id)) {
+        return Status::InvalidArgument("Invalid batch ID");
+    }
+    auto& batch = Transport::toBatchDesc(batch_id);
+    batch.markCancelled();
+    // A mixed batch can also have tasks on transports that ignore cancellation.
+    std::unordered_set<RdmaTransport*> transports;
+    for (const auto& task : batch.task_list) {
+        if (isClassicRdma(task.transport_))
+            transports.insert(static_cast<RdmaTransport*>(task.transport_));
+    }
+    for (auto* transport : transports) transport->synchronizePosts();
+    return Status::OK();
+}
+
 Status MultiTransport::tryFreeBatchID(
-    BatchID batch_id, const std::function<void()>& before_delete) {
+    BatchID batch_id, const std::function<void()>& before_delete,
+    bool* pin_pending) {
+    if (pin_pending) *pin_pending = false;
     if (!Transport::isValidBatchID(batch_id)) {
         return Status::InvalidArgument("Invalid batch ID");
     }
@@ -244,10 +349,13 @@ Status MultiTransport::tryFreeBatchID(
             "BatchID cannot be freed until all tasks are done");
     }
     // A terminal status is visible to pollers before CompletionCallbackPin
-    // drops: the eventfd latch publish still runs under that pin.
-    // Return BatchBusy so the deferred-cleanup path retries; do not spin.
+    // drops: the eventfd latch publish still runs under that pin. Report it
+    // through `pin_pending` so freeBatchID can wait the pin out briefly; do
+    // not spin here, because the deferred-cleanup loop calls this while
+    // holding deferred_cleanup_mutex_.
     if (batch_desc.active_completion_callbacks.load(
             std::memory_order_acquire) != 0) {
+        if (pin_pending) *pin_pending = true;
         return Status::BatchBusy(
             "BatchID cannot be freed until completion callbacks are "
             "quiescent");
@@ -257,6 +365,26 @@ Status MultiTransport::tryFreeBatchID(
     // id out of a later drain.
     if (batch_desc.event_enabled) suppressCompletion(&batch_desc);
     if (before_delete) before_delete();
+    // Recycle RDMA slices into the larger internal pool before ~TransferTask()
+    // runs, keeping Transport::ThreadLocalSliceCache in public transport.h
+    // untouched.
+    Transport* last_transport = nullptr;
+    bool last_is_rdma = false;
+    RdmaSlicePool* rdma_pool = nullptr;
+    for (auto& task : batch_desc.task_list) {
+        if (task.slice_list.empty()) continue;
+        if (task.transport_ != last_transport) {
+            last_transport = task.transport_;
+            last_is_rdma = isClassicRdma(last_transport);
+            if (last_is_rdma && rdma_pool == nullptr) {
+                rdma_pool = &RdmaSlicePool::get();
+            }
+        }
+        if (last_is_rdma) {
+            for (auto* slice : task.slice_list) rdma_pool->deallocate(slice);
+            rdma_pool->recycleSliceList(task.slice_list);
+        }
+    }
     delete &batch_desc;
 #ifdef CONFIG_USE_BATCH_DESC_SET
     RWSpinlock::WriteGuard guard(batch_desc_lock_);
@@ -555,6 +683,16 @@ bool MultiTransport::metricsEnabled() {
     return TransferEngineMetrics::isEnabled();
 }
 
+void MultiTransport::recordBatchFreeGraceRecovered() {
+    if (!metricsEnabled()) return;
+    TransferEngineMetrics::instance().recordBatchFreeGraceRecovered();
+}
+
+void MultiTransport::recordBatchFreeDeferred(bool pin_pending) {
+    if (!metricsEnabled()) return;
+    TransferEngineMetrics::instance().recordBatchFreeDeferred(pin_pending);
+}
+
 #else
 
 void MultiTransport::recordTaskStart(Transport::TransferTask&,
@@ -566,6 +704,10 @@ void MultiTransport::recordTaskEnd(Transport::TransferTask&,
 void MultiTransport::recordFinishedTask(Transport::TransferTask&) {}
 
 bool MultiTransport::metricsEnabled() { return false; }
+
+void MultiTransport::recordBatchFreeGraceRecovered() {}
+
+void MultiTransport::recordBatchFreeDeferred(bool) {}
 
 #endif  // WITH_METRICS
 
@@ -610,6 +752,9 @@ Status MultiTransport::submitTransfer(
         return Status::InvalidArgument("Invalid batch ID");
     }
     auto& batch_desc = *((BatchDesc*)(batch_id));
+    if (batch_desc.cancelled.load(std::memory_order_acquire)) {
+        return Status::InvalidArgument("Cannot submit to a cancelled batch");
+    }
     if (!task_sizes &&
         batch_desc.task_list.size() + entries.size() > batch_desc.batch_size) {
         return Status::TooManyRequests(
@@ -652,34 +797,48 @@ Status MultiTransport::submitTransfer(
     task_list.reserve(task_list.size() + entries.size());
     std::unordered_map<Transport*, std::vector<Transport::TransferTask*> >
         submit_tasks;
+    Transport* last_transport = nullptr;
+    std::vector<Transport::TransferTask*>* last_transport_tasks = nullptr;
+    bool last_needs_unseal = false;
+    bool last_seals_during_submit = false;
     if (task_sizes) task_sizes->reserve(entries.size());
     for (size_t i = 0; i < entries.size();) {
+        Transport* transport = transports[i];
+        if (transport != last_transport) {
+            last_transport = transport;
+            last_seals_during_submit = isClassicRdma(transport);
+            last_needs_unseal = transport->supportsBatchCompletionCounter() &&
+                                !last_seals_during_submit;
+            auto& vec = submit_tasks[transport];
+            if (vec.empty()) vec.reserve(entries.size() - i);
+            last_transport_tasks = &vec;
+        }
         size_t count = 1;
         const auto group_id = entries[i].task_group_id;
         if (task_sizes && group_id != TransferRequest::kNoTaskGroup &&
-            transports[i]->supportsGroupedScatter()) {
+            transport->supportsGroupedScatter()) {
             while (i + count < entries.size() &&
                    entries[i + count].task_group_id == group_id &&
                    entries[i + count].opcode == entries[i].opcode &&
-                   transports[i + count] == transports[i])
+                   transports[i + count] == transport)
                 ++count;
         }
         auto& task = task_list.emplace_back();
         task.batch_id = batch_id;
-        task.transport_ = transports[i];
+        task.transport_ = transport;
 #ifdef USE_ASCEND_HETEROGENEOUS
         task.request = const_cast<Transport::TransferRequest*>(&entries[i]);
 #else
         task.request = &entries[i];
 #endif
         task.request_count = count;
-        if (transports[i]->supportsBatchCompletionCounter())
-            Transport::Slice::unsealTaskSubmission(&task);
+        if (last_needs_unseal) Transport::Slice::unsealTaskSubmission(&task);
 #ifdef USE_EVENT_DRIVEN_COMPLETION
-        if (count > 1) Transport::Slice::unsealTaskSubmission(&task);
+        if (count > 1 && !last_seals_during_submit)
+            Transport::Slice::unsealTaskSubmission(&task);
 #endif
         recordTaskStart(task, entries[i]);
-        submit_tasks[transports[i]].push_back(&task);
+        last_transport_tasks->push_back(&task);
         if (task_sizes) task_sizes->push_back(count);
         i += count;
     }
@@ -694,10 +853,13 @@ Status MultiTransport::submitTransfer(
     Status overall_status = Status::OK();
     for (auto& entry : submit_tasks) {
         auto status = entry.first->submitTransferTask(entry.second);
-        for (auto* task : entry.second) {
-            if ((__atomic_load_n(&task->completion_state, __ATOMIC_RELAXED) &
-                 Transport::Slice::kCompletionSealBit) == 0)
-                Transport::Slice::sealTaskSubmission(task);
+        if (!isClassicRdma(entry.first) || !status.ok()) {
+            for (auto* task : entry.second) {
+                if ((__atomic_load_n(&task->completion_state,
+                                     __ATOMIC_RELAXED) &
+                     Transport::Slice::kCompletionSealBit) == 0)
+                    Transport::Slice::sealTaskSubmission(task);
+            }
         }
         if (!status.ok()) {
             batch_desc.counter_eligible = false;
@@ -743,6 +905,9 @@ Status MultiTransport::mp_submitTransfer(
         return Status::InvalidArgument("Invalid batch ID");
     }
     auto& batch_desc = *((BatchDesc*)(batch_id));
+    if (batch_desc.cancelled.load(std::memory_order_acquire)) {
+        return Status::InvalidArgument("Cannot submit to a cancelled batch");
+    }
     if (batch_desc.task_list.size() + entries.size() > batch_desc.batch_size) {
         return Status::TooManyRequests(
             "Exceed the limitation of batch capacity");
@@ -789,7 +954,8 @@ Status MultiTransport::mp_submitTransfer(
 #else
         task.request = &request;
 #endif
-        if (transport->supportsBatchCompletionCounter())
+        if (transport->supportsBatchCompletionCounter() &&
+            !isClassicRdma(transport))
             Transport::Slice::unsealTaskSubmission(&task);
         recordTaskStart(task, request);
         submit_tasks[transport].push_back(&task);
@@ -797,10 +963,13 @@ Status MultiTransport::mp_submitTransfer(
     Status overall_status = Status::OK();
     for (auto& entry : submit_tasks) {
         auto status = entry.first->submitTransferTask(entry.second);
-        for (auto* task : entry.second) {
-            if ((__atomic_load_n(&task->completion_state, __ATOMIC_RELAXED) &
-                 Transport::Slice::kCompletionSealBit) == 0)
-                Transport::Slice::sealTaskSubmission(task);
+        if (!isClassicRdma(entry.first) || !status.ok()) {
+            for (auto* task : entry.second) {
+                if ((__atomic_load_n(&task->completion_state,
+                                     __ATOMIC_RELAXED) &
+                     Transport::Slice::kCompletionSealBit) == 0)
+                    Transport::Slice::sealTaskSubmission(task);
+            }
         }
         if (!status.ok()) {
             // LOG(ERROR) << "Failed to submit transfer task to "
