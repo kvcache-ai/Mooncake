@@ -109,6 +109,9 @@ struct GlobalConfig {
     // via MC_RDMA_WORKER_IDLE_SPIN_US.
     uint64_t rdma_worker_idle_spin_us = 100000;
     bool metacache = true;
+    // MC_HANDSHAKE_RECV_TIMEOUT, seconds per receive (1..3599).
+    // Use existing padding before the refresh interval to keep field offsets.
+    uint16_t handshake_recv_timeout = 60;
     // Periodically refresh Transfer Engine metadata-derived local caches. 0
     // disables the background poller and preserves the manual
     // syncSegmentCache() behavior. Currently refreshes cached remote segment
@@ -258,8 +261,9 @@ struct GlobalConfig {
     int ib_pci_relaxed_ordering_mode = 1;
     bool ascend_use_fabric_mem = false;
     bool ascend_agent_mode = false;
-    // Share each standalone Store allocation across all local NPU engines.
-    bool ascend_standalone_single_segment = false;
+    // Register each standalone Store segment onto all local NPU engines for
+    // pairwise remote connections.
+    bool ascend_standalone_pairwise = false;
     bool sunrise_use_device_mem = false;
     // Transient flag scoped to a single TE init: set true by the Store entry
     // (Client::InitTransferEngine) before installing the ascend transport, and

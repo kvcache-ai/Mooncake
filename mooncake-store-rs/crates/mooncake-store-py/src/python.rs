@@ -2657,6 +2657,7 @@ mod tests {
             }],
             cold_backing: None,
             nof_backing: None,
+            storage_policy: None,
         }
     }
 

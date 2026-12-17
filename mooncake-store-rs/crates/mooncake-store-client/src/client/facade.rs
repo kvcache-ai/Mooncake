@@ -459,6 +459,11 @@ impl StoreClient {
                     Err(StoreError::NotFound(format!("tenant={tenant} key={key}")))
                 };
             };
+            if route.is_hard_pinned() && !force {
+                return Err(StoreError::Conflict(format!(
+                    "snapshot object requires explicit force removal: tenant={tenant} key={key}"
+                )));
+            }
             let has_nof = !self.storage_owner.cold_tier_devices.nof_targets.is_empty();
             let has_cold_backing = route.cold_backing.is_some();
             if route.state != RouteState::Active
@@ -1114,25 +1119,11 @@ impl StoreClient {
 impl MooncakeCompatibilityFacade for StoreClient {
     fn heartbeat(&mut self, expires_at_ms: u64) -> Result<()> {
         let _ = self.flush_due_reclaims();
-        let result = self.prepare_heartbeat(expires_at_ms).publish();
-        match result {
-            Ok(()) => {
-                let previous_failures =
-                    self.heartbeat_repair_pending.swap(0, Ordering::SeqCst);
-                if previous_failures == 0 {
-                    return Ok(());
-                }
-                if let Err(error) = self.repair_local_metadata_after_heartbeat_recovery() {
-                    self.heartbeat_repair_pending.store(1, Ordering::SeqCst);
-                    return Err(error);
-                }
-                Ok(())
-            }
-            Err(error) => {
-                self.heartbeat_repair_pending.fetch_add(1, Ordering::SeqCst);
-                Err(error)
-            }
-        }
+        let update = self.prepare_heartbeat(expires_at_ms);
+        self.heartbeat_recovery.renew(
+            || update.publish(),
+            || self.repair_local_metadata_after_heartbeat_recovery(),
+        )
     }
 
     fn enter_standby(&mut self) -> Result<()> {
@@ -2020,22 +2011,38 @@ impl MooncakeCompatibilityFacade for StoreClient {
         &self,
         requests: &mut [MultiBufferGetRequest<'_>],
     ) -> Result<Vec<usize>> {
+        // Record the operation from this single entry point: the direct path
+        // finishes it on success, and the payload fallback reuses the same
+        // tracker instead of creating a second one. A second tracker would
+        // double the in-flight gauge while both are alive (0 -> 1 -> 2 -> 1
+        // -> 0) and leave the entry tracker to be dropped unfinished, which
+        // shows up in traces as a "dropped" span for the same request.
+        let tracker = OperationTracker::new("batch_get_into_multi_buffers")
+            .attribute_u64("mooncake.item_count", requests.len() as u64);
         match self.batch_get_into_multi_buffers_direct(requests) {
-            Ok(sizes) => Ok(sizes),
+            Ok(sizes) => {
+                let bytes_out = sizes.iter().copied().sum::<usize>() as u64;
+                let result = Ok(sizes.len());
+                tracker.finish(&result, bytes_out);
+                Ok(sizes)
+            }
             Err(error) => {
                 // The payload fallback copies through the CPU into the caller's
                 // buffers; that is invalid for NPU device memory. Surface the
                 // original error instead of corrupting the device buffer.
                 if multi_buffer_requests_have_device_targets(requests) {
-                    return Err(error);
+                    let result: Result<Vec<usize>> = Err(error.clone());
+                    tracker.finish(&result, 0);
+                    Err(error)
+                } else {
+                    debug!(
+                        runtime = %self.lease.runtime,
+                        items = requests.len(),
+                        error = %error,
+                        "direct multi-buffer read unavailable, falling back to payload path"
+                    );
+                    self.batch_get_into_multi_buffers_payload(requests, tracker)
                 }
-                debug!(
-                    runtime = %self.lease.runtime,
-                    items = requests.len(),
-                    error = %error,
-                    "direct multi-buffer read unavailable, falling back to payload path"
-                );
-                self.batch_get_into_multi_buffers_payload(requests)
             }
         }
     }
@@ -2427,9 +2434,13 @@ impl StoreClient {
     }
 
     pub fn prepare_heartbeat(&mut self, expires_at_ms: u64) -> HeartbeatLease {
-        self.lease.state = self.lifecycle_state();
-        self.lease.expires_at_ms = expires_at_ms;
-        HealthUpdate::heartbeat(self.metadata.clone(), self.lease.clone())
+        let state = self.lifecycle_state();
+        HealthUpdate(mooncake_store_lifecycle::LeaseUpdate::heartbeat(
+            Arc::new(ClientLeasePublisher(self.metadata.clone())),
+            &mut self.lease,
+            state,
+            expires_at_ms,
+        ))
     }
 
     pub fn prepare_state_update(
@@ -2438,13 +2449,17 @@ impl StoreClient {
         operation: &'static str,
     ) -> HealthUpdate {
         let _route_write_guard = self.route_write_gate.lock();
-        self.lease.state = next_state;
-        self.lease.expires_at_ms = self
-            .lease
-            .expires_at_ms
-            .max(now_ms().saturating_add(self.lease_ttl_ms));
+        mooncake_store_lifecycle::LeaseUpdate::stage_transition(
+            &mut self.lease,
+            next_state,
+            self.lease_ttl_ms,
+        );
         self.set_lifecycle_state(next_state);
-        HealthUpdate::state_transition(self.metadata.clone(), self.lease.clone(), operation)
+        HealthUpdate(mooncake_store_lifecycle::LeaseUpdate::transition(
+            Arc::new(ClientLeasePublisher(self.metadata.clone())),
+            &self.lease,
+            operation,
+        ))
     }
 }
 
@@ -2537,6 +2552,10 @@ impl StoreClient {
     fn batch_get_into_multi_buffers_payload(
         &self,
         requests: &mut [MultiBufferGetRequest<'_>],
+        // Reuse the caller's tracker so a fallback records exactly one
+        // operation, starting from the entry point (including the direct
+        // attempt). See `batch_get_into_multi_buffers`.
+        tracker: OperationTracker,
     ) -> Result<Vec<usize>> {
         let _span = info_span!(
             "store.batch_get_into_multi_buffers",
@@ -2544,8 +2563,6 @@ impl StoreClient {
             items = requests.len()
         )
         .entered();
-        let tracker = OperationTracker::new("batch_get_into_multi_buffers")
-            .attribute_u64("mooncake.item_count", requests.len() as u64);
         let objects = requests
             .iter()
             .map(|request| {
