@@ -28,7 +28,6 @@ from mooncake.mooncake_elastic_buffer import (
     _select_transport,
     _select_transport_for_group,
 )
-from mooncake.mooncake_ep_tcpstore import MaskFaultReport, project_2d_hybrid_masks
 
 
 def test_legacy_buffer_requires_explicit_size() -> None:
@@ -910,56 +909,3 @@ def test_synchronizing_dispatch_handles_concurrent_transition(
                 launch.result(timeout=5)
             if change in ("abort", "recovery"):
                 runtime.query_fault_status.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("missing", "scaleout_faults", "scaleup_faults", "expected_scaleup"),
-    [
-        (
-            15,
-            {rank: 0x2 for rank in range(8)},
-            [(rank, 0x80) for rank in range(8, 15)],
-            0x7F,
-        ),
-        (None, {0: 0x2, 8: 0x1}, [], 0xFE),
-        (15, {0: 0x2, 8: 0x1}, [(8, 0x80)], 0x7E),
-        (None, {}, [(0, 0x2), (0, 0x4)], 0xF9),
-    ],
-    ids=("cascade", "rail", "mixed", "duplicate-scaleup"),
-)
-def test_hybrid_rail_projection(
-    missing, scaleout_faults, scaleup_faults, expected_scaleup
-):
-    reports = [
-        MaskFaultReport(rank, failed_scaleout_mask=scaleout_faults.get(rank, 0))
-        for rank in range(16)
-        if rank != missing
-    ]
-    reports += [
-        MaskFaultReport(rank, failed_scaleup_mask=mask) for rank, mask in scaleup_faults
-    ]
-
-    def project(reports):
-        return project_2d_hybrid_masks(
-            range(16),
-            2,
-            8,
-            current_scaleout_mask=0x3,
-            current_scaleup_mask=0xFF,
-            reports=reports,
-            policy="rail",
-        )
-
-    alive, scaleout, scaleup, active = project(reports)
-    assert (alive, scaleout, scaleup, active) == project(list(reversed(reports)))
-    assert alive == tuple(rank for rank in range(16) if rank != missing)
-    assert (scaleout, scaleup) == (0x3, expected_scaleup)
-    assert active == tuple(
-        int(bool(expected_scaleup & (1 << (rank % 8)))) for rank in range(16)
-    )
-
-
-def test_hybrid_projection_ors_duplicate_scaleout_masks():
-    reports = [MaskFaultReport(rank) for rank in range(6)]
-    reports += [MaskFaultReport(0, failed_scaleout_mask=bit) for bit in (0x2, 0x4)]
-    assert project_2d_hybrid_masks(range(6), 3, 2, 0x7, 0x3, reports, "node")[1] == 0x1

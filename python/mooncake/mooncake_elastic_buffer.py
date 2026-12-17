@@ -7,7 +7,7 @@ from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -20,13 +20,9 @@ from .mooncake_ep_buffer import (
     _wait_native_event_on_current_stream,
 )
 from .mooncake_ep_tcpstore import (
-    MaskConsensusDecision,
-    MaskFaultReport,
     TCPStoreCollectives,
-    TCPStoreMaskConsensus,
     clone_tcp_store,
     membership_peers_to_disconnect,
-    project_2d_hybrid_masks,
     resolve_membership_transition,
     slice_peer_qp_row,
 )
@@ -1061,114 +1057,6 @@ class ElasticBuffer:
                 "recovery_epoch": int(epoch),
                 "state": self._ft_state,
             }
-
-    def _mask_consensus(
-        self, namespace, timeout_secs=None, gather_window_secs=0.05, cancel_check=None
-    ):
-        if self._tcp_store is None or self.runtime is None or not self._members:
-            raise RuntimeError("mask consensus requires a Store, runtime, and members")
-        return TCPStoreMaskConsensus(
-            clone_tcp_store(self._tcp_store),
-            namespace,
-            self._transport_rank,
-            self._members,
-            timeout_secs=timeout_secs or self._store_timeout_secs,
-            gather_window_secs=gather_window_secs,
-            cancel_check=cancel_check,
-        )
-
-    def consensus_update_mask(
-        self,
-        store_namespace: str,
-        *,
-        policy: str = "rail",
-        gather_window_secs: float = 0.05,
-        timeout_secs: Optional[float] = None,
-        cancel_check: Optional[Callable[[], bool]] = None,
-    ) -> MaskConsensusDecision:
-        with self._transition_lock:
-            consensus = self._mask_consensus(
-                store_namespace, timeout_secs, gather_window_secs, cancel_check
-            )
-            if policy not in ("rail", "node"):
-                raise ValueError("policy must be 'rail' or 'node'")
-            status = self.query_fault_status()
-            report = MaskFaultReport(
-                rank=self._transport_rank,
-                failed_scaleout_mask=status["failed_scaleout_mask"],
-                failed_scaleup_mask=status["failed_scaleup_mask"],
-                reporter_scaleout=status["reporter_scaleout"],
-                reporter_scaleup=status["reporter_scaleup"],
-                generation=status["generation"],
-            )
-            num_scaleout, num_scaleup = self.num_scaleout_ranks, self.num_scaleup_ranks
-            current_scaleout, current_scaleup, epoch = (
-                self._active_scaleout_mask,
-                self._active_scaleup_mask,
-                self._recovery_epoch,
-            )
-
-        def compute(next_epoch, reports):
-            alive, scaleout, scaleup, active = project_2d_hybrid_masks(
-                consensus.members,
-                num_scaleout,
-                num_scaleup,
-                current_scaleout,
-                current_scaleup,
-                reports,
-                policy=policy,
-            )
-            return MaskConsensusDecision(next_epoch, alive, active, scaleout, scaleup)
-
-        decision = consensus.propose_and_commit(
-            report,
-            current_epoch=epoch,
-            compute_proposal=compute,
-            gather_window_secs=gather_window_secs,
-        )
-        if decision.fenced_out:
-            self.abort_and_destroy()
-            raise RuntimeError("ElasticBuffer rank was fenced out by mask consensus")
-        self.recover_in_place(
-            decision.active_scaleout_mask,
-            decision.active_scaleup_mask,
-            f"{store_namespace}/recover-e{decision.epoch}",
-            decision.alive_members,
-        )
-        return decision
-
-    def verify_mask_consensus(
-        self, store_namespace: str, epoch: int
-    ) -> MaskConsensusDecision:
-        with self._transition_lock:
-            consensus = self._mask_consensus(store_namespace)
-            scaleout_mask, scaleup_mask = (
-                self._active_scaleout_mask,
-                self._active_scaleup_mask,
-            )
-            num_ranks, num_scaleup = self.num_ranks, self.num_scaleup_ranks
-            transport_rank = self._transport_rank
-        decision = consensus.read_decision(epoch)
-        if decision is None:
-            raise RuntimeError("mask consensus decision is missing")
-        if transport_rank not in decision.alive_members:
-            raise RuntimeError(
-                "mask consensus view does not match the committed decision"
-            )
-        active = tuple(
-            int(
-                bool(scaleout_mask & (1 << (rank // num_scaleup)))
-                and bool(scaleup_mask & (1 << (rank % num_scaleup)))
-            )
-            for rank in range(num_ranks)
-        )
-        return consensus.verify_consensus_view(
-            epoch,
-            decision.alive_members,
-            active,
-            expected_scaleout_mask=scaleout_mask,
-            expected_scaleup_mask=scaleup_mask,
-        )
 
     def recover_in_place(
         self,
