@@ -964,7 +964,7 @@ impl StorageOwnerState {
 
     fn free_one_cold_tier_backing_lru(&self, device_id: &str) -> Result<bool> {
         Self::free_one_clock_backing(
-            || self.hot_replicas.eviction_budget(),
+            || self.hot_replicas.candidate_budget(),
             || {
                 self.hot_replicas.pick_victim(
                     None,
@@ -982,6 +982,9 @@ impl StorageOwnerState {
             self.hot_replicas.remove_id(victim);
             return Ok(false);
         };
+        if route.is_hard_pinned() {
+            return Ok(false);
+        }
         if route.state != RouteState::Active {
             self.hot_replicas.remove_id(victim);
             return Ok(false);
@@ -1026,7 +1029,7 @@ impl StorageOwnerState {
     fn free_one_managed_nof_backing(&self, target_id: &str) -> Result<bool> {
         let preferred = nof_backing_clock_segment(target_id);
         Self::free_one_clock_backing(
-            || self.nof_backings.eviction_budget(),
+            || self.nof_backings.candidate_budget(),
             || {
                 self.nof_backings.pick_victim(
                     Some(&preferred),
@@ -1047,13 +1050,13 @@ impl StorageOwnerState {
     }
 
     fn free_one_clock_backing(
-        eviction_budget: impl Fn() -> usize,
+        candidate_budget: impl Fn() -> usize,
         mut pick_victim: impl FnMut() -> Option<ClockEntryId>,
         mut free_candidate: impl FnMut(&ClockEntryId) -> Result<bool>,
         mut rebuild: impl FnMut() -> Result<()>,
     ) -> Result<bool> {
         for pass in 0..=1usize {
-            for _ in 0..eviction_budget().max(1) {
+            for _ in 0..candidate_budget().max(1) {
                 let Some(victim) = pick_victim() else {
                     break;
                 };
@@ -1073,6 +1076,9 @@ impl StorageOwnerState {
             self.nof_backings.remove_id(victim);
             return Ok(false);
         };
+        if route.is_hard_pinned() {
+            return Ok(false);
+        }
         let Some(backing) = route.nof_backing.as_ref() else {
             self.nof_backings.remove_id(victim);
             return Ok(false);

@@ -59,7 +59,8 @@ class LocalCopyEngine {
     void setTaskRunner(TaskRunner runner);
 
     Status submit(bool write, const std::vector<HixlOpDesc>& ops, void*& req,
-                  std::vector<void*>& failed_handles);
+                  std::vector<void*>& failed_handles,
+                  bool uniform_kind = false);
 
     TransferStatusEnum poll(void* req);
     void release(void* req);
@@ -101,6 +102,7 @@ class LocalCopyEngine {
     std::vector<aclrtStream> streams_;
     void* device_one_{nullptr};
     std::unordered_map<void*, std::unique_ptr<Group>> groups_;
+    uint64_t next_handle_id_{1};
     TaskRunner task_runner_;
     bool initialized_{false};
 };

@@ -67,34 +67,34 @@ TEST_F(IbTimeoutEnvTest, RejectsInvalidValuesWithoutChangingConfig) {
     }
 }
 
-TEST(AscendSingleSegmentConfigTest, DefaultsOffAndParsesExplicitBoolean) {
-    unsetenv("MC_ASCEND_STANDALONE_SINGLE_SEGMENT");
-    unsetenv("ASCEND_STANDALONE_SINGLE_SEGMENT");
+TEST(AscendPairwiseConfigTest, DefaultsOffAndParsesExplicitBoolean) {
+    unsetenv("MC_ASCEND_STANDALONE_PAIRWISE");
+    unsetenv("ASCEND_STANDALONE_PAIRWISE");
     GlobalConfig defaults;
     loadGlobalConfig(defaults);
-    EXPECT_FALSE(defaults.ascend_standalone_single_segment);
+    EXPECT_FALSE(defaults.ascend_standalone_pairwise);
     for (const char* value : {"1", "true", "0", "false", "invalid"}) {
-        setenv("ASCEND_STANDALONE_SINGLE_SEGMENT", value, 1);
+        setenv("ASCEND_STANDALONE_PAIRWISE", value, 1);
         GlobalConfig config;
         loadGlobalConfig(config);
-        EXPECT_EQ(config.ascend_standalone_single_segment,
+        EXPECT_EQ(config.ascend_standalone_pairwise,
                   std::string(value) == "1" || std::string(value) == "true");
     }
-    setenv("ASCEND_STANDALONE_SINGLE_SEGMENT", "0", 1);
-    setenv("MC_ASCEND_STANDALONE_SINGLE_SEGMENT", "1", 1);
+    setenv("ASCEND_STANDALONE_PAIRWISE", "0", 1);
+    setenv("MC_ASCEND_STANDALONE_PAIRWISE", "1", 1);
     GlobalConfig mc_override;
     loadGlobalConfig(mc_override);
-    EXPECT_TRUE(mc_override.ascend_standalone_single_segment);
+    EXPECT_TRUE(mc_override.ascend_standalone_pairwise);
 
-    setenv("ASCEND_STANDALONE_SINGLE_SEGMENT", "1", 1);
-    setenv("MC_ASCEND_STANDALONE_SINGLE_SEGMENT", "0", 1);
+    setenv("ASCEND_STANDALONE_PAIRWISE", "1", 1);
+    setenv("MC_ASCEND_STANDALONE_PAIRWISE", "0", 1);
     GlobalConfig mc_disable;
-    mc_disable.ascend_standalone_single_segment = true;
+    mc_disable.ascend_standalone_pairwise = true;
     loadGlobalConfig(mc_disable);
-    EXPECT_FALSE(mc_disable.ascend_standalone_single_segment);
+    EXPECT_FALSE(mc_disable.ascend_standalone_pairwise);
 
-    unsetenv("MC_ASCEND_STANDALONE_SINGLE_SEGMENT");
-    unsetenv("ASCEND_STANDALONE_SINGLE_SEGMENT");
+    unsetenv("MC_ASCEND_STANDALONE_PAIRWISE");
+    unsetenv("ASCEND_STANDALONE_PAIRWISE");
 }
 
 // --- MC_PKEY_INDEX (stoi with try-catch, range 0-65535) ---
@@ -1013,6 +1013,37 @@ TEST_F(ContextPauseTtlEnvTest, NumericSuffixKeepsDefault) {
     config.context_pause_ttl_ms = 15;
     loadGlobalConfig(config);
     EXPECT_EQ(config.context_pause_ttl_ms, 15);
+}
+
+class HandshakeRecvTimeoutTest : public ::testing::Test {
+   protected:
+    void TearDown() override { ::unsetenv("MC_HANDSHAKE_RECV_TIMEOUT"); }
+};
+
+TEST_F(HandshakeRecvTimeoutTest, AcceptsWholeSecondsInRange) {
+    ::unsetenv("MC_HANDSHAKE_RECV_TIMEOUT");
+    GlobalConfig config;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.handshake_recv_timeout, 60);
+    for (int timeout : {1, 3599}) {
+        ASSERT_EQ(::setenv("MC_HANDSHAKE_RECV_TIMEOUT",
+                           std::to_string(timeout).c_str(), 1),
+                  0);
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.handshake_recv_timeout, timeout);
+    }
+}
+
+TEST_F(HandshakeRecvTimeoutTest, InvalidValuesKeepCurrentTimeout) {
+    for (const char* value :
+         {"", "0", "3600", "-1", "10s", "1.5", " 2", "3 ", "4294967297"}) {
+        SCOPED_TRACE(value);
+        ASSERT_EQ(::setenv("MC_HANDSHAKE_RECV_TIMEOUT", value, 1), 0);
+        GlobalConfig config;
+        config.handshake_recv_timeout = 17;
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.handshake_recv_timeout, 17);
+    }
 }
 
 // MC_RDMA_WORKER_IDLE_SPIN_US sets how long an RDMA transfer worker keeps
