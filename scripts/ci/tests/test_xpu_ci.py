@@ -266,32 +266,35 @@ class WheelVariantTest(unittest.TestCase):
 
 
 class WorkflowTest(unittest.TestCase):
-    def test_external_revisions_do_not_receive_shared_cache_credentials(self):
+    def test_sccache_is_read_only_outside_trusted_builds_without_local_actions(self):
         job = WORKFLOW["jobs"]["build-wheel-xpu"]
-        cache_step = next(
-            step for step in job["steps"] if step.get("name") == "Set up compiler cache"
-        )
-        trusted = (
-            "inputs.checkout_ref == '' && "
-            "(github.event_name == 'push' || github.event_name == 'schedule')"
-        )
-        self.assertEqual(cache_step["if"], trusted)
-        self.assertEqual(job["env"]["SCCACHE_GHA_ENABLED"], "${{ " + trusted + " }}")
+        self.assertEqual(job["env"]["SCCACHE_GHA_ENABLED"], "true")
         self.assertEqual(
-            job["env"]["ENABLE_SCCACHE"],
-            "${{ " + trusted + " && 'ON' || 'OFF' }}",
+            job["env"]["SCCACHE_GHA_RW_MODE"],
+            "${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'READ_WRITE' || 'READ_ONLY' }}",
         )
         self.assertIn(
-            '-DENABLE_SCCACHE="$ENABLE_SCCACHE"',
+            "-DENABLE_SCCACHE=ON",
             workflow_step("Configure and build project"),
         )
+        cache_step = next(
+            step for step in job["steps"] if step.get("name") == "Run sccache-cache"
+        )
+        self.assertTrue(
+            cache_step["uses"].startswith("mozilla-actions/sccache-action@")
+        )
+        configure_step = next(
+            step for step in job["steps"] if step.get("name") == "Configure sccache"
+        )
+        self.assertIn("ACTIONS_RESULTS_URL", configure_step["with"]["script"])
+        self.assertIn("ACTIONS_RUNTIME_TOKEN", configure_step["with"]["script"])
         self.assertEqual(
             [
                 step["uses"]
                 for step in job["steps"]
                 if step.get("uses", "").startswith("./")
             ],
-            [cache_step["uses"]],
+            [],
         )
 
     def test_xpu_selection_and_strict_gate_are_wired(self):
@@ -1090,11 +1093,11 @@ class ReportTest(unittest.TestCase):
                 else:
                     declared.add(f"{suite}.{name}")
             self.assertEqual(names, declared, filename)
-        self.assertEqual(len(VERIFY.ENGINE), 124)
+        self.assertEqual(len(VERIFY.ENGINE), 134)
         self.assertEqual(len(VERIFY.IPC), 10)
         self.assertEqual(len(VERIFY.INAPPLICABLE), 10)
         self.assertEqual(
-            sum(len(selected) for _, selected in VERIFY.SUITES.values()), 155
+            sum(len(selected) for _, selected in VERIFY.SUITES.values()), 166
         )
         selected_engine = VERIFY.SUITES["tent_xpu_engine_test"][1]
         self.assertFalse(selected_engine & VERIFY.RDMA)

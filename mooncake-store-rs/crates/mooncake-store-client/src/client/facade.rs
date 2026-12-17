@@ -1119,25 +1119,11 @@ impl StoreClient {
 impl MooncakeCompatibilityFacade for StoreClient {
     fn heartbeat(&mut self, expires_at_ms: u64) -> Result<()> {
         let _ = self.flush_due_reclaims();
-        let result = self.prepare_heartbeat(expires_at_ms).publish();
-        match result {
-            Ok(()) => {
-                let previous_failures =
-                    self.heartbeat_repair_pending.swap(0, Ordering::SeqCst);
-                if previous_failures == 0 {
-                    return Ok(());
-                }
-                if let Err(error) = self.repair_local_metadata_after_heartbeat_recovery() {
-                    self.heartbeat_repair_pending.store(1, Ordering::SeqCst);
-                    return Err(error);
-                }
-                Ok(())
-            }
-            Err(error) => {
-                self.heartbeat_repair_pending.fetch_add(1, Ordering::SeqCst);
-                Err(error)
-            }
-        }
+        let update = self.prepare_heartbeat(expires_at_ms);
+        self.heartbeat_recovery.renew(
+            || update.publish(),
+            || self.repair_local_metadata_after_heartbeat_recovery(),
+        )
     }
 
     fn enter_standby(&mut self) -> Result<()> {
@@ -2448,9 +2434,13 @@ impl StoreClient {
     }
 
     pub fn prepare_heartbeat(&mut self, expires_at_ms: u64) -> HeartbeatLease {
-        self.lease.state = self.lifecycle_state();
-        self.lease.expires_at_ms = expires_at_ms;
-        HealthUpdate::heartbeat(self.metadata.clone(), self.lease.clone())
+        let state = self.lifecycle_state();
+        HealthUpdate(mooncake_store_lifecycle::LeaseUpdate::heartbeat(
+            Arc::new(ClientLeasePublisher(self.metadata.clone())),
+            &mut self.lease,
+            state,
+            expires_at_ms,
+        ))
     }
 
     pub fn prepare_state_update(
@@ -2459,13 +2449,17 @@ impl StoreClient {
         operation: &'static str,
     ) -> HealthUpdate {
         let _route_write_guard = self.route_write_gate.lock();
-        self.lease.state = next_state;
-        self.lease.expires_at_ms = self
-            .lease
-            .expires_at_ms
-            .max(now_ms().saturating_add(self.lease_ttl_ms));
+        mooncake_store_lifecycle::LeaseUpdate::stage_transition(
+            &mut self.lease,
+            next_state,
+            self.lease_ttl_ms,
+        );
         self.set_lifecycle_state(next_state);
-        HealthUpdate::state_transition(self.metadata.clone(), self.lease.clone(), operation)
+        HealthUpdate(mooncake_store_lifecycle::LeaseUpdate::transition(
+            Arc::new(ClientLeasePublisher(self.metadata.clone())),
+            &self.lease,
+            operation,
+        ))
     }
 }
 

@@ -142,21 +142,24 @@ static IntentType getIntentType(const std::string& intent_type) {
     return it->second;
 }
 
-// Resolve device prefix, start index, and buffer count for a single seg_type.
-// Returns 0 on success, -1 on failure.
+// Resolve the device prefix and the device indices to allocate one buffer
+// on each for a single seg_type. Returns 0 on success, -1 on failure.
 static int resolveSegTypeParams(const std::string& seg_type,
-                                std::string& device_prefix, int& start_idx,
-                                int& num_buffers) {
+                                std::string& device_prefix,
+                                std::vector<int>& indices) {
+    indices.clear();
+    int start_idx = 0, num_buffers = 0;
     if (seg_type == "DRAM" || seg_type == "dram") {
         device_prefix = "cpu";
         std::string error;
-        if (!XferBenchConfig::resolveDramNumaRange(start_idx, num_buffers,
-                                                   error)) {
+        if (!XferBenchConfig::resolveDramNumaNodes(indices, error)) {
             LOG(ERROR) << error;
             return -1;
         }
         if (XferBenchConfig::local_numa_id >= 0)
-            LOG(INFO) << "TENT DRAM allocation restricted to cpu:" << start_idx;
+            LOG(INFO) << "TENT DRAM allocation restricted to cpu:"
+                      << indices.front();
+        return 0;
 #if defined(USE_CUDA) || defined(USE_SUNRISE)
     } else if (seg_type == "VRAM" || seg_type == "vram") {
         device_prefix = "cuda";
@@ -232,6 +235,7 @@ static int resolveSegTypeParams(const std::string& seg_type,
         LOG(ERROR) << "Unknown seg_type: " << seg_type;
         return -1;
     }
+    for (int i = 0; i < num_buffers; ++i) indices.push_back(start_idx + i);
     return 0;
 }
 
@@ -258,14 +262,13 @@ int TENTBenchRunner::allocateBuffers() {
 
     for (const auto& seg_type : seg_types) {
         std::string device_prefix;
-        int start_idx = 0, num_buffers = 0;
-        if (resolveSegTypeParams(seg_type, device_prefix, start_idx,
-                                 num_buffers) != 0) {
+        std::vector<int> indices;
+        if (resolveSegTypeParams(seg_type, device_prefix, indices) != 0) {
             return -1;
         }
 
-        for (int i = 0; i < num_buffers; ++i) {
-            auto location = device_prefix + ":" + std::to_string(start_idx + i);
+        for (int idx : indices) {
+            auto location = device_prefix + ":" + std::to_string(idx);
             MemoryOptions options;
             options.location = location;
             if (!xport_type.empty()) {
@@ -298,7 +301,7 @@ int TENTBenchRunner::allocateBuffers() {
 
 #ifdef USE_SUNRISE
             if (seg_type == "vram") {
-                auto err = cudaSetDevice(start_idx + i);
+                auto err = cudaSetDevice(idx);
                 CHECK_FAIL(err == cudaSuccess
                                ? Status::OK()
                                : Status::InternalError("Failed to set Sunrise "

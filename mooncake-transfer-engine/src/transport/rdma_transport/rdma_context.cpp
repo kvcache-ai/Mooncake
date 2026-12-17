@@ -1882,8 +1882,9 @@ int RdmaContext::poll(int num_entries, ibv_wc *wc, int cq_index) {
 }
 
 int RdmaContext::submitPostSend(
-    const std::vector<Transport::Slice *> &slice_list) {
-    return worker_pool_->submitPostSend(slice_list);
+    const std::vector<Transport::Slice *> &slice_list,
+    LastPeerDevice *last_peer) {
+    return worker_pool_->submitPostSend(slice_list, last_peer);
 }
 
 void RdmaContext::trackPostedSlices(

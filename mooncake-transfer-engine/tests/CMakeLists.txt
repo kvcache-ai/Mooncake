@@ -212,6 +212,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 add_test(NAME worker_pool_rail_state_test COMMAND worker_pool_rail_state_test)
 
+add_executable(batch_cancel_test ${WORKSPACE}/batch_cancel_test.cpp)
+target_link_libraries(batch_cancel_test PUBLIC transfer_engine gtest gtest_main)
+add_test(NAME batch_cancel_test COMMAND batch_cancel_test)
+
 # Integration test for the monitorWorker reclaim tick (issue #1845). Self-skips
 # when no RDMA device is present, so safe to register with ctest.
 add_executable(endpoint_store_integration_test
@@ -984,4 +988,8 @@ if(USE_CUDA OR USE_HIP)
                                                        gtest_main)
   add_test(NAME rdma_local_nic_gpu_test COMMAND rdma_local_nic_gpu_test)
   set_tests_properties(rdma_local_nic_gpu_test PROPERTIES LABELS "rdma;gpu")
+endif()
+
+if(COMMAND mooncake_set_heavy_compile_target)
+  mooncake_set_heavy_compile_target(tcp_write_visibility_test)
 endif()
