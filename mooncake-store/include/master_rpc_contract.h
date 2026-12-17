@@ -78,6 +78,15 @@ class MasterRpcContract {
     tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListForAdmin(
         const std::string& key, const std::string& tenant_id = "default");
 
+    std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+    BatchPiecePutStart(const UUID& client_id, const std::string& tenant_id,
+                       const std::vector<PiecePutStartItem>& items,
+                       const ReplicateConfig& config);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPiecePutFinish(
+        const UUID& client_id, const std::string& tenant_id,
+        const std::vector<PiecePutFinishRequest>& items);
+
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> PutStart(
         const UUID& client_id, const std::string& key,
         const uint64_t slice_length, const ReplicateConfig& config,
@@ -392,8 +401,9 @@ class MasterRpcContract {
         const UUID& client_id, const std::vector<std::string>& keys,
         const std::string& tenant_id, ReplicaType replica_type);
 
-    tl::expected<void, ErrorCode> EvictLocalDiskBucket(
-        const UUID& client_id, const std::vector<std::string>& scoped_keys);
+    std::vector<tl::expected<void, ErrorCode>> BatchEvictLocalDiskBuckets(
+        const UUID& client_id, const std::vector<std::string>& scoped_keys,
+        const std::vector<uint32_t>& bucket_ends);
 };
 
 }  // namespace mooncake
@@ -419,6 +429,8 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaList);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaList);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaListForAdmin);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaListForAdmin);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPiecePutStart);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPiecePutFinish);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PutStart);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(ValidateColdWrite);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(FinishColdWrite);
@@ -505,7 +517,7 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(InvalidateSharedKv);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(EvictDiskReplica);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(EvictDiskReplicaIfCurrent);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchEvictDiskReplica);
-MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(EvictLocalDiskBucket);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchEvictLocalDiskBuckets);
 
 #undef MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME
 

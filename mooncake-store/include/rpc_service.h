@@ -108,6 +108,15 @@ class WrappedMasterService {
     tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListForAdmin(
         const std::string& key, const std::string& tenant_id = "default");
 
+    std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+    BatchPiecePutStart(const UUID& client_id, const std::string& tenant_id,
+                       const std::vector<PiecePutStartItem>& items,
+                       const ReplicateConfig& config);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPiecePutFinish(
+        const UUID& client_id, const std::string& tenant_id,
+        const std::vector<PiecePutFinishRequest>& items);
+
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> PutStart(
         const UUID& client_id, const std::string& key,
         const uint64_t slice_length, const ReplicateConfig& config,
@@ -472,8 +481,9 @@ class WrappedMasterService {
         const UUID& client_id, const std::vector<std::string>& keys,
         const std::string& tenant_id, ReplicaType replica_type);
 
-    tl::expected<void, ErrorCode> EvictLocalDiskBucket(
-        const UUID& client_id, const std::vector<std::string>& scoped_keys);
+    std::vector<tl::expected<void, ErrorCode>> BatchEvictLocalDiskBuckets(
+        const UUID& client_id, const std::vector<std::string>& scoped_keys,
+        const std::vector<uint32_t>& bucket_ends);
 
     bool KvEventsEnabled() const;
     KvEventPublisher::Stats GetKvEventStats() const;

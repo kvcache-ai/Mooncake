@@ -168,12 +168,15 @@ TEST(MasterRpcContractIsolationTest, RegisteredRpcPayloadsMatchWireBaseline) {
     ExpectPayloadCodes<&Rpc::QuerySegmentStatus>(2647652982u, 2555505064u);
     ExpectPayloadCodes<&Rpc::QuerySegmentStatusById>(1013810144u, 2555505064u);
 
-    ExpectPayloadCodes<&Rpc::BeginWeightImport>(3409547828u, 1376587592u);
-    ExpectPayloadCodes<&Rpc::CommitWeightImport>(629321034u, 1376587592u);
-    ExpectPayloadCodes<&Rpc::AbortWeightImport>(3095866534u, 1376587592u);
-    ExpectPayloadCodes<&Rpc::GetWeightRevision>(2350024402u, 1348860648u);
-    ExpectPayloadCodes<&Rpc::ListWeightRevisions>(2882562102u, 520783064u);
-    ExpectPayloadCodes<&Rpc::UpdateWeightPolicy>(3309204238u, 1376587592u);
+    // Unreleased weight metadata adds last_accessed_at_ms in schema 5.
+    // These response baselines intentionally advance with that wire layout;
+    // clients and servers must upgrade together. Request layouts are unchanged.
+    ExpectPayloadCodes<&Rpc::BeginWeightImport>(3409547828u, 3165575744u);
+    ExpectPayloadCodes<&Rpc::CommitWeightImport>(629321034u, 3165575744u);
+    ExpectPayloadCodes<&Rpc::AbortWeightImport>(3095866534u, 3165575744u);
+    ExpectPayloadCodes<&Rpc::GetWeightRevision>(2350024402u, 2205024054u);
+    ExpectPayloadCodes<&Rpc::ListWeightRevisions>(2882562102u, 1072510534u);
+    ExpectPayloadCodes<&Rpc::UpdateWeightPolicy>(3309204238u, 3165575744u);
     ExpectPayloadCodes<&Rpc::AcquireWeightRevisionLease>(1225024386u,
                                                          101200652u);
     ExpectPayloadCodes<&Rpc::RenewWeightRevisionLease>(1704449134u, 101200652u);
@@ -182,7 +185,7 @@ TEST(MasterRpcContractIsolationTest, RegisteredRpcPayloadsMatchWireBaseline) {
     ExpectPayloadCodes<&Rpc::StartWeightResidencyOperation>(1581819208u,
                                                             3043610202u);
     ExpectPayloadCodes<&Rpc::QueryWeightOperation>(2041218572u, 3043610202u);
-    ExpectPayloadCodes<&Rpc::DeleteWeightRevision>(3095866534u, 1376587592u);
+    ExpectPayloadCodes<&Rpc::DeleteWeightRevision>(3095866534u, 3165575744u);
 
     ExpectPayloadCodes<&Rpc::CreateCopyTask>(1581501202u, 2409344650u);
     ExpectPayloadCodes<&Rpc::CreateMoveTask>(824028026u, 2409344650u);
@@ -211,7 +214,8 @@ TEST(MasterRpcContractIsolationTest, RegisteredRpcPayloadsMatchWireBaseline) {
     ExpectPayloadCodes<&Rpc::EvictDiskReplicaIfCurrent>(2713804912u,
                                                         2431123666u);
     ExpectPayloadCodes<&Rpc::BatchEvictDiskReplica>(3508869234u, 972837582u);
-    ExpectPayloadCodes<&Rpc::EvictLocalDiskBucket>(1478386084u, 2938661068u);
+    ExpectPayloadCodes<&Rpc::BatchEvictLocalDiskBuckets>(1001046772u,
+                                                         972837582u);
 }
 
 }  // namespace

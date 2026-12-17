@@ -19,8 +19,17 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       "${CMAKE_CXX_FLAGS_RELEASE} -fno-tree-slp-vectorize")
 endif()
 
-set(CMAKE_C_FLAGS_RELEASE "-O3")
-set(CMAKE_CXX_FLAGS_RELEASE "-O3")
+set(MOONCAKE_RELEASE_OPT_LEVEL
+    "3"
+    CACHE STRING "Optimization level for Release builds (e.g., 2 or 3)")
+if(NOT MOONCAKE_RELEASE_OPT_LEVEL MATCHES "^(0|1|2|3|s|z|g|fast)$")
+  message(
+    FATAL_ERROR
+      "Invalid MOONCAKE_RELEASE_OPT_LEVEL='${MOONCAKE_RELEASE_OPT_LEVEL}'; expected one of 0, 1, 2, 3, s, z, g, fast"
+  )
+endif()
+set(CMAKE_C_FLAGS_RELEASE "-O${MOONCAKE_RELEASE_OPT_LEVEL}")
+set(CMAKE_CXX_FLAGS_RELEASE "-O${MOONCAKE_RELEASE_OPT_LEVEL}")
 
 set(CMAKE_C_FLAGS_DEBUG "-O0")
 set(CMAKE_CXX_FLAGS_DEBUG "-O0")
@@ -248,8 +257,10 @@ if(ENABLE_MULTI_PROTOCOL)
 endif()
 option(USE_LRU_MASTER "option for using LRU in master service" OFF)
 option(USE_INTRA_NVLINK "option for using IntraNode nvlink transport" OFF)
-option(USE_MLX5DV
-       "enable mlx5 direct verbs (libmlx5) for QP UDP source port override" OFF)
+option(
+  USE_MLX5DV
+  "enable mlx5 direct verbs (libmlx5) for QP UDP source port override, LAG port balance, and RDMA DC"
+  OFF)
 set(LRU_MAX_CAPACITY 1000)
 
 if(USE_LRU_MASTER)

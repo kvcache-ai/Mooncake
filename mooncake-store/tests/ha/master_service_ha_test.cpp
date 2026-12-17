@@ -442,6 +442,7 @@ class MasterServiceHATest : public ::testing::Test {
                 .metadata_generation = abandoned_import ? 1u : 2u,
                 .created_at_ms = 100,
                 .updated_at_ms = 200,
+                .last_accessed_at_ms = 150,
             }},
             .leases = {},
             .operations = {},
@@ -4106,6 +4107,7 @@ TEST_F(MasterServiceHATest,
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = 200,
+            .last_accessed_at_ms = 200,
         }},
         .next_lease_id = 1,
         .next_operation_id = 1,
@@ -4667,6 +4669,7 @@ TEST_F(MasterServiceHATest,
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = 200,
+            .last_accessed_at_ms = 150,
         }},
         .leases = {},
         .operations = {},
@@ -4750,6 +4753,7 @@ TEST_F(MasterServiceHATest,
             .metadata_generation = 4,
             .created_at_ms = 100,
             .updated_at_ms = 200,
+            .last_accessed_at_ms = 150,
         }},
         .leases = {WeightRevisionLease{
             .lease_id = 5,
@@ -7901,20 +7905,114 @@ TEST_F(MasterServiceHATest, EvictDiskReplicaReleasesLocalDiskAfterDurable) {
     ReadBatchEventually(storage, 5, batch);
     SetLocalDiskUsedBytesForTesting(service, mounted.client_id, 1024);
     backend->BlockTxn();
-    ASSERT_TRUE(service
-                    .EvictLocalDiskBucket(mounted.client_id,
-                                          {kDefaultTenant.MakeScopedKey(key)})
-                    .has_value());
+    auto eviction = service.BatchEvictLocalDiskBuckets(
+        mounted.client_id, {kDefaultTenant.MakeScopedKey(key)}, {1});
+    ASSERT_EQ(eviction.size(), 1u);
+    ASSERT_TRUE(eviction.front());
     backend->AllowTxn();
     ReadBatchEventually(storage, 6, batch);
     // Re-evicting while the durable callback is still held must ignore the
     // already-REMOVED replica rather than re-journaling or vetoing the bucket.
-    ASSERT_TRUE(service
-                    .EvictLocalDiskBucket(mounted.client_id,
-                                          {kDefaultTenant.MakeScopedKey(key)})
-                    .has_value());
+    eviction = service.BatchEvictLocalDiskBuckets(
+        mounted.client_id, {kDefaultTenant.MakeScopedKey(key)}, {1});
+    ASSERT_EQ(eviction.size(), 1u);
+    ASSERT_TRUE(eviction.front());
     ASSERT_TRUE(writer->RunCallbacksThrough(batch.last_seq));
     EXPECT_EQ(0, GetLocalDiskUsedBytesForTesting(service, segment_name));
+}
+
+TEST_F(MasterServiceHATest, RemovedReplicaDoesNotVetoBucketBeforeCleanup) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_enable_offload(true)
+                      .set_default_kv_lease_ttl(11000)
+                      .set_cluster_id("bucket_eviction_pending_cleanup")
+                      .build();
+    MasterService service(config);
+    auto* writer =
+        InstallGatedWriter(service, std::make_shared<FakeBatchHaKvBackend>());
+    const std::string segment = "bucket_segment";
+    const auto owner = PrepareSimpleSegment(service, segment).client_id;
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, false));
+    StorageObjectMetadata metadata;
+    metadata.data_size = 128;
+    metadata.transport_endpoint = segment;
+    for (const auto* key : {"hot", "cold"}) {
+        OffloadTaskItem task{.tenant_id = kDefaultTenant.value(),
+                             .key = key,
+                             .size = 128,
+                             .token = {}};
+        ASSERT_TRUE(service.NotifyOffloadSuccess(owner, {task}, {metadata}));
+    }
+    auto hits = service.BatchExistKey({"hot"}, kDefaultTenant);
+    ASSERT_EQ(1u, hits.size());
+    ASSERT_TRUE(hits.front().value_or(false));
+
+    // The old API hides the copy before its durable callback erases it.
+    writer->HoldCallbacks();
+    SetLeaseDeadlineForTesting(service, kDefaultTenant, "hot",
+                               std::chrono::system_clock::time_point{});
+    auto removed = service.EvictDiskReplica(owner, "hot", kDefaultTenant,
+                                            ReplicaType::LOCAL_DISK);
+    auto hidden = service.GetReplicaList("hot", kDefaultTenant);
+    auto results =
+        service.BatchEvictLocalDiskBuckets(owner, {"hot", "cold"}, {2});
+    writer->ResumeCallbacks();
+    ASSERT_TRUE(removed);
+    ASSERT_FALSE(hidden);
+    EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, hidden.error());
+    ASSERT_EQ(1u, results.size());
+    ASSERT_TRUE(results.front());
+    // Mount, two disk registrations, then one removal for each key.
+    ASSERT_TRUE(writer->RunCallbacksThrough(5));
+    EXPECT_EQ(0, GetLocalDiskUsedBytesForTesting(service, segment));
+}
+
+TEST_F(MasterServiceHATest, BucketEvictionFinalizesEachReplicaInJournalOrder) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id("bucket_eviction_callback")
+                      .set_enable_offload(true)
+                      .build();
+    MasterService service(config);
+    auto* writer =
+        InstallGatedWriter(service, std::make_shared<FakeBatchHaKvBackend>());
+    const std::string segment = "bucket_segment";
+    const auto owner = PrepareSimpleSegment(service, segment).client_id;
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, false).has_value());
+    const auto key = PutObjectOnSegment(service, owner, "bucket_a", segment);
+    const std::string disk_only = "bucket_b";
+    Replica disk(owner, 1024, "local_disk_endpoint", ReplicaStatus::COMPLETE);
+    Replica other(owner, 512, "local_disk_endpoint", ReplicaStatus::COMPLETE);
+    ASSERT_TRUE(service.AddReplica(owner, key, kDefaultTenant, disk));
+    ASSERT_TRUE(service.AddReplica(owner, disk_only, kDefaultTenant, other));
+    // Hold both callbacks after the mount, put and two disk registrations.
+    ASSERT_TRUE(writer->PauseCallbacksAfter(4));
+    SetLocalDiskUsedBytesForTesting(service, owner, 1536);
+    auto results =
+        service.BatchEvictLocalDiskBuckets(owner, {key, disk_only}, {2});
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results.front().has_value());
+    auto visible = service.GetReplicaList(key, kDefaultTenant);
+    ASSERT_TRUE(visible.has_value());
+    ASSERT_EQ(visible->replicas.size(), 1u);
+    EXPECT_TRUE(visible->replicas.front().is_memory_replica());
+    EXPECT_EQ(1536, GetLocalDiskUsedBytesForTesting(service, segment));
+
+    // PUT_END keeps the memory replica. REMOVE must wait for its own callback.
+    ASSERT_TRUE(writer->RunCallbacksThrough(5));
+    auto remaining = ReplicaDescriptorsForTesting(service, kDefaultTenant, key);
+    ASSERT_EQ(remaining.size(), 1u);
+    EXPECT_TRUE(remaining.front().is_memory_replica());
+    EXPECT_TRUE(HasMetadataEntryForTesting(service, kDefaultTenant, disk_only));
+    EXPECT_EQ(512, GetLocalDiskUsedBytesForTesting(service, segment));
+
+    ASSERT_TRUE(writer->RunCallbacksThrough(6));
+    EXPECT_FALSE(
+        HasMetadataEntryForTesting(service, kDefaultTenant, disk_only));
+    EXPECT_EQ(0, GetLocalDiskUsedBytesForTesting(service, segment));
 }
 
 #ifdef USE_NOF
@@ -8277,7 +8375,7 @@ TEST_F(MasterServiceBatchRecordE2ETest,
                       .build();
     config.offload_config.enable_offload = true;
     MasterService service(config);
-    MasterServiceTestPeer::ReplicaCleanupWorker(service).Stop();
+    MasterServiceTestPeer::PauseReplicaCleanup(service);
     auto* writer = InstallGatedWriter(service, backend);
     struct ResumeOnExit {
         GatedOrderedOpLogWriter& writer;
@@ -8497,6 +8595,7 @@ TEST_F(MasterServiceHATest, WeightLeaseShorterTtlRenewalReplaysThroughReader) {
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = 200,
+            .last_accessed_at_ms = 150,
         }},
         .leases = {},
         .operations = {},
@@ -8578,6 +8677,7 @@ TEST_F(MasterServiceHATest, WeightLeaseRenewalRechecksExpiryAfterGroupWait) {
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = 200,
+            .last_accessed_at_ms = 150,
         }},
         .leases = {},
         .operations = {},
@@ -8699,6 +8799,7 @@ TEST_F(MasterServiceHATest, PinnedPolicyRetryAndClockRollbackPreserveReplay) {
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = previous_time,
+            .last_accessed_at_ms = 100,
         }},
     };
     ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, baseline));

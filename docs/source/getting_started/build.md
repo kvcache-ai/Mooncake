@@ -588,6 +588,7 @@ The following options can be passed to `cmake ..`.
 
 | Option | Default | Description |
 | --- | --- | --- |
+| `-DUSE_MLX5DV=ON/OFF` | `OFF` | Enable mlx5 direct verbs (`libmlx5`) support for classic RDMA, including RoCEv2 QP UDP source port overrides (`MC_MLX5_QP_UDP_SPORTS`), LAG port balancing (`MC_MLX5_QP_LAG_PORT_BALANCE`), and experimental RDMA Dynamically Connected (DC) transport (`MC_USE_RDMA_DC`). Requires `infiniband/mlx5dv.h` and `libmlx5` with mlx5dv DC support. |
 | `-DUSE_EFA=ON/OFF` | `OFF` | Enable AWS Elastic Fabric Adapter transport via libfabric. See [EFA Transport](../design/transfer-engine/transport/efa_transport.md). |
 | `-DUSE_CXI=ON/OFF` | Disabled unless set | Enable HPE Slingshot Cassini transport via libfabric's CXI provider. See {ref}`Build with HPE Slingshot <build-with-hpe-slingshot-cxi>`. |
 | `-DUSE_NOF=ON/OFF` | `OFF` | Build Mooncake Store with NVMe-oF SSD pool support. Use `sudo bash dependencies.sh --with-spdk` before enabling it. |

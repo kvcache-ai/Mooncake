@@ -266,6 +266,13 @@ class MasterClient {
     BatchGetReplicaListReadOnly(const std::vector<std::string>& object_keys,
                                 const std::string& tenant_id);
 
+    [[nodiscard]] std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+    BatchPiecePutStart(const std::vector<PiecePutStartItem>& items,
+                       const ReplicateConfig& config);
+
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    BatchPiecePutFinish(const std::vector<PiecePutFinishRequest>& items);
+
     /**
      * @brief Starts a put operation
      * @param key Object key
@@ -865,10 +872,11 @@ class MasterClient {
                           const std::string& tenant_id,
                           ReplicaType replica_type);
 
-    // A leased last copy vetoes its entire physical bucket, even across
-    // tenants.
-    [[nodiscard]] tl::expected<void, ErrorCode> EvictLocalDiskBucket(
-        const std::vector<std::string>& scoped_keys);
+    // Each exclusive end delimits one physical bucket, even across tenants.
+    // One result per bucket. Never fall back to per-key deletion on RPC error.
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    BatchEvictLocalDiskBuckets(const std::vector<std::string>& scoped_keys,
+                               const std::vector<uint32_t>& bucket_ends);
 
    private:
     /**

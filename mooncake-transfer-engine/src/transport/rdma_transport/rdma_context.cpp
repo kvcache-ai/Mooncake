@@ -52,6 +52,7 @@
 #include "transport/rdma_transport/endpoint_store.h"
 #include "transport/rdma_transport/rdma_gid_probe.h"
 #include "transport/rdma_transport/rdma_endpoint.h"
+#include "transport/rdma_transport/rdma_dc_context.h"
 #include "transport/rdma_transport/rdma_transport.h"
 #include "transport/rdma_transport/worker_pool.h"
 #include "transport/transport.h"
@@ -389,11 +390,63 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
         cq_list_[i].native = cq;
     }
 
-    native_notify_enabled_ =
-        engine_.notifyEnabled() && std::string(engine_.getName()) == "rdma";
+#ifdef USE_MLX5DV
+    {
+        mlx5dv_context dv_ctx = {};
+        dv_ctx.comp_mask = MLX5DV_CONTEXT_MASK_NUM_LAG_PORTS;
+        if (mlx5dv_query_device(context_, &dv_ctx) == 0)
+            num_lag_ports_ = dv_ctx.num_lag_ports;
+    }
+#endif
+
+    if (config.use_rdma_dc) {
+        if (std::string(engine_.getName()) != "rdma") {
+            LOG(ERROR) << "MC_USE_RDMA_DC is only supported on rdma transport, "
+                          "not "
+                       << engine_.getName();
+            return ERR_NOT_IMPLEMENTED;
+        }
+#ifndef USE_MLX5DV
+        LOG(ERROR) << "MC_USE_RDMA_DC requires building Mooncake with "
+                      "-DUSE_MLX5DV=ON";
+        return ERR_NOT_IMPLEMENTED;
+#else
+        if (config.rdma_signal_interval > 1) {
+            LOG(WARNING) << "RDMA DC mode forces every WR signaled on "
+                         << device_name_ << "; ignoring rdma_signal_interval="
+                         << config.rdma_signal_interval;
+        }
+        dc_context_ = std::make_unique<RdmaDcContext>(*this);
+        const int dc_ret = dc_context_->construct(transfer_worker_count_,
+                                                  config.rdma_dc_num_dci);
+        if (dc_ret != 0) {
+            dc_context_.reset();
+            return dc_ret;
+        }
+#endif
+    }
+
+    native_notify_enabled_ = !dcEnabled() && engine_.notifyEnabled() &&
+                             std::string(engine_.getName()) == "rdma";
+    if (dcEnabled() && engine_.notifyEnabled()) {
+        LOG(INFO) << "RDMA DC mode disables native RDMA notifications on "
+                  << device_name_ << "; using OOB fallback";
+    }
+    if (!dcEnabled() && engine_.notifyEnabled()) {
+        notify_channel_ = ibv_create_comp_channel(context_);
+        const int flags =
+            notify_channel_ ? fcntl(notify_channel_->fd, F_GETFL) : -1;
+        if (flags == -1 ||
+            fcntl(notify_channel_->fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+            PLOG(WARNING) << "No notification completion channel on "
+                          << device_name_ << ", the notification workers poll";
+            if (notify_channel_) ibv_destroy_comp_channel(notify_channel_);
+            notify_channel_ = nullptr;
+        }
+    }
     if (native_notify_enabled_) {
         notify_cq_ = ibv_create_cq(context_, globalConfig().max_cqe, nullptr,
-                                   nullptr, 0);
+                                   notify_channel_, 0);
         if (!notify_cq_) {
             PLOG(ERROR) << "Failed to create notification completion queue";
             return ERR_CONTEXT;
@@ -402,12 +455,6 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
     worker_pool_ = std::make_shared<WorkerPool>(*this, socketId());
 
 #ifdef USE_MLX5DV
-    {
-        mlx5dv_context dv_ctx = {};
-        dv_ctx.comp_mask = MLX5DV_CONTEXT_MASK_NUM_LAG_PORTS;
-        if (mlx5dv_query_device(context_, &dv_ctx) == 0)
-            num_lag_ports_ = dv_ctx.num_lag_ports;
-    }
     LOG(INFO) << "RDMA device: " << context_->device->name << ", LID: " << lid_
               << ", GID: (GID_Index " << gid_index_ << ") " << gid()
               << ", num_lag_ports: " << (int)num_lag_ports_;
@@ -415,6 +462,12 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
     LOG(INFO) << "RDMA device: " << context_->device->name << ", LID: " << lid_
               << ", GID: (GID_Index " << gid_index_ << ") " << gid();
 #endif
+    if (dcEnabled()) {
+        LOG(INFO) << "RDMA DC enabled on " << device_name_
+                  << ": dct_num=" << dctNum() << ", dc_key=0x" << std::hex
+                  << dcKey() << std::dec
+                  << ", dci_per_worker=" << config.rdma_dc_num_dci;
+    }
 
     return 0;
 }
@@ -458,6 +511,20 @@ int RdmaContext::pollNotificationCq() {
     return count;
 }
 
+void RdmaContext::ackNotifyEvents() {
+    if (!notify_channel_) return;
+    ibv_cq *cq = nullptr;
+    void *cq_context = nullptr;
+    // An event that is read and not acknowledged blocks ibv_destroy_cq().
+    while (ibv_get_cq_event(notify_channel_, &cq, &cq_context) == 0)
+        ibv_ack_cq_events(cq, 1);
+}
+
+bool RdmaContext::armNotificationCq() {
+    ackNotifyEvents();
+    return ibv_req_notify_cq(notify_cq_, 0) == 0;
+}
+
 int RdmaContext::socketId() {
     std::string path =
         "/sys/class/infiniband/" + device_name_ + "/device/numa_node";
@@ -474,6 +541,11 @@ int RdmaContext::socketId() {
 
 int RdmaContext::deconstruct() {
     worker_pool_.reset();
+
+    if (dc_context_) {
+        dc_context_->deconstruct();
+        dc_context_.reset();
+    }
 
     // Graceful teardown order: QPs -> MRs.
     if (endpoint_store_) {
@@ -505,6 +577,11 @@ int RdmaContext::deconstruct() {
         } else {
             notify_cq_ = nullptr;
         }
+    }
+    if (notify_channel_) {
+        if (ibv_destroy_comp_channel(notify_channel_))
+            LOG(ERROR) << "Failed to destroy notification completion channel";
+        notify_channel_ = nullptr;
     }
     notify_endpoints_.clear();
 
@@ -1136,7 +1213,9 @@ std::shared_ptr<RdmaEndPoint> RdmaContext::getEndpointByPtr(
 }
 
 int RdmaContext::disconnectAllEndpoints() {
-    return endpoint_store_->disconnectQPs();
+    const int dc_ret = dc_context_ ? dc_context_->drainAllDcis() : 0;
+    const int ep_ret = endpoint_store_ ? endpoint_store_->disconnectQPs() : 0;
+    return dc_ret ? dc_ret : ep_ret;
 }
 
 int RdmaContext::deleteEndpoint(const std::string &peer_nic_path) {
@@ -1188,8 +1267,21 @@ void RdmaContext::testOnlyInsertWaiting(std::shared_ptr<RdmaEndPoint> ep) {
     endpoint_store_->testOnlyInsertWaiting(std::move(ep));
 }
 
+bool RdmaContext::dcEnabled() const {
+    return dc_context_ && dc_context_->initialized();
+}
+
+uint32_t RdmaContext::dctNum() const {
+    return dc_context_ ? dc_context_->dctNum() : 0;
+}
+
+uint64_t RdmaContext::dcKey() const {
+    return dc_context_ ? dc_context_->dcKey() : 0;
+}
+
 size_t RdmaContext::getTotalQPNumber() const {
-    return endpoint_store_->getTotalQPNumber();
+    return (endpoint_store_ ? endpoint_store_->getTotalQPNumber() : 0) +
+           (dc_context_ ? dc_context_->getTotalQPNumber() : 0);
 }
 
 std::string RdmaContext::nicPath() const {
@@ -1472,8 +1564,21 @@ GidRefreshResult RdmaContext::refreshCurrentGid(std::string *previous_gid,
     const bool changed =
         next_gid_index != current.gid_index || next_gid_string != current.gid;
     if (changed) {
-        int ret =
-            engine_.refreshLocalDeviceDesc(device_name_, lid_, next_gid_string);
+        int ret = 0;
+        if (dc_context_) {
+            ret = dc_context_->refreshLocalDct(next_gid_index, new_gid);
+            if (ret) {
+                LOG(ERROR) << "Failed to refresh local DCT for " << device_name_
+                           << ": " << ret;
+                return GidRefreshResult::FAILED;
+            }
+            ret = engine_.refreshLocalDeviceDesc(
+                device_name_, lid_, next_gid_string, dc_context_->dctNum(),
+                dc_context_->dcKey());
+        } else {
+            ret = engine_.refreshLocalDeviceDesc(device_name_, lid_,
+                                                 next_gid_string);
+        }
         if (ret) {
             LOG(ERROR) << "Failed to refresh local device descriptor for "
                        << device_name_ << ": " << ret;
@@ -1851,8 +1956,9 @@ int RdmaContext::poll(int num_entries, ibv_wc *wc, int cq_index) {
 }
 
 int RdmaContext::submitPostSend(
-    const std::vector<Transport::Slice *> &slice_list) {
-    return worker_pool_->submitPostSend(slice_list);
+    const std::vector<Transport::Slice *> &slice_list,
+    LastPeerDevice *last_peer) {
+    return worker_pool_->submitPostSend(slice_list, last_peer);
 }
 
 void RdmaContext::trackPostedSlices(

@@ -5973,6 +5973,38 @@ TEST(AscendAffinityPlanTest, BuildPlanInvariants) {
     }
 }
 
+TEST(AscendAffinityPlanTest, SelectNumaNodeForDeviceMapsByPhysicalId) {
+    const std::vector<std::pair<int, std::vector<int>>> nodes8{
+        {0, {0}}, {1, {1}}, {2, {2}}, {3, {3}},
+        {4, {4}}, {5, {5}}, {6, {6}}, {7, {7}},
+    };
+    // Spread devices round-robin by physical ID across all usable NUMA nodes:
+    // an 8-NPU job covers all 8 nodes; a 16-NPU job places 2 NPUs per node.
+    for (int32_t phy = 0; phy < 16; ++phy) {
+        EXPECT_EQ(SelectNumaNodeForDevice(phy, nodes8),
+                  static_cast<size_t>(phy % 8));
+    }
+    // Negative physical ID clamps to 0.
+    EXPECT_EQ(SelectNumaNodeForDevice(-1, nodes8), 0U);
+    // Single-node cpuset stays unbound.
+    EXPECT_FALSE(SelectNumaNodeForDevice(0, {{0, {0, 1}}}).has_value());
+}
+
+TEST(AscendAffinityPlanTest, SingleDevicePopulatesSharedCpusWhenMultiNode) {
+    const auto plan = BuildAscendAffinityPlan({3});
+    ASSERT_EQ(plan.per_device_cpus.size(), 1U);
+    EXPECT_EQ(plan.shared_cpus, plan.per_device_cpus[0]);
+    const auto& nodes = NumaNodeCpuLists();
+    if (nodes.size() >= 2) {
+        EXPECT_FALSE(plan.shared_cpus.empty());
+        bool matches_node = false;
+        for (const auto& node : nodes) {
+            matches_node = matches_node || node.second == plan.shared_cpus;
+        }
+        EXPECT_TRUE(matches_node);
+    }
+}
+
 // The allocation-affinity registry is shared with TENT, so the publication and
 // clear contract is verified directly here (the transport tests exercise it
 // through the host allocator).
