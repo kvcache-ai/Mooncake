@@ -9880,9 +9880,40 @@ bool RealClient::try_expire_dummy_client(const UUID &client_id) {
     return true;
 }
 
-int RealClient::start_dummy_client_monitor() {
+namespace {
+
+constexpr int64_t MaxDummyClientLiveTtlSec() {
+    // The monitor compares the TTL with steady_clock durations, so a larger
+    // value would overflow when converted and could expire every client.
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::steady_clock::duration::max())
+        .count();
+}
+
+}  // namespace
+
+tl::expected<int64_t, ErrorCode> ResolveDummyClientLiveTtlSec(
+    int64_t flag_ttl_sec, const char *env_ttl_sec) {
+    const auto ttl = env_ttl_sec == nullptr
+                         ? std::optional<int64_t>{flag_ttl_sec}
+                         : TryParseInteger<int64_t>(
+                               env_ttl_sec, {.trim_ascii_whitespace = true});
+    if (!ttl || *ttl <= 0 || *ttl > MaxDummyClientLiveTtlSec()) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return *ttl;
+}
+
+int RealClient::start_dummy_client_monitor(int64_t live_ttl_sec) {
+    const auto max_ttl_sec = MaxDummyClientLiveTtlSec();
+    if (live_ttl_sec <= 0 || live_ttl_sec > max_ttl_sec) {
+        LOG(ERROR) << "Invalid dummy client live TTL " << live_ttl_sec
+                   << "s, expected a value in [1, " << max_ttl_sec << "]";
+        return -1;
+    }
     // Start client monitor timer in all modes so TTL/heartbeat works
     dummy_client_monitor_scheduler_.Stop();
+    dummy_client_live_ttl_sec_ = live_ttl_sec;
     dummy_client_monitor_timer_ = dummy_client_monitor_scheduler_.CreateTimer(
         [this](TimerScheduler::Timer &self) {
             run_dummy_client_monitor_tick();
@@ -9890,7 +9921,8 @@ int RealClient::start_dummy_client_monitor() {
         });
     dummy_client_monitor_timer_->Enable();
     dummy_client_monitor_scheduler_.Start();
-    LOG(INFO) << "start dummy_client_monitor_thread";
+    LOG(INFO) << "start dummy_client_monitor_thread (ttl="
+              << dummy_client_live_ttl_sec_ << "s)";
     return 0;
 }
 

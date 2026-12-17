@@ -1,5 +1,6 @@
 #include <gflags/gflags.h>
 #include <csignal>
+#include <cstdlib>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
 #include "allocator_status.h"
@@ -39,6 +40,9 @@ DEFINE_int64(ssd_prefetch_cooldown_sec, DEFAULT_SSD_PREFETCH_COOLDOWN_SEC,
              "SSD prefetch memory-pressure backoff in seconds; 0 disables.");
 DEFINE_int64(ssd_prefetch_dedup_ttl_sec, DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC,
              "SSD prefetch per-key dedup TTL in seconds; 0 disables.");
+DEFINE_int64(dummy_client_ttl_sec, mooncake::DEFAULT_CLIENT_LIVE_TTL_SEC,
+             "Seconds a dummy client's heartbeat may be silent before its "
+             "shared memory is unmapped");
 DECLARE_bool(enable_http_server);
 DECLARE_int32(http_port);
 
@@ -158,6 +162,28 @@ int main(int argc, char *argv[]) {
     LOG(INFO) << "Mooncake real client version: "
               << mooncake::MOONCAKE_DISPLAY_VERSION;
 
+    constexpr char kDummyClientTtlEnv[] = "MC_DUMMY_CLIENT_TTL_SEC";
+    const char *ttl_env = std::getenv(kDummyClientTtlEnv);
+    const auto ttl =
+        ResolveDummyClientLiveTtlSec(FLAGS_dummy_client_ttl_sec, ttl_env);
+    const char *ttl_source =
+        ttl_env != nullptr ? kDummyClientTtlEnv : "--dummy_client_ttl_sec";
+    if (!ttl) {
+        LOG(ERROR) << "Invalid dummy client live TTL from " << ttl_source
+                   << ": expected a positive integer number of seconds "
+                      "representable by steady_clock";
+        return 1;
+    }
+    if (ttl_env == nullptr) {
+        const auto flag =
+            gflags::GetCommandLineFlagInfoOrDie("dummy_client_ttl_sec");
+        if (flag.is_default) {
+            ttl_source = "default";
+        }
+    }
+    LOG(INFO) << "Effective dummy client live TTL: " << *ttl
+              << "s (source: " << ttl_source << ")";
+
     size_t global_segment_size = string_to_byte_size(FLAGS_global_segment_size);
     size_t local_buffer_size = string_to_byte_size(FLAGS_local_buffer_size);
 #ifdef USE_ASCEND_DIRECT
@@ -180,7 +206,7 @@ int main(int argc, char *argv[]) {
         return -1;
     }
 
-    if (client_inst->start_dummy_client_monitor()) {
+    if (client_inst->start_dummy_client_monitor(*ttl)) {
         LOG(FATAL) << "Failed to start dummy client monitor thread";
         return -1;
     }
