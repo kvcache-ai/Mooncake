@@ -17,6 +17,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <regex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -850,6 +851,54 @@ TEST_P(DataManagerContractTest, DeleteOnWrongTierLeavesReplicaIntact) {
     EXPECT_TRUE(dm().Exist(key)) << "a wrong tier id must not drop the replica";
 }
 
+TEST_P(DataManagerContractTest, RegexDeleteMatchesSubstringsAndKeepsOtherData) {
+    const auto payload = MakePayload(128);
+    ASSERT_TRUE(Put("item-17-end", payload).has_value());
+    ASSERT_TRUE(Put("item-xy-end", payload).has_value());
+
+    auto none = dm().RemoveByRegex(std::regex("^17$"));
+    ASSERT_TRUE(none.has_value());
+    EXPECT_EQ(*none, 0);
+    EXPECT_EQ(recorder().RemoveCount(), 0u);
+
+    const std::regex digits("[0-9]+");
+    auto removed = dm().RemoveByRegex(digits);
+    ASSERT_TRUE(removed.has_value());
+    EXPECT_EQ(*removed, 1);
+    EXPECT_FALSE(dm().Exist("item-17-end"));
+    EXPECT_TRUE(recorder().SawRemove("item-17-end"));
+    EXPECT_FALSE(recorder().SawRemove("item-xy-end"));
+    auto kept = Get("item-xy-end", payload.size());
+    ASSERT_TRUE(kept.has_value());
+    EXPECT_EQ(*kept, payload);
+
+    auto retry = dm().RemoveByRegex(digits);
+    ASSERT_TRUE(retry.has_value());
+    EXPECT_EQ(*retry, 0);
+    auto all = dm().RemoveByRegex(std::regex(""));
+    ASSERT_TRUE(all.has_value());
+    EXPECT_EQ(*all, 1);
+    EXPECT_FALSE(dm().Exist("item-xy-end"));
+    EXPECT_EQ(recorder().RemoveCount(), 2u);
+}
+
+TEST_P(DataManagerContractTest, ConcurrentRegexDeletesCountEachKeyOnce) {
+    constexpr long count = 32;
+    for (long i = 0; i < count; ++i) {
+        ASSERT_TRUE(
+            Put("race_" + std::to_string(i), MakePayload(64)).has_value());
+    }
+    const std::regex pattern("^race_");
+    auto other = std::async(std::launch::async,
+                            [&] { return dm().RemoveByRegex(pattern); });
+    auto first = dm().RemoveByRegex(pattern);
+    auto second = other.get();
+    ASSERT_TRUE(first.has_value()) << first.error();
+    ASSERT_TRUE(second.has_value()) << second.error();
+    EXPECT_EQ(*first + *second, count);
+    EXPECT_EQ(recorder().RemoveCount(), static_cast<size_t>(count));
+}
+
 TEST_P(DataManagerContractTest, RemoveAllReturnsDistinctKeyCount) {
     constexpr int kKeys = 5;
     for (int i = 0; i < kKeys; ++i) {
@@ -1424,6 +1473,10 @@ TEST_P(DataManagerContractTest, MutatingApisFailAfterStop) {
 
     auto pre = dm().PreWrite("contract_after_stop_pre", 64);
     EXPECT_FALSE(pre.has_value()) << "PreWrite must not succeed after Stop()";
+
+    auto regex = dm().RemoveByRegex(std::regex("after_stop"));
+    ASSERT_FALSE(regex.has_value());
+    EXPECT_EQ(regex.error(), ErrorCode::SHUTTING_DOWN);
 
     auto remove_all = dm().RemoveAll();
     EXPECT_FALSE(remove_all.has_value())

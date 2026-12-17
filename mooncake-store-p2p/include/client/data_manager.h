@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -113,6 +114,8 @@ class DataManager {
 
     /** @return number of distinct keys removed. */
     virtual tl::expected<long, ErrorCode> RemoveAll() = 0;
+
+    tl::expected<long, ErrorCode> RemoveByRegex(const std::regex& pattern);
 
     // ================================================================
     // Topology / HA

@@ -805,6 +805,10 @@ TEST_F(HAIntegrationTest, LocalOnlyStartupNeverContactsMaster) {
     auto regex = client->QueryByRegex(".*");
     ASSERT_FALSE(regex.has_value());
     EXPECT_EQ(regex.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    auto removed = client->RemoveByRegex("^local-start$");
+    ASSERT_TRUE(removed.has_value());
+    EXPECT_EQ(*removed, 1);
+    EXPECT_FALSE(client->data_manager_->Exist("local-start"));
     EXPECT_EQ(client->metrics_->master_client_metric.summary_metrics(),
               "=== RPC Metrics Summary ===\nNo RPC calls recorded\n");
     // Explicit connection failure must not opt into automatic retries.
@@ -2349,6 +2353,13 @@ TEST_F(HAIntegrationTest, DegradedModeLocalOps) {
     auto exist_none = client1_->IsExist("a2_nonexistent_key");
     ASSERT_TRUE(exist_none.has_value());
     EXPECT_FALSE(exist_none.value());
+
+    auto removed = client1_->RemoveByRegex("degraded_put$|remote_only$");
+    ASSERT_TRUE(removed.has_value());
+    EXPECT_EQ(*removed, 1);
+    EXPECT_TRUE(client1_->data_manager_->Exist("a2_client1_local"));
+    EXPECT_FALSE(client1_->data_manager_->Exist("a2_client1_degraded_put"));
+    EXPECT_TRUE(client2_->data_manager_->Exist("a2_client2_remote_only"));
 
     ForceRecover(client1_);
     StopHeartbeatForManualEvents(client1_);

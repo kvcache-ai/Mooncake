@@ -32,6 +32,8 @@ class PeerClient {
     AsyncRemoveRemoteData(const RemoteRemoveRequest& request);
     async_simple::coro::Lazy<tl::expected<long, ErrorCode>>
     AsyncRemoveAllRemoteData(const RemoteRemoveAllRequest& request);
+    async_simple::coro::Lazy<tl::expected<long, ErrorCode>>
+    AsyncRemoveByRegexRemoteData(const RemoteRemoveByRegexRequest& request);
 
     async_simple::coro::Lazy<tl::expected<PreWriteResponse, ErrorCode>>
     AsyncPreWrite(const PreWriteRequest& request);

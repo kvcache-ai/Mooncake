@@ -937,8 +937,9 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 return client->remove(key, force);
             },
             py::arg("key"), py::arg("force") = false,
-            "Remove an object from the store. If force=True, skip lease and "
-            "replication task checks.")
+            "Remove a key from its known owners and the serving instance. "
+            "Local-only and degraded modes remove only local replicas. "
+            "P2P ignores force param.")
         .def(
             "remove_by_regex",
             [](MooncakeStorePyWrapper& self, const std::string& str,
@@ -952,9 +953,11 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 return client->removeByRegex(str, force);
             },
             py::arg("regex_pattern"), py::arg("force") = false,
-            "Removes objects from the store whose keys match the given "
-            "regular expression. If force=True, skip lease and replication "
-            "task checks.")
+            "Remove keys containing an regex match. An empty pattern matches "
+            "every key. Local-only and degraded modes remove only local keys. "
+            "Return the sum of distinct keys removed per instance, or a "
+            "negative error code without rollback. P2P ignores force param. "
+            "Avoid concurrent writes to matching keys.")
         .def(
             "remove_all",
             [](MooncakeStorePyWrapper& self, bool force) -> long {
@@ -967,8 +970,10 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 return client->removeAll(force);
             },
             py::arg("force") = false,
-            "Remove all objects from the store. If force=True, skip lease "
-            "and replication task checks.")
+            "Remove all keys from registered storage instances and the "
+            "serving instance. Local-only and degraded modes remove only "
+            "local keys. Return the sum of distinct key counts per instance "
+            "or a negative error code. P2P ignores force param.")
         .def(
             "remove_all_local",
             [](MooncakeStorePyWrapper& self) -> long {
@@ -980,9 +985,9 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 py::gil_scoped_release release;
                 return client->removeAllLocal();
             },
-            "Remove all objects from THIS client's local tiered storage. Only "
-            "supported in P2P deployment mode; returns NOT_IMPLEMENTED "
-            "otherwise.")
+            "Remove all keys from the serving storage instance and return "
+            "the distinct key count or a negative error code. This method "
+            "takes no force argument.")
         .def(
             "remove_local",
             [](MooncakeStorePyWrapper& self, const std::string& key) {
@@ -995,9 +1000,8 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 return client->removeLocal(key);
             },
             py::arg("key"),
-            "Remove a single object from THIS client's local tiered storage. "
-            "Only supported in P2P deployment mode; returns NOT_IMPLEMENTED "
-            "otherwise.")
+            "Remove a key from all tiers of the serving storage instance. "
+            "This method takes no force argument.")
         .def("is_exist",
              [](MooncakeStorePyWrapper& self, const std::string& key) {
                  if (!self.is_client_initialized()) {
