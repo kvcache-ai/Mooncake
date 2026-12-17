@@ -1442,6 +1442,41 @@ TEST(AscendDirectResourceConfigTest, StoreJsonIsolation) {
     EXPECT_TRUE(store.use_fabric_mem);
 }
 
+TEST(AscendDirectResourceConfigTest, MalformedGlobalResourceConfigIsDropped) {
+    ClearAscendEnv();
+    auto conf = std::make_shared<Config>();
+    // A bare protocol token is not valid JSON for HIXL's
+    // OPTION_GLOBAL_RESOURCE_CONFIG. It must not be forwarded verbatim (HIXL
+    // would silently ignore it and hide the misconfiguration); it is dropped.
+    conf->set("transports/ascend_direct/global_resource_config", "hccs:device");
+    auto options = LoadAscendDirectOptions(conf);
+    EXPECT_TRUE(options.global_resource_config.empty());
+    auto init = BuildHixlInitOptions(options);
+    EXPECT_EQ(init.count("GlobalResourceConfig"), 0u);
+}
+
+TEST(AscendDirectResourceConfigTest, NonObjectGlobalResourceConfigIsDropped) {
+    ClearAscendEnv();
+    auto conf = std::make_shared<Config>();
+    // Valid JSON but not an object (a JSON string/array) is equally unusable.
+    conf->set("transports/ascend_direct/global_resource_config",
+              R"(["roce:device"])");
+    EXPECT_TRUE(LoadAscendDirectOptions(conf).global_resource_config.empty());
+}
+
+TEST(AscendDirectResourceConfigTest, ValidObjectGlobalResourceConfigKept) {
+    ClearAscendEnv();
+    auto conf = std::make_shared<Config>();
+    const std::string cfg =
+        R"({"comm_resource_config":{"protocol_desc":"roce:device"}})";
+    conf->set("transports/ascend_direct/global_resource_config", cfg);
+    auto options = LoadAscendDirectOptions(conf);
+    EXPECT_FALSE(options.global_resource_config.empty());
+    EXPECT_TRUE(options.roce_mode);
+    auto init = BuildHixlInitOptions(options);
+    EXPECT_EQ(init.count("GlobalResourceConfig"), 1u);
+}
+
 TEST(AscendDirectResourceConfigTest, DestRoutingUsesBufferEngineIndex) {
     MemorySegmentDesc detail;
     detail.device_attrs[kHixlNamesAttr] = R"(["a:1","b:2"])";

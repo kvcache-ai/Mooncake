@@ -163,6 +163,29 @@ json ParseResourceJson(const std::string& raw) {
     return parsed;
 }
 
+// HIXL's OPTION_GLOBAL_RESOURCE_CONFIG expects a JSON object (for example
+// {"comm_resource_config":{"protocol_desc":"roce:device"}}). A non-empty value
+// that is not a JSON object (a bare token such as "hccs:device", an array, or a
+// scalar) can never be honored by HIXL, so drop it with a warning instead of
+// forwarding garbage that HIXL silently ignores and that hides the operator's
+// misconfiguration.
+std::string ValidateGlobalResourceConfig(const std::string& resolved) {
+    if (resolved.empty()) {
+        return resolved;
+    }
+    json parsed = json::parse(resolved, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) {
+        LOG(WARNING)
+            << "[AscendTE] Ignoring GlobalResourceConfig: expected a JSON "
+               "object such as "
+               R"({"comm_resource_config":{"protocol_desc":"roce:device"}})"
+               ", got: "
+            << resolved;
+        return {};
+    }
+    return resolved;
+}
+
 std::string ResolveGlobalResourceConfig(const std::string& raw,
                                         bool store_te_init) {
     if (raw.empty()) {
@@ -366,8 +389,8 @@ AscendDirectOptions LoadAscendDirectOptions(
             EnvOrEmptyWithFallback("MC_ASCEND_GLOBAL_RESOURCE_CONFIG",
                                    "ASCEND_GLOBAL_RESOURCE_CONFIG");
     }
-    options.global_resource_config =
-        ResolveGlobalResourceConfig(raw_resource, options.store_te_init);
+    options.global_resource_config = ValidateGlobalResourceConfig(
+        ResolveGlobalResourceConfig(raw_resource, options.store_te_init));
 
     bool conf_fabric =
         conf && conf->get("transports/ascend_direct/fabric_mem", false);
