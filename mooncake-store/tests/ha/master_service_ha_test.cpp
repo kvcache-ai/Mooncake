@@ -259,6 +259,7 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
         std::chrono::milliseconds timeout = std::chrono::seconds(1)) {
         std::unique_lock<std::mutex> lock(mutex_);
         released_through_ = sequence_id;
+        cv_.notify_all();
         return cv_.wait_for(lock, timeout,
                             [&] { return completed_through_ >= sequence_id; });
     }
