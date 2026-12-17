@@ -285,7 +285,8 @@ DynamicReplicationController::FindReusableLease(
 
 std::optional<DynamicReplicationController::Plan>
 DynamicReplicationController::SelectPlan(
-    ScopedSegmentAccess& segment_access, const metadata::ObjectView& object,
+    const SegmentPool::ReadAccess& segment_access,
+    const metadata::ObjectView& object,
     const std::function<bool(const Replica&)>& is_readable,
     const std::optional<std::string>& preferred_target_segment,
     std::string target_domain) const {
@@ -298,14 +299,14 @@ DynamicReplicationController::SelectPlan(
         source_session_by_segment;
     size_t memory_replicas = 0;
 
-    std::vector<std::pair<Segment, UUID>> segments;
-    if (segment_access.GetAllSegments(segments) != ErrorCode::OK) {
-        return std::nullopt;
-    }
+    std::vector<Segment> segments;
     std::unordered_map<std::string, Segment> segments_by_name;
-    for (const auto& [segment, client_id] : segments) {
-        (void)client_id;
-        segments_by_name.emplace(segment.name, segment);
+    for (const auto& mounted : segment_access.Catalog().Regions()) {
+        if (!IsMemoryRegionKind(mounted.kind)) {
+            continue;
+        }
+        segments.push_back(mounted.segment);
+        segments_by_name.emplace(mounted.segment.name, mounted.segment);
     }
 
     metadata.VisitReplicas(
@@ -347,13 +348,13 @@ DynamicReplicationController::SelectPlan(
 
     auto is_valid_target = [&](const Segment& segment) {
         if (existing_segments.contains(segment.name) ||
-            !segment_access.IsSegmentAllocatable(segment.name)) {
+            !segment_access.IsMemorySegmentAllocatable(segment.name)) {
             return false;
         }
         size_t used = 0;
         size_t capacity = 0;
-        if (segment_access.QuerySegments(segment.name, used, capacity) !=
-                ErrorCode::OK ||
+        if (segment_access.QueryMemorySegmentUsage(segment.name, used,
+                                                   capacity) != ErrorCode::OK ||
             capacity == 0 || used >= capacity ||
             capacity - used < metadata.TotalLength()) {
             return false;
@@ -367,8 +368,8 @@ DynamicReplicationController::SelectPlan(
     auto target_score = [&](const Segment& segment) {
         size_t used = 0;
         size_t capacity = 0;
-        if (segment_access.QuerySegments(segment.name, used, capacity) !=
-                ErrorCode::OK ||
+        if (segment_access.QueryMemorySegmentUsage(segment.name, used,
+                                                   capacity) != ErrorCode::OK ||
             capacity == 0) {
             return std::tuple<bool, double, uint64_t>(
                 false, std::numeric_limits<double>::max(),
@@ -386,17 +387,16 @@ DynamicReplicationController::SelectPlan(
     std::optional<std::string> target_segment;
     if (preferred_target_segment.has_value()) {
         const auto preferred = std::find_if(
-            segments.begin(), segments.end(), [&](const auto& entry) {
-                return entry.first.name == *preferred_target_segment;
+            segments.begin(), segments.end(), [&](const Segment& entry) {
+                return entry.name == *preferred_target_segment;
             });
-        if (preferred != segments.end() && is_valid_target(preferred->first)) {
-            target_segment = preferred->first.name;
+        if (preferred != segments.end() && is_valid_target(*preferred)) {
+            target_segment = preferred->name;
         }
     }
     if (!target_segment.has_value()) {
         std::optional<std::tuple<bool, double, uint64_t>> best_score;
-        for (const auto& [segment, client_id] : segments) {
-            (void)client_id;
+        for (const auto& segment : segments) {
             if (!is_valid_target(segment)) {
                 continue;
             }

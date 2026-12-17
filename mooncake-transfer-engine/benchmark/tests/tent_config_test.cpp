@@ -17,6 +17,9 @@
 #include <gtest/gtest.h>
 #include <numa.h>
 
+#include <algorithm>
+#include <vector>
+
 namespace mooncake::tent {
 
 std::shared_ptr<Config> loadConfig();
@@ -106,12 +109,17 @@ TEST_F(TENTConfigTest, NumaFlagDefaultsToAllNodes) {
     EXPECT_EQ(value, "-1");
     std::string error;
     EXPECT_TRUE(XferBenchConfig::validateLocalNuma(error)) << error;
-    int start_idx = 7, num_buffers = 7;
-    ASSERT_TRUE(
-        XferBenchConfig::resolveDramNumaRange(start_idx, num_buffers, error))
-        << error;
-    EXPECT_EQ(start_idx, 0);
-    EXPECT_EQ(num_buffers, numa_num_configured_nodes());
+    std::vector<int> nodes{7};
+    ASSERT_TRUE(XferBenchConfig::resolveDramNumaNodes(nodes, error)) << error;
+    ASSERT_FALSE(nodes.empty());
+    EXPECT_TRUE(std::is_sorted(nodes.begin(), nodes.end()));
+    if (numa_available() >= 0) {
+        for (int node : nodes) {
+            SCOPED_TRACE(node);
+            EXPECT_TRUE(numa_bitmask_isbitset(numa_all_nodes_ptr, node));
+            EXPECT_GT(numa_node_size64(node, nullptr), 0);
+        }
+    }
     // The default must not restrict classic or VRAM-only configurations.
     XferBenchConfig::backend = "classic";
     XferBenchConfig::seg_type = "VRAM";
@@ -124,26 +132,21 @@ TEST_F(TENTConfigTest, ExplicitNumaSelectsExactlyOneBuffer) {
     XferBenchConfig::local_numa_id = node;
     std::string error;
     ASSERT_TRUE(XferBenchConfig::validateLocalNuma(error)) << error;
-    int start_idx = 0, num_buffers = 0;
-    ASSERT_TRUE(
-        XferBenchConfig::resolveDramNumaRange(start_idx, num_buffers, error))
-        << error;
-    EXPECT_EQ(start_idx, node);
-    EXPECT_EQ(num_buffers, 1);
+    std::vector<int> nodes;
+    ASSERT_TRUE(XferBenchConfig::resolveDramNumaNodes(nodes, error)) << error;
+    EXPECT_EQ(nodes, std::vector<int>{node});
 }
 
 TEST_F(TENTConfigTest, NumaSelectionRejectsInvalidIds) {
     std::string error;
-    int start_idx = 7, num_buffers = 7;
+    std::vector<int> nodes{7};
     for (int node : {-2, std::numeric_limits<int>::max()}) {
         SCOPED_TRACE(node);
         XferBenchConfig::local_numa_id = node;
         EXPECT_FALSE(XferBenchConfig::validateLocalNuma(error));
         EXPECT_FALSE(error.empty());
-        EXPECT_FALSE(XferBenchConfig::resolveDramNumaRange(start_idx,
-                                                           num_buffers, error));
-        EXPECT_EQ(start_idx, 0);
-        EXPECT_EQ(num_buffers, 0);
+        EXPECT_FALSE(XferBenchConfig::resolveDramNumaNodes(nodes, error));
+        EXPECT_TRUE(nodes.empty());
     }
 }
 
@@ -174,6 +177,52 @@ TEST_F(TENTConfigTest, NumaSelectionSupportsMixedDramSegments) {
     XferBenchConfig::seg_type = "dram";
     XferBenchConfig::seg_type_mix = " , ";
     EXPECT_TRUE(XferBenchConfig::validateLocalNuma(error)) << error;
+}
+
+// Grace-like layout: node IDs 0..9 exist, but only 0 and 8 are allowed for
+// this process and have memory.
+static bool graceLikeUsable(int n) { return n == 0 || n == 8; }
+
+TEST(DramNumaNodeSelection, SkipsMemorylessAndSparseNodes) {
+    std::vector<int> nodes;
+    std::string error;
+    ASSERT_TRUE(selectDramNumaNodes(-1, true, 9, graceLikeUsable, nodes, error))
+        << error;
+    EXPECT_EQ(nodes, (std::vector<int>{0, 8}));
+}
+
+TEST(DramNumaNodeSelection, FallsBackToNodeZeroWithoutLibnuma) {
+    std::vector<int> nodes;
+    std::string error;
+    auto never = [](int) { return false; };
+    ASSERT_TRUE(selectDramNumaNodes(-1, false, -1, never, nodes, error))
+        << error;
+    EXPECT_EQ(nodes, std::vector<int>{0});
+}
+
+TEST(DramNumaNodeSelection, FailsWhenNoNodeHasMemory) {
+    std::vector<int> nodes{3};
+    std::string error;
+    auto never = [](int) { return false; };
+    EXPECT_FALSE(selectDramNumaNodes(-1, true, 3, never, nodes, error));
+    EXPECT_TRUE(nodes.empty());
+    EXPECT_FALSE(error.empty());
+}
+
+TEST(DramNumaNodeSelection, ExplicitNodeMustBeUsable) {
+    std::vector<int> nodes;
+    std::string error;
+    ASSERT_TRUE(selectDramNumaNodes(8, true, 9, graceLikeUsable, nodes, error))
+        << error;
+    EXPECT_EQ(nodes, std::vector<int>{8});
+    for (int node : {4, 10}) {
+        SCOPED_TRACE(node);
+        EXPECT_FALSE(
+            selectDramNumaNodes(node, true, 9, graceLikeUsable, nodes, error));
+        EXPECT_TRUE(nodes.empty());
+    }
+    EXPECT_FALSE(
+        selectDramNumaNodes(0, false, -1, graceLikeUsable, nodes, error));
 }
 
 }  // namespace

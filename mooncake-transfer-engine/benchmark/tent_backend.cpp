@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "tent_backend.h"
+#include "batch_submit.h"
 #include "utils.h"
 #include "split_output.h"
 #include "char_util.h"
@@ -141,21 +142,24 @@ static IntentType getIntentType(const std::string& intent_type) {
     return it->second;
 }
 
-// Resolve device prefix, start index, and buffer count for a single seg_type.
-// Returns 0 on success, -1 on failure.
+// Resolve the device prefix and the device indices to allocate one buffer
+// on each for a single seg_type. Returns 0 on success, -1 on failure.
 static int resolveSegTypeParams(const std::string& seg_type,
-                                std::string& device_prefix, int& start_idx,
-                                int& num_buffers) {
+                                std::string& device_prefix,
+                                std::vector<int>& indices) {
+    indices.clear();
+    int start_idx = 0, num_buffers = 0;
     if (seg_type == "DRAM" || seg_type == "dram") {
         device_prefix = "cpu";
         std::string error;
-        if (!XferBenchConfig::resolveDramNumaRange(start_idx, num_buffers,
-                                                   error)) {
+        if (!XferBenchConfig::resolveDramNumaNodes(indices, error)) {
             LOG(ERROR) << error;
             return -1;
         }
         if (XferBenchConfig::local_numa_id >= 0)
-            LOG(INFO) << "TENT DRAM allocation restricted to cpu:" << start_idx;
+            LOG(INFO) << "TENT DRAM allocation restricted to cpu:"
+                      << indices.front();
+        return 0;
 #if defined(USE_CUDA) || defined(USE_SUNRISE)
     } else if (seg_type == "VRAM" || seg_type == "vram") {
         device_prefix = "cuda";
@@ -231,6 +235,7 @@ static int resolveSegTypeParams(const std::string& seg_type,
         LOG(ERROR) << "Unknown seg_type: " << seg_type;
         return -1;
     }
+    for (int i = 0; i < num_buffers; ++i) indices.push_back(start_idx + i);
     return 0;
 }
 
@@ -257,14 +262,13 @@ int TENTBenchRunner::allocateBuffers() {
 
     for (const auto& seg_type : seg_types) {
         std::string device_prefix;
-        int start_idx = 0, num_buffers = 0;
-        if (resolveSegTypeParams(seg_type, device_prefix, start_idx,
-                                 num_buffers) != 0) {
+        std::vector<int> indices;
+        if (resolveSegTypeParams(seg_type, device_prefix, indices) != 0) {
             return -1;
         }
 
-        for (int i = 0; i < num_buffers; ++i) {
-            auto location = device_prefix + ":" + std::to_string(start_idx + i);
+        for (int idx : indices) {
+            auto location = device_prefix + ":" + std::to_string(idx);
             MemoryOptions options;
             options.location = location;
             if (!xport_type.empty()) {
@@ -297,7 +301,7 @@ int TENTBenchRunner::allocateBuffers() {
 
 #ifdef USE_SUNRISE
             if (seg_type == "vram") {
-                auto err = cudaSetDevice(start_idx + i);
+                auto err = cudaSetDevice(idx);
                 CHECK_FAIL(err == cudaSuccess
                                ? Status::OK()
                                : Status::InternalError("Failed to set Sunrise "
@@ -517,7 +521,8 @@ Status TENTBenchRunner::waitForBatch(BatchID batch_id, TransferStatus& status,
 double TENTBenchRunner::runSingleTransfer(
     uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
     uint64_t block_size, uint64_t batch_size, OpCode opcode,
-    uint64_t deadline_ns, IntentType intent_type) {
+    uint64_t deadline_ns, IntentType intent_type,
+    const uint64_t* block_offsets) {
     if (!running()) return -1.0;
 
     auto abortTransfer = [&](const char* why) {
@@ -531,12 +536,14 @@ double TENTBenchRunner::runSingleTransfer(
         std::vector<Request> requests;
         requests.reserve(end - begin);
         for (uint64_t i = begin; i < end; ++i) {
+            const uint64_t offset =
+                block_offsets ? block_offsets[i] : block_size * i;
             Request entry;
             entry.opcode = opcode == READ ? Request::READ : Request::WRITE;
             entry.length = block_size;
-            entry.source = (void*)(local_addr + block_size * i);
+            entry.source = (void*)(local_addr + offset);
             entry.target_id = target_id;
-            entry.target_offset = target_addr + block_size * i;
+            entry.target_offset = target_addr + offset;
             entry.transport_hint = transport_hint_;
             entry.deadline_ns = deadline_ns;
             entry.intent_type = intent_type == IntentType::INTENT_UNSPEC
@@ -547,10 +554,15 @@ double TENTBenchRunner::runSingleTransfer(
         return requests;
     };
     if (!XferBenchConfig::notifi) {
+        std::vector<uint8_t> states(batch_size);
+        mooncake::BatchTransferInfo info;
         auto parallel_result = engine_->tryParallelBatchTransfer(
-            target_id, batch_size, build, std::chrono::seconds(30));
+            target_id, batch_size, build,
+            std::chrono::steady_clock::now() + std::chrono::seconds(30), states,
+            &info);
         if (parallel_result) {
-            if (!parallel_result->ok()) {
+            if (!parallel_result->ok() ||
+                !info.allCompleted(states, COMPLETED)) {
                 // Ordinary free may defer cleanup while transport work still
                 // owns the payload. Preserve engine and buffers at exit.
                 abandoned_batches_.fetch_add(1);

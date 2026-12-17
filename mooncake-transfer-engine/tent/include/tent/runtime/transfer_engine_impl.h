@@ -522,8 +522,9 @@ class TransferEngineImpl {
                          const std::unordered_set<SegmentID>& unreachable,
                          bool require_post_submit_cancellation = false);
 
-    Status commitPreparedSubmit(Batch* batch, const PreparedSubmit& prepared,
-                                QueueOwnerKind owner_kind);
+    Status commitPreparedSubmit(
+        Batch* batch, const PreparedSubmit& prepared, QueueOwnerKind owner_kind,
+        const std::vector<Request>* original_requests = nullptr);
 
     void attachProgressNotifier(Batch* batch, Transport::SubBatchRef sub_batch);
 
@@ -566,6 +567,12 @@ class TransferEngineImpl {
     // flight.
     Status cancelQueuedOwners(BatchID batch_id);
 
+    // Stop failover even when a transport can only drain posted work.
+    Status cancelBatch(BatchID batch_id);
+
+    // Caller holds the progress lock and handles any merged aliases.
+    Status cancelOwnerTask(Batch& batch, TaskInfo& owner);
+
     // One node per bounded waitTransfer, living on that call's stack. Refill
     // walks bounded_waits_ instead of every queued owner. The node stays
     // linked until its own wait returns.
@@ -596,7 +603,8 @@ class TransferEngineImpl {
                           bool force_failover);
 
     SelectionResult resolveTransport(const Request& req, int transport_index,
-                                     bool invalidate_on_fail = true);
+                                     bool invalidate_on_fail = true,
+                                     bool* invalidated = nullptr);
 
     // Verify that req.transport_hint is usable for this request
     Status validateTransportHint(const Request& req, size_t request_index);

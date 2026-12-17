@@ -133,6 +133,8 @@ jobs:
       artifact-prefix: mooncake-wheel-cu130
       version-override: 0.0.0.dev0
       use-tent: true
+      # The T-One wheel also carries the metrics instrumentation.
+      tent-metrics: true
       use-store-rs: ${{ inputs.store_rs }}
 
   integration-test:
