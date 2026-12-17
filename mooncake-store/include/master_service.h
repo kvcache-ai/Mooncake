@@ -47,6 +47,8 @@
 #include "segment/pool_read_access.h"
 #include "segment/pool_write_access.h"
 #include "local_ssd/manager.h"
+#include "local_ssd/mount_lock.h"
+#include "local_ssd/task_dispatcher.h"
 #include "tenant/quota_policy.h"
 #include "types.h"
 #include "weight_store_manager.h"
@@ -96,10 +98,12 @@ class PrefetchTaskMasterTest;
  * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
  *    the tenant quota policy's policy lock)
  * 3. master_state_mutex_
- * 4. one key of a namespace (see metadata::Namespace)
- * 5. the tenant quota policy's recompute lock
- * 6. the quota table's shard locks or SegmentPool::pool_mutex_
- * 7. soft_pin_deadline_index_ mutex
+ * 4. local_ssd_mount_lock_ (per-client shared/exclusive mount lock)
+ * 5. one key of a namespace (see metadata::Namespace)
+ * 6. the tenant quota policy's recompute lock
+ * 7. the quota table's shard locks or SegmentPool::pool_mutex_ (and leaf
+ *    Tier 5 locks such as LocalSsdManager / LocalSsdTaskDispatcher)
+ * 8. soft_pin_deadline_index_ mutex
  *
  * Strict tenant admission and policy mutation paths that need both the
  * quota policy lock and master_state_mutex_ must acquire the policy lock
@@ -110,6 +114,8 @@ class PrefetchTaskMasterTest;
  * Under SSD_FREE_RATIO_FIRST placement, SsdFreeRatioRanker::Score may read
  * LocalSsdManager while holding SegmentPool::pool_mutex_ (shared);
  * LocalSsdManager never acquires SegmentPool::pool_mutex_.
+ * LocalSsdMountLock must always be acquired before KeySlot and
+ * released before sweeping namespaces (ClearLocalDiskHandlesOwnedBy).
  */
 
 class MasterService {
@@ -790,12 +796,14 @@ class MasterService {
      * MountLocalDiskSegment/NotifyOffloadSuccess path, which recreates them.
      *
      * The replica sweep targets exactly this owner (see
-     * ClearLocalDiskHandlesOwnedBy), and the deregistration runs under the
-     * exclusive master_state_mutex_ so no registration admitted against the old
-     * one can land after the sweep: NotifyOffloadSuccess checks the
-     * registration and writes the replica inside one shared-lock section,
-     * which therefore falls entirely before the deregistration (registered,
-     * then swept) or entirely after (refused with SEGMENT_NOT_FOUND).
+     * ClearLocalDiskHandlesOwnedBy), and the deregistration runs under
+     * master_state_mutex_ (shared) and
+     * local_ssd_mount_lock_.LockExclusive(client_id) so no registration
+     * admitted against the old mount can land after the sweep:
+     * NotifyOffloadSuccess checks the registration and writes the replica
+     * inside one local_ssd_mount_lock_.LockShared(client_id) section, which
+     * therefore falls entirely before the deregistration (registered, then
+     * swept) or entirely after (refused with SEGMENT_NOT_FOUND).
      */
     auto UnmountLocalDiskSegment(const UUID& client_id)
         -> tl::expected<void, ErrorCode>;
@@ -1538,8 +1546,10 @@ class MasterService {
     // Momentarily takes the LocalSsdManager registry lock, so callers must not
     // hold it; call before taking a key's lock. Callers that need the
     // answer to stay true across a later metadata write must hold
-    // master_state_mutex_ (shared) across both -- UnmountLocalDiskSegment
-    // deregisters the client under the exclusive lock, so the check and the
+    // master_state_mutex_ (shared) and
+    // local_ssd_mount_lock_.LockShared(client_id) across both --
+    // UnmountLocalDiskSegment deregisters the client under
+    // local_ssd_mount_lock_.LockExclusive(client_id), so the check and the
     // write cannot straddle a deregistration.
     bool HasMountedLocalDiskSegment(const UUID& client_id);
 
@@ -1728,18 +1738,31 @@ class MasterService {
     // Async, under the key's lock, as the object (or the replica the copy
     // reads) goes: cancels a copy still queued, or, when a store already
     // took it, hands its source replica to the copies in flight
-    // (LocalSsdManager::DetachOffloadSource), so its memory is not reused
-    // while a store reads it. Either way the task goes.
+    // (LocalSsdTaskDispatcher::DetachOffloadSource), so its memory is not
+    // reused while a store reads it. Either way the task goes.
     void DetachOrCancelOffload(ObjectMetadata& metadata,
                                route::ObjectState& state,
                                const ObjectIdentity& object_id);
     // Under master_state_mutex_: the tracked offloads in `ended` ended
     // without a report (their client went, or they expired); each takes its
     // client off its task, and the task goes with its last one.
-    void EndOffloads(const std::vector<LocalSsdManager::EndedOffload>& ended);
+    void EndOffloads(
+        const std::vector<LocalSsdTaskDispatcher::EndedOffload>& ended);
     // Async, under master_state_mutex_: ends the tracked offloads no report
     // ended by their deadline (EndOffloads). Returns how many.
     size_t EndExpiredOffloads(std::chrono::system_clock::time_point now);
+
+    struct LocalSsdUnregisterResult {
+        int64_t reported_capacity = 0;
+        std::vector<LocalSsdTaskDispatcher::EndedOffload> ended_offloads;
+    };
+    // Caller holds master_state_mutex_ (shared or unique). Atomically
+    // registers/unregisters a client across LocalSsdManager and
+    // LocalSsdTaskDispatcher under local_ssd_mount_lock_.LockExclusive.
+    void RegisterLocalSsdClient(const UUID& client_id, bool enable_offloading,
+                                const std::string& write_endpoint);
+    std::optional<LocalSsdUnregisterResult> UnregisterLocalSsdClient(
+        const UUID& client_id);
     TimerScheduler::Duration RunNofHeartbeatTick();
     bool TryUnmountNoFSegmentByHeartbeat(
         const MountedNoFSegmentSnapshot& snapshot,
@@ -2189,7 +2212,7 @@ class MasterService {
 
     // offload_on_evict_async with its prerequisites met (offload on,
     // offload_on_evict, no OpLog). Its eviction settings and round live in
-    // MemoryEviction; its copies in flight in local_ssd_manager_.
+    // MemoryEviction; its copies in flight in local_ssd_task_dispatcher_.
     bool offload_async_{false};
     // A key whose offload failed is passed over this long by eviction.
     static constexpr std::chrono::seconds kOffloadNackBackoff{10};
@@ -2296,10 +2319,9 @@ class MasterService {
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
     SegmentPool segment_pool_;
+    LocalSsdMountLock local_ssd_mount_lock_;
     LocalSsdManager local_ssd_manager_;
-    // Protected by master_state_mutex_; never restored across incarnations.
-    std::unordered_map<UUID, std::string, boost::hash<UUID>>
-        cold_write_endpoints_;
+    LocalSsdTaskDispatcher local_ssd_task_dispatcher_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
     // Non-empty when the master's immutable runtime mode (OpLog, disk replica,

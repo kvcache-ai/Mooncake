@@ -166,16 +166,43 @@ while in flight.
 - `status`: Output Transfer status;
 - Return value: If successful, returns an OK status; otherwise, returns a non-OK status.
 
+#### TransferEngine::cancelBatch
+
+```cpp
+Status cancelBatch(BatchID batch_id);
+```
+
+Call this after submission on a live batch. Serialize it with submission
+and release of the same batch. In classic TE, this best-effort operation
+returns `OK` and closes the batch to new submissions. Repeated calls are
+safe. Only RDMA observes the flag. Other transports continue processing
+their tasks, including those in mixed batches. TENT returns `NotImplemented`.
+
+The call waits for RDMA workers already posting a chain of requests.
+Unposted RDMA slices finish as `FAILED` and failed slices stop retrying.
+Previously posted operations can still complete and modify memory after
+the call returns.
+
+Keep both local and remote buffers registered and reserved until **every**
+submitted task has completed or failed. Check `getTransferStatus` for each
+task or wait for the batch's terminal completion notification if enabled.
+`getBatchTransferStatus` can report `FAILED` while other tasks are still
+running. An application timeout also leaves ownership unchanged.
+
+This API requires the updated library on the submitting process. There is
+no new wire message or peer-side cancellation. Existing peers can continue
+to use the same protocol. Rebuild C++ clients against matching headers.
+
 #### TransferEngine::freeBatchID
 
 ```cpp
 Status freeBatchID(BatchID batch_id);
 ```
 
-Recycles `BatchID`, and subsequent operations on `submitTransfer` and `getTransferStatus` are undefined. If there are still `TransferRequest`s pending completion in the `BatchID`, the operation is refused.
-
-- `batch_id`: The `BatchID` it belongs to;
-- Return value: If successful, returns an OK status; otherwise, returns a non-OK status.
+`OK` and `BatchCleanupDeferred` both invalidate the handle immediately.
+After either result, never poll, cancel or release the same ID again.
+Deferred cleanup can still hold transfer buffers, so wait for every task
+before freeing the ID if the application needs to reuse those buffers.
 
 ### Space Registration
 

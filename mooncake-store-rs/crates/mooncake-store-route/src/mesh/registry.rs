@@ -11,10 +11,10 @@ use parking_lot::Mutex as ParkingMutex;
 
 use crate::metrics::record_delete_marker_state;
 use crate::shim::RouteAuthorityService;
-use crate::table::{LocalRouteTable, RouteGaugeSnapshot};
 use crate::{
     RouteAuthorityPresence, RouteAuthorityRecord, RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE,
 };
+use mooncake_store_authority::{LocalRouteTable, RouteGaugeSnapshot};
 
 #[cfg(test)]
 mod readable_filter_tests;
@@ -145,18 +145,7 @@ pub(crate) fn authority_contains_many(
             slot.table.clear_suspects(keys);
             Ok(slot.table.contains_many(keys))
         }
-        Some(readable) => {
-            let results = slot.table.contains_readable_many(keys, &readable);
-            for (key, is_readable) in keys.iter().zip(&results) {
-                let key = std::slice::from_ref(key);
-                if *is_readable {
-                    slot.table.clear_suspects(key);
-                } else {
-                    slot.table.quarantine_unreadable_routes(key, &readable);
-                }
-            }
-            Ok(results)
-        }
+        Some(readable) => Ok(slot.table.contains_and_evict_unreadable(keys, &readable)),
     }
 }
 
@@ -405,7 +394,7 @@ pub fn route_has_readable_replicas(namespace: &str, route: &ObjectRoute) -> bool
     let filter = mesh.readable_filter.lock().clone();
     match filter {
         None => true,
-        Some(readable) => crate::table::route_has_readable_replicas(route, &readable),
+        Some(readable) => mooncake_store_authority::route_has_readable_replicas(route, &readable),
     }
 }
 
@@ -430,12 +419,7 @@ pub(crate) fn register_local_authority(
             ..AuthoritySlot::default()
         });
     slot.ref_count += 1;
-    let snapshot = slot.table.delete_marker_snapshot();
-    record_delete_marker_state(
-        snapshot.entries as u64,
-        snapshot.accounted_bytes as u64,
-        snapshot.budget_bytes as u64,
-    );
+    slot.table.record_delete_marker_state();
 }
 
 pub(crate) fn unregister_local_authority(namespace: &str, authority: &ClientStableId) {

@@ -180,6 +180,9 @@ class Transport {
         return *reinterpret_cast<BatchDesc *>(id);
     }
 
+    struct Slice;
+    static inline bool isSliceCancelled(const Slice *slice);
+
     // Slice must be allocated on heap, as it will delete self on markSuccess
     // or markFailed.
     struct Slice {
@@ -500,19 +503,15 @@ class Transport {
             status = Slice::FAILED;
             TransferTask *t = task.load(std::memory_order_acquire);
             __atomic_fetch_add(&t->failed_slice_count, 1, __ATOMIC_ACQ_REL);
-            // An event batch publishes one snapshot from whichever slice
-            // drops the latch, and that snapshot only reads has_failure.
-            // The flag must be visible before completion_state. Legacy
-            // batches still record it in finishIfComplete, after the count.
-            const bool event_batch =
-                t->batch_id && toBatchDesc(t->batch_id).event_enabled;
-            if (event_batch) {
+            // Another slice may publish the final event or wake an EDC
+            // waiter. Make failure visible before advancing the shared count.
+            if (t->batch_id) {
                 toBatchDesc(t->batch_id)
                     .has_failure.store(true, std::memory_order_release);
             }
             const uint64_t state =
                 __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
-            finishIfComplete(t, state, /*record_failure=*/!event_batch);
+            finishIfComplete(t, state);
         }
 
         static void unsealTaskSubmission(TransferTask *task) {
@@ -550,17 +549,13 @@ class Transport {
 #endif
         }
 
-        static inline void finishIfComplete(TransferTask *task, uint64_t state,
-                                            bool record_failure = false) {
+        static inline void finishIfComplete(TransferTask *task,
+                                            uint64_t state) {
             // Handshake / dummy slices are not attached to a BatchDesc.
             if (!task->batch_id) return;
             // Callers hold a pin on this BatchDesc across the publish and
             // this callback; see CompletionCallbackPin.
             auto &batch_desc = toBatchDesc(task->batch_id);
-            if (record_failure) {
-                batch_desc.has_failure.store(true, std::memory_order_relaxed);
-            }
-
             const uint64_t done = state & kCompletionDoneMask;
             const uint64_t slice_count =
                 __atomic_load_n(&task->slice_count, __ATOMIC_ACQUIRE);
@@ -839,6 +834,9 @@ class Transport {
         // and keep today's submit/status path with no eventfd write.
         bool event_enabled = false;
 
+        // Fills existing padding, keeping the legacy event fields in place.
+        std::atomic<bool> cancelled{false};
+
         // Number of completion callbacks currently holding a pin on this
         // BatchDesc and therefore still allowed to read or update it and the
         // TransferTask objects in task_list. freeBatchID() must not delete
@@ -879,7 +877,20 @@ class Transport {
         //   never reaches 0 and nothing is erased from the ready queue.
         std::atomic<uint64_t> pending{0};
 
+        // Keep the normal RDMA post path off task and batch cache lines.
+        // A positive count is only a hint. The per-batch flag decides which
+        // slices to drop. The posting gate orders the increment with workers.
+        inline static std::atomic<size_t> cancelled_batches{0};
+
+        void markCancelled() {
+            cancelled_batches.fetch_add(1, std::memory_order_relaxed);
+            if (cancelled.exchange(true, std::memory_order_release))
+                cancelled_batches.fetch_sub(1, std::memory_order_relaxed);
+        }
+
         ~BatchDesc() {
+            if (cancelled.load(std::memory_order_relaxed))
+                cancelled_batches.fetch_sub(1, std::memory_order_relaxed);
             // Publishers must be quiescent before destruction. A consumer
             // may still hold the queue reference.
             if (auto *record = completion_record.exchange(
@@ -1033,6 +1044,15 @@ class Transport {
 
     virtual const char *getName() const = 0;
 };
+
+inline bool Transport::isSliceCancelled(const Slice *slice) {
+    if (!slice) return false;
+    const TransferTask *task = slice->task.load(std::memory_order_acquire);
+    if (!task || !task->batch_id) return false;
+    return toBatchDesc(task->batch_id)
+        .cancelled.load(std::memory_order_acquire);
+}
+
 }  // namespace mooncake
 
 #endif  // TRANSPORT_H_

@@ -2298,6 +2298,19 @@ Status RdmaTransport::submitTransferTask(
     return Status::OK();
 }
 
+void RdmaTransport::synchronizePosts() const {
+    // The worker holds its lifecycle lock from the final cancellation check
+    // through ibv_post_send. An earlier post has left by the time we acquire
+    // the lock. A later one observes cancellation via the same lock. Cover
+    // every source RNIC because a retry can move between workers.
+    for (const auto &context : context_list_) {
+        if (!context) continue;
+        for (const auto &gate : context->endpoint_lifecycle_locks_) {
+            std::lock_guard<std::mutex> lock(*gate);
+        }
+    }
+}
+
 Status RdmaTransport::getTransferStatus(BatchID batch_id,
                                         std::vector<TransferStatus> &status) {
     auto &batch_desc = *((BatchDesc *)(batch_id));
