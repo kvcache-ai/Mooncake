@@ -9279,7 +9279,10 @@ RealClient::batch_get_into_multi_buffers_impl(
         (src_offsets && keys.size() != src_offsets->size())) {
         LOG(ERROR) << "Input vector sizes mismatch: keys=" << keys.size()
                    << ", buffers=" << all_buffers.size()
-                   << ", sizes=" << all_sizes.size();
+                   << ", sizes=" << all_sizes.size()
+                   << (src_offsets ? ", src_offsets=" +
+                                         std::to_string(src_offsets->size())
+                                   : "");
         return std::vector<tl::expected<int64_t, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
@@ -9326,6 +9329,82 @@ RealClient::batch_get_into_multi_buffers_impl(
     std::vector<DuplicateDiskOp> duplicate_disk_ops;
     valid_operations.reserve(num_keys);
     auto local_endpoints = client_->GetLocalEndpoints();
+    struct WritableRegion {
+        uintptr_t base;
+        size_t size;
+        bool contains(uintptr_t target, size_t length) const {
+            if (target < base) return false;
+            const size_t offset = target - base;
+            return offset < size && length <= size - offset;
+        }
+    };
+    std::vector<WritableRegion> registered_regions;
+    std::optional<WritableRegion> local_region;
+    bool regions_disjoint = true;
+    WritableRegion last_region{0, 0};
+    if (src_offsets) {
+        {
+            std::shared_lock<std::shared_mutex> lock(registered_buffer_mutex_);
+            registered_regions.reserve(registered_buffer_sizes_.size());
+            for (const auto &[registered_buffer, record] :
+                 registered_buffer_sizes_) {
+                if (!record.cleanup && record.size > 0) {
+                    registered_regions.push_back(
+                        {reinterpret_cast<uintptr_t>(registered_buffer),
+                         record.size});
+                }
+            }
+            if (local_buffer_region_.has_value()) {
+                local_region = WritableRegion{
+                    reinterpret_cast<uintptr_t>(local_buffer_region_->base),
+                    local_buffer_region_->size};
+            }
+        }
+        if (registered_regions.size() > 1) {
+            std::sort(registered_regions.begin(), registered_regions.end(),
+                      [](const WritableRegion &a, const WritableRegion &b) {
+                          return a.base < b.base ||
+                                 (a.base == b.base && a.size > b.size);
+                      });
+            for (size_t r = 1; r < registered_regions.size(); ++r) {
+                const auto &prev = registered_regions[r - 1];
+                if (registered_regions[r].base - prev.base < prev.size) {
+                    regions_disjoint = false;
+                    break;
+                }
+            }
+        }
+    }
+    auto is_writable_slice = [&](void *buffer, size_t length) -> bool {
+        const auto target = reinterpret_cast<uintptr_t>(buffer);
+        if (last_region.size > 0 && last_region.contains(target, length)) {
+            return true;
+        }
+        auto it = std::upper_bound(registered_regions.begin(),
+                                   registered_regions.end(), target,
+                                   [](uintptr_t addr, const WritableRegion &r) {
+                                       return addr < r.base;
+                                   });
+        while (it != registered_regions.begin()) {
+            --it;
+            if (it->contains(target, length)) {
+                last_region = *it;
+                return true;
+            }
+            if (regions_disjoint) break;
+        }
+        if (local_region && local_region->contains(target, length)) {
+            const bool is_device_pointer =
+                device::GetAcceleratorRegistry()
+                    .RuntimeAccelerators()
+                    .FindDeviceForPointer(buffer) != nullptr;
+            if (!is_device_pointer) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     if (!src_offsets) {
         KickPrefetchForDiskHeadedKeys(keys, query_results, local_endpoints);
     }
@@ -9370,8 +9449,7 @@ RealClient::batch_get_into_multi_buffers_impl(
         bool valid = true;
         for (size_t j = 0; j < sizes.size(); ++j) {
             if (src_offsets) {
-                auto region = resolve_writable_buffer_region(buffers[j]);
-                if (!region || sizes[j] > region->size - region->offset ||
+                if (!is_writable_slice(buffers[j], sizes[j]) ||
                     sizes[j] >
                         std::numeric_limits<int>::max() - dst_total_size) {
                     valid = false;
