@@ -786,6 +786,42 @@ TEST(RdmaDcUnitTest, DciRecoveryTableDrainTransitionFailureBacksOff) {
     EXPECT_EQ(table2.state(0, 0), DciState::HEALTHY);
 }
 
+TEST(RdmaDcUnitTest, DciRecoveryTableDrainDuringRecoveryIsNotLost) {
+    DciRecoveryTable table(1, 1);
+
+    std::vector<int> depths = {0};
+    int reset_calls = 0;
+    bool drain_during_reset = true;
+
+    auto get_depth = [&](size_t d) { return depths[d]; };
+    auto move_err = [&](size_t) -> int { return 0; };
+    auto reset_rts = [&](size_t) -> int {
+        ++reset_calls;
+        if (drain_during_reset) {
+            // A QP_FATAL arrives while the slot is in RECOVERING; the drain
+            // must be recorded instead of being dropped by the CAS.
+            EXPECT_TRUE(table.requestDrain(0, 0));
+            EXPECT_EQ(table.state(0, 0), DciState::NEEDS_DRAIN);
+        }
+        return 0;
+    };
+
+    ASSERT_TRUE(table.requestDrain(0, 0));
+    EXPECT_EQ(table.processWorker(0, 1000, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(reset_calls, 1);
+    // The following successful reset must not publish HEALTHY over the
+    // re-armed drain.
+    EXPECT_EQ(table.state(0, 0), DciState::NEEDS_DRAIN);
+    EXPECT_TRUE(table.hasPendingRecovery(0));
+
+    // The next pass drains and resets the slot into HEALTHY.
+    drain_during_reset = false;
+    EXPECT_EQ(table.processWorker(0, 2000, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(reset_calls, 2);
+    EXPECT_EQ(table.state(0, 0), DciState::HEALTHY);
+    EXPECT_FALSE(table.hasPendingRecovery(0));
+}
+
 TEST(RdmaDcUnitTest, PeerCacheFastPathFindActiveAndTargetIdCheck) {
     uintptr_t next_id = 200;
     std::vector<uintptr_t> created_ids;

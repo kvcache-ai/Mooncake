@@ -275,8 +275,7 @@ class DciRecoveryTable {
                 } else {
                     slot_meta.consecutive_failures = 0;
                     slot_meta.next_retry_ns = 0;
-                    cell.store(static_cast<uint8_t>(DciState::HEALTHY),
-                               std::memory_order_release);
+                    publishHealthy(cell);
                 }
             } else if (st == DciState::DRAINING) {
                 if (get_depth(d) == 0) {
@@ -289,8 +288,7 @@ class DciRecoveryTable {
                     } else {
                         slot_meta.consecutive_failures = 0;
                         slot_meta.next_retry_ns = 0;
-                        cell.store(static_cast<uint8_t>(DciState::HEALTHY),
-                                   std::memory_order_release);
+                        publishHealthy(cell);
                     }
                 }
             } else if (st == DciState::RECOVERING) {
@@ -306,8 +304,7 @@ class DciRecoveryTable {
                 } else {
                     slot_meta.consecutive_failures = 0;
                     slot_meta.next_retry_ns = 0;
-                    cell.store(static_cast<uint8_t>(DciState::HEALTHY),
-                               std::memory_order_release);
+                    publishHealthy(cell);
                 }
             }
         }
@@ -315,6 +312,17 @@ class DciRecoveryTable {
     }
 
    private:
+    // Publishes HEALTHY only if the slot is still in RECOVERING. A QP_FATAL
+    // arriving while reset_to_rts() runs calls requestDrain() and re-arms
+    // NEEDS_DRAIN; in that case leave NEEDS_DRAIN so the next pass drains and
+    // resets the QP again instead of hiding the error.
+    bool publishHealthy(std::atomic<uint8_t> &cell) {
+        uint8_t expected = static_cast<uint8_t>(DciState::RECOVERING);
+        return cell.compare_exchange_strong(
+            expected, static_cast<uint8_t>(DciState::HEALTHY),
+            std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+
     struct SlotMeta {
         uint32_t consecutive_failures{0};
         uint64_t next_retry_ns{0};

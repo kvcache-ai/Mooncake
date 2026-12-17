@@ -468,10 +468,23 @@ bool DciRecoveryTable::isQuarantined(int worker_id, size_t dci_idx) const {
 
 bool DciRecoveryTable::requestDrain(int worker_id, size_t dci_idx) {
     if (!validIndices(worker_id, dci_idx) || !states_) return false;
+    auto &cell = states_[index(worker_id, dci_idx)];
     uint8_t expected = static_cast<uint8_t>(DciState::HEALTHY);
-    return states_[index(worker_id, dci_idx)].compare_exchange_strong(
-        expected, static_cast<uint8_t>(DciState::NEEDS_DRAIN),
-        std::memory_order_acq_rel, std::memory_order_acquire);
+    for (;;) {
+        if (cell.compare_exchange_strong(
+                expected, static_cast<uint8_t>(DciState::NEEDS_DRAIN),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+        // A QP_FATAL can arrive while the slot is in RECOVERING (reset_to_rts
+        // ran but HEALTHY is not published yet). Re-arm the drain from
+        // RECOVERING as well so publishHealthy() leaves NEEDS_DRAIN instead of
+        // hiding the error. Any other state already owns recovery.
+        if (expected != static_cast<uint8_t>(DciState::HEALTHY) &&
+            expected != static_cast<uint8_t>(DciState::RECOVERING)) {
+            return false;
+        }
+    }
 }
 
 void DciRecoveryTable::requestDrainAll() {
