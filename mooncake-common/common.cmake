@@ -257,8 +257,10 @@ if(ENABLE_MULTI_PROTOCOL)
 endif()
 option(USE_LRU_MASTER "option for using LRU in master service" OFF)
 option(USE_INTRA_NVLINK "option for using IntraNode nvlink transport" OFF)
-option(USE_MLX5DV
-       "enable mlx5 direct verbs (libmlx5) for QP UDP source port override" OFF)
+option(
+  USE_MLX5DV
+  "enable mlx5 direct verbs (libmlx5) for QP UDP source port override, LAG port balance, and RDMA DC"
+  OFF)
 set(LRU_MAX_CAPACITY 1000)
 
 if(USE_LRU_MASTER)
@@ -301,11 +303,8 @@ if(USE_CUDA)
   add_compile_definitions(USE_CUDA)
   message(STATUS "CUDA support is enabled")
   include_directories(${CUDAToolkit_INCLUDE_DIRS})
-  # Include stubs directory so the linker can find libcuda.so on machines that
-  # have the CUDA toolkit but not a GPU driver (e.g. CI builders).  On
-  # production systems with a driver the real libcuda.so in the system library
-  # path takes precedence at both link and runtime.
-  link_directories(${CUDAToolkit_LIBRARY_DIR} ${CUDAToolkit_LIBRARY_DIR}/stubs)
+  # The Driver API is loaded at runtime; never link CUDA driver stubs.
+  link_directories(${CUDAToolkit_LIBRARY_DIR})
 endif()
 
 if(USE_NCCL_DEVICE OR USE_NCCL_HOST)

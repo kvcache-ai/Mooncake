@@ -1715,6 +1715,8 @@ int RdmaTransport::allocateLocalSegmentID() {
         device_desc.name = entry->deviceName();
         device_desc.lid = entry->lid();
         device_desc.gid = entry->gid();
+        device_desc.dct_num = entry->dctNum();
+        device_desc.dc_key = entry->dcKey();
         desc->devices.push_back(device_desc);
     }
     desc->topology = *(local_topology_.get());
@@ -1724,8 +1726,8 @@ int RdmaTransport::allocateLocalSegmentID() {
 }
 
 int RdmaTransport::refreshLocalDeviceDesc(const std::string &device_name,
-                                          uint32_t lid,
-                                          const std::string &gid) {
+                                          uint32_t lid, const std::string &gid,
+                                          uint32_t dct_num, uint64_t dc_key) {
     std::lock_guard<std::mutex> guard(local_desc_lock_);
     auto original_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
     if (!original_desc) {
@@ -1737,6 +1739,8 @@ int RdmaTransport::refreshLocalDeviceDesc(const std::string &device_name,
         if (device.name != device_name) continue;
         device.lid = lid;
         device.gid = gid;
+        device.dct_num = dct_num;
+        device.dc_key = dc_key;
         metadata_->addLocalSegment(LOCAL_SEGMENT_ID, local_server_name_,
                                    std::move(updated_desc));
         int ret = metadata_->updateLocalSegmentDesc();
@@ -1935,6 +1939,8 @@ Status RdmaTransport::submitTransferTask(
         target_segment_descs;
     auto local_segment_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
     assert(local_segment_desc.get());
+    // One per local device, only for a submission that takes several flushes.
+    std::vector<LastPeerDevice> last_peer_devices;
     const auto &local_hca_list = local_segment_desc->topology.getHcaList();
     auto nic_hint_name = [&local_hca_list](int nic_hint) -> std::string_view {
         if (nic_hint < 0 ||
@@ -1953,7 +1959,9 @@ Status RdmaTransport::submitTransferTask(
         for (size_t dev = 0; dev < slices_by_device.size(); ++dev) {
             auto &bucket = slices_by_device[dev];
             if (bucket.empty()) continue;
-            context_list_[dev]->submitPostSend(bucket);
+            context_list_[dev]->submitPostSend(
+                bucket,
+                last_peer_devices.empty() ? nullptr : &last_peer_devices[dev]);
             bucket.clear();
         }
         pending_slice_count = 0;
@@ -2150,6 +2158,9 @@ Status RdmaTransport::submitTransferTask(
             slice->rdma.dest_addr = request.target_offset + offset;
             slice->rdma.retry_cnt = request.advise_retry_cnt;
             slice->rdma.max_retry_cnt = kMaxRetryCount;
+            slice->rdma.endpoint = nullptr;
+            slice->rdma.dc_target = nullptr;
+            slice->rdma.auto_gid_token = {};
             slice->task = &task;
             slice->target_id = request.target_id;
             slice->status = Slice::PENDING;
@@ -2289,13 +2300,31 @@ Status RdmaTransport::submitTransferTask(
 
             // Flush prepared slices so TE worker post can overlap with slice
             // preparation
-            if (++pending_slice_count >= kSubmitWatermark)
+            if (++pending_slice_count >= kSubmitWatermark) {
+                // Picking a peer HCA again at every flush would advance the
+                // peer's round-robin counter several times per submission.
+                if (local_segment_desc->topology.isRoundRobin())
+                    last_peer_devices.resize(context_list_.size());
                 flush_pending_slices();
+            }
         }
     }
 
     flush_pending_slices();
     return Status::OK();
+}
+
+void RdmaTransport::synchronizePosts() const {
+    // The worker holds its lifecycle lock from the final cancellation check
+    // through ibv_post_send. An earlier post has left by the time we acquire
+    // the lock. A later one observes cancellation via the same lock. Cover
+    // every source RNIC because a retry can move between workers.
+    for (const auto &context : context_list_) {
+        if (!context) continue;
+        for (const auto &gate : context->endpoint_lifecycle_locks_) {
+            std::lock_guard<std::mutex> lock(*gate);
+        }
+    }
 }
 
 Status RdmaTransport::getTransferStatus(BatchID batch_id,
@@ -2426,6 +2455,15 @@ int RdmaTransport::onSetupRdmaConnections(const HandShakeDesc &peer_desc,
         local_desc.reply_msg =
             "Local RDMA context not found for handshake NIC: " + local_nic_name;
         return ERR_INVALID_ARGUMENT;
+    }
+
+    if (context->dcEnabled() && !peer_desc.ctrl_channel) {
+        local_desc.reply_msg =
+            "Local RDMA context " + local_nic_name +
+            " is running in RDMA DC mode and rejects RC connection handshake";
+        LOG(WARNING) << "[Handshake] " << local_desc.reply_msg << " from "
+                     << peer_desc.local_nic_path;
+        return ERR_NOT_IMPLEMENTED;
     }
 
     // Use existing endpoint or create new one.

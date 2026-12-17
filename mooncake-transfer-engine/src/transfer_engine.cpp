@@ -305,6 +305,10 @@ Status TransferEngine::freeBatchID(BatchID batch_id) {
     return impl_->freeBatchID(batch_id);
 }
 
+Status TransferEngine::cancelBatch(BatchID batch_id) {
+    return impl_->cancelBatch(batch_id);
+}
+
 int TransferEngine::getNotifies(
     std::vector<TransferMetadata::NotifyDesc>& notifies) {
     return impl_->getNotifies(notifies);
@@ -1008,6 +1012,13 @@ Status TransferEngine::freeBatchID(BatchID batch_id) {
     } else {
         return impl_->freeBatchID(batch_id);
     }
+}
+
+Status TransferEngine::cancelBatch(BatchID batch_id) {
+    if (use_tent_)
+        return Status::NotImplemented(
+            "TransferEngine::cancelBatch is not supported with TENT");
+    return impl_->cancelBatch(batch_id);
 }
 
 Status TransferEngine::submitTransfer(

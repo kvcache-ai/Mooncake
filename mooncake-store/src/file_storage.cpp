@@ -258,6 +258,14 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     }
 
     storage_backend_ = create_storage_backend_result.value();
+    if (auto buckets =
+            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
+        buckets && client_) {
+        buckets->SetBucketEvictionHandler(
+            [this](const auto& keys, const auto& ends) {
+                return client_->BatchEvictLocalDiskBuckets(keys, ends);
+            });
+    }
     if (auto distributed_backend =
             std::dynamic_pointer_cast<DistributedStorageBackend>(
                 storage_backend_)) {

@@ -3,10 +3,8 @@ use super::codec::{
 };
 use super::cold_tier_codec::pb_cold_backing_route;
 use super::*;
-use crate::observability::OperationTracker;
-
 #[derive(Clone, Debug)]
-pub(crate) struct ColdTierFreeResult {
+pub struct ColdTierFreeResult {
     pub attempted_victims: usize,
     pub freed_backings: usize,
     pub collected_backings: usize,
@@ -15,7 +13,7 @@ pub(crate) struct ColdTierFreeResult {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ColdTierProbeResult {
+pub struct ColdTierProbeResult {
     pub device_id: String,
     pub capacity_bytes: Option<u64>,
     pub used_bytes: u64,
@@ -26,7 +24,7 @@ pub(crate) struct ColdTierProbeResult {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ColdReadResult {
+pub struct ColdReadResult {
     pub segment_name: String,
     pub segment_offset: u64,
     pub length: u64,
@@ -41,19 +39,19 @@ pub(crate) struct ColdReadResult {
     pub total_promote_us: u64,
 }
 
-pub(crate) struct ColdReadResponse {
+pub struct ColdReadResponse {
     pub result: Result<ColdReadResult>,
     pub deferred_promote: Option<Box<dyn FnOnce() + Send>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ColdReclaimResult {
+pub struct ColdReclaimResult {
     pub removed_cold_payload: bool,
     pub removed_pending_source: bool,
     pub skipped_still_referenced: bool,
 }
 
-pub(crate) struct ColdReadTarget {
+pub struct ColdReadTarget {
     pub tenant: String,
     pub key: String,
     pub domain: String,
@@ -61,13 +59,13 @@ pub(crate) struct ColdReadTarget {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ManagedNofRouteAction {
+pub enum ManagedNofRouteAction {
     Prepare,
     Publish,
     Release,
 }
 
-pub(crate) trait ColdTierControlService: Send + Sync {
+pub trait ColdTierControlService: Send + Sync {
     fn trigger_offload(&self, max_tasks: usize) -> Result<usize>;
 
     fn manual_gc(&self, device_id: &str, max_backings: usize) -> Result<usize>;
@@ -139,7 +137,7 @@ pub(crate) trait ColdTierControlService: Send + Sync {
     }
 }
 
-pub(crate) struct UnsupportedColdTierControlService;
+pub struct UnsupportedColdTierControlService;
 
 impl ColdTierControlService for UnsupportedColdTierControlService {
     fn trigger_offload(&self, _max_tasks: usize) -> Result<usize> {
@@ -230,11 +228,7 @@ impl ColdTierControlService for UnsupportedColdTierControlService {
 
 impl ControlPlaneClient {
     #[allow(dead_code)]
-    pub(crate) fn trigger_cold_tier_offload(
-        &self,
-        lease: &ClientLease,
-        max_tasks: u64,
-    ) -> Result<u64> {
+    pub fn trigger_cold_tier_offload(&self, lease: &ClientLease, max_tasks: u64) -> Result<u64> {
         let tracker = OperationTracker::new("control_cold_tier_offload_trigger");
         let result = (|| {
             let channel = self.channel_for(lease)?;
@@ -255,7 +249,7 @@ impl ControlPlaneClient {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn manual_cold_tier_gc(
+    pub fn manual_cold_tier_gc(
         &self,
         lease: &ClientLease,
         device_id: &str,
@@ -283,7 +277,7 @@ impl ControlPlaneClient {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn manual_cold_tier_free(
+    pub fn manual_cold_tier_free(
         &self,
         lease: &ClientLease,
         device_id: &str,
@@ -316,7 +310,7 @@ impl ControlPlaneClient {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn probe_cold_tier_device(
+    pub fn probe_cold_tier_device(
         &self,
         lease: &ClientLease,
         device_id: &str,
@@ -341,7 +335,7 @@ impl ControlPlaneClient {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn read_from_cold(
+    fn read_from_cold(
         &self,
         lease: &ClientLease,
         request: pb::ReadFromColdRequest,
@@ -366,7 +360,7 @@ impl ControlPlaneClient {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn batch_read_from_cold(
+    pub fn batch_read_from_cold(
         &self,
         lease: &ClientLease,
         request: pb::BatchReadFromColdRequest,
@@ -385,7 +379,7 @@ impl ControlPlaneClient {
         result
     }
 
-    pub(crate) fn batch_reclaim_cold_backings(
+    pub fn batch_reclaim_cold_backings(
         &self,
         lease: &ClientLease,
         namespace: &str,
@@ -429,7 +423,7 @@ impl ControlPlaneClient {
         result
     }
 
-    pub(crate) fn transfer_nof_owner_snapshot(
+    pub fn transfer_nof_owner_snapshot(
         &self,
         lease: &ClientLease,
         target_id: &str,
@@ -469,7 +463,7 @@ impl ControlPlaneClient {
         result
     }
 
-    pub(crate) fn manage_nof_backing(
+    pub fn manage_nof_backing(
         &self,
         lease: &ClientLease,
         target_id: &str,
@@ -512,7 +506,7 @@ impl ControlPlaneClient {
         result
     }
 
-    pub(crate) fn ack_cold_read_complete(
+    pub fn ack_cold_read_complete(
         &self,
         lease: &ClientLease,
         segment_names: Vec<String>,
@@ -540,7 +534,7 @@ impl ControlPlaneClient {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn pin_for_read(
+    pub fn pin_for_read(
         &self,
         lease: &ClientLease,
         segment_names: Vec<String>,

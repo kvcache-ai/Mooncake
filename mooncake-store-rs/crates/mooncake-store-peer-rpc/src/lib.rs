@@ -1,3 +1,5 @@
+#![allow(clippy::double_must_use, clippy::result_large_err)]
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -19,7 +21,15 @@ use tonic::transport::{Channel, Endpoint, Server};
 use tonic::{Request, Response, Status};
 use tracing::{debug, trace, warn};
 
-use crate::observability::OperationTracker;
+mod metrics;
+
+use metrics::OperationTracker;
+pub use metrics::{
+    init_peer_rpc_metrics_sink, BatchOperationStarter, MetricEvent, OperationCompletion,
+    PeerRpcMetricsSink,
+};
+
+use mooncake_store_route::RouteAuthorityService;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -30,11 +40,7 @@ const CONTROL_PLANE_THREADS_ENV: &str = "MC_STORE_RS_CONTROL_PLANE_THREADS";
 const DEFAULT_CONTROL_PLANE_SERVER_THREADS: usize = 4;
 const CONTROL_PLANE_SERVER_THREADS_ENV: &str = "MC_STORE_RS_CONTROL_PLANE_SERVER_THREADS";
 
-pub(crate) trait AuthorityService: mooncake_store_route::RouteAuthorityService {}
-
-impl<T> AuthorityService for T where T: mooncake_store_route::RouteAuthorityService {}
-
-pub(crate) trait AllocatorService: Send + Sync {
+pub trait AllocatorService: Send + Sync {
     fn reserve_any(&self, owner: &ClientRuntimeId, length_bytes: u64)
         -> Result<SegmentReservation>;
 
@@ -125,19 +131,19 @@ pub(crate) trait AllocatorService: Send + Sync {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct RouteTrafficReport {
+pub struct RouteTrafficReport {
     pub accepted: usize,
     pub bytes: u64,
 }
 
 impl RouteTrafficReport {
-    pub(crate) fn new(accepted: usize, bytes: u64) -> Self {
+    pub fn new(accepted: usize, bytes: u64) -> Self {
         Self { accepted, bytes }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct DeletePendingEntry {
+pub struct DeletePendingEntry {
     pub route_key: ObjectKey,
     pub identity: Option<AllocationRouteIdentity>,
     pub cold_backing: Option<ColdDeleteTarget>,
@@ -152,7 +158,7 @@ pub(crate) struct DeletePendingEntry {
 /// retention BTreeSet and as a ReclaimQueue identity. The route authority is
 /// the source of truth for eligibility; this identifies what to delete.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct ColdDeleteTarget {
+pub struct ColdDeleteTarget {
     pub owner: ClientRuntimeId,
     pub cold_tier_id: String,
     pub object_locator: String,
@@ -160,7 +166,7 @@ pub(crate) struct ColdDeleteTarget {
     pub checksum: Option<u64>,
 }
 
-pub(crate) trait EvictionService: Send + Sync {
+pub trait EvictionService: Send + Sync {
     fn batch_report_route_hits(&self, keys: &[ObjectKey]) -> Result<RouteTrafficReport>;
 
     fn batch_track_routes(&self, routes: &[ObjectRoute]) -> Result<RouteTrafficReport>;
@@ -169,13 +175,13 @@ pub(crate) trait EvictionService: Send + Sync {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct MigrationExecutionStatus {
+pub struct MigrationExecutionStatus {
     pub state: pb::MigrationExecutionState,
     pub attempts: u32,
     pub last_error: String,
 }
 
-pub(crate) trait MigrationService: Send + Sync {
+pub trait MigrationService: Send + Sync {
     fn submit_task(&self, request: &pb::SubmitMigrationTaskRequest) -> Result<String>;
 
     fn get_execution_status(&self, execution_id: &str) -> Result<MigrationExecutionStatus>;
@@ -198,20 +204,20 @@ impl MigrationService for UnsupportedMigrationService {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ReserveSpecificOp {
+pub struct ReserveSpecificOp {
     pub segment_name: SegmentName,
     pub length_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ReleaseOp {
+pub struct ReleaseOp {
     pub segment_name: SegmentName,
     pub offset_bytes: u64,
     pub length_bytes: u64,
     pub allocation_id: u64,
 }
 
-pub(crate) struct ControlPlaneClient {
+pub struct ControlPlaneClient {
     runtime: Option<Runtime>,
     channels: Mutex<BTreeMap<String, Channel>>,
     streams: Mutex<BTreeMap<String, Arc<ControlStreamSession>>>,
@@ -298,7 +304,7 @@ impl MigrationControlClient {
 }
 
 #[derive(Debug)]
-pub(crate) enum ControlPlaneReachability {
+pub enum ControlPlaneReachability {
     Reachable,
     Unreachable,
     Unknown(StoreError),
@@ -311,7 +317,7 @@ struct ControlStreamSession {
     closed: AtomicBool,
 }
 
-pub(crate) fn control_address_label() -> &'static str {
+pub fn control_address_label() -> &'static str {
     CONTROL_ADDR_LABEL
 }
 
@@ -322,12 +328,12 @@ mod cold_tier_codec;
 mod cold_tier_server;
 mod server;
 
-pub(crate) use cold_tier::{
+pub use cold_tier::{
     ColdReadResponse, ColdReadResult, ColdReadTarget, ColdReclaimResult, ColdTierControlService,
     ColdTierFreeResult, ColdTierProbeResult, ManagedNofRouteAction,
     UnsupportedColdTierControlService,
 };
-pub(crate) use server::ControlPlaneHandle;
+pub use server::ControlPlaneHandle;
 
 #[cfg(test)]
 use self::client::fail_stream_session;
