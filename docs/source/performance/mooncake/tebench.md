@@ -488,6 +488,27 @@ the local buffer without modifying the remote data. Do not combine these modes
 with `--check_consistency`; `--check_consistency` remains the existing
 WRITE→READ self-check mode.
 
+#### Discrete address layouts
+
+By default each batch covers adjacent blocks on both sides, so coalescing
+engines (such as TENT) merge the batch into one run. Use `--addr_layout` to
+split a batch into contiguous runs separated by one empty gap block:
+
+* `""` or `contiguous` (default): single contiguous run
+* `uniform:<N>`: `N` equal runs (`1 <= N <= batch_size`)
+* `skewed:<N>`: one large run plus `N - 1` single-block runs
+* `random:<N>[:<seed>]`: `N` deterministic random runs (default seed `0`)
+* `<r1>,<r2>,...`: explicit positive run lengths summing to `batch_size`
+
+Buffer spans and `--target_window_size` minimum checks include gap blocks,
+while throughput and latency metrics count only payload bytes.
+
+```bash
+./tebench --target_seg_name=<SEG> --backend=tent --op_type=read \
+  --start_block_size=4096 --max_block_size=4096 \
+  --start_batch_size=64 --max_batch_size=64 --addr_layout=skewed:8
+```
+
 #### Multi-node orchestration
 
 `benchmark/scripts/run_tebench_multinode.sh` launches targets and initiators
