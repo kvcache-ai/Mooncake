@@ -4371,7 +4371,11 @@ BucketStorageBackend::ReserveAndEvict(
             auto& dst = decisions[i] ? approved : retained;
             if (!decisions[i]) {
                 const auto error = decisions[i].error();
-                if (error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
+                if (error == ErrorCode::KEYS_EXCEED_BUCKET_LIMIT) {
+                    // Draining the journal cannot make this group fit. Skip
+                    // it for this pass without changing its LRU timestamp.
+                    excluded.insert(pending.buckets[i].first);
+                } else if (error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
                     // Earlier buckets may have consumed the journal slots.
                     // Retry that suffix without changing its LRU timestamps.
                     if (approved.keys.empty()) {
