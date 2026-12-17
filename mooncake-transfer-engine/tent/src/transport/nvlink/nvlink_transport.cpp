@@ -713,6 +713,49 @@ Status NVLinkTransport::getTransferStatus(SubBatchRef batch, int task_id,
     return Status::OK();
 }
 
+namespace {
+
+Status validateNVLinkSubBatchForWait(Transport::SubBatchRef batch,
+                                     const NVLinkSubBatch** out_batch) {
+    auto* nvlink_batch = dynamic_cast<const NVLinkSubBatch*>(batch);
+    if (!nvlink_batch) {
+        return Status::InvalidArgument("Invalid NVLink sub-batch" LOC_MARK);
+    }
+    if (nvlink_batch->task_list.empty()) {
+        return Status::InvalidArgument(
+            "Cannot wait on empty NVLink sub-batch" LOC_MARK);
+    }
+    for (const auto& task : nvlink_batch->task_list) {
+        if (task.status_word == TransferStatusEnum::COMPLETED) continue;
+        if (task.status_word != TransferStatusEnum::PENDING) {
+            return Status::InternalError(
+                "NVLink task is not in a waitable state" LOC_MARK);
+        }
+        if (!task.completion_event) {
+            return Status::InternalError(
+                "NVLink pending task has no completion event" LOC_MARK);
+        }
+    }
+    if (out_batch) *out_batch = nvlink_batch;
+    return Status::OK();
+}
+
+}  // namespace
+
+Status NVLinkTransport::validateSubBatchStreamWait(SubBatchRef batch,
+                                                   void* stream) const {
+    CHECK_STATUS(validateNVLinkSubBatchForWait(batch, nullptr));
+    return validateCudaStreamForWait(static_cast<cudaStream_t>(stream));
+}
+
+Status NVLinkTransport::waitSubBatchOnStream(SubBatchRef batch, void* stream) {
+    const NVLinkSubBatch* nvlink_batch = nullptr;
+    CHECK_STATUS(validateNVLinkSubBatchForWait(batch, &nvlink_batch));
+    return enqueueStreamWaitOnEvents(static_cast<cudaStream_t>(stream),
+                                     nvlink_batch->completion_events.data(),
+                                     nvlink_batch->completion_events.size());
+}
+
 Status NVLinkTransport::addMemoryBuffer(BufferDesc& desc,
                                         const MemoryOptions& options) {
     {
