@@ -195,6 +195,50 @@ impl ExtentStoreStorageBackend {
             .contains(&cold_backing.object_locator, cold_backing.length)
     }
 
+    /// Appends a manifest record for each materialized route whose payload is
+    /// still on this device and whose locator is absent from the manifest.
+    ///
+    /// A tombstone counts as present. Appending a live record after it would
+    /// make the next clean scan promote an object the user already deleted.
+    /// A route whose payload is gone is left unchanged.
+    pub(super) fn rebuild_missing_manifests(
+        &self,
+        device_id: &str,
+        routes: &[ObjectRoute],
+    ) -> Result<u64> {
+        let recorded = self.manifest_log.recorded_locators()?;
+        let mut missing = Vec::new();
+        for route in routes {
+            let Some(backing) = route.cold_backing.as_ref() else {
+                continue;
+            };
+            if backing.cold_tier_id != device_id
+                || backing.state != mooncake_store_core::ColdBackingState::Materialized
+                || recorded.contains(&backing.object_locator)
+            {
+                continue;
+            }
+            match self.contains_materialized(backing) {
+                Ok(true) => missing.push(manifest_from_live_route(route, backing)),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        route_key = %route.key.0,
+                        object_locator = %backing.object_locator,
+                        %error,
+                        "extent store startup recovery: skipped a route while rebuilding its manifest"
+                    );
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let rebuilt = u64::try_from(missing.len()).unwrap_or(u64::MAX);
+        self.write_manifests(&missing)?;
+        Ok(rebuilt)
+    }
+
     fn get_extent_object_pinned_with_owned_fallback(
         &self,
         cold_backing: &mooncake_store_core::ColdBackingRoute,
