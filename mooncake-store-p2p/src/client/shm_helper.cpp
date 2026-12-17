@@ -116,12 +116,13 @@ void* ShmHelper::allocate(size_t size) {
     unsigned int flags = MFD_CLOEXEC;
     if (use_hugepage_) {
         const auto page = get_hugepage_size_from_env(&flags, true);
-        if (page && size > SIZE_MAX - (page - 1)) {
+        const auto aligned = try_align_to_page(size, page);
+        if (!aligned) {
             LOG(ERROR) << "SHM alignment overflow, size=" << size
                        << ", page=" << page;
             throw std::overflow_error("SHM alignment overflow");
         }
-        size = align_up(size, page);
+        size = *aligned;
         LOG(INFO) << "Using huge pages for shared memory, size: " << size;
     }
     if (size == 0 || !std::in_range<off_t>(size)) {

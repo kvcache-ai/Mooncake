@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <limits>
+#include <optional>
 #include <string>
 
 #ifdef __linux__
@@ -42,6 +44,17 @@ inline size_t align_up(size_t size, size_t alignment) {
         return size;
     }
     return ((size + alignment - 1) / alignment) * alignment;
+}
+
+// A zero page size means that no page alignment was requested.
+[[nodiscard]] inline std::optional<size_t> try_align_to_page(
+    size_t size, size_t page_size) {
+    if (page_size == 0) return size;
+    const size_t padding = page_size - 1;
+    if (size > std::numeric_limits<size_t>::max() - padding) {
+        return std::nullopt;
+    }
+    return ((size + padding) / page_size) * page_size;
 }
 
 [[nodiscard]] size_t get_hugepage_size_from_env(

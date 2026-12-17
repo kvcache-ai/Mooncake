@@ -118,7 +118,13 @@ tl::expected<std::string, ErrorCode> DramCacheTier::AllocateMemory() {
     const bool use_hugepage = HugepageConfig::IsEnabledFromEnvironment();
     if (use_hugepage) {
         const size_t hugepage_size = get_hugepage_size_from_env();
-        const size_t mapped_size = align_up(capacity_, hugepage_size);
+        const auto aligned = try_align_to_page(capacity_, hugepage_size);
+        if (!aligned) {
+            LOG(ERROR) << "DRAM tier alignment overflow, capacity=" << capacity_
+                       << ", page=" << hugepage_size << ", tier=" << tier_id_;
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        const size_t mapped_size = *aligned;
 
         struct bitmask* saved_nodemask = nullptr;
         if (numa_node_.has_value()) {
