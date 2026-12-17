@@ -11,7 +11,7 @@ on:
         # variant in scripts/build_wheel.sh) can be built.
         # Tags predating XPU support are rejected by the guard below, since
         # they would produce a mislabeled default-named wheel.
-        description: 'Release tag to (re)build the XPU wheel for (must contain XPU_BUILD support)'
+        description: 'Stable release tag (vX.Y.Z or vX.Y.Z.postN) with XPU_BUILD support'
         required: true
         type: string
 
@@ -27,7 +27,7 @@ jobs:
     container: intel/pytorch:xpu-2.15.0-ubuntu24.04-20261105@sha256:e1e946cf920cce9d85917e3bfce649558414cab4752b5831cdba84e092122108
 
     permissions:
-      contents: write
+      contents: read
 
     strategy:
       max-parallel: 2
@@ -54,6 +54,7 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
           fetch-depth: 0
           submodules: recursive
+          persist-credentials: false
 
       # workflow_dispatch may build a tag older than the verification helper.
       # Keep release policy tied to the trusted workflow revision instead of
@@ -73,22 +74,28 @@ jobs:
         shell: bash
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
 
-      - name: Validate backfill target
-        if: github.event_name == 'workflow_dispatch'
+      - name: Validate release tag and wheel version
         shell: bash
         env:
-          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ "${RELEASE_TAG}" != v* || "${RELEASE_TAG}" == *-* ]]; then
-            echo "::error::Backfill tag must be a stable release tag starting with v"
+          if [[ ! "${RELEASE_TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?)$ ]]; then
+            echo "::error::Expected a stable release tag (vX.Y.Z or vX.Y.Z.postN), got '${RELEASE_TAG}'"
             exit 1
           fi
-          git check-ref-format "refs/tags/${RELEASE_TAG}"
-          TAG_SHA="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
-          BUILD_SHA="$(git rev-parse HEAD)"
-          if [[ "${BUILD_SHA}" != "${TAG_SHA}" ]]; then
-            echo "::error::Build source ${BUILD_SHA} does not match ${RELEASE_TAG} at ${TAG_SHA}"
+          VERSION="${BASH_REMATCH[1]}"
+          if [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]]; then
+            TAG_SHA="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+            BUILD_SHA="$(git rev-parse HEAD)"
+            if [[ "${BUILD_SHA}" != "${TAG_SHA}" ]]; then
+              echo "::error::Build source ${BUILD_SHA} does not match ${RELEASE_TAG} at ${TAG_SHA}"
+              exit 1
+            fi
+          fi
+          WHEEL_VERSION="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' mooncake-wheel/pyproject.toml)"
+          if [[ "${WHEEL_VERSION}" != "${VERSION}" ]]; then
+            echo "::error::Release tag ${RELEASE_TAG} does not match pyproject.toml version '${WHEEL_VERSION}'"
             exit 1
           fi
 
@@ -234,6 +241,7 @@ jobs:
         with:
           name: mooncake-wheel-xpu-x86_64-py${{ steps.generate_tag_release.outputs.python_version_tag }}
           path: mooncake-wheel/dist-xpu-py${{ steps.generate_tag_release.outputs.python_version_tag }}/*.whl
+          if-no-files-found: error
 
   # Currently only attach XPU wheels to GitHub Release assets (PyPI publishing
   # can be added later once a Trusted Publisher is configured for
@@ -264,3 +272,4 @@ jobs:
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           files: mooncake-wheel/dist-release/*.whl
+          fail_on_unmatched_files: true
