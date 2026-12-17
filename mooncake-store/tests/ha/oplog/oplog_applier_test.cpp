@@ -1632,6 +1632,16 @@ TEST_F(OpLogApplierTest, AppliesWeightLineageWithCasOrdering) {
     next.latest_claim->created_at_ms = lineage.latest_claim->created_at_ms;
     ++next.latest_claim->import.expected_logical_bytes;
     check_transition(lineage, next, false);
+
+    auto importing = lineage;
+    importing.latest_claim->mode = WeightUpsertMode::DELETE_FIRST;
+    importing.latest_claim->phase = WeightUpsertPhase::TARGET_IMPORTING;
+    auto interrupted = importing;
+    ++interrupted.lineage_metadata_generation;
+    interrupted.latest_claim->error = "target import interrupted";
+    check_transition(importing, interrupted, true);
+    interrupted.latest_claim->phase = WeightUpsertPhase::ABORTED;
+    check_transition(importing, interrupted, false);
 }
 
 }  // namespace mooncake::test

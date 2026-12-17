@@ -608,9 +608,10 @@ inline bool IsValidUpsertPhaseTransition(WeightUpsertPhase from,
     if (from == to) {
         return true;
     }
-    if (to == WeightUpsertPhase::ABORTED &&
-        !IsTerminalWeightUpsertPhase(from)) {
-        return true;
+    if (to == WeightUpsertPhase::ABORTED) {
+        return mode == WeightUpsertMode::PUT_FIRST
+                   ? from == WeightUpsertPhase::PREPARING_TARGET
+                   : from == WeightUpsertPhase::DELETING_BASE;
     }
     if (mode == WeightUpsertMode::PUT_FIRST) {
         return (from == WeightUpsertPhase::PREPARING_TARGET &&
