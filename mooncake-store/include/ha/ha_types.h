@@ -197,8 +197,7 @@ enum class StandbyPhase : uint8_t {
     kFollowing = 2,
     kRebootstrapping = 3,
     kPromoting = 4,
-    kPromoted = 5,
-    kFailed = 6,
+    kFailed = 5,
 };
 
 inline const char* StandbyPhaseToString(StandbyPhase phase) {
@@ -213,8 +212,6 @@ inline const char* StandbyPhaseToString(StandbyPhase phase) {
             return "REBOOTSTRAPPING";
         case StandbyPhase::kPromoting:
             return "PROMOTING";
-        case StandbyPhase::kPromoted:
-            return "PROMOTED";
         case StandbyPhase::kFailed:
             return "FAILED";
     }
@@ -243,7 +240,6 @@ inline MasterRuntimeState MapStandbyPhaseToRuntimeState(
             }
             return MasterRuntimeState::kStandby;
         case StandbyPhase::kPromoting:
-        case StandbyPhase::kPromoted:
             return MasterRuntimeState::kLeaderWarmup;
     }
     return MasterRuntimeState::kStandby;

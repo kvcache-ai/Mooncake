@@ -134,6 +134,58 @@ TEST(StandbyMetadataStoreTest,
     EXPECT_TRUE(store.GetAllSegments().empty());
 }
 
+TEST(StandbyMetadataStoreTest, ReplaceSegmentsIsAtomicUnderConcurrentReads) {
+    StandbyMetadataStore store;
+    const std::vector<StandbySegmentInfo> set_a{
+        {.segment_name = "a1",
+         .transport_endpoint = "10.0.0.1:1001",
+         .capacity = 1024,
+         .is_memory_segment = true},
+        {.segment_name = "a2",
+         .transport_endpoint = "10.0.0.2:1002",
+         .capacity = 1024,
+         .is_memory_segment = true},
+    };
+    const std::vector<StandbySegmentInfo> set_b{
+        {.segment_name = "b1",
+         .transport_endpoint = "10.0.0.3:1003",
+         .capacity = 2048,
+         .is_memory_segment = true},
+        {.segment_name = "b2",
+         .transport_endpoint = "10.0.0.4:1004",
+         .capacity = 2048,
+         .is_memory_segment = true},
+    };
+    store.ReplaceSegments(set_a);
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> saw_torn{false};
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            const auto segments = store.GetAllSegments();
+            if (segments.size() != 2) {
+                saw_torn.store(true, std::memory_order_release);
+                break;
+            }
+            const bool all_a = (segments[0].segment_name[0] == 'a' &&
+                                segments[1].segment_name[0] == 'a');
+            const bool all_b = (segments[0].segment_name[0] == 'b' &&
+                                segments[1].segment_name[0] == 'b');
+            if (!all_a && !all_b) {
+                saw_torn.store(true, std::memory_order_release);
+                break;
+            }
+        }
+    });
+
+    for (int i = 0; i < 200; ++i) {
+        store.ReplaceSegments((i % 2 == 0) ? set_b : set_a);
+    }
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    EXPECT_FALSE(saw_torn.load(std::memory_order_acquire));
+}
+
 TEST(StandbyMetadataStoreTest, RestoreInsertRejectsDuplicateWithoutOverwrite) {
     StandbyMetadataStore store;
     ASSERT_TRUE(store.RestoreMetadata("tenant", "key", MakeMetadata(1)));
@@ -503,28 +555,6 @@ TEST(ObjectReplicaStateTest,
     EXPECT_FALSE(handoff.HasObjectReplicaState());
     ASSERT_TRUE(handoff.metadata_store->RestoreObjectReplicas({Target(), {}}));
     EXPECT_TRUE(handoff.HasObjectReplicaState());
-}
-
-struct PreviousStandbySnapshot {
-    uint64_t oplog_sequence_id{0};
-    std::vector<StandbySegmentInfo> segments;
-    std::vector<StandbyObjectEntry> objects;
-    struct_pack::compatible<WeightMetadataSnapshot, 1> weight_metadata;
-    YLT_REFL(PreviousStandbySnapshot, oplog_sequence_id, segments, objects,
-             weight_metadata);
-};
-
-TEST(ObjectReplicaStateTest, ExistingSnapshotWireShapeRemainsReadable) {
-    PreviousStandbySnapshot old;
-    old.oplog_sequence_id = 100;
-    StandbySnapshot current;
-    ASSERT_EQ(struct_pack::deserialize_to(current, struct_pack::serialize(old)),
-              struct_pack::errc::ok);
-    EXPECT_FALSE(current.object_storage);
-    current.object_storage = ObjectReplicaSnapshot{Target(), {Upload()}};
-    ASSERT_EQ(struct_pack::deserialize_to(old, struct_pack::serialize(current)),
-              struct_pack::errc::ok);
-    EXPECT_EQ(old.oplog_sequence_id, 100);
 }
 
 }  // namespace

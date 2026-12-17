@@ -163,17 +163,14 @@ AttemptResult ReplaySuffix(
         [](auto& metrics) { metrics.suffix_batches = 0; });
     // Partial progress and full pages do not resolve a pending suffix wait.
     // Preserve its age so strong revalidation can finish across pages.
-    std::optional<std::chrono::steady_clock::time_point> suffix_wait_since;
+    OpLogBatchSuffixWaitTracker suffix_wait;
     for (;;) {
         if (cancelled && cancelled()) {
             return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
         }
         const auto poll_started = std::chrono::steady_clock::now();
         const auto read_mode =
-            suffix_wait_since &&
-                    poll_started - *suffix_wait_since >= no_progress_timeout
-                ? OpLogBatchStandbyReadMode::LINEARIZABLE
-                : OpLogBatchStandbyReadMode::SERIALIZABLE;
+            suffix_wait.SelectReadMode(poll_started, no_progress_timeout);
         auto poll = reader.PollOnce(max_batches_per_poll, read_mode);
         if (cancelled && cancelled()) {
             return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
@@ -186,6 +183,8 @@ AttemptResult ReplaySuffix(
             metrics.compaction_floor =
                 std::max(metrics.compaction_floor, poll.compaction_floor);
         });
+        const auto poll_finished = std::chrono::steady_clock::now();
+        suffix_wait.Observe(poll, poll_finished);
         if (poll.error != ErrorCode::OK) {
             return IsRetryableBackendError(poll.error)
                        ? Infrastructure(poll.error)
@@ -210,13 +209,10 @@ AttemptResult ReplaySuffix(
         }
         if (poll.disposition ==
             OpLogBatchStandbyPollDisposition::WAITING_FOR_SUFFIX) {
-            if (!suffix_wait_since) {
-                suffix_wait_since = std::chrono::steady_clock::now();
-            }
             auto delay = poll_interval;
             if (no_progress_timeout > std::chrono::milliseconds::zero()) {
                 const auto elapsed =
-                    std::chrono::steady_clock::now() - *suffix_wait_since;
+                    poll_finished - *suffix_wait.WaitingSince();
                 const auto remaining =
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         no_progress_timeout - elapsed);
@@ -229,9 +225,6 @@ AttemptResult ReplaySuffix(
                 return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
             }
             continue;
-        }
-        if (poll.error == ErrorCode::OK && !poll.has_more_pages) {
-            suffix_wait_since.reset();
         }
         if (poll.applied_entries == 0) {
             return Invalid(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);

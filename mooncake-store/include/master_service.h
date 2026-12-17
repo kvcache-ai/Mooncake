@@ -1008,16 +1008,11 @@ class MasterService {
         uint64_t initial_oplog_sequence_id,
         const std::vector<StandbySegmentInfo>& segments,
         const WeightMetadataSnapshot& weight_metadata = {});
-    // Copies objects out of the handoff. The caller keeps ownership so a
-    // failed restore or a later lease loss can still PreservePromotionBaseline.
-    tl::expected<void, ErrorCode> RestoreFromBatchOpLogPromotion(
-        const BatchOpLogPromotionHandoff& handoff,
-        size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
-    tl::expected<void, ErrorCode> RestoreFromBatchOpLogPromotion(
-        const StandbyMetadataStore& metadata_store,
-        DurablePrefix applied_cursor,
-        const std::vector<StandbySegmentInfo>& segments,
-        ReplicaID max_replica_id,
+    // Copies objects out of the promotion context's StandbyMetadataStore. The
+    // caller keeps ownership so a failed restore or a later lease loss can
+    // still PreservePromotionBaseline.
+    tl::expected<void, ErrorCode> RestoreFromPromotionContext(
+        const ha::PromotionContext& context,
         size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
 
     /**

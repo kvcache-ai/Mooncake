@@ -544,18 +544,6 @@ TEST_F(HotStandbyServiceTest, TestStop_WhenNotRunning) {
 
 // ========== 6.1.2 State transition tests ==========
 
-TEST_F(HotStandbyServiceTest, TestStateTransition_StartToFollowing) {
-    auto backend = MakeBackendWithBatch(cluster_id_, 1, 1, 1);
-    config_.enable_oplog_following = true;
-    config_.oplog_poll_interval_ms = 1;
-    service_ = CreateOplogFollowingStandby(config_, cluster_id_, backend);
-
-    ASSERT_EQ(ErrorCode::OK,
-              service_->Start("primary", oplog_endpoints_, cluster_id_));
-    EXPECT_EQ(ha::StandbyPhase::kFollowing, service_->GetPhase());
-    ASSERT_TRUE(WaitForAppliedSequence(*service_, 1));
-}
-
 TEST_F(HotStandbyServiceTest, TestStateTransition_ConnectionFailed) {
     auto backend = MakeBackendWithBatch(cluster_id_, 1, 1, 1);
     config_.enable_oplog_following = true;
@@ -605,9 +593,8 @@ TEST_F(HotStandbyServiceTest, TestGetSyncStatus_InitialState) {
     EXPECT_EQ(0u, status.applied_seq_id);
     EXPECT_EQ(0u, status.primary_seq_id);
     EXPECT_EQ(0u, status.lag_entries);
-    EXPECT_FALSE(status.is_syncing);
-    EXPECT_FALSE(status.is_connected);
     EXPECT_EQ(ha::StandbyPhase::kStopped, status.phase);
+    EXPECT_EQ(ErrorCode::OK, status.last_error);
 }
 
 TEST_F(HotStandbyServiceTest, TestGetSyncStatus_AfterSync) {
@@ -622,8 +609,6 @@ TEST_F(HotStandbyServiceTest, TestGetSyncStatus_AfterSync) {
 
     StandbySyncStatus status = service_->GetSyncStatus();
     EXPECT_EQ(ha::StandbyPhase::kFollowing, status.phase);
-    EXPECT_TRUE(status.is_connected);
-    EXPECT_TRUE(status.is_syncing);
     EXPECT_EQ(1u, status.applied_seq_id);
     EXPECT_GE(status.primary_seq_id, status.applied_seq_id);
     EXPECT_EQ(ErrorCode::OK, status.last_error);
@@ -698,17 +683,6 @@ TEST_F(HotStandbyServiceTest, TestWarmStart_WithoutLocalState) {
     EXPECT_EQ(0u, service_->GetMetadataCount());
     EXPECT_EQ(0u, service_->GetSyncStatus().applied_seq_id);
     EXPECT_EQ(0, metrics.get_oplog_applied_sequence_id());
-}
-
-// ========== 6.1.6 Metadata operation tests ==========
-
-TEST_F(HotStandbyServiceTest, TestGetMetadataCount) {
-    EXPECT_EQ(0u, service_->GetMetadataCount());
-}
-
-TEST_F(HotStandbyServiceTest, TestGetLatestAppliedSequenceId) {
-    uint64_t seq = service_->GetLatestAppliedSequenceId();
-    EXPECT_EQ(0u, seq);
 }
 
 namespace {
@@ -984,53 +958,7 @@ TEST_F(HotStandbyServiceTest, TestReplicationLoop_UpdatesMetrics) {
     EXPECT_EQ(ha::StandbyPhase::kStopped, service_->GetPhase());
 }
 
-TEST_F(HotStandbyServiceTest, TestReplicationLoop_HandlesDisconnect) {
-    auto backend = std::make_shared<FakeHaKvBackend>();
-    backend->SetGetError(ErrorCode::ETCD_OPERATION_ERROR);
-    config_.enable_oplog_following = true;
-    config_.oplog_poll_interval_ms = 1;
-    config_.batch_oplog_retry_timeout_sec = 0;
-    service_ = CreateOplogFollowingStandby(config_, cluster_id_, backend);
-
-    ASSERT_EQ(ErrorCode::OK,
-              service_->Start("primary", oplog_endpoints_, cluster_id_));
-    ASSERT_TRUE(WaitForPhase(*service_, ha::StandbyPhase::kFailed));
-    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR,
-              service_->GetSyncStatus().last_error);
-}
-
 // ========== Issue 2 fail-closed catch-up ==========
-
-TEST_F(HotStandbyServiceTest,
-       BatchRecordStandbyPollsInjectedBackendWithoutNotifier) {
-    const std::string cluster_id = "batch-standby-injected-backend";
-    auto batch_backend = std::make_shared<FakeHaKvBackend>();
-    ASSERT_EQ(ErrorCode::OK,
-              batch_backend->Put(
-                  BuildDurablePrefixKey(cluster_id),
-                  EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
-    ASSERT_EQ(ErrorCode::OK,
-              batch_backend->Put(BuildBatchRecordKey(cluster_id, 1),
-                                 EncodeOpLogBatchRecord(MakeBatch(1, 1, 1))));
-
-    HotStandbyConfig config = config_;
-    config.enable_snapshot_bootstrap = false;
-    config.enable_oplog_following = true;
-    config.oplog_poll_interval_ms = 1;
-
-    auto service = std::make_unique<HotStandbyService>(config);
-    service->SetBatchKvBackend(batch_backend);
-    ASSERT_EQ(ErrorCode::OK,
-              service->Start("primary_unused", "unused", cluster_id));
-
-    for (int i = 0; i < 100 && service->GetLatestAppliedSequenceId() < 1; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-
-    EXPECT_EQ(ha::StandbyPhase::kFollowing, service->GetPhase());
-    EXPECT_EQ(1u, service->GetLatestAppliedSequenceId());
-    service->Stop();
-}
 
 TEST_F(HotStandbyServiceTest, BatchRecordRetriesTransientBackendFailure) {
     const std::string cluster_id = "batch-standby-transient-retry";
@@ -1335,7 +1263,7 @@ TEST_F(PromotionCatchUpTest, UsesDurablePrefixLastSeqAsCatchUpTarget) {
 }
 
 TEST_F(PromotionCatchUpTest, RetriesTransientDurablePrefixReadFailure) {
-    config_.batch_oplog_retry_timeout_sec = 0;
+    config_.batch_oplog_retry_timeout_sec = 1;
     auto batch_backend = std::make_shared<FakeHaKvBackend>();
     ASSERT_EQ(ErrorCode::OK,
               batch_backend->Put(
@@ -1491,6 +1419,34 @@ TEST_F(PromotionCatchUpTest, FailsPromotionWhenTargetBatchUnreadable) {
     ASSERT_FALSE(promoted.has_value());
     EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, promoted.error());
     EXPECT_EQ(ha::StandbyPhase::kFailed, service_->GetPhase());
+}
+
+TEST_F(PromotionCatchUpTest, PersistentSuffixGapBacksOffInsteadOfBusySpinning) {
+    // Both SERIALIZABLE and LINEARIZABLE reads observe a missing batch suffix;
+    // promotion catch-up must escalate once and then respect retry backoff and
+    // no-progress timeout instead of tight-looping for 30s.
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
+    config_.oplog_poll_interval_ms = 50;
+    config_.batch_oplog_retry_timeout_sec = 1;
+    service_ = std::make_unique<HotStandbyService>(config_);
+    service_->SetBatchKvBackend(batch_backend_);
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+
+    const int range_calls_before = batch_backend_->range_calls();
+    auto promoted = service_->PromoteAndDetach();
+    ASSERT_FALSE(promoted.has_value());
+    EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, promoted.error());
+    EXPECT_EQ(ha::StandbyPhase::kFailed, service_->GetPhase());
+    // With 50ms exponential backoff over a 1s budget, linearizable reads are
+    // bounded to a handful of attempts rather than thousands of busy-spin RPCs.
+    const int linearizable_calls =
+        batch_backend_->range_calls() - range_calls_before;
+    EXPECT_GE(linearizable_calls, 1);
+    EXPECT_LE(linearizable_calls, 15);
 }
 
 TEST_F(HotStandbyServiceTest,

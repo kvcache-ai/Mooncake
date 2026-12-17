@@ -806,26 +806,12 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             if (promotion_ctx->HasObjectReplicaState()) {
                 return tl::unexpected(ErrorCode::NOT_SUPPORTED);
             }
-            if (promotion_ctx->is_batch_oplog &&
-                promotion_ctx->metadata_store) {
-                return wrapped_master_service->RestoreFromBatchOpLogPromotion(
-                    *promotion_ctx->metadata_store,
-                    promotion_ctx->applied_cursor, promotion_ctx->Segments(),
-                    promotion_ctx->max_replica_id,
-                    static_cast<size_t>(config.snapshot_chunk_object_count));
-            }
-            std::vector<StandbyObjectEntry> objects;
-            std::vector<StandbySegmentInfo> segments;
-            WeightMetadataSnapshot weight_metadata;
-            if (promotion_ctx->metadata_store) {
-                promotion_ctx->metadata_store->Snapshot(objects);
-                segments = promotion_ctx->metadata_store->GetAllSegments();
-                weight_metadata =
-                    promotion_ctx->metadata_store->SnapshotWeightMetadata();
-            }
-            return wrapped_master_service->RestoreFromStandby(
-                objects, promotion_ctx->applied_seq_id, segments,
-                weight_metadata);
+            const size_t chunk_objects =
+                config.snapshot_chunk_object_count > 0
+                    ? static_cast<size_t>(config.snapshot_chunk_object_count)
+                    : kDefaultBatchOpLogPromotionChunkObjects;
+            return wrapped_master_service->RestoreFromPromotionContext(
+                *promotion_ctx, chunk_objects);
         }();
         if (ShutdownObserved(shutdown_requested)) {
             std::unique_ptr<LeadershipMonitorHandle> no_monitor;

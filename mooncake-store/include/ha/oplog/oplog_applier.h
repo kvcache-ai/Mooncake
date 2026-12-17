@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "ha/oplog/oplog_types.h"
-#include "metadata_store.h"
+#include "ha/standby_metadata_store.h"
 
 namespace mooncake {
 
@@ -23,7 +23,7 @@ class OpLogApplier {
      * @param metadata_store Metadata store to apply changes to
      * @param cluster_id Cluster ID (for validation only)
      */
-    explicit OpLogApplier(MetadataStore* metadata_store,
+    explicit OpLogApplier(StandbyMetadataStore* metadata_store,
                           const std::string& cluster_id = std::string());
 
     ~OpLogApplier() = default;
@@ -54,7 +54,6 @@ class OpLogApplier {
      */
     void Recover(uint64_t last_applied_sequence_id);
 
-    const StandbySegmentRegistry& GetSegmentRegistry() const;
     void ApplySegmentMount(const OpLogEntry& entry);
     void ApplySegmentUnmount(const OpLogEntry& entry);
     void ApplySegmentUpdate(const OpLogEntry& entry);
@@ -89,7 +88,7 @@ class OpLogApplier {
     bool ApplyWeightLeaseUpsert(const OpLogEntry& entry);
     bool ApplyWeightLeaseDelete(const OpLogEntry& entry);
 
-    MetadataStore* metadata_store_;
+    StandbyMetadataStore* metadata_store_;
 
     std::string cluster_id_;
 

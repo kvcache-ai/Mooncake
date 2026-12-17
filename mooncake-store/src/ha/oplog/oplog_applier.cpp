@@ -34,7 +34,7 @@ bool MatchesWeightTenantAndKey(const OpLogEntry& entry,
 
 }  // namespace
 
-OpLogApplier::OpLogApplier(MetadataStore* metadata_store,
+OpLogApplier::OpLogApplier(StandbyMetadataStore* metadata_store,
                            const std::string& cluster_id)
     : metadata_store_(metadata_store),
       cluster_id_(cluster_id),
@@ -497,10 +497,6 @@ bool OpLogApplier::ApplyWeightLeaseDelete(const OpLogEntry& entry) {
     return metadata_store_->RemoveWeightLease(
         deletion.lease_id, deletion.identity,
         deletion.fenced_metadata_generation);
-}
-
-const StandbySegmentRegistry& OpLogApplier::GetSegmentRegistry() const {
-    return metadata_store_->GetSegmentRegistry();
 }
 
 void OpLogApplier::LoadSegmentRegistry(

@@ -30,7 +30,6 @@ namespace mooncake {
 class BatchOpLogSnapshotCoordinator;
 class HaKvBackend;
 class OpLogBatchStandbyReader;
-enum class OpLogBatchStandbyPollDisposition;
 struct OpLogBatchStandbyPollResult;
 
 /**
@@ -62,12 +61,7 @@ struct StandbySyncStatus {
     uint64_t applied_seq_id{0};
     uint64_t primary_seq_id{0};
     uint64_t lag_entries{0};
-    std::chrono::milliseconds lag_time{0};
-    bool is_syncing{false};
-    bool is_connected{false};
-    bool is_recovering{false};
     ha::StandbyPhase phase{ha::StandbyPhase::kStopped};
-    std::chrono::milliseconds time_in_state{0};
     ErrorCode last_error{ErrorCode::OK};
 };
 
@@ -76,14 +70,15 @@ struct StandbySyncStatus {
  * snapshot coordination, and promotion handoff.
  *
  * Lock hierarchy (never reversed):
- *   lifecycle_mutex_ -> state_mutex_ -> restore_cancel_mutex_
- *   (independent leaf: runtime_state_mutex_, acquired only by
- *   PublishRuntimeState(), never nested under state_mutex_)
+ *   lifecycle_mutex_ -> state_mutex_ -> wait_mutex_
  * - lifecycle_mutex_ serializes control-plane operations (Start, Stop,
  *   PromoteAndDetach, configuration setters) and is NEVER acquired by
  *   ReplicationLoop or RebootstrapBatchOpLog.
- * - state_mutex_ is a leaf lock protecting short pointer/field swaps and
- *   read-only observers; it is NEVER held across RPC/I/O or thread joins.
+ * - state_mutex_ is a leaf lock protecting short pointer/field swaps,
+ *   read-only observers, and runtime_state_cell_ publication; it is NEVER held
+ *   across RPC/I/O or thread joins.
+ * - wait_mutex_ guards interruptible backoff waits (bootstrap cancellation and
+ *   replication poll intervals).
  */
 class HotStandbyService {
    public:
@@ -117,20 +112,11 @@ class HotStandbyService {
     StandbySyncStatus GetSyncStatus() const;
 
     /**
-     * @brief Check if standby is ready for promotion.
-     */
-    bool IsReadyForPromotion() const;
-
-    /**
      * @brief Unified promotion path: performs final OpLog catch-up, detaches
      * StandbyMetadataStore (objects + segments + weight/object-storage state),
      * transitions to stopped, and drains any attached snapshot coordinator.
      */
     tl::expected<ha::PromotionContext, ErrorCode> PromoteAndDetach();
-
-    // Remember the applied durable prefix across Stop()/Start(). Used when
-    // promotion fails before the metadata store is detached.
-    void MarkAppliedCursorForRestart();
 
     // Reinstall a detached promotion handoff (whose StandbyMetadataStore
     // already holds both objects and segments). The following Start() resumes
@@ -185,17 +171,12 @@ class HotStandbyService {
     }
 
    private:
-    enum class PromotionCatchUpPolicy {
-        kLegacyTotalDeadline,
-        kBoundedNoProgress,
-    };
-
     void RecordPhaseTransition(ha::StandbyPhase prev, ha::StandbyPhase next);
     ha::StandbyPhase TransitionPhase(ha::StandbyPhase next);
     void PublishRuntimeState() const;
+    void ClearBatchCursor();
 
     bool IsRunning() const;
-    bool IsConnected() const;
 
     ErrorCode PrepareBootstrapBaselineLocked(
         uint64_t& baseline_seq_id, const std::function<bool()>& cancelled);
@@ -203,13 +184,11 @@ class HotStandbyService {
         uint64_t& baseline_seq_id, const std::function<bool()>& cancelled);
     bool WaitForRestoreCancellation(std::chrono::milliseconds delay,
                                     const std::function<bool()>& cancelled);
-    ErrorCode StartOplogFollowingLocked(uint64_t baseline_seq_id);
+    void WaitForNextPoll(std::chrono::milliseconds delay);
+    ErrorCode StartOplogFollowingLocked();
     void ActivateSnapshotOnlyStandbyLocked(uint64_t baseline_seq_id);
     uint64_t GetLocalLastAppliedSequenceIdLocked() const;
-    ErrorCode FinalCatchUpForPromotionLocked(uint64_t current_applied_seq_id,
-                                             PromotionCatchUpPolicy policy);
-    ErrorCode FinalCatchUpBatchRecordsLocked(HaKvBackend& backend,
-                                             PromotionCatchUpPolicy policy);
+    ErrorCode FinalCatchUpLocked();
     void StopReplicationLoop();
     void MaybeTakeBatchOpLogSnapshot(const OpLogBatchStandbyPollResult& result);
 
@@ -222,12 +201,12 @@ class HotStandbyService {
     std::unique_ptr<StandbyMetadataStore> metadata_store_;
     std::shared_ptr<BatchOpLogSnapshotProvider> batch_oplog_snapshot_provider_;
     std::unique_ptr<OpLogApplier> oplog_applier_;
-    std::shared_ptr<HaKvBackend> batch_standby_kv_backend_;
+    std::shared_ptr<HaKvBackend> kv_backend_;
+    bool kv_backend_injected_{false};
     std::unique_ptr<OpLogBatchStandbyReader> batch_standby_reader_;
     std::optional<DurablePrefix> batch_snapshot_baseline_;
     ViewVersionId batch_snapshot_producer_view_version_{0};
     bool preserve_promotion_baseline_{false};
-    std::shared_ptr<HaKvBackend> injected_batch_kv_backend_;
 
     // Configuration for OpLog sync (protected by lifecycle_mutex_).
     std::string oplog_endpoints_;
@@ -236,7 +215,6 @@ class HotStandbyService {
 
     // Single source of truth for standby lifecycle & runtime state.
     std::atomic<ha::StandbyPhase> phase_{ha::StandbyPhase::kStopped};
-    std::atomic<int64_t> phase_entered_ns_{0};
     std::atomic<bool> observed_leader_present_{false};
     std::atomic<uint64_t> applied_seq_id_{0};
     std::atomic<uint64_t> primary_seq_id_{0};
@@ -254,8 +232,6 @@ class HotStandbyService {
     // Background replication thread.
     std::thread replication_thread_;
     std::atomic<bool> replication_loop_running_{false};
-    std::mutex replication_loop_mutex_;
-    std::condition_variable replication_loop_cv_;
 
     // Synchronization:
     // Stop publishes cancellation without waiting for lifecycle_mutex_, which
@@ -263,11 +239,10 @@ class HotStandbyService {
     // concurrent Stop.
     std::atomic<uint64_t> stop_generation_{0};
     std::atomic<uint32_t> stops_in_progress_{0};
-    std::mutex restore_cancel_mutex_;
-    std::condition_variable restore_cancel_cv_;
     mutable std::mutex lifecycle_mutex_;
     mutable std::mutex state_mutex_;
-    mutable std::mutex runtime_state_mutex_;
+    std::mutex wait_mutex_;
+    std::condition_variable wait_cv_;
 };
 
 }  // namespace mooncake

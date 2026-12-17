@@ -11,7 +11,7 @@
 #include <gflags/gflags.h>
 
 #include "ha/kv/ha_kv_backend_factory.h"
-#include "ha/oplog/mock_metadata_store.h"
+#include "ha/standby_metadata_store.h"
 #include "ha/oplog/oplog_applier.h"
 #include "ha/oplog/oplog_batch_standby_reader.h"
 #include "ha/oplog/oplog_batch_storage.h"
@@ -120,7 +120,7 @@ class RedisOpLogRecoveryTest : public ::testing::Test {
         });
         ASSERT_TRUE(backend.has_value()) << toString(backend.error());
         backend_ = std::move(backend.value());
-        metadata_ = std::make_unique<MockMetadataStore>();
+        metadata_ = std::make_unique<StandbyMetadataStore>();
         applier_ = std::make_unique<OpLogApplier>(metadata_.get(), cluster_id_);
         reader_ = std::make_unique<OpLogBatchStandbyReader>(
             cluster_id_, *backend_, *applier_);
@@ -151,7 +151,7 @@ class RedisOpLogRecoveryTest : public ::testing::Test {
 
     std::string cluster_id_;
     std::shared_ptr<HaKvBackend> backend_;
-    std::unique_ptr<MockMetadataStore> metadata_;
+    std::unique_ptr<StandbyMetadataStore> metadata_;
     std::unique_ptr<OpLogApplier> applier_;
     std::unique_ptr<OpLogBatchStandbyReader> reader_;
 };

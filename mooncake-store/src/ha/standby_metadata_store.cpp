@@ -86,7 +86,7 @@ StandbyMetadataStore::ScopedSnapshotReader::Segments() const {
     if (store_ == nullptr || !lock_.owns_lock()) {
         return {};
     }
-    return store_->segment_registry_.GetAllSegments();
+    return store_->GetAllSegmentsLocked();
 }
 
 WeightMetadataSnapshot
@@ -260,12 +260,6 @@ bool StandbyMetadataStore::RestoreMetadata(
     return store_[NormalizeTenantId(tenant_id)].emplace(key, metadata).second;
 }
 
-bool StandbyMetadataStore::Put(const std::string& key,
-                               const std::string& payload) {
-    (void)payload;
-    return PutMetadata("default", key, StandbyObjectMetadata{});
-}
-
 std::optional<StandbyObjectMetadata> StandbyMetadataStore::GetMetadata(
     const std::string& tenant_id, const std::string& key) const {
     std::shared_lock lock(mutex_);
@@ -319,7 +313,7 @@ size_t StandbyMetadataStore::GetKeyCount() const {
 void StandbyMetadataStore::Clear() {
     std::unique_lock lock(mutex_);
     store_.clear();
-    segment_registry_.Clear();
+    segments_by_endpoint_.clear();
     object_storage_target_.reset();
     object_uploads_.clear();
     object_upload_names_.clear();
@@ -335,31 +329,56 @@ void StandbyMetadataStore::Clear() {
 
 void StandbyMetadataStore::PutSegment(const StandbySegmentInfo& info) {
     std::unique_lock lock(mutex_);
-    segment_registry_.OnSegmentMount(info);
+    segments_by_endpoint_[info.transport_endpoint] = info;
 }
 
 void StandbyMetadataStore::RemoveSegment(
     const std::string& transport_endpoint) {
     std::unique_lock lock(mutex_);
-    segment_registry_.OnSegmentUnmount(transport_endpoint);
+    segments_by_endpoint_.erase(transport_endpoint);
 }
 
 void StandbyMetadataStore::ReplaceSegments(
     const std::vector<StandbySegmentInfo>& segments) {
-    std::unique_lock lock(mutex_);
-    segment_registry_.Clear();
+    std::unordered_map<std::string, StandbySegmentInfo> next;
+    next.reserve(segments.size());
     for (const auto& segment : segments) {
-        segment_registry_.OnSegmentMount(segment);
+        next[segment.transport_endpoint] = segment;
     }
+    std::unique_lock lock(mutex_);
+    segments_by_endpoint_ = std::move(next);
 }
 
-const StandbySegmentRegistry& StandbyMetadataStore::GetSegmentRegistry() const {
-    return segment_registry_;
+bool StandbyMetadataStore::HasSegment(
+    const std::string& transport_endpoint) const {
+    std::shared_lock lock(mutex_);
+    return segments_by_endpoint_.contains(transport_endpoint);
+}
+
+std::optional<StandbySegmentInfo> StandbyMetadataStore::GetSegment(
+    const std::string& transport_endpoint) const {
+    std::shared_lock lock(mutex_);
+    auto it = segments_by_endpoint_.find(transport_endpoint);
+    if (it == segments_by_endpoint_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+std::vector<StandbySegmentInfo> StandbyMetadataStore::GetAllSegmentsLocked()
+    const {
+    std::vector<StandbySegmentInfo> result;
+    result.reserve(segments_by_endpoint_.size());
+    for (const auto& [endpoint, info] : segments_by_endpoint_) {
+        (void)endpoint;
+        result.push_back(info);
+    }
+    return result;
 }
 
 std::vector<StandbySegmentInfo> StandbyMetadataStore::GetAllSegments() const {
     std::shared_lock lock(mutex_);
-    return segment_registry_.GetAllSegments();
+    return GetAllSegmentsLocked();
 }
 
 bool StandbyMetadataStore::PutWeightMetadata(
@@ -565,17 +584,6 @@ WeightMetadataSnapshot StandbyMetadataStore::SnapshotWeightMetadata() const {
     return SnapshotWeightMetadataLocked();
 }
 
-void StandbyMetadataStore::Snapshot(
-    std::vector<StandbyObjectEntry>& out) const {
-    std::shared_lock lock(mutex_);
-    out.clear();
-    for (const auto& [tenant_id, objects] : store_) {
-        for (const auto& [key, metadata] : objects) {
-            out.push_back({tenant_id, key, metadata});
-        }
-    }
-}
-
 bool StandbyMetadataStore::ValidateReplicaIds(ReplicaID& max_replica_id) const {
     std::shared_lock lock(mutex_);
     max_replica_id = 0;
@@ -592,27 +600,6 @@ bool StandbyMetadataStore::ValidateReplicaIds(ReplicaID& max_replica_id) const {
             (void)key;
             if (!ValidateMetadataReplicaIds(metadata.replicas, max_replica_id))
                 return false;
-        }
-    }
-    return true;
-}
-
-bool StandbyMetadataStore::DrainChunk(size_t count,
-                                      std::vector<StandbyObjectEntry>& out) {
-    out.clear();
-    if (count == 0) {
-        return false;
-    }
-
-    std::unique_lock lock(mutex_);
-    out.reserve(count);
-    while (!store_.empty() && out.size() < count) {
-        auto tenant = store_.begin();
-        auto object = tenant->second.extract(tenant->second.begin());
-        out.push_back({tenant->first, std::move(object.key()),
-                       std::move(object.mapped())});
-        if (tenant->second.empty()) {
-            store_.erase(tenant);
         }
     }
     return true;

@@ -16,15 +16,12 @@
 #include <xxhash.h>
 
 #include "metadata_store.h"
-#include "mock_metadata_store.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/standby_metadata_store.h"
 #include "ha/snapshot/batch_oplog/codec.h"
 #include "types.h"
 #include "weight_management.h"
 #include "weight_metadata_store.h"
-
-using mooncake::test::MockMetadataStore;
 
 namespace mooncake::test {
 
@@ -277,15 +274,15 @@ class OpLogApplierTest : public ::testing::Test {
     void SetUp() override {
         google::InitGoogleLogging("OpLogApplierTest");
         FLAGS_logtostderr = 1;
-        mock_metadata_store_ = std::make_unique<MockMetadataStore>();
+        metadata_store_ = std::make_unique<StandbyMetadataStore>();
         cluster_id_ = "test_cluster_001";
-        applier_ = std::make_unique<OpLogApplier>(mock_metadata_store_.get(),
-                                                  cluster_id_);
+        applier_ =
+            std::make_unique<OpLogApplier>(metadata_store_.get(), cluster_id_);
     }
 
     void TearDown() override { google::ShutdownGoogleLogging(); }
 
-    std::unique_ptr<MockMetadataStore> mock_metadata_store_;
+    std::unique_ptr<StandbyMetadataStore> metadata_store_;
     std::unique_ptr<OpLogApplier> applier_;
     std::string cluster_id_;
 };
@@ -297,7 +294,7 @@ TEST_F(OpLogApplierTest, AppliesWeightMetadataAndRejectsStaleGeneration) {
         MakeEntry(1, OpType::WEIGHT_METADATA_UPSERT, key,
                   SerializeWeightUpsert(generation_one))));
     ASSERT_EQ(generation_one,
-              mock_metadata_store_->GetWeightMetadata(generation_one.identity));
+              metadata_store_->GetWeightMetadata(generation_one.identity));
 
     auto generation_two = generation_one;
     generation_two.metadata_generation = 2;
@@ -306,14 +303,14 @@ TEST_F(OpLogApplierTest, AppliesWeightMetadataAndRejectsStaleGeneration) {
         MakeEntry(2, OpType::WEIGHT_METADATA_UPSERT, key,
                   SerializeWeightUpsert(generation_two))));
     ASSERT_EQ(generation_two,
-              mock_metadata_store_->GetWeightMetadata(generation_one.identity));
+              metadata_store_->GetWeightMetadata(generation_one.identity));
 
     EXPECT_FALSE(applier_->ApplyOpLogEntry(
         MakeEntry(3, OpType::WEIGHT_METADATA_UPSERT, key,
                   SerializeWeightUpsert(generation_one))));
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
     EXPECT_EQ(generation_two,
-              mock_metadata_store_->GetWeightMetadata(generation_one.identity));
+              metadata_store_->GetWeightMetadata(generation_one.identity));
 }
 
 TEST_F(OpLogApplierTest, ColdRecoveryOwnerSurvivesOpLogAndSnapshotRestore) {
@@ -393,8 +390,7 @@ TEST_F(OpLogApplierTest, AppliesImportingToReadyTransition) {
                   SerializeWeightUpsert(importing))));
     EXPECT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
         2, OpType::WEIGHT_METADATA_UPSERT, key, SerializeWeightUpsert(ready))));
-    EXPECT_EQ(ready,
-              mock_metadata_store_->GetWeightMetadata(importing.identity));
+    EXPECT_EQ(ready, metadata_store_->GetWeightMetadata(importing.identity));
 }
 
 TEST_F(OpLogApplierTest, WeightMetadataDuplicateReplayIsIdempotent) {
@@ -405,8 +401,7 @@ TEST_F(OpLogApplierTest, WeightMetadataDuplicateReplayIsIdempotent) {
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
-    EXPECT_EQ(metadata,
-              mock_metadata_store_->GetWeightMetadata(metadata.identity));
+    EXPECT_EQ(metadata, metadata_store_->GetWeightMetadata(metadata.identity));
 }
 
 TEST_F(OpLogApplierTest, ReplaysWeightOperationStartAndCompletion) {
@@ -437,7 +432,7 @@ TEST_F(OpLogApplierTest, ReplaysWeightOperationStartAndCompletion) {
     ASSERT_TRUE(applier_->ApplyOpLogEntry(
         MakeEntry(2, OpType::WEIGHT_METADATA_UPSERT, key,
                   SerializeWeightUpsert(evicting, operation))));
-    EXPECT_EQ(operation, mock_metadata_store_->GetWeightOperation(9));
+    EXPECT_EQ(operation, metadata_store_->GetWeightOperation(9));
 
     auto cold = evicting;
     cold.metadata_generation = 3;
@@ -450,8 +445,8 @@ TEST_F(OpLogApplierTest, ReplaysWeightOperationStartAndCompletion) {
     auto completion = MakeEntry(3, OpType::WEIGHT_METADATA_UPSERT, key,
                                 SerializeWeightUpsert(cold, operation));
     ASSERT_TRUE(applier_->ApplyOpLogEntry(completion));
-    EXPECT_EQ(cold, mock_metadata_store_->GetWeightMetadata(ready.identity));
-    EXPECT_EQ(operation, mock_metadata_store_->GetWeightOperation(9));
+    EXPECT_EQ(cold, metadata_store_->GetWeightMetadata(ready.identity));
+    EXPECT_EQ(operation, metadata_store_->GetWeightOperation(9));
     EXPECT_TRUE(applier_->ApplyOpLogEntry(completion));
 }
 
@@ -1005,7 +1000,7 @@ TEST_F(OpLogApplierTest, AppliesWeightLeaseAndDeleteTombstones) {
     EXPECT_TRUE(applier_->ApplyOpLogEntry(
         MakeEntry(2, OpType::WEIGHT_LEASE_UPSERT, "weight-lease:42",
                   SerializePayload(lease))));
-    EXPECT_EQ(lease, mock_metadata_store_->GetWeightLease(lease.lease_id));
+    EXPECT_EQ(lease, metadata_store_->GetWeightLease(lease.lease_id));
 
     WeightLeaseDeleteOp lease_delete{
         .lease_id = lease.lease_id,
@@ -1015,7 +1010,7 @@ TEST_F(OpLogApplierTest, AppliesWeightLeaseAndDeleteTombstones) {
     EXPECT_TRUE(applier_->ApplyOpLogEntry(
         MakeEntry(3, OpType::WEIGHT_LEASE_DELETE, "weight-lease:42",
                   SerializePayload(lease_delete))));
-    EXPECT_FALSE(mock_metadata_store_->GetWeightLease(lease.lease_id));
+    EXPECT_FALSE(metadata_store_->GetWeightLease(lease.lease_id));
 
     WeightMetadataDeleteOp metadata_delete{
         .identity = metadata.identity,
@@ -1025,7 +1020,7 @@ TEST_F(OpLogApplierTest, AppliesWeightLeaseAndDeleteTombstones) {
         MakeEntry(4, OpType::WEIGHT_METADATA_DELETE, metadata_key,
                   SerializePayload(metadata_delete))));
     EXPECT_FALSE(
-        mock_metadata_store_->GetWeightMetadata(metadata.identity).has_value());
+        metadata_store_->GetWeightMetadata(metadata.identity).has_value());
 
     EXPECT_FALSE(applier_->ApplyOpLogEntry(
         MakeEntry(5, OpType::WEIGHT_METADATA_UPSERT, metadata_key,
@@ -1055,8 +1050,8 @@ TEST_F(OpLogApplierTest, TestApplyPutEnd) {
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     // After applying seq=1, expected_sequence_id becomes 2
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
-    EXPECT_TRUE(mock_metadata_store_->Exists("key1"));
-    EXPECT_EQ(1u, mock_metadata_store_->GetKeyCount());
+    EXPECT_TRUE(metadata_store_->Exists("key1"));
+    EXPECT_EQ(1u, metadata_store_->GetKeyCount());
 }
 
 TEST_F(OpLogApplierTest, TestApplyPutRevoke) {
@@ -1064,13 +1059,13 @@ TEST_F(OpLogApplierTest, TestApplyPutRevoke) {
     std::string payload = MakeValidPayload();
     OpLogEntry entry1 = MakeEntry(1, OpType::PUT_END, "key1", payload);
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry1));
-    EXPECT_TRUE(mock_metadata_store_->Exists("key1"));
+    EXPECT_TRUE(metadata_store_->Exists("key1"));
 
     // Then revoke it
     OpLogEntry entry2 = MakeEntry(2, OpType::PUT_REVOKE, "key1", "");
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry2));
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
-    EXPECT_FALSE(mock_metadata_store_->Exists("key1"));
+    EXPECT_FALSE(metadata_store_->Exists("key1"));
 }
 
 TEST_F(OpLogApplierTest, TestApplyRemove) {
@@ -1078,13 +1073,13 @@ TEST_F(OpLogApplierTest, TestApplyRemove) {
     std::string payload = MakeValidPayload();
     OpLogEntry entry1 = MakeEntry(1, OpType::PUT_END, "key1", payload);
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry1));
-    EXPECT_TRUE(mock_metadata_store_->Exists("key1"));
+    EXPECT_TRUE(metadata_store_->Exists("key1"));
 
     // Then remove it
     OpLogEntry entry2 = MakeEntry(2, OpType::REMOVE, "key1", "");
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry2));
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
-    EXPECT_FALSE(mock_metadata_store_->Exists("key1"));
+    EXPECT_FALSE(metadata_store_->Exists("key1"));
 }
 
 TEST_F(OpLogApplierTest, TestApplyOpLogEntry_InvalidOpType) {
@@ -1108,10 +1103,10 @@ TEST_F(OpLogApplierTest, TestApplyInOrder) {
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry3));
     EXPECT_EQ(4u, applier_->GetExpectedSequenceId());
 
-    EXPECT_EQ(3u, mock_metadata_store_->GetKeyCount());
-    EXPECT_TRUE(mock_metadata_store_->Exists("key1"));
-    EXPECT_TRUE(mock_metadata_store_->Exists("key2"));
-    EXPECT_TRUE(mock_metadata_store_->Exists("key3"));
+    EXPECT_EQ(3u, metadata_store_->GetKeyCount());
+    EXPECT_TRUE(metadata_store_->Exists("key1"));
+    EXPECT_TRUE(metadata_store_->Exists("key2"));
+    EXPECT_TRUE(metadata_store_->Exists("key3"));
 }
 
 TEST_F(OpLogApplierTest, FutureSequenceFailsWithoutBuffering) {
@@ -1127,15 +1122,15 @@ TEST_F(OpLogApplierTest, FutureSequenceFailsWithoutBuffering) {
     // A future entry fails and is not retained for later application.
     EXPECT_FALSE(applier_->ApplyOpLogEntry(entry3));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
-    EXPECT_FALSE(mock_metadata_store_->Exists("key3"));
+    EXPECT_FALSE(metadata_store_->Exists("key3"));
 
     // Applying the expected entry does not resurrect the rejected future one.
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry2));
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
 
-    EXPECT_TRUE(mock_metadata_store_->Exists("key1"));
-    EXPECT_TRUE(mock_metadata_store_->Exists("key2"));
-    EXPECT_FALSE(mock_metadata_store_->Exists("key3"));
+    EXPECT_TRUE(metadata_store_->Exists("key1"));
+    EXPECT_TRUE(metadata_store_->Exists("key2"));
+    EXPECT_FALSE(metadata_store_->Exists("key3"));
 }
 
 TEST_F(OpLogApplierTest, TestApplyDuplicateSequenceId) {
@@ -1152,7 +1147,7 @@ TEST_F(OpLogApplierTest, TestApplyDuplicateSequenceId) {
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry1_dup));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
     // key1_dup should not be added (treated as no-op)
-    EXPECT_FALSE(mock_metadata_store_->Exists("key1_dup"));
+    EXPECT_FALSE(metadata_store_->Exists("key1_dup"));
 }
 
 // ========== 4.1.4 Checksum tests ==========
@@ -1163,7 +1158,7 @@ TEST_F(OpLogApplierTest, TestApplyOpLogEntry_ValidChecksum) {
 
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
-    EXPECT_TRUE(mock_metadata_store_->Exists("key1"));
+    EXPECT_TRUE(metadata_store_->Exists("key1"));
 }
 
 TEST_F(OpLogApplierTest, TestApplyOpLogEntry_InvalidChecksum) {
@@ -1175,7 +1170,7 @@ TEST_F(OpLogApplierTest, TestApplyOpLogEntry_InvalidChecksum) {
 
     EXPECT_FALSE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(1u, applier_->GetExpectedSequenceId());  // Should not advance
-    EXPECT_FALSE(mock_metadata_store_->Exists("key1"));
+    EXPECT_FALSE(metadata_store_->Exists("key1"));
 }
 
 TEST_F(OpLogApplierTest, TestChecksumFailureMetric) {
@@ -1208,7 +1203,7 @@ TEST_F(OpLogApplierTest, TestApplyOpLogEntry_InvalidSize) {
     EXPECT_FALSE(ValidateOpLogEntrySize(entry));
     EXPECT_FALSE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(1u, applier_->GetExpectedSequenceId());  // Should not advance
-    EXPECT_FALSE(mock_metadata_store_->Exists("key1"));
+    EXPECT_FALSE(metadata_store_->Exists("key1"));
 }
 
 TEST_F(OpLogApplierTest, TestApplyOpLogEntry_PayloadTooLarge) {
@@ -1256,9 +1251,9 @@ TEST_F(OpLogApplierTest, TestApplyPutEnd_ValidPayload) {
 
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
-    EXPECT_TRUE(mock_metadata_store_->Exists("key1"));
+    EXPECT_TRUE(metadata_store_->Exists("key1"));
 
-    auto meta = mock_metadata_store_->GetMetadata("key1");
+    auto meta = metadata_store_->GetMetadata("key1");
     ASSERT_TRUE(meta.has_value());
     EXPECT_EQ(1u, meta->client_id.first);
     EXPECT_EQ(2u, meta->client_id.second);
@@ -1277,7 +1272,7 @@ TEST_F(OpLogApplierTest, TestApplyPutEndPreservesResidencyAffinity) {
     auto entry = MakeEntry(1, OpType::PUT_END, "affinity-key",
                            std::string(bytes.begin(), bytes.end()));
     ASSERT_TRUE(applier_->ApplyOpLogEntry(entry));
-    auto stored = mock_metadata_store_->GetMetadata("affinity-key");
+    auto stored = metadata_store_->GetMetadata("affinity-key");
     ASSERT_TRUE(stored);
     EXPECT_EQ("opaque-affinity", stored->residency_affinity_id.value_or(""));
     EXPECT_EQ("session", stored->session_id.value_or(""));
@@ -1290,7 +1285,7 @@ TEST_F(OpLogApplierTest, TestApplyPutEnd_PreservesHardPinned) {
     OpLogEntry entry = MakeEntry(1, OpType::PUT_END, "key1", payload);
 
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
-    auto meta = mock_metadata_store_->GetMetadata("key1");
+    auto meta = metadata_store_->GetMetadata("key1");
     ASSERT_TRUE(meta.has_value());
     EXPECT_TRUE(meta->hard_pinned.value_or(false));
 }
@@ -1305,7 +1300,7 @@ TEST_F(OpLogApplierTest, TestApplyPutEndPreservesResidencyAffinityId) {
                            std::string(bytes.begin(), bytes.end()));
 
     ASSERT_TRUE(applier_->ApplyOpLogEntry(entry));
-    auto stored = mock_metadata_store_->GetMetadata("key1");
+    auto stored = metadata_store_->GetMetadata("key1");
     ASSERT_TRUE(stored.has_value());
     EXPECT_EQ("opaque-affinity-id", stored->residency_affinity_id.value_or(""));
 }
@@ -1317,10 +1312,10 @@ TEST_F(OpLogApplierTest, TestApplyPutEnd_InvalidPayload) {
     // Should still succeed (fallback to empty metadata)
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
-    EXPECT_TRUE(mock_metadata_store_->Exists("key1"));
+    EXPECT_TRUE(metadata_store_->Exists("key1"));
 
     // Metadata should exist but with default values
-    auto meta = mock_metadata_store_->GetMetadata("key1");
+    auto meta = metadata_store_->GetMetadata("key1");
     ASSERT_TRUE(meta.has_value());
     EXPECT_EQ(0u, meta->client_id.first);
     EXPECT_EQ(0u, meta->client_id.second);
@@ -1333,9 +1328,9 @@ TEST_F(OpLogApplierTest, TestApplyPutEnd_EmptyPayload) {
     // Should succeed with empty payload (creates empty metadata)
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
-    EXPECT_TRUE(mock_metadata_store_->Exists("key1"));
+    EXPECT_TRUE(metadata_store_->Exists("key1"));
 
-    auto meta = mock_metadata_store_->GetMetadata("key1");
+    auto meta = metadata_store_->GetMetadata("key1");
     ASSERT_TRUE(meta.has_value());
     EXPECT_EQ(0u, meta->client_id.first);
     EXPECT_EQ(0u, meta->client_id.second);
@@ -1354,7 +1349,7 @@ TEST_F(OpLogApplierTest, TestApplyOpLogEntries_Batch) {
     size_t applied = applier_->ApplyOpLogEntries(entries);
     EXPECT_EQ(3u, applied);
     EXPECT_EQ(4u, applier_->GetExpectedSequenceId());
-    EXPECT_EQ(3u, mock_metadata_store_->GetKeyCount());
+    EXPECT_EQ(3u, metadata_store_->GetKeyCount());
 }
 
 TEST_F(OpLogApplierTest, TestApplyOpLogEntries_WithGaps) {
@@ -1368,9 +1363,9 @@ TEST_F(OpLogApplierTest, TestApplyOpLogEntries_WithGaps) {
     size_t applied = applier_->ApplyOpLogEntries(entries);
     EXPECT_EQ(2u, applied);
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
-    EXPECT_TRUE(mock_metadata_store_->Exists("key1"));
-    EXPECT_TRUE(mock_metadata_store_->Exists("key2"));
-    EXPECT_FALSE(mock_metadata_store_->Exists("key3"));
+    EXPECT_TRUE(metadata_store_->Exists("key1"));
+    EXPECT_TRUE(metadata_store_->Exists("key2"));
+    EXPECT_FALSE(metadata_store_->Exists("key3"));
 }
 
 TEST_F(OpLogApplierTest, TestGetExpectedSequenceId) {
@@ -1429,9 +1424,8 @@ TEST_F(OpLogApplierTest, TestApplySegmentMount) {
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
 
-    const auto& registry = applier_->GetSegmentRegistry();
-    EXPECT_TRUE(registry.HasSegment("192.168.1.1:12345"));
-    auto info = registry.GetSegment("192.168.1.1:12345");
+    EXPECT_TRUE(metadata_store_->HasSegment("192.168.1.1:12345"));
+    auto info = metadata_store_->GetSegment("192.168.1.1:12345");
     ASSERT_TRUE(info.has_value());
     EXPECT_EQ("seg1", info->segment_name);
     EXPECT_EQ(1024u, info->capacity);
@@ -1445,7 +1439,7 @@ TEST_F(OpLogApplierTest, TestApplySegmentUnmount) {
     OpLogEntry mount_entry =
         MakeEntry(1, OpType::SEGMENT_MOUNT, "seg1", mount_payload);
     EXPECT_TRUE(applier_->ApplyOpLogEntry(mount_entry));
-    EXPECT_TRUE(applier_->GetSegmentRegistry().HasSegment("192.168.1.1:12345"));
+    EXPECT_TRUE(metadata_store_->HasSegment("192.168.1.1:12345"));
 
     // Then unmount
     std::string unmount_payload =
@@ -1455,8 +1449,7 @@ TEST_F(OpLogApplierTest, TestApplySegmentUnmount) {
     EXPECT_TRUE(applier_->ApplyOpLogEntry(unmount_entry));
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
 
-    EXPECT_FALSE(
-        applier_->GetSegmentRegistry().HasSegment("192.168.1.1:12345"));
+    EXPECT_FALSE(metadata_store_->HasSegment("192.168.1.1:12345"));
 }
 
 TEST_F(OpLogApplierTest, TestApplySegmentUpdate) {
@@ -1467,8 +1460,7 @@ TEST_F(OpLogApplierTest, TestApplySegmentUpdate) {
         MakeEntry(1, OpType::SEGMENT_MOUNT, "seg1", mount_payload);
     EXPECT_TRUE(applier_->ApplyOpLogEntry(mount_entry));
 
-    auto info_before =
-        applier_->GetSegmentRegistry().GetSegment("192.168.1.1:12345");
+    auto info_before = metadata_store_->GetSegment("192.168.1.1:12345");
     ASSERT_TRUE(info_before.has_value());
     EXPECT_EQ(1024u, info_before->capacity);
 
@@ -1480,8 +1472,7 @@ TEST_F(OpLogApplierTest, TestApplySegmentUpdate) {
     EXPECT_TRUE(applier_->ApplyOpLogEntry(update_entry));
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
 
-    auto info_after =
-        applier_->GetSegmentRegistry().GetSegment("192.168.1.1:12345");
+    auto info_after = metadata_store_->GetSegment("192.168.1.1:12345");
     ASSERT_TRUE(info_after.has_value());
     EXPECT_EQ(2048u, info_after->capacity);
 }
@@ -1492,7 +1483,7 @@ TEST_F(OpLogApplierTest, TestApplySegmentMount_InvalidPayload) {
     // Should not crash, but should not add segment either
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
-    EXPECT_FALSE(applier_->GetSegmentRegistry().HasSegment("seg1"));
+    EXPECT_FALSE(metadata_store_->HasSegment("seg1"));
 }
 
 TEST_F(OpLogApplierTest, TestApplySegmentUnmount_NonExistent) {
@@ -1503,8 +1494,7 @@ TEST_F(OpLogApplierTest, TestApplySegmentUnmount_NonExistent) {
         MakeEntry(1, OpType::SEGMENT_UNMOUNT, "seg1", unmount_payload);
     EXPECT_TRUE(applier_->ApplyOpLogEntry(unmount_entry));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
-    EXPECT_FALSE(
-        applier_->GetSegmentRegistry().HasSegment("192.168.1.1:12345"));
+    EXPECT_FALSE(metadata_store_->HasSegment("192.168.1.1:12345"));
 }
 
 TEST_F(OpLogApplierTest, TestApplySegmentOperations_Mixed) {
@@ -1523,23 +1513,22 @@ TEST_F(OpLogApplierTest, TestApplySegmentOperations_Mixed) {
     EXPECT_TRUE(applier_->ApplyOpLogEntry(mount2));
     EXPECT_TRUE(applier_->ApplyOpLogEntry(mount3));
 
-    const auto& registry = applier_->GetSegmentRegistry();
-    EXPECT_EQ(3u, registry.GetAllSegments().size());
+    EXPECT_EQ(3u, metadata_store_->GetAllSegments().size());
 
     // Unmount one
     OpLogEntry unmount2 =
         MakeEntry(4, OpType::SEGMENT_UNMOUNT, "seg2",
                   MakeSegmentUnmountPayload("192.168.1.2:12345"));
     EXPECT_TRUE(applier_->ApplyOpLogEntry(unmount2));
-    EXPECT_EQ(2u, registry.GetAllSegments().size());
-    EXPECT_FALSE(registry.HasSegment("192.168.1.2:12345"));
+    EXPECT_EQ(2u, metadata_store_->GetAllSegments().size());
+    EXPECT_FALSE(metadata_store_->HasSegment("192.168.1.2:12345"));
 
     // Update another
     OpLogEntry update3 =
         MakeEntry(5, OpType::SEGMENT_UPDATE, "seg3",
                   MakeSegmentUpdatePayload("seg3", "192.168.1.3:12345", 8192));
     EXPECT_TRUE(applier_->ApplyOpLogEntry(update3));
-    auto info3 = registry.GetSegment("192.168.1.3:12345");
+    auto info3 = metadata_store_->GetSegment("192.168.1.3:12345");
     ASSERT_TRUE(info3.has_value());
     EXPECT_EQ(8192u, info3->capacity);
 }

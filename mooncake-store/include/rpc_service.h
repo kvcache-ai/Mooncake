@@ -374,21 +374,10 @@ class WrappedMasterService {
         const std::string& tenant_id = "default");
 
     // Internal method called by supervisor during promotion; NOT an RPC
-    // endpoint.
-    tl::expected<void, ErrorCode> RestoreFromStandby(
-        const std::vector<StandbyObjectEntry>& objects,
-        uint64_t initial_oplog_sequence_id,
-        const std::vector<StandbySegmentInfo>& segments,
-        const WeightMetadataSnapshot& weight_metadata = {});
-    // Copies objects out of the handoff; the caller keeps ownership.
-    tl::expected<void, ErrorCode> RestoreFromBatchOpLogPromotion(
-        const BatchOpLogPromotionHandoff& handoff,
-        size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
-    tl::expected<void, ErrorCode> RestoreFromBatchOpLogPromotion(
-        const StandbyMetadataStore& metadata_store,
-        DurablePrefix applied_cursor,
-        const std::vector<StandbySegmentInfo>& segments,
-        ReplicaID max_replica_id,
+    // endpoint. Copies objects out of the promotion context; the caller keeps
+    // ownership.
+    tl::expected<void, ErrorCode> RestoreFromPromotionContext(
+        const ha::PromotionContext& context,
         size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
 
     tl::expected<UUID, ErrorCode> CreateCopyTask(

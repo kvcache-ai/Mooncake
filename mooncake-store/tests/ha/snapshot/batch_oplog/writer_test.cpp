@@ -536,9 +536,7 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
         ASSERT_TRUE(handoff->metadata_store);
         EXPECT_EQ(expected, handoff->metadata_store->SnapshotWeightMetadata());
         MasterService restored;
-        ASSERT_TRUE(restored.RestoreFromBatchOpLogPromotion(
-            *handoff->metadata_store, handoff->applied_cursor,
-            handoff->Segments(), handoff->max_replica_id));
+        ASSERT_TRUE(restored.RestoreFromPromotionContext(*handoff));
         for (const auto& metadata : expected.metadata) {
             const auto view = restored.GetWeightRevision({metadata.identity});
             ASSERT_TRUE(view);
@@ -660,9 +658,7 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
                 .set_cluster_id(kClusterId)
                 .set_oplog_batch_max_entries(1)
                 .build());
-        ASSERT_TRUE(primary.RestoreFromBatchOpLogPromotion(
-            *handoff->metadata_store, handoff->applied_cursor,
-            handoff->Segments(), handoff->max_replica_id));
+        ASSERT_TRUE(primary.RestoreFromPromotionContext(*handoff));
         ASSERT_EQ(ErrorCode::OK,
                   MasterServiceTestPeer(primary).SetBatchOpLogBackendForTesting(
                       backend_));
@@ -849,9 +845,7 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     ASSERT_TRUE(handoff) << toString(handoff.error());
     EXPECT_EQ(cursor, handoff->applied_cursor);
     MasterService restored;
-    ASSERT_TRUE(restored.RestoreFromBatchOpLogPromotion(
-        *handoff->metadata_store, handoff->applied_cursor, handoff->Segments(),
-        handoff->max_replica_id));
+    ASSERT_TRUE(restored.RestoreFromPromotionContext(*handoff));
     auto before_remount = restored.GetReplicaList(key, tenant);
     ASSERT_FALSE(before_remount);
     EXPECT_EQ(ErrorCode::REPLICA_IS_NOT_READY, before_remount.error());

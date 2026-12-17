@@ -58,8 +58,8 @@ TEST_F(HAMetricManagerTest,
     for (const auto phase :
          {ha::StandbyPhase::kBootstrapping, ha::StandbyPhase::kFollowing,
           ha::StandbyPhase::kRebootstrapping, ha::StandbyPhase::kPromoting,
-          ha::StandbyPhase::kPromoted, ha::StandbyPhase::kFailed,
-          ha::StandbyPhase::kStopped, ha::StandbyPhase::kBootstrapping}) {
+          ha::StandbyPhase::kFailed, ha::StandbyPhase::kStopped,
+          ha::StandbyPhase::kBootstrapping}) {
         M().set_standby_state(static_cast<int64_t>(phase));
         const bool active = ha::IsStandbyPhaseActive(phase);
         EXPECT_EQ(active ? 1 : 0,

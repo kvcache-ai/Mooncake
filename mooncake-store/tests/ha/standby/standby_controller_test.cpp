@@ -814,4 +814,37 @@ TEST(StandbyControllerTest,
               cell->load(std::memory_order_acquire));
 }
 
+TEST(StandbyControllerTest,
+     PromoteDuringRebootstrapRejectsWithoutStoppingBackgroundRecovery) {
+    BatchSnapshotHarness h("ctrl-promote-during-rebootstrap", 1);
+    auto controller = h.MakeController();
+    ASSERT_EQ(ErrorCode::OK, controller->StartStandby(std::nullopt));
+
+    // Jump compaction floor ahead of batch 1 with no replacement snapshot yet
+    // so ReplicationLoop enters kRebootstrapping.
+    h.Seed(4, 4, 4);
+    ASSERT_EQ(
+        ErrorCode::OK,
+        h.backend->Put(
+            ha::BuildBatchOpLogSnapshotCompactionFloorKey(h.cluster_id), "3"));
+    const auto recovering_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (controller->GetStandbyRuntimeState() !=
+               ha::MasterRuntimeState::kRecovering &&
+           std::chrono::steady_clock::now() < recovering_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(ha::MasterRuntimeState::kRecovering,
+              controller->GetStandbyRuntimeState());
+
+    auto rejected = controller->PromoteStandbyAndExport();
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, rejected.error());
+    // Must stay in kRecovering (rebootstrap still running) rather than stopping
+    // the standby service to kStandby.
+    EXPECT_EQ(ha::MasterRuntimeState::kRecovering,
+              controller->GetStandbyRuntimeState());
+    controller->StopStandby();
+}
+
 }  // namespace mooncake::test

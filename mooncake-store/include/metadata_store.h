@@ -2,10 +2,8 @@
 
 #include <cstddef>
 #include <optional>
-#include <shared_mutex>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include "replica.h"
@@ -56,7 +54,7 @@ struct StandbyObjectMetadata {
 };
 
 /**
- * Segment info stored in standby's segment registry.
+ * Segment info stored in standby metadata store.
  * Used for recovering segment view after promotion.
  */
 struct StandbySegmentInfo {
@@ -82,22 +80,6 @@ struct StandbyObjectEntry {
     StandbyObjectMetadata metadata;
 
     YLT_REFL(StandbyObjectEntry, tenant_id, key, metadata);
-};
-
-/**
- * Complete snapshot exported from standby at promotion time.
- * Includes applied OpLog sequence ID, all object metadata,
- * and all registered segments.
- */
-struct StandbySnapshot {
-    uint64_t oplog_sequence_id{0};
-    std::vector<StandbySegmentInfo> segments;
-    std::vector<StandbyObjectEntry> objects;
-    struct_pack::compatible<WeightMetadataSnapshot, 1> weight_metadata;
-    struct_pack::compatible<ObjectReplicaSnapshot, 2> object_storage;
-
-    YLT_REFL(StandbySnapshot, oplog_sequence_id, segments, objects,
-             weight_metadata, object_storage);
 };
 
 /**
@@ -157,119 +139,6 @@ struct MetadataPayload {
         meta.kv_cache_kind = kv_cache_kind.value_or(KVCacheKind::UNSPECIFIED);
         return meta;
     }
-};
-
-/**
- * Thread-safe registry of segments known to standby.
- * Maintained by applying SEGMENT_MOUNT/UNMOUNT/UPDATE OpLog events.
- * Used to reconstruct segment view after promotion.
- */
-class StandbySegmentRegistry {
-   public:
-    StandbySegmentRegistry() = default;
-
-    // Segment lifecycle events
-    void OnSegmentMount(const StandbySegmentInfo& info);
-    void OnSegmentUnmount(const std::string& transport_endpoint);
-    void OnSegmentUpdate(const StandbySegmentInfo& info);
-
-    // Queries
-    bool HasSegment(const std::string& transport_endpoint) const;
-    std::optional<StandbySegmentInfo> GetSegment(
-        const std::string& transport_endpoint) const;
-    std::vector<StandbySegmentInfo> GetAllSegments() const;
-    void Clear();
-
-   private:
-    mutable std::shared_mutex mutex_;
-    std::unordered_map<std::string, StandbySegmentInfo> segments_by_endpoint_;
-};
-
-/**
- * @brief Abstract interface for metadata storage on Standby
- *
- * This interface provides basic operations for storing and managing object
- * metadata. In a full implementation, this would mirror MasterService's
- * metadata_shards_ structure.
- */
-class MetadataStore {
-   public:
-    virtual ~MetadataStore() = default;
-
-    virtual bool ApplyObjectReplicaMutation(
-        const std::string& tenant_id, const std::string& key,
-        const ObjectReplicaMutation& mutation) {
-        return false;
-    }
-
-    // NEW: tenant-aware methods (primary API)
-    virtual bool PutMetadata(const std::string& tenant_id,
-                             const std::string& key,
-                             const StandbyObjectMetadata& metadata) = 0;
-    virtual std::optional<StandbyObjectMetadata> GetMetadata(
-        const std::string& tenant_id, const std::string& key) const = 0;
-    virtual bool Remove(const std::string& tenant_id,
-                        const std::string& key) = 0;
-    virtual bool Exists(const std::string& tenant_id,
-                        const std::string& key) const = 0;
-    virtual size_t GetKeyCountForTenant(const std::string& tenant_id) const = 0;
-
-    // DEPRECATED: key-only overloads delegate to tenant-aware with "default"
-    virtual bool PutMetadata(const std::string& key,
-                             const StandbyObjectMetadata& metadata) {
-        return PutMetadata("default", key, metadata);
-    }
-    virtual std::optional<StandbyObjectMetadata> GetMetadata(
-        const std::string& key) const {
-        return GetMetadata("default", key);
-    }
-    virtual bool Remove(const std::string& key) {
-        return Remove("default", key);
-    }
-    virtual bool Exists(const std::string& key) const {
-        return Exists("default", key);
-    }
-
-    // NOTE: legacy Put(key, payload) remains as default-tenant delegate.
-    // StandbyMetadataStore and MockMetadataStore continue to implement it.
-    virtual bool Put(const std::string& key,
-                     const std::string& payload = std::string()) = 0;
-
-    // GetKeyCount semantics unchanged - returns total across ALL tenants
-    virtual size_t GetKeyCount() const = 0;
-
-    virtual bool PutWeightMetadata(const WeightRevisionMetadata& metadata) = 0;
-    // Publish both records as one observable state for snapshot readers.
-    virtual bool PutWeightMetadataAndOperation(
-        const WeightRevisionMetadata& metadata,
-        const std::optional<WeightResidencyOperation>& operation) = 0;
-    virtual std::optional<WeightRevisionMetadata> GetWeightMetadata(
-        const WeightRevisionIdentity& identity) const = 0;
-    virtual std::optional<uint64_t> GetWeightMetadataTombstoneGeneration(
-        const WeightRevisionIdentity& identity) const = 0;
-    virtual bool RemoveWeightMetadata(const WeightRevisionIdentity& identity,
-                                      uint64_t metadata_generation) = 0;
-
-    virtual bool PutWeightLease(const WeightRevisionLease& lease) = 0;
-    virtual std::optional<WeightRevisionLease> GetWeightLease(
-        uint64_t lease_id) const = 0;
-    virtual std::optional<WeightRevisionLease> GetWeightLeaseTombstone(
-        uint64_t lease_id) const = 0;
-    virtual bool RemoveWeightLease(uint64_t lease_id,
-                                   const WeightRevisionIdentity& identity,
-                                   uint64_t fenced_metadata_generation) = 0;
-    virtual bool PutWeightOperation(
-        const WeightResidencyOperation& operation) = 0;
-    virtual std::optional<WeightResidencyOperation> GetWeightOperation(
-        uint64_t operation_id) const = 0;
-
-    // Standby segment registry operations (owned alongside object metadata as
-    // a single atomic standby state unit).
-    virtual void PutSegment(const StandbySegmentInfo& info) = 0;
-    virtual void RemoveSegment(const std::string& transport_endpoint) = 0;
-    virtual void ReplaceSegments(
-        const std::vector<StandbySegmentInfo>& segments) = 0;
-    virtual const StandbySegmentRegistry& GetSegmentRegistry() const = 0;
 };
 
 }  // namespace mooncake

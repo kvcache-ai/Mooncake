@@ -4014,27 +4014,30 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbySnapshot(
                                    &weight_metadata);
 }
 
-tl::expected<void, ErrorCode> MasterService::RestoreFromBatchOpLogPromotion(
-    const BatchOpLogPromotionHandoff& handoff, size_t chunk_object_count) {
-    if (!handoff.metadata_store) {
+tl::expected<void, ErrorCode> MasterService::RestoreFromPromotionContext(
+    const ha::PromotionContext& context, size_t chunk_object_count) {
+    if (!context.metadata_store) {
+        if (context.is_batch_oplog) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        return RestoreFromStandbySnapshot({}, context.applied_seq_id, {}, {});
+    }
+    if (chunk_object_count == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return RestoreFromBatchOpLogPromotion(
-        *handoff.metadata_store, handoff.applied_cursor, handoff.segments,
-        handoff.max_replica_id, chunk_object_count);
-}
-
-tl::expected<void, ErrorCode> MasterService::RestoreFromBatchOpLogPromotion(
-    const StandbyMetadataStore& metadata_store, DurablePrefix applied_cursor,
-    const std::vector<StandbySegmentInfo>& segments, ReplicaID max_replica_id,
-    size_t chunk_object_count) {
-    if (chunk_object_count == 0 ||
-        ((applied_cursor.batch_id == 0) != (applied_cursor.last_seq == 0))) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (context.is_batch_oplog) {
+        if ((context.applied_cursor.batch_id == 0) !=
+            (context.applied_cursor.last_seq == 0)) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        return RestoreFromStandbyState(nullptr, context.metadata_store.get(),
+                                       context.applied_cursor.last_seq,
+                                       context.Segments(), chunk_object_count,
+                                       context.max_replica_id, nullptr);
     }
-    return RestoreFromStandbyState(nullptr, &metadata_store,
-                                   applied_cursor.last_seq, segments,
-                                   chunk_object_count, max_replica_id, nullptr);
+    return RestoreFromStandbyState(nullptr, context.metadata_store.get(),
+                                   context.applied_seq_id, context.Segments(),
+                                   chunk_object_count, std::nullopt, nullptr);
 }
 
 // Restore lifecycle (RFC #4700, slice 1). Defined next to the restore
@@ -4196,9 +4199,9 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
 
     ReplicaID max_live_id = 0;
     if (metadata_store) {
-        if (!expected_max_replica_id ||
-            !metadata_store->ValidateReplicaIds(max_live_id) ||
-            max_live_id != *expected_max_replica_id) {
+        if (!metadata_store->ValidateReplicaIds(max_live_id) ||
+            (expected_max_replica_id &&
+             max_live_id != *expected_max_replica_id)) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
     } else {

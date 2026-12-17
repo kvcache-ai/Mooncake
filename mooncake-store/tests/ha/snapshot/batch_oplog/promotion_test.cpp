@@ -96,42 +96,18 @@ StandbyObjectMetadata MakeMetadata(uint64_t size) {
 
 }  // namespace
 
-static_assert(std::is_move_constructible_v<BatchOpLogPromotionHandoff>);
-static_assert(!std::is_copy_constructible_v<BatchOpLogPromotionHandoff>);
 static_assert(std::is_move_constructible_v<ha::PromotionContext>);
 static_assert(!std::is_copy_constructible_v<ha::PromotionContext>);
 
-TEST(BatchOpLogPromotionTest, EmptyStoreHandoffIsMoveOnly) {
-    auto store = std::make_unique<StandbyMetadataStore>();
-    BatchOpLogPromotionHandoff handoff;
-    handoff.metadata_store = std::move(store);
-    handoff.applied_cursor = {.batch_id = 0, .last_seq = 0};
+TEST(BatchOpLogPromotionTest, EmptyStoreContextIsMoveOnly) {
+    ha::PromotionContext context;
+    context.metadata_store = std::make_unique<StandbyMetadataStore>();
+    context.applied_cursor = {.batch_id = 0, .last_seq = 0};
+    context.is_batch_oplog = true;
 
-    auto moved = std::move(handoff);
+    auto moved = std::move(context);
     ASSERT_TRUE(moved.metadata_store);
     EXPECT_EQ(0u, moved.metadata_store->GetKeyCount());
-
-    ha::PromotionContext context;
-    context.metadata_store = std::move(moved.metadata_store);
-    EXPECT_TRUE(context.metadata_store);
-}
-
-TEST(BatchOpLogPromotionTest, StoreDrainsBoundedChunksAcrossTenants) {
-    StandbyMetadataStore store;
-    ASSERT_TRUE(store.PutMetadata("tenant-a", "a1", MakeMetadata(1)));
-    ASSERT_TRUE(store.PutMetadata("tenant-a", "a2", MakeMetadata(2)));
-    ASSERT_TRUE(store.PutMetadata("tenant-b", "b1", MakeMetadata(3)));
-
-    std::vector<StandbyObjectEntry> chunk;
-    ASSERT_TRUE(store.DrainChunk(2, chunk));
-    EXPECT_EQ(2u, chunk.size());
-    EXPECT_EQ(1u, store.GetKeyCount());
-    ASSERT_TRUE(store.DrainChunk(2, chunk));
-    EXPECT_EQ(1u, chunk.size());
-    EXPECT_EQ(0u, store.GetKeyCount());
-    ASSERT_TRUE(store.DrainChunk(2, chunk));
-    EXPECT_TRUE(chunk.empty());
-    EXPECT_FALSE(store.DrainChunk(0, chunk));
 }
 
 TEST(BatchOpLogPromotionTest, DetachesStoreWithFinalCursorAndProducerView) {
@@ -207,13 +183,14 @@ TEST(BatchOpLogPromotionTest, RecreatesStoreAfterBatchDetachOnRestart) {
 TEST(BatchOpLogPromotionTest, EmptyStoreRestoresWithoutChunks) {
     MasterService service(
         MasterServiceConfig::builder().set_enable_ha(false).build());
-    BatchOpLogPromotionHandoff handoff;
-    handoff.metadata_store = std::make_unique<StandbyMetadataStore>();
-    handoff.applied_cursor = {.batch_id = 0, .last_seq = 0};
+    ha::PromotionContext context;
+    context.metadata_store = std::make_unique<StandbyMetadataStore>();
+    context.applied_cursor = {.batch_id = 0, .last_seq = 0};
+    context.is_batch_oplog = true;
 
-    EXPECT_TRUE(service.RestoreFromBatchOpLogPromotion(handoff, 1).has_value());
-    ASSERT_TRUE(handoff.metadata_store);
-    EXPECT_EQ(0u, handoff.metadata_store->GetKeyCount());
+    EXPECT_TRUE(service.RestoreFromPromotionContext(context, 1).has_value());
+    ASSERT_TRUE(context.metadata_store);
+    EXPECT_EQ(0u, context.metadata_store->GetKeyCount());
 }
 
 TEST(BatchOpLogPromotionTest,
@@ -234,11 +211,13 @@ TEST(BatchOpLogPromotionTest,
          .status = ReplicaStatus::COMPLETE});
     ASSERT_TRUE(metadata->PutMetadata("tenant", "managed-weight", object));
 
-    BatchOpLogPromotionHandoff handoff;
-    handoff.metadata_store = std::move(metadata);
-    handoff.applied_cursor = {.batch_id = 1, .last_seq = 1};
-    handoff.max_replica_id = 11;
-    const auto result = service.RestoreFromBatchOpLogPromotion(handoff, 1);
+    ha::PromotionContext context;
+    context.metadata_store = std::move(metadata);
+    context.applied_seq_id = 1;
+    context.applied_cursor = {.batch_id = 1, .last_seq = 1};
+    context.max_replica_id = 11;
+    context.is_batch_oplog = true;
+    const auto result = service.RestoreFromPromotionContext(context, 1);
     ASSERT_TRUE(result.has_value()) << toString(result.error());
 
     MasterServiceTestPeer::MetadataAccessorRO accessor(
@@ -252,6 +231,35 @@ TEST(BatchOpLogPromotionTest,
     EXPECT_TRUE(restored.IsHardPinned());
     EXPECT_EQ(TenantId("tenant"), accessor.GetTenantId());
     EXPECT_EQ("managed-weight", accessor.GetKey());
+}
+
+TEST(BatchOpLogPromotionTest,
+     NonBatchOpLogContextStreamsFromMetadataStoreWithoutSnapshotCopy) {
+    MasterService service(
+        MasterServiceConfig::builder().set_enable_ha(false).build());
+    auto metadata = std::make_unique<StandbyMetadataStore>();
+    StandbyObjectMetadata object;
+    object.client_id = {2, 3};
+    object.size = 4096;
+    object.replicas.push_back(
+        {.id = 19,
+         .descriptor_variant = DiskDescriptor{.file_path = "plain-oplog-disk",
+                                              .object_size = object.size},
+         .status = ReplicaStatus::COMPLETE});
+    ASSERT_TRUE(metadata->PutMetadata("tenant-x", "k-stream", object));
+
+    ha::PromotionContext context;
+    context.metadata_store = std::move(metadata);
+    context.applied_seq_id = 5;
+    context.is_batch_oplog = false;
+    const auto result = service.RestoreFromPromotionContext(context, 1);
+    ASSERT_TRUE(result.has_value()) << toString(result.error());
+
+    MasterServiceTestPeer::MetadataAccessorRO accessor(
+        &service, MasterServiceTestPeer::ObjectIdentity{TenantId("tenant-x"),
+                                                        "k-stream"});
+    ASSERT_TRUE(accessor.IsPublished());
+    EXPECT_EQ(object.client_id, accessor.Get().client_id);
 }
 
 }  // namespace mooncake::test
