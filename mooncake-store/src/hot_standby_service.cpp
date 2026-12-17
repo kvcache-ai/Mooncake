@@ -219,6 +219,8 @@ ErrorCode HotStandbyService::PrepareBootstrapBaselineLocked(
     bool use_batch_snapshot_provider = false;
     {
         std::lock_guard<std::mutex> state_lock(state_mutex_);
+        const bool preserve_baseline =
+            std::exchange(preserve_promotion_baseline_, false);
         const uint64_t local_last_seq_id =
             GetLocalLastAppliedSequenceIdLocked();
         const bool has_local_metadata =
@@ -226,47 +228,43 @@ ErrorCode HotStandbyService::PrepareBootstrapBaselineLocked(
         const bool has_recoverable_local_state =
             has_local_metadata && local_last_seq_id > 0;
 
-        if (!has_recoverable_local_state && has_local_metadata) {
-            LOG(WARNING)
-                << "Discarding local metadata without recoverable sequence "
-                << "boundary before standby bootstrap";
-            oplog_applier_.reset();
-            metadata_store_ = std::make_unique<StandbyMetadataStore>();
-        }
-
-        oplog_applier_ =
-            std::make_unique<OpLogApplier>(metadata_store_.get(), cluster_id_);
-        if (batch_oplog_snapshot_provider_ &&
-            config_.enable_snapshot_bootstrap) {
-            if (preserve_promotion_baseline_ && metadata_store_ &&
-                batch_snapshot_baseline_) {
-                const uint64_t preserved_seq =
-                    batch_snapshot_baseline_->last_seq;
-                oplog_applier_->Recover(preserved_seq);
-                preserve_promotion_baseline_ = false;
-                applied_seq_id_.store(preserved_seq, std::memory_order_release);
-                primary_seq_id_.store(preserved_seq, std::memory_order_release);
-                HAMetricManager::instance().set_oplog_applied_sequence_id(
-                    static_cast<int64_t>(preserved_seq));
-                baseline_seq_id = preserved_seq;
-                LOG(INFO)
-                    << "Standby restart resumes preserved promotion cursor, "
-                    << "applied_seq=" << preserved_seq
-                    << ", batch_id=" << batch_snapshot_baseline_->batch_id;
-                return ErrorCode::OK;
-            }
-            preserve_promotion_baseline_ = false;
-            use_batch_snapshot_provider = true;
-        } else if (has_recoverable_local_state) {
-            LOG(INFO) << "Standby warm start: reuse local metadata (keys="
-                      << metadata_store_->GetKeyCount()
-                      << "), recover last_seq_id=" << local_last_seq_id;
-            oplog_applier_->Recover(local_last_seq_id);
-            baseline_seq_id = local_last_seq_id;
+        if (preserve_baseline && metadata_store_ && batch_snapshot_baseline_) {
+            oplog_applier_ = std::make_unique<OpLogApplier>(
+                metadata_store_.get(), cluster_id_);
+            const uint64_t preserved_seq = batch_snapshot_baseline_->last_seq;
+            oplog_applier_->Recover(preserved_seq);
+            baseline_seq_id = preserved_seq;
+            LOG(INFO) << "Standby restart resumes preserved promotion cursor, "
+                      << "applied_seq=" << preserved_seq
+                      << ", batch_id=" << batch_snapshot_baseline_->batch_id;
         } else {
-            baseline_seq_id = 0;
-            metadata_store_->Clear();
-            oplog_applier_->Recover(0);
+            batch_snapshot_baseline_.reset();
+            batch_snapshot_producer_view_version_ = 0;
+
+            if (!has_recoverable_local_state && has_local_metadata) {
+                LOG(WARNING)
+                    << "Discarding local metadata without recoverable sequence "
+                    << "boundary before standby bootstrap";
+                oplog_applier_.reset();
+                metadata_store_ = std::make_unique<StandbyMetadataStore>();
+            }
+
+            oplog_applier_ = std::make_unique<OpLogApplier>(
+                metadata_store_.get(), cluster_id_);
+            if (batch_oplog_snapshot_provider_ &&
+                config_.enable_snapshot_bootstrap) {
+                use_batch_snapshot_provider = true;
+            } else if (has_recoverable_local_state) {
+                LOG(INFO) << "Standby warm start: reuse local metadata (keys="
+                          << metadata_store_->GetKeyCount()
+                          << "), recover last_seq_id=" << local_last_seq_id;
+                oplog_applier_->Recover(local_last_seq_id);
+                baseline_seq_id = local_last_seq_id;
+            } else {
+                baseline_seq_id = 0;
+                metadata_store_->Clear();
+                oplog_applier_->Recover(0);
+            }
         }
     }
 
@@ -818,6 +816,9 @@ HotStandbyService::PromoteAndDetach() {
         ctx.metadata_store = std::move(metadata_store_);
         old_reader = std::move(batch_standby_reader_);
         old_applier = std::move(oplog_applier_);
+        batch_snapshot_baseline_.reset();
+        batch_snapshot_producer_view_version_ = 0;
+        preserve_promotion_baseline_ = false;
     }
     // Destroy old_reader before old_applier (old_reader references applier).
     old_reader.reset();

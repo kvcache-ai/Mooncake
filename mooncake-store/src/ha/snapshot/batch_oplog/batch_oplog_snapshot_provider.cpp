@@ -315,7 +315,7 @@ AttemptResult RestorePointer(
         ObjectReplicaSnapshot restored;
         if (struct_pack::deserialize_to(restored, bytes) !=
                 struct_pack::errc::ok ||
-            !metadata.RestoreObjectReplicas(restored))
+            !metadata.Restore(restored))
             return Invalid(ErrorCode::DESERIALIZE_FAIL);
     }
     if (manifest.weight_metadata) {
@@ -333,8 +333,7 @@ AttemptResult RestorePointer(
         }
         auto decoded_weights =
             DecodeBatchOpLogSnapshotWeightMetadata(weight_bytes);
-        if (!decoded_weights ||
-            !metadata.RestoreWeightMetadata(*decoded_weights)) {
+        if (!decoded_weights || !metadata.Restore(*decoded_weights)) {
             return Invalid(ErrorCode::DESERIALIZE_FAIL);
         }
     }
@@ -345,7 +344,7 @@ AttemptResult RestorePointer(
         owned_applier = std::make_unique<OpLogApplier>(&metadata, cluster_id);
         applier = owned_applier.get();
     }
-    applier->LoadSegmentRegistry(*decoded_segments);
+    metadata.Restore(*decoded_segments);
     const DurablePrefix baseline{.batch_id = descriptor.last_included_batch_id,
                                  .last_seq = descriptor.last_included_seq};
     applier->Recover(baseline.last_seq);
@@ -386,10 +385,12 @@ AttemptResult RestorePointer(
                     return Invalid();
                 }
             }
-            if (!metadata.RestoreMetadata(entry.tenant_id, entry.key,
-                                          entry.metadata)) {
-                return Invalid();
-            }
+        }
+        if (cancelled && cancelled()) {
+            return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
+        }
+        if (!metadata.Restore(decoded_chunk->objects)) {
+            return Invalid();
         }
     }
 
@@ -442,7 +443,7 @@ AttemptResult RestoreCompleteOpLog(
         applier = owned_applier.get();
     }
     applier->Recover(0);
-    applier->LoadSegmentRegistry({});
+    metadata.Restore(std::vector<StandbySegmentInfo>{});
     OpLogBatchStorage storage(cluster_id, backend);
     DurablePrefix durable_prefix;
     const ErrorCode init_error = storage.InitDurablePrefix(durable_prefix);

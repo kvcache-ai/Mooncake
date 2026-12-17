@@ -381,8 +381,8 @@ TEST_F(S3SnapshotObjectStoreTest, ExplicitMissingKeyDoesNotRequireBucketCheck) {
     ASSERT_TRUE(result) << toString(result.error());
     EXPECT_EQ(1u, result->last_included_batch_id);
     EXPECT_EQ(2u, result->last_applied_batch_id);
-    EXPECT_TRUE(metadata.Exists("tenant", "surviving"));
-    EXPECT_FALSE(metadata.Exists("tenant", "removed-by-suffix"));
+    EXPECT_TRUE(metadata.GetObject("tenant", "surviving").has_value());
+    EXPECT_FALSE(metadata.GetObject("tenant", "removed-by-suffix").has_value());
 }
 
 TEST_F(S3SnapshotObjectStoreTest, DoesNotClassifyFreeTextAsNotFound) {

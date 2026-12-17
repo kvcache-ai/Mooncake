@@ -10,17 +10,16 @@
 #include <utility>
 #include <vector>
 
+#include "ha/oplog/oplog_types.h"
 #include "metadata_store.h"
 
 namespace mooncake {
 
-class StandbyMetadataStore {
+class StandbyMetadataStore final {
     using ObjectStore = std::unordered_map<std::string, StandbyObjectMetadata>;
     using TenantStore = std::unordered_map<std::string, ObjectStore>;
 
    public:
-    virtual ~StandbyMetadataStore() = default;
-
     // Move-only RAII snapshot reader holding a shared lock over the entire
     // store (objects, segments, weights, object-storage) so concurrent
     // mutations cannot invalidate traversal iterators or tear snapshot state.
@@ -53,6 +52,7 @@ class StandbyMetadataStore {
         std::vector<StandbySegmentInfo> Segments() const;
         WeightMetadataSnapshot WeightMetadata() const;
         ObjectReplicaSnapshot ObjectReplicas() const;
+        bool ValidateReplicaIds(ReplicaID& max_replica_id) const;
 
        private:
         friend class StandbyMetadataStore;
@@ -67,88 +67,65 @@ class StandbyMetadataStore {
         bool done_{true};
     };
 
-    bool PutMetadata(const std::string& tenant_id, const std::string& key,
-                     const StandbyObjectMetadata& metadata);
-    bool PutMetadata(const std::string& key,
-                     const StandbyObjectMetadata& metadata) {
-        return PutMetadata("default", key, metadata);
-    }
-    bool RestoreMetadata(const std::string& tenant_id, const std::string& key,
-                         const StandbyObjectMetadata& metadata);
-    std::optional<StandbyObjectMetadata> GetMetadata(
-        const std::string& tenant_id, const std::string& key) const;
-    std::optional<StandbyObjectMetadata> GetMetadata(
-        const std::string& key) const {
-        return GetMetadata("default", key);
-    }
-    bool Remove(const std::string& tenant_id, const std::string& key);
-    bool Remove(const std::string& key) { return Remove("default", key); }
-    bool Exists(const std::string& tenant_id, const std::string& key) const;
-    bool Exists(const std::string& key) const { return Exists("default", key); }
-    size_t GetKeyCountForTenant(const std::string& tenant_id) const;
-    size_t GetKeyCount() const;
-    void Clear();
-
+    // Incremental mutations (atomic under a single unique_lock).
+    void PutObject(const std::string& tenant_id, const std::string& key,
+                   const StandbyObjectMetadata& metadata);
+    bool RemoveObject(const std::string& tenant_id, const std::string& key);
     void PutSegment(const StandbySegmentInfo& info);
     void RemoveSegment(const std::string& transport_endpoint);
-    void ReplaceSegments(const std::vector<StandbySegmentInfo>& segments);
-    bool HasSegment(const std::string& transport_endpoint) const;
-    std::optional<StandbySegmentInfo> GetSegment(
-        const std::string& transport_endpoint) const;
-    std::vector<StandbySegmentInfo> GetAllSegments() const;
+    bool Apply(const WeightMetadataUpsertOp& upsert);
+    bool Apply(const WeightMetadataDeleteOp& deletion);
+    bool Apply(const WeightRevisionLease& lease);
+    bool Apply(const WeightLeaseDeleteOp& deletion);
+    bool Apply(const std::string& tenant_id, const std::string& key,
+               const ObjectReplicaMutation& mutation);
 
-    bool PutWeightMetadata(const WeightRevisionMetadata& metadata);
-    bool PutWeightMetadataAndOperation(
-        const WeightRevisionMetadata& metadata,
-        const std::optional<WeightResidencyOperation>& operation);
-    std::optional<WeightRevisionMetadata> GetWeightMetadata(
-        const WeightRevisionIdentity& identity) const;
-    std::optional<uint64_t> GetWeightMetadataTombstoneGeneration(
-        const WeightRevisionIdentity& identity) const;
-    bool RemoveWeightMetadata(const WeightRevisionIdentity& identity,
-                              uint64_t metadata_generation);
-    bool PutWeightLease(const WeightRevisionLease& lease);
-    std::optional<WeightRevisionLease> GetWeightLease(uint64_t lease_id) const;
-    std::optional<WeightRevisionLease> GetWeightLeaseTombstone(
-        uint64_t lease_id) const;
-    // Virtual test seam for injecting lease-removal failures during replay.
-    virtual bool RemoveWeightLease(uint64_t lease_id,
-                                   const WeightRevisionIdentity& identity,
-                                   uint64_t fenced_metadata_generation);
-    bool PutWeightOperation(const WeightResidencyOperation& operation);
-    std::optional<WeightResidencyOperation> GetWeightOperation(
-        uint64_t operation_id) const;
-    bool RestoreWeightMetadata(const WeightMetadataSnapshot& snapshot);
-    WeightMetadataSnapshot SnapshotWeightMetadata() const;
-    bool ApplyObjectReplicaMutation(const std::string& tenant_id,
-                                    const std::string& key,
-                                    const ObjectReplicaMutation& mutation);
-    bool RestoreObjectReplicas(const ObjectReplicaSnapshot& snapshot);
-    ObjectReplicaSnapshot SnapshotObjectReplicas() const;
-    bool HasObjectReplicaState() const;
+    // Bulk snapshot baseline restore (single unique_lock per domain/chunk).
+    bool Restore(const std::vector<StandbyObjectEntry>& objects);
+    void Restore(const std::vector<StandbySegmentInfo>& segments);
+    bool Restore(const WeightMetadataSnapshot& snapshot);
+    bool Restore(const ObjectReplicaSnapshot& snapshot);
 
-    bool ValidateReplicaIds(ReplicaID& max_replica_id) const;
+    // Consistent multi-domain read view.
     ScopedSnapshotReader OpenSnapshotReader() const;
 
+    // Lifecycle & lightweight point/invariant queries.
+    void Clear();
+    size_t GetKeyCount() const;
+    bool HasObjectReplicaState() const;
+    bool ValidateReplicaIds(ReplicaID& max_replica_id) const;
+    std::optional<StandbyObjectMetadata> GetObject(
+        const std::string& tenant_id, const std::string& key) const;
+    std::optional<StandbySegmentInfo> GetSegment(
+        const std::string& transport_endpoint) const;
+
    private:
-    std::vector<StandbySegmentInfo> GetAllSegmentsLocked() const;
-    WeightMetadataSnapshot SnapshotWeightMetadataLocked() const;
-    ObjectReplicaSnapshot SnapshotObjectReplicasLocked() const;
+    struct State {
+        TenantStore objects;
+        std::unordered_map<std::string, StandbySegmentInfo> segments;
+        std::optional<ObjectReplicaTarget> object_storage_target;
+        std::map<std::string, ObjectUploadRecord> object_uploads;
+        std::unordered_map<ReplicaID, std::string> object_upload_names;
+        std::map<WeightRevisionIdentity, WeightRevisionMetadata>
+            weight_metadata;
+        std::map<WeightRevisionIdentity, uint64_t> weight_metadata_tombstones;
+        std::unordered_map<uint64_t, WeightRevisionLease> weight_leases;
+        std::unordered_map<uint64_t, WeightRevisionLease>
+            weight_lease_tombstones;
+        std::unordered_map<uint64_t, WeightResidencyOperation>
+            weight_operations;
+        std::map<WeightLineageIdentity, WeightLineageMetadata> weight_lineages;
+        uint64_t next_weight_lease_id{1};
+        uint64_t next_weight_operation_id{1};
+    };
+
+    std::vector<StandbySegmentInfo> SegmentsLocked() const;
+    WeightMetadataSnapshot WeightMetadataLocked() const;
+    ObjectReplicaSnapshot ObjectReplicasLocked() const;
+    bool ValidateReplicaIdsLocked(ReplicaID& max_replica_id) const;
 
     mutable std::shared_mutex mutex_;
-    TenantStore store_;
-    std::unordered_map<std::string, StandbySegmentInfo> segments_by_endpoint_;
-    std::optional<ObjectReplicaTarget> object_storage_target_;
-    std::map<std::string, ObjectUploadRecord> object_uploads_;
-    std::unordered_map<ReplicaID, std::string> object_upload_names_;
-    std::map<WeightRevisionIdentity, WeightRevisionMetadata> weight_metadata_;
-    std::map<WeightRevisionIdentity, uint64_t> weight_metadata_tombstones_;
-    std::unordered_map<uint64_t, WeightRevisionLease> weight_leases_;
-    std::unordered_map<uint64_t, WeightRevisionLease> weight_lease_tombstones_;
-    std::unordered_map<uint64_t, WeightResidencyOperation> weight_operations_;
-    std::map<WeightLineageIdentity, WeightLineageMetadata> weight_lineages_;
-    uint64_t next_weight_lease_id_{1};
-    uint64_t next_weight_operation_id_{1};
+    State state_;
 };
 
 }  // namespace mooncake

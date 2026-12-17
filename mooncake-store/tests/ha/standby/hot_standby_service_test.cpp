@@ -630,7 +630,7 @@ TEST_F(HotStandbyServiceTest, TestPromoteAndDetach_WhenReady) {
     EXPECT_FALSE(result->is_batch_oplog);
     EXPECT_EQ(1u, result->applied_seq_id);
     ASSERT_NE(nullptr, result->metadata_store);
-    auto meta = result->metadata_store->GetMetadata("default", "batch_key_1");
+    auto meta = result->metadata_store->GetObject("default", "batch_key_1");
     ASSERT_TRUE(meta.has_value());
     EXPECT_EQ(1024u, meta->size);
     EXPECT_TRUE(result->Segments().empty());
@@ -1447,6 +1447,74 @@ TEST_F(PromotionCatchUpTest, PersistentSuffixGapBacksOffInsteadOfBusySpinning) {
         batch_backend_->range_calls() - range_calls_before;
     EXPECT_GE(linearizable_calls, 1);
     EXPECT_LE(linearizable_calls, 15);
+}
+
+TEST_F(PromotionCatchUpTest,
+       NonSnapshotPromotionFailureResumesAndClearsPreservedCursor) {
+    // Apply PUT + REMOVE so the store has 0 keys at applied_seq=2, then fail
+    // promotion catch-up on a missing batch 3. Restart must resume cleanly
+    // from the preserved cursor, consume the one-shot flag, and allow a later
+    // cold Start() after a successful PromoteAndDetach().
+    config_.batch_oplog_retry_timeout_sec = 0;
+    service_ = std::make_unique<HotStandbyService>(config_);
+    service_->SetBatchKvBackend(batch_backend_);
+
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(BuildBatchRecordKey(cluster_id_, 1),
+                                  EncodeOpLogBatchRecord(MakeCaptureBatch(
+                                      1, 1, OpType::PUT_END, "ephemeral",
+                                      MakeValidPayload()))));
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(BuildBatchRecordKey(cluster_id_, 2),
+                                  EncodeOpLogBatchRecord(MakeCaptureBatch(
+                                      2, 2, OpType::REMOVE, "ephemeral"))));
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 2, .last_seq = 2})));
+
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    ASSERT_TRUE(WaitForAppliedSequence(*service_, 2));
+    EXPECT_EQ(0u, service_->GetMetadataCount());
+
+    // Advance durable prefix without writing batch 3 so promotion catch-up
+    // fails and preserves the applied cursor {batch_id=2, last_seq=2}.
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 3, .last_seq = 3})));
+    auto failed_promote = service_->PromoteAndDetach();
+    ASSERT_FALSE(failed_promote.has_value());
+    EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, failed_promote.error());
+    EXPECT_EQ(ha::StandbyPhase::kFailed, service_->GetPhase());
+
+    // Publish batch 3 and restart: preserved cursor must resume cleanly even
+    // though the store currently has 0 keys.
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildBatchRecordKey(cluster_id_, 3),
+                  EncodeOpLogBatchRecord(MakeCaptureBatch(
+                      3, 3, OpType::PUT_END, "live_key", MakeValidPayload()))));
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    ASSERT_TRUE(WaitForAppliedSequence(*service_, 3));
+
+    auto promoted = service_->PromoteAndDetach();
+    ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
+    EXPECT_FALSE(promoted->is_batch_oplog);
+    EXPECT_EQ(3u, promoted->applied_seq_id);
+    ASSERT_NE(nullptr, promoted->metadata_store);
+    EXPECT_TRUE(
+        promoted->metadata_store->GetObject("tenant", "live_key").has_value());
+
+    // Re-entering standby after detach must cold-start cleanly without a stale
+    // preserved cursor breaking SetBaselineCursor().
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    ASSERT_TRUE(WaitForAppliedSequence(*service_, 3));
+    EXPECT_EQ(1u, service_->GetMetadataCount());
+    service_->Stop();
 }
 
 TEST_F(HotStandbyServiceTest,

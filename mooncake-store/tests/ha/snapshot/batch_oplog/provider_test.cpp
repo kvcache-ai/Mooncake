@@ -285,8 +285,9 @@ TEST_F(BatchOpLogSnapshotProviderTest,
     EXPECT_EQ(2u, result->last_applied_batch_id);
     EXPECT_EQ(4u, applier.GetExpectedSequenceId());
     EXPECT_EQ(1u, restored.GetKeyCount());
-    EXPECT_FALSE(restored.Exists("tenant", "removed-after-snapshot"));
-    const auto recovered = restored.GetMetadata("tenant", "managed-weight");
+    EXPECT_FALSE(
+        restored.GetObject("tenant", "removed-after-snapshot").has_value());
+    const auto recovered = restored.GetObject("tenant", "managed-weight");
     ASSERT_TRUE(recovered.has_value());
     EXPECT_EQ(metadata_value.client_id, recovered->client_id);
     EXPECT_EQ(8192u, recovered->size);
@@ -358,7 +359,7 @@ TEST_F(BatchOpLogSnapshotProviderTest,
     ASSERT_FALSE(result);
     EXPECT_EQ(ErrorCode::ETCD_CTX_CANCELLED, result.error());
     EXPECT_EQ(0u, metadata.GetKeyCount());
-    EXPECT_TRUE(metadata.GetAllSegments().empty());
+    EXPECT_TRUE(metadata.OpenSnapshotReader().Segments().empty());
     EXPECT_EQ(1u, applier.GetExpectedSequenceId());
 }
 
@@ -378,7 +379,7 @@ TEST_F(BatchOpLogSnapshotProviderTest, EmptyCompleteHistoryIsAValidBaseline) {
     EXPECT_EQ(0u, result->last_included_seq);
     EXPECT_EQ(0u, result->last_included_batch_id);
     EXPECT_EQ(0u, metadata.GetKeyCount());
-    EXPECT_TRUE(metadata.GetAllSegments().empty());
+    EXPECT_TRUE(metadata.OpenSnapshotReader().Segments().empty());
 }
 
 TEST_F(BatchOpLogSnapshotProviderTest, UsesFallbackWhenLatestIsCorrupt) {
@@ -575,7 +576,7 @@ TEST_F(BatchOpLogSnapshotProviderTest,
         if (result) continue;
         EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, result.error());
         EXPECT_EQ(0u, metadata.GetKeyCount());
-        EXPECT_TRUE(metadata.GetAllSegments().empty());
+        EXPECT_TRUE(metadata.OpenSnapshotReader().Segments().empty());
         EXPECT_EQ(1u, applier.GetExpectedSequenceId());
     }
 }

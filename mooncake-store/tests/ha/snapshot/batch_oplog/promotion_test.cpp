@@ -209,7 +209,7 @@ TEST(BatchOpLogPromotionTest,
          .descriptor_variant = DiskDescriptor{.file_path = "managed-weight",
                                               .object_size = object.size},
          .status = ReplicaStatus::COMPLETE});
-    ASSERT_TRUE(metadata->PutMetadata("tenant", "managed-weight", object));
+    metadata->PutObject("tenant", "managed-weight", object);
 
     ha::PromotionContext context;
     context.metadata_store = std::move(metadata);
@@ -246,7 +246,7 @@ TEST(BatchOpLogPromotionTest,
          .descriptor_variant = DiskDescriptor{.file_path = "plain-oplog-disk",
                                               .object_size = object.size},
          .status = ReplicaStatus::COMPLETE});
-    ASSERT_TRUE(metadata->PutMetadata("tenant-x", "k-stream", object));
+    metadata->PutObject("tenant-x", "k-stream", object);
 
     ha::PromotionContext context;
     context.metadata_store = std::move(metadata);

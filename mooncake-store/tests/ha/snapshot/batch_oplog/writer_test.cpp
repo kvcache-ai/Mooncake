@@ -408,9 +408,9 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
         captured.last_included_batch_id = handoff->applied_cursor.batch_id;
         captured.last_included_seq = handoff->applied_cursor.last_seq;
         captured.weight_metadata =
-            handoff->metadata_store->SnapshotWeightMetadata();
+            handoff->metadata_store->OpenSnapshotReader().WeightMetadata();
         captured.object_storage =
-            handoff->metadata_store->SnapshotObjectReplicas();
+            handoff->metadata_store->OpenSnapshotReader().ObjectReplicas();
         captured.handoff = std::move(*handoff);
         return captured;
     }
@@ -534,7 +534,9 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
         ASSERT_TRUE(handoff) << toString(handoff.error());
         EXPECT_EQ(cursor, handoff->applied_cursor);
         ASSERT_TRUE(handoff->metadata_store);
-        EXPECT_EQ(expected, handoff->metadata_store->SnapshotWeightMetadata());
+        EXPECT_EQ(
+            expected,
+            handoff->metadata_store->OpenSnapshotReader().WeightMetadata());
         MasterService restored;
         ASSERT_TRUE(restored.RestoreFromPromotionContext(*handoff));
         for (const auto& metadata : expected.metadata) {
@@ -649,7 +651,9 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
         auto source = Bootstrap(backend_, object_store);
         auto handoff = source->PromoteAndDetach();
         ASSERT_TRUE(handoff);
-        ASSERT_EQ(before, handoff->metadata_store->SnapshotWeightMetadata());
+        ASSERT_EQ(
+            before,
+            handoff->metadata_store->OpenSnapshotReader().WeightMetadata());
         MasterService primary(
             MasterServiceConfig::builder()
                 .set_enable_ha(true)
@@ -740,7 +744,8 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
                 EXPECT_EQ(WeightAvailabilityState::DELETING,
                           upsert.metadata.availability);
                 EXPECT_FALSE(upsert.metadata.operation_id.has_value());
-                const auto snapshot = replayed.SnapshotWeightMetadata();
+                const auto snapshot =
+                    replayed.OpenSnapshotReader().WeightMetadata();
                 WeightMetadataStore restored;
                 ASSERT_TRUE(restored.RestoreSnapshot(snapshot));
                 const auto queried = restored.QueryOperation(9);
@@ -752,7 +757,7 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
         }
         EXPECT_EQ(1u, cancellation_envelopes);
         EXPECT_EQ(final_cursor.last_seq + 1, applier.GetExpectedSequenceId());
-        EXPECT_EQ(expected, replayed.SnapshotWeightMetadata());
+        EXPECT_EQ(expected, replayed.OpenSnapshotReader().WeightMetadata());
         auto restored = Bootstrap(backend_, object_store);
         VerifyPromotion(*restored, expected, final_cursor);
     }
@@ -948,8 +953,8 @@ TEST_F(BatchOpLogSnapshotWriterTest,
             capture->weight_metadata.lineages =
                 std::vector<WeightLineageMetadata>{};
         }
-        ASSERT_TRUE(capture->handoff.metadata_store->RestoreWeightMetadata(
-            capture->weight_metadata));
+        ASSERT_TRUE(
+            capture->handoff.metadata_store->Restore(capture->weight_metadata));
         FakeObjectStore object_store;
         BatchOpLogSnapshotWriter writer(object_store);
         auto encoded =
@@ -1019,8 +1024,7 @@ TEST_F(BatchOpLogSnapshotWriterTest,
             }};
         }
         ASSERT_TRUE(ValidateWeightMetadataSnapshot(weights));
-        ASSERT_TRUE(
-            capture->handoff.metadata_store->RestoreWeightMetadata(weights));
+        ASSERT_TRUE(capture->handoff.metadata_store->Restore(weights));
         FakeObjectStore object_store;
         BatchOpLogSnapshotWriter writer(object_store);
         auto encoded =
@@ -1412,7 +1416,7 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     StandbyMetadataStore restored;
     auto result = provider.RestoreBaseline(restored);
     ASSERT_TRUE(result) << toString(result.error());
-    EXPECT_EQ(expected, restored.SnapshotWeightMetadata());
+    EXPECT_EQ(expected, restored.OpenSnapshotReader().WeightMetadata());
 
     auto renewed = lease;
     renewed.expires_at_ms = 2000;
@@ -1439,7 +1443,7 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     ASSERT_TRUE(provider.RestoreBaseline(restored));
     auto after_suffix = expected;
     after_suffix.leases.front() = renewed;
-    EXPECT_EQ(after_suffix, restored.SnapshotWeightMetadata());
+    EXPECT_EQ(after_suffix, restored.OpenSnapshotReader().WeightMetadata());
 
     const auto weight_key =
         ha::BuildBatchOpLogSnapshotWeightMetadataKey("snapshots", "1-42");
@@ -1449,7 +1453,8 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     weight_bytes.back() ^= 1;
     ASSERT_TRUE(object_store.UploadBuffer(weight_key, weight_bytes));
     EXPECT_FALSE(provider.RestoreBaseline(restored));
-    EXPECT_TRUE(restored.SnapshotWeightMetadata().metadata.empty());
+    EXPECT_TRUE(
+        restored.OpenSnapshotReader().WeightMetadata().metadata.empty());
 }
 
 TEST_F(BatchOpLogSnapshotWriterTest,
@@ -1509,17 +1514,17 @@ TEST_F(BatchOpLogSnapshotWriterTest,
                                         "snapshots");
     StandbyMetadataStore restored;
     ASSERT_TRUE(provider.RestoreBaseline(restored));
-    EXPECT_EQ(
-        struct_pack::serialize<std::string>(restored.SnapshotObjectReplicas()),
-        expected);
-    EXPECT_TRUE(restored.Exists("tenant", "key-0"));
+    EXPECT_EQ(struct_pack::serialize<std::string>(
+                  restored.OpenSnapshotReader().ObjectReplicas()),
+              expected);
+    EXPECT_TRUE(restored.GetObject("tenant", "key-0").has_value());
 
     // The baseline must fail closed if this new artifact is corrupt.
     objects.PutExisting(
         ha::BuildBatchOpLogSnapshotObjectStorageKey("snapshots", "1-45"));
     StandbyMetadataStore corrupt;
     EXPECT_FALSE(provider.RestoreBaseline(corrupt));
-    EXPECT_FALSE(corrupt.Exists("tenant", "key-0"));
+    EXPECT_FALSE(corrupt.GetObject("tenant", "key-0").has_value());
 }
 
 TEST_F(BatchOpLogSnapshotWriterTest,

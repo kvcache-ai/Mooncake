@@ -40,7 +40,7 @@ struct PromotionContext {
     }
 
     std::vector<StandbySegmentInfo> Segments() const {
-        return metadata_store ? metadata_store->GetAllSegments()
+        return metadata_store ? metadata_store->OpenSnapshotReader().Segments()
                               : std::vector<StandbySegmentInfo>{};
     }
 };

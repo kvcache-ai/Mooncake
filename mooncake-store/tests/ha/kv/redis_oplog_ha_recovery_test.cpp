@@ -167,7 +167,7 @@ TEST_F(RedisOpLogRecoveryTest, StandbyAppliesPrimaryBatchesFromRedis) {
     const auto first = reader_->PollOnce();
     EXPECT_EQ(OpLogBatchStandbyPollDisposition::OK, first.disposition);
     EXPECT_EQ(1u, first.applied_entries);
-    auto stored = metadata_->GetMetadata("tenant", "alpha");
+    auto stored = metadata_->GetObject("tenant", "alpha");
     ASSERT_TRUE(stored.has_value());
     EXPECT_EQ(64u, stored->size);
 
@@ -176,7 +176,7 @@ TEST_F(RedisOpLogRecoveryTest, StandbyAppliesPrimaryBatchesFromRedis) {
     const auto second = reader_->PollOnce();
     EXPECT_EQ(OpLogBatchStandbyPollDisposition::OK, second.disposition);
     EXPECT_EQ(1u, second.applied_entries);
-    EXPECT_TRUE(metadata_->GetMetadata("tenant", "beta").has_value());
+    EXPECT_TRUE(metadata_->GetObject("tenant", "beta").has_value());
 }
 
 TEST_F(RedisOpLogRecoveryTest, PromotedLeaderContinuesTheSameOpLog) {
@@ -199,7 +199,7 @@ TEST_F(RedisOpLogRecoveryTest, PromotedLeaderContinuesTheSameOpLog) {
     const auto caught_up = reader_->PollOnce();
     EXPECT_EQ(OpLogBatchStandbyPollDisposition::OK, caught_up.disposition);
     EXPECT_EQ(1u, caught_up.applied_entries);
-    EXPECT_TRUE(metadata_->GetMetadata("tenant", "after").has_value());
+    EXPECT_TRUE(metadata_->GetObject("tenant", "after").has_value());
     DurablePrefix durable;
     ASSERT_EQ(ErrorCode::OK, primary.ReadDurablePrefix(durable));
     EXPECT_EQ(2u, durable.batch_id);

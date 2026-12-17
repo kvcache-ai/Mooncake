@@ -1,5 +1,7 @@
 #include "ha/standby_metadata_store.h"
 
+#include <glog/logging.h>
+
 #include <algorithm>
 #include <limits>
 #include <mutex>
@@ -43,13 +45,30 @@ bool ValidateObjectUploadRecord(const ObjectUploadRecord& record) {
             (!record.upload_finished && record.not_before_ms == 0));
 }
 
+bool SameImmutableWeightReference(const WeightRevisionMetadata& lhs,
+                                  const WeightRevisionMetadata& rhs) {
+    if (lhs.identity != rhs.identity ||
+        lhs.created_at_ms != rhs.created_at_ms ||
+        lhs.affinity_count != rhs.affinity_count ||
+        lhs.affinity_digest != rhs.affinity_digest) {
+        return false;
+    }
+    if (lhs.availability == WeightAvailabilityState::IMPORTING) {
+        return lhs.manifest.payload_group_id == rhs.manifest.payload_group_id &&
+               lhs.manifest.payload_count == rhs.manifest.payload_count &&
+               lhs.manifest.logical_bytes == rhs.manifest.logical_bytes &&
+               lhs.policy == rhs.policy;
+    }
+    return lhs.manifest == rhs.manifest;
+}
+
 }  // namespace
 
 StandbyMetadataStore::ScopedSnapshotReader::ScopedSnapshotReader(
     const StandbyMetadataStore& store)
     : store_(&store), lock_(store.mutex_) {
-    tenant_ = store.store_.cbegin();
-    tenant_end_ = store.store_.cend();
+    tenant_ = store.state_.objects.cbegin();
+    tenant_end_ = store.state_.objects.cend();
     done_ = tenant_ == tenant_end_;
     if (!done_) {
         object_ = tenant_->second.cbegin();
@@ -86,7 +105,7 @@ StandbyMetadataStore::ScopedSnapshotReader::Segments() const {
     if (store_ == nullptr || !lock_.owns_lock()) {
         return {};
     }
-    return store_->GetAllSegmentsLocked();
+    return store_->SegmentsLocked();
 }
 
 WeightMetadataSnapshot
@@ -94,7 +113,7 @@ StandbyMetadataStore::ScopedSnapshotReader::WeightMetadata() const {
     if (store_ == nullptr || !lock_.owns_lock()) {
         return {};
     }
-    return store_->SnapshotWeightMetadataLocked();
+    return store_->WeightMetadataLocked();
 }
 
 ObjectReplicaSnapshot
@@ -102,12 +121,309 @@ StandbyMetadataStore::ScopedSnapshotReader::ObjectReplicas() const {
     if (store_ == nullptr || !lock_.owns_lock()) {
         return {};
     }
-    return store_->SnapshotObjectReplicasLocked();
+    return store_->ObjectReplicasLocked();
 }
 
-bool StandbyMetadataStore::ApplyObjectReplicaMutation(
-    const std::string& tenant_id, const std::string& key,
-    const ObjectReplicaMutation& mutation) {
+bool StandbyMetadataStore::ScopedSnapshotReader::ValidateReplicaIds(
+    ReplicaID& max_replica_id) const {
+    if (store_ == nullptr || !lock_.owns_lock()) {
+        return false;
+    }
+    return store_->ValidateReplicaIdsLocked(max_replica_id);
+}
+
+void StandbyMetadataStore::PutObject(const std::string& tenant_id,
+                                     const std::string& key,
+                                     const StandbyObjectMetadata& metadata) {
+    std::unique_lock lock(mutex_);
+    state_.objects[NormalizeTenantId(tenant_id)][key] = metadata;
+}
+
+bool StandbyMetadataStore::RemoveObject(const std::string& tenant_id,
+                                        const std::string& key) {
+    std::unique_lock lock(mutex_);
+    auto tenant = state_.objects.find(NormalizeTenantId(tenant_id));
+    if (tenant == state_.objects.end() || tenant->second.erase(key) == 0) {
+        return false;
+    }
+    if (tenant->second.empty()) {
+        state_.objects.erase(tenant);
+    }
+    return true;
+}
+
+void StandbyMetadataStore::PutSegment(const StandbySegmentInfo& info) {
+    std::unique_lock lock(mutex_);
+    state_.segments[info.transport_endpoint] = info;
+}
+
+void StandbyMetadataStore::RemoveSegment(
+    const std::string& transport_endpoint) {
+    std::unique_lock lock(mutex_);
+    state_.segments.erase(transport_endpoint);
+}
+
+bool StandbyMetadataStore::Apply(const WeightMetadataUpsertOp& upsert) {
+    if (!ValidateWeightRevisionMetadata(upsert.metadata).ok()) {
+        return false;
+    }
+    const auto& next = upsert.metadata;
+    if ((next.operation_id.has_value() &&
+         (!upsert.operation.has_value() ||
+          upsert.operation->identity != next.identity ||
+          upsert.operation->operation_id != *next.operation_id ||
+          upsert.operation->fenced_metadata_generation !=
+              next.metadata_generation ||
+          !IsValidWeightOperationShape(*upsert.operation))) ||
+        (!next.operation_id.has_value() && upsert.operation.has_value() &&
+         (upsert.operation->identity != next.identity ||
+          !IsWeightOperationTerminal(upsert.operation->message) ||
+          upsert.operation->fenced_metadata_generation >=
+              next.metadata_generation ||
+          (upsert.operation->message == kWeightOperationCompletedMessage &&
+           upsert.operation->target_residency != next.residency) ||
+          (upsert.operation->message == kWeightOperationCancelledMessage &&
+           next.availability != WeightAvailabilityState::DELETING)))) {
+        LOG(ERROR) << "StandbyMetadataStore: inconsistent weight operation "
+                      "payload, key="
+                   << MakeWeightRevisionMetadataKey(next.identity);
+        return false;
+    }
+
+    std::unique_lock lock(mutex_);
+    auto publish = [&]() {
+        state_.weight_metadata[next.identity] = next;
+        if (upsert.operation.has_value()) {
+            const auto& op = *upsert.operation;
+            state_.weight_operations[op.operation_id] = op;
+            if (op.operation_id < std::numeric_limits<uint64_t>::max()) {
+                state_.next_weight_operation_id = std::max(
+                    state_.next_weight_operation_id, op.operation_id + 1);
+            }
+        }
+        return true;
+    };
+
+    if (state_.weight_metadata_tombstones.contains(next.identity)) {
+        LOG(ERROR) << "StandbyMetadataStore: weight metadata is fenced by "
+                      "tombstone, key="
+                   << MakeWeightRevisionMetadataKey(next.identity);
+        return false;
+    }
+
+    const auto current_it = state_.weight_metadata.find(next.identity);
+    if (current_it == state_.weight_metadata.end()) {
+        if (upsert.operation.has_value() &&
+            upsert.operation->message == kWeightOperationCancelledMessage) {
+            LOG(ERROR) << "StandbyMetadataStore: cancellation has no current "
+                          "metadata, key="
+                       << MakeWeightRevisionMetadataKey(next.identity)
+                       << ", operation_id=" << upsert.operation->operation_id;
+            return false;
+        }
+        if (next.metadata_generation != 1) {
+            LOG(ERROR) << "StandbyMetadataStore: initial weight metadata "
+                          "generation must be one, key="
+                       << MakeWeightRevisionMetadataKey(next.identity)
+                       << ", generation=" << next.metadata_generation;
+            return false;
+        }
+        return publish();
+    }
+
+    const auto& current = current_it->second;
+    if (current == next) {
+        if (!upsert.operation.has_value()) {
+            return true;
+        }
+        const auto op_it =
+            state_.weight_operations.find(upsert.operation->operation_id);
+        const bool same_op = op_it != state_.weight_operations.end() &&
+                             op_it->second == *upsert.operation;
+        if (upsert.operation->message == kWeightOperationCancelledMessage) {
+            if (!same_op) {
+                LOG(ERROR) << "StandbyMetadataStore: cancellation duplicate "
+                              "operation mismatch, key="
+                           << MakeWeightRevisionMetadataKey(next.identity)
+                           << ", operation_id="
+                           << upsert.operation->operation_id;
+                return false;
+            }
+            return true;
+        }
+        return same_op || publish();
+    }
+
+    if (upsert.operation.has_value() &&
+        upsert.operation->message == kWeightOperationCancelledMessage) {
+        const auto prev_it =
+            state_.weight_operations.find(upsert.operation->operation_id);
+        if (prev_it == state_.weight_operations.end() ||
+            current.operation_id != upsert.operation->operation_id ||
+            current.metadata_generation !=
+                prev_it->second.fenced_metadata_generation ||
+            IsWeightOperationTerminal(prev_it->second.message) ||
+            upsert.operation->updated_at_ms < prev_it->second.updated_at_ms) {
+            LOG(ERROR) << "StandbyMetadataStore: cancellation prior lineage "
+                          "mismatch, key="
+                       << MakeWeightRevisionMetadataKey(next.identity)
+                       << ", operation_id=" << upsert.operation->operation_id;
+            return false;
+        }
+        // Cancellation changes only the terminal message and update time.
+        // Preserve the exact operation lineage, target and progress on replay.
+        auto unchanged = *upsert.operation;
+        unchanged.message = prev_it->second.message;
+        unchanged.updated_at_ms = prev_it->second.updated_at_ms;
+        if (unchanged != prev_it->second) {
+            LOG(ERROR) << "StandbyMetadataStore: cancellation changes "
+                          "operation fields, key="
+                       << MakeWeightRevisionMetadataKey(next.identity)
+                       << ", operation_id=" << upsert.operation->operation_id;
+            return false;
+        }
+    }
+
+    if (!CanAdvanceWeightMetadataGeneration(current.metadata_generation) ||
+        next.metadata_generation != current.metadata_generation + 1 ||
+        next.updated_at_ms < current.updated_at_ms ||
+        !SameImmutableWeightReference(current, next) ||
+        (current.availability != next.availability &&
+         !IsValidWeightAvailabilityTransition(current.availability,
+                                              next.availability))) {
+        LOG(ERROR) << "StandbyMetadataStore: stale or conflicting weight "
+                      "metadata, key="
+                   << MakeWeightRevisionMetadataKey(next.identity)
+                   << ", current_generation=" << current.metadata_generation
+                   << ", incoming_generation=" << next.metadata_generation;
+        return false;
+    }
+    return publish();
+}
+
+bool StandbyMetadataStore::Apply(const WeightMetadataDeleteOp& deletion) {
+    if (!ValidateWeightRevisionIdentity(deletion.identity).ok() ||
+        deletion.metadata_generation == 0) {
+        return false;
+    }
+
+    std::unique_lock lock(mutex_);
+    const auto current_it = state_.weight_metadata.find(deletion.identity);
+    if (current_it == state_.weight_metadata.end()) {
+        const auto tomb_it =
+            state_.weight_metadata_tombstones.find(deletion.identity);
+        return tomb_it != state_.weight_metadata_tombstones.end() &&
+               tomb_it->second == deletion.metadata_generation;
+    }
+    if (current_it->second.metadata_generation !=
+        deletion.metadata_generation) {
+        LOG(ERROR) << "StandbyMetadataStore: stale weight metadata delete, "
+                      "key="
+                   << MakeWeightRevisionMetadataKey(deletion.identity)
+                   << ", current_generation="
+                   << current_it->second.metadata_generation
+                   << ", delete_generation=" << deletion.metadata_generation;
+        return false;
+    }
+    state_.weight_metadata.erase(current_it);
+    state_.weight_metadata_tombstones[deletion.identity] =
+        deletion.metadata_generation;
+    return true;
+}
+
+bool StandbyMetadataStore::Apply(const WeightRevisionLease& lease) {
+    if (lease.lease_id == 0 ||
+        !ValidateWeightRevisionIdentity(lease.identity).ok() ||
+        !IsValidWeightComponent(lease.holder) || lease.expires_at_ms == 0 ||
+        lease.fenced_metadata_generation == 0) {
+        return false;
+    }
+
+    std::unique_lock lock(mutex_);
+    if (state_.weight_lease_tombstones.contains(lease.lease_id)) {
+        LOG(ERROR) << "StandbyMetadataStore: weight lease is fenced by "
+                      "tombstone, id="
+                   << lease.lease_id;
+        return false;
+    }
+    const auto current_it = state_.weight_leases.find(lease.lease_id);
+    if (current_it == state_.weight_leases.end()) {
+        const auto rev_it = state_.weight_metadata.find(lease.identity);
+        if (rev_it == state_.weight_metadata.end() ||
+            rev_it->second.metadata_generation !=
+                lease.fenced_metadata_generation) {
+            LOG(ERROR) << "StandbyMetadataStore: new weight lease references "
+                          "stale revision, id="
+                       << lease.lease_id;
+            return false;
+        }
+    } else {
+        const auto& current = current_it->second;
+        if (current == lease) {
+            return true;
+        }
+        if (current.identity != lease.identity ||
+            current.holder != lease.holder ||
+            current.fenced_metadata_generation !=
+                lease.fenced_metadata_generation ||
+            lease.expires_at_ms < current.expires_at_ms) {
+            LOG(ERROR) << "StandbyMetadataStore: conflicting weight lease "
+                          "upsert, id="
+                       << lease.lease_id;
+            return false;
+        }
+        const auto rev_it = state_.weight_metadata.find(lease.identity);
+        if (rev_it == state_.weight_metadata.end() ||
+            rev_it->second.metadata_generation <
+                lease.fenced_metadata_generation) {
+            LOG(ERROR) << "StandbyMetadataStore: renewed weight lease "
+                          "references missing revision, id="
+                       << lease.lease_id;
+            return false;
+        }
+    }
+
+    state_.weight_leases[lease.lease_id] = lease;
+    if (lease.lease_id < std::numeric_limits<uint64_t>::max()) {
+        state_.next_weight_lease_id =
+            std::max(state_.next_weight_lease_id, lease.lease_id + 1);
+    }
+    return true;
+}
+
+bool StandbyMetadataStore::Apply(const WeightLeaseDeleteOp& deletion) {
+    if (deletion.lease_id == 0 ||
+        !ValidateWeightRevisionIdentity(deletion.identity).ok() ||
+        deletion.fenced_metadata_generation == 0) {
+        return false;
+    }
+
+    std::unique_lock lock(mutex_);
+    const auto current_it = state_.weight_leases.find(deletion.lease_id);
+    if (current_it == state_.weight_leases.end()) {
+        const auto tomb_it =
+            state_.weight_lease_tombstones.find(deletion.lease_id);
+        return tomb_it != state_.weight_lease_tombstones.end() &&
+               tomb_it->second.identity == deletion.identity &&
+               tomb_it->second.fenced_metadata_generation ==
+                   deletion.fenced_metadata_generation;
+    }
+    if (current_it->second.identity != deletion.identity ||
+        current_it->second.fenced_metadata_generation !=
+            deletion.fenced_metadata_generation) {
+        LOG(ERROR) << "StandbyMetadataStore: stale weight lease delete, id="
+                   << deletion.lease_id;
+        return false;
+    }
+    WeightRevisionLease tombstone = std::move(current_it->second);
+    state_.weight_leases.erase(current_it);
+    state_.weight_lease_tombstones[deletion.lease_id] = std::move(tombstone);
+    return true;
+}
+
+bool StandbyMetadataStore::Apply(const std::string& tenant_id,
+                                 const std::string& key,
+                                 const ObjectReplicaMutation& mutation) {
     if (key.empty() || !ValidTarget(mutation.target) ||
         (mutation.records.empty() && mutation.forget.empty()) ||
         (mutation.remove_value && !mutation.metadata_payload.empty())) {
@@ -137,16 +453,17 @@ bool StandbyMetadataStore::ApplyObjectReplicaMutation(
         if (name.empty() || !changed.insert(name).second) return false;
     }
     std::unique_lock lock(mutex_);
-    if (object_storage_target_ && *object_storage_target_ != mutation.target) {
+    if (state_.object_storage_target &&
+        *state_.object_storage_target != mutation.target) {
         return false;
     }
     for (const auto& record : mutation.records) {
-        const auto id = object_upload_names_.find(record.replica_id);
-        if (id != object_upload_names_.end() &&
+        const auto id = state_.object_upload_names.find(record.replica_id);
+        if (id != state_.object_upload_names.end() &&
             id->second != record.object.object_key)
             return false;
-        const auto old = object_uploads_.find(record.object.object_key);
-        if (old == object_uploads_.end()) {
+        const auto old = state_.object_uploads.find(record.object.object_key);
+        if (old == state_.object_uploads.end()) {
             if (record.phase != ObjectUploadPhase::AUTHORIZED) return false;
             continue;
         }
@@ -173,172 +490,68 @@ bool StandbyMetadataStore::ApplyObjectReplicaMutation(
         return false;
     }
     for (const auto& name : mutation.forget) {
-        const auto old = object_uploads_.find(name);
-        if (old == object_uploads_.end() || old->second.tenant_id != tenant ||
-            old->second.key != key ||
+        const auto old = state_.object_uploads.find(name);
+        if (old == state_.object_uploads.end() ||
+            old->second.tenant_id != tenant || old->second.key != key ||
             old->second.phase != ObjectUploadPhase::RETIRED ||
             !old->second.upload_finished) {
             return false;
         }
     }
-    object_storage_target_ = mutation.target;
+    state_.object_storage_target = mutation.target;
     for (const auto& record : mutation.records) {
-        object_uploads_[record.object.object_key] = record;
-        object_upload_names_[record.replica_id] = record.object.object_key;
+        state_.object_uploads[record.object.object_key] = record;
+        state_.object_upload_names[record.replica_id] =
+            record.object.object_key;
     }
     for (const auto& name : mutation.forget) {
-        object_upload_names_.erase(object_uploads_.at(name).replica_id);
-        object_uploads_.erase(name);
+        state_.object_upload_names.erase(
+            state_.object_uploads.at(name).replica_id);
+        state_.object_uploads.erase(name);
     }
     if (mutation.remove_value) {
-        auto stored_tenant = store_.find(tenant);
-        if (stored_tenant != store_.end()) {
+        auto stored_tenant = state_.objects.find(tenant);
+        if (stored_tenant != state_.objects.end()) {
             stored_tenant->second.erase(key);
-            if (stored_tenant->second.empty()) store_.erase(stored_tenant);
+            if (stored_tenant->second.empty())
+                state_.objects.erase(stored_tenant);
         }
     } else if (!mutation.metadata_payload.empty()) {
-        store_[tenant][key] = payload.ToStandbyMetadata();
+        state_.objects[tenant][key] = payload.ToStandbyMetadata();
     }
     return true;
 }
 
-bool StandbyMetadataStore::RestoreObjectReplicas(
-    const ObjectReplicaSnapshot& snapshot) {
-    std::map<std::string, ObjectUploadRecord> records;
-    if (!snapshot.target && !snapshot.records.empty()) return false;
-    if (snapshot.target && !ValidTarget(*snapshot.target)) return false;
-    std::unordered_map<ReplicaID, std::string> ids;
-    for (const auto& record : snapshot.records) {
-        if (!ValidateObjectUploadRecord(record) ||
-            record.target != *snapshot.target ||
-            !ids.emplace(record.replica_id, record.object.object_key).second ||
-            !records.emplace(record.object.object_key, record).second) {
+bool StandbyMetadataStore::Restore(
+    const std::vector<StandbyObjectEntry>& objects) {
+    // Validate intra-chunk uniqueness before acquiring the store lock so a
+    // malformed chunk leaves existing state untouched.
+    std::vector<std::string> normalized_tenants;
+    normalized_tenants.reserve(objects.size());
+    std::unordered_map<std::string, std::unordered_set<std::string>> seen;
+    for (const auto& entry : objects) {
+        normalized_tenants.push_back(NormalizeTenantId(entry.tenant_id));
+        if (!seen[normalized_tenants.back()].insert(entry.key).second) {
             return false;
         }
     }
+
     std::unique_lock lock(mutex_);
-    object_storage_target_ = snapshot.target;
-    object_uploads_ = std::move(records);
-    object_upload_names_ = std::move(ids);
-    return true;
-}
-
-bool StandbyMetadataStore::HasObjectReplicaState() const {
-    std::shared_lock lock(mutex_);
-    return object_storage_target_.has_value();
-}
-
-ObjectReplicaSnapshot StandbyMetadataStore::SnapshotObjectReplicasLocked()
-    const {
-    ObjectReplicaSnapshot snapshot;
-    snapshot.target = object_storage_target_;
-    snapshot.records.reserve(object_uploads_.size());
-    for (const auto& [name, record] : object_uploads_) {
-        (void)name;
-        snapshot.records.push_back(record);
+    for (size_t i = 0; i < objects.size(); ++i) {
+        const auto tenant_it = state_.objects.find(normalized_tenants[i]);
+        if (tenant_it != state_.objects.end() &&
+            tenant_it->second.contains(objects[i].key)) {
+            return false;
+        }
     }
-    return snapshot;
-}
-
-ObjectReplicaSnapshot StandbyMetadataStore::SnapshotObjectReplicas() const {
-    std::shared_lock lock(mutex_);
-    return SnapshotObjectReplicasLocked();
-}
-
-bool StandbyMetadataStore::PutMetadata(const std::string& tenant_id,
-                                       const std::string& key,
-                                       const StandbyObjectMetadata& metadata) {
-    std::unique_lock lock(mutex_);
-    store_[NormalizeTenantId(tenant_id)][key] = metadata;
-    return true;
-}
-
-bool StandbyMetadataStore::RestoreMetadata(
-    const std::string& tenant_id, const std::string& key,
-    const StandbyObjectMetadata& metadata) {
-    std::unique_lock lock(mutex_);
-    return store_[NormalizeTenantId(tenant_id)].emplace(key, metadata).second;
-}
-
-std::optional<StandbyObjectMetadata> StandbyMetadataStore::GetMetadata(
-    const std::string& tenant_id, const std::string& key) const {
-    std::shared_lock lock(mutex_);
-    auto tenant = store_.find(NormalizeTenantId(tenant_id));
-    if (tenant == store_.end()) {
-        return std::nullopt;
-    }
-    auto object = tenant->second.find(key);
-    return object == tenant->second.end()
-               ? std::nullopt
-               : std::optional<StandbyObjectMetadata>(object->second);
-}
-
-bool StandbyMetadataStore::Remove(const std::string& tenant_id,
-                                  const std::string& key) {
-    std::unique_lock lock(mutex_);
-    auto tenant = store_.find(NormalizeTenantId(tenant_id));
-    if (tenant == store_.end() || tenant->second.erase(key) == 0) {
-        return false;
-    }
-    if (tenant->second.empty()) {
-        store_.erase(tenant);
+    for (size_t i = 0; i < objects.size(); ++i) {
+        state_.objects[normalized_tenants[i]].emplace(objects[i].key,
+                                                      objects[i].metadata);
     }
     return true;
 }
 
-bool StandbyMetadataStore::Exists(const std::string& tenant_id,
-                                  const std::string& key) const {
-    std::shared_lock lock(mutex_);
-    auto tenant = store_.find(NormalizeTenantId(tenant_id));
-    return tenant != store_.end() && tenant->second.contains(key);
-}
-
-size_t StandbyMetadataStore::GetKeyCountForTenant(
-    const std::string& tenant_id) const {
-    std::shared_lock lock(mutex_);
-    auto tenant = store_.find(NormalizeTenantId(tenant_id));
-    return tenant == store_.end() ? 0 : tenant->second.size();
-}
-
-size_t StandbyMetadataStore::GetKeyCount() const {
-    std::shared_lock lock(mutex_);
-    size_t count = 0;
-    for (const auto& [tenant_id, objects] : store_) {
-        (void)tenant_id;
-        count += objects.size();
-    }
-    return count;
-}
-
-void StandbyMetadataStore::Clear() {
-    std::unique_lock lock(mutex_);
-    store_.clear();
-    segments_by_endpoint_.clear();
-    object_storage_target_.reset();
-    object_uploads_.clear();
-    object_upload_names_.clear();
-    weight_metadata_.clear();
-    weight_metadata_tombstones_.clear();
-    weight_leases_.clear();
-    weight_lease_tombstones_.clear();
-    weight_operations_.clear();
-    weight_lineages_.clear();
-    next_weight_lease_id_ = 1;
-    next_weight_operation_id_ = 1;
-}
-
-void StandbyMetadataStore::PutSegment(const StandbySegmentInfo& info) {
-    std::unique_lock lock(mutex_);
-    segments_by_endpoint_[info.transport_endpoint] = info;
-}
-
-void StandbyMetadataStore::RemoveSegment(
-    const std::string& transport_endpoint) {
-    std::unique_lock lock(mutex_);
-    segments_by_endpoint_.erase(transport_endpoint);
-}
-
-void StandbyMetadataStore::ReplaceSegments(
+void StandbyMetadataStore::Restore(
     const std::vector<StandbySegmentInfo>& segments) {
     std::unordered_map<std::string, StandbySegmentInfo> next;
     next.reserve(segments.size());
@@ -346,160 +559,10 @@ void StandbyMetadataStore::ReplaceSegments(
         next[segment.transport_endpoint] = segment;
     }
     std::unique_lock lock(mutex_);
-    segments_by_endpoint_ = std::move(next);
+    state_.segments = std::move(next);
 }
 
-bool StandbyMetadataStore::HasSegment(
-    const std::string& transport_endpoint) const {
-    std::shared_lock lock(mutex_);
-    return segments_by_endpoint_.contains(transport_endpoint);
-}
-
-std::optional<StandbySegmentInfo> StandbyMetadataStore::GetSegment(
-    const std::string& transport_endpoint) const {
-    std::shared_lock lock(mutex_);
-    auto it = segments_by_endpoint_.find(transport_endpoint);
-    if (it == segments_by_endpoint_.end()) {
-        return std::nullopt;
-    }
-    return it->second;
-}
-
-std::vector<StandbySegmentInfo> StandbyMetadataStore::GetAllSegmentsLocked()
-    const {
-    std::vector<StandbySegmentInfo> result;
-    result.reserve(segments_by_endpoint_.size());
-    for (const auto& [endpoint, info] : segments_by_endpoint_) {
-        (void)endpoint;
-        result.push_back(info);
-    }
-    return result;
-}
-
-std::vector<StandbySegmentInfo> StandbyMetadataStore::GetAllSegments() const {
-    std::shared_lock lock(mutex_);
-    return GetAllSegmentsLocked();
-}
-
-bool StandbyMetadataStore::PutWeightMetadata(
-    const WeightRevisionMetadata& metadata) {
-    std::unique_lock lock(mutex_);
-    weight_metadata_[metadata.identity] = metadata;
-    return true;
-}
-
-std::optional<WeightRevisionMetadata> StandbyMetadataStore::GetWeightMetadata(
-    const WeightRevisionIdentity& identity) const {
-    std::shared_lock lock(mutex_);
-    const auto it = weight_metadata_.find(identity);
-    return it == weight_metadata_.end()
-               ? std::nullopt
-               : std::optional<WeightRevisionMetadata>(it->second);
-}
-
-bool StandbyMetadataStore::PutWeightMetadataAndOperation(
-    const WeightRevisionMetadata& metadata,
-    const std::optional<WeightResidencyOperation>& operation) {
-    std::unique_lock lock(mutex_);
-    weight_metadata_[metadata.identity] = metadata;
-    if (operation.has_value()) {
-        weight_operations_[operation->operation_id] = *operation;
-        if (operation->operation_id < std::numeric_limits<uint64_t>::max()) {
-            next_weight_operation_id_ = std::max(next_weight_operation_id_,
-                                                 operation->operation_id + 1);
-        }
-    }
-    return true;
-}
-
-std::optional<uint64_t>
-StandbyMetadataStore::GetWeightMetadataTombstoneGeneration(
-    const WeightRevisionIdentity& identity) const {
-    std::shared_lock lock(mutex_);
-    const auto it = weight_metadata_tombstones_.find(identity);
-    return it == weight_metadata_tombstones_.end()
-               ? std::nullopt
-               : std::optional<uint64_t>(it->second);
-}
-
-bool StandbyMetadataStore::RemoveWeightMetadata(
-    const WeightRevisionIdentity& identity, uint64_t metadata_generation) {
-    std::unique_lock lock(mutex_);
-    weight_metadata_.erase(identity);
-    weight_metadata_tombstones_[identity] = metadata_generation;
-    return true;
-}
-
-bool StandbyMetadataStore::PutWeightLease(const WeightRevisionLease& lease) {
-    std::unique_lock lock(mutex_);
-    weight_leases_[lease.lease_id] = lease;
-    if (lease.lease_id < std::numeric_limits<uint64_t>::max()) {
-        next_weight_lease_id_ =
-            std::max(next_weight_lease_id_, lease.lease_id + 1);
-    }
-    return true;
-}
-
-std::optional<WeightRevisionLease> StandbyMetadataStore::GetWeightLease(
-    uint64_t lease_id) const {
-    std::shared_lock lock(mutex_);
-    const auto it = weight_leases_.find(lease_id);
-    return it == weight_leases_.end()
-               ? std::nullopt
-               : std::optional<WeightRevisionLease>(it->second);
-}
-
-std::optional<WeightRevisionLease>
-StandbyMetadataStore::GetWeightLeaseTombstone(uint64_t lease_id) const {
-    std::shared_lock lock(mutex_);
-    const auto it = weight_lease_tombstones_.find(lease_id);
-    return it == weight_lease_tombstones_.end()
-               ? std::nullopt
-               : std::optional<WeightRevisionLease>(it->second);
-}
-
-bool StandbyMetadataStore::RemoveWeightLease(
-    uint64_t lease_id, const WeightRevisionIdentity& identity,
-    uint64_t fenced_metadata_generation) {
-    std::unique_lock lock(mutex_);
-    auto it = weight_leases_.find(lease_id);
-    WeightRevisionLease tombstone{
-        .lease_id = lease_id,
-        .identity = identity,
-        .holder = {},
-        .expires_at_ms = 0,
-        .fenced_metadata_generation = fenced_metadata_generation,
-    };
-    if (it != weight_leases_.end()) {
-        tombstone = it->second;
-        weight_leases_.erase(it);
-    }
-    weight_lease_tombstones_[lease_id] = std::move(tombstone);
-    return true;
-}
-
-bool StandbyMetadataStore::PutWeightOperation(
-    const WeightResidencyOperation& operation) {
-    std::unique_lock lock(mutex_);
-    weight_operations_[operation.operation_id] = operation;
-    if (operation.operation_id < std::numeric_limits<uint64_t>::max()) {
-        next_weight_operation_id_ =
-            std::max(next_weight_operation_id_, operation.operation_id + 1);
-    }
-    return true;
-}
-
-std::optional<WeightResidencyOperation>
-StandbyMetadataStore::GetWeightOperation(uint64_t operation_id) const {
-    std::shared_lock lock(mutex_);
-    const auto it = weight_operations_.find(operation_id);
-    return it == weight_operations_.end()
-               ? std::nullopt
-               : std::optional<WeightResidencyOperation>(it->second);
-}
-
-bool StandbyMetadataStore::RestoreWeightMetadata(
-    const WeightMetadataSnapshot& snapshot) {
+bool StandbyMetadataStore::Restore(const WeightMetadataSnapshot& snapshot) {
     if (!ValidateWeightMetadataSnapshot(snapshot)) {
         return false;
     }
@@ -524,46 +587,128 @@ bool StandbyMetadataStore::RestoreWeightMetadata(
     }
 
     std::unique_lock lock(mutex_);
-    weight_metadata_ = std::move(metadata);
-    weight_metadata_tombstones_.clear();
-    weight_leases_ = std::move(leases);
-    weight_lease_tombstones_.clear();
-    weight_operations_ = std::move(operations);
-    weight_lineages_ = std::move(lineages);
-    next_weight_lease_id_ = snapshot.next_lease_id;
-    next_weight_operation_id_ = snapshot.next_operation_id;
+    state_.weight_metadata = std::move(metadata);
+    state_.weight_metadata_tombstones.clear();
+    state_.weight_leases = std::move(leases);
+    state_.weight_lease_tombstones.clear();
+    state_.weight_operations = std::move(operations);
+    state_.weight_lineages = std::move(lineages);
+    state_.next_weight_lease_id = snapshot.next_lease_id;
+    state_.next_weight_operation_id = snapshot.next_operation_id;
     return true;
 }
 
-WeightMetadataSnapshot StandbyMetadataStore::SnapshotWeightMetadataLocked()
-    const {
+bool StandbyMetadataStore::Restore(const ObjectReplicaSnapshot& snapshot) {
+    std::map<std::string, ObjectUploadRecord> records;
+    if (!snapshot.target && !snapshot.records.empty()) return false;
+    if (snapshot.target && !ValidTarget(*snapshot.target)) return false;
+    std::unordered_map<ReplicaID, std::string> ids;
+    for (const auto& record : snapshot.records) {
+        if (!ValidateObjectUploadRecord(record) ||
+            record.target != *snapshot.target ||
+            !ids.emplace(record.replica_id, record.object.object_key).second ||
+            !records.emplace(record.object.object_key, record).second) {
+            return false;
+        }
+    }
+    std::unique_lock lock(mutex_);
+    state_.object_storage_target = snapshot.target;
+    state_.object_uploads = std::move(records);
+    state_.object_upload_names = std::move(ids);
+    return true;
+}
+
+StandbyMetadataStore::ScopedSnapshotReader
+StandbyMetadataStore::OpenSnapshotReader() const {
+    return ScopedSnapshotReader(*this);
+}
+
+void StandbyMetadataStore::Clear() {
+    std::unique_lock lock(mutex_);
+    state_ = {};
+}
+
+size_t StandbyMetadataStore::GetKeyCount() const {
+    std::shared_lock lock(mutex_);
+    size_t count = 0;
+    for (const auto& [tenant_id, objects] : state_.objects) {
+        (void)tenant_id;
+        count += objects.size();
+    }
+    return count;
+}
+
+bool StandbyMetadataStore::HasObjectReplicaState() const {
+    std::shared_lock lock(mutex_);
+    return state_.object_storage_target.has_value();
+}
+
+bool StandbyMetadataStore::ValidateReplicaIds(ReplicaID& max_replica_id) const {
+    std::shared_lock lock(mutex_);
+    return ValidateReplicaIdsLocked(max_replica_id);
+}
+
+std::optional<StandbyObjectMetadata> StandbyMetadataStore::GetObject(
+    const std::string& tenant_id, const std::string& key) const {
+    std::shared_lock lock(mutex_);
+    auto tenant = state_.objects.find(NormalizeTenantId(tenant_id));
+    if (tenant == state_.objects.end()) {
+        return std::nullopt;
+    }
+    auto object = tenant->second.find(key);
+    return object == tenant->second.end()
+               ? std::nullopt
+               : std::optional<StandbyObjectMetadata>(object->second);
+}
+
+std::optional<StandbySegmentInfo> StandbyMetadataStore::GetSegment(
+    const std::string& transport_endpoint) const {
+    std::shared_lock lock(mutex_);
+    auto it = state_.segments.find(transport_endpoint);
+    if (it == state_.segments.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+std::vector<StandbySegmentInfo> StandbyMetadataStore::SegmentsLocked() const {
+    std::vector<StandbySegmentInfo> result;
+    result.reserve(state_.segments.size());
+    for (const auto& [endpoint, info] : state_.segments) {
+        (void)endpoint;
+        result.push_back(info);
+    }
+    return result;
+}
+
+WeightMetadataSnapshot StandbyMetadataStore::WeightMetadataLocked() const {
     WeightMetadataSnapshot snapshot{
         .schema_version = kWeightMetadataSchemaVersion,
         .metadata = {},
         .leases = {},
         .operations = {},
-        .next_lease_id = next_weight_lease_id_,
-        .next_operation_id = next_weight_operation_id_,
+        .next_lease_id = state_.next_weight_lease_id,
+        .next_operation_id = state_.next_weight_operation_id,
     };
-    snapshot.metadata.reserve(weight_metadata_.size());
-    for (const auto& [identity, metadata] : weight_metadata_) {
+    snapshot.metadata.reserve(state_.weight_metadata.size());
+    for (const auto& [identity, metadata] : state_.weight_metadata) {
         (void)identity;
         snapshot.metadata.push_back(metadata);
     }
-    snapshot.leases.reserve(weight_leases_.size());
-    for (const auto& [lease_id, lease] : weight_leases_) {
+    snapshot.leases.reserve(state_.weight_leases.size());
+    for (const auto& [lease_id, lease] : state_.weight_leases) {
         (void)lease_id;
         snapshot.leases.push_back(lease);
     }
-    snapshot.operations.reserve(weight_operations_.size());
-    for (const auto& [operation_id, operation] : weight_operations_) {
+    snapshot.operations.reserve(state_.weight_operations.size());
+    for (const auto& [operation_id, operation] : state_.weight_operations) {
         (void)operation_id;
         snapshot.operations.push_back(operation);
     }
-    if (!weight_lineages_.empty()) {
+    if (!state_.weight_lineages.empty()) {
         snapshot.lineages = std::vector<WeightLineageMetadata>{};
-        snapshot.lineages.value().reserve(weight_lineages_.size());
-        for (const auto& [identity, lineage] : weight_lineages_) {
+        snapshot.lineages.value().reserve(state_.weight_lineages.size());
+        for (const auto& [identity, lineage] : state_.weight_lineages) {
             (void)identity;
             snapshot.lineages.value().push_back(lineage);
         }
@@ -579,22 +724,28 @@ WeightMetadataSnapshot StandbyMetadataStore::SnapshotWeightMetadataLocked()
     return snapshot;
 }
 
-WeightMetadataSnapshot StandbyMetadataStore::SnapshotWeightMetadata() const {
-    std::shared_lock lock(mutex_);
-    return SnapshotWeightMetadataLocked();
+ObjectReplicaSnapshot StandbyMetadataStore::ObjectReplicasLocked() const {
+    ObjectReplicaSnapshot snapshot;
+    snapshot.target = state_.object_storage_target;
+    snapshot.records.reserve(state_.object_uploads.size());
+    for (const auto& [name, record] : state_.object_uploads) {
+        (void)name;
+        snapshot.records.push_back(record);
+    }
+    return snapshot;
 }
 
-bool StandbyMetadataStore::ValidateReplicaIds(ReplicaID& max_replica_id) const {
-    std::shared_lock lock(mutex_);
+bool StandbyMetadataStore::ValidateReplicaIdsLocked(
+    ReplicaID& max_replica_id) const {
     max_replica_id = 0;
-    for (const auto& [name, record] : object_uploads_) {
+    for (const auto& [name, record] : state_.object_uploads) {
         (void)name;
         if (record.replica_id == 0 ||
             record.replica_id == std::numeric_limits<ReplicaID>::max())
             return false;
         max_replica_id = std::max(max_replica_id, record.replica_id);
     }
-    for (const auto& [tenant_id, objects] : store_) {
+    for (const auto& [tenant_id, objects] : state_.objects) {
         (void)tenant_id;
         for (const auto& [key, metadata] : objects) {
             (void)key;
@@ -603,11 +754,6 @@ bool StandbyMetadataStore::ValidateReplicaIds(ReplicaID& max_replica_id) const {
         }
     }
     return true;
-}
-
-StandbyMetadataStore::ScopedSnapshotReader
-StandbyMetadataStore::OpenSnapshotReader() const {
-    return ScopedSnapshotReader(*this);
 }
 
 }  // namespace mooncake

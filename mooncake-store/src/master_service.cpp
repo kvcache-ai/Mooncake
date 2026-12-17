@@ -4010,7 +4010,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbySnapshot(
     const std::vector<StandbySegmentInfo>& segments,
     const WeightMetadataSnapshot& weight_metadata) {
     return RestoreFromStandbyState(&objects, nullptr, initial_oplog_sequence_id,
-                                   segments, objects.size(), std::nullopt,
+                                   &segments, objects.size(), std::nullopt,
                                    &weight_metadata);
 }
 
@@ -4031,12 +4031,12 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromPromotionContext(
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
         return RestoreFromStandbyState(nullptr, context.metadata_store.get(),
-                                       context.applied_cursor.last_seq,
-                                       context.Segments(), chunk_object_count,
+                                       context.applied_cursor.last_seq, nullptr,
+                                       chunk_object_count,
                                        context.max_replica_id, nullptr);
     }
     return RestoreFromStandbyState(nullptr, context.metadata_store.get(),
-                                   context.applied_seq_id, context.Segments(),
+                                   context.applied_seq_id, nullptr,
                                    chunk_object_count, std::nullopt, nullptr);
 }
 
@@ -4067,8 +4067,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
     const std::vector<StandbyObjectEntry>* legacy_objects,
     const StandbyMetadataStore* metadata_store,
     uint64_t initial_oplog_sequence_id,
-    const std::vector<StandbySegmentInfo>& segments, size_t chunk_object_count,
-    std::optional<ReplicaID> expected_max_replica_id,
+    const std::vector<StandbySegmentInfo>* legacy_segments,
+    size_t chunk_object_count, std::optional<ReplicaID> expected_max_replica_id,
     const WeightMetadataSnapshot* legacy_weight_metadata) {
     // Lifecycle bookkeeping around the restore (RFC #4700, slice 1). The
     // restore itself keeps its existing retry semantics: a replacement
@@ -4108,8 +4108,9 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
     }
 
     auto result = RestoreFromStandbyStateCore(
-        legacy_objects, metadata_store, initial_oplog_sequence_id, segments,
-        chunk_object_count, expected_max_replica_id, legacy_weight_metadata);
+        legacy_objects, metadata_store, initial_oplog_sequence_id,
+        legacy_segments, chunk_object_count, expected_max_replica_id,
+        legacy_weight_metadata);
 
     lifecycle_state_.store(result.has_value() ? RestoreLifecycleState::kReady
                                               : RestoreLifecycleState::kFailed,
@@ -4171,8 +4172,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     const std::vector<StandbyObjectEntry>* legacy_objects,
     const StandbyMetadataStore* metadata_store,
     uint64_t initial_oplog_sequence_id,
-    const std::vector<StandbySegmentInfo>& segments, size_t chunk_object_count,
-    std::optional<ReplicaID> expected_max_replica_id,
+    const std::vector<StandbySegmentInfo>* legacy_segments,
+    size_t chunk_object_count, std::optional<ReplicaID> expected_max_replica_id,
     const WeightMetadataSnapshot* legacy_weight_metadata) {
     if (dfs_manager_.IsEnabled()) {
         LOG(ERROR) << "RestoreFromStandbySnapshot: DFS allocator state "
@@ -4181,25 +4182,40 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     }
     if ((legacy_objects == nullptr) == (metadata_store == nullptr) ||
         (metadata_store && chunk_object_count == 0) ||
-        (legacy_objects && legacy_weight_metadata == nullptr)) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    const WeightMetadataSnapshot weight_metadata =
-        metadata_store ? metadata_store->SnapshotWeightMetadata()
-                       : *legacy_weight_metadata;
-    if (!ValidateWeightMetadataSnapshot(weight_metadata)) {
+        (legacy_objects &&
+         (legacy_segments == nullptr || legacy_weight_metadata == nullptr))) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     // Exclude registration/removal before taking the snapshot lock. Restore
     // holds the lifecycle barrier, not the registry lock, so Ping can continue.
     auto restore = client_sessions_.BeginRestore();
     std::unique_lock snapshot_lock(master_state_mutex_);
+
+    // Hold a single ScopedSnapshotReader across weights, segments, replica ID
+    // validation, and chunked object streaming so the restore observes one
+    // consistent store view.
+    std::optional<StandbyMetadataStore::ScopedSnapshotReader> snapshot_reader;
+    if (metadata_store) {
+        snapshot_reader.emplace(metadata_store->OpenSnapshotReader());
+    }
+    const WeightMetadataSnapshot weight_metadata =
+        snapshot_reader ? snapshot_reader->WeightMetadata()
+                        : *legacy_weight_metadata;
+    if (!ValidateWeightMetadataSnapshot(weight_metadata)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    std::vector<StandbySegmentInfo> owned_segments;
+    if (snapshot_reader) {
+        owned_segments = snapshot_reader->Segments();
+    }
+    const std::vector<StandbySegmentInfo>& segments =
+        snapshot_reader ? owned_segments : *legacy_segments;
     // The ordered writer initializes its sequence from durable_prefix.
     const auto& resolve_standby_object = ResolveStandbyObject;
 
     ReplicaID max_live_id = 0;
-    if (metadata_store) {
-        if (!metadata_store->ValidateReplicaIds(max_live_id) ||
+    if (snapshot_reader) {
+        if (!snapshot_reader->ValidateReplicaIds(max_live_id) ||
             (expected_max_replica_id &&
              max_live_id != *expected_max_replica_id)) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -4533,9 +4549,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         // until serving is established so a failed restore or a lost lease
         // can still PreservePromotionBaseline from the applied cursor.
         std::vector<StandbyObjectEntry> objects;
-        auto reader = metadata_store->OpenSnapshotReader();
         for (;;) {
-            if (!reader.NextChunk(chunk_object_count, objects)) {
+            if (!snapshot_reader->NextChunk(chunk_object_count, objects)) {
                 return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
             if (objects.empty()) {

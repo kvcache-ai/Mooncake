@@ -286,65 +286,49 @@ TEST(OpLogBatchStandbyReaderTest, FloorDoesNotHideUnknownSuffixGap) {
 
 TEST(OpLogBatchStandbyReaderTest,
      CompactionRetryKeepsSuffixWaitDespiteAccumulatedProgress) {
-    class FailOnceLeaseRemovalStore : public StandbyMetadataStore {
+    class GapThenPartialLocalBackend final : public FakeHaKvBackend {
        public:
-        std::function<void()> on_failure;
-
-        bool RemoveWeightLease(uint64_t lease_id,
-                               const WeightRevisionIdentity& identity,
-                               uint64_t generation) override {
-            if (on_failure) {
-                auto callback = std::move(on_failure);
-                callback();
-                return false;
+        ErrorCode RangeSerializable(std::string_view begin_key,
+                                    std::string_view end_key, size_t limit,
+                                    std::vector<KvPair>& kvs) override {
+            if (++calls_ == 1) {
+                // First pass returns batch 1 followed by batch 3 (gap at 2),
+                // so batch 1 applies and batch 3 triggers FATAL. Simultaneously
+                // advance compaction_floor to 1 and make only batch 2 visible
+                // locally so the compaction retry applies batch 2 and waits for
+                // suffix batch 3.
+                std::string b1;
+                std::string b3;
+                EXPECT_EQ(ErrorCode::OK,
+                          Get(BuildBatchRecordKey("clusterA", 1), b1));
+                EXPECT_EQ(ErrorCode::OK,
+                          Get(BuildBatchRecordKey("clusterA", 3), b3));
+                kvs = {
+                    {.key = BuildBatchRecordKey("clusterA", 1), .value = b1},
+                    {.key = BuildBatchRecordKey("clusterA", 3), .value = b3},
+                };
+                Put("/oplog/clusterA/snapshot/compaction_floor", "1");
+                return ErrorCode::OK;
             }
-            return StandbyMetadataStore::RemoveWeightLease(lease_id, identity,
-                                                           generation);
+            return FakeHaKvBackend::RangeSerializable(begin_key, end_key, limit,
+                                                      kvs);
         }
-    } metadata;
-    const WeightRevisionLease lease{
-        .lease_id = 1,
-        .identity = {.tenant_id = "tenant",
-                     .name_space = "production",
-                     .resource_id = "model",
-                     .revision = "v1",
-                     .weight_generation = 1},
-        .holder = "reader",
-        .expires_at_ms = 100,
-        .fenced_metadata_generation = 1,
-    };
-    ASSERT_TRUE(metadata.PutWeightLease(lease));
-    auto lease_batch = MakeBatch(2, 2, 2);
-    auto& entry = lease_batch.entries.front();
-    entry.op_type = OpType::WEIGHT_LEASE_DELETE;
-    entry.object_key = MakeWeightLeaseMetadataKey(lease.lease_id);
-    const auto payload = struct_pack::serialize(WeightLeaseDeleteOp{
-        .lease_id = lease.lease_id,
-        .identity = lease.identity,
-        .fenced_metadata_generation = lease.fenced_metadata_generation,
-    });
-    entry.payload.assign(payload.begin(), payload.end());
-    entry.checksum = static_cast<uint32_t>(
-        XXH32(entry.payload.data(), entry.payload.size(), 0));
-    entry.prefix_hash = static_cast<uint32_t>(
-        XXH32(entry.object_key.data(), entry.object_key.size(), 0));
 
-    FakeHaKvBackend backend;
+       private:
+        int calls_{0};
+    };
+
+    StandbyMetadataStore metadata;
+    GapThenPartialLocalBackend backend;
     backend.Put(BuildDurablePrefixKey("clusterA"),
                 EncodeDurablePrefix({.batch_id = 3, .last_seq = 3}));
     for (uint64_t id = 1; id <= 3; ++id) {
         backend.Put(BuildBatchRecordKey("clusterA", id),
-                    EncodeOpLogBatchRecord(id == 2 ? lease_batch
-                                                   : MakeBatch(id, id, id)));
+                    EncodeOpLogBatchRecord(MakeBatch(id, id, id)));
     }
     backend.PublishLocal(BuildBatchRecordKey("clusterA", 1));
     backend.PublishLocal(BuildBatchRecordKey("clusterA", 2));
-    // The first pass applies batch 1, then fails to apply batch 2 while
-    // compaction advances to the applied cursor. The retry applies batch 2,
-    // but the local view still lacks batch 3.
-    metadata.on_failure = [&] {
-        backend.Put("/oplog/clusterA/snapshot/compaction_floor", "1");
-    };
+
     OpLogApplier applier(&metadata, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -356,7 +340,6 @@ TEST(OpLogBatchStandbyReaderTest,
     EXPECT_EQ(2u, waiting.applied_batches);
     EXPECT_FALSE(waiting.has_more_pages);
     EXPECT_EQ(3u, applier.GetExpectedSequenceId());
-    EXPECT_FALSE(metadata.GetWeightLease(lease.lease_id).has_value());
     const auto cursor = reader.GetLastAppliedDurablePrefix();
     ASSERT_TRUE(cursor.has_value());
     EXPECT_EQ(2u, cursor->batch_id);

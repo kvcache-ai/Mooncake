@@ -265,7 +265,8 @@ class RebootstrapTest : public ::testing::Test {
         EXPECT_EQ(4u, handoff->applied_cursor.batch_id);
         EXPECT_EQ(4u, handoff->applied_cursor.last_seq);
         EXPECT_EQ(1u, handoff->metadata_store->GetKeyCount());
-        EXPECT_TRUE(handoff->metadata_store->Exists("new"));
+        EXPECT_TRUE(
+            handoff->metadata_store->GetObject("default", "new").has_value());
         const auto segments = handoff->Segments();
         ASSERT_EQ(1u, segments.size());
         EXPECT_EQ("new", segments[0].segment_name);
@@ -493,7 +494,7 @@ TEST_F(RebootstrapTest, FloorAdvancingBeforeSwapRejectsCandidate) {
 TEST_F(RebootstrapTest, RestartResumesPreservedPromotionCursor) {
     service_->Stop();
     auto metadata = std::make_unique<StandbyMetadataStore>();
-    ASSERT_TRUE(metadata->RestoreMetadata("default", "advanced", {}));
+    metadata->PutObject("default", "advanced", {});
     DurablePrefix cursor{.batch_id = 50, .last_seq = 50};
     ASSERT_EQ(ErrorCode::OK,
               service_->PreservePromotionBaseline(std::move(metadata), cursor,

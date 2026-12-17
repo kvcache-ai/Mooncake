@@ -51,10 +51,8 @@ int main(int argc, char** argv) {
         replica.status = mooncake::ReplicaStatus::COMPLETE;
         replica.descriptor_variant = mooncake::DiskDescriptor{"bench", 1};
         metadata.replicas.push_back(std::move(replica));
-        if (!source_store->PutMetadata("default", "bench-" + std::to_string(i),
-                                       metadata)) {
-            return 1;
-        }
+        source_store->PutObject("default", "bench-" + std::to_string(i),
+                                metadata);
     }
 
     mooncake::ha::PromotionContext handoff;

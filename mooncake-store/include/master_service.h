@@ -1155,7 +1155,7 @@ class MasterService {
         const std::vector<StandbyObjectEntry>* legacy_objects,
         const StandbyMetadataStore* metadata_store,
         uint64_t initial_oplog_sequence_id,
-        const std::vector<StandbySegmentInfo>& segments,
+        const std::vector<StandbySegmentInfo>* legacy_segments,
         size_t chunk_object_count,
         std::optional<ReplicaID> expected_max_replica_id,
         const WeightMetadataSnapshot* legacy_weight_metadata);
@@ -1166,7 +1166,7 @@ class MasterService {
         const std::vector<StandbyObjectEntry>* legacy_objects,
         const StandbyMetadataStore* metadata_store,
         uint64_t initial_oplog_sequence_id,
-        const std::vector<StandbySegmentInfo>& segments,
+        const std::vector<StandbySegmentInfo>* legacy_segments,
         size_t chunk_object_count,
         std::optional<ReplicaID> expected_max_replica_id,
         const WeightMetadataSnapshot* legacy_weight_metadata);
