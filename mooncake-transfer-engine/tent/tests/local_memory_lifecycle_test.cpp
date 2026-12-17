@@ -159,8 +159,9 @@ std::shared_ptr<Config> makeConfig() {
     config->set("rpc_server_port", "0");
     config->set("log_level", "warning");
 
-    for (const char* transport : {"tcp", "shm", "rdma", "io_uring", "nvlink",
-                                  "mnnvl", "gds", "ascend_direct", "mlu"}) {
+    for (const char* transport :
+         {"tcp", "shm", "rdma", "io_uring", "nvlink", "mnnvl", "gds",
+          "ascend_direct", "mlu", "barex"}) {
         config->set(std::string("transports/") + transport + "/enable", false);
     }
     return config;
@@ -566,6 +567,135 @@ TEST(LocalMemoryLifecycle, StagePoolSelectsAllocatorFromLocalTransports) {
         EXPECT_TRUE(info.buffers.empty());
         EXPECT_EQ(tcp->remove_calls, 1);
         EXPECT_EQ(mlu->remove_calls, with_mlu ? 1 : 0);
+    }
+}
+
+class CountingAllocTransport : public Transport {
+   public:
+    explicit CountingAllocTransport(const char* name) : name_(name) {}
+
+    Status allocateLocalMemory(void** addr, size_t size,
+                               MemoryOptions&) override {
+        ++alloc_calls;
+        *addr = std::malloc(size);
+        return *addr ? Status::OK()
+                     : Status::InternalError("malloc failed" LOC_MARK);
+    }
+
+    Status freeLocalMemory(void* addr, size_t) override {
+        ++free_calls;
+        std::free(addr);
+        return Status::OK();
+    }
+
+    const char* getName() const override { return name_; }
+
+    const char* name_;
+    int alloc_calls{0};
+    int free_calls{0};
+};
+
+TEST(LocalMemoryLifecycle, BarexAllocateLocalMemoryPrecedenceMatchesRdma) {
+    // 1. Barex-only engine: CPU location, non-CPU location, and MemoryOptions
+    //    (UNSPEC) all dispatch to BAREX.
+    {
+        TransferEngineImpl engine(makeConfig());
+        ASSERT_TRUE(engine.available());
+        auto barex = std::make_shared<CountingAllocTransport>("barex-mock");
+        engine.swapTransportForTest(BAREX, barex);
+
+        void* p_cpu = nullptr;
+        ASSERT_TRUE(engine.allocateLocalMemory(&p_cpu, 4096, "cpu:0").ok());
+        EXPECT_EQ(barex->alloc_calls, 1);
+
+        void* p_gpu = nullptr;
+        ASSERT_TRUE(engine.allocateLocalMemory(&p_gpu, 4096, "cuda:0").ok());
+        EXPECT_EQ(barex->alloc_calls, 2);
+
+        void* p_opts = nullptr;
+        MemoryOptions opts;
+        opts.location = "cpu:0";
+        ASSERT_TRUE(engine.allocateLocalMemory(&p_opts, 4096, opts).ok());
+        EXPECT_EQ(opts.type, BAREX);
+        EXPECT_EQ(barex->alloc_calls, 3);
+
+        ASSERT_TRUE(engine.freeLocalMemory(p_cpu).ok());
+        ASSERT_TRUE(engine.freeLocalMemory(p_gpu).ok());
+        ASSERT_TRUE(engine.freeLocalMemory(p_opts).ok());
+        EXPECT_EQ(barex->free_calls, 3);
+    }
+
+    // 2. BAREX + RDMA loaded: UNSPEC prefers BAREX over RDMA across all 3
+    //    ladders; explicit options.type = RDMA still routes to RDMA.
+    {
+        TransferEngineImpl engine(makeConfig());
+        ASSERT_TRUE(engine.available());
+        auto barex = std::make_shared<CountingAllocTransport>("barex-mock");
+        auto rdma = std::make_shared<CountingAllocTransport>("rdma-mock");
+        engine.swapTransportForTest(BAREX, barex);
+        engine.swapTransportForTest(RDMA, rdma);
+
+        void* p_cpu = nullptr;
+        ASSERT_TRUE(engine.allocateLocalMemory(&p_cpu, 4096, "cpu:0").ok());
+        void* p_gpu = nullptr;
+        ASSERT_TRUE(engine.allocateLocalMemory(&p_gpu, 4096, "cuda:0").ok());
+        void* p_unspec = nullptr;
+        MemoryOptions unspec_opts;
+        unspec_opts.location = "cpu:0";
+        ASSERT_TRUE(
+            engine.allocateLocalMemory(&p_unspec, 4096, unspec_opts).ok());
+        EXPECT_EQ(unspec_opts.type, BAREX);
+        EXPECT_EQ(barex->alloc_calls, 3);
+        EXPECT_EQ(rdma->alloc_calls, 0);
+
+        void* p_rdma = nullptr;
+        MemoryOptions rdma_opts;
+        rdma_opts.location = "cpu:0";
+        rdma_opts.type = RDMA;
+        ASSERT_TRUE(engine.allocateLocalMemory(&p_rdma, 4096, rdma_opts).ok());
+        EXPECT_EQ(rdma->alloc_calls, 1);
+
+        ASSERT_TRUE(engine.freeLocalMemory(p_cpu).ok());
+        ASSERT_TRUE(engine.freeLocalMemory(p_gpu).ok());
+        ASSERT_TRUE(engine.freeLocalMemory(p_unspec).ok());
+        ASSERT_TRUE(engine.freeLocalMemory(p_rdma).ok());
+    }
+
+    // 3. SHM + BAREX loaded: matches upstream SHM vs RDMA precedence across
+    //    both overloads (CPU Location prefers SHM; MemoryOptions{UNSPEC}
+    //    prefers BAREX before SHM; explicit type selects exact transport).
+    {
+        TransferEngineImpl engine(makeConfig());
+        ASSERT_TRUE(engine.available());
+        auto shm = std::make_shared<CountingAllocTransport>("shm-mock");
+        auto barex = std::make_shared<CountingAllocTransport>("barex-mock");
+        engine.swapTransportForTest(SHM, shm);
+        engine.swapTransportForTest(BAREX, barex);
+
+        void* p_loc_cpu = nullptr;
+        ASSERT_TRUE(engine.allocateLocalMemory(&p_loc_cpu, 4096, "cpu:0").ok());
+        EXPECT_EQ(shm->alloc_calls, 1);
+        EXPECT_EQ(barex->alloc_calls, 0);
+
+        void* p_opts_unspec = nullptr;
+        MemoryOptions opts;
+        opts.location = "cpu:0";
+        ASSERT_TRUE(
+            engine.allocateLocalMemory(&p_opts_unspec, 4096, opts).ok());
+        EXPECT_EQ(opts.type, BAREX);
+        EXPECT_EQ(barex->alloc_calls, 1);
+
+        void* p_explicit_shm = nullptr;
+        MemoryOptions shm_opts;
+        shm_opts.location = "cpu:0";
+        shm_opts.type = SHM;
+        ASSERT_TRUE(
+            engine.allocateLocalMemory(&p_explicit_shm, 4096, shm_opts).ok());
+        EXPECT_EQ(shm->alloc_calls, 2);
+
+        ASSERT_TRUE(engine.freeLocalMemory(p_loc_cpu).ok());
+        ASSERT_TRUE(engine.freeLocalMemory(p_opts_unspec).ok());
+        ASSERT_TRUE(engine.freeLocalMemory(p_explicit_shm).ok());
     }
 }
 

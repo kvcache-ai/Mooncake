@@ -27,6 +27,7 @@
 #include <unordered_map>
 
 #include "tent/common/config.h"
+#include "tent/runtime/hp_tcp_transport_config.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/transfer_engine.h"
 #ifdef TENT_TEST_HTTP_METASTORE
@@ -455,6 +456,351 @@ TEST(TransferEngineConfigOverrideTest,
               "invalid-test-provider");
     EXPECT_EQ(config->getArray<std::string>("transports/fabric/devices"),
               devices);
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     ForceTcpDisablesBarexEvenWithUseBarexAndTentConf) {
+    EnvVarGuard conf_guard(
+        "MC_TENT_CONF",
+        R"({"transports":{"barex":{"enable":true},"tcp":{"enable":false},"rdma":{"enable":true}},"metrics":{"enabled":false}})");
+    EnvVarGuard barex_guard("USE_BAREX", "1");
+    EnvVarGuard force_tcp_guard("MC_FORCE_TCP", "1");
+    EnvVarGuard hostname_guard("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
+
+    auto config = std::make_shared<Config>();
+    config->set("metadata_type", "p2p");
+    config->set("local_segment_name", "force-tcp-disables-barex");
+    config->set("rpc_server_hostname", kLoopbackHostname);
+    config->set("rpc_server_port", 0);
+
+    TransferEngineImpl engine(config);
+    ASSERT_TRUE(engine.available());
+    EXPECT_TRUE(config->get("transports/force_tcp", false));
+    EXPECT_TRUE(config->get("transports/tcp/enable", false));
+    EXPECT_FALSE(config->get("transports/barex/enable", true));
+    EXPECT_FALSE(config->get("transports/rdma/enable", true));
+    // Verify UNSPEC host allocation chooses TCP, not BAREX, under MC_FORCE_TCP.
+    void* buf = nullptr;
+    MemoryOptions opts;
+    opts.location = "cpu:0";
+    ASSERT_TRUE(engine.allocateLocalMemory(&buf, 4096, opts).ok());
+    EXPECT_EQ(opts.type, TCP);
+    ASSERT_TRUE(engine.freeLocalMemory(buf).ok());
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     ExplicitBarexEnableSurvivesMcTentConfAndYieldsToForceTcp) {
+    EnvVarGuard conf_guard(
+        "MC_TENT_CONF",
+        R"({"transports":{"hp_tcp":{"enable":true},"tcp":{"enable":true},"rdma":{"enable":true},"barex":{"enable":false,"thread_count":3}},"metrics":{"enabled":false}})");
+    EnvVarGuard hostname_guard("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
+
+    {
+        EnvVarGuard force_tcp_guard("MC_FORCE_TCP", nullptr);
+        auto config = std::make_shared<Config>();
+        config->set("metadata_type", "p2p");
+        config->set("local_segment_name", "explicit-barex-survives-conf");
+        config->set("rpc_server_hostname", kLoopbackHostname);
+        config->set("rpc_server_port", 0);
+        config->set("transports/barex/enable", true);
+        config->set("transports/hp_tcp/enable", false);
+        config->set("transports/tcp/enable", false);
+        config->set("transports/rdma/enable", false);
+
+        TransferEngineImpl engine(config);
+        EXPECT_TRUE(config->get("transports/barex/enable", false));
+        EXPECT_EQ(config->get("transports/barex/thread_count", 0), 3);
+        EXPECT_FALSE(config->get("transports/hp_tcp/enable", true));
+        EXPECT_FALSE(config->get("transports/tcp/enable", true));
+        EXPECT_FALSE(config->get("transports/rdma/enable", true));
+    }
+
+    {
+        EnvVarGuard force_tcp_guard("MC_FORCE_TCP", "1");
+        auto config = std::make_shared<Config>();
+        config->set("metadata_type", "p2p");
+        config->set("local_segment_name", "force-tcp-overrides-explicit-barex");
+        config->set("rpc_server_hostname", kLoopbackHostname);
+        config->set("rpc_server_port", 0);
+        config->set("transports/barex/enable", true);
+
+        TransferEngineImpl engine(config);
+        ASSERT_TRUE(engine.available());
+        EXPECT_TRUE(config->get("transports/force_tcp", false));
+        EXPECT_FALSE(config->get("transports/barex/enable", true));
+    }
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     MalformedTransportConfigProducesInvalidArgumentInsteadOfThrow) {
+    EnvVarGuard hostname_guard("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
+    EnvVarGuard force_tcp_guard("MC_FORCE_TCP", nullptr);
+
+    // 1. MC_TENT_CONF with non-object transports/hp_tcp must NOT throw
+    //    nlohmann::json::type_error during restore; validation must report
+    //    InvalidArgument ("transports/hp_tcp must be an object").
+    {
+        EnvVarGuard conf_guard("MC_TENT_CONF",
+                               R"({"transports":{"hp_tcp":false}})");
+        auto config = std::make_shared<Config>();
+        config->set("metadata_type", "p2p");
+        config->set("local_segment_name", "malformed-hp-tcp-object");
+        config->set("rpc_server_hostname", kLoopbackHostname);
+        config->set("rpc_server_port", 0);
+        config->set("transports/barex/enable", true);
+        config->set("transports/hp_tcp/enable", false);
+        config->set("transports/tcp/enable", false);
+        config->set("transports/rdma/enable", false);
+
+        std::unique_ptr<TransferEngineImpl> engine;
+        ASSERT_NO_THROW(engine = std::make_unique<TransferEngineImpl>(config));
+        EXPECT_FALSE(engine->available());
+
+        HpTcpTransportConfig parsed;
+        auto status = ParseHpTcpTransportConfig(*config, &parsed);
+        EXPECT_EQ(status.code(), Status::Code::kInvalidArgument);
+        EXPECT_NE(status.message().find("transports/hp_tcp must be an object"),
+                  std::string::npos);
+    }
+
+    // 2. Caller config with string transports/hp_tcp/enable = "true" must NOT
+    //    be silently coerced to boolean false; validation must report
+    //    InvalidArgument ("transports/hp_tcp/enable must be a boolean").
+    for (const char* env_conf : {static_cast<const char*>(nullptr), "{}"}) {
+        SCOPED_TRACE(env_conf ? env_conf : "<unset>");
+        EnvVarGuard conf_guard("MC_TENT_CONF", env_conf);
+        auto config = std::make_shared<Config>();
+        config->set("metadata_type", "p2p");
+        config->set("local_segment_name", "malformed-hp-tcp-enable-string");
+        config->set("rpc_server_hostname", kLoopbackHostname);
+        config->set("rpc_server_port", 0);
+        config->set("transports/hp_tcp/enable", std::string("true"));
+
+        std::unique_ptr<TransferEngineImpl> engine;
+        ASSERT_NO_THROW(engine = std::make_unique<TransferEngineImpl>(config));
+        EXPECT_FALSE(engine->available());
+
+        HpTcpTransportConfig parsed;
+        auto status = ParseHpTcpTransportConfig(*config, &parsed);
+        EXPECT_EQ(status.code(), Status::Code::kInvalidArgument);
+        EXPECT_NE(
+            status.message().find("transports/hp_tcp/enable must be a boolean"),
+            std::string::npos);
+    }
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     ForceTcpHandlesNonObjectBarexConfigWithoutThrow) {
+    EnvVarGuard conf_guard("MC_TENT_CONF", R"({"transports":{"barex":false}})");
+    EnvVarGuard barex_guard("USE_BAREX", "1");
+    EnvVarGuard force_tcp_guard("MC_FORCE_TCP", "1");
+    EnvVarGuard hostname_guard("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
+
+    auto config = std::make_shared<Config>();
+    config->set("metadata_type", "p2p");
+    config->set("local_segment_name", "force-tcp-non-object-barex");
+    config->set("rpc_server_hostname", kLoopbackHostname);
+    config->set("rpc_server_port", 0);
+
+    std::unique_ptr<TransferEngineImpl> engine;
+    ASSERT_NO_THROW(engine = std::make_unique<TransferEngineImpl>(config));
+    ASSERT_TRUE(engine->available());
+    EXPECT_TRUE(config->get("transports/force_tcp", false));
+    EXPECT_TRUE(config->get("transports/tcp/enable", false));
+
+    void* buf = nullptr;
+    MemoryOptions opts;
+    opts.location = "cpu:0";
+    ASSERT_TRUE(engine->allocateLocalMemory(&buf, 4096, opts).ok());
+    EXPECT_EQ(opts.type, TCP);
+    ASSERT_TRUE(engine->freeLocalMemory(buf).ok());
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     FlatTransportObjectPreservesSiblingSettingsOnRestore) {
+    EnvVarGuard conf_guard(
+        "MC_TENT_CONF",
+        R"({"transports/hp_tcp":{"bind_address":"10.0.0.1","enable":true},"metrics":{"enabled":false}})");
+    EnvVarGuard force_tcp_guard("MC_FORCE_TCP", nullptr);
+    EnvVarGuard hostname_guard("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
+
+    auto config = std::make_shared<Config>();
+    config->set("metadata_type", "p2p");
+    config->set("local_segment_name", "flat-hp-tcp-siblings");
+    config->set("rpc_server_hostname", kLoopbackHostname);
+    config->set("rpc_server_port", 0);
+    configureTcpOnlyTransports(*config);
+    config->set("transports/hp_tcp/enable", false);
+    config->set("transports/barex/enable", false);
+
+    std::unique_ptr<TransferEngineImpl> engine;
+    ASSERT_NO_THROW(engine = std::make_unique<TransferEngineImpl>(config));
+    ASSERT_TRUE(engine->available());
+    EXPECT_FALSE(config->get("transports/hp_tcp/enable", true));
+    EXPECT_EQ(config->get("transports/hp_tcp/bind_address", ""), "10.0.0.1");
+
+    HpTcpTransportConfig parsed;
+    ASSERT_TRUE(ParseHpTcpTransportConfig(*config, &parsed).ok());
+    EXPECT_FALSE(parsed.enabled);
+    EXPECT_EQ(parsed.params.bind_address, "10.0.0.1");
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     FlatLeafEnableCapturedWhenNestedTransportObjectLacksEnable) {
+    EnvVarGuard conf_guard(
+        "MC_TENT_CONF",
+        R"({"transports":{"hp_tcp":{"enable":true}},"metrics":{"enabled":false}})");
+    EnvVarGuard force_tcp_guard("MC_FORCE_TCP", nullptr);
+    EnvVarGuard hostname_guard("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
+
+    auto config = std::make_shared<Config>();
+    ASSERT_TRUE(
+        config
+            ->load(
+                R"({"transports":{"tcp":{"max_retry_count":9},"rdma":{"enable":false},"barex":{"enable":false},"shm":{"enable":false},"nvlink":{"enable":false},"mnnvl":{"enable":false},"gds":{"enable":false},"io_uring":{"enable":false}},"transports/tcp/enable":false})")
+            .ok());
+    config->set("metadata_type", "p2p");
+    config->set("local_segment_name", "flat-leaf-tcp-disable-with-hp-tcp");
+    config->set("rpc_server_hostname", kLoopbackHostname);
+    config->set("rpc_server_port", 0);
+
+    std::unique_ptr<TransferEngineImpl> engine;
+    ASSERT_NO_THROW(engine = std::make_unique<TransferEngineImpl>(config));
+    ASSERT_TRUE(engine->available());
+    EXPECT_FALSE(config->get("transports/tcp/enable", true));
+    EXPECT_TRUE(config->get("transports/hp_tcp/enable", false));
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     FlatTransportObjectEnableWinsOverFlatLeafEnable) {
+    EnvVarGuard force_tcp_guard("MC_FORCE_TCP", nullptr);
+    EnvVarGuard hostname_guard("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
+
+    for (const char* env_conf : {static_cast<const char*>(nullptr), "{}"}) {
+        SCOPED_TRACE(env_conf ? env_conf : "<unset>");
+        EnvVarGuard conf_guard("MC_TENT_CONF", env_conf);
+
+        auto config = std::make_shared<Config>();
+        ASSERT_TRUE(
+            config
+                ->load(
+                    R"({"transports/hp_tcp":{"enable":false},"transports/hp_tcp/enable":true,"transports":{"tcp":{"enable":true},"rdma":{"enable":false},"barex":{"enable":false},"shm":{"enable":false},"nvlink":{"enable":false},"mnnvl":{"enable":false},"gds":{"enable":false},"io_uring":{"enable":false}}})")
+                .ok());
+        config->set("metadata_type", "p2p");
+        config->set("local_segment_name", "flat-object-wins-over-flat-leaf");
+        config->set("rpc_server_hostname", kLoopbackHostname);
+        config->set("rpc_server_port", 0);
+
+        std::unique_ptr<TransferEngineImpl> engine;
+        ASSERT_NO_THROW(engine = std::make_unique<TransferEngineImpl>(config));
+        ASSERT_TRUE(engine->available());
+
+        HpTcpTransportConfig parsed;
+        ASSERT_TRUE(ParseHpTcpTransportConfig(*config, &parsed).ok());
+        EXPECT_FALSE(parsed.enabled);
+    }
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     TcpFlatLeafEnableWinsOverFlatObjectMatchingConfigGet) {
+    EnvVarGuard conf_guard(
+        "MC_TENT_CONF",
+        R"({"transports":{"hp_tcp":{"enable":true}},"metrics":{"enabled":false}})");
+    EnvVarGuard force_tcp_guard("MC_FORCE_TCP", nullptr);
+    EnvVarGuard hostname_guard("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
+
+    auto config = std::make_shared<Config>();
+    ASSERT_TRUE(
+        config
+            ->load(
+                R"({"transports/tcp":{"enable":true},"transports/tcp/enable":false,"transports":{"rdma":{"enable":false},"barex":{"enable":false},"shm":{"enable":false},"nvlink":{"enable":false},"mnnvl":{"enable":false},"gds":{"enable":false},"io_uring":{"enable":false}}})")
+            .ok());
+    config->set("metadata_type", "p2p");
+    config->set("local_segment_name", "tcp-flat-leaf-vs-flat-obj");
+    config->set("rpc_server_hostname", kLoopbackHostname);
+    config->set("rpc_server_port", 0);
+
+    std::unique_ptr<TransferEngineImpl> engine;
+    ASSERT_NO_THROW(engine = std::make_unique<TransferEngineImpl>(config));
+    ASSERT_TRUE(engine->available());
+    EXPECT_FALSE(config->get("transports/tcp/enable", true));
+    EXPECT_TRUE(config->get("transports/hp_tcp/enable", false));
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     ScalarHostnameEnvWithoutMcTentConfDoesNotReplayStandaloneHpTcpLeaf) {
+    EnvVarGuard conf_guard("MC_TENT_CONF", nullptr);
+    EnvVarGuard force_tcp_guard("MC_FORCE_TCP", nullptr);
+    EnvVarGuard hostname_guard("MOONCAKE_LOCAL_HOSTNAME", "localhost");
+
+    auto config = std::make_shared<Config>();
+    ASSERT_TRUE(
+        config
+            ->load(
+                R"({"transports/hp_tcp/enable":true,"transports":{"tcp":{"enable":true},"rdma":{"enable":false},"barex":{"enable":false},"shm":{"enable":false},"nvlink":{"enable":false},"mnnvl":{"enable":false},"gds":{"enable":false},"io_uring":{"enable":false}}})")
+            .ok());
+    config->set("metadata_type", "p2p");
+    config->set("local_segment_name", "scalar-env-no-replay");
+    config->set("rpc_server_port", 0);
+
+    std::unique_ptr<TransferEngineImpl> engine;
+    ASSERT_NO_THROW(engine = std::make_unique<TransferEngineImpl>(config));
+    ASSERT_TRUE(engine->available());
+
+    HpTcpTransportConfig parsed;
+    ASSERT_TRUE(ParseHpTcpTransportConfig(*config, &parsed).ok());
+    EXPECT_FALSE(parsed.enabled);
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     NonBooleanNestedTcpEnableFallsBackToBooleanFlatLeaf) {
+    EnvVarGuard conf_guard(
+        "MC_TENT_CONF",
+        R"({"transports":{"hp_tcp":{"enable":true}},"metrics":{"enabled":false}})");
+    EnvVarGuard force_tcp_guard("MC_FORCE_TCP", nullptr);
+    EnvVarGuard hostname_guard("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
+
+    auto config = std::make_shared<Config>();
+    ASSERT_TRUE(
+        config
+            ->load(
+                R"({"transports":{"tcp":{"enable":"false"},"rdma":{"enable":false},"barex":{"enable":false},"shm":{"enable":false},"nvlink":{"enable":false},"mnnvl":{"enable":false},"gds":{"enable":false},"io_uring":{"enable":false}},"transports/tcp/enable":false})")
+            .ok());
+    config->set("metadata_type", "p2p");
+    config->set("local_segment_name", "non-bool-nested-tcp-fallback");
+    config->set("rpc_server_hostname", kLoopbackHostname);
+    config->set("rpc_server_port", 0);
+
+    std::unique_ptr<TransferEngineImpl> engine;
+    ASSERT_NO_THROW(engine = std::make_unique<TransferEngineImpl>(config));
+    ASSERT_TRUE(engine->available());
+    EXPECT_FALSE(config->get("transports/tcp/enable", true));
+    EXPECT_TRUE(config->get("transports/hp_tcp/enable", false));
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     NonHpTcpFlatTransportObjectNotPromotedOnRestore) {
+    EnvVarGuard conf_guard(
+        "MC_TENT_CONF",
+        R"({"transports/tcp":{"max_concurrent_tasks":0},"metrics":{"enabled":false}})");
+    EnvVarGuard force_tcp_guard("MC_FORCE_TCP", nullptr);
+    EnvVarGuard hostname_guard("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
+
+    auto config = std::make_shared<Config>();
+    config->set("metadata_type", "p2p");
+    config->set("local_segment_name", "flat-tcp-not-promoted");
+    config->set("rpc_server_hostname", kLoopbackHostname);
+    config->set("rpc_server_port", 0);
+    configureTcpOnlyTransports(*config);
+    config->set("transports/barex/enable", false);
+
+    std::unique_ptr<TransferEngineImpl> engine;
+    ASSERT_NO_THROW(engine = std::make_unique<TransferEngineImpl>(config));
+    ASSERT_TRUE(engine->available());
+    EXPECT_TRUE(config->get("transports/tcp/enable", false));
+    // Flat "transports/tcp" must NOT have been promoted into nested
+    // transports.tcp.max_concurrent_tasks = 0.
+    EXPECT_EQ(config->get("transports/tcp/max_concurrent_tasks", 16), 16);
 }
 
 TEST(TransferEngineConfigOverrideTest,

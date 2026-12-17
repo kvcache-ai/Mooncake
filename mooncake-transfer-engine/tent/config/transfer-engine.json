@@ -126,6 +126,19 @@
         },
         "memfabric": {
             "enable": false
+        },
+        "barex": {
+            "enable": false,
+            "bind_address": "",
+            "listen_port": 0,
+            "thread_count": 4,
+            "channels_per_peer": 2,
+            "max_vram_mr_chunk_bytes": 67108864,
+            "max_cpu_mr_chunk_bytes": 67108864,
+            "max_slice_bytes": 67108864,
+            "connect_timeout_ms": 5000,
+            "quiesce_timeout_ms": 5000,
+            "reject_vmm_buffers": true
         }
     },
     "policy": [
@@ -133,7 +146,7 @@
             "name": "default_memory",
             "segment_type": "memory",
             "devices": ["mlx5_0", "mlx5_2"],
-            "transports": ["nvlink", "xpu", "rdma", "shm", "hp_tcp"]
+            "transports": ["nvlink", "xpu", "barex", "rdma", "shm", "hp_tcp"]
         },
         {
             "name": "file_storage",
