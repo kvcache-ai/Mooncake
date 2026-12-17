@@ -19,6 +19,8 @@
 #include "uds_transport.h"
 #include "common/result.h"
 #include "common/scoped_vlog_timer.h"
+#include "piece_put_validation.h"
+#include "rpc_helper.h"
 #include "rpc_types.h"
 #include "types.h"
 #include "default_config.h"
@@ -211,10 +213,13 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
-                LOG(ERROR) << "RPC call failed: " << result.error().msg;
-                co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                const ErrorCode err_code =
+                    map_coro_rpc_error(result.error().code);
+                LOG(ERROR) << "RPC call failed: error=" << toString(err_code)
+                           << ", detail=" << result.error().msg;
+                co_return tl::make_unexpected(err_code);
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 
@@ -254,16 +259,19 @@ std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
-                LOG(ERROR) << "Batch RPC call failed: " << result.error().msg;
+                const ErrorCode err_code =
+                    map_coro_rpc_error(result.error().code);
+                LOG(ERROR) << "Batch RPC call failed: error="
+                           << toString(err_code)
+                           << ", detail=" << result.error().msg;
                 std::vector<tl::expected<ResultType, ErrorCode>> error_results;
                 error_results.reserve(input_size);
                 for (size_t i = 0; i < input_size; ++i) {
-                    error_results.emplace_back(
-                        tl::make_unexpected(ErrorCode::RPC_FAIL));
+                    error_results.emplace_back(tl::make_unexpected(err_code));
                 }
                 co_return error_results;
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 
@@ -578,20 +586,39 @@ int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
             LOG(INFO)
                 << "Hot cache shm not available (real client may not have it)";
         }
+    } else {
+        // Zero-buffer startup has no control SHM registration. A fresh UUID
+        // can be asked to remount, and there are no buffers to replay yet.
+        auto initial_ping =
+            invoke_rpc<&RealClient::ping, PingResponse>(client_id_);
+        if (initial_ping &&
+            initial_ping->client_status == ClientStatus::NEED_REMOUNT) {
+            initial_ping =
+                invoke_rpc<&RealClient::ping, PingResponse>(client_id_);
+        }
+        if (!initial_ping || initial_ping->client_status != ClientStatus::OK) {
+            connected_.store(false);
+            LOG(ERROR) << "Initial dummy client heartbeat failed";
+            return -1;
+        }
+        last_ping_healthy_.store(true);
     }
 
-    ping_running_ = true;
-    ping_thread_ = std::thread([this]() mutable { this->ping_thread_main(); });
+    ping_scheduler_.Stop();
+    ping_fail_count_ = 0;
+    ping_reconnecting_ = false;
+    ping_timer_ = ping_scheduler_.CreateTimer(
+        [this](TimerScheduler::Timer& self) { self.Enable(run_ping_tick()); });
+    ping_timer_->Enable();
+    ping_scheduler_.Start();
     return 0;
 }
 
 int DummyClient::tearDownAll() {
     // Reconnection iterates the SHM registry. Join it before free() erases
     // segments or releases their mappings and FDs.
-    ping_running_ = false;
-    if (ping_thread_.joinable()) {
-        ping_thread_.join();
-    }
+    ping_scheduler_.Stop();
+    ping_timer_.reset();
 
     void* local_buffer_base = local_buffer_base_;
     unregister_shm();
@@ -1310,11 +1337,18 @@ int DummyClient::isExist(const std::string& key) {
 }
 
 int DummyClient::isExist(const std::string& key, const ExistOptions& options) {
-    if (options.prefetch_to_memory) {
-        VLOG(1) << "SSD prefetch is not supported via DummyClient; "
-                << "prefetch_to_memory ignored for key=" << key;
+    if (!options.prefetch_to_memory) {
+        return isExist(key);
     }
-    return isExist(key);
+    auto result = invoke_rpc<&RealClient::isExistWithOptions_internal, bool>(
+        key, options);
+    // Prefetch is best-effort, including during a rolling upgrade to a
+    // server that does not yet expose the additive options RPC.
+    if (!result && (result.error() == ErrorCode::RPC_NOT_SUPPORTED ||
+                    result.error() == ErrorCode::RPC_INCOMPATIBLE)) {
+        return isExist(key);
+    }
+    return result ? (*result ? 1 : 0) : toInt(result.error());
 }
 
 std::vector<int> DummyClient::batchIsExist(
@@ -1330,7 +1364,7 @@ std::vector<int> DummyClient::batchIsExist(
             results.push_back(result.value() ? 1 : 0);
         } else {
             LOG(ERROR) << "Batch isExist failed: " << toString(result.error());
-            results.push_back(-1);
+            results.push_back(toInt(result.error()));
         }
     }
 
@@ -1360,7 +1394,7 @@ std::vector<int> DummyClient::batchProbeKey(
             results.push_back(result.value() ? 1 : 0);
         } else {
             LOG(ERROR) << "Batch probeKey failed: " << toString(result.error());
-            results.push_back(-1);
+            results.push_back(toInt(result.error()));
         }
     }
 
@@ -1369,11 +1403,27 @@ std::vector<int> DummyClient::batchProbeKey(
 
 std::vector<int> DummyClient::batchIsExist(const std::vector<std::string>& keys,
                                            const ExistOptions& options) {
-    if (options.prefetch_to_memory) {
-        VLOG(1) << "SSD prefetch is not supported via DummyClient; "
-                << "prefetch_to_memory ignored";
+    if (!options.prefetch_to_memory || keys.empty()) {
+        return batchIsExist(keys);
     }
-    return batchIsExist(keys);
+    auto internal_results =
+        invoke_batch_rpc<&RealClient::batchIsExistWithOptions_internal, bool>(
+            keys.size(), keys, options);
+    if (std::all_of(internal_results.begin(), internal_results.end(),
+                    [](const auto& result) {
+                        return !result &&
+                               (result.error() ==
+                                    ErrorCode::RPC_NOT_SUPPORTED ||
+                                result.error() == ErrorCode::RPC_INCOMPATIBLE);
+                    })) {
+        return batchIsExist(keys);
+    }
+    std::vector<int> results;
+    results.reserve(internal_results.size());
+    for (const auto& result : internal_results) {
+        results.push_back(result ? (*result ? 1 : 0) : toInt(result.error()));
+    }
+    return results;
 }
 
 int64_t DummyClient::getSize(const std::string& key) {
@@ -1916,6 +1966,115 @@ std::vector<int> DummyClient::batch_put_from_multi_buffers(
     return results;
 }
 
+std::vector<int> DummyClient::batch_put(std::span<const Client::PutItem> items,
+                                        const ReplicateConfig& config) {
+    if (items.empty()) {
+        return {};
+    }
+    if (const auto validation = detail::ValidatePiecePutConfig(config);
+        !validation.ok()) {
+        VLOG(1) << "DummyClient::batch_put rejected: "
+                << toString(validation.error)
+                << ", reason=" << validation.reason;
+        return std::vector<int>(items.size(), toInt(validation.error));
+    }
+    if (config.HasPerKeyHints() &&
+        !config.HasValidBatchPerKeyHints(items.size())) {
+        return std::vector<int>(items.size(), toInt(ErrorCode::INVALID_PARAMS));
+    }
+
+    std::vector<int> results(items.size(), toInt(ErrorCode::INVALID_PARAMS));
+    std::vector<size_t> active_indices;
+    std::vector<std::string> keys;
+    std::vector<std::vector<uint64_t>> dummy_all_buffers;
+    std::vector<std::vector<size_t>> all_sizes;
+    std::vector<PieceTarget> targets;
+    std::vector<PreparedBuffer> prepared_buffers;
+
+    active_indices.reserve(items.size());
+    keys.reserve(items.size());
+    dummy_all_buffers.reserve(items.size());
+    all_sizes.reserve(items.size());
+    targets.reserve(items.size());
+
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        const auto length = item.buffer.ValidatedTotalBytes();
+        if (!length || detail::ValidatePiecePutStartItem(
+                           item.key, *length, item.target) != ErrorCode::OK) {
+            continue;
+        }
+
+        std::vector<PreparedBuffer> item_prepared;
+        std::vector<uint64_t> item_dummy_ptrs;
+        std::vector<size_t> item_sizes;
+        item_prepared.reserve(item.buffer.size());
+        item_dummy_ptrs.reserve(item.buffer.size());
+        item_sizes.reserve(item.buffer.size());
+
+        bool item_ok = true;
+        for (const auto& slice : item.buffer.slices) {
+            auto prepared = prepare_buffer(slice.ptr, slice.size, true);
+            if (!prepared) {
+                item_ok = false;
+                break;
+            }
+            item_dummy_ptrs.push_back(
+                reinterpret_cast<uint64_t>(prepared->dummy));
+            item_sizes.push_back(slice.size);
+            item_prepared.emplace_back(std::move(*prepared));
+        }
+        if (!item_ok) {
+            results[i] = toInt(ErrorCode::INVALID_PARAMS);
+            continue;
+        }
+
+        for (auto& buf : item_prepared) {
+            prepared_buffers.emplace_back(std::move(buf));
+        }
+        active_indices.push_back(i);
+        keys.push_back(item.key);
+        dummy_all_buffers.push_back(std::move(item_dummy_ptrs));
+        all_sizes.push_back(std::move(item_sizes));
+        targets.push_back(item.target);
+    }
+
+    if (active_indices.empty()) {
+        return results;
+    }
+
+    std::optional<ReplicateConfig> subset_config;
+    if (active_indices.size() != items.size() && config.HasPerKeyHints()) {
+        subset_config = config.ForKeySubset(active_indices);
+    }
+    const ReplicateConfig& rpc_config = subset_config ? *subset_config : config;
+
+    const auto start_time = std::chrono::steady_clock::now();
+    auto internal_results =
+        invoke_batch_rpc<&RealClient::batch_put_dummy_helper, void>(
+            keys.size(), keys, dummy_all_buffers, all_sizes, targets,
+            rpc_config, device_id_, client_id_);
+    auto active_results = expected_results_to_py<int>(internal_results);
+    if (active_results.size() != active_indices.size()) {
+        LOG(ERROR) << "batch_put response size mismatch: expected "
+                   << active_indices.size() << ", got "
+                   << active_results.size();
+    }
+    for (size_t i = 0; i < active_indices.size(); ++i) {
+        results[active_indices[i]] = i < active_results.size()
+                                         ? active_results[i]
+                                         : toInt(ErrorCode::RPC_FAIL);
+    }
+    const size_t successful_bytes =
+        sum_successful_nested_sizes(active_results, all_sizes);
+    if (successful_bytes > 0) {
+        ObserveTransferMetric(TransferOperationKind::kWrite, "batch_put",
+                              successful_bytes, elapsed_us_since(start_time),
+                              true);
+    }
+    return results;
+}
+
 std::vector<int> DummyClient::batch_put_from_cuda_ipc(
     const std::vector<mooncake::CudaIpcWriteRequest>& requests,
     const ReplicateConfig& config) {
@@ -2134,112 +2293,105 @@ tl::expected<QueryTaskResponse, ErrorCode> DummyClient::query_task(
     return invoke_rpc<&RealClient::query_task, QueryTaskResponse>(task_id);
 }
 
-void DummyClient::ping_thread_main() {
-    const int max_ping_fail_count = 1;
-    const int success_ping_interval_ms = 1000;
-    const int fail_ping_interval_ms = 1000;
-    const int retry_connect_interval_ms = 2000;
+TimerScheduler::Duration DummyClient::run_ping_tick() {
+    constexpr int max_ping_fail_count = 1;
+    constexpr auto success_ping_interval = std::chrono::milliseconds(1000);
+    constexpr auto fail_ping_interval = std::chrono::milliseconds(1000);
+    constexpr auto retry_connect_interval = std::chrono::milliseconds(2000);
 
-    int ping_fail_count = 0;
-
-    while (ping_running_) {
+    if (!ping_reconnecting_) {
         auto ping_result =
             invoke_rpc<&RealClient::ping, PingResponse>(client_id_);
 
         if (ping_result.has_value() &&
             ping_result.value().client_status == ClientStatus::OK) {
-            ping_fail_count = 0;
+            ping_fail_count_ = 0;
             last_ping_healthy_.store(true);
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(success_ping_interval_ms));
-            continue;
+            return success_ping_interval;
         }
 
         // Ping failed
-        ping_fail_count++;
+        ping_fail_count_++;
         last_ping_healthy_.store(false);
-        LOG(WARNING) << "Ping failed " << ping_fail_count << "/"
+        LOG(WARNING) << "Ping failed " << ping_fail_count_ << "/"
                      << max_ping_fail_count;
 
-        if (ping_fail_count >= max_ping_fail_count) {
-            connected_.store(false);
-            LOG(ERROR) << "RealClient lost, entering reconnection loop...";
+        if (ping_fail_count_ < max_ping_fail_count) {
+            return fail_ping_interval;
+        }
+        connected_.store(false);
+        LOG(ERROR) << "RealClient lost, entering reconnection loop...";
+        ping_reconnecting_ = true;
+    }
 
-            // Reconnection Loop
-            while (ping_running_) {
-                // Re-register ALL shms
-                bool all_registered = true;
-                const auto& shms = shm_helper_->get_shms();
-                for (const auto& shm_ptr : shms) {
-                    if (shm_ptr->registered) {
-                        if (globalConfig().ascend_agent_mode) {
-                            if (register_ascend_shm(shm_ptr.get(),
-                                                    shm_ptr->is_local) != 0) {
-                                LOG(WARNING)
-                                    << "Failed to re-register Ascend shared "
-                                       "memory during reconnection";
-                                all_registered = false;
-                                break;
-                            }
-                        } else if (register_shm_via_ipc(
-                                       shm_ptr.get(), shm_ptr->is_local) != 0) {
-                            LOG(WARNING)
-                                << "Failed to re-register shared memory "
-                                   "during reconnection";
-                            all_registered = false;
-                            break;
-                        }
-                    }
+    if (!ping_scheduler_.IsRunning()) {
+        return TimerScheduler::Duration::zero();
+    }
+
+    // Re-register ALL shms
+    bool all_registered = true;
+    const auto& shms = shm_helper_->get_shms();
+    for (const auto& shm_ptr : shms) {
+        if (shm_ptr->registered) {
+            if (globalConfig().ascend_agent_mode) {
+                if (register_ascend_shm(shm_ptr.get(), shm_ptr->is_local) !=
+                    0) {
+                    LOG(WARNING) << "Failed to re-register Ascend shared "
+                                    "memory during reconnection";
+                    all_registered = false;
+                    break;
                 }
-
-#if defined(USE_ASCEND_DIRECT)
-                if (all_registered && globalConfig().ascend_agent_mode) {
-                    if (globalConfig().ascend_use_fabric_mem &&
-                        reregister_fabric_buffers() != 0) {
-                        LOG(WARNING) << "Failed to re-register Fabric buffers "
-                                        "during reconnection";
-                        all_registered = false;
-                    }
-                    if (all_registered && reregister_device_buffers() != 0) {
-                        LOG(WARNING) << "Failed to re-register device buffers "
-                                        "during reconnection";
-                        all_registered = false;
-                    }
-                }
-#endif
-
-                if (all_registered) {
-                    LOG(INFO)
-                        << "Re-registered all shared memorys successfully";
-
-                    // Try to validate RPC connection
-                    // Even if register_shm_via_ipc succeeded, we should check
-                    // if RPC is responsive
-                    auto check_rpc =
-                        invoke_rpc<&RealClient::ping, PingResponse>(client_id_);
-                    if (check_rpc.has_value() &&
-                        check_rpc.value().client_status == ClientStatus::OK) {
-                        LOG(INFO) << "RPC connection restored";
-                        ping_fail_count = 0;
-                        connected_.store(true);
-                        break;  // Exit reconnection loop
-                    }
-                }
-
-                LOG(WARNING) << "Reconnection attempt failed, retrying in "
-                             << retry_connect_interval_ms << "ms";
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(retry_connect_interval_ms));
+            } else if (register_shm_via_ipc(shm_ptr.get(), shm_ptr->is_local) !=
+                       0) {
+                LOG(WARNING) << "Failed to re-register shared memory "
+                                "during reconnection";
+                all_registered = false;
+                break;
             }
-        } else {
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(fail_ping_interval_ms));
         }
     }
+
+#if defined(USE_ASCEND_DIRECT)
+    if (all_registered && globalConfig().ascend_agent_mode) {
+        if (globalConfig().ascend_use_fabric_mem &&
+            reregister_fabric_buffers() != 0) {
+            LOG(WARNING) << "Failed to re-register Fabric buffers "
+                            "during reconnection";
+            all_registered = false;
+        }
+        if (all_registered && reregister_device_buffers() != 0) {
+            LOG(WARNING) << "Failed to re-register device buffers "
+                            "during reconnection";
+            all_registered = false;
+        }
+    }
+#endif
+
+    if (all_registered) {
+        LOG(INFO) << "Re-registered all shared memorys successfully";
+
+        // Try to validate RPC connection
+        // Even if register_shm_via_ipc succeeded, we should check
+        // if RPC is responsive
+        auto check_rpc =
+            invoke_rpc<&RealClient::ping, PingResponse>(client_id_);
+        if (check_rpc.has_value() &&
+            check_rpc.value().client_status == ClientStatus::OK) {
+            LOG(INFO) << "RPC connection restored";
+            ping_fail_count_ = 0;
+            connected_.store(true);
+            ping_reconnecting_ = false;
+            return TimerScheduler::Duration::zero();
+        }
+    }
+
+    LOG(WARNING) << "Reconnection attempt failed, retrying in "
+                 << retry_connect_interval.count() << "ms";
+    return retry_connect_interval;
 }
 
 int DummyClient::health_check() {
-    if (!ping_running_.load()) return HC_NOT_INITIALIZED;
+    if (!ping_scheduler_.IsRunning()) return HC_NOT_INITIALIZED;
     if (!connected_.load()) return HC_MASTER_UNREACHABLE;
     if (!last_ping_healthy_.load()) return HC_MASTER_UNREACHABLE;
     return HC_HEALTHY;

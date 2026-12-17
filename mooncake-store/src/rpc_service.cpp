@@ -1,14 +1,18 @@
 #include "rpc_service.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string_view>
 #include <type_traits>
 
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 #include <ylt/util/tl/expected.hpp>
+#include <ylt/util/type_traits.h>
+#include <ylt/util/utils.hpp>
 
 #include "master_metric_manager.h"
+#include "master_rpc_contract.h"
 #include "master_service.h"
 #include "ha/oplog/oplog_test_failpoint.h"
 #include "rpc_worker_pool.h"
@@ -75,6 +79,59 @@ auto WithWriteTenant(std::string_view raw, bool enable_multi_tenants, Fn&& fn) {
     }
     return std::invoke(std::forward<Fn>(fn), tenant_id.value());
 }
+
+template <typename Fn>
+auto WithWriteTenantBatch(std::string_view raw, bool enable_multi_tenants,
+                          size_t result_count, Fn&& fn) {
+    using Results = std::invoke_result_t<Fn, const TenantId&>;
+    auto tenant_id = ResolveTenantIdForWrite(raw, enable_multi_tenants);
+    if (!tenant_id) {
+        using Result = typename Results::value_type;
+        return Results(result_count,
+                       Result(tl::make_unexpected(tenant_id.error())));
+    }
+    return std::invoke(std::forward<Fn>(fn), tenant_id.value());
+}
+
+class BatchErrorLogSampler {
+   public:
+    static constexpr size_t kMaxPerItemLogs = 4;
+
+    explicit BatchErrorLogSampler(const char* rpc_name) : rpc_name_(rpc_name) {}
+
+    void Record(size_t index, std::string_view key, ErrorCode error,
+                const char* detail = nullptr) {
+        if (logged_ < kMaxPerItemLogs) {
+            ++logged_;
+            if (detail != nullptr) {
+                LOG(ERROR) << rpc_name_ << "(" << detail << ") failed for key["
+                           << index << "] '" << key << "': " << toString(error);
+            } else {
+                LOG(ERROR) << rpc_name_ << " failed for key[" << index << "] '"
+                           << key << "': " << toString(error);
+            }
+            return;
+        }
+        if (suppressed_ == 0) {
+            first_suppressed_ = error;
+        }
+        ++suppressed_;
+    }
+
+    void FlushSummary() const {
+        if (suppressed_ > 0) {
+            LOG(ERROR) << rpc_name_ << " failed for " << suppressed_
+                       << " additional keys (first_error="
+                       << toString(first_suppressed_) << ")";
+        }
+    }
+
+   private:
+    const char* rpc_name_;
+    size_t logged_{0};
+    size_t suppressed_{0};
+    ErrorCode first_suppressed_{ErrorCode::OK};
+};
 
 template <typename Request>
 void BindWeightRequestTenant(Request& request, const TenantId& tenant_id) {
@@ -480,6 +537,143 @@ WrappedMasterService::GetReplicaListForAdmin(const std::string& key,
         [&](auto& timer) { timer.LogRequest("key=", key); }, [] {}, [] {});
 }
 
+std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+WrappedMasterService::BatchPiecePutStart(
+    const UUID& client_id, const std::string& tenant_id,
+    const std::vector<PiecePutStartItem>& items,
+    const ReplicateConfig& config) {
+    ScopedVLogTimer timer(1, "BatchPiecePutStart");
+    const size_t total_items = items.size();
+    timer.LogRequest("client_id=", client_id, ", items_count=", total_items);
+
+    auto results = WithWriteTenantBatch(
+        tenant_id, master_service_.IsTenantQuotaEnabled(), items.size(),
+        [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchPiecePutStart(
+                client_id, resolved_tenant_id, items, config);
+        });
+
+    size_t failure_count = 0;
+    size_t already_exists_count = 0;
+    int no_available_handle_count = 0;
+    int unavailable_status_count = 0;
+    BatchErrorLogSampler error_logs("BatchPiecePutStart");
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i].has_value()) {
+            ++failure_count;
+            const auto error = results[i].error();
+            if (error == ErrorCode::OBJECT_ALREADY_EXISTS) {
+                ++already_exists_count;
+            } else if (error == ErrorCode::NO_AVAILABLE_HANDLE) {
+                ++no_available_handle_count;
+            } else if (error == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+                ++unavailable_status_count;
+            } else {
+                error_logs.Record(i, items[i].key, error);
+            }
+        }
+    }
+
+    if (total_items > 0) {
+        auto& metrics = MasterMetricManager::instance();
+        metrics.inc_batch_put_start_requests(static_cast<int64_t>(total_items));
+        if (already_exists_count > 0) {
+            metrics.inc_batch_put_start_object_already_exists(
+                static_cast<int64_t>(already_exists_count));
+        }
+        if (failure_count == total_items) {
+            metrics.inc_batch_put_start_failures(
+                static_cast<int64_t>(failure_count));
+        } else if (failure_count != 0) {
+            metrics.inc_batch_put_start_partial_success(
+                static_cast<int64_t>(failure_count));
+        }
+    }
+    error_logs.FlushSummary();
+    if (no_available_handle_count > 0) {
+        LOG(WARNING) << "BatchPiecePutStart failed for "
+                     << no_available_handle_count << " keys"
+                     << PUT_NO_SPACE_HELPER_STR;
+    }
+    if (unavailable_status_count > 0) {
+        VLOG(1) << "BatchPiecePutStart deferred for "
+                << unavailable_status_count
+                << " keys: UNAVAILABLE_IN_CURRENT_STATUS";
+    }
+
+    timer.LogResponse("total=", results.size(),
+                      ", success=", results.size() - failure_count,
+                      ", failures=", failure_count);
+    return results;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchPiecePutFinish(
+    const UUID& client_id, const std::string& tenant_id,
+    const std::vector<PiecePutFinishRequest>& items) {
+    ScopedVLogTimer timer(1, "BatchPiecePutFinish");
+    timer.LogRequest("client_id=", client_id, ", items_count=", items.size());
+
+    auto results = WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        items.size(), [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchPiecePutFinish(
+                client_id, resolved_tenant_id, items);
+        });
+
+    size_t commit_items = 0;
+    size_t commit_failed = 0;
+    size_t abort_items = 0;
+    size_t abort_failed = 0;
+    BatchErrorLogSampler error_logs("BatchPiecePutFinish");
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (items[i].commit) {
+            ++commit_items;
+        } else {
+            ++abort_items;
+        }
+        if (!results[i].has_value()) {
+            if (items[i].commit) {
+                ++commit_failed;
+            } else {
+                ++abort_failed;
+            }
+            error_logs.Record(i, items[i].token.key, results[i].error(),
+                              items[i].commit ? "commit" : "abort");
+        }
+    }
+    auto& metrics = MasterMetricManager::instance();
+    if (commit_items > 0) {
+        metrics.inc_batch_put_end_requests(static_cast<int64_t>(commit_items));
+        if (commit_failed == commit_items) {
+            metrics.inc_batch_put_end_failures(
+                static_cast<int64_t>(commit_failed));
+        } else if (commit_failed != 0) {
+            metrics.inc_batch_put_end_partial_success(
+                static_cast<int64_t>(commit_failed));
+        }
+    }
+    if (abort_items > 0) {
+        metrics.inc_batch_put_revoke_requests(
+            static_cast<int64_t>(abort_items));
+        if (abort_failed == abort_items) {
+            metrics.inc_batch_put_revoke_failures(
+                static_cast<int64_t>(abort_failed));
+        } else if (abort_failed != 0) {
+            metrics.inc_batch_put_revoke_partial_success(
+                static_cast<int64_t>(abort_failed));
+        }
+    }
+    error_logs.FlushSummary();
+
+    const size_t failure_count = commit_failed + abort_failed;
+    timer.LogResponse("total=", results.size(),
+                      ", success=", results.size() - failure_count,
+                      ", failures=", failure_count);
+    return results;
+}
+
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
 WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
                                const uint64_t slice_length,
@@ -506,6 +700,21 @@ WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
         MasterMetricManager::instance().inc_put_start_object_already_exists();
     }
     return result;
+}
+
+tl::expected<std::string, ErrorCode> WrappedMasterService::ValidateColdWrite(
+    const ColdWriteRequest& request) {
+    return master_service_.ValidateColdWrite(request);
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::ReattachColdWrite(
+    const UUID& owner, const ColdWriteRequest& request) {
+    return master_service_.ReattachColdWrite(owner, request);
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::FinishColdWrite(
+    const ColdWriteRequest& request) {
+    return master_service_.FinishColdWrite(request);
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::PutEnd(
@@ -973,6 +1182,33 @@ tl::expected<void, ErrorCode> WrappedMasterService::Remove(
         [] { MasterMetricManager::instance().inc_remove_failures(); });
 }
 
+tl::expected<long, ErrorCode> WrappedMasterService::RemoveByPrefixes(
+    const std::vector<std::string>& prefixes, bool force,
+    const std::string& tenant_id) {
+    return execute_rpc(
+        "RemoveByPrefixes",
+        [&] {
+            return WithRequestTenant(
+                master_service_.IsTenantQuotaEnabled()
+                    ? std::string_view(tenant_id)
+                    : TenantId::kDefaultValue,
+                [&](const TenantId& resolved_tenant_id) {
+                    return master_service_.RemoveByPrefixes(
+                        prefixes, resolved_tenant_id, force);
+                });
+        },
+        [&](auto& timer) {
+            timer.LogRequest("prefix_count=", prefixes.size(),
+                             ", force=", force);
+        },
+        [] {
+            MasterMetricManager::instance().inc_remove_by_prefixes_requests();
+        },
+        [] {
+            MasterMetricManager::instance().inc_remove_by_prefixes_failures();
+        });
+}
+
 tl::expected<long, ErrorCode> WrappedMasterService::RemoveByRegex(
     const std::string& str, bool force, const std::string& tenant_id) {
     return execute_rpc(
@@ -1420,6 +1656,52 @@ tl::expected<void, ErrorCode> WrappedMasterService::MoveRevoke(
         [] { MasterMetricManager::instance().inc_move_revoke_failures(); });
 }
 
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchRevokeSharedKv(
+    const UUID& client_id, const std::vector<SharedKvObjectRef>& objects,
+    ReplicaType replica_type, const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "BatchRevokeSharedKv");
+    MasterMetricManager::instance().inc_batch_put_revoke_requests(
+        objects.size());
+    timer.LogRequest("client_id=", client_id,
+                     ", objects_count=", objects.size());
+    auto results = WithRequestTenantBatch(
+        tenant_id, objects.size(), [&](const TenantId& tenant) {
+            std::vector<tl::expected<void, ErrorCode>> results;
+            results.reserve(objects.size());
+            for (const auto& object : objects) {
+                results.push_back(master_service_.PutRevoke(
+                    client_id, object.key, tenant, replica_type,
+                    object.allocation_id));
+                if (!results.back())
+                    MasterMetricManager::instance()
+                        .inc_batch_put_revoke_failures(1);
+            }
+            return results;
+        });
+    timer.LogResponse("result=", results.size(), " operations");
+    return results;
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::InvalidateSharedKv(
+    const std::string& key, const std::string& tenant_id,
+    uint64_t expected_allocation_id) {
+    return execute_rpc(
+        "InvalidateSharedKv",
+        [&] {
+            return WithRequestTenant(tenant_id, [&](const TenantId& resolved) {
+                return master_service_.InvalidateSharedKv(
+                    key, resolved, expected_allocation_id);
+            });
+        },
+        [&](auto& timer) {
+            timer.LogRequest("key=", key, ", tenant_id=", tenant_id,
+                             ", allocation_id=", expected_allocation_id);
+        },
+        // TODO: add request and failure counters for InvalidateSharedKv.
+        [] {}, [] {});
+}
+
 tl::expected<void, ErrorCode> WrappedMasterService::EvictDiskReplica(
     const UUID& client_id, const std::string& key, const std::string& tenant_id,
     ReplicaType replica_type) {
@@ -1760,13 +2042,14 @@ WrappedMasterService::QuerySegmentForAdmin(const std::string& segment) {
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::MountLocalDiskSegment(
-    const UUID& client_id, bool enable_offloading) {
+    const UUID& client_id, bool enable_offloading,
+    const std::string& write_endpoint) {
     ScopedVLogTimer timer(1, "MountLocalDiskSegment");
     timer.LogRequest("action=mount_local_disk_segment");
     LOG(INFO) << "Mount local disk segment with client id is : " << client_id
               << ", enable offloading is: " << enable_offloading;
-    auto result =
-        master_service_.MountLocalDiskSegment(client_id, enable_offloading);
+    auto result = master_service_.MountLocalDiskSegment(
+        client_id, enable_offloading, write_endpoint);
 
     timer.LogResponseExpected(result);
     return result;
@@ -2002,6 +2285,16 @@ WrappedMasterService::ListWeightRevisions(
         });
 }
 
+WeightMetadataStore::Result<WeightRevisionMetadata>
+WrappedMasterService::UpdateWeightPolicy(
+    const UpdateWeightPolicyRequest& request, const std::string& tenant_id) {
+    return WithWeightRequestTenant(
+        request, tenant_id, master_service_.IsTenantQuotaEnabled(), true,
+        [this](const auto& bound) {
+            return master_service_.UpdateWeightPolicy(bound);
+        });
+}
+
 WeightMetadataStore::Result<WeightRevisionLease>
 WrappedMasterService::AcquireWeightRevisionLease(
     const AcquireWeightRevisionLeaseRequest& request,
@@ -2102,15 +2395,51 @@ WrappedMasterService::RestoreFromBatchOpLogPromotion(
 
 namespace {
 
-template <auto... Methods>
-void RegisterPooledHandlers(coro_rpc::coro_rpc_server& server,
-                            WrappedMasterService& service,
-                            RpcWorkerPool* worker_pool) {
+template <auto ContractMethod, auto ImplMethod>
+constexpr bool VerifyMasterRpcContractBinding() {
+    static_assert(
+        std::is_same_v<::util::function_return_type_t<decltype(ContractMethod)>,
+                       ::util::function_return_type_t<decltype(ImplMethod)>>,
+        "Return type mismatch between MasterRpcContract and "
+        "WrappedMasterService");
+    static_assert(
+        std::is_same_v<::util::function_parameters_t<decltype(ContractMethod)>,
+                       ::util::function_parameters_t<decltype(ImplMethod)>>,
+        "Parameter type mismatch between MasterRpcContract and "
+        "WrappedMasterService");
+    static_assert(
+        coro_rpc::func_id<ContractMethod>() == coro_rpc::func_id<ImplMethod>(),
+        "Wire func_id mismatch between MasterRpcContract and "
+        "WrappedMasterService");
+    return true;
+}
+
+// CalcCacheStats is declared on MasterRpcContract and called by MasterClient
+// but is not registered in RegisterRpcService; keep its signature and wire ID
+// verified explicitly.
+static_assert(
+    VerifyMasterRpcContractBinding<&MasterRpcContract::CalcCacheStats,
+                                   &WrappedMasterService::CalcCacheStats>());
+
+template <auto ContractMethod, auto ImplMethod, typename Service>
+void RegisterInlineContractHandler(coro_rpc::coro_rpc_server& server,
+                                   Service& service) {
+    static_assert(VerifyMasterRpcContractBinding<ContractMethod, ImplMethod>());
+    server.register_handler<ImplMethod>(&service,
+                                        coro_rpc::func_id<ContractMethod>());
+}
+
+template <auto ContractMethod, auto ImplMethod, typename Service>
+void RegisterPooledContractHandler(coro_rpc::coro_rpc_server& server,
+                                   Service& service,
+                                   RpcWorkerPool* worker_pool) {
+    static_assert(VerifyMasterRpcContractBinding<ContractMethod, ImplMethod>());
+    constexpr uint32_t kRouteKey = coro_rpc::func_id<ContractMethod>();
     if (worker_pool == nullptr) {
-        server.register_handler<Methods...>(&service);
+        server.register_handler<ImplMethod>(&service, kRouteKey);
         return;
     }
-    (worker_pool->Register<Methods>(server, service), ...);
+    worker_pool->Register<ImplMethod>(server, service, kRouteKey);
 }
 
 }  // namespace
@@ -2118,100 +2447,122 @@ void RegisterPooledHandlers(coro_rpc::coro_rpc_server& server,
 void RegisterRpcService(coro_rpc::coro_rpc_server& server,
                         WrappedMasterService& wrapped_master_service,
                         RpcWorkerPool* worker_pool) {
-    server.register_handler<&store::GatherReadDirectory::Publish,
-                            &store::GatherReadDirectory::Resolve>(
-        &wrapped_master_service.gather_directory);
-    server.register_handler<&WrappedMasterService::Ping,
-                            &WrappedMasterService::ServiceReady>(
-        &wrapped_master_service);
-    RegisterPooledHandlers<
-        &WrappedMasterService::ExistKey, &WrappedMasterService::ProbeKey,
-        &WrappedMasterService::BatchQueryIp,
-        &WrappedMasterService::BatchReplicaClear,
-        &WrappedMasterService::GetReplicaListByRegex,
-        &WrappedMasterService::GetReplicaList,
-        &WrappedMasterService::BatchGetReplicaList,
-        &WrappedMasterService::PutStart, &WrappedMasterService::PutEnd,
-        &WrappedMasterService::PutRevoke, &WrappedMasterService::BatchPutStart,
-        &WrappedMasterService::BatchPutEnd,
-        &WrappedMasterService::BatchPutRevoke,
-        &WrappedMasterService::UpsertStart, &WrappedMasterService::UpsertEnd,
-        &WrappedMasterService::UpsertRevoke,
-        &WrappedMasterService::BatchUpsertStart,
-        &WrappedMasterService::BatchUpsertEnd,
-        &WrappedMasterService::BatchUpsertRevoke, &WrappedMasterService::Remove,
-        &WrappedMasterService::RemoveByRegex, &WrappedMasterService::RemoveAll,
-        &WrappedMasterService::BatchUpdateSoftPin,
-        &WrappedMasterService::BatchRemove, &WrappedMasterService::MountSegment,
-        &WrappedMasterService::MountNoFSegment,
-        &WrappedMasterService::ReMountSegment,
-        &WrappedMasterService::ReMountNoFSegment,
-        &WrappedMasterService::UnmountSegment,
-        &WrappedMasterService::GracefulUnmountSegment,
-        &WrappedMasterService::UnmountNoFSegment,
-        &WrappedMasterService::GetAllNoFSegments,
-        &WrappedMasterService::GetNoFSegmentsByName,
-        &WrappedMasterService::GetFsdir,
-        &WrappedMasterService::QuerySegmentStatus,
-        &WrappedMasterService::QuerySegmentStatusById,
-        &WrappedMasterService::GetStorageConfig,
-        &WrappedMasterService::BatchExistKey,
-        &WrappedMasterService::BatchProbeKey,
-        &WrappedMasterService::MountLocalDiskSegment,
-        &WrappedMasterService::UnmountLocalDiskSegment,
-        &WrappedMasterService::OffloadObjectHeartbeat,
-        &WrappedMasterService::ReportSsdCapacity,
-        &WrappedMasterService::NotifyOffloadSuccess,
-        &WrappedMasterService::PromotionObjectHeartbeat,
-        &WrappedMasterService::PromotionAllocStart,
-        &WrappedMasterService::NotifyPromotionSuccess,
-        &WrappedMasterService::NotifyPromotionFailure,
-        &WrappedMasterService::CopyStart,
-        &WrappedMasterService::DynamicReplicaCopyStart,
-        &WrappedMasterService::CopyEnd,
-        &WrappedMasterService::DynamicReplicaCopyEnd,
-        &WrappedMasterService::CopyRevoke,
-        &WrappedMasterService::DynamicReplicaCopyRevoke,
-        &WrappedMasterService::MoveStart, &WrappedMasterService::MoveEnd,
-        &WrappedMasterService::MoveRevoke,
-        &WrappedMasterService::EvictDiskReplica,
-        &WrappedMasterService::EvictDiskReplicaIfCurrent,
-        &WrappedMasterService::BatchEvictDiskReplica,
-        &WrappedMasterService::PollRemoveAll,
-        &WrappedMasterService::CreateCopyTask,
-        &WrappedMasterService::CreateMoveTask, &WrappedMasterService::QueryTask,
-        &WrappedMasterService::CreateDrainJob,
-        &WrappedMasterService::CreateTimedDrainJob,
-        &WrappedMasterService::QueryDrainJob,
-        &WrappedMasterService::CancelDrainJob, &WrappedMasterService::ListTasks,
-        &WrappedMasterService::ListDrainJobs, &WrappedMasterService::CancelTask,
-        &WrappedMasterService::IsTaskCancellationRequested,
-        &WrappedMasterService::FetchTasks,
-        &WrappedMasterService::MarkTaskToComplete,
-        &WrappedMasterService::BeginWeightImport,
-        &WrappedMasterService::CommitWeightImport,
-        &WrappedMasterService::AbortWeightImport,
-        &WrappedMasterService::GetWeightRevision,
-        &WrappedMasterService::ListWeightRevisions,
-        &WrappedMasterService::AcquireWeightRevisionLease,
-        &WrappedMasterService::RenewWeightRevisionLease,
-        &WrappedMasterService::ReleaseWeightRevisionLease,
-        &WrappedMasterService::StartWeightResidencyOperation,
-        &WrappedMasterService::QueryWeightOperation,
-        &WrappedMasterService::DeleteWeightRevision>(
-        server, wrapped_master_service, worker_pool);
-    // The prefetch additions stay individual registrations on top of the
+#define MOONCAKE_REGISTER_INLINE_RPC(Method)                      \
+    RegisterInlineContractHandler<&MasterRpcContract::Method,     \
+                                  &WrappedMasterService::Method>( \
+        server, wrapped_master_service)
+#define MOONCAKE_REGISTER_POOLED_RPC(Method)                      \
+    RegisterPooledContractHandler<&MasterRpcContract::Method,     \
+                                  &WrappedMasterService::Method>( \
+        server, wrapped_master_service, worker_pool)
+
+    MOONCAKE_REGISTER_INLINE_RPC(Ping);
+    MOONCAKE_REGISTER_INLINE_RPC(ServiceReady);
+
+    MOONCAKE_REGISTER_POOLED_RPC(ExistKey);
+    MOONCAKE_REGISTER_POOLED_RPC(ProbeKey);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchQueryIp);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchReplicaClear);
+    MOONCAKE_REGISTER_POOLED_RPC(GetReplicaListByRegex);
+    MOONCAKE_REGISTER_POOLED_RPC(GetReplicaList);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchGetReplicaList);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchPiecePutStart);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchPiecePutFinish);
+    MOONCAKE_REGISTER_POOLED_RPC(PutStart);
+    MOONCAKE_REGISTER_POOLED_RPC(ValidateColdWrite);
+    MOONCAKE_REGISTER_POOLED_RPC(FinishColdWrite);
+    MOONCAKE_REGISTER_POOLED_RPC(ReattachColdWrite);
+    MOONCAKE_REGISTER_POOLED_RPC(PutEnd);
+    MOONCAKE_REGISTER_POOLED_RPC(PutRevoke);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchPutStart);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchPutEnd);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchPutRevoke);
+    MOONCAKE_REGISTER_POOLED_RPC(UpsertStart);
+    MOONCAKE_REGISTER_POOLED_RPC(UpsertEnd);
+    MOONCAKE_REGISTER_POOLED_RPC(UpsertRevoke);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchUpsertStart);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchUpsertEnd);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchUpsertRevoke);
+    MOONCAKE_REGISTER_POOLED_RPC(Remove);
+    MOONCAKE_REGISTER_POOLED_RPC(RemoveByPrefixes);
+    MOONCAKE_REGISTER_POOLED_RPC(RemoveByRegex);
+    MOONCAKE_REGISTER_POOLED_RPC(RemoveAll);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchUpdateSoftPin);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchRemove);
+    MOONCAKE_REGISTER_POOLED_RPC(MountSegment);
+    MOONCAKE_REGISTER_POOLED_RPC(MountNoFSegment);
+    MOONCAKE_REGISTER_POOLED_RPC(ReMountSegment);
+    MOONCAKE_REGISTER_POOLED_RPC(ReMountNoFSegment);
+    MOONCAKE_REGISTER_POOLED_RPC(UnmountSegment);
+    MOONCAKE_REGISTER_POOLED_RPC(GracefulUnmountSegment);
+    MOONCAKE_REGISTER_POOLED_RPC(UnmountNoFSegment);
+    MOONCAKE_REGISTER_POOLED_RPC(GetAllNoFSegments);
+    MOONCAKE_REGISTER_POOLED_RPC(GetNoFSegmentsByName);
+    MOONCAKE_REGISTER_POOLED_RPC(GetFsdir);
+    MOONCAKE_REGISTER_POOLED_RPC(QuerySegmentStatus);
+    MOONCAKE_REGISTER_POOLED_RPC(QuerySegmentStatusById);
+    MOONCAKE_REGISTER_POOLED_RPC(GetStorageConfig);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchExistKey);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchProbeKey);
+    MOONCAKE_REGISTER_POOLED_RPC(MountLocalDiskSegment);
+    MOONCAKE_REGISTER_POOLED_RPC(UnmountLocalDiskSegment);
+    MOONCAKE_REGISTER_POOLED_RPC(OffloadObjectHeartbeat);
+    MOONCAKE_REGISTER_POOLED_RPC(ReportSsdCapacity);
+    MOONCAKE_REGISTER_POOLED_RPC(NotifyOffloadSuccess);
+    MOONCAKE_REGISTER_POOLED_RPC(PromotionObjectHeartbeat);
+    MOONCAKE_REGISTER_POOLED_RPC(PromotionAllocStart);
+    MOONCAKE_REGISTER_POOLED_RPC(NotifyPromotionSuccess);
+    MOONCAKE_REGISTER_POOLED_RPC(NotifyPromotionFailure);
+    MOONCAKE_REGISTER_POOLED_RPC(CopyStart);
+    MOONCAKE_REGISTER_POOLED_RPC(DynamicReplicaCopyStart);
+    MOONCAKE_REGISTER_POOLED_RPC(CopyEnd);
+    MOONCAKE_REGISTER_POOLED_RPC(DynamicReplicaCopyEnd);
+    MOONCAKE_REGISTER_POOLED_RPC(CopyRevoke);
+    MOONCAKE_REGISTER_POOLED_RPC(DynamicReplicaCopyRevoke);
+    MOONCAKE_REGISTER_POOLED_RPC(MoveStart);
+    MOONCAKE_REGISTER_POOLED_RPC(MoveEnd);
+    MOONCAKE_REGISTER_POOLED_RPC(MoveRevoke);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchRevokeSharedKv);
+    MOONCAKE_REGISTER_POOLED_RPC(InvalidateSharedKv);
+    MOONCAKE_REGISTER_POOLED_RPC(EvictDiskReplica);
+    MOONCAKE_REGISTER_POOLED_RPC(EvictDiskReplicaIfCurrent);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchEvictDiskReplica);
+    MOONCAKE_REGISTER_POOLED_RPC(PollRemoveAll);
+    MOONCAKE_REGISTER_POOLED_RPC(CreateCopyTask);
+    MOONCAKE_REGISTER_POOLED_RPC(CreateMoveTask);
+    MOONCAKE_REGISTER_POOLED_RPC(QueryTask);
+    MOONCAKE_REGISTER_POOLED_RPC(CreateDrainJob);
+    MOONCAKE_REGISTER_POOLED_RPC(CreateTimedDrainJob);
+    MOONCAKE_REGISTER_POOLED_RPC(QueryDrainJob);
+    MOONCAKE_REGISTER_POOLED_RPC(CancelDrainJob);
+    MOONCAKE_REGISTER_POOLED_RPC(ListTasks);
+    MOONCAKE_REGISTER_POOLED_RPC(ListDrainJobs);
+    MOONCAKE_REGISTER_POOLED_RPC(CancelTask);
+    MOONCAKE_REGISTER_POOLED_RPC(IsTaskCancellationRequested);
+    MOONCAKE_REGISTER_POOLED_RPC(FetchTasks);
+    MOONCAKE_REGISTER_POOLED_RPC(MarkTaskToComplete);
+    MOONCAKE_REGISTER_POOLED_RPC(BeginWeightImport);
+    MOONCAKE_REGISTER_POOLED_RPC(CommitWeightImport);
+    MOONCAKE_REGISTER_POOLED_RPC(AbortWeightImport);
+    MOONCAKE_REGISTER_POOLED_RPC(GetWeightRevision);
+    MOONCAKE_REGISTER_POOLED_RPC(ListWeightRevisions);
+    MOONCAKE_REGISTER_POOLED_RPC(UpdateWeightPolicy);
+    MOONCAKE_REGISTER_POOLED_RPC(AcquireWeightRevisionLease);
+    MOONCAKE_REGISTER_POOLED_RPC(RenewWeightRevisionLease);
+    MOONCAKE_REGISTER_POOLED_RPC(ReleaseWeightRevisionLease);
+    MOONCAKE_REGISTER_POOLED_RPC(StartWeightResidencyOperation);
+    MOONCAKE_REGISTER_POOLED_RPC(QueryWeightOperation);
+    MOONCAKE_REGISTER_POOLED_RPC(DeleteWeightRevision);
+
+    // The prefetch additions stay individual inline registrations on top of the
     // pool: read-only replica queries (no lease, no promotion-on-hit, no
     // metrics) and the prefetch task RPC. Purely additive for old peers.
-    server.register_handler<
-        &mooncake::WrappedMasterService::GetReplicaListForAdmin>(
-        &wrapped_master_service);
-    server.register_handler<
-        &mooncake::WrappedMasterService::BatchGetReplicaListForAdmin>(
-        &wrapped_master_service);
-    server.register_handler<
-        &mooncake::WrappedMasterService::RegisterPrefetchTask>(
-        &wrapped_master_service);
+    MOONCAKE_REGISTER_INLINE_RPC(GetReplicaListForAdmin);
+    MOONCAKE_REGISTER_INLINE_RPC(BatchGetReplicaListForAdmin);
+    MOONCAKE_REGISTER_INLINE_RPC(RegisterPrefetchTask);
+
+#undef MOONCAKE_REGISTER_POOLED_RPC
+#undef MOONCAKE_REGISTER_INLINE_RPC
 }
 
 }  // namespace mooncake

@@ -128,7 +128,8 @@ target_include_directories(
                                                    ${ETCD_WRAPPER_INCLUDE})
 target_link_libraries(
   mooncake_store_p2p_shared_objects
-  PRIVATE glog::glog
+  PRIVATE Mooncake::boost
+          glog::glog
           gflags::gflags
           mooncake_common
           $<$<PLATFORM_ID:Linux>:numa>
@@ -147,7 +148,8 @@ target_include_directories(mooncake_store_p2p_master_objects BEFORE
                            PRIVATE ${MOONCAKE_STORE_P2P_INCLUDE_DIRS})
 target_link_libraries(
   mooncake_store_p2p_master_objects
-  PRIVATE Mooncake::xxhash
+  PRIVATE Mooncake::boost
+          Mooncake::xxhash
           glog::glog
           gflags::gflags
           JsonCpp::JsonCpp
@@ -165,7 +167,8 @@ target_include_directories(mooncake_store_p2p_client_objects BEFORE
                            PRIVATE ${MOONCAKE_STORE_P2P_INCLUDE_DIRS})
 target_link_libraries(
   mooncake_store_p2p_client_objects
-  PRIVATE transfer_engine
+  PRIVATE Mooncake::boost
+          transfer_engine
           glog::glog
           gflags::gflags
           JsonCpp::JsonCpp
@@ -189,6 +192,7 @@ target_include_directories(mooncake_store_p2p_master BEFORE
                            PUBLIC ${MOONCAKE_STORE_P2P_INCLUDE_DIRS})
 target_link_libraries(
   mooncake_store_p2p_master
+  PUBLIC Mooncake::boost
   PRIVATE ${ETCD_WRAPPER_LIB} Mooncake::xxhash mooncake_common glog::glog
           gflags::gflags $<$<PLATFORM_ID:Linux>:numa>)
 
@@ -202,7 +206,7 @@ target_include_directories(mooncake_store_p2p BEFORE
                            PUBLIC ${MOONCAKE_STORE_P2P_INCLUDE_DIRS})
 target_link_libraries(
   mooncake_store_p2p
-  PUBLIC glog::glog mooncake_common asio_shared
+  PUBLIC Mooncake::boost glog::glog mooncake_common asio_shared
          transfer_engine yalantinglibs::yalantinglibs
   PRIVATE ${ETCD_WRAPPER_LIB} Mooncake::xxhash gflags::gflags
           $<$<PLATFORM_ID:Linux>:numa>)
