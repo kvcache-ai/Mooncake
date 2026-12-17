@@ -1,5 +1,5 @@
+#include "ha/ha_types.h"
 #include "ha_metric_manager.h"
-#include "standby_state_machine.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -55,13 +55,13 @@ TEST_F(HAMetricManagerTest,
        SnapshotActivityFollowsStandbyLifecycleWithoutDroppingCounters) {
     M().reset_snapshot_runtime(true);
     using Operation = HAMetricManager::SnapshotOperation;
-    for (const auto state :
-         {StandbyState::CONNECTING, StandbyState::WATCHING,
-          StandbyState::PROMOTING, StandbyState::PROMOTED, StandbyState::FAILED,
-          StandbyState::STOPPED, StandbyState::CONNECTING}) {
-        M().set_standby_state(static_cast<int64_t>(state));
-        const bool active = state == StandbyState::CONNECTING ||
-                            state == StandbyState::WATCHING;
+    for (const auto phase :
+         {ha::StandbyPhase::kBootstrapping, ha::StandbyPhase::kFollowing,
+          ha::StandbyPhase::kRebootstrapping, ha::StandbyPhase::kPromoting,
+          ha::StandbyPhase::kPromoted, ha::StandbyPhase::kFailed,
+          ha::StandbyPhase::kStopped, ha::StandbyPhase::kBootstrapping}) {
+        M().set_standby_state(static_cast<int64_t>(phase));
+        const bool active = ha::IsStandbyPhaseActive(phase);
         EXPECT_EQ(active ? 1 : 0,
                   FindSerializedMetricValue(M().serialize_metrics(),
                                             "ha_snapshot_active"));
@@ -75,7 +75,7 @@ TEST_F(HAMetricManagerTest,
     M().reset_snapshot_runtime(false);
     EXPECT_EQ(0, FindSerializedMetricValue(M().serialize_metrics(),
                                            "ha_snapshot_active"));
-    M().set_standby_state(static_cast<int64_t>(StandbyState::STOPPED));
+    M().set_standby_state(static_cast<int64_t>(ha::StandbyPhase::kStopped));
 }
 
 TEST_F(HAMetricManagerTest, SnapshotMetricsResetGaugesAndKeepCounters) {

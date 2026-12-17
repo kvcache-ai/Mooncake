@@ -332,31 +332,29 @@ void MasterAdminServer::Stop() {
     }
     metric_report_scheduler_.Stop();
     metric_report_timer_.reset();
-    std::function<ha::MasterRuntimeState()> prev_provider;
+    std::shared_ptr<const std::atomic<ha::MasterRuntimeState>> prev_cell;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        prev_provider = std::move(runtime_state_provider_);
-        runtime_state_provider_ = {};
+        prev_cell = std::move(runtime_state_cell_);
     }
 }
 
 void MasterAdminServer::SetRuntimeState(ha::MasterRuntimeState state) {
-    std::function<ha::MasterRuntimeState()> prev_provider;
+    std::shared_ptr<const std::atomic<ha::MasterRuntimeState>> prev_cell;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        prev_provider = std::move(runtime_state_provider_);
-        runtime_state_provider_ = {};
+        prev_cell = std::move(runtime_state_cell_);
         state_ = state;
     }
 }
 
-void MasterAdminServer::SetRuntimeStateProvider(
-    std::function<ha::MasterRuntimeState()> provider) {
-    std::function<ha::MasterRuntimeState()> prev_provider;
+void MasterAdminServer::BindRuntimeStateCell(
+    std::shared_ptr<const std::atomic<ha::MasterRuntimeState>> cell) {
+    std::shared_ptr<const std::atomic<ha::MasterRuntimeState>> prev_cell;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        prev_provider = std::move(runtime_state_provider_);
-        runtime_state_provider_ = std::move(provider);
+        prev_cell = std::move(runtime_state_cell_);
+        runtime_state_cell_ = std::move(cell);
     }
 }
 
@@ -397,22 +395,15 @@ void MasterAdminServer::SetServiceAvailable(bool available) {
 }
 
 MasterAdminServer::RuntimeSnapshot MasterAdminServer::SnapshotState() const {
-    RuntimeSnapshot snapshot;
-    std::function<ha::MasterRuntimeState()> state_provider;
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        snapshot = RuntimeSnapshot{
-            .state = state_,
-            .leader_view = leader_view_,
-            .service = service_,
-            .service_available = service_available_,
-        };
-        state_provider = runtime_state_provider_;
-    }
-    if (state_provider) {
-        snapshot.state = state_provider();
-    }
-    return snapshot;
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return RuntimeSnapshot{
+        .state = runtime_state_cell_
+                     ? runtime_state_cell_->load(std::memory_order_acquire)
+                     : state_,
+        .leader_view = leader_view_,
+        .service = service_,
+        .service_available = service_available_,
+    };
 }
 
 std::string MasterAdminServer::BuildMetricsText() const {

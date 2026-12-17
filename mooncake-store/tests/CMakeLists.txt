@@ -683,8 +683,6 @@ target_link_libraries(
          pthread)
 
 # HA tests
-add_ha_test(standby_state_machine_test
-            ha/standby/standby_state_machine_test.cpp)
 add_ha_test(ha_metric_manager_test ha/standby/ha_metric_manager_test.cpp)
 add_ha_test(hot_standby_service_test ha/standby/hot_standby_service_test.cpp)
 add_ha_test(standby_metadata_store_test

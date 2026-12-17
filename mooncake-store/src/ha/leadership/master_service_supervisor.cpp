@@ -449,9 +449,7 @@ void EnterStandbyMode(MasterAdminServer& admin_server,
     }
 
     SetRuntimeState(admin_server, standby_controller.GetStandbyRuntimeState());
-    admin_server.SetRuntimeStateProvider([&standby_controller] {
-        return standby_controller.GetStandbyRuntimeState();
-    });
+    admin_server.BindRuntimeStateCell(standby_controller.RuntimeStateCell());
 }
 
 int RunSupervisorLoop(const HABackendSpec& spec,
@@ -639,7 +637,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             continue;
         }
 
-        admin_server.SetRuntimeStateProvider({});
+        admin_server.BindRuntimeStateCell(nullptr);
         auto promotion_ctx = standby_controller.PromoteStandbyAndExport();
         if (ShutdownObserved(shutdown_requested)) {
             return shutdown_exit("promotion", term_lease);
@@ -662,7 +660,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     shutdown_exit("standby_reentry",
                                   term_lease);  // Does not return.
                 }
-                if (promotion_ctx->metadata_store &&
+                if (promotion_ctx->is_batch_oplog &&
+                    promotion_ctx->metadata_store &&
                     promotion_ctx->applied_cursor.last_seq != 0) {
                     const uint64_t applied_seq =
                         promotion_ctx->applied_cursor.last_seq;
@@ -803,19 +802,31 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         SetRuntimeState(admin_server, MasterRuntimeState::kRecovering);
         // This review unit can replay and snapshot obligations but cannot yet
         // resume their Master lifecycle. Never serve after dropping that state.
-        auto restore_result =
-            promotion_ctx->HasObjectReplicaState()
-                ? tl::expected<void, ErrorCode>(
-                      tl::unexpected(ErrorCode::NOT_SUPPORTED))
-            : promotion_ctx->metadata_store
-                ? wrapped_master_service->RestoreFromBatchOpLogPromotion(
-                      *promotion_ctx->metadata_store,
-                      promotion_ctx->applied_cursor, promotion_ctx->segments,
-                      promotion_ctx->max_replica_id,
-                      static_cast<size_t>(config.snapshot_chunk_object_count))
-                : wrapped_master_service->RestoreFromStandby(
-                      promotion_ctx->objects, promotion_ctx->applied_seq_id,
-                      promotion_ctx->segments, promotion_ctx->weight_metadata);
+        auto restore_result = [&]() -> tl::expected<void, ErrorCode> {
+            if (promotion_ctx->HasObjectReplicaState()) {
+                return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+            }
+            if (promotion_ctx->is_batch_oplog &&
+                promotion_ctx->metadata_store) {
+                return wrapped_master_service->RestoreFromBatchOpLogPromotion(
+                    *promotion_ctx->metadata_store,
+                    promotion_ctx->applied_cursor, promotion_ctx->Segments(),
+                    promotion_ctx->max_replica_id,
+                    static_cast<size_t>(config.snapshot_chunk_object_count));
+            }
+            std::vector<StandbyObjectEntry> objects;
+            std::vector<StandbySegmentInfo> segments;
+            WeightMetadataSnapshot weight_metadata;
+            if (promotion_ctx->metadata_store) {
+                promotion_ctx->metadata_store->Snapshot(objects);
+                segments = promotion_ctx->metadata_store->GetAllSegments();
+                weight_metadata =
+                    promotion_ctx->metadata_store->SnapshotWeightMetadata();
+            }
+            return wrapped_master_service->RestoreFromStandby(
+                objects, promotion_ctx->applied_seq_id, segments,
+                weight_metadata);
+        }();
         if (ShutdownObserved(shutdown_requested)) {
             std::unique_ptr<LeadershipMonitorHandle> no_monitor;
             stop_term_resources(no_monitor);
@@ -1027,8 +1038,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     // Serving owns the restored index now; drop the handoff
                     // so the standby copy is not held for the whole term.
                     promotion_ctx->metadata_store.reset();
-                    promotion_ctx->objects.clear();
-                    promotion_ctx->segments.clear();
                 });
             } else {
                 serving_state.RequestShutdown([&]() {

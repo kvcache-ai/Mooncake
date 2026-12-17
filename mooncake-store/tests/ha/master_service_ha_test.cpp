@@ -1580,13 +1580,14 @@ TEST_F(MasterServiceHATest,
     EXPECT_EQ(replicas.front().id, 61);
 
     HotStandbyConfig config;
-    config.enable_verification = false;
     HotStandbyService standby(config);
+    handoff.metadata_store->ReplaceSegments(handoff.segments);
     ASSERT_EQ(ErrorCode::OK,
               standby.PreservePromotionBaseline(
                   std::move(handoff.metadata_store), handoff.applied_cursor,
-                  /*producer_view_version=*/7, handoff.segments));
+                  /*producer_view_version=*/7));
     EXPECT_EQ(11u, standby.GetSyncStatus().applied_seq_id);
+    EXPECT_EQ(11u, standby.GetLatestAppliedSequenceId());
     EXPECT_EQ(1u, standby.GetMetadataCount());
 }
 
@@ -5280,27 +5281,22 @@ TEST_F(MasterServiceBatchRecordE2ETest, PromotionCatchesUpToDurablePrefix) {
     ReadBatchEventually(storage, 2, batch);
 
     HotStandbyConfig standby_config;
-    standby_config.enable_verification = false;
     standby_config.max_replication_lag_entries = 1000;
     standby_config.enable_oplog_following = true;
     standby_config.enable_snapshot_bootstrap = false;
     standby_config.oplog_poll_interval_ms = 50;
 
     HotStandbyService standby(standby_config);
-    standby.SetCatchUpBatchKvBackendForTesting(backend);
+    standby.SetBatchKvBackend(backend);
     auto start_err = standby.Start("", "", cluster_id);
     ASSERT_EQ(ErrorCode::OK, start_err);
-    ASSERT_EQ(StandbyState::WATCHING, standby.GetState());
+    ASSERT_EQ(ha::StandbyPhase::kFollowing, standby.GetPhase());
 
-    StandbySnapshot snapshot;
-    ASSERT_EQ(ErrorCode::OK, standby.PromoteAndExportSnapshot(snapshot));
-    EXPECT_EQ(2u, snapshot.oplog_sequence_id);
-
-    bool found_key = false;
-    for (const auto& object : snapshot.objects) {
-        found_key = found_key || object.key == key;
-    }
-    EXPECT_TRUE(found_key);
+    auto promoted = standby.PromoteAndDetach();
+    ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
+    EXPECT_EQ(2u, promoted->applied_seq_id);
+    ASSERT_NE(nullptr, promoted->metadata_store);
+    EXPECT_TRUE(promoted->metadata_store->Exists("default", key));
 }
 
 TEST_F(MasterServiceBatchRecordE2ETest,

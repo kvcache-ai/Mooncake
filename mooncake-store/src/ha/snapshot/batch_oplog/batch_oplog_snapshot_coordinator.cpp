@@ -487,7 +487,6 @@ BatchOpLogSnapshotCoordinator::RunPhase2Stage(
             .cursor = view.applied_prefix,
             .producer_view_version = producer_view_version,
             .metadata_store = view.metadata_store,
-            .segments = view.segment_registry.GetAllSegments(),
         };
 
         active_candidate_prefix = artifact_prefix;

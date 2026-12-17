@@ -1,11 +1,13 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <map>
-#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "metadata_store.h"
@@ -17,33 +19,50 @@ class StandbyMetadataStore final : public MetadataStore {
     using TenantStore = std::unordered_map<std::string, ObjectStore>;
 
    public:
-    class SnapshotCursor {
+    // Move-only RAII snapshot reader holding a shared lock over the entire
+    // store (objects, segments, weights, object-storage) so concurrent
+    // mutations cannot invalidate traversal iterators or tear snapshot state.
+    class ScopedSnapshotReader {
        public:
-        SnapshotCursor(SnapshotCursor&&) = default;
-        SnapshotCursor& operator=(SnapshotCursor&&) = default;
-        SnapshotCursor(const SnapshotCursor&) = delete;
-        SnapshotCursor& operator=(const SnapshotCursor&) = delete;
+        ScopedSnapshotReader(ScopedSnapshotReader&& other) noexcept
+            : store_(std::exchange(other.store_, nullptr)),
+              lock_(std::move(other.lock_)),
+              tenant_(other.tenant_),
+              tenant_end_(other.tenant_end_),
+              object_(other.object_),
+              done_(std::exchange(other.done_, true)) {}
+        ScopedSnapshotReader& operator=(ScopedSnapshotReader&& other) noexcept {
+            if (this != &other) {
+                store_ = std::exchange(other.store_, nullptr);
+                lock_ = std::move(other.lock_);
+                tenant_ = other.tenant_;
+                tenant_end_ = other.tenant_end_;
+                object_ = other.object_;
+                done_ = std::exchange(other.done_, true);
+            }
+            return *this;
+        }
+        ScopedSnapshotReader(const ScopedSnapshotReader&) = delete;
+        ScopedSnapshotReader& operator=(const ScopedSnapshotReader&) = delete;
+        ~ScopedSnapshotReader() = default;
 
         bool done() const { return done_; }
+        bool NextChunk(size_t count, std::vector<StandbyObjectEntry>& out);
+        std::vector<StandbySegmentInfo> Segments() const;
+        WeightMetadataSnapshot WeightMetadata() const;
+        ObjectReplicaSnapshot ObjectReplicas() const;
 
        private:
         friend class StandbyMetadataStore;
 
-        SnapshotCursor(const StandbyMetadataStore* store,
-                       TenantStore::const_iterator tenant,
-                       TenantStore::const_iterator tenant_end,
-                       ObjectStore::const_iterator object, bool done)
-            : store_(store),
-              tenant_(tenant),
-              tenant_end_(tenant_end),
-              object_(object),
-              done_(done) {}
+        explicit ScopedSnapshotReader(const StandbyMetadataStore& store);
 
-        const StandbyMetadataStore* store_;
+        const StandbyMetadataStore* store_{nullptr};
+        std::shared_lock<std::shared_mutex> lock_;
         TenantStore::const_iterator tenant_;
         TenantStore::const_iterator tenant_end_;
         ObjectStore::const_iterator object_;
-        bool done_;
+        bool done_{true};
     };
 
     using MetadataStore::Exists;
@@ -65,6 +84,13 @@ class StandbyMetadataStore final : public MetadataStore {
     size_t GetKeyCountForTenant(const std::string& tenant_id) const override;
     size_t GetKeyCount() const override;
     void Clear();
+
+    void PutSegment(const StandbySegmentInfo& info) override;
+    void RemoveSegment(const std::string& transport_endpoint) override;
+    void ReplaceSegments(
+        const std::vector<StandbySegmentInfo>& segments) override;
+    const StandbySegmentRegistry& GetSegmentRegistry() const override;
+    std::vector<StandbySegmentInfo> GetAllSegments() const;
 
     bool PutWeightMetadata(const WeightRevisionMetadata& metadata) override;
     bool PutWeightMetadataAndOperation(
@@ -99,14 +125,15 @@ class StandbyMetadataStore final : public MetadataStore {
     void Snapshot(std::vector<StandbyObjectEntry>& out) const;
     bool ValidateReplicaIds(ReplicaID& max_replica_id) const;
     bool DrainChunk(size_t count, std::vector<StandbyObjectEntry>& out);
-    // Mutations must remain frozen for the lifetime of the returned cursor.
-    SnapshotCursor BeginSnapshotTraversal() const;
-    bool CopyNextSnapshotChunk(size_t count, SnapshotCursor& cursor,
-                               std::vector<StandbyObjectEntry>& out) const;
+    ScopedSnapshotReader OpenSnapshotReader() const;
 
    private:
-    mutable std::mutex mutex_;
+    WeightMetadataSnapshot SnapshotWeightMetadataLocked() const;
+    ObjectReplicaSnapshot SnapshotObjectReplicasLocked() const;
+
+    mutable std::shared_mutex mutex_;
     TenantStore store_;
+    StandbySegmentRegistry segment_registry_;
     std::optional<ObjectReplicaTarget> object_storage_target_;
     std::map<std::string, ObjectUploadRecord> object_uploads_;
     std::unordered_map<ReplicaID, std::string> object_upload_names_;

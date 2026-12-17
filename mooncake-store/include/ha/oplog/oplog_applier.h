@@ -96,9 +96,6 @@ class OpLogApplier {
     // Next expected global sequence_id. Read frequently from monitoring thread,
     // updated by watch/apply thread. Use atomic to avoid data races.
     std::atomic<uint64_t> expected_sequence_id_{1};
-
-    // Standby segment registry
-    StandbySegmentRegistry segment_registry_;
 };
 
 }  // namespace mooncake

@@ -36,11 +36,10 @@ class MasterAdminServer {
 
     void SetRuntimeState(ha::MasterRuntimeState state);
 
-    // Optional pull provider queried outside state_mutex_ by SnapshotState().
-    // Cleared by SetRuntimeState(), Stop(), or an empty provider. Any object
-    // referenced by `provider` must outlive Stop().
-    void SetRuntimeStateProvider(
-        std::function<ha::MasterRuntimeState()> provider);
+    // Optional shared atomic state cell observed lock-free under state_mutex_
+    // by SnapshotState(). Cleared by SetRuntimeState(), Stop(), or nullptr.
+    void BindRuntimeStateCell(
+        std::shared_ptr<const std::atomic<ha::MasterRuntimeState>> cell);
 
     void SetObservedLeader(const std::optional<ha::MasterView>& leader_view);
 
@@ -146,7 +145,8 @@ class MasterAdminServer {
     mutable std::mutex storage_metrics_refresh_mutex_;
     mutable std::mutex state_mutex_;
     ha::MasterRuntimeState state_{ha::MasterRuntimeState::kStarting};
-    std::function<ha::MasterRuntimeState()> runtime_state_provider_;
+    std::shared_ptr<const std::atomic<ha::MasterRuntimeState>>
+        runtime_state_cell_;
     std::optional<ha::MasterView> leader_view_;
     std::shared_ptr<WrappedMasterService> service_;
     bool service_available_ = false;

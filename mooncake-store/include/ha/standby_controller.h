@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -21,33 +22,6 @@ class SnapshotObjectStore;
 
 namespace ha {
 
-/**
- * Context exported from standby at promotion time.
- * Contains everything needed to restore primary's state.
- */
-struct PromotionContext {
-    PromotionContext() = default;
-    PromotionContext(PromotionContext&&) = default;
-    PromotionContext& operator=(PromotionContext&&) = default;
-    PromotionContext(const PromotionContext&) = delete;
-    PromotionContext& operator=(const PromotionContext&) = delete;
-
-    uint64_t applied_seq_id{0};
-    std::vector<StandbyObjectEntry> objects;
-    std::vector<StandbySegmentInfo> segments;
-    WeightMetadataSnapshot weight_metadata;
-    ObjectReplicaSnapshot object_storage;
-    std::unique_ptr<StandbyMetadataStore> metadata_store;
-    DurablePrefix applied_cursor;
-    ViewVersionId producer_view_version{0};
-    ReplicaID max_replica_id{0};
-
-    bool HasObjectReplicaState() const {
-        return metadata_store ? metadata_store->HasObjectReplicaState()
-                              : object_storage.target.has_value();
-    }
-};
-
 class StandbyController {
    public:
     virtual ~StandbyController() = default;
@@ -57,11 +31,9 @@ class StandbyController {
 
     virtual void StopStandby() = 0;
 
-    virtual ErrorCode PromoteStandby() = 0;
-
     /**
-     * Promote standby and export complete context for new primary.
-     * This replaces the old PromoteStandby() for HA scenarios.
+     * Promote standby and detach complete promotion context for the new
+     * primary.
      *
      * @return PromotionContext on success, error code on failure
      */
@@ -72,6 +44,11 @@ class StandbyController {
         const std::optional<MasterView>& observed_leader) = 0;
 
     virtual MasterRuntimeState GetStandbyRuntimeState() const = 0;
+
+    // Shared atomic runtime state cell safe to observe from MasterAdminServer
+    // without raw references or callbacks.
+    virtual std::shared_ptr<const std::atomic<MasterRuntimeState>>
+    RuntimeStateCell() const = 0;
 
     // Put a detached promotion handoff back onto the standby so the next
     // StartStandby resumes from that cursor instead of an older snapshot.

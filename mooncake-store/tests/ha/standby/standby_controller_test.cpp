@@ -1,6 +1,5 @@
 #include "ha/standby_controller.h"
 #include "ha_metric_manager.h"
-#include "standby_state_machine.h"
 
 #include <gtest/gtest.h>
 
@@ -17,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -395,24 +395,26 @@ TEST(StandbyControllerTest, OplogEnablementControlsReaderController) {
 
     auto disabled = ha::CreateStandbyController(spec, config);
     ASSERT_NE(disabled, nullptr);
-    EXPECT_EQ(ErrorCode::OK, disabled->PromoteStandby());
+    EXPECT_TRUE(disabled->PromoteStandbyAndExport().has_value());
 
     config.enable_oplog = true;
     auto enabled = ha::CreateStandbyController(spec, config);
     ASSERT_NE(enabled, nullptr);
-    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
-              enabled->PromoteStandby());
+    auto enabled_res = enabled->PromoteStandbyAndExport();
+    ASSERT_FALSE(enabled_res.has_value());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, enabled_res.error());
 
     spec.type = ha::HABackendType::REDIS;
     auto redis = ha::CreateStandbyController(spec, config);
     ASSERT_NE(redis, nullptr);
-    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
-              redis->PromoteStandby());
+    auto redis_res = redis->PromoteStandbyAndExport();
+    ASSERT_FALSE(redis_res.has_value());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, redis_res.error());
 
     spec.type = ha::HABackendType::K8S;
     auto unsupported = ha::CreateStandbyController(spec, config);
     ASSERT_NE(unsupported, nullptr);
-    EXPECT_EQ(ErrorCode::OK, unsupported->PromoteStandby());
+    EXPECT_TRUE(unsupported->PromoteStandbyAndExport().has_value());
 }
 
 TEST(StandbyControllerTest, PromotionReportsStandbyStartFailure) {
@@ -431,7 +433,6 @@ TEST(StandbyControllerTest, PromotionReportsStandbyStartFailure) {
 
     const ErrorCode start_error = controller->StartStandby(std::nullopt);
     ASSERT_EQ(ErrorCode::ETCD_OPERATION_ERROR, start_error);
-    EXPECT_EQ(start_error, controller->PromoteStandby());
     auto failed = controller->PromoteStandbyAndExport();
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(start_error, failed.error());
@@ -510,8 +511,8 @@ TEST(StandbyControllerTest, HaWithoutOplogPromotesWithEmptyContext) {
     auto result = controller->PromoteStandbyAndExport();
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(0u, result->applied_seq_id);
-    EXPECT_TRUE(result->objects.empty());
-    EXPECT_TRUE(result->segments.empty());
+    EXPECT_EQ(nullptr, result->metadata_store);
+    EXPECT_TRUE(result->Segments().empty());
 }
 
 TEST(StandbyControllerTest,
@@ -575,7 +576,7 @@ TEST(StandbyControllerTest,
     });
     // Confirm NotifyPromotion() returned without waiting for Phase 3 and
     // HotStandbyService completed promotion while Txn() is still held.
-    const auto stopped_val = static_cast<int64_t>(StandbyState::STOPPED);
+    const auto stopped_val = static_cast<int64_t>(ha::StandbyPhase::kStopped);
     const auto state_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (HAMetricManager::instance().get_standby_state() != stopped_val &&
@@ -619,7 +620,8 @@ TEST(StandbyControllerTest, BatchSnapshotStopAndDestroyDuringInFlightAttempt) {
                 controller->StopStandby();
             }
         });
-        const auto stopped_val = static_cast<int64_t>(StandbyState::STOPPED);
+        const auto stopped_val =
+            static_cast<int64_t>(ha::StandbyPhase::kStopped);
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (HAMetricManager::instance().get_standby_state() != stopped_val &&
@@ -657,7 +659,7 @@ TEST(StandbyControllerTest, BatchSnapshotStopAndDestroyDuringInFlightAttempt) {
 
     stop_future =
         std::async(std::launch::async, [&] { controller->StopStandby(); });
-    const auto stopped_val = static_cast<int64_t>(StandbyState::STOPPED);
+    const auto stopped_val = static_cast<int64_t>(ha::StandbyPhase::kStopped);
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (HAMetricManager::instance().get_standby_state() != stopped_val &&
@@ -740,7 +742,7 @@ TEST(StandbyControllerTest,
     //    HotStandbyService records last_error_ = ETCD_OPERATION_ERROR.
     ASSERT_EQ(ErrorCode::OK, controller->StartStandby(std::nullopt));
     h.backend->SetReadFailure(true, ErrorCode::ETCD_OPERATION_ERROR);
-    const auto failed_val = static_cast<int64_t>(StandbyState::FAILED);
+    const auto failed_val = static_cast<int64_t>(ha::StandbyPhase::kFailed);
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (HAMetricManager::instance().get_standby_state() != failed_val &&
@@ -775,6 +777,41 @@ TEST(StandbyControllerTest,
               published.get_future().wait_for(std::chrono::seconds(5)));
     controller->StopStandby();
     EXPECT_TRUE(h.HasLatestSnapshot());
+}
+
+TEST(StandbyControllerTest,
+     RuntimeStateCellPublishesTransitionsAndOutlivesController) {
+    BatchSnapshotHarness h("ctrl-runtime-state-cell", 2);
+    auto controller = h.MakeController();
+    auto cell = controller->RuntimeStateCell();
+    ASSERT_NE(nullptr, cell);
+    EXPECT_EQ(ha::MasterRuntimeState::kStandby,
+              cell->load(std::memory_order_acquire));
+
+    ha::MasterView leader{.leader_address = "127.0.0.1:50051",
+                          .view_version = 1};
+    ASSERT_EQ(ErrorCode::OK, controller->StartStandby(leader));
+    EXPECT_EQ(ha::MasterRuntimeState::kStandby,
+              cell->load(std::memory_order_acquire));
+
+    // Trigger background failure and verify cell switches to kRecovering.
+    h.backend->SetReadFailure(true, ErrorCode::ETCD_OPERATION_ERROR);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (cell->load(std::memory_order_acquire) !=
+               ha::MasterRuntimeState::kRecovering &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(ha::MasterRuntimeState::kRecovering,
+              cell->load(std::memory_order_acquire));
+    EXPECT_EQ(ha::MasterRuntimeState::kRecovering,
+              controller->GetStandbyRuntimeState());
+
+    // Destroy controller while observer still holds cell shared_ptr.
+    controller.reset();
+    EXPECT_EQ(ha::MasterRuntimeState::kStandby,
+              cell->load(std::memory_order_acquire));
 }
 
 }  // namespace mooncake::test

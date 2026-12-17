@@ -100,6 +100,7 @@ class MockMetadataStore : public MetadataStore {
     // Test helper methods
     void Clear() {
         metadata_map_.clear();
+        segment_registry_.Clear();
         weight_metadata_.clear();
         weight_metadata_tombstones_.clear();
         weight_leases_.clear();
@@ -205,9 +206,30 @@ class MockMetadataStore : public MetadataStore {
                    : std::optional<WeightResidencyOperation>(it->second);
     }
 
+    void PutSegment(const StandbySegmentInfo& info) override {
+        segment_registry_.OnSegmentMount(info);
+    }
+
+    void RemoveSegment(const std::string& transport_endpoint) override {
+        segment_registry_.OnSegmentUnmount(transport_endpoint);
+    }
+
+    void ReplaceSegments(
+        const std::vector<StandbySegmentInfo>& segments) override {
+        segment_registry_.Clear();
+        for (const auto& segment : segments) {
+            segment_registry_.OnSegmentMount(segment);
+        }
+    }
+
+    const StandbySegmentRegistry& GetSegmentRegistry() const override {
+        return segment_registry_;
+    }
+
    private:
     std::map<std::string, std::map<std::string, StandbyObjectMetadata>>
         metadata_map_;
+    StandbySegmentRegistry segment_registry_;
     std::map<WeightRevisionIdentity, WeightRevisionMetadata> weight_metadata_;
     std::map<WeightRevisionIdentity, uint64_t> weight_metadata_tombstones_;
     std::map<uint64_t, WeightRevisionLease> weight_leases_;

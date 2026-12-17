@@ -125,14 +125,6 @@ bool ValidateSegments(const std::vector<StandbySegmentInfo>& segments) {
     return true;
 }
 
-void CopyRegistry(const StandbySegmentRegistry& source,
-                  StandbySegmentRegistry& destination) {
-    destination.Clear();
-    for (const auto& segment : source.GetAllSegments()) {
-        destination.OnSegmentMount(segment);
-    }
-}
-
 bool WaitForCancellation(
     std::chrono::milliseconds delay, const std::function<bool()>& cancelled,
     const BatchOpLogSnapshotProvider::CancellationWait& wait_cancelled) {
@@ -251,8 +243,8 @@ AttemptResult RestorePointer(
     const std::string& cluster_id, HaKvBackend& backend,
     SnapshotObjectStore& object_store, const std::string& snapshot_root,
     std::string_view pointer_bytes, StandbyMetadataStore& metadata,
-    StandbySegmentRegistry& registry, OpLogApplier* supplied_applier,
-    size_t max_batches_per_poll, std::chrono::milliseconds poll_interval,
+    OpLogApplier* supplied_applier, size_t max_batches_per_poll,
+    std::chrono::milliseconds poll_interval,
     std::chrono::milliseconds no_progress_timeout,
     const std::function<bool()>& cancelled,
     const BatchOpLogSnapshotProvider::CancellationWait& wait_cancelled) {
@@ -418,7 +410,6 @@ AttemptResult RestorePointer(
     if (!metadata.ValidateReplicaIds(live_max_replica_id)) {
         return Invalid(ErrorCode::DESERIALIZE_FAIL);
     }
-    CopyRegistry(applier->GetSegmentRegistry(), registry);
     uint64_t chunk_bytes = 0;
     for (const auto& chunk : manifest.object_chunks)
         chunk_bytes += chunk.stored_size;
@@ -445,9 +436,8 @@ AttemptResult RestorePointer(
 
 AttemptResult RestoreCompleteOpLog(
     const std::string& cluster_id, HaKvBackend& backend,
-    StandbyMetadataStore& metadata, StandbySegmentRegistry& registry,
-    OpLogApplier* supplied_applier, size_t max_batches_per_poll,
-    std::chrono::milliseconds poll_interval,
+    StandbyMetadataStore& metadata, OpLogApplier* supplied_applier,
+    size_t max_batches_per_poll, std::chrono::milliseconds poll_interval,
     std::chrono::milliseconds no_progress_timeout,
     const std::function<bool()>& cancelled,
     const BatchOpLogSnapshotProvider::CancellationWait& wait_cancelled) {
@@ -477,7 +467,6 @@ AttemptResult RestoreCompleteOpLog(
     if (!metadata.ValidateReplicaIds(max_replica_id)) {
         return Invalid(ErrorCode::DESERIALIZE_FAIL);
     }
-    CopyRegistry(applier->GetSegmentRegistry(), registry);
     replay.value.max_replica_id = max_replica_id;
     replay.value.last_applied_seq = replay.value.last_included_seq;
     replay.value.last_applied_batch_id = replay.value.last_included_batch_id;
@@ -501,7 +490,6 @@ BatchOpLogSnapshotProvider::BatchOpLogSnapshotProvider(
 
 tl::expected<BatchOpLogSnapshotRestoreResult, ErrorCode>
 BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
-                                            StandbySegmentRegistry& registry,
                                             OpLogApplier* applier,
                                             uint64_t minimum_snapshot_batch,
                                             std::function<bool()> cancelled,
@@ -509,7 +497,6 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
     HAMetricManager::SnapshotOperationTimer metric_timer(
         HAMetricManager::SnapshotOperation::Bootstrap);
     metadata.Clear();
-    registry.Clear();
     if (!NormalizeAndValidateClusterId(cluster_id_) || cluster_id_.empty() ||
         snapshot_root_.empty()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -568,7 +555,7 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
         }
         auto attempt = RestorePointer(
             cluster_id_, backend_, object_store_, snapshot_root_, pointer_bytes,
-            metadata, registry, applier, max_batches_per_poll_, poll_interval_,
+            metadata, applier, max_batches_per_poll_, poll_interval_,
             no_progress_timeout_, cancelled, wait_cancelled);
         if (cancelled && cancelled()) {
             attempt = Invalid(ErrorCode::ETCD_CTX_CANCELLED);
@@ -577,10 +564,8 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
             return metric_timer.Success(attempt.value);
         }
         metadata.Clear();
-        registry.Clear();
         if (applier != nullptr) {
             applier->Recover(0);
-            applier->LoadSegmentRegistry({});
         }
         if (attempt.disposition == AttemptDisposition::kInfrastructure ||
             attempt.error == ErrorCode::ETCD_CTX_CANCELLED) {
@@ -591,16 +576,14 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
     if (minimum_snapshot_batch != 0) {
         return tl::make_unexpected(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
     }
-    auto full_replay =
-        RestoreCompleteOpLog(cluster_id_, backend_, metadata, registry, applier,
-                             max_batches_per_poll_, poll_interval_,
-                             no_progress_timeout_, cancelled, wait_cancelled);
+    auto full_replay = RestoreCompleteOpLog(
+        cluster_id_, backend_, metadata, applier, max_batches_per_poll_,
+        poll_interval_, no_progress_timeout_, cancelled, wait_cancelled);
     if (cancelled && cancelled()) {
         full_replay = Invalid(ErrorCode::ETCD_CTX_CANCELLED);
     }
     if (full_replay.disposition != AttemptDisposition::kSuccess) {
         metadata.Clear();
-        registry.Clear();
         return tl::make_unexpected(full_replay.error);
     }
     return metric_timer.Success(full_replay.value);

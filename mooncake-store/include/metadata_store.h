@@ -101,10 +101,13 @@ struct StandbySnapshot {
 };
 
 /**
- * @brief Payload structure for struct_pack serialization (msgpack binary
- * format)
+ * @brief OpLog PUT_END wire-format envelope for struct_pack serialization.
  *
- * Now uses UUID directly since struct_pack natively supports std::pair.
+ * Kept distinct from StandbyObjectMetadata strictly for binary wire
+ * compatibility: struct_pack's type code hashes non-compatible fields, and
+ * legacy OpLog entries predate group_id/data_type (which must stay
+ * struct_pack::compatible<..., 1> here), whereas batch-OpLog snapshot chunks
+ * encode StandbyObjectMetadata with group_id/data_type as base fields.
  */
 struct MetadataPayload {
     UUID client_id{0, 0};
@@ -122,6 +125,22 @@ struct MetadataPayload {
     YLT_REFL(MetadataPayload, client_id, size, replicas, group_id, data_type,
              hard_pinned, session_id, object_checksum, residency_affinity_id,
              kv_cache_kind);
+
+    static MetadataPayload FromStandbyMetadata(
+        const StandbyObjectMetadata& meta) {
+        MetadataPayload payload;
+        payload.client_id = meta.client_id;
+        payload.size = meta.size;
+        payload.replicas = meta.replicas;
+        payload.group_id = meta.group_id;
+        payload.data_type = meta.data_type;
+        payload.hard_pinned = meta.hard_pinned;
+        payload.session_id = meta.session_id;
+        payload.object_checksum = meta.object_checksum;
+        payload.residency_affinity_id = meta.residency_affinity_id;
+        payload.kv_cache_kind = meta.kv_cache_kind;
+        return payload;
+    }
 
     // Convert to StandbyObjectMetadata
     StandbyObjectMetadata ToStandbyMetadata() const {
@@ -243,6 +262,14 @@ class MetadataStore {
         const WeightResidencyOperation& operation) = 0;
     virtual std::optional<WeightResidencyOperation> GetWeightOperation(
         uint64_t operation_id) const = 0;
+
+    // Standby segment registry operations (owned alongside object metadata as
+    // a single atomic standby state unit).
+    virtual void PutSegment(const StandbySegmentInfo& info) = 0;
+    virtual void RemoveSegment(const std::string& transport_endpoint) = 0;
+    virtual void ReplaceSegments(
+        const std::vector<StandbySegmentInfo>& segments) = 0;
+    virtual const StandbySegmentRegistry& GetSegmentRegistry() const = 0;
 };
 
 }  // namespace mooncake

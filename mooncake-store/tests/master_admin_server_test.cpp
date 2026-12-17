@@ -1838,52 +1838,93 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
 }
 
 TEST_F(MasterAdminServerTest,
-       RuntimeStateProviderPullsDynamicStateAndClearsOnOverrideOrStop) {
+       RuntimeStateCellTracksDynamicStateAndClearsOnOverrideOrStop) {
     int port = getFreeTcpPort();
     MasterAdminServer admin(static_cast<uint16_t>(port), false);
     ASSERT_TRUE(admin.Start());
 
-    std::atomic<ha::MasterRuntimeState> dynamic_state{
-        ha::MasterRuntimeState::kStandby};
-    std::atomic<int> provider_calls{0};
+    auto cell = std::make_shared<std::atomic<ha::MasterRuntimeState>>(
+        ha::MasterRuntimeState::kStandby);
     admin.SetRuntimeState(ha::MasterRuntimeState::kStarting);
-    admin.SetRuntimeStateProvider([&] {
-        provider_calls.fetch_add(1, std::memory_order_relaxed);
-        return dynamic_state.load(std::memory_order_acquire);
-    });
+    admin.BindRuntimeStateCell(cell);
 
     auto resp = HttpGet(port, "/ha_status");
     EXPECT_EQ(resp.http_status, 200);
     EXPECT_EQ(resp.body, "standby");
 
-    dynamic_state.store(ha::MasterRuntimeState::kRecovering,
-                        std::memory_order_release);
+    cell->store(ha::MasterRuntimeState::kRecovering, std::memory_order_release);
     resp = HttpGet(port, "/ha_status");
     EXPECT_EQ(resp.http_status, 200);
     EXPECT_EQ(resp.body, "recovering");
-    EXPECT_GE(provider_calls.load(std::memory_order_relaxed), 2);
 
-    // Explicit SetRuntimeState clears the provider and returns the static
-    // state.
-    const int calls_before_override =
-        provider_calls.load(std::memory_order_relaxed);
+    // Explicit SetRuntimeState unbinds the cell and returns the static state.
     admin.SetRuntimeState(ha::MasterRuntimeState::kCandidate);
+    cell->store(ha::MasterRuntimeState::kCatchingUp, std::memory_order_release);
     resp = HttpGet(port, "/ha_status");
     EXPECT_EQ(resp.http_status, 200);
     EXPECT_EQ(resp.body, "candidate");
-    EXPECT_EQ(calls_before_override,
-              provider_calls.load(std::memory_order_relaxed));
 
-    // Re-registering a provider and calling Stop() clears it cleanly.
-    auto canary = std::make_shared<int>(42);
-    std::weak_ptr<int> weak_canary = canary;
-    admin.SetRuntimeStateProvider([canary = std::move(canary)] {
-        (void)canary;
-        return ha::MasterRuntimeState::kStandby;
-    });
-    EXPECT_FALSE(weak_canary.expired());
+    // Re-binding a cell and calling Stop() releases the shared_ptr cleanly.
+    std::weak_ptr<const std::atomic<ha::MasterRuntimeState>> weak_cell = cell;
+    admin.BindRuntimeStateCell(std::move(cell));
+    EXPECT_FALSE(weak_cell.expired());
     admin.Stop();
-    EXPECT_TRUE(weak_canary.expired());
+    EXPECT_TRUE(weak_cell.expired());
+}
+
+TEST_F(MasterAdminServerTest,
+       RuntimeStateCellRemainsSafeUnderConcurrentPollsAndProducerTeardown) {
+    int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+
+    std::atomic<bool> stop_polling{false};
+    std::atomic<int> ok_responses{0};
+    std::promise<void> first_poll_done;
+    std::atomic<bool> first_poll_signaled{false};
+    std::thread poller([&] {
+        while (!stop_polling.load(std::memory_order_acquire)) {
+            auto resp = HttpGet(port, "/ha_status");
+            if (resp.http_status == 200) {
+                ok_responses.fetch_add(1, std::memory_order_relaxed);
+                if (!first_poll_signaled.exchange(true,
+                                                  std::memory_order_acq_rel)) {
+                    first_poll_done.set_value();
+                }
+            }
+        }
+    });
+
+    ASSERT_EQ(std::future_status::ready,
+              first_poll_done.get_future().wait_for(std::chrono::seconds(5)));
+
+    // Repeatedly create, mutate, bind, drop external owner, and unbind cells
+    // while HTTP requests are concurrently reading SnapshotState().
+    const int before_churn = ok_responses.load(std::memory_order_relaxed);
+    for (int i = 0; i < 64; ++i) {
+        auto producer_cell =
+            std::make_shared<std::atomic<ha::MasterRuntimeState>>(
+                ha::MasterRuntimeState::kStandby);
+        admin.BindRuntimeStateCell(producer_cell);
+        producer_cell->store(ha::MasterRuntimeState::kCatchingUp,
+                             std::memory_order_release);
+        // Simulate producer destruction while admin still holds its shared_ptr.
+        producer_cell.reset();
+        std::this_thread::yield();
+        admin.SetRuntimeState(ha::MasterRuntimeState::kLeaderWarmup);
+    }
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (ok_responses.load(std::memory_order_relaxed) <= before_churn &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+
+    stop_polling.store(true, std::memory_order_release);
+    poller.join();
+    EXPECT_GT(ok_responses.load(std::memory_order_relaxed), before_churn);
+    admin.Stop();
 }
 
 }  // namespace test

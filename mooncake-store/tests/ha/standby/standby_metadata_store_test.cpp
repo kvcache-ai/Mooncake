@@ -6,8 +6,12 @@
 #include "ha/oplog/oplog_applier.h"
 #include "ha/standby_controller.h"
 
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <set>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -24,18 +28,18 @@ StandbyObjectMetadata MakeMetadata(uint64_t size) {
 }  // namespace
 
 static_assert(
-    std::is_move_constructible_v<StandbyMetadataStore::SnapshotCursor>);
+    std::is_move_constructible_v<StandbyMetadataStore::ScopedSnapshotReader>);
 static_assert(
-    !std::is_copy_constructible_v<StandbyMetadataStore::SnapshotCursor>);
+    !std::is_copy_constructible_v<StandbyMetadataStore::ScopedSnapshotReader>);
 
 TEST(StandbyMetadataStoreTest, EmptySnapshotCompletesWithoutObjects) {
     StandbyMetadataStore store;
-    auto cursor = store.BeginSnapshotTraversal();
+    auto reader = store.OpenSnapshotReader();
     std::vector<StandbyObjectEntry> chunk;
 
-    ASSERT_TRUE(store.CopyNextSnapshotChunk(2, cursor, chunk));
+    ASSERT_TRUE(reader.NextChunk(2, chunk));
     EXPECT_TRUE(chunk.empty());
-    EXPECT_TRUE(cursor.done());
+    EXPECT_TRUE(reader.done());
 }
 
 TEST(StandbyMetadataStoreTest, CopiesMultipleTenantsAcrossBoundedChunks) {
@@ -46,14 +50,16 @@ TEST(StandbyMetadataStoreTest, CopiesMultipleTenantsAcrossBoundedChunks) {
     ASSERT_TRUE(store.PutMetadata("tenant-b", "b2", MakeMetadata(4)));
     ASSERT_TRUE(store.PutMetadata("tenant-c", "c1", MakeMetadata(5)));
 
-    auto cursor = store.BeginSnapshotTraversal();
     std::set<std::pair<std::string, std::string>> copied;
-    while (!cursor.done()) {
-        std::vector<StandbyObjectEntry> chunk;
-        ASSERT_TRUE(store.CopyNextSnapshotChunk(2, cursor, chunk));
-        ASSERT_LE(chunk.size(), 2u);
-        for (const auto& entry : chunk) {
-            EXPECT_TRUE(copied.emplace(entry.tenant_id, entry.key).second);
+    {
+        auto reader = store.OpenSnapshotReader();
+        while (!reader.done()) {
+            std::vector<StandbyObjectEntry> chunk;
+            ASSERT_TRUE(reader.NextChunk(2, chunk));
+            ASSERT_LE(chunk.size(), 2u);
+            for (const auto& entry : chunk) {
+                EXPECT_TRUE(copied.emplace(entry.tenant_id, entry.key).second);
+            }
         }
     }
 
@@ -64,12 +70,68 @@ TEST(StandbyMetadataStoreTest, CopiesMultipleTenantsAcrossBoundedChunks) {
 TEST(StandbyMetadataStoreTest, RejectsZeroSizedChunkWithoutAdvancing) {
     StandbyMetadataStore store;
     ASSERT_TRUE(store.PutMetadata("tenant", "key", MakeMetadata(1)));
-    auto cursor = store.BeginSnapshotTraversal();
+    auto reader = store.OpenSnapshotReader();
     std::vector<StandbyObjectEntry> chunk;
 
-    EXPECT_FALSE(store.CopyNextSnapshotChunk(0, cursor, chunk));
+    EXPECT_FALSE(reader.NextChunk(0, chunk));
     EXPECT_TRUE(chunk.empty());
-    EXPECT_FALSE(cursor.done());
+    EXPECT_FALSE(reader.done());
+}
+
+TEST(StandbyMetadataStoreTest,
+     ScopedSnapshotReaderBlocksConcurrentMutationUntilRelease) {
+    StandbyMetadataStore store;
+    ASSERT_TRUE(store.PutMetadata("tenant", "k1", MakeMetadata(10)));
+    ASSERT_TRUE(store.PutMetadata("tenant", "k2", MakeMetadata(20)));
+    store.PutSegment({.segment_name = "seg-1",
+                      .transport_endpoint = "127.0.0.1:9001",
+                      .capacity = 1024,
+                      .is_memory_segment = true,
+                      .file_path = ""});
+
+    std::promise<void> writer_started;
+    std::promise<void> writer_finished;
+    auto writer_finished_future = writer_finished.get_future();
+    std::thread writer;
+
+    {
+        auto reader = store.OpenSnapshotReader();
+        writer = std::thread([&] {
+            writer_started.set_value();
+            store.PutMetadata("tenant", "k3", MakeMetadata(30));
+            store.RemoveSegment("127.0.0.1:9001");
+            writer_finished.set_value();
+        });
+        ASSERT_EQ(
+            std::future_status::ready,
+            writer_started.get_future().wait_for(std::chrono::seconds(5)));
+
+        // Read complete snapshot while writer thread is waiting on the write
+        // lock. The snapshot must remain frozen and never observe k3 or the
+        // segment removal.
+        const auto segments = reader.Segments();
+        ASSERT_EQ(1u, segments.size());
+        EXPECT_EQ("seg-1", segments[0].segment_name);
+
+        std::set<std::string> seen_keys;
+        while (!reader.done()) {
+            std::vector<StandbyObjectEntry> chunk;
+            ASSERT_TRUE(reader.NextChunk(1, chunk));
+            for (const auto& entry : chunk) {
+                seen_keys.insert(entry.key);
+            }
+        }
+        EXPECT_EQ((std::set<std::string>{"k1", "k2"}), seen_keys);
+        EXPECT_EQ(
+            std::future_status::timeout,
+            writer_finished_future.wait_for(std::chrono::milliseconds(10)));
+    }
+
+    ASSERT_EQ(std::future_status::ready,
+              writer_finished_future.wait_for(std::chrono::seconds(5)));
+    writer.join();
+    EXPECT_TRUE(store.Exists("tenant", "k3"));
+    EXPECT_TRUE(store.GetAllSegments().empty());
 }
 
 TEST(StandbyMetadataStoreTest, RestoreInsertRejectsDuplicateWithoutOverwrite) {
@@ -433,12 +495,10 @@ TEST(ObjectReplicaStateTest, OrderedReplayRejectsInvalidEntries) {
         store.SnapshotObjectReplicas().records.front().upload_finished);
 }
 
-TEST(ObjectReplicaStateTest, PromotionDetectsBothRecoveryHandoffs) {
+TEST(ObjectReplicaStateTest,
+     PromotionDetectsObjectReplicaStateInMetadataStore) {
     ha::PromotionContext handoff;
     EXPECT_FALSE(handoff.HasObjectReplicaState());
-    handoff.object_storage = {Target(), {}};
-    EXPECT_TRUE(handoff.HasObjectReplicaState());
-    handoff.object_storage = {};
     handoff.metadata_store = std::make_unique<StandbyMetadataStore>();
     EXPECT_FALSE(handoff.HasObjectReplicaState());
     ASSERT_TRUE(handoff.metadata_store->RestoreObjectReplicas({Target(), {}}));

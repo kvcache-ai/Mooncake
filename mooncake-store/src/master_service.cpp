@@ -4530,10 +4530,9 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         // until serving is established so a failed restore or a lost lease
         // can still PreservePromotionBaseline from the applied cursor.
         std::vector<StandbyObjectEntry> objects;
-        auto cursor = metadata_store->BeginSnapshotTraversal();
+        auto reader = metadata_store->OpenSnapshotReader();
         for (;;) {
-            if (!metadata_store->CopyNextSnapshotChunk(chunk_object_count,
-                                                       cursor, objects)) {
+            if (!reader.NextChunk(chunk_object_count, objects)) {
                 return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
             if (objects.empty()) {

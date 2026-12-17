@@ -500,15 +500,12 @@ bool OpLogApplier::ApplyWeightLeaseDelete(const OpLogEntry& entry) {
 }
 
 const StandbySegmentRegistry& OpLogApplier::GetSegmentRegistry() const {
-    return segment_registry_;
+    return metadata_store_->GetSegmentRegistry();
 }
 
 void OpLogApplier::LoadSegmentRegistry(
     const std::vector<StandbySegmentInfo>& segments) {
-    segment_registry_.Clear();
-    for (const auto& seg : segments) {
-        segment_registry_.OnSegmentMount(seg);
-    }
+    metadata_store_->ReplaceSegments(segments);
 }
 
 void OpLogApplier::ApplySegmentMount(const OpLogEntry& entry) {
@@ -525,7 +522,7 @@ void OpLogApplier::ApplySegmentMount(const OpLogEntry& entry) {
     info.capacity = op.capacity;
     info.is_memory_segment = op.is_memory_segment;
     info.file_path = op.file_path;
-    segment_registry_.OnSegmentMount(info);
+    metadata_store_->PutSegment(info);
 }
 
 void OpLogApplier::ApplySegmentUnmount(const OpLogEntry& entry) {
@@ -536,7 +533,7 @@ void OpLogApplier::ApplySegmentUnmount(const OpLogEntry& entry) {
                    << entry.object_key;
         return;
     }
-    segment_registry_.OnSegmentUnmount(op.transport_endpoint);
+    metadata_store_->RemoveSegment(op.transport_endpoint);
 }
 
 void OpLogApplier::ApplySegmentUpdate(const OpLogEntry& entry) {
@@ -553,7 +550,7 @@ void OpLogApplier::ApplySegmentUpdate(const OpLogEntry& entry) {
     info.capacity = op.capacity;
     info.is_memory_segment = op.is_memory_segment;
     info.file_path = op.file_path;
-    segment_registry_.OnSegmentUpdate(info);
+    metadata_store_->PutSegment(info);
 }
 
 }  // namespace mooncake

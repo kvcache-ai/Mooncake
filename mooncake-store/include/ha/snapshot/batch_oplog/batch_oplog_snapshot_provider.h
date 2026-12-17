@@ -45,8 +45,8 @@ class BatchOpLogSnapshotProvider final {
             std::chrono::seconds(180));
 
     tl::expected<BatchOpLogSnapshotRestoreResult, ErrorCode> RestoreBaseline(
-        StandbyMetadataStore& metadata, StandbySegmentRegistry& registry,
-        OpLogApplier* applier = nullptr, uint64_t minimum_snapshot_batch = 0,
+        StandbyMetadataStore& metadata, OpLogApplier* applier = nullptr,
+        uint64_t minimum_snapshot_batch = 0,
         std::function<bool()> cancelled = {},
         CancellationWait wait_cancelled = {});
 

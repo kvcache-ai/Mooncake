@@ -78,11 +78,10 @@ std::unique_ptr<HotStandbyService> MakeBatchSnapshotStandby(
     HotStandbyConfig config;
     config.enable_snapshot_bootstrap = false;
     config.enable_oplog_following = enable_oplog_following;
-    config.enable_verification = false;
     config.oplog_poll_interval_ms = 1;
     config.batch_oplog_retry_timeout_sec = 0;
     auto standby = std::make_unique<HotStandbyService>(config);
-    standby->SetCatchUpBatchKvBackendForTesting(backend);
+    standby->SetBatchKvBackend(backend);
     standby->SetBatchOpLogSnapshotProvider(
         std::make_unique<BatchOpLogSnapshotProvider>(
             "promotion-test", *backend, object_store, "snapshots"));
@@ -148,14 +147,14 @@ TEST(BatchOpLogPromotionTest, DetachesStoreWithFinalCursorAndProducerView) {
     auto standby = MakeBatchSnapshotStandby(backend, object_store);
     ASSERT_EQ(ErrorCode::OK, standby->Start("", "", "promotion-test"));
 
-    auto handoff = standby->PromoteAndDetachBatchOpLogStore();
+    auto handoff = standby->PromoteAndDetach();
 
     ASSERT_TRUE(handoff.has_value());
     ASSERT_TRUE(handoff->metadata_store);
+    EXPECT_TRUE(handoff->is_batch_oplog);
     EXPECT_EQ(DurablePrefix(), handoff->applied_cursor);
     EXPECT_EQ(7, handoff->producer_view_version);
-    std::vector<StandbyObjectEntry> ignored;
-    EXPECT_FALSE(standby->ExportMetadataSnapshot(ignored));
+    EXPECT_EQ(0u, standby->GetMetadataCount());
 }
 
 TEST(BatchOpLogPromotionTest, EmptyStoreWithoutDurablePrefixUsesZeroCursor) {
@@ -165,17 +164,17 @@ TEST(BatchOpLogPromotionTest, EmptyStoreWithoutDurablePrefixUsesZeroCursor) {
     auto standby = MakeBatchSnapshotStandby(backend, object_store);
     ASSERT_EQ(ErrorCode::OK, standby->Start("", "", "promotion-test"));
 
-    auto handoff = standby->PromoteAndDetachBatchOpLogStore();
+    auto handoff = standby->PromoteAndDetach();
 
     ASSERT_TRUE(handoff.has_value());
+    EXPECT_TRUE(handoff->is_batch_oplog);
     EXPECT_EQ(DurablePrefix(), handoff->applied_cursor);
     ASSERT_TRUE(handoff->metadata_store);
-    EXPECT_EQ(StandbyState::STOPPED, standby->GetState());
-    std::vector<StandbyObjectEntry> retained;
-    EXPECT_FALSE(standby->ExportMetadataSnapshot(retained));
+    EXPECT_EQ(ha::StandbyPhase::kStopped, standby->GetPhase());
+    EXPECT_EQ(0u, standby->GetMetadataCount());
 }
 
-TEST(BatchOpLogPromotionTest, SnapshotOnlyProviderFallsBackToLegacyExport) {
+TEST(BatchOpLogPromotionTest, SnapshotOnlyProviderPromotesThroughUnifiedPath) {
     auto backend = std::make_shared<MemoryBackend>();
     LocalFileSnapshotObjectStore object_store(
         "/tmp/mooncake-n07-promotion-snapshot-only");
@@ -184,13 +183,12 @@ TEST(BatchOpLogPromotionTest, SnapshotOnlyProviderFallsBackToLegacyExport) {
     ASSERT_EQ(ErrorCode::OK, standby->Start("", "", "promotion-test"));
 
     EXPECT_FALSE(standby->IsBatchOpLogSnapshotMode());
-    auto detach = standby->PromoteAndDetachBatchOpLogStore();
-    ASSERT_FALSE(detach.has_value());
-    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, detach.error());
-    StandbySnapshot snapshot;
-    ASSERT_EQ(ErrorCode::OK, standby->PromoteAndExportSnapshot(snapshot));
-    EXPECT_EQ(0u, snapshot.oplog_sequence_id);
-    EXPECT_TRUE(snapshot.objects.empty());
+    auto promoted = standby->PromoteAndDetach();
+    ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
+    EXPECT_FALSE(promoted->is_batch_oplog);
+    EXPECT_EQ(0u, promoted->applied_seq_id);
+    ASSERT_NE(nullptr, promoted->metadata_store);
+    EXPECT_EQ(0u, promoted->metadata_store->GetKeyCount());
 }
 
 TEST(BatchOpLogPromotionTest, RecreatesStoreAfterBatchDetachOnRestart) {
@@ -199,10 +197,10 @@ TEST(BatchOpLogPromotionTest, RecreatesStoreAfterBatchDetachOnRestart) {
         "/tmp/mooncake-n07-promotion-restart");
     auto standby = MakeBatchSnapshotStandby(backend, object_store);
     ASSERT_EQ(ErrorCode::OK, standby->Start("", "", "promotion-test"));
-    ASSERT_TRUE(standby->PromoteAndDetachBatchOpLogStore().has_value());
+    ASSERT_TRUE(standby->PromoteAndDetach().has_value());
 
     ASSERT_EQ(ErrorCode::OK, standby->Start("", "", "promotion-test"));
-    EXPECT_EQ(StandbyState::WATCHING, standby->GetState());
+    EXPECT_EQ(ha::StandbyPhase::kFollowing, standby->GetPhase());
     EXPECT_EQ(0u, standby->GetMetadataCount());
 }
 
