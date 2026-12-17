@@ -287,7 +287,7 @@ impl RouteDirectory for LostColdCasReply {
             .inner
             .compare_and_swap_object_route(observer, key, expected, next)?;
         assert!(cas.applied);
-        Err(StoreError::RouteCasUnknown("lost cold CAS reply".into()))
+        Err(StoreError::Transport("lost cold CAS reply".into()).into_route_cas_unknown())
     }
 
     fn compare_and_swap_object_routes(
@@ -303,7 +303,7 @@ impl RouteDirectory for LostColdCasReply {
             })
             .collect::<Vec<_>>();
         if self.batch_error {
-            Err(StoreError::RouteCasUnknown("lost cold batch reply".into()))
+            Err(StoreError::Transport("lost cold batch reply".into()).into_route_cas_unknown())
         } else {
             Ok(results)
         }

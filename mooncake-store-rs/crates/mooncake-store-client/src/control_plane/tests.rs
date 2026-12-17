@@ -78,6 +78,7 @@ struct TestAuthority {
     routes: Mutex<BTreeMap<String, ObjectRoute>>,
     delete_versions: Mutex<BTreeMap<String, RouteVersion>>,
     route_epoch: AtomicU64,
+    batch_reads: AtomicUsize,
     presence_gate: Option<Arc<PresenceGate>>,
     batch_gate: Option<Arc<BatchGate>>,
 }
@@ -170,6 +171,7 @@ impl mooncake_store_route::RouteAuthorityService for TestAuthority {
         authority: &ClientStableId,
         keys: &[ObjectKey],
     ) -> Vec<mooncake_store_core::Result<mooncake_store_route::RouteAuthorityRecord>> {
+        self.batch_reads.fetch_add(1, Ordering::SeqCst);
         keys.iter()
             .map(|key| self.get_route_record(namespace, authority, key))
             .collect()
@@ -424,6 +426,8 @@ enum CasFault {
     DisableStream,
     DropStreamReply(Option<Box<dyn FnOnce() + Send>>),
     DropUnaryReply,
+    TruncateUnaryReply,
+    DropAllReplies,
 }
 
 struct ClosingStreamService {
@@ -446,7 +450,11 @@ impl pb::control_plane_service_server::ControlPlaneService for ClosingStreamServ
         &self,
         request: Request<pb::BatchGetRoutesRequest>,
     ) -> std::result::Result<Response<pb::BatchGetRoutesReply>, Status> {
-        self.inner.batch_get_routes(request).await
+        let reply = self.inner.batch_get_routes(request).await?;
+        if matches!(*self.fault.lock(), CasFault::DropAllReplies) {
+            return Err(Status::unavailable("lost confirmation reply"));
+        }
+        Ok(reply)
     }
 
     async fn batch_contains_routes(
@@ -481,9 +489,13 @@ impl pb::control_plane_service_server::ControlPlaneService for ClosingStreamServ
         &self,
         request: Request<pb::BatchCompareAndSwapRoutesRequest>,
     ) -> std::result::Result<Response<pb::BatchCompareAndSwapRoutesReply>, Status> {
-        let reply = self.inner.batch_compare_and_swap_routes(request).await?;
-        if matches!(*self.fault.lock(), CasFault::DropUnaryReply) {
-            return Err(Status::unavailable("lost unary CAS reply"));
+        let mut reply = self.inner.batch_compare_and_swap_routes(request).await?;
+        match *self.fault.lock() {
+            CasFault::DropUnaryReply => return Err(Status::unavailable("lost unary CAS reply")),
+            CasFault::TruncateUnaryReply => {
+                reply.get_mut().replies.pop();
+            }
+            _ => {}
         }
         Ok(reply)
     }
@@ -657,6 +669,7 @@ impl pb::control_plane_service_server::ControlPlaneService for ClosingStreamServ
 
         let before_drop = match &mut *self.fault.lock() {
             CasFault::DropStreamReply(callback) => callback.take(),
+            CasFault::DropAllReplies => Some(Box::new(|| {}) as Box<dyn FnOnce() + Send>),
             _ => None,
         };
         let Some(before_drop) = before_drop else {
@@ -3439,6 +3452,77 @@ fn lost_unary_cas_reply_confirms_put_but_not_delete() {
     assert!(!authority.routes.lock().contains_key("old"));
     assert!(matches!(results[0], Err(StoreError::RouteCasUnknown(_))));
     assert!(results[1].as_ref().unwrap().applied);
+}
+
+fn publish_with_fault(
+    authority: Arc<TestAuthority>,
+    fault: CasFault,
+    keys: &[&str],
+) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<CasResult>>> {
+    let handle = ClosingStreamHandle::spawn(
+        authority,
+        Arc::new(TestAllocator::default()),
+        Arc::new(TestEviction::default()),
+        fault,
+    )
+    .unwrap();
+    let requests = keys
+        .iter()
+        .map(|key| RouteCasRequest {
+            key: ObjectKey::new(*key),
+            expected: None,
+            next: Some(sample_route(key, 2, &sample_owner())),
+        })
+        .collect::<Vec<_>>();
+    ControlPlaneClient::new()
+        .unwrap()
+        .batch_compare_and_swap_routes(
+            &sample_lease(handle.address()),
+            "ns-a",
+            &ClientStableId::new("authority"),
+            &requests,
+        )
+}
+
+#[test]
+fn route_cas_confirmation_respects_delete_marker_version() {
+    let _guard = metrics_test_lock().lock();
+    let authority = Arc::new(TestAuthority::default());
+    let keys = ["older", "equal", "newer"];
+    for (key, version) in keys.into_iter().zip(1..=3) {
+        authority
+            .delete_versions
+            .lock()
+            .insert(key.into(), RouteVersion(version));
+    }
+    let results = publish_with_fault(authority, CasFault::DropUnaryReply, &keys).unwrap();
+    assert!(results[0].as_ref().unwrap().applied);
+    assert!(matches!(results[1], Err(StoreError::RouteCasUnknown(_))));
+    assert!(matches!(results[2], Err(StoreError::RouteCasUnknown(_))));
+}
+
+#[test]
+fn route_cas_truncated_reply_confirms_applied_publications() {
+    let _guard = metrics_test_lock().lock();
+    let authority = Arc::new(TestAuthority::default());
+    let results =
+        publish_with_fault(authority.clone(), CasFault::TruncateUnaryReply, &["a", "b"]).unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results
+        .iter()
+        .all(|result| result.as_ref().unwrap().applied));
+    assert_eq!(authority.batch_reads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn route_cas_failed_confirmation_reads_only_once() {
+    let _guard = metrics_test_lock().lock();
+    let authority = Arc::new(TestAuthority::default());
+    let result = publish_with_fault(authority.clone(), CasFault::DropAllReplies, &["a"]);
+    assert!(authority.routes.lock().contains_key("a"));
+    assert_eq!(authority.batch_reads.load(Ordering::SeqCst), 1);
+    assert!(matches!(result, Err(StoreError::RouteCasUnknown(cause))
+        if matches!(*cause, StoreError::Transport(_))));
 }
 
 #[test]

@@ -3665,13 +3665,16 @@ mod owner_page_contract_tests {
                 let mut calls = self.0.lock();
                 calls.extend(requests.iter().map(|request| request.key.clone()));
                 if requests.iter().any(|request| request.key.0 == "batch") {
-                    return Err(StoreError::RouteCasUnknown("batch".into()));
+                    return Err(StoreError::InvalidState("batch".into()).into_route_cas_unknown());
                 }
                 Ok(RouteControlResponse::BatchCompareAndSwap(
                     requests
                         .iter()
                         .map(|request| match request.key.0.as_str() {
-                            "item" => Err(StoreError::RouteCasUnknown("item".into())),
+                            "item" => {
+                                Err(StoreError::InvalidState("item".into())
+                                    .into_route_cas_unknown())
+                            }
                             _ => Err(StoreError::Transport("unreachable".into())),
                         })
                         .collect(),
