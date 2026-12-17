@@ -12,6 +12,8 @@
 #include <thread>
 #include <vector>
 
+#include "common/client_buffer_allocation.h"
+
 namespace mooncake {
 
 // Test fixture for ClientBufferAllocator tests
@@ -77,6 +79,21 @@ TEST_F(ClientBufferTest, ExternalPoolRejectsInvalidExtents) {
     auto all = (*pool)->allocate(sizeof(buffer));
     ASSERT_TRUE(all);
     EXPECT_EQ(all->ptr(), buffer);
+}
+
+// A caller-owned RDMA buffer is neither advised nor unmapped.
+TEST_F(ClientBufferTest, RdmaExternalBufferRetainsCallerOwnership) {
+    std::vector<unsigned char> storage(3 * SZ_2MB + 64, 0x5a);
+    {
+        auto allocator =
+            ClientBufferAllocator::create(storage.data(), storage.size(), "rdma")
+                .value();
+        ASSERT_NE(allocator, nullptr);
+        EXPECT_EQ(allocator->getBase(), storage.data());
+    }
+    std::memset(storage.data(), 0xa5, storage.size());
+    EXPECT_EQ(storage.front(), 0xa5);
+    EXPECT_EQ(storage.back(), 0xa5);
 }
 
 // Test multiple allocations
@@ -243,6 +260,30 @@ TEST_F(ClientBufferTest, SplitIntoSlicesSmallBuffer) {
     EXPECT_EQ(slices.size(), 1);
     EXPECT_EQ(slices[0].ptr, handle.ptr());
     EXPECT_EQ(slices[0].size, alloc_size);
+}
+
+// Test split_into_slices with ptr and length
+TEST_F(ClientBufferTest, SplitIntoSlicesPtrLength) {
+    const size_t buffer_size = 1024 * 1024;  // 1MB
+    const size_t alloc_size = 300 * 1024;    // 300KB
+    auto allocator = ClientBufferAllocator::create(buffer_size);
+    ASSERT_NE(allocator, nullptr);
+
+    auto handle_opt = allocator->allocate(alloc_size);
+    ASSERT_TRUE(handle_opt.has_value());
+    BufferHandle handle = std::move(handle_opt.value());
+    void* buffer_ptr = handle.ptr();
+    size_t length = handle.size();
+    auto slices = split_into_slices(buffer_ptr, length);
+    // Verify slices cover the entire buffer
+    size_t total_slice_size = 0;
+    for (const auto& slice : slices) {
+        EXPECT_NE(slice.ptr, nullptr);
+        EXPECT_GT(slice.size, 0);
+        EXPECT_LE(slice.size, kMaxSliceSize);
+        total_slice_size += slice.size;
+    }
+    EXPECT_EQ(total_slice_size, alloc_size);
 }
 
 // Test memory exhaustion scenario

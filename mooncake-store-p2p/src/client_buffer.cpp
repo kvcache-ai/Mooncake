@@ -5,14 +5,16 @@
 #include <cstdlib>
 #include <exception>
 #include <limits>
+#include <optional>
+#include <string>
 #include <vector>
 #include <sys/mman.h>  // For shm_open, mmap, munmap
 #include <sys/stat.h>  // For S_IRUSR, S_IWUSR
 #include <fcntl.h>     // For O_CREAT, O_RDWR
-#include <unistd.h>    // For ftruncate, close, shm_unlink
+#include <glog/logging.h>
+#include <unistd.h>  // For ftruncate, close, shm_unlink
 
 #include "common/client_buffer_allocation.h"
-#include "common/utils.h"
 
 namespace mooncake {
 
@@ -125,12 +127,18 @@ size_t CalculateSliceSize(std::span<const Slice> slices) {
 }
 
 std::vector<Slice> split_into_slices(BufferHandle& handle) {
-    std::vector<Slice> slices;
     auto base = static_cast<uint8_t*>(handle.ptr());
+    auto length = handle.size();
+    return split_into_slices(base, length);
+}
+
+std::vector<Slice> split_into_slices(void* buffer, size_t length) {
+    std::vector<Slice> slices;
+    auto base = static_cast<uint8_t*>(buffer);
     size_t offset = 0;
 
-    while (offset < handle.size()) {
-        size_t chunk_size = std::min(handle.size() - offset, kMaxSliceSize);
+    while (offset < length) {
+        size_t chunk_size = std::min(length - offset, kMaxSliceSize);
         slices.push_back({base + offset, chunk_size});
         offset += chunk_size;
     }

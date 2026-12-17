@@ -107,4 +107,12 @@ class BufferHandle {
  */
 std::vector<Slice> split_into_slices(BufferHandle& handle);
 
+/**
+ * @brief Split a buffer into slices of maximum kMaxSliceSize
+ * @param buffer The buffer buffer to split
+ * @param length The length of the buffer to split
+ * @return Vector of slices covering the entire buffer
+ */
+std::vector<Slice> split_into_slices(void* buffer, size_t length);
+
 }  // namespace mooncake

@@ -224,16 +224,6 @@ endif()
 if(USE_ASCEND_DIRECT)
   target_include_directories(mooncake_store_p2p_client_objects PRIVATE
                              "${ASCEND_INCLUDE_DIR}")
-  set(P2P_ACL_RUNTIME_HEADER "${ASCEND_INCLUDE_DIR}/acl/acl_rt.h")
-  if(EXISTS "${P2P_ACL_RUNTIME_HEADER}")
-    file(READ "${P2P_ACL_RUNTIME_HEADER}" P2P_ACL_RUNTIME_CONTENT)
-    if(P2P_ACL_RUNTIME_CONTENT MATCHES "ACL_MEM_P2P_HUGE1G")
-      target_compile_definitions(mooncake_store_p2p_client_objects
-                                 PRIVATE ASCEND_SUPPORT_FABRIC_MEM)
-    endif()
-  else()
-    message(WARNING "P2P Store could not read the ACL runtime header: ${P2P_ACL_RUNTIME_HEADER}")
-  endif()
   target_link_libraries(mooncake_store_p2p PRIVATE ascendcl)
 endif()
 

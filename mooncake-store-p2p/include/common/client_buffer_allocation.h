@@ -2,8 +2,11 @@
 
 #include <cstddef>
 #include <string>
+
+#ifdef __linux__
 #include <linux/memfd.h>
 #include <linux/mman.h>
+#endif  // __linux__
 
 namespace mooncake {
 
@@ -29,18 +32,11 @@ inline size_t align_up(size_t size, size_t alignment) {
     return ((size + alignment - 1) / alignment) * alignment;
 }
 
-/**
- * @brief Get hugepage size from env and optionally set the corresponding memfd
- * flags.
- * * @param out_flags Optional pointer to an int. If provided,
- * MAP_HUGETLB and MAP_HUGE_2MB/1GB will be OR-ed into it.
- * @return size_t Hugepage size in bytes, or 0 if disabled.
- */
 [[nodiscard]] size_t get_hugepage_size_from_env(
     unsigned int* out_flags = nullptr, bool use_memfd = false);
 
-// Hugepage-backed allocation helpers (MAP_HUGETLB + MADV_HUGEPAGE)
 void* allocate_buffer_mmap_memory(size_t total_size, size_t alignment);
+
 void free_buffer_mmap_memory(void* ptr, size_t total_size);
 
 }  // namespace mooncake
