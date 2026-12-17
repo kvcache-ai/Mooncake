@@ -59,6 +59,11 @@ class UbTransportTestPeer {
         transport.context_list_.push_back(std::move(context));
     }
 
+    static void replaceFirstContext(UbTransport& transport,
+                                    std::shared_ptr<UbContext> context) {
+        transport.context_list_.front() = std::move(context);
+    }
+
     static int allocateLocalSegmentID(UbTransport& transport) {
         return transport.allocateLocalSegmentID();
     }
@@ -158,7 +163,7 @@ class TestableTransferMetadata : public TransferMetadata {
         : TransferMetadata(std::move(storage_plugin)) {}
 };
 
-class FakeUbContext final : public UbContext {
+class FakeUbContext : public UbContext {
    public:
     struct PostedSlice {
         void* source_addr;
@@ -430,6 +435,178 @@ class UbLargeSegUnitTest : public ::testing::Test {
         return result;
     }
 };
+
+// Exercise the production posting and completion loops with two destinations
+// mapped to shard zero. The gates are released explicitly, with a timeout to
+// keep a failing test from hanging during worker shutdown.
+class RpcGate {
+   public:
+    void enter() {
+        std::unique_lock<std::mutex> lock(mu_);
+        entered_ = true;
+        cv_.notify_all();
+        cv_.wait_for(lock, std::chrono::seconds(5), [&] { return released_; });
+    }
+    bool waitEntered() {
+        std::unique_lock<std::mutex> lock(mu_);
+        return cv_.wait_for(lock, std::chrono::seconds(2),
+                            [&] { return entered_; });
+    }
+    void release() {
+        std::lock_guard<std::mutex> lock(mu_);
+        released_ = true;
+        cv_.notify_all();
+    }
+
+   private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool entered_ = false;
+    bool released_ = false;
+};
+
+class GatedStorage : public FakeMetadataStoragePlugin {
+   public:
+    RpcGate refresh;
+    bool get(const std::string& key, Json::Value& value) override {
+        if (key.find("slow-peer") != std::string::npos) refresh.enter();
+        return FakeMetadataStoragePlugin::get(key, value);
+    }
+};
+
+class WorkerTestEndpoint : public UbEndPoint {
+   public:
+    WorkerTestEndpoint(RpcGate& gate, std::atomic<Transport::Slice*>& posted)
+        : gate_(gate), posted_(posted) {}
+    int construct(GlobalConfig&) override { return 0; }
+    int deconstruct() override { return 0; }
+    void setPeerNicPath(const std::string& path) override {
+        peer_nic_path_ = path;
+    }
+    int setupConnectionsByActive() override {
+        if (peer_nic_path_.find("slow-peer") != std::string::npos) {
+            gate_.enter();
+            return ERR_ENDPOINT;
+        }
+        status_ = CONNECTED;
+        return 0;
+    }
+    int setupConnectionsByPassive(const HandShakeDesc&,
+                                  HandShakeDesc&) override {
+        if (!active()) return ERR_ENDPOINT;
+        status_ = CONNECTED;
+        return 0;
+    }
+    bool hasOutstandingSlice() const override { return false; }
+    const std::string toString() const override { return peer_nic_path_; }
+    int submitPostSend(std::vector<Transport::Slice*>& slices,
+                       std::vector<Transport::Slice*>&) override {
+        posted_.store(slices.back());
+        slices.pop_back();
+        return 0;
+    }
+
+   private:
+    void disconnectUnlocked() override {}
+    RpcGate& gate_;
+    std::atomic<Transport::Slice*>& posted_;
+};
+
+class WorkerTestContext : public FakeUbContext {
+   public:
+    using FakeUbContext::FakeUbContext;
+    RpcGate handshake;
+    std::shared_ptr<UbEndPoint> makeEndpoint() override {
+        return std::make_shared<WorkerTestEndpoint>(handshake, posted_);
+    }
+    int poll(int, Transport::Slice**, int& num_failed,
+             std::unordered_map<volatile int*, int>&, int) override {
+        num_failed = 0;
+        auto* slice = posted_.exchange(nullptr);
+        if (!slice) return 0;
+        slice->markSuccess();
+        return 1;
+    }
+    void* retrieveRemoteSeg(const std::string&) override { return this; }
+    ~WorkerTestContext() override {
+        if (event_fd_ >= 0) close(event_fd_);
+    }
+
+   private:
+    int construct(GlobalConfig&) override {
+        event_fd_ = epoll_create1(EPOLL_CLOEXEC);
+        return event_fd_ < 0 ? ERR_CONTEXT : 0;
+    }
+    std::atomic<Transport::Slice*> posted_{nullptr};
+};
+
+TEST_F(UbLargeSegUnitTest, PassiveHandshakeRecoversAfterActiveFailure) {
+    auto context = std::make_shared<WorkerTestContext>(
+        *transport_, topology_->getHcaList().front(), 0);
+    ASSERT_EQ(context->doConstruct(globalConfig()), 0);
+    UbTransportTestPeer::replaceFirstContext(*transport_, context);
+
+    TransferMetadata::HandShakeDesc peer{}, local{};
+    peer.local_nic_path = MakeNicPath("slow-peer", "ub_0");
+    peer.peer_nic_path = context->nicPath();
+    auto failed = context->endpoint(peer.local_nic_path);
+    ASSERT_NE(failed, nullptr);
+    auto generation = failed->tryBeginActiveSetup();
+    ASSERT_TRUE(generation.has_value());
+    failed->finishActiveSetup(*generation, ERR_ENDPOINT);
+    ASSERT_FALSE(failed->active());
+
+    // No outgoing transfer or retry delay should be needed for recovery.
+    ASSERT_EQ(transport_->onSetupConnections(peer, local), 0);
+    auto current = context->endpoint(peer.local_nic_path);
+    ASSERT_NE(current, nullptr);
+    EXPECT_NE(current, failed);
+    EXPECT_TRUE(current->connected());
+    EXPECT_FALSE(failed->active());
+}
+
+TEST_F(UbLargeSegUnitTest, PostingAndPollingContinueDuringPeerRpcs) {
+    auto storage = std::make_shared<GatedStorage>();
+    bindMetadata(std::make_shared<TestableTransferMetadata>(storage));
+    ASSERT_EQ(topology_->parse(R"({"cpu:0":[["ub_0"],[]]})"), 0);
+    constexpr uint64_t base = 4096;
+    addRemoteSegment(8, "slow-peer", {{base, 4096}});
+    addRemoteSegment(16, "healthy-peer", {{base, 4096}});
+    WorkerTestContext context(*transport_, "ub_0", 0);
+    ASSERT_EQ(context.doConstruct(globalConfig()), 0);
+
+    Transport::Slice slices[3]{};
+    Transport::TransferTask tasks[3]{};
+    UbWorkerPool pool(context);
+    auto submit = [&](int i, Transport::SegmentID target) {
+        slices[i].task = &tasks[i];
+        slices[i].ub.dest_addr = base;
+        slices[i].ub.max_retry_cnt = 2;
+        slices[i].target_id = target;
+        slices[i].length = 16;
+        return pool.submitPostSend({&slices[i]});
+    };
+    auto awaitCount = [](const volatile uint64_t& count) {
+        auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!__atomic_load_n(&count, __ATOMIC_ACQUIRE)) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    };
+    ASSERT_EQ(submit(0, 8), 0);
+    ASSERT_TRUE(context.handshake.waitEntered());
+    ASSERT_EQ(submit(1, 16), 0);
+    EXPECT_TRUE(awaitCount(tasks[1].success_slice_count));
+    context.handshake.release();
+
+    ASSERT_TRUE(storage->refresh.waitEntered());
+    ASSERT_EQ(submit(2, 16), 0);
+    EXPECT_TRUE(awaitCount(tasks[2].success_slice_count));
+    storage->refresh.release();
+    EXPECT_TRUE(awaitCount(tasks[0].failed_slice_count));
+}
 
 TEST_F(UbLargeSegUnitTest, UrmaContextBoundaryChecks) {
     UrmaContext urma_ctx(*transport_, "mock_urma_device", 1);
