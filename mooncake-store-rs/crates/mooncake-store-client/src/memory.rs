@@ -408,6 +408,23 @@ impl LocalMemoryState {
         self.scratch.plan(lengths)
     }
 
+    pub(crate) fn plan_scratch_prefix<I>(&self, lengths: I) -> Result<Option<ScratchReservation>>
+    where
+        I: IntoIterator<Item = usize>,
+    {
+        self.scratch.plan_prefix(lengths)
+    }
+
+    pub(crate) fn plan_scratch_batch<I>(
+        &self,
+        items: I,
+    ) -> Result<(usize, Option<ScratchReservation>)>
+    where
+        I: IntoIterator<Item = Option<usize>>,
+    {
+        self.scratch.plan_batch(items)
+    }
+
     pub fn has_storage_segment(&self, segment: &SegmentName) -> bool {
         self.storage.contains_key(segment)
     }
@@ -653,39 +670,112 @@ impl ScratchSpace {
         })
     }
 
+    fn reserve_next(
+        &self,
+        state: &mut ScratchAllocatorState,
+        scratch_index: usize,
+        length: usize,
+    ) -> Result<(RegionAllocation, ScratchRegionReservation)> {
+        let start = scratch_index % self.regions.len();
+        for step in 0..self.regions.len() {
+            let region_index = (start + step) % self.regions.len();
+            let region = &self.regions[region_index];
+            match state.reserve(region_index, region, length) {
+                Ok(allocation) => return Ok(allocation),
+                Err(StoreError::Allocator(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(StoreError::Allocator(format!(
+            "scratch capacity exhausted: requested={length}"
+        )))
+    }
+
     fn plan(&self, lengths: &[usize]) -> Result<ScratchReservation> {
         let mut state = self.state.lock();
         let mut allocations = Vec::with_capacity(lengths.len());
         let mut reservations = Vec::with_capacity(lengths.len());
         for (index, length) in lengths.iter().copied().enumerate() {
-            let start = index % self.regions.len();
-            let mut placed = None;
-            for step in 0..self.regions.len() {
-                let region_index = (start + step) % self.regions.len();
-                let region = &self.regions[region_index];
-                match state.reserve(region_index, region, length) {
-                    Ok((allocation, reservation)) => {
-                        placed = Some((allocation, reservation));
-                        break;
-                    }
-                    Err(StoreError::Allocator(_)) => {}
-                    Err(error) => return Err(error),
+            match self.reserve_next(&mut state, index, length) {
+                Ok((allocation, reservation)) => {
+                    allocations.push(allocation);
+                    reservations.push(reservation);
+                }
+                Err(error) => {
+                    state.release_all(&reservations);
+                    return Err(error);
                 }
             }
-            let Some(allocation) = placed else {
-                state.release_all(&reservations);
-                return Err(StoreError::Allocator(format!(
-                    "scratch capacity exhausted: requested={length}"
-                )));
-            };
-            allocations.push(allocation.0);
-            reservations.push(allocation.1);
         }
         Ok(ScratchReservation {
             allocations,
             reservations,
             state: Arc::clone(&self.state),
         })
+    }
+
+    fn plan_prefix<I>(&self, lengths: I) -> Result<Option<ScratchReservation>>
+    where
+        I: IntoIterator<Item = usize>,
+    {
+        let mut state = self.state.lock();
+        let mut allocations = Vec::new();
+        let mut reservations = Vec::new();
+        for (index, length) in lengths.into_iter().enumerate() {
+            match self.reserve_next(&mut state, index, length) {
+                Ok((allocation, reservation)) => {
+                    allocations.push(allocation);
+                    reservations.push(reservation);
+                }
+                Err(StoreError::Allocator(_)) => break,
+                Err(error) => {
+                    state.release_all(&reservations);
+                    return Err(error);
+                }
+            }
+        }
+        if allocations.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ScratchReservation {
+            allocations,
+            reservations,
+            state: Arc::clone(&self.state),
+        }))
+    }
+
+    fn plan_batch<I>(&self, items: I) -> Result<(usize, Option<ScratchReservation>)>
+    where
+        I: IntoIterator<Item = Option<usize>>,
+    {
+        let mut state_guard = None;
+        let mut allocations = Vec::new();
+        let mut reservations = Vec::new();
+        let mut accepted = 0usize;
+        for maybe_len in items {
+            if let Some(length) = maybe_len {
+                let state = state_guard.get_or_insert_with(|| self.state.lock());
+                match self.reserve_next(state, allocations.len(), length) {
+                    Ok((allocation, reservation)) => {
+                        allocations.push(allocation);
+                        reservations.push(reservation);
+                    }
+                    Err(StoreError::Allocator(_)) if accepted > 0 => break,
+                    Err(error) => {
+                        state.release_all(&reservations);
+                        return Err(error);
+                    }
+                }
+            }
+            accepted += 1;
+        }
+        drop(state_guard);
+        let scratch = (!allocations.is_empty()).then(|| ScratchReservation {
+            allocations,
+            reservations,
+            state: Arc::clone(&self.state),
+        });
+        Ok((accepted, scratch))
     }
 
     fn release(self, transport: &dyn StoreTransport) -> Result<()> {
@@ -776,24 +866,21 @@ impl ScratchRegionState {
                 continue;
             }
 
-            self.free_ranges.remove(range_index);
-            if start > range.offset {
+            if start == range.offset {
+                if end == range_end {
+                    self.free_ranges.remove(range_index);
+                } else {
+                    self.free_ranges[range_index] = ScratchFreeRange {
+                        offset: end,
+                        len: range_end - end,
+                    };
+                }
+            } else if end == range_end {
+                self.free_ranges[range_index].len = start - range.offset;
+            } else {
+                self.free_ranges[range_index].len = start - range.offset;
                 self.free_ranges.insert(
-                    range_index,
-                    ScratchFreeRange {
-                        offset: range.offset,
-                        len: start - range.offset,
-                    },
-                );
-            }
-            if end < range_end {
-                let insert_index = self
-                    .free_ranges
-                    .iter()
-                    .position(|candidate| candidate.offset > end)
-                    .unwrap_or(self.free_ranges.len());
-                self.free_ranges.insert(
-                    insert_index,
+                    range_index + 1,
                     ScratchFreeRange {
                         offset: end,
                         len: range_end - end,
@@ -817,39 +904,51 @@ impl ScratchRegionState {
     }
 
     fn release(&mut self, reservation: ScratchRegionReservation) {
-        let insert_index = self
-            .free_ranges
-            .iter()
-            .position(|range| range.offset > reservation.offset)
-            .unwrap_or(self.free_ranges.len());
-        self.free_ranges.insert(
-            insert_index,
-            ScratchFreeRange {
-                offset: reservation.offset,
-                len: reservation.len,
-            },
-        );
-        self.merge_neighbors();
-    }
-
-    fn merge_neighbors(&mut self) {
-        if self.free_ranges.len() < 2 {
+        if reservation.len == 0 {
             return;
         }
-        self.free_ranges.sort_by_key(|range| range.offset);
-        let mut merged: Vec<ScratchFreeRange> = Vec::with_capacity(self.free_ranges.len());
-        for range in self.free_ranges.drain(..) {
-            if let Some(previous) = merged.last_mut() {
-                let previous_end = previous.offset.saturating_add(previous.len);
-                if previous_end >= range.offset {
-                    let range_end = range.offset.saturating_add(range.len);
-                    previous.len = range_end.saturating_sub(previous.offset);
-                    continue;
-                }
-            }
-            merged.push(range);
+        let start = reservation.offset;
+        let mut merged_end = start.saturating_add(reservation.len);
+        let idx = self.free_ranges.partition_point(|r| r.offset < start);
+
+        let merge_left = idx > 0 && {
+            let left = self.free_ranges[idx - 1];
+            left.offset.saturating_add(left.len) >= start
+        };
+
+        let mut right_end_idx = idx;
+        while right_end_idx < self.free_ranges.len()
+            && self.free_ranges[right_end_idx].offset <= merged_end
+        {
+            let right = self.free_ranges[right_end_idx];
+            merged_end = merged_end.max(right.offset.saturating_add(right.len));
+            right_end_idx += 1;
         }
-        self.free_ranges = merged;
+
+        if merge_left {
+            let left_offset = self.free_ranges[idx - 1].offset;
+            let left_end = left_offset.saturating_add(self.free_ranges[idx - 1].len);
+            self.free_ranges[idx - 1].len = left_end.max(merged_end) - left_offset;
+            if right_end_idx > idx {
+                self.free_ranges.drain(idx..right_end_idx);
+            }
+        } else if right_end_idx > idx {
+            self.free_ranges[idx] = ScratchFreeRange {
+                offset: start,
+                len: merged_end - start,
+            };
+            if right_end_idx > idx + 1 {
+                self.free_ranges.drain((idx + 1)..right_end_idx);
+            }
+        } else {
+            self.free_ranges.insert(
+                idx,
+                ScratchFreeRange {
+                    offset: reservation.offset,
+                    len: reservation.len,
+                },
+            );
+        }
     }
 }
 
@@ -2899,6 +2998,300 @@ mod tests {
             .plan(usize::MAX, 8)
             .expect_err("checked_add overflow must surface as allocator error");
         assert!(matches!(error, StoreError::Allocator(_)));
+    }
+
+    #[test]
+    fn scratch_region_reserve_and_release_matches_reference_model() {
+        fn ref_reserve(
+            free_ranges: &mut Vec<(usize, usize)>,
+            alignment: usize,
+            length: usize,
+        ) -> Option<(usize, usize)> {
+            if length == 0 {
+                return None;
+            }
+            let reserved_len = align_up(length, alignment);
+            for idx in 0..free_ranges.len() {
+                let (off, len) = free_ranges[idx];
+                let start = align_up(off, alignment);
+                let end = start.checked_add(reserved_len)?;
+                let range_end = off.saturating_add(len);
+                if end > range_end {
+                    continue;
+                }
+                free_ranges.remove(idx);
+                if start > off {
+                    free_ranges.insert(idx, (off, start - off));
+                }
+                if end < range_end {
+                    let pos = free_ranges
+                        .iter()
+                        .position(|&(o, _)| o > end)
+                        .unwrap_or(free_ranges.len());
+                    free_ranges.insert(pos, (end, range_end - end));
+                }
+                return Some((start, reserved_len));
+            }
+            None
+        }
+
+        fn ref_release(free_ranges: &mut Vec<(usize, usize)>, offset: usize, len: usize) {
+            free_ranges.push((offset, len));
+            free_ranges.sort_by_key(|&(o, _)| o);
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(free_ranges.len());
+            for (o, l) in free_ranges.drain(..) {
+                if let Some(prev) = merged.last_mut() {
+                    let prev_end = prev.0.saturating_add(prev.1);
+                    if prev_end >= o {
+                        let end = o.saturating_add(l);
+                        prev.1 = prev_end.max(end).saturating_sub(prev.0);
+                        continue;
+                    }
+                }
+                merged.push((o, l));
+            }
+            *free_ranges = merged;
+        }
+
+        for &alignment in &[1usize, 8, 64] {
+            let capacity = 4096;
+            let region = RegisteredRegion {
+                base_addr: 0x10_0000,
+                capacity,
+                alignment,
+                target_chunks: Vec::new(),
+                owner: RegionOwner::Transport,
+            };
+            let mut actual = super::ScratchRegionState::new(capacity);
+            let mut reference = vec![(0usize, capacity)];
+            let mut live_actual = Vec::new();
+            let mut live_ref = Vec::new();
+
+            let mut rng: u64 = 0x9e37_79b9_7f4a_7c15 ^ (alignment as u64);
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+
+            for _ in 0..800 {
+                let do_release = !live_actual.is_empty() && (next_u64() % 3 == 0);
+                if do_release {
+                    let pick = (next_u64() as usize) % live_actual.len();
+                    let res = live_actual.swap_remove(pick);
+                    let (off, len) = live_ref.swap_remove(pick);
+                    actual.release(res);
+                    ref_release(&mut reference, off, len);
+                } else {
+                    let req = ((next_u64() as usize) % 256) + 1;
+                    let a_res = actual.reserve(&region, 0, req).ok();
+                    let r_res = ref_reserve(&mut reference, alignment, req);
+                    match (a_res, r_res) {
+                        (Some((alloc, res)), Some((off, len))) => {
+                            assert_eq!(alloc.addr as usize, region.base_addr + off);
+                            assert_eq!(res.offset, off);
+                            assert_eq!(res.len, len);
+                            live_actual.push(res);
+                            live_ref.push((off, len));
+                        }
+                        (None, None) => {}
+                        (a, r) => panic!("reserve mismatch: actual={a:?} ref={r:?}"),
+                    }
+                }
+                let actual_ranges: Vec<(usize, usize)> = actual
+                    .free_ranges
+                    .iter()
+                    .map(|r| (r.offset, r.len))
+                    .collect();
+                assert_eq!(actual_ranges, reference);
+            }
+
+            while !live_actual.is_empty() {
+                let pick = (next_u64() as usize) % live_actual.len();
+                let res = live_actual.swap_remove(pick);
+                let (off, len) = live_ref.swap_remove(pick);
+                actual.release(res);
+                ref_release(&mut reference, off, len);
+            }
+            let actual_ranges: Vec<(usize, usize)> = actual
+                .free_ranges
+                .iter()
+                .map(|r| (r.offset, r.len))
+                .collect();
+            assert_eq!(actual_ranges, vec![(0, capacity)]);
+        }
+    }
+
+    #[test]
+    fn scratch_region_release_preserves_overflowing_span_without_truncation() {
+        let mut state = super::ScratchRegionState {
+            free_ranges: Vec::new(),
+        };
+        state.release(super::ScratchRegionReservation {
+            region_index: 0,
+            offset: usize::MAX - 5,
+            len: 10,
+        });
+        assert_eq!(state.free_ranges.len(), 1);
+        assert_eq!(state.free_ranges[0].offset, usize::MAX - 5);
+        assert_eq!(state.free_ranges[0].len, 10);
+
+        let mut at_max = super::ScratchRegionState {
+            free_ranges: Vec::new(),
+        };
+        at_max.release(super::ScratchRegionReservation {
+            region_index: 0,
+            offset: usize::MAX,
+            len: 10,
+        });
+        assert_eq!(at_max.free_ranges.len(), 1);
+        assert_eq!(at_max.free_ranges[0].offset, usize::MAX);
+        assert_eq!(at_max.free_ranges[0].len, 10);
+    }
+
+    #[test]
+    fn plan_scratch_prefix_and_batch_match_plan_scratch_semantics() {
+        let transport = RecordingTransport::default();
+        let config = LocalMemoryConfig::new()
+            .numa_aware(false)
+            .storage_bytes(0)
+            .scratch_bytes(128)
+            .alignment(16);
+        let state = LocalMemoryState::register(
+            &transport,
+            &SegmentName::new("scratch-prefix-test"),
+            &config,
+        )
+        .expect("scratch-only state should register");
+
+        assert!(state
+            .plan_scratch_prefix(std::iter::empty())
+            .unwrap()
+            .is_none());
+        assert!(state.plan_scratch_prefix([256usize, 16]).unwrap().is_none());
+        assert!(state.plan_scratch_prefix([0usize, 16]).unwrap().is_none());
+
+        let prefix = state
+            .plan_scratch_prefix([20usize, 25, 32, 17, 16])
+            .unwrap()
+            .expect("first 4 items should fit");
+        assert_eq!(prefix.len(), 4);
+        let prefix_addrs: Vec<usize> = prefix.iter().map(|a| a.addr as usize).collect();
+        drop(prefix);
+
+        let direct = state.plan_scratch(&[20, 25, 32, 17]).unwrap();
+        let direct_addrs: Vec<usize> = direct.iter().map(|a| a.addr as usize).collect();
+        assert_eq!(prefix_addrs, direct_addrs);
+        drop(direct);
+
+        assert!(matches!(
+            state.plan_scratch_batch([Some(256), Some(16)]),
+            Err(StoreError::Allocator(_))
+        ));
+
+        let (accepted, scratch) = state.plan_scratch_batch([None, Some(256)]).unwrap();
+        assert_eq!(accepted, 1);
+        assert!(scratch.is_none());
+
+        // Verify lazy short-circuiting: on a 128B scratch window with 1,000 x 128B items,
+        // plan_scratch_batch must pull only 2 items (item 0 fits, item 1 stops immediately).
+        let mut pulled = 0usize;
+        let (accepted, scratch) = state
+            .plan_scratch_batch((0..1000).map(|_| {
+                pulled += 1;
+                Some(128)
+            }))
+            .unwrap();
+        assert_eq!(accepted, 1);
+        assert_eq!(pulled, 2);
+        assert_eq!(scratch.expect("one 128B slot").len(), 1);
+
+        let (accepted, scratch) = state
+            .plan_scratch_batch([None, Some(64), None, Some(64), Some(16)])
+            .unwrap();
+        assert_eq!(accepted, 4);
+        let scratch = scratch.expect("two 64-byte scratch allocations should exist");
+        assert_eq!(scratch.len(), 2);
+        drop(scratch);
+
+        let full = state.plan_scratch(&[128]).expect("full capacity recovered");
+        assert_eq!(full.len(), 1);
+    }
+
+    #[test]
+    fn scratch_prefix_is_safe_under_concurrent_threads() {
+        let transport = RecordingTransport::default();
+        let config = LocalMemoryConfig::new()
+            .numa_aware(false)
+            .storage_bytes(0)
+            .scratch_bytes(1024)
+            .alignment(64);
+        let state = Arc::new(
+            LocalMemoryState::register(
+                &transport,
+                &SegmentName::new("scratch-concurrent-test"),
+                &config,
+            )
+            .expect("scratch-only state should register"),
+        );
+        // Tracks every concurrently held [start, end) range across all threads.
+        let active_ranges: Arc<Mutex<BTreeMap<usize, usize>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let state = Arc::clone(&state);
+                let active_ranges = Arc::clone(&active_ranges);
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        if let Some(res) = state
+                            .plan_scratch_prefix([64usize; 4])
+                            .expect("concurrent prefix should not error")
+                        {
+                            let starts: Vec<usize> =
+                                res.iter().map(|a| a.addr as usize).collect();
+                            {
+                                let mut active = active_ranges.lock();
+                                for &start in &starts {
+                                    let end = start + 64;
+                                    if let Some((&prev_start, &prev_end)) =
+                                        active.range(..=start).next_back()
+                                    {
+                                        assert!(
+                                            prev_end <= start,
+                                            "cross-thread overlap: [{prev_start:#x}, {prev_end:#x}) vs [{start:#x}, {end:#x})"
+                                        );
+                                    }
+                                    if let Some((&next_start, &next_end)) =
+                                        active.range(start..).next()
+                                    {
+                                        assert!(
+                                            end <= next_start,
+                                            "cross-thread overlap: [{start:#x}, {end:#x}) vs [{next_start:#x}, {next_end:#x})"
+                                        );
+                                    }
+                                    active.insert(start, end);
+                                }
+                            }
+                            std::thread::yield_now();
+                            {
+                                let mut active = active_ranges.lock();
+                                for &start in &starts {
+                                    assert_eq!(active.remove(&start), Some(start + 64));
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        assert!(active_ranges.lock().is_empty());
+        let full = state
+            .plan_scratch(&[1024])
+            .expect("full capacity recovered");
+        assert_eq!(full.len(), 1);
     }
 
     #[test]

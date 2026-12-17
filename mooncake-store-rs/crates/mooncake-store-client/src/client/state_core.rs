@@ -1,50 +1,24 @@
 pub(crate) type SharedLiveClientCache = Arc<Mutex<LiveClientCache>>;
-pub(crate) type SharedSuspectRuntimeCache = Arc<Mutex<SuspectRuntimeCache>>;
-include!("cold_tier_state.rs");
 
-pub(crate) const RETAINED_MEMBERSHIP_TTL: Duration = Duration::from_secs(300);
+include!("cold_tier_state.rs");
 
 #[derive(Default)]
 pub(crate) struct LiveClientCache {
-    refreshed_at: Option<Instant>,
-    leases: Vec<ClientLease>,
-    retained_leases: Vec<ClientLease>,
-    retained_at: Option<Instant>,
+    membership: LiveMembership,
     tenant_quota_policies: BTreeMap<String, TenantQuotaPolicyCacheEntry>,
 }
 
 impl LiveClientCache {
     pub(crate) fn snapshot(&self) -> Option<Vec<ClientLease>> {
-        self.refreshed_at?;
-        Some(filter_live_client_leases(&self.leases))
+        self.membership.snapshot()
     }
 
     pub(crate) fn store(&mut self, leases: Vec<ClientLease>) {
-        let leases = filter_live_client_leases(&leases);
-        if self.refreshed_at.is_some() {
-            if !membership_equivalent(&self.leases, &leases) {
-                self.retained_leases = std::mem::take(&mut self.leases);
-                self.retained_at = Some(Instant::now());
-            } else if self
-                .retained_at
-                .is_some_and(|retained_at| retained_at.elapsed() >= RETAINED_MEMBERSHIP_TTL)
-            {
-                self.retained_leases = leases.clone();
-                self.retained_at = None;
-            }
-        }
-        self.refreshed_at = Some(Instant::now());
-        self.leases = leases;
+        self.membership.store(leases);
     }
 
     pub(crate) fn retained_snapshot(&self) -> Option<Vec<ClientLease>> {
-        self.refreshed_at?;
-        let leases = if self.retained_leases.is_empty() {
-            &self.leases
-        } else {
-            &self.retained_leases
-        };
-        Some(leases.clone())
+        self.membership.retained_snapshot()
     }
 
     pub(crate) fn tenant_quota_policy(
@@ -99,136 +73,6 @@ impl LiveClientCache {
     }
 }
 
-fn membership_equivalent(left: &[ClientLease], right: &[ClientLease]) -> bool {
-    fn index_by_runtime(
-        leases: &[ClientLease],
-    ) -> Option<BTreeMap<&ClientRuntimeId, &ClientLease>> {
-        let mut indexed = BTreeMap::new();
-        for lease in leases {
-            if indexed.insert(&lease.runtime, lease).is_some() {
-                return None;
-            }
-        }
-        Some(indexed)
-    }
-
-    if left.len() != right.len() {
-        return false;
-    }
-    let (Some(left), Some(right)) = (index_by_runtime(left), index_by_runtime(right)) else {
-        return false;
-    };
-    left.iter().all(|(runtime, expected)| {
-        right.get(runtime).is_some_and(|candidate| {
-                candidate.runtime == expected.runtime
-                    && candidate.state == expected.state
-                    && candidate.compatibility == expected.compatibility
-                    && candidate.endpoints == expected.endpoints
-        })
-    })
-}
-
-#[derive(Default)]
-pub(crate) struct SuspectRuntimeCache {
-    suspects: BTreeMap<ClientRuntimeId, SuspectRuntimeEntry>,
-}
-
-#[derive(Clone)]
-pub(crate) struct SuspectRuntimeEntry {
-    quarantine_until: Instant,
-    observed_expires_at_ms: Option<u64>,
-    observed_state: Option<ClientLifecycleState>,
-    observed_control_address: Option<String>,
-}
-
-impl SuspectRuntimeCache {
-    pub(crate) fn mark(
-        &mut self,
-        runtime: ClientRuntimeId,
-        quarantine_until: Instant,
-        observed: Option<&ClientLease>,
-    ) {
-        self.suspects
-            .entry(runtime)
-            .and_modify(|entry| entry.extend(quarantine_until))
-            .or_insert_with(|| SuspectRuntimeEntry::new(quarantine_until, observed));
-    }
-
-    pub(crate) fn contains(&mut self, runtime: &ClientRuntimeId) -> bool {
-        self.prune_unobserved();
-        self.suspects.contains_key(runtime)
-    }
-
-    pub(crate) fn clear(&mut self, runtime: &ClientRuntimeId) {
-        self.suspects.remove(runtime);
-    }
-
-    pub(crate) fn reconcile_with_leases(&mut self, leases: &[ClientLease]) {
-        let now = Instant::now();
-        self.suspects.retain(|runtime, entry| {
-            let Some(lease) = leases.iter().find(|lease| lease.runtime == *runtime) else {
-                return false;
-            };
-            !entry.is_recovered_by(lease, now)
-        });
-    }
-
-    fn prune_unobserved(&mut self) {
-        let now = Instant::now();
-        self.suspects
-            .retain(|_, entry| entry.is_observed() || !entry.quarantine_elapsed(now));
-    }
-}
-
-impl SuspectRuntimeEntry {
-    fn new(quarantine_until: Instant, observed: Option<&ClientLease>) -> Self {
-        Self {
-            quarantine_until,
-            observed_expires_at_ms: observed.map(|lease| lease.expires_at_ms),
-            observed_state: observed.map(|lease| lease.state),
-            observed_control_address: observed.and_then(lease_control_address),
-        }
-    }
-
-    fn extend(&mut self, quarantine_until: Instant) {
-        self.quarantine_until = self.quarantine_until.max(quarantine_until);
-    }
-
-    fn is_observed(&self) -> bool {
-        self.observed_expires_at_ms.is_some()
-            || self.observed_state.is_some()
-            || self.observed_control_address.is_some()
-    }
-
-    fn quarantine_elapsed(&self, now: Instant) -> bool {
-        now >= self.quarantine_until
-    }
-
-    fn is_recovered_by(&self, lease: &ClientLease, now: Instant) -> bool {
-        if !self.quarantine_elapsed(now) {
-            return false;
-        }
-        if !self.is_observed() {
-            return true;
-        }
-        self.observed_expires_at_ms
-            .is_some_and(|expires| lease.expires_at_ms > expires)
-            || self
-                .observed_state
-                .is_some_and(|state| lease.state != state && lease.state.allows_new_writes())
-            || self
-                .observed_control_address
-                .as_ref()
-                .is_some_and(|address| {
-                    lease_control_address(lease).is_some_and(|current| current != *address)
-                })
-    }
-}
-
-fn lease_control_address(lease: &ClientLease) -> Option<String> {
-    lease.endpoints.labels.get(control_address_label()).cloned()
-}
-
 pub(crate) fn cached_live_client_snapshot(
     live_client_cache: &SharedLiveClientCache,
 ) -> Result<Vec<ClientLease>> {
@@ -262,55 +106,7 @@ pub(crate) fn shared_live_client_cache(namespace: &str) -> SharedLiveClientCache
         .clone()
 }
 
-pub(crate) fn shared_suspect_runtime_cache(namespace: &str) -> SharedSuspectRuntimeCache {
-    static SUSPECT_RUNTIME_CACHES: OnceLock<Mutex<BTreeMap<String, SharedSuspectRuntimeCache>>> =
-        OnceLock::new();
-    let caches = SUSPECT_RUNTIME_CACHES.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let mut guard = caches.lock();
-    guard
-        .entry(namespace.to_string())
-        .or_insert_with(|| Arc::new(Mutex::new(SuspectRuntimeCache::default())))
-        .clone()
-}
 
-pub(crate) fn filter_live_client_leases(leases: &[ClientLease]) -> Vec<ClientLease> {
-    let now = current_time_ms();
-    let live = leases
-        .iter()
-        .filter(|lease| lease.expires_at_ms >= now)
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let mut newest_active_by_stable = BTreeMap::<String, ClientLease>::new();
-    for lease in &live {
-        if lease.state != ClientLifecycleState::Active {
-            continue;
-        }
-        let stable_id = lease.runtime.stable_id.0.clone();
-        let replace = newest_active_by_stable
-            .get(&stable_id)
-            .map(|current| {
-                lease.runtime.epoch > current.runtime.epoch
-                    || (lease.runtime.epoch == current.runtime.epoch
-                        && lease.expires_at_ms > current.expires_at_ms)
-            })
-            .unwrap_or(true);
-        if replace {
-            newest_active_by_stable.insert(stable_id, lease.clone());
-        }
-    }
-
-    live.into_iter()
-        .filter(|lease| {
-            if lease.state != ClientLifecycleState::Active {
-                return true;
-            }
-            newest_active_by_stable
-                .get(lease.runtime.stable_id.0.as_str())
-                .is_some_and(|current| current.runtime == lease.runtime)
-        })
-        .collect()
-}
 
 fn current_time_ms() -> u64 {
     std::time::SystemTime::now()
@@ -322,81 +118,9 @@ fn current_time_ms() -> u64 {
 #[cfg(test)]
 mod state_core_tests {
     use super::*;
-    use mooncake_store_core::{ClientEndpointSet, ClientEpoch, CompatibilityDescriptor};
-
-    fn sample_lease(
-        stable_id: &str,
-        epoch: u64,
-        state: ClientLifecycleState,
-        expires_at_ms: u64,
-    ) -> ClientLease {
-        ClientLease {
-            runtime: ClientRuntimeId::new(stable_id, ClientEpoch(epoch)),
-            state,
-            compatibility: CompatibilityDescriptor::default(),
-            endpoints: ClientEndpointSet::default(),
-            expires_at_ms,
-        }
-    }
+    use mooncake_store_core::ClientEpoch;
 
     #[test]
-    fn filter_live_client_leases_keeps_latest_active_epoch_per_stable_id() {
-        let now = current_time_ms();
-        let leases = vec![
-            sample_lease("node-a", 1, ClientLifecycleState::Active, now + 10_000),
-            sample_lease("node-a", 2, ClientLifecycleState::Active, now + 20_000),
-            sample_lease("node-a", 1, ClientLifecycleState::Draining, now + 30_000),
-            sample_lease("node-b", 1, ClientLifecycleState::Active, now + 40_000),
-            sample_lease("node-c", 9, ClientLifecycleState::Active, now - 1),
-        ];
-
-        let filtered = filter_live_client_leases(&leases);
-        let runtimes = filtered
-            .iter()
-            .map(|lease| {
-                (
-                    lease.runtime.stable_id.0.clone(),
-                    lease.runtime.epoch.0,
-                    lease.state,
-                )
-            })
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            runtimes,
-            vec![
-                ("node-a".to_string(), 2, ClientLifecycleState::Active),
-                ("node-a".to_string(), 1, ClientLifecycleState::Draining),
-                ("node-b".to_string(), 1, ClientLifecycleState::Active),
-            ]
-        );
-    }
-
-    #[test]
-    fn membership_equivalent_ignores_order_and_lease_expiry() {
-        let left = vec![
-            sample_lease("node-a", 1, ClientLifecycleState::Active, 100),
-            sample_lease("node-b", 2, ClientLifecycleState::Draining, 200),
-        ];
-        let right = vec![
-            sample_lease("node-b", 2, ClientLifecycleState::Draining, 300),
-            sample_lease("node-a", 1, ClientLifecycleState::Active, 400),
-        ];
-
-        assert!(membership_equivalent(&left, &right));
-    }
-
-    #[test]
-    fn membership_equivalent_rejects_unmatched_duplicate_runtime() {
-        let duplicate = sample_lease("node-a", 1, ClientLifecycleState::Active, 100);
-        let left = vec![duplicate.clone(), duplicate];
-        let right = vec![
-            sample_lease("node-a", 1, ClientLifecycleState::Active, 200),
-            sample_lease("node-b", 1, ClientLifecycleState::Active, 200),
-        ];
-
-        assert!(!membership_equivalent(&left, &right));
-    }    #[test]
     fn stale_route_track_does_not_clear_reused_generation_pending_publication() {
         let owner = ClientRuntimeId::new("pending-owner", ClientEpoch(1));
         let segment_name = SegmentName::new("pending-segment");
@@ -628,6 +352,112 @@ mod state_core_tests {
         assert_eq!(allocator.usage_bytes().0, 1024);
         assert_eq!(allocator.pending_publication_count, 1);
         assert_eq!(allocator.pending_publication_bytes, 1024);
+    }
+
+    #[test]
+    fn free_span_set_insert_matches_reference_coalescing() {
+        fn ref_insert(spans: &mut Vec<(u64, u64)>, offset: u64, len: u64) {
+            if len == 0 {
+                return;
+            }
+            spans.push((offset, len));
+            spans.sort_by_key(|&(o, _)| o);
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+            for (o, l) in spans.drain(..) {
+                if let Some(prev) = merged.last_mut() {
+                    let prev_end = prev.0.saturating_add(prev.1);
+                    if prev_end >= o {
+                        let end = o.saturating_add(l);
+                        prev.1 = prev_end.max(end) - prev.0;
+                        continue;
+                    }
+                }
+                merged.push((o, l));
+            }
+            *spans = merged;
+        }
+
+        fn ref_take_first_fit(spans: &mut Vec<(u64, u64)>, req: u64) -> Option<u64> {
+            let idx = spans.iter().position(|&(_, l)| l >= req)?;
+            let off = spans[idx].0;
+            spans[idx].0 += req;
+            spans[idx].1 -= req;
+            if spans[idx].1 == 0 {
+                spans.remove(idx);
+            }
+            Some(off)
+        }
+
+        let mut actual = FreeSpanSet::default();
+        let mut reference: Vec<(u64, u64)> = Vec::new();
+
+        for &(off, len) in &[
+            (100u64, 0u64),
+            (200, 50),
+            (100, 50),
+            (300, 50),
+            (150, 50),
+            (250, 50),
+            (120, 200),
+            (50, 400),
+            (500, 10),
+            (490, 10),
+            (510, 10),
+        ] {
+            actual.insert(off, len);
+            ref_insert(&mut reference, off, len);
+            let actual_vec: Vec<(u64, u64)> = actual
+                .spans
+                .iter()
+                .map(|s| (s.offset_bytes, s.length_bytes))
+                .collect();
+            assert_eq!(actual_vec, reference);
+        }
+
+        actual.clear();
+        reference.clear();
+        let mut rng: u64 = 0xd1b5_4a32_d192_ed03;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..1000 {
+            if next_u64() % 3 == 0 {
+                let req = (next_u64() % 64) + 1;
+                assert_eq!(
+                    actual.take_first_fit(req),
+                    ref_take_first_fit(&mut reference, req)
+                );
+            } else {
+                let off = (next_u64() % 512) * 8;
+                let len = (next_u64() % 16) * 8;
+                actual.insert(off, len);
+                ref_insert(&mut reference, off, len);
+            }
+            let actual_vec: Vec<(u64, u64)> = actual
+                .spans
+                .iter()
+                .map(|s| (s.offset_bytes, s.length_bytes))
+                .collect();
+            assert_eq!(actual_vec, reference);
+        }
+    }
+
+    #[test]
+    fn free_span_set_insert_preserves_overflowing_span_without_truncation() {
+        let mut near_max = FreeSpanSet::default();
+        near_max.insert(u64::MAX - 5, 10);
+        assert_eq!(near_max.spans.len(), 1);
+        assert_eq!(near_max.spans[0].offset_bytes, u64::MAX - 5);
+        assert_eq!(near_max.spans[0].length_bytes, 10);
+
+        let mut at_max = FreeSpanSet::default();
+        at_max.insert(u64::MAX, 10);
+        assert_eq!(at_max.spans.len(), 1);
+        assert_eq!(at_max.spans[0].offset_bytes, u64::MAX);
+        assert_eq!(at_max.spans[0].length_bytes, 10);
     }
 
     #[test]
@@ -911,14 +741,7 @@ type PendingDeleteQueue = ReclaimQueue<AllocationIdentity>;
 type PendingColdDelete = ReclaimToken<crate::control_plane::ColdDeleteTarget>;
 type PendingColdDeleteQueue = ReclaimQueue<crate::control_plane::ColdDeleteTarget>;
 
-#[derive(Default)]
-struct RouteWriteGate {
-    state: Mutex<()>,
-}
 
-struct RouteWritePermit<'a> {
-    guard: Option<parking_lot::MutexGuard<'a, ()>>,
-}
 
 #[derive(Default)]
 struct LocalAllocatorState {
@@ -2234,24 +2057,49 @@ impl FreeSpanSet {
         if length_bytes == 0 {
             return;
         }
-        self.spans.push(FreeSpan {
-            offset_bytes,
-            length_bytes,
-        });
-        self.spans.sort_by_key(|span| span.offset_bytes);
-        let mut merged: Vec<FreeSpan> = Vec::with_capacity(self.spans.len());
-        for span in self.spans.drain(..) {
-            if let Some(previous) = merged.last_mut() {
-                let previous_end = previous.offset_bytes.saturating_add(previous.length_bytes);
-                if previous_end >= span.offset_bytes {
-                    let span_end = span.offset_bytes.saturating_add(span.length_bytes);
-                    previous.length_bytes = previous_end.max(span_end) - previous.offset_bytes;
-                    continue;
-                }
-            }
-            merged.push(span);
+        let mut merged_end = offset_bytes.saturating_add(length_bytes);
+        let idx = self
+            .spans
+            .partition_point(|span| span.offset_bytes < offset_bytes);
+
+        let merge_left = idx > 0 && {
+            let left = &self.spans[idx - 1];
+            left.offset_bytes.saturating_add(left.length_bytes) >= offset_bytes
+        };
+
+        let mut right_end_idx = idx;
+        while right_end_idx < self.spans.len()
+            && self.spans[right_end_idx].offset_bytes <= merged_end
+        {
+            let right = &self.spans[right_end_idx];
+            merged_end = merged_end.max(right.offset_bytes.saturating_add(right.length_bytes));
+            right_end_idx += 1;
         }
-        self.spans = merged;
+
+        if merge_left {
+            let left_offset = self.spans[idx - 1].offset_bytes;
+            let left_end = left_offset.saturating_add(self.spans[idx - 1].length_bytes);
+            self.spans[idx - 1].length_bytes = left_end.max(merged_end) - left_offset;
+            if right_end_idx > idx {
+                self.spans.drain(idx..right_end_idx);
+            }
+        } else if right_end_idx > idx {
+            self.spans[idx] = FreeSpan {
+                offset_bytes,
+                length_bytes: merged_end - offset_bytes,
+            };
+            if right_end_idx > idx + 1 {
+                self.spans.drain((idx + 1)..right_end_idx);
+            }
+        } else {
+            self.spans.insert(
+                idx,
+                FreeSpan {
+                    offset_bytes,
+                    length_bytes,
+                },
+            );
+        }
     }
 
     #[cfg(feature = "nof-spdk")]

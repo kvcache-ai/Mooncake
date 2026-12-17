@@ -13,7 +13,7 @@ use mooncake_store_core::{
 use super::stored::StoredRoute;
 use crate::metrics::record_cas_outcome;
 use crate::metrics::{record_delete_marker_event, record_delete_marker_state};
-use crate::table::{DeleteMarkerSnapshot, DeleteMarkerStore, RouteGaugeSnapshot};
+use crate::table::{DeleteMarkerStore, RouteGaugeSnapshot};
 use crate::{RouteAuthorityPresence, RouteAuthorityRecord};
 use crate::{RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE};
 
@@ -25,7 +25,7 @@ fn route_has_materialized_cold_backing(route: &StoredRoute) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct LocalRouteTable {
+pub struct LocalRouteTable {
     routes: HashMap<Arc<str>, StoredRoute>,
     // One bounded template slot; differing descriptors retain their exact values.
     last_compatibility: Option<Arc<CompatibilityDescriptor>>,
@@ -68,33 +68,33 @@ impl From<&ReplicaRoute> for AllocationRouteStart {
 }
 
 impl LocalRouteTable {
-    pub(crate) fn gauge_snapshot(&self) -> &RouteGaugeSnapshot {
+    pub fn gauge_snapshot(&self) -> &RouteGaugeSnapshot {
         &self.gauges
     }
 
-    pub(crate) fn with_delete_marker_budget(budget_bytes: usize) -> Self {
+    pub fn with_delete_marker_budget(budget_bytes: usize) -> Self {
         Self {
             delete_markers: DeleteMarkerStore::new(budget_bytes),
             ..Self::default()
         }
     }
 
-    pub(crate) fn get(&self, key: &ObjectKey) -> Option<ObjectRoute> {
+    pub fn get(&self, key: &ObjectKey) -> Option<ObjectRoute> {
         self.routes.get(key.0.as_str()).map(StoredRoute::to_route)
     }
 
-    pub(crate) fn get_many(&self, keys: &[ObjectKey]) -> Vec<Option<ObjectRoute>> {
+    pub fn get_many(&self, keys: &[ObjectKey]) -> Vec<Option<ObjectRoute>> {
         keys.iter().map(|key| self.get(key)).collect()
     }
 
-    pub(crate) fn get_record(&self, key: &ObjectKey) -> RouteAuthorityRecord {
+    pub fn get_record(&self, key: &ObjectKey) -> RouteAuthorityRecord {
         RouteAuthorityRecord {
             route: self.get(key),
             delete_version: self.delete_marker(key),
         }
     }
 
-    pub(crate) fn get_records(&self, keys: &[ObjectKey]) -> Vec<RouteAuthorityRecord> {
+    pub fn get_records(&self, keys: &[ObjectKey]) -> Vec<RouteAuthorityRecord> {
         keys.iter().map(|key| self.get_record(key)).collect()
     }
 
@@ -105,17 +105,35 @@ impl LocalRouteTable {
         }
     }
 
-    pub(crate) fn get_presence_many(&self, keys: &[ObjectKey]) -> Vec<RouteAuthorityPresence> {
+    pub fn get_presence_many(&self, keys: &[ObjectKey]) -> Vec<RouteAuthorityPresence> {
         keys.iter().map(|key| self.get_presence(key)).collect()
     }
 
-    pub(crate) fn contains_many(&self, keys: &[ObjectKey]) -> Vec<bool> {
+    pub fn contains_many(&self, keys: &[ObjectKey]) -> Vec<bool> {
         keys.iter()
             .map(|key| self.routes.contains_key(key.0.as_str()))
             .collect()
     }
 
-    pub(crate) fn contains_readable_many(
+    pub fn contains_and_evict_unreadable(
+        &mut self,
+        keys: &[ObjectKey],
+        readable: &BTreeSet<ClientRuntimeId>,
+    ) -> Vec<bool> {
+        let results = self.contains_readable_many(keys, readable);
+        if results.iter().any(|result| !result) {
+            let evict_keys = keys
+                .iter()
+                .zip(&results)
+                .filter(|(_, result)| !**result)
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            self.evict_unreadable_routes(&evict_keys, readable);
+        }
+        results
+    }
+
+    fn contains_readable_many(
         &self,
         keys: &[ObjectKey],
         readable: &BTreeSet<ClientRuntimeId>,
@@ -131,7 +149,7 @@ impl LocalRouteTable {
             .collect()
     }
 
-    pub(crate) fn evict_unreadable_routes(
+    fn evict_unreadable_routes(
         &mut self,
         keys: &[ObjectKey],
         readable: &BTreeSet<ClientRuntimeId>,
@@ -147,23 +165,19 @@ impl LocalRouteTable {
         }
     }
 
-    pub(crate) fn delete_marker(&self, key: &ObjectKey) -> Option<RouteVersion> {
+    pub fn delete_marker(&self, key: &ObjectKey) -> Option<RouteVersion> {
         self.delete_markers.get(key)
     }
 
-    pub(crate) fn delete_markers(&self, keys: &[ObjectKey]) -> Vec<Option<RouteVersion>> {
+    pub fn delete_markers(&self, keys: &[ObjectKey]) -> Vec<Option<RouteVersion>> {
         self.delete_markers.get_many(keys)
     }
 
-    pub(crate) fn delete_marker_snapshot(&self) -> DeleteMarkerSnapshot {
-        self.delete_markers.snapshot()
-    }
-
-    pub(crate) fn list_routes(&self) -> Vec<ObjectRoute> {
+    pub fn list_routes(&self) -> Vec<ObjectRoute> {
         self.routes.values().map(StoredRoute::to_route).collect()
     }
 
-    pub(crate) fn allocation_route_references(
+    pub fn allocation_route_references(
         &self,
         identities: &[AllocationRouteIdentity],
     ) -> Result<Vec<AllocationRouteReferenceState>> {
@@ -213,7 +227,7 @@ impl LocalRouteTable {
             .collect()
     }
 
-    pub(crate) fn allocation_route_reference_keys(
+    pub fn allocation_route_reference_keys(
         &self,
         identities: &[AllocationRouteIdentity],
     ) -> Result<Vec<AllocationRouteReference>> {
@@ -267,7 +281,7 @@ impl LocalRouteTable {
             .collect()
     }
 
-    pub(crate) fn list_by_replica_owner_page(
+    pub fn list_by_replica_owner_page(
         &self,
         owner: &ClientRuntimeId,
         cursor: Option<&str>,
@@ -277,7 +291,7 @@ impl LocalRouteTable {
             .expect("unconditional owner page must succeed")
     }
 
-    pub(crate) fn list_by_replica_owner_page_at_epoch(
+    pub fn list_by_replica_owner_page_at_epoch(
         &self,
         owner: &ClientRuntimeId,
         cursor: Option<&str>,
@@ -325,7 +339,7 @@ impl LocalRouteTable {
         })
     }
 
-    pub(crate) fn list_in_scope(&self, scope: &NamespaceScope) -> Vec<ObjectRoute> {
+    pub fn list_in_scope(&self, scope: &NamespaceScope) -> Vec<ObjectRoute> {
         self.scope_index
             .get(scope)
             .into_iter()
@@ -334,7 +348,7 @@ impl LocalRouteTable {
             .collect()
     }
 
-    pub(crate) fn list_reuse_candidates(&self, reuse: &ReuseIdentity) -> Vec<ObjectRoute> {
+    pub fn list_reuse_candidates(&self, reuse: &ReuseIdentity) -> Vec<ObjectRoute> {
         self.reuse_index
             .get(reuse)
             .into_iter()
@@ -343,7 +357,7 @@ impl LocalRouteTable {
             .collect()
     }
 
-    pub(crate) fn compare_and_swap(
+    pub fn compare_and_swap(
         &mut self,
         key: &ObjectKey,
         expected: Option<RouteVersion>,
@@ -386,7 +400,7 @@ impl LocalRouteTable {
         result
     }
 
-    pub(crate) fn compare_and_swap_many(&mut self, requests: &[RouteCasRequest]) -> Vec<CasResult> {
+    pub fn compare_and_swap_many(&mut self, requests: &[RouteCasRequest]) -> Vec<CasResult> {
         requests
             .iter()
             .map(|request| {
@@ -395,7 +409,7 @@ impl LocalRouteTable {
             .collect()
     }
 
-    pub(crate) fn replace(&mut self, key: &ObjectKey, next: Option<&ObjectRoute>) {
+    pub fn replace(&mut self, key: &ObjectKey, next: Option<&ObjectRoute>) {
         if self.replace_is_stale(key, None, next) {
             if self.delete_marker_blocks_insert(key, next) {
                 record_delete_marker_event("blocked_stale_route", 1);
@@ -405,7 +419,7 @@ impl LocalRouteTable {
         self.apply_update(key, next, None);
     }
 
-    pub(crate) fn replace_many(&mut self, requests: &[RouteCasRequest]) {
+    pub fn replace_many(&mut self, requests: &[RouteCasRequest]) {
         for request in requests {
             if self.replace_is_stale(&request.key, request.expected, request.next.as_ref()) {
                 if self.delete_marker_blocks_insert(&request.key, request.next.as_ref()) {
@@ -526,7 +540,7 @@ impl LocalRouteTable {
         self.record_delete_marker_state();
     }
 
-    fn record_delete_marker_state(&self) {
+    pub fn record_delete_marker_state(&self) {
         let snapshot = self.delete_markers.snapshot();
         record_delete_marker_state(
             snapshot.entries as u64,
@@ -648,7 +662,7 @@ mod tests {
 
     use crate::metrics::record_cas_outcome;
 
-    use crate::{set_route_metrics_sink, RouteMetricsSink};
+    use crate::metrics::{set_route_metrics_sink, RouteMetricsSink};
 
     static METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
 

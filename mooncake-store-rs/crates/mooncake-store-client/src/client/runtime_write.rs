@@ -39,6 +39,111 @@ impl BatchPutReserveStageError {
     }
 }
 
+struct BatchCandidateCursor<'a> {
+    ranked_indices: &'a [usize],
+    next_shared: usize,
+    next_ranked: usize,
+    local_fallback_pending: bool,
+    emitted_ranked_owners: Option<BTreeSet<ClientRuntimeId>>,
+}
+
+impl<'a> BatchCandidateCursor<'a> {
+    fn new(
+        ranked_indices: &'a [usize],
+        local_fallback_allowed: bool,
+        local_in_shared: bool,
+        dedup_ranked_owners: bool,
+    ) -> Self {
+        Self {
+            ranked_indices,
+            next_shared: 0,
+            next_ranked: 0,
+            local_fallback_pending: local_fallback_allowed && !local_in_shared,
+            emitted_ranked_owners: dedup_ranked_owners.then(BTreeSet::new),
+        }
+    }
+
+    fn advance_ranked(
+        &mut self,
+        ranked_owners: &[ClientRuntimeId],
+        shared_seen: &BTreeSet<ClientRuntimeId>,
+        suspect_runtimes: &BTreeSet<ClientRuntimeId>,
+        mut on_suspect: impl FnMut(&ClientRuntimeId),
+    ) {
+        while let Some(&owner_index) = self.ranked_indices.get(self.next_ranked) {
+            let owner = &ranked_owners[owner_index];
+            if !suspect_runtimes.is_empty() && suspect_runtimes.contains(owner) {
+                on_suspect(owner);
+                self.next_ranked += 1;
+                continue;
+            }
+            if (!shared_seen.is_empty() && shared_seen.contains(owner))
+                || self
+                    .emitted_ranked_owners
+                    .as_ref()
+                    .is_some_and(|seen| seen.contains(owner))
+            {
+                self.next_ranked += 1;
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn has_remaining_candidate(
+        &mut self,
+        shared_candidates: &[ReplicaPlacementCandidate],
+        ranked_owners: &[ClientRuntimeId],
+        shared_seen: &BTreeSet<ClientRuntimeId>,
+        suspect_runtimes: &BTreeSet<ClientRuntimeId>,
+        on_suspect: impl FnMut(&ClientRuntimeId),
+    ) -> bool {
+        if self.next_shared < shared_candidates.len() {
+            return true;
+        }
+        self.advance_ranked(ranked_owners, shared_seen, suspect_runtimes, on_suspect);
+        self.next_ranked < self.ranked_indices.len() || self.local_fallback_pending
+    }
+
+    fn take_next_candidate(
+        &mut self,
+        shared_candidates: &[ReplicaPlacementCandidate],
+        ranked_owners: &[ClientRuntimeId],
+        shared_seen: &BTreeSet<ClientRuntimeId>,
+        suspect_runtimes: &BTreeSet<ClientRuntimeId>,
+        local_runtime: &ClientRuntimeId,
+        on_suspect: impl FnMut(&ClientRuntimeId),
+    ) -> Option<ReplicaPlacementCandidate> {
+        if let Some(candidate) = shared_candidates.get(self.next_shared) {
+            self.next_shared += 1;
+            return Some(candidate.clone());
+        }
+        self.advance_ranked(ranked_owners, shared_seen, suspect_runtimes, on_suspect);
+        if let Some(&owner_index) = self.ranked_indices.get(self.next_ranked) {
+            self.next_ranked += 1;
+            let owner = &ranked_owners[owner_index];
+            if owner == local_runtime {
+                self.local_fallback_pending = false;
+            }
+            if let Some(seen) = self.emitted_ranked_owners.as_mut() {
+                seen.insert(owner.clone());
+            }
+            return Some(ReplicaPlacementCandidate {
+                target: ReplicaPlacementTarget::StorageRuntime(owner.clone()),
+                soft: true,
+            });
+        }
+        if self.local_fallback_pending {
+            self.local_fallback_pending = false;
+            return Some(ReplicaPlacementCandidate {
+                target: ReplicaPlacementTarget::StorageRuntime(local_runtime.clone()),
+                soft: true,
+            });
+        }
+        None
+    }
+}
+
 #[derive(Clone, Debug)]
 struct BatchPutItem<'a> {
     tenant: Option<&'a str>,
@@ -594,17 +699,21 @@ impl StoreClient {
             self.flush_due_reclaims_best_effort();
 
             let rank_tracker = OperationTracker::new("batch_put_stage_rank");
-            let rank_result = planner.rank_many(self, &object_refs);
+            let rank_result = planner.rank_many_indexed(self, &object_refs);
             rank_tracker.finish(&rank_result, 0);
-            let plans = rank_result?;
+            let indexed_plans = rank_result?;
             if write_attempt == 1 {
-                let ranked_candidate_count =
-                    plans.iter().map(|plan| plan.owners.len()).max().unwrap_or(0);
+                let ranked_candidate_count = if requests.is_empty() {
+                    0
+                } else {
+                    indexed_plans.runtimes.len()
+                };
                 max_write_attempts =
                     self.write_retry_limit(&resolved_policy, ranked_candidate_count);
             }
+            let ranked_owners = &indexed_plans.runtimes;
 
-            struct PendingBatchReservation<'a> {
+            struct PendingBatchReservation<'a, 'b> {
                 tenant: &'a str,
                 object_id: LogicalObjectId,
                 qos_tier: Option<&'a str>,
@@ -615,13 +724,12 @@ impl StoreClient {
                 checksum: Option<u64>,
                 registered_source: Option<*mut c_void>,
                 quota_reservation: Option<TenantQuotaReservationRequest>,
-                candidates: Vec<ReplicaPlacementCandidate>,
-                next_candidate: usize,
+                candidates: BatchCandidateCursor<'b>,
                 targets: Vec<ReplicaWriteTarget>,
                 reservations: Vec<mooncake_store_core::SegmentReservation>,
             }
 
-            let release_pending = |entries: &[PendingBatchReservation<'_>], context: &str| {
+            let release_pending = |entries: &[PendingBatchReservation<'_, '_>], context: &str| {
                 for entry in entries {
                     self.release_reservations_or_enqueue(&entry.reservations, context);
                     let _ = self.abort_tenant_quota_reservation(
@@ -641,6 +749,7 @@ impl StoreClient {
                 Vec<PreparedObjectWrite<'_>>,
                 BatchPutReserveStageError,
             > {
+                let can_prefer_local = self.can_prefer_local_storage_for_write_mode();
                 let mut shared_candidates = Vec::new();
                 let mut shared_seen = BTreeSet::new();
                 let add_preferred_segments = |
@@ -726,7 +835,7 @@ impl StoreClient {
                 });
             }
             if resolved_policy.prefer_local
-                && self.can_prefer_local_storage_for_write_mode()
+                && can_prefer_local
                 && shared_seen.insert(self.lease.runtime.clone())
             {
                 shared_candidates.push(ReplicaPlacementCandidate {
@@ -758,12 +867,25 @@ impl StoreClient {
                 vec![None; requests.len()]
             };
 
+            let suspect_runtimes = self.suspect_runtime_snapshot();
+            let log_skipped_suspect_ranked = |key: &str, owner: &ClientRuntimeId| {
+                debug!(
+                    key = %key,
+                    storage_runtime = %owner,
+                    "batch put is skipping suspect ranked storage owner"
+                );
+            };
+            let local_in_shared =
+                !shared_seen.is_empty() && shared_seen.contains(&self.lease.runtime);
+            // `placement_candidates_snapshot` sorts candidate leases by runtime ID,
+            // so adjacent comparison detects any duplicate runtime entries in O(N).
+            let dedup_ranked_owners = ranked_owners.windows(2).any(|pair| pair[0] == pair[1]);
             let mut pending = Vec::with_capacity(requests.len());
-            for (((request, plan), object_ref), current) in requests
+            for (object_index, ((request, object_ref), current)) in requests
                 .iter()
-                .zip(plans.iter())
                 .zip(object_refs.iter())
                 .zip(current_routes)
+                .enumerate()
             {
                 let tenant = request.tenant.unwrap_or(self.default_tenant());
                 if current.as_ref().is_some_and(|route| {
@@ -774,38 +896,24 @@ impl StoreClient {
                         format!("object already exists for key {}", request.key),
                     )));
                 }
-                let mut candidates = shared_candidates.clone();
-                let mut seen = shared_seen.clone();
-                for owner in &plan.owners {
-                    if self.runtime_is_suspect(owner) {
-                        debug!(
-                            key = %self.scoped_key(tenant, request.key).0,
-                            storage_runtime = %owner,
-                            "batch put is skipping suspect ranked storage owner"
-                        );
-                        continue;
-                    }
-                    if seen.insert(owner.clone()) {
-                        candidates.push(ReplicaPlacementCandidate {
-                            target: ReplicaPlacementTarget::StorageRuntime(owner.clone()),
-                            soft: true,
-                        });
-                    }
-                }
                 // C++ Store always has a master-chosen segment. A masterless
                 // client can race peer announcements, so keep the local
                 // segment as a last resort instead of failing the whole put.
-                if self.can_prefer_local_storage_for_write_mode()
-                    && seen.insert(self.lease.runtime.clone())
-                {
-                    candidates.push(ReplicaPlacementCandidate {
-                        target: ReplicaPlacementTarget::StorageRuntime(
-                            self.lease.runtime.clone(),
-                        ),
-                        soft: true,
-                    });
-                }
-                if candidates.is_empty() {
+                let mut candidates = BatchCandidateCursor::new(
+                    indexed_plans.row(object_index),
+                    can_prefer_local,
+                    local_in_shared,
+                    dedup_ranked_owners,
+                );
+                if !candidates.has_remaining_candidate(
+                    &shared_candidates,
+                    ranked_owners,
+                    &shared_seen,
+                    &suspect_runtimes,
+                    |owner| {
+                        log_skipped_suspect_ranked(&self.scoped_key(tenant, request.key).0, owner);
+                    },
+                ) {
                     return Err(BatchPutReserveStageError::retryable(
                         StoreError::InvalidState(format!(
                             "no placement candidates available for tenant={} key={}",
@@ -841,7 +949,6 @@ impl StoreClient {
                     registered_source: request.registered_source,
                     quota_reservation: None,
                     candidates,
-                    next_candidate: 0,
                     targets: Vec::with_capacity(resolved_policy.replica_count),
                     reservations: Vec::with_capacity(resolved_policy.replica_count),
                 });
@@ -849,14 +956,11 @@ impl StoreClient {
 
             let mut last_backpressure = None;
 
-            let mut reservation_order = pending
-                .iter()
-                .enumerate()
-                .map(|(index, entry)| (index, entry.scoped_key.0.clone()))
-                .collect::<Vec<_>>();
-            reservation_order.sort_by(|left, right| left.1.cmp(&right.1));
+            let mut reservation_order = (0..pending.len()).collect::<Vec<_>>();
+            reservation_order
+                .sort_by(|left, right| pending[*left].scoped_key.0.cmp(&pending[*right].scoped_key.0));
             let mut reserved_indices = Vec::with_capacity(reservation_order.len());
-            for (index, _key) in reservation_order {
+            for index in reservation_order {
                 let reserve_result = {
                     let entry = &pending[index];
                     self.reserve_tenant_quota_for_put(
@@ -895,11 +999,18 @@ impl StoreClient {
                     if entry.targets.len() >= resolved_policy.replica_count {
                         continue;
                     }
-                    let Some(candidate) = entry.candidates.get(entry.next_candidate).cloned() else {
+                    let scoped_key = &entry.scoped_key.0;
+                    let Some(candidate) = entry.candidates.take_next_candidate(
+                        &shared_candidates,
+                        ranked_owners,
+                        &shared_seen,
+                        &suspect_runtimes,
+                        &self.lease.runtime,
+                        |owner| log_skipped_suspect_ranked(scoped_key, owner),
+                    ) else {
                         exhausted_key = Some(entry.scoped_key.0.clone());
                         break;
                     };
-                    entry.next_candidate += 1;
                     let storage_runtime = candidate.target.storage_runtime().clone();
                     let segment_name = match &candidate.target {
                         ReplicaPlacementTarget::StorageRuntime(_) => None,
@@ -970,9 +1081,18 @@ impl StoreClient {
                 if exhausted_candidates == 0 {
                     continue;
                 }
-                if pending.iter().all(|entry| {
-                    entry.targets.len() >= resolved_policy.replica_count
-                        || entry.next_candidate >= entry.candidates.len()
+                if pending.iter_mut().all(|entry| {
+                    if entry.targets.len() >= resolved_policy.replica_count {
+                        return true;
+                    }
+                    let scoped_key = &entry.scoped_key.0;
+                    !entry.candidates.has_remaining_candidate(
+                        &shared_candidates,
+                        ranked_owners,
+                        &shared_seen,
+                        &suspect_runtimes,
+                        |owner| log_skipped_suspect_ranked(scoped_key, owner),
+                    )
                 }) {
                     release_pending(&pending, "batch_put_reserve_failed");
                     if let Some(error) = last_backpressure {
@@ -1301,181 +1421,183 @@ impl StoreClient {
             remote_order.sort_by(|left, right| {
                 remote_writes[*left].tenant.cmp(remote_writes[*right].tenant)
             });
-            let mut cursor = 0usize;
-            while cursor < remote_order.len() {
-                let tenant = remote_writes[remote_order[cursor]].tenant;
-                let same_tenant_end = remote_order[cursor..]
+            let mut group_start = 0usize;
+            while group_start < remote_order.len() {
+                let tenant = remote_writes[remote_order[group_start]].tenant;
+                let same_tenant_end = remote_order[group_start..]
                     .iter()
                     .position(|index| remote_writes[*index].tenant != tenant)
-                    .map(|offset| cursor + offset)
+                    .map(|offset| group_start + offset)
                     .unwrap_or(remote_order.len());
-                let remaining_items = same_tenant_end - cursor;
-                let item_limit = self
-                    .fairness_max_remote_batch_items_per_tenant()
-                    .unwrap_or(remaining_items)
-                    .min(
-                        self.shaping_max_remote_batch_burst_items()
-                            .unwrap_or(remaining_items),
-                    )
-                    .max(1)
-                    .min(remaining_items);
+                let fairness_item_limit = self.fairness_max_remote_batch_items_per_tenant();
+                let burst_item_limit = self.shaping_max_remote_batch_burst_items();
                 let byte_limit = self.shaping_max_remote_batch_bytes();
-                let mut selected = Vec::new();
-                let mut scratch_lengths = Vec::new();
-                let mut remote_bytes = 0u64;
-                for index in &remote_order[cursor..same_tenant_end] {
-                    if selected.len() >= item_limit {
-                        break;
-                    }
-                    let write = &remote_writes[*index];
-                    let write_remote_bytes =
-                        write.requests.iter().map(|request| request.length).sum::<u64>();
-                    if let Some(max_bytes) = byte_limit {
-                        if !selected.is_empty()
-                            && remote_bytes.saturating_add(write_remote_bytes) > max_bytes as u64
-                        {
-                            break;
-                        }
-                    }
-                    if write.registered_source.is_none() {
-                        scratch_lengths.push(write.value_len);
-                        let planned = {
-                            let state = self.state.lock();
-                            state.memory_ref()?.plan_scratch(&scratch_lengths)
-                        };
-                        match planned {
-                            Ok(scratch) => drop(scratch),
-                            Err(StoreError::Allocator(_)) if !selected.is_empty() => {
-                                scratch_lengths.pop();
-                                break;
+                let mut cursor = group_start;
+                while cursor < same_tenant_end {
+                    let remaining_items = same_tenant_end - cursor;
+                    let item_limit = fairness_item_limit
+                        .unwrap_or(remaining_items)
+                        .min(burst_item_limit.unwrap_or(remaining_items))
+                        .max(1)
+                        .min(remaining_items);
+                    let window = &remote_order[cursor..cursor + item_limit];
+                    let mut planned_bytes = 0u64;
+                    let mut yielded = 0usize;
+                    let mut scratch_items = window.iter().map_while(|&index| {
+                        let write = &remote_writes[index];
+                        let write_remote_bytes = write
+                            .requests
+                            .iter()
+                            .map(|request| request.length)
+                            .sum::<u64>();
+                        if let Some(max_bytes) = byte_limit {
+                            if yielded > 0
+                                && planned_bytes.saturating_add(write_remote_bytes)
+                                    > max_bytes as u64
+                            {
+                                return None;
                             }
-                            Err(error) => return Err(error),
                         }
-                    }
-                    selected.push(*index);
-                    remote_bytes = remote_bytes.saturating_add(write_remote_bytes);
-                }
-                let scratch = if scratch_lengths.is_empty() {
-                    None
-                } else {
-                    let state = self.state.lock();
-                    Some(state.memory_ref()?.plan_scratch(&scratch_lengths)?)
-                };
-                let mut transfer_requests = Vec::new();
-                let mut scratch_position = 0usize;
-                for index in &selected {
-                    let write = &remote_writes[*index];
-                    if let Some(source) = write.registered_source {
-                        for request in &write.requests {
-                            transfer_requests.extend(Self::target_buffer_transfer_requests(
-                                Opcode::Write,
-                                request.segment,
-                                request.offset,
-                                source,
-                                request.length,
-                                &request.info,
-                                transport.max_registration_bytes(),
-                            )?);
-                        }
+                        yielded += 1;
+                        planned_bytes = planned_bytes.saturating_add(write_remote_bytes);
+                        Some(write.registered_source.is_none().then_some(write.value_len))
+                    });
+                    let (accepted_count, scratch) = {
+                        let state = self.state.lock();
+                        state.memory_ref()?.plan_scratch_batch(&mut scratch_items)?
+                    };
+                    let selected = &window[..accepted_count];
+                    let remote_bytes: u64 = if accepted_count == yielded {
+                        planned_bytes
                     } else {
-                        let allocation = scratch
-                            .as_ref()
-                            .expect("scratch reservation should exist for staged writes")
-                            [scratch_position];
-                        let value = write.value.ok_or_else(|| {
-                            StoreError::Unsupported(format!(
-                                "tenant={tenant} non-host-readable registered source requires direct registered transfer"
-                            ))
-                        })?;
-                        copy_into_region(allocation, value);
-                        for request in &write.requests {
-                            transfer_requests.extend(Self::target_buffer_transfer_requests(
-                                Opcode::Write,
-                                request.segment,
-                                request.offset,
-                                allocation.addr,
-                                request.length,
-                                &request.info,
-                                transport.max_registration_bytes(),
-                            )?);
+                        selected
+                            .iter()
+                            .map(|&index| {
+                                remote_writes[index]
+                                    .requests
+                                    .iter()
+                                    .map(|request| request.length)
+                                    .sum::<u64>()
+                            })
+                            .sum()
+                    };
+                    let mut transfer_requests = Vec::new();
+                    let mut scratch_position = 0usize;
+                    for index in selected {
+                        let write = &remote_writes[*index];
+                        if let Some(source) = write.registered_source {
+                            for request in &write.requests {
+                                transfer_requests.extend(Self::target_buffer_transfer_requests(
+                                    Opcode::Write,
+                                    request.segment,
+                                    request.offset,
+                                    source,
+                                    request.length,
+                                    &request.info,
+                                    transport.max_registration_bytes(),
+                                )?);
+                            }
+                        } else {
+                            let allocation = scratch
+                                .as_ref()
+                                .expect("scratch reservation should exist for staged writes")
+                                [scratch_position];
+                            let value = write.value.ok_or_else(|| {
+                                StoreError::Unsupported(format!(
+                                    "tenant={tenant} non-host-readable registered source requires direct registered transfer"
+                                ))
+                            })?;
+                            copy_into_region(allocation, value);
+                            for request in &write.requests {
+                                transfer_requests.extend(Self::target_buffer_transfer_requests(
+                                    Opcode::Write,
+                                    request.segment,
+                                    request.offset,
+                                    allocation.addr,
+                                    request.length,
+                                    &request.info,
+                                    transport.max_registration_bytes(),
+                                )?);
+                            }
+                            scratch_position += 1;
                         }
-                        scratch_position += 1;
                     }
-                }
-                let mut target_parts = selected
-                    .iter()
-                    .flat_map(|index| {
-                        remote_writes[*index].requests.iter().map(|request| {
-                            format!("{}:{}", request.owner, request.segment_name.0)
+                    let mut target_parts = selected
+                        .iter()
+                        .flat_map(|index| {
+                            remote_writes[*index].requests.iter().map(|request| {
+                                format!("{}:{}", request.owner, request.segment_name.0)
+                            })
                         })
-                    })
-                    .take(8)
-                    .collect::<Vec<_>>();
-                let target_count = selected
-                    .iter()
-                    .map(|index| remote_writes[*index].requests.len())
-                    .sum::<usize>();
-                if target_count > target_parts.len() {
-                    target_parts.push(format!("+{} more", target_count - target_parts.len()));
-                }
-                let target_summary = target_parts.join(",");
-                let batch_id = transport.allocate_batch(transfer_requests.len())?;
-                let request_deadline =
-                    self.request_deadline_for_transfer(remote_bytes, transfer_requests.len());
-                let hints = self.remote_batch_hints(
-                    tenant,
-                    remote_bytes,
-                    TransferPacingMode::ThroughputOptimized,
-                );
-                let submit_result =
-                    transport.submit_with_hints(batch_id, &transfer_requests, &hints);
-                if let Err(error) = submit_result {
-                    eprintln!(
-                        "[mooncake-store] remote batch put submit failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} targets={} error={}",
-                        self.lease.runtime,
-                        batch_id,
+                        .take(8)
+                        .collect::<Vec<_>>();
+                    let target_count = selected
+                        .iter()
+                        .map(|index| remote_writes[*index].requests.len())
+                        .sum::<usize>();
+                    if target_count > target_parts.len() {
+                        target_parts.push(format!("+{} more", target_count - target_parts.len()));
+                    }
+                    let target_summary = target_parts.join(",");
+                    let batch_id = transport.allocate_batch(transfer_requests.len())?;
+                    let request_deadline =
+                        self.request_deadline_for_transfer(remote_bytes, transfer_requests.len());
+                    let hints = self.remote_batch_hints(
                         tenant,
-                        selected.len(),
-                        transfer_requests.len(),
                         remote_bytes,
-                        target_summary,
-                        error
+                        TransferPacingMode::ThroughputOptimized,
                     );
-                    let _ = transport.free_batch(batch_id);
-                    return Err(error);
-                }
-                let request_timeout_ms = request_deadline
-                    .instant()
-                    .saturating_duration_since(Instant::now())
-                    .as_millis();
-                let wait_result = wait_for_batch_completion_detailed(
-                    transport,
-                    batch_id,
-                    self.transfer_stall_timeout,
-                    request_deadline.instant(),
-                );
-                let free_result = transport.free_batch(batch_id);
-                if let Err(error) = wait_result {
-                    let store_error = StoreError::from(error.clone());
-                    eprintln!(
-                        "[mooncake-store] remote batch put wait failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} targets={} error={}",
-                        self.lease.runtime,
+                    let submit_result =
+                        transport.submit_with_hints(batch_id, &transfer_requests, &hints);
+                    if let Err(error) = submit_result {
+                        eprintln!(
+                            "[mooncake-store] remote batch put submit failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} targets={} error={}",
+                            self.lease.runtime,
+                            batch_id,
+                            tenant,
+                            selected.len(),
+                            transfer_requests.len(),
+                            remote_bytes,
+                            target_summary,
+                            error
+                        );
+                        let _ = transport.free_batch(batch_id);
+                        return Err(error);
+                    }
+                    let request_timeout_ms = request_deadline
+                        .instant()
+                        .saturating_duration_since(Instant::now())
+                        .as_millis();
+                    let wait_result = wait_for_batch_completion_detailed(
+                        transport,
                         batch_id,
-                        tenant,
-                        selected.len(),
-                        transfer_requests.len(),
-                        remote_bytes,
-                        self.transfer_stall_timeout.as_millis(),
-                        request_timeout_ms,
-                        error.marks_runtime_suspect(),
-                        target_summary,
-                        store_error
+                        self.transfer_stall_timeout,
+                        request_deadline.instant(),
                     );
-                    return Err(store_error);
+                    let free_result = transport.free_batch(batch_id);
+                    if let Err(error) = wait_result {
+                        let store_error = StoreError::from(error.clone());
+                        eprintln!(
+                            "[mooncake-store] remote batch put wait failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} targets={} error={}",
+                            self.lease.runtime,
+                            batch_id,
+                            tenant,
+                            selected.len(),
+                            transfer_requests.len(),
+                            remote_bytes,
+                            self.transfer_stall_timeout.as_millis(),
+                            request_timeout_ms,
+                            error.marks_runtime_suspect(),
+                            target_summary,
+                            store_error
+                        );
+                        return Err(store_error);
+                    }
+                    free_result?;
+                    registry::record_transport_bytes("write", "storage", remote_bytes);
+                    cursor += selected.len();
                 }
-                free_result?;
-                registry::record_transport_bytes("write", "storage", remote_bytes);
-                cursor += selected.len();
+                group_start = same_tenant_end;
             }
                     Ok(routes)
                 })();

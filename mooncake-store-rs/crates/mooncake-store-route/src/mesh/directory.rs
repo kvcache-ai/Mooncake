@@ -41,10 +41,10 @@ use crate::shim::{
     RouteAuthorityClient, RouteAuthorityPresence, RouteAuthorityRecord, RouteAuthorityService,
     RouteMembershipProvider,
 };
-#[cfg(test)]
-use crate::table::DEFAULT_DELETE_MARKER_BUDGET_BYTES;
 use crate::util::{route_read_source, sampled_per_key_debug_log};
 use crate::DEFAULT_ROUTE_OWNER_PAGE_SIZE;
+#[cfg(test)]
+use mooncake_store_authority::DEFAULT_DELETE_MARKER_BUDGET_BYTES;
 
 pub(crate) fn build_embedded_wrh_route_directory(
     route_topk: usize,

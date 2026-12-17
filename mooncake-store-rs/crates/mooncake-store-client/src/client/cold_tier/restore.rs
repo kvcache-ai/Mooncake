@@ -17,10 +17,7 @@ use super::{
     with_disjoint_restore_caller_buffers,
 };
 use std::{
-    sync::{
-        atomic::{AtomicBool, AtomicUsize},
-        Arc,
-    },
+    sync::Arc,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -691,8 +688,8 @@ fn clone_restore_promotion_client(client: &StoreClient) -> StoreClient {
         request_timeout_override: client.request_timeout_override,
         lifecycle_state: client.lifecycle_state.clone(),
         route_write_gate: client.route_write_gate.clone(),
-        startup_activation_pending: AtomicBool::new(false),
-        heartbeat_repair_pending: AtomicUsize::new(0),
+        startup_activation: mooncake_store_lifecycle::StartupActivation::new(false),
+        heartbeat_recovery: Default::default(),
         tenant_quota_reservation_counter: client.tenant_quota_reservation_counter.clone(),
         namespace_quota: client.namespace_quota.clone(),
         execution_fairness: client.execution_fairness.clone(),
