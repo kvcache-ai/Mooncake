@@ -37,7 +37,14 @@ fn emit_link_searches(dirs: &[PathBuf]) {
     }
 }
 
+/// Debian and Ubuntu keep distro libraries in a per-architecture directory.
+fn multiarch_dir() -> String {
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    format!("{arch}-linux-gnu")
+}
+
 fn has_library(search_dirs: &[PathBuf], name: &str) -> bool {
+    let multiarch = format!("/usr/lib/{}", multiarch_dir());
     let file_names = [
         format!("lib{name}.so"),
         format!("lib{name}.a"),
@@ -46,7 +53,7 @@ fn has_library(search_dirs: &[PathBuf], name: &str) -> bool {
     search_dirs
         .iter()
         .any(|dir| file_names.iter().any(|file| dir.join(file).exists()))
-        || ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/local/lib"]
+        || [multiarch.as_str(), "/usr/lib64", "/usr/local/lib"]
             .into_iter()
             .any(|dir| {
                 file_names
@@ -56,9 +63,10 @@ fn has_library(search_dirs: &[PathBuf], name: &str) -> bool {
 }
 
 fn has_static_library(search_dirs: &[PathBuf], name: &str) -> bool {
+    let multiarch = format!("/usr/lib/{}", multiarch_dir());
     let file_name = format!("lib{name}.a");
     search_dirs.iter().any(|dir| dir.join(&file_name).exists())
-        || ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/local/lib"]
+        || [multiarch.as_str(), "/usr/lib64", "/usr/local/lib"]
             .into_iter()
             .any(|dir| Path::new(dir).join(&file_name).exists())
 }
@@ -310,7 +318,7 @@ fn main() {
                 .any(|ext| dir.join(format!("libfabric.{ext}")).exists())
         })
         || [
-            "/usr/lib/x86_64-linux-gnu/libfabric.so",
+            format!("/usr/lib/{}/libfabric.so", multiarch_dir()).as_str(),
             "/usr/lib64/libfabric.so",
             "/usr/local/lib/libfabric.so",
             "/opt/amazon/efa/lib/libfabric.so",
@@ -342,10 +350,8 @@ fn main() {
         }
     }
 
-    if flag_on("MOONCAKE_WITH_CUDA")
-        || has_library(&search_dirs, "cudart")
-        || has_library(&search_dirs, "cuda")
-    {
+    // libcuda alone ships with the driver, so it does not imply a CUDA build.
+    if flag_on("MOONCAKE_WITH_CUDA") || has_library(&search_dirs, "cudart") {
         println!("cargo:rustc-link-lib=cudart");
         if has_library(&search_dirs, "cuda") {
             println!("cargo:rustc-link-lib=cuda");
