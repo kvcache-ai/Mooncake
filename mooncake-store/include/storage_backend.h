@@ -1315,6 +1315,15 @@ class BucketStorageBackend : public StorageBackendInterface {
      */
     void CleanupOrphanedBucket(int64_t bucket_id, int disk_index);
 
+    // A duplicate write can publish its index while the old bucket awaits
+    // eviction. If restored, keep that bucket eligible for rollback until
+    // the new write's notification finishes.
+    struct RollbackSource {
+        size_t key_index;
+        StorageObjectMetadata metadata;
+        BucketScanPin pin;
+    };
+
     /**
      * @brief Rollback a committed bucket from the local index when
      * NotifyOffloadSuccess fails after local commit. Removes keys from
@@ -1327,10 +1336,12 @@ class BucketStorageBackend : public StorageBackendInterface {
      * @param bucket_id The bucket ID to roll back.
      * @param keys The keys that were committed.
      * @param disk_index The disk the bucket was written to.
+     * @param sources Previous mappings pending eviction at local commit.
      */
     void RollbackCommittedBucket(int64_t bucket_id,
                                  const std::vector<std::string>& keys,
-                                 int disk_index);
+                                 int disk_index,
+                                 const std::vector<RollbackSource>& sources);
 
     // Holds eviction state between PrepareEviction and FinalizeEviction.
     // PrepareEviction removes buckets from metadata maps and returns this.
@@ -1416,9 +1427,9 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     void CommitPreparedEviction(const PendingEviction& pending);
 
-    // Drops what `pending` added to evicting_objects_.
+    // Finish only key mappings still owned by this eviction.
     // Must be called with mutex_ held (exclusive).
-    void DropEvictingLocked(const PendingEviction& pending);
+    void FinishEvictingKeysLocked(const PendingEviction& pending, bool restore);
 
     void ReleasePreparedWrite(const PendingEviction& pending);
 

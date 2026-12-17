@@ -5175,7 +5175,9 @@ BucketBackendConfig EvictReadBucketConfig() {
 // Offloads keys `ids` as one bucket.
 tl::expected<int64_t, ErrorCode> OffloadEvictReadKeys(
     BucketStorageBackend& backend, const std::vector<int>& ids,
-    StorageBackendInterface::EvictionHandler eviction_handler) {
+    StorageBackendInterface::EvictionHandler eviction_handler,
+    StorageBackendInterface::CompleteHandler complete_handler =
+        [](const auto&, auto&) { return ErrorCode::OK; }) {
     std::vector<std::string> values;
     values.reserve(ids.size());
     std::unordered_map<std::string, std::vector<Slice>> batch;
@@ -5184,11 +5186,8 @@ tl::expected<int64_t, ErrorCode> OffloadEvictReadKeys(
         batch.emplace(EvictReadKey(i),
                       std::vector<Slice>{Slice{value.data(), value.size()}});
     }
-    return backend.BatchOffload(
-        batch,
-        [](const std::vector<std::string>&,
-           std::vector<StorageObjectMetadata>&) { return ErrorCode::OK; },
-        std::move(eviction_handler));
+    return backend.BatchOffload(batch, std::move(complete_handler),
+                                std::move(eviction_handler));
 }
 
 tl::expected<int64_t, ErrorCode> OffloadEvictReadKey(
@@ -5673,6 +5672,98 @@ TEST_F(StorageBackendTest,
     EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
     EXPECT_EQ(LoadError(backend, 1), ErrorCode::INVALID_KEY);
     EXPECT_TRUE(ReadsBack(backend, 2));
+}
+
+TEST_F(StorageBackendTest, BucketRestoreRacingWithDuplicateOffload) {
+    enum class Outcome { Commit, Rollback, EvictAgain };
+    for (auto outcome :
+         {Outcome::Commit, Outcome::Rollback, Outcome::EvictAgain}) {
+        SCOPED_TRACE(static_cast<int>(outcome));
+        const bool rollback = outcome == Outcome::Rollback;
+        FileStorageConfig config;
+        config.storage_filepath =
+            data_path + "/" + std::to_string(static_cast<int>(outcome));
+        auto opts = EvictReadBucketConfig();
+        opts.max_total_size = 28 * 1024;
+        BucketStorageBackend backend(config, opts);
+        ASSERT_TRUE(backend.Init());
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr));
+        }
+        const auto single = backend.GetStoreMetadata()->total_size / 3;
+        const auto key = EvictReadKey(1);
+        std::unordered_map<std::string, StorageObjectMetadata> original;
+        ASSERT_TRUE(backend.BatchQuery({key}, original));
+        const auto& old = original.at(key);
+
+        // The writer already saw key 1 as a duplicate. Move its old bucket
+        // into eviction while the writer is notifying about bucket 0.
+        std::promise<void> pending;
+        std::future<tl::expected<std::vector<std::string>, ErrorCode>> eviction;
+        std::promise<void> defer;
+        auto start_eviction =
+            [&](const auto& keys) -> tl::expected<void, ErrorCode> {
+            EXPECT_EQ(keys, std::vector<std::string>{EvictReadKey(0)});
+            eviction = std::async(
+                std::launch::async, [&, wait = defer.get_future().share()] {
+                    return backend.EvictAboveDiskWatermark(
+                        0.3, 0.1,
+                        [&](const auto& victims)
+                            -> tl::expected<void, ErrorCode> {
+                            EXPECT_EQ(victims, (std::vector<std::string>{
+                                                   key, EvictReadKey(2)}));
+                            pending.set_value();
+                            wait.wait();
+                            return tl::make_unexpected(
+                                ErrorCode::OBJECT_HAS_LEASE);
+                        });
+                });
+            EXPECT_EQ(pending.get_future().wait_for(std::chrono::seconds(10)),
+                      std::future_status::ready);
+            return {};
+        };
+        auto restore = [&] {
+            defer.set_value();
+            auto result = eviction.get();
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::OBJECT_HAS_LEASE);
+        };
+        int64_t new_size = 0;
+        auto written = OffloadEvictReadKeys(
+            backend, {1, 3}, start_eviction, [&](const auto&, auto&) {
+                new_size = backend.GetStoreMetadata()->total_size;
+                if (!rollback) return ErrorCode::OK;
+                restore();
+                return ErrorCode::RPC_FAIL;
+            });
+        if (outcome == Outcome::EvictAgain) {
+            // The replacement itself is being evicted. The old reply must
+            // neither reclaim its key nor clear its pending-write protection.
+            ASSERT_TRUE(written);
+            ASSERT_TRUE(OffloadEvictReadKey(
+                backend, 4, [&](const auto&) -> tl::expected<void, ErrorCode> {
+                    restore();
+                    auto duplicate = OffloadEvictReadKey(backend, 1, nullptr);
+                    EXPECT_EQ(duplicate ? ErrorCode::OK : duplicate.error(),
+                              ErrorCode::OBJECT_ALREADY_EXISTS);
+                    return {};
+                }));
+            EXPECT_EQ(LoadError(backend, 1), ErrorCode::INVALID_KEY);
+            EXPECT_TRUE(ReadsBack(backend, 2));
+            continue;
+        }
+        if (!rollback) restore();
+        ASSERT_EQ(written.has_value(), !rollback);
+        std::unordered_map<std::string, StorageObjectMetadata> current;
+        ASSERT_TRUE(backend.BatchQuery({key}, current));
+        EXPECT_EQ(current.at(key).bucket_id,
+                  rollback ? old.bucket_id : *written);
+        EXPECT_TRUE(ReadsBack(backend, 1));
+        EXPECT_TRUE(ReadsBack(backend, 2));
+        EXPECT_EQ(backend.GetStoreMetadata()->total_size,
+                  2 * single +
+                      (rollback ? 0 : new_size - old.key_size - old.data_size));
+    }
 }
 
 // Two evictions can hold the same key at once. Eviction A takes the key's

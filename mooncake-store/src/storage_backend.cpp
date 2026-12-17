@@ -2037,6 +2037,7 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     // complete handler and the rollback path must only see these.
     std::vector<std::string> committed_keys;
     std::vector<StorageObjectMetadata> committed_metadatas;
+    std::vector<RollbackSource> rollback_sources;
 
     // Commit to metadata maps under exclusive lock FIRST.
     // This ensures any concurrent BatchLoad arriving after Master redirects
@@ -2083,6 +2084,14 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
 
         int64_t committed_data_size = bucket->meta_size;
         for (size_t i : committed_indices) {
+            if (complete_handler && !evicting_objects_.empty()) {
+                auto old = evicting_objects_.find(bucket_keys[i]);
+                if (old != evicting_objects_.end()) {
+                    rollback_sources.push_back(
+                        {committed_keys.size(), old->second.metadata,
+                         BucketScanPin(old->second.bucket)});
+                }
+            }
             const bool inserted =
                 object_bucket_map_.insert(bucket_keys[i], metadatas[i]);
             CHECK(inserted)
@@ -2134,7 +2143,8 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             if (writer && StreamCompletionUnknown(error_code)) {
                 return tl::make_unexpected(error_code);
             }
-            RollbackCommittedBucket(bucket_id, committed_keys, disk_index);
+            RollbackCommittedBucket(bucket_id, committed_keys, disk_index,
+                                    rollback_sources);
             InvalidatePhysicalUsage(disk_index);
             return tl::make_unexpected(error_code);
         }
@@ -3722,7 +3732,8 @@ void BucketStorageBackend::CleanupOrphanedBucket(int64_t bucket_id,
 }
 
 void BucketStorageBackend::RollbackCommittedBucket(
-    int64_t bucket_id, const std::vector<std::string>& keys, int disk_index) {
+    int64_t bucket_id, const std::vector<std::string>& keys, int disk_index,
+    const std::vector<RollbackSource>& sources) {
     std::shared_ptr<BucketMetadata> bucket_meta;
 
     // Phase 1: Remove from metadata maps under exclusive lock.
@@ -3750,6 +3761,18 @@ void BucketStorageBackend::RollbackCommittedBucket(
                 disk.total_size -= metadata.data_size + metadata.key_size;
                 return true;
             });
+        }
+
+        // A deferred eviction may have restored the old bucket while this
+        // write owned the key. Never revive an approved or pending eviction.
+        for (const auto& source : sources) {
+            const auto& old = source.metadata;
+            auto it = buckets_.find(old.bucket_id);
+            if (it != buckets_.end() &&
+                object_bucket_map_.insert(keys[source.key_index], old)) {
+                disks_[it->second->disk_index].total_size +=
+                    old.data_size + old.key_size;
+            }
         }
 
         // Remove bucket metadata
@@ -4407,36 +4430,13 @@ void BucketStorageBackend::RestorePreparedEvictionLocked(
     if (pending.evicted_size == 0 && pending.buckets.empty()) {
         return;
     }
-    // Back in object_bucket_map_ and buckets_ below. Before the loop, which
-    // moves the buckets out of `pending`.
-    DropEvictingLocked(pending);
+    FinishEvictingKeysLocked(pending, /*restore=*/true);
     auto& disk = disks_[pending.disk_index];
     CHECK_GE(disk.pending_eviction_size, pending.evicted_size);
     disk.pending_eviction_size -= pending.evicted_size;
-    for (const auto& key : pending.keys) {
-        pending_eviction_keys_.erase(key);
-    }
-    for (size_t b = 0; b < pending.buckets.size(); ++b) {
-        auto& [bucket_id, bucket_meta] = pending.buckets[b];
-        size_t next = b == 0 ? 0 : pending.bucket_ends[b - 1];
+    for (auto& [bucket_id, bucket_meta] : pending.buckets) {
         if (!bucket_meta || buckets_.find(bucket_id) != buckets_.end()) {
             continue;
-        }
-
-        for (size_t i = 0; i < bucket_meta->keys.size(); ++i) {
-            const auto& key = bucket_meta->keys[i];
-            // Prepare records matched keys in bucket order. A duplicate in
-            // another restored bucket must not claim this bucket's key.
-            if (next == pending.bucket_ends[b] || pending.keys[next] != key) {
-                continue;
-            }
-            ++next;
-            const auto& object_meta = bucket_meta->metadatas[i];
-            object_bucket_map_.insert_or_assign(
-                key, StorageObjectMetadata{bucket_id, object_meta.offset,
-                                           object_meta.key_size,
-                                           object_meta.data_size, ""});
-            disk.total_size += object_meta.data_size + object_meta.key_size;
         }
         disk.total_size += bucket_meta->meta_size;
         // Both indexes must be restored. Forgetting fifo_index would leave the
@@ -4460,16 +4460,14 @@ void BucketStorageBackend::CommitPreparedEviction(
     // The master has dropped these replicas, so no new reader comes for them.
     // Readers already in flight hold a BucketReadGuard, which FinalizeEviction
     // waits for before it deletes the files.
-    DropEvictingLocked(pending);
+    FinishEvictingKeysLocked(pending, /*restore=*/false);
     auto& disk = disks_[pending.disk_index];
     CHECK_GE(disk.pending_eviction_size, pending.evicted_size);
     disk.pending_eviction_size -= pending.evicted_size;
-    for (const auto& key : pending.keys) {
-        pending_eviction_keys_.erase(key);
-    }
 }
 
-void BucketStorageBackend::DropEvictingLocked(const PendingEviction& pending) {
+void BucketStorageBackend::FinishEvictingKeysLocked(
+    const PendingEviction& pending, bool restore) {
     for (const auto& [bucket_id, bucket_meta] : pending.buckets) {
         if (!bucket_meta) continue;
         // Only the entries this eviction added: if a key was offloaded again
@@ -4478,6 +4476,13 @@ void BucketStorageBackend::DropEvictingLocked(const PendingEviction& pending) {
             auto it = evicting_objects_.find(key);
             if (it != evicting_objects_.end() &&
                 it->second.metadata.bucket_id == bucket_id) {
+                // A newer write may already own and account for this key.
+                const auto& old = it->second.metadata;
+                if (restore && object_bucket_map_.insert(key, old)) {
+                    disks_[pending.disk_index].total_size +=
+                        old.data_size + old.key_size;
+                }
+                pending_eviction_keys_.erase(key);
                 evicting_objects_.erase(it);
             }
         }
