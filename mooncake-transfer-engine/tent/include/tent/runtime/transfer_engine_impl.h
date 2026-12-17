@@ -789,6 +789,9 @@ class TransferEngineImpl {
     std::unique_ptr<TransportSelector> transport_selector_;
     bool available_;
 
+    // Fresh selections, observed by the route reuse tests.
+    std::atomic<uint64_t> owner_route_selections_{0};
+
     std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
         transport_list_;
     std::unique_ptr<SegmentTracker> local_segment_tracker_;

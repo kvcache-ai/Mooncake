@@ -3061,6 +3061,56 @@ struct TransferEngineImpl::SubmitRoutes {
     std::vector<RequestBoundaryInfo> boundaries;
     DirectRouteCache cache;
     bool disabled{false};
+
+    // Without merge boundaries, derive a key only after a successful
+    // direct host selection. Hold both snapshots while using their buffers.
+    SegmentDescRef local_desc, target_desc;
+    const BufferDesc* source_buffer{nullptr};
+    const BufferDesc* target_buffer{nullptr};
+    SegmentID target_id{};
+    RequestBoundaryInfo host_key;
+    uint64_t local_version{0};
+    uint64_t remote_version{0};
+
+    const RequestBoundaryInfo* hostBoundary(const Request& request) const {
+        if (!source_buffer || target_id != request.target_id ||
+            local_desc->findBuffer(requestSourceAddr(request),
+                                   request.length) != source_buffer ||
+            target_desc->findBuffer(request.target_offset, request.length) !=
+                target_buffer ||
+            Platform::getLoader().getMemoryType(request.source) != MTYPE_CPU)
+            return nullptr;
+        return &host_key;
+    }
+
+    const RequestBoundaryInfo* rememberHostBuffers(SegmentManager& segments,
+                                                   const Request& request) {
+        auto local = segments.getLocal();
+        SegmentDescRef target;
+        if (request.target_id == LOCAL_SEGMENT_ID) {
+            target = local;
+        } else if (!segments.getRemoteCached(target, request.target_id).ok()) {
+            return nullptr;
+        }
+        if (!local || !target || target->type != SegmentType::Memory)
+            return nullptr;
+        auto* src =
+            local->findBuffer(requestSourceAddr(request), request.length);
+        auto* dst = target->findBuffer(request.target_offset, request.length);
+        if (!src || !dst || !src->regions.empty() || !dst->regions.empty() ||
+            getTypeEnum(LocationParser(src->location).type()) != MTYPE_CPU ||
+            getTypeEnum(LocationParser(dst->location).type()) != MTYPE_CPU ||
+            Platform::getLoader().getMemoryType(request.source) != MTYPE_CPU)
+            return nullptr;
+        local_desc = std::move(local);
+        target_desc = std::move(target);
+        source_buffer = src;
+        target_buffer = dst;
+        target_id = request.target_id;
+        host_key.source_key = toBufferKey(src);
+        host_key.target_key = toBufferKey(dst);
+        return &host_key;
+    }
 };
 
 bool TransferEngineImpl::mergeForSubmit(
@@ -3125,18 +3175,36 @@ Status TransferEngineImpl::addPreparedOwner(
     owner.request = request;
     owner.unreachable = unreachable.count(request.target_id) != 0;
     owner.staged_route = staged_route;
+    const RequestBoundaryInfo* boundary = nullptr;
+    const bool host_only = !merge_requests_ && !mnnvl_config_.require_fabric;
     // A staged hop routes with its staged request, not through the cache.
-    const auto* boundary = !staged_route && !routes.disabled &&
-                                   public_idx < routes.boundaries.size()
-                               ? &routes.boundaries[public_idx]
-                               : nullptr;
+    if (!staged_route && !owner.unreachable && !routes.disabled) {
+        if (public_idx < routes.boundaries.size()) {
+            boundary = &routes.boundaries[public_idx];
+        } else if (host_only) {
+            // Read both versions before selection. Never carry a cached route
+            // into a new snapshot, even when it reuses the same addresses.
+            auto& segments = metadata_->segmentManager();
+            const auto local = segments.localDescVersion();
+            const auto remote = segments.remoteCacheVersion();
+            if (routes.local_version != local ||
+                routes.remote_version != remote) {
+                if (routes.source_buffer) routes.cache.clear();
+                routes.source_buffer = nullptr;
+                routes.local_version = local;
+                routes.remote_version = remote;
+            }
+            boundary = routes.hostBoundary(request);
+        }
+    }
     bool route_cache_hit = false;
     MemoryType cached_local_mtype = MTYPE_UNKNOWN;
-    if (!owner.unreachable && boundary != nullptr) {
+    if (boundary) {
         route_cache_hit = routes.cache.tryGet(request, *boundary,
                                               cached_local_mtype, owner.route);
     }
     if (!owner.unreachable && !route_cache_hit) {
+        owner_route_selections_.fetch_add(1, std::memory_order_relaxed);
         bool invalidated = false;
         owner.route =
             resolveRoute(request, staged_route.get(), 0, &invalidated);
@@ -3166,10 +3234,18 @@ Status TransferEngineImpl::addPreparedOwner(
         findStagingPolicy(request, owner.staging_params);
     }
     owner.staging = !owner.staging_params.empty() && staging_proxy_;
-    if (!owner.unreachable && !route_cache_hit && !routes.disabled &&
-        boundary != nullptr) {
-        routes.cache.store(request, *boundary, cached_local_mtype, owner.route,
-                           owner.staging, owner.staging_params);
+    if (!owner.unreachable && !staged_route && !route_cache_hit &&
+        !routes.disabled) {
+        if (!boundary && host_only && owner.route.transport != UNSPEC &&
+            owner.staging_params.empty()) {
+            boundary = routes.rememberHostBuffers(metadata_->segmentManager(),
+                                                  request);
+            cached_local_mtype = MTYPE_CPU;
+        }
+        if (boundary)
+            routes.cache.store(request, *boundary, cached_local_mtype,
+                               owner.route, owner.staging,
+                               owner.staging_params);
     }
     if (prepared.require_post_submit_cancellation && owner.staging) {
         return Status::NotImplemented(

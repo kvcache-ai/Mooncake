@@ -73,6 +73,17 @@ class SegmentManager {
     // Invalidates all threads' caches.
     Status invalidateAllCacheForRemote(const std::string &segment_name);
 
+    // How many times the local descriptor has been published, and how many
+    // times the remote descriptor caches have been invalidated. A snapshot
+    // read while a count stood still is what getLocal() or getRemoteCached()
+    // would return as long as that count does not move.
+    uint64_t localDescVersion() const {
+        return local_desc_version_.load(std::memory_order_acquire);
+    }
+    uint64_t remoteCacheVersion() const {
+        return version_.load(std::memory_order_relaxed);
+    }
+
     // Execute an operation with automatic cache invalidation and retry.
     //
     // This helper wraps segment cache lookups with automatic retry logic:
