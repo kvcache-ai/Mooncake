@@ -77,8 +77,12 @@ DEFINE_uint64(target_window_size, 0,
               "Bytes of target each thread spreads its operations over, e.g. "
               "file size / thread count. Requires --target_access=random "
               "and a multiple of 4096. Threads' windows do not overlap. 0 "
-              "uses max_block_size x max_batch_size, which is also the "
-              "minimum.");
+              "uses the largest operation span, which is also the minimum.");
+DEFINE_string(addr_layout, "",
+              "Per-batch address layout: \"\"|contiguous (default), "
+              "uniform:<N>, skewed:<N>, random:<N>[:<seed>], or "
+              "comma-separated run lengths summing to batch_size. Adjacent "
+              "runs are separated by one empty block.");
 DEFINE_string(
     qos_classes, "",
     "QoS classes as name:threads:slo_us:weight[:isolated_gbps],...; "
@@ -189,6 +193,7 @@ size_t XferBenchConfig::target_offset = 0;
 size_t XferBenchConfig::target_range_size = 0;
 std::string XferBenchConfig::target_access;
 size_t XferBenchConfig::target_window_size = 0;
+std::string XferBenchConfig::addr_layout;
 std::string XferBenchConfig::qos_classes;
 std::string XferBenchConfig::qos_classes_json;
 std::string XferBenchConfig::workload_classes_json;
@@ -285,6 +290,7 @@ void XferBenchConfig::loadFromFlags() {
     target_range_size = FLAGS_target_range_size;
     target_access = FLAGS_target_access;
     target_window_size = FLAGS_target_window_size;
+    addr_layout = FLAGS_addr_layout;
     qos_classes = FLAGS_qos_classes;
     qos_classes_json = FLAGS_qos_classes_json;
     workload_classes_json = FLAGS_workload_classes_json;
