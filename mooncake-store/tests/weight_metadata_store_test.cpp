@@ -2544,5 +2544,74 @@ TEST(WeightPolicyStateTest, ManualPolicyUpdateDoesNotStartMigration) {
     EXPECT_EQ(WeightResidencyState::HOT, updated->residency);
 }
 
+TEST(WeightPolicyStateTest,
+     AutoPolicyUpdateCreatesFencedMigrationAndIsIdempotent) {
+    WeightMetadataStore metadata_store;
+    auto ready = PublishPolicyCommit(
+        metadata_store, WeightStoragePolicy{
+                            .preferred_residency = WeightResidencyState::HOT,
+                            .mixed_hot_ratio = 0.5,
+                            .migration_mode = WeightMigrationMode::MANUAL,
+                        });
+    const UpdateWeightPolicyRequest request{
+        .identity = ready.identity,
+        .expected_metadata_generation = ready.metadata_generation,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::COLD,
+                .mixed_hot_ratio = 0.5,
+                .migration_mode = WeightMigrationMode::AUTO,
+            },
+    };
+    auto update = metadata_store.PrepareUpdatePolicy(request, 300);
+    ASSERT_TRUE(update.has_value());
+    ASSERT_TRUE(update->operation.has_value());
+    EXPECT_EQ(WeightResidencyState::COLD, update->operation->target_residency);
+    auto updated = metadata_store.Publish(*update);
+    ASSERT_TRUE(updated.has_value());
+    EXPECT_EQ(WeightResidencyState::COLD, updated->policy.preferred_residency);
+    ASSERT_TRUE(updated->operation_id.has_value());
+
+    auto retry = metadata_store.PrepareUpdatePolicy(request, 301);
+    ASSERT_TRUE(retry.has_value());
+    EXPECT_TRUE(retry->no_op);
+
+    auto stale = request;
+    stale.expected_metadata_generation = 99;
+    auto stale_result = metadata_store.PrepareUpdatePolicy(stale, 302);
+    ASSERT_FALSE(stale_result.has_value());
+    EXPECT_EQ(WeightManagementError::STALE_GENERATION, stale_result.error());
+
+    auto update_while_migrating = request;
+    update_while_migrating.policy.preferred_residency =
+        WeightResidencyState::HOT;
+    update_while_migrating.expected_metadata_generation =
+        updated->metadata_generation;
+    auto blocked_update =
+        metadata_store.PrepareUpdatePolicy(update_while_migrating, 401);
+    ASSERT_FALSE(blocked_update.has_value());
+    EXPECT_EQ(WeightManagementError::BUSY, blocked_update.error());
+
+    auto second_migration = metadata_store.PrepareStartOperation(
+        StartWeightResidencyOperationRequest{
+            .identity = updated->identity,
+            .expected_metadata_generation = updated->metadata_generation,
+            .target_residency = WeightResidencyState::MIXED,
+            .mixed_hot_ratio = 0.25,
+        },
+        401);
+    ASSERT_FALSE(second_migration.has_value());
+    EXPECT_EQ(WeightManagementError::BUSY, second_migration.error());
+
+    auto deletion = metadata_store.PrepareDelete(
+        DeleteWeightRevisionRequest{
+            .identity = updated->identity,
+            .expected_metadata_generation = updated->metadata_generation,
+        },
+        401);
+    ASSERT_FALSE(deletion.has_value());
+    EXPECT_EQ(WeightManagementError::BUSY, deletion.error());
+}
+
 }  // namespace
 }  // namespace mooncake
