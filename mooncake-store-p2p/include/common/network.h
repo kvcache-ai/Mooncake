@@ -1,31 +1,19 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include <ylt/util/tl/expected.hpp>
 
 namespace mooncake {
 
-// Network utility functions
-
-/**
- * @brief Check if a TCP port is available for binding
- * @param port The port number to check
- * @return true if port is available, false otherwise
- */
 bool isPortAvailable(int port);
 
-// Simple RAII class for automatically binding to an available port
-// The socket is bound during construction and released during destruction
 class AutoPortBinder {
    public:
-    // Constructs binder and attempts to bind to an available port in range
-    // [min_port, max_port] After successful construction, the port is bound and
-    // reserved until destruction
     AutoPortBinder(int min_port = 12300, int max_port = 14300);
     ~AutoPortBinder();
 
-    // Non-copyable, non-movable
     AutoPortBinder(const AutoPortBinder&) = delete;
     AutoPortBinder& operator=(const AutoPortBinder&) = delete;
     AutoPortBinder(AutoPortBinder&&) = delete;
@@ -33,6 +21,7 @@ class AutoPortBinder {
 
     int getPort() const { return port_; }
 
+    // Release the current port and retry in the original range.
     int rebind();
 
    private:
@@ -44,13 +33,15 @@ class AutoPortBinder {
     int max_port_;
 };
 
-// HTTP utility: simple GET, returns body on 200, otherwise error code
 tl::expected<std::string, int> httpGet(const std::string& url);
 
 tl::expected<std::string, std::string> GetInterfaceIPv4Address(
     const std::string& interface_name);
 
-// Network utility: obtain an available TCP port on loopback by binding to 0
 int getFreeTcpPort();
+
+// Returns up to count distinct loopback ports. All sockets are released
+// before returning, so callers must check the size and handle bind failures.
+std::vector<int> getFreeTcpPorts(int count);
 
 }  // namespace mooncake
