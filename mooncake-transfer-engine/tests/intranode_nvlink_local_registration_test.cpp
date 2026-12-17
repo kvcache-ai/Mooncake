@@ -125,8 +125,9 @@ int main(int argc, char** argv) {
                     int previous_ranges = range_calls;
                     assert(transport.unregisterLocalMemory(
                                first, update_metadata) == 0);
-                    assert(range_calls ==
-                           previous_ranges + !retire_local_first);
+                    // Neither local-only nor alias-tracked remote unregister
+                    // calls cuMemGetAddressRange.
+                    assert(range_calls == previous_ranges);
                     assert(metadata->getSegmentDescByID(LOCAL_SEGMENT_ID)
                                ->buffers.size() ==
                            (retire_local_first ? 1U : 0U));
