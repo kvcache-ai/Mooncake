@@ -852,8 +852,10 @@ fn http_store_error(error: StoreError) -> String {
         StoreError::Unsupported(message) => http_error_response("501 Not Implemented", &message),
         StoreError::InvalidState(message) => http_error_response("400 Bad Request", &message),
         StoreError::Backpressure(message) => http_error_response("429 Too Many Requests", &message),
+        error @ StoreError::RouteCasUnknown(_) => {
+            http_error_response("500 Internal Server Error", &error.to_string())
+        }
         StoreError::Metadata(message)
-        | StoreError::RouteCasUnknown(message)
         | StoreError::Transport(message)
         | StoreError::Allocator(message) => {
             http_error_response("500 Internal Server Error", &message)

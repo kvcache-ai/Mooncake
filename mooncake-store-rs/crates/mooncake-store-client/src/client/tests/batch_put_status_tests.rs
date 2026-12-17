@@ -484,7 +484,7 @@ fn route_cas_unknown_retains_put_allocation_and_quota() {
                 "unknown",
             )),
             version_retry,
-            reply_error: StoreError::RouteCasUnknown,
+            reply_error: |message| StoreError::Transport(message).into_route_cas_unknown(),
             calls: AtomicUsize::new(0),
         });
         client.route_directory = directory.clone();

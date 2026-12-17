@@ -93,20 +93,20 @@ impl RouteControlTransport for ControlPlaneClient {
     }
 }
 
-fn decode_route_batch_get_reply(reply: pb::BatchGetRoutesReply) -> Result<RouteControlResponse> {
-    Ok(RouteControlResponse::BatchGet(
-        reply
-            .replies
-            .into_iter()
-            .map(|entry| {
-                decode_error(entry.error)?;
-                Ok(RouteAuthorityRecord {
-                    route: entry.route.map(try_object_route).transpose()?,
-                    delete_version: entry.delete_version.map(RouteVersion),
-                })
+fn decode_route_batch_get_reply(
+    reply: pb::BatchGetRoutesReply,
+) -> Vec<Result<RouteAuthorityRecord>> {
+    reply
+        .replies
+        .into_iter()
+        .map(|entry| {
+            decode_error(entry.error)?;
+            Ok(RouteAuthorityRecord {
+                route: entry.route.map(try_object_route).transpose()?,
+                delete_version: entry.delete_version.map(RouteVersion),
             })
-            .collect(),
-    ))
+        })
+        .collect()
 }
 
 fn decode_route_batch_contains_reply(
@@ -157,10 +157,10 @@ fn decode_route_batch_cas_reply(
             .map(|entry| {
                 decode_error(entry.error)?;
                 let result = entry.result.ok_or_else(|| {
-                    StoreError::RouteCasUnknown(format!("{context} reply is missing result"))
+                    StoreError::InvalidState(format!("{context} reply is missing result"))
+                        .into_route_cas_unknown()
                 })?;
-                try_cas_result(result)
-                    .map_err(|error| StoreError::RouteCasUnknown(error.to_string()))
+                try_cas_result(result).map_err(StoreError::into_route_cas_unknown)
             })
             .collect(),
     ))
@@ -463,7 +463,9 @@ impl ControlPlaneClient {
                         "control stream batch_get_routes reply type mismatch".to_string(),
                     ));
                 };
-                return decode_route_batch_get_reply(reply);
+                return Ok(RouteControlResponse::BatchGet(
+                    decode_route_batch_get_reply(reply),
+                ));
             }
             Err(error) => {
                 warn!(
@@ -480,7 +482,9 @@ impl ControlPlaneClient {
                 client.batch_get_routes(Request::new(request)).await
             })
             .await?;
-        decode_route_batch_get_reply(reply)
+        Ok(RouteControlResponse::BatchGet(
+            decode_route_batch_get_reply(reply),
+        ))
     }
 
     fn send_route_batch_cas(
@@ -502,95 +506,105 @@ impl ControlPlaneClient {
                 })
                 .collect(),
         };
-        let reply = match self.stream_request(lease, |request_id| pb::ControlStreamRequest {
-            request_id,
-            body: Some(pb::control_stream_request::Body::RouteCas(request.clone())),
-        }) {
-            Ok(reply) => {
-                decode_error(reply.error)?;
-                let Some(pb::control_stream_reply::Body::RouteCas(reply)) = reply.body else {
-                    return Err(StoreError::RouteCasUnknown(
-                        "invalid stream CAS reply".into(),
-                    ));
-                };
-                reply
-            }
-            Err(error @ StoreError::RouteCasUnknown(_)) => {
-                return self.confirm_route_publications(
-                    lease,
-                    request.namespace,
-                    authority,
-                    requests,
-                    error,
-                );
-            }
-            Err(_) => {
-                let channel = self.channel_for(lease)?;
-                let namespace = request.namespace.clone();
-                let result = self.rpc(
-                    move |mut client| async move {
-                        client
-                            .batch_compare_and_swap_routes(Request::new(request))
-                            .await
-                    },
-                    channel,
-                );
-                self.invalidate_on_transport_error(lease, &result);
-                match result {
-                    Ok(reply) => reply,
-                    Err(error) => {
-                        return self.confirm_route_publications(
-                            lease,
-                            namespace,
-                            authority,
-                            requests,
-                            StoreError::RouteCasUnknown(error.to_string()),
-                        );
-                    }
+        let (reply, namespace) =
+            match self.stream_request(lease, |request_id| pb::ControlStreamRequest {
+                request_id,
+                body: Some(pb::control_stream_request::Body::RouteCas(request.clone())),
+            }) {
+                Ok(reply) => {
+                    decode_error(reply.error)?;
+                    let reply = match reply.body {
+                        Some(pb::control_stream_reply::Body::RouteCas(reply)) => Some(reply),
+                        _ => None,
+                    };
+                    (reply, request.namespace)
                 }
-            }
-        };
-        if reply.replies.len() != requests.len() {
-            return Err(StoreError::RouteCasUnknown("incomplete CAS reply".into()));
+                Err(StoreError::RouteCasUnknown(_)) => (None, request.namespace),
+                Err(_) => {
+                    let channel = self.channel_for(lease)?;
+                    let namespace = request.namespace.clone();
+                    let result = self.rpc(
+                        move |mut client| async move {
+                            client
+                                .batch_compare_and_swap_routes(Request::new(request))
+                                .await
+                        },
+                        channel,
+                    );
+                    self.invalidate_on_transport_error(lease, &result);
+                    (result.ok(), namespace)
+                }
+            };
+        if let Some(reply) = reply.filter(|reply| reply.replies.len() == requests.len()) {
+            return decode_route_batch_cas_reply(reply, "route batch cas");
         }
-        decode_route_batch_cas_reply(reply, "route batch cas")
+        self.confirm_route_publications(lease, namespace, authority, requests)
     }
 
-    // A second CAS could apply an entry that originally conflicted. Only read
-    // from the same authority after losing a dispatched batch's reply.
+    // Replaying a batch can turn a previous conflict into a successful write.
+    // Bound the connection and one unary read together, without stream retries.
     fn confirm_route_publications(
         &self,
         lease: &ClientLease,
         namespace: String,
         authority: ClientStableId,
         requests: Vec<RouteCasRequest>,
-        unknown: StoreError,
     ) -> Result<RouteControlResponse> {
-        let keys = requests.iter().map(|request| request.key.clone()).collect();
-        let Ok(RouteControlResponse::BatchGet(records)) =
-            self.send_route_batch_get(lease, namespace, authority, keys)
-        else {
-            return Err(unknown);
+        let query = pb::BatchGetRoutesRequest {
+            namespace,
+            authority: authority.0,
+            keys: requests
+                .iter()
+                .map(|request| request.key.0.clone())
+                .collect(),
         };
+        let reply = self.block_on_control(async {
+            let read = async {
+                let channel = self.channel_for_async(lease).await?;
+                self.rpc_async(
+                    |mut client| async move { client.batch_get_routes(Request::new(query)).await },
+                    channel,
+                )
+                .await
+            };
+            tokio::time::timeout(self.request_timeout, read)
+                .await
+                .map_err(|_| {
+                    control_timeout_error("route CAS confirmation", self.request_timeout)
+                })?
+        });
+        self.invalidate_on_transport_error(lease, &reply);
+        let records =
+            decode_route_batch_get_reply(reply.map_err(StoreError::into_route_cas_unknown)?);
         if records.len() != requests.len() {
-            return Err(unknown);
+            return Err(
+                StoreError::InvalidState("incomplete CAS confirmation".into())
+                    .into_route_cas_unknown(),
+            );
         }
         let results = requests
             .into_iter()
             .zip(records)
             .map(|(request, record)| {
-                let record = record.map_err(|_| unknown.clone())?;
-                let Some(next) = request.next else {
-                    return Err(unknown.clone());
+                let record = record.map_err(StoreError::into_route_cas_unknown)?;
+                let unknown = || {
+                    StoreError::InvalidState(format!(
+                        "cannot confirm publication of {}",
+                        request.key.0
+                    ))
+                    .into_route_cas_unknown()
                 };
+                let next = request.next.ok_or_else(unknown)?;
                 if next.state == mooncake_store_core::RouteState::Tombstone
                     || request
                         .expected
                         .is_some_and(|version| version >= next.version)
-                    || record.delete_version.is_some()
+                    || record
+                        .delete_version
+                        .is_some_and(|version| version >= next.version)
                     || record.route.as_ref() != Some(&next)
                 {
-                    return Err(unknown.clone());
+                    return Err(unknown());
                 }
                 Ok(CasResult {
                     applied: true,
@@ -1625,7 +1639,7 @@ impl ControlPlaneClient {
             session.closed.store(true, Ordering::Relaxed);
             self.invalidate_stream_session(&address);
             if route_cas {
-                return Err(StoreError::RouteCasUnknown(error.to_string()));
+                return Err(error.into_route_cas_unknown());
             }
             debug!(
                 target: LOG_TARGET,
