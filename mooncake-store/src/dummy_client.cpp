@@ -505,6 +505,8 @@ int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
 int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
                              const std::string& server_address,
                              const std::string& ipc_socket_path) {
+    torn_down_.store(false, std::memory_order_release);
+    clear_pending_buffer_releases();
     const char* use_fabric_mem_env = getEnvWithFallback(
         "MC_ASCEND_ENABLE_USE_FABRIC_MEM", "ASCEND_ENABLE_USE_FABRIC_MEM");
     if (use_fabric_mem_env) {
@@ -619,6 +621,8 @@ int DummyClient::tearDownAll() {
     // segments or releases their mappings and FDs.
     ping_scheduler_.Stop();
     ping_timer_.reset();
+    torn_down_.store(true, std::memory_order_release);
+    clear_pending_buffer_releases();
 
     void* local_buffer_base = local_buffer_base_;
     unregister_shm();
@@ -653,18 +657,155 @@ int DummyClient::tearDownAll() {
     return 0;
 }
 
+bool DummyClient::is_retryable_buffer_release_error(ErrorCode err) {
+    return err == ErrorCode::RPC_FAIL || err == ErrorCode::RPC_TIMEOUT;
+}
+
+void DummyClient::enqueue_pending_buffer_release(uint64_t dummy_addr,
+                                                 uint64_t generation) {
+    std::lock_guard<std::mutex> lock(pending_buffer_releases_mutex_);
+    if (torn_down_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!pending_buffer_release_generations_.insert(generation).second) {
+        return;
+    }
+    if (pending_buffer_releases_.size() >= kMaxPendingBufferReleases) {
+        const auto dropped = pending_buffer_releases_.front();
+        pending_buffer_releases_.pop_front();
+        pending_buffer_release_generations_.erase(dropped.generation);
+        pending_buffer_releases_.push_back(
+            PendingBufferRelease{dummy_addr, generation});
+        LOG(WARNING) << "Pending dummy buffer release queue reached limit ("
+                     << kMaxPendingBufferReleases
+                     << "); dropping oldest release dummy_addr="
+                     << dropped.dummy_addr
+                     << ", generation=" << dropped.generation;
+        return;
+    }
+    pending_buffer_releases_.push_back(
+        PendingBufferRelease{dummy_addr, generation});
+    pending_or_flushing_releases_.fetch_add(1, std::memory_order_release);
+}
+
+void DummyClient::clear_pending_buffer_releases() {
+    std::lock_guard<std::mutex> lock(pending_buffer_releases_mutex_);
+    const size_t cleared = pending_buffer_releases_.size();
+    pending_buffer_releases_.clear();
+    pending_buffer_release_generations_.clear();
+    if (cleared > 0) {
+        pending_or_flushing_releases_.fetch_sub(cleared,
+                                                std::memory_order_acq_rel);
+    }
+}
+
+void DummyClient::release_dummy_buffer(uint64_t dummy_addr,
+                                       uint64_t generation) {
+    if (torn_down_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!connected_.load(std::memory_order_acquire)) {
+        enqueue_pending_buffer_release(dummy_addr, generation);
+        return;
+    }
+
+    auto result = invoke_rpc<&RealClient::release_buffer_dummy, void>(
+        dummy_addr, client_id_, generation);
+    if (!result.has_value() &&
+        is_retryable_buffer_release_error(result.error())) {
+        enqueue_pending_buffer_release(dummy_addr, generation);
+        return;
+    }
+
+    if (pending_or_flushing_releases_.load(std::memory_order_acquire) > 0) {
+        flush_pending_buffer_releases();
+    }
+}
+
+void DummyClient::flush_pending_buffer_releases() {
+    if (pending_or_flushing_releases_.load(std::memory_order_acquire) == 0 ||
+        !connected_.load(std::memory_order_acquire) ||
+        torn_down_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> flush_lock(flush_buffer_releases_mutex_);
+    while (connected_.load(std::memory_order_acquire) &&
+           !torn_down_.load(std::memory_order_acquire)) {
+        std::deque<PendingBufferRelease> batch;
+        {
+            std::lock_guard<std::mutex> lock(pending_buffer_releases_mutex_);
+            if (pending_buffer_releases_.empty()) {
+                return;
+            }
+            batch.swap(pending_buffer_releases_);
+            pending_buffer_release_generations_.clear();
+        }
+
+        bool stopped_early = false;
+        while (!batch.empty()) {
+            if (!connected_.load(std::memory_order_acquire) ||
+                torn_down_.load(std::memory_order_acquire)) {
+                stopped_early = true;
+                break;
+            }
+            const auto entry = batch.front();
+            auto result = invoke_rpc<&RealClient::release_buffer_dummy, void>(
+                entry.dummy_addr, client_id_, entry.generation);
+            if (!result.has_value() &&
+                is_retryable_buffer_release_error(result.error())) {
+                stopped_early = true;
+                break;
+            }
+            batch.pop_front();
+            pending_or_flushing_releases_.fetch_sub(1,
+                                                    std::memory_order_acq_rel);
+        }
+
+        if (!batch.empty()) {
+            std::lock_guard<std::mutex> lock(pending_buffer_releases_mutex_);
+            if (torn_down_.load(std::memory_order_acquire)) {
+                pending_or_flushing_releases_.fetch_sub(
+                    batch.size(), std::memory_order_acq_rel);
+                return;
+            }
+            for (auto it = batch.rbegin(); it != batch.rend(); ++it) {
+                if (pending_buffer_release_generations_.insert(it->generation)
+                        .second) {
+                    pending_buffer_releases_.push_front(*it);
+                } else {
+                    pending_or_flushing_releases_.fetch_sub(
+                        1, std::memory_order_acq_rel);
+                }
+            }
+            while (pending_buffer_releases_.size() >
+                   kMaxPendingBufferReleases) {
+                const auto dropped = pending_buffer_releases_.front();
+                pending_buffer_releases_.pop_front();
+                pending_buffer_release_generations_.erase(dropped.generation);
+                pending_or_flushing_releases_.fetch_sub(
+                    1, std::memory_order_acq_rel);
+            }
+        }
+        if (stopped_early) {
+            return;
+        }
+    }
+}
+
 std::optional<BufferHandle> DummyClient::allocate_client_buffer(size_t size) {
-    auto result = invoke_rpc<&RealClient::allocate_buffer_dummy,
-                             std::tuple<uint64_t, size_t>>(size, client_id_);
+    flush_pending_buffer_releases();
+    auto result =
+        invoke_rpc<&RealClient::allocate_buffer_dummy,
+                   std::tuple<uint64_t, size_t, uint64_t>>(size, client_id_);
     if (!result.has_value()) {
         return std::nullopt;
     }
 
-    auto [dummy_addr, allocated_size] = result.value();
+    auto [dummy_addr, allocated_size, generation] = result.value();
     void* local_ptr = reinterpret_cast<void*>(dummy_addr);
-    auto release = [this, dummy_addr]() {
-        (void)invoke_rpc<&RealClient::release_buffer_dummy, void>(dummy_addr,
-                                                                  client_id_);
+    auto release = [this, dummy_addr, generation]() {
+        release_dummy_buffer(dummy_addr, generation);
     };
     return std::make_optional<BufferHandle>(local_ptr, allocated_size,
                                             std::move(release));
@@ -1458,17 +1599,18 @@ std::shared_ptr<BufferHandle> DummyClient::get_buffer(const std::string& key) {
     }
 
     // Fallback: allocator-backed buffer via shm
-    auto result = invoke_rpc<&RealClient::acquire_buffer_dummy,
-                             std::tuple<uint64_t, size_t>>(key, client_id_);
+    flush_pending_buffer_releases();
+    auto result =
+        invoke_rpc<&RealClient::acquire_buffer_dummy,
+                   std::tuple<uint64_t, size_t, uint64_t>>(key, client_id_);
     if (!result.has_value()) {
         return nullptr;
     }
 
-    auto [dummy_addr, size] = result.value();
+    auto [dummy_addr, size, generation] = result.value();
     void* local_ptr = reinterpret_cast<void*>(dummy_addr);
-    auto release = [this, dummy_addr]() {
-        (void)invoke_rpc<&RealClient::release_buffer_dummy, void>(dummy_addr,
-                                                                  client_id_);
+    auto release = [this, dummy_addr, generation]() {
+        release_dummy_buffer(dummy_addr, generation);
     };
     ObserveTransferMetric(TransferOperationKind::kRead, "get_buffer", size,
                           elapsed_us_since(start_time), false);
@@ -1521,18 +1663,18 @@ std::vector<std::shared_ptr<BufferHandle>> DummyClient::batch_get_buffer(
         miss_keys.push_back(keys[idx]);
     }
 
+    flush_pending_buffer_releases();
     auto alloc_results =
         invoke_batch_rpc<&RealClient::batch_acquire_buffer_dummy,
-                         std::tuple<uint64_t, size_t>>(miss_keys.size(),
-                                                       miss_keys, client_id_);
+                         std::tuple<uint64_t, size_t, uint64_t>>(
+            miss_keys.size(), miss_keys, client_id_);
 
     for (size_t i = 0; i < miss_indices.size(); ++i) {
         if (!alloc_results[i].has_value()) continue;
-        auto [dummy_addr, size] = alloc_results[i].value();
+        auto [dummy_addr, size, generation] = alloc_results[i].value();
         void* ptr = reinterpret_cast<void*>(dummy_addr);
-        auto release = [this, dummy_addr]() {
-            (void)invoke_rpc<&RealClient::release_buffer_dummy, void>(
-                dummy_addr, client_id_);
+        auto release = [this, dummy_addr, generation]() {
+            release_dummy_buffer(dummy_addr, generation);
         };
         results[miss_indices[i]] =
             std::make_shared<BufferHandle>(ptr, size, std::move(release));
@@ -2307,6 +2449,7 @@ TimerScheduler::Duration DummyClient::run_ping_tick() {
             ping_result.value().client_status == ClientStatus::OK) {
             ping_fail_count_ = 0;
             last_ping_healthy_.store(true);
+            flush_pending_buffer_releases();
             return success_ping_interval;
         }
 
@@ -2381,6 +2524,7 @@ TimerScheduler::Duration DummyClient::run_ping_tick() {
             ping_fail_count_ = 0;
             connected_.store(true);
             ping_reconnecting_ = false;
+            flush_pending_buffer_releases();
             return TimerScheduler::Duration::zero();
         }
     }
