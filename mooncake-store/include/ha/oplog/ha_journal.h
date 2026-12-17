@@ -87,6 +87,11 @@ class HaJournal {
         return config_.enabled && ordered_oplog_writer_ != nullptr;
     }
 
+    // Like OrderedOpLogWriter, treat a configured zero as one slot.
+    bool ExceedsBatchLimit(size_t count) const noexcept {
+        return count > 1 && count > config_.max_entries_per_batch;
+    }
+
     // Initializes the HA KV backend and batch OpLog writer.
     // - When `backend == nullptr`: builds from config_ (no-op returning OK when
     //   disabled or when cluster_id / ha_backend_connstring is empty).
