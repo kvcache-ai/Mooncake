@@ -255,6 +255,18 @@ bool parseOpMode(OpMode* mode, std::string* error) {
                     "--target_access=" + target_access +
                         " cannot be combined with write_seed/read_verify");
     }
+    if (XferBenchConfig::pacing_mode == "closed") {
+        mode->pacing_mode = PacingMode::CLOSED;
+    } else if (XferBenchConfig::pacing_mode == "open") {
+        mode->pacing_mode = PacingMode::OPEN;
+        if (XferBenchConfig::request_interval_us == 0) {
+            return fail(
+                error, "--pacing_mode=open requires --request_interval_us > 0");
+        }
+    } else {
+        return fail(error,
+                    "Invalid args: --pacing_mode only supports closed|open");
+    }
     return true;
 }
 

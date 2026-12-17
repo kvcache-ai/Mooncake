@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "pacing.h"
 #include "utils.h"
 #include "workload_config.h"
 
@@ -26,13 +27,14 @@ namespace mooncake {
 namespace tent {
 
 // How each worker issues operations, derived from --op_type,
-// --check_consistency and --target_access.
+// --check_consistency, --target_access, and --pacing_mode.
 struct OpMode {
     OpCode opcode = READ;
     bool mixed_opcode = false;
     bool write_seed = false;
     bool read_verify = false;
     bool random_access = false;
+    PacingMode pacing_mode = PacingMode::CLOSED;
 };
 
 // Flag values parsed and checked once before the run starts.

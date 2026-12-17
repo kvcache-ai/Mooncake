@@ -191,6 +191,27 @@ if(BUILD_UNIT_TESTS)
     tebench_reject_unknown_seg_type
     PROPERTIES PASS_REGULAR_EXPRESSION "--seg_type must be DRAM or VRAM"
                TIMEOUT 10)
+  add_test(
+    NAME tebench_reject_invalid_pacing_mode
+    COMMAND
+      ${CMAKE_COMMAND} -E env ${TEBENCH_HELP_ENV} $<TARGET_FILE:tebench>
+      --backend=classic --xport_type=tcp --target_seg_name=127.0.0.1:1
+      --pacing_mode=burst)
+  set_tests_properties(
+    tebench_reject_invalid_pacing_mode
+    PROPERTIES PASS_REGULAR_EXPRESSION
+               "--pacing_mode only supports closed|open" TIMEOUT 10)
+  add_test(
+    NAME tebench_reject_open_loop_zero_interval
+    COMMAND
+      ${CMAKE_COMMAND} -E env ${TEBENCH_HELP_ENV} $<TARGET_FILE:tebench>
+      --backend=classic --xport_type=tcp --target_seg_name=127.0.0.1:1
+      --pacing_mode=open --request_interval_us=0)
+  set_tests_properties(
+    tebench_reject_open_loop_zero_interval
+    PROPERTIES PASS_REGULAR_EXPRESSION
+               "--pacing_mode=open requires --request_interval_us > 0" TIMEOUT
+               10)
 
   if(WITH_METRICS AND USE_TCP)
     add_executable(
@@ -272,6 +293,12 @@ if(BUILD_UNIT_TESTS)
   target_include_directories(tebench_split_output_test
                              PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   add_test(NAME tebench_split_output_test COMMAND tebench_split_output_test)
+
+  add_executable(tebench_pacing_test tests/pacing_test.cpp)
+  target_link_libraries(tebench_pacing_test PRIVATE gtest gtest_main)
+  target_include_directories(tebench_pacing_test
+                             PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  add_test(NAME tebench_pacing_test COMMAND tebench_pacing_test)
 
   add_test(
     NAME tebench_multinode_script_test

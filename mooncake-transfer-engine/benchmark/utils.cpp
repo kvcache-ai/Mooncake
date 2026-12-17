@@ -105,11 +105,17 @@ DEFINE_string(
     "and no I/O. Enable to split Avg Tx into submit vs completion wait.");
 DEFINE_uint64(request_interval_us, 0,
               "Per-thread delay before issuing each transfer batch, in "
-              "microseconds. 0 disables pacing. Closed loop: the wait starts "
-              "after the previous transfer completes, so each thread issues "
-              "at most 1 / (interval + transfer latency) requests per "
-              "second. The wait busy-yields, so a pacing thread may keep "
-              "a core occupied.");
+              "microseconds. 0 disables pacing. In --pacing_mode=closed "
+              "(default), the wait starts after the previous transfer "
+              "completes, so each thread issues at most 1 / (interval + "
+              "transfer latency) requests per second and busy-yields. In "
+              "--pacing_mode=open, requests follow an absolute fixed-rate "
+              "schedule using sleep+spin.");
+DEFINE_string(pacing_mode, "closed",
+              "Request pacing mode when --request_interval_us > 0: "
+              "'closed' (default, delay after completion) or 'open' "
+              "(fixed-rate absolute deadlines with coordinated-omission "
+              "latency accounting).");
 DEFINE_uint64(deadline_us, 0,
               "tent only: relative per-transfer deadline in microseconds for "
               "tight worker threads (0 disables deadline tagging); cannot be "
@@ -197,6 +203,7 @@ std::string XferBenchConfig::qos_output_jsonl;
 std::string XferBenchConfig::result_output_jsonl;
 std::string XferBenchConfig::split_output_jsonl;
 uint64_t XferBenchConfig::request_interval_us = 0;
+std::string XferBenchConfig::pacing_mode = "closed";
 uint64_t XferBenchConfig::deadline_us = 0;
 int XferBenchConfig::deadline_tight_threads = 0;
 bool XferBenchConfig::deadline_bw_arbitration = false;
@@ -293,6 +300,7 @@ void XferBenchConfig::loadFromFlags() {
     result_output_jsonl = FLAGS_result_output_jsonl;
     split_output_jsonl = FLAGS_split_output_jsonl;
     request_interval_us = FLAGS_request_interval_us;
+    pacing_mode = FLAGS_pacing_mode;
     deadline_us = FLAGS_deadline_us;
     deadline_tight_threads = FLAGS_deadline_tight_threads;
     deadline_bw_arbitration = FLAGS_deadline_bw_arbitration;
