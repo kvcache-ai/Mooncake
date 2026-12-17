@@ -780,15 +780,19 @@ void WorkerPool::enqueueSlicesToOwner(int owner_thread,
     if (slices.empty()) return;
     std::lock_guard<std::mutex> lock(worker_slice_queue_lock_[owner_thread]);
     auto &queues = worker_slice_queue_[owner_thread];
-    const std::string *last_path = nullptr;
-    SliceList *dst = nullptr;
-    for (auto *slice : slices) {
-        const std::string &path = slice->peerNicPath();
-        if (dst == nullptr || *last_path != path) {
-            last_path = &path;
-            dst = &queues[path];
+    auto it = slices.begin();
+    const auto end = slices.end();
+    while (it != end) {
+        const std::string *run_path = &(*it)->peerNicPath();
+        auto run_end = it + 1;
+        while (run_end != end) {
+            const std::string *next_path = &(*run_end)->peerNicPath();
+            if (next_path != run_path && *next_path != *run_path) break;
+            ++run_end;
         }
-        dst->push_back(slice);
+        auto &dst = queues[*run_path];
+        dst.insert(dst.end(), it, run_end);
+        it = run_end;
     }
 }
 
@@ -825,7 +829,8 @@ WorkerPool::~WorkerPool() {
 }
 
 int WorkerPool::submitPostSend(
-    const std::vector<Transport::Slice *> &slice_list) {
+    const std::vector<Transport::Slice *> &slice_list,
+    LastPeerDevice *last_peer) {
 #ifdef CONFIG_CACHE_SEGMENT_DESC
     thread_local uint64_t tl_last_cache_ts = getCurrentTimeInNano();
     thread_local std::unordered_map<SegmentID,
@@ -838,8 +843,11 @@ int WorkerPool::submitPostSend(
         tl_last_cache_ts = current_ts;
     }
 
+    SegmentID pre_last_target_id = static_cast<SegmentID>(-1);
     for (auto &slice : slice_list) {
         auto target_id = slice->target_id;
+        if (target_id == pre_last_target_id) continue;
+        pre_last_target_id = target_id;
         if (!segment_desc_map.count(target_id)) {
             segment_desc_map[target_id] =
                 context_.engine().meta()->getSegmentDescByID(target_id);
@@ -854,38 +862,49 @@ int WorkerPool::submitPostSend(
 #else
     std::unordered_map<SegmentID, std::shared_ptr<RdmaTransport::SegmentDesc>>
         segment_desc_map;
-    for (auto &slice : slice_list) {
-        auto target_id = slice->target_id;
-        if (!segment_desc_map.count(target_id))
-            segment_desc_map[target_id] =
-                context_.engine().meta()->getSegmentDescByID(target_id);
-    }
 #endif  // CONFIG_CACHE_SEGMENT_DESC
 
     SliceList prepared_slice_list;
+    prepared_slice_list.reserve(slice_list.size());
     uint64_t submitted_slice_count = 0;
     thread_local std::unordered_map<int, uint64_t> failed_target_ids;
     BatchRdmaDeviceCache peer_device_cache;
     int last_buffer_id = -1;
     int last_device_id = -1;
     SegmentID last_target_id = static_cast<SegmentID>(-1);
+    std::shared_ptr<RdmaTransport::SegmentDesc> *last_peer_desc_slot = nullptr;
     for (auto &slice : slice_list) {
-        if (failed_target_ids.count(slice->target_id)) {
-            auto ts = failed_target_ids[slice->target_id];
-            if (getCurrentTimeInNano() - ts < 100000000ull) {
-                slice->markFailed();
-                continue;
-            } else {
-                failed_target_ids.erase(slice->target_id);
+        if (!failed_target_ids.empty()) {
+            auto failed_it = failed_target_ids.find(slice->target_id);
+            if (failed_it != failed_target_ids.end()) {
+                if (getCurrentTimeInNano() - failed_it->second < 100000000ull) {
+                    slice->markFailed();
+                    continue;
+                } else {
+                    failed_target_ids.erase(failed_it);
+                }
             }
         }
-        auto &peer_segment_desc = segment_desc_map[slice->target_id];
         int buffer_id, device_id;
-        if (slice->target_id != last_target_id) {
+        if (!last_peer_desc_slot || slice->target_id != last_target_id) {
+            auto it = segment_desc_map.find(slice->target_id);
+            if (it == segment_desc_map.end()) {
+                it = segment_desc_map
+                         .emplace(slice->target_id,
+                                  context_.engine().meta()->getSegmentDescByID(
+                                      slice->target_id))
+                         .first;
+            }
+            last_peer_desc_slot = &it->second;
             last_buffer_id = -1;
             last_device_id = -1;
+            if (last_peer && last_peer->target_id == slice->target_id) {
+                last_buffer_id = last_peer->buffer_id;
+                last_device_id = last_peer->device_id;
+            }
             last_target_id = slice->target_id;
         }
+        auto &peer_segment_desc = *last_peer_desc_slot;
         if (peer_device_cache.select(
                 peer_segment_desc, slice->rdma.dest_addr, slice->length,
                 buffer_id, device_id, [&] {
@@ -983,6 +1002,9 @@ int WorkerPool::submitPostSend(
         submitted_slice_count++;
     }
 
+    if (last_peer && last_peer_desc_slot)
+        *last_peer = {last_target_id, last_buffer_id, last_device_id};
+
     enqueuePreparedSlices(prepared_slice_list, submitted_slice_count);
 
     return 0;
@@ -990,21 +1012,54 @@ int WorkerPool::submitPostSend(
 
 void WorkerPool::enqueuePreparedSlices(const SliceList &slice_list,
                                        uint64_t submitted_slice_count) {
-    std::vector<SliceList> by_owner(static_cast<size_t>(worker_count_));
-    for (auto *slice : slice_list) {
-        const int owner_thread = postingThreadForPeer(slice->peerNicPath());
-        if (owner_thread < 0 || owner_thread >= worker_count_) {
-            LOG(ERROR) << "Invalid RDMA worker owner " << owner_thread
-                       << " for peer " << slice->peerNicPath();
-            slice->markFailed();
-            processed_slice_count_.fetch_add(1);
-            continue;
+    if (!slice_list.empty()) {
+        // Fast path: most batches target one peer NIC (one owner worker).
+        // Cache owner lookup by interned path pointer to avoid rehashing the
+        // peer NIC string on every slice and skip intermediate vector copies.
+        const std::string *last_path = &slice_list[0]->peerNicPath();
+        int last_owner = postingThreadForPeer(*last_path);
+        bool single_owner = (last_owner >= 0 && last_owner < worker_count_);
+        if (single_owner) {
+            for (size_t i = 1; i < slice_list.size(); ++i) {
+                const std::string *path = &slice_list[i]->peerNicPath();
+                if (path == last_path) continue;
+                int owner = postingThreadForPeer(*path);
+                if (owner != last_owner) {
+                    single_owner = false;
+                    break;
+                }
+                last_path = path;
+            }
         }
-        by_owner[static_cast<size_t>(owner_thread)].push_back(slice);
-    }
-    for (int owner_thread = 0; owner_thread < worker_count_; ++owner_thread) {
-        enqueueSlicesToOwner(owner_thread,
-                             by_owner[static_cast<size_t>(owner_thread)]);
+        if (single_owner) {
+            enqueueSlicesToOwner(last_owner, slice_list);
+        } else {
+            std::vector<SliceList> by_owner(static_cast<size_t>(worker_count_));
+            const std::string *cached_path = nullptr;
+            int cached_owner = -1;
+            for (auto *slice : slice_list) {
+                const std::string *path = &slice->peerNicPath();
+                int owner_thread = cached_owner;
+                if (path != cached_path) {
+                    owner_thread = postingThreadForPeer(*path);
+                    cached_path = path;
+                    cached_owner = owner_thread;
+                }
+                if (owner_thread < 0 || owner_thread >= worker_count_) {
+                    LOG(ERROR) << "Invalid RDMA worker owner " << owner_thread
+                               << " for peer " << *path;
+                    slice->markFailed();
+                    processed_slice_count_.fetch_add(1);
+                    continue;
+                }
+                by_owner[static_cast<size_t>(owner_thread)].push_back(slice);
+            }
+            for (int owner_thread = 0; owner_thread < worker_count_;
+                 ++owner_thread) {
+                enqueueSlicesToOwner(
+                    owner_thread, by_owner[static_cast<size_t>(owner_thread)]);
+            }
+        }
     }
 
     submitted_slice_count_.fetch_add(submitted_slice_count);
@@ -1231,6 +1286,11 @@ void WorkerPool::performPostSend(int thread_id) {
     for (auto &entry : local_slice_queue) {
         if (entry.second.empty()) continue;
 
+        if (Transport::BatchDesc::cancelled_batches.load(
+                std::memory_order_relaxed)) {
+            failCancelledSlices(entry.second);
+            if (entry.second.empty()) continue;
+        }
 #ifdef USE_FAKE_POST_SEND
         for (auto &slice : entry.second) slice->markSuccess();
         processed_slice_count_.fetch_add(entry.second.size());
@@ -1437,6 +1497,13 @@ void WorkerPool::performPostSend(int thread_id) {
 #endif
             context_.deleteEndpointByPtr(endpoint.get());
         }
+        // This includes short posts, a rejected chain, and zero CQ credit.
+        // No terminal callbacks under the endpoint lifecycle lock.
+        if (!entry.second.empty()) {
+            if (endpoint_lifecycle_lock.owns_lock())
+                endpoint_lifecycle_lock.unlock();
+            failCancelledSlices(entry.second);
+        }
 #endif
     }
 
@@ -1481,8 +1548,7 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
         }
     }
 
-    const static size_t kPollCount = 64;
-    std::vector<ibv_wc> wc_list;
+    constexpr size_t kPollCount = 256;
     const int cq_index = cqIndexForPostingThread(thread_id);
     if (cq_index < 0) return 0;
     if (!context_.cq(cq_index)) return 0;
@@ -1496,20 +1562,118 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
 
     int wr_retired = 0;
     const bool use_fifo = globalConfig().rdma_signal_interval > 1;
+    const bool track_posted = globalConfig().track_rdma_posted_slices;
+
+    std::atomic<int> *last_qp_depth = nullptr;
+    int qp_depth_batch = 0;
+    auto flush_qp_depth = [&]() {
+        if (last_qp_depth && qp_depth_batch) {
+            last_qp_depth->fetch_sub(qp_depth_batch, std::memory_order_acq_rel);
+        }
+        last_qp_depth = nullptr;
+        qp_depth_batch = 0;
+    };
+
+#ifdef WITH_METRICS
+    RailCounters *last_rail = nullptr;
+    uint64_t rail_bytes = 0;
+    uint64_t rail_latency_ns = 0;
+    uint64_t rail_completions = 0;
+    uint64_t rail_errors = 0;
+    auto flush_rail_metrics = [&]() {
+        if (!last_rail) return;
+        if (rail_bytes)
+            last_rail->bytes.fetch_add(rail_bytes, std::memory_order_relaxed);
+        if (rail_latency_ns)
+            last_rail->latency_ns.fetch_add(rail_latency_ns,
+                                            std::memory_order_relaxed);
+        if (rail_errors)
+            last_rail->errors.fetch_add(rail_errors, std::memory_order_relaxed);
+        if (rail_completions)
+            last_rail->completions.fetch_add(rail_completions,
+                                             std::memory_order_relaxed);
+        last_rail = nullptr;
+        rail_bytes = 0;
+        rail_latency_ns = 0;
+        rail_completions = 0;
+        rail_errors = 0;
+    };
+#endif
+
+    if (!use_fifo) {
+        size_t valid_count = 0;
+        for (int i = 0; i < nr_poll; ++i) {
+            Transport::Slice *completed = (Transport::Slice *)wc[i].wr_id;
+            if (!completed) continue;
+            assert(postingThreadForPeer(completed->peerNicPath()) == thread_id);
+            if (completed->rdma.qp_depth) {
+                if (completed->rdma.qp_depth != last_qp_depth) {
+                    flush_qp_depth();
+                    last_qp_depth = completed->rdma.qp_depth;
+                }
+                ++qp_depth_batch;
+            }
+            ++wr_retired;
+#ifdef WITH_METRICS
+            // Registry entries remain valid after endpoint reclamation, so
+            // batching RailCounters updates across CQEs is lifetime-safe.
+            auto *rail = completed->rdma.endpoint
+                             ? completed->rdma.endpoint->railCounters()
+                             : nullptr;
+            if (rail) {
+                if (rail != last_rail) {
+                    flush_rail_metrics();
+                    last_rail = rail;
+                }
+                rail_bytes += completed->length;
+                const auto post_ts = completed->ts;
+                if (post_ts > 0 && static_cast<uint64_t>(post_ts) < poll_ts) {
+                    rail_latency_ns += (poll_ts - post_ts);
+                }
+                if (wc[i].status != IBV_WC_SUCCESS &&
+                    wc[i].status != IBV_WC_WR_FLUSH_ERR) {
+                    ++rail_errors;
+                }
+                ++rail_completions;
+            }
+#endif
+            if (valid_count != static_cast<size_t>(i)) wc[valid_count] = wc[i];
+            ++valid_count;
+        }
+        flush_qp_depth();
+#ifdef WITH_METRICS
+        flush_rail_metrics();
+#endif
+        if (track_posted && valid_count > 0) {
+            std::lock_guard<std::mutex> lock(posted_slices_mutex_);
+            for (size_t i = 0; i < valid_count; ++i) {
+                posted_slices_.erase(
+                    reinterpret_cast<Transport::Slice *>(wc[i].wr_id));
+            }
+        }
+        if (wr_retired)
+            context_.cqOutstandingCount(cq_index)->fetch_sub(
+                wr_retired, std::memory_order_acq_rel);
+        if (valid_count > 0)
+            processCompletions(thread_id, wc, valid_count,
+                               defer_local_redispatch);
+        return nr_poll;
+    }
+
+    std::vector<ibv_wc> wc_list;
+    wc_list.reserve(static_cast<size_t>(nr_poll));
     std::vector<Transport::Slice *> drained;
     for (int i = 0; i < nr_poll; ++i) {
         Transport::Slice *completed = (Transport::Slice *)wc[i].wr_id;
         if (!completed) continue;
         assert(postingThreadForPeer(completed->peerNicPath()) == thread_id);
 #ifdef WITH_METRICS
-        // Capture the registry entry before retiring the WRs that keep the
-        // endpoint alive. The entry remains valid after endpoint reclamation.
         auto *rail = completed->rdma.endpoint
                          ? completed->rdma.endpoint->railCounters()
                          : nullptr;
 #endif
         drained.clear();
-        if (use_fifo && completed->rdma.endpoint) {
+        if (completed->rdma.endpoint) {
             const size_t n = completed->rdma.endpoint->collectPostedCompletions(
                 completed, drained);
             // Stale CQE for a WR already retired by an earlier CQE. Do not
@@ -1518,33 +1682,34 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
             if (n == 0) continue;
         } else {
             drained.push_back(completed);
-            if (completed->rdma.qp_depth)
-                completed->rdma.qp_depth->fetch_sub(1,
-                                                    std::memory_order_acq_rel);
+            if (completed->rdma.qp_depth) {
+                if (completed->rdma.qp_depth != last_qp_depth) {
+                    flush_qp_depth();
+                    last_qp_depth = completed->rdma.qp_depth;
+                }
+                ++qp_depth_batch;
+            }
         }
         wr_retired += static_cast<int>(drained.size());
 #ifdef WITH_METRICS
         if (rail) {
-            uint64_t bytes = 0;
-            for (const auto *slice : drained) bytes += slice->length;
-            rail->bytes.fetch_add(bytes, std::memory_order_relaxed);
+            if (rail != last_rail) {
+                flush_rail_metrics();
+                last_rail = rail;
+            }
+            for (const auto *slice : drained) rail_bytes += slice->length;
             const auto post_ts = completed->ts;
             if (post_ts > 0 && static_cast<uint64_t>(post_ts) < poll_ts) {
-                // Use the completing WR's timestamp for the drained prefix,
-                // weighted by WR count so signal batching does not skew the
-                // mean when dividing by the completion count.
-                rail->latency_ns.fetch_add((poll_ts - post_ts) * drained.size(),
-                                           std::memory_order_relaxed);
+                rail_latency_ns += (poll_ts - post_ts) * drained.size();
             }
             if (wc[i].status != IBV_WC_SUCCESS &&
                 wc[i].status != IBV_WC_WR_FLUSH_ERR) {
-                rail->errors.fetch_add(1, std::memory_order_relaxed);
+                ++rail_errors;
             }
-            rail->completions.fetch_add(drained.size(),
-                                        std::memory_order_relaxed);
+            rail_completions += drained.size();
         }
 #endif
-        if (globalConfig().track_rdma_posted_slices) {
+        if (track_posted) {
             std::lock_guard<std::mutex> lock(posted_slices_mutex_);
             for (auto *slice : drained) posted_slices_.erase(slice);
         }
@@ -1558,18 +1723,105 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
             wc_list.push_back(expanded);
         }
     }
+    flush_qp_depth();
+#ifdef WITH_METRICS
+    flush_rail_metrics();
+#endif
     if (wr_retired)
         context_.cqOutstandingCount(cq_index)->fetch_sub(
             wr_retired, std::memory_order_acq_rel);
 
     if (!wc_list.empty())
-        processCompletions(thread_id, wc_list, defer_local_redispatch);
+        processCompletions(thread_id, wc_list.data(), wc_list.size(),
+                           defer_local_redispatch);
     return nr_poll;
 }
 
 void WorkerPool::processCompletions(int thread_id,
                                     const std::vector<ibv_wc> &wc_list,
                                     bool defer_local_redispatch) {
+    processCompletions(thread_id, wc_list.data(), wc_list.size(),
+                       defer_local_redispatch);
+}
+
+void WorkerPool::processCompletions(int thread_id, const ibv_wc *wc_arr,
+                                    size_t wc_count,
+                                    bool defer_local_redispatch) {
+    if (wc_count == 0) return;
+    bool all_success = true;
+    for (size_t i = 0; i < wc_count; ++i) {
+        if (wc_arr[i].status != IBV_WC_SUCCESS) {
+            all_success = false;
+            break;
+        }
+    }
+    if (all_success) {
+#ifndef USE_EVENT_DRIVEN_COMPLETION
+        Transport::BatchID pinned_batch_id = 0;
+        uint64_t batch_completed = 0;
+        auto flush_pinned_batch = [&]() {
+            if (!pinned_batch_id) return;
+            auto &bd = Transport::toBatchDesc(pinned_batch_id);
+            if (batch_completed) {
+                bd.finished_task_count.fetch_add(batch_completed,
+                                                 std::memory_order_acq_rel);
+            }
+            bd.active_completion_callbacks.fetch_sub(1,
+                                                     std::memory_order_acq_rel);
+            pinned_batch_id = 0;
+            batch_completed = 0;
+        };
+#endif
+        for (size_t i = 0; i < wc_count; ++i) {
+            const auto &wc = wc_arr[i];
+            Transport::Slice *slice = (Transport::Slice *)wc.wr_id;
+            assert(slice);
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+            if (adaptive_congestion_control_.enabled())
+                adaptive_congestion_control_.complete(slice, wc.status,
+                                                      wc.vendor_err);
+#endif
+            if (slice->rdma.auto_gid_token.observe_success) {
+                recordAutoGidDataPathSuccess(slice);
+            }
+#ifndef USE_EVENT_DRIVEN_COMPLETION
+            Transport::TransferTask *t =
+                slice->task.load(std::memory_order_acquire);
+            const Transport::BatchID bid = t ? t->batch_id : 0;
+            if (bid && !Transport::toBatchDesc(bid).event_enabled &&
+                __atomic_load_n(&t->slice_count, __ATOMIC_ACQUIRE) == 1 &&
+                __atomic_load_n(&t->completion_state, __ATOMIC_ACQUIRE) ==
+                    Transport::Slice::kCompletionSealBit) {
+                if (bid != pinned_batch_id) {
+                    flush_pinned_batch();
+                    Transport::toBatchDesc(bid)
+                        .active_completion_callbacks.fetch_add(
+                            1, std::memory_order_acq_rel);
+                    pinned_batch_id = bid;
+                }
+                slice->status = Transport::Slice::SUCCESS;
+                __atomic_store_n(&t->transferred_bytes, slice->length,
+                                 __ATOMIC_RELAXED);
+                __atomic_store_n(&t->success_slice_count, 1, __ATOMIC_RELEASE);
+                __atomic_store_n(&t->completion_published, true,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(&t->completion_state,
+                                 Transport::Slice::kCompletionSealBit | 1,
+                                 __ATOMIC_RELEASE);
+                ++batch_completed;
+                continue;
+            }
+            flush_pinned_batch();
+#endif
+            slice->markSuccess();
+        }
+#ifndef USE_EVENT_DRIVEN_COMPLETION
+        flush_pinned_batch();
+#endif
+        processed_slice_count_.fetch_add(static_cast<int>(wc_count));
+        markContextSuccess();
+        return;
+    }
     // Slices this call drove to a terminal state, successes and
     // retry-exhausted failures alike; folded into processed_slice_count_,
     // which gates worker parking. Every terminal outcome below goes through
@@ -1599,7 +1851,8 @@ void WorkerPool::processCompletions(int thread_id,
     SliceList failed_slice_list;
     SliceList local_failed_slice_list;
 
-    for (const auto &wc : wc_list) {
+    for (size_t wc_idx = 0; wc_idx < wc_count; ++wc_idx) {
+        const auto &wc = wc_arr[wc_idx];
         Transport::Slice *slice = (Transport::Slice *)wc.wr_id;
         assert(slice);
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
@@ -1762,7 +2015,8 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
     if (!handoff_to_local_worker && !metadata_ready) {
         auto &pending = pending_redispatch_[thread_id];
         for (auto *slice : slice_list) {
-            if (slice->rdma.retry_cnt >= slice->rdma.max_retry_cnt) {
+            if (Transport::isSliceCancelled(slice) ||
+                slice->rdma.retry_cnt >= slice->rdma.max_retry_cnt) {
                 slice->markFailed();
                 processed_slice_count_++;
                 continue;
@@ -1802,7 +2056,8 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
     }
 
     for (auto &slice : slice_list) {
-        if (slice->rdma.retry_cnt >= slice->rdma.max_retry_cnt) {
+        if (slice->rdma.retry_cnt >= slice->rdma.max_retry_cnt ||
+            Transport::isSliceCancelled(slice)) {
             slice->markFailed();
             processed_slice_count_++;
         } else {
@@ -1925,6 +2180,13 @@ void WorkerPool::performPendingRedispatch(int thread_id) {
     auto &pending = pending_redispatch_[thread_id];
     for (auto it = pending.begin(); it != pending.end();) {
         auto &retry = it->second;
+        // The RPC owns only metadata. A cancelled batch need not retain
+        // slices while an unrelated or stalled lookup runs.
+        failCancelledSlices(retry.slices);
+        if (retry.slices.empty()) {
+            it = pending.erase(it);
+            continue;
+        }
         if (!retry.result.valid()) {
             if (std::chrono::steady_clock::now() >= retry.deadline) {
                 for (auto *slice : retry.slices) slice->markFailed();
@@ -2559,7 +2821,26 @@ bool WorkerPool::isRailAvailable(const std::string &peer_nic_path,
 // allowed
 bool WorkerPool::shouldRetrySlice(Transport::Slice *slice) {
     slice->rdma.retry_cnt++;
+    if (Transport::isSliceCancelled(slice)) return false;
     return slice->rdma.retry_cnt < slice->rdma.max_retry_cnt;
+}
+
+size_t WorkerPool::failCancelledSlices(SliceList &slice_list) {
+    auto end = std::remove_if(slice_list.begin(), slice_list.end(),
+                              [](Transport::Slice *slice) {
+                                  if (!Transport::isSliceCancelled(slice))
+                                      return false;
+                                  slice->markFailed();
+                                  return true;
+                              });
+    const size_t dropped = slice_list.end() - end;
+    if (!dropped) return 0;
+    slice_list.erase(end, slice_list.end());
+    processed_slice_count_.fetch_add(dropped);
+    LOG_EVERY_N(WARNING, 100)
+        << "Worker: dropped " << dropped << " unposted cancelled slices on "
+        << context_.deviceName();
+    return dropped;
 }
 
 bool WorkerPool::isLocalWcFailure(const ibv_wc &wc) {

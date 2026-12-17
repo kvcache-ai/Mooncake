@@ -1188,6 +1188,7 @@ mod tests {
 
     fn identity() -> NofManagedRouteIdentity {
         NofManagedRouteIdentity {
+            storage_policy: None,
             key: ObjectKey::new("object"),
             namespace: None,
             logical_key: None,

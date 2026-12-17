@@ -22,6 +22,7 @@
 #include <json/json.h>  // CentOS
 #endif
 #include <netdb.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -60,7 +61,7 @@ class TransferMetadata {
    public:
     struct DeviceDesc {
         std::string name;
-        uint32_t lid;
+        uint32_t lid{0};
         std::string gid;
         std::string eid;  // for ub
 
@@ -69,8 +70,8 @@ class TransferMetadata {
 
     struct BufferDesc {
         std::string name;
-        uint64_t addr;
-        uint64_t length;
+        uint64_t addr{0};
+        uint64_t length{0};
         int32_t device_id = -1;  // CUDA device (NCCL) or Ascend engine index
 #ifdef ENABLE_MULTI_PROTOCOL
         std::string protocol;  // for multi-protocol mode (cxl/tcp/rdma)
@@ -86,7 +87,7 @@ class TransferMetadata {
         std::vector<mr_key_t> lkey;  // for rdma/efa
         std::vector<mr_key_t> rkey;  // for rdma/efa
         std::string shm_name;  // nvlink/hip IPC blob, or POSIX shm object name
-        uint64_t offset;       // for cxl
+        uint64_t offset{0};    // for cxl
         std::vector<std::string> tseg;      // for ub/urma
         std::vector<uint32_t> l_seg_index;  // for ub/urma
 
@@ -95,7 +96,7 @@ class TransferMetadata {
 
     struct NVMeoFBufferDesc {
         std::string file_path;
-        uint64_t length;
+        uint64_t length{0};
         std::unordered_map<std::string, std::string> local_path_map;
 
         bool operator==(const NVMeoFBufferDesc &other) const = default;
@@ -104,14 +105,16 @@ class TransferMetadata {
     struct RankInfoDesc {
         uint64_t rankId = 0xFFFFFFFF;  // rank id, user rank
         std::string hostIp;
-        uint64_t hostPort;
-        uint64_t deviceLogicId;
-        uint64_t devicePhyId;
+        uint64_t hostPort{0};
+        uint64_t deviceLogicId{0};
+        uint64_t devicePhyId{0};
         uint64_t deviceType = 5;  // default
         std::string deviceIp;
-        uint64_t devicePort;
-        uint64_t pid;
+        uint64_t devicePort{0};
+        uint64_t pid{0};
         std::vector<std::string> endpoints;
+        std::vector<int32_t> endpoint_physical_ids;
+        std::string boot_id;
 
         bool operator==(const RankInfoDesc &other) const = default;
     };
@@ -148,7 +151,7 @@ class TransferMetadata {
         std::vector<NVMeoFBufferDesc> nvmeof_buffers;
         // this is for cxl.
         std::string cxl_name;
-        uint64_t cxl_base_addr;
+        uint64_t cxl_base_addr{0};
         // TODO : make these two a union or a std::variant
         std::string timestamp;
         // this is for ascend
@@ -191,6 +194,9 @@ class TransferMetadata {
         uint64_t metadata_version{0};
 #ifdef USE_BAREX
         uint16_t barex_port{0};
+        // Holds barex_port bound until barex is about to listen on it, so the
+        // port cannot be stolen while RDMA resources are being set up.
+        int tmp_sockfd{-1};
 #endif
         int sockfd{-1};  // Local reservation; transferred by addRpcMetaEntry().
     };
@@ -336,6 +342,20 @@ class TransferMetadata {
 
     const RpcMetaDesc &localRpcMeta() const { return local_rpc_meta_; }
 
+    // Releases the socket reserving barex_port, if one is still held. It must
+    // be called right before barex binds that port: the reservation is not
+    // shared via SO_REUSEPORT, so keeping it open would make the bind fail.
+    // Also called on teardown so the port is not held when barex never
+    // starts. Idempotent.
+    void closeTmpFd() {
+#ifdef USE_BAREX
+        if (local_rpc_meta_.tmp_sockfd >= 0) {
+            close(local_rpc_meta_.tmp_sockfd);
+            local_rpc_meta_.tmp_sockfd = -1;
+        }
+#endif
+    }
+
     using OnReceiveHandShake = std::function<int(const HandShakeDesc &peer_desc,
                                                  HandShakeDesc &local_desc)>;
     int startHandshakeDaemon(OnReceiveHandShake on_receive_handshake,
@@ -381,7 +401,6 @@ class TransferMetadata {
     std::string getFullMetadataKey(const std::string &segment_name) const;
     void startMetadataRefreshPollingIfNeeded();
     void stopMetadataRefreshPollingThread();
-    void metadataRefreshPollingLoop(uint64_t refresh_interval_seconds);
 
     bool p2p_handshake_mode_{false};
     std::string common_key_prefix_;
@@ -413,10 +432,8 @@ class TransferMetadata {
 
     std::shared_ptr<HandShakePlugin> handshake_plugin_;
     std::shared_ptr<MetadataStoragePlugin> storage_plugin_;
-    std::mutex metadata_refresh_mutex_;
-    std::condition_variable metadata_refresh_cv_;
-    std::atomic<bool> should_stop_metadata_refresh_thread_{false};
-    std::thread metadata_refresh_thread_;
+    struct MetadataRefreshPoller;
+    std::unique_ptr<MetadataRefreshPoller> metadata_refresh_poller_;
 };
 
 }  // namespace mooncake

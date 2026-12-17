@@ -38,6 +38,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -1858,6 +1859,29 @@ TEST_F(TransferMetadataStaleSegmentInvalidationTest,
 }
 
 TEST_F(TransferMetadataStaleSegmentInvalidationTest,
+       StrictRefreshAcceptsUnchangedCxlBuffer) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    auto plugin = std::make_shared<FakeMetadataStoragePlugin>();
+    TestableTransferMetadata client(plugin);
+    TransferMetadata::SegmentDesc desc{};
+    desc.name = "peer";
+    desc.protocol = "cxl";
+    desc.cxl_name = "test-cxl";
+    TransferMetadata::BufferDesc buffer{};
+    buffer.name = "buffer";
+    buffer.offset = 0x1000;
+    buffer.length = 1024;
+    desc.buffers.push_back(buffer);
+    ASSERT_EQ(client.updateSegmentDesc("peer", desc), 0);
+    auto cached = client.getSegmentDescByName("peer");
+    ASSERT_TRUE(cached);
+    ASSERT_EQ(cached->buffers.size(), 1U);
+    EXPECT_EQ(cached->buffers.front().addr, 0U);
+    EXPECT_EQ(cached->buffers.front().offset, buffer.offset);
+    EXPECT_EQ(client.refreshCachedSegment("peer"), 0);
+}
+
+TEST_F(TransferMetadataStaleSegmentInvalidationTest,
        StrictRefreshRejectsUnavailableAndMissingMetadata) {
     ScopedMetadataRefreshConfig restore(0, true);
     auto plugin = std::make_shared<FakeMetadataStoragePlugin>();
@@ -2017,6 +2041,25 @@ TEST_F(TransferMetadataStaleSegmentInvalidationTest,
             << "default mapping invalidated after " << (i + 1)
             << " opaque failures";
     }
+}
+
+// MC_DISABLE_METACACHE refetches the peer descriptor on every lookup.
+TEST(TransferMetadataRefreshTest, RefetchedDescriptorContinuesRoundRobin) {
+    ScopedMetadataRefreshConfig restore(0, false);
+    TestableTransferMetadata client(
+        std::make_shared<FakeMetadataStoragePlugin>());
+    auto desc = makeRdmaSegmentDesc("peer", 0x1000);
+    ASSERT_EQ(desc->topology.parse(R"({"cpu:0":[["mlx5_0","mlx5_1"],[]]})"), 0);
+    ASSERT_EQ(client.updateSegmentDesc("peer", *desc), 0);
+
+    const auto segment_id = client.getSegmentID("peer");
+    std::set<int> picked;
+    for (int i = 0; i < 2; ++i) {
+        desc = client.getSegmentDescByID(segment_id);
+        ASSERT_NE(desc, nullptr);
+        picked.insert(desc->topology.selectDevice("cpu:0"));
+    }
+    EXPECT_EQ(picked.size(), 2u);
 }
 
 #ifdef USE_BAREX
