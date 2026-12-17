@@ -4589,6 +4589,11 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
                     "waitBatchOnStream does not support staging "
                     "transfers" LOC_MARK);
             }
+            if (task.failover_count > 0) {
+                return Status::NotImplemented(
+                    "waitBatchOnStream does not support failed-over "
+                    "batches" LOC_MARK);
+            }
             if (task.cancel_requested ||
                 task.status == TransferStatusEnum::CANCELED) {
                 return Status::InvalidArgument(
@@ -4605,10 +4610,12 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
         for (int i = 0; i < kSupportedTransportTypes; ++i) {
             if (!b->sub_batch[i] || b->sub_batch[i]->size() == 0) continue;
             auto* transport = transport_list_[i].get();
-            if (!transport || !transport->supportsStreamWait()) {
+            if (!transport) {
                 return Status::NotImplemented(
                     "Transport does not support waitBatchOnStream" LOC_MARK);
             }
+            CHECK_STATUS(
+                transport->validateSubBatchStreamWait(b->sub_batch[i], stream));
             active.emplace_back(transport, b->sub_batch[i]);
         }
         if (active.empty()) {
@@ -4616,8 +4623,8 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
                 "Batch has no active transport sub-batches" LOC_MARK);
         }
 
-        // Even the first transport can enqueue some event waits before
-        // returning an error. Those waits cannot be rolled back.
+        // Preflight passed for every active sub-batch. Seal before enqueueing
+        // because even the first transport can enqueue waits before failing.
         b->sealed_for_stream_wait = true;
         for (auto& task : b->task_list) {
             task.suppress_failover = true;

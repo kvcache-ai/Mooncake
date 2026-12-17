@@ -2817,6 +2817,10 @@ TEST(MnnvlTransportTest, WaitSubBatchOnStreamGuardsAndPreservesContext) {
     task.completion_group = 0;
     mnnvl_batch->task_list.push_back(task);
 
+    EXPECT_TRUE(transport.validateSubBatchStreamWait(batch, nullptr)
+                    .IsInvalidArgument());
+    EXPECT_TRUE(transport.validateSubBatchStreamWait(batch, cudaStreamLegacy)
+                    .IsInvalidArgument());
     EXPECT_TRUE(
         transport.waitSubBatchOnStream(batch, nullptr).IsInvalidArgument());
     EXPECT_TRUE(transport.waitSubBatchOnStream(batch, cudaStreamLegacy)
@@ -2827,6 +2831,8 @@ TEST(MnnvlTransportTest, WaitSubBatchOnStreamGuardsAndPreservesContext) {
               cudaSuccess);
     ASSERT_EQ(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeRelaxed),
               cudaSuccess);
+    EXPECT_TRUE(transport.validateSubBatchStreamWait(batch, cap_stream)
+                    .IsNotImplemented());
     EXPECT_TRUE(
         transport.waitSubBatchOnStream(batch, cap_stream).IsNotImplemented());
     cudaGraph_t graph = nullptr;

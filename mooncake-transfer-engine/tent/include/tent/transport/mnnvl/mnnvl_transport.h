@@ -124,7 +124,8 @@ class MnnvlTransport : public Transport {
     virtual Status getTransferStatus(SubBatchRef batch, int task_id,
                                      TransferStatus &status);
 
-    bool supportsStreamWait() const override { return true; }
+    Status validateSubBatchStreamWait(SubBatchRef batch,
+                                      void *stream) const override;
 
     Status waitSubBatchOnStream(SubBatchRef batch, void *stream) override;
 

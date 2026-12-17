@@ -163,8 +163,9 @@ class FaultProxyTransport : public Transport {
 
     // -- Stream wait (pass-through) ------------------------------------------
 
-    bool supportsStreamWait() const override {
-        return real_->supportsStreamWait();
+    Status validateSubBatchStreamWait(SubBatchRef batch,
+                                      void* stream) const override {
+        return real_->validateSubBatchStreamWait(batch, stream);
     }
 
     Status waitSubBatchOnStream(SubBatchRef batch, void* stream) override {

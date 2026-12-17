@@ -195,6 +195,10 @@ class CudaPlatform : public Platform {
     CUDAStreamPool stream_pool;
 };
 
+// Validate that `stream` is a non-default, non-capturing CUDA stream with a
+// valid CUDA context (pure read-only preflight; does not enqueue GPU work).
+Status validateCudaStreamForWait(void* stream);
+
 // Enqueue device-side waits on a non-default, non-capturing CUDA stream in
 // that stream's CUDA context, restoring the caller's CUDA context on return.
 Status enqueueStreamWaitOnEvents(void* stream, const cudaEvent_t* events,

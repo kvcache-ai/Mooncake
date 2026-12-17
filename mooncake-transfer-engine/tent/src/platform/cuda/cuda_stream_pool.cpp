@@ -185,21 +185,13 @@ Status CudaPlatform::getStreamFromPool(CUDAStreamHandle& outHandle,
     return stream_pool.acquire(outHandle, deviceId);
 }
 
-Status enqueueStreamWaitOnEvents(void* stream, const cudaEvent_t* events,
-                                 size_t count) {
+namespace {
+
+Status validateCudaStreamContext(void* stream, CUcontext* out_ctx) {
     auto target_stream = reinterpret_cast<cudaStream_t>(stream);
     if (!target_stream || target_stream == cudaStreamLegacy) {
         return Status::InvalidArgument(
             "waitBatchOnStream requires a non-default CUDA stream" LOC_MARK);
-    }
-    if (count > 0 && !events) {
-        return Status::InvalidArgument("Null CUDA event array" LOC_MARK);
-    }
-    for (size_t i = 0; i < count; ++i) {
-        if (!events[i]) {
-            return Status::InternalError(
-                "Null CUDA completion event in sub-batch" LOC_MARK);
-        }
     }
     // Query capture state before cuStreamGetCtx: driver stream-attribute
     // queries can fail and invalidate an active capture.
@@ -224,6 +216,31 @@ Status enqueueStreamWaitOnEvents(void* stream, const cudaEvent_t* events,
         return Status::InvalidArgument(
             "Invalid CUDA stream for waitBatchOnStream" LOC_MARK);
     }
+    if (out_ctx) *out_ctx = stream_ctx;
+    return Status::OK();
+}
+
+}  // namespace
+
+Status validateCudaStreamForWait(void* stream) {
+    return validateCudaStreamContext(stream, nullptr);
+}
+
+Status enqueueStreamWaitOnEvents(void* stream, const cudaEvent_t* events,
+                                 size_t count) {
+    if (count > 0 && !events) {
+        return Status::InvalidArgument("Null CUDA event array" LOC_MARK);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!events[i]) {
+            return Status::InternalError(
+                "Null CUDA completion event in sub-batch" LOC_MARK);
+        }
+    }
+
+    CUcontext stream_ctx = nullptr;
+    CHECK_STATUS(validateCudaStreamContext(stream, &stream_ctx));
+    auto target_stream = reinterpret_cast<cudaStream_t>(stream);
 
     CUcontext saved_ctx = nullptr;
     const CUresult saved_err = cuCtxGetCurrent(&saved_ctx);
