@@ -8,7 +8,67 @@
 
 .github @stmatengss @ykwd @Ann-1024 @luketong777 @Aionw
 /README.md @ShangmingCai @stmatengss @ykwd @UNIDY2002 @alogfans @staryxchen
-/docs @ShangmingCai @stmatengss @ykwd @UNIDY2002 @alogfans @staryxchen
+# Docs. Later patterns win. Pages that match none of the module rules stay
+# with the docs maintainers.
+/docs/ @ShangmingCai @stmatengss @ykwd @Aionw
+/docs/source/getting_started/ @ShangmingCai @stmatengss @ykwd @Aionw @alogfans @UNIDY2002
+/docs/source/getting_started/supported-protocols.md @alogfans @doujiang24 @chestnut-Q @staryxchen @whn09
+
+# Transfer Engine and TENT
+/docs/source/design/transfer-engine/ @alogfans @doujiang24 @chestnut-Q @staryxchen @whn09
+/docs/source/design/transfer-engine/transport/*ascend* @alogfans @ascend-direct-dev @VNightMare @MingYang119
+/docs/source/design/transfer-engine/transport/efa_transport.md @alogfans @whn09
+/docs/source/design/transfer-engine/transport/memfabric_transport.md @alogfans @staryxchen @memfabric-king @henian-Ni
+/docs/source/design/transfer-engine/transport/mnnvl_transport.md @alogfans @staryxchen @voidxb
+/docs/source/design/transfer-engine/transport/kunpeng_ub_transport.md @alogfans @staryxchen @ZiyChan
+/docs/source/design/tent/ @alogfans @doujiang24 @chestnut-Q @staryxchen @00fish0 @dtcccc @SongOf
+/docs/source/design/tent/hp-tcp.md @alogfans @staryxchen @jacklin78911-collab
+/docs/source/design/p2p-store.md @alogfans @staryxchen @stmatengss
+/docs/source/api-reference/*/transfer-engine.md @alogfans @doujiang24 @chestnut-Q @staryxchen
+/docs/source/api-reference/cpp/tent.md @alogfans @doujiang24 @chestnut-Q @staryxchen @00fish0 @dtcccc
+
+# Store and Store-RS
+/docs/source/design/store/ @ykwd @stmatengss @XucSh @YiXR @Aionw @zxpdemonio @Icedcoco @Lin-z-w @magicYang1573
+/docs/source/design/store/high-availability.md @ykwd @Libotry @YiXR @00fish0 @Icedcoco @Aionw
+/docs/source/design/store/store-rs/ @llfl @Bo-Vincent @zxpdemonio @ykwd
+/docs/source/deployment/*.md @ykwd @stmatengss @XucSh @YiXR @Aionw @Icedcoco @Lin-z-w
+/docs/source/deployment/ssd/ @ykwd @stmatengss @fcczzz @zxpdemonio @Aionw
+/docs/source/deployment/store-rs/ @llfl @Bo-Vincent @zxpdemonio @ykwd
+/docs/source/api-reference/*/mooncake-store.md @ykwd @stmatengss @XucSh @YiXR @Aionw @zxpdemonio
+/docs/source/api-reference/*/store-rs.md @llfl @Bo-Vincent @zxpdemonio @ykwd
+/docs/source/api-reference/http/http-service.md @ykwd @stmatengss @XucSh @YiXR @magicYang1573
+/docs/source/api-reference/http/store-rs-admin.md @llfl @Bo-Vincent @zxpdemonio
+/docs/source/performance/mooncake/ @ykwd @stmatengss @XucSh @YiXR @Aionw
+
+# EP, PG, and Reshard
+/docs/source/design/mooncake-ep.md @UNIDY2002 @ympcMark @yuechen-sys @caozhanhao
+/docs/source/design/mooncake-backend-pg.md @UNIDY2002 @ympcMark @yuechen-sys @caozhanhao
+/docs/source/deployment/mooncake-ep-jit.md @UNIDY2002 @ympcMark @yuechen-sys @caozhanhao
+/docs/source/api-reference/python/ep-backend.md @UNIDY2002 @ympcMark @yuechen-sys @caozhanhao
+/docs/source/design/mooncake-reshard/ @ShangmingCai @stmatengss @Bo-Vincent @zxpdemonio
+/docs/source/api-reference/python/dataproto-structured-object-transfer.md @ShangmingCai @stmatengss @Bo-Vincent @zxpdemonio
+
+# Conductor
+/docs/source/design/conductor/ @Chase-Rong @Misak2333 @Icedcoco
+/docs/source/api-reference/*/conductor* @Chase-Rong @Misak2333 @Icedcoco
+
+# Integrations
+/docs/source/deployment/integrations/sglang/ @ShangmingCai @stmatengss @he-yufeng
+/docs/source/design/hicache-design.md @ShangmingCai @stmatengss @he-yufeng
+/docs/source/performance/sglang/ @ShangmingCai @stmatengss @ykwd
+/docs/source/deployment/integrations/vllm/ @stmatengss @ShangmingCai @zxpdemonio @ykwd
+/docs/source/performance/vllm/ @stmatengss @ShangmingCai @ykwd
+/docs/source/deployment/integrations/lmcache/ @stmatengss @ShangmingCai
+/docs/source/deployment/integrations/lmdeploy.md @stmatengss @ShangmingCai
+/docs/source/deployment/kubernetes-deployment-guide/ @ykwd @stmatengss @Aionw @tpiperatgod
+
+# Performance and troubleshooting overrides. These follow the broader rules above.
+/docs/source/performance/mooncake/tebench.md @alogfans @doujiang24 @chestnut-Q @staryxchen
+/docs/source/performance/mooncake/thead-ppu-icn.md @alogfans @staryxchen @voidxb
+/docs/source/performance/mooncake/store-rs-* @llfl @Bo-Vincent @zxpdemonio @ykwd
+/docs/source/troubleshooting/ @ykwd @stmatengss @Aionw @alogfans
+/docs/source/troubleshooting/pg-ep-troubleshooting.md @UNIDY2002 @ympcMark @yuechen-sys @caozhanhao
+/docs/source/troubleshooting/store-rs-key-access.md @llfl @Bo-Vincent @zxpdemonio @ykwd
 /mooncake-ep @UNIDY2002 @ympcMark @yuechen-sys @caozhanhao
 /mooncake-integration/transfer_engine @ShangmingCai @alogfans
 /mooncake-integration/store @ykwd @stmatengss @zxpdemonio
