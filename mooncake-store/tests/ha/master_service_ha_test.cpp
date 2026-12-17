@@ -220,8 +220,6 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
 
     void RejectNextCommit() { reject_next_.store(true); }
 
-    void InjectUnknownKeyOnNextBatch() { inject_unknown_key_.store(true); }
-
     bool WaitForSubmittedCount(size_t count,
                                std::chrono::milliseconds timeout) {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -237,9 +235,7 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
         }
         return OrderedOpLogWriter::CommitBatch(
             std::move(reservation), std::move(entries),
-            [this, callback = std::move(callback),
-             inject = inject_unknown_key_.exchange(false)](
-                const OpLogEntry& durable) {
+            [this, callback = std::move(callback)](const OpLogEntry& durable) {
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
                     cv_.wait(lock, [&] {
@@ -248,11 +244,6 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
                     });
                 }
                 if (callback) {
-                    if (inject) {
-                        auto unexpected = durable;
-                        unexpected.object_key += "_unknown";
-                        EXPECT_NO_THROW(callback(unexpected));
-                    }
                     callback(durable);
                 }
                 {
@@ -311,7 +302,6 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
     uint64_t completed_through_{0};
     size_t submitted_count_{0};
     std::atomic<bool> reject_next_{false};
-    std::atomic<bool> inject_unknown_key_{false};
     bool stopping_{false};
 };
 
@@ -7952,7 +7942,7 @@ TEST_F(MasterServiceHATest, RemovedReplicaDoesNotVetoBucketBeforeCleanup) {
     EXPECT_EQ(0, GetLocalDiskUsedBytesForTesting(service, segment));
 }
 
-TEST_F(MasterServiceHATest, BucketEvictionIgnoresUnknownCallbackKey) {
+TEST_F(MasterServiceHATest, BucketEvictionFinalizesEachReplicaInJournalOrder) {
     auto config = MasterServiceConfig::builder()
                       .set_enable_ha(true)
                       .set_enable_oplog(true)
@@ -7965,25 +7955,36 @@ TEST_F(MasterServiceHATest, BucketEvictionIgnoresUnknownCallbackKey) {
     const std::string segment = "bucket_segment";
     const auto owner = PrepareSimpleSegment(service, segment).client_id;
     ASSERT_TRUE(service.MountLocalDiskSegment(owner, false).has_value());
-    const auto key = PutObjectOnSegment(service, owner, "bucket_key", segment);
+    const auto key = PutObjectOnSegment(service, owner, "bucket_a", segment);
+    const std::string disk_only = "bucket_b";
     Replica disk(owner, 1024, "local_disk_endpoint", ReplicaStatus::COMPLETE);
-    ASSERT_TRUE(
-        service.AddReplica(owner, key, kDefaultTenant, disk).has_value());
-    // Mount, put and add-replica have completed. Hold the eviction callback.
-    ASSERT_TRUE(writer->PauseCallbacksAfter(3));
-    SetLocalDiskUsedBytesForTesting(service, owner, 1024);
-    writer->InjectUnknownKeyOnNextBatch();
-    auto results = service.BatchEvictLocalDiskBuckets(owner, {key}, {1});
+    Replica other(owner, 512, "local_disk_endpoint", ReplicaStatus::COMPLETE);
+    ASSERT_TRUE(service.AddReplica(owner, key, kDefaultTenant, disk));
+    ASSERT_TRUE(service.AddReplica(owner, disk_only, kDefaultTenant, other));
+    // Hold both callbacks after the mount, put and two disk registrations.
+    ASSERT_TRUE(writer->PauseCallbacksAfter(4));
+    SetLocalDiskUsedBytesForTesting(service, owner, 1536);
+    auto results =
+        service.BatchEvictLocalDiskBuckets(owner, {key, disk_only}, {2});
     ASSERT_EQ(results.size(), 1u);
     ASSERT_TRUE(results.front().has_value());
     auto visible = service.GetReplicaList(key, kDefaultTenant);
     ASSERT_TRUE(visible.has_value());
     ASSERT_EQ(visible->replicas.size(), 1u);
     EXPECT_TRUE(visible->replicas.front().is_memory_replica());
-    EXPECT_EQ(1024, GetLocalDiskUsedBytesForTesting(service, segment));
+    EXPECT_EQ(1536, GetLocalDiskUsedBytesForTesting(service, segment));
 
-    // The unexpected key must not prevent the real callback from running.
-    ASSERT_TRUE(writer->RunCallbacksThrough(4));
+    // PUT_END keeps the memory replica. REMOVE must wait for its own callback.
+    ASSERT_TRUE(writer->RunCallbacksThrough(5));
+    auto remaining = ReplicaDescriptorsForTesting(service, kDefaultTenant, key);
+    ASSERT_EQ(remaining.size(), 1u);
+    EXPECT_TRUE(remaining.front().is_memory_replica());
+    EXPECT_TRUE(HasMetadataEntryForTesting(service, kDefaultTenant, disk_only));
+    EXPECT_EQ(512, GetLocalDiskUsedBytesForTesting(service, segment));
+
+    ASSERT_TRUE(writer->RunCallbacksThrough(6));
+    EXPECT_FALSE(
+        HasMetadataEntryForTesting(service, kDefaultTenant, disk_only));
     EXPECT_EQ(0, GetLocalDiskUsedBytesForTesting(service, segment));
 }
 

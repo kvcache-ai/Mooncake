@@ -7796,6 +7796,9 @@ MasterService::BatchEvictLocalDiskBuckets(
         // Hold every target through commit. A concurrent lookup of any
         // target either grants its lease before this check or sees removal.
         if (victims.empty()) return {};
+        const bool journal = ha_journal_.IsActive();
+        std::vector<std::vector<ReplicaID>> removed_ids;
+        if (journal) removed_ids.reserve(victims.size());
         const auto now = eviction::Clock::now();
         for (auto& victim : victims) {
             auto plan = policy.Decide({victim.View(), now, /*fallback=*/false});
@@ -7805,9 +7808,11 @@ MasterService::BatchEvictLocalDiskBuckets(
                         ? ErrorCode::OBJECT_HAS_LEASE
                         : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
             }
+            if (journal) removed_ids.push_back(std::move(plan->release));
         }
-        if (ha_journal_.IsActive()) {
-            return JournalLocalDiskBucketEviction(victims, target);
+        if (journal) {
+            return JournalLocalDiskBucketEviction(victims, target,
+                                                  std::move(removed_ids));
         }
         for (auto& victim : victims) {
             EraseReplicasWithCacheTotalAccounting(victim, target);
@@ -7828,23 +7833,18 @@ MasterService::BatchEvictLocalDiskBuckets(
 
 tl::expected<void, ErrorCode> MasterService::JournalLocalDiskBucketEviction(
     std::deque<MetadataAccessorRW>& victims,
-    const std::function<bool(const Replica&)>& target) {
+    const std::function<bool(const Replica&)>& target,
+    std::vector<std::vector<ReplicaID>> removed_ids) {
     // Admit the whole bucket to the journal before changing any replica.
     auto reservation = ha_journal_.Reserve(victims.size());
     if (!reservation) return tl::make_unexpected(reservation.error());
     std::vector<OpLogEntry> entries;
     entries.reserve(victims.size());
-    auto removed = std::make_shared<
-        std::unordered_map<std::string, std::vector<ReplicaID>>>();
     for (auto& victim : victims) {
         const auto& meta = victim.Get();
         auto& entry = entries.emplace_back();
         entry.tenant_id = victim.GetTenantId().value();
         entry.object_key = victim.GetKey();
-        auto& ids =
-            (*removed)[victim.GetTenantId().MakeScopedKey(entry.object_key)];
-        meta.VisitReplicas(target,
-                           [&](const Replica& r) { ids.push_back(r.id()); });
         auto remaining = BuildRemainingReplicaDescriptors(meta, target);
         entry.op_type = remaining.empty() ? OpType::REMOVE : OpType::PUT_END;
         if (!remaining.empty()) {
@@ -7852,19 +7852,23 @@ tl::expected<void, ErrorCode> MasterService::JournalLocalDiskBucketEviction(
                 meta, remaining);
         }
     }
+    // CommitBatch copies its callback per entry but invokes those copies
+    // serially in journal order. Share one cursor for this bucket only.
+    struct Cleanup {
+        std::vector<std::vector<ReplicaID>> ids;
+        size_t next = 0;
+    };
+    auto cleanup = std::make_shared<Cleanup>();
+    cleanup->ids = std::move(removed_ids);
     auto committed = reservation->Commit(
-        std::move(entries), [this, removed](const OpLogEntry& entry) {
-            const auto key =
-                TenantId(entry.tenant_id).MakeScopedKey(entry.object_key);
-            const auto it = removed->find(key);
-            if (it == removed->end()) {
-                LOG(ERROR) << "Missing replica IDs for durable bucket eviction"
-                           << " tenant=" << entry.tenant_id
-                           << " key=" << entry.object_key
-                           << " sequence=" << entry.sequence_id;
+        std::move(entries), [this, cleanup](const OpLogEntry& entry) {
+            if (cleanup->next >= cleanup->ids.size()) {
+                LOG(ERROR) << "Unexpected bucket eviction callback, sequence="
+                           << entry.sequence_id;
                 return;
             }
-            FinalizeRemovedReplicasAfterDurable(entry, it->second);
+            FinalizeRemovedReplicasAfterDurable(entry,
+                                                cleanup->ids[cleanup->next++]);
         });
     if (!committed) return tl::make_unexpected(committed.error());
     // Durable callbacks take the same key locks and will see these marks.

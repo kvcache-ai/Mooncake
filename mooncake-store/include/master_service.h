@@ -1411,7 +1411,8 @@ class MasterService {
     class MetadataAccessorRW;
     tl::expected<void, ErrorCode> JournalLocalDiskBucketEviction(
         std::deque<MetadataAccessorRW>& victims,
-        const std::function<bool(const Replica&)>& target);
+        const std::function<bool(const Replica&)>& target,
+        std::vector<std::vector<ReplicaID>> removed_ids);
     size_t EraseReplicasWithCacheTotalAccounting(
         MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& pred_fn,
