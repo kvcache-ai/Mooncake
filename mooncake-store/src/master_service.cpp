@@ -724,11 +724,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
     : weight_manager_(weight_backend_,
                       config.weight_migration_max_members_per_round,
                       config.weight_migration_max_bytes_per_round),
-      graceful_unmount_deadlines_(
-          graceful_unmount_scheduler_,
-          [this](const GracefulUnmountRecord& record) {
-              HandleGracefulUnmountDeadline(record);
-          }),
+      graceful_unmount_deadlines_(graceful_unmount_scheduler_,
+                                  [this](const GracefulUnmountRecord& record) {
+                                      HandleGracefulUnmountDeadline(record);
+                                  }),
       enable_async_segment_cleanup_(!config.enable_ha && !config.enable_cxl),
       default_kv_lease_ttl_(config.default_kv_lease_ttl),
       default_kv_soft_pin_ttl_(config.default_kv_soft_pin_ttl),
