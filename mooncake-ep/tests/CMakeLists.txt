@@ -6,6 +6,12 @@ target_include_directories(ep_dispatch_slots_test
 target_link_libraries(ep_dispatch_slots_test PRIVATE gtest gtest_main pthread)
 add_test(NAME ep_dispatch_slots_test COMMAND ep_dispatch_slots_test)
 
+add_executable(ep_topk_shadow_test topk_shadow_test.cpp)
+target_include_directories(ep_topk_shadow_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(ep_topk_shadow_test PRIVATE gtest gtest_main pthread)
+add_test(NAME ep_topk_shadow_test COMMAND ep_topk_shadow_test)
+
 add_executable(
   ep_jit_compile_failure_test
   jit_compile_failure_test.cpp jit_test_cuda_stubs.cpp ../src/jit/jit_cache.cpp
