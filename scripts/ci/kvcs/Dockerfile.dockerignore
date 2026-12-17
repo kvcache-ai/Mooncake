@@ -1,0 +1,13 @@
+*
+!CMakeLists.txt
+!dependencies.sh
+!cmake
+!extern/pybind11
+!mooncake-common
+!mooncake-integration
+!mooncake-store
+!mooncake-transfer-engine
+!mooncake-wheel/pyproject.toml
+!python/mooncake
+**/.git
+**/__pycache__

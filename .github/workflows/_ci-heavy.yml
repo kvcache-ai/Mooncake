@@ -17,6 +17,9 @@ on:
       store_rs:
         type: boolean
         required: true
+      kvcs:
+        type: boolean
+        required: true
 
 permissions:
   contents: read
@@ -723,6 +726,30 @@ jobs:
       shell: bash
       run: ${SCCACHE_PATH} --show-stats
 
+  kvcs-ci:
+    name: Store KVCS disk integration (Docker Compose)
+    if: inputs.kvcs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+          submodules: true
+
+      - name: Build Mooncake with the KVCS SDK
+        working-directory: scripts/ci/kvcs
+        run: |
+          docker pull ubuntu:24.04
+          docker tag ubuntu:24.04 local/mooncake-kvcs-ci:base
+          docker compose build --builder default --build-arg BASE_IMAGE=local/mooncake-kvcs-ci:base master
+
+      - name: Test disk-only put, cold read and remove
+        run: |
+          test -c /dev/loop-control || sudo modprobe loop
+          python3 scripts/ci/kvcs/test.py
+
   ci-gate:
     name: Heavy CI Gate
     if: always()
@@ -736,6 +763,7 @@ jobs:
       - build-wheel-xpu
       - tent-ci
       - store-rs-ci
+      - kvcs-ci
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -768,4 +796,10 @@ jobs:
         env:
           EXPECTED: ${{ inputs.store_rs && 'success' || 'skipped' }}
           RESULT: ${{ needs.store-rs-ci.result }}
+        run: test "$RESULT" = "$EXPECTED"
+
+      - name: Check KVCS job
+        env:
+          EXPECTED: ${{ inputs.kvcs && 'success' || 'skipped' }}
+          RESULT: ${{ needs.kvcs-ci.result }}
         run: test "$RESULT" = "$EXPECTED"
