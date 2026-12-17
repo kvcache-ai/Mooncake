@@ -40,9 +40,6 @@ using namespace mooncake;
 
 class ScatterTransferTicket;
 
-const static size_t kDefaultBufferCapacity = 2ull * 1024 * 1024 * 1024;
-const static size_t kSlabSizeKBTabLen = 16;
-const static size_t kMaxClassId = kSlabSizeKBTabLen - 1;
 const static size_t kSlabSizeKB[] = {
     8,         16,        32,         64,        128,      256,
     512,       1024,      2 * 1024,   4 * 1024,  8 * 1024, 16 * 1024,
@@ -369,6 +366,7 @@ class TransferEnginePy {
     Transport *xport_;
 
     std::mutex mutex_;
+    size_t buffer_capacity_ = 0;
     std::vector<std::stack<char *>> free_list_;
     std::vector<char *> buffer_list_;
     std::unordered_set<char *> large_buffer_list_;
