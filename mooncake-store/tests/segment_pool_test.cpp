@@ -101,7 +101,7 @@ TEST(StoragePoolTest, UnmountCannotRetireAReplacementWithTheSameId) {
     auto memory = MakeSegment(0, "memory");
     auto mount = StoragePool::Mount{memory, session};
     ASSERT_EQ(pool.ApplyTopology(mount), ErrorCode::OK);
-    auto original = pool.LookupRegion(memory.id);
+    auto original = pool.Segments().LookupRegion(memory.id);
     ASSERT_TRUE(original);
     StoragePool::PrepareUnmount remove{memory.id, session->ClientId(),
                                        RegionMedia::MEMORY,
@@ -133,8 +133,8 @@ TEST(StoragePoolTest, RemountRejectsEntireBatchOnChangedGeneration) {
     auto result = pool.ApplyTopology(StoragePool::Remount{specs, session});
     ASSERT_TRUE(result);
     EXPECT_FALSE(*result);
-    EXPECT_FALSE(pool.LookupRegion(segments.front().id));
-    EXPECT_TRUE(pool.LookupRegion(segments.back().id));
+    EXPECT_FALSE(pool.Segments().LookupRegion(segments.front().id));
+    EXPECT_TRUE(pool.Segments().LookupRegion(segments.back().id));
 }
 
 TEST(StoragePoolTest, DrainCandidatesExcludeFencedTargetsAndOwnTheirSnapshot) {
@@ -147,11 +147,13 @@ TEST(StoragePoolTest, DrainCandidatesExcludeFencedTargetsAndOwnTheirSnapshot) {
     ASSERT_EQ(pool.ApplyTopology(StoragePool::Mount{target, session}),
               ErrorCode::OK);
     const std::vector<std::string> targets{target.name, "missing"};
-    auto candidates = pool.SnapshotDrainCandidates(source.name, targets);
+    auto candidates =
+        pool.Segments().SnapshotDrainCandidates(source.name, targets);
     ASSERT_EQ(candidates.size(), 1u);
     ASSERT_TRUE(
         pool.ApplyTopology(StoragePool::FenceDrain{{&target.name, 1}, {}}));
-    EXPECT_TRUE(pool.SnapshotDrainCandidates(source.name, targets).empty());
+    EXPECT_TRUE(
+        pool.Segments().SnapshotDrainCandidates(source.name, targets).empty());
     EXPECT_EQ(candidates.front().name, target.name);
     EXPECT_EQ(candidates.front().usage.capacity_bytes, target.size);
 }

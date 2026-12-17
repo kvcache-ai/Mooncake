@@ -7,10 +7,14 @@
 #include "config/replica_selection_config.h"
 #include "config/distributed_storage_config.h"
 #include "common/file_util.h"
-#include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 
 namespace mooncake {
 namespace {
+
+bool EvictionCanHelp(const PlacementDiagnostics& diagnostics) {
+    return diagnostics.has_sufficient_active_entry_count &&
+           diagnostics.has_serving_capacity_for_size;
+}
 
 // Decides whether PutStart may proceed with the replicas that were
 // actually allocated. Three deliberately different policies apply:
@@ -69,14 +73,6 @@ void StoragePool::InitDistributed(const DistributedStorageConfig& config,
                    << toString(initialized.error());
 }
 
-void StoragePool::ConfigureKvcsForTesting(
-    std::unique_ptr<KvcsCapacityProvider> provider, StorageEvictionHost host,
-    eviction::Reclaimer& reclaimer, bool enabled, double high, double low,
-    bool allow) {
-    kvcs_manager_.ConfigureForTesting(std::move(provider), std::move(host),
-                                      reclaimer, enabled, high, low, allow);
-}
-
 void StoragePool::Start() {
     kvcs_manager_.Start();
     dfs_manager_.Start();
@@ -108,8 +104,17 @@ LocalSsdMountLock::ExclusiveGuard StoragePool::ApplyTopology(MountLocalSsd op) {
 
 StoragePool::RetiredMount StoragePool::ApplyTopology(UnmountLocalSsd op) {
     auto gate = local_ssd_mount_lock_.LockExclusive(op.client);
-    return {std::move(gate), local_ssd_manager_.FindMount(op.client),
-            local_ssd_manager_.UnregisterClient(op.client)};
+    auto retired = local_ssd_manager_.UnregisterClient(op.client);
+    if (!retired) return {std::move(gate), {}};
+    MasterMetricManager::instance().dec_total_file_capacity(
+        retired->reported_capacity);
+    return {std::move(gate), std::move(retired->mount)};
+}
+
+void StoragePool::ReleaseCapacityMetrics() {
+    segment_pool_.ReleaseCapacityMetrics();
+    MasterMetricManager::instance().dec_total_file_capacity(
+        local_ssd_manager_.TakeReportedCapacity());
 }
 
 uint64_t StoragePool::AllocatableMemoryBytes() const {
@@ -187,15 +192,11 @@ tl::expected<void, ErrorCode> StoragePool::LocalSsdWrite::ReportCapacity(
         }
         return tl::make_unexpected(capacity.error());
     }
-    int64_t old_capacity = capacity->previous_bytes;
-    if (bytes != old_capacity) {
-        if (old_capacity > 0) {
-            MasterMetricManager::instance().dec_total_file_capacity(
-                old_capacity);
-        }
-        if (bytes > 0) {
-            MasterMetricManager::instance().inc_total_file_capacity(bytes);
-        }
+    const auto delta = capacity->current_bytes - capacity->previous_bytes;
+    if (delta > 0) {
+        MasterMetricManager::instance().inc_total_file_capacity(delta);
+    } else if (delta < 0) {
+        MasterMetricManager::instance().dec_total_file_capacity(-delta);
     }
     return {};
 }
@@ -223,9 +224,9 @@ std::vector<UUID> StoragePool::ColdWriteCandidates(const UUID& writer) const {
     return owners;
 }
 
-tl::expected<std::vector<Replica>, ErrorCode>
-StoragePool::AllocateMemoryReplicas(const ReplicaAllocationRequest& request,
-                                    PlacementDiagnostics* diagnostics) const {
+tl::expected<std::vector<Replica>, ErrorCode> StoragePool::PlaceMemoryReplicas(
+    const ReplicaAllocationRequest& request,
+    PlacementDiagnostics* diagnostics) const {
     switch (allocation_strategy_type_) {
         case AllocationStrategyType::FREE_RATIO_FIRST:
             return segment_pool_.AllocateReplicas(
@@ -249,15 +250,24 @@ StoragePool::AllocateMemoryReplicas(const ReplicaAllocationRequest& request,
     }
 }
 
+tl::expected<std::vector<Replica>, ErrorCode>
+StoragePool::AllocateMemoryReplicas(const ReplicaAllocationRequest& request) {
+    PlacementDiagnostics diagnostics;
+    auto result = PlaceMemoryReplicas(request, &diagnostics);
+    if (!result && result.error() == ErrorCode::NO_AVAILABLE_HANDLE &&
+        EvictionCanHelp(diagnostics)) {
+        RecordAllocationFailure(RegionMedia::MEMORY);
+    }
+    return result;
+}
+
 tl::expected<Replica, ErrorCode> StoragePool::AllocateInMemorySegment(
-    std::string_view segment_name, size_t size,
-    std::span<const std::string> preferred_hca_names) const {
+    std::string_view segment_name, size_t size) const {
     if (allocation_strategy_type_ == AllocationStrategyType::CXL) {
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
     return segment_pool_.AllocateInSegment(
-        segment_name, AllocationCandidateKind::NATIVE, size,
-        ReplicaType::MEMORY, preferred_hca_names);
+        segment_name, AllocationCandidateKind::NATIVE, size);
 }
 
 #ifdef USE_NOF
@@ -321,10 +331,8 @@ auto StoragePool::AllocateReplicas(std::vector<Replica>& replicas,
         }
 
         PlacementDiagnostics diagnostics;
-        auto allocation_result = AllocateMemoryReplicas(request, &diagnostics);
-        should_request_memory_eviction =
-            diagnostics.has_sufficient_active_entry_count &&
-            diagnostics.has_serving_capacity_for_size;
+        auto allocation_result = PlaceMemoryReplicas(request, &diagnostics);
+        should_request_memory_eviction = EvictionCanHelp(diagnostics);
 
         if (!allocation_result.has_value()) {
             VLOG(1) << "Failed to allocate replicas for key=" << key
@@ -357,9 +365,7 @@ auto StoragePool::AllocateReplicas(std::vector<Replica>& replicas,
 
         PlacementDiagnostics diagnostics;
         auto allocation_result = AllocateNoFReplicas(nof_request, &diagnostics);
-        should_request_nof_eviction =
-            diagnostics.has_sufficient_active_entry_count &&
-            diagnostics.has_serving_capacity_for_size;
+        should_request_nof_eviction = EvictionCanHelp(diagnostics);
 
         if (!allocation_result.has_value()) {
             VLOG(1) << "Failed to allocate nof replicas for key=" << key
@@ -560,20 +566,6 @@ tl::expected<std::optional<uint64_t>, ErrorCode> StoragePool::ApplyTopology(
     return tl::make_unexpected(generation.error());
 }
 
-std::vector<Segment> StoragePool::ClientSegments(const UUID& client) const {
-    std::vector<Segment> result;
-    auto access = segment_pool_.AcquireReadAccess();
-    for (const auto& region : access.Catalog().ClientRegions(client))
-        if (IsMemoryRegionKind(region.kind)) result.push_back(region.segment);
-    return result;
-}
-
-std::optional<MountedRegion> StoragePool::LookupRegion(const UUID& id) const {
-    auto access = segment_pool_.AcquireReadAccess();
-    if (auto* mounted = access.Catalog().Find(id)) return *mounted;
-    return std::nullopt;
-}
-
 tl::expected<void, ErrorCode> StoragePool::ApplyTopology(SetStatus op) {
     const auto& [segment_name, status] = op;
     if (status != SegmentStatus::OK && status != SegmentStatus::DRAINING) {
@@ -666,131 +658,4 @@ void StoragePool::ApplyTopology(FinishDrain op) {
     }
 }
 
-std::vector<std::string> StoragePool::ActiveMemorySegments() const {
-    std::vector<std::string> result;
-    auto access = segment_pool_.AcquireReadAccess();
-    for (const auto& region : access.Catalog().Regions()) {
-        if (IsMemoryRegionKind(region.kind) &&
-            region.status == SegmentStatus::OK)
-            result.push_back(region.segment.name);
-    }
-    return result;
-}
-
-std::vector<StoragePool::DrainCandidate> StoragePool::SnapshotDrainCandidates(
-    std::string_view source, std::span<const std::string> targets) const {
-    std::vector<DrainCandidate> result;
-    auto access = segment_pool_.AcquireReadAccess();
-    const auto collect = [&](const std::string& name) {
-        if (!access.IsMemorySegmentAllocatable(name) ||
-            !access.CanCopyWithinFabric(source, name))
-            return;
-        StorageUsage usage;
-        if (access.QueryMemorySegmentUsage(
-                name, usage.used_bytes, usage.capacity_bytes) == ErrorCode::OK)
-            result.push_back({name, usage});
-    };
-    if (targets.empty()) {
-        for (const auto& region : access.Catalog().Regions())
-            if (IsMemoryRegionKind(region.kind) &&
-                region.status == SegmentStatus::OK)
-                collect(region.segment.name);
-    } else {
-        result.reserve(targets.size());
-        for (const auto& target : targets) collect(target);
-    }
-    return result;
-}
-
-std::vector<MemorySegmentSnapshot> StoragePool::MemorySegments() const {
-    std::vector<MemorySegmentSnapshot> result;
-    auto access = segment_pool_.AcquireReadAccess();
-    for (const auto& region : access.Catalog().Regions()) {
-        if (!IsMemoryRegionKind(region.kind)) continue;
-        const auto& name = region.segment.name;
-        const auto* preferred =
-            access.Catalog().FindPreferredByName(name, RegionMedia::MEMORY);
-        StorageUsage usage;
-        (void)access.QueryMemorySegmentUsage(name, usage.used_bytes,
-                                             usage.capacity_bytes);
-        result.push_back(
-            {region.segment, region.client_id,
-             preferred ? preferred->status : SegmentStatus::UNDEFINED, usage,
-             access.IsMemorySegmentAllocatable(name)});
-    }
-    return result;
-}
-
-std::optional<UUID> StoragePool::MemoryOwner(std::string_view name) const {
-    return segment_pool_.AcquireReadAccess().Catalog().FindOwnerClientId(
-        name, RegionMedia::MEMORY);
-}
-
-std::optional<SegmentStatus> StoragePool::MemoryStatus(
-    std::string_view name) const {
-    auto access = segment_pool_.AcquireReadAccess();
-    auto* region =
-        access.Catalog().FindPreferredByName(name, RegionMedia::MEMORY);
-    if (region) return region->status;
-    return std::nullopt;
-}
-
-tl::expected<StorageUsage, ErrorCode> StoragePool::MemoryUsage(
-    std::string_view name) const {
-    StorageUsage usage;
-    auto err = segment_pool_.AcquireReadAccess().QueryMemorySegmentUsage(
-        name, usage.used_bytes, usage.capacity_bytes);
-    if (err != ErrorCode::OK) return tl::make_unexpected(err);
-    return usage;
-}
-
-bool StoragePool::HasAllocatedMemory(std::string_view name) const {
-    return segment_pool_.AcquireReadAccess().HasAllocatedMemory(name);
-}
-
-bool StoragePool::HasMemoryEndpoint(std::string_view endpoint) const {
-    return segment_pool_.AcquireReadAccess().HasSegmentByEndpoint(endpoint);
-}
-
-bool StoragePool::IsFabricEligible(std::span<const Replica> replicas,
-                                   std::string_view domain) const {
-    auto access = segment_pool_.AcquireReadAccess();
-    for (const auto& replica : replicas) {
-        if (!replica.is_completed() || !replica.is_memory_replica()) continue;
-        for (const auto& name : replica.get_segment_names())
-            if (name && !access.IsFabricEligible(*name, domain)) return false;
-    }
-    return true;
-}
-
-bool StoragePool::CanCopyWithinFabric(std::string_view source,
-                                      std::string_view target) const {
-    return segment_pool_.AcquireReadAccess().CanCopyWithinFabric(source,
-                                                                 target);
-}
-
-tl::expected<void, ErrorCode> StoragePool::ValidateTargets(
-    std::span<const std::string> targets, ErrorCode missing) const {
-    auto access = segment_pool_.AcquireReadAccess();
-    for (const auto& target : targets) {
-        if (!access.ExistsMemorySegmentName(target))
-            return tl::make_unexpected(missing);
-        if (!access.IsMemorySegmentAllocatable(target))
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    return {};
-}
-
-bool StoragePool::CanSubmitTransfer(
-    std::string_view source, const UUID& owner,
-    std::span<const std::string> targets) const {
-    auto access = segment_pool_.AcquireReadAccess();
-    if (access.Catalog().FindOwnerClientId(source, RegionMedia::MEMORY) !=
-        owner)
-        return false;
-    for (const auto& target : targets)
-        if (!access.IsMemorySegmentAllocatable(target)) return false;
-    return true;
-}
 }  // namespace mooncake

@@ -43,11 +43,7 @@
 #include "lease.h"
 #include "master_metric_manager.h"
 #include "mutex.h"
-#include "segment/pool.h"
-#include "segment/pool_read_access.h"
-#include "segment/pool_write_access.h"
 #include "local_ssd/manager.h"
-#include "local_ssd/mount_lock.h"
 #include "local_ssd/task_dispatcher.h"
 #include "tenant/quota_policy.h"
 #include "types.h"
@@ -62,8 +58,6 @@
 #include "rpc_types.h"
 #include "replica.h"
 #include "storage/storage_pool.h"
-#include "storage/dfs_manager.h"
-#include "storage/kvcs_manager.h"
 #include "ha/ha_types.h"
 #include "ha/orphaned_segments.h"
 #include "ha/snapshot/batch_oplog/promotion.h"
@@ -80,10 +74,10 @@ namespace mooncake {
 namespace eviction {
 class EvictionCoordinator;
 class Evictor;
+class Reclaimer;
 }  // namespace eviction
 
 // Forward declarations
-class KvcsCapacityProvider;
 class HttpMetadataServer;
 
 namespace test {
@@ -139,9 +133,9 @@ class MasterService {
     }
 
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
-    // Whether requests name their tenant, which multi-tenancy turns on.
     tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode>
     DeleteTenantQuotaPolicy(const TenantId& tenant_id);
+    // Multi-tenancy enables named tenants and their quota policies.
     bool IsTenantQuotaEnabled() const {
         return tenant_quota_policy_ != nullptr;
     }
@@ -1663,9 +1657,7 @@ class MasterService {
         const metadata::Namespace& ns,
         const std::chrono::system_clock::time_point& now);
     StorageEvictionHost MakeStorageEvictionHost();
-    void ConfigureKvcsForTesting(std::unique_ptr<KvcsCapacityProvider> provider,
-                                 bool eviction_enabled, double high_watermark,
-                                 double low_watermark);
+    eviction::Reclaimer& immediate_reclaimer();
     void InitDfsAllocatorFromEnvironment();
     /**
      * @brief Helper to release space of expired discarded replicas.
@@ -1735,7 +1727,6 @@ class MasterService {
 
     struct LocalSsdUnregisterResult {
         LocalSsdManager::Mount mount;
-        int64_t reported_capacity = 0;
         std::vector<LocalSsdTaskDispatcher::EndedOffload> ended_offloads;
     };
     // Caller holds master_state_mutex_ (shared or unique). Atomically
@@ -1988,7 +1979,8 @@ class MasterService {
         // Check the remote delete fence under the key before any write
         // admission, including replacement and piece assembly.
         [[nodiscard]] tl::expected<void, ErrorCode> AdmitWrite() const {
-            if (!service_->storage_pool_.CanWrite(ns_->id(), guard_->key()))
+            if (ns_->id().IsDefault() &&
+                service_->storage_pool_.IsDeletingKey(guard_->key()))
                 return tl::make_unexpected(
                     ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
             return Grow(0);
@@ -2614,6 +2606,7 @@ class MasterService {
     enum class RemountPrepareStatus {
         kAlreadyRemounted,
         kCommittedFastPath,
+        kRetry,
         kNeedsImport,
     };
     static ErrorCode ImportRemountAllocator(RemountSegmentPlan& plan,

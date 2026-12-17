@@ -123,7 +123,6 @@ tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode>
 TenantQuotaPolicy::DeletePolicy(const TenantId& tenant_id,
                                 const metadata::NamespaceTable& namespaces) {
     return manager_.DeletePolicy(tenant_id, [&namespaces](const TenantId& id) {
-        // Lookup only after admissions have drained and the account is closed.
         const auto* ns = namespaces.Lookup(id);
         return ns && ns->objects.ObjectCount() > 0;
     });

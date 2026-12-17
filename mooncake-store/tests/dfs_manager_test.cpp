@@ -176,9 +176,9 @@ TEST(DfsManagerTest, DisabledDefaults) {
     EXPECT_EQ(usage.file_count, 0U);
 
     EXPECT_FALSE(manager.TryReclaimOnExhaustion(0));
-    EXPECT_EQ(manager.GetShardCount().error(),
+    EXPECT_EQ(manager.shards.GetShardCount().error(),
               ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    EXPECT_EQ(manager.ExpandShards(4).error(),
+    EXPECT_EQ(manager.shards.ExpandShards(4).error(),
               ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     EXPECT_TRUE(manager.CommitPendingReplicas("k", {}).has_value());
     manager.Start();
@@ -216,7 +216,7 @@ TEST(DfsManagerTest,
 
     EXPECT_TRUE(manager.IsEnabled());
     EXPECT_FALSE(manager.UsesImmutableBuckets());
-    ASSERT_EQ(manager.GetShardCount().value_or(-1), 1);
+    ASSERT_EQ(manager.shards.GetShardCount().value_or(-1), 1);
 
     auto d_normal = manager.Allocate("shard-normal", 8192);
     auto d_protected = manager.Allocate("shard-protected", 8192);
@@ -276,7 +276,7 @@ TEST(DfsManagerTest,
     EXPECT_NE(std::find(torndown.begin(), torndown.end(), "shard-deferred"),
               torndown.end());
     EXPECT_EQ(manager.Usage().used_bytes, 3 * 8192U);
-    ASSERT_EQ(manager.ExpandShards(2).value_or(-1), 2);
+    ASSERT_EQ(manager.shards.ExpandShards(2).value_or(-1), 2);
     EXPECT_EQ(manager.Usage().file_count, 2U);
 
     std::vector<Replica> free_pinned;
@@ -298,9 +298,9 @@ TEST(DfsManagerTest, PosixBucketModeCommitPolicyAndUnlinkOutsideReadLock) {
 
     EXPECT_TRUE(manager.IsEnabled());
     EXPECT_TRUE(manager.UsesImmutableBuckets());
-    EXPECT_EQ(manager.GetShardCount().error(),
+    EXPECT_EQ(manager.shards.GetShardCount().error(),
               ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    EXPECT_EQ(manager.ExpandShards(4).error(),
+    EXPECT_EQ(manager.shards.ExpandShards(4).error(),
               ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 
     // Bucket 1: managed-weight member + normal member -> whole bucket rejected.

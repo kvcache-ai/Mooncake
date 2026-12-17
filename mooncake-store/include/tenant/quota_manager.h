@@ -14,7 +14,6 @@
 // The capacity callback runs under the recompute lock and must take nothing
 // above it.
 
-#include <atomic>
 #include <shared_mutex>
 #include <cstdint>
 #include <functional>
@@ -104,7 +103,7 @@ class TenantQuotaManager {
     // only to disable the account, never while saving the policy.
     mutable std::shared_mutex policy_mutex_;
     // Only admin writers wait for the previous persisted snapshot.
-    std::atomic_flag updating_ = ATOMIC_FLAG_INIT;
+    std::mutex update_mutex_;
     // Serializes a capacity snapshot with the table update derived from it.
     mutable std::mutex recompute_mutex_;
     ShardedTenantQuotaTable<1024> table_;

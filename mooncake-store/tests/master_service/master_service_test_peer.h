@@ -17,6 +17,9 @@ struct StoragePool::TestAccess {
     static auto& Dfs(auto& pool) { return pool.dfs_manager_; }
     static auto& Kvcs(auto& pool) { return pool.kvcs_manager_; }
     static auto& LocalSsd(auto& pool) { return pool.local_ssd_manager_; }
+    static void RecordMemoryFailure(StoragePool& pool) {
+        pool.RecordAllocationFailure(RegionMedia::MEMORY);
+    }
     static auto& MountLock(auto& pool) { return pool.local_ssd_mount_lock_; }
 };
 }  // namespace mooncake
@@ -201,16 +204,6 @@ class MasterServiceTestPeer {
             .Run(tenant_id, eviction::ByteGoal{})
             .workers;
     }
-    // Stops and joins the eviction thread, so a test drives every round.
-    void StopEvictionThreadForTesting() {
-        service_.eviction_running_.store(false, std::memory_order_relaxed);
-        StoragePool::TestAccess::Dfs(service_.storage_pool_).Stop();
-        StoragePool::TestAccess::Kvcs(service_.storage_pool_).Stop();
-        if (service_.eviction_thread_.joinable()) {
-            service_.eviction_thread_.join();
-        }
-    }
-
     void RunDfsEvictionForTesting();
 
     void ConfigureKvcsCapacityForTesting(
@@ -354,18 +347,17 @@ class MasterServiceTestPeer {
         return service.eviction_thread_;
     }
 
+    // Stops and joins the eviction thread, so a test drives every round.
     static void StopEvictionForTesting(MasterService& service) {
         service.eviction_running_.store(false, std::memory_order_relaxed);
-        StoragePool::TestAccess::Dfs(service.storage_pool_).Stop();
-        StoragePool::TestAccess::Kvcs(service.storage_pool_).Stop();
+        service.storage_pool_.Stop();
         if (service.eviction_thread_.joinable()) {
             service.eviction_thread_.join();
         }
     }
 
     static void StartEvictionForTesting(MasterService& service) {
-        StoragePool::TestAccess::Dfs(service.storage_pool_).Start();
-        StoragePool::TestAccess::Kvcs(service.storage_pool_).Start();
+        service.storage_pool_.Start();
         if (service.eviction_thread_.joinable()) {
             return;
         }
@@ -432,7 +424,7 @@ class MasterServiceTestPeer {
     }
     static void SetNeedMemEviction(MasterService& service, bool value) {
         if (value)
-            service.storage_pool_.RecordAllocationFailure(RegionMedia::MEMORY);
+            StoragePool::TestAccess::RecordMemoryFailure(service.storage_pool_);
         else
             service.handled_memory_failures_ =
                 service.storage_pool_.AllocationFailures(RegionMedia::MEMORY);

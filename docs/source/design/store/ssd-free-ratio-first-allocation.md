@@ -4,7 +4,7 @@
 
 Mooncake Store distributes KV cache objects across memory segments on different nodes. DDR-only strategies such as `random` or `free_ratio_first` ignore SSD state and can overload SSD-enabled segments while leaving others underutilized.
 
-`SsdFreeRatioFirstAllocationStrategy` ranks candidate segments by their SSD free ratio and preferentially allocates to segments with the most available SSD headroom. It plugs into the ranked allocation framework and reads per-client SSD capacity and usage from `LocalSsdManager`.
+`SsdFreeRatioFirstPlacementPolicy` ranks candidate segments by their SSD free ratio and preferentially allocates to segments with the most available SSD headroom. It plugs into the ranked allocation framework and reads per-client SSD capacity and usage from `LocalSsdManager`.
 
 ---
 
@@ -58,7 +58,7 @@ Mooncake Store distributes KV cache objects across memory segments on different 
                     └───────────────────────┘
 ```
 
-The flow matches `FreeRatioFirstAllocationStrategy` (`RankedAllocationStrategy`), replacing DRAM free ratio with SSD free ratio. `MasterService` wires `local_ssd_manager_` into `SsdFreeRatioFirstAllocationStrategy` only when the effective strategy is `SSD_FREE_RATIO_FIRST`; non-SSD strategies do not query `LocalSsdManager`.
+When the effective strategy is `SSD_FREE_RATIO_FIRST`, `StoragePool` constructs a `SsdFreeRatioFirstPlacementPolicy` with a read-only `LocalSSDMetricsView`. The replica allocator uses the same sampling and fallback logic as `FreeRatioFirstPlacementPolicy`. Other strategies skip the SSD lookup.
 
 ---
 
@@ -70,11 +70,11 @@ Preferred segments requested by the caller are allocated first and bypass SSD fr
 
 ### Candidate sampling
 
-For the remaining `remaining` replicas, `RankedAllocationStrategy::AllocateRanked` samples up to `min(6 * remaining, total_segments)` candidate segments (non-serving segments do not consume the sampling budget), keeping sorting cost bounded regardless of cluster size.
+After preferred placement, `AllocateRankedEntries` samples up to `min(6 * remaining, active_entries.size())` candidates, where `remaining` is the number of replicas still needed. Only serving entries that match the requested fabric domain count toward the sampling budget.
 
 ### SSD free ratio
 
-For each sampled segment, the strategy resolves the owner's client ID, queries `LocalSsdManager::GetUsage(client_id)`, and computes:
+For each sampled segment, the strategy resolves the owner's client ID, queries `LocalSsdManager::GetUsage(client_id)`, and computes the following ratio.
 
 ```
 ssd_free_ratio = (ssd_total_capacity - ssd_used_bytes) / ssd_total_capacity
@@ -88,7 +88,7 @@ Candidates are sorted by SSD free ratio in descending order so segments with mor
 
 ### Fallback scan
 
-If the ranked pass still leaves replicas unallocated (e.g., top candidates lack DRAM space), `AllocateRanked` runs an inline random-start scan (up to `kMaxRetryLimit = 100` serving segments) rather than calling `RandomAllocationStrategy`. Missing-metric segments already score `1.0` during ranking and do not trigger fallback on their own.
+If replicas are still missing after ranking, `AllocateFallbackEntries` scans from a random starting point and tries up to `kMaxRetryLimit = 100` serving segments. Missing-metric segments already score `1.0` during ranking and do not trigger fallback on their own.
 
 ---
 
@@ -96,23 +96,21 @@ If the ranked pass still leaves replicas unallocated (e.g., top candidates lack 
 
 ### `LocalSsdManager` accounting
 
-`LocalSsdManager` tracks per-client `total_capacity_bytes` (from `ReportSsdCapacity`) and `used_bytes` (occupied by `LOCAL_DISK` replicas) alongside master metadata changes:
+Each mount has a capacity and a usage counter. `StoragePool::LocalSsdWrite::ReportCapacity` applies the difference from the previous report to the process-wide file capacity metric.
 
-- **Increment**: `NotifyOffloadSuccess` adds the object size via `LocalSsdManager::AdjustUsedBytes` when a `LOCAL_DISK` replica is newly added (not on in-place replacement). Missing keys or restart `ScanMeta` re-registrations without an `offloading_task` go through `AddReplicaForRetainedClient`, which checks `AdmitWrite` and mounted local-disk state before publishing the replica and updating `used_bytes`.
-- **Decrement & cleanup**: `ReleaseLocalDiskUsage` decrements `used_bytes` whenever a `LOCAL_DISK` replica is removed (object deletion, partial erase, or local-disk eviction). `UnmountLocalDiskSegment` and client offboarding call `LocalSsdManager::UnregisterClient` to remove the client record.
+- A cold write reserves bytes before publishing a pending replica. Refreshing the same reservation leaves its charge unchanged.
+- `NotifyOffloadSuccess` and restart scans charge a newly added local replica once. `AddReplicaForRetainedClient` checks admission and the current mount before publishing it.
+- `StoragePool::ReleaseReplicas` refunds bytes against the replica's original mount. A late release cannot debit a replacement mount.
+- Unmount and client offboarding use `StoragePool::ApplyTopology` to unregister the client and subtract its last reported capacity. On master shutdown, `StoragePool::ReleaseCapacityMetrics` subtracts capacity for the remaining mounts.
 
-`used_bytes` is treated as an eventually consistent placement signal and clamped before computing the free ratio.
+### Placement metrics
 
-### `LocalSsdManager` integration
-
-`SsdFreeRatioFirstAllocationStrategy` queries `LocalSsdManager::GetUsage(client_id)`, returning `std::optional<LocalSsdManager::Usage>`:
+`LocalSSDMetricsView::GetFreeRatio` reads these fields from `LocalSsdManager::GetUsage(client_id)`. The allocator treats usage as an eventually consistent placement signal.
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `total_capacity_bytes` | `int64_t` | Reported SSD capacity for the client, in bytes |
 | `used_bytes` | `int64_t` | Tracked SSD usage for the client, in bytes |
-
-In the placement layer, `LocalSSDMetricsView` exposes the same data to `SsdFreeRatioFirstPlacementPolicy`.
 
 ---
 
@@ -131,10 +129,10 @@ Passed as a master startup gflag. Setting `--enable_cxl=true` overrides `allocat
 | File | Role |
 |------|------|
 | `mooncake-store/include/types.h` | Defines `AllocationStrategyType::SSD_FREE_RATIO_FIRST` |
-| `mooncake-store/include/allocation_strategy.h`<br>`mooncake-store/src/allocation_strategy.cpp` | `RankedAllocationStrategy::AllocateRanked` and `SsdFreeRatioFirstAllocationStrategy` |
+| `mooncake-store/src/storage/storage_pool.cpp` | Placement policy selection, replica release and mount capacity accounting |
 | `mooncake-store/include/local_ssd/manager.h`<br>`mooncake-store/src/local_ssd/manager.cpp` | `LocalSsdManager` per-client capacity, `used_bytes`, and registration |
 | `mooncake-store/include/placement/replica_allocator.h`<br>`mooncake-store/src/placement/replica_allocator.cpp` | `LocalSSDMetricsView` and `SsdFreeRatioFirstPlacementPolicy` |
-| `mooncake-store/src/master_service.cpp` | Strategy wiring, `NotifyOffloadSuccess` / `AddReplicaForRetainedClient`, and erase/unmount/offboard cleanup |
+| `mooncake-store/src/master_service.cpp` | `NotifyOffloadSuccess` / `AddReplicaForRetainedClient`, and erase/unmount/offboard cleanup |
 
 ---
 

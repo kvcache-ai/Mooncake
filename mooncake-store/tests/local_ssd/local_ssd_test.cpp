@@ -425,9 +425,12 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityUsageAndWriteEndpoints) {
     EXPECT_EQ(usage->total_capacity_bytes, 1024);
     EXPECT_EQ(usage->used_bytes, 300);
 
-    auto reported_capacity = manager.UnregisterClient(client);
-    ASSERT_TRUE(reported_capacity.has_value());
-    EXPECT_EQ(*reported_capacity, 1024);
+    const auto mount = manager.FindMount(client);
+    auto retired = manager.UnregisterClient(client);
+    ASSERT_TRUE(retired);
+    EXPECT_EQ(retired->reported_capacity, 1024);
+    EXPECT_EQ(retired->mount, mount);
+    EXPECT_FALSE(retired->mount->load());
     EXPECT_FALSE(manager.HasClient(client));
     EXPECT_FALSE(manager.GetUsage(client).has_value());
     EXPECT_FALSE(manager.GetWriteEndpoint(client).has_value());

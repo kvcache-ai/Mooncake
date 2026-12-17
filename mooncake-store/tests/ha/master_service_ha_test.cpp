@@ -915,10 +915,6 @@ class MasterServiceHATest : public ::testing::Test {
         MasterServiceTestPeer::SetNeedMemEviction(service, value);
     }
 
-    static bool NeedMemEvictionForTesting(const MasterService& service) {
-        return MasterServiceTestPeer::NeedMemEviction(service);
-    }
-
     static void ClearInvalidHandlesForTesting(MasterService& service) {
         MasterServiceTestPeer(service).ClearInvalidHandles();
     }
@@ -1284,6 +1280,7 @@ TEST_F(MasterServiceHATest, ColdReattachReleasesGroupStripeDuringDurability) {
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = 200,
+            .last_accessed_at_ms = 150,
             .import_layout = {},
             .committed_cold_replicas = {{.key = "tensor",
                                          .size = 128,
@@ -8274,7 +8271,7 @@ TEST_F(MasterServiceHATest,
                   logs.find(warning, first_warning + warning.size()))
             << logs;
         EXPECT_NE(std::string::npos, logs.find("err=-1401")) << logs;
-        EXPECT_FALSE(NeedMemEvictionForTesting(service));
+        EXPECT_FALSE(NeedMemoryEvictionForTesting(service));
         EXPECT_EQ(1u,
                   ReplicaCountForTesting(service, kDefaultTenant, first_key));
         EXPECT_EQ(1u,
@@ -8351,7 +8348,7 @@ TEST_F(MasterServiceHATest,
               logs.find(warning, first_warning + warning.size()))
         << logs;
     EXPECT_NE(std::string::npos, logs.find("err=-1002")) << logs;
-    EXPECT_FALSE(NeedMemEvictionForTesting(service));
+    EXPECT_FALSE(NeedMemoryEvictionForTesting(service));
     for (const auto& key : {first_key, second_key}) {
         auto replicas = service.GetReplicaList(key, kDefaultTenant);
         ASSERT_TRUE(replicas.has_value())
@@ -8401,7 +8398,7 @@ TEST_F(MasterServiceHATest, BatchEvictCommitFailureRestoresRemovedReplicas) {
     EXPECT_EQ(1u, writer->rejected_commits());
     EXPECT_NE(std::string::npos, logs.find("OpLog persist failed")) << logs;
     EXPECT_NE(std::string::npos, logs.find("err=-600")) << logs;
-    EXPECT_FALSE(NeedMemEvictionForTesting(service));
+    EXPECT_FALSE(NeedMemoryEvictionForTesting(service));
     for (const auto& key : {first_key, second_key}) {
         auto replicas = service.GetReplicaList(key, kDefaultTenant);
         ASSERT_TRUE(replicas.has_value())
@@ -8461,6 +8458,80 @@ TEST_F(MasterServiceHATest, PutStartExpiredOverwriteWritesBatchRecordOpLog) {
     EXPECT_EQ(kDefaultTenant.value(), batch.entries[0].tenant_id);
     EXPECT_EQ(key, batch.entries[0].object_key);
     EXPECT_EQ(2u, batch.entries[0].sequence_id);
+}
+
+TEST_F(MasterServiceBatchRecordE2ETest,
+       ColdRefreshDoesNotPublishPendingReplica) {
+    const std::string cluster = "cold-refresh";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_enable_offload(true)
+                      .set_weight_management_oplog_capability_confirmed(true)
+                      .set_cluster_id(cluster)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    const auto owner = generate_uuid();
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "cold-owner"));
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 400));
+    const std::vector<WeightAffinityMappingEntry> layout{{"cold", 400, "cold"}};
+    auto importing = service.BeginWeightImport({
+        .identity = {"default", "test", "model", "revision", 1},
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 400,
+        .policy = WeightStoragePolicy{.preferred_residency =
+                                          WeightResidencyState::COLD},
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(importing);
+    ReplicateConfig put;
+    put.data_type = ObjectDataType::WEIGHT;
+    put.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    put.residency_affinity_ids = std::vector<std::string>{"cold"};
+    ASSERT_TRUE(service.PutStart(owner, "cold", kDefaultTenant, 400, put));
+    OffloadTaskItem task{.tenant_id = "default",
+                         .key = "cold",
+                         .size = 400,
+                         .managed_weight = true};
+    StorageObjectMetadata reported;
+    reported.data_size = 400;
+    reported.transport_endpoint = "cold-owner";
+    ASSERT_TRUE(service.NotifyOffloadSuccess(owner, {task}, {reported}));
+
+    // Lose the primary before FinishColdWrite. Only the import is durable.
+    service.StopBatchOpLogWriter();
+    StandbyMetadataStore standby;
+    OpLogApplier applier(&standby, cluster);
+    OpLogBatchStandbyReader reader(cluster, *backend, applier);
+    const auto replay = reader.PollOnce();
+    ASSERT_EQ(replay.error, ErrorCode::OK);
+    ASSERT_TRUE(standby.GetWeightMetadata(importing->identity));
+    EXPECT_FALSE(standby.Exists("cold"));
+
+    // Replay the same reservation as recorded by an older primary.
+    StandbyObjectMetadata pending;
+    pending.client_id = owner;
+    pending.size = 400;
+    pending.group_id = importing->manifest.payload_group_id;
+    pending.data_type = ObjectDataType::WEIGHT;
+    pending.residency_affinity_id = std::string("cold");
+    ASSERT_TRUE(standby.PutMetadata("default", "cold", pending));
+    MasterService restored(config);
+    ASSERT_TRUE(restored.RestoreFromBatchOpLogPromotion(
+        standby, replay.durable_prefix, {}, 0));
+    EXPECT_EQ(restored.GetKeyCount(), 0u);
+    ASSERT_TRUE(restored.MountLocalDiskSegment(owner, true, "cold-owner"));
+    ASSERT_TRUE(restored.ReportSsdCapacity(owner, 400));
+    EXPECT_TRUE(restored.PutStart(owner, "cold", kDefaultTenant, 400, put));
 }
 
 TEST_F(MasterServiceBatchRecordE2ETest,

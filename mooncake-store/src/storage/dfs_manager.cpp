@@ -58,7 +58,7 @@ DfsManager::~DfsManager() { Stop(); }
 void DfsManager::Reset() noexcept {
     Stop();
     host_ = {};
-    shard_allocator_ = nullptr;
+    shards.allocator_ = nullptr;
     bucket_allocator_ = nullptr;
     allocator_.reset();
     reclaim_epoch_.store(0, std::memory_order_relaxed);
@@ -78,7 +78,7 @@ tl::expected<void, ErrorCode> DfsManager::Init(
         allocator_ = std::move(allocator);
     } else {
         auto allocator = std::make_unique<ShardAllocator>();
-        shard_allocator_ = allocator.get();
+        shards.allocator_ = allocator.get();
         allocator_ = std::move(allocator);
     }
 
@@ -95,9 +95,9 @@ tl::expected<void, ErrorCode> DfsManager::Init(
     LOG(INFO) << "DFS allocator initialized, type="
               << ToString(allocator_->Type()) << ", config={"
               << config.FormatStr() << "}"
-              << (shard_allocator_ != nullptr
+              << (shards.allocator_ != nullptr
                       ? ", ready_shard_count=" +
-                            std::to_string(shard_allocator_->GetShardCount())
+                            std::to_string(shards.allocator_->GetShardCount())
                       : "");
     return {};
 }
@@ -264,18 +264,19 @@ bool DfsManager::ReclaimBuckets(std::optional<uint64_t> observed_epoch) {
     return true;
 }
 
-tl::expected<int, ErrorCode> DfsShardAdmin::GetShardCount() const {
-    if (!shard_allocator_ || !shard_allocator_->IsInitialized()) {
+tl::expected<int, ErrorCode> DfsManager::ShardView::GetShardCount() const {
+    if (!allocator_ || !allocator_->IsInitialized()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     }
-    return shard_allocator_->GetShardCount();
+    return allocator_->GetShardCount();
 }
 
-tl::expected<int, ErrorCode> DfsShardAdmin::ExpandShards(int target_count) {
-    if (!shard_allocator_ || !shard_allocator_->IsInitialized()) {
+tl::expected<int, ErrorCode> DfsManager::ShardView::ExpandShards(
+    int target_count) {
+    if (!allocator_ || !allocator_->IsInitialized()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     }
-    return shard_allocator_->ExpandShards(target_count);
+    return allocator_->ExpandShards(target_count);
 }
 
 void DfsManager::RunEviction() {
@@ -291,7 +292,7 @@ void DfsManager::RunEviction() {
 }
 
 void DfsManager::RunShardEviction() {
-    if (!shard_allocator_ || !host_.Valid()) {
+    if (!shards.allocator_ || !host_.Valid()) {
         return;
     }
 
@@ -302,7 +303,7 @@ void DfsManager::RunShardEviction() {
     bool saw_deferred = false;
 
     while (true) {
-        auto pending = shard_allocator_->PrepareEviction();
+        auto pending = shards.allocator_->PrepareEviction();
         if (pending.Empty()) {
             return;
         }
@@ -394,7 +395,8 @@ void DfsManager::RunShardEviction() {
             }
         });
 
-        shard_allocator_->ResolvePreparedEviction(std::move(pending), accepted);
+        shards.allocator_->ResolvePreparedEviction(std::move(pending),
+                                                   accepted);
         if (!admitted) {
             return;
         }
@@ -403,9 +405,9 @@ void DfsManager::RunShardEviction() {
         // candidates behind them can be inspected on subsequent passes.
         for (size_t i = 0; i < candidates.size(); ++i) {
             if (considered[i] && !accepted[i]) {
-                shard_allocator_->UpdateAccess(candidates[i].key,
-                                               candidates[i].shard_idx,
-                                               candidates[i].offset);
+                shards.allocator_->UpdateAccess(candidates[i].key,
+                                                candidates[i].shard_idx,
+                                                candidates[i].offset);
             }
         }
 

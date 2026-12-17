@@ -26,7 +26,7 @@ bool LocalSsdManager::HasClient(const UUID& client_id) const {
     return clients_.contains(client_id);
 }
 
-std::optional<int64_t> LocalSsdManager::UnregisterClient(
+std::optional<LocalSsdManager::RetiredClient> LocalSsdManager::UnregisterClient(
     const UUID& client_id) {
     std::unique_lock lock(mutex_);
     auto node = clients_.extract(client_id);
@@ -38,7 +38,19 @@ std::optional<int64_t> LocalSsdManager::UnregisterClient(
     }
     auto& record = node.mapped();
     MutexLocker stats_lock(&record.stats_mutex);
-    return record.total_capacity_bytes;
+    return RetiredClient{std::move(record.mounted),
+                         record.total_capacity_bytes};
+}
+
+int64_t LocalSsdManager::TakeReportedCapacity() {
+    int64_t total = 0;
+    std::unique_lock lock(mutex_);
+    for (auto& [_, record] : clients_) {
+        MutexLocker stats_lock(&record.stats_mutex);
+        total += record.total_capacity_bytes;
+        record.total_capacity_bytes = 0;
+    }
+    return total;
 }
 
 tl::expected<LocalSsdManager::CapacityChange, ErrorCode>

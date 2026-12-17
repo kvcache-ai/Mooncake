@@ -48,8 +48,14 @@ class LocalSsdManager {
     // endpoint only if the supplied endpoint is nonempty.
     ErrorCode RegisterClient(const UUID& client_id,
                              std::string write_endpoint = {});
-    // Returns reported capacity if the client was registered.
-    std::optional<int64_t> UnregisterClient(const UUID& client_id);
+    struct RetiredClient {
+        Mount mount;
+        int64_t reported_capacity;
+    };
+    std::optional<RetiredClient> UnregisterClient(const UUID& client_id);
+    // Shutdown only. Take the remaining contributions once, after all writers
+    // stop.
+    int64_t TakeReportedCapacity();
 
     bool HasClient(const UUID& client_id) const;
 

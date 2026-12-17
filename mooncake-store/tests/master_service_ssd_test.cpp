@@ -101,6 +101,26 @@ void PutAndOffload(MasterService& service, const UUID& client_id,
                     .has_value());
 }
 
+TEST_F(MasterServiceSSDTest, CapacityIsReleasedExactlyOnceAcrossMasterTerms) {
+    auto& metrics = MasterMetricManager::instance();
+    const auto baseline = metrics.get_total_file_capacity();
+    const auto owner = generate_uuid();
+    for (int term = 0; term < 2; ++term) {
+        MasterServiceConfig config;
+        config.offload_config.enable_offload = true;
+        MasterService service(config);
+        ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "owner"));
+        ASSERT_TRUE(service.ReportSsdCapacity(owner, 4096));
+        ASSERT_TRUE(service.ReportSsdCapacity(owner, 8192));
+        EXPECT_EQ(metrics.get_total_file_capacity(), baseline + 8192);
+        if (term == 0) {
+            ASSERT_TRUE(service.UnmountLocalDiskSegment(owner));
+            EXPECT_EQ(metrics.get_total_file_capacity(), baseline);
+        }
+    }
+    EXPECT_EQ(metrics.get_total_file_capacity(), baseline);
+}
+
 TEST_F(MasterServiceSSDTest, IdleRequestPathsLeaveTaskFieldsUnallocated) {
     MasterServiceConfig config;
     config.offload_config.enable_offload = true;

@@ -52,8 +52,11 @@ void MasterServiceTestPeer::RunDfsEvictionForTesting() {
 void MasterServiceTestPeer::ConfigureKvcsCapacityForTesting(
     std::unique_ptr<KvcsCapacityProvider> provider, bool eviction_enabled,
     double high_watermark, double low_watermark) {
-    service_.ConfigureKvcsForTesting(std::move(provider), eviction_enabled,
-                                     high_watermark, low_watermark);
+    StoragePool::TestAccess::Kvcs(service_.storage_pool_)
+        .ConfigureForTesting(
+            std::move(provider), service_.MakeStorageEvictionHost(),
+            service_.immediate_reclaimer(), eviction_enabled, high_watermark,
+            low_watermark, !service_.enable_oplog_);
 }
 
 void MasterServiceTestPeer::RefreshKvcsDfsUsageForTesting() {

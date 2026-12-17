@@ -9,12 +9,11 @@
 
 #include "local_ssd/manager.h"
 #include "local_ssd/mount_lock.h"
-#include "segment/pool_read_access.h"
+#include "segment/view.h"
 #include "segment/pool_write_access.h"
 #include "shared_nvme_kv_id_allocator.h"
 #include "storage/dfs_manager.h"
 #include "storage/kvcs_manager.h"
-#include "tenant_id.h"
 
 namespace mooncake {
 
@@ -38,11 +37,7 @@ class StoragePool final {
         ~WorkerLifetime() { pool.Stop(); }
     };
     struct TestAccess;
-    void ConfigureKvcsForTesting(std::unique_ptr<KvcsCapacityProvider> provider,
-                                 StorageEvictionHost host,
-                                 eviction::Reclaimer& reclaimer, bool enabled,
-                                 double high, double low, bool allow);
-    void ReleaseCapacityMetrics() { segment_pool_.ReleaseCapacityMetrics(); }
+    void ReleaseCapacityMetrics();
 
     // Internal write-admission error carrying optional DFS bucket exhaustion
     // context so AdmitWithDfsRecovery can reclaim after releasing key locks.
@@ -67,16 +62,9 @@ class StoragePool final {
         -> tl::expected<void, AllocationError>;
 
     tl::expected<std::vector<Replica>, ErrorCode> AllocateMemoryReplicas(
-        const ReplicaAllocationRequest& request,
-        PlacementDiagnostics* diagnostics = nullptr) const;
+        const ReplicaAllocationRequest& request);
     tl::expected<Replica, ErrorCode> AllocateInMemorySegment(
-        std::string_view segment_name, size_t size,
-        std::span<const std::string> preferred_hca_names = {}) const;
-#ifdef USE_NOF
-    tl::expected<std::vector<Replica>, ErrorCode> AllocateNoFReplicas(
-        const ReplicaAllocationRequest& request,
-        PlacementDiagnostics* diagnostics) const;
-#endif
+        std::string_view segment_name, size_t size) const;
 
     void ReleaseReplicas(const std::string& key,
                          std::span<const Replica> replicas);
@@ -85,10 +73,10 @@ class StoragePool final {
         std::span<const Replica> replicas);
     void Touch(const std::string& key,
                std::span<const Replica::Descriptor> replicas) {
-        dfs_manager_.TouchReplicas(key, replicas);
+        if (dfs_manager_.IsEnabled()) dfs_manager_.TouchReplicas(key, replicas);
     }
     void Touch(const std::string& key, const DistributedFSDescriptor& desc) {
-        dfs_manager_.Touch(key, desc);
+        if (dfs_manager_.IsEnabled()) dfs_manager_.Touch(key, desc);
     }
     StorageUsage Usage(RegionMedia medium) const noexcept {
         assert(medium != RegionMedia::ANY);
@@ -103,11 +91,6 @@ class StoragePool final {
                                               : nof_failures_)
             .load(std::memory_order_relaxed);
     }
-    void RecordAllocationFailure(RegionMedia medium) noexcept {
-        assert(medium != RegionMedia::ANY);
-        (medium == RegionMedia::MEMORY ? memory_failures_ : nof_failures_)
-            .fetch_add(1, std::memory_order_relaxed);
-    }
     // Object-store descriptors need no allocator reconstruction. Immutable
     // extents, unlike mutable ones, cannot be reused by an in-place upsert.
     struct DistributedCapabilities {
@@ -117,15 +100,17 @@ class StoragePool final {
         bool keyed_objects;
     };
     DistributedCapabilities Distributed() const noexcept;
-    bool CanWrite(const TenantId& tenant, const std::string& key) const {
-        return !tenant.IsDefault() || !kvcs_manager_.IsDeleting(key);
+    bool IsDeletingKey(const std::string& key) const {
+        return kvcs_manager_.IsDeleting(key);
     }
     bool RecoverAllocation(const AllocationError& error) {
         return error.dfs_exhaustion_epoch &&
                dfs_manager_.TryReclaimOnExhaustion(*error.dfs_exhaustion_epoch);
     }
-    DfsShardAdmin& DfsShards() { return dfs_manager_; }
-    const DfsShardAdmin& DfsShards() const { return dfs_manager_; }
+    DfsManager::ShardView& DfsShards() { return dfs_manager_.shards; }
+    const DfsManager::ShardView& DfsShards() const {
+        return dfs_manager_.shards;
+    }
 
     // Typed topology operations. The caller owns session admission, HA,
     // metadata cleanup and scheduling. The pool owns resource validation
@@ -201,37 +186,9 @@ class StoragePool final {
     bool ApplyTopology(MarkDrained op);
     void ApplyTopology(FinishDrain op);
 
-    std::vector<Segment> ClientSegments(const UUID& client) const;
-    std::optional<MountedRegion> LookupRegion(const UUID& id) const;
-    std::vector<std::string> ActiveMemorySegments() const;
-    struct DrainCandidate {
-        std::string name;
-        StorageUsage usage;
-    };
-    std::vector<DrainCandidate> SnapshotDrainCandidates(
-        std::string_view source, std::span<const std::string> targets) const;
-    std::vector<MemorySegmentSnapshot> MemorySegments() const;
-    std::optional<SegmentStatus> MemoryStatus(std::string_view name) const;
-    tl::expected<StorageUsage, ErrorCode> MemoryUsage(
-        std::string_view name) const;
-    std::optional<UUID> MemoryOwner(std::string_view name) const;
-    bool HasAllocatedMemory(std::string_view name) const;
-    bool HasMemoryEndpoint(std::string_view endpoint) const;
-    bool IsFabricEligible(std::span<const Replica> replicas,
-                          std::string_view domain) const;
-    bool CanCopyWithinFabric(std::string_view source,
-                             std::string_view target) const;
-    auto NoFRegions() const {
-        return segment_pool_.AcquireReadAccess().SnapshotNoFRegions();
+    [[nodiscard]] SegmentView Segments() const {
+        return SegmentView(segment_pool_);
     }
-    auto NoFOwners(std::string_view name) const {
-        return segment_pool_.AcquireReadAccess().GetNoFRegionOwners(name);
-    }
-    tl::expected<void, ErrorCode> ValidateTargets(
-        std::span<const std::string> targets,
-        ErrorCode missing = ErrorCode::SEGMENT_NOT_FOUND) const;
-    bool CanSubmitTransfer(std::string_view source, const UUID& owner,
-                           std::span<const std::string> targets) const;
 
     // The exclusive gate spans the upper layer's matching queue change.
     struct MountLocalSsd {
@@ -244,7 +201,6 @@ class StoragePool final {
     struct RetiredMount {
         LocalSsdMountLock::ExclusiveGuard gate;
         LocalSsdManager::Mount mount;
-        std::optional<int64_t> capacity;
     };
     [[nodiscard]] LocalSsdMountLock::ExclusiveGuard ApplyTopology(
         MountLocalSsd op);
@@ -277,6 +233,21 @@ class StoragePool final {
     std::vector<UUID> ColdWriteCandidates(const UUID& writer) const;
 
    private:
+    tl::expected<std::vector<Replica>, ErrorCode> PlaceMemoryReplicas(
+        const ReplicaAllocationRequest& request,
+        PlacementDiagnostics* diagnostics) const;
+#ifdef USE_NOF
+    tl::expected<std::vector<Replica>, ErrorCode> AllocateNoFReplicas(
+        const ReplicaAllocationRequest& request,
+        PlacementDiagnostics* diagnostics) const;
+#endif
+
+    void RecordAllocationFailure(RegionMedia medium) noexcept {
+        assert(medium != RegionMedia::ANY);
+        (medium == RegionMedia::MEMORY ? memory_failures_ : nof_failures_)
+            .fetch_add(1, std::memory_order_relaxed);
+    }
+
     const std::string root_fs_dir_;
     const std::string cluster_id_;
     const AllocationStrategyType allocation_strategy_type_;

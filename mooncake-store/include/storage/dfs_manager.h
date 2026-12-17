@@ -25,27 +25,30 @@ class DfsAllocatorInterface;
 class ImmutableBucketAllocator;
 class ShardAllocator;
 
-// Borrowed by the admin RPCs. Only DfsManager installs or resets the
-// allocator, whose lifetime is bounded by that of the manager.
-class DfsShardAdmin {
-   public:
-    // Admin RPCs (return UNAVAILABLE_IN_CURRENT_MODE outside shard mode).
-    [[nodiscard]] tl::expected<int, ErrorCode> GetShardCount() const;
-    [[nodiscard]] tl::expected<int, ErrorCode> ExpandShards(int target_count);
-
-   protected:
-    DfsShardAdmin() = default;
-    ~DfsShardAdmin() = default;
-    ShardAllocator* shard_allocator_{nullptr};
-};
-
 // Owns filesystem DFS allocators (shard / immutable-bucket), closed-loop
 // periodic eviction, and single-flight bucket exhaustion recovery. Holds zero
 // KVCS state and stops its maintenance thread on Stop().
-class DfsManager final : public DfsShardAdmin {
+class DfsManager final {
    public:
     DfsManager();
     ~DfsManager();
+
+    // The view follows the manager across allocator resets. Only these two
+    // operations are available to the shard admin RPCs.
+    class ShardView {
+       public:
+        ShardView(const ShardView&) = delete;
+        ShardView& operator=(const ShardView&) = delete;
+        [[nodiscard]] tl::expected<int, ErrorCode> GetShardCount() const;
+        [[nodiscard]] tl::expected<int, ErrorCode> ExpandShards(
+            int target_count);
+
+       private:
+        friend class DfsManager;
+        ShardView() = default;
+        ShardAllocator* allocator_ = nullptr;  // Owned by DfsManager.
+    };
+    ShardView shards;
 
     DfsManager(const DfsManager&) = delete;
     DfsManager& operator=(const DfsManager&) = delete;

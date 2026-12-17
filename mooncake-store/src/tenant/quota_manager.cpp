@@ -7,28 +7,6 @@
 #include <utility>
 
 namespace mooncake {
-namespace {
-
-// Serialize read/modify/save of the whole connector snapshot. Admissions,
-// usage changes and capacity recomputations never wait on connector I/O.
-class PolicyUpdate {
-   public:
-    explicit PolicyUpdate(std::atomic_flag& busy) : busy_(busy) {
-        while (busy_.test_and_set(std::memory_order_acquire))
-            busy_.wait(true, std::memory_order_relaxed);
-    }
-    ~PolicyUpdate() {
-        busy_.clear(std::memory_order_release);
-        busy_.notify_one();
-    }
-    PolicyUpdate(const PolicyUpdate&) = delete;
-    PolicyUpdate& operator=(const PolicyUpdate&) = delete;
-
-   private:
-    std::atomic_flag& busy_;
-};
-}  // namespace
-
 TenantQuotaManager::TenantQuotaManager(CapacityFn allocatable_capacity)
     : allocatable_capacity_(std::move(allocatable_capacity)) {}
 
@@ -47,7 +25,7 @@ void TenantQuotaManager::LoadPoliciesOrThrow() {
         throw std::runtime_error(
             "tenant quota policy store is not initialized");
     }
-    PolicyUpdate update(updating_);
+    std::lock_guard update(update_mutex_);
     auto snapshot = policy_store_->Load();
     if (!snapshot) {
         throw std::runtime_error("failed to load tenant quota policy: " +
@@ -82,7 +60,7 @@ tl::expected<TenantQuotaSnapshot, ErrorCode> TenantQuotaManager::UpsertPolicy(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    PolicyUpdate update(updating_);
+    std::lock_guard update(update_mutex_);
     auto policy = BuildPolicySnapshot();
     policy.tenant_quotas[tenant_id.value()] = requested_quota_bytes;
     auto save_result = policy_store_->Save(policy);
@@ -104,7 +82,17 @@ TenantQuotaManager::DeletePolicy(
     const TenantId& tenant_id,
     const std::function<bool(const TenantId&)>& tenant_has_objects) {
     assert(tenant_id.IsValid());
-    PolicyUpdate update(updating_);
+    if (!table_.IsTenantRegistered(tenant_id)) {
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+    // ObjectCount includes disk-only objects. Check before changing admission,
+    // without nesting a namespace lookup under either control-plane lock.
+    const auto completed = AccountFor(tenant_id).CompletedWrites();
+    if (tenant_has_objects(tenant_id)) {
+        return tl::make_unexpected(ErrorCode::TENANT_NOT_EMPTY);
+    }
+
+    std::lock_guard update(update_mutex_);
     auto policy = BuildPolicySnapshot();
     auto policy_it = policy.tenant_quotas.find(tenant_id.value());
     if (policy_it == policy.tenant_quotas.end()) {
@@ -123,18 +111,14 @@ TenantQuotaManager::DeletePolicy(
     };
 
     std::unique_lock admission_lock(policy_mutex_);
-    auto disable_result = table_.DisableTenantPolicyIfEmpty(tenant_id);
+    auto disable_result =
+        table_.DisableTenantPolicyIfEmpty(tenant_id, completed);
     admission_lock.unlock();
     if (!disable_result) {
         return tl::make_unexpected(disable_result.error() ==
                                            TenantQuotaError::kTenantNotEmpty
                                        ? ErrorCode::TENANT_NOT_EMPTY
                                        : ErrorCode::OBJECT_NOT_FOUND);
-    }
-
-    if (tenant_has_objects(tenant_id)) {
-        restore_policy();
-        return tl::make_unexpected(ErrorCode::TENANT_NOT_EMPTY);
     }
 
     policy.tenant_quotas.erase(policy_it);

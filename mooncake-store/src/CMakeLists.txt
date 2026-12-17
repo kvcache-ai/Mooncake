@@ -53,6 +53,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     segment/pool_mount.cpp
     segment/pool_write_access.cpp
     segment/pool_read_access.cpp
+    segment/view.cpp
     tenant/quota.cpp
     tenant/quota_manager.cpp
     tenant/quota_policy.cpp

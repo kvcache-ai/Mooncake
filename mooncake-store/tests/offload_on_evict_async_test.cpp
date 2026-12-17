@@ -79,7 +79,7 @@ class OffloadOnEvictAsyncTest : public ::testing::Test {
     static std::unique_ptr<MasterService> Start(
         const MasterServiceConfig& config = AsyncConfig()) {
         auto service = std::make_unique<MasterService>(config);
-        MasterServiceTestPeer(*service).StopEvictionThreadForTesting();
+        MasterServiceTestPeer::StopEvictionForTesting(*service);
         return service;
     }
 
@@ -1706,7 +1706,7 @@ TEST_P(OffloadOnEvictAsyncStressTest, ConcurrentPutsLandingsRemovesUnmounts) {
         << " unmounts=" << unmounts.load();
     // What the stores dropped is the reaper's; what is still queued is
     // taken and failed.
-    peer.StopEvictionThreadForTesting();
+    MasterServiceTestPeer::StopEvictionForTesting(*service);
     peer.DiscardExpiredForTesting(std::chrono::system_clock::now() +
                                   std::chrono::hours(1));
     for (const auto& owner : owners) {
