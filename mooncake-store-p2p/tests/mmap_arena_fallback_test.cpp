@@ -4,6 +4,8 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <unistd.h>
+
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
@@ -113,8 +115,8 @@ TEST_F(MmapArenaFallbackTest, RejectsAlignmentOverflowBeforeMmap) {
     auto expect_overflow = [] {
         // A wrapped length of zero would also fail in mmap().
         testing::internal::CaptureStderr();
-        void* ptr = allocate_buffer_mmap_memory(
-            std::numeric_limits<size_t>::max(), 0);
+        void* ptr =
+            allocate_buffer_mmap_memory(std::numeric_limits<size_t>::max(), 0);
         const auto logs = testing::internal::GetCapturedStderr();
         EXPECT_EQ(ptr, nullptr) << logs;
         EXPECT_NE(logs.find("mmap size alignment overflow"), std::string::npos)
@@ -129,6 +131,23 @@ TEST_F(MmapArenaFallbackTest, RejectsAlignmentOverflowBeforeMmap) {
         SCOPED_TRACE(size);
         ASSERT_EQ(setenv("MC_STORE_HUGEPAGE_SIZE", size, 1), 0);
         expect_overflow();
+    }
+}
+
+TEST_F(MmapArenaFallbackTest, PublishesMappedSizeOnlyOnSuccess) {
+    ASSERT_EQ(unsetenv("MC_STORE_USE_HUGEPAGE"), 0);
+    const size_t page = getpagesize();
+    size_t mapped_size = 0;
+    void* ptr = allocate_buffer_mmap_memory(page + 1, 64, mapped_size);
+    ASSERT_NE(ptr, nullptr);
+    EXPECT_EQ(mapped_size, 2 * page);
+    free_buffer_mmap_memory(ptr, mapped_size);
+
+    for (size_t size : {size_t{0}, std::numeric_limits<size_t>::max()}) {
+        SCOPED_TRACE(size);
+        mapped_size = page;
+        EXPECT_EQ(allocate_buffer_mmap_memory(size, 64, mapped_size), nullptr);
+        EXPECT_EQ(mapped_size, 0u);
     }
 }
 

@@ -28,7 +28,7 @@ class BufferHandle;
 class ClientBufferAllocator
     : public std::enable_shared_from_this<ClientBufferAllocator> {
    public:
-    // Create for heap-allocated memory
+    // Create for allocator-owned memory
     static std::shared_ptr<ClientBufferAllocator> create(
         size_t size, const std::string& protocol = "",
         bool use_hugepage = false);
@@ -47,25 +47,31 @@ class ClientBufferAllocator
     ClientBufferAllocator(ClientBufferAllocator&&) = delete;
     ClientBufferAllocator& operator=(ClientBufferAllocator&&) = delete;
 
-    [[nodiscard]] void* getBase() const { return buffer_; }
+    [[nodiscard]] void* getBase() const {
+        return external_buffer_ ? external_buffer_ : owned_buffer_.get();
+    }
 
     [[nodiscard]] size_t size() const { return buffer_size_; }
 
     [[nodiscard]] std::optional<BufferHandle> allocate(size_t size);
 
    private:
-    // Private constructors for different memory types
+    friend class ClientBufferTest;
+
     ClientBufferAllocator(size_t size, const std::string& protocol,
                           bool use_hugepage);
-    ClientBufferAllocator(void* addr, size_t size, const std::string& protocol);
+    ClientBufferAllocator(void* addr, size_t size);
 
+    struct BufferDeleter {
+        std::string protocol;
+        size_t mapped_size = 0;  // Nonzero only for a successful direct mmap.
+        void operator()(void* ptr) const noexcept;
+    };
+
+    std::unique_ptr<void, BufferDeleter> owned_buffer_;
+    void* external_buffer_ = nullptr;
+    size_t buffer_size_;  // Usable bytes, excluding any page padding.
     std::shared_ptr<offset_allocator::OffsetAllocator> allocator_;
-
-    std::string protocol;
-    void* buffer_;
-    size_t buffer_size_;
-    bool is_external_memory_ = false;
-    bool use_hugepage_ = false;
 };
 
 /**

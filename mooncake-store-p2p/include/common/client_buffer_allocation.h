@@ -47,8 +47,8 @@ inline size_t align_up(size_t size, size_t alignment) {
 }
 
 // A zero page size means that no page alignment was requested.
-[[nodiscard]] inline std::optional<size_t> try_align_to_page(
-    size_t size, size_t page_size) {
+[[nodiscard]] inline std::optional<size_t> try_align_to_page(size_t size,
+                                                             size_t page_size) {
     if (page_size == 0) return size;
     const size_t padding = page_size - 1;
     if (size > std::numeric_limits<size_t>::max() - padding) {
@@ -60,8 +60,15 @@ inline size_t align_up(size_t size, size_t alignment) {
 [[nodiscard]] size_t get_hugepage_size_from_env(
     unsigned int* out_flags = nullptr, bool use_memfd = false);
 
+// Use the length-reporting overload when the requested size needs padding.
 void* allocate_buffer_mmap_memory(size_t total_size, size_t alignment);
 
-void free_buffer_mmap_memory(void* ptr, size_t total_size);
+// On success, mapped_size is the page-rounded length to pass to munmap.
+// On failure it is zero. The requested alignment does not change this length.
+void* allocate_buffer_mmap_memory(size_t total_size, size_t alignment,
+                                  size_t& mapped_size);
+
+// Release exactly the supplied extent, independent of the current environment.
+void free_buffer_mmap_memory(void* ptr, size_t mapped_size);
 
 }  // namespace mooncake

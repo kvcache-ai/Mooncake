@@ -27,7 +27,7 @@ std::shared_ptr<ClientBufferAllocator> ClientBufferAllocator::create(
 // The caller retains ownership of the external buffer.
 tl::expected<std::shared_ptr<ClientBufferAllocator>, ErrorCode>
 ClientBufferAllocator::create(void* addr, size_t size,
-                              const std::string& protocol) {
+                              const std::string& /*protocol*/) {
     const auto base = reinterpret_cast<uintptr_t>(addr);
     if (!addr || size == 0 ||
         size > std::numeric_limits<uintptr_t>::max() - base) {
@@ -37,7 +37,7 @@ ClientBufferAllocator::create(void* addr, size_t size,
     }
     try {
         return std::shared_ptr<ClientBufferAllocator>(
-            new ClientBufferAllocator(addr, size, protocol));
+            new ClientBufferAllocator(addr, size));
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to create external buffer allocator: "
                    << e.what();
@@ -48,46 +48,52 @@ ClientBufferAllocator::create(void* addr, size_t size,
 ClientBufferAllocator::ClientBufferAllocator(size_t size,
                                              const std::string& protocol,
                                              bool use_hugepage)
-    : protocol(protocol), buffer_size_(size), use_hugepage_(use_hugepage) {
-    if (size == 0) {
-        buffer_ = nullptr;
-        allocator_ = nullptr;
-        return;
-    }
-    // Align to 64 bytes(cache line size) for better cache performance
+    : owned_buffer_(nullptr, BufferDeleter{protocol}), buffer_size_(size) {
+    if (size == 0) return;
+
     constexpr size_t alignment = 64;
-    if (use_hugepage_) {
-        buffer_ = allocate_buffer_mmap_memory(size, alignment);
+    if (use_hugepage) {
+        auto& mapped_size = owned_buffer_.get_deleter().mapped_size;
+        owned_buffer_.reset(
+            allocate_buffer_mmap_memory(size, alignment, mapped_size));
     } else {
-        buffer_ = allocate_buffer_allocator_memory(size, protocol, alignment);
+        owned_buffer_.reset(
+            allocate_buffer_allocator_memory(size, protocol, alignment));
     }
-    if (!buffer_) {
+    if (!owned_buffer_) {
+        LOG(ERROR) << "Failed to allocate client buffer, size=" << size
+                   << ", protocol=" << protocol << ", mmap=" << use_hugepage;
         throw std::bad_alloc();
     }
 
-    allocator_ = mooncake::offset_allocator::OffsetAllocator::create(
-        reinterpret_cast<uint64_t>(buffer_), size);
-}
-
-ClientBufferAllocator::ClientBufferAllocator(void* addr, size_t size,
-                                             const std::string& protocol)
-    : protocol(protocol), buffer_size_(size) {
-    buffer_ = addr;
-    is_external_memory_ = true;
-    allocator_ = mooncake::offset_allocator::OffsetAllocator::create(
-        reinterpret_cast<uint64_t>(buffer_), size);
-}
-
-ClientBufferAllocator::~ClientBufferAllocator() {
-    // Free the aligned allocated memory or unmap shared memory
-    if (!is_external_memory_ && buffer_) {
-        if (use_hugepage_) {
-            free_buffer_mmap_memory(buffer_, buffer_size_);
-        } else {
-            free_memory(protocol, buffer_);
-        }
+    // The owner also releases the buffer if offset allocator creation throws.
+    try {
+        allocator_ = offset_allocator::OffsetAllocator::create(
+            reinterpret_cast<uint64_t>(owned_buffer_.get()), size);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Failed to create buffer offset allocator, size=" << size
+                   << ": " << e.what();
+        throw;
     }
 }
+
+ClientBufferAllocator::ClientBufferAllocator(void* addr, size_t size)
+    : owned_buffer_(nullptr, BufferDeleter{}),
+      external_buffer_(addr),
+      buffer_size_(size),
+      allocator_(offset_allocator::OffsetAllocator::create(
+          reinterpret_cast<uint64_t>(addr), size)) {}
+
+void ClientBufferAllocator::BufferDeleter::operator()(
+    void* ptr) const noexcept {
+    if (mapped_size != 0) {
+        free_buffer_mmap_memory(ptr, mapped_size);
+    } else {
+        free_memory(protocol, ptr);
+    }
+}
+
+ClientBufferAllocator::~ClientBufferAllocator() = default;
 
 std::optional<BufferHandle> ClientBufferAllocator::allocate(size_t size) {
     // Reject oversized requests before the offset allocator rounds them up.

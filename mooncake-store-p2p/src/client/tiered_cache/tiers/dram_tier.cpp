@@ -124,7 +124,6 @@ tl::expected<std::string, ErrorCode> DramCacheTier::AllocateMemory() {
                        << ", page=" << hugepage_size << ", tier=" << tier_id_;
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
-        const size_t mapped_size = *aligned;
 
         struct bitmask* saved_nodemask = nullptr;
         if (numa_node_.has_value()) {
@@ -144,8 +143,9 @@ tl::expected<std::string, ErrorCode> DramCacheTier::AllocateMemory() {
             numa_free_nodemask(nodemask);
         }
 
+        size_t mapped_size;
         char* hp_ptr = static_cast<char*>(
-            allocate_buffer_mmap_memory(mapped_size, hugepage_size));
+            allocate_buffer_mmap_memory(*aligned, hugepage_size, mapped_size));
 
         if (saved_nodemask != nullptr) {
             numa_set_membind(saved_nodemask);
@@ -153,7 +153,7 @@ tl::expected<std::string, ErrorCode> DramCacheTier::AllocateMemory() {
         }
 
         if (!hp_ptr) {
-            LOG(ERROR) << "Failed to allocate hugepage memory (" << mapped_size
+            LOG(ERROR) << "Failed to allocate hugepage memory (" << *aligned
                        << " bytes) for DramCacheTier " << tier_id_;
             return tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         }

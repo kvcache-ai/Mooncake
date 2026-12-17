@@ -4,7 +4,11 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -28,6 +32,18 @@ class ClientBufferTest : public ::testing::Test {
     void TearDown() override {
         // Cleanup glog
         google::ShutdownGoogleLogging();
+    }
+
+    static void ExpectUnmapped(void* base) {
+        unsigned char state;
+        const int rc = mincore(base, 1, &state);
+        const int error = errno;
+        EXPECT_EQ(rc, -1);
+        EXPECT_EQ(error, ENOMEM);
+    }
+
+    static size_t MappedSize(const ClientBufferAllocator& pool) {
+        return pool.owned_buffer_.get_deleter().mapped_size;
     }
 
     // Helper function to verify buffer handle properties
@@ -85,15 +101,36 @@ TEST_F(ClientBufferTest, ExternalPoolRejectsInvalidExtents) {
 TEST_F(ClientBufferTest, RdmaExternalBufferRetainsCallerOwnership) {
     std::vector<unsigned char> storage(3 * SZ_2MB + 64, 0x5a);
     {
-        auto allocator =
-            ClientBufferAllocator::create(storage.data(), storage.size(), "rdma")
-                .value();
+        auto allocator = ClientBufferAllocator::create(storage.data(),
+                                                       storage.size(), "rdma")
+                             .value();
         ASSERT_NE(allocator, nullptr);
         EXPECT_EQ(allocator->getBase(), storage.data());
     }
     std::memset(storage.data(), 0xa5, storage.size());
     EXPECT_EQ(storage.front(), 0xa5);
     EXPECT_EQ(storage.back(), 0xa5);
+}
+
+TEST_F(ClientBufferTest, MappedPoolKeepsPaddingPrivateUntilLastHandle) {
+    if (get_hugepage_size_from_env() != 0) {
+        GTEST_SKIP() << "This test uses a regular-page mapping";
+    }
+    const size_t page = getpagesize();
+    const size_t requested = page + 64;
+    auto pool = ClientBufferAllocator::create(requested, "tcp", true);
+    ASSERT_EQ(pool->size(), requested);
+    EXPECT_EQ(MappedSize(*pool), 2 * page);
+    EXPECT_FALSE(pool->allocate(requested + 1));
+    auto handle = pool->allocate(64);
+    ASSERT_TRUE(handle);
+    void* base = pool->getBase();
+    pool.reset();
+
+    unsigned char state;
+    EXPECT_EQ(mincore(base, 1, &state), 0);
+    handle.reset();
+    ExpectUnmapped(base);
 }
 
 // Test multiple allocations
