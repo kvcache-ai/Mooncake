@@ -1235,6 +1235,32 @@ class BucketStorageBackend : public StorageBackendInterface {
         std::unordered_map<std::string, StorageValueSpan>& spans,
         bool require_exact_size);
 
+    // One value of a BatchLoad / BatchLoadSpans call and where to read it.
+    struct BucketReadPlan {
+        std::string key;
+        int64_t bucket_id;
+        int64_t offset;
+        int64_t key_size;
+        int64_t data_size;
+        int64_t value_offset;
+        Slice dest_slice;
+        int disk_index;
+    };
+
+#ifdef USE_URING
+    // One bucket file of a batch and the values to read from it.
+    struct UringBucketReads {
+        UringFile* file;
+        const std::vector<BucketReadPlan>* plans;
+    };
+
+    // Reads every value of `buckets` with one sliding-window io_uring batch
+    // and moves each destination pointer to the first value byte.
+    tl::expected<void, ErrorCode> BatchLoadUring(
+        const std::vector<UringBucketReads>& buckets,
+        std::unordered_map<std::string, StorageValueSpan>& spans);
+#endif
+
     tl::expected<std::shared_ptr<BucketMetadata>, ErrorCode> BuildBucket(
         int64_t bucket_id,
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
