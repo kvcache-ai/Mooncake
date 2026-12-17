@@ -430,6 +430,10 @@ Frees memory previously allocated with `allocateLocalMemory`.
 - `addr`: Pointer to the memory to free.
 - Return value: `Status::OK()` on success; otherwise a non-OK status.
 
+If freeing an SHM allocation fails during cleanup, retry `freeLocalMemory`
+with the same address. The backing name may already have been removed, so
+do not re-register the allocation while cleanup is pending.
+
 #### TransferEngine::registerLocalMemory
 
 ```cpp
