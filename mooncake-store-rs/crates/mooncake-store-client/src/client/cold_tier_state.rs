@@ -12,6 +12,8 @@ pub enum ColdTierShutdownMode {
     /// Full cleanup: delete all owned routes and SSD data.
     /// On Drop: remove our DRAM replicas, delete cold-only routes, delete SSD files,
     /// mark devices Unregistered.
+    /// Hard pinning does not preserve this owner's replicas during decommission.
+    /// Use `Restart` to preserve cold data, or migrate it before retiring the owner.
     Decommission,
 }
 
@@ -329,9 +331,17 @@ impl OffloadPressureTracker {
     }
 }
 
+#[cfg(test)]
+type ClockHandoffHook = Box<dyn FnMut(&mut StorageClockState) + Send>;
+
 #[derive(Default)]
 struct HotReplicaTracker {
+    // Keep the hand and scan budget with one picker across clock lock handoffs.
+    // Pickers and rebuilds take this before clock. Ordinary updates only take clock.
+    selection: Mutex<()>,
     clock: Mutex<StorageClockState>,
+    #[cfg(test)]
+    before_handoff: Mutex<Option<ClockHandoffHook>>,
 }
 
 struct ColdTierAdmission {

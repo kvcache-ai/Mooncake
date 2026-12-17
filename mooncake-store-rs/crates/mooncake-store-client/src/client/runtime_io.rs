@@ -460,6 +460,16 @@ impl StoreClient {
         let mut current = current.cloned();
         let mut attempt = 0usize;
         loop {
+            if let Some(route) = current.as_ref() {
+                if self.existing_snapshot_matches(route, &policy.storage_policy, value.len()) {
+                    return Ok(route.clone());
+                }
+                if route.is_hard_pinned() || policy.storage_policy.with_hard_pin {
+                    return Err(StoreError::Conflict(format!(
+                        "immutable snapshot object already exists for key {key}"
+                    )));
+                }
+            }
             attempt = attempt.saturating_add(1);
             self.flush_due_reclaims_best_effort();
             let quota_reservation = self.reserve_tenant_quota_for_put(
@@ -568,6 +578,8 @@ impl StoreClient {
                 .unwrap_or(RouteVersion(1));
             let checksum = payload_checksum(value);
             let mut route = ObjectRoute {
+                storage_policy: (!policy.storage_policy.is_default())
+                    .then(|| Box::new(policy.storage_policy.clone())),
                 key: scoped_key.clone(),
                 namespace: Some(mooncake_store_core::NamespaceScope::with_defaults(
                     Some(tenant),
@@ -4787,39 +4799,35 @@ impl StoreClient {
         lengths: &[usize],
         start: usize,
     ) -> Result<Option<(usize, ScratchReservation)>> {
-        let mut chunk_lengths = Vec::new();
-        let mut best = None;
-        for end in start..remote_indices.len() {
-            chunk_lengths.push(lengths[remote_indices[end]]);
-            let planned = {
-                let state = self.state.lock();
-                state.memory_ref()?.plan_scratch(&chunk_lengths)
-            };
-            match planned {
-                Ok(scratch) => best = Some((end + 1, scratch)),
-                Err(StoreError::Allocator(_)) if best.is_some() => break,
-                Err(StoreError::Allocator(_)) => {
-                    debug!(
-                        runtime = %self.lease.runtime,
-                        remote_index = remote_indices[start],
-                        requested_bytes = lengths[remote_indices[start]],
-                        "remote get request exceeds scratch window; falling back to direct path"
-                    );
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
-            }
+        if start >= remote_indices.len() {
+            return Ok(None);
         }
-        if let Some((end, _)) = best.as_ref() {
+        let planned = {
+            let state = self.state.lock();
+            state.memory_ref()?.plan_scratch_prefix(
+                remote_indices[start..]
+                    .iter()
+                    .map(|&index| lengths[index]),
+            )?
+        };
+        let Some(scratch) = planned else {
             debug!(
                 runtime = %self.lease.runtime,
-                start,
-                end = *end,
-                items = end.saturating_sub(start),
-                "planned remote batch get scratch window"
+                remote_index = remote_indices[start],
+                requested_bytes = lengths[remote_indices[start]],
+                "remote get request exceeds scratch window; falling back to direct path"
             );
-        }
-        Ok(best)
+            return Ok(None);
+        };
+        let end = start + scratch.len();
+        debug!(
+            runtime = %self.lease.runtime,
+            start,
+            end,
+            items = scratch.len(),
+            "planned remote batch get scratch window"
+        );
+        Ok(Some((end, scratch)))
     }
 
     fn segment_info_covers_target(info: &SegmentInfo, target_offset: u64, length: u64) -> bool {

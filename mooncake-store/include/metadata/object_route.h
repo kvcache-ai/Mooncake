@@ -19,10 +19,9 @@
 // Locking: a stripe lock is held only to find, create or drop a slot, and
 // across a cursor, which only tries slot locks while it holds one. Nothing
 // waits for a slot lock while holding a stripe lock, so a slot holder may
-// still look up other keys. A thread holds at most one slot lock at a time (a
-// cursor holds the one it stands on), since two writers each holding one key
-// and waiting for the other's would deadlock. The group index is a leaf under
-// a slot lock.
+// still look up other keys. Never wait for a slot while holding another:
+// bucket eviction acquires additional slots only with TryWrite and backs
+// off on contention. The group index is a leaf under a slot lock.
 //
 // Layout: every key costs one allocation. Its slot lives in its stripe's map
 // node, next to the key it is filed under, and holds the object inline. Guards
@@ -496,12 +495,18 @@ class ObjectRoute {
     }
     // Nonblocking key-lock admission for background range eviction. Finding
     // the slot still takes its stripe lock; no key lock is waited on.
-    [[nodiscard]] std::optional<WriteGuard> TryWrite(std::string_view key) {
+    // A caller allowing absent keys must distinguish them from busy ones.
+    [[nodiscard]] std::optional<WriteGuard> TryWrite(
+        std::string_view key, bool* contended = nullptr) {
+        if (contended) *contended = false;
         SlotHandle slot = FindSlot(key);
         if (!slot) return std::nullopt;
         WriteGuard guard(this, std::move(slot), std::try_to_lock);
-        if (!guard.lock_.owns_lock() || !guard.has_object())
+        if (!guard.lock_.owns_lock()) {
+            if (contended) *contended = true;
             return std::nullopt;
+        }
+        if (!guard.has_object()) return std::nullopt;
         return std::optional<WriteGuard>(std::move(guard).HandOut());
     }
     // The same, only while `ref` is still the key's current publication.
