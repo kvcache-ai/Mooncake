@@ -911,6 +911,7 @@ struct ExtentStoreEngineInner {
     active_segment_id: u64,
     active_offset: u64,
     generation: u64,
+    device_epoch: u64,
     segments: BTreeMap<u64, ExtentStoreSegment>,
     free_extents: ExtentStoreFreeExtents,
     pending_deletes: BTreeMap<(u64, u64, u64), ExtentStorePendingDelete>,
@@ -944,6 +945,7 @@ struct ExtentStoreSegment {
     // sweep freezes a segment only when this predates its grace cutoff, so a
     // write that took a free extent but has not landed yet is never scanned.
     last_allocated_at: std::time::SystemTime,
+    sealed_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -2192,6 +2194,9 @@ impl ExtentStoreEngine {
                     error = %error,
                     "failed to remove dead extent store segment after rollover"
                 );
+            } else {
+                let inner = self.inner.lock();
+                persist_extent_store_device_meta_best_effort(&self.root, &inner);
             }
         }
     }
@@ -3627,6 +3632,8 @@ fn reserve_extent_store_record_space(
         inner.active_segment_id = next_segment_id;
         inner.active_offset = 0;
         inner.segments.insert(next_segment_id, segment);
+        note_extent_store_segment_sealed(inner, old_segment_id);
+        persist_extent_store_device_meta_best_effort(root, inner);
     }
 
     let segment_id = inner.active_segment_id;
@@ -4899,6 +4906,7 @@ fn push_iovec_after_skip(iovecs: &mut Vec<libc::iovec>, buffer: &[u8], remaining
 }
 
 include!("extent_store_recovery.rs");
+include!("extent_store_device_meta.rs");
 
 fn encode_record_header(
     header: &mut [u8],
@@ -7832,6 +7840,215 @@ mod extent_store_engine_tests {
             .expect("second get should succeed")
             .expect("second payload should exist");
         assert_eq!(second, second_payload);
+    }
+
+    fn read_device_meta(root: &std::path::Path) -> serde_json::Value {
+        let bytes = std::fs::read(root.join("meta").join("device.json"))
+            .expect("device metadata should exist");
+        serde_json::from_slice(&bytes).expect("device metadata should parse")
+    }
+
+    fn segment_file_names(root: &std::path::Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(root.join("segments"))
+            .expect("segment directory should exist")
+            .map(|entry| {
+                entry
+                    .expect("segment entry should read")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.ends_with(".seg"))
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn extent_store_device_meta_records_epoch_and_active_segment() {
+        let root = test_extent_store_root("device-meta-fresh");
+        let payload = b"device-meta-fresh";
+        let engine = ExtentStoreEngine::new_with_segment_size(root.path(), 1024 * 1024)
+            .expect("engine should start");
+        let locator = engine
+            .put("device-meta/fresh", payload)
+            .expect("put should succeed");
+        drop(engine);
+        let engine = ExtentStoreEngine::new_with_segment_size(root.path(), 1024 * 1024)
+            .expect("engine should restart");
+        drop(engine);
+
+        let meta = read_device_meta(root.path());
+        assert_eq!(meta["version"].as_u64(), Some(1));
+        assert_eq!(meta["epoch"].as_u64(), Some(0));
+        let segments = meta["segments"].as_array().expect("segments");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0]["state"], "active");
+        assert!(segments[0]["sealed_at_ms"].is_null());
+        assert!(segments[0]["last_verified_at_ms"].is_null());
+        assert!(segments[0]["live_bytes"].as_u64().unwrap() > 1);
+        let segment_id = ExtentStoreLocator::decode(&locator)
+            .expect("locator should decode")
+            .segment_id;
+        let epoch = std::fs::read_to_string(
+            root.path()
+                .join("meta")
+                .join("segment-epoch")
+                .join(format!("{segment_id:016x}")),
+        )
+        .expect("segment epoch should exist");
+        assert_eq!(epoch.trim(), "0");
+    }
+
+    #[test]
+    fn extent_store_device_meta_rebuilds_without_unlinking_or_bumping_epoch() {
+        let root = test_extent_store_root("device-meta-rebuild");
+        let payload = b"device-meta-rebuild";
+        let locator = {
+            let engine = ExtentStoreEngine::new_with_segment_size(root.path(), 1024 * 1024)
+                .expect("engine should start");
+            engine
+                .put("device-meta/rebuild", payload)
+                .expect("put should succeed")
+        };
+        let segment_id = ExtentStoreLocator::decode(&locator)
+            .expect("locator should decode")
+            .segment_id;
+        let segment_path = root
+            .path()
+            .join("segments")
+            .join(format!("{segment_id:016x}.seg"));
+        let segment_len = std::fs::metadata(&segment_path)
+            .expect("segment should exist")
+            .len();
+        let epoch_path = root
+            .path()
+            .join("meta")
+            .join("segment-epoch")
+            .join(format!("{segment_id:016x}"));
+        std::fs::write(&epoch_path, "7\n").expect("segment epoch should be writable");
+        std::fs::write(root.path().join("meta").join("device.json"), b"{not json")
+            .expect("device metadata should be replaceable");
+        let files_before = segment_file_names(root.path());
+
+        let engine = ExtentStoreEngine::new_with_segment_size(root.path(), 1024 * 1024)
+            .expect("engine should restart");
+        assert_eq!(
+            engine
+                .get(&locator, payload.len() as u64)
+                .expect("read should succeed")
+                .expect("payload should remain"),
+            payload
+        );
+        drop(engine);
+
+        assert_eq!(segment_file_names(root.path()), files_before);
+        assert_eq!(
+            std::fs::metadata(&segment_path)
+                .expect("segment should remain")
+                .len(),
+            segment_len
+        );
+        let meta = read_device_meta(root.path());
+        assert_eq!(meta["epoch"].as_u64(), Some(7));
+        assert!(meta["segments"]
+            .as_array()
+            .expect("segments")
+            .iter()
+            .all(|segment| segment["last_verified_at_ms"].is_null()));
+        assert_eq!(
+            std::fs::read_to_string(&epoch_path)
+                .expect("segment epoch should remain")
+                .trim(),
+            "7"
+        );
+    }
+
+    #[test]
+    fn extent_store_device_meta_preserves_seal_time_and_rewrites_stale_accounting() {
+        let root = test_extent_store_root("device-meta-seal");
+        let segment_size = EXTENT_STORE_ALIGNMENT * 2;
+        let payload = vec![1u8; EXTENT_STORE_ALIGNMENT as usize];
+        let engine = ExtentStoreEngine::new_with_segment_size(root.path(), segment_size)
+            .expect("engine should start");
+        let first = engine
+            .put("device-meta/a", &payload)
+            .expect("first put should succeed");
+        let second = engine
+            .put("device-meta/b", &payload)
+            .expect("second put should succeed");
+        let first_id = ExtentStoreLocator::decode(&first)
+            .expect("first locator should decode")
+            .segment_id;
+        let second_id = ExtentStoreLocator::decode(&second)
+            .expect("second locator should decode")
+            .segment_id;
+        assert!(second_id > first_id);
+        drop(engine);
+
+        let meta = read_device_meta(root.path());
+        assert_eq!(meta["epoch"].as_u64(), Some(0));
+        let sealed = meta["segments"]
+            .as_array()
+            .expect("segments")
+            .iter()
+            .find(|segment| segment["segment_id"].as_u64() == Some(first_id))
+            .expect("sealed segment");
+        let sealed_at = sealed["sealed_at_ms"].as_u64().expect("seal time");
+        assert!(sealed["last_verified_at_ms"].is_null());
+        let active = meta["segments"]
+            .as_array()
+            .expect("segments")
+            .iter()
+            .find(|segment| segment["segment_id"].as_u64() == Some(second_id))
+            .expect("active segment");
+        assert_eq!(active["state"], "active");
+        assert!(active["sealed_at_ms"].is_null());
+        assert!(active["last_verified_at_ms"].is_null());
+
+        let mut stale = meta.clone();
+        for segment in stale["segments"].as_array_mut().expect("segments") {
+            if segment["segment_id"].as_u64() == Some(first_id) {
+                segment["live_bytes"] = serde_json::json!(1);
+            }
+        }
+        std::fs::write(
+            root.path().join("meta").join("device.json"),
+            serde_json::to_vec_pretty(&stale).expect("stale metadata should encode"),
+        )
+        .expect("stale metadata should be written");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let engine = ExtentStoreEngine::new_with_segment_size(root.path(), segment_size)
+            .expect("engine should restart");
+        assert_eq!(
+            engine
+                .get(&first, payload.len() as u64)
+                .expect("first read should succeed")
+                .expect("first payload should remain"),
+            payload
+        );
+        drop(engine);
+
+        let reloaded = read_device_meta(root.path());
+        assert_eq!(reloaded["epoch"].as_u64(), Some(0));
+        let sealed = reloaded["segments"]
+            .as_array()
+            .expect("segments")
+            .iter()
+            .find(|segment| segment["segment_id"].as_u64() == Some(first_id))
+            .expect("sealed segment");
+        assert_eq!(sealed["sealed_at_ms"].as_u64(), Some(sealed_at));
+        assert!(sealed["last_verified_at_ms"].is_null());
+        assert_ne!(sealed["live_bytes"].as_u64(), Some(1));
+        let second_epoch = std::fs::read_to_string(
+            root.path()
+                .join("meta")
+                .join("segment-epoch")
+                .join(format!("{second_id:016x}")),
+        )
+        .expect("new segment epoch should exist");
+        assert_eq!(second_epoch.trim(), "0");
     }
 
     #[test]
