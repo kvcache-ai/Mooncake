@@ -5362,6 +5362,35 @@ TEST_F(StorageBackendTest, BucketWriteAndWatermarkSkipBackpressuredFifoHead) {
     EXPECT_TRUE(ReadsBack(backend, 0));
 }
 
+TEST_F(StorageBackendTest, BucketWriteRetriesThrottledTailAfterProgress) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    auto opts = EvictReadBucketConfig();
+    opts.bucket_size_limit = 16 * 1024;
+    BucketStorageBackend backend(config, opts);
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr));
+    }
+    // The first bucket consumed journal space needed by the second.
+    // Retry only the second bucket before considering the hotter third.
+    std::vector<std::vector<std::string>> rounds;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        rounds.push_back(keys);
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        if (rounds.size() == 1 && ends.size() == 2) {
+            results[1] =
+                tl::make_unexpected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        }
+        return results;
+    });
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {3, 4}, nullptr));
+    EXPECT_EQ(rounds,
+              (std::vector<std::vector<std::string>>{
+                  {EvictReadKey(0), EvictReadKey(1)}, {EvictReadKey(1)}}));
+    EXPECT_TRUE(ReadsBack(backend, 2));
+}
+
 TEST_F(StorageBackendTest, BucketWatermarkBoundsBackpressurePerDisk) {
     FileStorageConfig config;
     config.storage_filepath = data_path + "/disk0," + data_path + "/disk1";

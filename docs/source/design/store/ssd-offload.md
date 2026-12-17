@@ -250,13 +250,13 @@ Eviction is split into two phases so the master is notified before files are del
 
 **Between phases** — notify master:
 
-`FileStorage` sends the matched tenant-scoped keys and exclusive bucket ends in one `BatchEvictLocalDiskBuckets` RPC per selection. The master holds the target keys while checking leases and removing replicas. A live read lease protects the last readable copy. One protected or busy key defers its entire bucket without blocking independent buckets. Pending keys remain readable and visible to local file probes until the decision arrives.
+`FileStorage` sends the matched tenant-scoped keys and exclusive bucket ends in one `BatchEvictLocalDiskBuckets` RPC per selection. The master holds the target keys while checking eligibility and removing replicas. A promotion or prefetch pin protects its SSD source even when another copy is readable. A live read lease, a hard pin, or a `PROTECT` policy protects the last readable copy. An active soft pin does the same when soft-pin eviction is disabled. One protected or busy key defers its entire bucket without blocking independent buckets. Pending keys remain readable and visible to local file and size probes until the decision arrives.
 
-The backend restores deferred buckets and skips them when selecting replacements in the same pass. It releases the write reservation before retrying and never resubmits approved buckets. A write can try another disk. Watermark eviction stays on the disk that triggered it.
+The backend restores deferred buckets and skips protected or busy buckets when selecting replacements in the same pass. It releases the write reservation before retrying and never resubmits approved buckets. A write can try another disk. Watermark eviction stays on the disk that triggered it.
 
 With HA operation logging enabled, the master reserves one journal entry per distinct matching key and commits each bucket as a single group. Keep `MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT` (default 500) at or below `--oplog_batch_max_entries` (default 1024). Lowering the bucket limit only affects new files. An existing bucket with more matching keys than the journal limit cannot be evicted until the group fits.
 
-If the journal is temporarily full, the backend skips the affected buckets without changing their LRU timestamps. After two consecutive rounds in which the journal rejects every candidate for lack of space, the backend stops retrying. Watermark eviction continues on the next disk.
+Journal backpressure leaves LRU timestamps unchanged. If an earlier bucket with keys was approved in the same RPC, its reservation may have filled the journal. Later throttled buckets remain eligible for the next round. Otherwise, the backend skips throttled buckets for the rest of the pass. After two consecutive rounds in which the journal rejects every candidate for lack of space, the backend stops retrying. Watermark eviction continues on the next disk.
 
 Upgrade the master first. An older master cannot approve the new RPC, so the new store restores pending buckets and can run out of write space. Older stores continue to use the per-key RPC and do not gain lease protection.
 

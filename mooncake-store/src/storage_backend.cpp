@@ -4290,8 +4290,7 @@ BucketStorageBackend::ReserveAndEvict(
         }
     };
 
-    // A busy disk can acquire new leased objects throughout the pass. Bound
-    // retries even then, and never submit an already refused bucket again.
+    // Bound retries even if new leased objects keep appearing.
     constexpr size_t kMaxPasses = 64;
     constexpr size_t kMaxThrottledPasses = 2;
     size_t throttled_passes = 0;
@@ -4350,8 +4349,11 @@ BucketStorageBackend::ReserveAndEvict(
             if (!decisions[i]) {
                 const auto error = decisions[i].error();
                 if (error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
-                    // Journal pressure says nothing about recency.
-                    excluded.insert(pending.buckets[i].first);
+                    // Earlier buckets may have consumed the journal slots.
+                    // Retry that suffix without changing its LRU timestamps.
+                    if (approved.keys.empty()) {
+                        excluded.insert(pending.buckets[i].first);
+                    }
                     ++throttled;
                 } else if (error == ErrorCode::OBJECT_HAS_LEASE ||
                            error == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
