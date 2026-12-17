@@ -517,3 +517,166 @@ jobs:
     with:
       testpypi_version: ${{ needs.version-stamp.outputs.package_version }}
     secrets: inherit
+
+  # Side channel. always() still runs after failed or skipped jobs, and
+  # !cancelled() does not post when the run itself is cancelled. The repository
+  # guard skips forks before a runner starts. An empty webhook exits 0 so a
+  # missing secret cannot fail the release. continue-on-error keeps a Slack
+  # outage from turning a green pre-release red; the job still shows the HTTP
+  # failure. No environment: this must not wait on nightly protection rules.
+  notify-slack:
+    name: Notify Slack
+    needs:
+      - version-stamp
+      - build
+      - build-npu
+      - publish-github-release
+      - publish-testpypi
+      - publish-npu-wheels
+      - consume-testpypi
+      - tone-integration
+    if: ${{ always() && !cancelled() && github.repository == 'kvcache-ai/Mooncake' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions: {}
+    steps:
+      - name: Post pre-release summary
+        env:
+          SLACK_PRE_RELEASE_WEBHOOK_URL: ${{ secrets.SLACK_PRE_RELEASE_WEBHOOK_URL }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REPOSITORY:-}" != "kvcache-ai/Mooncake" ]; then
+            echo "Skipping Slack notification outside kvcache-ai/Mooncake."
+            exit 0
+          fi
+          webhook="${SLACK_PRE_RELEASE_WEBHOOK_URL:-}"
+          if [ -z "${webhook//[[:space:]]/}" ]; then
+            echo "SLACK_PRE_RELEASE_WEBHOOK_URL is unset; skipping Slack notification."
+            exit 0
+          fi
+
+          payload_file="$(mktemp)"
+          response_file="$(mktemp)"
+          trap 'rm -f "$payload_file" "$response_file"' EXIT
+          python3 - <<'PY' >"$payload_file"
+          import json
+          import os
+
+          CORE_JOBS = [
+              "version-stamp",
+              "build",
+              "publish-github-release",
+              "publish-testpypi",
+              "consume-testpypi",
+              "tone-integration",
+          ]
+          NPU_JOBS = [
+              "build-npu",
+              "publish-npu-wheels",
+          ]
+          KNOWN_RESULTS = {"success", "failure", "cancelled", "skipped"}
+
+
+          def job_result(needs, name):
+              job = needs.get(name)
+              if not isinstance(job, dict):
+                  return "unknown"
+              result = job.get("result")
+              if result in KNOWN_RESULTS:
+                  return result
+              return "unknown"
+
+
+          def summarize(needs):
+              core = {name: job_result(needs, name) for name in CORE_JOBS}
+              npu = {name: job_result(needs, name) for name in NPU_JOBS}
+              core_ok = all(result == "success" for result in core.values())
+              npu_ok = all(result == "success" for result in npu.values())
+              if core_ok and npu_ok:
+                  return "passed", "good", core, npu
+              if core_ok:
+                  return "core passed, NPU failed", "warning", core, npu
+              return "failed", "danger", core, npu
+
+
+          def bullet_list(results):
+              return "\n".join(
+                  f"• `{name}`: {result}" for name, result in results.items()
+              )
+
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          tag = os.environ["RELEASE_TAG"]
+          short_sha = os.environ["COMMIT_SHA"][:7]
+          actor = os.environ["ACTOR"]
+          run_url = os.environ["RUN_URL"]
+          overall, color, core, npu = summarize(needs)
+          context = (
+              f"*Tag:* `{tag}`\n"
+              f"*Commit:* `{short_sha}`\n"
+              f"*Actor:* `{actor}`\n"
+              f"*Run:* <{run_url}|view run>"
+          )
+          payload = {
+              "text": f"Pre-Release {tag}: {overall} ({short_sha}) {run_url}",
+              "attachments": [
+                  {
+                      "color": color,
+                      "blocks": [
+                          {
+                              "type": "header",
+                              "text": {
+                                  "type": "plain_text",
+                                  "text": f"Pre-Release: {overall}",
+                                  "emoji": True,
+                              },
+                          },
+                          {
+                              "type": "section",
+                              "text": {"type": "mrkdwn", "text": context},
+                          },
+                          {
+                              "type": "section",
+                              "text": {
+                                  "type": "mrkdwn",
+                                  "text": "*Core*\n" + bullet_list(core),
+                              },
+                          },
+                          {
+                              "type": "section",
+                              "text": {
+                                  "type": "mrkdwn",
+                                  "text": "*NPU*\n" + bullet_list(npu),
+                              },
+                          },
+                      ],
+                  }
+              ],
+          }
+          print(json.dumps(payload, ensure_ascii=False))
+          PY
+
+          # stderr is discarded: curl includes the request URL in some errors.
+          http_code="$(
+            curl --silent \
+              --output "$response_file" \
+              --write-out "%{http_code}" \
+              --request POST \
+              --header "Content-Type: application/json; charset=utf-8" \
+              --data-binary @"$payload_file" \
+              --max-time 20 \
+              --url "$webhook" \
+              2>/dev/null
+          )" || true
+          if [ "$http_code" != "200" ]; then
+            echo "Slack notification failed with HTTP ${http_code:-000}."
+            exit 1
+          fi
+          echo "Posted pre-release summary to Slack."

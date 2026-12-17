@@ -17,10 +17,7 @@ use super::{
     with_disjoint_restore_caller_buffers,
 };
 use std::{
-    sync::{
-        atomic::{AtomicBool, AtomicUsize},
-        Arc,
-    },
+    sync::Arc,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -60,6 +57,10 @@ pub(in super::super) fn enqueue_restore_promotion(
     resolved: &ResolvedObject,
     payload: RestorePromotionPayload<'_>,
 ) {
+    // A cold fallback must preserve the existing hot replica records.
+    if !resolved.route.replicas.is_empty() {
+        return;
+    }
     // NoF is readable by every client through its local executor. Promoting a
     // NoF hit to the target owner would add a copy and incorrectly couple reads
     // to ownership.
@@ -687,8 +688,8 @@ fn clone_restore_promotion_client(client: &StoreClient) -> StoreClient {
         request_timeout_override: client.request_timeout_override,
         lifecycle_state: client.lifecycle_state.clone(),
         route_write_gate: client.route_write_gate.clone(),
-        startup_activation_pending: AtomicBool::new(false),
-        heartbeat_repair_pending: AtomicUsize::new(0),
+        startup_activation: mooncake_store_lifecycle::StartupActivation::new(false),
+        heartbeat_recovery: Default::default(),
         tenant_quota_reservation_counter: client.tenant_quota_reservation_counter.clone(),
         namespace_quota: client.namespace_quota.clone(),
         execution_fairness: client.execution_fairness.clone(),
@@ -1311,10 +1312,15 @@ fn owner_materialized_cold_backing(
     storage_owner: &StorageOwnerState,
     route: &ObjectRoute,
 ) -> Option<mooncake_store_core::ColdBackingRoute> {
+    owner_readable_cold_backing(storage_owner, route).filter(|_| route.replicas.is_empty())
+}
+
+fn owner_readable_cold_backing(
+    storage_owner: &StorageOwnerState,
+    route: &ObjectRoute,
+) -> Option<mooncake_store_core::ColdBackingRoute> {
     super::materialized_cold_backing(route).filter(|cold_backing| {
-        route.state == RouteState::Active
-            && route.replicas.is_empty()
-            && cold_backing.owner == storage_owner.runtime
+        route.state == RouteState::Active && cold_backing.owner == storage_owner.runtime
     })
 }
 
@@ -1658,7 +1664,7 @@ pub(in super::super) fn batch_read_from_cold_staged(
             }
         };
 
-        let cold_backing = match owner_materialized_cold_backing(storage_owner, &route) {
+        let cold_backing = match owner_readable_cold_backing(storage_owner, &route) {
             Some(cb) => cb.clone(),
             None => {
                 storage_owner.sync_route(&route);
@@ -2482,7 +2488,7 @@ pub(in super::super) fn execute_owner_cold_restore_ssd_phase_staging(
             route_key.0
         )));
     };
-    let Some(cold_backing) = owner_materialized_cold_backing(storage_owner, &route) else {
+    let Some(cold_backing) = owner_readable_cold_backing(storage_owner, &route) else {
         storage_owner.sync_route(&route);
         return Err(StoreError::NotFound(format!(
             "route_key={} cold backing not owned/materialized",
@@ -2705,6 +2711,12 @@ pub(in super::super) fn execute_owner_cold_restore_promote_phase(
         }
         // else: reader already ACKed → drop slot → recycle buffer.
     };
+
+    // Preserve existing hot replicas; staging remains protected until reader ACK.
+    if owner_materialized_cold_backing(storage_owner, &staging_ctx.route).is_none() {
+        release_staging(staging_slot);
+        return;
+    }
 
     // 1. Try fast-path: allocate from free pool (no eviction).
     let reservation = {
