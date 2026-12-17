@@ -4,16 +4,16 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <semaphore>
 #include <string>
 #include <string_view>
-#include <thread>
 
 #include <ylt/coro_http/coro_http_server.hpp>
 
+#include "timer_scheduler.h"
 #include "ha/ha_types.h"
 
 namespace mooncake {
@@ -36,6 +36,12 @@ class MasterAdminServer {
     void Stop();
 
     void SetRuntimeState(ha::MasterRuntimeState state);
+
+    // Optional pull provider queried outside state_mutex_ by SnapshotState().
+    // Cleared by SetRuntimeState(), Stop(), or an empty provider. Any object
+    // referenced by `provider` must outlive Stop().
+    void SetRuntimeStateProvider(
+        std::function<ha::MasterRuntimeState()> provider);
 
     void SetObservedLeader(const std::optional<ha::MasterView>& leader_view);
 
@@ -117,6 +123,9 @@ class MasterAdminServer {
                                  coro_http::coro_http_response& resp);
     void HandleDeleteTenantQuota(coro_http::coro_http_request& req,
                                  coro_http::coro_http_response& resp);
+    void HandleBatchRemove(coro_http::coro_http_request& req,
+                           coro_http::coro_http_response& resp);
+
     void HandleRemoveAll(coro_http::coro_http_request& req,
                          coro_http::coro_http_response& resp);
 
@@ -139,9 +148,8 @@ class MasterAdminServer {
     std::string admin_token_;
     bool allow_insecure_key_inspection_ = false;
     coro_http::coro_http_server http_server_;
-    std::thread metric_report_thread_;
-    std::atomic<bool> metric_report_running_{false};
-    std::binary_semaphore metric_report_stop_sem_{0};
+    TimerScheduler metric_report_scheduler_{1};
+    TimerScheduler::TimerPtr metric_report_timer_;
     std::atomic<bool> started_{false};
     // Retained by each handler across its blocking operation and completion.
     // Only one admin expansion may be pending, including disconnected requests.
@@ -152,6 +160,7 @@ class MasterAdminServer {
     mutable std::mutex storage_metrics_refresh_mutex_;
     mutable std::mutex state_mutex_;
     ha::MasterRuntimeState state_{ha::MasterRuntimeState::kStarting};
+    std::function<ha::MasterRuntimeState()> runtime_state_provider_;
     std::optional<ha::MasterView> leader_view_;
     std::shared_ptr<WrappedMasterService> service_;
     bool service_available_ = false;

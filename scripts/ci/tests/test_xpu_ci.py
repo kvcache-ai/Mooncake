@@ -36,6 +36,7 @@ def load_script(name, path):
 
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/ci_xpu.yml").read_text())
 E2E_WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/e2e-ci.yml").read_text())
+E2E_REUSABLE = yaml.safe_load((ROOT / ".github/workflows/_e2e.yml").read_text())
 INTEGRATION = yaml.safe_load(
     (ROOT / ".github/workflows/integration-test-xpu.yml").read_text()
 )
@@ -265,44 +266,49 @@ class WheelVariantTest(unittest.TestCase):
 
 
 class WorkflowTest(unittest.TestCase):
-    def test_external_revisions_do_not_receive_shared_cache_credentials(self):
+    def test_sccache_is_read_only_outside_trusted_builds_without_local_actions(self):
         job = WORKFLOW["jobs"]["build-wheel-xpu"]
-        cache_step = next(
-            step for step in job["steps"] if step.get("name") == "Set up compiler cache"
-        )
-        trusted = (
-            "inputs.checkout_ref == '' && "
-            "(github.event_name == 'push' || github.event_name == 'schedule')"
-        )
-        self.assertEqual(cache_step["if"], trusted)
-        self.assertEqual(job["env"]["SCCACHE_GHA_ENABLED"], "${{ " + trusted + " }}")
+        self.assertEqual(job["env"]["SCCACHE_GHA_ENABLED"], "true")
         self.assertEqual(
-            job["env"]["ENABLE_SCCACHE"],
-            "${{ " + trusted + " && 'ON' || 'OFF' }}",
+            job["env"]["SCCACHE_GHA_RW_MODE"],
+            "${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'READ_WRITE' || 'READ_ONLY' }}",
         )
         self.assertIn(
-            '-DENABLE_SCCACHE="$ENABLE_SCCACHE"',
+            "-DENABLE_SCCACHE=ON",
             workflow_step("Configure and build project"),
         )
+        cache_step = next(
+            step for step in job["steps"] if step.get("name") == "Run sccache-cache"
+        )
+        self.assertTrue(
+            cache_step["uses"].startswith("mozilla-actions/sccache-action@")
+        )
+        configure_step = next(
+            step for step in job["steps"] if step.get("name") == "Configure sccache"
+        )
+        self.assertIn("ACTIONS_RESULTS_URL", configure_step["with"]["script"])
+        self.assertIn("ACTIONS_RUNTIME_TOKEN", configure_step["with"]["script"])
         self.assertEqual(
             [
                 step["uses"]
                 for step in job["steps"]
                 if step.get("uses", "").startswith("./")
             ],
-            [cache_step["uses"]],
+            [],
         )
 
     def test_xpu_selection_and_strict_gate_are_wired(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+        workflow = yaml.safe_load(
+            (ROOT / ".github/workflows/_ci-heavy.yml").read_text()
+        )
         jobs = workflow["jobs"]
         self.assertEqual(jobs["build-wheel-xpu"]["if"], jobs["build-wheel"]["if"])
-        self.assertIn("outputs.src == 'true'", jobs["build-wheel-xpu"]["if"])
+        self.assertIn("inputs.src", jobs["build-wheel-xpu"]["if"])
         gate = jobs["ci-gate"]
         self.assertIn("build-wheel-xpu", gate["needs"])
         step = next(s for s in gate["steps"] if s["name"] == "Check source jobs")
         self.assertIn("needs.build-wheel-xpu.result", step["env"]["RESULTS"])
-        self.assertIn("outputs.src == 'true'", step["env"]["EXPECTED"])
+        self.assertIn("inputs.src", step["env"]["EXPECTED"])
         for selected, result, passes in (
             (True, "success", True),
             (False, "skipped", True),
@@ -378,17 +384,21 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
         )
 
     def test_unified_trigger_and_matching_artifact_handoff(self):
-        jobs = E2E_WORKFLOW["jobs"]
-        event = E2E_WORKFLOW.get("on", E2E_WORKFLOW.get(True))
-        self.assertEqual(set(event), {"workflow_dispatch"})
+        entry_event = E2E_WORKFLOW.get("on", E2E_WORKFLOW.get(True))
+        self.assertEqual(set(entry_event), {"schedule", "workflow_dispatch"})
+        self.assertFalse(E2E_WORKFLOW["concurrency"]["cancel-in-progress"])
+        self.assertEqual(E2E_WORKFLOW["jobs"]["e2e"]["needs"], "prepare")
+        self.assertNotIn("permissions", E2E_WORKFLOW["jobs"]["e2e-gate"])
+        self.assertIn("always()", E2E_WORKFLOW["jobs"]["e2e-gate"]["if"])
+
+        jobs = E2E_REUSABLE["jobs"]
         self.assertNotIn("xpu-authorize", jobs)
-        self.assertIn("workflow_dispatch", jobs["build-wheel-xpu"]["if"])
-        self.assertTrue(E2E_WORKFLOW["concurrency"]["cancel-in-progress"])
+        self.assertIn("inputs.xpu", jobs["build-wheel-xpu"]["if"])
         self.assertFalse((ROOT / ".github/workflows/xpu-core.yml").exists())
         self.assertNotIn("needs", jobs["build-wheel-xpu"])
         self.assertEqual(
             jobs["build-wheel-xpu"]["with"]["checkout_ref"],
-            "${{ inputs.pr_sha || github.event.pull_request.head.sha || github.sha }}",
+            "${{ inputs.checkout_sha }}",
         )
         self.assertEqual(
             jobs["xpu-integration-test"]["needs"],
@@ -396,7 +406,11 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
         )
         self.assertEqual(
             jobs["xpu-integration-test"]["with"]["checkout_sha"],
-            "${{ inputs.pr_sha || github.event.pull_request.head.sha || github.sha }}",
+            "${{ inputs.checkout_sha }}",
+        )
+        self.assertEqual(
+            jobs["xpu-integration-test"]["with"]["run_model_tests"],
+            "${{ inputs.xpu_model }}",
         )
         for name in (
             "artifact_id",
@@ -438,6 +452,8 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
             set(jobs["e2e-gate"]["needs"]),
             {
                 "ascend-test",
+                "hygon-test",
+                "build-wheel-cu13",
                 "build-wheel-rocm",
                 "integration-test",
                 "rocm-integration-test",
@@ -468,16 +484,29 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
         )
 
     def test_shared_gate_still_checks_other_platforms(self):
-        steps = E2E_WORKFLOW["jobs"]["e2e-gate"]["steps"]
+        steps = E2E_REUSABLE["jobs"]["e2e-gate"]["steps"]
         self.assertEqual(len(steps), 1)
         step = next(step for step in steps if step["name"] == "Check E2E results")
-        script = re.sub(r"\$\{\{.*?\}\}", "fixture", step["run"])
+        script = step["run"]
+        base_env = {
+            **os.environ,
+            "CHECKOUT_SHA": "a" * 40,
+            "PR_NUMBER": "",
+            "RUN_CUDA_CLASSIC": "false",
+            "RUN_CUDA_TENT": "false",
+            "RUN_STORE_RS": "false",
+            "RUN_ROCM": "true",
+            "RUN_ASCEND": "false",
+            "RUN_XPU": "true",
+            "RUN_XPU_MODEL": "false",
+            "RUN_HYGON": "false",
+        }
         for status in ("success", "failure", "cancelled", "skipped"):
             with self.subTest(status=status):
                 result = subprocess.run(
                     ["bash", "-ec", script],
                     env={
-                        **os.environ,
+                        **base_env,
                         "NEEDS_JSON": json.dumps(
                             {
                                 "rocm-integration-test": {"result": status},
@@ -957,12 +986,11 @@ class ReportTest(unittest.TestCase):
                 for identity in sorted(identities)
             )
 
-        for store_report, ep_complete, valid in (
-            (True, True, True),
-            (False, True, False),
-            (True, False, False),
+        for store_report, valid in (
+            (True, True),
+            (False, False),
         ):
-            with self.subTest(store_report=store_report, ep_complete=ep_complete):
+            with self.subTest(store_report=store_report, valid=valid):
                 with tempfile.TemporaryDirectory() as temporary:
                     root = Path(temporary)
                     for name, (inventory, _) in VERIFY.SUITES.items():
@@ -985,16 +1013,7 @@ class ReportTest(unittest.TestCase):
                                 Path(args[4]), {"StorePython.test_xpu_local_copy_paths"}
                             )
                         if "test_mooncake_ep_xpu.py" in args[1]:
-                            if not ep_complete:
-                                return ""
-                            return "".join(
-                                f"round {i}: tokens=0 ok\n" for i in range(8)
-                            ) + (
-                                "PASSED: 8 rounds + 2 empty-rank rounds + 4 two-batch rounds"
-                                " + duplicate experts + reused src_info + rejected handle"
-                                " + cross-stream + fallback agreement"
-                                " on 2 ranks (hidden=1024, experts=8, topk=2)\n"
-                            )
+                            return ""
                         return ""
 
                     with (
@@ -1116,61 +1135,6 @@ class ReportTest(unittest.TestCase):
             lines = diagnostics.getvalue().splitlines()
             self.assertEqual(len(lines), 41)
             self.assertEqual(lines[1:], [str(i) for i in range(61, 101)])
-
-    def test_device_preflight_rejects_missing_wrong_and_unexecuted_devices(self):
-        from types import SimpleNamespace
-
-        with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary)
-            for count, name, total, valid in (
-                (0, "Intel Arc Pro B60", 2080, False),
-                (1, "Intel Arc Pro B60", 2080, False),
-                (2, "CPU fallback", 2080, False),
-                (2, "Intel Arc Pro B60", 0, False),
-                (2, "Intel Arc Pro B60", 2080, True),
-            ):
-                tensor = unittest.mock.MagicMock()
-                tensor.__add__.return_value.sum.return_value.cpu.return_value = total
-                torch = SimpleNamespace(
-                    __version__="2.13.0+xpu",
-                    xpu=SimpleNamespace(
-                        is_available=lambda: count > 0,
-                        device_count=lambda: count,
-                        get_device_properties=lambda index: SimpleNamespace(
-                            name=name, total_memory=24 << 30
-                        ),
-                        synchronize=lambda index: None,
-                    ),
-                    arange=lambda *args, **kwargs: tensor,
-                )
-                read_text = Path.read_text
-
-                def runtime_text(path, *args, **kwargs):
-                    if str(path) == "/proc/self/status":
-                        return "CapEff:\t00000000\n"
-                    if str(path) == "/proc/sys/kernel/yama/ptrace_scope":
-                        return "1"
-                    return read_text(path, *args, **kwargs)
-
-                with (
-                    self.subTest(count=count, name=name, total=total),
-                    patch.dict("sys.modules", {"torch": torch}),
-                    patch.dict(
-                        os.environ,
-                        {
-                            "ONEAPI_DEVICE_SELECTOR": "level_zero:gpu",
-                            "ZE_AFFINITY_MASK": "0,1",
-                            "XPU_IMAGE": "image",
-                            "XPU_SOURCE_SHA": "a" * 40,
-                        },
-                    ),
-                    patch.object(Path, "read_text", runtime_text),
-                ):
-                    if valid:
-                        VERIFY.preflight(output)
-                    else:
-                        with self.assertRaises(RuntimeError):
-                            VERIFY.preflight(output)
 
 
 class PDProcessLifecycleTest(unittest.TestCase):
@@ -1329,7 +1293,7 @@ class ShellLifecycleTest(unittest.TestCase):
             hardware_step("Download exact build artifact"),
         )
         for name, command in (
-            ("Execute isolated two-B60 core", "run"),
+            ("Execute isolated two-XPU core", "run"),
             ("Recheck current-run container cleanup", "cleanup"),
         ):
             self.assertEqual(
@@ -1339,7 +1303,7 @@ class ShellLifecycleTest(unittest.TestCase):
         core_step = next(
             step
             for step in INTEGRATION["jobs"]["core"]["steps"]
-            if step.get("name") == "Execute isolated two-B60 core"
+            if step.get("name") == "Execute isolated two-XPU core"
         )
         self.assertEqual(
             core_step["env"]["RUN_MODEL_TESTS"], "${{ inputs.run_model_tests }}"

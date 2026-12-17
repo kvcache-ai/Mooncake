@@ -10,7 +10,8 @@ joins) -> [0, 2] (slot 1 leaves, slot 2 becomes logical rank 1) ->
 [0, 1, 2] (slot 1 rejoins with a new buffer, slot 2 is rank 2 again).
 Every stage runs dispatch/combine rounds, checked exactly: each rank derives
 every member's routing and inputs from a shared seed, so it knows which rows
-it must receive and what each combined token must be.
+it must receive and what each combined token must be. The fixed world also
+captures a round into a torch.xpu graph and replays it between eager rounds.
 
 MOONCAKE_EP_TEST_DEVICES (e.g. "0,1,2") picks the XPU of each slot; all
 slots must be able to map each other's memory over Level Zero IPC.
@@ -38,10 +39,11 @@ def _barrier(store, name, n):
     store.wait([f"test/{name}/done"])
 
 
-def _routing(seed, src, num_ranks, args):
+def _routing(seed, src, num_ranks, args, n=None):
     """Logical rank `src`'s top-k picks, the same on every rank."""
     g = torch.Generator().manual_seed(seed * 4099 + src)
-    n = int(torch.randint(0, args.max_tokens + 1, (1,), generator=g))
+    if n is None:
+        n = int(torch.randint(0, args.max_tokens + 1, (1,), generator=g))
     scores = torch.rand((n, num_ranks * args.experts_per_rank), generator=g)
     idx = torch.topk(scores, args.num_topk, dim=-1).indices
     idx[torch.rand((n,), generator=g) < 0.2, args.num_topk - 1] = -1
@@ -102,6 +104,10 @@ def run_round(buf, seed, args, tag, combine=True):
         recv[:actual].contiguous(), handle, topk_weights=recv_w[:actual].contiguous()
     )
     torch.xpu.synchronize()
+    _check_combined(combined, x, idx, E, f"{tag}: rank {rank}")
+
+
+def _check_combined(combined, x, idx, E, tag):
     # Each token comes back once from every rank it was sent to.
     valid = idx >= 0
     factor = torch.tensor(
@@ -109,9 +115,72 @@ def run_round(buf, seed, args, tag, combine=True):
         dtype=torch.float32,
     ).view(-1, 1)
     assert torch.equal(combined.float().cpu(), x * factor), (
-        f"{tag}: rank {rank} combine mismatch, max diff "
+        f"{tag} combine mismatch, max diff "
         f"{(combined.float().cpu() - x * factor).abs().max().item()}"
     )
+
+
+def check_graph_capture(buf, args, tag):
+    """A round captured into a torch.xpu graph, as vLLM's graph mode does:
+    the capture only records the launches, so the eager rounds after it must
+    not wait on their events, and each replay must redo the round on the
+    inputs' current contents. An eager round makes two calls, as the captured
+    one does, so each replay comes up on the buffer halves it recorded."""
+    rank, num_ranks = buf.rank_idx, buf.num_ranks
+    E, T = args.experts_per_rank, args.max_tokens
+    idx_cpu = _routing(1000, rank, num_ranks, args, n=T)
+    x_cpu = _tokens(rank, T, 1000, args.hidden)
+    x = x_cpu.to("xpu", torch.bfloat16)
+    idx = idx_cpu.to("xpu")
+    w = torch.ones(idx.shape, dtype=torch.float32, device="xpu")
+
+    def round_():
+        recv, _, recv_w, handle, _ = buf.dispatch(
+            x,
+            topk_idx=idx,
+            topk_weights=w,
+            num_experts=num_ranks * E,
+            num_max_tokens_per_rank=T,
+            expert_alignment=1,
+            do_cpu_sync=False,
+        )
+        return buf.combine(recv, handle, topk_weights=recv_w)[0]
+
+    side = torch.xpu.Stream()
+    side.wait_stream(torch.xpu.current_stream())
+    # Warm up on the capture stream first, as vLLM does.
+    with torch.xpu.stream(side):
+        out = round_()
+    torch.xpu.current_stream().wait_stream(side)
+    torch.xpu.synchronize()
+    _check_combined(out, x_cpu, idx_cpu, E, f"{tag} warm-up: rank {rank}")
+    async_env = os.environ.get("MOONCAKE_EP_XPU_ASYNC_WITH_COMPUTE_STREAM_ENABLE", "")
+    if async_env.upper() in ("1", "ON", "TRUE", "YES"):
+        # The private queue would run the launch outside the graph: capture
+        # must fail cleanly and leave the buffer usable for eager rounds.
+        try:
+            with torch.xpu.graph(torch.xpu.XPUGraph(), stream=side):
+                round_()
+        except RuntimeError as e:
+            if "graph capture is not supported" not in str(e):
+                raise
+        else:
+            raise AssertionError(f"{tag}: capture was not rejected")
+        for i in range(args.rounds):
+            run_round(buf, 1100 + i, args, f"{tag} eager round {i} after reject")
+        return
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph, stream=side):
+        out = round_()
+    for i in range(args.rounds):
+        run_round(buf, 1100 + i, args, f"{tag} eager round {i} after capture")
+        idx_cpu = _routing(1200 + i, rank, num_ranks, args, n=T)
+        x_cpu = _tokens(rank, T, 1200 + i, args.hidden)
+        x.copy_(x_cpu.to(torch.bfloat16))
+        idx.copy_(idx_cpu)
+        graph.replay()
+        torch.xpu.synchronize()
+        _check_combined(out, x_cpu, idx_cpu, E, f"{tag} replay {i}: rank {rank}")
 
 
 def run_stage(buf, args, stage, tag):
@@ -146,6 +215,7 @@ def worker(slot, args):
     )
     assert (buf.rank_idx, buf.num_ranks) == (slot, CAPACITY)
     run_stage(buf, args, 0, "fixed")
+    check_graph_capture(buf, args, "fixed")
     _barrier(store, "fixed-done", CAPACITY)
     buf.destroy()
 

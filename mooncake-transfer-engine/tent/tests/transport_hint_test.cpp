@@ -623,6 +623,85 @@ TEST(TransportPolicy, SplitsRdmaSubBatchesByResolvedPolicy) {
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
 }
 
+// The Ascend platform classifies the source as device memory even for
+// a host vector. Exercise the same policy and task mappings on both builds.
+class DirectSubmitFake : public FakeTransport {
+   public:
+    explicit DirectSubmitFake(TransportType type) : FakeTransport(type) {
+        caps.gpu_to_dram = true;
+        caps.gpu_to_gpu = true;
+    }
+};
+
+TEST(TransportPolicy, UnregisteredSourcesRespectSizeAndNamedPolicies) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    json small = {{"name", "small"},
+                  {"segment_type", "memory"},
+                  {"max_size", 128},
+                  {"transports", {"ascend"}}};
+    json large = {
+        {"name", "large"}, {"segment_type", "memory"}, {"transports", {"tcp"}}};
+    cfg->set("policy", json::array({small, large}));
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto direct = std::make_shared<DirectSubmitFake>(AscendDirect);
+    auto tcp = std::make_shared<DirectSubmitFake>(TCP);
+    engine.swapTransportForTest(AscendDirect, direct);
+    engine.swapTransportForTest(TCP, tcp);
+
+    std::vector<uint8_t> target(2048), source(2048);
+    ASSERT_TRUE(engine.registerLocalMemory(target.data(), target.size()).ok());
+    auto make_request = [&](size_t offset, size_t length) {
+        auto req = makeLocalWriteRequest(target.data() + offset, length);
+        req.source = source.data() + offset;
+        return req;
+    };
+    auto named = make_request(1024, 64);
+    named.policy_name = "large";
+    const auto batch = engine.allocateBatch(4);
+    ASSERT_TRUE(
+        engine
+            .submitTransfer(batch, {make_request(0, 64), make_request(64, 256),
+                                    make_request(512, 64), named})
+            .ok());
+    EXPECT_EQ(direct->submitted_request_counts, std::vector<size_t>({2}));
+    EXPECT_EQ(tcp->submitted_request_counts, std::vector<size_t>({2}));
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(target.data(), target.size()).ok());
+}
+
+TEST(TransportPolicy, AppendedMergedOwnersPreservePublicLengths) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto rdma = std::make_shared<DirectSubmitFake>(RDMA);
+    engine.swapTransportForTest(RDMA, rdma);
+    std::vector<uint8_t> buf(4096);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
+    const auto batch = engine.allocateBatch(4);
+    auto write = [&](size_t offset, size_t length) {
+        return makeLocalWriteRequest(buf.data() + offset, length);
+    };
+    ASSERT_TRUE(engine.submitTransfer(batch, {write(0, 16)}).ok());
+    ASSERT_TRUE(engine
+                    .submitTransfer(
+                        batch, {write(128, 64), write(512, 32), write(32, 96)})
+                    .ok());
+    EXPECT_EQ(rdma->submitted_request_counts, std::vector<size_t>({1, 2}));
+    const size_t lengths[] = {16, 64, 32, 96};
+    for (size_t i = 0; i < 4; ++i) {
+        TransferStatus status;
+        ASSERT_TRUE(engine.getTransferStatus(batch, i, status).ok());
+        EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(status.transferred_bytes, lengths[i]);
+    }
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
+}
+
 // A failed homogeneous group may return without appending any transport task.
 // The next group must derive its task ID from the SubBatch's actual size, not
 // from the number of requests the engine intended to submit.

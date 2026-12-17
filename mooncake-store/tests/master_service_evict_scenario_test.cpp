@@ -20,6 +20,7 @@
 #include "ha/kv/ha_kv_backend.h"
 #include "ha/oplog/oplog_batch_storage.h"
 #include "ha/oplog/oplog_batch_types.h"
+#include "master_service/master_service_test_peer.h"
 #include "metadata/lease_eviction_index.h"
 #include "tenant/quota_policy_store.h"
 #include "types.h"
@@ -973,6 +974,26 @@ TEST_P(MasterServiceEvictScenarioTest,
 
     ReplicateConfig rep_cfg;
     rep_cfg.replica_num = 1;
+    MasterServiceTestPeer peer(service);
+
+    auto wait_until_idle = [&](const std::string& stage) {
+        const auto wait_start = std::chrono::steady_clock::now();
+        bool idle = false;
+        while (std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - wait_start)
+                   .count() < 200) {
+            if (peer.IsEvictionWaitingForNextCycleForTesting()) {
+                idle = true;
+                break;
+            }
+            std::this_thread::yield();
+        }
+        ASSERT_TRUE(idle) << "eviction thread did not park at stage=" << stage;
+    };
+
+    // Wait for the background eviction thread to enter its initial idle wait
+    // so every wave starts from a cleanly parked coordinator.
+    ASSERT_NO_FATAL_FAILURE(wait_until_idle("initial"));
 
     // Warm up one high-watermark wave before timing so worker-pool creation
     // (when GetParam() == 4) does not skew wake-latency measurements.
@@ -1002,28 +1023,36 @@ TEST_P(MasterServiceEvictScenarioTest,
                                 ReplicaType::MEMORY)
                         .has_value());
 
+        // Wait until eviction has both dropped the key count and returned to
+        // WaitForNextCycle(). Waiting only on GetKeyCount() <= 11 can return
+        // mid-round while BatchEvict() is still erasing remaining keys, letting
+        // the next wave's trigger write land at 12 keys (75%) or bypass idle
+        // sleep via keep_draining.
         const auto wave_start = std::chrono::steady_clock::now();
         bool evicted = false;
         while (std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now() - wave_start)
                    .count() < 200) {
-            if (service.GetKeyCount() <= 11) {
+            if (service.GetKeyCount() <= 11 &&
+                peer.IsEvictionWaitingForNextCycleForTesting()) {
                 evicted = true;
                 break;
             }
             std::this_thread::yield();
         }
         ASSERT_TRUE(evicted)
-            << "prefix=" << prefix << " keys=" << service.GetKeyCount();
+            << "prefix=" << prefix << " keys=" << service.GetKeyCount()
+            << " waiting=" << peer.IsEvictionWaitingForNextCycleForTesting();
     };
 
-    trigger_and_wait_wave("warmup");
+    ASSERT_NO_FATAL_FAILURE(trigger_and_wait_wave("warmup"));
 
     // Run 8 separate high-watermark waves; 10ms fallback polling requires
     // >= 70ms across 8 waves, whereas event-driven wakeup finishes in a few ms.
     const auto t0 = std::chrono::steady_clock::now();
     for (size_t wave = 0; wave < 8; ++wave) {
-        trigger_and_wait_wave("w_" + std::to_string(wave));
+        ASSERT_NO_FATAL_FAILURE(
+            trigger_and_wait_wave("w_" + std::to_string(wave)));
     }
     const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now() - t0)

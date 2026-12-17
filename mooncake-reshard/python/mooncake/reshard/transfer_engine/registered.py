@@ -33,9 +33,13 @@ class RegisteredTransferEngine:
         endpoint: str,
         executor: MooncakeTransferEngineExecutor | None = None,
         completion_drain_timeout_ms: int = 1000,
+        remote_accessible: bool = True,
     ) -> None:
         if not isinstance(endpoint, str) or not endpoint:
             raise ValueError("endpoint must be non-empty")
+        if type(remote_accessible) is not bool:
+            raise ValueError("remote_accessible must be a boolean")
+        self._remote_accessible = remote_accessible
         self.engine = engine
         self.endpoint = endpoint
         self.executor = executor or MooncakeTransferEngineExecutor(
@@ -47,6 +51,10 @@ class RegisteredTransferEngine:
         self.poisoned = False
         self._closed = False
         self._cleanup: set[int] = set()
+
+    @property
+    def remote_accessible(self) -> bool:
+        return self._remote_accessible
 
     def _check_active(self) -> None:
         if self._closed or self.poisoned or self.executor.pending_transfer_ids():
@@ -69,6 +77,7 @@ class RegisteredTransferEngine:
                 label="retained",
                 resources=(self, owner),
                 lifetime_tokens=None,
+                remote_accessible=self.remote_accessible,
             )
         except BaseException:
             self.poisoned = bool(self.executor.pending_transfer_ids())
