@@ -260,6 +260,15 @@ class DciRecoveryTable {
                         // quarantine through the bounded recovery policy.
                         recordResetFailure(cell, slot_meta, now_ns);
                         ret = rc < 0 ? rc : ERR_ENDPOINT;
+                        if (cell.load(std::memory_order_acquire) ==
+                                static_cast<uint8_t>(DciState::QUARANTINED) &&
+                            get_depth(d) > 0) {
+                            // Best-effort terminal cleanup: resetting the QP
+                            // flushes outstanding WRs as WR_FLUSH_ERR so the
+                            // slices retire through the normal flush path
+                            // instead of staying WAITING forever.
+                            (void)reset_to_rts(d);
+                        }
                         continue;
                     }
                     cell.store(static_cast<uint8_t>(DciState::DRAINING),

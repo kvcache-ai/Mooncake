@@ -745,6 +745,7 @@ TEST(RdmaDcUnitTest, DciRecoveryTableDrainTransitionFailureBacksOff) {
     // DRAINING, and report the failure.
     EXPECT_NE(table.processWorker(0, 1000, get_depth, move_err, reset_rts), 0);
     EXPECT_EQ(move_err_calls, 1);
+    EXPECT_EQ(reset_calls, 0);
     EXPECT_EQ(table.state(0, 0), DciState::BACKOFF);
     EXPECT_TRUE(table.hasPendingRecovery(0));
 
@@ -765,12 +766,15 @@ TEST(RdmaDcUnitTest, DciRecoveryTableDrainTransitionFailureBacksOff) {
     EXPECT_EQ(table.state(0, 0), DciState::QUARANTINED);
     EXPECT_TRUE(table.isQuarantined(0, 0));
     EXPECT_FALSE(table.hasPendingRecovery(0));
+    // Quarantining with outstanding work makes one best-effort reset attempt
+    // so the QP flushes those WRs instead of stranding them.
+    EXPECT_EQ(reset_calls, 1);
 
     // Quarantined slots are never touched again.
     EXPECT_EQ(table.processWorker(0, 100000, get_depth, move_err, reset_rts),
               0);
     EXPECT_EQ(move_err_calls, 3);
-    EXPECT_EQ(reset_calls, 0);
+    EXPECT_EQ(reset_calls, 1);
 
     // A successful transition still follows the normal DRAINING path.
     DciRecoveryTable table2(1, 1, /*max_attempts=*/3,
@@ -782,7 +786,7 @@ TEST(RdmaDcUnitTest, DciRecoveryTableDrainTransitionFailureBacksOff) {
     EXPECT_EQ(table2.state(0, 0), DciState::DRAINING);
     depths[0] = 0;
     EXPECT_EQ(table2.processWorker(0, 2000, get_depth, move_err, reset_rts), 0);
-    EXPECT_EQ(reset_calls, 1);
+    EXPECT_EQ(reset_calls, 2);
     EXPECT_EQ(table2.state(0, 0), DciState::HEALTHY);
 }
 
