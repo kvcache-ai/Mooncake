@@ -181,8 +181,10 @@ UbWorkerPool::~UbWorkerPool() {
         for (auto& entry : worker_thread_) entry.join();
     }
     // RPCs may still hold an endpoint referencing this context.
-    peer_rpc_pool_.stop();
-    peer_rpc_pool_.join();
+    handshake_pool_.stop();
+    metadata_refresh_pool_.stop();
+    handshake_pool_.join();
+    metadata_refresh_pool_.join();
     for (auto& worker : pending_refresh_)
         for (auto& entry : worker)
             for (auto* slice : entry.second.slices) slice->markFailed();
@@ -384,8 +386,8 @@ void UbWorkerPool::performPostSend(int thread_id) {
         }
         if (!endpoint->connected()) {
             if (auto generation = endpoint->tryBeginActiveSetup()) {
-                asio::post(peer_rpc_pool_, [endpoint, gen = *generation,
-                                            peer = entry.first] {
+                asio::post(handshake_pool_, [endpoint, gen = *generation,
+                                             peer = entry.first] {
                     int rc = ERR_ENDPOINT;
                     try {
                         rc = endpoint->setupConnectionsByActive();
@@ -497,7 +499,7 @@ void UbWorkerPool::redispatch(std::vector<Transport::Slice*>& slice_list,
                     return meta->getSegmentDescByID(target, true);
                 });
             refresh.result = task.get_future();
-            asio::post(peer_rpc_pool_, std::move(task));
+            asio::post(metadata_refresh_pool_, std::move(task));
         }
         refresh.slices.push_back(slice);
     }

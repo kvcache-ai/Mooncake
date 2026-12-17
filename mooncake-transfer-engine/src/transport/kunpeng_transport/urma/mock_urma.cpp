@@ -1,4 +1,6 @@
 #include "urma_api.h"
+#include <sys/eventfd.h>
+#include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -44,6 +46,11 @@ urma_eid_info_t mock_eid_info = {
     .eid_index = 0};
 
 }  // namespace
+
+size_t mockUrmaImportedJettyCount() {
+    std::shared_lock<std::shared_mutex> lock(g_rw_mutex);
+    return target_jetty_map.size();
+}
 
 urma_status_t urma_init(urma_init_attr_t *init_attr) {
     std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
@@ -190,8 +197,11 @@ urma_context_t *urma_create_context(urma_device_t *device, uint32_t eid_index) {
     if (!device) {
         return nullptr;
     }
+    // UrmaContext registers this fd with epoll. stdin need not be pollable.
+    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (fd < 0) return nullptr;
     urma_context_t *ctx = new urma_context_t;
-    ctx->async_fd = 0;
+    ctx->async_fd = fd;
     ctx->dev = device;
     context_map[ctx] = 1;
     return ctx;
@@ -203,6 +213,7 @@ urma_status_t urma_delete_context(urma_context_t *ctx) {
         return URMA_EINVAL;
     }
     context_map.erase(ctx);
+    close(ctx->async_fd);
     delete ctx;
     return URMA_SUCCESS;
 }

@@ -78,7 +78,9 @@ class UbWorkerPool {
     // Only the owner posting worker reads or modifies its pending slices.
     std::vector<std::unordered_map<Transport::SegmentID, PendingRefresh>>
         pending_refresh_;
-    asio::thread_pool peer_rpc_pool_{4};
+    // Stalled handshakes must not consume the last refresh worker.
+    asio::thread_pool handshake_pool_{4};
+    asio::thread_pool metadata_refresh_pool_{1};
     const static int kShardCount = 8;
     std::unordered_map<std::string, SliceList> slice_queue_[kShardCount];
     std::atomic<uint64_t> slice_queue_count_[kShardCount];
