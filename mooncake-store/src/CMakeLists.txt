@@ -542,29 +542,6 @@ set(MOONCAKE_STORE_INCLUDE_DIRS
     ${MOONCAKE_STORE_INCLUDE_ROOT} ${CMAKE_CURRENT_BINARY_DIR}/../include
     ${ETCD_WRAPPER_INCLUDE})
 
-# jemalloc replaces the process allocator, so it is linked into the executables
-# rather than into libmooncake_store, which is also consumed by the Python
-# extension and must not force an allocator on its host process.
-#
-# The results are copied into ALLOCATOR_* rather than used through the
-# JEMALLOC_* names directly: pkg_check_modules writes those into the CMake
-# cache, so a build directory reconfigured back to STORE_USE_JEMALLOC=OFF would
-# keep linking the allocator while the compile definition is gone, leaving the
-# binary running on jemalloc but reporting mooncake_jemalloc_enabled 0. These
-# four are plain variables, so clearing them here takes effect every configure.
-set(ALLOCATOR_DEFS)
-set(ALLOCATOR_INCS)
-set(ALLOCATOR_LIB_DIRS)
-set(ALLOCATOR_LIBS)
-if(STORE_USE_JEMALLOC)
-  find_package(PkgConfig REQUIRED)
-  pkg_check_modules(JEMALLOC REQUIRED jemalloc)
-  set(ALLOCATOR_DEFS STORE_USE_JEMALLOC)
-  set(ALLOCATOR_INCS ${JEMALLOC_INCLUDE_DIRS})
-  set(ALLOCATOR_LIB_DIRS ${JEMALLOC_LIBRARY_DIRS})
-  set(ALLOCATOR_LIBS ${JEMALLOC_STATIC_LIBRARIES})
-endif()
-
 include(CheckPIESupported)
 check_pie_supported(LANGUAGES CXX)
 
