@@ -25,8 +25,10 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
+#include <variant>
 #include <vector>
 
 #ifdef USE_CUDA
@@ -36,6 +38,7 @@
 
 #include "tent/common/config.h"
 #include "tent/common/types.h"
+#include "tent/runtime/control_plane.h"
 #include "tent/runtime/segment.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/runtime/transport.h"
@@ -79,6 +82,24 @@ class UnknownHostPlatform : public CpuPlatform {
         return {{(uint64_t)addr, size, kWildcardLocation}};
     }
 };
+
+// Host memory, except that addresses in [foreign_begin, foreign_end) report
+// another memory type.
+std::atomic<bool> use_mixed_type_platform{false};
+std::atomic<uintptr_t> foreign_begin{0};
+std::atomic<uintptr_t> foreign_end{0};
+
+class MixedTypePlatform : public CpuPlatform {
+   public:
+    explicit MixedTypePlatform(std::shared_ptr<Config> conf)
+        : CpuPlatform(std::move(conf)) {}
+    MemoryType getMemoryType(void* addr) override {
+        const auto address = reinterpret_cast<uintptr_t>(addr);
+        if (address >= foreign_begin && address < foreign_end)
+            return MTYPE_UNKNOWN;
+        return CpuPlatform::getMemoryType(addr);
+    }
+};
 }  // namespace
 
 Platform& realPlatformLoader(std::shared_ptr<Config>) asm(
@@ -91,11 +112,56 @@ Platform& wrappedPlatformLoader(std::shared_ptr<Config> conf) {
         static UnknownHostPlatform platform(conf);
         return platform;
     }
+    if (use_mixed_type_platform) {
+        static MixedTypePlatform platform(conf);
+        return platform;
+    }
     return realPlatformLoader(std::move(conf));
 }
 }  // namespace tent
 }  // namespace mooncake
 #endif
+
+namespace mooncake {
+// Reaches the engine's segment manager and its count of fresh selections.
+class TransferEngineImplTestPeer {
+   public:
+    static uint64_t ownerRouteSelections(tent::TransferEngineImpl& engine) {
+        return engine.owner_route_selections_.load(std::memory_order_relaxed);
+    }
+
+    // Gives the upper half of the registered local buffer at `addr` a second
+    // location, as registering memory that spans two NUMA nodes does.
+    static tent::Status splitLocalBuffer(tent::TransferEngineImpl& engine,
+                                         void* addr) {
+        return engine.metadata_->segmentManager().updateLocal(
+            [addr](tent::SegmentDesc& desc) {
+                auto& buffers =
+                    std::get<tent::MemorySegmentDesc>(desc.detail).buffers;
+                for (auto& buffer : buffers) {
+                    if (buffer.addr != reinterpret_cast<uint64_t>(addr))
+                        continue;
+                    const uint64_t half = buffer.length / 2;
+                    buffer.regions = {{half, "cpu:0"},
+                                      {buffer.length - half, "cpu:1"}};
+                    return tent::Status::OK();
+                }
+                return tent::Status::InvalidArgument("no such buffer");
+            });
+    }
+
+    // Publishes the local descriptor again, unchanged.
+    static tent::Status publishLocal(tent::TransferEngineImpl& engine) {
+        return engine.metadata_->segmentManager().updateLocal(
+            [](tent::SegmentDesc&) { return tent::Status::OK(); });
+    }
+
+    static tent::Status invalidateRemotes(tent::TransferEngineImpl& engine) {
+        return engine.metadata_->segmentManager().invalidateAllCacheForRemote(
+            "");
+    }
+};
+}  // namespace mooncake
 
 namespace mooncake {
 namespace tent {
@@ -133,6 +199,8 @@ class FakeTransport : public Transport {
     std::vector<std::string> submitted_qp_pools;
     std::vector<size_t> submitted_request_counts;
     std::string fail_qp_pool_once;
+    // Runs at the start of every submit, before anything is recorded.
+    std::function<void()> on_submit;
 
     Status install(std::string&, std::shared_ptr<ControlService>,
                    std::shared_ptr<Topology>,
@@ -152,6 +220,7 @@ class FakeTransport : public Transport {
 
     Status submitTransferTasks(SubBatchRef batch,
                                const std::vector<Request>& reqs) override {
+        if (on_submit) on_submit();
         ++submit_calls;
         auto* fb = static_cast<FakeSubBatch*>(batch);
         submitted_device_masks.push_back(fb->device_mask);
@@ -707,6 +776,282 @@ TEST(TransportPolicy, AppendedMergedOwnersPreservePublicLengths) {
     EXPECT_TRUE(engine.freeBatch(batch).ok());
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
 }
+
+// A policy bounded by size selects by length. Requests in the same buffers
+// with the same fields but another length must be selected on their own,
+// not take the selection made for the request before them.
+TEST(TransportPolicy, SizeBoundedPoliciesSelectEachLength) {
+    auto cfg = makeMinimalP2PConfig();
+    json topology;
+    topology["cpu:0"] = {{"mlx5_0"}, {"mlx5_1"}};
+    cfg->set("topology/priority_matrix", topology);
+    json small;
+    small["name"] = "rdma-small";
+    small["segment_type"] = "memory";
+    small["transports"] = {"rdma"};
+    small["devices"] = {"mlx5_0"};
+    small["qp_pool"] = "pool-small";
+    small["max_size"] = 2048;
+    json large;
+    large["name"] = "rdma-large";
+    large["segment_type"] = "memory";
+    large["transports"] = {"rdma"};
+    large["devices"] = {"mlx5_1"};
+    large["qp_pool"] = "pool-large";
+    large["min_size"] = 2049;
+    cfg->set("policy", json::array({small, large}));
+
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+    installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+
+    constexpr size_t kSmall = 1024;
+    constexpr size_t kLarge = 4096;
+    const std::vector<size_t> lengths = {kSmall, kSmall, kLarge, kLarge,
+                                         kSmall};
+    size_t buf_len = 0;
+    for (size_t length : lengths) buf_len += length;
+    std::vector<uint8_t> buf(buf_len, 0xCC);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf_len).ok());
+
+    std::vector<Request> requests;
+    size_t offset = 0;
+    for (size_t length : lengths) {
+        requests.push_back(makeLocalWriteRequest(buf.data() + offset, length));
+        offset += length;
+    }
+    BatchID batch_id = engine.allocateBatch(lengths.size());
+    ASSERT_TRUE(engine.submitTransfer(batch_id, requests).ok());
+
+    ASSERT_EQ(fake_rdma->submitted_qp_pools.size(), 2u);
+    EXPECT_EQ(fake_rdma->submitted_qp_pools[0], "pool-small");
+    EXPECT_EQ(fake_rdma->submitted_qp_pools[1], "pool-large");
+    ASSERT_EQ(fake_rdma->submitted_request_counts.size(), 2u);
+    EXPECT_EQ(fake_rdma->submitted_request_counts[0], 3u);
+    EXPECT_EQ(fake_rdma->submitted_request_counts[1], 2u);
+    ASSERT_EQ(fake_rdma->submitted_device_masks.size(), 2u);
+    EXPECT_EQ(fake_rdma->submitted_device_masks[0], 1ULL);
+    EXPECT_EQ(fake_rdma->submitted_device_masks[1], 1ULL << 1);
+
+    for (size_t task_id = 0; task_id < lengths.size(); ++task_id) {
+        TransferStatus status;
+        ASSERT_TRUE(engine.getTransferStatus(batch_id, task_id, status).ok());
+        EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(status.transferred_bytes, lengths[task_id]);
+    }
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf_len).ok());
+}
+
+// Registrations may overlap. The buffer list is sorted by address, and a
+// range is found in the first registration that holds it. A request whose
+// target lies inside the registration an earlier request was selected in
+// must still be selected on its own when another registration holds it
+// first.
+TEST(TransportPolicy, OverlappingRegistrationsSelectEachRequest) {
+    auto cfg = makeMinimalP2PConfig();
+    // Without merging, requests are planned in the order given.
+    cfg->set("merge_requests", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+    installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+
+    constexpr size_t kLen = 4096;
+    std::vector<uint8_t> src(2 * kLen, 0xCC);
+    std::vector<uint8_t> dst(3 * kLen, 0);
+    ASSERT_TRUE(engine.registerLocalMemory(src.data(), 2 * kLen).ok());
+    // In units of kLen, [0, 2) for TCP only and [1, 3) for any transport:
+    // [1, 2) is found in the TCP-only one, [2, 3) only in the other.
+    MemoryOptions tcp_only;
+    tcp_only.type = TCP;
+    ASSERT_TRUE(
+        engine.registerLocalMemory({dst.data()}, {2 * kLen}, tcp_only).ok());
+    ASSERT_TRUE(engine.registerLocalMemory(dst.data() + kLen, 2 * kLen).ok());
+
+    auto write = [&](size_t src_unit, size_t dst_unit) {
+        Request r = makeLocalWriteRequest(src.data() + src_unit * kLen, kLen);
+        r.target_offset =
+            reinterpret_cast<uint64_t>(dst.data() + dst_unit * kLen);
+        return r;
+    };
+    // The first goes over RDMA; the second lies inside the registration the
+    // first was found in, but is found in the TCP-only one.
+    const std::vector<Request> requests = {write(0, 2), write(1, 1)};
+    BatchID batch_id = engine.allocateBatch(requests.size());
+    ASSERT_TRUE(engine.submitTransfer(batch_id, requests).ok());
+
+    EXPECT_EQ(fake_rdma->submit_calls.load(), 1);
+    EXPECT_EQ(fake_tcp->submit_calls.load(), 1);
+    for (size_t task_id = 0; task_id < requests.size(); ++task_id) {
+        TransferStatus status;
+        ASSERT_TRUE(engine.getTransferStatus(batch_id, task_id, status).ok());
+        EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    }
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    (void)engine.unregisterLocalMemory(dst.data() + kLen, 2 * kLen);
+    (void)engine.unregisterLocalMemory(dst.data(), 2 * kLen);
+    (void)engine.unregisterLocalMemory(src.data(), 2 * kLen);
+}
+
+// A buffer with regions has more than one location. Requests in it are
+// selected one by one; requests in a buffer with one location share one
+// selection per submit.
+TEST(TransportPolicy, BuffersWithRegionsSelectEachRequest) {
+    auto cfg = makeMinimalP2PConfig();
+    // Without merging, every request is an owner of its own.
+    cfg->set("merge_requests", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+    installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+
+    constexpr size_t kLen = 4096;
+    constexpr size_t kRequests = 4;
+    std::vector<uint8_t> buf(kRequests * kLen, 0xCC);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
+
+    // The number of selections the submit ran.
+    auto submit = [&]() -> uint64_t {
+        std::vector<Request> requests;
+        for (size_t i = 0; i < kRequests; ++i)
+            requests.push_back(
+                makeLocalWriteRequest(buf.data() + i * kLen, kLen));
+        const uint64_t before =
+            TransferEngineImplTestPeer::ownerRouteSelections(engine);
+        BatchID batch_id = engine.allocateBatch(kRequests);
+        EXPECT_TRUE(engine.submitTransfer(batch_id, requests).ok());
+        for (size_t task_id = 0; task_id < kRequests; ++task_id) {
+            TransferStatus status;
+            EXPECT_TRUE(
+                engine.getTransferStatus(batch_id, task_id, status).ok());
+            EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+        }
+        EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+        return TransferEngineImplTestPeer::ownerRouteSelections(engine) -
+               before;
+    };
+
+    EXPECT_EQ(submit(), 1u);
+    ASSERT_TRUE(
+        TransferEngineImplTestPeer::splitLocalBuffer(engine, buf.data()).ok());
+    EXPECT_EQ(submit(), kRequests);
+    EXPECT_EQ(fake_rdma->submit_calls.load(), 2);
+
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
+}
+
+// The segments of one submit share a selection while the descriptors it
+// read are current. A new local snapshot, or an invalidation of the remote
+// descriptor caches, between two segments makes the next segment select
+// again.
+TEST(TransportPolicy, NewDescriptorSnapshotsEndSelectionReuse) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", false);
+    cfg->set("submit_segment_size", 2);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+    installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+
+    constexpr size_t kLen = 4096;
+    constexpr size_t kRequests = 6;  // three segments of two
+    std::vector<uint8_t> buf(kRequests * kLen, 0xCC);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
+
+    auto submit = [&]() -> uint64_t {
+        std::vector<Request> requests;
+        for (size_t i = 0; i < kRequests; ++i)
+            requests.push_back(
+                makeLocalWriteRequest(buf.data() + i * kLen, kLen));
+        const uint64_t before =
+            TransferEngineImplTestPeer::ownerRouteSelections(engine);
+        BatchID batch_id = engine.allocateBatch(kRequests);
+        EXPECT_TRUE(engine.submitTransfer(batch_id, requests).ok());
+        for (size_t task_id = 0; task_id < kRequests; ++task_id) {
+            TransferStatus status;
+            EXPECT_TRUE(
+                engine.getTransferStatus(batch_id, task_id, status).ok());
+            EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+        }
+        EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+        return TransferEngineImplTestPeer::ownerRouteSelections(engine) -
+               before;
+    };
+
+    // Three segments, one selection.
+    EXPECT_EQ(submit(), 1u);
+    EXPECT_EQ(fake_rdma->submit_calls.load(), 3);
+
+    // After the first segment a new local snapshot, after the second an
+    // invalidation of the remote caches: each later segment selects again.
+    int segments = 0;
+    fake_rdma->on_submit = [&]() {
+        ++segments;
+        if (segments == 1) {
+            EXPECT_TRUE(TransferEngineImplTestPeer::publishLocal(engine).ok());
+        } else if (segments == 2) {
+            EXPECT_TRUE(
+                TransferEngineImplTestPeer::invalidateRemotes(engine).ok());
+        }
+    };
+    EXPECT_EQ(submit(), 3u);
+    EXPECT_EQ(segments, 3);
+    fake_rdma->on_submit = nullptr;
+
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
+}
+
+#ifdef TENT_TEST_PLATFORM_LOADER
+// A kept selection is for a host-memory source. A later request found in the
+// same registered buffers, whose source reports another memory type, is
+// selected on its own.
+TEST(TransportPolicy, KeptSelectionRechecksTheSourceMemoryType) {
+    use_mixed_type_platform = true;
+    struct ResetPlatform {
+        ~ResetPlatform() {
+            use_mixed_type_platform = false;
+            foreign_begin = 0;
+            foreign_end = 0;
+        }
+    } reset;
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+    installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+
+    constexpr size_t kLen = 4096;
+    std::vector<uint8_t> buf(3 * kLen, 0xCC);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
+    foreign_begin = reinterpret_cast<uintptr_t>(buf.data() + 2 * kLen);
+    foreign_end = foreign_begin + kLen;
+
+    // The second request takes the first's selection; the third, from the
+    // foreign range, does not.
+    const std::vector<Request> requests = {
+        makeLocalWriteRequest(buf.data(), kLen),
+        makeLocalWriteRequest(buf.data() + kLen, kLen),
+        makeLocalWriteRequest(buf.data() + 2 * kLen, kLen)};
+    const uint64_t before =
+        TransferEngineImplTestPeer::ownerRouteSelections(engine);
+    BatchID batch_id = engine.allocateBatch(requests.size());
+    (void)engine.submitTransfer(batch_id, requests);
+    EXPECT_EQ(TransferEngineImplTestPeer::ownerRouteSelections(engine) - before,
+              2u);
+    (void)engine.freeBatch(batch_id);
+    (void)engine.unregisterLocalMemory(buf.data(), buf.size());
+}
+#endif
 
 // A failed homogeneous group may return without appending any transport task.
 // The next group must derive its task ID from the SubBatch's actual size, not
