@@ -464,7 +464,8 @@ static tl::expected<P2PMasterConfig, std::string> LoadP2PMasterConfig() {
 }  // namespace mooncake
 
 int main(int argc, char* argv[]) {
-    gflags::SetVersionString(mooncake::MOONCAKE_DISPLAY_VERSION);
+    gflags::SetVersionString(std::string(mooncake::MOONCAKE_DISPLAY_VERSION) +
+                             " architecture=p2p");
     gflags::ParseCommandLineFlags(&argc, &argv, true);
     mooncake::init_ylt_log_level();
     if (!FLAGS_log_dir.empty()) {

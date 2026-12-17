@@ -1,7 +1,5 @@
 #include "client/p2p_real_client.h"
 
-#include "client/p2p_client_config_builder.h"
-
 namespace mooncake {
 
 void RealClient::register_dummy_rpc_handlers() {

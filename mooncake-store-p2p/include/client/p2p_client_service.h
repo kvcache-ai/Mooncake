@@ -26,7 +26,7 @@
 #include "client/async_metadata_notifier.h"
 #include "client_buffer.h"
 #include "common/p2p_rpc_types.h"
-#include "client/p2p_client_config_builder.h"
+#include "client/p2p_client_config.h"
 #include "common/mutex.h"
 #include "common/inflight_tracker.h"
 #include "client/runtime_config_store.h"

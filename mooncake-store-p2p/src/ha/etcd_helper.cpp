@@ -162,6 +162,7 @@ ErrorCode EtcdHelper::CancelKeepAlive(EtcdLeaseId lease_id) {
 #else
 ErrorCode EtcdHelper::ConnectToEtcdStoreClient(
     const std::string& etcd_endpoints) {
+    (void)etcd_endpoints;
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }

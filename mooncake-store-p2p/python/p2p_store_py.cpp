@@ -12,6 +12,7 @@
 #include "client/p2p_pyclient.h"
 #include "client/p2p_real_client.h"
 #include "client/shm_helper.h"
+#include "common.h"
 #include "common/types.h"
 #include "python_buffer.h"
 
@@ -867,7 +868,7 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 resource_tracker.registerInstance(
                     std::static_pointer_cast<PyClient>(dummy_client));
                 auto [ip, port] = parseHostNameWithPort(server_address);
-                auto config = ClientConfigBuilder::build_dummy(
+                auto config = P2PClientConfigBuilder::build_dummy(
                     mem_pool_size, local_buffer_size, server_address,
                     "@mooncake_client_" + std::to_string(port) + ".sock");
                 auto ret = dummy_client->setup(config);
@@ -1736,7 +1737,8 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             "true).\n"
             "  metric_report_interval_seconds: Report interval (default 60; "
             "0 disables periodic reporting).\n"
-            "  redis_cluster_id: Redis discovery cluster ID.\n"
+            "  redis_cluster_id: Cluster ID for redis:// and etcd:// master "
+            "discovery. Must match the master's --cluster_id.\n"
             "  redis_username / redis_password: Redis authentication.\n"
             "  redis_db_index: Redis database index (default 0).\n"
             "  redis_master_view_ttl_sec: Master view TTL (default 4).\n"
