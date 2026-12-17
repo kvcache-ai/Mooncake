@@ -857,11 +857,38 @@ TEST_F(TransferTaskTest, FailedResultWithPendingTaskStillCancelsOnDestroy) {
     TransferEngine engine(false);
     ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:17951"), 0);
     if (engine.isUsingTent()) GTEST_SKIP() << "cancelBatch needs legacy TE";
+    // A poll stops at the first pending task. Fail that query while the
+    // actual slice remains in flight, then let cleanup poll it normally.
+    struct QueryErrorTransport final : Transport {
+        Status getTransferStatus(BatchID, size_t, TransferStatus&) override {
+            return Status::InvalidArgument("injected status query failure");
+        }
+        Status submitTransfer(BatchID,
+                              const std::vector<TransferRequest>&) override {
+            return Status::NotImplemented("unused");
+        }
+        int registerLocalMemory(void*, size_t, const std::string&, bool,
+                                bool) override {
+            return -1;
+        }
+        int unregisterLocalMemory(void*, bool) override { return -1; }
+        int registerLocalMemoryBatch(const std::vector<BufferEntry>&,
+                                     const std::string&) override {
+            return -1;
+        }
+        int unregisterLocalMemoryBatch(const std::vector<void*>&) override {
+            return -1;
+        }
+        const char* getName() const override { return "query_error"; }
+    } transport;
     PendingBatch batch(engine);
     {
-        TransferEngineOperationState state(engine, batch.batch_id, 2);
+        TransferEngineOperationState state(engine, batch.batch_id, 1);
+        batch.task.transport_ = &transport;
         state.wait_for_completion();
+        batch.task.transport_ = nullptr;
         EXPECT_EQ(state.get_result(), ErrorCode::TRANSFER_FAIL);
+        EXPECT_FALSE(batch.task.is_finished);
         EXPECT_FALSE(batch.desc.cancelled.load());
     }
     EXPECT_TRUE(batch.desc.cancelled.load());
