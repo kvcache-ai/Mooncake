@@ -3050,7 +3050,7 @@ fn wait_for_materialized_cold_backing(
     client: &StoreClient,
     key: &str,
 ) -> mooncake_store_core::ColdBackingRoute {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let route = client
             .query_route(key)
