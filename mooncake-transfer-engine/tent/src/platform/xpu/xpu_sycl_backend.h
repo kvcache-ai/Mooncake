@@ -57,6 +57,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <vector>
 
 #include "xpu_dmabuf_utils.h"
@@ -201,8 +202,9 @@ class XpuSyclBackend {
     // Enumerate devices and build one in-order queue per device on the
     // platform default context. Idempotent.
     int init() {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (initialized_) return 0;
+        if (initialized_.load(std::memory_order_acquire)) return 0;
+        std::unique_lock<std::shared_mutex> lock(mu_);
+        if (initialized_.load(std::memory_order_relaxed)) return 0;
         try {
             // Only keep devices that support USM device allocations; a device
             // that lacks this aspect would make probe() advertise an XPU memory
@@ -270,7 +272,7 @@ class XpuSyclBackend {
             }
             idle_copy_queues_.assign(queues_.size(), {});
             enablePeerAccessLocked();
-            initialized_ = true;
+            initialized_.store(true, std::memory_order_release);
             return 0;
         } catch (const sycl::exception &) {
             // Leave no partially-built state: a later init() retry must start
@@ -300,8 +302,8 @@ class XpuSyclBackend {
     // usual; it must simply be released with zeMemFree, which freeDevice
     // does. Everything else falls back to sycl::malloc_device.
     int allocDevice(void **pptr, size_t size, int device_index) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!initialized_ || device_index < 0 ||
+        std::unique_lock<std::shared_mutex> lock(mu_);
+        if (!initialized_.load(std::memory_order_relaxed) || device_index < 0 ||
             device_index >= static_cast<int>(queues_.size()) || !pptr)
             return 1;
         sycl::queue &q = queues_[device_index];
@@ -344,7 +346,7 @@ class XpuSyclBackend {
     }
 
     int freeDevice(void *ptr) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::unique_lock<std::shared_mutex> lock(mu_);
         if (!ptr) return 1;
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
         for (size_t i = 0; i < allocs_.size(); ++i) {
@@ -379,8 +381,9 @@ class XpuSyclBackend {
     // one context (one Level Zero platform, the normal case).
     int allocHost(void **pptr, size_t size) {
 #ifdef SYCL_EXT_ONEAPI_COPY_OPTIMIZE
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!initialized_ || !pptr || size == 0 || contexts_.size() != 1)
+        std::unique_lock<std::shared_mutex> lock(mu_);
+        if (!initialized_.load(std::memory_order_relaxed) || !pptr ||
+            size == 0 || contexts_.size() != 1)
             return 1;
         void *ptr = nullptr;
         if (posix_memalign(&ptr, 4096, size) != 0) return 1;
@@ -402,8 +405,10 @@ class XpuSyclBackend {
 
     int freeHost(void *ptr) {
 #ifdef SYCL_EXT_ONEAPI_COPY_OPTIMIZE
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!initialized_ || !ptr || contexts_.size() != 1) return 1;
+        std::unique_lock<std::shared_mutex> lock(mu_);
+        if (!initialized_.load(std::memory_order_relaxed) || !ptr ||
+            contexts_.size() != 1)
+            return 1;
         int rc = 0;
         try {
             sycl::ext::oneapi::experimental::release_from_device_copy(
@@ -420,12 +425,12 @@ class XpuSyclBackend {
     }
 
     bool isDevicePtr(const void *addr) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::shared_lock<std::shared_mutex> lock(mu_);
         return classifyLocked(addr) >= 0;
     }
 
     int deviceIndex(const void *addr) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::shared_lock<std::shared_mutex> lock(mu_);
         return classifyLocked(addr);
     }
 
@@ -448,7 +453,7 @@ class XpuSyclBackend {
     int copyD2D(void *dst, const void *src, size_t len) {
         std::optional<sycl::queue> direct, src_q, dst_q;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::shared_lock<std::shared_mutex> lock(mu_);
             const int src_dev = resolveLocked(src, len);
             const int dst_dev = resolveLocked(dst, len);
             if (src_dev < 0 || dst_dev < 0) return 1;
@@ -569,8 +574,8 @@ class XpuSyclBackend {
         std::vector<sycl::queue> queues;
         std::vector<std::shared_ptr<std::atomic<uint64_t>>> errors;
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!initialized_) {
+            std::shared_lock<std::shared_mutex> lock(mu_);
+            if (!initialized_.load(std::memory_order_relaxed)) {
                 std::fill(results, results + n, kCopyFailed);
                 return nullptr;
             }
@@ -628,7 +633,7 @@ class XpuSyclBackend {
     // True when device `from` may directly access USM device memory that
     // lives on device `to` (always true for from == to).
     bool canAccessPeer(int from, int to) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::shared_lock<std::shared_mutex> lock(mu_);
         return peerLocked(from, to);
     }
 
@@ -639,7 +644,7 @@ class XpuSyclBackend {
     // Local ordinal of the device with hardware UUID `uuid`, or -1 when this
     // process does not see it.
     int deviceByUuid(const DeviceUuid &uuid) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::shared_lock<std::shared_mutex> lock(mu_);
         for (size_t i = 0; i < uuids_.size(); ++i) {
             if (uuids_[i] && *uuids_[i] == uuid) return static_cast<int>(i);
         }
@@ -689,7 +694,7 @@ class XpuSyclBackend {
         std::optional<sycl::context> ctx;
         bool explicitly_exported = false;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::shared_lock<std::shared_mutex> lock(mu_);
             int device_index = classifyLocked(addr);
             if (device_index < 0) return 1;
             ctx = queues_[device_index].get_context();
@@ -769,7 +774,7 @@ class XpuSyclBackend {
         if (!base || !size || !handle || !owner) return 1;
         std::optional<sycl::context> ctx;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::shared_lock<std::shared_mutex> lock(mu_);
             int device_index = classifyLocked(addr);
             if (device_index < 0 ||
                 device_index >= static_cast<int>(uuids_.size()) ||
@@ -845,8 +850,9 @@ class XpuSyclBackend {
         ze_context_handle_t ze_ctx = nullptr;
         ze_device_handle_t ze_dev = nullptr;
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!initialized_ || device_index < 0 ||
+            std::shared_lock<std::shared_mutex> lock(mu_);
+            if (!initialized_.load(std::memory_order_relaxed) ||
+                device_index < 0 ||
                 device_index >= static_cast<int>(queues_.size()))
                 return 1;
             sycl::queue &q = queues_[device_index];
@@ -894,7 +900,7 @@ class XpuSyclBackend {
             return 1;
         }
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::unique_lock<std::shared_mutex> lock(mu_);
             imports_.push_back(
                 Import{reinterpret_cast<uintptr_t>(p), size, device_index});
         }
@@ -904,7 +910,7 @@ class XpuSyclBackend {
 
     // Unmap a range returned by importIpc.
     int closeImport(void *ptr) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::unique_lock<std::shared_mutex> lock(mu_);
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
         for (size_t i = 0; i < imports_.size(); ++i) {
             if (imports_[i].base != addr) continue;
@@ -926,7 +932,7 @@ class XpuSyclBackend {
     }
 
     int deviceCount() {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::shared_lock<std::shared_mutex> lock(mu_);
         return static_cast<int>(queues_.size());
     }
 
@@ -1152,7 +1158,7 @@ class XpuSyclBackend {
         std::shared_ptr<std::atomic<uint64_t>> proto_errors;
         int device_index;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::unique_lock<std::shared_mutex> lock(mu_);
             device_index = resolveLocked(to_host ? src : dst, len);
             if (device_index < 0) return 1;  // not device memory / past end
             auto &idle = idle_copy_queues_[device_index];
@@ -1184,7 +1190,7 @@ class XpuSyclBackend {
         // operations, so it never goes into the idle list.
         if (!q) return 0;
         try {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::unique_lock<std::shared_mutex> lock(mu_);
             idle_copy_queues_[device_index].push_back(std::move(*q));
         } catch (...) {
             // The copy succeeded; this queue is destroyed instead of being
@@ -1196,8 +1202,8 @@ class XpuSyclBackend {
     // Host bounce granularity for device pairs without peer access.
     static constexpr size_t kBounceChunk = size_t{8} << 20;
 
-    std::mutex mu_;
-    bool initialized_ = false;
+    std::shared_mutex mu_;
+    std::atomic<bool> initialized_{false};
     std::vector<sycl::context> contexts_;
     std::vector<sycl::queue> queues_;
     // Per queues_ entry: asynchronous errors reported by that queue and the

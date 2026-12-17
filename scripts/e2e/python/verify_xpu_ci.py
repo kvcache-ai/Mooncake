@@ -334,7 +334,7 @@ ENGINE = (
         """DefaultRegistrationSelectsLocalXpuCopy StagesDeviceToDeviceReadAndWrite
         StagesOneDeviceSideReadAndWrite RetryKeepsHostTransportBehindStaging
         RejectsXpuHintForPeerSegment UnstagedHostSourceMustCarryHostTransport
-        DisabledXpuTransportRoutesByCapability""",
+        DisabledXpuTransportRoutesByCapability MixedBatchStagesUnregisteredXpuSource""",
         8,
     )
     | case_names(
@@ -352,6 +352,10 @@ ENGINE = (
         "SelectionModes/XpuIoUringFileTest",
         "DeviceWriteReachesFile DeviceReadReturnsFileContents",
         2,
+    )
+    | case_names(
+        "XpuParallelBatchSubmitTest",
+        "LocalSegmentNonContiguousReadAndWrite SameHostPeerNonContiguousReadAndWrite",
     )
 )
 
