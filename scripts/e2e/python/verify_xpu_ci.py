@@ -315,7 +315,8 @@ PLATFORM = case_names(
     HostPointerIsNotExportable DeviceAllocationExportsAsDmabuf SeparateAllocationsExportDistinctDmabufs
     DeviceToDeviceCopyOnSameDevice DeviceToDeviceCopyAcrossDevices CopyRejectsRangePastAllocationEnd
     IpcImportOnSameDevice IpcImportOnPeerDevice HostPointerIsNotIpcExportable ImportRejectsBadArguments
-    ConcurrentHostDeviceCopiesKeepTheirData SubmitCopiesReportsAndCompletesEachCopy""",
+    ConcurrentHostDeviceCopiesKeepTheirData SubmitCopiesReportsAndCompletesEachCopy
+    InFlightSubmitCopiesIsolateQueuesAndErrors""",
 )
 
 
@@ -334,7 +335,7 @@ ENGINE = (
         """DefaultRegistrationSelectsLocalXpuCopy StagesDeviceToDeviceReadAndWrite
         StagesOneDeviceSideReadAndWrite RetryKeepsHostTransportBehindStaging
         RejectsXpuHintForPeerSegment UnstagedHostSourceMustCarryHostTransport
-        DisabledXpuTransportRoutesByCapability""",
+        DisabledXpuTransportRoutesByCapability MixedBatchStagesUnregisteredXpuSource""",
         8,
     )
     | case_names(
@@ -352,6 +353,10 @@ ENGINE = (
         "SelectionModes/XpuIoUringFileTest",
         "DeviceWriteReachesFile DeviceReadReturnsFileContents",
         2,
+    )
+    | case_names(
+        "XpuParallelBatchSubmitTest",
+        "LocalSegmentNonContiguousReadAndWrite SameHostPeerNonContiguousReadAndWrite",
     )
 )
 

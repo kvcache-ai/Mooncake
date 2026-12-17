@@ -2387,7 +2387,9 @@ struct DirectRouteCache {
         } else {
             out_local_mtype = Platform::getLoader().getMemoryType(req.source);
         }
-        if (out_local_mtype == MTYPE_XPU || out_local_mtype == MTYPE_MLU) {
+        if ((out_local_mtype == MTYPE_XPU &&
+             !boundary.source_key.has_value()) ||
+            out_local_mtype == MTYPE_MLU) {
             return false;
         }
         const size_t key_len = key_by_length_ ? req.length : 0;
@@ -2415,7 +2417,8 @@ struct DirectRouteCache {
                MemoryType mtype, const SelectionResult& resolved_route,
                bool is_staging,
                const std::vector<std::string>& staging_params) {
-        if (!boundary.target_key.has_value() || mtype == MTYPE_XPU ||
+        if (!boundary.target_key.has_value() ||
+            (mtype == MTYPE_XPU && !boundary.source_key.has_value()) ||
             mtype == MTYPE_MLU || resolved_route.transport == UNSPEC ||
             resolved_route.transport == XPU ||
             resolved_route.transport == MLU ||
