@@ -59,6 +59,10 @@ class AgentStateMachine {
         return self_rank_epoch_.load(std::memory_order_acquire);
     }
 
+    uint64_t getGlobalRankEpoch(GlobalRank rank) const {
+        return rankInRange(rank) ? global_rank_epochs_[rank] : 0;
+    }
+
    private:
     GlobalRank rank_;
     int max_world_size_;

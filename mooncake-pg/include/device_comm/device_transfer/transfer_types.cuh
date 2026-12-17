@@ -162,6 +162,12 @@ struct DeviceTransferHandle {
     uint32_t max_world_size = 0;
     PauseMailbox* pause_mailbox = nullptr;
 
+    // Return a pointer into the local peer-accessible region at `offset`.
+    [[nodiscard]] __device__ __forceinline__ void* localPtr(
+        uint64_t offset) const {
+        return static_cast<char*>(peer_accessible_region.addr) + offset;
+    }
+
     // Return a directly addressable pointer into a peer's registered region.
     // A null result means the selected route is not directly addressable. This
     // capability query never allocates or falls back to staging.
@@ -171,6 +177,18 @@ struct DeviceTransferHandle {
         if (address == 0) return nullptr;
         return reinterpret_cast<char*>(static_cast<uintptr_t>(address)) +
                remote_offset;
+    }
+
+    // Return the active route type to `rank`.
+    [[nodiscard]] __device__ __forceinline__ DeviceRouteType
+    routeType(GlobalRank rank) const {
+        return routes[rank].type;
+    }
+
+    // Return true if `rank` has a directly addressable mapped region.
+    [[nodiscard]] __device__ __forceinline__ bool isDirect(
+        GlobalRank rank) const {
+        return routes[rank].mappedRegionAddress() != 0;
     }
 
     // Return a lightweight view of one fixed service lane.

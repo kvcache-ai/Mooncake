@@ -22,6 +22,10 @@ class NcclDeviceTransferTicket {
     struct ErrorTicket {
         TransferResult result = TransferResult::RouteUnavailable;
 
+        __device__ __forceinline__ TransferResult wait() const {
+            return result;
+        }
+
         __device__ __forceinline__ TransferResult
         wait(cooperative_groups::thread_block) const {
             return result;
@@ -35,20 +39,7 @@ class NcclDeviceTransferTicket {
         uint64_t start_ticks;
         uint64_t timeout_ticks;
 
-        __device__ __forceinline__ TransferResult
-        wait(cooperative_groups::thread_block block) const {
-            __shared__ TransferResult block_wait_result;
-            if (block.thread_rank() == 0) {
-                block_wait_result = waitLeader();
-            }
-            block.sync();
-            const auto observed_result = block_wait_result;
-            block.sync();
-            return observed_result;
-        }
-
-       private:
-        __device__ __noinline__ TransferResult waitLeader() const {
+        __device__ __noinline__ TransferResult wait() const {
             const uint64_t elapsed_ticks = clock64() - start_ticks;
             if (timeout_ticks != 0 && elapsed_ticks >= timeout_ticks)
                 return TransferResult::TimedOut;
@@ -60,9 +51,25 @@ class NcclDeviceTransferTicket {
             return status == ncclTimeout ? TransferResult::TimedOut
                                          : TransferResult::Failed;
         }
+
+        __device__ __forceinline__ TransferResult
+        wait(cooperative_groups::thread_block block) const {
+            __shared__ TransferResult block_wait_result;
+            if (block.thread_rank() == 0) {
+                block_wait_result = wait();
+            }
+            block.sync();
+            const auto observed_result = block_wait_result;
+            block.sync();
+            return observed_result;
+        }
     };
 
     struct LsaTicket {
+        __device__ __forceinline__ TransferResult wait() const {
+            return TransferResult::Succeeded;
+        }
+
         __device__ __forceinline__ TransferResult
         wait(cooperative_groups::thread_block block) const {
             // Wait for the leader's optional LSA signal update before
@@ -105,6 +112,23 @@ class NcclDeviceTransferTicket {
         return ticket;
     }
 
+    __device__ __forceinline__ TransferResult submitResult() const {
+        return type_ == Type::Error ? error_.result : TransferResult::Succeeded;
+    }
+
+    __device__ __forceinline__ TransferResult wait() const {
+        switch (type_) {
+            case Type::Error:
+                return error_.wait();
+            case Type::Gin:
+                return gin_.wait();
+            case Type::Lsa:
+                return lsa_.wait();
+        }
+        PG_UNREACHABLE();
+        return TransferResult::Failed;
+    }
+
     __device__ __forceinline__ TransferResult
     wait(cooperative_groups::thread_block block) const {
         switch (type_) {
@@ -127,6 +151,47 @@ class NcclDeviceTransferTicket {
         LsaTicket lsa_;
     };
 };
+
+__device__ __forceinline__ void copyNcclLsaBytes(void* dst, const void* src,
+                                                 uint64_t bytes) {
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    if (bytes >= 16 &&
+        ((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) &
+         15u) == 0) {
+        const uint64_t n16 = bytes >> 4;
+        auto* d4 = reinterpret_cast<uint4*>(d);
+        const auto* s4 = reinterpret_cast<const uint4*>(s);
+        for (uint64_t i = 0; i < n16; ++i) {
+            d4[i] = s4[i];
+        }
+        const uint64_t done = n16 << 4;
+        d += done;
+        s += done;
+        bytes -= done;
+    }
+    for (uint64_t i = 0; i < bytes; ++i) {
+        d[i] = s[i];
+    }
+}
+
+__device__ __forceinline__ void applyNcclLsaSignalAction(
+    char* remote_region, const SignalAction& signal) {
+    if (signal.kind == SignalAction::Kind::None) return;
+    PG_ASSERT(signal.kind == SignalAction::Kind::Add ||
+              signal.kind == SignalAction::Kind::Set);
+
+    __threadfence_system();
+    auto* const target =
+        reinterpret_cast<uint64_t*>(remote_region + signal.remote_offset);
+    uint64_t value;
+    if (signal.kind == SignalAction::Kind::Add) {
+        value = device::mc_ld_acquire_u64(target) + signal.add.delta;
+    } else {
+        value = signal.set.value;
+    }
+    device::mc_st_release_u64(target, value);
+}
 
 __device__ __forceinline__ void applyNcclLsaSignalAction(
     char* remote_region, const SignalAction& signal,
@@ -156,12 +221,55 @@ __device__ __forceinline__ void applyNcclLsaSignalAction(
 static __device__ __noinline__ NcclDeviceTransferTicket
 ncclGinPut(const DeviceNcclRoute& route, const DeviceNcclContext& context,
            const void* source, uint64_t remote_payload_offset, uint64_t size,
+           const SignalAction& signal, uint64_t timeout_ticks, uint32_t lane) {
+    if (size == 0 && signal.kind == SignalAction::Kind::None) {
+        return NcclDeviceTransferTicket::createLsaTicket();
+    }
+    if (!context.peer_accessible_ctx) return {};
+    if (signal.kind == SignalAction::Kind::Set) {
+        // NCCL GIN has no attached Set action.
+        PG_UNREACHABLE();
+        return NcclDeviceTransferTicket::createFailedTicket();
+    }
+
+    __threadfence_system();
+    const auto nccl_rank = route.nccl_rank;
+    const uint64_t start_ticks = clock64();
+    device::NcclGinHandle gin(*context.peer_accessible_ctx, lane);
+    auto* const base = static_cast<char*>(context.peer_accessible_region.addr);
+    auto* signal_ptr = reinterpret_cast<uint64_t*>(base + signal.remote_offset);
+    const auto* source_context =
+        context.peer_accessible_region.contains(source, size)
+            ? context.peer_accessible_ctx
+            : context.local_staging_ctx;
+    auto* recv_ptr = base + remote_payload_offset;
+    if (signal.kind == SignalAction::Kind::None) {
+        gin.put<device::NcclGinTeam::kWorld>(nccl_rank, *source_context, source,
+                                             recv_ptr, size);
+    } else {
+        PG_ASSERT(signal.kind == SignalAction::Kind::Add);
+        // Attach the VA update to the actual payload operation. A separate
+        // weak signal after put() would not publish this payload.
+        gin.put<device::NcclGinTeam::kWorld>(
+            nccl_rank, *source_context, source, recv_ptr, size,
+            gin.makeWeakVaSignalAdd(signal_ptr, signal.add.delta));
+    }
+    return NcclDeviceTransferTicket::createGinTicket(
+        context.peer_accessible_ctx, nccl_rank, lane, start_ticks,
+        timeout_ticks);
+}
+
+__device__ __forceinline__ NcclDeviceTransferTicket
+ncclGinPut(const DeviceNcclRoute& route, const DeviceNcclContext& context,
+           const void* source, uint64_t remote_payload_offset, uint64_t size,
            const SignalAction& signal, uint64_t timeout_ticks, uint32_t lane,
            cooperative_groups::thread_block block) {
-    const auto nccl_rank = route.nccl_rank;
     // Every source writer participates in publication to the NIC.
     __threadfence_system();
     block.sync();
+    if (size == 0 && signal.kind == SignalAction::Kind::None) {
+        return NcclDeviceTransferTicket::createLsaTicket();
+    }
     if (!context.peer_accessible_ctx) return {};
     if (signal.kind == SignalAction::Kind::Set) {
         // NCCL GIN has no attached Set action; reject it for the whole CTA.
@@ -169,35 +277,80 @@ ncclGinPut(const DeviceNcclRoute& route, const DeviceNcclContext& context,
         return NcclDeviceTransferTicket::createFailedTicket();
     }
     const uint64_t start_ticks = clock64();
-
     if (block.thread_rank() == 0) {
-        device::NcclGinHandle gin(*context.peer_accessible_ctx, lane);
-        auto* signal_ptr = reinterpret_cast<uint64_t*>(
-            static_cast<char*>(context.peer_accessible_region.addr) +
-            signal.remote_offset);
-        const auto* source_context =
-            context.peer_accessible_region.contains(source, size)
-                ? context.peer_accessible_ctx
-                : context.local_staging_ctx;
-        auto* recv_ptr =
-            static_cast<char*>(context.peer_accessible_region.addr) +
-            remote_payload_offset;
-        if (signal.kind == SignalAction::Kind::None) {
-            gin.put<device::NcclGinTeam::kWorld>(nccl_rank, *source_context,
-                                                 source, recv_ptr, size);
-        } else {
-            PG_ASSERT(signal.kind == SignalAction::Kind::Add);
-            // Attach the VA update to the actual payload operation. A
-            // separate weak signal after put() would not publish this
-            // payload.
-            gin.put<device::NcclGinTeam::kWorld>(
-                nccl_rank, *source_context, source, recv_ptr, size,
-                gin.makeWeakVaSignalAdd(signal_ptr, signal.add.delta));
-        }
+        return ncclGinPut(route, context, source, remote_payload_offset, size,
+                          signal, timeout_ticks, lane);
+    }
+    return NcclDeviceTransferTicket::createGinTicket(
+        context.peer_accessible_ctx, route.nccl_rank, lane, start_ticks,
+        timeout_ticks);
+}
+
+static __device__ __noinline__ NcclDeviceTransferTicket ncclGinSignal(
+    const DeviceNcclRoute& route, const DeviceNcclContext& context,
+    const SignalAction& signal, uint64_t timeout_ticks, uint32_t lane) {
+    if (!context.peer_accessible_ctx) return {};
+    __threadfence_system();
+    const auto nccl_rank = route.nccl_rank;
+    const uint64_t start_ticks = clock64();
+    device::NcclGinHandle gin(*context.peer_accessible_ctx, lane);
+    auto* target = reinterpret_cast<uint64_t*>(
+        static_cast<char*>(context.peer_accessible_region.addr) +
+        signal.remote_offset);
+    switch (signal.kind) {
+        case SignalAction::Kind::Add:
+            gin.signalAddWeak<device::NcclGinTeam::kWorld>(nccl_rank, target,
+                                                           signal.add.delta);
+            break;
+        case SignalAction::Kind::Set:
+            gin.putValue<device::NcclGinTeam::kWorld>(nccl_rank, target,
+                                                      signal.set.value);
+            break;
+        case SignalAction::Kind::None:
+            break;
     }
     return NcclDeviceTransferTicket::createGinTicket(
         context.peer_accessible_ctx, nccl_rank, lane, start_ticks,
         timeout_ticks);
+}
+
+__device__ __forceinline__ NcclDeviceTransferTicket
+ncclGinSignal(const DeviceNcclRoute& route, const DeviceNcclContext& context,
+              const SignalAction& signal, uint64_t timeout_ticks, uint32_t lane,
+              cooperative_groups::thread_block block) {
+    // Fence each thread's memory accesses before the leader sends the signal.
+    // This does not flush previously submitted network transfers.
+    __threadfence_system();
+    block.sync();
+    if (!context.peer_accessible_ctx) return {};
+    const uint64_t start_ticks = clock64();
+    if (block.thread_rank() == 0) {
+        return ncclGinSignal(route, context, signal, timeout_ticks, lane);
+    }
+    return NcclDeviceTransferTicket::createGinTicket(
+        context.peer_accessible_ctx, route.nccl_rank, lane, start_ticks,
+        timeout_ticks);
+}
+
+__device__ __forceinline__ NcclDeviceTransferTicket ncclDevicePut(
+    const DeviceNcclRoute& route, const DeviceNcclContext& context,
+    const void* source, uint64_t remote_payload_offset, uint64_t size,
+    const SignalAction& signal, uint64_t timeout_ticks, uint32_t lane) {
+    if (route.mapped_region_address != 0) {
+        auto* const remote_region = reinterpret_cast<char*>(
+            static_cast<uintptr_t>(route.mapped_region_address));
+        if (size != 0) {
+            copyNcclLsaBytes(remote_region + remote_payload_offset, source,
+                             size);
+        }
+        applyNcclLsaSignalAction(remote_region, signal);
+        return NcclDeviceTransferTicket::createLsaTicket();
+    }
+    if (size == 0 && signal.kind != SignalAction::Kind::None) {
+        return ncclGinSignal(route, context, signal, timeout_ticks, lane);
+    }
+    return ncclGinPut(route, context, source, remote_payload_offset, size,
+                      signal, timeout_ticks, lane);
 }
 
 __device__ __forceinline__ NcclDeviceTransferTicket
@@ -220,39 +373,16 @@ ncclDevicePut(const DeviceNcclRoute& route, const DeviceNcclContext& context,
                       signal, timeout_ticks, lane, block);
 }
 
-static __device__ __noinline__ NcclDeviceTransferTicket
-ncclGinSignal(const DeviceNcclRoute& route, const DeviceNcclContext& context,
-              const SignalAction& signal, uint64_t timeout_ticks, uint32_t lane,
-              cooperative_groups::thread_block block) {
-    const auto nccl_rank = route.nccl_rank;
-    // Fence each thread's memory accesses before the leader sends the signal.
-    // This does not flush previously submitted network transfers.
-    __threadfence_system();
-    block.sync();
-    if (!context.peer_accessible_ctx) return {};
-    const uint64_t start_ticks = clock64();
-
-    if (block.thread_rank() == 0) {
-        device::NcclGinHandle gin(*context.peer_accessible_ctx, lane);
-        auto* target = reinterpret_cast<uint64_t*>(
-            static_cast<char*>(context.peer_accessible_region.addr) +
-            signal.remote_offset);
-        switch (signal.kind) {
-            case SignalAction::Kind::Add:
-                gin.signalAddWeak<device::NcclGinTeam::kWorld>(
-                    nccl_rank, target, signal.add.delta);
-                break;
-            case SignalAction::Kind::Set:
-                gin.putValue<device::NcclGinTeam::kWorld>(nccl_rank, target,
-                                                          signal.set.value);
-                break;
-            case SignalAction::Kind::None:
-                break;
-        }
+__device__ __forceinline__ NcclDeviceTransferTicket ncclDeviceSignal(
+    const DeviceNcclRoute& route, const DeviceNcclContext& context,
+    const SignalAction& signal, uint64_t timeout_ticks, uint32_t lane) {
+    if (route.mapped_region_address != 0) {
+        auto* const remote_region = reinterpret_cast<char*>(
+            static_cast<uintptr_t>(route.mapped_region_address));
+        applyNcclLsaSignalAction(remote_region, signal);
+        return NcclDeviceTransferTicket::createLsaTicket();
     }
-    return NcclDeviceTransferTicket::createGinTicket(
-        context.peer_accessible_ctx, nccl_rank, lane, start_ticks,
-        timeout_ticks);
+    return ncclGinSignal(route, context, signal, timeout_ticks, lane);
 }
 
 __device__ __forceinline__ NcclDeviceTransferTicket
@@ -309,6 +439,14 @@ __device__ __forceinline__ void drainNcclDeviceTransfers(
 #else
 class NcclDeviceTransferTicket {
    public:
+    __device__ __forceinline__ TransferResult submitResult() const {
+        return TransferResult::RouteUnavailable;
+    }
+
+    __device__ __forceinline__ TransferResult wait() const {
+        return TransferResult::RouteUnavailable;
+    }
+
     __device__ __forceinline__ TransferResult
     wait(cooperative_groups::thread_block) const {
         return TransferResult::RouteUnavailable;
@@ -317,8 +455,20 @@ class NcclDeviceTransferTicket {
 
 __device__ __forceinline__ NcclDeviceTransferTicket
 ncclDevicePut(const DeviceNcclRoute&, const DeviceNcclContext&, const void*,
+              uint64_t, uint64_t, const SignalAction&, uint64_t, uint32_t) {
+    return {};
+}
+
+__device__ __forceinline__ NcclDeviceTransferTicket
+ncclDevicePut(const DeviceNcclRoute&, const DeviceNcclContext&, const void*,
               uint64_t, uint64_t, const SignalAction&, uint64_t, uint32_t,
               cooperative_groups::thread_block) {
+    return {};
+}
+
+__device__ __forceinline__ NcclDeviceTransferTicket
+ncclDeviceSignal(const DeviceNcclRoute&, const DeviceNcclContext&,
+                 const SignalAction&, uint64_t, uint32_t) {
     return {};
 }
 

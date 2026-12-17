@@ -34,6 +34,12 @@ struct DeviceRouteConfig {
     HostProxyRouteOptions host_proxy;
 };
 
+struct DeviceTransferRouteInfo {
+    bool reachable = false;
+    bool directly_addressable = false;
+    bool native_atomics = false;
+};
+
 class DeviceTransferService {
    public:
     DeviceTransferService();
@@ -73,6 +79,9 @@ class DeviceTransferService {
     // Query whether the selected route has a direct memory mapping. This is a
     // control-path query; it does not synchronize with or copy from the GPU.
     PGResult<bool> isDirectlyAddressable(GlobalRank rank);
+
+    // Query the published route and its capabilities without GPU interaction.
+    PGResult<DeviceTransferRouteInfo> routeInfo(GlobalRank rank) const;
 
     // Install the snapshot and return the local endpoint after installation.
     // Local DTS users are paused while routes are switched and published.

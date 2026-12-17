@@ -170,6 +170,10 @@ class AgentHost : public AgentInterface {
 
     void pushLinkEvent(const LinkEvent& event) override;
 
+    PGResult<void> pushLinkEvents(
+        const std::vector<GlobalRank>& peers,
+        const std::vector<LinkEvent::EventType>& events);
+
     PGResult<SyncAfterFailureResponse> syncAfterFailure(
         GroupId group_id) override;
 

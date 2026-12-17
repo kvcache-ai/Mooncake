@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -19,18 +21,21 @@ namespace mooncake {
 constexpr const char* kCoordinatorStoreKey = "coordinator_addr";
 constexpr size_t kCoordinatorAddressBufSize = 256;
 
+static std::once_flag g_create_context_once;
+static std::once_flag g_init_control_plane_once;
+static std::atomic<bool> g_control_plane_ready{false};
+
 struct MooncakeProcessContext {
     mooncakePgContext_t handle = nullptr;
     c10::intrusive_ptr<c10d::Store> bootstrap_store;
 
     ~MooncakeProcessContext() {
+        g_control_plane_ready.store(false, std::memory_order_release);
         if (handle) (void)mooncakePgContextDestroy(handle);
     }
 };
 
 static MooncakeProcessContext g_ctx;
-static std::once_flag g_create_context_once;
-static std::once_flag g_init_control_plane_once;
 
 mooncakePgContext_t getContext() {
     std::call_once(g_create_context_once, [] {
@@ -77,6 +82,7 @@ static mooncakePgContext_t initControlPlane(
         // plane. In particular, this keeps rank 0's TCPStore server alive while
         // the default ProcessGroup is destroyed and re-created.
         g_ctx.bootstrap_store = store;
+        g_control_plane_ready.store(true, std::memory_order_release);
     });
     return context;
 }
@@ -238,6 +244,17 @@ std::vector<int> droppedRanks(const mooncakePgProposalResponse_t& response) {
                             response.droppedRanks + count);
 }
 
+uintptr_t getContextPtr() {
+    if (!g_control_plane_ready.load(std::memory_order_acquire)) return 0;
+    return reinterpret_cast<uintptr_t>(g_ctx.handle);
+}
+
+uintptr_t getCommPtr(c10::intrusive_ptr<c10d::ProcessGroup> backend) {
+    auto* mooncakeBackend = dynamic_cast<MooncakeBackend*>(backend.get());
+    if (!mooncakeBackend) return 0;
+    return reinterpret_cast<uintptr_t>(mooncakeBackend->getCommHandle());
+}
+
 void shutdownProcessContext() {
     auto context = g_ctx.handle;
     if (!context) return;
@@ -245,6 +262,7 @@ void shutdownProcessContext() {
     // communicator is still alive. Keep the handle for the static-destructor
     // fallback instead of losing ownership.
     if (mooncakePgContextDestroy(context) == mooncakePgSuccess) {
+        g_control_plane_ready.store(false, std::memory_order_release);
         g_ctx.handle = nullptr;
         g_ctx.bootstrap_store.reset();
     }
@@ -323,6 +341,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("get_current_epoch", &getCurrentEpoch, py::arg("backend"),
           "Get the current GroupView epoch (monotonically increasing on "
           "membership changes).");
+    m.def("get_context_ptr", &getContextPtr,
+          "Return the raw mooncakePgContext_t pointer (as uintptr_t) for the "
+          "process-wide Mooncake PG control plane, or 0 if not initialized.");
+    m.def("get_comm_ptr", &getCommPtr, py::arg("backend"),
+          "Return the raw mooncakePgComm_t pointer (as uintptr_t) for a "
+          "MooncakeBackend ProcessGroup, or 0 for other backends.");
 
     m.def(
         "sync_after_failure",

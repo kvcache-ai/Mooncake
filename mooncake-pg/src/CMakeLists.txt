@@ -162,6 +162,7 @@ if(USE_CUDA)
   target_sources(
     mooncake_pg
     PRIVATE
+      device_comm/mooncake_pg_device.cpp
       device_comm/device_transfer/transfer_region.cpp
       device_comm/device_transfer/transfer_service.cpp
       device_comm/device_transfer/routes/p2p_route/p2p_route.cpp

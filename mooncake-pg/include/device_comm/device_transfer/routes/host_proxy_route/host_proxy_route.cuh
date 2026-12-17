@@ -24,12 +24,18 @@ class HostProxyTransferTicket {
           start_ticks_(start_ticks),
           timeout_ticks_(timeout_ticks) {}
 
-    // Every thread in the lane CTA must enter wait() together.
+    __device__ __forceinline__ TransferResult submitResult() const {
+        return handle_ ? TransferResult::Succeeded : TransferResult::TimedOut;
+    }
+
+    __device__ __forceinline__ TransferResult wait() const;
+
+    // Every thread in the lane CTA must enter wait(block) together.
     __device__ __forceinline__ TransferResult
     wait(cooperative_groups::thread_block block) const {
         __shared__ TransferResult block_wait_result;
         if (block.thread_rank() == 0) {
-            block_wait_result = waitLeader();
+            block_wait_result = wait();
         }
         block.sync();
         const auto result = block_wait_result;
@@ -38,8 +44,6 @@ class HostProxyTransferTicket {
     }
 
    private:
-    __device__ __forceinline__ TransferResult waitLeader() const;
-
     HostProxyCommandSlot::RequestHandle handle_;
     uint64_t start_ticks_ = 0;
     uint64_t timeout_ticks_ = 0;
@@ -49,18 +53,12 @@ static __device__ __noinline__ HostProxyTransferTicket hostProxyPut(
     const DeviceHostProxyRoute& route, const DeviceHostProxyContext& context,
     GlobalRank target_rank, const void* source, uint64_t remote_payload_offset,
     uint64_t size, const SignalAction& signal, uint64_t timeout_ticks,
-    uint32_t lane, cooperative_groups::thread_block block) {
-    // Every producer publishes its source writes to system scope before the
-    // leader hands the device address to the host worker.
-    __threadfence_system();
-    block.sync();
-
-    // Only the leader submits; wait() broadcasts the result from its private
-    // ticket state to the CTA.
-    if (block.thread_rank() != 0) return {};
-
+    uint32_t lane) {
     PG_ASSERT(context.command_slots && lane < kTransferLaneCount &&
               route.remote_region_address != 0);
+    // Publish the calling thread's source writes to system scope before
+    // handing the device address to the host worker.
+    __threadfence_system();
     auto* const slot = context.command_slots + lane;
     const uint64_t start_ticks = clock64();
 
@@ -75,6 +73,33 @@ static __device__ __noinline__ HostProxyTransferTicket hostProxyPut(
     return HostProxyTransferTicket(handle, start_ticks, timeout_ticks);
 }
 
+__device__ __forceinline__ HostProxyTransferTicket hostProxyPut(
+    const DeviceHostProxyRoute& route, const DeviceHostProxyContext& context,
+    GlobalRank target_rank, const void* source, uint64_t remote_payload_offset,
+    uint64_t size, const SignalAction& signal, uint64_t timeout_ticks,
+    uint32_t lane, cooperative_groups::thread_block block) {
+    // Every producer publishes its source writes to system scope before the
+    // leader hands the device address to the host worker.
+    __threadfence_system();
+    block.sync();
+
+    // Only the leader submits; wait(block) broadcasts the result from its
+    // private ticket state to the CTA.
+    if (block.thread_rank() != 0) return {};
+    return hostProxyPut(route, context, target_rank, source,
+                        remote_payload_offset, size, signal, timeout_ticks,
+                        lane);
+}
+
+__device__ __forceinline__ HostProxyTransferTicket hostProxySignal(
+    const DeviceHostProxyRoute& route, const DeviceHostProxyContext& context,
+    GlobalRank target_rank, const SignalAction& signal, uint64_t timeout_ticks,
+    uint32_t lane) {
+    return hostProxyPut(route, context, target_rank,
+                        /*source=*/nullptr, /*remote_payload_offset=*/0,
+                        /*size=*/0, signal, timeout_ticks, lane);
+}
+
 __device__ __forceinline__ HostProxyTransferTicket hostProxySignal(
     const DeviceHostProxyRoute& route, const DeviceHostProxyContext& context,
     GlobalRank target_rank, const SignalAction& signal, uint64_t timeout_ticks,
@@ -85,7 +110,7 @@ __device__ __forceinline__ HostProxyTransferTicket hostProxySignal(
 }
 
 __device__ __forceinline__ TransferResult
-HostProxyTransferTicket::waitLeader() const {
+HostProxyTransferTicket::wait() const {
     if (!handle_) {
         return TransferResult::TimedOut;
     }

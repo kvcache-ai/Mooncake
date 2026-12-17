@@ -425,6 +425,34 @@ void AgentHost::pushLinkEvent(const LinkEvent& event) {
         [this, event]() { runEffects(agent_.pushLinkEvent(event)); });
 }
 
+PGResult<void> AgentHost::pushLinkEvents(
+    const std::vector<GlobalRank>& peers,
+    const std::vector<LinkEvent::EventType>& events) {
+    PG_VALIDATE_ARG(peers.size() == events.size(),
+                    "peers and events must have the same length");
+    if (peers.empty()) return {};
+    for (const auto peer : peers) {
+        PG_VALIDATE_ARG(peer >= 0 && peer < max_world_size_,
+                        "peer rank out of range");
+    }
+    return executor_.postAndWait([this, &peers, &events]() -> PGResult<void> {
+        LinkEvent link_event;
+        link_event.events.assign(max_world_size_, LinkEvent::EventType::None);
+        link_event.target_rank_epochs.assign(max_world_size_, 0);
+        for (size_t i = 0; i < peers.size(); ++i) {
+            const auto peer = peers[i];
+            if (peer == rank_ || events[i] == LinkEvent::EventType::None) {
+                continue;
+            }
+            link_event.events[peer] = events[i];
+            link_event.target_rank_epochs[peer] =
+                agent_.getGlobalRankEpoch(peer);
+        }
+        runEffects(agent_.pushLinkEvent(link_event));
+        return {};
+    });
+}
+
 PGResult<SyncAfterFailureResponse> AgentHost::syncAfterFailure(
     GroupId group_id) {
     SyncAfterFailureRequest req;

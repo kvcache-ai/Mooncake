@@ -16,12 +16,11 @@
 #include <vector>
 #include "common_types.h"
 #include "error_types.h"
+#include "mooncake_pg_internal.h"
 
 using namespace mooncake;
-
-struct mooncakePgContext {
-    std::unique_ptr<MooncakePGContext> impl;
-};
+using mooncake::pg_internal::asCApiResult;
+using mooncake::pg_internal::setLastError;
 
 struct mooncakePgComm {
     explicit mooncakePgComm(MooncakePGContext& context) : context(&context) {}
@@ -51,8 +50,12 @@ struct LastError {
 
 thread_local LastError g_last_error;
 
+}  // namespace
+
+namespace mooncake::pg_internal {
+
 mooncakePgResult_t setLastError(mooncakePgResult_t result,
-                                const char* message) {
+                                const char* message) noexcept {
     g_last_error.result = result;
     std::snprintf(g_last_error.message.data(), g_last_error.message.size(),
                   "%s", message ? message : "");
@@ -87,25 +90,9 @@ mooncakePgResult_t setLastError(const PGError& error) {
                                  static_cast<int>(error.code));
 }
 
-template <typename Function>
-mooncakePgResult_t asCApiResult(Function&& function) {
-    static_assert(
-        std::is_same_v<std::invoke_result_t<Function>, PGResult<void>>);
-    try {
-        const auto result = function();
-        return result.has_value() ? mooncakePgSuccess
-                                  : setLastError(result.error());
-    } catch (const PGAssertionException& error) {
-        return setLastError(mooncakePgInternalError, error.what());
-    } catch (const std::bad_alloc& error) {
-        return setLastError(mooncakePgSystemError, error.what());
-    } catch (const std::exception& error) {
-        return setLastError(mooncakePgInternalError, error.what());
-    } catch (...) {
-        return setLastError(mooncakePgInternalError,
-                            "unknown Mooncake PG error");
-    }
-}
+}  // namespace mooncake::pg_internal
+
+namespace {
 
 PGResult<MooncakeCommunicatorConfig> parseCommConfig(
     const mooncakePgCommConfig_t* config) {

@@ -156,6 +156,7 @@ class MooncakeBackend final : public ::c10d::ProcessGroup {
     void joinGroup();
     uint64_t getCurrentEpoch() const;
     mooncakePgSyncAfterFailureResponse_t syncAfterFailure();
+    mooncakePgComm_t getCommHandle() const noexcept { return comm_; }
 
    private:
     template <auto CpuFn, auto GpuFn, typename... Args>

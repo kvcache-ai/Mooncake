@@ -169,6 +169,7 @@ struct DeviceTransferService::DeviceState {
         PG_TRY_CUDA(cudaMemcpy(state->device_metadata.handle, &handle_image,
                                sizeof(handle_image), cudaMemcpyHostToDevice));
         PG_TRY(state->publishRoutes());
+        state->updateRouteInfos();
         return state;
     }
 
@@ -183,7 +184,8 @@ struct DeviceTransferService::DeviceState {
           peer_accessible_region(std::move(peer_accessible_region)),
           route_stream(std::move(route_stream)),
           strong_stream(strong_stream),
-          published_route_types(max_world_size, DeviceRouteType::Unreachable) {}
+          published_route_types(max_world_size, DeviceRouteType::Unreachable),
+          route_infos(max_world_size) {}
 
     ~DeviceState() noexcept {
         auto result = shutdown();
@@ -283,6 +285,60 @@ struct DeviceTransferService::DeviceState {
         std::copy(selected_routes.begin(), selected_routes.end(),
                   host_route_image);
         return {};
+    }
+
+    void updateRouteInfos() {
+        route_infos.assign(max_world_size, DeviceTransferRouteInfo{});
+        for (GlobalRank rank = 0;
+             rank < static_cast<GlobalRank>(max_world_size); ++rank) {
+            const auto& route = host_route_image[rank];
+            const bool reachable = route.type != DeviceRouteType::Unreachable;
+            const uint64_t mapped_addr = route.mappedRegionAddress();
+            const bool directly_addressable = mapped_addr != 0;
+            bool native_atomics = false;
+            if (directly_addressable) {
+                if (rank == self_rank) {
+                    native_atomics = true;
+                } else {
+                    cudaPointerAttributes attrs{};
+                    const cudaError_t attr_err = cudaPointerGetAttributes(
+                        &attrs, reinterpret_cast<const void*>(mapped_addr));
+                    if (attr_err == cudaSuccess &&
+                        attrs.type == cudaMemoryTypeDevice &&
+                        attrs.device >= 0) {
+                        if (attrs.device != device_index) {
+                            int supported = 0;
+                            if (cudaDeviceGetP2PAttribute(
+                                    &supported,
+                                    cudaDevP2PAttrNativeAtomicSupported,
+                                    device_index,
+                                    attrs.device) == cudaSuccess) {
+                                native_atomics = supported != 0;
+                            }
+                        } else if (route.type == DeviceRouteType::P2p) {
+                            for (const auto& provider : route_providers) {
+                                if (provider->routeKey() ==
+                                    P2pRoute::kRouteKey) {
+                                    const auto* p2p =
+                                        static_cast<const P2pRoute*>(
+                                            provider.get());
+                                    native_atomics =
+                                        !p2p->nativeAtomicPeerUuids().empty();
+                                    break;
+                                }
+                            }
+                        }
+                    } else if (attr_err != cudaSuccess) {
+                        (void)cudaGetLastError();
+                    }
+                }
+            }
+            route_infos[rank] = DeviceTransferRouteInfo{
+                .reachable = reachable,
+                .directly_addressable = directly_addressable,
+                .native_atomics = native_atomics,
+            };
+        }
     }
 
     PGResult<void> registerRegion(DeviceRegionKind kind,
@@ -513,6 +569,7 @@ struct DeviceTransferService::DeviceState {
     // Pinned host image copied into device_metadata.routes.
     DeviceTransferRoute* host_route_image = nullptr;
     std::vector<DeviceRouteType> published_route_types;
+    std::vector<DeviceTransferRouteInfo> route_infos;
     DeviceTransferEndpoint local_endpoint;
     bool shutdown_requested_ = false;
 };
@@ -547,6 +604,7 @@ struct DeviceTransferService::PublishedState {
     const DeviceTransferHandle* device_handle = nullptr;
     DeviceTransferEndpoint local_endpoint;
     std::vector<DeviceTransferRoute> routes;
+    std::vector<DeviceTransferRouteInfo> route_infos;
     std::vector<const RouteProvider*> route_providers;
     DeviceTransferRegion* peer_accessible_region = nullptr;
     DeviceTransferRegion* local_staging_region = nullptr;
@@ -607,6 +665,7 @@ void DeviceTransferService::publishHostState() {
     next->local_endpoint = state.local_endpoint;
     next->routes.assign(state.host_route_image,
                         state.host_route_image + state.max_world_size);
+    next->route_infos = state.route_infos;
     for (const auto& provider : state.route_providers)
         next->route_providers.push_back(provider.get());
     next->peer_accessible_region = &state.peer_accessible_region;
@@ -633,6 +692,16 @@ PGResult<bool> DeviceTransferService::isDirectlyAddressable(GlobalRank rank) {
                       "transfer peer " + std::to_string(rank) +
                           " has no device transfer route");
     return route.mappedRegionAddress() != 0;
+}
+
+PGResult<DeviceTransferRouteInfo> DeviceTransferService::routeInfo(
+    GlobalRank rank) const {
+    std::lock_guard lock(published_mutex_);
+    PG_VALIDATE_STATE(published_, "DTS is unavailable");
+    PG_VALIDATE_ARG(
+        rank >= 0 && static_cast<size_t>(rank) < published_->route_infos.size(),
+        "transfer rank is out of range");
+    return published_->route_infos[rank];
 }
 
 DeviceTransferEndpoint DeviceTransferService::localEndpoint() const {
@@ -712,6 +781,7 @@ PGResult<DeviceTransferEndpoint> DeviceTransferService::installEndpoints(
     PG_ASSERT_OK(state.pause());
     PG_ASSERT_OK(state.updateRoutes());
     PG_ASSERT_OK(state.publishRoutes());
+    state.updateRouteInfos();
     state.installed_version = snapshot.version;
     std::vector<RouteEndpoint> routes;
     for (const auto& route : state.route_providers) {

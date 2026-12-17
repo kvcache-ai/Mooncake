@@ -5,13 +5,16 @@
 
 #include <cooperative_groups.h>
 #include <transport/device/device_ops.cuh>
+#ifndef MOONCAKE_PG_DEVICE_DISABLE_RDMA
 #include <transport/device/ibgda_device.cuh>
+#endif
 
 #include "pg_assert.h"
 #include "device_comm/device_transfer/transfer_types.cuh"
 
 namespace mooncake {
 
+#ifndef MOONCAKE_PG_DEVICE_DISABLE_RDMA
 __device__ __forceinline__ TransferResult
 toTransferResult(device::IbgdaPollResult result) {
     switch (result) {
@@ -36,25 +39,17 @@ class RdmaTransferTicket {
     __device__ __forceinline__ RdmaTransferTicket(mlx5gda_qp_devctx* qp,
                                                   uint16_t expected_wqe,
                                                   uint64_t deadline_ticks)
-        : submitted_(true),
-          qp_(qp),
+        : qp_(qp),
+          deadline_ticks_(deadline_ticks),
           expected_wqe_(expected_wqe),
-          deadline_ticks_(deadline_ticks) {}
+          submitted_(true) {}
 
-    __device__ __forceinline__ TransferResult
-    wait(cooperative_groups::thread_block block) const {
-        __shared__ TransferResult block_wait_result;
-        if (block.thread_rank() == 0) {
-            block_wait_result = waitLeader();
-        }
-        block.sync();
-        const auto result = block_wait_result;
-        block.sync();
-        return result;
+    __device__ __forceinline__ TransferResult submitResult() const {
+        return submitted_ ? TransferResult::Succeeded
+                          : toTransferResult(result_);
     }
 
-   private:
-    __device__ __forceinline__ TransferResult waitLeader() const {
+    __device__ __forceinline__ TransferResult wait() const {
         auto result = result_;
         if (submitted_) {
             // Serialize qp completion state with submissions and other waiters.
@@ -66,11 +61,24 @@ class RdmaTransferTicket {
         return toTransferResult(result);
     }
 
-    bool submitted_ = false;
+    __device__ __forceinline__ TransferResult
+    wait(cooperative_groups::thread_block block) const {
+        __shared__ TransferResult block_wait_result;
+        if (block.thread_rank() == 0) {
+            block_wait_result = wait();
+        }
+        block.sync();
+        const auto result = block_wait_result;
+        block.sync();
+        return result;
+    }
+
+   private:
     mlx5gda_qp_devctx* qp_ = nullptr;
-    uint16_t expected_wqe_ = 0;
     uint64_t deadline_ticks_ = 0;
     device::IbgdaPollResult result_ = device::IbgdaPollResult::Completed;
+    uint16_t expected_wqe_ = 0;
+    bool submitted_ = false;
 };
 
 __device__ __forceinline__ mlx5gda_qp_devctx* rdmaQueuePair(
@@ -119,16 +127,11 @@ __device__ __forceinline__ void appendRdmaSignal(
 static __device__ __noinline__ RdmaTransferTicket
 rdmaPut(const DeviceRdmaRoute& route, const DeviceRdmaContext& context,
         const void* source, uint64_t remote_payload_offset, uint64_t size,
-        const SignalAction& signal, uint64_t timeout_ticks, uint32_t lane,
-        cooperative_groups::thread_block block) {
-    // Every producer makes its source writes visible before the leader exposes
-    // the source address to the NIC.
-    __threadfence_system();
-    block.sync();
-    if (block.thread_rank() != 0) return {};
-
+        const SignalAction& signal, uint64_t timeout_ticks, uint32_t lane) {
     if (size == 0 && signal.kind == SignalAction::Kind::None) return {};
 
+    // Ensure the calling thread's source writes are visible to the NIC.
+    __threadfence_system();
     auto* qp = rdmaQueuePair(route, context, lane);
     const uint64_t deadline_ticks =
         timeout_ticks == 0 ? 0 : clock64() + timeout_ticks;
@@ -183,6 +186,26 @@ rdmaPut(const DeviceRdmaRoute& route, const DeviceRdmaContext& context,
 }
 
 __device__ __forceinline__ RdmaTransferTicket
+rdmaPut(const DeviceRdmaRoute& route, const DeviceRdmaContext& context,
+        const void* source, uint64_t remote_payload_offset, uint64_t size,
+        const SignalAction& signal, uint64_t timeout_ticks, uint32_t lane,
+        cooperative_groups::thread_block block) {
+    // Every producer makes its source writes visible before the leader exposes
+    // the source address to the NIC.
+    __threadfence_system();
+    block.sync();
+    if (block.thread_rank() != 0) return {};
+    return rdmaPut(route, context, source, remote_payload_offset, size, signal,
+                   timeout_ticks, lane);
+}
+
+__device__ __forceinline__ RdmaTransferTicket
+rdmaSignal(const DeviceRdmaRoute& route, const DeviceRdmaContext& context,
+           const SignalAction& signal, uint64_t timeout_ticks, uint32_t lane) {
+    return rdmaPut(route, context, nullptr, 0, 0, signal, timeout_ticks, lane);
+}
+
+__device__ __forceinline__ RdmaTransferTicket
 rdmaSignal(const DeviceRdmaRoute& route, const DeviceRdmaContext& context,
            const SignalAction& signal, uint64_t timeout_ticks, uint32_t lane,
            cooperative_groups::thread_block block) {
@@ -221,6 +244,53 @@ __device__ __forceinline__ void drainRdmaTransfers(
         }
     }
 }
+
+#else
+class RdmaTransferTicket {
+   public:
+    __device__ __forceinline__ TransferResult submitResult() const {
+        return TransferResult::RouteUnavailable;
+    }
+
+    __device__ __forceinline__ TransferResult wait() const {
+        return TransferResult::RouteUnavailable;
+    }
+
+    __device__ __forceinline__ TransferResult
+    wait(cooperative_groups::thread_block) const {
+        return TransferResult::RouteUnavailable;
+    }
+};
+
+__device__ __forceinline__ RdmaTransferTicket
+rdmaPut(const DeviceRdmaRoute&, const DeviceRdmaContext&, const void*, uint64_t,
+        uint64_t, const SignalAction&, uint64_t, uint32_t) {
+    return {};
+}
+
+__device__ __forceinline__ RdmaTransferTicket
+rdmaPut(const DeviceRdmaRoute&, const DeviceRdmaContext&, const void*, uint64_t,
+        uint64_t, const SignalAction&, uint64_t, uint32_t,
+        cooperative_groups::thread_block) {
+    return {};
+}
+
+__device__ __forceinline__ RdmaTransferTicket
+rdmaSignal(const DeviceRdmaRoute&, const DeviceRdmaContext&,
+           const SignalAction&, uint64_t, uint32_t) {
+    return {};
+}
+
+__device__ __forceinline__ RdmaTransferTicket rdmaSignal(
+    const DeviceRdmaRoute&, const DeviceRdmaContext&, const SignalAction&,
+    uint64_t, uint32_t, cooperative_groups::thread_block) {
+    return {};
+}
+
+__device__ __forceinline__ void drainRdmaTransfers(const DeviceTransferHandle&,
+                                                   const GlobalRank*,
+                                                   uint32_t) {}
+#endif  // !MOONCAKE_PG_DEVICE_DISABLE_RDMA
 
 }  // namespace mooncake
 
