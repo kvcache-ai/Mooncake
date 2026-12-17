@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <future>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -577,6 +578,67 @@ TEST_F(MasterServiceWeightManagementTest,
 TEST_F(MasterServiceWeightManagementTest,
        ExpiredColdReservationReturnsSsdCapacity) {
     ExpectExpiredColdReservationReturnsCapacity();
+}
+
+TEST_F(MasterServiceWeightManagementTest,
+       PeerCannotPublishColdWriteAfterOwnerGoesOffline) {
+    MasterServiceConfig cfg;
+    cfg.offload_config.enable_offload = true;
+    MasterService service(cfg);
+    const auto owner = generate_uuid();
+    const auto writer = generate_uuid();
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "owner"));
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 400));
+    const std::vector<WeightAffinityMappingEntry> layout{{"part", 400, "part"}};
+    auto importing = service.BeginWeightImport({
+        .identity = Identity(),
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 400,
+        .policy = WeightStoragePolicy{.preferred_residency =
+                                          WeightResidencyState::COLD},
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(importing);
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::WEIGHT;
+    config.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.residency_affinity_ids = std::vector<std::string>{"part"};
+    const auto tenant = TenantId::Default();
+    auto staged = service.PutStart(writer, "part", tenant, 400, config);
+    ASSERT_TRUE(staged);
+    ASSERT_EQ(staged->size(), 1u);
+    ColdWriteRequest request{writer,
+                             owner,
+                             staged->front().id,
+                             "default",
+                             "part",
+                             400,
+                             std::numeric_limits<int64_t>::max()};
+    ASSERT_TRUE(service.ValidateColdWrite(request));
+    // Reproduce the interval between expiry and the offboarding sweep.
+    auto session = FindClientLivenessForTest(service, owner);
+    ASSERT_TRUE(session);
+    const auto now = ClientLivenessRecord::Clock::now();
+    const auto zero = std::chrono::seconds::zero();
+    ASSERT_EQ(session->Evaluate(now, zero, zero),
+              ClientLivenessTransition::BECAME_SUSPECTED);
+    ASSERT_TRUE(service.ValidateColdWrite(request));
+    ASSERT_EQ(session->Evaluate(now, zero, zero),
+              ClientLivenessTransition::BECAME_OFFLINE);
+    EXPECT_FALSE(service.ValidateColdWrite(request));
+    EXPECT_FALSE(service.FinishColdWrite(request));
+    ClientOffboardingJob job;
+    job.client_id = owner;
+    job.retired_session = session;
+    EXPECT_FALSE(ProcessClientOffboardingForTest(service, job));
+    EXPECT_TRUE(job.local_ssd_unregistered);
+    ASSERT_TRUE(
+        service.PutRevoke(writer, "part", tenant, ReplicaType::LOCAL_DISK));
+    EXPECT_TRUE(ProcessClientOffboardingForTest(service, job));
 }
 
 TEST_F(MasterServiceWeightManagementTest,

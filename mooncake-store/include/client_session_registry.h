@@ -317,6 +317,7 @@ class ClientSessionRegistry {
     // skipped while restore/reset holds the lifecycle barrier -- expiry is
     // frozen there, heartbeats and lookups are not.
     void ExpireSessions(Clock::time_point now);
+    void CancelExpiryDrains();
 
     // Membership-changing operations take this before any other lock.
     // Registration/removal share it; restore/reset own it exclusively.

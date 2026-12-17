@@ -511,6 +511,7 @@ TEST(KvEventPublisherTest, MemoryEvictionRetractsLastReplica) {
         config.kv_events_backend_id = "eviction-test";
         config.default_kv_lease_ttl = 0;
         MasterService service(config);
+        ASSERT_EQ(ErrorCode::OK, service.Start());
         ScopedSubscriber subscriber;
         ASSERT_TRUE(subscriber.Connect(endpoint));
 
@@ -561,6 +562,7 @@ TEST(KvEventPublisherTest, SegmentUnmountRetractsOnlyLastCpuReplica) {
         config.kv_events_bind_endpoint = endpoint;
         config.kv_events_backend_id = "unmount-test";
         MasterService service(config);
+        ASSERT_EQ(ErrorCode::OK, service.Start());
         ScopedSubscriber subscriber;
         ASSERT_TRUE(subscriber.Connect(endpoint));
 
@@ -619,6 +621,7 @@ TEST(KvEventPublisherTest, MemoryCleanupDefersInvalidNoFRemoval) {
         config.kv_events_bind_endpoint = endpoint;
         config.kv_events_backend_id = "mixed-cleanup-test";
         MasterService service(config);
+        ASSERT_EQ(ErrorCode::OK, service.Start());
         test::MasterServiceTestPeer peer(service);
         ScopedSubscriber subscriber;
         ASSERT_TRUE(subscriber.Connect(endpoint));
@@ -715,6 +718,7 @@ TEST(KvEventPublisherTest,
     config.kv_events_backend_id = "route-observer-test";
     config.default_kv_lease_ttl = 0;
     MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     ScopedSubscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(endpoint));
 
@@ -770,6 +774,7 @@ TEST(KvEventPublisherTest, SurvivingTierIsNotRetractedOnPartialEviction) {
     config.kv_events_backend_id = "partial-evict-test";
     config.default_kv_lease_ttl = 0;
     MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     test::MasterServiceTestPeer peer(service);
     ScopedSubscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(endpoint));
@@ -840,6 +845,7 @@ TEST(KvEventPublisherTest, PendingRemovalOnlyRetainsAlreadyAnnouncedTiers) {
         config.kv_events_bind_endpoint = endpoint;
         config.kv_events_backend_id = "pending-removal-test";
         MasterService service(config);
+        ASSERT_EQ(ErrorCode::OK, service.Start());
         test::MasterServiceTestPeer peer(service);
         ScopedSubscriber subscriber;
         ASSERT_TRUE(subscriber.Connect(endpoint));
@@ -927,6 +933,7 @@ TEST(KvEventPublisherTest, PendingRemovalDoesNotHideUpsertOrTierRecovery) {
     config.kv_events_backend_id = "pending-removal-recovery-test";
     config.default_kv_lease_ttl = 0;
     MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     test::MasterServiceTestPeer peer(service);
     ScopedSubscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(endpoint));

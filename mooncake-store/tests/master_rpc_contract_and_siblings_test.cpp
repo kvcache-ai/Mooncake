@@ -137,7 +137,7 @@ TEST(MasterRpcContractAndSiblingsTest,
     config.default_kv_lease_ttl = 0;
     config.enable_metric_reporting = false;
     WrappedMasterService service(config);
-    service.MarkReadyForServing();
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
     service.ActivateServing();
 
     RpcWorkerPool worker_pool(2);

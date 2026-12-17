@@ -391,6 +391,28 @@ TEST(LocalSsdTaskDispatcherTest, OrderedOffloadsApplyToEveryClient) {
     }
 }
 
+TEST(LocalSsdManagerTest, RetiredMountCannotDebitReplacement) {
+    LocalSsdManager disks;
+    const UUID owner{3, 4};
+    ASSERT_TRUE(disks.RegisterClient(owner, "old") == ErrorCode::OK);
+    ASSERT_TRUE(disks.ReportCapacity(owner, 1024));
+    LocalSsdManager::Registration registered;
+    ASSERT_TRUE(disks.TryReserveColdWrite(owner, 512, &registered));
+    auto old = disks.GetMount(owner);
+    ASSERT_TRUE(old);
+    EXPECT_EQ(old->registration(), registered);
+    LocalSsdManager::Registration retired;
+    ASSERT_TRUE(disks.UnregisterClient(owner, &retired));
+    EXPECT_EQ(registered, retired);
+    EXPECT_FALSE(retired->load());
+    ASSERT_TRUE(disks.RegisterClient(owner, "new") == ErrorCode::OK);
+    ASSERT_TRUE(disks.ReportCapacity(owner, 1024));
+    ASSERT_TRUE(disks.TryReserveColdWrite(owner, 256));
+    EXPECT_FALSE(disks.AdjustUsedBytes(owner, -512, retired));
+    old->AdjustUsedBytes(-512);
+    EXPECT_EQ(disks.GetUsage(owner)->used_bytes, 256);
+}
+
 TEST(LocalSsdManagerTest, ManagesRegistrationCapacityUsageAndWriteEndpoints) {
     LocalSsdManager manager;
     UUID client{1, 2};

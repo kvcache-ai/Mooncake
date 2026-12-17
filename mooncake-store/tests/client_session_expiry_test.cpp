@@ -361,6 +361,30 @@ TEST(ClientSessionExpiryTest, RemountOnlySerializesItsOwnIncarnation) {
     EXPECT_TRUE(different.get());
 }
 
+TEST(ClientSessionExpiryTest, StopReleasesReadersWaitingForAnExpiryPass) {
+    ClientSessionRegistry registry(10s, 20s);
+    Register(registry);
+    auto active = registry.TryAcquireRetainingSession(kClient);
+    ASSERT_TRUE(active);
+    // Model a busy client at shutdown. The fourth overdue pass stops
+    // admitting readers until another pass can complete the transition.
+    auto scan = std::async(std::launch::async, [&] {
+        for (int pass = 0; pass < 4; ++pass) Poll(registry, kInitial + 10s);
+    });
+    scan.get();
+    auto reader = std::async(std::launch::async, [&] {
+        return registry.TryAcquireRetainingSession(kClient).has_value();
+    });
+    EXPECT_EQ(reader.wait_for(50ms), std::future_status::timeout);
+    registry.Start();
+    registry.Stop();
+    const auto status = reader.wait_for(1s);
+    // Let a regression fail without hanging the future's destructor.
+    if (status != std::future_status::ready) (void)registry.Ping(kClient);
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_TRUE(reader.get());
+}
+
 TEST(ClientSessionExpiryTest, ExpiryQueuesBehindPersistentlyAdmittedSlots) {
     ClientSessionRegistry registry(10s, 20s);
     auto record = Register(registry);

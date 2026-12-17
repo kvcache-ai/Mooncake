@@ -50,6 +50,7 @@ class SegmentPool final {
         std::span<const std::string> preferred_hca_names = {}) const;
 
     [[nodiscard]] StorageUsageSnapshot GetMemoryUsageSnapshot() const;
+    std::unordered_map<std::string, size_t> GetRestoredMemoryCharges() const;
     [[nodiscard]] StorageUsage GetMemoryUsage() const noexcept {
         return memory_usage_tracker_->GetUsage();
     }
@@ -81,6 +82,9 @@ class SegmentPool final {
     RegionDriverRegistry region_drivers_;
     RegionCatalog catalog_;
     std::unordered_set<UUID, boost::hash<UUID>> capacity_accounted_region_ids_;
+    // Prepared remount ranges cannot be allocated or retired before rebind.
+    std::unordered_set<UUID, boost::hash<UUID>> prepared_remount_regions_;
+    std::unordered_map<std::string, size_t> restored_memory_charges_;
     std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>
         fenced_drain_sources_;
     std::unordered_map<std::string, std::unordered_set<UUID, boost::hash<UUID>>,

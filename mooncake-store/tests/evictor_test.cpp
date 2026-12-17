@@ -1,6 +1,7 @@
 #include "eviction/evictor.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -15,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include "allocator.h"
+#include "client_liveness.h"
 #include "eviction/offloading_reclaimer.h"
 #include "eviction/report_observers.h"
 #include "master_metric_manager.h"
@@ -743,6 +745,20 @@ class OffloadingReclaimerTest : public EvictorTest {
         return effect;
     }
 
+    void AddLocalDisk(bool registered, bool removed = false) {
+        const UUID owner{3, 4};
+        auto session = std::make_shared<const ClientLivenessRecord>(
+            owner, ClientLivenessRecord::Clock::now());
+        std::vector<Replica> disk;
+        disk.emplace_back(owner, 128, "endpoint", ReplicaStatus::COMPLETE,
+                          session);
+        disk.back().bindLocalDiskRegistration(
+            std::make_shared<const std::atomic<bool>>(registered));
+        if (removed) disk.back().mark_removed();
+        auto hold = namespaces_.GetOrCreate(TenantId("a")).objects.Write("k");
+        hold->metadata().AddReplicas(std::move(disk));
+    }
+
     FakeReclaimer inner_;
     FakeOffloadQueue queue_;
     std::optional<ReplicaID> offloading_source_;
@@ -777,12 +793,7 @@ TEST_F(OffloadingReclaimerTest, PinsOneReplicaAndReleasesTheRest) {
 
 TEST_F(OffloadingReclaimerTest, AnObjectOnLocalDiskIsDemotedWithoutOffload) {
     Publish("a", "k", seconds(10));
-    {
-        auto hold = namespaces_.GetOrCreate(TenantId("a")).objects.Write("k");
-        std::vector<Replica> disk;
-        disk.emplace_back(UUID{3, 4}, 128, "endpoint", ReplicaStatus::COMPLETE);
-        hold->metadata().AddReplicas(std::move(disk));
-    }
+    AddLocalDisk(true);
 
     auto effect = Apply("k", {});
 
@@ -791,18 +802,23 @@ TEST_F(OffloadingReclaimerTest, AnObjectOnLocalDiskIsDemotedWithoutOffload) {
     EXPECT_TRUE(queue_.pushed.empty());
 }
 
+TEST_F(OffloadingReclaimerTest, RetiredRegistrationCannotBackADemotion) {
+    Publish("a", "k", seconds(10));
+    AddLocalDisk(false);
+
+    auto effect = Apply("k", {});
+
+    ASSERT_TRUE(effect.has_value());
+    EXPECT_EQ(effect->outcome, Outcome::kOffloadQueued);
+    EXPECT_EQ(queue_.pushed, std::vector<std::string>{"k"});
+}
+
 // With the OpLog on, a local-disk replica being evicted stays attached,
 // marked removed, until its removal is durable: it keeps nothing by then.
 TEST_F(OffloadingReclaimerTest,
        ALocalDiskReplicaBeingRemovedStillNeedsOffload) {
     Publish("a", "k", seconds(10));
-    {
-        auto hold = namespaces_.GetOrCreate(TenantId("a")).objects.Write("k");
-        std::vector<Replica> disk;
-        disk.emplace_back(UUID{3, 4}, 128, "endpoint", ReplicaStatus::COMPLETE);
-        disk.back().mark_removed();
-        hold->metadata().AddReplicas(std::move(disk));
-    }
+    AddLocalDisk(true, true);
 
     auto effect = Apply("k", {});
 

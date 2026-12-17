@@ -619,6 +619,7 @@ TEST_F(PromotionOnHitTest, StalePromotionReplicaCleanupErasesTask) {
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     Segment holder_segment =
@@ -767,6 +768,7 @@ TEST_F(PromotionOnHitTest, StalePromotionReaper) {
     config.put_start_discard_timeout_sec = 0;
     config.put_start_release_timeout_sec = 1;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto ctx =
@@ -838,6 +840,7 @@ TEST_F(PromotionOnHitTest, RemoveDuringPromotion) {
     config.put_start_discard_timeout_sec = 0;
     config.put_start_release_timeout_sec = 1;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(service->Start(), ErrorCode::OK);
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto ctx =
@@ -1143,6 +1146,7 @@ TEST_F(PromotionOnHitTest, ReaperPopsStagedMemoryReplicaOnExpiry) {
     config.put_start_discard_timeout_sec = 0;
     config.put_start_release_timeout_sec = 1;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto ctx = PrepareSegment(*service, "seg_a", kDefaultSegmentBase, seg_size);
@@ -1262,6 +1266,7 @@ TEST_F(PromotionOnHitTest, AllocStartResetsTaskDeadline) {
     config.put_start_discard_timeout_sec = 0;
     config.put_start_release_timeout_sec = 2;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto ctx = PrepareSegment(*service, "seg_a", kDefaultSegmentBase, seg_size);
@@ -1506,6 +1511,7 @@ TEST_F(PromotionOnHitTest, AllocStartRejectsReapedTask) {
     config.put_start_discard_timeout_sec = 0;
     config.put_start_release_timeout_sec = 1;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto ctx = PrepareSegment(*service, "seg_a", kDefaultSegmentBase, seg_size);
@@ -2095,6 +2101,7 @@ TEST_F(PromotionOnHitTest, ClientExpiryClearsPromotionTask) {
     config.client_active_ttl_sec = 1;
     config.client_suspicion_ttl_sec = 1;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto holder =

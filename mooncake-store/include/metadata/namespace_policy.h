@@ -8,7 +8,7 @@
 //
 // The core calls each method at a fixed point and under fixed locks, written
 // on the method. One that runs under a key's lock may take only leaf locks: it
-// must not reach the core again, take master_state_mutex_ or client_mutex_,
+// must not reach the core again, take a session registry lock,
 // or lock another key.
 
 #include <cstdint>

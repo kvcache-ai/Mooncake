@@ -200,6 +200,7 @@ TEST_P(KVCacheKindDfsEvictionTest, ReclaimsOrdinaryThenDeferredLastReplicas) {
             .set_default_kv_lease_ttl(0)
             .set_kv_cache_kind_evict("MAMBA=PROTECT,SWA=DEFER")
             .build());
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
     MasterServiceTestPeer::StopEvictionForTesting(service);
     const auto tenant = TenantId::Default();
     const UUID client = generate_uuid();
@@ -265,6 +266,7 @@ TEST(KVCacheKindBucketEviction, KindHoldContinuesAndDefers) {
             .set_default_kv_lease_ttl(0)
             .set_kv_cache_kind_evict("MAMBA=PROTECT,SWA=DEFER")
             .build());
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
     MasterServiceTestPeer::StopEvictionForTesting(service);
     const auto tenant = TenantId::Default();
     const UUID client = generate_uuid();
@@ -324,6 +326,7 @@ TEST_F(ManagedWeightDfsEvictionTest,
     auto config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     MasterService service(config);
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
     const UUID client_id = generate_uuid();
     const WeightRevisionIdentity identity{

@@ -172,7 +172,6 @@ class MasterServiceTestPeer {
     // walk meets them.
     std::vector<std::string> DueEvictionKeysForTesting(
         const TenantId& tenant_id, std::chrono::system_clock::time_point now) {
-        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
         std::vector<std::string> keys;
         const metadata::Namespace* ns = service_.namespaces_.Lookup(tenant_id);
         if (ns == nullptr) {
@@ -187,7 +186,6 @@ class MasterServiceTestPeer {
     // The workers memory eviction's run in `tenant_id` takes; the run's goal
     // is nothing, so it takes nothing.
     uint32_t MemoryEvictionWorkersForTesting(const TenantId& tenant_id) {
-        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
         return service_.memory_evictor()
             .Run(tenant_id, eviction::ByteGoal{})
             .workers;
@@ -378,9 +376,8 @@ class MasterServiceTestPeer {
         return service.local_ssd_mount_lock_;
     }
 
-    void UnregisterLocalSsdClient(const UUID& client_id) {
-        std::shared_lock lock(service_.master_state_mutex_);
-        (void)service_.UnregisterLocalSsdClient(client_id);
+    auto UnregisterLocalSsdClient(const UUID& client_id) {
+        return service_.UnregisterLocalSsdClient(client_id)->registration;
     }
 
     // One namespace per tenant id written to, owning that tenant's object
@@ -465,13 +462,6 @@ class MasterServiceTestPeer {
     }
     static const auto& RootFsDir(const MasterService& service) {
         return service.root_fs_dir_;
-    }
-
-    static auto& MasterStateMutex(MasterService& service) {
-        return service.master_state_mutex_;
-    }
-    static const auto& MasterStateMutex(const MasterService& service) {
-        return service.master_state_mutex_;
     }
 
     // Restore lifecycle (RFC #4700, slice 1).
@@ -623,8 +613,10 @@ class MasterServiceTestPeer {
         service_.dynamic_replication_.ClearPendingLocked(tenant_id, key, state);
     }
 
-    void ClearLocalDiskHandlesOwnedBy(const UUID& owner) {
-        service_.ClearLocalDiskHandlesOwnedBy(owner);
+    void ClearLocalDiskHandlesOwnedBy(
+        const UUID& owner,
+        const mooncake::LocalSsdManager::Registration& registration) {
+        service_.ClearLocalDiskHandlesOwnedBy(owner, registration);
     }
 
     void ClearInvalidHandles() { service_.ClearInvalidHandles(); }
@@ -640,7 +632,6 @@ class MasterServiceTestPeer {
 
     uint64_t ReleaseExpiredDiscardedReplicas(
         const std::chrono::system_clock::time_point& now) {
-        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
         return service_.ReleaseExpiredDiscardedReplicas(now);
     }
 
@@ -665,7 +656,6 @@ class MasterServiceTestPeer {
     // SubmitReplicaActionProposalLocked expects.
     tl::expected<ReplicaActionLease, ErrorCode> SubmitReplicaActionProposal(
         const ReplicaActionProposal& proposal) {
-        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
         return service_.SubmitReplicaActionProposalLocked(proposal);
     }
 

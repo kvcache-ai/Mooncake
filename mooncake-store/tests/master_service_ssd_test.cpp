@@ -217,6 +217,7 @@ TEST_F(MasterServiceSSDTest, PutStartExpires) {
     master_config.put_start_discard_timeout_sec = 3;
     master_config.put_start_release_timeout_sec = 5;
     std::unique_ptr<MasterService> service_(new MasterService(master_config));
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
 
     constexpr size_t kReplicaCnt = 2;  // 1 memory replica + 1 disk replica
     constexpr size_t kBaseAddr = 0x300000000;
@@ -525,12 +526,16 @@ TEST_F(MasterServiceSSDTest,
 // construction instead of hoping a scheduler produces it.
 class LocalDiskUnmountInterleavingTest : public MasterServiceSSDTest {
    protected:
-    static void DeregisterHalf(MasterService& service, const UUID& client_id) {
-        MasterServiceTestPeer(service).UnregisterLocalSsdClient(client_id);
+    static LocalSsdManager::Registration DeregisterHalf(MasterService& service,
+                                                        const UUID& client_id) {
+        return MasterServiceTestPeer(service).UnregisterLocalSsdClient(
+            client_id);
     }
 
-    static void SweepHalf(MasterService& service, const UUID& client_id) {
-        MasterServiceTestPeer(service).ClearLocalDiskHandlesOwnedBy(client_id);
+    static void SweepHalf(MasterService& service, const UUID& client_id,
+                          const LocalSsdManager::Registration& retired) {
+        MasterServiceTestPeer(service).ClearLocalDiskHandlesOwnedBy(client_id,
+                                                                    retired);
     }
 };
 
@@ -547,7 +552,7 @@ TEST_F(LocalDiskUnmountInterleavingTest,
 
     // First half of UnmountLocalDiskSegment(leaving): the client is
     // deregistered; the sweep has not run.
-    DeregisterHalf(*service, leaving);
+    auto retired = DeregisterHalf(*service, leaving);
 
     // The interleaving under test: another store mounts and registers a
     // replica before the sweep reaches its key. Whether the client monitor
@@ -567,7 +572,7 @@ TEST_F(LocalDiskUnmountInterleavingTest,
             .has_value());
 
     // Second half: the sweep.
-    SweepHalf(*service, leaving);
+    SweepHalf(*service, leaving, retired);
 
     // The leaving owner's disk replica is gone (the memory replica stays)...
     auto leaving_replicas = service->GetReplicaList(
@@ -584,13 +589,31 @@ TEST_F(LocalDiskUnmountInterleavingTest,
     EXPECT_TRUE(late_replicas.value().replicas[0].is_local_disk_replica());
 }
 
-// The replica-sweep half runs after UnmountLocalDiskSegment releases its
-// exclusive deregistration lock. It must still take master_state_mutex_
-// shared so it cannot erase or shift replicas while an exclusive state holder
-// (ReMountSegment, snapshot export, or standby restore) walks and mutates
-// object metadata.
 TEST_F(LocalDiskUnmountInterleavingTest,
-       SweepHalfWaitsForExclusiveMasterStateLock) {
+       PrefetchSkipsRetiredReplicaBeforeSweep) {
+    auto service = CreateSsdAwareOffloadService();
+    const auto retired = generate_uuid();
+    const auto current = generate_uuid();
+    const auto tenant = TenantId::Default();
+    MountMemoryAndLocalDisk(*service, retired, "old", 0x1600000000);
+    MountMemoryAndLocalDisk(*service, current, "new", 0x1700000000);
+    OffloadTaskItem task{
+        .tenant_id = tenant.value(), .key = "cold", .size = 256};
+    StorageObjectMetadata metadata;
+    metadata.data_size = task.size;
+    metadata.transport_endpoint = "old";
+    ASSERT_TRUE(service->NotifyOffloadSuccess(retired, {task}, {metadata}));
+    auto old = DeregisterHalf(*service, retired);
+    metadata.transport_endpoint = "new";
+    ASSERT_TRUE(service->NotifyOffloadSuccess(current, {task}, {metadata}));
+
+    ASSERT_TRUE(service->RegisterPrefetchTask(current, task.key, tenant));
+    SweepHalf(*service, retired, old);
+    ASSERT_TRUE(service->NotifyPromotionFailure(current, task.key, tenant));
+}
+
+TEST_F(LocalDiskUnmountInterleavingTest,
+       RetiredSweepPreservesNewRegistrationOfSameOwner) {
     auto service = CreateSsdAwareOffloadService();
     UUID client_id = generate_uuid();
     const std::string segment = "ssd_interleave_state_lock_segment";
@@ -598,34 +621,35 @@ TEST_F(LocalDiskUnmountInterleavingTest,
     MountMemoryAndLocalDisk(*service, client_id, segment, 0x1500000000);
     PutAndOffload(*service, client_id, key, 1024, segment);
 
-    DeregisterHalf(*service, client_id);
-
-    std::unique_lock<std::shared_mutex> state_lock(
-        MasterServiceTestPeer::MasterStateMutex(*service));
-    auto sweeping =
-        std::async(std::launch::async, [&] { SweepHalf(*service, client_id); });
-    EXPECT_EQ(std::future_status::timeout,
-              sweeping.wait_for(std::chrono::milliseconds(250)));
-
-    // Inspect the key directly under its shard read lock while
-    // master_state_mutex_ is held exclusively: the sweep must not have
-    // mutated or removed the LOCAL_DISK replica yet.
-    {
-        auto object = MasterServiceTestPeer::ReadObject(
-            *service,
-            MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key});
-        ASSERT_TRUE(object.has_value());
-        EXPECT_TRUE(
-            object->metadata().HasReplica(&Replica::fn_is_local_disk_replica));
-    }
-
-    state_lock.unlock();
-    sweeping.get();
+    auto retired = DeregisterHalf(*service, client_id);
+    ASSERT_FALSE(retired->load());
+    ASSERT_TRUE(service->MountLocalDiskSegment(client_id, true));
+    StorageObjectMetadata metadata;
+    metadata.data_size = 1024;
+    metadata.transport_endpoint = segment;
+    OffloadTaskItem task{.tenant_id = TenantId::Default().value(),
+                         .key = "new-registration",
+                         .size = 1024};
+    ASSERT_TRUE(service->NotifyOffloadSuccess(client_id, {task}, {metadata}));
+    // Re-adopt the same key while the old registration still has a replica.
+    task.key = key;
+    ASSERT_TRUE(service->NotifyOffloadSuccess(client_id, {task}, {metadata}));
+    SweepHalf(*service, client_id, retired);
+    auto new_object =
+        service->GetReplicaList("new-registration", TenantId::Default());
+    ASSERT_TRUE(new_object);
+    ASSERT_EQ(new_object->replicas.size(), 1u);
+    EXPECT_TRUE(new_object->replicas.front().is_local_disk_replica());
 
     auto replicas = service->GetReplicaList(key, TenantId::Default());
     ASSERT_TRUE(replicas.has_value());
-    ASSERT_EQ(1u, replicas.value().replicas.size());
-    EXPECT_TRUE(replicas.value().replicas[0].is_memory_replica());
+    ASSERT_EQ(2u, replicas->replicas.size());
+    EXPECT_TRUE(std::ranges::any_of(replicas->replicas, [](const auto& r) {
+        return r.is_memory_replica();
+    }));
+    EXPECT_TRUE(std::ranges::any_of(replicas->replicas, [](const auto& r) {
+        return r.is_local_disk_replica();
+    }));
 }
 
 // Regression test for issue #2997.

@@ -1997,6 +1997,14 @@ int main(int argc, char* argv[]) {
             std::make_shared<mooncake::WrappedMasterService>(
                 mooncake::WrappedMasterServiceConfig(master_config, version),
                 metadata_server_ptr, http_metadata_remote_url);
+        if (const auto error = wrapped_master_service->Start();
+            error != mooncake::ErrorCode::OK) {
+            LOG(ERROR) << "Failed to start master workers: "
+                       << mooncake::toString(error);
+            return 1;
+        }
+        wrapped_master_service->ActivateServing();
+
         mooncake::MasterAdminServer admin_server(
             static_cast<uint16_t>(master_config.metrics.port),
             master_config.metrics.enabled, master_config.metrics.host);
@@ -2008,12 +2016,6 @@ int main(int argc, char* argv[]) {
             mooncake::ha::MasterRuntimeState::kServing);
         admin_server.SetServiceDelegate(wrapped_master_service);
         admin_server.SetServiceAvailable(true);
-
-        // Open the restore lifecycle (RFC #4700, slice 1): the non-HA path
-        // has no promotion restore, so it moves Constructed -> Ready ->
-        // Serving explicitly, before the RPC service is registered.
-        wrapped_master_service->MarkReadyForServing();
-        wrapped_master_service->ActivateServing();
 
         // Sibling services hold ephemeral runtime-only state with zero
         // MasterService dependency; declared before worker_pool so queued
@@ -2047,7 +2049,10 @@ int main(int argc, char* argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
+        admin_server.SetServiceAvailable(false);
         server.stop();
+        wrapped_master_service->RequestStop();
+        wrapped_master_service->StopBatchOpLogWriter();
         server_thread.join();
 
         if (shutdown_requested.load()) {

@@ -14,7 +14,6 @@
 #include <mutex>
 #include <optional>
 #include <set>
-#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -92,24 +91,10 @@ struct LocalEvictionHarness {
                         torndown_keys.push_back(hold.key());
                     }
                     hold.TearDown();
+                    if (on_tear_down) on_tear_down();
                 },
             .admits_workers =
                 [this] { return admitted.load(std::memory_order_acquire); },
-            .with_state_read_lock =
-                [this](const std::function<void()>& fn) {
-                    std::shared_lock<std::shared_mutex> lock(state_mutex);
-                    if (!admitted.load(std::memory_order_acquire)) {
-                        return false;
-                    }
-                    if (on_enter_read_lock) {
-                        on_enter_read_lock();
-                    }
-                    fn();
-                    if (on_exit_read_lock) {
-                        on_exit_read_lock();
-                    }
-                    return true;
-                },
         };
     }
 
@@ -150,10 +135,8 @@ struct LocalEvictionHarness {
     std::set<std::string> kind_protected;
     std::set<std::string> deferred;
     bool ignore_fallback_defer{false};
-    mutable std::shared_mutex state_mutex;
     std::atomic<bool> admitted{true};
-    std::function<void()> on_enter_read_lock;
-    std::function<void()> on_exit_read_lock;
+    std::function<void()> on_tear_down;
     mutable std::mutex teardown_mutex;
     std::vector<std::string> torndown_keys;
 };
@@ -284,7 +267,7 @@ TEST(DfsManagerTest,
     manager.FreeReplicas("shard-pinned", free_pinned);
 }
 
-TEST(DfsManagerTest, PosixBucketModeCommitPolicyAndUnlinkOutsideReadLock) {
+TEST(DfsManagerTest, PosixBucketModeCommitsMetadataBeforeUnlink) {
     ScopedTempDirectory dir("dfs_manager_posix_bucket");
     LocalEvictionHarness harness;
     auto cfg = MakePosixConfig(dir.path, "bucket");
@@ -342,23 +325,23 @@ TEST(DfsManagerTest, PosixBucketModeCommitPolicyAndUnlinkOutsideReadLock) {
     const auto usage_before = manager.Usage();
     EXPECT_EQ(usage_before.file_count, 3U);
 
-    // Physical unlink I/O must happen strictly outside with_state_read_lock, so
-    // even at exit from fn() (while state_mutex is still held) all 3 bucket
-    // files still exist on disk.
-    size_t min_files_seen_on_exit = 99;
-    bool bucket2_file_present_on_exit = true;
-    harness.on_exit_read_lock = [&] {
-        min_files_seen_on_exit = std::min<size_t>(min_files_seen_on_exit,
-                                                  manager.Usage().file_count);
-        bucket2_file_present_on_exit &=
-            std::filesystem::exists(b2_a->file_path);
-    };
-
+    // A rejected batch must leave the bucket available for a later pass.
+    harness.admitted.store(false);
     manager.RunEvictionForTesting();
-    harness.on_exit_read_lock = nullptr;
+    EXPECT_TRUE(harness.Exists("b2-deferred"));
+    EXPECT_EQ(manager.Usage().file_count, 3U);
 
-    EXPECT_EQ(min_files_seen_on_exit, 3U);
-    EXPECT_TRUE(bucket2_file_present_on_exit);
+    // Both keys must be detached before the physical file disappears.
+    harness.admitted.store(true);
+    size_t detached = 0;
+    harness.on_tear_down = [&] {
+        ++detached;
+        EXPECT_EQ(manager.Usage().file_count, 3U);
+        EXPECT_TRUE(std::filesystem::exists(b2_a->file_path));
+    };
+    manager.RunEvictionForTesting();
+    harness.on_tear_down = nullptr;
+    EXPECT_EQ(detached, 2U);
     EXPECT_TRUE(harness.Exists("b1-managed"));
     EXPECT_TRUE(harness.Exists("b1-peer"));
     EXPECT_FALSE(harness.Exists("b2-deferred"));
@@ -424,8 +407,24 @@ TEST(DfsManagerTest, BucketExhaustionEpochSingleflightsReclaimAcrossWriters) {
     cfg.bucket_capacity = 8192;
     cfg.max_bucket_count = 2;
 
+    // Pause the first admission until all writers share the same epoch.
+    std::promise<void> first_entered_promise;
+    auto first_entered = first_entered_promise.get_future();
+    std::promise<void> release_promise;
+    auto release_future = release_promise.get_future().share();
+    std::atomic<bool> gated{false};
+    auto host = harness.Host();
+    host.admits_workers = [&] {
+        bool expected = false;
+        if (gated.compare_exchange_strong(expected, true)) {
+            first_entered_promise.set_value();
+            release_future.wait();
+        }
+        return true;
+    };
+
     DfsManager manager;
-    ASSERT_TRUE(manager.Init(cfg, harness.Host()).has_value());
+    ASSERT_TRUE(manager.Init(cfg, std::move(host)).has_value());
 
     // Fill bucket 1 (2 * 4096) and bucket 2 (1 * 8192) so pool is exhausted.
     auto f1 = manager.Allocate("fill-1", 4096);
@@ -447,24 +446,9 @@ TEST(DfsManagerTest, BucketExhaustionEpochSingleflightsReclaimAcrossWriters) {
     ASSERT_TRUE(overflow.error().exhaustion_epoch.has_value());
     const uint64_t exhaustion_epoch = *overflow.error().exhaustion_epoch;
 
-    // Gate eviction inside the first writer's with_state_read_lock so all 4
-    // concurrent writers enter TryReclaimOnExhaustion with the same epoch.
-    std::promise<void> first_entered_promise;
-    auto first_entered = first_entered_promise.get_future();
-    std::promise<void> release_promise;
-    auto release_future = release_promise.get_future().share();
-    std::atomic<bool> gated{false};
-    harness.on_enter_read_lock = [&] {
-        bool expected = false;
-        if (gated.compare_exchange_strong(expected, true)) {
-            first_entered_promise.set_value();
-            release_future.wait();
-        }
-    };
-
     constexpr size_t kWriters = 4;
     std::barrier barrier(kWriters + 1);
-    std::vector<bool> outcomes(kWriters, false);
+    bool outcomes[kWriters]{};
     std::vector<std::thread> writers;
     writers.reserve(kWriters);
     for (size_t i = 0; i < kWriters; ++i) {
@@ -491,7 +475,6 @@ TEST(DfsManagerTest, BucketExhaustionEpochSingleflightsReclaimAcrossWriters) {
     for (auto& writer : writers) {
         writer.join();
     }
-    harness.on_enter_read_lock = nullptr;
 
     for (bool ok : outcomes) {
         EXPECT_TRUE(ok);
@@ -521,6 +504,8 @@ TEST(DfsManagerTest, StartAndStopMaintenanceThreadWakesPromptly) {
     // Repeated Start/Stop must be idempotent and wake immediately despite the
     // 60-second check interval.
     manager.Start();
+    manager.RequestStop();
+    manager.RequestStop();
     auto stop_future =
         std::async(std::launch::async, [&manager] { manager.Stop(); });
     ASSERT_EQ(stop_future.wait_for(std::chrono::seconds(2)),

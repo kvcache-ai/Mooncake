@@ -1,7 +1,6 @@
 #include "weight_store_backend.h"
 
 #include <algorithm>
-#include <shared_mutex>
 
 #include "master_service.h"
 
@@ -13,8 +12,6 @@ bool MasterStoreBackend::CanPublishWeightMutations() const {
 
 PromotionQueueResult MasterStoreBackend::PromoteWeightObject(
     const TenantId& tenant_id, const std::string& key) {
-    std::shared_lock<std::shared_mutex> shared_lock(
-        master_.master_state_mutex_);
     // An explicit HOT operation bypasses promotion-on-hit and frequency gates.
     // Watermark, replica, and in-flight checks still apply.
     return master_.TryPushPromotionQueue(
@@ -86,10 +83,6 @@ MasterStoreBackend::SnapshotWeightGroup(
     const WeightRevisionIdentity& identity,
     const std::string& payload_group_id) const {
     const TenantId tenant_id(identity.tenant_id);
-    std::shared_lock<std::shared_mutex> shared_lock(
-        master_.master_state_mutex_);
-    // Read namespaces directly instead of MasterService::GetGroupMemberKeys to
-    // avoid re-entering non-reentrant std::shared_mutex.
     const metadata::Namespace* ns = master_.namespaces_.Lookup(tenant_id);
     if (ns == nullptr) {
         return tl::make_unexpected(WeightManagementError::NOT_FOUND);
@@ -130,7 +123,8 @@ MasterStoreBackend::SnapshotWeightGroup(
         });
         for (const auto& replica : metadata.GetAllReplicas()) {
             if (metadata.data_type != ObjectDataType::WEIGHT ||
-                !replica.is_local_disk_replica() || !replica.is_completed())
+                !replica.is_local_disk_replica() ||
+                !master_.IsReplicaReadable(replica))
                 continue;
             const auto owner = replica.get_local_disk_client_id().value();
             members.back().cold_replicas.push_back(WeightColdReplicaToken{

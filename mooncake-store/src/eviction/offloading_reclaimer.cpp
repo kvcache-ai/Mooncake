@@ -14,9 +14,7 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
     ObjectMetadata& metadata = hold.metadata();
     // A local-disk replica whose removal awaits durability no longer keeps
     // the data, so it does not spare the object its offload.
-    if (metadata.HasReplica([](const Replica& replica) {
-            return replica.is_local_disk_replica() && replica.is_completed();
-        })) {
+    if (metadata.HasReplica(&Replica::IsReadableLocalDisk)) {
         return inner_.Apply(ns, hold, plan, so_far);
     }
     // The replica an offload in flight pinned keeps the data until it lands.

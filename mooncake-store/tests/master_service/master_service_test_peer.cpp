@@ -185,17 +185,19 @@ tl::expected<void, ErrorCode>
 MasterServiceTestPeer::RunTwoPhaseRemountForTesting(
     const std::vector<Segment>& segments, const UUID& client_id,
     const std::function<void()>& after_import_before_commit) {
+    auto claim = service_.orphaned_segments_.TryClaim(segments);
+    if (!claim) return tl::make_unexpected(claim.error());
     auto remount = service_.client_sessions_.BeginRemount(client_id);
     if (!remount) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     std::vector<MasterService::RemountSegmentPlan> plans;
-    auto status =
-        service_.PrepareRemountPlans(segments, client_id, *remount, plans);
+    auto status = service_.PrepareRemountPlans(segments, client_id, *remount,
+                                               *claim, plans);
     if (!status) {
         return tl::make_unexpected(status.error());
     }
-    if (*status != MasterService::RemountPrepareStatus::kNeedsImport) {
+    if (*status != MasterService::RemountPrepareStatus::kPrepared) {
         return {};
     }
     for (auto& plan : plans) {
@@ -208,13 +210,17 @@ MasterServiceTestPeer::RunTwoPhaseRemountForTesting(
     if (after_import_before_commit) {
         after_import_before_commit();
     }
-    auto committed = service_.CommitRemountPlans(segments, *remount, plans);
+    std::optional<HaJournal::Reservation> reservation;
+    std::vector<OpLogEntry> entries;
+    auto committed = service_.CommitRemountPlans(segments, *remount, plans,
+                                                 reservation, entries);
     if (!committed) {
         return tl::make_unexpected(committed.error());
     }
     if (!*committed) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    claim->Complete();
     return {};
 }
 
