@@ -17,6 +17,7 @@
 #include <glog/logging.h>
 
 #include "common/client_buffer_allocation.h"
+#include "environ.h"
 
 namespace mooncake {
 
@@ -42,15 +43,20 @@ ShmHelper::ShmHelper() {
 
 ShmHelper::~ShmHelper() { cleanup(); }
 
-static int get_shm_prefault_threads() {
-    const char* v = std::getenv("MC_SHM_PREFAULT_THREADS");
-    if (v == nullptr || v[0] == '\0') {
-        return 0;  // Keep MAP_POPULATE unless explicitly enabled.
+static unsigned int get_shm_prefault_threads() {
+    constexpr EnvironmentVariable<unsigned int> kPrefaultThreads{
+        "MC_SHM_PREFAULT_THREADS"};
+    constexpr unsigned int kMaxThreads = 32;
+    const auto threads = Environ::ReadOr(kPrefaultThreads, 0U);
+    if (threads > kMaxThreads) {
+        LOG(WARNING) << kPrefaultThreads.name << '=' << threads
+                     << " exceeds the thread limit, using " << kMaxThreads;
     }
-    return std::clamp(std::atoi(v), 0, 32);
+    return std::min(threads, kMaxThreads);
 }
 
-static void parallel_prefault_range(void* base, size_t len, int n_threads) {
+static void parallel_prefault_range(void* base, size_t len,
+                                    unsigned int n_threads) {
     if (n_threads <= 1) {
         std::memset(base, 0, len);
         return;
@@ -123,6 +129,14 @@ void* ShmHelper::allocate(size_t size) {
         throw std::invalid_argument("Invalid SHM file length");
     }
 
+    // Opt in to parallel first touch for large, regular-page memfd mappings.
+    // Workers inherit the caller's NUMA policy, including MPOL_INTERLEAVE
+    // when configured.
+    constexpr size_t kParallelMinBytes = 64ULL << 20;  // 64 MiB
+    const bool can_prefault = !use_hugepage_ && size >= kParallelMinBytes;
+    const auto prefault_threads =
+        can_prefault ? get_shm_prefault_threads() : 0U;
+
     // Create memfd
     int fd = memfd_create_wrapper(MOONCAKE_SHM_NAME, flags);
     if (fd == -1) {
@@ -140,13 +154,7 @@ void* ShmHelper::allocate(size_t size) {
                                  std::string(strerror(errno)));
     }
 
-    // Opt in to parallel first touch for large, regular-page memfd mappings.
-    // Workers inherit the caller's NUMA policy, including MPOL_INTERLEAVE
-    // when configured.
-    constexpr size_t kParallelMinBytes = 64ULL << 20;  // 64 MiB
-    const int prefault_threads = get_shm_prefault_threads();
-    const bool use_parallel =
-        !use_hugepage_ && prefault_threads > 0 && size >= kParallelMinBytes;
+    const bool use_parallel = prefault_threads > 0;
     const int mmap_flags =
         use_parallel ? MAP_SHARED : (MAP_SHARED | MAP_POPULATE);
 

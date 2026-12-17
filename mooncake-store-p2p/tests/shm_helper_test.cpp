@@ -6,10 +6,13 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <vector>
+#include <glog/logging.h>
 
 #include "client/shm_helper.h"
 
@@ -46,9 +49,8 @@ TEST(ShmHelperTest, AllocateFindFree) {
     EXPECT_EQ(h->free(p), -1);  // freeing an unknown address fails
 }
 
-// Verify optional user-space parallel prefault (>= 64 MiB, non-hugepage) and
-// rollback to MAP_POPULATE when MC_SHM_PREFAULT_THREADS=0.
 TEST(ShmHelperTest, ParallelPrefaultLargeSegment) {
+    constexpr char kThreadsEnv[] = "MC_SHM_PREFAULT_THREADS";
     struct EnvGuard {
         const char* key;
         bool had_old = false;
@@ -60,60 +62,80 @@ TEST(ShmHelperTest, ParallelPrefaultLargeSegment) {
             }
         }
         ~EnvGuard() {
-            if (had_old) {
-                setenv(key, old_val.c_str(), 1);
-            } else {
-                unsetenv(key);
-            }
+            EXPECT_EQ(had_old ? setenv(key, old_val.c_str(), 1) : unsetenv(key),
+                      0);
         }
-    } guard("MC_SHM_PREFAULT_THREADS");
+    } guard(kThreadsEnv);
 
     auto* h = ShmHelper::getInstance();
     ASSERT_NE(h, nullptr);
     const long raw_page_size = sysconf(_SC_PAGESIZE);
     ASSERT_GT(raw_page_size, 0);
     const size_t page_size = static_cast<size_t>(raw_page_size);
-    const size_t kSize = (64ULL << 20) + 4096;  // 64 MiB + 4 KiB
+    constexpr size_t kSize = (64ULL << 20) + 1;
+    struct TestCase {
+        const char* value;
+        int expected_threads;
+    };
+    const TestCase cases[] = {
+        {nullptr, 0}, {"0", 0},
+        {"1", 1},     {"3", 3},
+        {"100", 32},  {"", 0},
+        {"abc", 0},   {"-4", 0},
+        {"8x", 0},    {"99999999999999999999", 0},
+    };
+    auto release = [h](void* address) { EXPECT_EQ(h->free(address), 0); };
+    for (const auto& [value, expected_threads] : cases) {
+        SCOPED_TRACE(value ? value : "unset");
+        ASSERT_EQ(value ? setenv(kThreadsEnv, value, 1) : unsetenv(kThreadsEnv),
+                  0);
+        std::unique_ptr<void, decltype(release)> allocation(nullptr, release);
+        const auto min_log_level = FLAGS_minloglevel;
+        const bool log_to_stderr = FLAGS_logtostderr;
+        testing::internal::CaptureStderr();
+        FLAGS_minloglevel = google::GLOG_INFO;
+        FLAGS_logtostderr = true;
+        EXPECT_NO_THROW(allocation.reset(h->allocate(kSize)));
+        FLAGS_logtostderr = log_to_stderr;
+        FLAGS_minloglevel = min_log_level;
+        const auto logs = testing::internal::GetCapturedStderr();
 
-    // Parallel prefault path
-    ASSERT_EQ(setenv("MC_SHM_PREFAULT_THREADS", "4", 1), 0);
-    void* p = h->allocate(kSize);
-    ASSERT_NE(p, nullptr);
-    auto seg = h->get_shm(p);
-    ASSERT_NE(seg, nullptr);
-    EXPECT_EQ(seg->base_addr, p);
-    EXPECT_GE(seg->size, kSize);
-    EXPECT_EQ(seg->requested_size, kSize);
+        void* p = allocation.get();
+        ASSERT_NE(p, nullptr) << logs;
+        auto seg = h->get_shm(p);
+        ASSERT_NE(seg, nullptr);
+        EXPECT_EQ(seg->base_addr, p);
+        EXPECT_EQ(seg->size, kSize);
+        EXPECT_EQ(seg->requested_size, kSize);
 
-    // Check full-range residency BEFORE touching bytes[...] to avoid
-    // demand-fault false positives across all worker slices and the tail page.
-    std::vector<unsigned char> vec((kSize + page_size - 1) / page_size, 0);
-    EXPECT_EQ(mincore(p, kSize, vec.data()), 0);
-    size_t non_resident = 0;
-    for (unsigned char v : vec) {
-        if ((v & 1) == 0) {
-            ++non_resident;
+        // Both paths populate pages. Only user-space prefaulting logs
+        // completion.
+        const auto completion =
+            logs.find("ShmHelper parallel prefault finished:");
+        if (expected_threads == 0) {
+            EXPECT_EQ(completion, std::string::npos) << logs;
+        } else {
+            ASSERT_NE(completion, std::string::npos) << logs;
+            const auto thread_count =
+                "(threads=" + std::to_string(expected_threads) + ")";
+            EXPECT_NE(logs.find(thread_count, completion), std::string::npos)
+                << logs;
         }
+
+        // Check residency before reading any bytes, including the partial page.
+        std::vector<unsigned char> pages((kSize + page_size - 1) / page_size);
+        ASSERT_EQ(mincore(p, kSize, pages.data()), 0);
+        EXPECT_TRUE(std::all_of(pages.begin(), pages.end(),
+                                [](unsigned char page) { return page & 1; }));
+
+        auto* bytes = static_cast<uint8_t*>(p);
+        EXPECT_TRUE(std::all_of(bytes, bytes + kSize,
+                                [](uint8_t byte) { return byte == 0; }));
+        bytes[0] = 0x5a;
+        bytes[kSize - 1] = 0xa5;
+        EXPECT_EQ(bytes[0], 0x5a);
+        EXPECT_EQ(bytes[kSize - 1], 0xa5);
     }
-    EXPECT_EQ(non_resident, size_t{0});
-
-    auto* bytes = static_cast<uint8_t*>(p);
-    EXPECT_EQ(bytes[0], 0);
-    EXPECT_EQ(bytes[kSize / 2], 0);
-    EXPECT_EQ(bytes[kSize - 1], 0);
-    bytes[0] = 0x5a;
-    bytes[kSize - 1] = 0xa5;
-    EXPECT_EQ(bytes[0], 0x5a);
-    EXPECT_EQ(bytes[kSize - 1], 0xa5);
-    EXPECT_EQ(h->free(p), 0);
-
-    // Fallback MAP_POPULATE path (disabled)
-    ASSERT_EQ(setenv("MC_SHM_PREFAULT_THREADS", "0", 1), 0);
-    void* p2 = h->allocate(kSize);
-    ASSERT_NE(p2, nullptr);
-    EXPECT_EQ(static_cast<uint8_t*>(p2)[0], 0);
-    EXPECT_EQ(static_cast<uint8_t*>(p2)[kSize - 1], 0);
-    EXPECT_EQ(h->free(p2), 0);
 }
 
 }  // namespace mooncake
