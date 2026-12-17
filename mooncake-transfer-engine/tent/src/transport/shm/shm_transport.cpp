@@ -162,14 +162,20 @@ Status ShmTransport::getTransferStatus(SubBatchRef batch, int task_id,
 
 Status ShmTransport::addMemoryBuffer(BufferDesc &desc,
                                      const MemoryOptions &options) {
-    desc.shm_path = options.shm_path;
-    if (desc.shm_path.empty()) {
-        // The basic allocation API cannot return MemoryOptions to the caller.
+    {
         std::lock_guard<std::mutex> lock(shm_path_mutex_);
         auto it = shm_path_map_.find(reinterpret_cast<void *>(desc.addr));
-        if (it == shm_path_map_.end()) return Status::OK();
-        desc.shm_path = it->second;
+        if (it != shm_path_map_.end() &&
+            (it->second->releasing || it->second->path.empty())) {
+            return Status::InvalidArgument("SHM allocation is being released");
+        }
+        desc.shm_path = options.shm_path;
+        // The basic allocation API cannot return MemoryOptions to the caller.
+        if (desc.shm_path.empty() && it != shm_path_map_.end()) {
+            desc.shm_path = it->second->path;
+        }
     }
+    if (desc.shm_path.empty()) return Status::OK();
     desc.transports.push_back(TransportType::SHM);
     // desc.shm_offset = options.shm_offset;
     LOG(INFO) << "Registered shared memory: " << (void *)desc.addr << "--"
@@ -221,22 +227,65 @@ Status ShmTransport::allocateLocalMemory(void **addr, size_t size,
 }
 
 Status ShmTransport::freeLocalMemory(void *addr, size_t size) {
-    std::lock_guard<std::mutex> lock(shm_path_mutex_);
-    if (!shm_path_map_.count(addr)) {
-        return Status::InvalidArgument("Memory not allocated by ShmTransport");
+    std::shared_ptr<LocalAllocation> allocation;
+    std::string backing_name;
+    const bool posix_shm = cxl_mount_path_.empty();
+    {
+        std::lock_guard<std::mutex> lock(shm_path_mutex_);
+        auto it = shm_path_map_.find(addr);
+        if (it == shm_path_map_.end() || it->second->size != size) {
+            return Status::InvalidArgument(
+                "Expected a complete SHM allocation");
+        }
+        allocation = it->second;
+        if (allocation->releasing) {
+            return Status::InvalidArgument(
+                "SHM release is already in progress");
+        }
+        if (!allocation->path.empty()) {
+            backing_name = posix_shm
+                               ? allocation->path
+                               : joinPath(cxl_mount_path_, allocation->path);
+        }
+        allocation->releasing = true;
     }
-    munmap(addr, size);
-    if (cxl_mount_path_.empty())
-        shm_unlink(shm_path_map_[addr].c_str());
-    else {
-        auto full_path = joinPath(cxl_mount_path_, shm_path_map_[addr]);
-        unlink(full_path.c_str());
+
+    // Remove the name first so a failed unlink leaves the mapping reserved.
+    if (!backing_name.empty()) {
+        const int result = posix_shm ? shm_unlink(backing_name.c_str())
+                                     : unlink(backing_name.c_str());
+        if (result != 0 && errno != ENOENT) {
+            PLOG(ERROR) << "Failed to unlink SHM backing " << backing_name
+                        << " for allocation at " << addr << ", size=" << size;
+            std::lock_guard<std::mutex> lock(shm_path_mutex_);
+            allocation->releasing = false;
+            return Status::InternalError("Failed to unlink shared memory");
+        }
     }
-    shm_path_map_.erase(addr);
+
+    if (munmap(addr, size) != 0) {
+        PLOG(ERROR) << "Failed to unmap SHM allocation at " << addr
+                    << ", size=" << size;
+        std::lock_guard<std::mutex> lock(shm_path_mutex_);
+        allocation->path.clear();
+        allocation->releasing = false;
+        return Status::InternalError("Failed to unmap shared memory");
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(shm_path_mutex_);
+        auto it = shm_path_map_.find(addr);
+        // mmap can reuse the address before this release reacquires the lock.
+        if (it != shm_path_map_.end() && it->second == allocation) {
+            shm_path_map_.erase(it);
+        }
+    }
     return Status::OK();
 }
 
 void *ShmTransport::createSharedMemory(const std::string &path, size_t size) {
+    auto allocation =
+        std::make_shared<LocalAllocation>(LocalAllocation{path, size});
     int shm_fd = -1;
     // O_EXCL prevents silently opening and truncating an existing object that
     // another process may still be using (which would SIGBUS that peer).
@@ -278,7 +327,7 @@ void *ShmTransport::createSharedMemory(const std::string &path, size_t size) {
 
     close(shm_fd);
     std::lock_guard<std::mutex> lock(shm_path_mutex_);
-    shm_path_map_[mapped_addr] = path;
+    shm_path_map_.insert_or_assign(mapped_addr, std::move(allocation));
     return mapped_addr;
 }
 

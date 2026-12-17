@@ -364,6 +364,10 @@ target_link_libraries(tent_shm_transport_test PRIVATE gtest gtest_main
                                                       tent_link_group)
 target_include_directories(tent_shm_transport_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(tent_shm_transport_test PRIVATE "-Wl,--wrap=shm_unlink"
+                      "-Wl,--wrap=unlink" "-Wl,--wrap=munmap" "-Wl,--wrap=mmap")
+endif()
 add_test(NAME tent_shm_transport_test COMMAND tent_shm_transport_test)
 
 # io_uring transport tests. No special hardware needed; only built when liburing
