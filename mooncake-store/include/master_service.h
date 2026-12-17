@@ -2434,6 +2434,8 @@ class MasterService {
     };
 
     struct DrainPlan {
+        explicit DrainPlan(size_t source_count) : sources(source_count) {}
+
         // Indexed by the source's position in CreateDrainJobRequest::segments.
         std::vector<DrainSourceProgress> sources;
         std::deque<DrainCandidate> ready;
