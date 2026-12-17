@@ -2981,15 +2981,22 @@ void Client::healDanglingLocalDiskBatchStarts(
         auto evicted = master_client_.EvictDiskReplicaIfCurrent(
             evict_keys[j], evict_tenants[j], ReplicaType::LOCAL_DISK,
             evict_replica_ids[j]);
+        auto& op = ops[active_indices[already_exists[evict_positions[j]]]];
         if (!evicted) {
             if (evicted.error() != ErrorCode::OBJECT_NOT_FOUND) {
                 LOG(WARNING)
                     << "Failed to evict dangling LOCAL_DISK replica for "
                     << "key=" << evict_keys[j] << ": "
                     << toString(evicted.error());
+                op.SetTerminalError(
+                    evicted.error(), PutOperationState::MASTER_FAILED,
+                    "Failed to evict dangling local disk replica");
                 continue;
             }
         } else if (!*evicted) {
+            // A different replica replaced the conditional target. The new
+            // writer owns the object, so preserve the idempotent put result.
+            op.state = PutOperationState::PENDING;
             continue;
         }
         LOG(WARNING) << "Evicted dangling LOCAL_DISK replica for key="

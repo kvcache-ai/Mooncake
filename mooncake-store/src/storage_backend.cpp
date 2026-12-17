@@ -6917,7 +6917,6 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                                 cfg_.fallback_evict_batch, batch_keys,
                                 pending_eviction);
                 size_t evicted_this_turn = pending_eviction.objects.size();
-                fallback_total_evicted += evicted_this_turn;
 
                 // Notify master of fallback victims before retrying.
                 if (!pending_eviction.objects.empty()) {
@@ -6926,6 +6925,8 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                     if (!notify_result) {
                         return tl::make_unexpected(notify_result.error());
                     }
+                    fallback_total_evicted +=
+                        evicted_this_turn - pending_eviction.rotated;
                     rotated_so_far += pending_eviction.rotated;
                 }
 
