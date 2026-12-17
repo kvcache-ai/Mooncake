@@ -17,6 +17,8 @@ const std::unordered_map<std::string_view, DeviceCollectiveAlgorithm>
         {"oneshot", DeviceCollectiveAlgorithm::OneShot},
         {"tree", DeviceCollectiveAlgorithm::Tree},
         {"twoshot", DeviceCollectiveAlgorithm::TwoShot},
+        {"pairwise", DeviceCollectiveAlgorithm::Pairwise},
+        {"star", DeviceCollectiveAlgorithm::Star},
     };
 
 std::string_view algorithmName(DeviceCollectiveAlgorithm algorithm) {
@@ -30,12 +32,25 @@ bool algorithmSupportsOperation(DeviceCollectiveAlgorithm algorithm,
                                 OpType operation) noexcept {
     switch (algorithm) {
         case DeviceCollectiveAlgorithm::Ring:
+            return operation == OpType::AllReduce ||
+                   operation == OpType::AllGather ||
+                   operation == OpType::ReduceScatter ||
+                   operation == OpType::Broadcast ||
+                   operation == OpType::Reduce || operation == OpType::Barrier;
         case DeviceCollectiveAlgorithm::OneShot:
             return operation == OpType::AllReduce ||
-                   operation == OpType::AllGather;
+                   operation == OpType::AllGather ||
+                   operation == OpType::ReduceScatter;
         case DeviceCollectiveAlgorithm::Tree:
         case DeviceCollectiveAlgorithm::TwoShot:
             return operation == OpType::AllReduce;
+        case DeviceCollectiveAlgorithm::Pairwise:
+            return operation == OpType::AllToAll;
+        case DeviceCollectiveAlgorithm::Star:
+            return operation == OpType::Gather ||
+                   operation == OpType::Scatter ||
+                   operation == OpType::Broadcast ||
+                   operation == OpType::Reduce;
     }
     return false;
 }
@@ -45,12 +60,16 @@ bool requiresDirectAtomics(DeviceCollectiveAlgorithm algorithm) noexcept {
            algorithm == DeviceCollectiveAlgorithm::TwoShot;
 }
 
-bool memberSupportsNewBackend(const GroupMember& member, bool require_ring) {
+bool memberSupportsNewBackend(const GroupMember& member,
+                              bool require_default_algorithms) {
     if (!member.endpoint) return false;
     const auto& endpoint = member.endpoint->device_collective;
-    return endpoint.view_epoch_signal_count != 0 &&
-           (!require_ring ||
-            endpoint.supportsAlgorithm(DeviceCollectiveAlgorithm::Ring));
+    if (endpoint.view_epoch_signal_count == 0) return false;
+    if (!require_default_algorithms) return true;
+    // The default policy uses Ring, Pairwise, and Star.
+    return endpoint.supportsAlgorithm(DeviceCollectiveAlgorithm::Ring) &&
+           endpoint.supportsAlgorithm(DeviceCollectiveAlgorithm::Pairwise) &&
+           endpoint.supportsAlgorithm(DeviceCollectiveAlgorithm::Star);
 }
 
 // Prefer safe, performant defaults without assuming optional capabilities.
@@ -60,7 +79,14 @@ std::vector<DeviceCollectiveAlgorithmChoice>
 defaultDeviceCollectiveAlgorithmChoices() {
     constexpr auto max_bytes = std::numeric_limits<uint64_t>::max();
     return {{OpType::AllReduce, max_bytes, DeviceCollectiveAlgorithm::Ring},
-            {OpType::AllGather, max_bytes, DeviceCollectiveAlgorithm::Ring}};
+            {OpType::AllGather, max_bytes, DeviceCollectiveAlgorithm::Ring},
+            {OpType::ReduceScatter, max_bytes, DeviceCollectiveAlgorithm::Ring},
+            {OpType::Broadcast, max_bytes, DeviceCollectiveAlgorithm::Ring},
+            {OpType::Reduce, max_bytes, DeviceCollectiveAlgorithm::Ring},
+            {OpType::AllToAll, max_bytes, DeviceCollectiveAlgorithm::Pairwise},
+            {OpType::Gather, max_bytes, DeviceCollectiveAlgorithm::Star},
+            {OpType::Scatter, max_bytes, DeviceCollectiveAlgorithm::Star},
+            {OpType::Barrier, max_bytes, DeviceCollectiveAlgorithm::Ring}};
 }
 
 bool groupHasDirectAtomicsRoutes(
@@ -145,7 +171,7 @@ std::vector<DeviceCollectiveAlgorithmChoice> selectDeviceCollectiveAlgorithms(
 }
 
 std::optional<GpuCollectiveBackend> selectGpuCollectiveBackend(
-    const GroupView& view, bool require_ring) {
+    const GroupView& view, bool require_default_algorithms) {
     std::optional<GpuCollectiveBackend> consensus;
     bool has_active_rank = false;
     bool preferences_conflict = false;
@@ -183,7 +209,8 @@ std::optional<GpuCollectiveBackend> selectGpuCollectiveBackend(
         std::all_of(view.members.begin(), view.members.end(),
                     [&](const GroupMember& member) {
                         return !member.isActive() ||
-                               memberSupportsNewBackend(member, require_ring);
+                               memberSupportsNewBackend(
+                                   member, require_default_algorithms);
                     });
     if (!all_support_selected) {
         LOG(WARNING) << "[PG] Preferred GPU collective backend is not "
@@ -273,9 +300,21 @@ parseCollectiveAlgorithmChoices(std::string_view value) {
     static const std::unordered_map<std::string_view, OpType> kOperationByName{
         {"allreduce", OpType::AllReduce},
         {"allgather", OpType::AllGather},
+        {"reducescatter", OpType::ReduceScatter},
+        {"broadcast", OpType::Broadcast},
+        {"reduce", OpType::Reduce},
+        {"alltoall", OpType::AllToAll},
+        {"gather", OpType::Gather},
+        {"scatter", OpType::Scatter},
+        {"barrier", OpType::Barrier},
     };
     if (const auto algorithm = kAlgorithmByName.find(remaining);
         algorithm != kAlgorithmByName.end()) {
+        PG_VALIDATE_ARG(
+            algorithmSupportsOperation(algorithm->second, OpType::AllReduce),
+            "invalid MOONCAKE_PG_COLLECTIVE_ALGORITHM '" +
+                std::string(remaining) + "': algorithm '" +
+                std::string(remaining) + "' does not support 'allreduce'");
         return std::vector<DeviceCollectiveAlgorithmChoice>{
             {OpType::AllReduce, std::numeric_limits<uint64_t>::max(),
              algorithm->second}};

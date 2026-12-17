@@ -360,11 +360,29 @@ void CoordinatorHost::pushTransferEndpointUpdate(
             [this, rank, rank_epoch = push.snapshot.rank_epochs[rank],
              version = push.snapshot.version](
                 PGResult<TransferEndpointUpdateAck> result) {
-                if (!result.has_value()) return;
+                if (!result.has_value()) {
+                    LOG(WARNING)
+                        << "[COORD] endpoint update RPC failed rank=" << rank
+                        << " version=" << version << ": "
+                        << result.error().message;
+                    return;
+                }
                 auto ack = std::move(result).value();
                 if (ack.rank != rank || ack.rank_epoch != rank_epoch ||
-                    ack.version != version)
+                    ack.version != version) {
+                    LOG(WARNING)
+                        << "[COORD] endpoint update ACK mismatch rank=" << rank
+                        << " epoch=" << rank_epoch << " version=" << version
+                        << " ack_rank=" << ack.rank
+                        << " ack_epoch=" << ack.rank_epoch
+                        << " ack_version=" << ack.version;
                     return;
+                }
+                if (!ack.applied) {
+                    LOG(WARNING)
+                        << "[COORD] endpoint update rejected rank=" << rank
+                        << " version=" << version;
+                }
                 postTransferEndpointUpdateAck(std::move(ack));
             });
     }

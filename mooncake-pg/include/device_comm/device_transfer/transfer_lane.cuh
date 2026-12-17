@@ -61,6 +61,18 @@ __device__ __forceinline__ void DeviceTransferHandle::pauseIfRequested() const {
     }
 }
 
+__device__ __forceinline__ void
+DeviceTransferHandle::applyPendingRouteUpdate() {
+    RouteUpdateSlot::ReceivedRequest update;
+    if (!route_update_slot->tryReceive(update)) return;
+    local_staging_region = update.request->local_staging_region;
+    route_context = update.request->context;
+    for (uint32_t rank = 0; rank < max_world_size; ++rank) {
+        routes[rank] = update.request->routes[rank];
+    }
+    update.handle.reply({});
+}
+
 class TransferTicket {
    public:
     // Submission already started the operation; dropping this lightweight
