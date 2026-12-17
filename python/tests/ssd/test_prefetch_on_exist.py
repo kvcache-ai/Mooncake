@@ -177,6 +177,12 @@ class TestPrefetchOnExist(unittest.TestCase):
             cls.store.close()
             cls.store = None
 
+    def tearDown(self):
+        # Clear keys left by the previous test so the next test's puts overflow
+        # the shared 32 MB segment with its own keys instead of only evicting
+        # older keys from an earlier test and settling below the 0.90 watermark.
+        self.store.remove_all(force=True)
+
     def _make_cold_keys(self, tag, num_keys=96, value_size=1024 * 1024):
         """Overflow DRAM so eviction + offload leaves some keys
         LOCAL_DISK-only; returns {key: value} of successful puts."""

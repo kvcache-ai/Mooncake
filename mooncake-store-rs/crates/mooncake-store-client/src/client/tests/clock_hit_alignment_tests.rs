@@ -5,6 +5,7 @@ use mooncake_store_core::{ReplicaTier, RouteState};
 
 fn clock_hit_route(runtime: &ClientRuntimeId) -> ObjectRoute {
     ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("clock-hit"),
         namespace: None,
         logical_key: None,
@@ -42,6 +43,127 @@ fn clock_hit_adapter() -> LocalAllocatorAdapter {
         request_timeout_override: None,
         allocation_lifecycle: AllocationLifecycleConfig::default(),
     }
+}
+
+#[test]
+fn clock_reservation_reclaims_live_replica_after_growth_and_reheat() {
+    check_clock_reservation(ClockLayout::Growing, &[2]);
+}
+
+#[test]
+fn clock_reservation_reclaims_after_two_separated_read_hits() {
+    check_clock_reservation(ClockLayout::Single, &[1, 3]);
+    check_clock_reservation(ClockLayout::Single, &[2, 4]);
+}
+
+#[test]
+fn clock_reservation_bounds_repeated_read_hits() {
+    check_clock_reservation(ClockLayout::Single, &[1, 2, 3, 4]);
+}
+
+#[test]
+fn clock_reservation_reclaims_last_when_first_is_hit_after_final_visit() {
+    check_clock_reservation(ClockLayout::HitFirst, &[1, 3]);
+}
+
+#[test]
+fn clock_reservation_reclaims_first_when_last_is_hit_before_empty_tail() {
+    check_clock_reservation(ClockLayout::HitLast, &[1, 3]);
+}
+
+enum ClockLayout {
+    Single,
+    Growing,
+    HitFirst,
+    HitLast,
+}
+
+fn check_clock_reservation(layout: ClockLayout, hits: &'static [usize]) {
+    use super::super::{HotReplicaTracker, StorageClockState};
+
+    let two_hot = matches!(layout, ClockLayout::HitFirst | ClockLayout::HitLast);
+    let transport = Arc::new(TestTransport::new("clock-reserve-segment"));
+    let client = StoreClientBuilder::new(Arc::new(InMemoryMetadataBackend::new()), "clock-reserve")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(transport)
+        .local_memory(storage_config_with_bytes(if two_hot { 32 } else { 16 }))
+        .build(test_future_expiry_ms())
+        .unwrap();
+    client.register_local_memory().unwrap();
+    let route = client.put("victim", b"0123456789abcdef").unwrap();
+    wait_for_storage_clock_route(&client, &route, false);
+    let replica = &route.replicas[0];
+    let adapter = LocalAllocatorAdapter {
+        runtime: client.runtime_id().clone(),
+        allocator: client.allocator.clone(),
+        storage_owner: client.storage_owner.clone(),
+        lifecycle_state: test_lifecycle_state(ClientLifecycleState::Active),
+        transfer_stall_timeout: Duration::from_secs(1),
+        request_timeout_override: None,
+        allocation_lifecycle: AllocationLifecycleConfig::default(),
+    };
+
+    let tracker = &adapter.storage_owner.hot_replicas;
+    let mut clock = StorageClockState::default();
+    let mut keys = vec![route.key.clone()];
+    // HitLast puts both replicas before an empty tail. Otherwise the
+    // intended victim sits alone in the last chunk.
+    if matches!(layout, ClockLayout::HitLast) {
+        clock.track_route(&route, &adapter.runtime);
+    }
+    if two_hot {
+        let other = client.put("other", b"0123456789abcdef").unwrap();
+        wait_for_storage_clock_route(&client, &other, false);
+        clock.track_route(&other, &adapter.runtime);
+        keys.push(other.key);
+    }
+    if matches!(layout, ClockLayout::HitLast) {
+        clock
+            .entries
+            .resize_with(HotReplicaTracker::CLOCK_SCAN_CHUNK + 1, || None);
+    } else {
+        clock
+            .entries
+            .resize_with(HotReplicaTracker::CLOCK_SCAN_CHUNK, || None);
+        clock.track_route(&route, &adapter.runtime);
+    }
+    clock.mark_hot_keys(&keys);
+    tracker.replace_clock(clock);
+    let runtime = adapter.runtime.clone();
+    let passes = Arc::new(AtomicUsize::new(0));
+    let observed = passes.clone();
+    *tracker.before_handoff.lock() = Some(Box::new(move |clock| {
+        if matches!(layout, ClockLayout::Growing) {
+            clock.track_route(&clock_hit_route(&runtime), &runtime);
+        }
+        if clock.hand == 0 {
+            if hits.contains(&(observed.fetch_add(1, Ordering::Relaxed) + 1)) {
+                clock.mark_hot_keys(&keys);
+            }
+        } else if two_hot && observed.load(Ordering::Relaxed) == 4 {
+            // Hit the other replica after its fifth visit.
+            clock.mark_hot_keys(&keys[1..]);
+        }
+    }));
+    let reservation = adapter
+        .reserve_specific(&adapter.runtime, &replica.segment_name, 16)
+        .unwrap();
+    assert_eq!(passes.load(Ordering::Relaxed), 4);
+    assert_eq!(reservation.offset_bytes, replica.segment_offset);
+    assert!(client.query_route("victim").unwrap().is_none());
+    if two_hot {
+        assert!(client.query_route("other").unwrap().is_some());
+    }
+    adapter
+        .release(
+            &adapter.runtime,
+            &reservation.segment_name,
+            reservation.offset_bytes,
+            reservation.length_bytes,
+            reservation.allocation_id,
+        )
+        .unwrap();
 }
 
 #[test]

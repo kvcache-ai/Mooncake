@@ -1009,6 +1009,7 @@ const EVICTION_GUARD_EVENT_OUTCOMES: &[(&str, &str)] = &[
     ("local_commit", "release_deferred"),
     ("local_commit", "released"),
     ("local_commit", "identity_replaced"),
+    ("local_commit", "already_deferred"),
     ("route_confirmation", "referenced"),
     ("route_confirmation", "absent"),
     ("route_confirmation", "indeterminate"),

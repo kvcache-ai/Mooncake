@@ -10,12 +10,13 @@ use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 
-use mooncake_store_core::{HugePageConfig, Result, StoreError};
+use mooncake_store_core::{HugePageConfig, PageMode, Result, StoreError};
 use parking_lot::Mutex;
 
 const SHM_ALLOCATOR_NAME: &str = "mooncake_store_rs_shm";
 const SHM_REGISTER_MAGIC: u32 = 0x4d435348;
 const HOT_CACHE_FD_MAGIC: u32 = 0x4d434846;
+const SHM_REGISTER_FLAG_TRANSPARENT_HUGEPAGE: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct DummyClientId {
@@ -61,6 +62,17 @@ impl ShmRegisterRequest {
             size: size as u64,
         }
     }
+
+    pub(crate) fn with_transparent_hugepage(mut self, enabled: bool) -> Self {
+        if enabled {
+            self._reserved |= SHM_REGISTER_FLAG_TRANSPARENT_HUGEPAGE;
+        }
+        self
+    }
+
+    pub fn transparent_hugepage(self) -> bool {
+        self._reserved & SHM_REGISTER_FLAG_TRANSPARENT_HUGEPAGE != 0
+    }
 }
 
 #[repr(C)]
@@ -97,6 +109,7 @@ struct SharedRegion {
     base: usize,
     requested_len: usize,
     mapped_len: usize,
+    transparent_hugepage: bool,
     fd: OwnedFd,
 }
 
@@ -105,6 +118,7 @@ pub struct SharedRegionRegistration {
     pub region_id: u64,
     pub requested_len: usize,
     pub registered_len: usize,
+    pub transparent_hugepage: bool,
     pub fd: OwnedFd,
 }
 
@@ -183,22 +197,34 @@ pub fn allocate_shared_region_with_options(
     hugepage_enabled: Option<bool>,
     hugepage_size_bytes: Option<usize>,
 ) -> Result<usize> {
+    let page_mode = PageMode::resolve(hugepage_enabled, hugepage_size_bytes, None)?;
+    allocate_shared_region_with_mode(size, page_mode)
+}
+
+pub fn allocate_shared_region_with_mode(size: usize, page_mode: PageMode) -> Result<usize> {
     if size == 0 {
         return Err(StoreError::Allocator(
             "shared region size must be greater than zero".to_string(),
         ));
     }
-    let hugepage = HugePageConfig::resolve(hugepage_enabled, hugepage_size_bytes)?;
-    let mapped_len = hugepage.map(|hp| hp.align_up(size)).unwrap_or(size);
+    let (mapped_len, hugepage, transparent_hugepage) = match page_mode {
+        PageMode::Default => (size, None, false),
+        PageMode::HugeTlb(hugepage) => (hugepage.align_up(size), Some(hugepage), false),
+        PageMode::Transparent => (align_up(size, PageMode::TRANSPARENT_ALIGNMENT), None, true),
+    };
     let fd = memfd_create(SHM_ALLOCATOR_NAME, hugepage)?;
     ftruncate(fd.as_raw_fd(), mapped_len)?;
-    let mapping = mmap_shared(fd.as_raw_fd(), mapped_len)?;
+    let mapping = mmap_shared(fd.as_raw_fd(), mapped_len, transparent_hugepage)?;
+    if transparent_hugepage {
+        prefault_new_shared_region(mapping, mapped_len);
+    }
     let base = mapping as usize;
     let region = SharedRegion {
         region_id: NEXT_REGION_ID.fetch_add(1, Ordering::Relaxed),
         base,
         requested_len: size,
         mapped_len,
+        transparent_hugepage,
         fd,
     };
     SHARED_REGISTRY.lock().insert(base, region);
@@ -234,6 +260,7 @@ pub fn shared_region_for_registration(ptr: usize, size: usize) -> Result<SharedR
         region_id: region.region_id,
         requested_len: region.requested_len,
         registered_len: region.mapped_len,
+        transparent_hugepage: region.transparent_hugepage,
         fd: dup_fd(region.fd.as_raw_fd())?,
     })
 }
@@ -362,6 +389,13 @@ pub fn recv_shm_register_request(
             request.magic
         )));
     }
+    if request._reserved & !SHM_REGISTER_FLAG_TRANSPARENT_HUGEPAGE != 0 {
+        let _ = send_shm_register_reply(&stream, -1);
+        return Err(StoreError::Transport(format!(
+            "unsupported shm registration flags: {}",
+            request._reserved
+        )));
+    }
     Ok((stream, request, fd))
 }
 
@@ -441,7 +475,15 @@ pub fn bind_shm_listener(socket_path: &Path) -> Result<UnixListener> {
 }
 
 pub fn map_registered_region(fd: OwnedFd, size: usize) -> Result<OwnedMappedRegion> {
-    let ptr = mmap_shared(fd.as_raw_fd(), size)?;
+    map_registered_region_with_options(fd, size, false)
+}
+
+pub fn map_registered_region_with_options(
+    fd: OwnedFd,
+    size: usize,
+    transparent_hugepage: bool,
+) -> Result<OwnedMappedRegion> {
+    let ptr = mmap_shared(fd.as_raw_fd(), size, transparent_hugepage)?;
     Ok(OwnedMappedRegion {
         base_addr: ptr as usize,
         len: size,
@@ -488,24 +530,64 @@ fn ftruncate(fd: RawFd, size: usize) -> Result<()> {
     Ok(())
 }
 
-fn mmap_shared(fd: RawFd, size: usize) -> Result<*mut u8> {
-    let ptr = unsafe {
-        libc::mmap(
-            ptr::null_mut(),
-            size,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | map_populate_flag(),
-            fd,
-            0,
-        )
-    };
-    if ptr == libc::MAP_FAILED {
+fn mmap_shared(fd: RawFd, size: usize, transparent_hugepage: bool) -> Result<*mut u8> {
+    if !transparent_hugepage {
+        let mapped = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | map_populate_flag(),
+                fd,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(StoreError::Allocator(format!(
+                "mmap failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        return Ok(mapped.cast::<u8>());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        mmap_shared_transparent_hugepage(fd, size)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, size);
+        return Err(StoreError::Unsupported(
+            "transparent hugepage shared memory is only supported on Linux".to_string(),
+        ));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mmap_shared_transparent_hugepage(fd: RawFd, size: usize) -> Result<*mut u8> {
+    let alignment = PageMode::TRANSPARENT_ALIGNMENT;
+    if size == 0 || !size.is_multiple_of(alignment) {
         return Err(StoreError::Allocator(format!(
-            "mmap failed: {}",
-            std::io::Error::last_os_error()
+            "transparent hugepage shm mapping size must be aligned to {alignment}: {size}"
         )));
     }
-    Ok(ptr.cast::<u8>())
+    use mooncake_store_core::hugepage::linux::{
+        map_aligned, warn_if_thp_policy_disabled, ThpMapping,
+    };
+    let aligned = map_aligned(size, alignment, Some(fd))?;
+    warn_if_thp_policy_disabled(ThpMapping::Shared);
+    let advice_result = unsafe { libc::madvise(aligned, size, libc::MADV_HUGEPAGE) };
+    if advice_result != 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(%error, size, "MADV_HUGEPAGE failed on shared memory");
+    }
+    Ok(aligned.cast::<u8>())
+}
+
+fn align_up(value: usize, alignment: usize) -> usize {
+    let mask = alignment.saturating_sub(1);
+    value.saturating_add(mask) & !mask
 }
 
 #[cfg(target_os = "linux")]
@@ -520,12 +602,21 @@ fn map_populate_flag() -> i32 {
 
 #[cfg(target_os = "linux")]
 fn hugepage_memfd_flags(hugepage: HugePageConfig) -> u32 {
-    libc::MFD_HUGETLB
-        | match hugepage.bytes() {
-            size if size == 2 * 1024 * 1024 => libc::MFD_HUGE_2MB,
-            size if size == 1024 * 1024 * 1024 => libc::MFD_HUGE_1GB,
-            _ => 0,
-        }
+    libc::MFD_HUGETLB | (hugepage.bytes().ilog2() << libc::MFD_HUGE_SHIFT)
+}
+
+fn prefault_new_shared_region(addr: *mut u8, size: usize) {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_size = if page > 0 {
+        usize::try_from(page).unwrap_or(4096)
+    } else {
+        4096
+    };
+    // A fresh memfd contains zeroes. Fault its pages before publishing the
+    // mapping, so the attaching process can map an existing buffer without writes.
+    for offset in (0..size).step_by(page_size) {
+        unsafe { std::ptr::write_volatile(addr.add(offset), 0) };
+    }
 }
 
 fn dup_fd(fd: RawFd) -> Result<OwnedFd> {
@@ -627,20 +718,6 @@ mod tests {
 
     static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-    fn hugepages_available(bytes: usize) -> bool {
-        let path = if bytes == 2 * 1024 * 1024 {
-            "/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages"
-        } else if bytes == 1024 * 1024 * 1024 {
-            "/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages"
-        } else {
-            return false;
-        };
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .is_some_and(|count| count > 0)
-    }
-
     #[test]
     fn shared_regions_resolve_subranges() {
         let _guard = test_lock().lock();
@@ -651,26 +728,82 @@ mod tests {
         free_shared_region(ptr).expect("shared free should succeed");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn shared_regions_can_use_hugepage_backing_when_available() {
+    fn shared_regions_can_request_transparent_hugepage_backing() {
         let _guard = test_lock().lock();
-        let hugepage = HugePageConfig::new(2 * 1024 * 1024).expect("2MB hugepage should resolve");
-        if !hugepages_available(hugepage.bytes()) {
-            return;
-        }
-        let ptr = allocate_shared_region_with_options(4096, Some(true), Some(hugepage.bytes()))
-            .expect("hugepage shm alloc should succeed");
+        let alignment = PageMode::TRANSPARENT_ALIGNMENT;
+        let ptr = allocate_shared_region_with_mode(4096, PageMode::Transparent)
+            .expect("THP shm alloc should succeed without a HugeTLB pool");
+        assert_eq!(ptr % alignment, 0);
         let registration =
             shared_region_for_registration(ptr, 4096).expect("registration should resolve");
         assert_eq!(registration.requested_len, 4096);
-        assert_eq!(registration.registered_len, hugepage.bytes());
+        assert_eq!(registration.registered_len, alignment);
+        assert!(registration.transparent_hugepage);
+        let request =
+            ShmRegisterRequest::new(DummyClientId::new(), registration.region_id, alignment)
+                .with_transparent_hugepage(registration.transparent_hugepage);
+        assert!(request.transparent_hugepage());
+        let mapped = map_registered_region_with_options(
+            registration.fd,
+            registration.registered_len,
+            request.transparent_hugepage(),
+        )
+        .expect("THP registered fd mapping should succeed");
+        assert_eq!(mapped.base() % alignment, 0);
+        mapped
+            .slice_mut(64, 4)
+            .expect("mapped THP fd should be writable")
+            .copy_from_slice(b"thp!");
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts((ptr + 64) as *const u8, 4) },
+            b"thp!"
+        );
+        drop(mapped);
         free_shared_region(ptr).expect("hugepage shm free should succeed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attaching_transparent_hugepage_mapping_leaves_file_holes_unwritten() {
+        let size = PageMode::TRANSPARENT_ALIGNMENT;
+        let fd = memfd_create(SHM_ALLOCATOR_NAME, None).expect("ordinary memfd should open");
+        ftruncate(fd.as_raw_fd(), size).expect("ordinary memfd should be sized");
+        let inspect_fd = dup_fd(fd.as_raw_fd()).expect("memfd should duplicate");
+        let _mapped = map_registered_region_with_options(fd, size, true)
+            .expect("THP shared memory should map");
+        let data_offset = unsafe { libc::lseek(inspect_fd.as_raw_fd(), 0, libc::SEEK_DATA) };
+        let error = std::io::Error::last_os_error();
+        assert_eq!(data_offset, -1, "attaching must leave the memfd sparse");
+        assert_eq!(error.raw_os_error(), Some(libc::ENXIO));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_hugetlb_sizes_select_kernel_memfd_flags() {
+        let two_mb = HugePageConfig::new(HugePageConfig::DEFAULT_BYTES).expect("2 MiB is valid");
+        let half_gb = HugePageConfig::new(512 * 1024 * 1024).expect("512 MiB is valid");
+        let one_gb = HugePageConfig::new(1024 * 1024 * 1024).expect("1 GiB is valid");
+        assert_eq!(
+            hugepage_memfd_flags(two_mb),
+            libc::MFD_HUGETLB | libc::MFD_HUGE_2MB
+        );
+        assert_eq!(
+            hugepage_memfd_flags(half_gb),
+            libc::MFD_HUGETLB | libc::MFD_HUGE_512MB
+        );
+        assert_eq!(
+            hugepage_memfd_flags(one_gb),
+            libc::MFD_HUGETLB | libc::MFD_HUGE_1GB
+        );
     }
 
     #[test]
     fn shared_region_registration_round_trip_maps_and_slices() {
         let _guard = test_lock().lock();
-        let ptr = allocate_shared_region(4096).expect("shared alloc should succeed");
+        let ptr = allocate_shared_region_with_mode(4096, PageMode::Default)
+            .expect("shared alloc should succeed");
         let registration =
             shared_region_for_registration(ptr, 4096).expect("registration should resolve");
         let socket_path = unique_socket_path("round-trip");
@@ -711,6 +844,7 @@ mod tests {
         assert_eq!(received.client_id_lo, client_id.low);
         assert_eq!(received.region_id, registration.region_id);
         assert_eq!(received.size as usize, registration.requested_len);
+        assert!(!received.transparent_hugepage());
         assert!(matches!(
             mapped.slice(mapped.len(), 1),
             Err(StoreError::Allocator(_))
@@ -748,18 +882,9 @@ mod tests {
         assert!(matches!(dup_fd(-1), Err(StoreError::Allocator(_))));
         assert!(matches!(ftruncate(-1, 1), Err(StoreError::Allocator(_))));
         assert!(matches!(
-            mmap_shared(-1, 4096),
+            mmap_shared(-1, 4096, false),
             Err(StoreError::Allocator(_))
         ));
-
-        #[cfg(target_os = "linux")]
-        {
-            let two_mb = HugePageConfig::new(2 * 1024 * 1024).expect("2MB hugepage should resolve");
-            let one_gb =
-                HugePageConfig::new(1024 * 1024 * 1024).expect("1GB hugepage should resolve");
-            assert_ne!(hugepage_memfd_flags(two_mb) & libc::MFD_HUGETLB, 0);
-            assert_ne!(hugepage_memfd_flags(one_gb) & libc::MFD_HUGETLB, 0);
-        }
 
         let ptr = allocate_shared_region(1024).expect("shared alloc should succeed");
         assert!(matches!(
@@ -809,6 +934,32 @@ mod tests {
             .join()
             .expect("listener worker should join")
             .expect_err("server should reject invalid magic");
+        assert!(matches!(server_error, StoreError::Transport(_)));
+
+        free_shared_region(ptr).expect("shared region cleanup should succeed");
+        let _ = std::fs::remove_file(socket_path);
+    }
+
+    #[test]
+    fn shm_registration_rejects_unknown_flags() {
+        let _guard = test_lock().lock();
+        let ptr = allocate_shared_region(1024).expect("shared alloc should succeed");
+        let registration =
+            shared_region_for_registration(ptr, 1024).expect("registration should resolve");
+        let socket_path = unique_socket_path("unknown-flags");
+        let listener = bind_shm_listener(&socket_path).expect("listener bind should succeed");
+        let mut request =
+            ShmRegisterRequest::new(DummyClientId::new(), registration.region_id, 1024);
+        request._reserved = 2;
+        let worker = thread::spawn(move || recv_shm_register_request(&listener));
+
+        let client_error = send_shm_register_request(&socket_path, &request, &registration.fd)
+            .expect_err("unknown flags should be rejected by the listener");
+        assert!(matches!(client_error, StoreError::Transport(_)));
+        let server_error = worker
+            .join()
+            .expect("listener worker should join")
+            .expect_err("server should reject unknown flags");
         assert!(matches!(server_error, StoreError::Transport(_)));
 
         free_shared_region(ptr).expect("shared region cleanup should succeed");
