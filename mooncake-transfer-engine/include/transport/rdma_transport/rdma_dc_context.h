@@ -88,6 +88,13 @@ size_t planDciBatchStriping(RdmaDcDciSelection policy,
                             int cq_remaining, DciBatchAssignment *out,
                             size_t max_out);
 
+// Returns the number of leading slices (at most max_count) that share the
+// first slice's target_id. One worker queue entry is keyed by peer_nic_path
+// only, so a batch can contain slices for more than one SegmentID; posting
+// only this prefix keeps a single resolved peer target consistent.
+size_t contiguousSameTargetPrefix(
+    const std::vector<Transport::Slice *> &slice_list, size_t max_count);
+
 inline constexpr uint32_t kDefaultDciMaxRecoveryAttempts = 5;
 inline constexpr uint64_t kDefaultDciInitialBackoffNs = 10'000'000ULL;
 inline constexpr uint64_t kDefaultDciMaxBackoffNs = 1'000'000'000ULL;
@@ -123,6 +130,7 @@ struct DcPeerTarget {
     bool has_target_id{false};
     std::list<std::string>::iterator fifo_it{};
     bool in_fifo{false};
+    size_t retired_index{0};
 };
 
 // Per-worker peer AH cache. Accessed exclusively from the owning transfer

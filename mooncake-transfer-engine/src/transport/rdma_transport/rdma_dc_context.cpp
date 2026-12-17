@@ -175,6 +175,18 @@ size_t planDciBatchStriping(RdmaDcDciSelection policy,
     return out_count;
 }
 
+size_t contiguousSameTargetPrefix(
+    const std::vector<Transport::Slice *> &slice_list, size_t max_count) {
+    if (slice_list.empty() || max_count == 0) return 0;
+    const size_t limit = std::min(slice_list.size(), max_count);
+    const SegmentID target_id = slice_list.front()->target_id;
+    size_t count = 1;
+    while (count < limit && slice_list[count]->target_id == target_id) {
+        ++count;
+    }
+    return count;
+}
+
 DcPeerCache::DcPeerCache(size_t max_entries)
     : ah_creator_([](const DcPeerKey &, const ibv_gid &) -> ibv_ah * {
           return nullptr;
@@ -228,6 +240,7 @@ void DcPeerCache::retireEntry(ActiveMap::iterator it) {
             entry->ah = nullptr;
         } else {
             entry->retired = true;
+            entry->retired_index = retired_.size();
             retired_.push_back(std::move(entry));
         }
     }
@@ -352,13 +365,16 @@ void DcPeerCache::onComplete(DcPeerTarget *target) {
     }
     --target->inflight;
     if (target->retired && target->inflight == 0) {
-        for (auto it = retired_.begin(); it != retired_.end(); ++it) {
-            if (it->get() == target) {
-                destroyAh((*it)->ah);
-                (*it)->ah = nullptr;
-                retired_.erase(it);
-                break;
+        const size_t idx = target->retired_index;
+        if (idx < retired_.size() && retired_[idx].get() == target) {
+            destroyAh(target->ah);
+            target->ah = nullptr;
+            const size_t last = retired_.size() - 1;
+            if (idx != last) {
+                retired_[idx] = std::move(retired_[last]);
+                retired_[idx]->retired_index = idx;
             }
+            retired_.pop_back();
         }
     }
 }
@@ -1137,8 +1153,14 @@ int RdmaDcContext::submitPostSend(
     int worker_id, const std::string &peer_nic_path,
     std::vector<Transport::Slice *> &slice_list,
     std::vector<Transport::Slice *> &failed_slice_list, size_t max_count) {
-    const size_t requested = std::min(slice_list.size(), max_count);
-    if (requested == 0) return 0;
+    if (slice_list.empty() || max_count == 0) return 0;
+
+    const SegmentID target_id = slice_list.front()->target_id;
+    // The worker queue is keyed by peer_nic_path alone, so one call can see
+    // slices for a different target_id (for example after a peer restarts on
+    // the same NIC with a new SegmentID). Only post the contiguous prefix
+    // that shares the first slice's target_id; leave the rest queued.
+    const size_t requested = contiguousSameTargetPrefix(slice_list, max_count);
 
     if (!initialized() || !impl_ || worker_id < 0 ||
         static_cast<size_t>(worker_id) >= impl_->workers.size()) {
@@ -1155,7 +1177,6 @@ int RdmaDcContext::submitPostSend(
     worker->peer_cache->syncGeneration(
         peer_cache_generation_.load(std::memory_order_acquire));
 
-    const SegmentID target_id = slice_list.front()->target_id;
     DcPeerTarget *target =
         worker->peer_cache->findActive(peer_nic_path, target_id);
     if (!target) {

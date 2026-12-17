@@ -22,6 +22,7 @@
 #endif
 #include <sys/mman.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -962,6 +963,93 @@ TEST(RdmaDcUnitTest, PeerCacheBoundedEvictionDefersInflightAh) {
     EXPECT_EQ(cache.retiredCount(), 0u);
     ASSERT_EQ(destroyed_ids.size(), 2u);
     EXPECT_EQ(destroyed_ids[1], created_ids[1]);
+}
+
+TEST(RdmaDcUnitTest, PeerCacheRetiredRemovalUpdatesSwapIndex) {
+    uintptr_t next_id = 500;
+    std::vector<uintptr_t> created_ids;
+    std::vector<uintptr_t> destroyed_ids;
+
+    DcPeerCache cache(
+        [&](const DcPeerKey &, const ibv_gid &) -> ibv_ah * {
+            uintptr_t id = next_id++;
+            created_ids.push_back(id);
+            return fakeAhHandle(id);
+        },
+        [&](ibv_ah *ah) -> int {
+            destroyed_ids.push_back(reinterpret_cast<uintptr_t>(ah));
+            return 0;
+        });
+
+    ibv_gid peer_gid = {};
+    ASSERT_EQ(parseRdmaGidString(
+                  "00:00:00:00:00:00:00:00:00:00:ff:ff:0a:00:00:04", peer_gid),
+              0);
+
+    const DcPeerKey kA{1, "gidA", 5001, 0x1111, 3};
+    const DcPeerKey kB{1, "gidB", 5002, 0x2222, 3};
+    const DcPeerKey kC{1, "gidC", 5003, 0x3333, 3};
+    auto *tA = cache.getOrResolve("peerA@mlx5_0", kA, peer_gid);
+    auto *tB = cache.getOrResolve("peerB@mlx5_0", kB, peer_gid);
+    auto *tC = cache.getOrResolve("peerC@mlx5_0", kC, peer_gid);
+    ASSERT_NE(tA, nullptr);
+    ASSERT_NE(tB, nullptr);
+    ASSERT_NE(tC, nullptr);
+    cache.onPost(tA);
+    cache.onPost(tB);
+    cache.onPost(tC);
+
+    // Retire all three while they still have an outstanding WR.
+    cache.syncGeneration(5);
+    ASSERT_EQ(cache.retiredCount(), 3u);
+    EXPECT_TRUE(destroyed_ids.empty());
+
+    DcPeerTarget *first = nullptr;
+    std::vector<DcPeerTarget *> remaining;
+    for (auto *t : {tA, tB, tC}) {
+        if (t->retired_index == 0) {
+            first = t;
+        } else {
+            remaining.push_back(t);
+        }
+    }
+    ASSERT_NE(first, nullptr);
+
+    // Completing the entry at index 0 swaps in the last retired entry; the
+    // swapped entry's stored index must be updated so its later completion
+    // still finds it.
+    cache.onComplete(first);
+    ASSERT_EQ(destroyed_ids.size(), 1u);
+    EXPECT_EQ(cache.retiredCount(), 2u);
+
+    for (auto *t : remaining) {
+        cache.onComplete(t);
+    }
+    EXPECT_EQ(cache.retiredCount(), 0u);
+    ASSERT_EQ(destroyed_ids.size(), 3u);
+    std::vector<uintptr_t> sorted_destroyed = destroyed_ids;
+    std::sort(sorted_destroyed.begin(), sorted_destroyed.end());
+    EXPECT_EQ(sorted_destroyed, created_ids);
+}
+
+TEST(RdmaDcUnitTest, ContiguousSameTargetPrefixStopsAtTargetChange) {
+    Transport::Slice s1{};
+    Transport::Slice s2{};
+    Transport::Slice s3{};
+    Transport::Slice s4{};
+    s1.target_id = 10;
+    s2.target_id = 10;
+    s3.target_id = 20;
+    s4.target_id = 10;
+    std::vector<Transport::Slice *> slices{&s1, &s2, &s3, &s4};
+
+    EXPECT_EQ(contiguousSameTargetPrefix(slices, static_cast<size_t>(-1)), 2u);
+    EXPECT_EQ(contiguousSameTargetPrefix(slices, 1), 1u);
+    EXPECT_EQ(contiguousSameTargetPrefix(slices, 2), 2u);
+    EXPECT_EQ(contiguousSameTargetPrefix(slices, 3), 2u);
+    std::vector<Transport::Slice *> empty;
+    EXPECT_EQ(contiguousSameTargetPrefix(empty, 8), 0u);
+    EXPECT_EQ(contiguousSameTargetPrefix(slices, 0), 0u);
 }
 
 namespace {
