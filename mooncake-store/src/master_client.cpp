@@ -15,6 +15,7 @@
 #include "master_rpc_contract.h"
 #include "rpc_helper.h"
 #include "types.h"
+#include "common/prefix_matcher.h"
 #include "common/scoped_vlog_timer.h"
 #include "master_metric_manager.h"
 #include "version.h"
@@ -94,6 +95,16 @@ struct RpcNameTraits<&MasterRpcContract::BatchGetReplicaList> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::BatchPiecePutStart> {
+    static constexpr const char* value = "BatchPiecePutStart";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::BatchPiecePutFinish> {
+    static constexpr const char* value = "BatchPiecePutFinish";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::PutStart> {
     static constexpr const char* value = "PutStart";
 };
@@ -156,6 +167,11 @@ struct RpcNameTraits<&MasterRpcContract::BatchUpsertRevoke> {
 template <>
 struct RpcNameTraits<&MasterRpcContract::Remove> {
     static constexpr const char* value = "Remove";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::RemoveByPrefixes> {
+    static constexpr const char* value = "RemoveByPrefixes";
 };
 
 template <>
@@ -518,7 +534,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
                 metrics_->rpc_latency.observe(
                     {RpcNameTraits<ServiceMethod>::value}, latency.count());
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 
@@ -588,7 +604,7 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
                 metrics_->rpc_latency.observe(
                     {RpcNameTraits<ServiceMethod>::value}, latency.count());
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 
@@ -867,6 +883,31 @@ MasterClient::BatchGetReplicaListReadOnly(
     return result;
 }
 
+std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+MasterClient::BatchPiecePutStart(const std::vector<PiecePutStartItem>& items,
+                                 const ReplicateConfig& config) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchPiecePutStart");
+    timer.LogRequest("items_count=", items.size());
+
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchPiecePutStart,
+                                   PiecePutStartResponse>(
+        items.size(), client_id_, tenant_id_.value(), items, config);
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPiecePutFinish(
+    const std::vector<PiecePutFinishRequest>& items) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchPiecePutFinish");
+    timer.LogRequest("items_count=", items.size());
+
+    auto result =
+        invoke_batch_rpc<&MasterRpcContract::BatchPiecePutFinish, void>(
+            items.size(), client_id_, tenant_id_.value(), items);
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
 MasterClient::PutStart(const std::string& key,
                        const std::vector<size_t>& slice_lengths,
@@ -1095,6 +1136,19 @@ tl::expected<void, ErrorCode> MasterClient::Remove(const std::string& key,
 
     auto result = invoke_rpc<&MasterRpcContract::Remove, void>(
         key, force, tenant_id_.value());
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<long, ErrorCode> MasterClient::RemoveByPrefixes(
+    const std::vector<std::string>& prefixes, bool force) {
+    ScopedVLogTimer timer(1, "MasterClient::RemoveByPrefixes");
+    timer.LogRequest("prefix_count=", prefixes.size(), ", force=", force);
+    if (!PrefixMatcher::IsValid(prefixes)) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto result = invoke_rpc<&MasterRpcContract::RemoveByPrefixes, long>(
+        prefixes, force, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
 }

@@ -25,6 +25,8 @@ namespace mooncake {
 // Each method is mapped via refvalue::qualified_name_of below to its legacy
 // "mooncake::WrappedMasterService::<Method>" wire identifier so coro_rpc
 // func_id values remain bit-for-bit compatible across mixed-version peers.
+// When adding an RPC, pin its request and response type codes in
+// tests/master_rpc_contract_isolation_test.cpp.
 class MasterRpcContract {
    public:
     MasterRpcContract() = delete;
@@ -75,6 +77,15 @@ class MasterRpcContract {
 
     tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListForAdmin(
         const std::string& key, const std::string& tenant_id = "default");
+
+    std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+    BatchPiecePutStart(const UUID& client_id, const std::string& tenant_id,
+                       const std::vector<PiecePutStartItem>& items,
+                       const ReplicateConfig& config);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPiecePutFinish(
+        const UUID& client_id, const std::string& tenant_id,
+        const std::vector<PiecePutFinishRequest>& items);
 
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> PutStart(
         const UUID& client_id, const std::string& key,
@@ -146,6 +157,10 @@ class MasterRpcContract {
 
     tl::expected<void, ErrorCode> Remove(
         const std::string& key, bool force = false,
+        const std::string& tenant_id = "default");
+
+    tl::expected<long, ErrorCode> RemoveByPrefixes(
+        const std::vector<std::string>& prefixes, bool force = false,
         const std::string& tenant_id = "default");
 
     tl::expected<long, ErrorCode> RemoveByRegex(
@@ -410,6 +425,8 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaList);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaList);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaListForAdmin);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaListForAdmin);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPiecePutStart);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPiecePutFinish);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PutStart);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(ValidateColdWrite);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(FinishColdWrite);
@@ -426,6 +443,7 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchUpsertStart);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchUpsertEnd);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchUpsertRevoke);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(Remove);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(RemoveByPrefixes);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(RemoveByRegex);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(RemoveAll);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchUpdateSoftPin);

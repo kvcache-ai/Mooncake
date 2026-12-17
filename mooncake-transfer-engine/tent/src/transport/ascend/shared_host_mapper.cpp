@@ -51,6 +51,8 @@ SharedHostMapper::~SharedHostMapper() {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& entry : regions_) {
         auto& region = entry.second;
+        ReleaseHostMemoryPin(region.pin);
+        region.pin = HostPinHandle{};
         if (region.owns_mapping && region.local_base != nullptr) {
             (void)munmap(region.local_base, region.length);
         }
@@ -59,10 +61,24 @@ SharedHostMapper::~SharedHostMapper() {
 }
 
 const SharedHostMapper::ImportedRegion* SharedHostMapper::ResolveHandle(
-    const std::string& handle, uint64_t remote_base, uint64_t length) {
+    const std::string& handle, uint64_t remote_base, uint64_t length,
+    void* acl_context) {
     auto it = regions_.find(handle);
     if (it != regions_.end()) {
-        return it->second.local_base != nullptr ? &it->second : nullptr;
+        if (it->second.local_base == nullptr) {
+            return nullptr;
+        }
+        if (!it->second.pin_attempted && acl_context != nullptr) {
+            it->second.pin_attempted = true;
+            if (EnsureHostMemoryPinned(it->second.local_base, it->second.length,
+                                       acl_context, &it->second.pin) &&
+                it->second.pin.owned) {
+                LOG(INFO) << "Host-pinned shared host segment " << handle
+                          << " (" << it->second.length << " bytes) at "
+                          << it->second.local_base;
+            }
+        }
+        return &it->second;
     }
 
     // Anything this does not accept was exported on another machine, or is
@@ -110,11 +126,23 @@ const SharedHostMapper::ImportedRegion* SharedHostMapper::ResolveHandle(
                   << ", transfers to it become local copies";
     }
 
+    const bool pinned = EnsureHostMemoryPinned(region.local_base, region.length,
+                                               acl_context, &region.pin);
+    if (pinned || acl_context != nullptr) {
+        region.pin_attempted = true;
+    }
+    if (pinned && region.pin.owned) {
+        LOG(INFO) << "Host-pinned shared host segment " << handle << " ("
+                  << region.length << " bytes) at " << region.local_base;
+    }
     return &regions_.emplace(handle, region).first->second;
 }
 
 bool SharedHostMapper::Translate(const SegmentDesc& segment, uint64_t dest_addr,
-                                 uint64_t length, void** local_addr) {
+                                 uint64_t length, void** local_addr,
+                                 void* acl_context, uint64_t* out_buf_addr,
+                                 uint64_t* out_buf_length,
+                                 void** out_region_base) {
     if (local_addr == nullptr || length == 0) {
         return false;
     }
@@ -124,8 +152,8 @@ bool SharedHostMapper::Translate(const SegmentDesc& segment, uint64_t dest_addr,
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto* region =
-        ResolveHandle(buffer->shm_path, buffer->addr, buffer->length);
+    const auto* region = ResolveHandle(buffer->shm_path, buffer->addr,
+                                       buffer->length, acl_context);
     if (region == nullptr) {
         return false;
     }
@@ -134,6 +162,15 @@ bool SharedHostMapper::Translate(const SegmentDesc& segment, uint64_t dest_addr,
     // translate past the end of the mapping.
     if (buffer->length > region->length) {
         return false;
+    }
+    if (out_buf_addr != nullptr) {
+        *out_buf_addr = buffer->addr;
+    }
+    if (out_buf_length != nullptr) {
+        *out_buf_length = buffer->length;
+    }
+    if (out_region_base != nullptr) {
+        *out_region_base = region->local_base;
     }
     *local_addr =
         static_cast<char*>(region->local_base) + (dest_addr - buffer->addr);

@@ -18,6 +18,7 @@
 #include <unordered_set>
 
 #include "client_metric.h"
+#include "timer_scheduler.h"
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
 #include "storage_backend.h"
@@ -40,6 +41,7 @@ struct SharedKvIORequest;
 
 class PutOperation;
 class DistributedStorageBackend;
+class RealClient;
 
 std::optional<size_t> GetTransportRegistrationLimit(
     const std::string& protocol);
@@ -59,16 +61,20 @@ class QueryResult {
     /** @brief Tenant scope the master resolved the query to, when the master
      * reports it; readers forward it to disk-replica verify requests */
     const std::optional<std::string> resolved_tenant_id;
+    /** @brief Local cache state before fetching these replica descriptors. */
+    const HotCachePutToken hot_cache_token;
 
     QueryResult(
         std::vector<Replica::Descriptor>&& replicas_param,
         std::chrono::steady_clock::time_point lease_timeout_param,
         std::optional<uint64_t> object_checksum_param = std::nullopt,
-        std::optional<std::string> resolved_tenant_id_param = std::nullopt)
+        std::optional<std::string> resolved_tenant_id_param = std::nullopt,
+        HotCachePutToken hot_cache_token_param = {})
         : replicas(std::move(replicas_param)),
           lease_timeout(lease_timeout_param),
           object_checksum(object_checksum_param),
-          resolved_tenant_id(std::move(resolved_tenant_id_param)) {}
+          resolved_tenant_id(std::move(resolved_tenant_id_param)),
+          hot_cache_token(hot_cache_token_param) {}
 
     bool IsLeaseExpired() const {
         return std::chrono::steady_clock::now() >= lease_timeout;
@@ -339,6 +345,30 @@ class Client {
         std::unordered_map<std::string, std::vector<Slice>>& slices,
         bool group_by_target = false);
 
+    struct PutItem {
+        ObjectKey key;
+        SliceBuffer buffer;
+        PieceTarget target;
+    };
+
+    /**
+     * @brief Multi-producer PiecePut entry point writing contiguous
+     * PieceTarget slices into a shared MEMORY object.
+     *
+     * Callers must keep all slice buffers registered and alive until this call
+     * returns. Per-item validation failures (empty key, invalid slices, or
+     * out-of-bounds PieceTarget) fail only their own slot locally before RPC,
+     * while a replica-validation or transfer failure rolls back only that
+     * item's uncompleted span on the master (discarding the whole round only if
+     * no other spans remain). Unsupported client modes (`rpc_only`, `cxl`,
+     * TENT, TCP v1, KVCS, object checksum), unsupported/invalid config rules
+     * (`replica_num == 0`, `prefer_alloc_in_same_node`, NoF/DFS/SharedKV), and
+     * per-key hint mismatches fail locally before RPC (and are also enforced by
+     * MasterService).
+     */
+    std::vector<tl::expected<void, ErrorCode>> BatchPut(
+        std::span<const PutItem> items, const ReplicateConfig& config = {});
+
     /**
      * @brief Stores data with replication
      * @param key Object key
@@ -460,6 +490,10 @@ class Client {
      */
     tl::expected<void, ErrorCode> Remove(const ObjectKey& key,
                                          bool force = false);
+
+    // Literal prefix union; empty prefixes are invalid.
+    tl::expected<long, ErrorCode> RemoveByPrefixes(
+        const std::vector<std::string>& prefixes, bool force = false);
 
     /**
      * @brief Removes objects from the store whose keys match a regex pattern.
@@ -1070,6 +1104,22 @@ class Client {
                                     uint64_t quota_bytes = 0);
 
    private:
+    friend class RealClient;
+
+    struct CreateFailure {
+        ErrorCode code;
+        bool retryable_on_new_endpoint = false;
+    };
+
+    static tl::expected<std::shared_ptr<Client>, CreateFailure> CreateWithError(
+        const std::string& local_hostname,
+        const std::string& metadata_connstring, const std::string& protocol,
+        const std::optional<std::string>& device_names,
+        const std::string& master_server_entry,
+        const std::shared_ptr<TransferEngine>& transfer_engine,
+        std::map<std::string, std::string> labels, const std::string& tenant_id,
+        std::shared_ptr<NVMeoFInitiator> nof_initiator);
+
     /**
      * @brief Internal helper functions for initialization and data transfer
      */
@@ -1087,10 +1137,11 @@ class Client {
         const ReplicateConfig& config);
 
     void EnterHaRuntimeMode();
-    ErrorCode InitTransferEngine(
-        const std::string& local_hostname,
-        const std::string& metadata_connstring, const std::string& protocol,
-        const std::optional<std::string>& device_names);
+    ErrorCode InitTransferEngine(const std::string& local_hostname,
+                                 const std::string& metadata_connstring,
+                                 const std::string& protocol,
+                                 const std::optional<std::string>& device_names,
+                                 bool& retryable_on_new_endpoint);
     void InitTransferSubmitter();
     // Submits one transfer without waiting for it. The caller must get() the
     // returned future before it releases the slices or the replica.
@@ -1176,7 +1227,8 @@ class Client {
      */
     void ProcessSlicesAsync(const std::string& key,
                             const std::vector<Slice>& slices,
-                            const Replica::Descriptor& replica);
+                            const Replica::Descriptor& replica,
+                            HotCachePutToken token);
 
     /**
      * @brief Find the first complete replica from a replica list
@@ -1210,6 +1262,9 @@ class Client {
     std::vector<tl::expected<void, ErrorCode>> CollectResults(
         const std::vector<PutOperation>& ops);
 
+    // Multi-producer PiecePut batch pipeline (defined in client_service.cpp).
+    struct PiecePutPipeline;
+
     std::vector<ErrorCode> WriteDfsReplicas(
         const std::vector<std::string>& keys,
         const std::vector<const std::vector<Slice>*>& slice_lists,
@@ -1219,9 +1274,13 @@ class Client {
     HcaAffinity MakeHcaAffinity() const;
     void AttachHcaAffinity(ReplicateConfig& config,
                            const std::vector<Slice>& slices) const;
-    ReplicateConfig AttachBatchHcaAffinity(
-        const ReplicateConfig& config, const std::vector<PutOperation>& ops,
-        const std::vector<size_t>& indices) const;
+    template <typename SlicesAt>
+    void AttachBatchHcaAffinity(ReplicateConfig& request, size_t count,
+                                SlicesAt&& slices_at) const;
+    template <typename SlicesAt>
+    std::optional<ReplicateConfig> PrepareBatchStartConfig(
+        const ReplicateConfig& base_config, size_t active_count,
+        std::span<const size_t> subset_indices, SlicesAt&& slices_at) const;
 
     // Shared NVMe KV IO helpers.
     tl::expected<void, ErrorCode> InitSharedNvmeKv();
@@ -1320,18 +1379,19 @@ class Client {
     std::string direct_master_address_;
     std::thread leader_monitor_thread_;
     std::atomic<bool> leader_monitor_running_{false};
-    std::thread storage_heartbeat_thread_;
-    std::atomic<bool> storage_heartbeat_running_{false};
-    std::thread task_poll_thread_;
-    std::atomic<bool> task_poll_running_{false};
+    struct StorageHeartbeatState;
+    std::once_flag storage_control_plane_once_;
+    std::unique_ptr<StorageHeartbeatState> storage_heartbeat_state_;
+    TimerScheduler control_plane_scheduler_{2};
+    TimerScheduler::TimerPtr storage_heartbeat_timer_;
+    TimerScheduler::TimerPtr task_poll_timer_;
     std::atomic<bool> last_ping_success_{false};
     std::atomic<bool> segment_desc_publish_pending_{false};
     std::atomic<bool> rpc_meta_publish_pending_{false};
     ErrorCode ConnectMasterEndpoint(const std::string& address);
     ErrorCode SwitchLeader(const ha::MasterView& target_view);
     void LeaderMonitorThreadMain();
-    void StorageHeartbeatThreadMain();
-    void TaskPollThreadMain();
+    TimerScheduler::Duration RunStorageHeartbeatTick();
     void EnsureStorageControlPlaneStarted();
     void PollAndDispatchTasks();
     void SubmitTask(const TaskAssignment& assignment);

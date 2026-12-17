@@ -265,6 +265,9 @@ jobs:
     - name: Free up disk space
       uses: ./.github/actions/free-disk-space
 
+    - name: Set up swap space
+      uses: ./.github/actions/setup-swap
+
     - name: Install CUDA Toolkit
       uses: Jimver/cuda-toolkit@v0.2.24
       with:
@@ -317,6 +320,7 @@ jobs:
           -DSTORE_USE_ETCD=ON \
           -DSTORE_USE_REDIS=ON \
           -DCMAKE_BUILD_TYPE=Release \
+          -DMOONCAKE_RELEASE_OPT_LEVEL=2 \
           -DBUILD_UNIT_TESTS=ON \
           -DBUILD_EXAMPLES=OFF \
           -DENABLE_DEBUG_SYMBOLS=OFF \
@@ -329,7 +333,7 @@ jobs:
 
     - name: Build project and unit tests
       run: |
-        cmake --build build --parallel 2
+        cmake --build build --parallel "$(nproc)"
         sudo -E cmake --install build
       shell: bash
 
@@ -391,6 +395,8 @@ jobs:
       # T-One wheels). Default runtime behavior stays classic unless
       # MC_USE_TENT=1 is set.
       use-tent: true
+      # Also compile the TENT metrics instrumentation in PR CI.
+      tent-metrics: true
 
   # arm64 default wheels use a different transport set (USE_MNNVL) than
   # x86_64 (USE_INTRA_NVLINK), so build one here instead of only at release.
@@ -404,6 +410,8 @@ jobs:
       python-versions: '["3.12"]'
       artifact-prefix: mooncake-wheel-cu130-arm64
       version-override: 0.0.0.dev0
+      # Release wheels ship TENT on arm64, so build and import it here as well.
+      use-tent: true
 
   build-wheel-rocm:
     if: *run-ci-for-source-changes
@@ -418,7 +426,7 @@ jobs:
     if: *run-ci-for-source-changes
     uses: ./.github/workflows/ci_xpu.yml
     with:
-      checkout_ref: ${{ (github.event_name != 'push' && github.event_name != 'schedule') && inputs.checkout_ref || '' }}
+      checkout_ref: ${{ inputs.checkout_ref }}
 
   tent-ci:
     if: inputs.tent
@@ -450,8 +458,10 @@ jobs:
         persist-credentials: false
 
     - name: Free up disk space
-      if: matrix.need_cuda
       uses: ./.github/actions/free-disk-space
+
+    - name: Set up swap space
+      uses: ./.github/actions/setup-swap
 
     - name: Install CUDA Toolkit
       if: matrix.need_cuda
@@ -509,7 +519,7 @@ jobs:
         export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:${LD_LIBRARY_PATH:-}
         export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:${LIBRARY_PATH:-}
         cd build-tent
-        cmake --build .
+        cmake --build . --parallel "$(nproc)"
         sudo cmake --install .
       shell: bash
 
