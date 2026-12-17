@@ -1,7 +1,7 @@
 # Mooncake Transfer Engine Benchmark Tool (`tebench`) Guide
 
 `tebench` is an end-to-end benchmarking tool for the Mooncake Transfer Engine.
-It evaluates **bandwidth and latency** across different `(block_size, batch_size, concurrency)` combinations, and supports both the **classic TE** backend and the **new TENT** backend.
+It evaluates **bandwidth and latency** across different `(block_size, batch_size, concurrency)` combinations, and supports both the **classic TE** backend and the **new TENT** backend. An optional **NIXL** backend can be built in to compare against NIXL with the same workload and timing (Section 1.3).
 
 ## 1. Build and Deployment
 
@@ -23,6 +23,24 @@ cmake .. -DUSE_TENT=ON
 cmake --build . -j
 ```
 
+### 1.3 Optional NIXL Backend
+
+`--backend=nixl` runs the same workloads through [NIXL](https://github.com/ai-dynamo/nixl)
+with its UCX plugin, so the results can be compared with the classic and TENT
+backends row by row. It is off by default; a default build needs no NIXL
+headers or libraries. To enable it, point CMake at an existing NIXL
+installation, preferably in a separate build directory:
+
+```bash
+cmake -S . -B build-nixl -DUSE_TENT=ON \
+  -DENABLE_NIXL_BENCH=ON -DNIXL_INSTALL_DIR="$NIXL_PREFIX"
+cmake --build build-nixl --target tebench
+export NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib/plugins"
+```
+
+A build without `-DENABLE_NIXL_BENCH=ON` rejects `--backend=nixl` with
+`Backend 'nixl' requires -DENABLE_NIXL_BENCH=ON`.
+
 ## 2. Execution Model
 
 `tebench` runs in **two roles**:
@@ -39,6 +57,7 @@ cmake --build . -j
 
 * `--backend=classic` → classic TE implementation
 * `--backend=tent` → TENT implementation
+* `--backend=nixl` → NIXL with the UCX plugin (optional build, Section 5.9)
 
 ## 3. Quick Start
 
@@ -593,7 +612,8 @@ Worker thread `i` uses local buffer `i % local_buffers` and target buffer
 
 **Backend**
 
-* `--backend` : `classic | tent` (default: `tent`)
+* `--backend` : `classic | tent | nixl` (default: `tent`; `nixl` requires
+  `-DENABLE_NIXL_BENCH=ON`, see Section 5.9)
 
 **Transport (TENT only)**
 
@@ -690,3 +710,54 @@ through `MC_TENT_CONF`:
 
 Use `--start_num_threads` ≥ 2 to exercise both memory types. When
 `--seg_type_mix` is empty, tebench uses `--seg_type` for all buffers.
+
+### 5.9 NIXL Backend
+
+`--backend=nixl` creates a NIXL agent with the UCX plugin and registers one
+page-aligned DRAM buffer of `--total_buffer_size` bytes on each side. The
+target listens on `--seg_name` (default `0.0.0.0`) and `--rpc_server_port`
+(default `0`, any free port) and prints the `<host>:<port>` to pass as
+`--target_seg_name`; set `--seg_name` to an address the initiator can reach
+when the two sides run on different hosts. The initiator fetches the target's
+NIXL metadata and buffer address over that TCP connection before the first
+case, so connection setup is not timed.
+
+Each transfer runs the full NIXL request lifecycle inside the timer, the same
+span the classic and TENT backends time from building their requests to
+releasing their batch:
+
+| Step | NIXL call |
+| ---- | --------- |
+| Create | build the local and remote descriptor lists, `createXferReq` |
+| Submit | `postXferReq` |
+| Wait | poll `getXferStatus` until it reports success |
+| Release | `releaseXferReq` |
+
+Each descriptor uses the same block offsets as the other backends, so
+`--addr_layout` (Section 5.4) applies unchanged. Notifications are not used;
+completion is detected by polling, as with the default `--notifi=false`. With `--split_output_jsonl`, `submit_us` is the time
+in `postXferReq` and `wait_us` the polling time after it.
+
+`--nixl_reuse_xfer=true` (default `false`) is a comparison mode: each worker
+creates its request once per address and operation and reposts it, so `Avg Tx`
+covers only submit and wait. It requires `--target_access=fixed`.
+
+The NIXL backend supports `--seg_type=DRAM` with a single target and
+`--metadata_type=p2p`, and rejects `--notifi` and `--xport_type`. UCX selects
+the transport; set it with UCX environment variables, for example:
+
+```bash
+export NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib/plugins"
+export UCX_NET_DEVICES=mlx5_0:1 UCX_TLS=rc_mlx5,ud_mlx5
+
+# Target
+./tebench --backend=nixl --seg_type=DRAM --rpc_server_port=17777
+
+# Initiator
+./tebench --backend=nixl --seg_type=DRAM \
+  --target_seg_name=127.0.0.1:17777 --op_type=read
+```
+
+`UCX_LOG_LEVEL=info` prints the transport UCX picked, which is worth checking
+before comparing numbers: some UCX versions fall back to a software protocol
+for NIXL READ unless `UCX_PROTO_ENABLE=n` is set.
