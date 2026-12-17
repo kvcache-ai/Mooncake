@@ -1584,7 +1584,7 @@ fn rebuild_pending_offload_queue_with(
             .metadata
             .as_ref()
             .list_object_routes_by_cold_backing(&mooncake_store_core::ColdBackingRouteFilter {
-                device_id: Some(device_id),
+                device_id: Some(device_id.clone()),
                 state: Some(mooncake_store_core::ColdBackingState::PendingOffload),
                 ..mooncake_store_core::ColdBackingRouteFilter::default()
             })?;
@@ -1594,6 +1594,7 @@ fn rebuild_pending_offload_queue_with(
             };
             if route.state == RouteState::Active
                 && cold_backing.state == mooncake_store_core::ColdBackingState::PendingOffload
+                && cold_backing.cold_tier_id == device_id
             {
                 queue.push(route.key.clone(), route.version, Some(cold_backing.length));
             }

@@ -179,7 +179,8 @@ impl StorageOwnerState {
     }
 
     /// Builds the set of payload blocks that live routes still reference on
-    /// one device. Any listing error fails the whole pass for that device.
+    /// one device. Primary and secondary copies on that device are both pinned.
+    /// Any listing error fails the whole pass for that device.
     fn extent_store_live_index(
         &self,
         device_id: &str,
@@ -195,10 +196,9 @@ impl StorageOwnerState {
             let Some(cold_backing) = route.cold_backing.as_ref() else {
                 continue;
             };
-            if cold_backing.cold_tier_id != device_id {
-                continue;
+            for locator in cold_backing.locators_on_cold_tier(device_id) {
+                live.insert_locator(locator);
             }
-            live.insert_locator(&cold_backing.object_locator);
         }
         Ok(live)
     }
@@ -237,6 +237,14 @@ impl StorageOwnerState {
                 let Some(listed_backing) = listed_route.cold_backing.as_ref() else {
                     continue;
                 };
+                // Device-scoped GC reclaims the primary record. Replica copies are
+                // removed with that primary, not by a sweep of the replica device.
+                if scope
+                    .as_deref()
+                    .is_some_and(|device_id| listed_backing.cold_tier_id != device_id)
+                {
+                    continue;
+                }
                 if listed_backing.state != mooncake_store_core::ColdBackingState::PendingDelete
                     && !(listed_route.state == RouteState::Deleting
                         && listed_backing.state
