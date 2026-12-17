@@ -45,6 +45,13 @@ on:
         # callers keep the default false and continue through build_wheel.sh.
         type: boolean
         default: false
+      store-rs-python-versions:
+        # Optional JSON array of matrix Python versions to build with Store-RS
+        # when use-store-rs is true (e.g. '["3.12"]'). Empty builds Store-RS for
+        # every matrix Python version. Needed while Store-RS pins PyO3 0.24
+        # (Python <=3.13) and vLLM E2E runs on Python 3.14.
+        type: string
+        default: ''
 
 env:
   SCCACHE_GHA_ENABLED: "true"
@@ -81,7 +88,12 @@ jobs:
         run: git config --global --add safe.directory '*'
 
       - name: Configure build profile
+        id: profile
         shell: bash
+        env:
+          USE_STORE_RS: ${{ inputs.use-store-rs }}
+          STORE_RS_PYTHON_VERSIONS: ${{ inputs.store-rs-python-versions }}
+          MATRIX_PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
           # These wheels are published to PyPI: compile without -g
           # (ENABLE_DEBUG_SYMBOLS defaults to ON). The post-hoc strip in
@@ -146,7 +158,14 @@ jobs:
           # Store-RS links both the classic TE and TENT shims. This opt-in is
           # reserved for the T-One test artifact; normal/release wheels keep
           # their existing CMake profile.
-          if [ "${{ inputs.use-store-rs }}" = "true" ]; then
+          enable_store_rs=false
+          if [ "$USE_STORE_RS" = "true" ]; then
+            if [ -z "$STORE_RS_PYTHON_VERSIONS" ] || \
+               [[ "$STORE_RS_PYTHON_VERSIONS" == *"\"${MATRIX_PYTHON_VERSION}\""* ]]; then
+              enable_store_rs=true
+            fi
+          fi
+          if [ "$enable_store_rs" = "true" ]; then
             cmake_args="$cmake_args -DUSE_TENT=ON -DTENT_METRICS_ENABLED=ON -DUSE_REDIS=ON -DWITH_STORE_RS=ON -DWITH_STORE_RUST=OFF -DBUILD_SHARED_LIBS=ON"
           fi
 
@@ -154,8 +173,10 @@ jobs:
             echo "VARIANT_FLAG=$variant_flag"
             echo "TORCH_CUDA_ARCH_LIST=$arch_list"
             echo "BUILD_NVLINK_ALLOCATOR=$build_nvlink"
+            echo "ENABLE_STORE_RS=$enable_store_rs"
             echo "CMAKE_ARGS=$cmake_args"
           } >> "$GITHUB_ENV"
+          echo "enable_store_rs=$enable_store_rs" >> "$GITHUB_OUTPUT"
 
       - name: Set version
         run: |
@@ -179,7 +200,7 @@ jobs:
           "$PYBIN/pip" install --quiet "cmake<4" setuptools wheel
 
       - name: Install Rust toolchain for Store-RS
-        if: ${{ inputs.use-store-rs }}
+        if: ${{ steps.profile.outputs.enable_store_rs == 'true' }}
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run sccache-cache
@@ -262,7 +283,7 @@ jobs:
           variant=()
           [ -n "$VARIANT_FLAG" ] && variant=("$VARIANT_FLAG=1")
           wheel_builder=./scripts/build_wheel.sh
-          if [ "${{ inputs.use-store-rs }}" = "true" ]; then
+          if [ "${ENABLE_STORE_RS}" = "true" ]; then
             wheel_builder=./scripts/build_store_rs_wheel.sh
           fi
           env "${variant[@]}" \
@@ -330,7 +351,7 @@ jobs:
 
           "$smoke_venv/bin/mooncake_master" --version
 
-          if [ "${{ inputs.use-store-rs }}" = "true" ]; then
+          if [ "${ENABLE_STORE_RS}" = "true" ]; then
             MOONCAKE_STORE_BACKEND=rs "$smoke_venv/bin/python" - <<'PY'
           import ctypes
           from pathlib import Path

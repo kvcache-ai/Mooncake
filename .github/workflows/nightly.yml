@@ -39,8 +39,9 @@ concurrency:
 # 5. MI350X hardware tests require NIGHTLY_ROCM_INTEGRATION=true or a manual opt-in.
 #    ROCm wheel builds and their smoke tests always run.
 # 6. XPU core/Store device verification runs nightly by default; model tests are opt-in.
-# 7. T-One SGLang integration runs classic and TENT in parallel from the nightly
-#    cuda13 x86 wheel (use-tent). Runtime stays classic unless MC_USE_TENT=1.
+# 7. T-One integration runs classic and TENT in parallel using the py312
+#    Store-RS wheel for SGLang and the nightly py314 cuda13 x86 wheel for vLLM
+#    (both with use-tent). Runtime stays classic unless MC_USE_TENT=1.
 # 8. nightly-gate aggregates required results; notify-failure files an issue.
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -139,24 +140,27 @@ jobs:
       tent-metrics: ${{ matrix.variant == 'cuda13' && matrix.architecture == 'x86_64' }}
 
   tone-sglang-integration:
-    needs: build-wheel-store-rs-tone
+    needs: [build-wheel-store-rs-tone, build-wheels]
     uses: ./.github/workflows/integration-test.yml
     with:
       pr_sha: ${{ github.sha }}
       source_run_id: ${{ github.run_id }}
       artifact_name: tone-store-rs-wheel-py312
+      vllm_artifact_name: nightly-cuda13-x86-py314
       run-store-rs: true
     secrets: inherit
 
-  # Same combined wheel and seven cases as tone-sglang-integration, with both
-  # the established tests and Store-RS selecting TENT.
+  # Same SGLang (py312 + Store-RS) and vLLM (py314) wheels and seven cases as
+  # tone-sglang-integration, with both the established tests and Store-RS
+  # selecting TENT.
   tone-sglang-integration-tent:
-    needs: build-wheel-store-rs-tone
+    needs: [build-wheel-store-rs-tone, build-wheels]
     uses: ./.github/workflows/integration-test.yml
     with:
       pr_sha: ${{ github.sha }}
       source_run_id: ${{ github.run_id }}
       artifact_name: tone-store-rs-wheel-py312
+      vllm_artifact_name: nightly-cuda13-x86-py314
       use-tent: true
       run-store-rs: true
     secrets: inherit
