@@ -1068,6 +1068,72 @@ Status AscendDirectTransport::submitTransferTasks(
     return Status::OK();
 }
 
+Status AscendDirectTransport::cancelTransferTask(SubBatchRef batch,
+                                                 int task_id) {
+    auto* sub = dynamic_cast<HixlSubBatch*>(batch);
+    if (!sub || task_id < 0 || static_cast<size_t>(task_id) >= sub->size()) {
+        return Status::InvalidArgument("Invalid Ascend task" LOC_MARK);
+    }
+    // The worker tests PENDING and claims the request under this same lock.
+    // Already claimed tasks must finish physically, even after cancellation.
+    std::lock_guard<std::mutex> lock(req_mutex_);
+    auto& task = sub->task_list[task_id];
+    if (LoadTaskStatus(task) == TransferStatusEnum::PENDING &&
+        !task.submission_claimed && !LoadTaskHandle(task)) {
+        StoreTaskStatus(task, TransferStatusEnum::CANCELED);
+    }
+    return Status::OK();
+}
+
+Status AscendDirectTransport::validateSubBatchStreamWait(SubBatchRef batch,
+                                                         void* stream) const {
+    return streamWait(batch, stream, false);
+}
+
+Status AscendDirectTransport::waitSubBatchOnStream(SubBatchRef batch,
+                                                   void* stream) {
+    return streamWait(batch, stream, true);
+}
+
+Status AscendDirectTransport::streamWait(SubBatchRef batch, void* stream,
+                                         bool enqueue) const {
+    auto* sub = dynamic_cast<HixlSubBatch*>(batch);
+    if (!sub || !sub->size() || !stream) {
+        return Status::InvalidArgument("Invalid Ascend stream wait" LOC_MARK);
+    }
+    aclmdlRICaptureStatus capture{};
+    aclmdlRI model = nullptr;
+    if (aclmdlRICaptureGetInfo(stream, &capture, &model) != ACL_ERROR_NONE ||
+        capture != ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
+        return Status::InvalidArgument(
+            "Invalid or capturing ACL stream" LOC_MARK);
+    }
+    // One handle covers many pages. Do not take the copy engine mutex
+    // under req_mutex_ (the failure path takes them in the other order).
+    std::map<void*, size_t> handles;
+    {
+        std::lock_guard<std::mutex> lock(req_mutex_);
+        for (auto& task : sub->task_list) {
+            auto status = LoadTaskStatus(task);
+            if (status == TransferStatusEnum::COMPLETED) continue;
+            auto handle = LoadTaskHandle(task);
+            if (status != TransferStatusEnum::PENDING || !handle ||
+                !task.local_copy ||
+                task.local_engine_idx >= local_copies_.size() ||
+                !local_copies_[task.local_engine_idx]) {
+                return Status::NotImplemented(
+                    "Only issued local ACL copies support stream "
+                    "waits" LOC_MARK);
+            }
+            handles.emplace(handle, task.local_engine_idx);
+        }
+    }
+    for (auto [handle, index] : handles) {
+        CHECK_STATUS(local_copies_[index]->streamWait(handle, stream, enqueue));
+    }
+    return Status::OK();
+}
+
 bool AscendDirectTransport::isLocalRoute(size_t engine_idx,
                                          const std::string& remote_hixl) const {
     if (options_.use_fabric_mem) {
@@ -1918,8 +1984,15 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
 
     const GroupKey group_key{handle, task.local_engine_idx, task.local_copy};
 
-    if (task.start_time_ns > 0 &&
-        (now - task.start_time_ns) > transfer_timeout_ns_) {
+    // Stream-ordered callers may poll only at step retirement. A completed
+    // DMA must not time out just because the first host poll arrived late.
+    const bool expired = task.start_time_ns > 0 &&
+                         (now - task.start_time_ns) > transfer_timeout_ns_;
+    if (expired &&
+        !(task.local_copy && task.local_engine_idx < local_copies_.size() &&
+          local_copies_[task.local_engine_idx] &&
+          local_copies_[task.local_engine_idx]->poll(handle) ==
+              TransferStatusEnum::COMPLETED)) {
         if (task.local_copy) {
             failLocalCopyStream(task.local_engine_idx,
                                 TransferStatusEnum::TIMEOUT);
