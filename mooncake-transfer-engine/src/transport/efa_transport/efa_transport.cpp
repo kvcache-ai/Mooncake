@@ -510,7 +510,9 @@ int EfaTransport::registerLocalMemoryInternal(
 
         auto reg_start = std::chrono::steady_clock::now();
 
-        if (use_parallel_reg) {
+        // One NIC gains nothing from a thread; the sequential path below
+        // handles it (and an empty list) without indexing assigned_nics[0].
+        if (use_parallel_reg && assigned_nics.size() > 1) {
             std::vector<std::thread> reg_threads;
             reg_threads.reserve(assigned_nics.size());
             std::vector<int> ret_codes(assigned_nics.size(), 0);
