@@ -76,11 +76,7 @@ class RdmaTransport : public Transport {
     int sendNativeNotify(const std::string &peer_server_name,
                          const TransferMetadata::NotifyDesc &notify);
 
-    // The engine's setRdmaNotifyEnabled() value, set by MultiTransport before
-    // install(); unset follows MC_RDMA_NOTIFY_ENABLED.
-    void setNotifyEnabled(std::optional<bool> enabled) {
-        notify_enabled_ = enabled;
-    }
+    // rdma_notify_enabled of the engine's configuration (engineConfig()).
     bool notifyEnabled() const;
 
     // HugeTLB host memory is tried over the caller's own range first; only an
@@ -261,7 +257,6 @@ class RdmaTransport : public Transport {
     std::atomic<bool> notify_running_{false};
     std::thread notify_worker_;
     int notify_wakeup_fd_ = -1;
-    std::optional<bool> notify_enabled_;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
     enum class ClassicCongestionControlMode {
         kUninitialized = -1,
