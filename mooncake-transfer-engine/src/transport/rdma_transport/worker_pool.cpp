@@ -829,7 +829,8 @@ WorkerPool::~WorkerPool() {
 }
 
 int WorkerPool::submitPostSend(
-    const std::vector<Transport::Slice *> &slice_list) {
+    const std::vector<Transport::Slice *> &slice_list,
+    LastPeerDevice *last_peer) {
 #ifdef CONFIG_CACHE_SEGMENT_DESC
     thread_local uint64_t tl_last_cache_ts = getCurrentTimeInNano();
     thread_local std::unordered_map<SegmentID,
@@ -897,6 +898,10 @@ int WorkerPool::submitPostSend(
             last_peer_desc_slot = &it->second;
             last_buffer_id = -1;
             last_device_id = -1;
+            if (last_peer && last_peer->target_id == slice->target_id) {
+                last_buffer_id = last_peer->buffer_id;
+                last_device_id = last_peer->device_id;
+            }
             last_target_id = slice->target_id;
         }
         auto &peer_segment_desc = *last_peer_desc_slot;
@@ -996,6 +1001,9 @@ int WorkerPool::submitPostSend(
         prepared_slice_list.push_back(slice);
         submitted_slice_count++;
     }
+
+    if (last_peer && last_peer_desc_slot)
+        *last_peer = {last_target_id, last_buffer_id, last_device_id};
 
     enqueuePreparedSlices(prepared_slice_list, submitted_slice_count);
 
