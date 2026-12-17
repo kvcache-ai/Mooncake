@@ -1884,3 +1884,43 @@ int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }
+
+namespace mooncake {
+namespace testing {
+
+// A cache hit that cannot be used because the object size no longer matches
+// the cached slice must release the block it touched. RedirectToHotCache marks
+// the block in_use and callers release only on a cache_used=true return, so a
+// leaked marker here pins the block forever and the cache eventually stops
+// filling.
+TEST_F(LocalHotCacheTest, SizeMismatchRedirectReleasesTheBlock) {
+    auto ctx = SetupTestClientWithHotCache();
+    if (!ctx.client || !ctx.client->IsHotCacheEnabled()) {
+        GTEST_SKIP() << "hot cache is not available in this environment";
+    }
+    auto hot_cache = ctx.client->GetHotCache();
+    const size_t block_size = hot_cache->GetBlockSize();
+    ASSERT_GT(block_size, 1u);
+    std::vector<char> data(block_size / 4, 'x');
+    const Slice slice{data.data(), data.size()};
+
+    // Fill both blocks of the two-block cache.
+    ASSERT_TRUE(PutHotKeyHelper(*hot_cache, "size-mismatch-a", slice));
+    ASSERT_TRUE(PutHotKeyHelper(*hot_cache, "size-mismatch-b", slice));
+
+    // A memory replica whose object size differs from the cached block size.
+    Replica::Descriptor replica;
+    replica.descriptor_variant.emplace<MemoryDescriptor>();
+    replica.get_memory_descriptor().buffer_descriptor.size_ = slice.size + 1;
+    EXPECT_FALSE(ctx.client->RedirectToHotCache("size-mismatch-a", replica));
+    EXPECT_FALSE(ctx.client->RedirectToHotCache("size-mismatch-b", replica));
+
+    // Both blocks must be free again for a new fill.
+    EXPECT_TRUE(PutHotKeyHelper(*hot_cache, "size-mismatch-c", slice));
+    EXPECT_TRUE(hot_cache->HasHotKey("size-mismatch-c"));
+
+    CleanupTestClient(ctx);
+}
+
+}  // namespace testing
+}  // namespace mooncake
