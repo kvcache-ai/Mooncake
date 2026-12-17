@@ -2924,11 +2924,14 @@ tl::expected<bool, ErrorCode> BucketStorageBackend::IsExist(
 std::optional<int64_t> BucketStorageBackend::GetObjectDataSize(
     const std::string& key) const {
     SharedMutexLocker lock(&mutex_, shared_lock);
-    auto it = object_bucket_map_.find(key);
-    if (it == nullptr || it->data_size <= 0) {
-        return std::nullopt;
+    const auto* object = object_bucket_map_.find(key);
+    if (!object) {
+        auto pending = evicting_objects_.find(key);
+        if (pending == evicting_objects_.end()) return std::nullopt;
+        object = &pending->second.metadata;
     }
-    return it->data_size;
+    if (object->data_size <= 0) return std::nullopt;
+    return object->data_size;
 }
 
 tl::expected<bool, ErrorCode> BucketStorageBackend::IsEnableOffloading() {

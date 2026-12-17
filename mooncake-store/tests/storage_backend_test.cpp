@@ -5228,6 +5228,7 @@ StorageBackendInterface::EvictionHandler ReadingEvictionHandler(
                -> tl::expected<void, ErrorCode> {
         for (const auto& key : keys) {
             const int i = std::stoi(key.substr(kEvictReadKeyPrefix.size()));
+            EXPECT_EQ(backend.GetObjectDataSize(key), kEvictReadValueSize);
             (*reads)[key] = ReadsBack(backend, i);
         }
         if (answer != ErrorCode::OK) return tl::make_unexpected(answer);

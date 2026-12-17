@@ -7781,6 +7781,7 @@ MasterService::BatchEvictLocalDiskBuckets(
         // Hold every target through commit. A concurrent lookup of any
         // target either grants its lease before this check or sees removal.
         if (victims.empty()) return {};
+        const auto now = std::chrono::system_clock::now();
         for (auto& victim : victims) {
             const auto& meta = victim.Get();
             if (!meta.group_id.empty() &&
@@ -7788,11 +7789,31 @@ MasterService::BatchEvictLocalDiskBuckets(
                 return tl::make_unexpected(
                     ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
             }
-            if (!meta.IsLeaseExpired() && HasReadableReplica(meta) &&
-                !meta.HasReplica([&](const Replica& r) {
-                    return !target(r) && IsReplicaReadable(r);
-                })) {
+            bool removes_readable = false;
+            bool keeps_readable = false;
+            for (const auto& replica : meta.GetAllReplicas()) {
+                if (target(replica)) {
+                    // A promotion needs its pinned source even if another
+                    // replica can serve readers.
+                    if (replica.is_busy()) {
+                        return tl::make_unexpected(
+                            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                    }
+                    removes_readable |= IsReplicaReadable(replica);
+                } else {
+                    keeps_readable |= IsReplicaReadable(replica);
+                }
+            }
+            if (!removes_readable || keeps_readable) continue;
+            if (!meta.IsLeaseExpired(now)) {
                 return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+            }
+            if (meta.IsHardPinned() ||
+                KindEvictControl(meta) == KVCacheEvictControl::PROTECT ||
+                (!allow_evict_soft_pinned_objects_ &&
+                 IsSoftPinActive(victim.View(), now))) {
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
             }
         }
         if (ha_journal_.IsActive()) {
