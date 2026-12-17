@@ -200,6 +200,9 @@ if(WITH_STORE)
   endif()
   set_target_properties(store PROPERTIES OUTPUT_NAME "_store" INSTALL_RPATH
                                                               "$ORIGIN")
+  if(COMMAND mooncake_set_heavy_compile_target)
+    mooncake_set_heavy_compile_target(store)
+  endif()
   # transfer_engine provides TENT through tent_link_group. Linking tent
   # directly would move its dependencies outside that archive rescan group.
   if(USE_ASCEND_DIRECT)

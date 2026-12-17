@@ -101,7 +101,8 @@ class WorkerPool {
     ~WorkerPool();
 
     // Add slices to queue, called by Transport
-    int submitPostSend(const std::vector<Transport::Slice *> &slice_list);
+    int submitPostSend(const std::vector<Transport::Slice *> &slice_list,
+                       LastPeerDevice *last_peer = nullptr);
 
     void trackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
                            size_t first, size_t count);
@@ -168,6 +169,8 @@ class WorkerPool {
 
     // Retry helper: increment retry count and return whether retry is allowed
     static bool shouldRetrySlice(Transport::Slice *slice);
+
+    size_t failCancelledSlices(SliceList &slice_list);
 
     void refreshPublishedLocalTopology();
     GidRefreshResult refreshPublishedLocalGid();

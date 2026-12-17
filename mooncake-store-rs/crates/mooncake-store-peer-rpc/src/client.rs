@@ -5,6 +5,8 @@ use mooncake_store_route::{
     RouteControlTransport, RouteOwnerPageQuery,
 };
 
+const LOG_TARGET: &str = "mooncake_store_client::control_plane::client";
+
 impl RouteControlTransport for ControlPlaneClient {
     fn send_route_control_batch(
         &self,
@@ -29,13 +31,12 @@ impl RouteControlTransport for ControlPlaneClient {
                 .map(|(lease, request)| self.send_route_control(&lease, request))
                 .collect();
         }
-        let profiling_parent = crate::observability::ProfilingSpan::current_parent();
+        let start_operation = OperationTracker::capture_batch();
         self.block_on_control(async {
             let requests = requests.into_iter().map(|(lease, request)| {
-                let profiling_parent = profiling_parent.as_ref();
+                let start_operation = &start_operation;
                 async move {
-                    let tracker =
-                        OperationTracker::new_detached(request.operation(), profiling_parent);
+                    let tracker = start_operation(request.operation());
                     let result = match request.empty_response() {
                         Some(response) => Ok(response),
                         None => match request {
@@ -224,11 +225,11 @@ fn decode_allocation_route_references_reply(
 }
 
 impl ControlPlaneClient {
-    pub(crate) fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         Self::with_request_timeout(control_request_timeout_from_env())
     }
 
-    pub(crate) fn with_request_timeout(request_timeout: Duration) -> Result<Self> {
+    pub fn with_request_timeout(request_timeout: Duration) -> Result<Self> {
         let worker_threads = control_plane_runtime_threads_from_env();
         let runtime = RuntimeBuilder::new_multi_thread()
             .worker_threads(worker_threads)
@@ -403,6 +404,7 @@ impl ControlPlaneClient {
             }
             Err(error) => {
                 warn!(
+                    target: LOG_TARGET,
                     authority = %authority,
                     items = keys.len(),
                     error = %error,
@@ -464,6 +466,7 @@ impl ControlPlaneClient {
             }
             Err(error) => {
                 warn!(
+                    target: LOG_TARGET,
                     authority = %authority,
                     items = keys.len(),
                     error = %error,
@@ -521,6 +524,7 @@ impl ControlPlaneClient {
             }
             Err(error) => {
                 warn!(
+                    target: LOG_TARGET,
                     authority = %authority,
                     items = requests.len(),
                     error = %error,
@@ -576,6 +580,7 @@ impl ControlPlaneClient {
             }
             Err(error) => {
                 warn!(
+                    target: LOG_TARGET,
                     authority = %authority,
                     owner = %query.owner,
                     error = %error,
@@ -663,6 +668,7 @@ impl ControlPlaneClient {
             }
             Err(error) => {
                 warn!(
+                    target: LOG_TARGET,
                     authority = %authority,
                     items = requests.len(),
                     error = %error,
@@ -676,8 +682,8 @@ impl ControlPlaneClient {
         decode_route_batch_replace_reply(reply)
     }
 
-    #[cfg(test)]
-    pub(crate) fn batch_get_routes(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn batch_get_routes(
         &self,
         lease: &ClientLease,
         namespace: &str,
@@ -703,8 +709,8 @@ impl ControlPlaneClient {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn batch_compare_and_swap_routes(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn batch_compare_and_swap_routes(
         &self,
         lease: &ClientLease,
         namespace: &str,
@@ -727,8 +733,8 @@ impl ControlPlaneClient {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn batch_replace_routes(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn batch_replace_routes(
         &self,
         lease: &ClientLease,
         namespace: &str,
@@ -751,8 +757,8 @@ impl ControlPlaneClient {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn list_routes_by_replica_owner(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn list_routes_by_replica_owner(
         &self,
         lease: &ClientLease,
         namespace: &str,
@@ -784,7 +790,7 @@ impl ControlPlaneClient {
         Ok(page.routes)
     }
 
-    pub(crate) fn batch_report_route_hits(
+    pub fn batch_report_route_hits(
         &self,
         lease: &ClientLease,
         keys: &[ObjectKey],
@@ -823,6 +829,7 @@ impl ControlPlaneClient {
                 }
                 Err(error) => {
                     warn!(
+                        target: LOG_TARGET,
                         items = keys.len(),
                         error = %error,
                         "control stream batch_report_route_hits failed; falling back to unary rpc"
@@ -839,7 +846,7 @@ impl ControlPlaneClient {
         result
     }
 
-    pub(crate) fn batch_track_replica_routes(
+    pub fn batch_track_replica_routes(
         &self,
         lease: &ClientLease,
         routes: &[ObjectRoute],
@@ -878,6 +885,7 @@ impl ControlPlaneClient {
                 }
                 Err(error) => {
                     warn!(
+                        target: LOG_TARGET,
                         items = routes.len(),
                         error = %error,
                         "control stream batch_track_replica_routes failed; falling back to unary rpc"
@@ -896,7 +904,7 @@ impl ControlPlaneClient {
         result
     }
 
-    pub(crate) fn batch_notify_delete_pending(
+    pub fn batch_notify_delete_pending(
         &self,
         lease: &ClientLease,
         entries: &[DeletePendingEntry],
@@ -935,6 +943,7 @@ impl ControlPlaneClient {
                 }
                 Err(error) => {
                     warn!(
+                        target: LOG_TARGET,
                         items = entries.len(),
                         error = %error,
                         "control stream batch_notify_delete_pending failed; falling back to unary rpc"
@@ -953,7 +962,7 @@ impl ControlPlaneClient {
         result
     }
 
-    pub(crate) fn submit_migration_task(
+    pub fn submit_migration_task(
         &self,
         lease: &ClientLease,
         request: pb::SubmitMigrationTaskRequest,
@@ -975,7 +984,7 @@ impl ControlPlaneClient {
         result
     }
 
-    pub(crate) fn get_migration_execution_status_detail(
+    pub fn get_migration_execution_status_detail(
         &self,
         lease: &ClientLease,
         request: pb::GetMigrationExecutionStatusRequest,
@@ -994,7 +1003,7 @@ impl ControlPlaneClient {
         result
     }
 
-    pub(crate) fn get_migration_execution_status(
+    pub fn get_migration_execution_status(
         &self,
         lease: &ClientLease,
         request: pb::GetMigrationExecutionStatusRequest,
@@ -1014,7 +1023,7 @@ impl ControlPlaneClient {
         result
     }
 
-    pub(crate) fn get_route(
+    pub fn get_route(
         &self,
         lease: &ClientLease,
         namespace: &str,
@@ -1041,14 +1050,14 @@ impl ControlPlaneClient {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn release_cached_channel(&self, lease: &ClientLease) {
+    pub fn release_cached_channel(&self, lease: &ClientLease) {
         if let Ok(address) = control_address(lease) {
             self.streams.lock().remove(&address);
             self.channels.lock().remove(&address);
         }
     }
 
-    pub(crate) fn reserve_any(
+    pub fn reserve_any(
         &self,
         lease: &ClientLease,
         owner: &ClientRuntimeId,
@@ -1062,7 +1071,7 @@ impl ControlPlaneClient {
         })?
     }
 
-    pub(crate) fn reserve_any_with_pending_publication(
+    pub fn reserve_any_with_pending_publication(
         &self,
         lease: &ClientLease,
         owner: &ClientRuntimeId,
@@ -1077,7 +1086,7 @@ impl ControlPlaneClient {
         })?
     }
 
-    pub(crate) fn batch_reserve_any(
+    pub fn batch_reserve_any(
         &self,
         lease: &ClientLease,
         owner: &ClientRuntimeId,
@@ -1086,7 +1095,7 @@ impl ControlPlaneClient {
         self.batch_reserve_any_inner(lease, owner, length_bytes, false)
     }
 
-    pub(crate) fn batch_reserve_any_with_pending_publication(
+    pub fn batch_reserve_any_with_pending_publication(
         &self,
         lease: &ClientLease,
         owner: &ClientRuntimeId,
@@ -1150,6 +1159,7 @@ impl ControlPlaneClient {
                 }
                 Err(error) => {
                     warn!(
+                        target: LOG_TARGET,
                         owner = %owner,
                         items = length_bytes.len(),
                         error = %error,
@@ -1180,7 +1190,7 @@ impl ControlPlaneClient {
         result
     }
 
-    pub(crate) fn reserve_specific(
+    pub fn reserve_specific(
         &self,
         lease: &ClientLease,
         owner: &ClientRuntimeId,
@@ -1202,7 +1212,7 @@ impl ControlPlaneClient {
         })?
     }
 
-    pub(crate) fn reserve_specific_with_pending_publication(
+    pub fn reserve_specific_with_pending_publication(
         &self,
         lease: &ClientLease,
         owner: &ClientRuntimeId,
@@ -1225,7 +1235,7 @@ impl ControlPlaneClient {
         })?
     }
 
-    pub(crate) fn batch_reserve_specific(
+    pub fn batch_reserve_specific(
         &self,
         lease: &ClientLease,
         owner: &ClientRuntimeId,
@@ -1234,7 +1244,7 @@ impl ControlPlaneClient {
         self.batch_reserve_specific_inner(lease, owner, requests, false)
     }
 
-    pub(crate) fn batch_reserve_specific_with_pending_publication(
+    pub fn batch_reserve_specific_with_pending_publication(
         &self,
         lease: &ClientLease,
         owner: &ClientRuntimeId,
@@ -1308,6 +1318,7 @@ impl ControlPlaneClient {
                 }
                 Err(error) => {
                     warn!(
+                        target: LOG_TARGET,
                         owner = %owner,
                         items = requests.len(),
                         error = %error,
@@ -1342,7 +1353,7 @@ impl ControlPlaneClient {
         result
     }
 
-    pub(crate) fn batch_release(
+    pub fn batch_release(
         &self,
         lease: &ClientLease,
         owner: &ClientRuntimeId,
@@ -1393,6 +1404,7 @@ impl ControlPlaneClient {
                 }
                 Err(error) => {
                     warn!(
+                        target: LOG_TARGET,
                         owner = %owner,
                         items = requests.len(),
                         error = %error,
@@ -1468,7 +1480,7 @@ impl ControlPlaneClient {
 
     fn invalidate_channel(&self, address: &str) {
         if self.channels.lock().remove(address).is_some() {
-            debug!(address, "invalidated stale control plane channel");
+            debug!(target: LOG_TARGET, address, "invalidated stale control plane channel");
         }
     }
 
@@ -1511,6 +1523,7 @@ impl ControlPlaneClient {
                 session.closed.store(true, Ordering::Relaxed);
                 self.invalidate_stream_session(&address);
                 debug!(
+                    target: LOG_TARGET,
                     address,
                     request_id,
                     attempt,
@@ -1532,6 +1545,7 @@ impl ControlPlaneClient {
                     self.invalidate_stream_session(&address);
                     let error = control_timeout_error("control stream request", request_timeout);
                     debug!(
+                        target: LOG_TARGET,
                         address,
                         request_id,
                         attempt,
@@ -1548,6 +1562,7 @@ impl ControlPlaneClient {
                     session.closed.store(true, Ordering::Relaxed);
                     self.invalidate_stream_session(&address);
                     debug!(
+                        target: LOG_TARGET,
                         address,
                         request_id,
                         attempt,
@@ -1586,7 +1601,7 @@ impl ControlPlaneClient {
                 "control plane connect to {address} failed: {error}"
             ))
         })?;
-        trace!(address, "opened new control plane channel");
+        trace!(target: LOG_TARGET, address, "opened new control plane channel");
         self.channels.lock().insert(address, channel.clone());
         Ok(channel)
     }
@@ -1644,16 +1659,16 @@ impl ControlPlaneClient {
             .map_err(status_to_store_error)
     }
 
-    pub(crate) fn clear_channels(&self) {
+    pub fn clear_channels(&self) {
         self.streams.lock().clear();
         self.channels.lock().clear();
     }
 
-    pub(crate) fn probe_reachability(&self, lease: &ClientLease) -> ControlPlaneReachability {
+    pub fn probe_reachability(&self, lease: &ClientLease) -> ControlPlaneReachability {
         self.probe_reachability_with_timeout(lease, CONNECT_TIMEOUT)
     }
 
-    pub(crate) fn probe_reachability_with_timeout(
+    fn probe_reachability_with_timeout(
         &self,
         lease: &ClientLease,
         timeout: Duration,
@@ -1687,9 +1702,8 @@ impl ControlPlaneClient {
         }
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn active_stream_sessions(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn active_stream_sessions(&self) -> usize {
         self.streams.lock().len()
     }
 }
@@ -1711,6 +1725,7 @@ fn control_plane_runtime_threads_from_env() -> usize {
         Ok(threads) if threads > 0 => threads,
         _ => {
             warn!(
+                target: LOG_TARGET,
                 env = CONTROL_PLANE_THREADS_ENV,
                 value = trimmed,
                 default = DEFAULT_CONTROL_PLANE_THREADS,
@@ -1722,7 +1737,11 @@ fn control_plane_runtime_threads_from_env() -> usize {
 }
 
 fn control_request_timeout_from_env() -> Duration {
-    crate::client::duration_from_env_ms(&[CONTROL_REQUEST_TIMEOUT_ENV])
+    std::env::var(CONTROL_REQUEST_TIMEOUT_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|millis| *millis > 0)
+        .map(Duration::from_millis)
         .unwrap_or(DEFAULT_CONTROL_REQUEST_TIMEOUT)
 }
 
@@ -1782,7 +1801,7 @@ pub(super) fn fail_stream_session(session: &ControlStreamSession, message: Strin
 
 impl ControlPlaneClient {
     #[cfg(test)]
-    pub(crate) fn list_routes_by_replica_owner_page(
+    pub(super) fn list_routes_by_replica_owner_page(
         &self,
         lease: &ClientLease,
         namespace: &str,

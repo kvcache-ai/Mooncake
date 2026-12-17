@@ -3,7 +3,7 @@ use std::mem::size_of;
 use hashlink::LinkedHashMap;
 use mooncake_store_core::{ObjectKey, RouteVersion};
 
-pub(crate) const DEFAULT_DELETE_MARKER_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+pub const DEFAULT_DELETE_MARKER_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 const MIN_ACCOUNTED_ENTRY_BYTES: usize = 256;
 const ACCOUNTING_ALIGNMENT: usize = 64;
 
@@ -14,10 +14,10 @@ struct DeleteMarker {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct DeleteMarkerSnapshot {
-    pub(crate) entries: usize,
-    pub(crate) accounted_bytes: usize,
-    pub(crate) budget_bytes: usize,
+pub(super) struct DeleteMarkerSnapshot {
+    pub(super) entries: usize,
+    pub(super) accounted_bytes: usize,
+    pub(super) budget_bytes: usize,
 }
 
 pub(crate) struct DeleteMarkerStore {
@@ -98,7 +98,7 @@ impl DeleteMarkerStore {
         false
     }
 
-    pub(crate) fn snapshot(&self) -> DeleteMarkerSnapshot {
+    pub(super) fn snapshot(&self) -> DeleteMarkerSnapshot {
         DeleteMarkerSnapshot {
             entries: self.entries.len(),
             accounted_bytes: self.accounted_bytes,
