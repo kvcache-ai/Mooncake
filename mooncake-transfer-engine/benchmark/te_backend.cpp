@@ -240,8 +240,7 @@ static int parseIndex(const std::string& loc) {
 static void bindShmBufferToNode(void* addr, size_t size, int node) {
     if (!addr || size == 0) return;
 #ifdef __linux__
-    if (numa_available() < 0 || node < 0 ||
-        node >= numa_num_configured_nodes()) {
+    if (numa_available() < 0 || node < 0 || node > numa_max_node()) {
         LOG(WARNING) << "tebench: cannot pin shm buffer to cpu:" << node;
         firstTouchPages(addr, size);
         return;
@@ -430,8 +429,10 @@ int TEBenchRunner::allocateBuffers() {
         // GH200) expose many memory-less GPU nodes; binding to them fails
         // mbind() with EINVAL and the target exits.
         std::vector<int> mem_nodes;
-        for (int n = 0; n < numa_num_configured_nodes(); ++n) {
-            if (numa_node_size64(n, nullptr) > 0) mem_nodes.push_back(n);
+        std::string error;
+        if (!XferBenchConfig::resolveDramNumaNodes(mem_nodes, error)) {
+            LOG(ERROR) << "tebench: " << error;
+            return -1;
         }
         int num_buffers = static_cast<int>(mem_nodes.size());
         pinned_buffer_list_.resize(num_buffers, nullptr);
