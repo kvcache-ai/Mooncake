@@ -331,6 +331,14 @@ impl EmbeddedWrhRouteDirectory {
         error: &StoreError,
         context: &'static str,
     ) {
+        let error = match error {
+            StoreError::RouteCasUnknown(cause)
+                if matches!(cause.as_ref(), StoreError::Transport(_)) =>
+            {
+                cause.as_ref()
+            }
+            _ => error,
+        };
         maybe_mark_authority_suspect(
             &self.namespace,
             self.membership.as_ref(),
@@ -1471,6 +1479,11 @@ impl EmbeddedWrhRouteDirectory {
                                     resolved_authorities[index] = Some(authority.clone());
                                 }
                                 Err(error @ StoreError::RouteCasUnknown(_)) => {
+                                    self.maybe_mark_authority_suspect(
+                                        &authority,
+                                        &error,
+                                        "route_batch_cas_outcome_unknown",
+                                    );
                                     resolved[index] = Some(Err(error));
                                 }
                                 Err(error) => {
@@ -1491,6 +1504,11 @@ impl EmbeddedWrhRouteDirectory {
                         }
                     }
                     Err(error @ StoreError::RouteCasUnknown(_)) => {
+                        self.maybe_mark_authority_suspect(
+                            &authority,
+                            &error,
+                            "route_batch_cas_outcome_unknown",
+                        );
                         for index in indices {
                             resolved[index] = Some(Err(error.clone()));
                         }
@@ -2803,6 +2821,7 @@ mod owner_page_contract_tests {
 
     struct CachedOnlyMembership {
         leases: Vec<ClientLease>,
+        suspects: Mutex<Vec<ClientRuntimeId>>,
     }
 
     struct RetainedMembership {
@@ -2864,10 +2883,11 @@ mod owner_page_contract_tests {
 
         fn mark_suspect(
             &self,
-            _runtime: ClientRuntimeId,
+            runtime: ClientRuntimeId,
             _quarantine_until: Instant,
             _observed: Option<&ClientLease>,
         ) {
+            self.suspects.lock().push(runtime);
         }
     }
 
@@ -3479,6 +3499,7 @@ mod owner_page_contract_tests {
                 allocation_references: BTreeMap::new(),
             }),
             Arc::new(CachedOnlyMembership {
+                suspects: Mutex::default(),
                 leases: vec![test_lease("authority-a"), test_lease("authority-b")],
             }),
         );
@@ -3731,6 +3752,76 @@ mod owner_page_contract_tests {
             .unwrap();
         assert!(matches!(&results[0], Err(StoreError::RouteCasUnknown(_))));
         assert!(matches!(&results[1], Err(StoreError::Metadata(_))));
+    }
+
+    #[test]
+    fn route_cas_only_failed_readback_marks_the_authority_suspect() {
+        use crate::control::{RouteControlRequest, RouteControlResponse};
+
+        #[derive(Default)]
+        struct Transport(Mutex<Vec<ClientRuntimeId>>);
+
+        impl RouteControlTransport for Transport {
+            fn send_route_control(
+                &self,
+                lease: &ClientLease,
+                request: RouteControlRequest,
+            ) -> Result<RouteControlResponse> {
+                let RouteControlRequest::BatchCompareAndSwap { .. } = request else {
+                    panic!("uncertain CAS must not be mirrored");
+                };
+                let mut calls = self.0.lock();
+                calls.push(lease.runtime.clone());
+                match calls.len() {
+                    1 => Ok(RouteControlResponse::BatchCompareAndSwap(vec![Err(
+                        StoreError::InvalidState("route changed".into()).into_route_cas_unknown(),
+                    )])),
+                    2 => {
+                        Err(StoreError::Transport("readback timed out".into())
+                            .into_route_cas_unknown())
+                    }
+                    3 => Ok(RouteControlResponse::BatchCompareAndSwap(vec![Err(
+                        StoreError::Transport("item readback timed out".into())
+                            .into_route_cas_unknown(),
+                    )])),
+                    _ => panic!("uncertain CAS must not be retried"),
+                }
+            }
+        }
+
+        let observer = test_lease("cas-observer");
+        let transport = Arc::new(Transport::default());
+        let membership = Arc::new(CachedOnlyMembership {
+            leases: vec![test_lease("cas-a"), test_lease("cas-b")],
+            suspects: Mutex::default(),
+        });
+        let directory = build_embedded_wrh_route_directory(
+            2,
+            DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            Arc::new(InMemoryMetadataBackend::new()),
+            &observer,
+            transport.clone(),
+            membership.clone(),
+        );
+        for key in ["changed", "timeout", "item-timeout"] {
+            let results = directory
+                .compare_and_swap_object_routes(
+                    &observer,
+                    &[RouteCasRequest {
+                        key: ObjectKey::new(key),
+                        expected: None,
+                        next: Some(route(key)),
+                    }],
+                )
+                .unwrap();
+            assert!(matches!(&results[0], Err(StoreError::RouteCasUnknown(_))));
+            if key == "changed" {
+                assert!(membership.suspects.lock().is_empty());
+            }
+        }
+        let calls = transport.0.lock();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(&*membership.suspects.lock(), &calls[1..]);
     }
 
     fn mirror_regression_directory(
@@ -5499,6 +5590,7 @@ mod owner_page_contract_tests {
                 ]),
             }),
             Arc::new(CachedOnlyMembership {
+                suspects: Mutex::default(),
                 leases: vec![test_lease("authority-a"), test_lease("authority-b")],
             }),
         );
