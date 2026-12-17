@@ -226,15 +226,25 @@ void WeightStoreManager::Clear() {
 }
 
 WeightStoreManager::WeightStoreManager(WeightStoreBackend& backend,
+                                       WeightStoragePolicy policy,
+                                       uint64_t migration_cooldown_ms,
                                        uint64_t migration_max_members_per_round,
                                        uint64_t migration_max_bytes_per_round)
     : backend_(backend),
+      default_weight_storage_policy_(std::move(policy)),
+      weight_migration_cooldown_ms_(migration_cooldown_ms),
       weight_migration_max_members_per_round_(migration_max_members_per_round),
       weight_migration_max_bytes_per_round_(migration_max_bytes_per_round) {
     if (weight_migration_max_members_per_round_ == 0 ||
         weight_migration_max_bytes_per_round_ == 0) {
         throw std::invalid_argument(
             "Weight migration batch limits must be positive");
+    }
+    const auto validation =
+        ValidateWeightStoragePolicy(default_weight_storage_policy_);
+    if (!validation.ok()) {
+        throw std::invalid_argument("Invalid default weight storage policy: " +
+                                    validation.message());
     }
 }
 
@@ -257,6 +267,9 @@ WeightStoreManager::BeginWeightImport(const BeginWeightImportRequest& request) {
         return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
     }
     normalized.payload_group_id = canonical_group;
+    if (!normalized.policy.has_value()) {
+        normalized.policy = default_weight_storage_policy_;
+    }
     [[maybe_unused]] auto lineage_operation_lock =
         LockLineage(ToWeightLineageIdentity(request.identity));
     [[maybe_unused]] auto group_operation_lock = LockGroup(request.identity);
@@ -1727,6 +1740,9 @@ WeightStoreManager::BeginWeightUpsert(const BeginWeightUpsertRequest& request) {
         return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
     }
     normalized.import.payload_group_id = canonical_group;
+    if (!normalized.import.policy.has_value()) {
+        normalized.import.policy = default_weight_storage_policy_;
+    }
     [[maybe_unused]] auto lineage_lock = LockLineage(identity);
     const auto now_ms = WeightNowMs();
     auto claim = weight_metadata_.PrepareBeginUpsert(normalized, now_ms);

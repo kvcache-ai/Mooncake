@@ -159,7 +159,11 @@ class WeightManagerReconciliationTest : public ::testing::Test {
     }
 
     PendingWeightOffloadBackend backend_;
-    WeightStoreManager manager_{backend_, 1, 1024};
+    WeightStoreManager manager_{
+        backend_,
+        WeightStoragePolicy{.preferred_residency = WeightResidencyState::HOT,
+                            .migration_mode = WeightMigrationMode::MANUAL},
+        0, 1, 1024};
     WeightRevisionIdentity identity_;
     uint64_t operation_id_{0};
 };
@@ -294,7 +298,11 @@ TEST_F(WeightManagerReconciliationTest, DeleteUsesConfiguredMemberBudget) {
 
 TEST_F(WeightManagerReconciliationTest, DeleteBudgetCanExceedDefault) {
     PendingWeightOffloadBackend backend;
-    WeightStoreManager manager(backend, 65, 1024);
+    WeightStoreManager manager(
+        backend,
+        WeightStoragePolicy{.preferred_residency = WeightResidencyState::HOT,
+                            .migration_mode = WeightMigrationMode::MANUAL},
+        0, 65, 1024);
     std::vector<WeightAffinityMappingEntry> layout;
     std::vector<std::string> payload_keys;
     for (int i = 0; i < 66; ++i) {

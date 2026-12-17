@@ -30,9 +30,10 @@ class WeightStoreManager {
 
    public:
     explicit WeightStoreManager(WeightStoreBackend& backend,
-                                uint64_t migration_max_members_per_round = 64,
-                                uint64_t migration_max_bytes_per_round = 1ULL
-                                                                         << 30);
+                                WeightStoragePolicy policy,
+                                uint64_t migration_cooldown_ms,
+                                uint64_t migration_max_members_per_round,
+                                uint64_t migration_max_bytes_per_round);
 
     // A successful guard excludes append-to-publication mutations while the
     // caller captures the OpLog boundary and weight state together.
@@ -173,6 +174,8 @@ class WeightStoreManager {
                                  const WeightRevisionMetadata& importing) const;
 
     WeightStoreBackend& backend_;
+    const WeightStoragePolicy default_weight_storage_policy_;
+    const uint64_t weight_migration_cooldown_ms_;
     const uint64_t weight_migration_max_members_per_round_;
     const uint64_t weight_migration_max_bytes_per_round_;
     std::shared_ptr<ImportActivity> FindImportActivity(
