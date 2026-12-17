@@ -2311,6 +2311,153 @@ class CachedBufferLookup {
     bool disjoint_ = false;
 };
 
+// Small stack-local 4-way set-associative LRU cache (8 sets x 4 ways = 32
+// slots, zero heap allocation) for direct (non-staged) route selection inside
+// one prepareSubmit() call.
+//
+// Design trade-offs for 8 sets x 4 ways (vs 32x1 direct-mapped or 1x32 scan):
+// - Indexing by `target_id & (kSets - 1)` locates one set in O(1) and probes
+//   at most 4 ways (1 comparison in the common single-buffer hit case).
+// - Even when no size-constrained policy is configured (key_by_length_ ==
+//   false), kWays = 4 prevents thrashing when one target_id accesses multiple
+//   separately registered local/remote buffers (distinct source_key/target_key)
+//   or when non-consecutive target_ids collide in the same set in large
+//   clusters; when size constraints are configured, 4-way LRU also keeps
+//   alternating slice sizes resident per peer.
+// - In large clusters with >32 distinct targets in one batch, slices belonging
+//   to the same object are emitted consecutively for the same target_id and
+//   still achieve (N - 1) / N intra-object hit rate.
+//
+// When no selector policy configures min_size/max_size, req.length is omitted
+// from the key so variable-length slices share one slot per (target_id, buffer
+// pair). Disabled for the remainder of the batch if any request triggers
+// invalidateRemote().
+struct DirectRouteCache {
+    static constexpr size_t kSets = 8;
+    static constexpr size_t kWays = 4;
+    struct Entry {
+        bool valid = false;
+        uint64_t last_used = 0;
+        SegmentID target_id = 0;
+        std::optional<BufferKey> source_key;
+        std::optional<BufferKey> target_key;
+        MemoryType local_mtype = MTYPE_UNKNOWN;
+        Request::OpCode opcode = Request::READ;
+        TransportType transport_hint = UNSPEC;
+        int priority = 0;
+        std::optional<std::string> policy_name;
+        IntentType intent_type = IntentType::INTENT_UNSPEC;
+        size_t length = 0;
+        SelectionResult route;
+    };
+    struct Set {
+        Entry ways[kWays];
+    };
+    explicit DirectRouteCache(bool key_by_length = true)
+        : key_by_length_(key_by_length) {}
+
+    Set sets[kSets];
+    uint64_t use_clock = 0;
+    bool key_by_length_ = true;
+    std::optional<BufferKey> last_source_key;
+    MemoryType last_source_mtype = MTYPE_UNKNOWN;
+
+    static size_t setFor(SegmentID target_id) {
+        return static_cast<size_t>(target_id) & (kSets - 1);
+    }
+
+    void clear() {
+        for (auto& s : sets) {
+            for (auto& e : s.ways) {
+                e.valid = false;
+                e.last_used = 0;
+            }
+        }
+        use_clock = 0;
+        last_source_key.reset();
+        last_source_mtype = MTYPE_UNKNOWN;
+    }
+
+    bool tryGet(const Request& req, const RequestBoundaryInfo& boundary,
+                MemoryType& out_local_mtype, SelectionResult& out_route) {
+        if (!boundary.target_key.has_value()) return false;
+        if (boundary.source_key.has_value() &&
+            last_source_key == boundary.source_key) {
+            out_local_mtype = last_source_mtype;
+        } else {
+            out_local_mtype = Platform::getLoader().getMemoryType(req.source);
+        }
+        if (out_local_mtype == MTYPE_XPU || out_local_mtype == MTYPE_MLU) {
+            return false;
+        }
+        const size_t key_len = key_by_length_ ? req.length : 0;
+        auto& set = sets[setFor(req.target_id)];
+        for (size_t w = 0; w < kWays; ++w) {
+            auto& e = set.ways[w];
+            if (!e.valid || e.target_id != req.target_id ||
+                e.length != key_len || e.source_key != boundary.source_key ||
+                e.target_key != boundary.target_key ||
+                e.local_mtype != out_local_mtype || e.opcode != req.opcode ||
+                e.transport_hint != req.transport_hint ||
+                e.priority != req.priority ||
+                e.policy_name != req.policy_name ||
+                e.intent_type != req.intent_type) {
+                continue;
+            }
+            e.last_used = ++use_clock;
+            out_route = e.route;
+            return true;
+        }
+        return false;
+    }
+
+    void store(const Request& req, const RequestBoundaryInfo& boundary,
+               MemoryType mtype, const SelectionResult& resolved_route,
+               bool is_staging,
+               const std::vector<std::string>& staging_params) {
+        if (!boundary.target_key.has_value() || mtype == MTYPE_XPU ||
+            mtype == MTYPE_MLU || resolved_route.transport == UNSPEC ||
+            resolved_route.transport == XPU ||
+            resolved_route.transport == MLU ||
+            !resolved_route.staging_params.empty() || is_staging ||
+            !staging_params.empty()) {
+            return;
+        }
+        if (boundary.source_key.has_value()) {
+            last_source_key = boundary.source_key;
+            last_source_mtype = mtype;
+        }
+        const size_t key_len = key_by_length_ ? req.length : 0;
+        auto& set = sets[setFor(req.target_id)];
+        size_t slot = 0;
+        uint64_t oldest_use = std::numeric_limits<uint64_t>::max();
+        for (size_t w = 0; w < kWays; ++w) {
+            if (!set.ways[w].valid) {
+                slot = w;
+                break;
+            }
+            if (set.ways[w].last_used < oldest_use) {
+                oldest_use = set.ways[w].last_used;
+                slot = w;
+            }
+        }
+        auto& e = set.ways[slot];
+        e.valid = true;
+        e.last_used = ++use_clock;
+        e.target_id = req.target_id;
+        e.source_key = boundary.source_key;
+        e.target_key = boundary.target_key;
+        e.local_mtype = mtype;
+        e.opcode = req.opcode;
+        e.transport_hint = req.transport_hint;
+        e.priority = req.priority;
+        e.policy_name = req.policy_name;
+        e.intent_type = req.intent_type;
+        e.length = key_len;
+        e.route = resolved_route;
+    }
+};
+
 uint64_t requestSourceAddr(const Request& request) {
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(request.source));
 }
@@ -2792,9 +2939,11 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
 
 SelectionResult TransferEngineImpl::resolveTransport(const Request& req,
                                                      int transport_index,
-                                                     bool invalidate_on_fail) {
+                                                     bool invalidate_on_fail,
+                                                     bool* invalidated) {
     auto result = getTransportType(req, transport_index);
     if (result.transport == UNSPEC && invalidate_on_fail) {
+        if (invalidated) *invalidated = true;
         metadata_->segmentManager().invalidateRemote(req.target_id);
         result = getTransportType(req, transport_index);
     }
@@ -2878,13 +3027,55 @@ Status TransferEngineImpl::prepareSubmit(
     }
 
     const auto& requests = pass_through ? request_list : merged.request_list;
+    const bool has_boundaries = merge_boundaries.size() == request_list.size();
+    std::vector<size_t> owner_sample_public_idx;
+    if (has_boundaries && !pass_through) {
+        owner_sample_public_idx.assign(requests.size(), request_list.size());
+        for (size_t public_idx = 0; public_idx < merged.task_lookup.size();
+             ++public_idx) {
+            const size_t owner_idx = merged.task_lookup[public_idx];
+            if (owner_idx < owner_sample_public_idx.size() &&
+                owner_sample_public_idx[owner_idx] == request_list.size()) {
+                owner_sample_public_idx[owner_idx] = public_idx;
+            }
+        }
+    }
+    const bool key_by_length =
+        transport_selector_ && transport_selector_->hasSizeConstraint();
+    DirectRouteCache route_cache(key_by_length);
+    bool route_cache_disabled = false;
     prepared.owners.reserve(requests.size());
-    for (const auto& request : requests) {
+    for (size_t owner_idx = 0; owner_idx < requests.size(); ++owner_idx) {
+        const auto& request = requests[owner_idx];
         PreparedSubmit::Owner owner;
         owner.request = request;
         owner.unreachable = unreachable.count(owner.request.target_id) != 0;
-        owner.route = owner.unreachable ? SelectionResult{}
-                                        : resolveTransport(owner.request, 0);
+        const RequestBoundaryInfo* boundary = nullptr;
+        if (has_boundaries && !route_cache_disabled) {
+            const size_t pub_idx =
+                pass_through ? owner_idx : owner_sample_public_idx[owner_idx];
+            if (pub_idx < merge_boundaries.size()) {
+                boundary = &merge_boundaries[pub_idx];
+            }
+        }
+        bool route_cache_hit = false;
+        MemoryType cached_local_mtype = MTYPE_UNKNOWN;
+        if (!owner.unreachable && boundary != nullptr) {
+            route_cache_hit = route_cache.tryGet(
+                owner.request, *boundary, cached_local_mtype, owner.route);
+        }
+        if (!owner.unreachable && !route_cache_hit) {
+            bool invalidated = false;
+            owner.route =
+                resolveTransport(owner.request, 0, true, &invalidated);
+            if (invalidated) {
+                // Remote segment metadata was refreshed; disable the batch
+                // route cache because pre-computed merge_boundaries may refer
+                // to the stale snapshot.
+                route_cache.clear();
+                route_cache_disabled = true;
+            }
+        }
         if (require_post_submit_cancellation) {
             const auto type = owner.route.transport;
             if (type == UNSPEC || type < 0 ||
@@ -2897,12 +3088,17 @@ Status TransferEngineImpl::prepareSubmit(
             }
         }
         owner.staging_params = owner.route.staging_params;
-        if (owner.request.target_id != LOCAL_SEGMENT_ID &&
+        if (!route_cache_hit && owner.request.target_id != LOCAL_SEGMENT_ID &&
             owner.staging_params.empty() &&
             (owner.route.transport == TCP || owner.route.transport == HP_TCP)) {
             findStagingPolicy(owner.request, owner.staging_params);
         }
         owner.staging = !owner.staging_params.empty() && staging_proxy_;
+        if (!owner.unreachable && !route_cache_hit && !route_cache_disabled &&
+            boundary != nullptr) {
+            route_cache.store(owner.request, *boundary, cached_local_mtype,
+                              owner.route, owner.staging, owner.staging_params);
+        }
         if (require_post_submit_cancellation && owner.staging) {
             return Status::NotImplemented(
                 "scatter transfer does not support staged TENT "
@@ -3752,6 +3948,23 @@ Status TransferEngineImpl::submitTransfer(
                           QueueOwnerKind::User);
 }
 
+Status TransferEngineImpl::cancelBatch(BatchID batch_id) {
+    std::lock_guard<std::recursive_mutex> lock(progressLockFor(batch_id));
+    if (!isBatchAlive(batch_id))
+        return Status::InvalidArgument("Batch is not alive" LOC_MARK);
+    auto* batch = reinterpret_cast<Batch*>(batch_id);
+    for (auto& task : batch->task_list) task.cancel_requested = true;
+    CHECK_STATUS(cancelQueuedOwners(batch_id));
+    Status first_error;
+    // All aliases are already marked. Cancel each physical owner once.
+    for (auto& task : batch->task_list) {
+        if (task.derived || task.status != PENDING) continue;
+        auto status = cancelOwnerTask(*batch, task);
+        if (!status.ok() && first_error.ok()) first_error = std::move(status);
+    }
+    return first_error;
+}
+
 Status TransferEngineImpl::cancelTransfer(BatchID batch_id, size_t task_id) {
     if (!batch_id) return Status::InvalidArgument("Invalid batch ID" LOC_MARK);
     std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
@@ -3800,6 +4013,21 @@ Status TransferEngineImpl::cancelTransfer(BatchID batch_id, size_t task_id) {
     }
 
     auto& owner = batch->task_list[owner_task_id];
+    CHECK_STATUS(cancelOwnerTask(*batch, owner));
+    if (owner.status != PENDING) return Status::OK();
+    // Merged public tasks share one physical transport task. Mark every alias
+    // so polling any of them cannot trigger failover after cancellation.
+    for (size_t alias_id = 0; alias_id < batch->task_list.size(); ++alias_id) {
+        auto& task = batch->task_list[alias_id];
+        if (alias_id == owner_task_id ||
+            (task.derived && task.physical_owner_task_id == owner_task_id)) {
+            task.cancel_requested = true;
+        }
+    }
+    return Status::OK();
+}
+
+Status TransferEngineImpl::cancelOwnerTask(Batch& batch, TaskInfo& owner) {
     if (owner.status != PENDING) return Status::OK();
     if (owner.staging) {
         return Status::NotImplemented(
@@ -3812,7 +4040,7 @@ Status TransferEngineImpl::cancelTransfer(BatchID batch_id, size_t task_id) {
         return Status::OK();
     }
     auto& transport = transport_list_[owner.type];
-    auto& sub_batch = batch->sub_batch[owner.type];
+    auto& sub_batch = batch.sub_batch[owner.type];
     if (!transport || !sub_batch) {
         return Status::InvalidArgument("Transport not available" LOC_MARK);
     }
@@ -3821,17 +4049,7 @@ Status TransferEngineImpl::cancelTransfer(BatchID batch_id, size_t task_id) {
             "selected transport does not support cancellation" LOC_MARK);
     }
 
-    CHECK_STATUS(transport->cancelTransferTask(sub_batch, owner.sub_task_id));
-    // Merged public tasks share one physical transport task. Mark every alias
-    // so polling any of them cannot trigger failover after cancellation.
-    for (size_t alias_id = 0; alias_id < batch->task_list.size(); ++alias_id) {
-        auto& task = batch->task_list[alias_id];
-        if (alias_id == owner_task_id ||
-            (task.derived && task.physical_owner_task_id == owner_task_id)) {
-            task.cancel_requested = true;
-        }
-    }
-    return Status::OK();
+    return transport->cancelTransferTask(sub_batch, owner.sub_task_id);
 }
 
 Status TransferEngineImpl::resubmitTransferTask(Batch* batch, size_t task_id) {

@@ -11,10 +11,10 @@ use parking_lot::Mutex as ParkingMutex;
 
 use crate::metrics::record_delete_marker_state;
 use crate::shim::RouteAuthorityService;
-use crate::table::{LocalRouteTable, RouteGaugeSnapshot};
 use crate::{
     RouteAuthorityPresence, RouteAuthorityRecord, RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE,
 };
+use mooncake_store_authority::{LocalRouteTable, RouteGaugeSnapshot};
 
 pub(crate) fn bind_local_authority_service(
     namespace: &str,
@@ -134,17 +134,7 @@ pub(crate) fn authority_contains_many(
             if slot.ref_count == 0 {
                 return Err(not_attached(authority));
             }
-            let results = slot.table.contains_readable_many(keys, &readable);
-            if results.iter().any(|r| !r) {
-                let evict_keys: Vec<_> = keys
-                    .iter()
-                    .zip(results.iter())
-                    .filter(|(_, &r)| !r)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                slot.table.evict_unreadable_routes(&evict_keys, &readable);
-            }
-            Ok(results)
+            Ok(slot.table.contains_and_evict_unreadable(keys, &readable))
         }
     }
 }
@@ -425,12 +415,7 @@ pub(crate) fn register_local_authority(
             ..AuthoritySlot::default()
         });
     slot.ref_count += 1;
-    let snapshot = slot.table.delete_marker_snapshot();
-    record_delete_marker_state(
-        snapshot.entries as u64,
-        snapshot.accounted_bytes as u64,
-        snapshot.budget_bytes as u64,
-    );
+    slot.table.record_delete_marker_state();
 }
 
 pub(crate) fn unregister_local_authority(namespace: &str, authority: &ClientStableId) {
@@ -521,6 +506,7 @@ mod gauge_tests {
 
     fn route() -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("tenant-a::shared-key"),
             namespace: None,
             logical_key: None,

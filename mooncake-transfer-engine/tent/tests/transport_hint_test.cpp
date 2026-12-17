@@ -120,6 +120,12 @@ class FakeTransport : public Transport {
         caps.dram_to_dram = true;
     }
 
+    void enableGpuCapsForTest() {
+        caps.gpu_to_gpu = true;
+        caps.gpu_to_dram = true;
+        caps.dram_to_gpu = true;
+    }
+
     std::atomic<int> submit_calls{0};
     int warmup_calls = 0;
     int registration_calls = 0;
@@ -756,6 +762,169 @@ TEST(TransportPolicy, SyncFailureDoesNotShiftLaterGroupTaskIds) {
 
     EXPECT_TRUE(engine.freeBatch(batch_id).ok());
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+}
+
+// Verify DirectRouteCache keeps routes separate by request length whenever
+// TransportSelector reports size-constrained selector policies.
+TEST(TransportPolicy, DirectRouteCacheRespectsSizeConstrainedPolicies) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    json small_tcp;
+    small_tcp["name"] = "small-tcp";
+    small_tcp["segment_type"] = "memory";
+    small_tcp["max_size"] = 256;
+    small_tcp["transports"] = {"tcp"};
+    json large_rdma;
+    large_rdma["name"] = "large-rdma";
+    large_rdma["segment_type"] = "memory";
+    large_rdma["min_size"] = 257;
+    large_rdma["transports"] = {"rdma"};
+    cfg->set("policy", json::array({small_tcp, large_rdma}));
+
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+    installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+    fake_rdma->enableGpuCapsForTest();
+    fake_tcp->enableGpuCapsForTest();
+
+    std::vector<uint8_t> buf(4096, 0xAB);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
+
+    // Cycle 3 distinct slice sizes (64B -> TCP, 192B -> TCP, 512B -> RDMA)
+    // inside the same registered buffer, separated by gaps so they do not
+    // merge, exercising 4-way associativity for 3-slice-per-layer layouts
+    // (e.g. K/V/Indexer) alongside size-constrained policies.
+    std::vector<Request> reqs = {
+        makeLocalWriteRequest(buf.data() + 0, 64),
+        makeLocalWriteRequest(buf.data() + 128, 192),
+        makeLocalWriteRequest(buf.data() + 512, 512),
+        makeLocalWriteRequest(buf.data() + 1280, 64),
+        makeLocalWriteRequest(buf.data() + 1536, 192),
+        makeLocalWriteRequest(buf.data() + 2048, 512),
+    };
+    BatchID batch_id = engine.allocateBatch(reqs.size());
+    ASSERT_TRUE(engine.submitTransfer(batch_id, reqs).ok());
+    ASSERT_EQ(fake_tcp->submitted_request_counts.size(), 1u);
+    ASSERT_EQ(fake_rdma->submitted_request_counts.size(), 1u);
+    EXPECT_EQ(fake_tcp->submitted_request_counts[0], 4u);
+    EXPECT_EQ(fake_rdma->submitted_request_counts[0], 2u);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
+}
+
+// Verify DirectRouteCache is cleared and disabled for the rest of the batch if
+// any request triggers invalidateRemote() inside resolveTransport().
+TEST(TransportPolicy, DirectRouteCacheInvalidatesAfterMetadataRefresh) {
+    auto peer_cfg = makeMinimalP2PConfig();
+    peer_cfg->set("merge_requests", true);
+    TransferEngineImpl peer(peer_cfg);
+    ASSERT_TRUE(peer.available());
+    auto peer_fabric = std::make_shared<FakeTransport>(FABRIC);
+    auto peer_tcp = std::make_shared<FakeTransport>(TCP);
+    std::string peer_seg = peer.getSegmentName();
+    ASSERT_TRUE(peer_fabric->install(peer_seg, nullptr, nullptr).ok());
+    ASSERT_TRUE(peer_tcp->install(peer_seg, nullptr, nullptr).ok());
+    peer_fabric->enableGpuCapsForTest();
+    peer_tcp->enableGpuCapsForTest();
+    peer.swapTransportForTest(FABRIC, peer_fabric);
+    peer.swapTransportForTest(TCP, peer_tcp);
+
+    std::vector<uint8_t> remote_buf_a(4096, 0x11);
+    std::vector<uint8_t> remote_buf_b(4096, 0x22);
+    // Initial remote state: buf_a supports FABRIC+TCP, buf_b supports TCP only.
+    ASSERT_TRUE(
+        peer.registerLocalMemory(remote_buf_a.data(), remote_buf_a.size())
+            .ok());
+    peer.swapTransportForTest(FABRIC, nullptr);
+    ASSERT_TRUE(
+        peer.registerLocalMemory(remote_buf_b.data(), remote_buf_b.size())
+            .ok());
+    peer.swapTransportForTest(FABRIC, peer_fabric);
+
+    auto client_cfg = makeMinimalP2PConfig();
+    client_cfg->set("merge_requests", true);
+
+    TransferEngineImpl client(client_cfg);
+    ASSERT_TRUE(client.available());
+    auto client_fabric = std::make_shared<FakeTransport>(FABRIC);
+    auto client_tcp = std::make_shared<FakeTransport>(TCP);
+    std::string client_seg = client.getSegmentName();
+    ASSERT_TRUE(client_fabric->install(client_seg, nullptr, nullptr).ok());
+    ASSERT_TRUE(client_tcp->install(client_seg, nullptr, nullptr).ok());
+    client_fabric->enableGpuCapsForTest();
+    client_tcp->enableGpuCapsForTest();
+    client.swapTransportForTest(FABRIC, client_fabric);
+    client.swapTransportForTest(TCP, client_tcp);
+
+    SegmentID remote_id = 0;
+    ASSERT_TRUE(client.openSegment(remote_id, peer.getSegmentName()).ok());
+    // Prime client's thread-local remote cache with the initial peer metadata.
+    SegmentInfo initial_info;
+    ASSERT_TRUE(client.getSegmentInfo(remote_id, initial_info).ok());
+
+    // Now swap remote capabilities on peer: buf_a becomes TCP-only, buf_b
+    // gains FABRIC+TCP.
+    ASSERT_TRUE(
+        peer.unregisterLocalMemory(remote_buf_a.data(), remote_buf_a.size())
+            .ok());
+    ASSERT_TRUE(
+        peer.unregisterLocalMemory(remote_buf_b.data(), remote_buf_b.size())
+            .ok());
+    ASSERT_TRUE(
+        peer.registerLocalMemory(remote_buf_b.data(), remote_buf_b.size())
+            .ok());
+    peer.swapTransportForTest(FABRIC, nullptr);
+    ASSERT_TRUE(
+        peer.registerLocalMemory(remote_buf_a.data(), remote_buf_a.size())
+            .ok());
+    peer.swapTransportForTest(FABRIC, peer_fabric);
+
+    // Keep local_buf unregistered so pass_through preserves the A -> B -> C
+    // request order (matching UBMem / unregistered-source batches).
+    std::vector<uint8_t> local_buf(4096, 0x33);
+    auto make_remote_write = [&](size_t local_off, uint8_t* remote_base,
+                                 size_t remote_off, TransportType hint) {
+        Request r;
+        r.opcode = Request::WRITE;
+        r.source = local_buf.data() + local_off;
+        r.target_id = remote_id;
+        r.target_offset = reinterpret_cast<uint64_t>(remote_base) + remote_off;
+        r.length = 64;
+        r.transport_hint = hint;
+        return r;
+    };
+
+    // Request A hits stale cache -> FABRIC (or fresh -> TCP if proactive push
+    // already arrived). Request B hints FABRIC on buf_b, forcing
+    // invalidateRemote() if stale, refreshing buf_a to TCP-only. Request C
+    // targets buf_a with identical key to A and must NEVER reuse stale FABRIC.
+    std::vector<Request> reqs = {
+        make_remote_write(0, remote_buf_a.data(), 0, UNSPEC),
+        make_remote_write(128, remote_buf_b.data(), 0, FABRIC),
+        make_remote_write(256, remote_buf_a.data(), 128, UNSPEC),
+    };
+    BatchID batch_id = client.allocateBatch(reqs.size());
+    ASSERT_TRUE(client.submitTransfer(batch_id, reqs).ok());
+    ASSERT_EQ(client_tcp->submitted_request_counts.size(), 1u);
+    ASSERT_EQ(client_fabric->submitted_request_counts.size(), 1u);
+    // Request C (at minimum; also A if proactive invalidation beat submit)
+    // must route via TCP rather than reusing a stale FABRIC cache entry.
+    EXPECT_GE(client_tcp->submitted_request_counts[0], 1u);
+    EXPECT_LE(client_fabric->submitted_request_counts[0], 2u);
+    EXPECT_EQ(client_fabric->submitted_request_counts[0] +
+                  client_tcp->submitted_request_counts[0],
+              3u);
+
+    EXPECT_TRUE(client.freeBatch(batch_id).ok());
+    EXPECT_TRUE(client.closeSegment(remote_id).ok());
+    EXPECT_TRUE(
+        peer.unregisterLocalMemory(remote_buf_a.data(), remote_buf_a.size())
+            .ok());
+    EXPECT_TRUE(
+        peer.unregisterLocalMemory(remote_buf_b.data(), remote_buf_b.size())
+            .ok());
 }
 
 }  // namespace

@@ -885,5 +885,8 @@ fn replication_to_proto(policy: &ReplicationPolicy) -> pb::ReplicationPolicy {
         prefer_local: policy.prefer_local,
         prefer_alloc_in_same_node: policy.prefer_alloc_in_same_node,
         with_soft_pin: policy.with_soft_pin,
+        with_hard_pin: policy.storage_policy.with_hard_pin,
+        group_ids: policy.storage_policy.group_ids.clone(),
+        data_type: policy.storage_policy.data_type.clone(),
     }
 }
