@@ -7,7 +7,7 @@ use super::cold_tier_server::{
 };
 use super::pb::control_plane_service_server::ControlPlaneService as _;
 use super::*;
-use crate::observability::registry;
+use crate::metrics::{record, MetricEvent};
 use mooncake_store_route::RouteOwnerPage;
 use mooncake_store_route::{
     serve_route_control_request, RouteControlRequest, RouteControlResponse,
@@ -16,6 +16,8 @@ use mooncake_store_route::{
 use prost::Message;
 use std::time::{Duration, Instant};
 use tonic::transport::server::TcpIncoming;
+
+const LOG_TARGET: &str = "mooncake_store_client::control_plane::server";
 
 const MAX_ROUTE_OWNER_PAGE_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -132,14 +134,14 @@ fn prost_varint_len(mut value: usize) -> usize {
 const SLOW_CONTROL_REQUEST_LOG_THRESHOLD: Duration = Duration::from_millis(1000);
 const MAX_ALLOCATION_REFERENCE_QUERY_BATCH: usize = 64;
 
-pub(crate) struct ControlPlaneHandle {
+pub struct ControlPlaneHandle {
     address: String,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ControlPlaneHandle {
-    pub(crate) fn detached() -> Self {
+    pub fn detached() -> Self {
         Self {
             address: String::new(),
             shutdown: None,
@@ -147,10 +149,10 @@ impl ControlPlaneHandle {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn spawn(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn spawn(
         bind_host: &str,
-        authority: Arc<dyn AuthorityService>,
+        authority: Arc<dyn RouteAuthorityService>,
         allocator: Arc<dyn AllocatorService>,
         eviction: Arc<dyn EvictionService>,
     ) -> Result<Self> {
@@ -164,9 +166,9 @@ impl ControlPlaneHandle {
         )
     }
 
-    pub(crate) fn spawn_with_migration(
+    pub fn spawn_with_migration(
         bind_host: &str,
-        authority: Arc<dyn AuthorityService>,
+        authority: Arc<dyn RouteAuthorityService>,
         allocator: Arc<dyn AllocatorService>,
         eviction: Arc<dyn EvictionService>,
         migration: Arc<dyn MigrationService>,
@@ -180,7 +182,7 @@ impl ControlPlaneHandle {
     #[cfg(test)]
     pub(crate) fn spawn_legacy_contains(
         bind_host: &str,
-        authority: Arc<dyn AuthorityService>,
+        authority: Arc<dyn RouteAuthorityService>,
         allocator: Arc<dyn AllocatorService>,
         eviction: Arc<dyn EvictionService>,
     ) -> Result<Self> {
@@ -197,7 +199,7 @@ impl ControlPlaneHandle {
 
     fn spawn_with_migration_mode(
         bind_host: &str,
-        authority: Arc<dyn AuthorityService>,
+        authority: Arc<dyn RouteAuthorityService>,
         allocator: Arc<dyn AllocatorService>,
         eviction: Arc<dyn EvictionService>,
         migration: Arc<dyn MigrationService>,
@@ -247,11 +249,11 @@ impl ControlPlaneHandle {
         })
     }
 
-    pub(crate) fn address(&self) -> &str {
+    pub fn address(&self) -> &str {
         &self.address
     }
 
-    pub(crate) fn shutdown(&mut self) {
+    pub fn shutdown(&mut self) {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -273,6 +275,7 @@ pub(super) fn control_plane_server_threads_from_env() -> usize {
         Ok(threads) if threads > 0 => threads,
         _ => {
             warn!(
+                target: LOG_TARGET,
                 env = CONTROL_PLANE_SERVER_THREADS_ENV,
                 value = trimmed,
                 default = DEFAULT_CONTROL_PLANE_SERVER_THREADS,
@@ -284,7 +287,7 @@ pub(super) fn control_plane_server_threads_from_env() -> usize {
 }
 
 struct ControlPlaneServices {
-    authority: Arc<dyn AuthorityService>,
+    authority: Arc<dyn RouteAuthorityService>,
     allocator: Arc<dyn AllocatorService>,
     eviction: Arc<dyn EvictionService>,
     migration: Arc<dyn MigrationService>,
@@ -344,7 +347,7 @@ fn run_server(
         }
     });
     if let Err(error) = result {
-        warn!(error = %error, "control plane server terminated with error");
+        warn!(target: LOG_TARGET, error = %error, "control plane server terminated with error");
     }
 }
 
@@ -359,7 +362,7 @@ pub(super) fn control_plane_incoming(listener: tokio::net::TcpListener) -> Resul
 }
 
 pub(super) struct GrpcControlPlaneService {
-    authority: Arc<dyn AuthorityService>,
+    authority: Arc<dyn RouteAuthorityService>,
     allocator: Arc<dyn AllocatorService>,
     eviction: Arc<dyn EvictionService>,
     migration: Arc<dyn MigrationService>,
@@ -370,7 +373,7 @@ pub(super) struct GrpcControlPlaneService {
 
 impl GrpcControlPlaneService {
     pub(super) fn new(
-        authority: Arc<dyn AuthorityService>,
+        authority: Arc<dyn RouteAuthorityService>,
         allocator: Arc<dyn AllocatorService>,
         eviction: Arc<dyn EvictionService>,
     ) -> Self {
@@ -384,7 +387,7 @@ impl GrpcControlPlaneService {
     }
 
     pub(super) fn new_with_migration(
-        authority: Arc<dyn AuthorityService>,
+        authority: Arc<dyn RouteAuthorityService>,
         allocator: Arc<dyn AllocatorService>,
         eviction: Arc<dyn EvictionService>,
         migration: Arc<dyn MigrationService>,
@@ -766,7 +769,10 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
                 )),
             }
         });
-        registry::record_replication_publish(route_cas_result_label(&result), started.elapsed());
+        record(MetricEvent::ReplicationPublish(
+            route_cas_result_label(&result),
+            started.elapsed(),
+        ));
         let reply = match result {
             Ok(result) => pb::CompareAndSwapRouteReply {
                 result: Some(pb_cas_result(&result)),
@@ -907,22 +913,21 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
             .collect::<Vec<_>>();
         let reply = match self.eviction.batch_report_route_hits(&keys) {
             Ok(report) => {
-                registry::record_request_bytes(
+                record(MetricEvent::RequestBytes(
                     "storage_owner_report_route_hits",
                     "read",
-                    "control",
                     report.bytes,
-                );
-                registry::record_transport_operation("read", "client", "ok");
-                registry::record_transport_bytes("read", "client", report.bytes);
-                registry::record_checksum_validations("ok", report.accepted as u64);
+                ));
+                record(MetricEvent::TransportOperation("read", "ok"));
+                record(MetricEvent::TransportBytes("read", report.bytes));
+                record(MetricEvent::ChecksumValidations(report.accepted as u64));
                 pb::BatchReportRouteHitsReply {
                     accepted: report.accepted as u64,
                     error: None,
                 }
             }
             Err(error) => {
-                registry::record_transport_operation("read", "client", "error");
+                record(MetricEvent::TransportOperation("read", "error"));
                 pb::BatchReportRouteHitsReply {
                     accepted: 0,
                     error: Some(pb_error(error)),
@@ -944,21 +949,20 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
             .collect::<Result<Vec<_>>>();
         let reply = match routes.and_then(|routes| self.eviction.batch_track_routes(&routes)) {
             Ok(report) => {
-                registry::record_request_bytes(
+                record(MetricEvent::RequestBytes(
                     "storage_owner_track_replica_routes",
                     "write",
-                    "control",
                     report.bytes,
-                );
-                registry::record_transport_operation("write", "client", "ok");
-                registry::record_transport_bytes("write", "client", report.bytes);
+                ));
+                record(MetricEvent::TransportOperation("write", "ok"));
+                record(MetricEvent::TransportBytes("write", report.bytes));
                 pb::BatchTrackReplicaRoutesReply {
                     accepted: report.accepted as u64,
                     error: None,
                 }
             }
             Err(error) => {
-                registry::record_transport_operation("write", "client", "error");
+                record(MetricEvent::TransportOperation("write", "error"));
                 pb::BatchTrackReplicaRoutesReply {
                     accepted: 0,
                     error: Some(pb_error(error)),
@@ -1037,10 +1041,10 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
                     }
                     Err(error) => (0..item_count).map(|_| Err(error.clone())).collect(),
                 };
-                registry::record_replication_publish(
+                record(MetricEvent::ReplicationPublish(
                     batch_route_cas_result_label(&results),
                     started.elapsed(),
-                );
+                ));
                 results
                     .into_iter()
                     .map(|result| match result {
@@ -1056,7 +1060,7 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
                     .collect()
             }
             Err(error) => {
-                registry::record_replication_publish("error", Duration::ZERO);
+                record(MetricEvent::ReplicationPublish("error", Duration::ZERO));
                 let detail = pb_error(error);
                 (0..item_count)
                     .map(|_| pb::CompareAndSwapRouteReply {
@@ -1461,7 +1465,7 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
         let (tx, rx) = mpsc::channel(128);
         let stats = self.stats.clone();
         let active_streams = stats.active_streams.fetch_add(1, Ordering::Relaxed) + 1;
-        trace!(active_streams, "control stream opened");
+        trace!(target: LOG_TARGET, active_streams, "control stream opened");
         tokio::spawn(async move {
             let _active = ActiveControlStream {
                 stats: stats.clone(),
@@ -1480,6 +1484,7 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
                             .saturating_sub(1);
                         if elapsed >= SLOW_CONTROL_REQUEST_LOG_THRESHOLD {
                             warn!(
+                                target: LOG_TARGET,
                                 operation,
                                 elapsed_ms = elapsed.as_millis() as u64,
                                 inflight_at_start = inflight,
