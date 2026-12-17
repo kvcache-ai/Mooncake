@@ -180,11 +180,11 @@ TEST_F(P2PClientMetricsTest, P2PMasterRpcSummaryPreservesAttemptCounts) {
 
 TEST_F(P2PClientMetricsTest, P2PLatencySummaryPreservesSingleSample) {
     ylt::metric::histogram_t hist("test_p2p_single_sample_hist", "test",
-                                  p2p::metric_util::LatencyBuckets(),
+                                  metric_util::LatencyBuckets(),
                                   std::map<std::string, std::string>{});
-    EXPECT_EQ(p2p::metric_util::FormatLatencySummary(hist), "No data");
+    EXPECT_EQ(metric_util::FormatLatencySummary(hist), "No data");
     hist.observe(5000);
-    EXPECT_EQ(p2p::metric_util::FormatLatencySummary(hist),
+    EXPECT_EQ(metric_util::FormatLatencySummary(hist),
               "count=1, p95<5000μs, max<5000μs");
 }
 
@@ -663,7 +663,7 @@ TEST_F(P2PClientMetricsTest, TierMetricMovementCountersTest) {
 }
 
 // ============================================================================
-// p2p::metric_util::InterpolateQuantiles
+// metric_util::InterpolateQuantiles
 // ============================================================================
 
 namespace {
@@ -671,8 +671,7 @@ namespace {
 // Alias to keep the golden-value assertions readable.
 int64_t Quantile(const std::vector<double>& boundaries,
                  const std::vector<int64_t>& bucket_counts, double q) {
-    return p2p::metric_util::InterpolateQuantiles(boundaries, bucket_counts,
-                                                  {q})[0];
+    return metric_util::InterpolateQuantiles(boundaries, bucket_counts, {q})[0];
 }
 
 }  // namespace
@@ -708,7 +707,7 @@ TEST(InterpolateQuantilesTest, SkewedDistributionQuantiles) {
 TEST(InterpolateQuantilesTest, ResolvesAllRequestedQuantilesInOrder) {
     const std::vector<double> boundaries = {10, 50, 100};
     const std::vector<int64_t> buckets = {4, 0, 1};
-    const std::vector<int64_t> result = p2p::metric_util::InterpolateQuantiles(
+    const std::vector<int64_t> result = metric_util::InterpolateQuantiles(
         boundaries, buckets, {0.30, 0.50, 0.80, 0.95});
     EXPECT_EQ(result, (std::vector<int64_t>{3, 6, 10, 87}));
 }
@@ -716,14 +715,14 @@ TEST(InterpolateQuantilesTest, ResolvesAllRequestedQuantilesInOrder) {
 TEST(InterpolateQuantilesTest, RejectsUnsortedOrOutOfRangeQuantiles) {
     const std::vector<double> boundaries = {10, 20};
     const std::vector<int64_t> buckets = {1, 2, 3};
-    EXPECT_EQ(p2p::metric_util::InterpolateQuantiles(boundaries, buckets,
-                                                     {0.80, 0.50}),
-              (std::vector<int64_t>{0, 0}));
-    EXPECT_EQ(p2p::metric_util::InterpolateQuantiles(boundaries, buckets,
-                                                     {0.0, 0.50}),
-              (std::vector<int64_t>{0, 0}));
-    EXPECT_TRUE(p2p::metric_util::InterpolateQuantiles(boundaries, buckets, {})
-                    .empty());
+    EXPECT_EQ(
+        metric_util::InterpolateQuantiles(boundaries, buckets, {0.80, 0.50}),
+        (std::vector<int64_t>{0, 0}));
+    EXPECT_EQ(
+        metric_util::InterpolateQuantiles(boundaries, buckets, {0.0, 0.50}),
+        (std::vector<int64_t>{0, 0}));
+    EXPECT_TRUE(
+        metric_util::InterpolateQuantiles(boundaries, buckets, {}).empty());
 }
 
 // ============================================================================
@@ -741,7 +740,7 @@ int64_t SumBuckets(const std::vector<int64_t>& buckets) {
 }
 
 size_t NumRetentionBuckets() {
-    return p2p::metric_util::LifetimeBuckets().size() + 1;
+    return metric_util::LifetimeBuckets().size() + 1;
 }
 
 }  // namespace
@@ -879,8 +878,8 @@ TEST_F(P2PClientMetricsTest, SerializeBucketHistogramFormat) {
     const std::vector<double> boundaries = {1, 10};
     // Non-cumulative counts: 2 in (0,1], 0 in (1,10], 3 in (10,+Inf).
     std::string out;
-    p2p::metric_util::SerializeBucketHistogram(out, "m", "help text", {},
-                                               boundaries, {2, 0, 3});
+    metric_util::SerializeBucketHistogram(out, "m", "help text", {}, boundaries,
+                                          {2, 0, 3});
     EXPECT_TRUE(out.find("# HELP m help text") != std::string::npos);
     EXPECT_TRUE(out.find("# TYPE m histogram") != std::string::npos);
     // Exposition is cumulative: 2, 2, 5.
@@ -894,8 +893,8 @@ TEST_F(P2PClientMetricsTest, SerializeBucketHistogramFormat) {
 
     // Labels are rendered on every sample.
     out.clear();
-    p2p::metric_util::SerializeBucketHistogram(
-        out, "m", "h", {{"client", "c1"}}, boundaries, {2, 0, 3});
+    metric_util::SerializeBucketHistogram(out, "m", "h", {{"client", "c1"}},
+                                          boundaries, {2, 0, 3});
     EXPECT_TRUE(out.find("m_bucket{client=\"c1\",le=\"1\"} 2") !=
                 std::string::npos);
     EXPECT_TRUE(out.find("m_sum{client=\"c1\"} ") != std::string::npos);
@@ -904,22 +903,22 @@ TEST_F(P2PClientMetricsTest, SerializeBucketHistogramFormat) {
     // Fractional boundaries keep their significant digits ("2.5", not
     // "2.500000" nor "2").
     out.clear();
-    p2p::metric_util::SerializeBucketHistogram(out, "m", "h", {}, {1, 2.5},
-                                               {1, 1, 1});
+    metric_util::SerializeBucketHistogram(out, "m", "h", {}, {1, 2.5},
+                                          {1, 1, 1});
     EXPECT_TRUE(out.find("m_bucket{le=\"1\"} 1") != std::string::npos);
     EXPECT_TRUE(out.find("m_bucket{le=\"2.5\"} 2") != std::string::npos);
     EXPECT_TRUE(out.find("m_bucket{le=\"+Inf\"} 3") != std::string::npos);
 
     // Empty distribution emits nothing (consistent with ylt histograms).
     out.clear();
-    p2p::metric_util::SerializeBucketHistogram(out, "m", "h", {}, boundaries,
-                                               {0, 0, 0});
+    metric_util::SerializeBucketHistogram(out, "m", "h", {}, boundaries,
+                                          {0, 0, 0});
     EXPECT_TRUE(out.empty());
 
     // Malformed bucket arrays are rejected with an error log, no output.
     out.clear();
-    p2p::metric_util::SerializeBucketHistogram(out, "m", "h", {}, boundaries,
-                                               {1, 2});
+    metric_util::SerializeBucketHistogram(out, "m", "h", {}, boundaries,
+                                          {1, 2});
     EXPECT_TRUE(out.empty());
 }
 
