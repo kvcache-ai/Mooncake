@@ -580,9 +580,10 @@ TEST(RdmaDcUnitTest, DciRecoveryTableTransitions) {
     bool fail_next_reset = false;
 
     auto get_depth = [&](size_t d) { return depths[d]; };
-    auto move_err = [&](size_t d) {
+    auto move_err = [&](size_t d) -> int {
         EXPECT_EQ(d, 1u);
         ++move_err_calls;
+        return 0;
     };
     auto reset_rts = [&](size_t d) -> int {
         EXPECT_EQ(d, 1u);
@@ -649,7 +650,7 @@ TEST(RdmaDcUnitTest, DciRecoveryTableBackoffAndQuarantine) {
     std::vector<bool> fail_slot = {false, true};
 
     auto get_depth = [&](size_t d) { return depths[d]; };
-    auto move_err = [&](size_t) {};
+    auto move_err = [&](size_t) -> int { return 0; };
     auto reset_rts = [&](size_t d) -> int {
         ++reset_counts[d];
         return fail_slot[d] ? ERR_ENDPOINT : 0;
@@ -716,6 +717,73 @@ TEST(RdmaDcUnitTest, DciRecoveryTableBackoffAndQuarantine) {
     EXPECT_EQ(table.processWorker(0, 3100, get_depth, move_err, reset_rts), 0);
     EXPECT_EQ(reset_counts[0], 4);
     EXPECT_EQ(table.state(0, 0), DciState::HEALTHY);
+}
+
+TEST(RdmaDcUnitTest, DciRecoveryTableDrainTransitionFailureBacksOff) {
+    DciRecoveryTable table(1, 1, /*max_attempts=*/3, /*initial_backoff_ns=*/100,
+                           /*max_backoff_ns=*/250);
+
+    std::vector<int> depths = {1};
+    int move_err_calls = 0;
+    int reset_calls = 0;
+    int move_err_rc = ERR_ENDPOINT;
+
+    auto get_depth = [&](size_t d) { return depths[d]; };
+    auto move_err = [&](size_t) -> int {
+        ++move_err_calls;
+        return move_err_rc;
+    };
+    auto reset_rts = [&](size_t) -> int {
+        ++reset_calls;
+        return 0;
+    };
+
+    ASSERT_TRUE(table.requestDrain(0, 0));
+    EXPECT_EQ(table.state(0, 0), DciState::NEEDS_DRAIN);
+
+    // Transition to ERR fails: the slot must back off instead of entering
+    // DRAINING, and report the failure.
+    EXPECT_NE(table.processWorker(0, 1000, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(move_err_calls, 1);
+    EXPECT_EQ(table.state(0, 0), DciState::BACKOFF);
+    EXPECT_TRUE(table.hasPendingRecovery(0));
+
+    // Retry waits for the backoff deadline.
+    EXPECT_EQ(table.processWorker(0, 1050, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(move_err_calls, 1);
+    EXPECT_EQ(table.state(0, 0), DciState::BACKOFF);
+
+    // Second failure doubles the backoff.
+    EXPECT_NE(table.processWorker(0, 1100, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(move_err_calls, 2);
+    EXPECT_EQ(table.processWorker(0, 1299, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(move_err_calls, 2);
+
+    // Third failure exhausts the bounded attempts and quarantines the slot.
+    EXPECT_NE(table.processWorker(0, 1300, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(move_err_calls, 3);
+    EXPECT_EQ(table.state(0, 0), DciState::QUARANTINED);
+    EXPECT_TRUE(table.isQuarantined(0, 0));
+    EXPECT_FALSE(table.hasPendingRecovery(0));
+
+    // Quarantined slots are never touched again.
+    EXPECT_EQ(table.processWorker(0, 100000, get_depth, move_err, reset_rts),
+              0);
+    EXPECT_EQ(move_err_calls, 3);
+    EXPECT_EQ(reset_calls, 0);
+
+    // A successful transition still follows the normal DRAINING path.
+    DciRecoveryTable table2(1, 1, /*max_attempts=*/3,
+                            /*initial_backoff_ns=*/100,
+                            /*max_backoff_ns=*/250);
+    ASSERT_TRUE(table2.requestDrain(0, 0));
+    move_err_rc = 0;
+    EXPECT_EQ(table2.processWorker(0, 1000, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(table2.state(0, 0), DciState::DRAINING);
+    depths[0] = 0;
+    EXPECT_EQ(table2.processWorker(0, 2000, get_depth, move_err, reset_rts), 0);
+    EXPECT_EQ(reset_calls, 1);
+    EXPECT_EQ(table2.state(0, 0), DciState::HEALTHY);
 }
 
 TEST(RdmaDcUnitTest, PeerCacheFastPathFindActiveAndTargetIdCheck) {

@@ -252,7 +252,16 @@ class DciRecoveryTable {
 
             if (st == DciState::NEEDS_DRAIN || st == DciState::BACKOFF) {
                 if (get_depth(d) > 0) {
-                    move_to_err(d);
+                    const int rc = move_to_err(d);
+                    if (rc != 0) {
+                        // The QP could not be moved to ERR, so its outstanding
+                        // WRs will not be flushed. Do not enter DRAINING
+                        // (which only waits for depth zero); back off and
+                        // quarantine through the bounded recovery policy.
+                        recordResetFailure(cell, slot_meta, now_ns);
+                        ret = rc < 0 ? rc : ERR_ENDPOINT;
+                        continue;
+                    }
                     cell.store(static_cast<uint8_t>(DciState::DRAINING),
                                std::memory_order_release);
                     continue;

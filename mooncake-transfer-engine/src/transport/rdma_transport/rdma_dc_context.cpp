@@ -1433,10 +1433,10 @@ void RdmaDcContext::processDciRecovery(int worker_id) {
             return worker->dcis[dci_idx]->wr_depth.load(
                 std::memory_order_acquire);
         },
-        [this, &worker](size_t dci_idx) {
+        [this, &worker](size_t dci_idx) -> int {
             if (dci_idx >= worker->dcis.size() || !worker->dcis[dci_idx] ||
                 !worker->dcis[dci_idx]->qp) {
-                return;
+                return 0;
             }
             ibv_qp_attr attr = {};
             attr.qp_state = IBV_QPS_ERR;
@@ -1446,7 +1446,9 @@ void RdmaDcContext::processDciRecovery(int worker_id) {
                 LOG(WARNING) << "RDMA DC: failed to transition DCI qpn="
                              << worker->dcis[dci_idx]->qp_num << " to ERR on "
                              << context_.deviceName() << ": " << strerror(ret);
+                return ERR_ENDPOINT;
             }
+            return 0;
         },
         [this, &worker](size_t dci_idx) -> int {
             if (dci_idx >= worker->dcis.size() || !worker->dcis[dci_idx] ||
