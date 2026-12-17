@@ -432,6 +432,8 @@ add_test(NAME connect_pause_tracker_test COMMAND connect_pause_tracker_test)
 # RdmaContext::{exportDmabuf, closeDmabufExport}. Runs on every CI runner — no
 # RDMA device or GPU required (host-memory paths only).
 add_executable(dmabuf_export_test ${WORKSPACE}/dmabuf_export_test.cpp)
+target_include_directories(dmabuf_export_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(dmabuf_export_test PUBLIC transfer_engine gtest
                                                 gtest_main)
 add_test(NAME dmabuf_export_test COMMAND dmabuf_export_test)

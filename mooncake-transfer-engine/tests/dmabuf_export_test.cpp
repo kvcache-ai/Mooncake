@@ -36,8 +36,11 @@
 #include <cuda_runtime.h>
 #endif
 
+#include "rdma_test_peers.h"
+
 using mooncake::DmabufExport;
 using mooncake::RdmaContext;
+using mooncake::RdmaContextTestPeer;
 
 namespace {
 
@@ -153,6 +156,166 @@ TEST(ExportDmabuf, StackAddressYieldsHostReg) {
     EXPECT_EQ(ret, 0);
     EXPECT_EQ(exp.method, DmabufExport::Method::kHostReg);
     EXPECT_EQ(exp.fd, -1);
+}
+
+// ── CUDA Data Direct PCIe flag negotiation (hardware-free) ───────────────────
+
+struct FakeCudaDmabufCall {
+    uint64_t base;
+    size_t size;
+    unsigned long long flags;
+};
+
+struct FakeCudaDmabufState {
+    std::vector<FakeCudaDmabufCall> calls;
+    int pcie_flag_rc = 0;
+    int default_flag_rc = 0;
+    int pcie_flag_fd = 42;
+    int default_flag_fd = 77;
+};
+
+static thread_local FakeCudaDmabufState *g_fake_dmabuf_state = nullptr;
+
+struct ScopedFakeCudaDmabufState {
+    FakeCudaDmabufState state;
+    ScopedFakeCudaDmabufState() { g_fake_dmabuf_state = &state; }
+    ~ScopedFakeCudaDmabufState() { g_fake_dmabuf_state = nullptr; }
+    ScopedFakeCudaDmabufState(const ScopedFakeCudaDmabufState &) = delete;
+    ScopedFakeCudaDmabufState &operator=(const ScopedFakeCudaDmabufState &) =
+        delete;
+};
+
+static int fakeCudaDmabufExport(int *dmabuf_fd, uint64_t export_base,
+                                size_t export_size, unsigned long long flags) {
+    if (!g_fake_dmabuf_state) return -1;
+    g_fake_dmabuf_state->calls.push_back({export_base, export_size, flags});
+    if (flags != 0) {
+        if (g_fake_dmabuf_state->pcie_flag_rc == 0) {
+            *dmabuf_fd = g_fake_dmabuf_state->pcie_flag_fd;
+        } else {
+            // Simulate a driver writing garbage before returning an error to
+            // verify the fallback resets *dmabuf_fd before retrying.
+            *dmabuf_fd = 999;
+        }
+        return g_fake_dmabuf_state->pcie_flag_rc;
+    }
+    if (g_fake_dmabuf_state->default_flag_rc == 0) {
+        *dmabuf_fd = g_fake_dmabuf_state->default_flag_fd;
+    }
+    return g_fake_dmabuf_state->default_flag_rc;
+}
+
+TEST(ExportCudaDmabufWithFallback, DataDirectDisabledUsesDefaultZeroFlags) {
+    ScopedFakeCudaDmabufState scope;
+    int fd = -1;
+    unsigned long long used_flags = 99;
+    int rc = RdmaContextTestPeer::exportCudaDmabufWithFallback(
+        &fd, 0x100000ULL, 4096, /*data_direct=*/false, &used_flags,
+        &fakeCudaDmabufExport);
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(fd, 77);
+    EXPECT_EQ(used_flags, 0ULL);
+    ASSERT_EQ(scope.state.calls.size(), 1u);
+    EXPECT_EQ(scope.state.calls[0].flags, 0ULL);
+}
+
+TEST(ExportCudaDmabufWithFallback, DataDirectCoherentGpuSucceedsWithPcieFlag) {
+    ScopedFakeCudaDmabufState scope;
+    int fd = -1;
+    unsigned long long used_flags = 0;
+    int rc = RdmaContextTestPeer::exportCudaDmabufWithFallback(
+        &fd, 0x200000ULL, 8192, /*data_direct=*/true, &used_flags,
+        &fakeCudaDmabufExport);
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(fd, 42);
+    EXPECT_EQ(used_flags, 1ULL);
+    ASSERT_EQ(scope.state.calls.size(), 1u);
+    EXPECT_EQ(scope.state.calls[0].flags, 1ULL);
+}
+
+TEST(ExportCudaDmabufWithFallback,
+     DataDirectNonCoherentGpuFallsBackOnNotSupported) {
+    ScopedFakeCudaDmabufState scope;
+    scope.state.pcie_flag_rc =
+        801;  // CUDA_ERROR_NOT_SUPPORTED (e.g. x86 HGX B300)
+    int fd = -1;
+    unsigned long long used_flags = 99;
+    int rc = RdmaContextTestPeer::exportCudaDmabufWithFallback(
+        &fd, 0x300000ULL, 65536, /*data_direct=*/true, &used_flags,
+        &fakeCudaDmabufExport);
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(fd, 77);
+    EXPECT_EQ(used_flags, 0ULL);
+    ASSERT_EQ(scope.state.calls.size(), 2u);
+    EXPECT_EQ(scope.state.calls[0].flags, 1ULL);
+    EXPECT_EQ(scope.state.calls[1].flags, 0ULL);
+    EXPECT_EQ(scope.state.calls[1].base, 0x300000ULL);
+    EXPECT_EQ(scope.state.calls[1].size, 65536u);
+}
+
+TEST(ExportCudaDmabufWithFallback,
+     DataDirectOlderDriverFallsBackOnInvalidValue) {
+    ScopedFakeCudaDmabufState scope;
+    scope.state.pcie_flag_rc =
+        1;  // CUDA_ERROR_INVALID_VALUE (driver < CUDA 12.8)
+    int fd = -1;
+    unsigned long long used_flags = 99;
+    int rc = RdmaContextTestPeer::exportCudaDmabufWithFallback(
+        &fd, 0x400000ULL, 4096, /*data_direct=*/true, &used_flags,
+        &fakeCudaDmabufExport);
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(fd, 77);
+    EXPECT_EQ(used_flags, 0ULL);
+    ASSERT_EQ(scope.state.calls.size(), 2u);
+    EXPECT_EQ(scope.state.calls[0].flags, 1ULL);
+    EXPECT_EQ(scope.state.calls[1].flags, 0ULL);
+}
+
+TEST(ExportCudaDmabufWithFallback, DataDirectDoesNotRetryOtherCudaErrors) {
+    ScopedFakeCudaDmabufState scope;
+    scope.state.pcie_flag_rc = 2;  // CUDA_ERROR_OUT_OF_MEMORY
+    int fd = -1;
+    unsigned long long used_flags = 0;
+    int rc = RdmaContextTestPeer::exportCudaDmabufWithFallback(
+        &fd, 0x500000ULL, 4096, /*data_direct=*/true, &used_flags,
+        &fakeCudaDmabufExport);
+    EXPECT_EQ(rc, 2);
+    EXPECT_EQ(fd, -1);
+    EXPECT_EQ(used_flags, 1ULL);
+    ASSERT_EQ(scope.state.calls.size(), 1u);
+}
+
+TEST(ExportCudaDmabufWithFallback,
+     DataDirectFallbackFailureReportsFallbackFlagAndError) {
+    ScopedFakeCudaDmabufState scope;
+    scope.state.pcie_flag_rc = 801;
+    scope.state.default_flag_rc =
+        801;  // Device lacks DMA-BUF support completely
+    int fd = 123;
+    unsigned long long used_flags = 99;
+    int rc = RdmaContextTestPeer::exportCudaDmabufWithFallback(
+        &fd, 0x600000ULL, 4096, /*data_direct=*/true, &used_flags,
+        &fakeCudaDmabufExport);
+    EXPECT_EQ(rc, 801);
+    EXPECT_EQ(fd, -1);
+    EXPECT_EQ(used_flags, 0ULL);
+    ASSERT_EQ(scope.state.calls.size(), 2u);
+}
+
+TEST(ExportCudaDmabufWithFallback, NullArgumentsReturnInvalidValueSafely) {
+    ScopedFakeCudaDmabufState scope;
+    int fd = 55;
+    unsigned long long used_flags = 99;
+    EXPECT_EQ(
+        RdmaContextTestPeer::exportCudaDmabufWithFallback(
+            nullptr, 0x1000ULL, 4096, true, &used_flags, &fakeCudaDmabufExport),
+        1);
+    EXPECT_EQ(used_flags, 0ULL);
+    EXPECT_EQ(RdmaContextTestPeer::exportCudaDmabufWithFallback(
+                  &fd, 0x1000ULL, 4096, true, nullptr, nullptr),
+              1);
+    EXPECT_EQ(fd, -1);
+    EXPECT_EQ(scope.state.calls.size(), 0u);
 }
 
 #if defined(USE_CUDA)

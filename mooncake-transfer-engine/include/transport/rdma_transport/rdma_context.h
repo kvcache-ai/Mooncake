@@ -201,6 +201,21 @@ class RdmaContext {
     uint32_t lkey(void *addr);
 
    private:
+    // Exports a CUDA DMA-BUF fd with Data Direct flag negotiation. On any
+    // non-zero return *dmabuf_fd is set to -1, and *used_flags (if non-null)
+    // records the flags of the last attempt. Uses ABI-neutral integer types so
+    // rdma_context.h stays free of cuda.h and hardware-free unit tests can
+    // inject a mock via RdmaContextTestPeer.
+    using CudaDmabufExportFn = int (*)(int *dmabuf_fd, uint64_t export_base,
+                                       size_t export_size,
+                                       unsigned long long flags);
+    static int exportCudaDmabufWithFallback(int *dmabuf_fd,
+                                            uint64_t export_base,
+                                            size_t export_size,
+                                            bool data_direct,
+                                            unsigned long long *used_flags,
+                                            CudaDmabufExportFn export_fn);
+
     int registerMemoryRegionInternal(void *addr, size_t length, int access,
                                      const DmabufExport &exp,
                                      MemoryRegionMeta &mrMeta);

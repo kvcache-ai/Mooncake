@@ -150,6 +150,15 @@ class RdmaContextTestPeer {
         return context.findMemoryRegionContaining(reinterpret_cast<uintptr_t>(
                    addr)) != context.memory_region_map_.end();
     }
+
+    static int exportCudaDmabufWithFallback(
+        int *dmabuf_fd, uint64_t export_base, size_t export_size,
+        bool data_direct, unsigned long long *used_flags,
+        RdmaContext::CudaDmabufExportFn export_fn) {
+        return RdmaContext::exportCudaDmabufWithFallback(
+            dmabuf_fd, export_base, export_size, data_direct, used_flags,
+            export_fn);
+    }
 };
 
 }  // namespace mooncake
