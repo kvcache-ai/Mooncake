@@ -49,6 +49,11 @@ class FileStorageShutdownTestPeer {
         FileStorage& storage, const std::vector<OffloadTaskItem>& tasks) {
         return storage.OffloadObjects(tasks);
     }
+    static void StopBackgroundScheduler(FileStorage& storage) {
+        if (storage.background_scheduler_) {
+            storage.background_scheduler_->Stop();
+        }
+    }
 };
 class RealClientShutdownTestPeer {
    public:
@@ -64,6 +69,12 @@ class RealClientShutdownTestPeer {
     }
     static void DrainOffloadRpc(RealClient& c) {
         (void)c.offload_rpc_drain_.drain_for(std::chrono::seconds(1));
+    }
+    static void StopBackgroundScheduler(RealClient& c) {
+        if (c.file_storage_) {
+            FileStorageShutdownTestPeer::StopBackgroundScheduler(
+                *c.file_storage_);
+        }
     }
     static tl::expected<size_t, ErrorCode> FlushPendingOffload(RealClient& c) {
         std::vector<OffloadTaskItem> tasks;
@@ -307,6 +318,9 @@ TEST(RealClientLocalFastpathTest,
                                        "tcp", "", master.master_address(),
                                        nullptr, "", true, dir.string()),
               0);
+    // Stop the background heartbeat scheduler before writing keys so it cannot
+    // consume offload tasks ahead of FlushPendingOffload.
+    RealClientShutdownTestPeer::StopBackgroundScheduler(*local_client);
 
     // Mount a temporary DRAM segment, write keys, offload them to LOCAL_DISK,
     // then unmount the DRAM segment so reads must hit LOCAL_DISK.
