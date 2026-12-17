@@ -436,6 +436,18 @@ size_t sum_successful_nested_sizes(
     return total;
 }
 
+size_t sum_successful_item_sizes(
+    const std::vector<tl::expected<void, ErrorCode>> &results,
+    std::span<const Client::PutItem> items) {
+    size_t total = 0;
+    for (size_t i = 0; i < results.size() && i < items.size(); ++i) {
+        if (results[i].has_value()) {
+            total += static_cast<size_t>(items[i].buffer.TotalBytes());
+        }
+    }
+    return total;
+}
+
 size_t sum_positive_results(const std::vector<int64_t> &results) {
     size_t total = 0;
     for (int64_t result : results) {
@@ -1168,19 +1180,24 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         this->local_hostname = local_hostname;
         this->local_rpc_addr = buildHostNameWithPort(
             getHostNameWithoutPort(hostname), local_rpc_port);
-        auto client_opt = mooncake::Client::Create(
+        auto client_result = mooncake::Client::CreateWithError(
             this->local_hostname, resolved_metadata_server, protocol,
             device_name, resolved_master_server_addr, transfer_engine,
             {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator);
-        if (!client_opt) {
-            LOG(ERROR) << "Failed to create client";
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        if (!client_result) {
+            const auto failure = client_result.error();
+            LOG(ERROR) << "Failed to create client: error="
+                       << toString(failure.code);
+            return tl::unexpected(failure.code);
         }
-        client_ = *client_opt;
+        client_ = std::move(client_result.value());
     } else {
-        // Auto port binding with retry on metadata registration failure
+        // Retry when no local port can be reserved or the metadata service
+        // rejects a duplicate rpc_meta key. Other setup errors are not fixed
+        // by selecting another Store endpoint.
         const auto auto_port_config = ClientAutoPortConfig::FromEnvironment();
         bool success = false;
+        ErrorCode last_error = ErrorCode::INTERNAL_ERROR;
 
         for (int retry = 0; retry < auto_port_config.max_retries; ++retry) {
             // Create port binder to hold a port
@@ -1199,31 +1216,42 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             this->local_hostname = buildHostNameWithPort(hostname, port);
             this->local_rpc_addr =
                 buildHostNameWithPort(hostname, local_rpc_port);
-            auto client_opt = mooncake::Client::Create(
+            auto client_result = mooncake::Client::CreateWithError(
                 this->local_hostname, resolved_metadata_server, protocol,
                 device_name, resolved_master_server_addr, transfer_engine,
                 {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator);
-            if (client_opt) {
-                client_ = *client_opt;
+            if (client_result) {
+                client_ = std::move(client_result.value());
                 success = true;
                 LOG(INFO) << "Successfully created client on port " << port
                           << " after " << (retry + 1) << " attempt(s)";
                 break;
             }
 
-            // Failed to create client (possibly due to metadata registration
-            // conflict), release port and retry with a different port
-            LOG(WARNING) << "Failed to create client on port " << port
+            const auto failure = client_result.error();
+            last_error = failure.code;
+            if (!failure.retryable_on_new_endpoint) {
+                LOG(ERROR) << "Client setup failed on port " << port
+                           << ": error=" << toString(failure.code)
+                           << "; a different endpoint cannot recover this "
+                              "failure";
+                port_binder_.reset();
+                return tl::unexpected(failure.code);
+            }
+
+            LOG(WARNING) << "RPC metadata key conflict on port " << port
                          << ", retry " << (retry + 1) << "/"
-                         << auto_port_config.max_retries;
+                         << auto_port_config.max_retries
+                         << " with a new Store endpoint";
             port_binder_.reset();
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
         if (!success) {
             LOG(ERROR) << "Failed to create client after "
-                       << auto_port_config.max_retries << " retries";
-            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+                       << auto_port_config.max_retries
+                       << " retries: error=" << toString(last_error);
+            return tl::unexpected(last_error);
         }
     }
 
@@ -6745,39 +6773,95 @@ RealClient::batch_get_into_dummy_helper(
     co_return try_result.value();
 }
 
+template <typename ResultT, typename Fn>
+std::vector<tl::expected<ResultT, ErrorCode>>
+RealClient::WithMappedDummyMultiBuffers(
+    const UUID &client_id, int32_t device_id,
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes, Fn &&fn) {
+#ifdef USE_ASCEND_DIRECT
+    if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
+            device_id)) {
+        LOG(ERROR) << "Failed to set context for physical device " << device_id;
+        return std::vector<tl::expected<ResultT, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+#else
+    (void)device_id;
+#endif
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return std::vector<tl::expected<ResultT, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
+    auto it = shm_contexts_.find(client_id);
+    if (it == shm_contexts_.end()) {
+        LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
+        return std::vector<tl::expected<ResultT, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
+    auto real_buffers_result = map_dummy_nested_addrs_to_real_ptrs(
+        it->second, dummy_all_buffers, all_sizes, keys, client_id);
+    if (!real_buffers_result) {
+        return std::vector<tl::expected<ResultT, ErrorCode>>(
+            keys.size(), tl::unexpected(real_buffers_result.error()));
+    }
+
+    return std::forward<Fn>(fn)(real_buffers_result.value());
+}
+
 std::vector<tl::expected<void, ErrorCode>>
 RealClient::batch_put_from_multi_buffers_dummy_helper(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
-#ifdef USE_ASCEND_DIRECT
-    if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
-            device_id)) {
-        LOG(ERROR) << "Failed to set context for physical device " << device_id;
+    return WithMappedDummyMultiBuffers<void>(
+        client_id, device_id, keys, dummy_all_buffers, all_sizes,
+        [&](const std::vector<std::vector<void *>> &real_buffers) {
+            return batch_put_from_multi_buffers_internal(keys, real_buffers,
+                                                         all_sizes, config);
+        });
+}
+
+std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_dummy_helper(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes,
+    const std::vector<PieceTarget> &targets, const ReplicateConfig &config,
+    int32_t device_id, const UUID &client_id) {
+    if (keys.size() != dummy_all_buffers.size() ||
+        keys.size() != all_sizes.size() || keys.size() != targets.size()) {
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-#endif
-
-    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
-        LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    if (keys.empty()) {
+        return {};
     }
-    auto &context = it->second;
-
-    auto real_buffers_result = map_dummy_nested_addrs_to_real_ptrs(
-        context, dummy_all_buffers, all_sizes, keys, client_id);
-    if (!real_buffers_result) {
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(real_buffers_result.error()));
-    }
-
-    return batch_put_from_multi_buffers_internal(
-        keys, real_buffers_result.value(), all_sizes, config);
+    return WithMappedDummyMultiBuffers<void>(
+        client_id, device_id, keys, dummy_all_buffers, all_sizes,
+        [&](const std::vector<std::vector<void *>> &real_buffers) {
+            std::vector<Client::PutItem> put_items;
+            put_items.reserve(keys.size());
+            for (size_t i = 0; i < keys.size(); ++i) {
+                SliceBuffer buffer;
+                buffer.slices.reserve(real_buffers[i].size());
+                for (size_t j = 0; j < real_buffers[i].size(); ++j) {
+                    buffer.slices.push_back(
+                        Slice{real_buffers[i][j], all_sizes[i][j]});
+                }
+                put_items.push_back(Client::PutItem{
+                    .key = keys[i],
+                    .buffer = std::move(buffer),
+                    .target = targets[i],
+                });
+            }
+            return client_->BatchPut(put_items, config);
+        });
 }
 
 std::vector<tl::expected<void, ErrorCode>>
@@ -6909,33 +6993,12 @@ RealClient::batch_upsert_from_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
-#ifdef USE_ASCEND_DIRECT
-    if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
-            device_id)) {
-        LOG(ERROR) << "Failed to set context for physical device " << device_id;
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
-#endif
-
-    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
-        LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
-    auto &context = it->second;
-
-    auto real_buffers_result = map_dummy_nested_addrs_to_real_ptrs(
-        context, dummy_all_buffers, all_sizes, keys, client_id);
-    if (!real_buffers_result) {
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(real_buffers_result.error()));
-    }
-
-    return batch_upsert_from_multi_buffers_internal(
-        keys, real_buffers_result.value(), all_sizes, config);
+    return WithMappedDummyMultiBuffers<void>(
+        client_id, device_id, keys, dummy_all_buffers, all_sizes,
+        [&](const std::vector<std::vector<void *>> &real_buffers) {
+            return batch_upsert_from_multi_buffers_internal(keys, real_buffers,
+                                                            all_sizes, config);
+        });
 }
 
 std::vector<tl::expected<int64_t, ErrorCode>>
@@ -6944,34 +7007,12 @@ RealClient::batch_get_into_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node, int32_t device_id, const UUID &client_id) {
-#ifdef USE_ASCEND_DIRECT
-    if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
-            device_id)) {
-        LOG(ERROR) << "Failed to set context for physical device " << device_id;
-        return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
-#endif
-
-    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
-        LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
-    auto &context = it->second;
-
-    auto real_buffers_result = map_dummy_nested_addrs_to_real_ptrs(
-        context, dummy_all_buffers, all_sizes, keys, client_id);
-    if (!real_buffers_result) {
-        return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(real_buffers_result.error()));
-    }
-
-    return batch_get_into_multi_buffers_internal(
-        keys, real_buffers_result.value(), all_sizes,
-        prefer_alloc_in_same_node);
+    return WithMappedDummyMultiBuffers<int64_t>(
+        client_id, device_id, keys, dummy_all_buffers, all_sizes,
+        [&](const std::vector<std::vector<void *>> &real_buffers) {
+            return batch_get_into_multi_buffers_internal(
+                keys, real_buffers, all_sizes, prefer_alloc_in_same_node);
+        });
 }
 
 tl::expected<int64_t, ErrorCode> RealClient::get_into_range_shm_helper(
@@ -7641,6 +7682,29 @@ std::vector<int> RealClient::batch_put_from_multi_buffers(
                     TransferOperationKind::kWrite,
                     "batch_put_from_multi_buffers",
                     sum_successful_nested_sizes(py_results, sizes), latency_us);
+            });
+    return ToPyResults(internal_results);
+}
+
+std::vector<int> RealClient::batch_put(std::span<const Client::PutItem> items,
+                                       const ReplicateConfig &config) {
+    if (items.empty()) {
+        return {};
+    }
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return std::vector<int>(
+            items.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
+    }
+    auto internal_results =
+        execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
+            [&]() { return client_->BatchPut(items, config); },
+            [this](const auto &) { return client_ != nullptr; },
+            [&](uint64_t latency_us, const auto &ret) {
+                client_->ObserveTransferOperation(
+                    TransferOperationKind::kWrite, "batch_put",
+                    sum_successful_item_sizes(ret, items), latency_us);
             });
     return ToPyResults(internal_results);
 }
@@ -9717,26 +9781,21 @@ tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
     return PingResponse(view_version_, client_status);
 }
 
-void RealClient::dummy_client_monitor_func() {
+void RealClient::run_dummy_client_monitor_tick() {
     const auto ttl = std::chrono::seconds(dummy_client_live_ttl_sec_);
-    while (dummy_client_monitor_running_) {
-        std::vector<UUID> expired_clients;
-        {
-            std::lock_guard<std::mutex> lock(dummy_heartbeat_mutex_);
-            const auto now = std::chrono::steady_clock::now();
-            for (const auto &[id, heartbeat] : dummy_heartbeats_) {
-                if (now - heartbeat.last_seen > ttl &&
-                    !pending_dummy_registrations_.contains(id)) {
-                    expired_clients.push_back(id);
-                }
+    std::vector<UUID> expired_clients;
+    {
+        std::lock_guard<std::mutex> lock(dummy_heartbeat_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto &[id, heartbeat] : dummy_heartbeats_) {
+            if (now - heartbeat.last_seen > ttl &&
+                !pending_dummy_registrations_.contains(id)) {
+                expired_clients.push_back(id);
             }
         }
-        for (const auto &client_id : expired_clients) {
-            try_expire_dummy_client(client_id);
-        }
-
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(kDummyClientMonitorSleepMs));
+    }
+    for (const auto &client_id : expired_clients) {
+        try_expire_dummy_client(client_id);
     }
 }
 
@@ -9773,22 +9832,23 @@ bool RealClient::try_expire_dummy_client(const UUID &client_id) {
 }
 
 int RealClient::start_dummy_client_monitor() {
-    // Start client monitor thread in all modes so TTL/heartbeat works
-    dummy_client_monitor_running_ = true;
-    dummy_client_monitor_thread_ =
-        std::thread(&RealClient::dummy_client_monitor_func, this);
-    if (!dummy_client_monitor_thread_.joinable()) {
-        LOG(ERROR) << "Failed to start dummy_client_monitor_thread";
-        return -1;
-    }
+    // Start client monitor timer in all modes so TTL/heartbeat works
+    dummy_client_monitor_scheduler_.Stop();
+    dummy_client_monitor_timer_ = dummy_client_monitor_scheduler_.CreateTimer(
+        [this](TimerScheduler::Timer &self) {
+            run_dummy_client_monitor_tick();
+            self.Enable(std::chrono::milliseconds(kDummyClientMonitorSleepMs));
+        });
+    dummy_client_monitor_timer_->Enable();
+    dummy_client_monitor_scheduler_.Start();
     LOG(INFO) << "start dummy_client_monitor_thread";
     return 0;
 }
 
 void RealClient::stop_dummy_client_monitor() {
-    dummy_client_monitor_running_ = false;
-    if (dummy_client_monitor_thread_.joinable()) {
-        dummy_client_monitor_thread_.join();
+    if (dummy_client_monitor_scheduler_.IsRunning()) {
+        dummy_client_monitor_scheduler_.Stop();
+        dummy_client_monitor_timer_.reset();
         LOG(INFO) << "dummy_client_monitor_thread stopped";
     }
 }
@@ -11443,7 +11503,7 @@ tl::expected<ReturnType, ErrorCode> ClientRequester::invoke_rpc(
                            << ", detail=" << result.error().msg;
                 co_return tl::make_unexpected(err_code);
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 }  // namespace mooncake

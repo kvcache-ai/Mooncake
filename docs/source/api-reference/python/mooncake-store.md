@@ -143,7 +143,7 @@ weights = np.frombuffer(store.get("weights"), dtype=np.float32).reshape(1000, 10
 
 print("Config OK:", config["model"])
 print("Weights OK, mean =", round(float(weights.mean()), 4))
-print("Cache exists?", bool(store.is_exist("cache")))
+print("Cache exists?", store.is_exist("cache") == 1)
 
 # 4. Close
 store.close()

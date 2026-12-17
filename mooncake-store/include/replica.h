@@ -9,8 +9,11 @@
 #include <ylt/struct_pack/compatible.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_set>
 #include <variant>
@@ -85,6 +88,13 @@ inline std::ostream& operator<<(std::ostream& os,
     }
     return os << "UNKNOWN";
 }
+
+struct ResolvedSoftPinRequest {
+    SoftPinAction action{SoftPinAction::PRESERVE};
+    std::chrono::milliseconds ttl{0};
+
+    bool operator==(const ResolvedSoftPinRequest&) const = default;
+};
 
 /**
  * @brief Stream operator for ReplicaStatus
@@ -175,7 +185,7 @@ struct ReplicateConfig {
                ValidKVCacheKinds(key_count);
     }
 
-    ReplicateConfig ForKeySubset(const std::vector<size_t>& indices) const {
+    ReplicateConfig ForKeySubset(std::span<const size_t> indices) const {
         ReplicateConfig result = *this;
         if (residency_affinity_ids) {
             result.residency_affinity_ids = std::vector<std::string>{};
@@ -208,6 +218,11 @@ struct ReplicateConfig {
             }
         }
         return result;
+    }
+
+    ReplicateConfig ForKeySubset(std::initializer_list<size_t> indices) const {
+        return ForKeySubset(
+            std::span<const size_t>(indices.begin(), indices.size()));
     }
 
     ReplicateConfig ForRepeatedKeySubset(const std::vector<size_t>& indices,
@@ -250,6 +265,10 @@ struct ReplicateConfig {
                                 }
                                 return true;
                             }));
+    }
+
+    bool HasValidBatchPerKeyHints(size_t key_count) const {
+        return HasValidKeyHints(key_count) && ValidSessionIds(key_count);
     }
 
     std::string SessionId() const {
@@ -686,6 +705,11 @@ class Replica {
     }
 
     [[nodiscard]] Descriptor get_descriptor() const;
+
+    // Descriptor shifted to a sub-range `[offset, offset + length)` of a
+    // memory replica's backing buffer. Callers validate bounds before calling.
+    [[nodiscard]] Descriptor get_sliced_descriptor(uint64_t offset,
+                                                   uint64_t length) const;
 
     // The endpoint get_descriptor() would send a reader to, without building
     // the descriptor; none for kinds whose descriptor names no endpoint.
@@ -1285,6 +1309,20 @@ inline Replica::Descriptor Replica::get_descriptor() const {
         desc.descriptor_variant = get_shared_kv_descriptor();
     }
 
+    return desc;
+}
+
+inline Replica::Descriptor Replica::get_sliced_descriptor(
+    uint64_t offset, uint64_t length) const {
+    auto desc = get_descriptor();
+    DCHECK(desc.is_memory_replica());
+    if (desc.is_memory_replica()) {
+        auto& buf = desc.get_memory_descriptor().buffer_descriptor;
+        DCHECK_LE(offset, buf.size_);
+        DCHECK_LE(length, buf.size_ - offset);
+        buf.buffer_address_ += offset;
+        buf.size_ = length;
+    }
     return desc;
 }
 

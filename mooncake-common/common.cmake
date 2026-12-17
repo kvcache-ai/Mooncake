@@ -19,8 +19,17 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       "${CMAKE_CXX_FLAGS_RELEASE} -fno-tree-slp-vectorize")
 endif()
 
-set(CMAKE_C_FLAGS_RELEASE "-O3")
-set(CMAKE_CXX_FLAGS_RELEASE "-O3")
+set(MOONCAKE_RELEASE_OPT_LEVEL
+    "3"
+    CACHE STRING "Optimization level for Release builds (e.g., 2 or 3)")
+if(NOT MOONCAKE_RELEASE_OPT_LEVEL MATCHES "^(0|1|2|3|s|z|g|fast)$")
+  message(
+    FATAL_ERROR
+      "Invalid MOONCAKE_RELEASE_OPT_LEVEL='${MOONCAKE_RELEASE_OPT_LEVEL}'; expected one of 0, 1, 2, 3, s, z, g, fast"
+  )
+endif()
+set(CMAKE_C_FLAGS_RELEASE "-O${MOONCAKE_RELEASE_OPT_LEVEL}")
+set(CMAKE_CXX_FLAGS_RELEASE "-O${MOONCAKE_RELEASE_OPT_LEVEL}")
 
 set(CMAKE_C_FLAGS_DEBUG "-O0")
 set(CMAKE_CXX_FLAGS_DEBUG "-O0")

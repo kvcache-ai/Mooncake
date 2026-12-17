@@ -1730,7 +1730,7 @@ TEST_F(RealClientTest, PinnedSsdRestoreReadsNonTailRangeIntoGpu) {
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -5570,7 +5570,7 @@ TEST_F(RealClientTest, BatchGetBufferHealsDanglingLocalDiskReplica) {
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -5661,7 +5661,7 @@ TEST_F(RealClientTest, ConditionalEvictLeavesReplacedReplicaUntouched) {
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -5793,7 +5793,7 @@ TEST_F(RealClientTest, BatchGetBufferWipedSiblingPreservesHealthyReplica) {
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -5895,7 +5895,7 @@ TEST_F(RealClientTest, BatchGetBufferHealedKeyFeedsDuplicateFanOut) {
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -5990,7 +5990,7 @@ TEST_F(RealClientTest, BatchGetBufferTruncatedBucketFileSurfacesMiss) {
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -6077,7 +6077,7 @@ TEST_F(RealClientTest,
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     // The owner holds the SSD offload; the reader has no disk of its own
@@ -6164,7 +6164,7 @@ TEST_F(RealClientTest,
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -6272,7 +6272,7 @@ TEST_F(RealClientTest, GetBufferHealUsesReaderTenantForCrossTenantReplica) {
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .set_enable_multi_tenants(true)
                                   .set_tenant_quota_connector_uri(quota_path)
                                   .build()));
@@ -6362,7 +6362,7 @@ TEST_F(RealClientTest, LocalDiskReadsUseResolvedTenantWhenTenancyIsOff) {
     // No enable_multi_tenants: the master resolves everything to "default".
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(100)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -6478,6 +6478,10 @@ TEST_F(RealClientTest, LocalDiskReadsUseResolvedTenantWhenTenancyIsOff) {
 // advertised. The master now stamps the query's resolved tenant on
 // GetReplicaListResponse, the reader forwards it in the verify request, and
 // the owner probes and evicts under that exact scope instead of guessing.
+// The lease has to outlive the local-disk read RPC. CI measured that
+// RPC at 25ms, so the previous 10ms TTL expired after a successful
+// read and get_buffer returned null. 1000ms still expires inside the
+// 2s replica-clear wait used by these tests.
 TEST_F(RealClientTest,
        GetBufferHealEvictsTenantReplicaDespiteHealthyDefaultScope) {
     ScopedEnvVar local_memcpy("MC_STORE_MEMCPY", "1");
@@ -6504,7 +6508,7 @@ TEST_F(RealClientTest,
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .set_enable_multi_tenants(true)
                                   .set_tenant_quota_connector_uri(quota_path)
                                   .build()));

@@ -44,6 +44,23 @@ struct ObjectState {
     }
     bool HasTaskFields() const noexcept { return tasks_.has_value(); }
 
+    const PieceWriteState* piece_write() const noexcept {
+        if (!tasks_ || !tasks_->piece_write) {
+            return nullptr;
+        }
+        return &*tasks_->piece_write;
+    }
+    PieceWriteState* piece_write() noexcept {
+        if (!tasks_ || !tasks_->piece_write) {
+            return nullptr;
+        }
+        return &*tasks_->piece_write;
+    }
+    PieceWriteState& EmplacePieceWrite(PieceWriteState value) {
+        return Emplace(&TaskFields::piece_write, std::move(value));
+    }
+    void ClearPieceWrite() noexcept { Clear(&TaskFields::piece_write); }
+
     const ReplicationTask* replication_task() const noexcept {
         if (!tasks_ || !tasks_->replication_task) {
             return nullptr;
@@ -172,6 +189,8 @@ struct ObjectState {
     }
 
     struct TaskFields {
+        // Present only while is_processing is true (PiecePut).
+        HeapOptional<PieceWriteState> piece_write;
         HeapOptional<ReplicationTask> replication_task;
         HeapOptional<OffloadingTask> offloading_task;
         HeapOptional<PromotionTask> promotion_task;
@@ -209,8 +228,9 @@ struct ObjectState {
     }
 
     void ReleaseIdleTasks() noexcept {
-        if (!tasks_->replication_task && !tasks_->offloading_task &&
-            !tasks_->promotion_task && !tasks_->promotion_candidate &&
+        if (!tasks_->piece_write && !tasks_->replication_task &&
+            !tasks_->offloading_task && !tasks_->promotion_task &&
+            !tasks_->promotion_candidate &&
             !tasks_->dynamic_replication_pending &&
             (tasks_->dynamic_replication_cooldown == TimePoint{} ||
              tasks_->dynamic_replication_cooldown <=
