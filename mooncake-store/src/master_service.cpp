@@ -55,6 +55,7 @@
 #include "ha_metric_manager.h"
 #include "metadata_store.h"
 #include "eviction/evictor.h"
+#include "eviction/local_disk_unit_policy.h"
 #include "eviction/offloading_reclaimer.h"
 #include "eviction/report_observers.h"
 
@@ -7742,10 +7743,24 @@ MasterService::BatchEvictLocalDiskBuckets(
             bucket_ends.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
     }
 
-    const auto target = [&client_id](const Replica& r) {
-        // A previous eviction owns the durable cleanup of a removed replica.
-        return r.status() != ReplicaStatus::REMOVED &&
-               r.get_local_disk_client_id() == client_id;
+    const eviction::LocalDiskUnitPolicy policy(
+        client_id,
+        {.managed_group =
+             [this](const std::string& group) {
+                 return weight_manager_.IsManagedGroup(group);
+             },
+         .readable = [this](const Replica& r) { return IsReplicaReadable(r); },
+         .kind_control =
+             [this](const ObjectMetadata& meta) {
+                 return KindEvictControl(meta);
+             },
+         .soft_pin_active =
+             [this](const eviction::Candidate& c) {
+                 return IsSoftPinActive(c.object, c.now);
+             },
+         .allow_soft_pinned = allow_evict_soft_pinned_objects_});
+    const auto target = [&policy](const Replica& r) {
+        return policy.Targets(r);
     };
     auto evict = [&](size_t begin, size_t end) -> Result {
         if (begin == end) return {};
@@ -7781,39 +7796,14 @@ MasterService::BatchEvictLocalDiskBuckets(
         // Hold every target through commit. A concurrent lookup of any
         // target either grants its lease before this check or sees removal.
         if (victims.empty()) return {};
-        const auto now = std::chrono::system_clock::now();
+        const auto now = eviction::Clock::now();
         for (auto& victim : victims) {
-            const auto& meta = victim.Get();
-            if (!meta.group_id.empty() &&
-                weight_manager_.IsManagedGroup(meta.group_id)) {
+            auto plan = policy.Decide({victim.View(), now, /*fallback=*/false});
+            if (!plan) {
                 return tl::make_unexpected(
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-            }
-            bool removes_readable = false;
-            bool keeps_readable = false;
-            for (const auto& replica : meta.GetAllReplicas()) {
-                if (target(replica)) {
-                    // A promotion needs its pinned source even if another
-                    // replica can serve readers.
-                    if (replica.is_busy()) {
-                        return tl::make_unexpected(
-                            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-                    }
-                    removes_readable |= IsReplicaReadable(replica);
-                } else {
-                    keeps_readable |= IsReplicaReadable(replica);
-                }
-            }
-            if (!removes_readable || keeps_readable) continue;
-            if (!meta.IsLeaseExpired(now)) {
-                return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
-            }
-            if (meta.IsHardPinned() ||
-                KindEvictControl(meta) == KVCacheEvictControl::PROTECT ||
-                (!allow_evict_soft_pinned_objects_ &&
-                 IsSoftPinActive(victim.View(), now))) {
-                return tl::make_unexpected(
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                    plan.error() == eviction::SkipReason::kLeaseActive
+                        ? ErrorCode::OBJECT_HAS_LEASE
+                        : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
             }
         }
         if (ha_journal_.IsActive()) {
