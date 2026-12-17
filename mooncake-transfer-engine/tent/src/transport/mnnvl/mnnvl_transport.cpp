@@ -1083,13 +1083,14 @@ Status collectMnnvlWaitEvents(Transport::SubBatchRef batch,
 Status MnnvlTransport::validateSubBatchStreamWait(SubBatchRef batch,
                                                   void *stream) const {
     CHECK_STATUS(collectMnnvlWaitEvents(batch, nullptr));
-    return validateCudaStreamForWait(stream);
+    return validateCudaStreamForWait(static_cast<cudaStream_t>(stream));
 }
 
 Status MnnvlTransport::waitSubBatchOnStream(SubBatchRef batch, void *stream) {
     std::vector<cudaEvent_t> events;
     CHECK_STATUS(collectMnnvlWaitEvents(batch, &events));
-    return enqueueStreamWaitOnEvents(stream, events.data(), events.size());
+    return enqueueStreamWaitOnEvents(static_cast<cudaStream_t>(stream),
+                                     events.data(), events.size());
 }
 
 Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,

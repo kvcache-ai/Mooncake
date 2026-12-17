@@ -11,7 +11,7 @@ The design has two layers:
 
 Application code submits a batch and polls `getTransferStatus`. When failover is enabled, the engine can retry a failed task on another healthy path within the failover budget.
 
-`waitBatchOnStream` checks the batch and all active transports for stream-wait support before sealing the batch. If these checks fail, the batch stays unchanged. Once TENT calls the first transport, it rejects further submissions and stream waits and disables failover for the batch. A transport can enqueue some event waits before returning an error. In that case, poll `getTransferStatus` until all tasks reach a terminal state before reusing the buffers.
+`waitBatchOnStream` checks the batch and all active sub-batches for stream-wait eligibility before sealing the batch. If these checks fail, the batch stays unchanged. Once TENT calls the first transport, it rejects further submissions and stream waits and disables failover for the batch. A transport can enqueue some event waits before returning an error. In that case, poll `getTransferStatus` until all tasks reach a terminal state before reusing the buffers.
 
 ## Fault Model
 

@@ -2820,6 +2820,8 @@ TEST(MnnvlTransportTest, WaitSubBatchOnStreamGuardsAndPreservesContext) {
                     .IsInvalidArgument());
     EXPECT_TRUE(transport.validateSubBatchStreamWait(batch, cudaStreamLegacy)
                     .IsInvalidArgument());
+    EXPECT_TRUE(transport.validateSubBatchStreamWait(batch, cudaStreamPerThread)
+                    .IsInvalidArgument());
 
     // Capture check must reject without invalidating the active capture.
     cudaStream_t cap_stream = nullptr;

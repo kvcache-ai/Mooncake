@@ -4570,6 +4570,9 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
     {
         std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
         auto* b = batch_ref.get();
+        if (b->free_requested) {
+            return Status::InvalidArgument("Batch is being freed" LOC_MARK);
+        }
         if (b->sealed_for_stream_wait) {
             return Status::InvalidArgument(
                 "Batch is already sealed for stream wait" LOC_MARK);
@@ -4606,7 +4609,10 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
             }
         }
 
-        std::vector<std::pair<Transport*, Transport::SubBatchRef>> active;
+        std::array<std::pair<Transport*, Transport::SubBatchRef>,
+                   kSupportedTransportTypes>
+            active{};
+        size_t active_count = 0;
         for (int i = 0; i < kSupportedTransportTypes; ++i) {
             if (!b->sub_batch[i] || b->sub_batch[i]->size() == 0) continue;
             auto* transport = transport_list_[i].get();
@@ -4616,9 +4622,9 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
             }
             CHECK_STATUS(
                 transport->validateSubBatchStreamWait(b->sub_batch[i], stream));
-            active.emplace_back(transport, b->sub_batch[i]);
+            active[active_count++] = {transport, b->sub_batch[i]};
         }
-        if (active.empty()) {
+        if (active_count == 0) {
             return Status::InvalidArgument(
                 "Batch has no active transport sub-batches" LOC_MARK);
         }
@@ -4629,8 +4635,9 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
         for (auto& task : b->task_list) {
             task.suppress_failover = true;
         }
-        for (auto& [transport, sub_batch] : active) {
-            CHECK_STATUS(transport->waitSubBatchOnStream(sub_batch, stream));
+        for (size_t i = 0; i < active_count; ++i) {
+            CHECK_STATUS(active[i].first->waitSubBatchOnStream(active[i].second,
+                                                               stream));
         }
     }
     return batch_ref.release();

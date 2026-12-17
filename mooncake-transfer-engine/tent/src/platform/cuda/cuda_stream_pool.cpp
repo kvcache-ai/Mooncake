@@ -187,17 +187,16 @@ Status CudaPlatform::getStreamFromPool(CUDAStreamHandle& outHandle,
 
 namespace {
 
-Status validateCudaStreamContext(void* stream, CUcontext* out_ctx) {
-    auto target_stream = reinterpret_cast<cudaStream_t>(stream);
-    if (!target_stream || target_stream == cudaStreamLegacy) {
+Status validateCudaStreamContext(cudaStream_t stream, CUcontext* out_ctx) {
+    if (!stream || stream == cudaStreamLegacy ||
+        stream == cudaStreamPerThread) {
         return Status::InvalidArgument(
             "waitBatchOnStream requires a non-default CUDA stream" LOC_MARK);
     }
     // Query capture state before cuStreamGetCtx: driver stream-attribute
     // queries can fail and invalidate an active capture.
     cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
-    const cudaError_t cap_err =
-        cudaStreamIsCapturing(target_stream, &capture_status);
+    const cudaError_t cap_err = cudaStreamIsCapturing(stream, &capture_status);
     if (cap_err != cudaSuccess) {
         return Status::InvalidArgument(
             std::string("Invalid CUDA stream for waitBatchOnStream: ") +
@@ -210,8 +209,7 @@ Status validateCudaStreamContext(void* stream, CUcontext* out_ctx) {
     }
 
     CUcontext stream_ctx = nullptr;
-    const CUresult ctx_err =
-        cuStreamGetCtx(reinterpret_cast<CUstream>(target_stream), &stream_ctx);
+    const CUresult ctx_err = cuStreamGetCtx(stream, &stream_ctx);
     if (ctx_err != CUDA_SUCCESS || !stream_ctx) {
         return Status::InvalidArgument(
             "Invalid CUDA stream for waitBatchOnStream" LOC_MARK);
@@ -222,11 +220,11 @@ Status validateCudaStreamContext(void* stream, CUcontext* out_ctx) {
 
 }  // namespace
 
-Status validateCudaStreamForWait(void* stream) {
+Status validateCudaStreamForWait(cudaStream_t stream) {
     return validateCudaStreamContext(stream, nullptr);
 }
 
-Status enqueueStreamWaitOnEvents(void* stream, const cudaEvent_t* events,
+Status enqueueStreamWaitOnEvents(cudaStream_t stream, const cudaEvent_t* events,
                                  size_t count) {
     if (count > 0 && !events) {
         return Status::InvalidArgument("Null CUDA event array" LOC_MARK);
@@ -240,7 +238,9 @@ Status enqueueStreamWaitOnEvents(void* stream, const cudaEvent_t* events,
 
     CUcontext stream_ctx = nullptr;
     CHECK_STATUS(validateCudaStreamContext(stream, &stream_ctx));
-    auto target_stream = reinterpret_cast<cudaStream_t>(stream);
+    if (count == 0) {
+        return Status::OK();
+    }
 
     CUcontext saved_ctx = nullptr;
     const CUresult saved_err = cuCtxGetCurrent(&saved_ctx);
@@ -273,8 +273,7 @@ Status enqueueStreamWaitOnEvents(void* stream, const cudaEvent_t* events,
     }
 
     for (size_t i = 0; i < count; ++i) {
-        const cudaError_t err =
-            cudaStreamWaitEvent(target_stream, events[i], 0);
+        const cudaError_t err = cudaStreamWaitEvent(stream, events[i], 0);
         if (err != cudaSuccess) {
             return Status::InternalError(
                 std::string("cudaStreamWaitEvent failed: ") +
