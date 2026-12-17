@@ -123,6 +123,7 @@ std::string RuntimeConfigTest::http_base_url_;
 TEST_F(RuntimeConfigTest, P2PStoreReturnsNativeDefaults) {
     auto wc = p2p_store().getDefaultWriteConfig();
     auto& cfg = wc;
+    EXPECT_EQ(cfg.strategy, P2PClientSelectionStrategy::RANDOM);
     EXPECT_DOUBLE_EQ(cfg.remote_weight, 0.5);
     EXPECT_DOUBLE_EQ(cfg.local_write_waterline, 0.5);
     EXPECT_TRUE(cfg.top_tier_only);
@@ -257,13 +258,13 @@ TEST_F(RuntimeConfigTest, ValidateWriteConfigAllowsValidCombos) {
 }
 
 TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigStrategy) {
-    Json::Value patch;
-    patch["strategy"] = static_cast<int>(P2PClientSelectionStrategy::RANDOM);
-    p2p_store().updateWriteConfig(patch);
-
-    auto wc2 = p2p_store().getDefaultWriteConfig();
-    auto& cfg2 = wc2;
-    EXPECT_EQ(cfg2.strategy, P2PClientSelectionStrategy::RANDOM);
+    for (auto strategy : {P2PClientSelectionStrategy::CAPACITY_PRIORITY,
+                          P2PClientSelectionStrategy::RANDOM}) {
+        Json::Value patch;
+        patch["strategy"] = static_cast<int>(strategy);
+        ASSERT_TRUE(p2p_store().updateWriteConfig(patch));
+        EXPECT_EQ(p2p_store().getDefaultWriteConfig().strategy, strategy);
+    }
 }
 
 TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigTagFilters) {
@@ -340,6 +341,7 @@ TEST_F(RuntimeConfigTest, LoadFromJsonBothSections) {
 
     auto wc = store.getDefaultWriteConfig();
     auto& wcfg = wc;
+    EXPECT_EQ(wcfg.strategy, P2PClientSelectionStrategy::RANDOM);
     EXPECT_DOUBLE_EQ(wcfg.remote_weight, 0.9);
     EXPECT_EQ(wcfg.max_candidates, 3u);
     EXPECT_EQ(store.getDefaultReadConfig().max_candidates, 8u);
@@ -594,7 +596,7 @@ TEST_F(RuntimeConfigTest, ApplyPatchIgnoresWrongTypes) {
     EXPECT_DOUBLE_EQ(cfg.remote_weight, 0.5);
     EXPECT_DOUBLE_EQ(cfg.local_write_waterline, 0.5);
     EXPECT_TRUE(cfg.top_tier_only);
-    EXPECT_EQ(cfg.strategy, P2PClientSelectionStrategy::CAPACITY_PRIORITY);
+    EXPECT_EQ(cfg.strategy, P2PClientSelectionStrategy::RANDOM);
     EXPECT_TRUE(cfg.tag_filters.empty());
     EXPECT_EQ(cfg.priority_limit, 0);
 }

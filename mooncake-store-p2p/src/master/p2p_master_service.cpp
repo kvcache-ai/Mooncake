@@ -1040,11 +1040,13 @@ P2PBatchGetWriteRouteResponse P2PMasterService::SelectWriteRoutes(
             response.error_codes[index] = ErrorCode::NO_AVAILABLE_CANDIDATE;
             continue;
         }
-        std::sort(candidates.begin(), candidates.end(),
-                  [](const auto& a, const auto& b) {
-                      return std::tie(b.score, b.available_capacity) <
-                             std::tie(a.score, a.available_capacity);
-                  });
+        if (config.strategy != P2PClientSelectionStrategy::RANDOM) {
+            std::sort(candidates.begin(), candidates.end(),
+                      [](const auto& a, const auto& b) {
+                          return std::tie(b.score, b.available_capacity) <
+                                 std::tie(a.score, a.available_capacity);
+                      });
+        }
         if (config.max_candidates !=
                 P2PWriteRouteConfig::RETURN_ALL_CANDIDATES &&
             candidates.size() > config.max_candidates) {
