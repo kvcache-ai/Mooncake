@@ -44,6 +44,7 @@ set(MOONCAKE_STORE_P2P_MASTER_SOURCES
 
 set(MOONCAKE_STORE_P2P_CLIENT_SOURCES
     common/client_buffer_allocation.cpp
+    config/hugepage_config.cpp
     common/mmap_buffer.cpp
     config/client_auto_port_config.cpp
     common/posix_file.cpp
@@ -164,7 +165,8 @@ add_library(mooncake_store_p2p_client_objects OBJECT
 set_target_properties(mooncake_store_p2p_client_objects
                       PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(mooncake_store_p2p_client_objects BEFORE
-                           PRIVATE ${MOONCAKE_STORE_P2P_INCLUDE_DIRS})
+                           PRIVATE ${MOONCAKE_STORE_P2P_INCLUDE_DIRS}
+                                   ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(
   mooncake_store_p2p_client_objects
   PRIVATE Mooncake::boost

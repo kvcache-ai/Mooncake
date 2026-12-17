@@ -33,6 +33,7 @@
 #include "common/scoped_vlog_timer.h"
 #include "common/utils.h"
 #include "config.h"
+#include "config/hugepage_config.h"
 #include "environ.h"
 #include "environment_variables.h"
 #include "transfer_engine.h"
@@ -588,7 +589,7 @@ ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
                                                     : kDefaultHttpPoolSize;
     err = InitLocalBufferAllocator(
         pool_size, config.protocol,
-        std::getenv("MC_STORE_USE_HUGEPAGE") != nullptr &&
+        HugepageConfig::IsEnabledFromEnvironment() &&
             config.protocol != "ascend");
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "Failed to allocate/register the P2P local buffer"

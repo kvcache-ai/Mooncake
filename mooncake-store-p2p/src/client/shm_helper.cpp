@@ -17,6 +17,7 @@
 #include <glog/logging.h>
 
 #include "common/client_buffer_allocation.h"
+#include "config/hugepage_config.h"
 #include "environ.h"
 
 namespace mooncake {
@@ -37,8 +38,7 @@ ShmHelper* ShmHelper::getInstance() {
 }
 
 ShmHelper::ShmHelper() {
-    const char* hp = std::getenv("MC_STORE_USE_HUGEPAGE");
-    use_hugepage_ = (hp != nullptr);
+    use_hugepage_ = HugepageConfig::IsEnabledFromEnvironment();
 }
 
 ShmHelper::~ShmHelper() { cleanup(); }

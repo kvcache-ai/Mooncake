@@ -12,6 +12,7 @@
 #include "client/tiered_cache/tiers/dram_tier.h"
 #include "common/client_buffer_allocation.h"
 #include "common/utils.h"
+#include "config/hugepage_config.h"
 #include "client/tiered_cache/tiered_backend.h"
 #include "client/tiered_cache/copier_registry.h"
 #include "transfer_engine.h"
@@ -114,7 +115,7 @@ tl::expected<std::string, ErrorCode> DramCacheTier::AllocateMemory() {
 tl::expected<std::string, ErrorCode> DramCacheTier::AllocateMemory() {
     int node = -1;
 
-    const bool use_hugepage = (std::getenv("MC_STORE_USE_HUGEPAGE") != nullptr);
+    const bool use_hugepage = HugepageConfig::IsEnabledFromEnvironment();
     if (use_hugepage) {
         const size_t hugepage_size = get_hugepage_size_from_env();
         const size_t mapped_size = align_up(capacity_, hugepage_size);
