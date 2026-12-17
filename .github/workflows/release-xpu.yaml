@@ -1,0 +1,266 @@
+name: Release XPU
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        # Only tags whose tree already contains XPU support (the XPU_BUILD
+        # variant in scripts/build_wheel.sh) can be built.
+        # Tags predating XPU support are rejected by the guard below, since
+        # they would produce a mislabeled default-named wheel.
+        description: 'Release tag to (re)build the XPU wheel for (must contain XPU_BUILD support)'
+        required: true
+        type: string
+
+concurrency:
+  group: release-xpu-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    # Match the XPU development environment from ci_xpu.yml; no GPU is needed to compile.
+    container: intel/pytorch:xpu-2.15.0-ubuntu24.04-20261105@sha256:e1e946cf920cce9d85917e3bfce649558414cab4752b5831cdba84e092122108
+
+    permissions:
+      contents: write
+
+    strategy:
+      max-parallel: 2
+      matrix:
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+
+    env:
+      XPU_BUILD: "1"
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+      # git must exist BEFORE checkout so actions/checkout does a real clone
+      # (with .git + submodules); the xpu image ships without git.
+      - name: Install git (pre-checkout)
+        shell: bash
+        run: |
+          set -eo pipefail
+          apt-get update -y
+          apt-get install -y --no-install-recommends git ca-certificates
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0
+          submodules: recursive
+
+      # workflow_dispatch may build a tag older than the verification helper.
+      # Keep release policy tied to the trusted workflow revision instead of
+      # relying on files from the historical source tree.
+      - name: Check out release verification helper
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-ci
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/e2e/python/verify_xpu_ci.py
+            scripts/e2e/python/verify_rocm_wheel.py
+          sparse-checkout-cone-mode: false
+
+      - name: Mark repository as safe
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
+
+      - name: Validate backfill target
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${RELEASE_TAG}" != v* || "${RELEASE_TAG}" == *-* ]]; then
+            echo "::error::Backfill tag must be a stable release tag starting with v"
+            exit 1
+          fi
+          git check-ref-format "refs/tags/${RELEASE_TAG}"
+          TAG_SHA="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          BUILD_SHA="$(git rev-parse HEAD)"
+          if [[ "${BUILD_SHA}" != "${TAG_SHA}" ]]; then
+            echo "::error::Build source ${BUILD_SHA} does not match ${RELEASE_TAG} at ${TAG_SHA}"
+            exit 1
+          fi
+
+      - name: Ensure checked-out tree supports the XPU wheel variant
+        shell: bash
+        run: |
+          set -eo pipefail
+          # Guard against backfilling a tag that predates XPU support: its
+          # scripts/build_wheel.sh would ignore XPU_BUILD and emit the default
+          # "mooncake-transfer-engine" package, which the publish steps would
+          # then upload over the CUDA package on PyPI. Refuse such tags.
+          if ! grep -q 'XPU_BUILD' scripts/build_wheel.sh; then
+            echo "::error::Checked-out tree has no XPU_BUILD support in scripts/build_wheel.sh;"
+            echo "::error::refusing to build a mislabeled XPU wheel. Use a tag at or after XPU support landed."
+            exit 1
+          fi
+
+      - name: Install toolchain
+        shell: bash
+        run: |
+          set -eo pipefail
+          apt-get update -y
+          apt-get install -y --no-install-recommends \
+            git curl gpg ca-certificates build-essential sudo pkg-config \
+            ninja-build iproute2 librdmacm-dev file
+          curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+            | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+            > /etc/apt/sources.list.d/oneAPI.list
+          apt-get update -y
+          apt-get install -y --no-install-recommends \
+            intel-oneapi-compiler-dpcpp-cpp-2026.1
+
+      - name: Setup Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Set Python bin
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHON_BIN="$(command -v python${{ matrix.python-version }})"
+          "$PYTHON_BIN" --version
+          "$PYTHON_BIN" -m pip --version
+          echo "PYTHON_BIN=${PYTHON_BIN}" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -eo pipefail
+          bash -x dependencies.sh -y
+          echo "/usr/local/go/bin" >> "$GITHUB_PATH"
+
+      - name: Configure project
+        shell: bash
+        run: |
+          set -eo pipefail
+          source /opt/intel/oneapi/setvars.sh >/dev/null
+          rm -rf build && mkdir build && cd build
+          # Configure now fetches Go modules for the etcd wrapper.
+          n=0
+          until cmake -G Ninja .. \
+            -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+            -DCMAKE_BUILD_TYPE=Release -DENABLE_DEBUG_SYMBOLS=OFF \
+            -DUSE_XPU=ON -DUSE_TENT=ON -DUSE_CUDA=OFF -DUSE_XPU_GDS=OFF \
+            -DWITH_EP=ON -DMOONCAKE_EP_XPU_AOT_DEVICES=bmg \
+            -DWITH_STORE=ON -DWITH_STORE_RUST=OFF -DWITH_STORE_RS=OFF \
+            -DWITH_CONDUCTOR=ON -DWITH_P2P_STORE=OFF \
+            -DUSE_HTTP=ON -DUSE_ETCD=ON -DSTORE_USE_ETCD=ON \
+            -DBUILD_UNIT_TESTS=OFF \
+            -DPython3_EXECUTABLE="${PYTHON_BIN}"; do
+            n=$((n+1))
+            if [ "$n" -ge 3 ]; then echo "Configure failed after $n attempts"; exit 1; fi
+            echo "Configure attempt $n failed; retrying in 15s..."; sleep 15
+          done
+
+      - name: Build project
+        env:
+          MAX_JOBS: "4"
+        shell: bash
+        run: |
+          set -eo pipefail
+          source /opt/intel/oneapi/setvars.sh >/dev/null
+          cd build
+          # Older release tags can still fetch Go modules during the build.
+          n=0
+          until cmake --build . -j"${MAX_JOBS}"; do
+            n=$((n+1))
+            if [ "$n" -ge 3 ]; then echo "Build failed after $n attempts"; exit 1; fi
+            echo "Build attempt $n failed; retrying in 15s..."; sleep 15
+          done
+          cmake --install .
+
+      - name: Generate Python version tag
+        id: generate_tag_release
+        shell: bash
+        run: echo "python_version_tag=$(echo ${{ matrix.python-version }} | tr -d '.')" >> "$GITHUB_OUTPUT"
+
+      - name: Build Python wheel
+        shell: bash
+        run: |
+          set -eo pipefail
+          source /opt/intel/oneapi/setvars.sh >/dev/null
+          export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}:/usr/local/lib"
+          XPU_BUILD=1 PYTHON_VERSION=${{ matrix.python-version }} \
+            OUTPUT_DIR=dist-xpu-py${{ steps.generate_tag_release.outputs.python_version_tag }} \
+            ./scripts/build_wheel.sh
+
+      - name: Assert XPU package name
+        shell: bash
+        run: |
+          set -eo pipefail
+          # Defense in depth: never let a wheel that was not renamed to the XPU
+          # package (e.g. XPU_BUILD silently ignored) reach the publish steps.
+          dir="mooncake-wheel/dist-xpu-py${{ steps.generate_tag_release.outputs.python_version_tag }}"
+          if ! ls "${dir}"/mooncake_transfer_engine_xpu-*.whl >/dev/null 2>&1; then
+            echo "::error::Built wheel is not named mooncake-transfer-engine-xpu:"
+            ls -la "${dir}" || true
+            exit 1
+          fi
+
+      - name: Smoke test the exact release wheel
+        shell: bash
+        run: |
+          set -eo pipefail
+          # Install the actual per-matrix release artifact (cp310-cp314) into a
+          # fresh venv and exercise the packaged binary, so packaging/ELF-layout
+          # failures in any version are caught before this wheel reaches PyPI.
+          # No GPU is needed for these load-time checks.
+          source /opt/intel/oneapi/setvars.sh >/dev/null
+          smoke_venv=$(mktemp -d)
+          "${PYTHON_BIN}" -m venv "$smoke_venv"
+          "$smoke_venv/bin/python" -m pip install --no-deps \
+            mooncake-wheel/dist-xpu-py${{ steps.generate_tag_release.outputs.python_version_tag }}/*.whl
+          export LD_LIBRARY_PATH="/usr/local/lib:${LD_LIBRARY_PATH:-}"
+          cd "$RUNNER_TEMP"
+          "$smoke_venv/bin/python" \
+            "$GITHUB_WORKSPACE/.release-ci/scripts/e2e/python/verify_xpu_ci.py"
+
+      - name: Upload Python wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mooncake-wheel-xpu-x86_64-py${{ steps.generate_tag_release.outputs.python_version_tag }}
+          path: mooncake-wheel/dist-xpu-py${{ steps.generate_tag_release.outputs.python_version_tag }}/*.whl
+
+  # Currently only attach XPU wheels to GitHub Release assets (PyPI publishing
+  # can be added later once a Trusted Publisher is configured for
+  # `mooncake-transfer-engine-xpu`).
+  publish-github-release:
+    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-') }}
+    needs: build
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all wheel artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: mooncake-wheel/dist-all
+          pattern: mooncake-wheel-xpu-*
+
+      - name: Prepare wheels for release
+        run: |
+          mkdir -p mooncake-wheel/dist-release
+          find mooncake-wheel/dist-all -name "*.whl" -exec cp {} mooncake-wheel/dist-release/ \;
+          ls -la mooncake-wheel/dist-release/
+
+      - name: Upload wheels to GitHub Release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          files: mooncake-wheel/dist-release/*.whl
