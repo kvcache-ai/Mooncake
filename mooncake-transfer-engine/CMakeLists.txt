@@ -168,6 +168,11 @@ if(USE_MNNVL
   add_subdirectory(nvlink-allocator)
 endif()
 
+# amdgpu GEM-backed device buffers for RDMA (mooncake.allocator.HipGemAllocator)
+if (USE_HIP)
+  add_subdirectory(hip-gem-allocator)
+endif()
+
 # Build ubshmem allocator for Huawei NPU fabric memory
 if(USE_UBSHMEM)
   add_subdirectory(ubshmem-allocator)
