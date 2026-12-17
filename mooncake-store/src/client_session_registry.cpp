@@ -82,29 +82,24 @@ ClientSessionRegistry::WaitResult ClientSessionRegistry::WaitForExpiredUntil(
 }
 
 void ClientSessionRegistry::Start() {
-    CHECK(!expiry_thread_.joinable());
+    CHECK(!expiry_scheduler_.IsRunning());
     {
         std::lock_guard lock(retirement_mutex_);
         retirement_closed_ = false;
     }
-    {
-        std::lock_guard lock(expiry_mutex_);
-        expiry_stopping_ = false;
-    }
-    expiry_thread_ =
-        std::thread(&ClientSessionRegistry::ExpiryThreadFunc, this);
+    expiry_timer_ =
+        expiry_scheduler_.CreateTimer([this](TimerScheduler::Timer& self) {
+            ExpireSessions(Clock::now());
+            self.Enable(kExpiryScanInterval);
+        });
+    expiry_timer_->Enable();
+    expiry_scheduler_.Start();
 }
 
 void ClientSessionRegistry::Stop() {
     // Let the final expiry pass publish before closing the queue.
-    {
-        std::lock_guard lock(expiry_mutex_);
-        expiry_stopping_ = true;
-    }
-    expiry_cv_.notify_one();
-    if (expiry_thread_.joinable()) {
-        expiry_thread_.join();
-    }
+    expiry_scheduler_.Stop();
+    expiry_timer_.reset();
     {
         std::lock_guard lock(retirement_mutex_);
         retirement_closed_ = true;
@@ -511,17 +506,6 @@ void ClientSessionRegistry::Reset() {
         if (auto operation = slot->AcquireExclusive()) {
             EraseSlot(client_id, slot, *operation);
         }
-    }
-}
-
-void ClientSessionRegistry::ExpiryThreadFunc() {
-    std::unique_lock lock(expiry_mutex_);
-    while (!expiry_stopping_) {
-        lock.unlock();
-        ExpireSessions(Clock::now());
-        lock.lock();
-        expiry_cv_.wait_until(lock, Clock::now() + kExpiryScanInterval,
-                              [this] { return expiry_stopping_; });
     }
 }
 

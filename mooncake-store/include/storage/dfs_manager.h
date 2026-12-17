@@ -51,12 +51,23 @@ class DfsManager final {
         return bucket_allocator_ != nullptr;
     }
 
+    struct AllocateError {
+        ErrorCode code{ErrorCode::OK};
+        // Set when immutable-bucket allocation fails with NO_AVAILABLE_HANDLE
+        // so the caller can release key locks and invoke
+        // TryReclaimOnExhaustion().
+        std::optional<uint64_t> exhaustion_epoch;
+
+        constexpr AllocateError(
+            ErrorCode c, std::optional<uint64_t> epoch = std::nullopt) noexcept
+            : code(c), exhaustion_epoch(epoch) {}
+    };
+
     // Mode-agnostic allocation/lifecycle primitives. In bucket mode, populates
-    // `exhaustion_epoch` on NO_AVAILABLE_HANDLE so the caller can release key
-    // locks and invoke TryReclaimOnExhaustion().
-    [[nodiscard]] tl::expected<DistributedFSDescriptor, ErrorCode> Allocate(
-        const std::string& key, uint64_t size,
-        std::optional<uint64_t>* exhaustion_epoch = nullptr);
+    // AllocateError::exhaustion_epoch on NO_AVAILABLE_HANDLE so the caller can
+    // release key locks and invoke TryReclaimOnExhaustion().
+    [[nodiscard]] tl::expected<DistributedFSDescriptor, AllocateError> Allocate(
+        const std::string& key, uint64_t size);
     [[nodiscard]] tl::expected<void, ErrorCode> CommitPendingReplicas(
         const std::string& key, std::span<const Replica> replicas);
     void FreeReplicas(const std::string& key,

@@ -245,6 +245,7 @@ mod tests {
 
     fn test_route(key: &str, version: u64) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(key.to_string()),
             namespace: None,
             logical_key: None,
@@ -272,6 +273,7 @@ mod tests {
 
     fn test_route_different_replica(key: &str, version: u64) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(key.to_string()),
             namespace: None,
             logical_key: None,

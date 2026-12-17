@@ -60,6 +60,7 @@
 use super::*;
 
 const COLD_OBJECT_MANIFEST_SCHEMA_VERSION: u16 = 1;
+const COLD_OBJECT_SNAPSHOT_MANIFEST_SCHEMA_VERSION: u16 = 2;
 
 /// Metadata extracted from a cold payload header (length + optional xxh3 checksum).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -71,6 +72,7 @@ pub(in crate::client) struct ColdPayloadMetadata {
 /// Route metadata embedded in a version-2 cold payload for reverse recovery.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::client) struct ColdObjectManifest {
+    pub(in crate::client) storage_policy: Option<Box<mooncake_store_core::ObjectStoragePolicy>>,
     pub(in crate::client) key: ObjectKey,
     pub(in crate::client) namespace: Option<NamespaceScope>,
     pub(in crate::client) logical_key: Option<String>,
@@ -268,7 +270,12 @@ pub(in crate::client) fn encode_cold_object_manifest(
     manifest: &ColdObjectManifest,
 ) -> Result<Vec<u8>> {
     let mut encoded = Vec::new();
-    encoded.extend_from_slice(&COLD_OBJECT_MANIFEST_SCHEMA_VERSION.to_le_bytes());
+    let schema_version = if manifest.storage_policy.is_some() {
+        COLD_OBJECT_SNAPSHOT_MANIFEST_SCHEMA_VERSION
+    } else {
+        COLD_OBJECT_MANIFEST_SCHEMA_VERSION
+    };
+    encoded.extend_from_slice(&schema_version.to_le_bytes());
     write_len_prefixed_string(&mut encoded, &manifest.key.0)?;
     write_optional_namespace(&mut encoded, manifest.namespace.as_ref())?;
     write_optional_len_prefixed_string(&mut encoded, manifest.logical_key.as_deref())?;
@@ -286,6 +293,12 @@ pub(in crate::client) fn encode_cold_object_manifest(
         }
         None => encoded.push(0),
     }
+    if let Some(policy) = manifest.storage_policy.as_ref() {
+        let policy = serde_json::to_string(policy).map_err(|error| {
+            StoreError::InvalidState(format!("invalid snapshot storage policy: {error}"))
+        })?;
+        write_len_prefixed_string(&mut encoded, &policy)?;
+    }
     Ok(encoded)
 }
 
@@ -298,7 +311,9 @@ pub(in crate::client) fn decode_cold_object_manifest(
         ));
     }
     let schema_version = u16::from_le_bytes([encoded[0], encoded[1]]);
-    if schema_version != COLD_OBJECT_MANIFEST_SCHEMA_VERSION {
+    if schema_version != COLD_OBJECT_MANIFEST_SCHEMA_VERSION
+        && schema_version != COLD_OBJECT_SNAPSHOT_MANIFEST_SCHEMA_VERSION
+    {
         return Err(StoreError::InvalidState(format!(
             "cold object manifest has unsupported schema version {schema_version}"
         )));
@@ -356,6 +371,14 @@ pub(in crate::client) fn decode_cold_object_manifest(
             )))
         }
     };
+    let storage_policy = if schema_version == COLD_OBJECT_SNAPSHOT_MANIFEST_SCHEMA_VERSION {
+        let policy = read_len_prefixed_string(&mut encoded, "storage_policy")?;
+        Some(Box::new(serde_json::from_str(&policy).map_err(
+            |error| StoreError::InvalidState(format!("invalid snapshot storage policy: {error}")),
+        )?))
+    } else {
+        None
+    };
     if !encoded.is_empty() {
         return Err(StoreError::InvalidState(format!(
             "cold object manifest has {} trailing bytes",
@@ -363,6 +386,7 @@ pub(in crate::client) fn decode_cold_object_manifest(
         )));
     }
     Ok(ColdObjectManifest {
+        storage_policy,
         key,
         namespace,
         logical_key,
@@ -382,6 +406,7 @@ pub(in crate::client) fn manifest_from_route(
     cold_backing: &mooncake_store_core::ColdBackingRoute,
 ) -> ColdObjectManifest {
     ColdObjectManifest {
+        storage_policy: route.storage_policy.clone(),
         key: route.key.clone(),
         namespace: route.namespace.clone(),
         logical_key: route.logical_key.clone(),
@@ -393,6 +418,20 @@ pub(in crate::client) fn manifest_from_route(
         object_locator: cold_backing.object_locator.clone(),
         length: cold_backing.length,
         checksum: cold_backing.checksum,
+    }
+}
+
+/// Manifest record for a route that is already published. Unlike
+/// `manifest_from_route`, this keeps the current route version: the route was
+/// not published again, and a later clean scan must not treat the rebuilt
+/// index entry as a newer route.
+pub(in crate::client) fn manifest_from_live_route(
+    route: &ObjectRoute,
+    cold_backing: &mooncake_store_core::ColdBackingRoute,
+) -> ColdObjectManifest {
+    ColdObjectManifest {
+        route_version: route.version,
+        ..manifest_from_route(route, cold_backing)
     }
 }
 
@@ -880,6 +919,19 @@ fn reconcile_extent_store_startup(
                 ..mooncake_store_core::ColdBackingRouteFilter::default()
             },
         )?;
+        match backend.rebuild_missing_manifests(&device.cold_tier_id, &routes) {
+            Ok(0) => {}
+            Ok(rebuilt) => tracing::info!(
+                cold_tier_id = %device.cold_tier_id,
+                rebuilt,
+                "extent store startup recovery: rebuilt missing manifest records"
+            ),
+            Err(error) => tracing::warn!(
+                cold_tier_id = %device.cold_tier_id,
+                %error,
+                "extent store startup recovery: skipped rebuilding missing manifest records"
+            ),
+        }
         let mut routes_used_bytes = 0u64;
         for route in &routes {
             let route_result: Result<()> = (|| {

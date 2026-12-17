@@ -260,6 +260,7 @@ void StandbyMetadataStore::Clear() {
     weight_leases_.clear();
     weight_lease_tombstones_.clear();
     weight_operations_.clear();
+    weight_lineages_.clear();
     next_weight_lease_id_ = 1;
     next_weight_operation_id_ = 1;
 }
@@ -390,6 +391,7 @@ bool StandbyMetadataStore::RestoreWeightMetadata(
     std::map<WeightRevisionIdentity, WeightRevisionMetadata> metadata;
     std::unordered_map<uint64_t, WeightRevisionLease> leases;
     std::unordered_map<uint64_t, WeightResidencyOperation> operations;
+    std::map<WeightLineageIdentity, WeightLineageMetadata> lineages;
     for (const auto& record : snapshot.metadata) {
         metadata.emplace(record.identity, record);
     }
@@ -399,6 +401,11 @@ bool StandbyMetadataStore::RestoreWeightMetadata(
     for (const auto& operation : snapshot.operations) {
         operations.emplace(operation.operation_id, operation);
     }
+    if (snapshot.schema_version >= 3 && snapshot.lineages.has_value()) {
+        for (const auto& lineage : snapshot.lineages.value()) {
+            lineages.emplace(lineage.identity, lineage);
+        }
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
     weight_metadata_ = std::move(metadata);
@@ -406,6 +413,7 @@ bool StandbyMetadataStore::RestoreWeightMetadata(
     weight_leases_ = std::move(leases);
     weight_lease_tombstones_.clear();
     weight_operations_ = std::move(operations);
+    weight_lineages_ = std::move(lineages);
     next_weight_lease_id_ = snapshot.next_lease_id;
     next_weight_operation_id_ = snapshot.next_operation_id;
     return true;
@@ -435,6 +443,14 @@ WeightMetadataSnapshot StandbyMetadataStore::SnapshotWeightMetadata() const {
     for (const auto& [operation_id, operation] : weight_operations_) {
         (void)operation_id;
         snapshot.operations.push_back(operation);
+    }
+    if (!weight_lineages_.empty()) {
+        snapshot.lineages = std::vector<WeightLineageMetadata>{};
+        snapshot.lineages.value().reserve(weight_lineages_.size());
+        for (const auto& [identity, lineage] : weight_lineages_) {
+            (void)identity;
+            snapshot.lineages.value().push_back(lineage);
+        }
     }
     std::sort(snapshot.leases.begin(), snapshot.leases.end(),
               [](const auto& lhs, const auto& rhs) {
