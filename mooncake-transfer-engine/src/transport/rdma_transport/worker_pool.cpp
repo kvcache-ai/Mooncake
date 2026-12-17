@@ -2585,7 +2585,11 @@ bool WorkerPool::handleContextEvent(ibv_event_type event_type,
         } else if (gid_refresh_result == GidRefreshResult::CHANGED &&
                    context_.dcEnabled()) {
             context_.dcContext()->clearPendingDctRecovery();
-            dct_recovery_pending_.store(false, std::memory_order_release);
+            // The refreshed GID already republishes the local DCT. Keep the
+            // worker pending flag set so maybeRecoverLocalDct() can run its
+            // state-aware reactivation for a context paused on DCT recovery;
+            // clearing the flag directly would leave the RNIC inactive.
+            maybeRecoverLocalDct(static_cast<uint64_t>(getCurrentTimeInNano()));
         }
     } else if (event_type == IBV_EVENT_PORT_ACTIVE) {
         // PORT_ACTIVE only means the link started coming back. Real mlx5/RoCE
@@ -2663,6 +2667,11 @@ void WorkerPool::maybeActivateRecoveredContext() {
             refreshPublishedLocalTopology();
             if (dct_status != DctRecoveryStatus::kExhausted) {
                 scheduleContextRecovery();
+            } else {
+                // Recovery budget is spent: disarm the expired probe so the
+                // monitor loop stops re-running GID refresh and topology
+                // publication while the context stays unavailable.
+                recovery_activate_after_ns_.store(0, std::memory_order_relaxed);
             }
             return;
         }
@@ -2686,6 +2695,9 @@ void WorkerPool::resumePausedContext() {
         std::lock_guard<std::mutex> lock(context_state_lock_);
         if (breaker_reactivate_after_ns_ != 0) return;
     }
+    // DCT recovery owns the inactive period, including when its retry budget
+    // is exhausted; do not rearm the recovery probe from the periodic poll.
+    if (dct_recovery_pending_.load(std::memory_order_acquire)) return;
     // CQ_ERR / DEVICE_FATAL / WQ_FATAL / LID_CHANGE leave the same inactive
     // state, but the port is often still ACTIVE. Republishing that RNIC does
     // not rebuild the failed CQ or device, so only a missed PORT_ACTIVE is
