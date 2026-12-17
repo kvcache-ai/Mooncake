@@ -118,6 +118,34 @@ class FailOnceRemoveTransport : public Transport {
     int remove_calls = 0, allocate_calls = 0, free_calls = 0;
 };
 
+class AllocatorProbeTransport : public FailOnceRemoveTransport {
+   public:
+    AllocatorProbeTransport(TransportType type, bool global_addressing = false,
+                            bool dram_to_dram = false)
+        : FailOnceRemoveTransport(type), global_addressing(global_addressing) {
+        caps.dram_to_dram = dram_to_dram;
+    }
+
+    bool supportsGlobalAddressing() const override { return global_addressing; }
+
+    bool tracksLocalBuffer(const BufferDesc& desc) const override {
+        return std::find(desc.transports.begin(), desc.transports.end(),
+                         type) != desc.transports.end();
+    }
+
+    Status allocateLocalMemory(void** addr, size_t size,
+                               MemoryOptions& options) override {
+        if (fail_allocate) {
+            return Status::InternalError("injected allocation failure");
+        }
+        return FailOnceRemoveTransport::allocateLocalMemory(addr, size,
+                                                            options);
+    }
+
+    bool global_addressing;
+    bool fail_allocate = false;
+};
+
 class FabricRegistrationTransport : public FailOnceRemoveTransport {
    public:
     enum class Mode { kFail, kRegister };
@@ -566,6 +594,144 @@ TEST(LocalMemoryLifecycle, StagePoolSelectsAllocatorFromLocalTransports) {
         EXPECT_TRUE(info.buffers.empty());
         EXPECT_EQ(tcp->remove_calls, 1);
         EXPECT_EQ(mlu->remove_calls, with_mlu ? 1 : 0);
+    }
+}
+
+TEST(LocalMemoryLifecycle, GenericPlatformAllocationsKeepUnspecifiedType) {
+    for (TransportType allocator_type : {RDMA, UB, FABRIC, TCP, HP_TCP}) {
+        SCOPED_TRACE(transportTypeName(allocator_type));
+        auto config = makeConfig();
+        for (const char* name : {"ub", "fabric", "hp_tcp", "xpu", "mpcomm"}) {
+            config->set(std::string("transports/") + name + "/enable", false);
+        }
+        TransferEngineImpl engine(config);
+        ASSERT_TRUE(engine.available());
+        auto generic =
+            std::make_shared<AllocatorProbeTransport>(allocator_type);
+        auto mlu = std::make_shared<FailOnceRemoveTransport>(MLU);
+        engine.swapTransportForTest(allocator_type, generic);
+        engine.swapTransportForTest(MLU, mlu);
+
+        generic->fail_allocate = true;
+        MemoryOptions failed_opts;
+        failed_opts.location = "cpu:0";
+        void* failed_addr = nullptr;
+        EXPECT_FALSE(
+            engine.allocateLocalMemory(&failed_addr, 4096, failed_opts).ok());
+        EXPECT_EQ(failed_opts.type, UNSPEC);
+        generic->fail_allocate = false;
+
+        for (const auto& location : std::initializer_list<std::string>{
+                 kWildcardLocation, "cpu:0", "mlu:0"}) {
+            SCOPED_TRACE(location);
+            MemoryOptions opts;
+            opts.location = location;
+            void* addr = nullptr;
+            ASSERT_TRUE(engine.allocateLocalMemory(&addr, 4096, opts).ok());
+            ASSERT_NE(addr, nullptr);
+            EXPECT_EQ(opts.type, UNSPEC);
+            if (location != "mlu:0") {
+                ASSERT_TRUE(
+                    engine.registerLocalMemory({addr}, {4096}, opts).ok());
+                const auto buffers =
+                    TransferEngineImplTestPeer::localBuffers(engine);
+                ASSERT_EQ(buffers.size(), 1u);
+                const auto& registered = buffers.front().transports;
+                EXPECT_NE(std::find(registered.begin(), registered.end(),
+                                    allocator_type),
+                          registered.end());
+                EXPECT_NE(std::find(registered.begin(), registered.end(), MLU),
+                          registered.end());
+                ASSERT_TRUE(engine.unregisterLocalMemory(addr, 4096).ok());
+            }
+            EXPECT_TRUE(engine.freeLocalMemory(addr).ok());
+        }
+        EXPECT_EQ(generic->allocate_calls, 3);
+        EXPECT_EQ(generic->free_calls, 3);
+        EXPECT_EQ(mlu->allocate_calls, 0);
+
+        MemoryOptions explicit_opts;
+        explicit_opts.location = "cpu:0";
+        explicit_opts.type = allocator_type;
+        void* explicit_addr = nullptr;
+        ASSERT_TRUE(
+            engine.allocateLocalMemory(&explicit_addr, 4096, explicit_opts)
+                .ok());
+        EXPECT_EQ(explicit_opts.type, allocator_type);
+        ASSERT_TRUE(
+            engine.registerLocalMemory({explicit_addr}, {4096}, explicit_opts)
+                .ok());
+        const auto buffers = TransferEngineImplTestPeer::localBuffers(engine);
+        ASSERT_EQ(buffers.size(), 1u);
+        const auto& registered = buffers.front().transports;
+        EXPECT_NE(
+            std::find(registered.begin(), registered.end(), allocator_type),
+            registered.end());
+        EXPECT_EQ(std::find(registered.begin(), registered.end(), MLU),
+                  registered.end());
+        ASSERT_TRUE(engine.unregisterLocalMemory(explicit_addr, 4096).ok());
+        EXPECT_TRUE(engine.freeLocalMemory(explicit_addr).ok());
+    }
+}
+
+TEST(LocalMemoryLifecycle, TransportOwnedAllocatorsWriteBackSelectedType) {
+    {
+        auto config = makeConfig();
+        for (const char* name : {"ub", "fabric", "hp_tcp", "xpu", "mpcomm"}) {
+            config->set(std::string("transports/") + name + "/enable", false);
+        }
+        TransferEngineImpl engine(config);
+        ASSERT_TRUE(engine.available());
+        auto mnnvl =
+            std::make_shared<AllocatorProbeTransport>(MNNVL, false, true);
+        auto rdma = std::make_shared<FailOnceRemoveTransport>(RDMA);
+        engine.swapTransportForTest(MNNVL, mnnvl);
+        engine.swapTransportForTest(RDMA, rdma);
+
+        mnnvl->fail_allocate = true;
+        MemoryOptions failed_opts;
+        failed_opts.location = "cpu:0";
+        void* addr = nullptr;
+        EXPECT_FALSE(engine.allocateLocalMemory(&addr, 4096, failed_opts).ok());
+        EXPECT_EQ(failed_opts.type, UNSPEC);
+
+        mnnvl->fail_allocate = false;
+        MemoryOptions opts;
+        opts.location = "cpu:0";
+        ASSERT_TRUE(engine.allocateLocalMemory(&addr, 4096, opts).ok());
+        EXPECT_EQ(opts.type, MNNVL);
+        EXPECT_EQ(mnnvl->allocate_calls, 1);
+        EXPECT_EQ(rdma->allocate_calls, 0);
+        EXPECT_TRUE(engine.freeLocalMemory(addr).ok());
+    }
+
+    for (TransportType gva_type : {MNNVL, NVLINK, MEMFABRIC}) {
+        SCOPED_TRACE(transportTypeName(gva_type));
+        auto config = makeConfig();
+        for (const char* name :
+             {"ub", "fabric", "hp_tcp", "xpu", "mpcomm", "memfabric"}) {
+            config->set(std::string("transports/") + name + "/enable", false);
+        }
+        TransferEngineImpl engine(config);
+        ASSERT_TRUE(engine.available());
+        auto gva = std::make_shared<AllocatorProbeTransport>(gva_type, true);
+        engine.swapTransportForTest(gva_type, gva);
+
+        gva->fail_allocate = true;
+        MemoryOptions failed_opts;
+        failed_opts.location = "cpu:0";
+        failed_opts.global_address = 0x100000;
+        void* addr = nullptr;
+        EXPECT_FALSE(engine.allocateLocalMemory(&addr, 4096, failed_opts).ok());
+        EXPECT_EQ(failed_opts.type, UNSPEC);
+
+        gva->fail_allocate = false;
+        MemoryOptions opts;
+        opts.location = "cpu:0";
+        opts.global_address = 0x100000;
+        ASSERT_TRUE(engine.allocateLocalMemory(&addr, 4096, opts).ok());
+        EXPECT_EQ(opts.type, gva_type);
+        EXPECT_TRUE(engine.freeLocalMemory(addr).ok());
     }
 }
 

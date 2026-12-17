@@ -926,13 +926,6 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
     const auto location_type = LocationParser(options.location).type();
     const bool host_location =
         options.location == kWildcardLocation || location_type == "cpu";
-    // XPU memory reaches RDMA only when the NIC accepts its dma-buf, and
-    // otherwise relies on XPU IPC or host staging. When the caller left the
-    // transport unspecified, the allocator picked here must not limit later
-    // registration of the buffer to that transport.
-    const bool unspecified_xpu =
-        selected_type == UNSPEC &&
-        (options.location == "xpu" || location_type == "xpu");
     if (selected_type == UNSPEC) {
         if (mnnvl_config_.require_fabric &&
             (location_type == "cuda" ||
@@ -985,7 +978,14 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
                           .transport = transport.get(),
                           .options = options};
     entry.options.type = selected_type;
-    if (!unspecified_xpu) options.type = selected_type;
+    // Only transport-owned allocators tie the buffer or its MemoryOptions
+    // metadata to that transport; generic Platform::allocate-backed transports
+    // leave an unspecified caller type as UNSPEC so registerLocalMemory()
+    // registers across all enabled transports.
+    if (selected_type == SHM || selected_type == MNNVL ||
+        selected_type == NVLINK || selected_type == MEMFABRIC) {
+        options.type = selected_type;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     allocated_memory_.push_back(entry);
     return Status::OK();

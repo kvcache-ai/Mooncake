@@ -314,9 +314,11 @@ int TENTBenchRunner::allocateBuffers() {
             if (xport_type.empty() && !seg_type_mix_.empty()) {
                 options.type = UNSPEC;
             }
-            // A network-selected MLU allocation also needs its local-copy
-            // transport registered for host staging.
-            if (device_prefix == "mlu") options.type = UNSPEC;
+            // Explicit --xport_type on MLU also enables MluTransport in
+            // loadConfig() for host staging; register with both transports.
+            if (!xport_type.empty() && device_prefix == "mlu") {
+                options.type = UNSPEC;
+            }
             CHECK_FAIL(
                 engine_->registerLocalMemory(buf, total_buffer_size, options));
             auto t2 = getCurrentTimeInNano();
