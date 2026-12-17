@@ -88,6 +88,11 @@ class HaJournal {
         return config_.enabled && ordered_oplog_writer_ != nullptr;
     }
 
+    // Like OrderedOpLogWriter, treat a configured zero as one slot.
+    bool ExceedsBatchLimit(size_t count) const noexcept {
+        return count > 1 && count > config_.max_entries_per_batch;
+    }
+
     // Prepare fences the producer and installs the writer without starting
     // threads. Call before publishing the journal to concurrent users.
     // - When `backend == nullptr`: builds from config_ (no-op returning OK when
