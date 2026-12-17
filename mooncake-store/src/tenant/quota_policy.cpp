@@ -22,14 +22,6 @@ struct TenantAccount final : PolicyAttachment {
     TenantQuotaAccount& account;
 };
 
-// A write admitted while the policy lock was held, so a concurrent policy
-// delete cannot land between the admission check and the write.
-struct PolicyLockToken final : AdmissionToken {
-    explicit PolicyLockToken(std::shared_lock<std::shared_mutex> lock)
-        : lock(std::move(lock)) {}
-    std::shared_lock<std::shared_mutex> lock;
-};
-
 ErrorCode ToErrorCode(TenantQuotaError error) {
     switch (error) {
         case TenantQuotaError::kTenantNotRegistered:
@@ -170,13 +162,13 @@ std::unique_ptr<PolicyAttachment> TenantQuotaPolicy::OnNamespaceCreated(
     return std::make_unique<TenantAccount>(manager_.AccountFor(tenant_id));
 }
 
-tl::expected<std::unique_ptr<AdmissionToken>, ErrorCode>
+tl::expected<TenantQuotaPolicy::AdmissionGuard, ErrorCode>
 TenantQuotaPolicy::AdmitWrite(const TenantId& tenant_id) {
     auto lock = manager_.LockPolicy();
     if (!manager_.IsTenantRegistered(tenant_id)) {
         return tl::make_unexpected(ErrorCode::TENANT_NOT_REGISTERED);
     }
-    return std::make_unique<PolicyLockToken>(std::move(lock));
+    return lock;
 }
 
 tl::expected<void, ErrorCode> TenantQuotaPolicy::OnGrow(

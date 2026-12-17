@@ -99,45 +99,72 @@ struct KvcsManager::EvictionState {
 
     // A failure restores visibility only for the original publication and
     // replica IDs. A replacement must not inherit the old deletion.
+    bool FinalizeLocked(StorageEvictionHost& host, eviction::Effect& effect,
+                        eviction::Report& report) {
+        auto* ns = host.namespaces->Lookup(TenantId::Default());
+        if (!ns) return true;
+        auto hold = ns->objects.Write(pending->ref);
+        if (!hold) return true;
+        const auto& plan = pending->plan;
+        if (!deleted) {
+            for (auto& replica : hold->metadata().MutablePart(0).replicas()) {
+                if (replica.status() == ReplicaStatus::REMOVED &&
+                    std::find(plan.release.begin(), plan.release.end(),
+                              replica.id()) != plan.release.end())
+                    replica.cancel_remove();
+            }
+            return true;
+        }
+        auto removed = metadata.Apply(*ns, *hold, plan, report);
+        if (!removed) {
+            // The remote object is gone. Retry only the metadata retirement
+            // on the next refresh, keeping replacement writers fenced.
+            LOG(ERROR) << "KVCS metadata retirement failed for " << hold->key()
+                       << ", error=" << removed.error();
+            return false;
+        }
+        effect = std::move(*removed);
+        report.Add(effect);
+        if (effect.needs_teardown) metadata.TearDown(*ns, *hold);
+        return true;
+    }
+
     bool Finish(StorageEvictionHost& host, eviction::Report& report) {
         if (!pending) return true;
-        eviction::Effect effect;
-        bool retry_retirement = false;
-        if (!host.with_state_read_lock([&] {
-                auto* ns = host.namespaces->Lookup(TenantId::Default());
-                if (!ns) return;
-                auto hold = ns->objects.Write(pending->ref);
-                if (!hold) return;
-                const auto& plan = pending->plan;
-                if (!deleted) {
-                    for (auto& replica :
-                         hold->metadata().MutablePart(0).replicas()) {
-                        if (replica.status() == ReplicaStatus::REMOVED &&
-                            std::find(plan.release.begin(), plan.release.end(),
-                                      replica.id()) != plan.release.end())
-                            replica.cancel_remove();
-                    }
-                    return;
-                }
-                auto removed = metadata.Apply(*ns, *hold, plan, report);
-                if (!removed) {
-                    // The remote key is gone. Keep writers fenced until the
-                    // next refresh finishes retiring this publication.
-                    retry_retirement = true;
-                    LOG(ERROR) << "KVCS metadata retirement failed for "
-                               << hold->key() << ", error=" << removed.error();
-                    return;
-                }
-                effect = std::move(*removed);
-                report.Add(effect);
-                if (effect.needs_teardown) metadata.TearDown(*ns, *hold);
-            }) ||
-            retry_retirement)
-            return false;
+        eviction::Effect effect;  // Release retired replicas outside the locks.
+        bool finalized = false;
+        const bool admitted = host.with_state_read_lock(
+            [&] { finalized = FinalizeLocked(host, effect, report); });
+        if (!admitted || !finalized) return false;
+
         std::lock_guard lock(fence_mutex);
         pending_hash.store(0, std::memory_order_release);
         pending.reset();
+        deleted = false;
         return true;
+    }
+
+    enum class EvictStep { kEvicted, kSkipped, kStop };
+
+    EvictStep EvictCandidate(KvcsManager& manager,
+                             DeleteCandidates::Candidate& candidate,
+                             eviction::Report& report, size_t& failed) {
+        auto& host = manager.host_;
+        bool ready = false;
+        if (!host.with_state_read_lock([&] { ready = Begin(host, candidate); }))
+            return EvictStep::kStop;
+        if (!ready) return EvictStep::kSkipped;
+
+        auto result = manager.provider_->DeleteObject(pending->ref.key);
+        deleted = result.has_value();
+        if (!result) {
+            ++failed;
+            LOG(ERROR) << "KVCS provider delete failed, key="
+                       << pending->ref.key
+                       << ", error=" << toString(result.error());
+        }
+        if (!Finish(host, report) || !result) return EvictStep::kStop;
+        return EvictStep::kEvicted;
     }
 };
 
@@ -336,33 +363,18 @@ void KvcsManager::RunEviction(const DfsUsageSnapshot& usage) {
             }))
             break;
 
-        bool skipped = false;
-        bool stopped = false;
+        using EvictStep = EvictionState::EvictStep;
+        bool refill = false;
         for (auto& candidate : candidates.objects) {
-            bool ready = false;
-            if (!host_.with_state_read_lock(
-                    [&] { ready = eviction_->Begin(host_, candidate); })) {
-                stopped = true;
+            const auto step =
+                eviction_->EvictCandidate(*this, candidate, report, failed);
+            if (step == EvictStep::kStop) {
+                refill = false;
                 break;
             }
-            if (!ready) {
-                skipped = true;
-                continue;
-            }
-            auto deleted = provider_->DeleteObject(eviction_->pending->ref.key);
-            eviction_->deleted = deleted.has_value();
-            if (!deleted) {
-                ++failed;
-                LOG(ERROR) << "KVCS provider delete failed, key="
-                           << eviction_->pending->ref.key
-                           << ", error=" << toString(deleted.error());
-            }
-            if (!eviction_->Finish(host_, report) || !deleted) {
-                stopped = true;
-                break;
-            }
+            if (step == EvictStep::kSkipped) refill = true;
         }
-        if (stopped || !skipped) break;
+        if (!refill) break;
     }
     candidates.objects.clear();
     eviction::MetricsObserver{}.OnRunEnd(

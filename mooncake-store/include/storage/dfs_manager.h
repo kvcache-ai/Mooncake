@@ -37,18 +37,14 @@ class DfsManager final {
     // operations are available to the shard admin RPCs.
     class ShardView {
        public:
-        ShardView(const ShardView&) = delete;
-        ShardView& operator=(const ShardView&) = delete;
+        explicit ShardView(const DfsManager& manager) : manager_(manager) {}
         [[nodiscard]] tl::expected<int, ErrorCode> GetShardCount() const;
         [[nodiscard]] tl::expected<int, ErrorCode> ExpandShards(
             int target_count);
 
        private:
-        friend class DfsManager;
-        ShardView() = default;
-        ShardAllocator* allocator_ = nullptr;  // Owned by DfsManager.
+        const DfsManager& manager_;
     };
-    ShardView shards;
 
     DfsManager(const DfsManager&) = delete;
     DfsManager& operator=(const DfsManager&) = delete;
@@ -117,6 +113,7 @@ class DfsManager final {
 
     StorageEvictionHost host_;
     std::unique_ptr<DfsAllocatorInterface> allocator_;
+    ShardAllocator* shard_allocator_{nullptr};
     ImmutableBucketAllocator* bucket_allocator_{nullptr};
 
     // Serializes whole-bucket exhaustion recovery across concurrent writers.

@@ -140,13 +140,18 @@ not from the read or write path. A missing or duplicate target, an SDK/RPC
 error, `total_bytes == 0`, or `used_bytes > total_bytes` makes capacity unknown.
 The last successful value is cleared so stale capacity cannot drive a later
 decision. When usage exceeds `MOONCAKE_DFS_EVICTION_HIGH_WATERMARK`, Master
-uses the existing eviction index and its lease, pin, and managed-weight checks
-to remove eligible KVCS DFS metadata until the logical bytes selected cover
-the distance to `MOONCAKE_DFS_EVICTION_LOW_WATERMARK`. It then deletes those
-logical keys through the same KVCS Low Level driver and commits the metadata
-change under the same key lock, so a concurrent Put/Upsert cannot publish a
-replacement between them. A failed provider delete leaves metadata unchanged
-for the next refresh to retry. A later capacity refresh confirms the physical
+uses the eviction index to select candidates down to
+`MOONCAKE_DFS_EVICTION_LOW_WATERMARK`. Under the key lock, the KVCS worker
+rechecks leases, pins and managed-weight policy, marks the selected replicas
+removed, and fences replacement writes through `IsDeletingKey`. It releases
+both the master state and key locks before calling the provider's
+`DeleteObject`. The worker then reacquires the locks and checks the original
+publication. On delete failure it restores visibility only for the selected
+replica IDs. If the delete succeeds but metadata retirement fails, the fence
+remains in place and the next refresh retries retirement without deleting the
+remote key again.
+
+A later capacity refresh confirms the physical
 watermark; if provider accounting includes non-Mooncake data, or too little
 Mooncake data is eligible, usage can remain above the low watermark.
 

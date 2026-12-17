@@ -113,18 +113,13 @@ void MasterServiceTestPeer::SetNoFProbeFnForTesting(
 }
 
 size_t MasterServiceTestPeer::GetMountedNoFSegmentCountForTesting() {
-    return StoragePool::TestAccess::Segments(service_.storage_pool_)
-        .AcquireReadAccess()
-        .SnapshotNoFRegions()
-        .size();
+    return service_.storage_pool_.Segments().NoFRegions().size();
 }
 
 bool MasterServiceTestPeer::IsNoFSegmentMountedForTesting(
     const UUID& segment_id) {
     const auto mounted_segments =
-        StoragePool::TestAccess::Segments(service_.storage_pool_)
-            .AcquireReadAccess()
-            .SnapshotNoFRegions();
+        service_.storage_pool_.Segments().NoFRegions();
     return std::any_of(
         mounted_segments.begin(), mounted_segments.end(),
         [&segment_id](const MountedNoFSegmentSnapshot& snapshot) {
@@ -202,6 +197,9 @@ MasterServiceTestPeer::RunTwoPhaseRemountForTesting(
         service_.PrepareRemountPlans(segments, client_id, *remount, plans);
     if (!status) {
         return tl::make_unexpected(status.error());
+    }
+    if (*status == MasterService::RemountPrepareStatus::kRetry) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     if (*status != MasterService::RemountPrepareStatus::kNeedsImport) {
         return {};

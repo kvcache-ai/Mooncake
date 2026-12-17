@@ -832,7 +832,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
         tenant_quota_policy_->OpenPolicyStoreOrThrow(
             config.tenant_quota_connector_type,
             config.tenant_quota_connector_uri, cluster_id_);
-        policy_ = tenant_quota_policy_.get();
     }
 
     // Validate offload tuning knobs here (not only via gflags validator),
@@ -1307,7 +1306,7 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
         if (!reserved) return tl::make_unexpected(reserved.error());
         reservation.emplace(std::move(reserved.value()));
     }
-    ErrorCode mount_result = ErrorCode::INTERNAL_ERROR;
+    tl::expected<void, ErrorCode> mount_result;
     {
         auto registration = client_sessions_.BeginRegistration(client_id);
         if (!registration) {
@@ -1323,22 +1322,22 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
             mount_result = storage_pool_.ApplyTopology(
                 StoragePool::Mount{segment, registration->Session()});
         }
-        if (mount_result != ErrorCode::OK &&
-            mount_result != ErrorCode::SEGMENT_ALREADY_EXISTS) {
-            return tl::make_unexpected(mount_result);
+        if (!mount_result &&
+            mount_result.error() != ErrorCode::SEGMENT_ALREADY_EXISTS) {
+            return mount_result;
         }
-        if (mount_result == ErrorCode::OK) {
+        if (mount_result) {
             registration->UpdateHostId(segment.host_id);
         }
         registration->Commit();
     }
 
-    if (mount_result == ErrorCode::OK && reservation) {
+    if (mount_result && reservation) {
         auto persisted = PersistSegmentOpForHA("MountSegment",
                                                std::move(*reservation), *entry);
         if (!persisted) return persisted;
     }
-    if (mount_result == ErrorCode::OK) {
+    if (mount_result) {
         NotifyPolicyCapacityChanged();
     }
     return {};
@@ -1356,15 +1355,11 @@ auto MasterService::MountNoFSegment(const NoFSegment& segment,
               << "client_id=" << client_id
               << ", action=mount_segment, segment_name=" << segment.name;
 
-    auto err =
+    auto mounted =
         storage_pool_.ApplyTopology(StoragePool::MountNoF{segment, client_id});
-    if (err == ErrorCode::SEGMENT_ALREADY_EXISTS) {
-        // Return OK because this is an idempotent operation
+    if (!mounted && mounted.error() == ErrorCode::SEGMENT_ALREADY_EXISTS)
         return {};
-    } else if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
-    }
-    return {};
+    return mounted;
 #endif
 }
 
@@ -1667,12 +1662,8 @@ auto MasterService::ReMountNoFSegment(const std::vector<NoFSegment>& segments,
                << ", error=nof_pool_disabled";
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 #else
-    ErrorCode err = storage_pool_.ApplyTopology(
+    return storage_pool_.ApplyTopology(
         StoragePool::RemountNoF{segments, client_id});
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
-    }
-    return {};
 #endif
 }
 
@@ -1714,8 +1705,8 @@ void MasterService::NotifyPolicyRestored() {
 }
 
 void MasterService::NotifyPolicyCapacityChanged() {
-    if (policy_ != nullptr) {
-        policy_->OnCapacityChanged();
+    if (tenant_quota_policy_) {
+        tenant_quota_policy_->OnCapacityChanged();
     }
 }
 
@@ -2830,9 +2821,10 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                 if (prepared_segment_ids.contains(segment.id)) {
                     continue;
                 }
-                auto txn =
-                    storage_pool_.ApplyTopology(StoragePool::PrepareUnmount{
-                        segment.id, job.client_id, RegionMedia::MEMORY});
+                auto txn = storage_pool_
+                               .LockForUnmount({segment.id, job.client_id,
+                                                RegionMedia::MEMORY})
+                               .Prepare();
                 if (txn.has_value()) {
                     job.prepared_segments.push_back(
                         {.segment_id = segment.id,
@@ -2903,17 +2895,17 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
 
         for (auto it = job.prepared_segments.begin();
              it != job.prepared_segments.end();) {
-            ErrorCode commit_result = ErrorCode::OK;
+            tl::expected<void, ErrorCode> commit_result;
             if (it->unmount_txn) {
                 commit_result = storage_pool_.ApplyTopology(
                     StoragePool::CommitUnmount{*it->unmount_txn, true});
             }
-            if (commit_result != ErrorCode::OK &&
-                commit_result != ErrorCode::SEGMENT_NOT_FOUND) {
+            if (!commit_result &&
+                commit_result.error() != ErrorCode::SEGMENT_NOT_FOUND) {
                 LOG(ERROR) << "client_id=" << job.client_id
                            << ", segment_name=" << it->segment_name
                            << ", action=commit_client_offboarding"
-                           << ", error=" << toString(commit_result);
+                           << ", error=" << toString(commit_result.error());
                 ++it;
                 continue;
             }
@@ -3023,24 +3015,19 @@ auto MasterService::UnmountSegmentImpl(
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // 1. Prepare to unmount the segment by invalidating its lifetime
     {
-        const auto mounted = storage_pool_.Segments().LookupRegion(segment_id);
-        if (!mounted ||
-            !MatchesRegionMedia(mounted->kind, RegionMedia::MEMORY)) {
-            return {};  // Unmount is idempotent for a missing segment.
-        }
-        if (expected_graceful_generation.has_value() &&
-            (mounted->client_id != client_id ||
-             mounted->status != SegmentStatus::GRACEFULLY_UNMOUNTING ||
-             mounted->generation != *expected_graceful_generation)) {
-            return {};  // Stale graceful-unmount timer.
-        }
-        if (reservation && !mounted->segment.te_endpoint.empty()) {
-            SegmentUnmountOp op{mounted->segment.te_endpoint};
+        auto unmount = storage_pool_.LockForUnmount(
+            {segment_id, client_id, RegionMedia::MEMORY,
+             expected_graceful_generation,
+             expected_graceful_generation.has_value()});
+        if (const auto endpoint =
+                reservation ? unmount.Endpoint() : std::string_view{};
+            !endpoint.empty()) {
+            SegmentUnmountOp op{std::string(endpoint)};
             auto bytes = struct_pack::serialize(op);
             entry.emplace();
             entry->op_type = OpType::SEGMENT_UNMOUNT;
             entry->tenant_id = TenantId::Default().value();
-            entry->object_key = mounted->segment.te_endpoint;
+            entry->object_key = endpoint;
             entry->payload = std::string(bytes.begin(), bytes.end());
             // PrepareUnmount invalidates the allocator, so validating at
             // Commit would be too late to preserve state on a rejected entry.
@@ -3048,9 +3035,7 @@ auto MasterService::UnmountSegmentImpl(
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
         }
-        auto txn = storage_pool_.ApplyTopology(StoragePool::PrepareUnmount{
-            segment_id, client_id, RegionMedia::MEMORY, mounted->generation,
-            expected_graceful_generation.has_value()});
+        auto txn = unmount.Prepare();
         if (!txn) {
             if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND ||
                 (expected_graceful_generation.has_value() &&
@@ -3077,11 +3062,9 @@ auto MasterService::UnmountSegmentImpl(
 
     // 3. Commit the unmount operation
     {
-        auto err = storage_pool_.ApplyTopology(
+        auto committed = storage_pool_.ApplyTopology(
             StoragePool::CommitUnmount{*unmount_txn});
-        if (err != ErrorCode::OK) {
-            return tl::make_unexpected(err);
-        }
+        if (!committed) return committed;
     }
 
     shared_lock.unlock();
@@ -3127,8 +3110,10 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
 
     // 1. Prepare to unmount the segment by invalidating its lifetime
     {
-        auto txn = storage_pool_.ApplyTopology(StoragePool::PrepareUnmount{
-            segment_id, client_id, RegionMedia::NOF});
+        auto txn =
+            storage_pool_
+                .LockForUnmount({segment_id, client_id, RegionMedia::NOF})
+                .Prepare();
         if (!txn) {
             if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND) {
                 // Return OK because this is an idempotent operation
@@ -3143,11 +3128,9 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
     ClearInvalidHandlesLocked();
 
     // 3. Commit the unmount operation
-    auto err =
+    auto committed =
         storage_pool_.ApplyTopology(StoragePool::CommitUnmount{*unmount_txn});
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
-    }
+    if (!committed) return committed;
     {
         std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
         nof_heartbeat_states_.erase(segment_id);
@@ -5335,51 +5318,21 @@ auto MasterService::CleanupStaleBeforeWrite(const char* why,
     return {};
 }
 
-template <typename Admit>
-auto MasterService::AdmitWithDfsRecovery(const ObjectIdentity& object_id,
-                                         const WriteStartPlan& plan,
-                                         uint64_t size,
-                                         const ReplicateConfig& config,
-                                         const Admit& admit)
-    -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
-    auto attempt_write = [&]()
-        -> tl::expected<std::vector<Replica::Descriptor>, AllocationError> {
-        std::unique_lock<std::mutex> group_lock;
-        if (!plan.group_id.empty() &&
-            weight_manager_.IsManagedGroup(plan.group_id)) {
-            group_lock =
-                weight_manager_.LockGroup(object_id.tenant_id, plan.group_id);
-            if (!weight_manager_.AllowsGroupMemberMutation(plan.group_id))
-                return tl::make_unexpected(
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
-        auto tier = weight_manager_.ResolveImportMemberTier(
-            object_id.tenant_id, plan.group_id, object_id.user_key, size,
-            plan.residency_affinity_id, config.data_type);
-        if (!tier) return tl::make_unexpected(tier.error());
-        auto result = admit(*tier, group_lock.owns_lock());
-        if (result && group_lock)
-            weight_manager_.RecordImportWrite(object_id.tenant_id,
-                                              plan.group_id);
-        return result;
-    };
+auto MasterService::AcquireWriteGroup(const ObjectIdentity& object_id,
+                                      const WriteStartPlan& plan, uint64_t size,
+                                      ObjectDataType data_type)
+    -> tl::expected<WriteGroupScope, ErrorCode> {
+    if (plan.group_id.empty() || !weight_manager_.IsManagedGroup(plan.group_id))
+        return WriteGroupScope{{}, WeightResidencyState::HOT};
 
-    // Reclaim at most twice: once behind any concurrent bucket eviction already
-    // in flight, then once more if the newly freed bucket was claimed first.
-    constexpr size_t kMaxRecoveryAttempts = 2;
-    auto result = attempt_write();
-    for (size_t attempt = 0; attempt < kMaxRecoveryAttempts && !result &&
-                             config.dfs_replica_num > 0;
-         ++attempt) {
-        if (!storage_pool_.RecoverAllocation(result.error())) {
-            break;
-        }
-        result = attempt_write();
-    }
-    if (!result) {
-        return tl::make_unexpected(result.error().code);
-    }
-    return std::move(*result);
+    auto lock = weight_manager_.LockGroup(object_id.tenant_id, plan.group_id);
+    if (!weight_manager_.AllowsGroupMemberMutation(plan.group_id))
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    auto tier = weight_manager_.ResolveImportMemberTier(
+        object_id.tenant_id, plan.group_id, object_id.user_key, size,
+        plan.residency_affinity_id, data_type);
+    if (!tier) return tl::make_unexpected(tier.error());
+    return WriteGroupScope{std::move(lock), *tier};
 }
 
 bool MasterService::IsProcessingWriteExpired(
@@ -5801,6 +5754,78 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPiecePutFinish(
     return results;
 }
 
+auto MasterService::PrepareKeyForPutStartLocked(
+    MetadataAccessorRW& accessor, WeightResidencyState tier,
+    std::chrono::system_clock::time_point now)
+    -> tl::expected<void, ErrorCode> {
+    if (auto admitted = accessor.AdmitWrite(); !admitted) return admitted;
+    if (accessor.IsPublished()) CleanupInvalidMemoryReplicas(accessor);
+    if (auto cleaned =
+            CleanupStaleBeforeWrite("PutStart(stale cleanup)", accessor);
+        !cleaned)
+        return cleaned;
+    if (!accessor.IsPublished()) return {};
+
+    auto& metadata = accessor.Get();
+    const auto* piece = accessor.GetPieceWrite();
+    const bool expired =
+        piece ? piece->IsExpired(now, put_start_discard_timeout_sec_)
+              : IsProcessingWriteExpired(metadata.put_start_time, now);
+    if (metadata.HasReplica(&Replica::fn_is_completed) || !expired) {
+        // A duplicate put renews the lease only on a readable publication.
+        if (HasReadableReplica(metadata)) {
+            metadata.GrantReadLease(
+                std::chrono::milliseconds(default_kv_lease_ttl_));
+        } else if (tier == WeightResidencyState::COLD) {
+            return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
+        }
+        return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+    }
+    if (ha_journal_.IsActive()) {
+        auto removed =
+            PersistRemoveForHA("PutStart(stale cleanup REMOVE)",
+                               accessor.GetTenantId(), accessor.GetKey());
+        if (!removed) return tl::make_unexpected(removed.error());
+    }
+    DiscardExpiredProcessingObjectLocked(accessor);
+    return {};
+}
+
+auto MasterService::PutStartCold(const UUID& client_id,
+                                 const ObjectIdentity& object_id,
+                                 uint64_t slice_length,
+                                 const ReplicateConfig& config,
+                                 const WriteStartPlan& plan)
+    -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    if (config.replica_num != 1 || config.nof_replica_num != 0 ||
+        config.dfs_replica_num != 0 || config.shared_nvme_kv_replica_num != 0)
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+
+    // Prefer the writer. Release the key, mount and session before trying
+    // the next candidate. A publication failure must reach the caller.
+    for (const auto& owner : storage_pool_.ColdWriteCandidates(client_id)) {
+        auto guard = client_sessions_.TryAcquireRetainingSession(owner);
+        if (!guard) continue;
+        const auto now = std::chrono::system_clock::now();
+        std::shared_lock lock(master_state_mutex_);
+        auto mount = storage_pool_.LockLocalSsd(owner);
+        MetadataAccessorRW accessor(
+            this, object_id,
+            MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
+        auto ready = PrepareKeyForPutStartLocked(
+            accessor, WeightResidencyState::COLD, now);
+        if (!ready) return tl::make_unexpected(ready.error());
+        auto reserved = mount.Reserve(slice_length, guard->Session());
+        if (!reserved) continue;
+        std::vector<Replica> replicas;
+        replicas.emplace_back(std::move(*reserved));
+        return InsertMetadata(accessor, client_id, slice_length, config,
+                              plan.group_id, plan.residency_affinity_id, now,
+                              plan.soft_pin_request, std::move(replicas));
+    }
+    return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+}
+
 auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                              const TenantId& tenant_id,
                              const uint64_t slice_length,
@@ -5812,101 +5837,45 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
     if (!plan) {
         return tl::make_unexpected(plan.error());
     }
-    using Admission =
-        tl::expected<std::vector<Replica::Descriptor>, AllocationError>;
-    auto publish = [&](const UUID& owner, const ClientSessionSharedPtr& session,
-                       bool& retry) -> Admission {
-        auto now = std::chrono::system_clock::now();
-        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        std::optional<StoragePool::LocalSsdWrite> mount_lock;
-        if (session) mount_lock.emplace(storage_pool_, owner);
-        // The accessor holds the key across the stale cleanup and the
-        // create, so no other writer of the key lands in between.
-        MetadataAccessorRW accessor(
-            this, object_id,
-            MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
-        if (auto admitted = accessor.AdmitWrite(); !admitted) {
-            return tl::make_unexpected(admitted.error());
-        }
-        if (accessor.IsPublished()) CleanupInvalidMemoryReplicas(accessor);
-        if (auto cleaned =
-                CleanupStaleBeforeWrite("PutStart(stale cleanup)", accessor);
-            !cleaned) {
-            return tl::make_unexpected(cleaned.error());
-        }
-        if (accessor.IsPublished()) {
-            auto& metadata = accessor.Get();
-            const auto* piece_write = accessor.GetPieceWrite();
-            const bool processing_expired =
-                piece_write != nullptr
-                    ? piece_write->IsExpired(now,
-                                             put_start_discard_timeout_sec_)
-                    : IsProcessingWriteExpired(metadata.put_start_time, now);
-            if (metadata.HasReplica(&Replica::fn_is_completed) ||
-                !processing_expired) {
-                // A put of what the store already holds is a read of it: the
-                // writer just showed the object is still wanted.
-                if (HasReadableReplica(metadata)) {
-                    metadata.GrantReadLease(
-                        std::chrono::milliseconds(default_kv_lease_ttl_));
-                }
-                if (mount_lock && !HasReadableReplica(metadata))
-                    return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
-                return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
-            }
-            if (ha_journal_.IsActive()) {
-                auto err = PersistRemoveForHA("PutStart(stale cleanup REMOVE)",
-                                              object_id.tenant_id, key);
-                if (!err) {
-                    return tl::make_unexpected(err.error());
-                }
-            }
-            DiscardExpiredProcessingObjectLocked(accessor);
+    for (size_t attempt = 0;; ++attempt) {
+        auto group =
+            AcquireWriteGroup(object_id, *plan, slice_length, config.data_type);
+        if (!group) return tl::make_unexpected(group.error());
+        if (group->tier == WeightResidencyState::COLD) {
+            auto result =
+                PutStartCold(client_id, object_id, slice_length, config, *plan);
+            if (result)
+                weight_manager_.RecordImportWrite(object_id.tenant_id,
+                                                  plan->group_id);
+            return result;
         }
 
-        if (mount_lock) {
-            auto reservation = mount_lock->Reserve(slice_length, session);
-            if (!reservation) {
-                retry = true;
-                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-            }
-            std::vector<Replica> replicas;
-            replicas.emplace_back(std::move(*reservation));
-            return InsertMetadata(accessor, client_id, slice_length, config,
-                                  plan->group_id, plan->residency_affinity_id,
-                                  now, plan->soft_pin_request,
-                                  std::move(replicas), std::nullopt);
+        tl::expected<std::vector<Replica::Descriptor>, AllocationError> result;
+        {
+            const auto now = std::chrono::system_clock::now();
+            std::shared_lock lock(master_state_mutex_);
+            // No other writer may land between stale cleanup and creation.
+            MetadataAccessorRW accessor(
+                this, object_id,
+                MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
+            auto ready =
+                PrepareKeyForPutStartLocked(accessor, group->tier, now);
+            if (!ready) return tl::make_unexpected(ready.error());
+            result = AllocateAndInsertMetadata(
+                accessor, client_id, slice_length, config, plan->writer_host_id,
+                plan->group_id, plan->residency_affinity_id, now,
+                plan->soft_pin_request);
         }
-        return AllocateAndInsertMetadata(
-            accessor, client_id, slice_length, config, plan->writer_host_id,
-            plan->group_id, plan->residency_affinity_id, now,
-            plan->soft_pin_request, std::nullopt);
-    };
-
-    auto admit = [&](WeightResidencyState tier, bool) -> Admission {
-        bool retry = false;
-        if (tier != WeightResidencyState::COLD)
-            return publish(client_id, {}, retry);
-        if (config.replica_num != 1 || config.nof_replica_num != 0 ||
-            config.dfs_replica_num != 0 ||
-            config.shared_nvme_kv_replica_num != 0)
-            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-
-        // Prefer the writer. Each attempt releases its key, mount and session
-        // before trying another client. Only a failed reservation is retryable.
-        for (const auto& owner : storage_pool_.ColdWriteCandidates(client_id)) {
-            auto guard = client_sessions_.TryAcquireRetainingSession(owner);
-            if (!guard) continue;
-            retry = false;
-            auto result = publish(owner, guard->Session(), retry);
-            if (!retry) return result;
+        if (result) {
+            if (group->lock)
+                weight_manager_.RecordImportWrite(object_id.tenant_id,
+                                                  plan->group_id);
+            return std::move(*result);
         }
-        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-    };
-
-    // Tenant over-quota remains a background-eviction concern. Bucket-count
-    // exhaustion is different: see AdmitWithDfsRecovery.
-    return AdmitWithDfsRecovery(object_id, *plan, slice_length, config, admit);
+        group->lock = {};
+        if (!storage_pool_.RecoverAllocation(result.error(), attempt))
+            return tl::make_unexpected(result.error().code);
+    }
 }
 
 tl::expected<std::string, ErrorCode> MasterService::ValidateColdWrite(
@@ -5954,33 +5923,31 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
     const UUID& owner, const ColdWriteRequest& request) {
     if (request.reservation == 0 || request.size == 0)
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
-    const auto matches = [&](const WeightColdReplicaToken& token) {
-        return token.key == request.key && token.size == request.size &&
-               token.writer == request.writer &&
-               token.original_owner == request.owner &&
-               token.reservation == request.reservation &&
-               token.checksum == request.checksum;
+    const TenantId tenant(request.tenant);
+    auto group_lock = weight_manager_.LockGroup(tenant, request.group_id);
+    const auto read_recovery =
+        [&]() -> tl::expected<WeightColdReplicaRecovery, ErrorCode> {
+        auto recovery = weight_manager_.GetColdReplica(
+            request.group_id, request.key, request.reservation);
+        if (!recovery || recovery->identity.tenant_id != request.tenant ||
+            MakeWeightPayloadGroupId(recovery->identity) != request.group_id ||
+            (recovery->availability != WeightAvailabilityState::READY &&
+             recovery->availability != WeightAvailabilityState::DEGRADED))
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        const auto& token = recovery->token;
+        if (token.writer != request.writer || token.size != request.size ||
+            token.original_owner != request.owner ||
+            token.checksum != request.checksum)
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        return std::move(*recovery);
     };
-    auto recovery = weight_manager_.GetColdReplica(
-        request.group_id, request.key, request.reservation);
-    if (!recovery || recovery->identity.tenant_id != request.tenant ||
-        MakeWeightPayloadGroupId(recovery->identity) != request.group_id ||
-        !matches(recovery->token) ||
-        (recovery->availability != WeightAvailabilityState::READY &&
-         recovery->availability != WeightAvailabilityState::DEGRADED))
-        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
-    const auto identity = recovery->identity;
-    auto group_lock = weight_manager_.LockGroup(TenantId(identity.tenant_id),
-                                                request.group_id);
-    recovery = weight_manager_.GetColdReplica(request.group_id, request.key,
-                                              request.reservation);
-    if (!recovery || !matches(recovery->token) ||
-        (recovery->availability != WeightAvailabilityState::READY &&
-         recovery->availability != WeightAvailabilityState::DEGRADED))
-        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    auto recovery = read_recovery();
+    if (!recovery) return tl::make_unexpected(recovery.error());
     if (recovery->has_operation)
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    const auto token = recovery->token;
+    if (!IsTenantRegistered(tenant))
+        return tl::make_unexpected(ErrorCode::TENANT_NOT_REGISTERED);
+    const auto& token = recovery->token;
     if (token.current_owner != owner &&
         storage_pool_.HasLocalSsd(token.current_owner) &&
         client_sessions_.TryAcquireRetainingSession(token.current_owner))
@@ -5988,12 +5955,22 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
     auto owner_guard = client_sessions_.TryAcquireRetainingSession(owner);
     if (!owner_guard)
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    const TenantId tenant(identity.tenant_id);
     const auto session = owner_guard->Session();
-    const auto other_live_owner = [&](const Replica& replica) {
-        const auto other = replica.get_local_disk_client_id();
-        return other && *other != owner &&
-               !replica.has_stale_local_disk_client();
+    const auto validate_route =
+        [&](const ObjectMetadata& metadata) -> tl::expected<void, ErrorCode> {
+        if (metadata.group_id != request.group_id ||
+            metadata.TotalLength() != token.size ||
+            metadata.client_id != token.writer ||
+            metadata.GetPart(0).checksum() != token.checksum)
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        if (metadata.HasReplica([&](const Replica& replica) {
+                const auto other = replica.get_local_disk_client_id();
+                return other && *other != owner &&
+                       !replica.has_stale_local_disk_client();
+            }))
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        return {};
     };
     LocalSsdManager::Mount mount;
     {
@@ -6005,23 +5982,18 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
         MetadataAccessorRO accessor(this,
                                     MakeObjectIdentity(request.key, tenant));
         if (accessor.Exists()) {
-            const auto& metadata = accessor.Get();
-            if (metadata.group_id != request.group_id ||
-                metadata.TotalLength() != token.size ||
-                metadata.client_id != token.writer ||
-                metadata.GetPart(0).checksum() != token.checksum)
-                return tl::make_unexpected(ErrorCode::INVALID_WRITE);
-            if (metadata.HasReplica(other_live_owner))
-                return tl::make_unexpected(
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            if (auto valid = validate_route(accessor.Get()); !valid)
+                return valid;
         }
     }
     owner_guard.reset();
     // Persist the owner CAS before publishing its route. A crash between the
     // two leaves a retryable token, never a second live owner.
     auto rebound = weight_manager_.ReattachColdReplica(
-        identity, token.reservation, token.current_owner, owner, group_lock);
+        recovery->identity, token.reservation, token.current_owner, owner,
+        std::move(group_lock));
     if (!rebound) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    group_lock = std::move(*rebound);
     auto retained = client_sessions_.TryAcquireRetainingSession(owner);
     if (!retained || retained->Session() != session)
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -6030,12 +6002,8 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
     const auto write_endpoint = mount_lock.Endpoint();
     if (!write_endpoint || !mount || mount != mount_lock.mount())
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-    auto current = weight_manager_.GetColdReplica(request.group_id, request.key,
-                                                  request.reservation);
-    if (!current ||
-        (current->availability != WeightAvailabilityState::READY &&
-         current->availability != WeightAvailabilityState::DEGRADED) ||
-        !matches(current->token) || current->token.current_owner != owner)
+    auto current = read_recovery();
+    if (!current || current->token.current_owner != owner)
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     MetadataAccessorRW accessor(this, MakeObjectIdentity(request.key, tenant),
                                 MetadataAccessorRW::CreateKey{});
@@ -6049,13 +6017,7 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
         accessor.Get().MutablePart(0).SetChecksum(token.checksum);
     }
     auto& metadata = accessor.Get();
-    if (metadata.group_id != request.group_id ||
-        metadata.TotalLength() != token.size ||
-        metadata.client_id != token.writer ||
-        metadata.GetPart(0).checksum() != token.checksum)
-        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
-    if (metadata.HasReplica(other_live_owner))
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    if (auto valid = validate_route(metadata); !valid) return valid;
     if (metadata.HasReplica([&](const Replica& replica) {
             return replica.is_completed() &&
                    replica.get_local_disk_client_id() == owner &&
@@ -6369,6 +6331,26 @@ bool ConflictsWithLocalDiskReport(const ObjectMetadata& metadata,
 }
 }  // namespace
 
+bool MasterService::UpsertLocalDiskReplica(ObjectMetadata& metadata,
+                                           Replica& replica,
+                                           StoragePool::LocalSsdWrite& mount) {
+    if (metadata.HasReplica(&Replica::fn_is_local_disk_replica)) {
+        const auto client = replica.local_disk_data().client_id;
+        metadata.VisitReplicas(
+            [client](const Replica& existing) {
+                return existing.get_local_disk_client_id() == client;
+            },
+            [&](Replica& existing) { mount.Update(existing, replica); });
+        return false;
+    }
+    mount.Charge(replica.local_disk_data().object_size);
+    std::vector<Replica> replicas;
+    replicas.emplace_back(std::move(replica));
+    metadata.AddReplicas(std::move(replicas));
+    SyncCacheTotalAccounting(metadata);
+    return true;
+}
+
 auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
                                                 const std::string& key,
                                                 const TenantId& tenant_id,
@@ -6378,9 +6360,9 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     // Held for the whole request, so the policy's control plane cannot revoke
     // the tenant between the admission and the write.
-    std::unique_ptr<AdmissionToken> admission;
-    if (policy_ != nullptr) {
-        auto admitted = policy_->AdmitWrite(normalized_tenant);
+    TenantQuotaPolicy::AdmissionGuard admission;
+    if (tenant_quota_policy_) {
+        auto admitted = tenant_quota_policy_->AdmitWrite(normalized_tenant);
         if (!admitted) {
             return tl::make_unexpected(admitted.error());
         }
@@ -6427,32 +6409,22 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     replica.bindLocalDiskMount(mount);
     if (ConflictsWithLocalDiskReport(metadata, replica))
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    const bool replacing_existing =
-        metadata.HasReplica(&Replica::fn_is_local_disk_replica);
 
     if (ha_journal_.IsActive()) {
+        bool replacing_existing = false;
         std::vector<Replica::Descriptor> post;
         for (const auto& existing : metadata.GetAllReplicas()) {
-            if (existing.status() != ReplicaStatus::COMPLETE) continue;
-            if (IsDeadAllocatorReplica(existing)) continue;
-            if (replacing_existing &&
-                existing.type() == ReplicaType::LOCAL_DISK &&
-                existing.get_descriptor()
-                        .get_local_disk_descriptor()
-                        .client_id == client_id) {
-                // Substitute with the updated descriptor.
-                Replica::Descriptor updated = existing.get_descriptor();
-                updated.get_local_disk_descriptor().transport_endpoint =
-                    replica.get_descriptor()
-                        .get_local_disk_descriptor()
-                        .transport_endpoint;
-                updated.get_local_disk_descriptor().object_size =
-                    replica.get_descriptor()
-                        .get_local_disk_descriptor()
-                        .object_size;
-                post.push_back(std::move(updated));
-            } else {
-                post.push_back(existing.get_descriptor());
+            // A processing reservation counts as an existing replica, but
+            // must not be published by a rescan before FinishColdWrite.
+            if (existing.is_local_disk_replica()) replacing_existing = true;
+            if (!existing.is_completed() || IsDeadAllocatorReplica(existing))
+                continue;
+            auto& descriptor = post.emplace_back(existing.get_descriptor());
+            if (existing.get_local_disk_client_id() == client_id) {
+                auto& disk = descriptor.get_local_disk_descriptor();
+                const auto& report = replica.local_disk_data();
+                disk.transport_endpoint = report.transport_endpoint;
+                disk.object_size = report.object_size;
             }
         }
         if (!replacing_existing) {
@@ -6460,8 +6432,6 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
             post.push_back(replica.get_descriptor());
         }
 
-        // A same-mount rescan can refresh a cold reservation. Only
-        // FinishColdWrite can publish its first completed replica.
         if (!post.empty()) {
             auto persist_result = AppendOpLogVisibleBeforeDurable(
                 OpType::PUT_END, object_id.tenant_id.value(), key,
@@ -6473,23 +6443,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         }
     }
 
-    if (!replacing_existing) {
-        mount_lock.Charge(replica.local_disk_data().object_size);
-        std::vector<Replica> replicas;
-        replicas.emplace_back(std::move(replica));
-        metadata.AddReplicas(std::move(replicas));
-        SyncCacheTotalAccounting(metadata);
-        return true;
-    }
-
-    metadata.VisitReplicas(
-        [client_id](const Replica& rep) {
-            return rep.type() == ReplicaType::LOCAL_DISK &&
-                   rep.get_descriptor().get_local_disk_descriptor().client_id ==
-                       client_id;
-        },
-        [&](Replica& rep) { mount_lock.Update(rep, replica); });
-    return false;
+    return UpsertLocalDiskReplica(metadata, replica, mount_lock);
 }
 
 auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
@@ -6684,10 +6638,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
     const std::string& residency_affinity_id = plan->residency_affinity_id;
     const ResolvedSoftPinRequest& soft_pin_request = plan->soft_pin_request;
 
-    auto admit = [&](WeightResidencyState tier, bool group_locked)
+    auto upsert = [&](const WriteGroupScope& group)
         -> tl::expected<std::vector<Replica::Descriptor>, AllocationError> {
-        if (tier == WeightResidencyState::COLD)
-            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
         ReplicateConfig allocation_config = config;
         std::string allocation_group_id = group_id;
         std::string allocation_session_id;
@@ -6735,7 +6687,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
 
             // Managed writes must acquire the group lock before the shard
             // lock. Require an explicit group before any stale cleanup.
-            if (accessor.IsPublished() && !group_locked &&
+            if (accessor.IsPublished() && !group.lock &&
                 weight_manager_.IsManagedGroup(accessor.Get().group_id)) {
                 return tl::make_unexpected(
                     ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -7086,10 +7038,23 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
         }
     };
 
-    // Over-quota is rejected outright. Making room is the namespace policy's
-    // maintenance pass, not the write path's: this write fails, the evictor
-    // builds headroom, the next one succeeds.
-    return AdmitWithDfsRecovery(object_id, *plan, slice_length, config, admit);
+    for (size_t attempt = 0;; ++attempt) {
+        auto group =
+            AcquireWriteGroup(object_id, *plan, slice_length, config.data_type);
+        if (!group) return tl::make_unexpected(group.error());
+        if (group->tier == WeightResidencyState::COLD)
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        auto result = upsert(*group);
+        if (result) {
+            if (group->lock)
+                weight_manager_.RecordImportWrite(object_id.tenant_id,
+                                                  group_id);
+            return std::move(*result);
+        }
+        group->lock = {};
+        if (!storage_pool_.RecoverAllocation(result.error(), attempt))
+            return tl::make_unexpected(result.error().code);
+    }
 }
 
 auto MasterService::UpsertEnd(const UUID& client_id,
@@ -9008,26 +8973,10 @@ auto MasterService::NotifyOffloadSuccess(
                                                             replica)) {
                         batch_error = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
                         break;
-                    } else if (!obj_metadata.HasReplica(
-                                   &Replica::fn_is_local_disk_replica)) {
-                        std::vector<Replica> replicas;
-                        replicas.emplace_back(std::move(replica));
-                        obj_metadata.AddReplicas(std::move(replicas));
-                        SyncCacheTotalAccounting(obj_metadata);
+                    } else if (UpsertLocalDiskReplica(obj_metadata, replica,
+                                                      mount_lock)) {
                         MasterMetricManager::instance().inc_offload_completed(
                             UuidToString(client_id));
-                        mount_lock.Charge(metadata.data_size);
-                    } else {
-                        obj_metadata.VisitReplicas(
-                            [client_id](const Replica& rep) {
-                                return rep.type() == ReplicaType::LOCAL_DISK &&
-                                       rep.get_descriptor()
-                                               .get_local_disk_descriptor()
-                                               .client_id == client_id;
-                            },
-                            [&](Replica& rep) {
-                                mount_lock.Update(rep, replica);
-                            });
                     }
                     // Under the key's lock, so the release that publishes
                     // the KV delta reports the memory gone.
@@ -10956,9 +10905,10 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     std::optional<RegionUnmountTxn> unmount_txn;
     {
-        auto txn = storage_pool_.ApplyTopology(
-            StoragePool::PrepareUnmount{snapshot.segment_id, snapshot.client_id,
-                                        RegionMedia::NOF, snapshot.generation});
+        auto txn = storage_pool_
+                       .LockForUnmount({snapshot.segment_id, snapshot.client_id,
+                                        RegionMedia::NOF, snapshot.generation})
+                       .Prepare();
         if (!txn) {
             if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND ||
                 txn.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
@@ -10982,14 +10932,14 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
     ClearInvalidHandlesLocked();
 
     {
-        ErrorCode err = storage_pool_.ApplyTopology(
+        auto committed = storage_pool_.ApplyTopology(
             StoragePool::CommitUnmount{*unmount_txn});
-        if (err != ErrorCode::OK && err != ErrorCode::SEGMENT_NOT_FOUND) {
+        if (!committed && committed.error() != ErrorCode::SEGMENT_NOT_FOUND) {
             LOG(ERROR) << "segment_id=" << snapshot.segment_id
                        << ", segment_name=" << snapshot.segment.name
                        << ", error=commit_unmount_nof_segment_by_"
                           "heartbeat_failed"
-                       << ", reason=" << err;
+                       << ", reason=" << committed.error();
             return false;
         }
     }

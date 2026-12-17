@@ -145,15 +145,15 @@ class KvcsDfsOnlyPolicy final : public eviction::EvictionPolicy {
 
 class LocalImmediateReclaimer final : public eviction::Reclaimer {
    public:
-    // Matches production ImmediateReclaimer so tests cover
-    // ProviderDeleteReclaimer forcing serial eviction despite a
-    // parallel-capable metadata reclaimer.
+    bool reject_retirement{false};
     bool SupportsParallel() const override { return true; }
 
     tl::expected<eviction::Effect, ErrorCode> Apply(
         metadata::Namespace& ns, const route::WriteGuard& hold,
         const eviction::Plan& plan, const eviction::Report&) override {
         (void)ns;
+        if (reject_retirement)
+            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         auto& metadata = hold.metadata();
         eviction::Effect effect;
         effect.detached = metadata.PopReplicas([&plan](const Replica& r) {
@@ -354,6 +354,33 @@ TEST(KvcsManagerTest, RefreshWatermarkEvictionAdmissionGateAndFailureReset) {
     const auto cleared = manager.Usage();
     EXPECT_FALSE(cleared.enabled);
     EXPECT_EQ(cleared.used_bytes, 0U);
+}
+
+TEST(KvcsManagerTest, RetirementRetryKeepsFenceWithoutRepeatingProviderDelete) {
+    LocalKvcsHarness harness;
+    auto driver_owner = std::make_unique<FakeKvcsDriver>();
+    auto* driver = driver_owner.get();
+    driver->SetStats(1000, 900);
+    KvcsManager manager;
+    manager.ConfigureForTesting(std::make_unique<KvcsCapacityProvider>(
+                                    1, "mp-1", std::move(driver_owner)),
+                                harness.Host(), harness.reclaimer, true, 0.8,
+                                0.5);
+    harness.PublishKvcsObject("victim", 400);
+    harness.reclaimer.reject_retirement = true;
+    manager.RefreshAndEvictForTesting();
+    ASSERT_EQ(driver->DeletedKeys().size(), 1u);
+    EXPECT_TRUE(manager.IsDeleting("victim"));
+    EXPECT_FALSE(manager.IsDeleting("other"));
+    EXPECT_EQ(harness.DfsReplicaCount("victim"), 1u);
+
+    // Even below the watermark the next refresh has to finish retirement.
+    driver->SetStats(1000, 500);
+    harness.reclaimer.reject_retirement = false;
+    manager.RefreshAndEvictForTesting();
+    EXPECT_EQ(driver->DeletedKeys().size(), 1u);
+    EXPECT_FALSE(manager.IsDeleting("victim"));
+    EXPECT_EQ(harness.DfsReplicaCount("victim"), 0u);
 }
 
 TEST(KvcsManagerTest, ProviderIoDoesNotBlockUsageOrMakeDescriptor) {

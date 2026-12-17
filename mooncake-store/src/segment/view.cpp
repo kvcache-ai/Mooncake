@@ -1,8 +1,34 @@
 #include "segment/view.h"
 
-#include <utility>
+#include "segment/pool_read_access.h"
+#include "replica.h"
 
 namespace mooncake {
+namespace {
+
+StorageUsage UsageByName(const SegmentPool::ReadAccess& access,
+                         std::string_view name) {
+    StorageUsage result{};
+    for (auto kind :
+         {AllocationCandidateKind::NATIVE, AllocationCandidateKind::CXL}) {
+        size_t used = 0, capacity = 0;
+        if (access.QueryAllocationCandidates(name, kind, used, capacity) ==
+            ErrorCode::OK) {
+            result.used_bytes += used;
+            result.capacity_bytes += capacity;
+        }
+    }
+    return result;
+}
+
+bool CanCopy(const RegionCatalog& catalog, std::string_view source,
+             std::string_view target) {
+    const auto* src = catalog.FindPreferredByName(source, RegionMedia::MEMORY);
+    const auto* dst = catalog.FindPreferredByName(target, RegionMedia::MEMORY);
+    return src && dst && CanCopyWithinFabric(src->segment, dst->segment);
+}
+
+}  // namespace
 
 std::vector<Segment> SegmentView::ClientSegments(const UUID& client) const {
     std::vector<Segment> result;
@@ -35,12 +61,10 @@ std::vector<SegmentView::DrainCandidate> SegmentView::SnapshotDrainCandidates(
     auto access = pool_.AcquireReadAccess();
     const auto collect = [&](const std::string& name) {
         if (!access.IsMemorySegmentAllocatable(name) ||
-            !access.CanCopyWithinFabric(source, name))
+            !CanCopy(access.Catalog(), source, name))
             return;
-        StorageUsage usage;
-        if (access.QueryMemorySegmentUsage(
-                name, usage.used_bytes, usage.capacity_bytes) == ErrorCode::OK)
-            result.push_back({name, usage});
+        const auto usage = UsageByName(access, name);
+        if (usage.capacity_bytes != 0) result.push_back({name, usage});
     };
     if (targets.empty()) {
         for (const auto& region : access.Catalog().Regions())
@@ -62,12 +86,10 @@ std::vector<MemorySegmentSnapshot> SegmentView::MemorySegments() const {
         const auto& name = region.segment.name;
         const auto* preferred =
             access.Catalog().FindPreferredByName(name, RegionMedia::MEMORY);
-        StorageUsage usage;
-        (void)access.QueryMemorySegmentUsage(name, usage.used_bytes,
-                                             usage.capacity_bytes);
         result.push_back(
             {region.segment, region.client_id,
-             preferred ? preferred->status : SegmentStatus::UNDEFINED, usage,
+             preferred ? preferred->status : SegmentStatus::UNDEFINED,
+             UsageByName(access, name),
              access.IsMemorySegmentAllocatable(name)});
     }
     return result;
@@ -89,10 +111,9 @@ std::optional<SegmentStatus> SegmentView::MemoryStatus(
 
 tl::expected<StorageUsage, ErrorCode> SegmentView::MemoryUsage(
     std::string_view name) const {
-    StorageUsage usage;
-    auto err = pool_.AcquireReadAccess().QueryMemorySegmentUsage(
-        name, usage.used_bytes, usage.capacity_bytes);
-    if (err != ErrorCode::OK) return tl::make_unexpected(err);
+    auto usage = UsageByName(pool_.AcquireReadAccess(), name);
+    if (!usage.capacity_bytes)
+        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     return usage;
 }
 
@@ -101,7 +122,8 @@ bool SegmentView::HasAllocatedMemory(std::string_view name) const {
 }
 
 bool SegmentView::HasMemoryEndpoint(std::string_view endpoint) const {
-    return pool_.AcquireReadAccess().HasSegmentByEndpoint(endpoint);
+    return pool_.AcquireReadAccess().Catalog().FindByEndpoint(
+               endpoint, RegionMedia::MEMORY) != nullptr;
 }
 
 bool SegmentView::IsFabricEligible(std::span<const Replica> replicas,
@@ -117,7 +139,40 @@ bool SegmentView::IsFabricEligible(std::span<const Replica> replicas,
 
 bool SegmentView::CanCopyWithinFabric(std::string_view source,
                                       std::string_view target) const {
-    return pool_.AcquireReadAccess().CanCopyWithinFabric(source, target);
+    return CanCopy(pool_.AcquireReadAccess().Catalog(), source, target);
+}
+
+std::vector<MountedNoFSegmentSnapshot> SegmentView::NoFRegions() const {
+    std::vector<MountedNoFSegmentSnapshot> snapshots;
+    auto access = pool_.AcquireReadAccess();
+    for (const auto& mounted : access.Catalog().Regions()) {
+        if (mounted.kind != RegionKind::NOF) {
+            continue;
+        }
+        snapshots.push_back(MountedNoFSegmentSnapshot{
+            .segment_id = mounted.segment.id,
+            .client_id = mounted.client_id,
+            .segment = ToNoFSegment(mounted.segment),
+            .status = mounted.status,
+            .generation = mounted.generation,
+        });
+    }
+    return snapshots;
+}
+
+std::vector<NoFRegionOwner> SegmentView::NoFOwners(
+    std::string_view name) const {
+    std::vector<NoFRegionOwner> result;
+    auto access = pool_.AcquireReadAccess();
+    for (const auto& mounted : access.Catalog().RegionsByName(name)) {
+        if (mounted.kind == RegionKind::NOF) {
+            result.push_back(NoFRegionOwner{
+                .segment_id = mounted.segment.id,
+                .client_id = mounted.client_id,
+            });
+        }
+    }
+    return result;
 }
 
 tl::expected<void, ErrorCode> SegmentView::ValidateTargets(

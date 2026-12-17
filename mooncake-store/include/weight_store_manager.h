@@ -52,13 +52,14 @@ class WeightStoreManager {
         uint64_t reservation) const {
         return weight_metadata_.GetColdReplica(group_id, key, reservation);
     }
-    // The caller passes the owning group lock. While waiting for durability
-    // only this group's mutations are fenced. Returns with the lock held.
-    WeightMetadataStore::Result<WeightRevisionMetadata> ReattachColdReplica(
+    // Consume the outermost lock. While waiting for durability only the
+    // group is fenced. Success hands the stripe back locked for publication.
+    [[nodiscard]] WeightMetadataStore::Result<std::unique_lock<std::mutex>>
+    ReattachColdReplica(
         const WeightRevisionIdentity& identity, uint64_t reservation,
         const std::pair<uint64_t, uint64_t>& expected_current_owner,
         const std::pair<uint64_t, uint64_t>& new_owner,
-        std::unique_lock<std::mutex>& group_lock);
+        std::unique_lock<std::mutex> group_lock);
     // Configure before starting the master workers; this is not a live setter.
     void SetImportIdleTimeoutMs(uint64_t timeout_ms) {
         import_idle_timeout_ms_ = timeout_ms;

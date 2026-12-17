@@ -88,9 +88,9 @@ class PrefetchTaskMasterTest;
 /*
  * @brief MasterService is the main class for the master server.
  * Lock order: To avoid deadlocks, the following lock order should be followed:
+ * 0. the weight group stripe, for managed writes
  * 1. the session registry mutex
- * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
- *    the tenant quota policy's policy lock)
+ * 2. the policy read lock held by TenantQuotaPolicy::AdmitWrite
  * 3. master_state_mutex_
  * 4. StoragePool per-client shared/exclusive SSD mount gate
  * 5. one key of a namespace (additional bucket keys by try-lock only)
@@ -1291,12 +1291,8 @@ class MasterService {
     };
 
     StoragePool storage_pool_;
-    // Multi-tenancy, when enabled; the namespace policy below points at it.
+    // Namespaces borrow the policy, so it must outlive them.
     std::unique_ptr<TenantQuotaPolicy> tenant_quota_policy_;
-    // The policy every namespace is created under; null without one. Set in
-    // the constructor, before any namespace is created, and declared before
-    // the namespaces so that it outlives them.
-    NamespacePolicy* policy_ = nullptr;
 
     // Subscribes KV event state transitions to every namespace's object route.
     // Declared before `namespaces_` so it outlives every namespace.
@@ -1325,9 +1321,10 @@ class MasterService {
     // (declared below) is in by then.
     metadata::NamespaceTable namespaces_{[this](const TenantId& tenant_id) {
         return std::make_unique<metadata::Namespace>(
-            tenant_id, policy_,
-            policy_ == nullptr ? nullptr
-                               : policy_->OnNamespaceCreated(tenant_id),
+            tenant_id, tenant_quota_policy_.get(),
+            tenant_quota_policy_
+                ? tenant_quota_policy_->OnNamespaceCreated(tenant_id)
+                : nullptr,
             std::make_unique<metadata::LeaseEvictionIndex>(
                 metadata::LeaseEvictionIndex::Options{
                     .defer_until_soft_pin_expiry =
@@ -1387,6 +1384,11 @@ class MasterService {
     static bool HasCompletedMemoryCacheReplica(const ObjectMetadata& metadata);
     static bool HasCompletedDiskCacheReplica(const ObjectMetadata& metadata);
     static void SyncCacheTotalAccounting(ObjectMetadata& metadata);
+    // Called with the mount gate and key held, after conflict checks and
+    // any required HA record. Returns true only for a new replica.
+    static bool UpsertLocalDiskReplica(ObjectMetadata& metadata,
+                                       Replica& replica,
+                                       StoragePool::LocalSsdWrite& mount);
     static void AccountCacheTotalRemoval(ObjectMetadata& metadata);
     std::vector<Replica> PopReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata,
@@ -1640,13 +1642,23 @@ class MasterService {
     // with OBJECT_ALREADY_EXISTS.
     auto CleanupStaleBeforeWrite(const char* why, MetadataAccessorRW& accessor)
         -> tl::expected<void, ErrorCode>;
-    // Each retry revalidates the group and key. Neither guard spans
-    // single-flight DFS recovery, which may evict other keys and unlink files.
-    template <typename Admit>
-    auto AdmitWithDfsRecovery(const ObjectIdentity& object_id,
-                              const WriteStartPlan& plan, uint64_t size,
-                              const ReplicateConfig& config, const Admit& admit)
+    struct WriteGroupScope {
+        std::unique_lock<std::mutex> lock;
+        WeightResidencyState tier;
+    };
+    auto AcquireWriteGroup(const ObjectIdentity& object_id,
+                           const WriteStartPlan& plan, uint64_t size,
+                           ObjectDataType data_type)
+        -> tl::expected<WriteGroupScope, ErrorCode>;
+    auto PrepareKeyForPutStartLocked(MetadataAccessorRW& accessor,
+                                     WeightResidencyState tier,
+                                     std::chrono::system_clock::time_point now)
+        -> tl::expected<void, ErrorCode>;
+    auto PutStartCold(const UUID& client_id, const ObjectIdentity& object_id,
+                      uint64_t slice_length, const ReplicateConfig& config,
+                      const WriteStartPlan& plan)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
+
     // The first step of an accessor that holds a key by name: drops the held
     // object's memory replicas whose segment is gone, and the object with them
     // when none is left valid.

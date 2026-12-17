@@ -7,9 +7,15 @@
 #include "config/replica_selection_config.h"
 #include "config/distributed_storage_config.h"
 #include "common/file_util.h"
+#include "segment/pool_read_access.h"
 
 namespace mooncake {
 namespace {
+
+tl::expected<void, ErrorCode> TopologyResult(ErrorCode status) {
+    if (status != ErrorCode::OK) return tl::make_unexpected(status);
+    return {};
+}
 
 bool EvictionCanHelp(const PlacementDiagnostics& diagnostics) {
     return diagnostics.has_sufficient_active_entry_count &&
@@ -302,6 +308,17 @@ auto StoragePool::AllocateReplicas(std::vector<Replica>& replicas,
     size_t allocated_nof_replicas = 0;
     bool should_request_memory_eviction = false;
     bool should_request_nof_eviction = false;
+    // An early placement failure only requests eviction on that medium.
+    // The final count check covers all media, including partial placements.
+    const auto record_failure = [&](RegionMedia medium) {
+        MasterMetricManager::instance().inc_put_start_alloc_failures();
+        if (medium != RegionMedia::NOF && should_request_memory_eviction &&
+            allocated_memory_replicas < config.replica_num)
+            RecordAllocationFailure(RegionMedia::MEMORY);
+        if (medium != RegionMedia::MEMORY && should_request_nof_eviction &&
+            allocated_nof_replicas < config.nof_replica_num)
+            RecordAllocationFailure(RegionMedia::NOF);
+    };
 
     if (config.replica_num > 0) {
         auto resolved = ResolvePlacementRequest(config);
@@ -341,10 +358,7 @@ auto StoragePool::AllocateReplicas(std::vector<Replica>& replicas,
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
             if (write_mode != ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
-                MasterMetricManager::instance().inc_put_start_alloc_failures();
-                if (should_request_memory_eviction) {
-                    RecordAllocationFailure(RegionMedia::MEMORY);
-                }
+                record_failure(RegionMedia::MEMORY);
                 return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
             }
         } else {
@@ -374,9 +388,7 @@ auto StoragePool::AllocateReplicas(std::vector<Replica>& replicas,
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
             if (write_mode != ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
-                MasterMetricManager::instance().inc_put_start_alloc_failures();
-                if (should_request_nof_eviction)
-                    RecordAllocationFailure(RegionMedia::NOF);
+                record_failure(RegionMedia::NOF);
                 return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
             }
         } else {
@@ -395,22 +407,9 @@ auto StoragePool::AllocateReplicas(std::vector<Replica>& replicas,
             : HasExpectedReplicaAllocation(config, allocated_memory_replicas,
                                            allocated_nof_replicas);
     if (!satisfied) {
-        if ((config.replica_num > 0 &&
-             allocated_memory_replicas != config.replica_num) ||
-            (config.nof_replica_num > 0 &&
-             allocated_nof_replicas != config.nof_replica_num)) {
-            MasterMetricManager::instance().inc_put_start_alloc_failures();
-            if (config.replica_num > 0 &&
-                allocated_memory_replicas != config.replica_num &&
-                should_request_memory_eviction) {
-                RecordAllocationFailure(RegionMedia::MEMORY);
-            }
-            if (config.nof_replica_num > 0 &&
-                allocated_nof_replicas != config.nof_replica_num) {
-                if (should_request_nof_eviction)
-                    RecordAllocationFailure(RegionMedia::NOF);
-            }
-        }
+        if (allocated_memory_replicas < config.replica_num ||
+            allocated_nof_replicas < config.nof_replica_num)
+            record_failure(RegionMedia::ANY);
         VLOG(1) << "Failed to satisfy replica allocation requirement for key="
                 << key << ", requested_memory_replicas=" << config.replica_num
                 << ", allocated_memory_replicas=" << allocated_memory_replicas
@@ -471,19 +470,19 @@ auto StoragePool::AllocateReplicas(std::vector<Replica>& replicas,
     return {};
 }
 
-ErrorCode StoragePool::ApplyTopology(Mount op) {
-    return segment_pool_.AcquireWriteAccess().MountSegment(
-        op.segment, std::move(op.session));
+tl::expected<void, ErrorCode> StoragePool::ApplyTopology(Mount op) {
+    return TopologyResult(segment_pool_.AcquireWriteAccess().MountSegment(
+        op.segment, std::move(op.session)));
 }
 
-ErrorCode StoragePool::ApplyTopology(MountNoF op) {
-    return segment_pool_.AcquireWriteAccess().MountNoFSegment(op.segment,
-                                                              op.client);
+tl::expected<void, ErrorCode> StoragePool::ApplyTopology(MountNoF op) {
+    return TopologyResult(segment_pool_.AcquireWriteAccess().MountNoFSegment(
+        op.segment, op.client));
 }
 
-ErrorCode StoragePool::ApplyTopology(RemountNoF op) {
-    return segment_pool_.AcquireWriteAccess().ReMountNoFSegments(op.segments,
-                                                                 op.client);
+tl::expected<void, ErrorCode> StoragePool::ApplyTopology(RemountNoF op) {
+    return TopologyResult(segment_pool_.AcquireWriteAccess().ReMountNoFSegments(
+        op.segments, op.client));
 }
 
 tl::expected<std::vector<StoragePool::RemountState>, ErrorCode>
@@ -518,28 +517,41 @@ tl::expected<bool, ErrorCode> StoragePool::ApplyTopology(Remount op) {
     return true;
 }
 
-tl::expected<RegionUnmountTxn, ErrorCode> StoragePool::ApplyTopology(
-    PrepareUnmount op) {
-    auto access = segment_pool_.AcquireWriteAccess();
-    if (op.graceful) {
-        if (!op.generation)
+StoragePool::LockedUnmount::LockedUnmount(StoragePool& pool, PrepareUnmount op)
+    : access_(pool.segment_pool_.AcquireWriteAccess()), op_(op) {}
+
+std::string_view StoragePool::LockedUnmount::Endpoint() const {
+    const auto* region = access_.Catalog().Find(op_.id);
+    if (!region || !MatchesRegionMedia(region->kind, op_.medium) ||
+        region->client_id != op_.client ||
+        (op_.graceful &&
+         region->status != SegmentStatus::GRACEFULLY_UNMOUNTING) ||
+        (op_.generation && region->generation != *op_.generation))
+        return {};
+    return region->segment.te_endpoint;
+}
+
+tl::expected<RegionUnmountTxn, ErrorCode>
+StoragePool::LockedUnmount::Prepare() {
+    if (op_.graceful) {
+        if (!op_.generation)
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        return access.PrepareGracefulUnmountCompletion(
-            op.id, op.client, *op.generation, op.medium);
+        return access_.PrepareGracefulUnmountCompletion(
+            op_.id, op_.client, *op_.generation, op_.medium);
     }
-    if (op.generation) {
-        const auto* current = access.Catalog().Find(op.id);
+    if (op_.generation) {
+        const auto* current = access_.Catalog().Find(op_.id);
         if (!current) return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-        if (current->generation != *op.generation)
+        if (current->generation != *op_.generation)
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    return access.PrepareUnmount(op.id, op.client, op.medium);
+    return access_.PrepareUnmount(op_.id, op_.client, op_.medium);
 }
 
-ErrorCode StoragePool::ApplyTopology(CommitUnmount op) {
+tl::expected<void, ErrorCode> StoragePool::ApplyTopology(CommitUnmount op) {
     auto access = segment_pool_.AcquireWriteAccess();
-    return op.txn.Commit(access, op.retain_name);
+    return TopologyResult(op.txn.Commit(access, op.retain_name));
 }
 
 void StoragePool::ApplyTopology(ReleaseName op) {

@@ -4,6 +4,7 @@
 
 #include "master_service.h"
 #include "master_service/master_service_test_peer.h"
+#include "segment/pool_read_access.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>

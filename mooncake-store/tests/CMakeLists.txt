@@ -725,6 +725,13 @@ target_link_libraries(shutdown_request_test PRIVATE glog::glog gtest gtest_main
                                                     pthread)
 add_test(NAME shutdown_request_test COMMAND shutdown_request_test)
 add_ha_test(master_service_ha_test ha/master_service_ha_test.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+  target_compile_definitions(master_service_ha_test
+                             PRIVATE MOONCAKE_TEST_WRAP_SEGMENT_WRITE)
+  target_link_options(
+    master_service_ha_test PRIVATE
+    "-Wl,--wrap=_ZN8mooncake11SegmentPool18AcquireWriteAccessEv")
+endif()
 
 foreach(
   target

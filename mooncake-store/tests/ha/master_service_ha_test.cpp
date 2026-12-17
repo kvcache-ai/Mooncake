@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <limits>
 #include <map>
@@ -24,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <unistd.h>
@@ -1300,9 +1302,13 @@ TEST_F(MasterServiceHATest, ColdReattachReleasesGroupStripeDuringDurability) {
     ASSERT_TRUE(service.ReportSsdCapacity(owner, 1024));
     auto& manager = MasterServiceTestPeer::WeightManager(service);
     auto* stripe = manager.LockGroup(kDefaultTenant, group).mutex();
-    ASSERT_TRUE(writer->PauseCallbacksAfter(0));
     ColdWriteRequest request{{1, 2}, old_owner, 9,  "default", "tensor",
                              128,    INT64_MAX, 17, false,     group};
+    // A rejected CAS must release the group fence so the same token can retry.
+    writer->RejectNextCommit();
+    EXPECT_FALSE(service.ReattachColdWrite(owner, request));
+
+    ASSERT_TRUE(writer->PauseCallbacksAfter(0));
     auto reattach = std::async(std::launch::async, [&] {
         return service.ReattachColdWrite(owner, request);
     });
@@ -1314,12 +1320,21 @@ TEST_F(MasterServiceHATest, ColdReattachReleasesGroupStripeDuringDurability) {
         EXPECT_TRUE(lock.owns_lock());
     }
     auto before = manager.GetColdReplica(group, "tensor", 9);
+    std::promise<void> started;
+    auto same_group = std::async(std::launch::async, [&] {
+        started.set_value();
+        auto lock = manager.LockGroup(kDefaultTenant, group);
+        return manager.GetColdReplica(group, "tensor", 9);
+    });
+    started.get_future().wait();
+    EXPECT_EQ(same_group.wait_for(std::chrono::milliseconds(50)),
+              std::future_status::timeout);
     writer->ResumeCallbacks();
     ASSERT_TRUE(submitted);
     ASSERT_TRUE(before);
     EXPECT_EQ(before->token.current_owner, old_owner);
     ASSERT_TRUE(reattach.get());
-    auto current = manager.GetColdReplica(group, "tensor", 9);
+    auto current = same_group.get();
     ASSERT_TRUE(current);
     EXPECT_EQ(current->token.current_owner, owner);
 }
@@ -2663,6 +2678,68 @@ TEST_F(MasterServiceHATest, RemountReadoptsAnEarlierRestoreOnTheSameEndpoint) {
     EXPECT_FALSE(
         HasInvalidMemoryHandleForTesting(service, kDefaultTenant, second_key));
 }
+
+#ifdef MOONCAKE_TEST_WRAP_SEGMENT_WRITE
+// Race a public operation against the first segment write on this thread.
+// The competing request needs its own thread to take the master read lock.
+static thread_local std::function<void()> before_segment_write;
+SegmentPool::WriteAccess RealSegmentWrite(SegmentPool*) asm(
+    "__real__ZN8mooncake11SegmentPool18AcquireWriteAccessEv");
+SegmentPool::WriteAccess WrapSegmentWrite(SegmentPool*) asm(
+    "__wrap__ZN8mooncake11SegmentPool18AcquireWriteAccessEv");
+SegmentPool::WriteAccess WrapSegmentWrite(SegmentPool* pool) {
+    if (before_segment_write) {
+        std::async(std::launch::async, std::exchange(before_segment_write, {}))
+            .get();
+    }
+    return RealSegmentWrite(pool);
+}
+
+TEST_F(MasterServiceHATest, ExplicitUnmountAcceptsConcurrentDrain) {
+    for (bool ha : {false, true}) {
+        SCOPED_TRACE(ha);
+        MasterService service(MasterServiceConfig::builder()
+                                  .set_enable_ha(ha)
+                                  .set_enable_oplog(ha)
+                                  .set_cluster_id("unmount_drain")
+                                  .build());
+        if (ha) {
+            ASSERT_EQ(
+                MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
+                    std::make_shared<FakeBatchHaKvBackend>()),
+                ErrorCode::OK);
+        }
+        auto segment = MakeSegment();
+        auto owner = generate_uuid();
+        ASSERT_TRUE(service.MountSegment(segment, owner));
+        before_segment_write = [&] {
+            EXPECT_TRUE(service.SetSegmentStatus(segment.name,
+                                                 SegmentStatus::DRAINING));
+        };
+        auto removed = service.UnmountSegment(segment.id, owner);
+        EXPECT_FALSE(std::exchange(before_segment_write, {}));
+        EXPECT_TRUE(removed);
+        EXPECT_FALSE(service.QuerySegmentStatusById(segment.id));
+    }
+}
+
+TEST_F(MasterServiceHATest, FastRemountRetriesConcurrentUnmount) {
+    MasterService service(
+        MasterServiceConfig::builder().set_enable_ha(false).build());
+    auto segment = MakeSegment();
+    auto owner = generate_uuid();
+    ASSERT_TRUE(service.MountSegment(segment, owner));
+    before_segment_write = [&] {
+        EXPECT_TRUE(service.UnmountSegment(segment.id, owner));
+    };
+    auto remounted = service.ReMountSegment({segment}, owner);
+    EXPECT_FALSE(std::exchange(before_segment_write, {}));
+    ASSERT_TRUE(remounted);
+    EXPECT_EQ(service.QuerySegmentStatusById(segment.id)
+                  .value_or(SegmentStatus::UNDEFINED),
+              SegmentStatus::OK);
+}
+#endif
 
 TEST_F(MasterServiceHATest, NonOrphanRemountRunsUnderSharedStateLock) {
     MasterService service(

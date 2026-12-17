@@ -100,19 +100,18 @@ TEST(StoragePoolTest, UnmountCannotRetireAReplacementWithTheSameId) {
     const auto session = SessionFor(generate_uuid());
     auto memory = MakeSegment(0, "memory");
     auto mount = StoragePool::Mount{memory, session};
-    ASSERT_EQ(pool.ApplyTopology(mount), ErrorCode::OK);
+    ASSERT_TRUE(pool.ApplyTopology(mount));
     auto original = pool.Segments().LookupRegion(memory.id);
     ASSERT_TRUE(original);
     StoragePool::PrepareUnmount remove{memory.id, session->ClientId(),
                                        RegionMedia::MEMORY,
                                        original->generation};
-    auto txn = pool.ApplyTopology(remove);
+    auto txn = pool.LockForUnmount(remove).Prepare();
     ASSERT_TRUE(txn);
     EXPECT_FALSE(pool.AllocateInMemorySegment(memory.name, 4096));
-    EXPECT_EQ(pool.ApplyTopology(StoragePool::CommitUnmount{*txn}),
-              ErrorCode::OK);
-    ASSERT_EQ(pool.ApplyTopology(mount), ErrorCode::OK);
-    EXPECT_FALSE(pool.ApplyTopology(remove));
+    EXPECT_TRUE(pool.ApplyTopology(StoragePool::CommitUnmount{*txn}));
+    ASSERT_TRUE(pool.ApplyTopology(mount));
+    EXPECT_FALSE(pool.LockForUnmount(remove).Prepare());
     EXPECT_TRUE(pool.AllocateInMemorySegment(memory.name, 4096));
     EXPECT_EQ(pool.AllocatableMemoryBytes(), memory.size);
 }
@@ -128,8 +127,8 @@ TEST(StoragePoolTest, RemountRejectsEntireBatchOnChangedGeneration) {
     std::vector<RemountSegmentSpec> specs;
     for (const auto& entry : *prepared)
         specs.push_back({&entry.segment, nullptr, nullptr, entry.generation});
-    ASSERT_EQ(pool.ApplyTopology(StoragePool::Mount{segments.back(), session}),
-              ErrorCode::OK);
+    ASSERT_TRUE(
+        pool.ApplyTopology(StoragePool::Mount{segments.back(), session}));
     auto result = pool.ApplyTopology(StoragePool::Remount{specs, session});
     ASSERT_TRUE(result);
     EXPECT_FALSE(*result);
@@ -142,10 +141,8 @@ TEST(StoragePoolTest, DrainCandidatesExcludeFencedTargetsAndOwnTheirSnapshot) {
     const auto session = SessionFor(generate_uuid());
     const auto source = MakeSegment(0, "source");
     const auto target = MakeSegment(1, "target");
-    ASSERT_EQ(pool.ApplyTopology(StoragePool::Mount{source, session}),
-              ErrorCode::OK);
-    ASSERT_EQ(pool.ApplyTopology(StoragePool::Mount{target, session}),
-              ErrorCode::OK);
+    ASSERT_TRUE(pool.ApplyTopology(StoragePool::Mount{source, session}));
+    ASSERT_TRUE(pool.ApplyTopology(StoragePool::Mount{target, session}));
     const std::vector<std::string> targets{target.name, "missing"};
     auto candidates =
         pool.Segments().SnapshotDrainCandidates(source.name, targets);
@@ -163,15 +160,13 @@ TEST(StoragePoolTest, RejectsInvalidDrainBeforeFencingAnySource) {
     const auto session = SessionFor(generate_uuid());
     const auto source = MakeSegment(0, "source");
     const auto target = MakeSegment(1, "target");
-    ASSERT_EQ(pool.ApplyTopology(StoragePool::Mount{source, session}),
-              ErrorCode::OK);
+    ASSERT_TRUE(pool.ApplyTopology(StoragePool::Mount{source, session}));
     const std::vector<std::string> sources{source.name}, targets{target.name};
     auto fence = StoragePool::FenceDrain{sources, targets};
     auto rejected = pool.ApplyTopology(fence);
     ASSERT_FALSE(rejected);
     EXPECT_EQ(rejected.error(), ErrorCode::SEGMENT_NOT_FOUND);
-    ASSERT_EQ(pool.ApplyTopology(StoragePool::Mount{target, session}),
-              ErrorCode::OK);
+    ASSERT_TRUE(pool.ApplyTopology(StoragePool::Mount{target, session}));
     ASSERT_TRUE(pool.ApplyTopology(fence));
     EXPECT_FALSE(pool.ApplyTopology(fence));
     EXPECT_FALSE(pool.ApplyTopology(
@@ -184,9 +179,8 @@ TEST(StoragePoolTest, RejectsInvalidDrainBeforeFencingAnySource) {
 TEST(StoragePoolTest, PartialAllocationLivesUntilCallerReleasesIt) {
     StoragePool pool(Drivers());
     auto memory = MakeSegment(0, "memory");
-    ASSERT_EQ(pool.ApplyTopology(
-                  StoragePool::Mount{memory, SessionFor(generate_uuid())}),
-              ErrorCode::OK);
+    ASSERT_TRUE(pool.ApplyTopology(
+        StoragePool::Mount{memory, SessionFor(generate_uuid())}));
     ReplicateConfig request;
     request.replica_num = 1;
     request.dfs_replica_num = 1;
@@ -950,21 +944,21 @@ TEST(SegmentPoolTest, UnifiedNoFRegionsStayIsolatedFromMemoryUsage) {
     EXPECT_EQ(pool.GetNoFUsage().capacity_bytes, kRegionSize);
 
     {
-        auto read = pool.AcquireReadAccess();
-        const auto snapshots = read.SnapshotNoFRegions();
+        SegmentView view(pool);
+        const auto snapshots = view.NoFRegions();
         ASSERT_EQ(snapshots.size(), 1U);
         EXPECT_EQ(snapshots.front().segment_id, nof.id);
         EXPECT_EQ(snapshots.front().client_id, nof_client);
         EXPECT_EQ(snapshots.front().segment.te_endpoint, nof.te_endpoint);
         EXPECT_EQ(snapshots.front().status, SegmentStatus::OK);
-        const auto owners = read.GetNoFRegionOwners(nof.name);
+        const auto owners = view.NoFOwners(nof.name);
         ASSERT_EQ(owners.size(), 1U);
         EXPECT_EQ(owners.front().segment_id, nof.id);
         EXPECT_EQ(owners.front().client_id, nof_client);
-        EXPECT_TRUE(
-            read.HasSegmentByEndpoint(nof.te_endpoint, RegionMedia::NOF));
-        EXPECT_FALSE(
-            read.HasSegmentByEndpoint(nof.te_endpoint, RegionMedia::MEMORY));
+        EXPECT_NE(pool.AcquireReadAccess().Catalog().FindByEndpoint(
+                      nof.te_endpoint, RegionMedia::NOF),
+                  nullptr);
+        EXPECT_FALSE(view.HasMemoryEndpoint(nof.te_endpoint));
     }
 
     ReplicaAllocationRequest nof_req;

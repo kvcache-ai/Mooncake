@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -90,19 +91,20 @@ class TenantQuotaPolicy final : public NamespacePolicy {
     // yet dropped), saturating at kMaxChargedBytes.
     static uint64_t MemoryCharge(const ObjectMetadata& metadata);
 
-    // --- NamespacePolicy ----------------------------------------------------
-
     std::unique_ptr<PolicyAttachment> OnNamespaceCreated(
-        const TenantId& tenant_id) override;
-    tl::expected<std::unique_ptr<AdmissionToken>, ErrorCode> AdmitWrite(
-        const TenantId& tenant_id) override;
+        const TenantId& tenant_id);
+    using AdmissionGuard = std::shared_lock<std::shared_mutex>;
+    [[nodiscard]] tl::expected<AdmissionGuard, ErrorCode> AdmitWrite(
+        const TenantId& tenant_id);
+    void OnCapacityChanged();
+
+    // --- NamespacePolicy ----------------------------------------------------
     tl::expected<void, ErrorCode> OnGrow(const PolicyContext& ctx,
                                          uint64_t bytes) override;
     void OnReplace(const PolicyContext& ctx) override;
     void OnTearDown(const PolicyContext& ctx) override;
     void OnWriteRelease(const PolicyContext& ctx) override;
     void OnRestored(const metadata::NamespaceTable& namespaces);
-    void OnCapacityChanged() override;
     struct EvictionTarget {
         TenantId tenant_id;
         uint64_t target_bytes;

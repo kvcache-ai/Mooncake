@@ -328,39 +328,36 @@ WeightStoreManager::CommitWeightImport(
     return committed;
 }
 
-WeightMetadataStore::Result<WeightRevisionMetadata>
+WeightMetadataStore::Result<std::unique_lock<std::mutex>>
 WeightStoreManager::ReattachColdReplica(
     const WeightRevisionIdentity& identity, uint64_t reservation,
     const std::pair<uint64_t, uint64_t>& expected_current_owner,
     const std::pair<uint64_t, uint64_t>& new_owner,
-    std::unique_lock<std::mutex>& group_lock) {
+    std::unique_lock<std::mutex> group_lock) {
     auto mutation = weight_metadata_.PrepareReattachColdReplica(
         identity, reservation, expected_current_owner, new_owner,
         WeightNowMs());
     if (!mutation) return tl::make_unexpected(mutation.error());
-    if (mutation->no_op || !backend_.IsOpLogEnabled())
-        return PersistAndPublishWeightMutation(*mutation);
+    if (mutation->no_op || !backend_.IsOpLogEnabled()) {
+        auto published = PersistAndPublishWeightMutation(*mutation);
+        if (!published) return tl::make_unexpected(published.error());
+        return group_lock;
+    }
 
-    // A second mutation of this revision must not be prepared from the
-    // pre-CAS owner. Leave the stripe available to unrelated groups, then
-    // reacquire it before the caller revalidates the owner and publishes.
     const auto key = TenantId(identity.tenant_id)
                          .MakeScopedKey(MakeWeightPayloadGroupId(identity));
     auto& stripe = StripeFor(key);
     assert(group_lock.owns_lock() && group_lock.mutex() == &stripe.mutex);
     stripe.reattaching.insert(key);
-    struct ResumeGroup {
-        GroupStripe& stripe;
-        const std::string& key;
-        std::unique_lock<std::mutex>& lock;
-        ~ResumeGroup() {
-            lock.lock();
-            stripe.reattaching.erase(key);
-            stripe.ready.notify_all();
-        }
-    } resume{stripe, key, group_lock};
     group_lock.unlock();
-    return PersistAndPublishWeightMutation(*mutation);
+    auto published = PersistAndPublishWeightMutation(*mutation);
+    // LockGroup waits for this very fence. Reacquire the stripe directly
+    // before waking waiters so no same-group mutation can pass publication.
+    group_lock.lock();
+    stripe.reattaching.erase(key);
+    stripe.ready.notify_all();
+    if (!published) return tl::make_unexpected(published.error());
+    return group_lock;
 }
 
 WeightMetadataStore::Result<WeightRevisionMetadata>

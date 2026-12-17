@@ -6,9 +6,12 @@
 #include <string_view>
 #include <vector>
 
-#include "segment/pool_read_access.h"
+#include "segment/mounted_region.h"
+#include "segment/usage.h"
 
 namespace mooncake {
+
+class SegmentPool;
 
 // Borrows the pool, never its lock. Each query takes one read guard and
 // returns owned values so callers can schedule work after releasing it.
@@ -36,12 +39,8 @@ class SegmentView final {
                           std::string_view domain) const;
     bool CanCopyWithinFabric(std::string_view source,
                              std::string_view target) const;
-    auto NoFRegions() const {
-        return pool_.AcquireReadAccess().SnapshotNoFRegions();
-    }
-    auto NoFOwners(std::string_view name) const {
-        return pool_.AcquireReadAccess().GetNoFRegionOwners(name);
-    }
+    std::vector<MountedNoFSegmentSnapshot> NoFRegions() const;
+    std::vector<NoFRegionOwner> NoFOwners(std::string_view name) const;
     tl::expected<void, ErrorCode> ValidateTargets(
         std::span<const std::string> targets,
         ErrorCode missing = ErrorCode::SEGMENT_NOT_FOUND) const;

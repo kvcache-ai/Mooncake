@@ -19,7 +19,7 @@ namespace mooncake {
 
 // Owns physical resources, never routes, client sessions or eviction policy.
 // Each operation takes only the relevant manager's lock. A topology change
-// never carries a segment lock into metadata cleanup, HA or task scheduling.
+// never carries a segment lock into metadata cleanup, I/O or task scheduling.
 class StoragePool final {
    public:
     explicit StoragePool(
@@ -40,7 +40,7 @@ class StoragePool final {
     void ReleaseCapacityMetrics();
 
     // Internal write-admission error carrying optional DFS bucket exhaustion
-    // context so AdmitWithDfsRecovery can reclaim after releasing key locks.
+    // context for reclaiming only after releasing group and key locks.
     struct AllocationError {
         ErrorCode code{ErrorCode::OK};
         std::optional<uint64_t> dfs_exhaustion_epoch;
@@ -103,13 +103,15 @@ class StoragePool final {
     bool IsDeletingKey(const std::string& key) const {
         return kvcs_manager_.IsDeleting(key);
     }
-    bool RecoverAllocation(const AllocationError& error) {
-        return error.dfs_exhaustion_epoch &&
+    // Run without group or object locks. Wait for any running reclaim,
+    // then allow one more if its freed bucket was taken by another writer.
+    bool RecoverAllocation(const AllocationError& error, size_t attempt) {
+        constexpr size_t kMaxRecoveryAttempts = 2;
+        return attempt < kMaxRecoveryAttempts && error.dfs_exhaustion_epoch &&
                dfs_manager_.TryReclaimOnExhaustion(*error.dfs_exhaustion_epoch);
     }
-    DfsManager::ShardView& DfsShards() { return dfs_manager_.shards; }
-    const DfsManager::ShardView& DfsShards() const {
-        return dfs_manager_.shards;
+    [[nodiscard]] DfsManager::ShardView DfsShards() const {
+        return DfsManager::ShardView(dfs_manager_);
     }
 
     // Typed topology operations. The caller owns session admission, HA,
@@ -142,6 +144,18 @@ class StoragePool final {
         std::optional<uint64_t> generation{};
         bool graceful{false};
     };
+    // Keep the endpoint stable until the caller has validated its retirement
+    // record. Release the write guard before metadata cleanup or journal I/O.
+    class LockedUnmount {
+       public:
+        LockedUnmount(StoragePool& pool, PrepareUnmount op);
+        std::string_view Endpoint() const;
+        [[nodiscard]] tl::expected<RegionUnmountTxn, ErrorCode> Prepare();
+
+       private:
+        SegmentPool::WriteAccess access_;
+        PrepareUnmount op_;
+    };
     struct CommitUnmount {
         RegionUnmountTxn& txn;
         bool retain_name = false;
@@ -169,20 +183,22 @@ class StoragePool final {
         std::string_view source;
     };
 
-    ErrorCode ApplyTopology(Mount op);
-    ErrorCode ApplyTopology(MountNoF op);
-    ErrorCode ApplyTopology(RemountNoF op);
+    [[nodiscard]] tl::expected<void, ErrorCode> ApplyTopology(Mount op);
+    [[nodiscard]] tl::expected<void, ErrorCode> ApplyTopology(MountNoF op);
+    [[nodiscard]] tl::expected<void, ErrorCode> ApplyTopology(RemountNoF op);
     tl::expected<std::vector<RemountState>, ErrorCode> PrepareRemount(
         std::span<const Segment> segments, const UUID& client);
-    tl::expected<bool, ErrorCode> ApplyTopology(Remount op);
-    tl::expected<RegionUnmountTxn, ErrorCode> ApplyTopology(PrepareUnmount op);
-    ErrorCode ApplyTopology(CommitUnmount op);
+    [[nodiscard]] tl::expected<bool, ErrorCode> ApplyTopology(Remount op);
+    [[nodiscard]] LockedUnmount LockForUnmount(PrepareUnmount op) {
+        return LockedUnmount(*this, op);
+    }
+    [[nodiscard]] tl::expected<void, ErrorCode> ApplyTopology(CommitUnmount op);
     // An absent segment needs no timer. An ownership mismatch is an error.
-    tl::expected<std::optional<uint64_t>, ErrorCode> ApplyTopology(
-        GracefulUnmount op);
+    [[nodiscard]] tl::expected<std::optional<uint64_t>, ErrorCode>
+    ApplyTopology(GracefulUnmount op);
     void ApplyTopology(ReleaseName op);
-    tl::expected<void, ErrorCode> ApplyTopology(SetStatus op);
-    tl::expected<void, ErrorCode> ApplyTopology(FenceDrain op);
+    [[nodiscard]] tl::expected<void, ErrorCode> ApplyTopology(SetStatus op);
+    [[nodiscard]] tl::expected<void, ErrorCode> ApplyTopology(FenceDrain op);
     bool ApplyTopology(MarkDrained op);
     void ApplyTopology(FinishDrain op);
 

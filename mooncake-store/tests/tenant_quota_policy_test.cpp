@@ -168,7 +168,7 @@ TEST_F(TenantQuotaPolicyTest, AdmitsWritesOnlyForRegisteredTenants) {
     Register(kTenantA, 1000);
     auto admitted = policy_->AdmitWrite(kTenantA);
     ASSERT_TRUE(admitted.has_value());
-    EXPECT_NE(admitted->get(), nullptr);
+    EXPECT_TRUE(admitted->owns_lock());
 }
 
 TEST_F(TenantQuotaPolicyTest, AnAdmittedWriteHoldsOffAPolicyDelete) {
@@ -181,7 +181,7 @@ TEST_F(TenantQuotaPolicyTest, AnAdmittedWriteHoldsOffAPolicyDelete) {
     });
     EXPECT_EQ(deleted.wait_for(std::chrono::milliseconds(50)),
               std::future_status::timeout);
-    admitted->reset();
+    admitted->unlock();
     EXPECT_TRUE(deleted.get().has_value());
     EXPECT_FALSE(policy_->IsTenantRegistered(kTenantA));
 }
