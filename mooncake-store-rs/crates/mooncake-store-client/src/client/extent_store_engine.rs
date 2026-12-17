@@ -5075,6 +5075,7 @@ mod extent_store_engine_tests {
                 .expect("put should succeed")
         };
         let manifest = ColdObjectManifest {
+            storage_policy: None,
             key: ObjectKey::new("tenant::legacy-key".to_string()),
             namespace: None,
             logical_key: Some("legacy-key".to_string()),

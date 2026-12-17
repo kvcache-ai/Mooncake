@@ -6,8 +6,8 @@ use mooncake_store_core::{
     ColdBackingRouteFilter, ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate,
     ColdTierPutDeviceResult, ColdTierUsageDelta, HandoffPlan, LogicalObjectId, MetadataBackend,
     NamespaceScope, ObjectKey, ObjectRoute, Result, ReuseIdentity, RoutePolicy, RoutePolicyDomain,
-    RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentReservation,
-    StoreError, TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
+    RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+    TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
     TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest, TenantQuotaReservation,
     TenantQuotaReservationOutcome, TenantQuotaReservationRequest, TenantQuotaState,
 };
@@ -199,30 +199,6 @@ impl MetadataBackend for ObservedMetadataBackend {
     ) -> Result<()> {
         self.observe("update_segment_state", || {
             self.inner.update_segment_state(owner, segment, next)
-        })
-    }
-
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> Result<SegmentReservation> {
-        self.observe("reserve_segment", || {
-            self.inner.reserve_segment(owner, segment, length_bytes)
-        })
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> Result<()> {
-        self.observe("release_segment", || {
-            self.inner
-                .release_segment(owner, segment, offset_bytes, length_bytes)
         })
     }
 

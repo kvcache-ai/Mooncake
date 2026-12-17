@@ -400,6 +400,7 @@ impl NofTargetManager {
                     length,
                     checksum,
                     route_identity: Some(NofManagedRouteIdentity {
+                        storage_policy: route.storage_policy.clone(),
                         key: route.key.clone(),
                         namespace: route.namespace.clone(),
                         logical_key: route.logical_key.clone(),
@@ -1547,6 +1548,7 @@ mod tests {
 
     fn route(key: &str) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(key),
             namespace: None,
             logical_key: None,

@@ -1278,6 +1278,11 @@ void WorkerPool::performPostSend(int thread_id) {
     for (auto &entry : local_slice_queue) {
         if (entry.second.empty()) continue;
 
+        if (Transport::BatchDesc::cancelled_batches.load(
+                std::memory_order_relaxed)) {
+            failCancelledSlices(entry.second);
+            if (entry.second.empty()) continue;
+        }
 #ifdef USE_FAKE_POST_SEND
         for (auto &slice : entry.second) slice->markSuccess();
         processed_slice_count_.fetch_add(entry.second.size());
@@ -1483,6 +1488,13 @@ void WorkerPool::performPostSend(int thread_id) {
             }
 #endif
             context_.deleteEndpointByPtr(endpoint.get());
+        }
+        // This includes short posts, a rejected chain, and zero CQ credit.
+        // No terminal callbacks under the endpoint lifecycle lock.
+        if (!entry.second.empty()) {
+            if (endpoint_lifecycle_lock.owns_lock())
+                endpoint_lifecycle_lock.unlock();
+            failCancelledSlices(entry.second);
         }
 #endif
     }
@@ -1995,7 +2007,8 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
     if (!handoff_to_local_worker && !metadata_ready) {
         auto &pending = pending_redispatch_[thread_id];
         for (auto *slice : slice_list) {
-            if (slice->rdma.retry_cnt >= slice->rdma.max_retry_cnt) {
+            if (Transport::isSliceCancelled(slice) ||
+                slice->rdma.retry_cnt >= slice->rdma.max_retry_cnt) {
                 slice->markFailed();
                 processed_slice_count_++;
                 continue;
@@ -2035,7 +2048,8 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
     }
 
     for (auto &slice : slice_list) {
-        if (slice->rdma.retry_cnt >= slice->rdma.max_retry_cnt) {
+        if (slice->rdma.retry_cnt >= slice->rdma.max_retry_cnt ||
+            Transport::isSliceCancelled(slice)) {
             slice->markFailed();
             processed_slice_count_++;
         } else {
@@ -2158,6 +2172,13 @@ void WorkerPool::performPendingRedispatch(int thread_id) {
     auto &pending = pending_redispatch_[thread_id];
     for (auto it = pending.begin(); it != pending.end();) {
         auto &retry = it->second;
+        // The RPC owns only metadata. A cancelled batch need not retain
+        // slices while an unrelated or stalled lookup runs.
+        failCancelledSlices(retry.slices);
+        if (retry.slices.empty()) {
+            it = pending.erase(it);
+            continue;
+        }
         if (!retry.result.valid()) {
             if (std::chrono::steady_clock::now() >= retry.deadline) {
                 for (auto *slice : retry.slices) slice->markFailed();
@@ -2792,7 +2813,26 @@ bool WorkerPool::isRailAvailable(const std::string &peer_nic_path,
 // allowed
 bool WorkerPool::shouldRetrySlice(Transport::Slice *slice) {
     slice->rdma.retry_cnt++;
+    if (Transport::isSliceCancelled(slice)) return false;
     return slice->rdma.retry_cnt < slice->rdma.max_retry_cnt;
+}
+
+size_t WorkerPool::failCancelledSlices(SliceList &slice_list) {
+    auto end = std::remove_if(slice_list.begin(), slice_list.end(),
+                              [](Transport::Slice *slice) {
+                                  if (!Transport::isSliceCancelled(slice))
+                                      return false;
+                                  slice->markFailed();
+                                  return true;
+                              });
+    const size_t dropped = slice_list.end() - end;
+    if (!dropped) return 0;
+    slice_list.erase(end, slice_list.end());
+    processed_slice_count_.fetch_add(dropped);
+    LOG_EVERY_N(WARNING, 100)
+        << "Worker: dropped " << dropped << " unposted cancelled slices on "
+        << context_.deviceName();
+    return dropped;
 }
 
 bool WorkerPool::isLocalWcFailure(const ibv_wc &wc) {
