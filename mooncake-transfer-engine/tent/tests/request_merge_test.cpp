@@ -2,6 +2,9 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <random>
+#include <set>
+#include <tuple>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -34,6 +37,7 @@ struct MergeResult {
 MergeResult mergeRequests(const std::vector<Request>& requests,
                           const std::vector<RequestBoundaryInfo>& boundaries,
                           bool do_merge);
+bool anyMergeablePair(const std::vector<Request>& requests);
 
 namespace {
 
@@ -326,6 +330,101 @@ TEST(RequestMergeTest, PassThroughKeepsOriginalOrder) {
             EXPECT_EQ(result.request_list[i].length, requests[i].length);
         }
     }
+}
+
+TEST(RequestMergeTest, MergeablePairCheckFindsPairsAnywhere) {
+    std::array<char, 1024> source{};
+    // The first request continues the third on both sides; they are not
+    // next to each other in the list.
+    std::vector<Request> requests = {
+        makeWriteRequest(source.data(), 16, 4112, 16),
+        makeWriteRequest(source.data(), 512, 8192, 32),
+        makeWriteRequest(source.data(), 0, 4096, 16),
+    };
+    EXPECT_TRUE(anyMergeablePair(requests));
+
+    // Contiguous on the target only, as in a reversed layout.
+    std::vector<Request> reversed;
+    for (size_t i = 0; i < 8; ++i)
+        reversed.push_back(
+            makeWriteRequest(source.data(), 16 * i, 4096 + 16 * (7 - i), 16));
+    EXPECT_FALSE(anyMergeablePair(reversed));
+
+    auto hinted = requests;
+    hinted[0].transport_hint = TCP;
+    EXPECT_FALSE(anyMergeablePair(hinted));
+    auto mixed_opcode = requests;
+    mixed_opcode[2].opcode = Request::READ;
+    EXPECT_FALSE(anyMergeablePair(mixed_opcode));
+    auto other_target = requests;
+    other_target[0].target_id = 8;
+    EXPECT_FALSE(anyMergeablePair(other_target));
+
+    // Two requests starting at one target offset are left to the full merge.
+    EXPECT_TRUE(
+        anyMergeablePair({makeWriteRequest(source.data(), 0, 4096, 16),
+                          makeWriteRequest(source.data(), 64, 4096, 16)}));
+    EXPECT_FALSE(anyMergeablePair({}));
+    EXPECT_FALSE(anyMergeablePair({requests[0]}));
+
+    // A request whose target end does not fit in 64 bits continues into
+    // nothing, and the requests after it are still looked at.
+    const uint64_t top = std::numeric_limits<uint64_t>::max() - 7;
+    auto overflowing = makeWriteRequest(source.data(), 900, top, 16);
+    std::vector<Request> after_overflow = {overflowing};
+    after_overflow.insert(after_overflow.end(), requests.begin(),
+                          requests.end());
+    EXPECT_TRUE(anyMergeablePair(after_overflow));
+    EXPECT_FALSE(anyMergeablePair({overflowing, requests[1]}));
+    EXPECT_FALSE(anyMergeablePair({requests[1], overflowing}));
+}
+
+// A batch the pair check rules out is one the full merge leaves alone, even
+// with every request in the same buffers and no size limit, where the merge
+// joins every pair it can.
+TEST(RequestMergeTest, NoMergeablePairMeansNoMerge) {
+    std::array<char, 48 * 16> source{};
+    const uint64_t source_base = reinterpret_cast<uintptr_t>(source.data());
+    std::mt19937 rng(20261214);
+    auto pick = [&](int n) {
+        return static_cast<int>(rng() % static_cast<uint32_t>(n));
+    };
+    int ruled_out = 0;
+    int found = 0;
+    for (int round = 0; round < 2000; ++round) {
+        const int count = 1 + pick(10);
+        std::vector<Request> requests;
+        std::set<std::tuple<int, SegmentID, int, uint64_t, uint64_t>> seen;
+        while (static_cast<int>(requests.size()) < count) {
+            Request request{};
+            request.opcode = pick(5) == 0 ? Request::READ : Request::WRITE;
+            request.target_id = 1 + pick(2);
+            request.transport_hint = pick(6) == 0 ? RDMA : UNSPEC;
+            request.source = source.data() + 16 * pick(8);
+            request.target_offset = 4096 + 16 * pick(8);
+            request.length = 16 * (1 + pick(2));
+            auto key = std::make_tuple(
+                static_cast<int>(request.opcode), request.target_id,
+                static_cast<int>(request.transport_hint), request.target_offset,
+                reinterpret_cast<uintptr_t>(request.source));
+            if (!seen.insert(key).second) continue;
+            requests.push_back(request);
+        }
+        std::vector<RequestBoundaryInfo> boundaries(
+            requests.size(), {makeBufferKey(source_base, source.size()),
+                              makeBufferKey(4096, source.size())});
+        if (anyMergeablePair(requests)) {
+            ++found;
+            continue;
+        }
+        ++ruled_out;
+        EXPECT_EQ(mergeRequests(requests, boundaries, true).request_list.size(),
+                  requests.size())
+            << "round " << round;
+    }
+    // Both answers come up often, so neither side of the check is untested.
+    EXPECT_GT(ruled_out, 100) << ruled_out;
+    EXPECT_GT(found, 100) << found;
 }
 
 TEST(RequestMergeTest, ShuffledRequestsMapBackToOriginalIndices) {
