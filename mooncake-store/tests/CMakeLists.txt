@@ -90,6 +90,32 @@ add_store_test(real_client_heartbeat_test real_client_heartbeat_test.cpp)
 add_store_test(real_client_heartbeat_progress_test
                real_client_heartbeat_progress_test.cpp)
 add_store_test(real_client_direct_read_test real_client_direct_read_test.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_package(
+    Python3
+    COMPONENTS Interpreter
+    REQUIRED)
+  add_executable(ssd_fallback_node ssd_fallback_node.cpp)
+  target_link_libraries(
+    ssd_fallback_node PRIVATE mooncake_store transfer_engine asio_shared
+                              gflags::gflags)
+  foreach(read_mode single batch)
+    foreach(fault pause crash)
+      set(test_name ssd_fallback_${read_mode}_${fault})
+      add_test(
+        NAME ${test_name}
+        COMMAND
+          ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/ssd_fallback_test.py --master
+          $<TARGET_FILE:mooncake_master> --node
+          $<TARGET_FILE:ssd_fallback_node> --work-dir
+          ${CMAKE_CURRENT_BINARY_DIR}/${test_name} --read-mode ${read_mode}
+          --fault ${fault})
+      set_tests_properties(${test_name} PROPERTIES TIMEOUT 150 ENVIRONMENT
+                                                   "MOONCAKE_STORE_CHECKSUM=1")
+    endforeach()
+  endforeach()
+endif()
 add_store_test(local_shm_conflict_test local_shm_conflict_test.cpp)
 add_store_test(ranged_disk_lease_test ranged_disk_lease_test.cpp)
 add_store_test(registered_pinned_memory_test registered_pinned_memory_test.cpp)
@@ -116,8 +142,6 @@ add_test(
 )
 set_tests_properties(replica_selection_env_opt_in_test
                      PROPERTIES ENVIRONMENT "MC_STORE_REPLICA_SCORING=1")
-add_store_test(deadline_scheduler_test deadline_scheduler_test.cpp)
-add_store_test(background_worker_test background_worker_test.cpp)
 add_store_test(session_tag_test session_tag_test.cpp)
 add_store_test(kv_event_publisher_test kv_event_publisher_test.cpp
                kv_event_publisher_batching_test.cpp)
@@ -129,6 +153,9 @@ endif()
 add_subdirectory(master_service)
 
 add_store_test(master_service_test master_service_test.cpp)
+add_store_test(piece_put_validation_test piece_put_validation_test.cpp)
+add_store_test(piece_put_master_test piece_put_master_test.cpp)
+add_store_test(piece_put_integration_test piece_put_integration_test.cpp)
 add_store_test(master_service_restore_lifecycle_test
                master_service_restore_lifecycle_test.cpp)
 add_store_test(master_service_probe_policy_test
@@ -701,9 +728,13 @@ add_ha_test(master_service_ha_test ha/master_service_ha_test.cpp)
 
 foreach(
   target
-  hot_standby_service_test oplog_applier_test oplog_batch_codec_test
-  oplog_batch_standby_reader_test oplog_batch_storage_test
-  ordered_oplog_writer_test ha_journal_test)
+  hot_standby_service_test
+  oplog_applier_test
+  oplog_batch_codec_test
+  oplog_batch_standby_reader_test
+  oplog_batch_storage_test
+  ordered_oplog_writer_test
+  ha_journal_test)
   target_link_libraries(${target} PRIVATE Mooncake::xxhash)
 endforeach()
 
@@ -729,3 +760,11 @@ set_tests_properties(weight_cold_import_e2e_test PROPERTIES TIMEOUT 420)
 add_store_test(cold_write_journal_test cold_write_journal_test.cpp)
 add_store_test(weight_cold_write_test weight_cold_write_test.cpp)
 target_link_options(weight_cold_write_test PRIVATE "-Wl,--wrap=pwrite")
+
+# Throttle the largest single-TU Store tests via heavy_compile_pool so Ninja
+# does not compile multiple multi-GB test units simultaneously on CI runners.
+if(COMMAND mooncake_set_heavy_compile_target)
+  mooncake_set_heavy_compile_target(
+    storage_backend_test master_service_ha_test master_service_test
+    pybind_client_test file_storage_test)
+endif()

@@ -23,9 +23,12 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <map>
+#include <numeric>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <variant>
 
@@ -75,6 +78,8 @@ constexpr int64_t kGroupPollCacheNs = 200000;
 // window skip the group map and its lock entirely. The timestamps come from
 // the monotonic clock, never CLOCK_REALTIME: a wall-clock jump would either
 // freeze the cache window or make it expire instantly.
+thread_local const AscendDirectTransport* t_last_polled_transport = nullptr;
+thread_local size_t t_last_polled_engine = 0;
 thread_local void* t_last_polled_handle = nullptr;
 thread_local int64_t t_last_polled_ns = 0;
 
@@ -98,18 +103,8 @@ size_t LoadTaskBytes(HixlTask& task) {
     return __atomic_load_n(&task.transferred_bytes, __ATOMIC_ACQUIRE);
 }
 
-void StoreTaskBytes(HixlTask& task, size_t bytes) {
-    __atomic_store_n(&task.transferred_bytes, bytes, __ATOMIC_RELEASE);
-}
-
 void* LoadTaskHandle(HixlTask& task) {
     return __atomic_load_n(&task.req_handle, __ATOMIC_ACQUIRE);
-}
-
-// Publishes the group handle. Must be the last write to the task fields the
-// poller reads after it: the release store makes them visible with it.
-void StoreTaskHandle(HixlTask& task, void* handle) {
-    __atomic_store_n(&task.req_handle, handle, __ATOMIC_RELEASE);
 }
 
 // One CPU set per engine: each NPU's own NUMA node when the process owns
@@ -246,13 +241,25 @@ Status AscendDirectTransport::install(std::string& local_segment_name,
     }
     metadata_ = metadata;
     local_segment_name_ = local_segment_name;
+    local_boot_id_ = mooncake::LocalHostBootId();
+    local_host_ip_ = HostIpFromSegmentName(local_segment_name_);
+    local_machine_id_.clear();
+    if (metadata_) {
+        auto local_desc = metadata_->segmentManager().getLocal();
+        if (local_desc) {
+            local_machine_id_ = local_desc->machine_id;
+        }
+    }
     local_topology_ = local_topology;
     conf_ = conf;
     options_ = LoadAscendDirectOptions(conf_);
-    use_shmem_ = options_.use_shmem;
+    // Fabric memory (UBMem) uses HIXL for both remote and self-segment
+    // transfers; disable shared-host local copy mapping when fabric is active
+    // to match Classic TransferExecutorBase.
+    use_shmem_ = !options_.use_fabric_mem && options_.use_shmem;
     // Latched with the allocator flags below. Default off; registration also
     // requires agent_mode and remote access.
-    standalone_single_segment_ = options_.standalone_single_segment;
+    standalone_pairwise_ = options_.standalone_pairwise;
     auto cann_status = CheckCannVersion();
     if (!cann_status.ok()) {
         return cann_status;
@@ -261,9 +268,8 @@ Status AscendDirectTransport::install(std::string& local_segment_name,
     // Fallback flags for consumers that load the allocator without a transfer
     // engine (tentpy): a process that links the engine registers a provider
     // reading globalConfig() live, which takes precedence over these.
-    mooncake::ascend_allocator_set_runtime_flags(
-        options_.agent_mode, options_.use_fabric_mem,
-        options_.standalone_single_segment);
+    mooncake::ascend_allocator_set_runtime_flags(options_.agent_mode,
+                                                 options_.use_fabric_mem);
 #endif
     init_options_ = BuildHixlInitOptions(options_);
     transfer_timeout_ns_ =
@@ -277,14 +283,22 @@ Status AscendDirectTransport::install(std::string& local_segment_name,
         finalizeEngines();
         return status;
     }
+    dual_engine_ = options_.agent_mode && !standalone_pairwise_ &&
+                   engines_.size() > 1 && IsAscendA5Soc();
     status = publishLocalEngines();
     if (!status.ok()) {
         finalizeEngines();
         return status;
     }
+    {
+        std::lock_guard<std::mutex> lock(sub_batch_pool_mutex_);
+        sub_batch_pool_closed_ = false;
+    }
     installed_ = true;
     LOG(INFO) << "Installed AscendDirectTransport engines=" << engines_.size()
               << " agent_mode=" << options_.agent_mode
+              << " pairwise=" << standalone_pairwise_
+              << " dual_engine=" << dual_engine_
               << " fabric_mem=" << options_.use_fabric_mem
               << " roce_mode=" << options_.roce_mode
               << " timeout_ms=" << options_.transfer_timeout_ms
@@ -338,6 +352,7 @@ Status AscendDirectTransport::initEngines() {
 
     const auto host_ip = HostIpFromSegmentName(local_segment_name_);
     const size_t local_engine_count = devices.size();
+    const bool isolate_init_thread = devices.size() > 1;
     for (const auto& [device_id, context] : devices) {
         std::vector<uint16_t> excluded_ports;
         std::unique_ptr<HixlEngine> engine;
@@ -359,7 +374,19 @@ Status AscendDirectTransport::initEngines() {
             } else {
                 LOG(INFO) << "HIXL engine " << name;
             }
-            auto status = engine->initialize(name, context, device_id, init);
+            // In standalone multi-device mode, initialize each device's HIXL
+            // engine on a fresh thread so HCOMM's thread-local hrtGetDevice()
+            // cache (not refreshed for ENDPOINT_LOC_TYPE_HOST) binds to this
+            // device instead of staying pinned to device 0.
+            Status status = Status::OK();
+            auto init_engine = [&]() {
+                status = engine->initialize(name, context, device_id, init);
+            };
+            if (isolate_init_thread) {
+                std::thread(init_engine).join();
+            } else {
+                init_engine();
+            }
             if (status.ok()) {
                 break;
             }
@@ -450,11 +477,47 @@ void AscendDirectTransport::stopPools() {
     copy_pools_.clear();
 }
 
+void AscendDirectTransport::pinHostMemoryForAddrLocked(void* addr,
+                                                       size_t length,
+                                                       void* acl_context) {
+    if (addr == nullptr || length == 0) {
+        return;
+    }
+    const uint64_t key = reinterpret_cast<uint64_t>(addr);
+    if (addr_to_host_pins_.count(key) > 0) {
+        return;
+    }
+    HostPinHandle pin;
+    if (EnsureHostMemoryPinned(addr, length, acl_context, &pin) && pin.owned) {
+        addr_to_host_pins_[key] = pin;
+    }
+}
+
+void AscendDirectTransport::releaseHostPinLocked(uint64_t addr) {
+    auto it = addr_to_host_pins_.find(addr);
+    if (it != addr_to_host_pins_.end()) {
+        ReleaseHostMemoryPin(it->second);
+        addr_to_host_pins_.erase(it);
+    }
+}
+
+void AscendDirectTransport::releaseAllHostPins() {
+    std::unordered_map<uint64_t, HostPinHandle> pins;
+    {
+        std::lock_guard<std::mutex> lock(local_mem_mutex_);
+        pins.swap(addr_to_host_pins_);
+    }
+    for (auto& [addr, pin] : pins) {
+        ReleaseHostMemoryPin(pin);
+    }
+}
+
 void AscendDirectTransport::finalizeEngines() {
     stopPools();
     ClearAllocationAffinityPools(this);
     // Local copy streams may still have ACL work queued, so tear them down
-    // before dropping the HIXL engines and their contexts.
+    // before dropping the HIXL engines and their contexts, and release host
+    // pins only after all ACL streams and HIXL sessions are finalized.
     for (auto& local_copy : local_copies_) {
         if (local_copy) {
             local_copy->finalize();
@@ -467,6 +530,25 @@ void AscendDirectTransport::finalizeEngines() {
         }
     }
     engines_.clear();
+    engine_physical_ids_.clear();
+    releaseAllHostPins();
+    {
+        std::lock_guard<std::mutex> lock(local_mem_mutex_);
+        local_mem_ranges_.clear();
+    }
+    clearSubBatchPool();
+}
+
+void AscendDirectTransport::clearSubBatchPool() {
+    std::vector<HixlSubBatch*> pooled;
+    {
+        std::lock_guard<std::mutex> lock(sub_batch_pool_mutex_);
+        sub_batch_pool_closed_ = true;
+        pooled.swap(free_sub_batches_);
+    }
+    for (auto* hixl_batch : pooled) {
+        Slab<HixlSubBatch>::Get().deallocate(hixl_batch);
+    }
 }
 
 Status AscendDirectTransport::publishLocalEngines() {
@@ -476,6 +558,10 @@ Status AscendDirectTransport::publishLocalEngines() {
     nlohmann::json names = nlohmann::json::array();
     for (const auto& engine : engines_) {
         names.push_back(engine->name());
+    }
+    nlohmann::json physical_ids = nlohmann::json::array();
+    for (int32_t phy_id : engine_physical_ids_) {
+        physical_ids.push_back(phy_id);
     }
     return metadata_->segmentManager().updateLocal(
         [&](SegmentDesc& segment) -> Status {
@@ -488,6 +574,12 @@ Status AscendDirectTransport::publishLocalEngines() {
                     names.front().get<std::string>();
             }
             detail.device_attrs[kHixlNamesAttr] = names.dump();
+            if (!physical_ids.empty()) {
+                detail.device_attrs[kHixlPhysicalIdsAttr] = physical_ids.dump();
+            }
+            if (!local_boot_id_.empty()) {
+                detail.device_attrs[kHixlBootIdAttr] = local_boot_id_;
+            }
             return Status::OK();
         });
 }
@@ -518,6 +610,9 @@ Status AscendDirectTransport::uninstall() {
     inflight_.store(0, std::memory_order_release);
     inflight_cv_.notify_all();
     installed_ = false;
+    local_boot_id_.clear();
+    local_machine_id_.clear();
+    local_host_ip_.clear();
     metadata_.reset();
     return Status::OK();
 }
@@ -540,13 +635,33 @@ Status AscendDirectTransport::quiesce() {
 
 Status AscendDirectTransport::allocateSubBatch(SubBatchRef& batch,
                                                size_t max_size) {
-    auto* hixl_batch = Slab<HixlSubBatch>::Get().allocate();
-    if (!hixl_batch) {
-        return Status::InternalError("Unable to allocate HIXL sub-batch");
+    HixlSubBatch* hixl_batch = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(sub_batch_pool_mutex_);
+        if (!free_sub_batches_.empty()) {
+            hixl_batch = free_sub_batches_.back();
+            free_sub_batches_.pop_back();
+        }
     }
+    if (!hixl_batch) {
+        hixl_batch = Slab<HixlSubBatch>::Get().allocate();
+        if (!hixl_batch) {
+            return Status::InternalError("Unable to allocate HIXL sub-batch");
+        }
+    }
+    hixl_batch->device_mask = ~0ULL;
+    hixl_batch->qp_pool.clear();
+    hixl_batch->progress_batch_id = 0;
+    hixl_batch->notify_progress = nullptr;
     hixl_batch->task_list.clear();
-    hixl_batch->task_list.reserve(max_size);
+    if (hixl_batch->task_list.capacity() < max_size) {
+        hixl_batch->task_list.reserve(max_size);
+    }
+    hixl_batch->remote_names.clear();
+    hixl_batch->remote_names.emplace_back();
     hixl_batch->max_size = max_size;
+    hixl_batch->pending_submits.store(0, std::memory_order_relaxed);
+    hixl_batch->active_groups.store(0, std::memory_order_relaxed);
     batch = hixl_batch;
     return Status::OK();
 }
@@ -561,46 +676,106 @@ Status AscendDirectTransport::freeSubBatch(SubBatchRef& batch) {
     while (hixl_batch->pending_submits.load(std::memory_order_acquire) > 0) {
         std::this_thread::yield();
     }
-    Slab<HixlSubBatch>::Get().deallocate(hixl_batch);
+    // If any group in groups_ still points into hixl_batch->task_list (for
+    // example during teardown or while finalizeGroupLocked is finishing its
+    // loop), serialize on req_mutex_ and detach those task pointers before
+    // recycling the sub-batch slab.
+    if (hixl_batch->active_groups.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lock(req_mutex_);
+        for (auto& [key, group] : groups_) {
+            (void)key;
+            if (group.owner_batch == hixl_batch) {
+                group.tasks.clear();
+                group.owner_batch = nullptr;
+                hixl_batch->active_groups.fetch_sub(1,
+                                                    std::memory_order_acq_rel);
+            }
+        }
+    }
+    hixl_batch->task_list.clear();
+    hixl_batch->remote_names.clear();
+    hixl_batch->notify_progress = nullptr;
+    hixl_batch->progress_batch_id = 0;
+    bool recycled = false;
+    if (hixl_batch->task_list.capacity() <= kMaxRecycledSubBatchCapacity) {
+        std::lock_guard<std::mutex> lock(sub_batch_pool_mutex_);
+        if (!sub_batch_pool_closed_ &&
+            free_sub_batches_.size() < kMaxRecycledSubBatches) {
+            free_sub_batches_.push_back(hixl_batch);
+            recycled = true;
+        }
+    }
+    if (!recycled) {
+        Slab<HixlSubBatch>::Get().deallocate(hixl_batch);
+    }
     batch = nullptr;
     return Status::OK();
 }
 
-std::string AscendDirectTransport::selectRemoteHixl(
+bool AscendDirectTransport::isSameHostSegment(
+    const SegmentDesc& desc, const HixlNameResolver& resolver) const {
+    const std::string remote_boot_id =
+        !resolver.BootId().empty()
+            ? resolver.BootId()
+            : mooncake::ExtractBootIdFromMachineId(desc.machine_id);
+    const std::string local_boot_id =
+        !local_boot_id_.empty()
+            ? local_boot_id_
+            : mooncake::ExtractBootIdFromMachineId(local_machine_id_);
+    const std::string remote_host_ip =
+        resolver.NameCount() > 0 ? HostIpFromSegmentName(resolver.NameAt(0))
+                                 : HostIpFromSegmentName(desc.name);
+    return mooncake::IsSamePhysicalHost(local_boot_id, remote_boot_id,
+                                        local_host_ip_, remote_host_ip);
+}
+
+const std::string& AscendDirectTransport::selectRemoteHixl(
     const HixlNameResolver& resolver, uint64_t dest_addr, size_t length,
-    size_t local_engine_idx) const {
-    const auto indices = resolver.CoveringNameIndices(dest_addr, length);
-    if (indices.empty()) {
+    size_t local_engine_idx, std::vector<size_t>& candidate_scratch,
+    bool same_host) const {
+    static const std::string kEmpty;
+    resolver.CoveringNameIndices(dest_addr, length, candidate_scratch);
+    if (candidate_scratch.empty()) {
         return resolver.Resolve(dest_addr);
     }
-    if (indices.size() == 1) {
-        return resolver.NameAt(indices.front());
+    if (candidate_scratch.size() == 1) {
+        return resolver.NameAt(candidate_scratch.front());
     }
     if (local_engine_idx >= engine_physical_ids_.size()) {
         LOG(ERROR) << "Physical device id unavailable for multi-engine route";
-        return {};
+        return kEmpty;
     }
     const int32_t physical_id = engine_physical_ids_[local_engine_idx];
     if (physical_id < 0) {
         LOG(ERROR) << "Physical device id unavailable for multi-engine route";
-        return {};
+        return kEmpty;
     }
-    const auto index =
-        mooncake::ReverseDeviceIndex(static_cast<uint32_t>(physical_id),
-                                     static_cast<uint32_t>(indices.size()));
-    if (!index || *index >= indices.size()) {
-        return {};
+    const bool prefer_primary = candidate_scratch.size() == 2 &&
+                                candidate_scratch.size() < resolver.NameCount();
+    if (!prefer_primary) {
+        std::sort(candidate_scratch.begin(), candidate_scratch.end());
     }
-    const std::string& remote = resolver.NameAt(indices[*index]);
-    VLOG(1) << "ACL single-segment route physical=" << physical_id
-            << " S=" << indices.size() << " index=" << *index
-            << " endpoint=" << remote;
+    const auto selected = mooncake::SelectRemoteCandidateIndex(
+        candidate_scratch, static_cast<uint32_t>(physical_id),
+        [&](size_t endpoint_idx) {
+            return resolver.PhysicalIdAt(endpoint_idx);
+        },
+        prefer_primary, same_host);
+    if (!selected) {
+        return kEmpty;
+    }
+    const std::string& remote = resolver.NameAt(*selected);
+    VLOG(1) << "ACL multi-engine route physical=" << physical_id
+            << " same_host=" << same_host << " S=" << candidate_scratch.size()
+            << " selected_idx=" << *selected << " endpoint=" << remote;
     return remote;
 }
 
 Status AscendDirectTransport::resolveRequestWithSegment(
     const Request& request, PreparedRequest& prepared, SegmentDesc* desc,
-    const HixlNameResolver* resolver) const {
+    size_t local_engine_idx, const HixlNameResolver* resolver,
+    std::vector<size_t>& candidate_scratch, SegmentResolveCache& cache,
+    bool same_host) const {
     if (desc == nullptr) {
         return Status::InvalidArgument("Cannot find target segment" LOC_MARK);
     }
@@ -608,22 +783,49 @@ Status AscendDirectTransport::resolveRequestWithSegment(
         return Status::InvalidArgument(
             "Target is not a memory segment" LOC_MARK);
     }
-    const auto& detail = std::get<MemorySegmentDesc>(desc->detail);
+    const auto& memory = std::get<MemorySegmentDesc>(desc->detail);
     prepared.request = request;
-    prepared.local_engine_idx = currentEngineIndex();
+    prepared.local_engine_idx = local_engine_idx;
     // A peer host segment allocated from a shared memfd can be mapped here, so
     // the copy becomes same-process and the ACL local copy engine can perform
     // it (H2D/D2H/H2H chosen by the copy engine), skipping HIXL entirely.
     // Anything else (no handle, another machine, stale handle, range escaping
     // the buffer) stays on the HIXL path below.
     void* local_addr = nullptr;
-    if (use_shmem_ &&
-        shared_host_mapper_.Translate(*desc, request.target_offset,
-                                      request.length, &local_addr)) {
-        prepared.shm_local = true;
-        prepared.mapped_remote_addr = local_addr;
-    } else {
-        const auto& memory = std::get<MemorySegmentDesc>(desc->detail);
+    if (use_shmem_) {
+        if (cache.shm_local_base != nullptr &&
+            cache.shm_local_engine_idx == local_engine_idx &&
+            request.length > 0 && request.target_offset >= cache.shm_buf_addr &&
+            request.target_offset - cache.shm_buf_addr <=
+                cache.shm_buf_length &&
+            request.length <= cache.shm_buf_length - (request.target_offset -
+                                                      cache.shm_buf_addr)) {
+            prepared.shm_local = true;
+            prepared.mapped_remote_addr =
+                static_cast<char*>(cache.shm_local_base) +
+                (request.target_offset - cache.shm_buf_addr);
+        } else {
+            void* acl_ctx =
+                local_engine_idx < engines_.size() && engines_[local_engine_idx]
+                    ? engines_[local_engine_idx]->context()
+                    : nullptr;
+            uint64_t mapped_buf_addr = 0;
+            uint64_t mapped_buf_len = 0;
+            void* mapped_region_base = nullptr;
+            if (shared_host_mapper_.Translate(
+                    *desc, request.target_offset, request.length, &local_addr,
+                    acl_ctx, &mapped_buf_addr, &mapped_buf_len,
+                    &mapped_region_base)) {
+                prepared.shm_local = true;
+                prepared.mapped_remote_addr = local_addr;
+                cache.shm_local_engine_idx = local_engine_idx;
+                cache.shm_buf_addr = mapped_buf_addr;
+                cache.shm_buf_length = mapped_buf_len;
+                cache.shm_local_base = mapped_region_base;
+            }
+        }
+    }
+    if (!prepared.shm_local && VLOG_IS_ON(1)) {
         size_t shm_buffers = 0;
         for (const auto& buffer : memory.buffers) {
             if (!buffer.shm_path.empty()) {
@@ -641,25 +843,68 @@ Status AscendDirectTransport::resolveRequestWithSegment(
     // mapped SHMEM request parses the segment's hixl_names JSON for every
     // request, which dominates the page-granular local-copy workload.
     if (!prepared.shm_local) {
-        if (resolver != nullptr) {
-            prepared.remote_hixl =
-                selectRemoteHixl(*resolver, request.target_offset,
-                                 request.length, prepared.local_engine_idx);
-        } else {
-            prepared.remote_hixl =
-                ResolveRemoteHixlName(detail, request.target_offset);
-        }
-        if (prepared.remote_hixl.empty()) {
+        if (resolver == nullptr) {
             return Status::InvalidArgument("Missing remote hixl_name" LOC_MARK);
         }
+        auto covers = [](const BufferDesc& buf, uint64_t off, size_t len) {
+            if (len == 0) {
+                return off >= buf.addr && off - buf.addr < buf.length;
+            }
+            return off >= buf.addr && off - buf.addr <= buf.length &&
+                   len <= buf.length - (off - buf.addr);
+        };
+        const BufferDesc* matched_buf = nullptr;
+        if (cache.last_remote_buf_idx < memory.buffers.size() &&
+            covers(memory.buffers[cache.last_remote_buf_idx],
+                   request.target_offset, request.length)) {
+            matched_buf = &memory.buffers[cache.last_remote_buf_idx];
+        } else {
+            for (size_t i = 0; i < memory.buffers.size(); ++i) {
+                if (covers(memory.buffers[i], request.target_offset,
+                           request.length)) {
+                    cache.last_remote_buf_idx = i;
+                    matched_buf = &memory.buffers[i];
+                    break;
+                }
+            }
+        }
+        if (matched_buf != nullptr) {
+            prepared.remote_buf_addr = matched_buf->addr;
+            prepared.remote_buf_end = matched_buf->addr + matched_buf->length;
+        }
+        const std::string* remote_ptr = nullptr;
+        if (cache.route_remote_hixl != nullptr &&
+            cache.route_local_engine_idx == prepared.local_engine_idx &&
+            request.length > 0 && resolver->HasUniformRanges() &&
+            request.target_offset >= cache.route_buf_addr &&
+            request.target_offset - cache.route_buf_addr <=
+                cache.route_buf_length &&
+            request.length <= cache.route_buf_length - (request.target_offset -
+                                                        cache.route_buf_addr)) {
+            remote_ptr = cache.route_remote_hixl;
+        } else {
+            const std::string& remote = selectRemoteHixl(
+                *resolver, request.target_offset, request.length,
+                prepared.local_engine_idx, candidate_scratch, same_host);
+            if (remote.empty()) {
+                return Status::InvalidArgument(
+                    "Missing remote hixl_name" LOC_MARK);
+            }
+            remote_ptr = &remote;
+            if (matched_buf != nullptr && resolver->HasUniformRanges()) {
+                cache.route_local_engine_idx = prepared.local_engine_idx;
+                cache.route_buf_addr = matched_buf->addr;
+                cache.route_buf_length = matched_buf->length;
+                cache.route_remote_hixl = remote_ptr;
+            }
+        }
+        prepared.remote_hixl = remote_ptr;
         if (request.target_id != LOCAL_SEGMENT_ID &&
             prepared.local_engine_idx < engines_.size() &&
             engines_[prepared.local_engine_idx] &&
-            prepared.remote_hixl ==
-                engines_[prepared.local_engine_idx]->name()) {
+            *remote_ptr == engines_[prepared.local_engine_idx]->name()) {
             LOG(WARNING) << "Remote segment id=" << request.target_id
-                         << " resolved to local HIXL name "
-                         << prepared.remote_hixl;
+                         << " resolved to local HIXL name " << *remote_ptr;
         }
     }
     return Status::OK();
@@ -676,46 +921,63 @@ Status AscendDirectTransport::submitTransferTasks(
         return Status::TooManyRequests("Exceed batch capacity" LOC_MARK);
     }
 
-    // Batch-level segment pin cache: a get batch has thousands of requests for
-    // the same target segment. Resolving the segment through the metadata cache
-    // once per request dominated the page-granular submit path.
+    // Resolve the calling thread's local engine once per batch instead of
+    // querying aclrtGetDevice() on every request.
+    const size_t local_engine_idx = currentEngineIndex();
+
     // Pin and HIXL name resolver per target segment: a page-granular batch
     // holds thousands of requests for the same target, and parsing that
     // segment's hixl_names JSON per request dominated submission.
     struct SegmentPin {
         SegmentDescRef desc;
         HixlNameResolver hixl_names;
+        bool same_host = true;
+        SegmentResolveCache cache;
     };
     std::unordered_map<SegmentID, SegmentPin> segment_pins;
+    SegmentID last_seg_id = 0;
+    SegmentPin* last_pin = nullptr;
+    std::vector<size_t> candidate_scratch;
     std::vector<PreparedRequest> prepared;
     prepared.reserve(request_list.size());
     for (const auto& request : request_list) {
-        auto pin_it = segment_pins.find(request.target_id);
-        if (pin_it == segment_pins.end()) {
-            SegmentDescRef pin;
-            SegmentDesc* desc = nullptr;
-            auto status = metadata_->segmentManager().withCachedSegment(
-                request.target_id, pin, [&](SegmentDesc* cached) {
-                    desc = cached;
-                    return Status::OK();
-                });
-            if (!status.ok() || desc == nullptr) {
-                return Status::InvalidArgument(
-                    "Cannot find target segment" LOC_MARK);
+        SegmentPin* pin_ptr = nullptr;
+        if (last_pin != nullptr && request.target_id == last_seg_id) {
+            pin_ptr = last_pin;
+        } else {
+            auto pin_it = segment_pins.find(request.target_id);
+            if (pin_it == segment_pins.end()) {
+                SegmentDescRef pin;
+                SegmentDesc* desc = nullptr;
+                auto status = metadata_->segmentManager().withCachedSegment(
+                    request.target_id, pin, [&](SegmentDesc* cached) {
+                        desc = cached;
+                        return Status::OK();
+                    });
+                if (!status.ok() || desc == nullptr) {
+                    return Status::InvalidArgument(
+                        "Cannot find target segment" LOC_MARK);
+                }
+                SegmentPin entry{std::move(pin), {}, true, {}};
+                if (std::holds_alternative<MemorySegmentDesc>(desc->detail)) {
+                    entry.hixl_names = HixlNameResolver(
+                        std::get<MemorySegmentDesc>(desc->detail));
+                }
+                entry.same_host = isSameHostSegment(*desc, entry.hixl_names);
+                pin_it =
+                    segment_pins.emplace(request.target_id, std::move(entry))
+                        .first;
             }
-            SegmentPin entry{std::move(pin), {}};
-            if (std::holds_alternative<MemorySegmentDesc>(desc->detail)) {
-                entry.hixl_names =
-                    HixlNameResolver(std::get<MemorySegmentDesc>(desc->detail));
-            }
-            pin_it =
-                segment_pins.emplace(request.target_id, std::move(entry)).first;
+            pin_ptr = &pin_it->second;
+            last_seg_id = request.target_id;
+            last_pin = pin_ptr;
         }
         PreparedRequest item;
-        CHECK_STATUS(resolveRequestWithSegment(request, item,
-                                               pin_it->second.desc.get(),
-                                               &pin_it->second.hixl_names));
-        prepared.push_back(std::move(item));
+        CHECK_STATUS(resolveRequestWithSegment(
+            request, item, pin_ptr->desc.get(), local_engine_idx,
+            &pin_ptr->hixl_names, candidate_scratch, pin_ptr->cache,
+            pin_ptr->same_host));
+        prepared.push_back(item);
     }
 
     const size_t start = hixl_batch->task_list.size();
@@ -724,46 +986,83 @@ Status AscendDirectTransport::submitTransferTasks(
     // use, so a task that never reaches a transfer worker (the pool is busy)
     // still times out instead of reporting PENDING forever.
     const int64_t accepted_time_ns = SteadyTimeInNano();
-    using GroupKey = std::pair<size_t, std::pair<std::string, bool>>;
+    using GroupKey = std::pair<size_t, std::pair<uint32_t, bool>>;
     std::map<GroupKey, std::vector<HixlTask*>> groups;
     std::map<std::pair<size_t, bool>, std::vector<HixlTask*>> mapped_groups;
+    size_t last_group_engine = 0;
+    const std::string* last_group_remote = nullptr;
+    uint32_t last_group_remote_idx = 0;
+    bool last_group_write = false;
+    std::vector<HixlTask*>* last_group_vec = nullptr;
+    const TransferStatusEnum init_pending = TransferStatusEnum::PENDING;
     for (size_t i = 0; i < prepared.size(); ++i) {
         auto& task = hixl_batch->task_list[start + i];
         task.request = prepared[i].request;
-        StoreTaskStatus(task, TransferStatusEnum::PENDING);
-        StoreTaskBytes(task, 0);
-        StoreTaskHandle(task, nullptr);
+        __atomic_store(&task.status_word, &init_pending, __ATOMIC_RELAXED);
+        __atomic_store_n(&task.transferred_bytes, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&task.req_handle, nullptr, __ATOMIC_RELAXED);
         task.accepted_time_ns = accepted_time_ns;
         task.start_time_ns = 0;
         task.local_engine_idx = prepared[i].local_engine_idx;
-        task.remote_hixl = prepared[i].remote_hixl;
         task.local_copy = false;
         task.submission_claimed = false;
         task.mapped_remote_addr = prepared[i].mapped_remote_addr;
+        task.remote_buf_addr = prepared[i].remote_buf_addr;
+        task.remote_buf_end = prepared[i].remote_buf_end;
         const bool write = task.request.opcode == Request::WRITE;
         if (prepared[i].shm_local) {
-            mapped_groups[{task.local_engine_idx, write}].push_back(&task);
+            task.remote_hixl_idx = 0;
+            auto& vec = mapped_groups[{task.local_engine_idx, write}];
+            if (vec.empty() && mapped_groups.size() == 1) {
+                vec.reserve(prepared.size());
+            }
+            vec.push_back(&task);
             continue;
         }
-        groups[{task.local_engine_idx, {task.remote_hixl, write}}].push_back(
-            &task);
+        if (last_group_vec != nullptr &&
+            task.local_engine_idx == last_group_engine &&
+            prepared[i].remote_hixl == last_group_remote &&
+            write == last_group_write) {
+            task.remote_hixl_idx = last_group_remote_idx;
+            last_group_vec->push_back(&task);
+        } else {
+            const uint32_t remote_idx =
+                prepared[i].remote_hixl != nullptr
+                    ? hixl_batch->internRemoteName(*prepared[i].remote_hixl)
+                    : 0;
+            task.remote_hixl_idx = remote_idx;
+            auto& vec = groups[{task.local_engine_idx, {remote_idx, write}}];
+            if (vec.empty() && groups.size() == 1) {
+                vec.reserve(prepared.size());
+            }
+            vec.push_back(&task);
+            last_group_engine = task.local_engine_idx;
+            last_group_remote = prepared[i].remote_hixl;
+            last_group_remote_idx = remote_idx;
+            last_group_write = write;
+            last_group_vec = &vec;
+        }
     }
     // Remote groups go to the transfer workers first, so groups bound for
     // different peers reach HIXL together instead of one after another, and
     // none of them waits behind a local copy issued here.
     for (auto& [key, tasks] : groups) {
-        if (!isLocalRoute(key.first, key.second.first)) {
-            startGroup(hixl_batch, key.second.first, key.first,
-                       key.second.second, std::move(tasks));
+        const std::string& remote_name =
+            hixl_batch->remoteName(key.second.first);
+        if (!isLocalRoute(key.first, remote_name)) {
+            startGroup(hixl_batch, remote_name, key.first, key.second.second,
+                       std::move(tasks));
         }
     }
     for (auto& [key, tasks] : mapped_groups) {
-        startLocalCopy(key.first, key.second, std::move(tasks),
+        startLocalCopy(hixl_batch, key.first, key.second, std::move(tasks),
                        /*use_mapped_remote=*/true);
     }
     for (auto& [key, tasks] : groups) {
-        if (isLocalRoute(key.first, key.second.first)) {
-            startLocalCopy(key.first, key.second.second, tasks);
+        const std::string& remote_name =
+            hixl_batch->remoteName(key.second.first);
+        if (isLocalRoute(key.first, remote_name)) {
+            startLocalCopy(hixl_batch, key.first, key.second.second, tasks);
         }
     }
     return Status::OK();
@@ -771,6 +1070,9 @@ Status AscendDirectTransport::submitTransferTasks(
 
 bool AscendDirectTransport::isLocalRoute(size_t engine_idx,
                                          const std::string& remote_hixl) const {
+    if (options_.use_fabric_mem) {
+        return false;
+    }
     return engine_idx < engines_.size() && engines_[engine_idx] &&
            remote_hixl == engines_[engine_idx]->name();
 }
@@ -809,7 +1111,7 @@ void AscendDirectTransport::startGroup(HixlSubBatch* batch,
         // group reservation exactly once.
         bool submitted = false;
         try {
-            issueGroup(remote_hixl, local_engine_idx, write, tasks);
+            issueGroup(batch, remote_hixl, local_engine_idx, write, tasks);
             submitted = true;
         } catch (const std::exception& e) {
             LOG(ERROR) << "AscendDirectTransport: submitting a group threw: "
@@ -833,7 +1135,8 @@ void AscendDirectTransport::startGroup(HixlSubBatch* batch,
     }
 }
 
-void AscendDirectTransport::issueGroup(const std::string& remote_hixl,
+void AscendDirectTransport::issueGroup(HixlSubBatch* batch,
+                                       const std::string& remote_hixl,
                                        size_t local_engine_idx, bool write,
                                        const std::vector<HixlTask*>& tasks) {
     // Only tasks that are still queued are handed to HIXL. The poller cancels a
@@ -863,14 +1166,85 @@ void AscendDirectTransport::issueGroup(const std::string& remote_hixl,
         return;
     }
 
+    // Snapshot local registered buffers once per group so adjacent coalescing
+    // never merges across two distinct RegisterMem / MR boundaries.
+    std::vector<std::pair<uint64_t, uint64_t>> local_ranges;
+    {
+        std::lock_guard<std::mutex> lock(local_mem_mutex_);
+        local_ranges.reserve(local_mem_ranges_.size());
+        for (const auto& [addr, info] : local_mem_ranges_) {
+            local_ranges.emplace_back(addr, info.length);
+        }
+    }
+    auto covers_local = [](uint64_t base, uint64_t length, uint64_t addr,
+                           size_t len) {
+        return addr >= base && addr - base <= length &&
+               len <= length - (addr - base);
+    };
+    auto find_local_range = [&](uint64_t addr, size_t len,
+                                size_t& hint) -> size_t {
+        if (local_ranges.empty()) {
+            return 0;
+        }
+        if (hint < local_ranges.size() &&
+            covers_local(local_ranges[hint].first, local_ranges[hint].second,
+                         addr, len)) {
+            return hint;
+        }
+        for (size_t i = 0; i < local_ranges.size(); ++i) {
+            if (covers_local(local_ranges[i].first, local_ranges[i].second,
+                             addr, len)) {
+                hint = i;
+                return i;
+            }
+        }
+        return std::numeric_limits<size_t>::max();
+    };
+
+    const bool check_local = !local_ranges.empty();
+    size_t local_hint = 0;
+    size_t prev_local_range = std::numeric_limits<size_t>::max();
+    uint64_t prev_remote_buf_addr = 0;
+    uint64_t prev_remote_buf_end = 0;
+
     std::vector<HixlOpDesc> op_descs;
     op_descs.reserve(active.size());
     for (auto* task : active) {
-        HixlOpDesc desc{};
-        desc.local_addr = reinterpret_cast<uintptr_t>(task->request.source);
-        desc.remote_addr = task->request.target_offset;
-        desc.len = task->request.length;
-        op_descs.push_back(desc);
+        const uint64_t local_addr =
+            reinterpret_cast<uintptr_t>(task->request.source);
+        const uint64_t remote_addr = task->request.target_offset;
+        const size_t len = task->request.length;
+        const size_t cur_local_range =
+            check_local ? find_local_range(local_addr, len, local_hint) : 0;
+        // Disallow coalescing across distinct registered MR boundaries (or
+        // between a registered MR and an unregistered buffer), while still
+        // allowing adjacent slices within the same unregistered region (e.g.,
+        // fabric_mem unregistered device tensors when host segments are
+        // registered in local_ranges).
+        const bool same_local_mr =
+            !check_local || cur_local_range == prev_local_range;
+        const bool same_remote_mr =
+            (task->remote_buf_end == 0 && prev_remote_buf_end == 0) ||
+            (task->remote_buf_end > 0 &&
+             task->remote_buf_addr == prev_remote_buf_addr &&
+             task->remote_buf_end == prev_remote_buf_end);
+        if (!op_descs.empty() && len > 0 && same_local_mr && same_remote_mr) {
+            auto& prev = op_descs.back();
+            if (prev.len <= std::numeric_limits<size_t>::max() - len &&
+                prev.local_addr <=
+                    std::numeric_limits<uint64_t>::max() - prev.len &&
+                prev.remote_addr <=
+                    std::numeric_limits<uint64_t>::max() - prev.len &&
+                prev.local_addr + prev.len == local_addr &&
+                prev.remote_addr + prev.len == remote_addr) {
+                prev.len += len;
+                continue;
+            }
+        }
+        op_descs.push_back(HixlOpDesc{local_addr, remote_addr, len});
+        prev_local_range = cur_local_range;
+        prev_remote_buf_addr = task->remote_buf_addr;
+        prev_remote_buf_end = task->remote_buf_end;
     }
     void* req = nullptr;
     auto status = engines_[local_engine_idx]->transferAsync(remote_hixl, write,
@@ -885,96 +1259,139 @@ void AscendDirectTransport::issueGroup(const std::string& remote_hixl,
     }
 
     const auto now = SteadyTimeInNano();
-    GroupState group;
-    group.status = TransferStatusEnum::PENDING;
-    group.engine_idx = local_engine_idx;
-    group.remote = remote_hixl;
-    group.counted = true;
     bool tracked = false;
-    {
-        std::lock_guard<std::mutex> lock(req_mutex_);
-        // Every task in active was claimed under this mutex above, and the
-        // queued-task timeout skips claimed tasks, so none of them can turn
-        // terminal while HIXL was accepting the group. They are counted and
-        // published as a whole request.
-        int pending = 0;
-        for (auto* task : active) {
-            if (LoadTaskStatus(*task) == TransferStatusEnum::PENDING) {
-                ++pending;
-            }
-        }
-        if (pending > 0) {
-            group.remaining = pending;
-            const std::pair<size_t, std::string> route_key{local_engine_idx,
-                                                           remote_hixl};
-            auto& route = route_groups_[route_key];
-            try {
-                route.push_back(req);
-                groups_.emplace(req, std::move(group));
-            } catch (...) {
-                // The handle is not published yet, so remove the half-inserted
-                // route entry and let the worker guard fail the tasks and
-                // return the reservation.
-                route.erase(std::remove(route.begin(), route.end(), req),
-                            route.end());
-                if (route.empty()) {
-                    route_groups_.erase(route_key);
-                }
-                throw;
-            }
+    try {
+        GroupState group;
+        group.status = TransferStatusEnum::PENDING;
+        group.engine_idx = local_engine_idx;
+        group.remote = remote_hixl;
+        group.counted = true;
+        group.owner_batch = batch;
+        {
+            std::lock_guard<std::mutex> lock(req_mutex_);
+            // Every task in active was claimed under this mutex above, and the
+            // queued-task timeout skips claimed tasks, so none of them can turn
+            // terminal while HIXL was accepting the group. They are counted and
+            // published as a whole request.
+            std::vector<HixlTask*> published;
+            published.reserve(active.size());
             for (auto* task : active) {
-                if (LoadTaskStatus(*task) != TransferStatusEnum::PENDING) {
-                    continue;
+                if (LoadTaskStatus(*task) == TransferStatusEnum::PENDING) {
+                    published.push_back(task);
                 }
-                task->batch_size = active.size();
-                // The group deadline starts when the submitter accepted the
-                // request, not when HIXL accepted the group: a slow submission
-                // must not restart the transfer timeout budget.
-                task->start_time_ns =
-                    task->accepted_time_ns > 0 ? task->accepted_time_ns : now;
-                // Published last: a poller that sees the handle reads the
-                // fields above.
-                StoreTaskHandle(*task, req);
-                tracked = true;
+            }
+            if (!published.empty()) {
+                const size_t batch_count = active.size();
+                for (auto* task : published) {
+                    task->batch_size = batch_count;
+                    // The group deadline starts when the submitter accepted the
+                    // request, not when HIXL accepted the group: a slow
+                    // submission must not restart the transfer timeout budget.
+                    task->start_time_ns = task->accepted_time_ns > 0
+                                              ? task->accepted_time_ns
+                                              : now;
+                    task->local_copy = false;
+                    task->local_engine_idx = local_engine_idx;
+                }
+                group.tasks = std::move(published);
+                const std::pair<size_t, std::string> route_key{local_engine_idx,
+                                                               remote_hixl};
+                auto& route = route_groups_[route_key];
+                bool pushed_route = false;
+                bool inserted = false;
+                decltype(groups_)::iterator inserted_it;
+                auto undo_route = [&]() {
+                    if (pushed_route && !route.empty()) {
+                        route.pop_back();
+                    }
+                    if (route.empty()) {
+                        route_groups_.erase(route_key);
+                    }
+                };
+                try {
+                    route.push_back(req);
+                    pushed_route = true;
+                    const GroupKey group_key{req, local_engine_idx,
+                                             /*local_copy=*/false};
+                    std::tie(inserted_it, inserted) =
+                        groups_.emplace(group_key, std::move(group));
+                    if (!inserted) {
+                        undo_route();
+                    }
+                } catch (...) {
+                    undo_route();
+                    throw;
+                }
+                if (inserted) {
+                    if (batch != nullptr) {
+                        batch->active_groups.fetch_add(
+                            1, std::memory_order_acq_rel);
+                    }
+                    // Publish all task handles with one release fence instead
+                    // of a per-task STLR barrier.
+                    std::atomic_thread_fence(std::memory_order_release);
+                    for (auto* task : inserted_it->second.tasks) {
+                        __atomic_store_n(&task->req_handle, req,
+                                         __ATOMIC_RELAXED);
+                    }
+                    tracked = true;
+                }
             }
         }
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "AscendDirectTransport: tracking HIXL request " << req
+                   << " threw: " << e.what();
+        tracked = false;
+    } catch (...) {
+        LOG(ERROR) << "AscendDirectTransport: tracking HIXL request " << req
+                   << " threw an unknown exception";
+        tracked = false;
     }
     if (!tracked) {
-        // Unreachable by construction: active is non-empty, every task in it
-        // was claimed under req_mutex_, and the queued-task timeout skips
-        // claimed tasks, so pending above cannot be zero. Keep the branch
-        // defensive: if it ever runs, the HIXL request has been accepted but no
-        // task carries its handle. Disconnect is the only way to abort it (HIXL
-        // has no cancel API), and it must happen before the reservation is
-        // returned so the caller cannot be told terminal while the request may
-        // still write its buffers.
+        // The HIXL request was accepted but could not be tracked (e.g., OOM
+        // during bookkeeping or duplicate handle). Disconnect is the only way
+        // to abort it (HIXL has no cancel API), and it must run before tasks
+        // turn terminal or the inflight reservation is released so callers
+        // cannot reuse buffers while device DMA is still active.
         LOG(ERROR) << "AscendDirectTransport: HIXL accepted a group for "
-                   << remote_hixl << " but no task was published";
+                   << remote_hixl << " but tracking failed";
         if (local_engine_idx < engines_.size() && engines_[local_engine_idx]) {
             (void)engines_[local_engine_idx]->disconnectOnTimeout(
                 remote_hixl, kAscendTimeoutDisconnectMs);
+        }
+        for (auto* task : active) {
+            if (LoadTaskStatus(*task) == TransferStatusEnum::PENDING) {
+                StoreTaskStatus(*task, TransferStatusEnum::FAILED);
+            }
         }
         releaseInflight();
     }
 }
 
-void AscendDirectTransport::markGroupHandles(const std::vector<void*>& handles,
+void AscendDirectTransport::markGroupHandles(size_t engine_idx,
+                                             const std::vector<void*>& handles,
                                              TransferStatusEnum status) {
     int inflight_dec = 0;
+    std::vector<std::pair<size_t, void*>> local_releases;
     {
         std::lock_guard<std::mutex> lock(req_mutex_);
         for (void* handle : handles) {
-            auto git = groups_.find(handle);
-            if (git == groups_.end()) {
-                continue;
-            }
-            if (git->second.status == TransferStatusEnum::PENDING) {
-                git->second.status = status;
-            }
-            if (git->second.counted) {
-                git->second.counted = false;
+            void* rel_handle = nullptr;
+            size_t rel_engine = 0;
+            const GroupKey group_key{handle, engine_idx, /*local_copy=*/true};
+            if (finalizeGroupLocked(group_key, status, &rel_handle,
+                                    &rel_engine)) {
                 inflight_dec++;
             }
+            if (rel_handle != nullptr) {
+                local_releases.emplace_back(rel_engine, rel_handle);
+            }
+        }
+    }
+    for (const auto& [rel_engine_idx, rel_handle] : local_releases) {
+        if (rel_engine_idx < local_copies_.size() &&
+            local_copies_[rel_engine_idx]) {
+            local_copies_[rel_engine_idx]->release(rel_handle);
         }
     }
     releaseInflight(inflight_dec);
@@ -986,10 +1403,11 @@ void AscendDirectTransport::failLocalCopyStream(size_t engine_idx,
         return;
     }
     auto handles = local_copies_[engine_idx]->failAndRecreate();
-    markGroupHandles(handles, status);
+    markGroupHandles(engine_idx, handles, status);
 }
 
-void AscendDirectTransport::startLocalCopy(size_t local_engine_idx, bool write,
+void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
+                                           size_t local_engine_idx, bool write,
                                            const std::vector<HixlTask*>& tasks,
                                            bool use_mapped_remote) {
     // Same contract as issueGroup: a queued task can be cancelled by the poller
@@ -1037,7 +1455,11 @@ void AscendDirectTransport::startLocalCopy(size_t local_engine_idx, bool write,
 
     std::vector<HixlOpDesc> op_descs;
     op_descs.reserve(active.size());
-    for (auto* task : active) {
+    bool already_sorted = true;
+    uintptr_t prev_local = 0;
+    uintptr_t prev_remote = 0;
+    for (size_t i = 0; i < active.size(); ++i) {
+        auto* task = active[i];
         HixlOpDesc desc{};
         desc.local_addr = reinterpret_cast<uintptr_t>(task->request.source);
         desc.remote_addr =
@@ -1045,7 +1467,114 @@ void AscendDirectTransport::startLocalCopy(size_t local_engine_idx, bool write,
                 ? reinterpret_cast<uintptr_t>(task->mapped_remote_addr)
                 : task->request.target_offset;
         desc.len = task->request.length;
+        if (i > 0 && (desc.local_addr < prev_local ||
+                      (desc.local_addr == prev_local &&
+                       desc.remote_addr < prev_remote))) {
+            already_sorted = false;
+        }
+        prev_local = desc.local_addr;
+        prev_remote = desc.remote_addr;
         op_descs.push_back(desc);
+    }
+    // Coalesce contiguous adjacent (local_addr, remote_addr) copies to match
+    // Classic LocalCopyEngine::Copy() and cut aclrtMemcpyAsync launches.
+    if (op_descs.size() > 1) {
+        if (!already_sorted) {
+            std::sort(op_descs.begin(), op_descs.end(),
+                      [](const HixlOpDesc& a, const HixlOpDesc& b) {
+                          if (a.local_addr != b.local_addr) {
+                              return a.local_addr < b.local_addr;
+                          }
+                          return a.remote_addr < b.remote_addr;
+                      });
+        }
+        size_t write_idx = 0;
+        for (size_t i = 1; i < op_descs.size(); ++i) {
+            auto& cur = op_descs[write_idx];
+            const auto& next = op_descs[i];
+            if (cur.len <=
+                    std::numeric_limits<uintptr_t>::max() - cur.local_addr &&
+                cur.len <=
+                    std::numeric_limits<uintptr_t>::max() - cur.remote_addr &&
+                cur.local_addr + cur.len == next.local_addr &&
+                cur.remote_addr + cur.len == next.remote_addr &&
+                next.len <= std::numeric_limits<size_t>::max() - cur.len) {
+                cur.len += next.len;
+            } else {
+                ++write_idx;
+                if (write_idx != i) {
+                    op_descs[write_idx] = next;
+                }
+            }
+        }
+        op_descs.resize(write_idx + 1);
+    }
+    bool uniform_kind = false;
+    if (op_descs.size() > 1) {
+        struct LocalRangeEntry {
+            uint64_t addr;
+            uint64_t length;
+            bool is_host;
+        };
+        std::vector<LocalRangeEntry> local_ranges;
+        {
+            std::lock_guard<std::mutex> lock(local_mem_mutex_);
+            local_ranges.reserve(local_mem_ranges_.size());
+            for (const auto& [addr, info] : local_mem_ranges_) {
+                local_ranges.push_back(
+                    LocalRangeEntry{addr, info.length, info.is_host});
+            }
+        }
+        if (!local_ranges.empty()) {
+            auto find_range = [&](uint64_t addr, size_t len,
+                                  size_t& hint) -> int {
+                auto covers_range = [](const LocalRangeEntry& r, uint64_t a,
+                                       size_t l) {
+                    if (l == 0) {
+                        return a >= r.addr && a - r.addr < r.length;
+                    }
+                    return a >= r.addr && a - r.addr <= r.length &&
+                           l <= r.length - (a - r.addr);
+                };
+                if (hint < local_ranges.size() &&
+                    covers_range(local_ranges[hint], addr, len)) {
+                    return local_ranges[hint].is_host ? 1 : 0;
+                }
+                for (size_t i = 0; i < local_ranges.size(); ++i) {
+                    if (covers_range(local_ranges[i], addr, len)) {
+                        hint = i;
+                        return local_ranges[i].is_host ? 1 : 0;
+                    }
+                }
+                return -1;
+            };
+            size_t local_hint = 0;
+            size_t remote_hint = 0;
+            int expected_local = -1;
+            int expected_remote = use_mapped_remote ? 1 : -1;
+            uniform_kind = true;
+            for (const auto& op : op_descs) {
+                const int local_host = find_range(
+                    static_cast<uint64_t>(op.local_addr), op.len, local_hint);
+                if (local_host < 0 ||
+                    (expected_local >= 0 && local_host != expected_local)) {
+                    uniform_kind = false;
+                    break;
+                }
+                expected_local = local_host;
+                if (!use_mapped_remote) {
+                    const int remote_host =
+                        find_range(static_cast<uint64_t>(op.remote_addr),
+                                   op.len, remote_hint);
+                    if (remote_host < 0 || (expected_remote >= 0 &&
+                                            remote_host != expected_remote)) {
+                        uniform_kind = false;
+                        break;
+                    }
+                    expected_remote = remote_host;
+                }
+            }
+        }
     }
     if (VLOG_IS_ON(1)) {
         size_t total_bytes = 0;
@@ -1060,10 +1589,11 @@ void AscendDirectTransport::startLocalCopy(size_t local_engine_idx, bool write,
 
     void* req = nullptr;
     std::vector<void*> failed_handles;
-    auto status = local_copies_[local_engine_idx]->submit(write, op_descs, req,
-                                                          failed_handles);
+    auto status = local_copies_[local_engine_idx]->submit(
+        write, op_descs, req, failed_handles, uniform_kind);
     if (!failed_handles.empty()) {
-        markGroupHandles(failed_handles, TransferStatusEnum::FAILED);
+        markGroupHandles(local_engine_idx, failed_handles,
+                         TransferStatusEnum::FAILED);
     }
     if (!status.ok() || req == nullptr) {
         releaseInflight();
@@ -1078,6 +1608,7 @@ void AscendDirectTransport::startLocalCopy(size_t local_engine_idx, bool write,
     group.remote = local_remote;
     group.counted = true;
     group.local_copy = true;
+    group.owner_batch = batch;
     bool tracked = false;
     bool publish_failed = false;
     {
@@ -1085,14 +1616,17 @@ void AscendDirectTransport::startLocalCopy(size_t local_engine_idx, bool write,
         // As in issueGroup: the claim above keeps the queued-task timeout from
         // cancelling a task while the streams were issued, so every task in
         // active is still PENDING and is published as one group.
-        int pending = 0;
+        std::vector<HixlTask*> published;
+        published.reserve(active.size());
         for (auto* task : active) {
             if (LoadTaskStatus(*task) == TransferStatusEnum::PENDING) {
-                ++pending;
+                published.push_back(task);
             }
         }
-        if (pending > 0) {
-            group.remaining = pending;
+        if (!published.empty()) {
+            const size_t batch_count = active.size();
+            group.tasks = std::move(published);
+            decltype(groups_)::iterator inserted_it;
             if (fail_local_copy_publish_) {
                 // Test seam: behave as if groups_.emplace() threw (see
                 // AscendDirectTransportTestPeer::failNextLocalCopyPublish).
@@ -1100,7 +1634,14 @@ void AscendDirectTransport::startLocalCopy(size_t local_engine_idx, bool write,
                 publish_failed = true;
             } else {
                 try {
-                    groups_.emplace(req, std::move(group));
+                    bool inserted = false;
+                    const GroupKey group_key{req, local_engine_idx,
+                                             /*local_copy=*/true};
+                    std::tie(inserted_it, inserted) =
+                        groups_.emplace(group_key, std::move(group));
+                    if (!inserted) {
+                        publish_failed = true;
+                    }
                 } catch (...) {
                     // No handle was published; the copy request is aborted
                     // and its flags released outside this lock below.
@@ -1108,21 +1649,24 @@ void AscendDirectTransport::startLocalCopy(size_t local_engine_idx, bool write,
                 }
             }
             if (!publish_failed) {
-                for (auto* task : active) {
-                    if (LoadTaskStatus(*task) != TransferStatusEnum::PENDING) {
-                        continue;
-                    }
-                    task->batch_size = active.size();
+                if (batch != nullptr) {
+                    batch->active_groups.fetch_add(1,
+                                                   std::memory_order_acq_rel);
+                }
+                for (auto* task : inserted_it->second.tasks) {
+                    task->batch_size = batch_count;
                     // Same honest deadline as issueGroup.
                     task->start_time_ns = task->accepted_time_ns > 0
                                               ? task->accepted_time_ns
                                               : now;
                     task->local_copy = true;
                     task->local_engine_idx = local_engine_idx;
-                    // Published last.
-                    StoreTaskHandle(*task, req);
-                    tracked = true;
                 }
+                std::atomic_thread_fence(std::memory_order_release);
+                for (auto* task : inserted_it->second.tasks) {
+                    __atomic_store_n(&task->req_handle, req, __ATOMIC_RELAXED);
+                }
+                tracked = true;
             }
         } else {
             // Unreachable by construction: active is non-empty and claimed, so
@@ -1147,7 +1691,7 @@ void AscendDirectTransport::startLocalCopy(size_t local_engine_idx, bool write,
         // LocalCopyEngine mutex before req_mutex_, so the opposite order could
         // deadlock.
         auto handles = local_copies_[local_engine_idx]->failAndRecreate();
-        markGroupHandles(handles, TransferStatusEnum::FAILED);
+        markGroupHandles(local_engine_idx, handles, TransferStatusEnum::FAILED);
         local_copies_[local_engine_idx]->release(req);
         // On the normal failure path no GroupState holds this submission's
         // reservation; in the defensive branch markGroupHandles() returned it
@@ -1175,114 +1719,142 @@ void AscendDirectTransport::releaseInflight(int n) {
     inflight_cv_.notify_all();
 }
 
-bool AscendDirectTransport::applyGroupStatus(HixlTask& task,
-                                             GroupState& group) {
-    // Publish the byte count before the status: a poller that acquires the
-    // terminal status must also see the bytes behind it.
-    if (group.status == TransferStatusEnum::COMPLETED) {
-        StoreTaskBytes(task, task.request.length);
-    }
-    StoreTaskStatus(task, group.status);
-    if (group.remaining > 0) {
-        group.remaining--;
-    }
-    if (group.counted && group.status != TransferStatusEnum::PENDING) {
-        group.counted = false;
-        return true;
-    }
-    return false;
-}
-
 void AscendDirectTransport::failEntireRoute(size_t engine_idx,
                                             const std::string& remote,
                                             TransferStatusEnum status,
                                             bool disconnect) {
-    int inflight_dec = 0;
+    if (!disconnect) {
+        int inflight_dec = 0;
+        {
+            std::lock_guard<std::mutex> lock(req_mutex_);
+            auto it = route_groups_.find({engine_idx, remote});
+            std::vector<void*> handles;
+            if (it != route_groups_.end()) {
+                handles = it->second;
+            }
+            for (void* handle : handles) {
+                const GroupKey group_key{handle, engine_idx,
+                                         /*local_copy=*/false};
+                if (finalizeGroupLocked(group_key, status)) {
+                    inflight_dec++;
+                }
+            }
+        }
+        // Never acquire inflight_mu_ while holding req_mutex_: submit waits on
+        // inflight_mu_ and later takes req_mutex_.
+        releaseInflight(inflight_dec);
+        return;
+    }
+
+    // Disconnect path (timeout): hold groups PENDING and inflight_ pinned
+    // while disconnectOnTimeout() aborts in-flight device DMA, so neither
+    // callers can reuse buffers nor uninstall()/quiesce() can destroy
+    // engines_[engine_idx] before Disconnect finishes.
+    std::vector<void*> to_finalize;
     {
         std::lock_guard<std::mutex> lock(req_mutex_);
         auto it = route_groups_.find({engine_idx, remote});
-        std::vector<void*> handles;
         if (it != route_groups_.end()) {
-            handles = it->second;
+            for (void* handle : it->second) {
+                const GroupKey group_key{handle, engine_idx,
+                                         /*local_copy=*/false};
+                auto git = groups_.find(group_key);
+                if (git != groups_.end() && !git->second.disconnecting) {
+                    git->second.disconnecting = true;
+                    to_finalize.push_back(handle);
+                }
+            }
+            route_groups_.erase(it);
         }
-        for (void* handle : handles) {
-            auto git = groups_.find(handle);
-            if (git == groups_.end()) {
-                continue;
-            }
-            if (git->second.status == TransferStatusEnum::PENDING) {
-                git->second.status = status;
-            }
-            if (git->second.counted) {
-                git->second.counted = false;
+    }
+    if (!to_finalize.empty() && engine_idx < engines_.size() &&
+        engines_[engine_idx]) {
+        (void)engines_[engine_idx]->disconnectOnTimeout(
+            remote, kAscendTimeoutDisconnectMs);
+    }
+    int inflight_dec = 0;
+    {
+        std::lock_guard<std::mutex> lock(req_mutex_);
+        // Only finalize the handles that were marked disconnecting before
+        // disconnectOnTimeout() ran; any group newly submitted on a fresh
+        // post-disconnect session was not aborted by that disconnect.
+        for (void* handle : to_finalize) {
+            const GroupKey group_key{handle, engine_idx, /*local_copy=*/false};
+            if (finalizeGroupLocked(group_key, status,
+                                    /*local_release_handle=*/nullptr,
+                                    /*local_release_engine=*/nullptr,
+                                    /*allow_disconnecting=*/true)) {
                 inflight_dec++;
             }
         }
     }
-    // Never acquire inflight_mu_ while holding req_mutex_: submit waits on
-    // inflight_mu_ and later takes req_mutex_.
     releaseInflight(inflight_dec);
-    // Also outside req_mutex_: HIXL takes per-peer locks and may block for up
-    // to the disconnect timeout, so this must not hold the transport's group
-    // lock.
-    if (disconnect && engine_idx < engines_.size() && engines_[engine_idx]) {
-        (void)engines_[engine_idx]->disconnectOnTimeout(
-            remote, kAscendTimeoutDisconnectMs);
-    }
 }
 
-bool AscendDirectTransport::finishTaskLocked(HixlTask& task,
-                                             void** local_release_handle,
-                                             size_t* local_release_engine) {
-    void* const handle = LoadTaskHandle(task);
-    auto git = groups_.find(handle);
+bool AscendDirectTransport::finalizeGroupLocked(
+    const GroupKey& key, TransferStatusEnum terminal_status,
+    void** local_release_handle, size_t* local_release_engine,
+    bool allow_disconnecting) {
+    auto git = groups_.find(key);
     if (git == groups_.end()) {
         return false;
     }
-    const bool release = applyGroupStatus(task, git->second);
-    if (git->second.remaining > 0) {
-        return release;
+    GroupState& group = git->second;
+    if (group.disconnecting && !allow_disconnecting) {
+        return false;
     }
-    auto route_it =
-        route_groups_.find({git->second.engine_idx, git->second.remote});
-    if (route_it != route_groups_.end()) {
-        auto& handles = route_it->second;
-        handles.erase(std::remove(handles.begin(), handles.end(), handle),
-                      handles.end());
-        if (handles.empty()) {
-            route_groups_.erase(route_it);
+    if (group.status == TransferStatusEnum::PENDING) {
+        group.status = terminal_status;
+    }
+    const TransferStatusEnum final_status = group.status;
+    // Publish bytes and terminal status across all tasks in the group with one
+    // release fence instead of locking req_mutex_ per polled task.
+    if (final_status == TransferStatusEnum::COMPLETED) {
+        for (size_t i = group.tasks.size(); i-- > 0;) {
+            HixlTask* task = group.tasks[i];
+            TransferStatusEnum cur;
+            __atomic_load(&task->status_word, &cur, __ATOMIC_RELAXED);
+            if (cur == TransferStatusEnum::PENDING) {
+                __atomic_store_n(&task->transferred_bytes, task->request.length,
+                                 __ATOMIC_RELAXED);
+            }
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    for (size_t i = group.tasks.size(); i-- > 0;) {
+        HixlTask* task = group.tasks[i];
+        TransferStatusEnum cur;
+        __atomic_load(&task->status_word, &cur, __ATOMIC_RELAXED);
+        if (cur == TransferStatusEnum::PENDING) {
+            __atomic_store(&task->status_word, &final_status, __ATOMIC_RELAXED);
+        }
+    }
+    const bool release = group.counted;
+    group.counted = false;
+    if (group.owner_batch != nullptr) {
+        group.owner_batch->active_groups.fetch_sub(1,
+                                                   std::memory_order_acq_rel);
+        group.owner_batch = nullptr;
+    }
+    if (!group.local_copy) {
+        auto route_it = route_groups_.find({group.engine_idx, group.remote});
+        if (route_it != route_groups_.end()) {
+            auto& handles = route_it->second;
+            handles.erase(
+                std::remove(handles.begin(), handles.end(), key.handle),
+                handles.end());
+            if (handles.empty()) {
+                route_groups_.erase(route_it);
+            }
         }
     }
     if (local_release_handle != nullptr && local_release_engine != nullptr &&
-        git->second.local_copy) {
-        *local_release_handle = handle;
-        *local_release_engine = git->second.engine_idx;
+        group.local_copy) {
+        *local_release_handle = key.handle;
+        *local_release_engine = group.engine_idx;
     }
     groups_.erase(git);
     return release;
-}
-
-void AscendDirectTransport::completePolledTask(HixlTask& task) {
-    bool release = false;
-    void* local_handle = nullptr;
-    size_t local_engine = 0;
-    {
-        std::lock_guard<std::mutex> lock(req_mutex_);
-        auto git = groups_.find(LoadTaskHandle(task));
-        if (git != groups_.end() &&
-            git->second.status != TransferStatusEnum::PENDING) {
-            release = finishTaskLocked(task, &local_handle, &local_engine);
-        }
-    }
-    // Release host flags outside req_mutex_ so timeout rebuild
-    // (LocalCopyEngine mutex -> req_mutex_) cannot deadlock.
-    if (local_handle != nullptr && local_engine < local_copies_.size() &&
-        local_copies_[local_engine]) {
-        local_copies_[local_engine]->release(local_handle);
-    }
-    if (release) {
-        releaseInflight();
-    }
 }
 
 void AscendDirectTransport::abandonGroup(const std::vector<HixlTask*>& tasks) {
@@ -1296,10 +1868,10 @@ void AscendDirectTransport::abandonGroup(const std::vector<HixlTask*>& tasks) {
 
 Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
                                                 TransferStatus& status) {
-    auto* hixl_batch = dynamic_cast<HixlSubBatch*>(batch);
-    if (!hixl_batch) {
+    if (!batch) {
         return Status::InvalidArgument("Invalid HIXL sub-batch" LOC_MARK);
     }
+    auto* hixl_batch = static_cast<HixlSubBatch*>(batch);
     if (task_id < 0 ||
         task_id >= static_cast<int>(hixl_batch->task_list.size())) {
         return Status::InvalidArgument("Invalid task id" LOC_MARK);
@@ -1344,41 +1916,44 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         return Status::OK();
     }
 
-    // Apply the group status and the wall-clock timeout on every poll, before
-    // the caches below can return: every task of a request shares one group, so
-    // once the first task of the group completed, failed or timed out, the
-    // siblings must report that same status on their very next poll instead of
-    // staying PENDING for the rest of the cache window.
-    completePolledTask(task);
-    current = LoadTaskStatus(task);
-    if (current != TransferStatusEnum::PENDING) {
-        status = TransferStatus{current, LoadTaskBytes(task)};
-        return Status::OK();
-    }
+    const GroupKey group_key{handle, task.local_engine_idx, task.local_copy};
 
     if (task.start_time_ns > 0 &&
         (now - task.start_time_ns) > transfer_timeout_ns_) {
         if (task.local_copy) {
             failLocalCopyStream(task.local_engine_idx,
                                 TransferStatusEnum::TIMEOUT);
+            if (LoadTaskStatus(task) == TransferStatusEnum::PENDING) {
+                StoreTaskStatus(task, TransferStatusEnum::TIMEOUT);
+            }
         } else {
             // A caller-judged HIXL timeout must disconnect the peer: no cancel
             // API exists, and Disconnect aborts the request's device DMA.
-            failEntireRoute(task.local_engine_idx, task.remote_hixl,
+            // If another thread is already running disconnectOnTimeout() for
+            // this group, keep returning PENDING until Disconnect completes.
+            failEntireRoute(task.local_engine_idx,
+                            hixl_batch->remoteName(task.remote_hixl_idx),
                             TransferStatusEnum::TIMEOUT, /*disconnect=*/true);
-        }
-        completePolledTask(task);
-        if (LoadTaskStatus(task) == TransferStatusEnum::PENDING) {
-            StoreTaskStatus(task, TransferStatusEnum::TIMEOUT);
+            if (LoadTaskStatus(task) == TransferStatusEnum::PENDING) {
+                std::lock_guard<std::mutex> lock(req_mutex_);
+                auto git = groups_.find(group_key);
+                if (git == groups_.end() &&
+                    LoadTaskStatus(task) == TransferStatusEnum::PENDING) {
+                    StoreTaskStatus(task, TransferStatusEnum::TIMEOUT);
+                }
+            }
         }
         status = TransferStatus{LoadTaskStatus(task), LoadTaskBytes(task)};
         return Status::OK();
     }
 
-    // The thread-local poll cache only skips the HIXL query below; the group
-    // bookkeeping and the timeout check above have already run.
-    if (!task.local_copy && handle == t_last_polled_handle &&
-        t_last_polled_ns != 0 && now - t_last_polled_ns < kGroupPollCacheNs) {
+    // The thread-local poll cache skips the lock and HIXL query while the
+    // group is still pending; completed/failed sibling tasks return lock-free
+    // via LoadTaskStatus() at the top of getTransferStatus().
+    if (!task.local_copy && this == t_last_polled_transport &&
+        task.local_engine_idx == t_last_polled_engine &&
+        handle == t_last_polled_handle && t_last_polled_ns != 0 &&
+        now - t_last_polled_ns < kGroupPollCacheNs) {
         status = TransferStatus{LoadTaskStatus(task), LoadTaskBytes(task)};
         return Status::OK();
     }
@@ -1388,18 +1963,27 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         // short window: HIXL serializes status queries per peer, and a group
         // can hold thousands of tasks that all read the same completion.
         std::lock_guard<std::mutex> lock(req_mutex_);
+        auto git = groups_.find(group_key);
+        if (git == groups_.end()) {
+            // Another poller already finalized and retired this group; do not
+            // query HIXL on a retired TransferReq handle.
+            status = TransferStatus{LoadTaskStatus(task), LoadTaskBytes(task)};
+            return Status::OK();
+        }
+        if (git->second.disconnecting) {
+            status = TransferStatus{TransferStatusEnum::PENDING, 0};
+            return Status::OK();
+        }
+        t_last_polled_transport = this;
+        t_last_polled_engine = task.local_engine_idx;
         t_last_polled_handle = handle;
         t_last_polled_ns = now;
-        auto git = groups_.find(handle);
-        if (git != groups_.end()) {
-            if (git->second.last_poll_ns != 0 &&
-                now - git->second.last_poll_ns < kGroupPollCacheNs) {
-                status =
-                    TransferStatus{LoadTaskStatus(task), LoadTaskBytes(task)};
-                return Status::OK();
-            }
-            git->second.last_poll_ns = now;
+        if (git->second.last_poll_ns != 0 &&
+            now - git->second.last_poll_ns < kGroupPollCacheNs) {
+            status = TransferStatus{LoadTaskStatus(task), LoadTaskBytes(task)};
+            return Status::OK();
         }
+        git->second.last_poll_ns = now;
     }
 
     if (task.local_copy) {
@@ -1407,24 +1991,36 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
             !local_copies_[task.local_engine_idx]) {
             failLocalCopyStream(task.local_engine_idx,
                                 TransferStatusEnum::FAILED);
+            if (LoadTaskStatus(task) == TransferStatusEnum::PENDING) {
+                StoreTaskStatus(task, TransferStatusEnum::FAILED);
+            }
         } else {
             const auto mapped =
                 local_copies_[task.local_engine_idx]->poll(handle);
             if (mapped == TransferStatusEnum::COMPLETED ||
                 mapped == TransferStatusEnum::FAILED) {
-                std::lock_guard<std::mutex> lock(req_mutex_);
-                auto git = groups_.find(handle);
-                if (git != groups_.end() &&
-                    git->second.status == TransferStatusEnum::PENDING) {
-                    git->second.status = mapped;
+                bool release = false;
+                void* local_handle = nullptr;
+                size_t local_engine = 0;
+                {
+                    std::lock_guard<std::mutex> lock(req_mutex_);
+                    auto git = groups_.find(group_key);
+                    if (LoadTaskStatus(task) == TransferStatusEnum::PENDING &&
+                        git != groups_.end() &&
+                        git->second.owner_batch == hixl_batch) {
+                        release = finalizeGroupLocked(
+                            group_key, mapped, &local_handle, &local_engine);
+                    }
+                }
+                if (local_handle != nullptr &&
+                    local_engine < local_copies_.size() &&
+                    local_copies_[local_engine]) {
+                    local_copies_[local_engine]->release(local_handle);
+                }
+                if (release) {
+                    releaseInflight();
                 }
             }
-        }
-        completePolledTask(task);
-        if (LoadTaskStatus(task) == TransferStatusEnum::PENDING &&
-            (task.local_engine_idx >= local_copies_.size() ||
-             !local_copies_[task.local_engine_idx])) {
-            StoreTaskStatus(task, TransferStatusEnum::FAILED);
         }
         status = TransferStatus{LoadTaskStatus(task), LoadTaskBytes(task)};
         return Status::OK();
@@ -1432,9 +2028,9 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
 
     if (task.local_engine_idx >= engines_.size() ||
         !engines_[task.local_engine_idx]) {
-        failEntireRoute(task.local_engine_idx, task.remote_hixl,
+        failEntireRoute(task.local_engine_idx,
+                        hixl_batch->remoteName(task.remote_hixl_idx),
                         TransferStatusEnum::FAILED, /*disconnect=*/false);
-        completePolledTask(task);
         if (LoadTaskStatus(task) == TransferStatusEnum::PENDING) {
             StoreTaskStatus(task, TransferStatusEnum::FAILED);
         }
@@ -1447,21 +2043,54 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         engines_[task.local_engine_idx]->getTransferStatus(handle, xfer_status);
     const auto mapped = FromHixlState(xfer_status);
     if (!err.ok() || mapped == TransferStatusEnum::FAILED) {
-        failEntireRoute(task.local_engine_idx, task.remote_hixl,
-                        TransferStatusEnum::FAILED, /*disconnect=*/false);
+        // Verify the handle still belongs to this live task/batch before
+        // failing the entire route: a concurrent poller may have already
+        // retired this HIXL handle between unlocking req_mutex_ and querying.
+        bool still_live = false;
+        {
+            std::lock_guard<std::mutex> lock(req_mutex_);
+            auto git = groups_.find(group_key);
+            still_live = LoadTaskStatus(task) == TransferStatusEnum::PENDING &&
+                         git != groups_.end() &&
+                         git->second.owner_batch == hixl_batch &&
+                         !git->second.disconnecting;
+        }
+        if (still_live) {
+            failEntireRoute(task.local_engine_idx,
+                            hixl_batch->remoteName(task.remote_hixl_idx),
+                            TransferStatusEnum::FAILED, /*disconnect=*/false);
+        }
     } else if (mapped == TransferStatusEnum::TIMEOUT) {
-        failEntireRoute(task.local_engine_idx, task.remote_hixl,
-                        TransferStatusEnum::TIMEOUT, /*disconnect=*/true);
+        bool still_live = false;
+        {
+            std::lock_guard<std::mutex> lock(req_mutex_);
+            auto git = groups_.find(group_key);
+            still_live = LoadTaskStatus(task) == TransferStatusEnum::PENDING &&
+                         git != groups_.end() &&
+                         git->second.owner_batch == hixl_batch &&
+                         !git->second.disconnecting;
+        }
+        if (still_live) {
+            failEntireRoute(task.local_engine_idx,
+                            hixl_batch->remoteName(task.remote_hixl_idx),
+                            TransferStatusEnum::TIMEOUT, /*disconnect=*/true);
+        }
     } else if (mapped == TransferStatusEnum::COMPLETED) {
-        std::lock_guard<std::mutex> lock(req_mutex_);
-        auto git = groups_.find(handle);
-        if (git != groups_.end() &&
-            git->second.status == TransferStatusEnum::PENDING) {
-            git->second.status = TransferStatusEnum::COMPLETED;
+        bool release = false;
+        {
+            std::lock_guard<std::mutex> lock(req_mutex_);
+            auto git = groups_.find(group_key);
+            if (LoadTaskStatus(task) == TransferStatusEnum::PENDING &&
+                git != groups_.end() && git->second.owner_batch == hixl_batch) {
+                release = finalizeGroupLocked(group_key,
+                                              TransferStatusEnum::COMPLETED);
+            }
+        }
+        if (release) {
+            releaseInflight();
         }
     }
 
-    completePolledTask(task);
     status = TransferStatus{LoadTaskStatus(task), LoadTaskBytes(task)};
     return Status::OK();
 }
@@ -1473,7 +2102,9 @@ Status AscendDirectTransport::addMemoryBuffer(BufferDesc& desc,
             "HIXL engines are not initialized" LOC_MARK);
     }
     const size_t engine_idx = currentEngineIndex();
-    bool host = IsHostMem(desc.location, reinterpret_cast<void*>(desc.addr));
+    const bool is_host_mem =
+        IsHostMem(desc.location, reinterpret_cast<void*>(desc.addr));
+    bool host = is_host_mem;
 #ifdef TENT_HAS_ASCEND_ALLOCATOR
     // Direct ACL VMM host memory (shm_helper's agent+fabric path) is not known
     // to HIXL's allocator bookkeeping, so HIXL only auto-corrects the MEM_TYPE
@@ -1491,6 +2122,15 @@ Status AscendDirectTransport::addMemoryBuffer(BufferDesc& desc,
     CHECK_STATUS(engines_[engine_idx]->registerMem(
         reinterpret_cast<void*>(desc.addr), desc.length, host,
         options.perm == kLocalReadWrite));
+    {
+        std::lock_guard<std::mutex> lock(local_mem_mutex_);
+        local_mem_ranges_[desc.addr] = LocalMemRange{desc.length, is_host_mem};
+        if (host && !options_.use_fabric_mem) {
+            pinHostMemoryForAddrLocked(reinterpret_cast<void*>(desc.addr),
+                                       desc.length,
+                                       engines_[engine_idx]->context());
+        }
+    }
 #ifdef TENT_HAS_ASCEND_ALLOCATOR
     if (host) {
         std::string shared_handle;
@@ -1519,12 +2159,15 @@ Status AscendDirectTransport::addMemoryBuffer(
     registered.reserve(desc_list.size());
     std::vector<BufferDesc> shared_records;
     for (auto& desc : desc_list) {
-        // Same gate as classic: standalone, the default-off switch, and remote
-        // access. The caller does not need to mark the Store allocation.
-        const bool span_all =
-            options_.agent_mode && standalone_single_segment_ &&
+        // Standalone multi-engine registration:
+        // - standalone_pairwise_ registers each segment across ALL engines for
+        //   pairwise remote routing.
+        // - Otherwise on A5 SoCs, dual_engine_ registers each segment onto
+        //   two same-NUMA neighbor engines (DualEngineIndices).
+        const bool multi_engine =
+            options_.agent_mode && (standalone_pairwise_ || dual_engine_) &&
             engines_.size() > 1 && options.perm != kLocalReadWrite;
-        if (!span_all) {
+        if (!multi_engine) {
             auto status = addMemoryBuffer(desc, options);
             if (!status.ok()) {
                 rollback(registered);
@@ -1533,18 +2176,29 @@ Status AscendDirectTransport::addMemoryBuffer(
             registered.push_back(reinterpret_cast<void*>(desc.addr));
             continue;
         }
-        const char* buffer_pool =
-            GetAscendEnv("MC_ASCEND_BUFFER_POOL", "ASCEND_BUFFER_POOL");
-        if (buffer_pool != nullptr && buffer_pool[0] != '\0' &&
-            std::strcmp(buffer_pool, "0:0") != 0) {
-            rollback(registered);
-            return Status::InvalidArgument(
-                "MC_ASCEND_STANDALONE_SINGLE_SEGMENT/"
-                "ASCEND_STANDALONE_SINGLE_SEGMENT requires "
-                "MC_ASCEND_BUFFER_POOL/ASCEND_BUFFER_POOL=0:0" LOC_MARK);
+        if (standalone_pairwise_) {
+            const char* buffer_pool =
+                GetAscendEnv("MC_ASCEND_BUFFER_POOL", "ASCEND_BUFFER_POOL");
+            if (buffer_pool != nullptr && buffer_pool[0] != '\0' &&
+                std::strcmp(buffer_pool, "0:0") != 0) {
+                rollback(registered);
+                return Status::InvalidArgument(
+                    "MC_ASCEND_STANDALONE_PAIRWISE/"
+                    "ASCEND_STANDALONE_PAIRWISE requires "
+                    "MC_ASCEND_BUFFER_POOL/ASCEND_BUFFER_POOL=0:0" LOC_MARK);
+            }
         }
-        bool host =
+        std::vector<size_t> target_engines;
+        if (standalone_pairwise_) {
+            target_engines.resize(engines_.size());
+            std::iota(target_engines.begin(), target_engines.end(), size_t{0});
+        } else {
+            target_engines = mooncake::DualEngineIndices(currentEngineIndex(),
+                                                         engines_.size());
+        }
+        const bool is_host_mem =
             IsHostMem(desc.location, reinterpret_cast<void*>(desc.addr));
+        bool host = is_host_mem;
 #ifdef TENT_HAS_ASCEND_ALLOCATOR
         if (host && options_.use_fabric_mem &&
             mooncake::ascend_is_direct_vmm_memory(
@@ -1554,9 +2208,8 @@ Status AscendDirectTransport::addMemoryBuffer(
 #endif
         std::vector<size_t> registered_engines;
         Status register_error = Status::OK();
-        for (size_t engine_idx = 0; engine_idx < engines_.size();
-             ++engine_idx) {
-            if (!engines_[engine_idx]) {
+        for (size_t engine_idx : target_engines) {
+            if (engine_idx >= engines_.size() || !engines_[engine_idx]) {
                 register_error =
                     Status::InternalError("Invalid HIXL engine index" LOC_MARK);
                 break;
@@ -1588,13 +2241,23 @@ Status AscendDirectTransport::addMemoryBuffer(
         }
 #endif
         desc.transports.push_back(TransportType::AscendDirect);
-        desc.transport_attrs[TransportType::AscendDirect] = "0";
+        desc.transport_attrs[TransportType::AscendDirect] =
+            std::to_string(target_engines.front());
+        {
+            std::lock_guard<std::mutex> lock(local_mem_mutex_);
+            local_mem_ranges_[desc.addr] =
+                LocalMemRange{desc.length, is_host_mem};
+            if (host && !options_.use_fabric_mem && !target_engines.empty()) {
+                pinHostMemoryForAddrLocked(
+                    reinterpret_cast<void*>(desc.addr), desc.length,
+                    engines_[target_engines.front()]->context());
+            }
+        }
         registered.push_back(reinterpret_cast<void*>(desc.addr));
-        for (size_t engine_idx = 1; engine_idx < engines_.size();
-             ++engine_idx) {
+        for (size_t i = 1; i < target_engines.size(); ++i) {
             BufferDesc extra = desc;
             extra.transport_attrs[TransportType::AscendDirect] =
-                std::to_string(engine_idx);
+                std::to_string(target_engines[i]);
             shared_records.push_back(std::move(extra));
         }
     }
@@ -1613,6 +2276,11 @@ Status AscendDirectTransport::removeMemoryBuffer(BufferDesc& desc) {
         if (!status.ok() && first_error.ok()) {
             first_error = status;
         }
+    }
+    if (first_error.ok()) {
+        std::lock_guard<std::mutex> lock(local_mem_mutex_);
+        local_mem_ranges_.erase(desc.addr);
+        releaseHostPinLocked(desc.addr);
     }
     return first_error;
 }

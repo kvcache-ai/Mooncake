@@ -130,9 +130,8 @@ void DfsManager::Stop() {
     }
 }
 
-tl::expected<DistributedFSDescriptor, ErrorCode> DfsManager::Allocate(
-    const std::string& key, uint64_t size,
-    std::optional<uint64_t>* exhaustion_epoch) {
+tl::expected<DistributedFSDescriptor, DfsManager::AllocateError>
+DfsManager::Allocate(const std::string& key, uint64_t size) {
     if (!allocator_ || !allocator_->IsInitialized()) {
         LOG(ERROR) << "Failed to allocate DFS replica for key=" << key
                    << ", error=dfs_allocator_not_initialized";
@@ -142,7 +141,7 @@ tl::expected<DistributedFSDescriptor, ErrorCode> DfsManager::Allocate(
     // Snapshot the reclaim epoch before Allocate() so any concurrent bucket
     // eviction that finishes during the call invalidates the observed epoch.
     const std::optional<uint64_t> epoch_before =
-        (bucket_allocator_ != nullptr && exhaustion_epoch != nullptr)
+        bucket_allocator_ != nullptr
             ? std::optional<uint64_t>(
                   reclaim_epoch_.load(std::memory_order_acquire))
             : std::nullopt;
@@ -152,16 +151,14 @@ tl::expected<DistributedFSDescriptor, ErrorCode> DfsManager::Allocate(
         if (alloc.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
             VLOG(1) << "Failed to allocate DFS replica for key=" << key
                     << ", error=" << alloc.error();
-            if (epoch_before.has_value()) {
-                *exhaustion_epoch = *epoch_before;
-            }
-        } else {
-            LOG(ERROR) << "Failed to allocate DFS replica for key=" << key
-                       << ", error=" << alloc.error();
+            return tl::make_unexpected(
+                AllocateError{alloc.error(), epoch_before});
         }
+        LOG(ERROR) << "Failed to allocate DFS replica for key=" << key
+                   << ", error=" << alloc.error();
         return tl::make_unexpected(alloc.error());
     }
-    return alloc;
+    return std::move(*alloc);
 }
 
 tl::expected<void, ErrorCode> DfsManager::CommitPendingReplicas(
