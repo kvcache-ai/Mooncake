@@ -398,7 +398,6 @@ impl StoreClientBuilder {
     }
 
     pub fn build(self, expires_at_ms: u64) -> Result<StoreClient> {
-        crate::observability::install_peer_rpc_metrics();
         if self.default_tenant.is_empty() {
             return Err(StoreError::InvalidState(
                 "default tenant must not be empty".to_string(),
@@ -488,7 +487,9 @@ impl StoreClientBuilder {
             route_topk_from_tenant_spec(&effective_tenant_policy).unwrap_or(self.route_topk);
         let state = Arc::new(Mutex::new(StoreState::default()));
         let allocator = Arc::new(Mutex::new(LocalAllocatorState::default()));
-        let lifecycle_state = Arc::new(NodeLifecycle::new(published_initial_state));
+        let lifecycle_state = Arc::new(AtomicU8::new(encode_lifecycle_state(
+            published_initial_state,
+        )));
         let route_write_gate = Arc::new(RouteWriteGate::default());
         let route_namespace = runtime_metadata.route_namespace();
         let live_client_cache = shared_live_client_cache(&route_namespace);
@@ -791,7 +792,7 @@ impl StoreClientBuilder {
                 "cold_tier_device_snapshot_prewarm",
             )?;
         }
-        let membership_sync = spawn_membership_sync(
+        let membership_sync = MembershipSyncHandle::spawn(
             &runtime,
             runtime_metadata.clone(),
             live_client_cache.clone(),
@@ -868,8 +869,8 @@ impl StoreClientBuilder {
             request_timeout_override: self.request_timeout_override,
             lifecycle_state,
             route_write_gate,
-            startup_activation: mooncake_store_lifecycle::StartupActivation::new(startup_activation_pending),
-            heartbeat_recovery: Default::default(),
+            startup_activation_pending: AtomicBool::new(startup_activation_pending),
+            heartbeat_repair_pending: AtomicUsize::new(0),
             tenant_quota_reservation_counter: Arc::new(AtomicU64::new(1)),
             route_control: effective_route_control,
             route_topk: effective_route_topk,

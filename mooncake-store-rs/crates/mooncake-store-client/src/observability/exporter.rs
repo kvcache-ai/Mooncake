@@ -121,11 +121,7 @@ fn render_cluster_state_metrics(output: &mut String, snapshot: &MetricsSnapshot)
         ));
     }
 
-    gauge_family(
-        output,
-        OBJECT_ROUTES,
-        "Locally retained authority route entries by tenant, including mirrors.",
-    );
+    gauge_family(output, OBJECT_ROUTES, "Known object routes by tenant.");
     for GaugeSample { key, value } in &snapshot.object_routes {
         let TenantKey { tenant } = key;
         output.push_str(&format!(
@@ -139,7 +135,7 @@ fn render_cluster_state_metrics(output: &mut String, snapshot: &MetricsSnapshot)
     gauge_family(
         output,
         REPLICA_DISTRIBUTION,
-        "Replicas referenced by local authority entries, by runtime and tier.",
+        "Known replicas by runtime and tier.",
     );
     for GaugeSample { key, value } in &snapshot.replica_distribution {
         let ReplicaDistributionKey { runtime, tier } = key;

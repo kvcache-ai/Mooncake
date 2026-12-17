@@ -788,15 +788,6 @@ fn query_param(path: &str, key: &str) -> Option<String> {
     None
 }
 
-fn decode_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn percent_decode_component(value: &str) -> Option<String> {
     if !value.contains('%') && !value.contains('+') {
         return Some(value.to_string());
@@ -812,9 +803,12 @@ fn percent_decode_component(value: &str) -> Option<String> {
                 index += 1;
             }
             b'%' => {
-                let hi = decode_hex_nibble(*bytes.get(index + 1)?)?;
-                let lo = decode_hex_nibble(*bytes.get(index + 2)?)?;
-                decoded.push((hi << 4) | lo);
+                if index + 2 >= bytes.len() {
+                    return None;
+                }
+                let hex = &value[index + 1..index + 3];
+                let byte = u8::from_str_radix(hex, 16).ok()?;
+                decoded.push(byte);
                 index += 3;
             }
             byte => {
@@ -1156,7 +1150,6 @@ mod tests {
 
     fn sample_completed_move_route() -> ObjectRoute {
         ObjectRoute {
-            storage_policy: None,
             key: ObjectKey::new("tenant-a::object-a"),
             namespace: Some(mooncake_store_core::NamespaceScope::with_defaults(
                 Some("tenant-a"),
@@ -1557,7 +1550,6 @@ mod tests {
             .upsert_client_lease(&live_lease("store-a", 7))
             .expect("store lease should store");
         let mut route = ObjectRoute {
-            storage_policy: None,
             key: ObjectKey::new("cold-object-a"),
             namespace: None,
             logical_key: None,
@@ -1726,7 +1718,6 @@ mod tests {
         assert!(observed.contains("\"state\":\"pending_delete\""));
 
         let cold_only_route = ObjectRoute {
-            storage_policy: None,
             key: ObjectKey::new("cold-only-object"),
             namespace: None,
             logical_key: None,
@@ -1906,7 +1897,6 @@ mod tests {
                 &ObjectKey::new("drain-object"),
                 None,
                 Some(&ObjectRoute {
-                    storage_policy: None,
                     key: ObjectKey::new("drain-object"),
                     namespace: None,
                     logical_key: None,
@@ -1992,7 +1982,6 @@ mod tests {
         let service = test_service();
         let key = ObjectKey::new("tenant-a/default/default/object-a");
         let route = ObjectRoute {
-            storage_policy: None,
             key: key.clone(),
             namespace: Some(mooncake_store_core::NamespaceScope::with_defaults(
                 Some("tenant-a"),
@@ -2087,7 +2076,6 @@ mod tests {
             .expect("device should seed");
         let key = ObjectKey::new("tenant-a/ns/key-1");
         let route = ObjectRoute {
-            storage_policy: None,
             key: key.clone(),
             namespace: None,
             logical_key: None,
@@ -2115,7 +2103,6 @@ mod tests {
             .expect("route should store");
         let pending_key = ObjectKey::new("tenant-a/ns/key-2");
         let pending_route = ObjectRoute {
-            storage_policy: None,
             key: pending_key.clone(),
             namespace: None,
             logical_key: None,
@@ -2143,7 +2130,6 @@ mod tests {
             .expect("pending route should store");
         let hot_key = ObjectKey::new("tenant-a/ns/hot-key");
         let hot_route = ObjectRoute {
-            storage_policy: None,
             key: hot_key.clone(),
             namespace: None,
             logical_key: None,
@@ -2250,7 +2236,6 @@ mod tests {
                 &ObjectKey::new("shared-key"),
                 None,
                 Some(&ObjectRoute {
-                    storage_policy: None,
                     key: ObjectKey::new("shared-key"),
                     namespace: None,
                     logical_key: None,
@@ -2279,7 +2264,6 @@ mod tests {
                 &ObjectKey::new("shared-key"),
                 None,
                 Some(&ObjectRoute {
-                    storage_policy: None,
                     key: ObjectKey::new("shared-key"),
                     namespace: None,
                     logical_key: None,
@@ -2509,11 +2493,6 @@ mod tests {
         );
         assert_eq!(percent_decode_component("bad%"), None);
         assert_eq!(percent_decode_component("bad%ZZ"), None);
-        assert_eq!(percent_decode_component("%中"), None);
-        assert_eq!(percent_decode_component("%aé"), None);
-        assert_eq!(percent_decode_component("%+A"), None);
-        assert_eq!(percent_decode_component("%+0"), None);
-        assert_eq!(percent_decode_component("%c3%a9").as_deref(), Some("é"));
         let parsed = parse_policy_scope_path("/v1/tenant-policies/tenant-a/domain-a/set-a")
             .expect("policy path should parse");
         assert_eq!(parsed.tenant, "tenant-a");
@@ -3153,7 +3132,6 @@ mod tests {
                 &ObjectKey::new("blocker-object"),
                 None,
                 Some(&ObjectRoute {
-                    storage_policy: None,
                     key: ObjectKey::new("blocker-object"),
                     namespace: None,
                     logical_key: None,

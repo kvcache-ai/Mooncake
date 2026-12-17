@@ -232,11 +232,9 @@ Behavior boundary:
 - `ReplicaRoute::offset` is the transport target address for the payload; `segment_offset` is allocator bookkeeping, so writers translate allocator reservations through the segment announcement's published storage target chunks, and local reads plus drain migration translate `offset` back through the same storage target map before copying from local storage
 - unregistered `get_into` targets and `batch_put_from_multi_buffers` still fall back to the staged copy paths
 
-## Huge Pages for Local Memory
+## Hugepage-Backed Local Memory
 
-`LocalMemoryConfig` can use reserved HugeTLB pages for local storage and
-scratch memory. The example below selects the 2 MiB pool. Store-RS also
-supports 512 MiB and 1 GiB HugeTLB pages.
+`LocalMemoryConfig` can request hugepage-backed local storage and scratch memory.
 
 ```rust
 let local_memory = LocalMemoryConfig::new()
@@ -246,12 +244,12 @@ let local_memory = LocalMemoryConfig::new()
     .hugepage_size_bytes(2 * 1024 * 1024);
 ```
 
-The corresponding environment variables are `MC_STORE_USE_HUGEPAGE` and
-`MC_STORE_HUGEPAGE_SIZE`. To request transparent huge pages instead, use
-`LocalMemoryConfig::new().madv_hugepage(true)` or set
-`MC_STORE_MADV_HUGEPAGE=1`. THP uses ordinary mappings aligned to at least
-2 MiB. Linux decides whether to promote them. HugeTLB takes precedence when
-both modes are requested.
+Supported sizes:
+
+- `2 MiB`
+- `1 GiB`
+
+If these fields are not set explicitly, the runtime can also use `MC_STORE_USE_HUGEPAGE` and `MC_STORE_HUGEPAGE_SIZE`.
 
 ## Multi-Tenant Access
 

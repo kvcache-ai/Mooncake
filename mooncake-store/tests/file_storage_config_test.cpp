@@ -47,7 +47,6 @@ struct FileStorageEnvironment {
         "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR"};
     ScopedEnvVar storage_path{"MOONCAKE_OFFLOAD_FILE_STORAGE_PATH"};
     ScopedEnvVar local_buffer_size{"MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES"};
-    ScopedEnvVar staging_use_hugepage{"MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE"};
     ScopedEnvVar pinned_restore_arena_size{
         "MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES"};
     ScopedEnvVar scanmeta_iterator_keys_limit{
@@ -74,14 +73,12 @@ struct FileStorageEnvironment {
         "MOONCAKE_DISK_EVICTION_LOW_WATERMARK_RATIO"};
     ScopedEnvVar use_uring{"MOONCAKE_OFFLOAD_USE_URING"};
     ScopedEnvVar legacy_use_uring{"MOONCAKE_USE_URING"};
-    ScopedEnvVar write_workers{"MOONCAKE_OFFLOAD_WRITE_WORKERS"};
 };
 
 void ExpectDefaultFileStorageConfig(const FileStorageConfig& config) {
     EXPECT_EQ(config.storage_backend_type, StorageBackendType::kBucket);
     EXPECT_EQ(config.storage_filepath, "/data/file_storage");
     EXPECT_EQ(config.local_buffer_size, 1280 * 1024 * 1024);
-    EXPECT_FALSE(config.staging_use_hugepage);
     EXPECT_EQ(config.pinned_restore_arena_size, 0);
     EXPECT_EQ(config.scanmeta_iterator_keys_limit, 20000);
     EXPECT_EQ(config.total_keys_limit, 10'000'000);
@@ -90,7 +87,6 @@ void ExpectDefaultFileStorageConfig(const FileStorageConfig& config) {
     EXPECT_EQ(config.client_buffer_gc_interval_seconds, 1u);
     EXPECT_EQ(config.client_buffer_gc_ttl_ms, 5000u);
     EXPECT_FALSE(config.use_uring);
-    EXPECT_EQ(config.offload_write_workers, 1u);
     EXPECT_FALSE(config.enable_dfs);
     EXPECT_TRUE(config.enable_disk_watermark_eviction);
     EXPECT_DOUBLE_EQ(config.disk_eviction_high_watermark_ratio, 0.90);
@@ -155,33 +151,6 @@ TEST_F(FileStorageConfigTest, FabricMemRoundsUnalignedLocalBufferUp) {
     fabric = previous;
 
     EXPECT_EQ(config.local_buffer_size, int64_t{2} * 1024 * 1024 * 1024);
-}
-
-TEST_F(FileStorageConfigTest, ReadsStagingUseHugepage) {
-    for (const char* value : {"1", "true", "TRUE", "yes", "on"}) {
-        env.staging_use_hugepage.Set(value);
-        EXPECT_TRUE(FileStorageConfig::FromEnvironment().staging_use_hugepage)
-            << value;
-    }
-    for (const char* value : {"0", "false", "no", "off"}) {
-        env.staging_use_hugepage.Set(value);
-        EXPECT_FALSE(FileStorageConfig::FromEnvironment().staging_use_hugepage)
-            << value;
-    }
-}
-
-TEST_F(FileStorageConfigTest, InvalidStagingUseHugepageIsIgnoredWithWarning) {
-    env.staging_use_hugepage.Set("not-a-bool");
-
-    ::testing::internal::CaptureStderr();
-    const auto config = FileStorageConfig::FromEnvironment();
-    const std::string logs = ::testing::internal::GetCapturedStderr();
-
-    EXPECT_FALSE(config.staging_use_hugepage);
-    EXPECT_NE(logs.find("Ignoring invalid "
-                        "MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE='not-a-bool'"),
-              std::string::npos)
-        << logs;
 }
 
 TEST_F(FileStorageConfigTest, ReadsValidValues) {
@@ -404,35 +373,5 @@ TEST_F(FileStorageConfigTest, ValidateFailsOnInvalidLimits) {
 }
 
 }  // namespace
-
-TEST_F(FileStorageConfigTest, OffloadWriteWorkersValidateConfiguration) {
-    for (const char* value : {"1", "2", "16"}) {
-        env.write_workers.Set(value);
-        auto config = FileStorageConfig::FromEnvironment();
-        config.storage_filepath = data_path.string();
-        EXPECT_EQ(config.offload_write_workers, std::stoul(value));
-        EXPECT_TRUE(config.Validate());
-    }
-    for (const char* value :
-         {"", "0", "17", "-1", "+2", " 2", "2 ", "2x", "4294967296"}) {
-        env.write_workers.Set(value);
-        auto config = FileStorageConfig::FromEnvironment();
-        config.storage_filepath = data_path.string();
-        EXPECT_FALSE(config.Validate()) << value;
-    }
-    FileStorageConfig config;
-    config.storage_filepath = data_path.string();
-    config.offload_write_workers = 2;
-    ASSERT_TRUE(config.Validate());
-    config.use_uring = true;
-    EXPECT_TRUE(config.Validate());
-    config.enable_dfs = true;
-    EXPECT_FALSE(config.Validate());
-    config.enable_dfs = false;
-    config.storage_backend_type = StorageBackendType::kFilePerKey;
-    EXPECT_FALSE(config.Validate());
-    config.offload_write_workers = 1;
-    EXPECT_TRUE(config.Validate());
-}
 
 }  // namespace mooncake

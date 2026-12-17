@@ -11,9 +11,7 @@ on:
 jobs:
   build-and-test:
     if: github.repository == 'kvcache-ai/Mooncake'
-    # Restrict to Linux ARM64 self-hosted runners (Ascend_runner is aarch64) so
-    # this job cannot land on X64 Intel XPU / Hygon / ROCm self-hosted runners.
-    runs-on: [self-hosted, Linux, ARM64]
+    runs-on: self-hosted
 
     container:
       image: localhost:5000/mooncake-hixl-ci:v5

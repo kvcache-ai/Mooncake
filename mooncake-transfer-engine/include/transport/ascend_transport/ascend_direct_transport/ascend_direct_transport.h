@@ -41,8 +41,6 @@ class AscendDirectTransport : public Transport {
 
     ~AscendDirectTransport() override;
 
-    // In agent mode, bound callers use their current engine. Context-less
-    // callers resolve each local buffer from its registration.
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest>& entries) override;
 
@@ -75,9 +73,6 @@ class AscendDirectTransport : public Transport {
 
    private:
     int allocateLocalSegmentID();
-    int32_t resolveLocalEngine(const TransferRequest& request,
-                               const SegmentDesc* local_desc,
-                               bool use_range_index) const;
 
     // Add one engine to segment desc
     int addEngineToSegmentDesc(int32_t device_id, aclrtContext context,
@@ -93,8 +88,7 @@ class AscendDirectTransport : public Transport {
     // client owns all devices) instead of using the single current-device
     // context.
     bool agent_mode_{false};
-    bool pairwise_{false};
-    bool dual_engine_{false};
+    bool single_segment_{false};
     bool roce_mode_{false};
     // Whether this TE uses Ascend fabric memory (host mem for Store, e.g. RoCE
     // D2H/H2D). Captured once at install time from globalConfig() and gated on

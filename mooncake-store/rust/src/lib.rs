@@ -56,7 +56,6 @@
 compile_error!("enable at least one of the `link` (default) or `dlopen` features");
 
 pub mod error;
-pub mod master;
 pub mod store;
 
 // Runtime dlopen backend; `link` wins if both are enabled.
@@ -64,7 +63,7 @@ pub mod store;
 mod ffi_dlopen;
 
 pub use error::StoreError;
-pub use store::{MasterClient, MooncakeStore, ReplicateConfig, RpcOnlyStore, SoftPinAction};
+pub use store::{MooncakeStore, ReplicateConfig, SoftPinAction};
 
 #[cfg(all(feature = "dlopen", not(feature = "link")))]
 pub use ffi_dlopen::load_library;

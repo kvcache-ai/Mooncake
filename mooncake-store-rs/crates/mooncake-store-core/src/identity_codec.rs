@@ -83,7 +83,6 @@ mod tests {
     #[test]
     fn route_logical_object_id_falls_back_to_legacy_key() {
         let route = ObjectRoute {
-            storage_policy: None,
             key: scoped_object_key("tenant-a", "key-a"),
             namespace: None,
             logical_key: None,
@@ -118,7 +117,6 @@ mod tests {
     #[test]
     fn apply_route_identity_populates_route_metadata() {
         let mut route = ObjectRoute {
-            storage_policy: None,
             key: scoped_object_key("tenant-a", "old"),
             namespace: None,
             logical_key: None,
@@ -157,7 +155,6 @@ mod tests {
     #[test]
     fn apply_route_identity_uses_full_scope_key_for_non_default_scope() {
         let mut route = ObjectRoute {
-            storage_policy: None,
             key: scoped_object_key("tenant-a", "old"),
             namespace: None,
             logical_key: None,
@@ -207,7 +204,6 @@ mod tests {
     #[test]
     fn route_reuse_identity_uses_route_metadata_boundary() {
         let mut route = ObjectRoute {
-            storage_policy: None,
             key: scoped_object_key("tenant-a", "old"),
             namespace: None,
             logical_key: None,
@@ -261,7 +257,6 @@ mod tests {
     #[test]
     fn route_logical_object_id_prefers_namespace_over_legacy_key() {
         let route = ObjectRoute {
-            storage_policy: None,
             key: ObjectKey::new("legacy-tenant::legacy-key"),
             namespace: Some(crate::NamespaceScope::new(
                 "explicit-tenant",
@@ -288,7 +283,6 @@ mod tests {
     #[test]
     fn route_reuse_identity_defaults_sharing_scope_when_absent() {
         let route = ObjectRoute {
-            storage_policy: None,
             key: ObjectKey::new("tenant-x::key-x"),
             namespace: None,
             logical_key: None,
@@ -310,7 +304,6 @@ mod tests {
     #[test]
     fn apply_route_identity_overwrites_all_metadata_fields() {
         let mut route = ObjectRoute {
-            storage_policy: None,
             key: ObjectKey::new("old::key"),
             namespace: Some(crate::NamespaceScope::new("old", "old", "old")),
             logical_key: Some("old".to_string()),

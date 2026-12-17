@@ -8,17 +8,11 @@ from types import ModuleType
 
 _CENTRALIZED_EXPORTS = frozenset(
     {
-        "NOF_ENABLED",
         "RangedReadSnapshot",
-        "KeyProber",
         "ObjectDataType",
-        "KVCacheKind",
         "SoftPinAction",
         "ReplicateConfig",
         "ExistOptions",
-        "PieceTarget",
-        "PutItem",
-        "PhysicalPlacement",
         "ReplicaStatus",
         "MemoryDescriptor",
         "DiskDescriptor",
@@ -94,7 +88,6 @@ _P2P_EXPORTS = frozenset(
 
 _RS_EXPORTS = frozenset(
     {
-        "NOF_ENABLED",
         "MooncakeDistributedStore",
         "MooncakeHostMemAllocator",
         "BufferPool",

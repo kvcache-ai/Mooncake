@@ -216,24 +216,11 @@ struct RdmaSlice {
     int priority = PRIO_HIGH;
 };
 
-static inline bool updateSliceStatus(RdmaSlice* slice,
+static inline void updateSliceStatus(RdmaSlice* slice,
                                      TransferStatusEnum status) {
-    if (status == PENDING) return false;
+    if (status == PENDING) return;
     RdmaTask* task = slice->task;
-    if (!__sync_bool_compare_and_swap(&slice->word, PENDING, status)) {
-        return false;
-    }
-    // Common single-slice completion: winning the slice->word CAS guarantees
-    // exclusive completion of this task, avoiding 3 extra atomic RMWs.
-    if (status == COMPLETED && task->num_slices == 1) {
-        __atomic_store_n(&task->transferred_bytes, slice->length,
-                         __ATOMIC_RELAXED);
-        task->success_slices.store(1, std::memory_order_relaxed);
-        task->resolved_slices.store(1, std::memory_order_relaxed);
-        __sync_bool_compare_and_swap(&task->status_word, PENDING, COMPLETED);
-        task->deref();
-        return true;
-    }
+    if (!__sync_bool_compare_and_swap(&slice->word, PENDING, status)) return;
     if (status == COMPLETED) {
         __sync_fetch_and_add(&task->transferred_bytes, slice->length);
         task->success_slices.fetch_add(1, std::memory_order_acq_rel);
@@ -252,7 +239,6 @@ static inline bool updateSliceStatus(RdmaSlice* slice,
         __sync_bool_compare_and_swap(&task->status_word, PENDING, final_st);
     }
     task->deref();
-    return true;
 }
 
 }  // namespace tent

@@ -34,7 +34,7 @@ class SyncTransferExecutor : public TransferExecutorBase {
     void finalize() override;
     ExecuteResult execute(
         size_t local_engine_idx, const std::string& target_adxl_engine_name,
-        hixl::TransferOp operation,
+        adxl::TransferOp operation,
         const std::vector<Transport::Slice*>& slice_list) override;
 
    private:

@@ -223,16 +223,9 @@ class TransportSelector {
 
     bool isForceTcp() const { return force_tcp_; }
     bool isForceFabric() const { return force_fabric_; }
-    bool hasSizeConstraint() const { return has_size_constraint_; }
 
     static std::optional<std::vector<TransportType>> reorderWithHint(
         const std::vector<TransportType>& raw, TransportType hint);
-
-    // Coarse reachability for direct peer submissions. Internal staging uses
-    // ProxyManager's own threads and can still use local-only transports.
-    static bool isPeerReachable(TransportType type, bool same_machine) {
-        return same_machine || (type != NVLINK && type != SHM && type != TPU);
-    }
 
    private:
     // Width of SelectionResult::device_mask; a NIC past this index cannot be
@@ -257,7 +250,6 @@ class TransportSelector {
     bool force_tcp_{false};
     bool force_fabric_{false};
     bool legacy_mode_{false};  // If true, skip selector and return empty result
-    bool has_size_constraint_{false};
 };
 
 }  // namespace tent

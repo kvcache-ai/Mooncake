@@ -206,8 +206,7 @@ TEST_F(MasterServiceTest, RestoreLifecycleWorkersPausedOnlyInRestoreWindows) {
     MasterService service(config);
     MasterServiceTestPeer peer(service);
     auto& sessions = MasterServiceTestPeer::ClientSessions(service);
-    // Drive expiry synchronously.
-    sessions.Stop();
+    sessions.Stop();  // Drive expiry synchronously, without resource listeners.
 
     struct Case {
         RestoreLifecycleState state;

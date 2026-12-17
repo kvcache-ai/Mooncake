@@ -566,7 +566,6 @@ fn admin_service_cold_tier_object_lookup_uses_tenant_scoped_backend() {
             &ObjectKey::new("shared-key"),
             None,
             Some(&ObjectRoute {
-                storage_policy: None,
                 key: ObjectKey::new("shared-key"),
                 namespace: None,
                 logical_key: None,
@@ -590,7 +589,6 @@ fn admin_service_cold_tier_object_lookup_uses_tenant_scoped_backend() {
             &ObjectKey::new("shared-key"),
             None,
             Some(&ObjectRoute {
-                storage_policy: None,
                 key: ObjectKey::new("shared-key"),
                 namespace: None,
                 logical_key: None,

@@ -2,7 +2,6 @@
 
 from .tiled_coo import (
     BoundTiledCOOReadPlan,
-    CompactTiledCOOReadPlan,
     TiledCOODenseFragment,
     TiledCOOIndexRange,
     TiledCOOLayout,
@@ -18,7 +17,6 @@ from .tiled_coo_structured import (
     tiled_coo_payload_ranges,
 )
 from .manifest import (
-    FlatSplitAxis,
     OwnershipAxis,
     ParallelRank,
     ParallelTopology,
@@ -35,7 +33,6 @@ from .manifest import (
     validate_runtime_bindings,
 )
 from .serde import weight_placement_from_json, weight_placement_to_json
-from .flat import flat_interval_fragments
 from .planner import (
     BoundWeightFragment,
     ExecutableTransferOperation,
@@ -86,14 +83,9 @@ from .te import (
     WeightAllocationGuardProvider,
     WeightAllocationGuardProviders,
 )
-from .plan_cache import WeightTransferPlanCache
-from .inplace import InplaceWeightResharder
 
 __all__ = [
-    "WeightTransferPlanCache",
-    "InplaceWeightResharder",
     "BoundTiledCOOReadPlan",
-    "CompactTiledCOOReadPlan",
     "TiledCOODenseFragment",
     "TiledCOOIndexRange",
     "TiledCOOLayout",
@@ -113,8 +105,6 @@ __all__ = [
     "RuntimeBindingFragment",
     "WeightRuntimeBindingManifest",
     "SplitAxis",
-    "FlatSplitAxis",
-    "flat_interval_fragments",
     "ReplicatedAxis",
     "OwnershipAxis",
     "TensorDescriptor",

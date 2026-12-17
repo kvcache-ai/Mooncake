@@ -32,7 +32,6 @@ fn make_policy() -> RoutePolicy {
 
 fn make_route(key: &ObjectKey, segment: &str) -> ObjectRoute {
     ObjectRoute {
-        storage_policy: None,
         key: key.clone(),
         namespace: None,
         logical_key: None,

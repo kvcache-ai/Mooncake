@@ -121,7 +121,6 @@ std::vector<SelectionPolicy> TransportSelector::getDefaultPolicies() {
 
 void TransportSelector::loadPolicies() {
     policies_.clear();
-    has_size_constraint_ = false;
 
     // Try to load from configuration - read from "policy" subtree
     auto policies_array = config_->getArray<json>("policy");
@@ -297,9 +296,6 @@ void TransportSelector::loadPolicies() {
         LOG(INFO) << "Loaded transport policy: " << policy.name
                   << " (segment_type=" << segment_type_str
                   << ", transports_count=" << policy.transports.size() << ")";
-        if (policy.min_size.has_value() || policy.max_size.has_value()) {
-            has_size_constraint_ = true;
-        }
         policies_.push_back(std::move(policy));
     }
 }
@@ -480,21 +476,6 @@ bool TransportSelector::isTransportAvailable(
         return false;
     }
 
-    // MNNVL imports a handle from the peer buffer, even for another process
-    // on the same host. An explicit policy cannot supply a missing export.
-    // This checks registration, not link health. If MNNVL reports an in-flight
-    // link failure, resubmitTransferTask may retry the original request over
-    // RDMA if policy permits and RDMA is eligible. It does not resume at the
-    // last transferred byte.
-    if (type == MNNVL && context.segment_type == SegmentType::Memory &&
-        !context.local_segment &&
-        (!context.buffer_transports ||
-         std::find(context.buffer_transports->begin(),
-                   context.buffer_transports->end(),
-                   MNNVL) == context.buffer_transports->end())) {
-        return false;
-    }
-
     // Device IPC makes a same-host peer's buffer locally addressable.
     const bool mlu_ipc =
         type == MLU && !context.local_segment && context.mlu_ipc;
@@ -508,7 +489,8 @@ bool TransportSelector::isTransportAvailable(
         return false;
     if (context.xpu_ipc_only && type != XPU) return false;
     if (context.mlu_ipc_only && type != MLU) return false;
-    if (!isPeerReachable(type, context.same_machine)) {
+    if ((type == NVLINK || type == SHM || type == TPU) &&
+        !context.same_machine) {
         return false;
     }
 

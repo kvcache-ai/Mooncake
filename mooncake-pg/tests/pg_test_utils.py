@@ -15,7 +15,6 @@ import torch.multiprocessing as mp
 from mooncake import pg
 
 DEVICE_FILTER_ENV_VAR = "MOONCAKE_PGTEST_DEVICE_FILTERS"
-MIN_SPAWN_TIMEOUT_ENV_VAR = "MOONCAKE_PGTEST_MIN_SPAWN_TIMEOUT_S"
 MASTER_ADDR_ENV_VAR = "MOONCAKE_PGTEST_MASTER_ADDR"
 MASTER_PORT_ENV_VAR = "MOONCAKE_PGTEST_MASTER_PORT"
 DEFAULT_MASTER_ADDR = "127.0.0.1"
@@ -53,22 +52,6 @@ def resolve_env_value(env_var: str, default: str) -> str:
     if value:
         return value
     return default
-
-
-def resolve_spawn_timeout(timeout_s: float) -> float:
-    """Apply an optional lower bound to a multiprocessing test timeout."""
-    raw = os.getenv(MIN_SPAWN_TIMEOUT_ENV_VAR)
-    if not raw:
-        return timeout_s
-    try:
-        minimum_timeout_s = float(raw)
-    except ValueError as exc:
-        raise ValueError(
-            f"{MIN_SPAWN_TIMEOUT_ENV_VAR} must be a positive number, got {raw!r}"
-        ) from exc
-    if minimum_timeout_s <= 0:
-        raise ValueError(f"{MIN_SPAWN_TIMEOUT_ENV_VAR} must be positive, got {raw!r}")
-    return max(timeout_s, minimum_timeout_s)
 
 
 def find_free_local_port() -> str:
@@ -538,9 +521,7 @@ def spawn_and_collect(
                     nprocs=actual_nprocs,
                     join=False,
                 )
-                wait_for_spawn_context(
-                    ctx, resolve_spawn_timeout(timeout_s), result_map=result_map
-                )
+                wait_for_spawn_context(ctx, timeout_s, result_map=result_map)
 
         return collect_rank_results(result_map, actual_nprocs)
 
@@ -690,7 +671,6 @@ class BackendMultiProcessTestCase(MultiProcessTestCase):
                 resolved_timeout = (
                     self.spawn_timeout_s if timeout_s is None else timeout_s
                 )
-                resolved_timeout = resolve_spawn_timeout(resolved_timeout)
                 ctx = mp.spawn(
                     _run_backend_worker_with_finalizer,
                     args=spawn_args,

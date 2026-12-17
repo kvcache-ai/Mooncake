@@ -29,14 +29,12 @@
 namespace mooncake {
 
 class CtrlChannel;
-class RdmaTwoSidedTransportTestPeer;
 
 // RDMA transport with a dedicated CtrlChannel for typed notify frames.
 // One-sided data path is inherited from RdmaTransport; install name is
 // "rdma_twosided" (mutually exclusive with classic "rdma" in MultiTransport).
 class RdmaTwoSidedTransport : public RdmaTransport {
     friend class CtrlChannel;
-    friend class RdmaTwoSidedTransportTestPeer;
 
    public:
     using NotifyDesc = TransferMetadata::NotifyDesc;
@@ -62,9 +60,6 @@ class RdmaTwoSidedTransport : public RdmaTransport {
                              const CtrlFrame &frame);
 
     uint64_t localCtrlSessionId() const { return local_ctrl_session_id_; }
-
-    // The control-channel lifecycle has not opted in to worker submission.
-    bool supportsParallelBatchSubmit() const override { return false; }
 
    private:
     int onSetupCtrlChannel(const HandShakeDesc &peer_desc,
@@ -116,8 +111,6 @@ class RdmaTwoSidedTransport : public RdmaTransport {
     bool ctrl_stopping_ = false;
     std::thread ctrl_worker_;
     std::atomic<bool> ctrl_worker_running_{false};
-    // Written by stopCtrlWorker() to end the worker's wait.
-    int ctrl_wakeup_fd_ = -1;
     uint64_t local_ctrl_session_id_ = 0;
 };
 

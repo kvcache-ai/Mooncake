@@ -771,7 +771,6 @@ fn build_runtime(
         expires_at_ms: Some(now_ms().saturating_add(LEASE_MS)),
         use_hugepage: None,
         hugepage_size_bytes: None,
-        madv_hugepage: None,
         timeouts: None,
         cold_tier_targets: None,
     };

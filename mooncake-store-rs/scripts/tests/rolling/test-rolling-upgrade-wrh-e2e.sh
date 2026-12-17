@@ -87,8 +87,8 @@ BIN_V2="${REPO_ROOT}/target/debug/mooncake-store-rs-client"
 
 COMPAT_RS="${REPO_ROOT}/crates/mooncake-store-core/src/compat.rs"
 CLIENT_BIN_RS="${REPO_ROOT}/crates/mooncake-store-rs-cli/src/bin/mooncake-store-rs-client.rs"
-PROTO_FILE="${REPO_ROOT}/crates/mooncake-store-peer-rpc/proto/control_plane.proto"
-CODEC_RS="${REPO_ROOT}/crates/mooncake-store-peer-rpc/src/codec.rs"
+PROTO_FILE="${REPO_ROOT}/crates/mooncake-store-client/proto/control_plane.proto"
+CODEC_RS="${REPO_ROOT}/crates/mooncake-store-client/src/control_plane/codec.rs"
 
 cleanup() {
   local status=$?

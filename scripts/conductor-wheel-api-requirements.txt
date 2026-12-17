@@ -1,2 +1,0 @@
-pytest>=7,<9
-pytest-timeout>=2,<3

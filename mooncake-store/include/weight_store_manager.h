@@ -5,7 +5,6 @@
 #include <memory>
 #include <shared_mutex>
 #include <unordered_map>
-#include <unordered_set>
 
 #include "weight_store_backend.h"
 
@@ -22,17 +21,11 @@ class WeightStoreManager {
         uint64_t last_write_ms{0};
         size_t in_flight{0};
         bool closing{false};
-        std::string manifest_key;
-        WeightResidencyState preferred_residency{WeightResidencyState::HOT};
-        std::unordered_map<std::string, WeightAffinityMappingEntry> layout;
-        std::unordered_set<std::string> hot_affinities;
     };
 
    public:
-    explicit WeightStoreManager(WeightStoreBackend& backend,
-                                uint64_t migration_max_members_per_round = 64,
-                                uint64_t migration_max_bytes_per_round = 1ULL
-                                                                         << 30);
+    explicit WeightStoreManager(WeightStoreBackend& backend)
+        : backend_(backend) {}
 
     // A successful guard excludes append-to-publication mutations while the
     // caller captures the OpLog boundary and weight state together.
@@ -46,16 +39,6 @@ class WeightStoreManager {
     WeightMetadataStore::Result<void> RestoreSnapshot(
         const WeightMetadataSnapshot& snapshot);
     void Clear();
-    WeightMetadataStore::Result<WeightColdReplicaRecovery> GetColdReplica(
-        const std::string& group_id, const std::string& key,
-        uint64_t reservation) const {
-        return weight_metadata_.GetColdReplica(group_id, key, reservation);
-    }
-    // The caller holds the group lock and fences the old/new owner sessions.
-    WeightMetadataStore::Result<WeightRevisionMetadata> ReattachColdReplica(
-        const WeightRevisionIdentity& identity, uint64_t reservation,
-        const std::pair<uint64_t, uint64_t>& expected_current_owner,
-        const std::pair<uint64_t, uint64_t>& new_owner);
     // Configure before starting the master workers; this is not a live setter.
     void SetImportIdleTimeoutMs(uint64_t timeout_ms) {
         import_idle_timeout_ms_ = timeout_ms;
@@ -76,11 +59,6 @@ class WeightStoreManager {
     tl::expected<ImportWriteGuard, ErrorCode> TrackImportWrite(
         const TenantId& tenant, const std::string& group);
     void RecordImportWrite(const TenantId& tenant, const std::string& group);
-    tl::expected<WeightResidencyState, ErrorCode> ResolveImportMemberTier(
-        const TenantId& tenant, const std::string& group,
-        const std::string& key, uint64_t size, const std::string& affinity_id,
-        ObjectDataType data_type);
-    bool RecordOffloadFailures(std::vector<uint64_t> operation_ids);
     bool HasActiveLease(const WeightRevisionIdentity& identity,
                         uint64_t generation, uint64_t now_ms) const {
         return weight_metadata_.HasActiveLease(identity, generation, now_ms);
@@ -116,8 +94,6 @@ class WeightStoreManager {
     WeightMetadataStore::Result<WeightRevisionMetadata> DeleteWeightRevision(
         const DeleteWeightRevisionRequest& request);
 
-    WeightMetadataStore::Result<WeightRevisionMetadata> UpdateWeightPolicy(
-        const UpdateWeightPolicyRequest& request);
     WeightMetadataStore::Result<WeightRevisionMetadata> BeginWeightImport(
         const BeginWeightImportRequest& request);
     WeightMetadataStore::Result<WeightRevisionMetadata> CommitWeightImport(
@@ -135,6 +111,8 @@ class WeightStoreManager {
         const ReconcileWeightRevisionRequest& request, size_t* member_budget);
     WeightMetadataStore::Result<void> RemoveWeightMembers(
         const WeightRevisionMetadata& revision, size_t* member_budget);
+    std::vector<std::string> SelectReconciliationMembers(
+        const WeightRevisionMetadata& revision, size_t* member_budget);
     void ForgetReconciliationCursor(const WeightRevisionIdentity& identity);
     WeightMetadataStore::Result<WeightResidencyOperation>
     PersistAndPublishWeightOperationMutation(
@@ -150,14 +128,9 @@ class WeightStoreManager {
                                  const WeightRevisionMetadata& importing) const;
 
     WeightStoreBackend& backend_;
-    const uint64_t weight_migration_max_members_per_round_;
-    const uint64_t weight_migration_max_bytes_per_round_;
     std::shared_ptr<ImportActivity> FindImportActivity(
         const TenantId& tenant, const std::string& group);
-    WeightMetadataStore::Result<std::shared_ptr<ImportActivity>>
-    PrepareImportActivity(const WeightRevisionMetadata& metadata) const;
-    WeightMetadataStore::Result<WeightRevisionMetadata>
-    PersistAndPublishWeightImport(const WeightMetadataMutation& mutation);
+    void RegisterImportActivity(const WeightRevisionMetadata& metadata);
     uint64_t import_idle_timeout_ms_{5 * 60 * 1000};
     std::mutex import_activity_mutex_;
     std::unordered_map<std::string, std::shared_ptr<ImportActivity>>

@@ -191,8 +191,11 @@ class BatchEvictBench {
                 continue;
             }
             auto& metadata = hold->metadata();
-            metadata.SetLeaseDeadline(base_expiration +
-                                      std::chrono::nanoseconds(ordinal++));
+            {
+                SpinLocker locker(&metadata.lock);
+                metadata.lease_->SetDeadline(
+                    base_expiration + std::chrono::nanoseconds(ordinal++));
+            }
 
             ++stats.object_count;
             if (!metadata.IsLeaseExpired(now)) {

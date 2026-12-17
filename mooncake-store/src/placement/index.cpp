@@ -1,7 +1,7 @@
+#include "segment/catalog.h"
 #include "placement/index.h"
 
 #include <algorithm>
-#include <cstddef>
 #include <unordered_set>
 #include <memory_resource>
 #include <functional>
@@ -41,8 +41,7 @@ void PlacementIndex::EntryMap::Clear() {
 
 bool PlacementIndex::AddCandidate(std::string_view segment_name,
                                   const AllocationCandidate& candidate,
-                                  std::string_view host_id,
-                                  PlacementFabricMetadata fabric) {
+                                  std::string_view host_id) {
     if (segment_name.empty()) {
         return false;
     }
@@ -59,10 +58,8 @@ bool PlacementIndex::AddCandidate(std::string_view segment_name,
         return true;
     }
 
-    auto entry = std::make_unique<Entry>(Entry{std::string(segment_name),
-                                               candidate.Kind(),
-                                               {&candidate},
-                                               std::move(fabric)});
+    auto entry = std::make_unique<Entry>(
+        Entry{std::string(segment_name), candidate.Kind(), {&candidate}});
     entries.Insert(std::move(entry));
     AddHostMember(host_id, segment_name);
     return true;
@@ -93,6 +90,46 @@ bool PlacementIndex::RemoveCandidate(std::string_view segment_name,
     return true;
 }
 
+bool PlacementIndex::ReplaceCandidate(std::string_view segment_name,
+                                      const AllocationCandidate& expected,
+                                      const AllocationCandidate& replacement,
+                                      std::string_view host_id) {
+    if (expected.Kind() != replacement.Kind()) {
+        if (!AddCandidate(segment_name, replacement, host_id)) {
+            return false;
+        }
+        if (RemoveCandidate(segment_name, expected, host_id)) {
+            return true;
+        }
+        (void)RemoveCandidate(segment_name, replacement, host_id);
+        return false;
+    }
+
+    const size_t kind_index = KindIndex(expected.Kind());
+    if (kind_index >= kAllocationCandidateKindCount) {
+        return false;
+    }
+    auto& entries = entries_by_kind_[kind_index];
+    auto* entry = entries.Find(segment_name);
+    if (!entry) {
+        return false;
+    }
+    auto& candidates = entry->candidates;
+    auto candidate_it = candidates.find(&expected);
+    if (candidate_it == candidates.end()) {
+        return false;
+    }
+    if (&expected == &replacement) {
+        return true;
+    }
+    if (candidates.find(&replacement) != candidates.end()) {
+        return false;
+    }
+    candidates.erase(candidate_it);
+    candidates.insert(&replacement);
+    return true;
+}
+
 void PlacementIndex::Clear() {
     segments_by_host_.clear();
     for (auto& entries : entries_by_kind_) {
@@ -108,6 +145,20 @@ const PlacementIndex::Entry* PlacementIndex::Find(
     }
     const auto& entries = entries_by_kind_[kind_index];
     return entries.Find(segment_name);
+}
+
+void PlacementIndex::GetActiveSegmentNames(
+    AllocationCandidateKind kind, std::vector<std::string>& names) const {
+    names.clear();
+    const size_t kind_index = KindIndex(kind);
+    if (kind_index >= kAllocationCandidateKindCount) {
+        return;
+    }
+    const auto active_entries = entries_by_kind_[kind_index].ActiveEntries();
+    names.reserve(active_entries.size());
+    for (const auto* entry : active_entries) {
+        names.push_back(entry->segment_name);
+    }
 }
 
 void PlacementIndex::AddHostMember(std::string_view host_id,
@@ -140,8 +191,7 @@ void PlacementIndex::VisitHostOrderedSegmentNames(
 
     const size_t key_hash = std::hash<std::string_view>{}(key);
     // The same name can occur on multiple hosts. Batch per-visit dedup storage.
-    alignas(std::max_align_t) std::byte stack_buf[512];
-    std::pmr::monotonic_buffer_resource scratch(stack_buf, sizeof(stack_buf));
+    std::pmr::monotonic_buffer_resource scratch;
     std::pmr::unordered_set<std::string_view> visited_names(&scratch);
     auto host = start;
     do {
@@ -153,6 +203,11 @@ void PlacementIndex::VisitHostOrderedSegmentNames(
         }
         if (++host == segments_by_host_.end()) host = segments_by_host_.begin();
     } while (host != start);
+}
+
+std::optional<UUID> ScopedPlacementReadAccess::GetOwnerClientId(
+    std::string_view segment_name) const {
+    return catalog_.FindOwnerClientId(segment_name);
 }
 
 }  // namespace mooncake

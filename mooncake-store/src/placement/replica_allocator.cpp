@@ -12,7 +12,6 @@ namespace {
 
 constexpr size_t kMaxRetryLimit = 100;
 constexpr size_t kCandidateMultiplier = 6;
-constexpr int kMaxStartDraws = 16;
 
 struct ScoredPlacementEntry final {
     const PlacementIndex::Entry* entry;
@@ -52,22 +51,9 @@ struct PlacementScratch final {
     std::unordered_set<const PlacementIndex::Entry*> excluded;
     std::vector<const PlacementIndex::Entry*> used;
     std::vector<ScoredPlacementEntry> candidates;
-    std::array<std::vector<const PlacementIndex::Entry*>, 4> tier_entries;
-    std::vector<std::string_view> used_racks;
 
     bool HasUsed(const PlacementIndex::Entry* entry) const {
         return std::find(used.begin(), used.end(), entry) != used.end();
-    }
-
-    bool HasUsedRack(std::string_view rack) const {
-        return std::find(used_racks.begin(), used_racks.end(), rack) !=
-               used_racks.end();
-    }
-
-    void AddUsedRack(std::string_view rack) {
-        if (!HasUsedRack(rack)) {
-            used_racks.push_back(rack);
-        }
     }
 
     void Clear() {
@@ -75,10 +61,6 @@ struct PlacementScratch final {
         excluded.clear();
         used.clear();
         candidates.clear();
-        for (auto& tier : tier_entries) {
-            tier.clear();
-        }
-        used_racks.clear();
     }
 };
 
@@ -88,47 +70,23 @@ PlacementScratch& GetPlacementScratch() {
     return scratch;
 }
 
-bool IsEntryServing(const PlacementIndex::Entry& entry) noexcept {
-    return std::any_of(
-        entry.candidates.begin(), entry.candidates.end(),
-        [](const AllocationCandidate* c) { return c->IsServing(); });
-}
-
-bool IsEntryEligibleServing(const PlacementIndex::Entry& entry,
-                            std::string_view fabric_domain) noexcept {
-    return IsFabricEligible(entry.fabric, fabric_domain) &&
-           IsEntryServing(entry);
-}
-
 std::unique_ptr<AllocatedBuffer> TryAllocateFromEntry(
-    const PlacementIndex::Entry* entry, size_t size,
-    std::span<const std::string> preferred_hca_names) {
+    const PlacementIndex::Entry* entry, size_t size) {
     if (!entry || entry->candidates.empty()) {
         return nullptr;
     }
-    const size_t num_candidates = entry->candidates.size();
-    if (num_candidates == 1) {
+    if (entry->candidates.size() == 1) {
         return (*entry->candidates.begin())->Allocate(size);
     }
 
-    const size_t start_offset = randomIndex(num_candidates);
-    const int tiers = preferred_hca_names.empty() ? 1 : 3;
-    for (int tier = 0; tier < tiers; ++tier) {
-        for (size_t i = 0; i < num_candidates; ++i) {
-            const auto* candidate =
-                *entry->candidates.nth((start_offset + i) % num_candidates);
-            if (!preferred_hca_names.empty()) {
-                const auto& allocator = candidate->allocator_handle();
-                if (HcaAffinityTier(allocator
-                                        ? allocator->GetLocalityHandle().get()
-                                        : nullptr,
-                                    preferred_hca_names) != tier) {
-                    continue;
-                }
-            }
-            if (auto buffer = candidate->Allocate(size)) [[likely]] {
-                return buffer;
-            }
+    size_t index = randomIndex(entry->candidates.size());
+    for (size_t i = 0; i < entry->candidates.size(); ++i) {
+        if (auto buffer = (*entry->candidates.nth(index))->Allocate(size))
+            [[likely]] {
+            return buffer;
+        }
+        if (++index == entry->candidates.size()) {
+            index = 0;
         }
     }
     return nullptr;
@@ -138,9 +96,6 @@ double GetFreeRatio(const PlacementIndex::Entry& entry) {
     uint64_t total_capacity = 0;
     uint64_t total_free = 0;
     for (const auto* target : entry.candidates) {
-        if (!target->IsServing()) {
-            continue;
-        }
         const uint64_t capacity = target->Capacity();
         const uint64_t used = target->Used();
         total_capacity += capacity;
@@ -149,17 +104,6 @@ double GetFreeRatio(const PlacementIndex::Entry& entry) {
     return total_capacity == 0 ? 0.0
                                : static_cast<double>(total_free) /
                                      static_cast<double>(total_capacity);
-}
-
-size_t RandomStartIndex(std::span<const PlacementIndex::Entry* const> entries,
-                        std::string_view fabric_domain) {
-    size_t start = randomIndex(entries.size());
-    for (int draw = 0; draw < kMaxStartDraws &&
-                       !IsEntryEligibleServing(*entries[start], fabric_domain);
-         ++draw) {
-        start = randomIndex(entries.size());
-    }
-    return start;
 }
 
 struct RandomRanker final {
@@ -177,50 +121,21 @@ struct FreeRatioRanker final {
 struct SsdFreeRatioRanker final {
     static constexpr bool kRanked = true;
 
+    const ScopedPlacementReadAccess& placement;
     const LocalSSDMetricsView& metrics;
 
     double Score(const PlacementIndex::Entry* entry) const {
-        for (const auto* candidate : entry->candidates) {
-            if (!candidate->IsServing()) {
-                continue;
-            }
-            if (const auto& session = candidate->owner_session()) {
-                return metrics.GetFreeRatio(session->ClientId()).value_or(1.0);
-            }
+        auto owner = placement.GetOwnerClientId(entry->segment_name);
+        if (!owner) {
+            return 1.0;
         }
-        return 1.0;
+        return metrics.GetFreeRatio(*owner).value_or(1.0);
     }
 };
 
 bool HasExplicitPreference(const PlacementConstraints& constraints) {
-    if (!constraints.preferred_segment_name.empty()) {
-        return true;
-    }
-    return std::any_of(constraints.preferred_segment_names.begin(),
-                       constraints.preferred_segment_names.end(),
-                       [](const std::string& name) { return !name.empty(); });
-}
-
-bool ValidateExplicitFabricPreferences(const PlacementIndex& index,
-                                       const PlacementConstraints& constraints,
-                                       AllocationCandidateKind target_kind) {
-    if (constraints.fabric_domain.empty()) {
-        return true;
-    }
-    auto is_eligible = [&](std::string_view name) {
-        const auto* entry = index.Find(name, target_kind);
-        return entry != nullptr &&
-               IsFabricEligible(entry->fabric, constraints.fabric_domain);
-    };
-    if (!constraints.preferred_segment_name.empty()) {
-        return is_eligible(constraints.preferred_segment_name);
-    }
-    for (const auto& preferred : constraints.preferred_segment_names) {
-        if (!preferred.empty() && !is_eligible(preferred)) {
-            return false;
-        }
-    }
-    return true;
+    return !constraints.preferred_segment_name.empty() ||
+           !constraints.preferred_segment_names.empty();
 }
 
 void ResolveEntries(const PlacementIndex& index,
@@ -238,9 +153,7 @@ void ResolveEntries(const PlacementIndex& index,
             index.Find(constraints.preferred_segment_name, target_kind));
     } else {
         for (const auto& preferred : constraints.preferred_segment_names) {
-            if (!preferred.empty()) {
-                scratch.preferred.Add(index.Find(preferred, target_kind));
-            }
+            scratch.preferred.Add(index.Find(preferred, target_kind));
         }
     }
 }
@@ -252,23 +165,21 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocatePreferredOnly(
     if (replicas.size == 0 || replicas.count == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (!HasExplicitPreference(request.placement) ||
-        !ValidateExplicitFabricPreferences(index, request.placement,
-                                           required_kind)) {
+    if (!HasExplicitPreference(request.placement)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (index.active_entries(required_kind).empty() ||
-        scratch.preferred.empty()) {
+    if (index.active_entries(required_kind).empty()) {
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+    if (scratch.preferred.empty()) {
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
 
     const auto* entry = scratch.preferred.front();
-    if (scratch.excluded.contains(entry) ||
-        !IsEntryEligibleServing(*entry, request.placement.fabric_domain)) {
+    if (scratch.excluded.contains(entry)) {
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
-    auto buffer = TryAllocateFromEntry(entry, replicas.size,
-                                       request.placement.preferred_hca_names);
+    auto buffer = TryAllocateFromEntry(entry, replicas.size);
     if (!buffer) {
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
@@ -282,10 +193,8 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocatePreferredOnly(
 
 bool TryAddReplica(const PlacementIndex::Entry* entry,
                    const ReplicaRequirements& requirements,
-                   std::span<const std::string> preferred_hca_names,
                    PlacementScratch& scratch, std::vector<Replica>& result) {
-    auto buffer =
-        TryAllocateFromEntry(entry, requirements.size, preferred_hca_names);
+    auto buffer = TryAllocateFromEntry(entry, requirements.size);
     if (!buffer) {
         return false;
     }
@@ -296,118 +205,31 @@ bool TryAddReplica(const PlacementIndex::Entry* entry,
 }
 
 void AllocatePreferredEntries(const ReplicaRequirements& requirements,
-                              const PlacementConstraints& placement,
                               PlacementScratch& scratch,
                               std::vector<Replica>& result) {
     for (const auto* entry : scratch.preferred) {
-        if (scratch.excluded.contains(entry) || scratch.HasUsed(entry) ||
-            !IsEntryEligibleServing(*entry, placement.fabric_domain)) {
+        if (scratch.excluded.contains(entry) || scratch.HasUsed(entry)) {
             continue;
         }
-        if (TryAddReplica(entry, requirements, placement.preferred_hca_names,
-                          scratch, result) &&
+        if (TryAddReplica(entry, requirements, scratch, result) &&
             result.size() == requirements.count) {
             return;
         }
     }
 }
 
-tl::expected<std::vector<Replica>, ErrorCode> AllocateWithRequester(
-    const PlacementIndex& index, const ReplicaAllocationRequest& request,
-    AllocationCandidateKind target_kind, PlacementScratch& scratch) {
-    const auto& requirements = request.replicas;
-    const auto& placement = request.placement;
-    const auto& requester = *placement.requester;
-    const auto active_entries = index.active_entries(target_kind);
-
-    std::vector<Replica> result;
-    result.reserve(std::min(requirements.count, active_entries.size()));
-
-    for (const auto* entry : scratch.preferred) {
-        if (scratch.excluded.contains(entry) || scratch.HasUsed(entry) ||
-            !IsEntryEligibleServing(*entry, placement.fabric_domain) ||
-            !entry->fabric.physical_placement) {
-            continue;
-        }
-        if (TryAddReplica(entry, requirements, placement.preferred_hca_names,
-                          scratch, result)) {
-            scratch.AddUsedRack(entry->fabric.physical_placement->rack);
-            if (result.size() >= requirements.count) {
-                return result;
-            }
-        }
-    }
-
-    for (const auto* entry : active_entries) {
-        if (scratch.excluded.contains(entry) || scratch.HasUsed(entry) ||
-            !IsEntryEligibleServing(*entry, placement.fabric_domain) ||
-            !entry->fabric.physical_placement) {
-            continue;
-        }
-        const auto& physical = *entry->fabric.physical_placement;
-        const bool same_rack = physical.rack == requester.rack;
-        const bool same_gpu = physical.physical_gpu == requester.physical_gpu;
-        size_t tier = 3;
-        if (same_rack && same_gpu) {
-            tier = physical.tray == requester.tray ? 0 : 1;
-        } else if (!same_rack && same_gpu) {
-            tier = 2;
-        }
-        scratch.tier_entries[tier].push_back(entry);
-    }
-
-    for (size_t tier = 0; tier < 4 && result.size() < requirements.count;
-         ++tier) {
-        if (tier == 2) {
-            scratch.AddUsedRack(requester.rack);
-        }
-        auto& bucket = scratch.tier_entries[tier];
-        if (bucket.empty()) {
-            continue;
-        }
-        std::shuffle(bucket.begin(), bucket.end(), threadLocalRandomEngine());
-        for (const auto* entry : bucket) {
-            const auto& physical = *entry->fabric.physical_placement;
-            if (tier >= 2 && scratch.HasUsedRack(physical.rack)) {
-                continue;
-            }
-            if (TryAddReplica(entry, requirements,
-                              placement.preferred_hca_names, scratch, result)) {
-                scratch.AddUsedRack(physical.rack);
-                if (result.size() >= requirements.count) {
-                    break;
-                }
-            }
-        }
-    }
-
-    if (result.empty()) {
-        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-    }
-    return result;
-}
-
 template <typename Ranker>
 void AllocateRankedEntries(
     std::span<const PlacementIndex::Entry* const> active_entries,
-    const ReplicaAllocationRequest& request, const Ranker& ranker,
+    const ReplicaRequirements& requirements, const Ranker& ranker,
     PlacementScratch& scratch, std::vector<Replica>& result) {
-    const auto& requirements = request.replicas;
-    const auto& placement = request.placement;
     const size_t remaining = requirements.count - result.size();
     const size_t sample_count =
         std::min(active_entries.size(), kCandidateMultiplier * remaining);
-    const size_t start =
-        RandomStartIndex(active_entries, placement.fabric_domain);
+    const size_t start = randomIndex(active_entries.size());
     scratch.candidates.reserve(sample_count);
-    size_t sampled = 0;
-    for (size_t i = 0; i < active_entries.size() && sampled < sample_count;
-         ++i) {
+    for (size_t i = 0; i < sample_count; ++i) {
         const auto* entry = active_entries[(start + i) % active_entries.size()];
-        if (!IsEntryEligibleServing(*entry, placement.fabric_domain)) {
-            continue;
-        }
-        ++sampled;
         if (scratch.excluded.contains(entry) || scratch.HasUsed(entry)) {
             continue;
         }
@@ -419,8 +241,7 @@ void AllocateRankedEntries(
             return lhs.score > rhs.score;
         });
     for (const auto& candidate : scratch.candidates) {
-        if (TryAddReplica(candidate.entry, requirements,
-                          placement.preferred_hca_names, scratch, result) &&
+        if (TryAddReplica(candidate.entry, requirements, scratch, result) &&
             result.size() == requirements.count) {
             return;
         }
@@ -429,27 +250,19 @@ void AllocateRankedEntries(
 
 void AllocateFallbackEntries(
     std::span<const PlacementIndex::Entry* const> active_entries,
-    const ReplicaAllocationRequest& request, PlacementScratch& scratch,
+    const ReplicaRequirements& requirements, PlacementScratch& scratch,
     std::vector<Replica>& result) {
-    const auto& requirements = request.replicas;
-    const auto& placement = request.placement;
-    const size_t start =
-        RandomStartIndex(active_entries, placement.fabric_domain);
+    size_t index_offset = randomIndex(active_entries.size());
     const size_t max_retry = std::min(kMaxRetryLimit, active_entries.size());
-    size_t try_count = 0;
-    for (size_t i = 0; i < active_entries.size() && try_count < max_retry &&
-                       result.size() < requirements.count;
-         ++i) {
-        const auto* entry = active_entries[(start + i) % active_entries.size()];
-        if (!IsEntryEligibleServing(*entry, placement.fabric_domain)) {
-            continue;
-        }
-        ++try_count;
+    for (size_t attempt = 0;
+         attempt < max_retry && result.size() < requirements.count;
+         ++attempt, ++index_offset) {
+        const auto* entry =
+            active_entries[index_offset % active_entries.size()];
         if (scratch.excluded.contains(entry) || scratch.HasUsed(entry)) {
             continue;
         }
-        TryAddReplica(entry, requirements, placement.preferred_hca_names,
-                      scratch, result);
+        TryAddReplica(entry, requirements, scratch, result);
     }
 }
 
@@ -458,20 +271,15 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateWithRanker(
     ScopedPlacementReadAccess& placement,
     const ReplicaAllocationRequest& request,
     AllocationCandidateKind target_kind, PlacementScratch& scratch,
-    [[maybe_unused]] const Ranker& ranker) {
+    [[maybe_unused]] const Ranker& ranker, bool use_host_affinity) {
     const auto& index = placement.GetView();
     const auto& requirements = request.replicas;
-    if (requirements.size == 0 || requirements.count == 0 ||
-        !ValidateExplicitFabricPreferences(index, request.placement,
-                                           target_kind)) {
+    if (requirements.size == 0 || requirements.count == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     const auto active_entries = index.active_entries(target_kind);
     if (active_entries.empty()) {
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-    }
-    if (request.placement.requester.has_value()) {
-        return AllocateWithRequester(index, request, target_kind, scratch);
     }
 
     std::vector<Replica> result;
@@ -480,37 +288,26 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateWithRanker(
     if (active_entries.size() == 1) {
         const auto* entry = active_entries.front();
         if (scratch.excluded.contains(entry) ||
-            !IsEntryEligibleServing(*entry, request.placement.fabric_domain) ||
-            !TryAddReplica(entry, requirements,
-                           request.placement.preferred_hca_names, scratch,
-                           result)) {
+            !TryAddReplica(entry, requirements, scratch, result)) {
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         }
         return result;
     }
 
-    AllocatePreferredEntries(requirements, request.placement, scratch, result);
+    AllocatePreferredEntries(requirements, scratch, result);
     if (result.size() == requirements.count) {
         return result;
     }
 
-    if (!request.host_affinity.writer_host_id.empty() &&
-        request.placement.fabric_domain.empty()) {
-        size_t try_count = 0;
+    if (use_host_affinity && !request.host_affinity.writer_host_id.empty()) {
         auto visit = [&](std::string_view name) {
             const auto* entry = index.Find(name, target_kind);
             if (!entry || scratch.preferred.Contains(entry) ||
-                scratch.excluded.contains(entry) || scratch.HasUsed(entry) ||
-                !IsEntryEligibleServing(*entry,
-                                        request.placement.fabric_domain)) {
+                scratch.excluded.contains(entry) || scratch.HasUsed(entry)) {
                 return false;
             }
-            ++try_count;
-            const bool added = TryAddReplica(
-                entry, requirements, request.placement.preferred_hca_names,
-                scratch, result);
-            return (added && result.size() == requirements.count) ||
-                   try_count >= kMaxRetryLimit;
+            return TryAddReplica(entry, requirements, scratch, result) &&
+                   result.size() == requirements.count;
         };
         index.VisitHostOrderedSegmentNames(request.host_affinity.writer_host_id,
                                            request.host_affinity.object_key,
@@ -519,79 +316,43 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateWithRanker(
     }
 
     if constexpr (Ranker::kRanked) {
-        AllocateRankedEntries(active_entries, request, ranker, scratch, result);
+        AllocateRankedEntries(active_entries, requirements, ranker, scratch,
+                              result);
         if (result.size() == requirements.count) {
             return result;
         }
     }
 
-    AllocateFallbackEntries(active_entries, request, scratch, result);
+    AllocateFallbackEntries(active_entries, requirements, scratch, result);
     if (result.empty()) {
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
     return result;
 }
 
-void UpdateDiagnostics(
-    const PlacementIndex& index, const ReplicaAllocationRequest& request,
-    AllocationCandidateKind target_kind,
-    const tl::expected<std::vector<Replica>, ErrorCode>& result,
-    PlacementDiagnostics* diagnostics) {
-    if (!diagnostics) {
-        return;
+void UpdateDiagnostics(const PlacementIndex& index,
+                       const ReplicaAllocationRequest& request,
+                       AllocationCandidateKind target_kind,
+                       PlacementDiagnostics* diagnostics) {
+    if (diagnostics) {
+        diagnostics->has_sufficient_active_entry_count =
+            index.active_entries(target_kind).size() >= request.replicas.count;
     }
-    if (result.has_value() && result->size() == request.replicas.count) {
-        diagnostics->has_sufficient_active_entry_count = true;
-        diagnostics->has_serving_capacity_for_size = true;
-        return;
-    }
-    if (!result.has_value() && result.error() == ErrorCode::INVALID_PARAMS) {
-        diagnostics->has_sufficient_active_entry_count = false;
-        diagnostics->has_serving_capacity_for_size = false;
-        return;
-    }
-
-    size_t serving_entries = 0;
-    bool has_capacity = false;
-    for (const auto* entry : index.active_entries(target_kind)) {
-        if (!IsFabricEligible(entry->fabric, request.placement.fabric_domain)) {
-            continue;
-        }
-        bool entry_serving = false;
-        for (const auto* candidate : entry->candidates) {
-            if (!candidate->IsServing()) {
-                continue;
-            }
-            entry_serving = true;
-            if (candidate->Capacity() >= request.replicas.size) {
-                has_capacity = true;
-            }
-        }
-        if (entry_serving) {
-            ++serving_entries;
-        }
-        if (serving_entries >= request.replicas.count && has_capacity) {
-            break;
-        }
-    }
-    diagnostics->has_sufficient_active_entry_count =
-        serving_entries >= request.replicas.count;
-    diagnostics->has_serving_capacity_for_size = has_capacity;
 }
 
 template <typename Ranker>
 tl::expected<std::vector<Replica>, ErrorCode> AllocateUsingRanker(
     ScopedPlacementReadAccess& placement,
     const ReplicaAllocationRequest& request, PlacementDiagnostics* diagnostics,
-    const Ranker& ranker) {
-    const auto target_kind = request.replicas.candidate_kind;
+    const Ranker& ranker, bool use_host_affinity) {
+    constexpr auto kTargetKind = AllocationCandidateKind::NATIVE;
     const auto& index = placement.GetView();
+    UpdateDiagnostics(index, request, kTargetKind, diagnostics);
+
     auto& scratch = GetPlacementScratch();
-    ResolveEntries(index, request.placement, target_kind, scratch);
-    auto result =
-        AllocateWithRanker(placement, request, target_kind, scratch, ranker);
-    UpdateDiagnostics(index, request, target_kind, result, diagnostics);
-    return result;
+    ResolveEntries(index, request.placement, kTargetKind, scratch);
+    return AllocateWithRanker(placement, request, kTargetKind, scratch, ranker,
+                              use_host_affinity);
 }
 
 tl::expected<std::vector<Replica>, ErrorCode> AllocateUsingPreferences(
@@ -599,18 +360,17 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateUsingPreferences(
     const ReplicaAllocationRequest& request, PlacementDiagnostics* diagnostics,
     AllocationCandidateKind required_kind) {
     const auto& index = placement.GetView();
+    UpdateDiagnostics(index, request, required_kind, diagnostics);
+
     auto& scratch = GetPlacementScratch();
     ResolveEntries(index, request.placement, required_kind, scratch);
-    auto result = AllocatePreferredOnly(index, request, required_kind, scratch);
-    UpdateDiagnostics(index, request, required_kind, result, diagnostics);
-    return result;
+    return AllocatePreferredOnly(index, request, required_kind, scratch);
 }
 
 tl::expected<Replica, ErrorCode> AllocateFromNamedEntry(
     ScopedPlacementReadAccess& placement, size_t size,
     std::string_view segment_name, ReplicaType replica_type,
-    AllocationCandidateKind kind,
-    std::span<const std::string> preferred_hca_names) {
+    AllocationCandidateKind kind) {
     if (size == 0 || segment_name.empty()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -618,7 +378,7 @@ tl::expected<Replica, ErrorCode> AllocateFromNamedEntry(
     if (!entry) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
-    auto buffer = TryAllocateFromEntry(entry, size, preferred_hca_names);
+    auto buffer = TryAllocateFromEntry(entry, size);
     if (!buffer) {
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
@@ -626,46 +386,6 @@ tl::expected<Replica, ErrorCode> AllocateFromNamedEntry(
 }
 
 }  // namespace
-
-tl::expected<ResolvedPlacement, ErrorCode> ResolvePlacementRequest(
-    const ReplicateConfig& config) {
-    std::optional<PhysicalPlacement> requester;
-    if (config.requester_placement) {
-        requester = *config.requester_placement;
-    }
-    if (config.requester_self_id && !config.requester_self_id->empty()) {
-        auto parsed = PhysicalPlacement::FromSelfId(*config.requester_self_id);
-        if (!parsed) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        if (requester && (requester->rack != parsed->rack ||
-                          requester->tray != parsed->tray ||
-                          requester->physical_gpu != parsed->physical_gpu)) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        if (!requester) {
-            requester = std::move(parsed);
-        }
-    }
-    std::string domain = config.fabric_domain ? *config.fabric_domain : "";
-    if (requester) {
-        if (!domain.empty() && !requester->fabric_domain.empty() &&
-            domain != requester->fabric_domain) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        if (domain.empty()) {
-            domain = requester->fabric_domain;
-        }
-        requester->fabric_domain = domain;
-        if (!requester->Valid()) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-    }
-    if (config.fabric_domain && config.fabric_domain->empty()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return ResolvedPlacement{std::move(domain), std::move(requester)};
-}
 
 std::optional<double> LocalSSDMetricsView::GetFreeRatio(
     const UUID& client_id) const {
@@ -689,38 +409,40 @@ ReplicaAllocator<Policy>::Allocate(ScopedPlacementReadAccess& placement,
                                         policy_.required_kind);
     } else if constexpr (std::same_as<Policy, FreeRatioFirstPlacementPolicy>) {
         return AllocateUsingRanker(placement, request, diagnostics,
-                                   FreeRatioRanker{});
+                                   FreeRatioRanker{}, false);
     } else if constexpr (std::same_as<Policy,
                                       SsdFreeRatioFirstPlacementPolicy>) {
-        return AllocateUsingRanker(placement, request, diagnostics,
-                                   SsdFreeRatioRanker{policy_.metrics});
+        return AllocateUsingRanker(
+            placement, request, diagnostics,
+            SsdFreeRatioRanker{placement, policy_.metrics}, false);
     } else {
+        constexpr bool kUseHostAffinity =
+            std::same_as<Policy, LocalFirstPlacementPolicy>;
         return AllocateUsingRanker(placement, request, diagnostics,
-                                   RandomRanker{});
+                                   RandomRanker{}, kUseHostAffinity);
     }
 }
 
 template <ReplicaPlacementPolicy Policy>
 tl::expected<Replica, ErrorCode> ReplicaAllocator<Policy>::AllocateFrom(
     ScopedPlacementReadAccess& placement, size_t size,
-    std::string_view segment_name, ReplicaType replica_type,
-    std::span<const std::string> preferred_hca_names) const {
+    std::string_view segment_name, ReplicaType replica_type) const {
     constexpr bool preferred_only =
         std::same_as<Policy, PreferredOnlyPlacementPolicy>;
     if constexpr (preferred_only) {
         return AllocateFromNamedEntry(placement, size, segment_name,
-                                      replica_type, policy_.required_kind,
-                                      preferred_hca_names);
+                                      replica_type, policy_.required_kind);
     } else {
-        return AllocateFromNamedEntry(
-            placement, size, segment_name, replica_type,
-            AllocationCandidateKind::NATIVE, preferred_hca_names);
+        return AllocateFromNamedEntry(placement, size, segment_name,
+                                      replica_type,
+                                      AllocationCandidateKind::NATIVE);
     }
 }
 
 template class ReplicaAllocator<RandomPlacementPolicy>;
 template class ReplicaAllocator<FreeRatioFirstPlacementPolicy>;
 template class ReplicaAllocator<SsdFreeRatioFirstPlacementPolicy>;
+template class ReplicaAllocator<LocalFirstPlacementPolicy>;
 template class ReplicaAllocator<PreferredOnlyPlacementPolicy>;
 
 }  // namespace mooncake

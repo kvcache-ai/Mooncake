@@ -325,7 +325,7 @@ pub mod classic {
         let transfer_engine = load_library_from_spec(CLASSIC_TE_LIBRARY)?;
         let shim = load_library_from_spec(CLASSIC_SHIM_LIBRARY)?;
         Some(ClassicApi {
-            create_transfer_engine: load_symbol(shim, "mooncake_classic_create_engine")?,
+            create_transfer_engine: load_symbol(transfer_engine, "createTransferEngine")?,
             get_local_ip_and_port: load_symbol(transfer_engine, "getLocalIpAndPort")?,
             install_transport: load_symbol(transfer_engine, "installTransport")?,
             destroy_transfer_engine: load_symbol(transfer_engine, "destroyTransferEngine")?,

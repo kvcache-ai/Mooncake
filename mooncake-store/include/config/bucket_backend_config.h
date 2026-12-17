@@ -11,9 +11,9 @@
 namespace mooncake {
 
 enum class BucketEvictionPolicy {
-    NONE,  // No eviction
+    NONE,  // No eviction (default)
     FIFO,  // Evict oldest bucket first (by creation order)
-    LRU,   // Evict least recently read bucket first (default)
+    LRU,   // Evict least recently read bucket first
 };
 
 inline std::ostream& operator<<(std::ostream& os,
@@ -38,7 +38,7 @@ struct BucketBackendConfig {
                                       // bucket, required by bucket backend only
 
     BucketEvictionPolicy eviction_policy =
-        BucketEvictionPolicy::LRU;  // Eviction strategy
+        BucketEvictionPolicy::NONE;  // Eviction strategy
 
     int64_t max_total_size = 0;  // 0 = unlimited; evict when total_size_
                                  // exceeds this threshold (bytes)

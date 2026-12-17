@@ -81,12 +81,8 @@ def exercise_transfer_engine(engine: TransferEngine) -> None:
     assert_type(engine.read_bytes_from_buffer(buffer, 7), bytes)
     assert_type(engine.get_notifies(), list[TransferNotify])
     assert_type(engine.get_local_topology(), str)
-    assert_type(engine.refresh_session("peer:1"), int)
     assert_type(engine.send_probe("peer:1"), int)
     assert_type(engine.get_engine_ptr(), int)
-    assert_type(engine.reset_reshard_peers_quiescent(["peer:1"]), int)
-    assert_type(engine.reset_reshard_peers_quiescent(peers=("peer:1",)), int)
-    engine.reset_reshard_peers_quiescent([1])  # type: ignore[list-item]
     assert_type(engine.unregister_memory(buffer), int)
     assert_type(engine.free_managed_buffer(buffer, 4096), int)
 
@@ -102,17 +98,7 @@ def exercise_shared_segment() -> None:
     segment.complete([blob, blob])
     assert_type(segment.ready(), bool)
     assert_type(segment.base_addr(), int)
-    assert_type(segment.owner_ranks(), list[int])
     assert_type(SharedSegment.supported(), bool)
-    multi_seg, multi_blob = SharedSegment.create(
-        "multi",
-        1 << 22,
-        world_size=4,
-        rank_id=0,
-        owner_ranks=[0, 2],
-    )
-    assert_type(multi_seg, SharedSegment)
-    assert_type(multi_blob, bytes)
 
 
 def exercise_rpc_interface() -> None:

@@ -35,16 +35,12 @@ struct ReplicaRequirements final {
     size_t size{0};
     size_t count{1};
     ReplicaType type{ReplicaType::MEMORY};
-    AllocationCandidateKind candidate_kind{AllocationCandidateKind::NATIVE};
 };
 
 struct PlacementConstraints final {
     std::string_view preferred_segment_name;
     std::span<const std::string> preferred_segment_names;
     std::span<const std::string> excluded_segment_names;
-    std::span<const std::string> preferred_hca_names;
-    std::string_view fabric_domain;
-    std::optional<PhysicalPlacement> requester;
 };
 
 struct HostAffinity final {
@@ -60,19 +56,11 @@ struct ReplicaAllocationRequest final {
 
 struct PlacementDiagnostics final {
     bool has_sufficient_active_entry_count{false};
-    bool has_serving_capacity_for_size{false};
 };
-
-struct ResolvedPlacement final {
-    std::string fabric_domain;
-    std::optional<PhysicalPlacement> requester;
-};
-
-tl::expected<ResolvedPlacement, ErrorCode> ResolvePlacementRequest(
-    const ReplicateConfig& config);
 
 struct RandomPlacementPolicy final {};
 struct FreeRatioFirstPlacementPolicy final {};
+struct LocalFirstPlacementPolicy final {};
 
 struct PreferredOnlyPlacementPolicy final {
     explicit PreferredOnlyPlacementPolicy(AllocationCandidateKind required_kind)
@@ -93,6 +81,7 @@ concept ReplicaPlacementPolicy =
     std::same_as<Policy, RandomPlacementPolicy> ||
     std::same_as<Policy, FreeRatioFirstPlacementPolicy> ||
     std::same_as<Policy, SsdFreeRatioFirstPlacementPolicy> ||
+    std::same_as<Policy, LocalFirstPlacementPolicy> ||
     std::same_as<Policy, PreferredOnlyPlacementPolicy>;
 
 template <ReplicaPlacementPolicy Policy>
@@ -110,8 +99,11 @@ class ReplicaAllocator final {
     tl::expected<Replica, ErrorCode> AllocateFrom(
         ScopedPlacementReadAccess& placement, size_t size,
         std::string_view segment_name,
-        ReplicaType replica_type = ReplicaType::MEMORY,
-        std::span<const std::string> preferred_hca_names = {}) const;
+        ReplicaType replica_type = ReplicaType::MEMORY) const;
+
+    static constexpr bool UsesHostAffinity() noexcept {
+        return std::same_as<Policy, LocalFirstPlacementPolicy>;
+    }
 
    private:
     Policy policy_;
@@ -120,6 +112,17 @@ class ReplicaAllocator final {
 extern template class ReplicaAllocator<RandomPlacementPolicy>;
 extern template class ReplicaAllocator<FreeRatioFirstPlacementPolicy>;
 extern template class ReplicaAllocator<SsdFreeRatioFirstPlacementPolicy>;
+extern template class ReplicaAllocator<LocalFirstPlacementPolicy>;
 extern template class ReplicaAllocator<PreferredOnlyPlacementPolicy>;
+
+inline RandomPlacementPolicy MakeNoFPlacementPolicy(
+    const SsdFreeRatioFirstPlacementPolicy&) {
+    return {};
+}
+
+template <ReplicaPlacementPolicy Policy>
+Policy MakeNoFPlacementPolicy(const Policy& memory_policy) {
+    return memory_policy;
+}
 
 }  // namespace mooncake

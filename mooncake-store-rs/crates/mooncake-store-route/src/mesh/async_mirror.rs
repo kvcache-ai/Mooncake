@@ -539,7 +539,6 @@ mod tests {
             key: key.clone(),
             expected: None,
             next: Some(ObjectRoute {
-                storage_policy: None,
                 key,
                 namespace: None,
                 logical_key: None,

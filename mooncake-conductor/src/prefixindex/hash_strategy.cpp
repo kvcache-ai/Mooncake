@@ -14,7 +14,6 @@
 #include <openssl/evp.h>
 #endif
 
-#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -29,9 +28,6 @@ namespace {
 
 constexpr size_t kSha256DigestSize = 32;
 constexpr uint64_t kMaxPythonHashSeed = std::numeric_limits<uint32_t>::max();
-constexpr std::string_view kInvalidSeedMessage =
-    "python_hash_seed must be \"random\", \"vllm-none-hash\", or ASCII "
-    "decimal text in 0..4294967295";
 
 // ---------------------------------------------------------------------------
 // Recipe boundary
@@ -45,13 +41,6 @@ constexpr std::string_view kInvalidSeedMessage =
 // non-empty cache salt after LoRA only on the first block) and never sees
 // value shapes outside the Conductor query contract.
 //
-// The extras slot has two shapes.  Untagged (vLLM < v0.31) holds the bare
-// strings: (lora_name, cache_salt).  Tagged (vLLM >= v0.31,
-// kv_cache_utils.generate_block_hash_extra_keys) holds one tuple per key:
-// (("cache_salt", salt),).  vLLM's tagged LoRA key also carries the adapter
-// path, which Conductor does not know, so LoRA contexts keep the untagged
-// shape and tagged values never carry a LoRA name.
-//
 // Multimodal and prompt-embedding vLLM extra keys are deliberately NOT
 // representable here: the Conductor query API cannot express them, so the
 // codecs reject that shape by construction instead of approximating it.
@@ -62,10 +51,7 @@ struct VllmBlockValues {
     std::span<const int32_t> token_ids;      // exactly one complete block
     const std::string* lora_name;            // nullptr when no LoRA extra key
     const std::string* cache_salt;           // nullptr when no salt extra key
-    bool tagged_extra_keys = false;          // vLLM >= v0.31 tagged-tuple shape
 };
-
-constexpr std::string_view kCacheSaltTag = "cache_salt";
 
 class VllmValueCodec {
    public:
@@ -160,12 +146,6 @@ class CborVllmCodec final : public VllmValueCodec {
         const bool has_salt = values.cache_salt != nullptr;
         if (!has_lora && !has_salt) {
             out->push_back(0xf6U);
-        } else if (values.tagged_extra_keys) {
-            // [["cache_salt", salt]]: cbor2 encodes tuples as arrays.
-            AppendArrayHeader(1, out);
-            AppendArrayHeader(2, out);
-            AppendText(kCacheSaltTag, out);
-            AppendText(*values.cache_salt, out);
         } else {
             AppendArrayHeader(
                 static_cast<size_t>(has_lora) + static_cast<size_t>(has_salt),
@@ -398,28 +378,13 @@ void PickleEncodeTokenTuple(std::span<const int32_t> tokens,
 }
 
 // Encodes the extras slot: Python None when there are no extra keys,
-// otherwise the (LoRA, salt) string tuple in vLLM's ordering, or for tagged
-// values the ((tag, salt),) tuple of tuples.  The caller must have executed
-// the save-entry checkpoint for this value already.
+// otherwise the (LoRA, salt) string tuple in vLLM's ordering.  The caller
+// must have executed the save-entry checkpoint for this value already.
 void PickleEncodeExtras(const VllmBlockValues& values, PickleStream* stream) {
     const bool has_lora = values.lora_name != nullptr;
     const bool has_salt = values.cache_salt != nullptr;
     if (!has_lora && !has_salt) {
         stream->Write(kPickleNone);
-        return;
-    }
-    if (values.tagged_extra_keys) {
-        // Outer 1-tuple holding the inner ("cache_salt", salt) 2-tuple; each
-        // nested save() starts with a frame checkpoint.
-        stream->Checkpoint();  // save(("cache_salt", salt))
-        stream->Checkpoint();  // save("cache_salt")
-        PickleEncodeString(kCacheSaltTag, stream);
-        stream->Checkpoint();  // save(salt)
-        PickleEncodeString(*values.cache_salt, stream);
-        stream->Write(kPickleTuple2);
-        stream->Write(kPickleMemoize);
-        stream->Write(kPickleTuple1);
-        stream->Write(kPickleMemoize);
         return;
     }
     if (has_lora) {
@@ -642,13 +607,12 @@ std::string ValidatePythonHashSeed(std::string_view seed) {
     if (!IsValidUtf8(seed)) {
         return "python_hash_seed must contain valid UTF-8";
     }
-    // vLLM v0.29+ hashes with "vllm-none-hash" when PYTHONHASHSEED is unset
-    // (kv_cache_utils.DEFAULT_NONE_HASH_SEED). Matched exactly, like "random".
-    if (seed == "random" || seed == "vllm-none-hash") {
+    if (seed == "random") {
         return "";
     }
     if (seed.empty()) {
-        return std::string(kInvalidSeedMessage);
+        return "python_hash_seed must be \"random\" or ASCII decimal text in "
+               "0..4294967295";
     }
 
     // Accepts only bare ASCII decimal digits: the default options reject a
@@ -658,7 +622,8 @@ std::string ValidatePythonHashSeed(std::string_view seed) {
     // error.
     const auto value = TryParseInteger<uint64_t>(seed);
     if (!value.has_value()) {
-        return std::string(kInvalidSeedMessage);
+        return "python_hash_seed must be \"random\" or ASCII decimal text in "
+               "0..4294967295";
     }
     if (*value > kMaxPythonHashSeed) {
         return "python_hash_seed must be in range 0..4294967295";
@@ -720,14 +685,12 @@ ProjectedPrefix ProjectDigest(
 // cached, so prefix-index walks that stall early never hash the tail.
 class VllmV1HashChain final : public HashChain {
    public:
-    VllmV1HashChain(const VllmValueCodec* codec, bool tagged_extra_keys,
+    VllmV1HashChain(const VllmValueCodec* codec,
                     std::array<uint8_t, kSha256DigestSize> root_digest,
                     const ContextKey& context,
                     std::span<const int32_t> token_ids,
                     std::optional<std::string> cache_salt)
         : codec_(codec),
-          // LoRA contexts keep the untagged shape (see VllmBlockValues).
-          tagged_extra_keys_(tagged_extra_keys && context.lora_name.empty()),
           parent_(std::move(root_digest)),
           lora_name_(context.lora_name),
           cache_salt_(std::move(cache_salt)),
@@ -795,7 +758,6 @@ class VllmV1HashChain final : public HashChain {
                     token_ids_.subspan(block_index * block_size_, block_size_),
                 .lora_name = has_lora ? &lora_name_ : nullptr,
                 .cache_salt = has_salt ? &*cache_salt_ : nullptr,
-                .tagged_extra_keys = tagged_extra_keys_,
             };
 
             codec_->EncodeBlock(values, &encoded_);
@@ -839,7 +801,6 @@ class VllmV1HashChain final : public HashChain {
 #endif
 
     const VllmValueCodec* codec_;
-    bool tagged_extra_keys_;
     std::array<uint8_t, kSha256DigestSize> parent_;
     std::string lora_name_;
     std::optional<std::string> cache_salt_;
@@ -856,11 +817,9 @@ class VllmV1HashChain final : public HashChain {
 
 class VllmV1HashStrategy final : public HashStrategy {
    public:
-    VllmV1HashStrategy(const VllmValueCodec* codec, bool tagged_extra_keys,
+    VllmV1HashStrategy(const VllmValueCodec* codec,
                        std::array<uint8_t, kSha256DigestSize> root_digest)
-        : codec_(codec),
-          tagged_extra_keys_(tagged_extra_keys),
-          root_digest_(std::move(root_digest)) {}
+        : codec_(codec), root_digest_(std::move(root_digest)) {}
 
     std::string Compute(const ContextKey& context,
                         std::span<const int32_t> token_ids,
@@ -904,13 +863,11 @@ class VllmV1HashStrategy final : public HashStrategy {
             return nullptr;
         }
         return std::make_unique<VllmV1HashChain>(
-            codec_, tagged_extra_keys_, root_digest_, context, token_ids,
-            std::move(cache_salt));
+            codec_, root_digest_, context, token_ids, std::move(cache_salt));
     }
 
    private:
     const VllmValueCodec* codec_;
-    bool tagged_extra_keys_;
     std::array<uint8_t, kSha256DigestSize> root_digest_;
 };
 
@@ -923,34 +880,11 @@ ProjectedPrefix ProjectSglangDigest(
     return ProjectedPrefix{value};
 }
 
-std::string SglangNamespaceSeed(std::string_view tag,
-                                const std::optional<std::string>& key,
-                                const std::optional<std::string>& salt,
-                                std::optional<std::array<uint8_t, 32>>* seed) {
-    seed->reset();
-    if (!key && !salt) return "";
-    std::vector<uint8_t> input(tag.begin(), tag.end());
-    for (const auto* part : {&key, &salt}) {
-        input.push_back(part->has_value() ? 1 : 0);
-        if (!*part) continue;
-        const uint64_t size = part->value().size();
-        for (unsigned shift = 0; shift < 64; shift += 8)
-            input.push_back(static_cast<uint8_t>(size >> shift));
-        input.insert(input.end(), part->value().begin(), part->value().end());
-    }
-    std::array<uint8_t, 32> digest;
-    if (auto error = Sha256(input, &digest); !error.empty()) return error;
-    *seed = digest;
-    return "";
-}
-
 class SglangHashChain final : public HashChain {
    public:
-    SglangHashChain(
-        const ContextKey& context, std::span<const int32_t> token_ids,
-        std::optional<std::string> cache_salt, bool bigram,
-        std::optional<std::array<uint8_t, 32>> initial_parent = std::nullopt,
-        std::optional<std::array<uint8_t, 32>> event_seed = std::nullopt)
+    SglangHashChain(const ContextKey& context,
+                    std::span<const int32_t> token_ids,
+                    std::optional<std::string> cache_salt, bool bigram)
         : token_ids_(token_ids),
           block_size_(static_cast<size_t>(context.block_size)),
           block_count_(
@@ -961,13 +895,10 @@ class SglangHashChain final : public HashChain {
                      : token_ids.size() / block_size_ +
                            (token_ids.size() % block_size_ != 0)),
           bigram_(bigram),
-          cache_salt_(std::move(cache_salt)),
-          event_seed_(std::move(event_seed)) {
+          cache_salt_(std::move(cache_salt)) {
         computed_.reserve(block_count_);
-        if (initial_parent) {
-            parent_ = *initial_parent;
-            has_parent_ = true;
-        } else if (cache_salt_.has_value()) {
+        encoded_.reserve(block_size_ * sizeof(uint32_t) * (bigram ? 2 : 1));
+        if (cache_salt_.has_value()) {
             std::vector<uint8_t> root_input;
             constexpr std::string_view kSaltPrefix("sglang-cache-salt-v1\0",
                                                    21);
@@ -1024,13 +955,8 @@ class SglangHashChain final : public HashChain {
                 std::min(block_begin + block_size_, logical_length);
             // Size once, then write little-endian bytes directly instead of
             // updating the vectors for each byte of every token.
-            const size_t parent_size = has_parent_ ? parent_.size() : 0;
-            encoded_.resize(parent_size +
-                            (block_end - block_begin) * (bigram_ ? 8 : 4));
-            if (has_parent_) {
-                std::copy(parent_.begin(), parent_.end(), encoded_.begin());
-            }
-            uint8_t* output = encoded_.data() + parent_size;
+            encoded_.resize((block_end - block_begin) * (bigram_ ? 8 : 4));
+            uint8_t* output = encoded_.data();
             for (size_t token_index = block_begin; token_index < block_end;
                  ++token_index) {
                 const int32_t token = token_ids_[token_index];
@@ -1048,8 +974,15 @@ class SglangHashChain final : public HashChain {
                     *output++ = static_cast<uint8_t>(next_value >> 24);
                 }
             }
+            std::vector<uint8_t> input;
+            input.reserve((has_parent_ ? parent_.size() : 0) + encoded_.size());
+            if (has_parent_) {
+                input.insert(input.end(), parent_.begin(), parent_.end());
+            }
+            input.insert(input.end(), encoded_.begin(), encoded_.end());
+
             HashBlock hashed;
-            if (std::string hash_error = Sha256(encoded_, &hashed.digest);
+            if (std::string hash_error = Sha256(input, &hashed.digest);
                 !hash_error.empty()) {
                 sticky_error_ = std::move(hash_error);
                 if (error != nullptr) *error = sticky_error_;
@@ -1058,23 +991,6 @@ class SglangHashChain final : public HashChain {
             hashed.projected = ProjectSglangDigest(hashed.digest);
             parent_ = hashed.digest;
             has_parent_ = true;
-            if (event_seed_) {
-                // Event namespacing transforms the exported hash only. The
-                // next block must still chain from the unmodified digest.
-                std::array<uint8_t, 40> namespaced;
-                std::copy(event_seed_->begin(), event_seed_->end(),
-                          namespaced.begin());
-                for (size_t byte = 0; byte < sizeof(uint64_t); ++byte)
-                    namespaced[32 + byte] = static_cast<uint8_t>(
-                        hashed.projected.value >> (56 - byte * 8));
-                if (auto hash_error = Sha256(namespaced, &hashed.digest);
-                    !hash_error.empty()) {
-                    sticky_error_ = std::move(hash_error);
-                    if (error != nullptr) *error = sticky_error_;
-                    return nullptr;
-                }
-                hashed.projected = ProjectSglangDigest(hashed.digest);
-            }
             computed_.push_back(std::move(hashed));
         }
         return &computed_[index];
@@ -1086,7 +1002,6 @@ class SglangHashChain final : public HashChain {
     size_t block_count_;
     bool bigram_;
     std::optional<std::string> cache_salt_;
-    std::optional<std::array<uint8_t, 32>> event_seed_;
     std::array<uint8_t, kSha256DigestSize> parent_{};
     bool has_parent_ = false;
     std::vector<HashBlock> computed_;
@@ -1096,9 +1011,7 @@ class SglangHashChain final : public HashChain {
 
 class SglangHashStrategy final : public HashStrategy {
    public:
-    SglangHashStrategy(bool bigram, HashDomain domain,
-                       std::optional<std::string> extra_key)
-        : bigram_(bigram), domain_(domain), extra_key_(std::move(extra_key)) {}
+    explicit SglangHashStrategy(bool bigram) : bigram_(bigram) {}
 
     std::string Compute(const ContextKey& context,
                         std::span<const int32_t> token_ids,
@@ -1129,39 +1042,12 @@ class SglangHashStrategy final : public HashStrategy {
             if (error != nullptr) *error = std::move(validation);
             return nullptr;
         }
-        std::optional<std::array<uint8_t, 32>> root, event_seed;
-        if (domain_ == HashDomain::kSglangStorage) {
-            if (auto hash_error = SglangNamespaceSeed(
-                    "sglang-cache-namespace-v1", extra_key_, cache_salt, &root);
-                !hash_error.empty()) {
-                if (error != nullptr) *error = std::move(hash_error);
-                return nullptr;
-            }
-            cache_salt.reset();
-        } else if (domain_ != HashDomain::kRaw) {
-            const auto event_key =
-                domain_ == HashDomain::kSglangEvent && context.lora_name.empty()
-                    ? std::optional<std::string>{}
-                    : extra_key_;
-            if (auto hash_error = SglangNamespaceSeed(
-                    "sglang-kv-event-namespace-v1", event_key,
-                    domain_ == HashDomain::kSglangDynamo ? cache_salt
-                                                         : std::nullopt,
-                    &event_seed);
-                !hash_error.empty()) {
-                if (error != nullptr) *error = std::move(hash_error);
-                return nullptr;
-            }
-        }
-        return std::make_unique<SglangHashChain>(context, token_ids,
-                                                 std::move(cache_salt), bigram_,
-                                                 root, event_seed);
+        return std::make_unique<SglangHashChain>(
+            context, token_ids, std::move(cache_salt), bigram_);
     }
 
    private:
     bool bigram_ = false;
-    HashDomain domain_;
-    std::optional<std::string> extra_key_;
 };
 
 }  // namespace
@@ -1241,9 +1127,8 @@ std::string ValidateHashProfile(const HashProfile& profile) {
     return "";
 }
 
-std::unique_ptr<HashStrategy> CreateHashStrategy(
-    const HashProfile& profile, std::string* error, HashDomain domain,
-    std::optional<std::string> extra_key, VllmExtraKeyFormat extra_key_format) {
+std::unique_ptr<HashStrategy> CreateHashStrategy(const HashProfile& profile,
+                                                 std::string* error) {
     const std::string validation_error =
         ValidateResolvedHashProfileShape(profile);
     if (error != nullptr) {
@@ -1252,27 +1137,9 @@ std::unique_ptr<HashStrategy> CreateHashStrategy(
     if (!validation_error.empty()) {
         return nullptr;
     }
-    if (domain != HashDomain::kRaw && domain != HashDomain::kSglangStorage &&
-        domain != HashDomain::kSglangEvent &&
-        domain != HashDomain::kSglangDynamo) {
-        if (error != nullptr) *error = "unsupported hash domain";
-        return nullptr;
-    }
-    if (domain != HashDomain::kRaw) {
-        if (profile.strategy != "sglang" &&
-            profile.strategy != "sglang_bigram") {
-            if (error != nullptr)
-                *error = "SGLang domain requires SGLang strategy";
-            return nullptr;
-        }
-        if (extra_key && !IsValidUtf8(*extra_key)) {
-            if (error != nullptr) *error = "extra_key must contain valid UTF-8";
-            return nullptr;
-        }
-    }
     if (profile.strategy == "sglang" || profile.strategy == "sglang_bigram") {
-        return std::make_unique<SglangHashStrategy>(
-            profile.strategy == "sglang_bigram", domain, std::move(extra_key));
+        return std::make_unique<SglangHashStrategy>(profile.strategy ==
+                                                    "sglang_bigram");
     }
     const VllmValueCodec* codec = CodecForAlgorithm(profile.algorithm);
     if (codec == nullptr) {
@@ -1282,15 +1149,7 @@ std::unique_ptr<HashStrategy> CreateHashStrategy(
         return nullptr;
     }
     return std::make_unique<VllmV1HashStrategy>(
-        codec, extra_key_format == VllmExtraKeyFormat::kTagged,
-        DecodeRootDigest(profile.root_digest));
-}
-
-bool DependsOnExtraKeyFormat(const HashProfile& profile,
-                             const ContextKey& context,
-                             const std::optional<std::string>& cache_salt) {
-    return profile.strategy == "vllm_v1" && context.lora_name.empty() &&
-           cache_salt.has_value() && !cache_salt->empty();
+        codec, DecodeRootDigest(profile.root_digest));
 }
 
 std::string DigestToHex(const std::array<uint8_t, 32>& digest) {

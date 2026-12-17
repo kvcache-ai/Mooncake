@@ -238,8 +238,7 @@ std::vector<void*> LocalCopyEngine::failAndRecreate() {
 }
 
 Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
-                               void*& req, std::vector<void*>& failed_handles,
-                               bool uniform_kind) {
+                               void*& req, std::vector<void*>& failed_handles) {
     req = nullptr;
     failed_handles.clear();
     std::lock_guard<std::mutex> lock(mutex_);
@@ -276,19 +275,6 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
     // Each stream takes every stream_count-th op, then closes with the flag
     // copy. The stream keeps those in order, so the flag landing on the host
     // means this stream finished every op it was given.
-    // When the caller has proven all ops in the group share the same
-    // source/destination memory domains, classify the copy direction once to
-    // avoid 2x per-slice aclrtPointerGetAttributes calls on the hot loop.
-    // Otherwise classify each op individually so mixed host/device batches
-    // still issue the exact aclrtMemcpyKind.
-    aclrtMemcpyKind hoisted_kind = ACL_MEMCPY_DEFAULT;
-    if (uniform_kind && !ops.empty()) {
-        void* first_local = reinterpret_cast<void*>(ops[0].local_addr);
-        void* first_remote = reinterpret_cast<void*>(ops[0].remote_addr);
-        void* first_src = write ? first_local : first_remote;
-        void* first_dst = write ? first_remote : first_local;
-        hoisted_kind = memcpyKind(first_src, first_dst);
-    }
     const size_t stream_count = group->stream_count;
     auto issue_stream = [&](size_t stream_index) {
         aclrtStream stream = streams_[stream_index];
@@ -298,9 +284,8 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
             void* remote = reinterpret_cast<void*>(op.remote_addr);
             void* src = write ? local : remote;
             void* dst = write ? remote : local;
-            const aclrtMemcpyKind kind =
-                uniform_kind ? hoisted_kind : memcpyKind(src, dst);
-            auto ret = aclrtMemcpyAsync(dst, op.len, src, op.len, kind, stream);
+            auto ret = aclrtMemcpyAsync(dst, op.len, src, op.len,
+                                        memcpyKind(src, dst), stream);
             if (ret != ACL_ERROR_NONE) {
                 LOG(ERROR) << "aclrtMemcpyAsync failed, ret:" << ret
                            << ", errmsg:" << aclGetRecentErrMsg();
@@ -324,13 +309,7 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
         return Status::InternalError("aclrtMemcpyAsync failed" LOC_MARK);
     }
 
-    // Monotonic opaque token so a released group handle is never reused by a
-    // later submission while another thread is finishing a stale poll.
-    uint64_t handle_id = next_handle_id_++;
-    if (handle_id == 0) {
-        handle_id = next_handle_id_++;
-    }
-    req = reinterpret_cast<void*>(static_cast<uintptr_t>(handle_id));
+    req = group.get();
     groups_[req] = std::move(group);
     return Status::OK();
 }

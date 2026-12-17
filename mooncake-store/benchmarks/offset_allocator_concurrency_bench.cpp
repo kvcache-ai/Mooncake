@@ -17,11 +17,9 @@
 
 #include <gflags/gflags.h>
 
-#include "client_liveness.h"
+#include "allocation_strategy.h"
+#include "allocator.h"
 #include "offset_allocator/offset_allocator.h"
-#include "placement/replica_allocator.h"
-#include "segment/pool.h"
-#include "segment/pool_write_access.h"
 
 DEFINE_uint32(threads, 16, "Number of concurrent worker threads");
 DEFINE_uint64(iterations, 100000, "Measured operations per worker and phase");
@@ -49,14 +47,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using mooncake::AllocatedBuffer;
-using mooncake::ClientLivenessRecord;
+using mooncake::AllocatorManager;
 using mooncake::OffsetBufferAllocator;
-using mooncake::RandomPlacementPolicy;
-using mooncake::RegionDriverConfig;
-using mooncake::ReplicaAllocationRequest;
+using mooncake::RandomAllocationStrategy;
 using mooncake::ReplicaType;
-using mooncake::Segment;
-using mooncake::SegmentPool;
 using mooncake::offset_allocator::OffsetAllocationHandle;
 using mooncake::offset_allocator::OffsetAllocator;
 using mooncake::offset_allocator::OffsetAllocStorageReport;
@@ -303,34 +297,10 @@ class PutAllocationFixture {
    public:
     PutAllocationFixture(uint64_t capacity, uint64_t /* unused */)
         : capacity_(capacity),
-          pool_([] {
-              RegionDriverConfig cfg;
-              cfg.memory_allocator = mooncake::BufferAllocatorType::OFFSET;
-              return mooncake::CreateRegionDrivers(cfg).value();
-          }()),
           allocator_(std::make_shared<OffsetBufferAllocator>(
               kSegmentName, kBenchmarkBaseAddress, capacity,
               "benchmark-endpoint", "tcp", ReplicaType::MEMORY)) {
-        Segment segment;
-        segment.id = mooncake::generate_uuid();
-        segment.name = kSegmentName;
-        segment.base = kBenchmarkBaseAddress;
-        segment.size = capacity;
-        segment.te_endpoint = "benchmark-endpoint";
-        segment.protocol = "tcp";
-        auto session = std::make_shared<ClientLivenessRecord>(
-            mooncake::generate_uuid(), ClientLivenessRecord::Clock::now());
-        mooncake::MountedRegion mounted;
-        mounted.segment = std::move(segment);
-        mounted.client_id = session->ClientId();
-        mounted.status = mooncake::SegmentStatus::OK;
-        mounted.kind = mooncake::RegionKind::HOST_MEMORY;
-        mounted.owner_session = std::move(session);
-        auto access = pool_.AcquireWriteAccess();
-        if (access.AdoptSegment(std::move(mounted), allocator_, false) !=
-            mooncake::ErrorCode::OK) {
-            std::abort();
-        }
+        allocator_manager_.addAllocator(kSegmentName, allocator_);
     }
 
     bool prepareCapacityPressure(double used_ratio) {
@@ -346,18 +316,12 @@ class PutAllocationFixture {
     }
 
     bool expectAllocationFailure(uint64_t request_size) {
-        ReplicaAllocationRequest req;
-        req.replicas.size = request_size;
-        req.replicas.count = 1;
-        auto result = pool_.AllocateReplicas(req, RandomPlacementPolicy{});
+        auto result = strategy_.Allocate(allocator_manager_, request_size, 1);
         return !result.has_value();
     }
 
     bool allocateAndFree(uint64_t request_size) {
-        ReplicaAllocationRequest req;
-        req.replicas.size = request_size;
-        req.replicas.count = 1;
-        auto result = pool_.AllocateReplicas(req, RandomPlacementPolicy{});
+        auto result = strategy_.Allocate(allocator_manager_, request_size, 1);
         return result.has_value();
     }
 
@@ -367,8 +331,9 @@ class PutAllocationFixture {
 
    private:
     uint64_t capacity_;
-    SegmentPool pool_;
     std::shared_ptr<OffsetBufferAllocator> allocator_;
+    AllocatorManager allocator_manager_;
+    RandomAllocationStrategy strategy_;
     std::vector<std::unique_ptr<AllocatedBuffer>> held_;
 };
 

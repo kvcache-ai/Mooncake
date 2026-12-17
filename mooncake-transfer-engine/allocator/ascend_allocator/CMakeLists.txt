@@ -5,10 +5,8 @@
 # transfer engine: the library has no undefined mooncake TE symbols. The TE
 # side injects globalConfig() access through a config provider callback (see
 # src/ascend_allocator_bridge.cpp).
-add_library(ascend_allocator SHARED
-            ascend_allocator.cpp context_manager.cpp
-            allocation_affinity_pools.cpp ascend_affinity.cpp
-            ../../src/transport/ascend_transport/ascend_direct_transport/host_memory_pin.cpp)
+add_library(ascend_allocator SHARED ascend_allocator.cpp context_manager.cpp
+                                   allocation_affinity_pools.cpp ascend_affinity.cpp)
 set_target_properties(ascend_allocator PROPERTIES PREFIX ""
                                                  POSITION_INDEPENDENT_CODE ON)
 target_include_directories(

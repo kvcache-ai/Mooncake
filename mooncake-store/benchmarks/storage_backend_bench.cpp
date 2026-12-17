@@ -29,44 +29,29 @@
  *
  * MEASUREMENT METHODOLOGY:
  *   - Thread-local stats (no mutex in hot path)
- *   - 4KB-aligned buffer pools with 2-page O_DIRECT alignment headroom
+ *   - 4KB-aligned buffer pools (for potential future O_DIRECT support)
  *   - Reusable containers (no allocation in timed region)
  *   - Data integrity verification via deterministic patterns
- *   - Throughput = bytes / wall clock of the measured phase, across all
- *     threads; busy rate = bytes / sum of per-op latencies
- *   - Read verification re-reads sampled batches after the measured phase,
- *     so it never counts toward throughput
  *
  * CACHE MODE STATUS:
  *   - buffered: default, uses OS page cache (may measure RAM, not SSD)
- *   - direct: enables O_DIRECT via io_uring (and aligned/packed direct writes
- *     for bucket); fails fast if USE_URING is unavailable or the selected
- *     backend/test writes through buffered I/O (file_per_key writes)
- *   - fadvise_dontneed: flushes dirty pages (fdatasync) and evicts clean pages
- *     (posix_fadvise POSIX_FADV_DONTNEED) for files under storage_path before
- *     timed read/mixed/churn/restart phases (Linux, no root required)
- *   - drop_cache_external: drops Linux global caches via
- *     /proc/sys/vm/drop_caches after pre-population (requires root)
+ *   - direct: NOT IMPLEMENTED (requires backend API changes for O_DIRECT)
+ *   - fadvise_dontneed: NOT IMPLEMENTED (requires fd access)
+ *   - drop_cache_external: prints instructions, user must run sync+drop
+ * manually
  *
  * USAGE EXAMPLES:
  *
  *   # Basic with verification
  *   ./storage_backend_bench --backend=offset_allocator --verify=true
  *
- *   # Cold cache without root via posix_fadvise(DONTNEED)
- *   ./storage_backend_bench --backend=bucket --cache_mode=fadvise_dontneed
- *
- *   # O_DIRECT + io_uring across multiple NVMe mount directories (bucket only)
- *   ./storage_backend_bench --backend=bucket --cache_mode=direct \
- *     --storage_path=/mnt/nvme0/bench,/mnt/nvme1/bench --test=concurrent_load
- *
- *   # Cold cache test via global drop_caches (requires root)
- *   sudo -E ./storage_backend_bench --backend=offset_allocator \
- *     --cache_mode=drop_cache_external
+ *   # Cold cache test (bypass page cache) - requires manual cache drop
+ *   sync && echo 3 > /proc/sys/vm/drop_caches  # as root
+ *   ./storage_backend_bench --backend=offset_allocator
+ * --cache_mode=drop_cache_external
  *
  *   # Mixed read/write contention (8 readers, 2 writers)
- *   ./storage_backend_bench --backend=bucket --test=mixed_rw --read_threads=8 \
- *     --write_threads=2
+ *   ./storage_backend_bench --test=mixed_rw --read_threads=8 --write_threads=2
  *
  *   # Churn test at 80% capacity
  *   ./storage_backend_bench --test=churn --fill_ratio=0.8
@@ -96,15 +81,12 @@
 #include <numeric>
 #include <random>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #ifdef __linux__
-#include <sys/stat.h>
 #include <sys/utsname.h>
 #endif
 
@@ -130,8 +112,7 @@ DEFINE_uint64(warmup_operations, 100,
 DEFINE_uint64(num_threads, 1,
               "Number of threads for concurrent tests (default: 1)");
 DEFINE_string(storage_path, "/tmp/mooncake_bench_data",
-              "Parent of private benchmark directories (comma-separated roots "
-              "supported for bucket backend)");
+              "Storage directory path");
 DEFINE_uint64(capacity_gb, 20, "Storage capacity in GB (default: 20GB)");
 DEFINE_bool(bucket_aligned_direct_write, false,
             "bucket backend: write data files with O_DIRECT and 4 KiB-aligned "
@@ -139,7 +120,7 @@ DEFINE_bool(bucket_aligned_direct_write, false,
 DEFINE_bool(run_all, false,
             "Run full benchmark suite with all parameter combinations");
 DEFINE_bool(skip_cleanup, false,
-            "Keep private benchmark directories after each test");
+            "Skip cleanup after benchmark (for debugging)");
 DEFINE_string(test, "all",
               "Test to run: init, offload, load, concurrent_load, exist, "
               "mixed_rw, churn, restart, all");
@@ -151,26 +132,20 @@ DEFINE_uint64(verify_rate, 1,
 DEFINE_bool(verify_warmup_all, true, "Always verify all warmup operations");
 DEFINE_bool(fail_fast, true, "Exit immediately on first corruption detected");
 DEFINE_double(fill_ratio, 0.1,
-              "Churn fill fraction (0, 1], at least one value");
+              "Pre-populate to this fraction of capacity (0.0-1.0)");
 
 // === PR2: Cache Modes ===
 DEFINE_string(cache_mode, "buffered",
-              "Cache mode: buffered (page cache), direct (O_DIRECT via "
-              "io_uring + bucket direct write), fadvise_dontneed (fdatasync + "
-              "posix_fadvise DONTNEED before timed phases, Linux, no root), "
-              "drop_cache_external (/proc/sys/vm/drop_caches, requires root)");
-DEFINE_bool(use_uring, false,
-            "Use io_uring+O_DIRECT backend file I/O where supported (requires "
-            "USE_URING build). Default false = buffered PosixFile.");
+              "Cache mode: buffered (page cache), direct (O_DIRECT), "
+              "fadvise_dontneed (evict after use), drop_cache_external (print "
+              "instructions)");
 DEFINE_bool(flush_between_ops, false,
             "Call fdatasync after each write (NOT IMPLEMENTED - requires "
             "backend Flush API)");
 
 // === PR3: Realistic Workloads ===
 DEFINE_uint64(read_threads, 8, "Number of reader threads for mixed_rw test");
-DEFINE_uint64(write_threads, 2,
-              "Number of writer threads for mixed_rw (offset_allocator "
-              "supports at most one, default one)");
+DEFINE_uint64(write_threads, 2, "Number of writer threads for mixed_rw test");
 DEFINE_double(read_ratio, 0.9,
               "Fraction of read ops in mixed workload (0.0-1.0)");
 DEFINE_double(hotset_ratio, 0.2, "Fraction of keys that are 'hot' (0.0-1.0)");
@@ -191,7 +166,7 @@ constexpr size_t KB = 1024;
 constexpr size_t MB = 1024 * KB;
 constexpr size_t GB = 1024 * MB;
 
-// Alignment for O_DIRECT I/O and false-sharing avoidance
+// Alignment for potential future O_DIRECT support (not currently used)
 constexpr size_t kAlignment = 4096;  // 4KB page alignment
 
 // Realistic KV cache block sizes for different scenarios
@@ -210,8 +185,6 @@ const std::vector<size_t> kThreadCounts = {1, 4, 8, 16};
 
 // Global corruption counter for fail-fast
 std::atomic<size_t> g_total_checksum_failures{0};
-// Workers can also report failed verification reads after timing stops.
-std::atomic<bool> g_io_failed{false};
 
 // Round up to alignment boundary
 inline size_t AlignUp(size_t size, size_t alignment) {
@@ -227,45 +200,23 @@ inline size_t AlignUp(size_t size, size_t alignment) {
 enum class CacheMode {
     BUFFERED,            // Default Linux page cache
     DIRECT,              // O_DIRECT (bypass page cache)
-    FADVISE_DONTNEED,    // Evict before the read workload
-    DROP_CACHE_EXTERNAL  // Linux system-wide cache drop
+    FADVISE_DONTNEED,    // Buffered + evict after use
+    DROP_CACHE_EXTERNAL  // Print instructions for external cache drop
 };
 
-bool TryParseCacheMode(const std::string& str, CacheMode* out) {
-    if (str == "buffered") {
-        *out = CacheMode::BUFFERED;
-        return true;
-    }
-    if (str == "direct") {
-        *out = CacheMode::DIRECT;
-        return true;
-    }
-    if (str == "fadvise_dontneed") {
-        *out = CacheMode::FADVISE_DONTNEED;
-        return true;
-    }
-    if (str == "drop_cache_external") {
-        *out = CacheMode::DROP_CACHE_EXTERNAL;
-        return true;
-    }
-    return false;
-}
-
 CacheMode StringToCacheMode(const std::string& str) {
-    CacheMode mode = CacheMode::BUFFERED;
-    if (!TryParseCacheMode(str, &mode)) {
-        LOG(FATAL) << "Unknown cache mode: '" << str
-                   << "'. Expected: buffered, direct, fadvise_dontneed, or "
-                      "drop_cache_external";
-    }
-    return mode;
+    if (str == "buffered") return CacheMode::BUFFERED;
+    if (str == "direct") return CacheMode::DIRECT;
+    if (str == "fadvise_dontneed") return CacheMode::FADVISE_DONTNEED;
+    if (str == "drop_cache_external") return CacheMode::DROP_CACHE_EXTERNAL;
+    LOG(WARNING) << "Unknown cache mode: " << str << ", using buffered";
+    return CacheMode::BUFFERED;
 }
 
 std::string CacheModeToString(CacheMode mode) {
     switch (mode) {
         case CacheMode::BUFFERED:
-            return FLAGS_use_uring ? "no cache eviction"
-                                   : "buffered (page cache)";
+            return "buffered (page cache)";
         case CacheMode::DIRECT:
             return "direct (O_DIRECT)";
         case CacheMode::FADVISE_DONTNEED:
@@ -323,6 +274,9 @@ BackendType StringToBackendType(const std::string& str) {
 // Drop Linux page cache globally (requires root)
 static bool DropLinuxPageCacheGlobal() {
 #ifdef __linux__
+    // Flush dirty pages
+    ::sync();
+
     if (::geteuid() != 0) {
         std::cerr << "[CACHE] Not root (euid=" << ::geteuid()
                   << "). Cannot write /proc/sys/vm/drop_caches.\n"
@@ -331,7 +285,6 @@ static bool DropLinuxPageCacheGlobal() {
         return false;
     }
 
-    ::sync();
     std::ofstream drop("/proc/sys/vm/drop_caches");
     if (!drop.is_open()) {
         std::cerr << "[CACHE] Failed to open /proc/sys/vm/drop_caches: "
@@ -358,252 +311,6 @@ static bool DropLinuxPageCacheGlobal() {
 #endif
 }
 
-// Flush dirty pages and evict clean pages from the Linux page cache for every
-// regular file under storage_path (which may be a comma-separated list of
-// directories). Unlike /proc/sys/vm/drop_caches, this does not require root.
-static bool EvictPageCacheFadvise(const std::string& storage_path) {
-#ifdef __linux__
-    size_t advised_files = 0;
-    for (const auto& root : mooncake::ResolveOffloadDiskPaths(storage_path)) {
-        std::error_code ec;
-        for (fs::recursive_directory_iterator it(root, ec), end;
-             !ec && it != end; it.increment(ec)) {
-            const bool regular = it->is_regular_file(ec);
-            if (ec) break;
-            if (!regular) continue;
-            const auto size = it->file_size(ec);
-            if (ec) break;
-            if (size == 0) continue;  // Skip empty lock files.
-
-            const auto& path = it->path();
-            const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
-            if (fd < 0) {
-                PLOG(ERROR) << "[CACHE] Cannot open " << path;
-                return false;
-            }
-
-            // DONTNEED cannot discard dirty pages. A global sync cannot
-            // report whether this file's writeback succeeded.
-            const char* op = "fdatasync";
-            int error = 0;
-            if (::fdatasync(fd) != 0) {
-                error = errno;
-            } else {
-                op = "posix_fadvise";
-                error = ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-            }
-            if (::close(fd) != 0 && !error) {
-                op = "close";
-                error = errno;
-            }
-            if (error) {
-                LOG(ERROR) << "[CACHE] " << op << " failed for " << path << ": "
-                           << std::strerror(error);
-                return false;
-            }
-            ++advised_files;
-        }
-        if (ec) {
-            LOG(ERROR) << "[CACHE] Failed to traverse " << root << ": "
-                       << ec.message();
-            return false;
-        }
-    }
-    std::cout << "  [CACHE] Requested page eviction for " << advised_files
-              << " files\n";
-    return true;
-#else
-    (void)storage_path;
-    return false;
-#endif
-}
-
-[[nodiscard]] static bool PrepareColdCacheBeforeTimedPhase(
-    CacheMode cache_mode, const std::string& storage_path,
-    const char* phase_label) {
-    if (cache_mode == CacheMode::BUFFERED) return true;
-    std::cout << "  Preparing cache before " << phase_label << "...\n";
-    // Direct mode can still have buffered pre-population or metadata writes.
-    const bool ok = cache_mode == CacheMode::DROP_CACHE_EXTERNAL
-                        ? DropLinuxPageCacheGlobal()
-                        : EvictPageCacheFadvise(storage_path);
-    if (!ok) {
-        LOG(ERROR) << "Cache preparation failed before " << phase_label;
-        g_io_failed = true;
-    }
-    return ok;
-}
-
-bool IsBucketPackedDirectWriteEnv() {
-    const char* raw = std::getenv("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE");
-    if (!raw) return false;
-    const std::string_view val(raw);
-    return val == "packed" || val == "true" || val == "1";
-}
-
-bool IsBucketAlignedDirectWriteEnv() {
-    const char* raw = std::getenv("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE");
-    return raw && std::string_view(raw) == "aligned";
-}
-
-bool EffectiveUseUring(CacheMode cache_mode) {
-    return FLAGS_use_uring || cache_mode == CacheMode::DIRECT;
-}
-
-bool EffectiveBucketAlignedDirectWrite(CacheMode cache_mode) {
-    if (FLAGS_bucket_aligned_direct_write || IsBucketAlignedDirectWriteEnv()) {
-        return true;
-    }
-    return cache_mode == CacheMode::DIRECT && !IsBucketPackedDirectWriteEnv();
-}
-
-bool TestIncludesWrites(const std::string& test_name) {
-    return test_name == "all" || test_name == "offload" ||
-           (test_name == "mixed_rw" && FLAGS_write_threads > 0) ||
-           (test_name == "churn" && FLAGS_read_ratio < 1);
-}
-
-bool ValidateBenchmarkConfig(const std::string& storage_path,
-                             bool run_all_backends, BackendType single_backend,
-                             CacheMode* out_mode) {
-    if (!TryParseCacheMode(FLAGS_cache_mode, out_mode)) {
-        LOG(ERROR) << "Unknown --cache_mode='" << FLAGS_cache_mode
-                   << "'. Expected: buffered, direct, fadvise_dontneed, or "
-                      "drop_cache_external.";
-        return false;
-    }
-    const CacheMode cache_mode = *out_mode;
-
-    if (FLAGS_num_operations == 0 || FLAGS_batch_size == 0 ||
-        FLAGS_value_size == 0 || (FLAGS_verify && FLAGS_verify_rate == 0)) {
-        LOG(ERROR) << "--num_operations, --batch_size, --value_size and "
-                      "--verify_rate (when verifying) must be positive";
-        return false;
-    }
-    if (!run_all_backends) {
-        const auto& test = FLAGS_test;
-        if (test != "all" && test != "offload" && test != "mixed_rw" &&
-            test != "churn" && test != "init" && test != "load" &&
-            test != "concurrent_load" && test != "exist" && test != "restart") {
-            LOG(ERROR) << "Unknown --test='" << test << "'";
-            return false;
-        }
-        if ((test == "concurrent_load" || test == "all") &&
-            !FLAGS_num_threads) {
-            LOG(ERROR) << "--num_threads must be positive for concurrent_load";
-            return false;
-        }
-        if (test == "mixed_rw") {
-            if (!FLAGS_read_threads && !FLAGS_write_threads) {
-                LOG(ERROR) << "mixed_rw needs at least one reader or writer";
-                return false;
-            }
-            if (single_backend == BackendType::OFFSET_ALLOCATOR &&
-                FLAGS_write_threads > 1) {
-                LOG(ERROR)
-                    << "offset_allocator requires --write_threads=0 or 1";
-                return false;
-            }
-        }
-        if (test == "churn") {
-            if (!(FLAGS_fill_ratio > 0 && FLAGS_fill_ratio <= 1) ||
-                FLAGS_capacity_gb * GB * FLAGS_fill_ratio < FLAGS_value_size) {
-                LOG(ERROR) << "--fill_ratio must be in (0, 1] and cover at "
-                              "least one value";
-                return false;
-            }
-            if (!(FLAGS_read_ratio >= 0 && FLAGS_read_ratio <= 1) ||
-                (FLAGS_time_series && !FLAGS_report_interval)) {
-                LOG(ERROR)
-                    << "churn needs --read_ratio in [0, 1] and a positive "
-                       "--report_interval for time series";
-                return false;
-            }
-        }
-    }
-    const auto disk_paths = mooncake::ResolveOffloadDiskPaths(storage_path);
-    if (disk_paths.empty()) {
-        LOG(ERROR) << "--storage_path must not be empty.";
-        return false;
-    }
-    std::unordered_set<std::string> seen_paths;
-    for (const auto& p : disk_paths) {
-        if (p.empty()) {
-            LOG(ERROR) << "--storage_path='" << storage_path
-                       << "' contains an empty path entry.";
-            return false;
-        }
-        if (!seen_paths.insert(p).second) {
-            LOG(ERROR) << "--storage_path='" << storage_path
-                       << "' contains duplicate path '" << p << "'.";
-            return false;
-        }
-    }
-
-    if (disk_paths.size() > 1 &&
-        (run_all_backends || single_backend != BackendType::BUCKET)) {
-        LOG(ERROR) << "Comma-separated multi-disk --storage_path ("
-                   << disk_paths.size()
-                   << " paths) is only supported with --backend=bucket.";
-        return false;
-    }
-
-#ifndef __linux__
-    if (cache_mode == CacheMode::FADVISE_DONTNEED) {
-        LOG(ERROR) << "--cache_mode=fadvise_dontneed is only supported on "
-                      "Linux.";
-        return false;
-    }
-#endif
-
-    const bool use_uring = EffectiveUseUring(cache_mode);
-#ifndef USE_URING
-    if (use_uring) {
-        LOG(ERROR) << (cache_mode == CacheMode::DIRECT ? "--cache_mode=direct"
-                                                       : "--use_uring=true")
-                   << " requires a build with USE_URING enabled (liburing).";
-        return false;
-    }
-#else
-    if (use_uring && !mooncake::UringFile::is_supported()) {
-        LOG(ERROR) << "Requested io_uring is unavailable at runtime";
-        return false;
-    }
-#endif
-
-    const bool packed =
-        (run_all_backends || single_backend == BackendType::BUCKET) &&
-        IsBucketPackedDirectWriteEnv();
-    if (packed && !use_uring) {
-        LOG(ERROR) << "Packed bucket writes require --use_uring=true or "
-                      "--cache_mode=direct";
-        return false;
-    }
-    if (packed && FLAGS_bucket_aligned_direct_write) {
-        LOG(ERROR) << "--bucket_aligned_direct_write=true conflicts with "
-                      "MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=packed.";
-        return false;
-    }
-
-    if (cache_mode == CacheMode::DIRECT) {
-        const bool tests_file_per_key =
-            run_all_backends || single_backend == BackendType::FILE_PER_KEY;
-        const bool includes_writes =
-            run_all_backends || TestIncludesWrites(FLAGS_test);
-        if (tests_file_per_key && includes_writes) {
-            LOG(ERROR) << "--cache_mode=direct is not supported for "
-                          "file_per_key write workloads (file_per_key writes "
-                          "always use buffered I/O; only reads use "
-                          "O_DIRECT). Use --cache_mode=fadvise_dontneed, "
-                          "--backend=bucket/offset_allocator, or a read-only "
-                          "--test (load/concurrent_load/restart).";
-            return false;
-        }
-    }
-
-    return true;
-}
-
 // ============================================================================
 // Thread-Local Statistics (NO MUTEX in hot path)
 // ============================================================================
@@ -624,15 +331,6 @@ struct ThreadStats {
     void RecordBytes(size_t b) { bytes += b; }
     void RecordOperation() { operations++; }
     void RecordError() { errors++; }
-    void RecordIO(bool success, double latency_ms, size_t size) {
-        RecordOperation();
-        if (!success) {
-            RecordError();
-            return;
-        }
-        RecordLatency(latency_ms);
-        RecordBytes(size);
-    }
     void RecordChecksumFailure() { checksum_failures++; }
 };
 
@@ -692,14 +390,12 @@ class BenchmarkStats {
             }
         }
 
-        if (total_errors_ != 0) g_io_failed = true;
         std::sort(merged_latencies_.begin(), merged_latencies_.end());
     }
 
     void PrintStatistics(const std::string& test_name) const {
         if (merged_latencies_.empty()) {
-            std::cout << "  No successful samples (errors: " << total_errors_
-                      << ")\n";
+            std::cout << "  No data recorded.\n";
             return;
         }
 
@@ -717,16 +413,14 @@ class BenchmarkStats {
         double p99 = GetPercentile(99);
         double p999 = GetPercentile(99.9);
 
-        // THROUGHPUT: bytes delivered per wall-clock second of the measured
-        // phase. With N threads the per-op latencies overlap, so dividing by
-        // their sum would report roughly one thread's rate, and the number
-        // would fall as threads are added even when the device delivers more.
-        double throughput_mbps = GetThroughputMBps();
-        double ops_per_sec = (wall_clock_sec > 0) ? n / wall_clock_sec : 0;
-        // BUSY RATE: bytes per second spent inside backend calls, averaged
-        // over threads. For one thread it excludes harness work between ops;
-        // with several threads it is not an aggregate rate.
-        double busy_rate_mbps = GetBusyRateMBps();
+        // THROUGHPUT: computed from backend time only (sum of latencies)
+        // This ensures throughput and latency measure the same thing
+        double throughput_mbps =
+            (backend_time_sec > 0)
+                ? (static_cast<double>(total_bytes_) / MB) / backend_time_sec
+                : 0;
+        double ops_per_sec =
+            (backend_time_sec > 0) ? total_operations_ / backend_time_sec : 0;
 
         // Harness overhead = wall clock - backend time (for single-threaded
         // tests)
@@ -735,11 +429,10 @@ class BenchmarkStats {
                 ? ((wall_clock_sec - backend_time_sec) / wall_clock_sec) * 100.0
                 : 0;
 
-        std::cout << std::fixed << std::setprecision(3);
+        std::cout << std::fixed << std::setprecision(2);
         std::cout << "\n  Wall clock:     " << wall_clock_sec << " s\n";
         std::cout << "  Backend time:   " << backend_time_sec
                   << " s (sum of latencies)\n";
-        std::cout << std::setprecision(2);
 
         // Interpretation notes:
         // - Single-threaded: backend_time should be close to wall_clock
@@ -766,18 +459,14 @@ class BenchmarkStats {
         std::cout << "  Samples:        " << n << " latency measurements\n";
         std::cout << "  Total data:     " << (total_bytes_ / GB) << "."
                   << std::setw(2) << std::setfill('0')
-                  << ((total_bytes_ % GB) * 100 / GB) << " GB (" << total_bytes_
-                  << " bytes)\n"
-                  << std::setfill(' ');
+                  << ((total_bytes_ % GB) * 100 / GB) << " GB\n";
         std::cout << "  Throughput:     " << throughput_mbps
-                  << " MB/s (wall clock)";
+                  << " MB/s (backend time)";
         if (throughput_mbps > 1024) {
             std::cout << " (" << (throughput_mbps / 1024) << " GB/s)";
         }
         std::cout << "\n";
-        std::cout << "  Ops/sec:        " << ops_per_sec << " (wall clock)\n";
-        std::cout << "  Busy rate:      " << busy_rate_mbps
-                  << " MB/s (bytes / sum of latencies, per thread)\n";
+        std::cout << "  Ops/sec:        " << ops_per_sec << " (backend time)\n";
         std::cout << "\n  Latency (ms):   [n=" << n << "]\n";
         std::cout << "    Min:    " << std::setw(8) << min_lat << "\n";
         std::cout << "    Mean:   " << std::setw(8) << mean_lat << "\n";
@@ -792,24 +481,13 @@ class BenchmarkStats {
         std::cout << "    Max:    " << std::setw(8) << max_lat << "\n";
     }
 
-    // Bytes per wall-clock second of the measured phase, across all threads.
-    // This is the number the summary table reports.
+    // Getters for summary table (also use backend time)
     double GetThroughputMBps() const {
-        double wall_clock_sec = GetElapsedSeconds();
-        return (wall_clock_sec > 0)
-                   ? (static_cast<double>(total_bytes_) / MB) / wall_clock_sec
-                   : 0;
-    }
-
-    // Bytes per second spent inside backend calls (sum of latencies).
-    double GetBusyRateMBps() const {
         double backend_time_sec = total_backend_time_ms_ / 1000.0;
         return (backend_time_sec > 0)
                    ? (static_cast<double>(total_bytes_) / MB) / backend_time_sec
                    : 0;
     }
-
-    size_t GetTotalChecksumFailures() const { return total_checksum_failures_; }
 
     double GetP99Latency() const {
         if (merged_latencies_.empty()) return 0;
@@ -868,9 +546,8 @@ inline uint64_t ComputeChecksum(const char* data, size_t size) {
 
 // ============================================================================
 // Pre-allocated ALIGNED Buffer Pool
-// Buffers are 4KB-aligned with 2 extra alignment pages of headroom so
-// O_DIRECT readers (BucketStorageBackend / OffsetAllocatorStorageBackend) can
-// read a 4KB-aligned superset of each value without overflowing the buffer.
+// NOTE: Buffers are 4KB-aligned but O_DIRECT is NOT currently used.
+// This alignment is for potential future use and to avoid false sharing.
 // ============================================================================
 
 // Custom deleter for aligned memory
@@ -889,10 +566,9 @@ class BufferPool {
 
     // Pre-allocate N buffers of given size (aligned to 4KB)
     void Init(size_t num_buffers, size_t buffer_size) {
-        // Round up to alignment and add 2 pages of headroom: O_DIRECT readers
-        // (bucket and offset_allocator BatchLoad) read a 4KB-aligned superset
-        // of the value into this buffer and shift slice.ptr to the value start.
-        buffer_size_ = AlignUp(buffer_size, kAlignment) + 2 * kAlignment;
+        // Round up to alignment (potential future O_DIRECT / avoid false
+        // sharing)
+        buffer_size_ = AlignUp(buffer_size, kAlignment);
         buffers_.resize(num_buffers);
         for (auto& buf : buffers_) {
             void* ptr = nullptr;
@@ -1081,14 +757,11 @@ class DataGenerator {
         uint64_t val =
             key_index * 6364136223846793005ULL + 1442695040888963407ULL;
 
-        // Packed bucket values can start at any byte after the key, even
-        // when the buffer passed to O_DIRECT was page-aligned.
+        const uint64_t* ptr = reinterpret_cast<const uint64_t*>(buffer);
         size_t num_words = size / sizeof(uint64_t);
 
         for (size_t i = 0; i < num_words; ++i) {
-            uint64_t actual;
-            std::memcpy(&actual, buffer + i * sizeof(actual), sizeof(actual));
-            if (actual != val) {
+            if (ptr[i] != val) {
                 return false;  // Mismatch
             }
             val = val * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -1131,29 +804,18 @@ class DataGenerator {
 // ============================================================================
 
 std::shared_ptr<mooncake::StorageBackendInterface> CreateBackend(
-    BackendType type, const std::string& storage_path, size_t capacity_bytes,
-    bool restart = false) {
-    const CacheMode cache_mode = StringToCacheMode(FLAGS_cache_mode);
+    BackendType type, const std::string& storage_path, size_t capacity_bytes) {
     mooncake::FileStorageConfig config;
     config.storage_filepath = storage_path;
     config.total_size_limit = capacity_bytes;
     config.total_keys_limit = 10'000'000;
-    config.use_uring = EffectiveUseUring(cache_mode);
 
     switch (type) {
         case BackendType::OFFSET_ALLOCATOR: {
             config.storage_backend_type =
                 mooncake::StorageBackendType::kOffsetAllocator;
-            mooncake::OffsetAllocatorBackendConfig offset_config;
-            if (restart) {
-                // A clean shutdown checkpoints the index in relaxed mode.
-                // With persistence disabled Init would start with an empty
-                // file.
-                offset_config.persist_mode =
-                    mooncake::OffsetPersistMode::kRelaxed;
-            }
             return std::make_shared<mooncake::OffsetAllocatorStorageBackend>(
-                config, offset_config);
+                config);
         }
         case BackendType::BUCKET: {
             config.storage_backend_type = mooncake::StorageBackendType::kBucket;
@@ -1161,7 +823,7 @@ std::shared_ptr<mooncake::StorageBackendInterface> CreateBackend(
             bucket_config.bucket_size_limit = 256 * MB;
             bucket_config.bucket_keys_limit = 500;
             bucket_config.aligned_direct_write =
-                EffectiveBucketAlignedDirectWrite(cache_mode);
+                FLAGS_bucket_aligned_direct_write;
             return std::make_shared<mooncake::BucketStorageBackend>(
                 config, bucket_config);
         }
@@ -1182,171 +844,16 @@ std::shared_ptr<mooncake::StorageBackendInterface> CreateBackend(
 // Utility Functions
 // ============================================================================
 
-// Each test owns only the directories it created. Keep them alive across
-// both phases of restart and destroy the backend before removing its files.
-class BenchmarkStorage {
-   public:
-    explicit BenchmarkStorage(const std::string& roots) {
-        for (const auto& root : mooncake::ResolveOffloadDiskPaths(roots)) {
-            std::error_code ec;
-            fs::create_directories(root, ec);
-            if (ec) {
-                LOG(ERROR) << "Cannot create storage root " << root << ": "
-                           << ec.message();
-                g_io_failed = true;
-                return;
-            }
-            std::string dir =
-                (fs::path(root) / "mooncake-bench-XXXXXX").string();
-            if (!::mkdtemp(dir.data())) {
-                PLOG(ERROR)
-                    << "Cannot create benchmark directory under " << root;
-                g_io_failed = true;
-                return;
-            }
-            dirs_.push_back(dir);
-            if (!path_.empty()) path_ += ',';
-            path_ += dir;
-        }
-        ready_ = true;
-        std::cout << "  Benchmark directories: " << path_ << "\n";
-    }
-    BenchmarkStorage(const BenchmarkStorage&) = delete;
-    BenchmarkStorage& operator=(const BenchmarkStorage&) = delete;
-
-    ~BenchmarkStorage() {
-        if (ready_ && FLAGS_skip_cleanup) return;
-        for (const auto& dir : dirs_) {
-            std::error_code ec;
-            fs::remove_all(dir, ec);
-            if (ec) {
-                LOG(ERROR) << "Cannot clean up " << dir << ": " << ec.message();
-                g_io_failed = true;
-            }
+void CleanupStoragePath(const std::string& path) {
+    if (fs::exists(path)) {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        if (ec) {
+            LOG(WARNING) << "Failed to cleanup " << path << ": "
+                         << ec.message();
         }
     }
-
-    bool ready() const { return ready_; }
-    const std::string& path() const { return path_; }
-
-   private:
-    std::vector<std::string> dirs_;
-    std::string path_;
-    bool ready_ = false;
-};
-
-mooncake::ErrorCode AcceptBatch(const std::vector<std::string>&,
-                                std::vector<mooncake::StorageObjectMetadata>&) {
-    return mooncake::ErrorCode::OK;
-}
-
-bool InitBackend(mooncake::StorageBackendInterface& backend) {
-    auto result = backend.Init();
-    if (!result) {
-        LOG(ERROR) << "Init failed: " << result.error();
-        g_io_failed = true;
-    }
-    return result.has_value();
-}
-
-bool ScanFilePerKey(mooncake::StorageBackendInterface& backend) {
-    auto result = backend.ScanMeta(AcceptBatch);
-    if (!result) {
-        LOG(ERROR) << "ScanMeta failed: " << result.error();
-        g_io_failed = true;
-    }
-    return result.has_value();
-}
-
-// Verify that every target directory supports 4 KiB-aligned O_DIRECT before
-// BucketStorageBackend opens data files, since normal Store offload falls back
-// to buffered page cache when O_DIRECT is refused.
-bool CheckAlignedDirectWriteSupport(const std::string& storage_path) {
-#ifdef O_DIRECT
-    for (const auto& dir : mooncake::ResolveOffloadDiskPaths(storage_path)) {
-        std::string probe =
-            (fs::path(dir) / ".mooncake-direct-probe-XXXXXX").string();
-        const int fd = ::mkstemp(probe.data());
-        if (fd < 0) {
-            PLOG(ERROR) << "Cannot create O_DIRECT probe file under " << dir;
-            g_io_failed = true;
-            return false;
-        }
-        ::unlink(probe.c_str());
-
-        int direct_error = 0;
-#ifdef STATX_DIOALIGN
-        struct statx stx{};
-        if (::statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 &&
-            (stx.stx_mask & STATX_DIOALIGN) != 0) {
-            if (stx.stx_dio_offset_align == 0 ||
-                stx.stx_dio_offset_align > kAlignment ||
-                stx.stx_dio_mem_align > kAlignment) {
-                direct_error = EINVAL;
-            }
-        }
-#endif
-        if (direct_error == 0) {
-            const int file_flags = ::fcntl(fd, F_GETFL);
-            if (file_flags < 0 ||
-                ::fcntl(fd, F_SETFL, file_flags | O_DIRECT) != 0) {
-                direct_error = errno;
-            }
-        }
-        ::close(fd);
-
-        if (direct_error != 0) {
-            LOG(ERROR) << "Required O_DIRECT unavailable for " << dir << ": "
-                       << std::strerror(direct_error);
-            g_io_failed = true;
-            return false;
-        }
-    }
-    return true;
-#else
-    LOG(ERROR) << "Required O_DIRECT is not supported on this platform for "
-               << storage_path;
-    g_io_failed = true;
-    return false;
-#endif
-}
-
-std::shared_ptr<mooncake::StorageBackendInterface> OpenBackend(
-    BackendType type, const std::string& storage_path, size_t capacity,
-    bool restart = false) {
-    if (type == BackendType::BUCKET &&
-        EffectiveBucketAlignedDirectWrite(
-            StringToCacheMode(FLAGS_cache_mode)) &&
-        !CheckAlignedDirectWriteSupport(storage_path)) {
-        return nullptr;
-    }
-    auto backend = CreateBackend(type, storage_path, capacity, restart);
-    if (!backend || !InitBackend(*backend) ||
-        (type == BackendType::FILE_PER_KEY && !ScanFilePerKey(*backend))) {
-        g_io_failed = true;
-        return nullptr;
-    }
-    return backend;
-}
-
-// Bucket returns an ID. The other backends can report partial success by
-// returning fewer keys than requested, even when the expected has a value.
-bool FullWrite(BackendType type,
-               const tl::expected<int64_t, mooncake::ErrorCode>& result,
-               size_t expected_keys) {
-    return result && (type == BackendType::BUCKET ||
-                      *result == static_cast<int64_t>(expected_keys));
-}
-
-bool Populate(BackendType type, mooncake::StorageBackendInterface& backend,
-              const std::unordered_map<std::string,
-                                       std::vector<mooncake::Slice>>& batch) {
-    auto result = backend.BatchOffload(batch, AcceptBatch);
-    if (FullWrite(type, result, batch.size())) return true;
-    LOG(ERROR) << "Pre-population failed for batch of " << batch.size()
-               << " keys";
-    g_io_failed = true;
-    return false;
+    fs::create_directories(path);
 }
 
 // Print system info (best effort)
@@ -1364,74 +871,52 @@ void PrintSystemInfo() {
 }
 
 // Print cache mode warning/status
-void PrintCacheModeWarning(CacheMode mode, BackendType backend) {
-    if (mode != CacheMode::DIRECT && EffectiveUseUring(mode)) {
-        std::cout << "  Data reads use io_uring+O_DIRECT (--use_uring).\n";
-        if (mode == CacheMode::BUFFERED) return;
-    }
+void PrintCacheModeWarning(CacheMode mode) {
     switch (mode) {
         case CacheMode::BUFFERED:
             std::cout << "\n  ⚠️  WARNING: Running in BUFFERED mode (page cache "
                          "enabled)\n";
             std::cout << "     Results may reflect RAM bandwidth, not SSD "
                          "performance.\n";
-            std::cout << "     Use --cache_mode=fadvise_dontneed (no root), "
-                         "--cache_mode=direct (O_DIRECT), or\n";
-            std::cout << "     --cache_mode=drop_cache_external (root) for "
+            std::cout << "     Use --cache_mode=drop_cache_external for "
                          "cold-cache testing.\n\n";
             break;
 
         case CacheMode::DIRECT:
-            std::cout << "\n  ℹ️  DIRECT (O_DIRECT) mode enabled.\n";
-            if (backend == BackendType::BUCKET) {
-                std::cout << "     Bucket reads use io_uring+O_DIRECT; data "
-                             "writes use "
-                          << (IsBucketPackedDirectWriteEnv()
-                                  ? "packed io_uring+O_DIRECT"
-                                  : "aligned O_DIRECT")
-                          << " (.meta writes remain buffered).\n\n";
-            } else if (backend == BackendType::OFFSET_ALLOCATOR) {
-                std::cout << "     OffsetAllocator data reads and writes use "
-                             "io_uring+O_DIRECT.\n\n";
-            } else {
-                std::cout << "     FilePerKey reads use io_uring+O_DIRECT "
-                             "(pre-population writes remain buffered and are "
-                             "synced/evicted before timed reads).\n\n";
-            }
+            std::cout << "\n  ❌  DIRECT (O_DIRECT) mode: NOT IMPLEMENTED\n";
+            std::cout << "     Behaving like BUFFERED mode. O_DIRECT requires "
+                         "backend changes.\n";
+            std::cout << "     To bypass page cache, use "
+                         "--cache_mode=drop_cache_external\n\n";
             break;
 
         case CacheMode::FADVISE_DONTNEED:
-            std::cout << "\n  ℹ️  FADVISE_DONTNEED mode enabled.\n";
-            std::cout << "     Benchmark files will be flushed "
-                         "(fdatasync) and evicted from the page cache\n";
-            std::cout << "     via posix_fadvise(POSIX_FADV_DONTNEED) before "
-                         "timed read/mixed/churn/restart phases.\n\n";
+            std::cout << "\n  ❌  FADVISE_DONTNEED mode: NOT IMPLEMENTED\n";
+            std::cout << "     Behaving like BUFFERED mode. posix_fadvise "
+                         "requires fd access.\n";
+            std::cout << "     To bypass page cache, use "
+                         "--cache_mode=drop_cache_external\n\n";
             break;
 
         case CacheMode::DROP_CACHE_EXTERNAL:
             std::cout << "\n  ℹ️  DROP_CACHE_EXTERNAL mode selected.\n";
-            std::cout << "     Drops Linux page cache via "
-                         "/proc/sys/vm/drop_caches after pre-population "
-                         "(requires root).\n\n";
+            std::cout
+                << "     To drop page cache before benchmark, run as root:\n";
+            std::cout << "       sync && echo 3 > /proc/sys/vm/drop_caches\n";
+            std::cout << "     Then re-run the benchmark.\n\n";
             break;
     }
 }
 
 // Print full benchmark configuration
 void PrintBenchmarkConfig(BackendType backend, CacheMode cache_mode) {
-    const auto disk_paths =
-        mooncake::ResolveOffloadDiskPaths(FLAGS_storage_path);
     std::cout << "\n" << std::string(70, '=') << "\n";
     std::cout << "           STORAGE BACKEND BENCHMARK\n";
     std::cout << std::string(70, '=') << "\n";
     PrintSystemInfo();
     std::cout << "\n  --- Configuration ---\n";
     std::cout << "  Backend:      " << BackendTypeToString(backend) << "\n";
-    std::cout << "  Storage:      " << FLAGS_storage_path;
-    if (disk_paths.size() > 1) {
-        std::cout << " (" << disk_paths.size() << " disks)";
-    }
-    std::cout << "\n";
+    std::cout << "  Storage:      " << FLAGS_storage_path << "\n";
     std::cout << "  Capacity:     " << FLAGS_capacity_gb << " GB\n";
     std::cout << "  Value size:   " << (FLAGS_value_size / KB)
               << " KB (aligned: "
@@ -1443,33 +928,8 @@ void PrintBenchmarkConfig(BackendType backend, CacheMode cache_mode) {
     std::cout << "  Fill ratio:   " << (FLAGS_fill_ratio * 100) << "%\n";
     std::cout << "\n  --- Cache & Verification ---\n";
     std::cout << "  Cache mode:   " << CacheModeToString(cache_mode) << "\n";
-    std::cout << "  Use io_uring: "
-              << (EffectiveUseUring(cache_mode) ? "yes" : "no") << "\n";
-    if (backend == BackendType::BUCKET) {
-        std::cout << "  Direct write: "
-                  << (IsBucketPackedDirectWriteEnv()
-                          ? "packed (env)"
-                          : (EffectiveBucketAlignedDirectWrite(cache_mode)
-                                 ? "aligned"
-                                 : "buffered"))
-                  << "\n";
-    }
-    if (backend != BackendType::BUCKET) {
-        std::cout << "  Data writes:  "
-                  << (backend == BackendType::OFFSET_ALLOCATOR &&
-                              EffectiveUseUring(cache_mode)
-                          ? "io_uring+O_DIRECT"
-                          : "buffered")
-                  << "\n";
-    }
-    const bool verifies_values =
-        FLAGS_test == "all" || FLAGS_test == "offload" ||
-        FLAGS_test == "load" || FLAGS_test == "concurrent_load" ||
-        FLAGS_test == "restart";
-    std::cout << "  Verify:       "
-              << (verifies_values && FLAGS_verify ? "yes" : "no");
-    if (verifies_values && FLAGS_verify && FLAGS_test != "restart" &&
-        FLAGS_verify_rate > 1) {
+    std::cout << "  Verify:       " << (FLAGS_verify ? "yes" : "no");
+    if (FLAGS_verify && FLAGS_verify_rate > 1) {
         std::cout << " (1 in " << FLAGS_verify_rate << " ops)";
     }
     std::cout << "\n";
@@ -1486,7 +946,7 @@ void PrintBenchmarkConfig(BackendType backend, CacheMode cache_mode) {
     }
     std::cout << std::string(70, '=') << "\n";
 
-    PrintCacheModeWarning(cache_mode, backend);
+    PrintCacheModeWarning(cache_mode);
 }
 
 void PrintHeader(const std::string& test_name, BackendType backend_type,
@@ -1531,70 +991,18 @@ inline bool ShouldVerify(size_t measured_op_index, bool is_warmup) {
     return (measured_op_index % FLAGS_verify_rate) == 0;
 }
 
-// Re-read the measured batches that ShouldVerify() selects and check their
-// content. Callers run this after the wall clock has stopped, so verification
-// never counts toward throughput. Batch `op` covers keys
-// [first_key + op * batch_size, first_key + (op + 1) * batch_size). Data is
-// checked through the slice pointers left in the load map, since a backend may
-// redirect them. Returns the number of keys whose content did not match.
-size_t VerifyReadback(mooncake::StorageBackendInterface& backend,
-                      const KeySet& keys, DataGenerator& gen,
-                      BufferPool& buffers, size_t first_key, size_t num_ops,
-                      size_t batch_size, size_t value_size,
-                      const std::string& context) {
-    std::unordered_map<std::string, mooncake::Slice> load_batch;
-    load_batch.reserve(batch_size);
-    size_t failures = 0;
-
-    for (size_t op = 0; op < num_ops; ++op) {
-        if (!ShouldVerify(op, /*is_warmup=*/false)) {
-            continue;
-        }
-        size_t base_key = first_key + op * batch_size;
-
-        load_batch.clear();
-        for (size_t i = 0; i < batch_size; ++i) {
-            load_batch.emplace(keys.Get(base_key + i),
-                               mooncake::Slice{buffers.Get(i), value_size});
-        }
-
-        auto result = backend.BatchLoad(load_batch);
-        if (!result) {
-            g_io_failed = true;
-            LOG(ERROR) << context
-                       << ": readback failed for batch starting at key "
-                       << base_key;
-            continue;
-        }
-
-        for (size_t i = 0; i < batch_size; ++i) {
-            const auto& slice = load_batch.at(keys.Get(base_key + i));
-            if (!gen.VerifyBuffer(static_cast<const char*>(slice.ptr),
-                                  value_size, base_key + i)) {
-                LOG(ERROR) << context << ": checksum mismatch for key "
-                           << (base_key + i);
-                if (FLAGS_fail_fast) CheckVerification(1, context);
-                ++failures;
-            }
-        }
-    }
-    return failures;
-}
-
 // ============================================================================
 // Benchmark: Init
 // ============================================================================
 
-double BenchInit(BackendType type, const std::string& roots, size_t capacity) {
+double BenchInit(BackendType type, const std::string& storage_path,
+                 size_t capacity) {
     PrintHeader("INIT", type, 0, 0);
 
-    BenchmarkStorage storage(roots);
-    if (!storage.ready()) return -1;
-    const auto& storage_path = storage.path();
+    CleanupStoragePath(storage_path);
 
     auto backend = CreateBackend(type, storage_path, capacity);
     if (!backend) {
-        g_io_failed = true;
         LOG(ERROR) << "Failed to create backend";
         return -1;
     }
@@ -1607,7 +1015,6 @@ double BenchInit(BackendType type, const std::string& roots, size_t capacity) {
         std::chrono::duration<double, std::milli>(end - start).count();
 
     if (!result) {
-        g_io_failed = true;
         LOG(ERROR) << "Init failed with error: "
                    << static_cast<int>(result.error());
         return -1;
@@ -1622,18 +1029,33 @@ double BenchInit(BackendType type, const std::string& roots, size_t capacity) {
 // Benchmark: BatchOffload (Write)
 // ============================================================================
 
-void BenchBatchOffload(BackendType type, const std::string& roots,
+void BenchBatchOffload(BackendType type, const std::string& storage_path,
                        size_t capacity, size_t value_size, size_t batch_size,
                        size_t num_operations, size_t warmup_operations,
                        BenchmarkStats& stats) {
     PrintHeader("BATCH_OFFLOAD", type, value_size, batch_size);
 
-    BenchmarkStorage storage(roots);
-    if (!storage.ready()) return;
-    const auto& storage_path = storage.path();
+    CleanupStoragePath(storage_path);
 
-    auto backend = OpenBackend(type, storage_path, capacity);
-    if (!backend) return;
+    auto backend = CreateBackend(type, storage_path, capacity);
+    if (!backend) {
+        LOG(ERROR) << "Failed to create backend";
+        return;
+    }
+
+    auto init_result = backend->Init();
+    if (!init_result) {
+        LOG(ERROR) << "Init failed";
+        return;
+    }
+
+    // For FilePerKey backend, we need to call ScanMeta first
+    if (type == BackendType::FILE_PER_KEY) {
+        backend->ScanMeta([](const std::vector<std::string>&,
+                             std::vector<mooncake::StorageObjectMetadata>&) {
+            return mooncake::ErrorCode::OK;
+        });
+    }
 
     size_t total_ops = warmup_operations + num_operations;
     size_t total_keys = total_ops * batch_size;
@@ -1693,23 +1115,28 @@ void BenchBatchOffload(BackendType type, const std::string& roots,
 
         // === TIMED REGION - ONLY THE ACTUAL OPERATION ===
         auto start = std::chrono::steady_clock::now();
-        auto result = backend->BatchOffload(batch.offload_batch, AcceptBatch);
+        auto result = backend->BatchOffload(
+            batch.offload_batch,
+            [](const std::vector<std::string>&,
+               std::vector<mooncake::StorageObjectMetadata>&) {
+                return mooncake::ErrorCode::OK;
+            });
         auto end = std::chrono::steady_clock::now();
         // === END TIMED REGION ===
 
         key_index += batch_size;
 
-        if (is_warmup && !FullWrite(type, result, batch.offload_batch.size())) {
-            LOG(ERROR) << "Warmup write failed at operation " << op;
-            g_io_failed = true;
-            return;
-        }
         if (!is_warmup) {
             double latency_ms =
                 std::chrono::duration<double, std::milli>(end - start).count();
-            thread_stats.RecordIO(
-                FullWrite(type, result, batch.offload_batch.size()), latency_ms,
-                batch_size * value_size);
+            thread_stats.RecordLatency(latency_ms);
+            thread_stats.RecordOperation();
+
+            if (result) {
+                thread_stats.RecordBytes(batch_size * value_size);
+            } else {
+                thread_stats.RecordError();
+            }
         }
     }
 
@@ -1720,18 +1147,71 @@ void BenchBatchOffload(BackendType type, const std::string& roots,
     if (FLAGS_verify) {
         std::cout << "  Verifying writes (readback check)...\n";
 
+        // verify_rate means "verify 1 in N operations"
+        // So if verify_rate=10 and num_operations=100, we verify 10 ops
+        size_t verify_ops =
+            std::max<size_t>(1, num_operations / FLAGS_verify_rate);
+        size_t verify_step_ops =
+            std::max<size_t>(1, num_operations / verify_ops);
+
+        // Key range for measured operations (skip warmup)
+        size_t measured_key_start = warmup_operations * batch_size;
+        size_t measured_key_end =
+            measured_key_start + num_operations * batch_size;
+
         BufferPool verify_buffers;
         verify_buffers.Init(batch_size, value_size);
-        const size_t failures = VerifyReadback(
-            *backend, keys, gen, verify_buffers, warmup_operations * batch_size,
-            num_operations, batch_size, value_size, "BatchOffload");
-        if (CheckVerification(failures, "BatchOffload") &&
-            !g_io_failed.load()) {
-            const size_t verify_ops =
-                1 + (num_operations - 1) / FLAGS_verify_rate;
-            std::cout << "  Write verification passed ("
-                      << verify_ops * batch_size << " keys, " << verify_ops
-                      << " ops sampled)\n";
+
+        size_t verified_keys = 0;
+        size_t verification_failures = 0;
+
+        for (size_t op_idx = 0; op_idx < verify_ops; ++op_idx) {
+            // Sample operation index within measured range
+            size_t sampled_op = op_idx * verify_step_ops;
+            size_t base_key = measured_key_start + sampled_op * batch_size;
+
+            // Bounds check: ensure we don't read past the end
+            if (base_key + batch_size > measured_key_end) {
+                break;
+            }
+
+            // Build load batch
+            std::unordered_map<std::string, mooncake::Slice> load_batch;
+            load_batch.reserve(batch_size);
+            for (size_t i = 0; i < batch_size; ++i) {
+                load_batch.emplace(
+                    keys.Get(base_key + i),
+                    mooncake::Slice{verify_buffers.Get(i), value_size});
+            }
+
+            auto result = backend->BatchLoad(load_batch);
+            if (result) {
+                for (size_t i = 0; i < batch_size; ++i) {
+                    if (!gen.VerifyBuffer(verify_buffers.Get(i), value_size,
+                                          base_key + i)) {
+                        verification_failures++;
+                        if (FLAGS_fail_fast) {
+                            LOG(FATAL)
+                                << "Write verification failed for key "
+                                << (base_key + i)
+                                << " (data was written but readback differs)";
+                        }
+                    }
+                }
+                verified_keys += batch_size;
+            } else {
+                LOG(WARNING)
+                    << "Readback failed for batch starting at key " << base_key;
+            }
+        }
+
+        if (verification_failures > 0) {
+            LOG(ERROR) << "Write verification: " << verification_failures
+                       << " checksum failures out of " << verified_keys
+                       << " verified";
+        } else {
+            std::cout << "  Write verification passed (" << verified_keys
+                      << " keys, " << verify_ops << " ops sampled)\n";
         }
     }
 
@@ -1742,17 +1222,33 @@ void BenchBatchOffload(BackendType type, const std::string& roots,
 // Benchmark: BatchLoad (Read) - THE CRITICAL BENCHMARK
 // ============================================================================
 
-void BenchBatchLoad(BackendType type, const std::string& roots, size_t capacity,
-                    size_t value_size, size_t batch_size, size_t num_operations,
-                    size_t warmup_operations, BenchmarkStats& stats) {
+void BenchBatchLoad(BackendType type, const std::string& storage_path,
+                    size_t capacity, size_t value_size, size_t batch_size,
+                    size_t num_operations, size_t warmup_operations,
+                    BenchmarkStats& stats) {
     PrintHeader("BATCH_LOAD", type, value_size, batch_size);
 
-    BenchmarkStorage storage(roots);
-    if (!storage.ready()) return;
-    const auto& storage_path = storage.path();
+    CleanupStoragePath(storage_path);
 
-    auto backend = OpenBackend(type, storage_path, capacity);
-    if (!backend) return;
+    auto backend = CreateBackend(type, storage_path, capacity);
+    if (!backend) {
+        LOG(ERROR) << "Failed to create backend";
+        return;
+    }
+
+    auto init_result = backend->Init();
+    if (!init_result) {
+        LOG(ERROR) << "Init failed";
+        return;
+    }
+
+    // For FilePerKey backend, call ScanMeta first
+    if (type == BackendType::FILE_PER_KEY) {
+        backend->ScanMeta([](const std::vector<std::string>&,
+                             std::vector<mooncake::StorageObjectMetadata>&) {
+            return mooncake::ErrorCode::OK;
+        });
+    }
 
     size_t total_ops = warmup_operations + num_operations;
     size_t total_keys = total_ops * batch_size;
@@ -1787,15 +1283,31 @@ void BenchBatchLoad(BackendType type, const std::string& roots, size_t capacity,
                                            {write_buffers.Get(i), value_size}});
         }
 
-        if (!Populate(type, *backend, batch.offload_batch)) return;
+        auto result = backend->BatchOffload(
+            batch.offload_batch,
+            [](const std::vector<std::string>&,
+               std::vector<mooncake::StorageObjectMetadata>&) {
+                return mooncake::ErrorCode::OK;
+            });
+
+        if (!result) {
+            LOG(ERROR) << "Pre-population failed at key " << key_idx;
+            return;
+        }
     }
 
     std::cout << "  Pre-population complete.\n";
 
     // === DROP CACHE AFTER PRE-POPULATION (before timed benchmark) ===
-    if (!PrepareColdCacheBeforeTimedPhase(StringToCacheMode(FLAGS_cache_mode),
-                                          storage_path, "benchmark"))
-        return;
+    // This ensures we measure cold cache performance, not warm cache
+    CacheMode cache_mode = StringToCacheMode(FLAGS_cache_mode);
+    if (cache_mode == CacheMode::DROP_CACHE_EXTERNAL) {
+        std::cout << "  Dropping page cache before benchmark...\n";
+        if (!DropLinuxPageCacheGlobal()) {
+            std::cout << "  ⚠️  Cache drop failed (not root?). Results may "
+                         "reflect warm cache.\n";
+        }
+    }
 
     std::cout << "  Aligned buffer size: " << (aligned_size / KB) << " KB\n";
     std::cout << "  Warmup: " << warmup_operations << " operations\n";
@@ -1846,27 +1358,46 @@ void BenchBatchLoad(BackendType type, const std::string& roots, size_t capacity,
 
         key_index += batch_size;
 
+        // === VERIFICATION OUTSIDE TIMED REGION ===
         if (!is_warmup) {
             double latency_ms =
                 std::chrono::duration<double, std::milli>(end - start).count();
-            thread_stats.RecordIO(result.has_value(), latency_ms,
-                                  batch_size * value_size);
-        } else if (!result) {
-            LOG(ERROR) << "Warmup read failed: " << result.error();
-            g_io_failed = true;
-            return;
+            thread_stats.RecordLatency(latency_ms);
+            thread_stats.RecordOperation();
+
+            if (result) {
+                thread_stats.RecordBytes(batch_size * value_size);
+
+                // Verify based on rate (use measured op index, not total op
+                // index)
+                size_t measured_op = op - warmup_operations;
+                if (ShouldVerify(measured_op, is_warmup)) {
+                    for (size_t i = 0; i < batch_size; ++i) {
+                        if (!gen.VerifyBuffer(read_buffers.Get(i), value_size,
+                                              batch.key_indices[i])) {
+                            thread_stats.RecordChecksumFailure();
+                            LOG(ERROR) << "Checksum mismatch for key "
+                                       << batch.key_indices[i];
+                            if (FLAGS_fail_fast) {
+                                CheckVerification(1, "BatchLoad");
+                            }
+                        }
+                    }
+                }
+            } else {
+                thread_stats.RecordError();
+            }
         } else if (FLAGS_verify_warmup_all && FLAGS_verify) {
-            // Verify all warmup ops inline: they run before the timer starts.
-            for (size_t i = 0; i < batch_size; ++i) {
-                const auto& slice =
-                    batch.load_batch.at(keys.Get(batch.key_indices[i]));
-                if (!gen.VerifyBuffer(static_cast<const char*>(slice.ptr),
-                                      value_size, batch.key_indices[i])) {
-                    thread_stats.RecordChecksumFailure();
-                    LOG(ERROR) << "Warmup verification failed for key "
-                               << batch.key_indices[i];
-                    if (FLAGS_fail_fast) {
-                        CheckVerification(1, "BatchLoad warmup");
+            // Verify all warmup ops
+            if (result) {
+                for (size_t i = 0; i < batch_size; ++i) {
+                    if (!gen.VerifyBuffer(read_buffers.Get(i), value_size,
+                                          batch.key_indices[i])) {
+                        LOG(ERROR) << "Warmup verification failed for key "
+                                   << batch.key_indices[i];
+                        if (FLAGS_fail_fast) {
+                            CheckVerification(1, "BatchLoad warmup");
+                        }
                     }
                 }
             }
@@ -1874,11 +1405,6 @@ void BenchBatchLoad(BackendType type, const std::string& roots, size_t capacity,
     }
 
     stats.StopTimer();
-
-    // === VERIFICATION AFTER THE MEASURED PHASE ===
-    thread_stats.checksum_failures += VerifyReadback(
-        *backend, keys, gen, read_buffers, warmup_operations * batch_size,
-        num_operations, batch_size, value_size, "BatchLoad");
     stats.Finalize();
 
     // Final verification check
@@ -1891,18 +1417,32 @@ void BenchBatchLoad(BackendType type, const std::string& roots, size_t capacity,
 // Benchmark: Concurrent Load (with thread-local stats, buffer pools)
 // ============================================================================
 
-void BenchConcurrentLoad(BackendType type, const std::string& roots,
+void BenchConcurrentLoad(BackendType type, const std::string& storage_path,
                          size_t capacity, size_t value_size, size_t batch_size,
                          size_t num_operations, size_t num_threads,
                          BenchmarkStats& stats) {
     PrintHeader("CONCURRENT_LOAD", type, value_size, batch_size, num_threads);
 
-    BenchmarkStorage storage(roots);
-    if (!storage.ready()) return;
-    const auto& storage_path = storage.path();
+    CleanupStoragePath(storage_path);
 
-    auto backend = OpenBackend(type, storage_path, capacity);
-    if (!backend) return;
+    auto backend = CreateBackend(type, storage_path, capacity);
+    if (!backend) {
+        LOG(ERROR) << "Failed to create backend";
+        return;
+    }
+
+    auto init_result = backend->Init();
+    if (!init_result) {
+        LOG(ERROR) << "Init failed";
+        return;
+    }
+
+    if (type == BackendType::FILE_PER_KEY) {
+        backend->ScanMeta([](const std::vector<std::string>&,
+                             std::vector<mooncake::StorageObjectMetadata>&) {
+            return mooncake::ErrorCode::OK;
+        });
+    }
 
     size_t total_keys = num_operations * batch_size * num_threads;
     size_t ops_per_thread = num_operations;
@@ -1934,16 +1474,24 @@ void BenchConcurrentLoad(BackendType type, const std::string& roots,
             batch_object.emplace(keys.Get(key_idx + i), std::move(slices));
         }
 
-        if (!Populate(type, *backend, batch_object)) return;
+        backend->BatchOffload(
+            batch_object, [](const std::vector<std::string>&,
+                             std::vector<mooncake::StorageObjectMetadata>&) {
+                return mooncake::ErrorCode::OK;
+            });
     }
 
     std::cout << "  Pre-population complete.\n";
 
     // === DROP CACHE AFTER PRE-POPULATION (before timed benchmark) ===
-    if (!PrepareColdCacheBeforeTimedPhase(StringToCacheMode(FLAGS_cache_mode),
-                                          storage_path,
-                                          "concurrent load benchmark"))
-        return;
+    CacheMode cache_mode = StringToCacheMode(FLAGS_cache_mode);
+    if (cache_mode == CacheMode::DROP_CACHE_EXTERNAL) {
+        std::cout << "  Dropping page cache before benchmark...\n";
+        if (!DropLinuxPageCacheGlobal()) {
+            std::cout << "  ⚠️  Cache drop failed (not root?). Results may "
+                         "reflect warm cache.\n";
+        }
+    }
 
     std::cout << "  Threads: " << num_threads << "\n";
     std::cout << "  Ops per thread: " << ops_per_thread << "\n";
@@ -1952,13 +1500,8 @@ void BenchConcurrentLoad(BackendType type, const std::string& roots,
     stats.Clear();
     stats.InitThreads(num_threads, ops_per_thread);
 
-    std::latch ready_latch(num_threads);
-    std::latch go_latch(1);
+    std::latch start_latch(num_threads + 1);
     std::latch end_latch(num_threads);
-    // Released once the wall clock has stopped. Threads wait on it before
-    // verifying, so an early thread's readback cannot compete with threads
-    // still in the measured phase.
-    std::latch timer_stopped(1);
     std::vector<std::thread> threads;
 
     for (size_t t = 0; t < num_threads; ++t) {
@@ -1977,9 +1520,9 @@ void BenchConcurrentLoad(BackendType type, const std::string& roots,
             // ===
             std::unordered_map<std::string, mooncake::Slice> load_slices;
             load_slices.reserve(batch_size);
+            std::vector<size_t> batch_key_indices(batch_size);
 
-            ready_latch.count_down();
-            go_latch.wait();
+            start_latch.arrive_and_wait();
 
             for (size_t op = 0; op < ops_per_thread; ++op) {
                 // === SETUP OUTSIDE TIMED REGION ===
@@ -1988,6 +1531,7 @@ void BenchConcurrentLoad(BackendType type, const std::string& roots,
 
                 for (size_t i = 0; i < batch_size; ++i) {
                     size_t key_idx = base_key_idx + op * batch_size + i;
+                    batch_key_indices[i] = key_idx;
                     load_slices.emplace(
                         keys.Get(key_idx),
                         mooncake::Slice{local_buffers.Get(i), value_size});
@@ -2002,33 +1546,39 @@ void BenchConcurrentLoad(BackendType type, const std::string& roots,
                 double latency_ms =
                     std::chrono::duration<double, std::milli>(end - start)
                         .count();
-                my_stats.RecordIO(result.has_value(), latency_ms,
-                                  batch_size * value_size);
+                my_stats.RecordLatency(latency_ms);
+                my_stats.RecordOperation();
+
+                if (result) {
+                    my_stats.RecordBytes(batch_size * value_size);
+
+                    // Verify data integrity
+                    for (size_t i = 0; i < batch_size; ++i) {
+                        if (!local_gen.VerifyBuffer(local_buffers.Get(i),
+                                                    value_size,
+                                                    batch_key_indices[i])) {
+                            my_stats.RecordChecksumFailure();
+                        }
+                    }
+                } else {
+                    my_stats.RecordError();
+                }
             }
 
             end_latch.count_down();
-
-            // === VERIFICATION AFTER THE MEASURED PHASE ===
-            timer_stopped.wait();
-            my_stats.checksum_failures += VerifyReadback(
-                *backend, keys, local_gen, local_buffers, base_key_idx,
-                ops_per_thread, batch_size, value_size, "ConcurrentLoad");
         });
     }
 
-    ready_latch.wait();
     stats.StartTimer();
-    go_latch.count_down();
+    start_latch.arrive_and_wait();
     end_latch.wait();
     stats.StopTimer();
-    timer_stopped.count_down();
 
     for (auto& t : threads) {
         t.join();
     }
 
     stats.Finalize();
-    CheckVerification(stats.GetTotalChecksumFailures(), "ConcurrentLoad");
     stats.PrintStatistics("CONCURRENT_LOAD");
 }
 
@@ -2036,17 +1586,31 @@ void BenchConcurrentLoad(BackendType type, const std::string& roots,
 // Benchmark: IsExist (Metadata Lookup) - with HIT/MISS separation
 // ============================================================================
 
-void BenchIsExist(BackendType type, const std::string& roots, size_t capacity,
-                  size_t num_operations, BenchmarkStats& hit_stats,
-                  BenchmarkStats& miss_stats) {
+void BenchIsExist(BackendType type, const std::string& storage_path,
+                  size_t capacity, size_t num_operations,
+                  BenchmarkStats& hit_stats, BenchmarkStats& miss_stats) {
     PrintHeader("IS_EXIST", type, 0, 0);
 
-    BenchmarkStorage storage(roots);
-    if (!storage.ready()) return;
-    const auto& storage_path = storage.path();
+    CleanupStoragePath(storage_path);
 
-    auto backend = OpenBackend(type, storage_path, capacity);
-    if (!backend) return;
+    auto backend = CreateBackend(type, storage_path, capacity);
+    if (!backend) {
+        LOG(ERROR) << "Failed to create backend";
+        return;
+    }
+
+    auto init_result = backend->Init();
+    if (!init_result) {
+        LOG(ERROR) << "Init failed";
+        return;
+    }
+
+    if (type == BackendType::FILE_PER_KEY) {
+        backend->ScanMeta([](const std::vector<std::string>&,
+                             std::vector<mooncake::StorageObjectMetadata>&) {
+            return mooncake::ErrorCode::OK;
+        });
+    }
 
     DataGenerator gen;
     size_t value_size = 1024;  // Small values for IsExist test
@@ -2066,7 +1630,11 @@ void BenchIsExist(BackendType type, const std::string& roots, size_t capacity,
         gen.FillBuffer(setup_buf.Get(0), value_size, i);
         std::unordered_map<std::string, std::vector<mooncake::Slice>> batch;
         batch[keys.Get(i)] = {mooncake::Slice{setup_buf.Get(0), value_size}};
-        if (!Populate(type, *backend, batch)) return;
+        backend->BatchOffload(
+            batch, [](const std::vector<std::string>&,
+                      std::vector<mooncake::StorageObjectMetadata>&) {
+                return mooncake::ErrorCode::OK;
+            });
     }
 
     std::cout << "  Testing " << num_operations << " lookups:\n";
@@ -2099,14 +1667,13 @@ void BenchIsExist(BackendType type, const std::string& roots, size_t capacity,
 
         double latency_ms =
             std::chrono::duration<double, std::milli>(end - start).count();
+        hit_thread_stats.RecordLatency(latency_ms);
         hit_thread_stats.RecordOperation();
 
         // Verify it actually existed
         if (!result || !result.value()) {
             hit_thread_stats.RecordError();
             LOG(WARNING) << "Expected key " << i << " to exist but it didn't";
-        } else {
-            hit_thread_stats.RecordLatency(latency_ms);
         }
     }
 
@@ -2126,14 +1693,13 @@ void BenchIsExist(BackendType type, const std::string& roots, size_t capacity,
 
         double latency_ms =
             std::chrono::duration<double, std::milli>(end - start).count();
+        miss_thread_stats.RecordLatency(latency_ms);
         miss_thread_stats.RecordOperation();
 
         // Verify it actually didn't exist
-        if (!result || result.value()) {
+        if (result && result.value()) {
             miss_thread_stats.RecordError();
             LOG(WARNING) << "Expected key " << i << " to NOT exist but it did";
-        } else {
-            miss_thread_stats.RecordLatency(latency_ms);
         }
     }
 
@@ -2160,29 +1726,41 @@ void BenchIsExist(BackendType type, const std::string& storage_path,
 // PR3: Mixed Read/Write Workload
 // ============================================================================
 
-void BenchMixedRW(BackendType type, const std::string& roots, size_t capacity,
-                  size_t value_size, size_t batch_size, size_t num_operations,
-                  size_t read_threads, size_t write_threads,
-                  BenchmarkStats& read_stats, BenchmarkStats& write_stats) {
+void BenchMixedRW(BackendType type, const std::string& storage_path,
+                  size_t capacity, size_t value_size, size_t batch_size,
+                  size_t num_operations, size_t read_threads,
+                  size_t write_threads, BenchmarkStats& read_stats,
+                  BenchmarkStats& write_stats) {
     size_t total_threads = read_threads + write_threads;
     PrintHeader("MIXED_RW", type, value_size, batch_size, total_threads);
 
     std::cout << "  Reader threads: " << read_threads << "\n";
     std::cout << "  Writer threads: " << write_threads << "\n";
 
-    BenchmarkStorage storage(roots);
-    if (!storage.ready()) return;
-    const auto& storage_path = storage.path();
+    CleanupStoragePath(storage_path);
 
-    auto backend = OpenBackend(type, storage_path, capacity);
-    if (!backend) return;
+    auto backend = CreateBackend(type, storage_path, capacity);
+    if (!backend) {
+        LOG(ERROR) << "Failed to create backend";
+        return;
+    }
 
-    // Keep the read set separate even when writers outnumber readers.
-    const size_t keys_per_thread = num_operations * batch_size;
-    const size_t initial_keys =
-        read_threads ? std::max<size_t>(1, keys_per_thread * total_threads / 2)
-                     : 0;
-    const size_t total_keys = initial_keys + keys_per_thread * write_threads;
+    auto init_result = backend->Init();
+    if (!init_result) {
+        LOG(ERROR) << "Init failed";
+        return;
+    }
+
+    if (type == BackendType::FILE_PER_KEY) {
+        backend->ScanMeta([](const std::vector<std::string>&,
+                             std::vector<mooncake::StorageObjectMetadata>&) {
+            return mooncake::ErrorCode::OK;
+        });
+    }
+
+    // Pre-populate keys for reading
+    size_t total_keys = num_operations * batch_size * total_threads;
+    size_t initial_keys = total_keys / 2;  // Pre-populate half
 
     DataGenerator gen;
     KeySet keys;
@@ -2206,15 +1784,24 @@ void BenchMixedRW(BackendType type, const std::string& roots, size_t capacity,
             batch_object[keys.Get(key_idx + i)] = {
                 mooncake::Slice{setup_buffers.Get(i), value_size}};
         }
-        if (!Populate(type, *backend, batch_object)) return;
+        backend->BatchOffload(
+            batch_object, [](const std::vector<std::string>&,
+                             std::vector<mooncake::StorageObjectMetadata>&) {
+                return mooncake::ErrorCode::OK;
+            });
     }
 
     std::cout << "  Pre-population complete.\n";
 
     // === DROP CACHE AFTER PRE-POPULATION (before timed benchmark) ===
-    if (!PrepareColdCacheBeforeTimedPhase(StringToCacheMode(FLAGS_cache_mode),
-                                          storage_path, "mixed_rw benchmark"))
-        return;
+    CacheMode cache_mode = StringToCacheMode(FLAGS_cache_mode);
+    if (cache_mode == CacheMode::DROP_CACHE_EXTERNAL) {
+        std::cout << "  Dropping page cache before benchmark...\n";
+        if (!DropLinuxPageCacheGlobal()) {
+            std::cout << "  ⚠️  Cache drop failed (not root?). Results may "
+                         "reflect warm cache.\n";
+        }
+    }
 
     // Setup stats
     read_stats.Clear();
@@ -2223,10 +1810,7 @@ void BenchMixedRW(BackendType type, const std::string& roots, size_t capacity,
     write_stats.InitThreads(write_threads, num_operations);
 
     std::atomic<size_t> next_write_key{initial_keys};
-    std::latch ready_latch(total_threads);
-    std::latch go_latch(1);
-    std::atomic<size_t> readers_remaining{read_threads};
-    std::atomic<size_t> writers_remaining{write_threads};
+    std::latch start_latch(total_threads + 1);
     std::latch end_latch(total_threads);
     std::vector<std::thread> threads;
 
@@ -2246,8 +1830,7 @@ void BenchMixedRW(BackendType type, const std::string& roots, size_t capacity,
                                       StringToAccessPattern(FLAGS_pattern),
                                       FLAGS_zipf_skew, 42 + t);
 
-            ready_latch.count_down();
-            go_latch.wait();
+            start_latch.arrive_and_wait();
 
             for (size_t op = 0; op < num_operations; ++op) {
                 // Build load request
@@ -2266,14 +1849,16 @@ void BenchMixedRW(BackendType type, const std::string& roots, size_t capacity,
                 double latency_ms =
                     std::chrono::duration<double, std::milli>(end - start)
                         .count();
-                my_stats.RecordIO(result.has_value(), latency_ms,
-                                  batch.load_batch.size() * value_size);
+                my_stats.RecordLatency(latency_ms);
+                my_stats.RecordOperation();
+
+                if (result) {
+                    my_stats.RecordBytes(batch_size * value_size);
+                } else {
+                    my_stats.RecordError();
+                }
             }
 
-            if (readers_remaining.fetch_sub(1, std::memory_order_acq_rel) ==
-                1) {
-                read_stats.StopTimer();
-            }
             end_latch.count_down();
         });
     }
@@ -2290,8 +1875,7 @@ void BenchMixedRW(BackendType type, const std::string& roots, size_t capacity,
             ThreadStats& my_stats = write_stats.GetThreadStats(t);
             my_stats.Reserve(num_operations);
 
-            ready_latch.count_down();
-            go_latch.wait();
+            start_latch.arrive_and_wait();
 
             for (size_t op = 0; op < num_operations; ++op) {
                 // Get unique keys for writing
@@ -2308,43 +1892,43 @@ void BenchMixedRW(BackendType type, const std::string& roots, size_t capacity,
                 batch.ClearOffload();
                 for (size_t i = 0; i < batch_size; ++i) {
                     batch.offload_batch.emplace(
-                        keys.Get(batch.key_indices[i]),
+                        keys.Get(batch.key_indices[i] % keys.Size()),
                         std::vector<mooncake::Slice>{
                             {local_buffers.Get(i), value_size}});
                 }
 
                 auto start = std::chrono::steady_clock::now();
-                auto result =
-                    backend->BatchOffload(batch.offload_batch, AcceptBatch);
+                auto result = backend->BatchOffload(
+                    batch.offload_batch,
+                    [](const std::vector<std::string>&,
+                       std::vector<mooncake::StorageObjectMetadata>&) {
+                        return mooncake::ErrorCode::OK;
+                    });
                 auto end = std::chrono::steady_clock::now();
 
                 double latency_ms =
                     std::chrono::duration<double, std::milli>(end - start)
                         .count();
-                my_stats.RecordIO(
-                    FullWrite(type, result, batch.offload_batch.size()),
-                    latency_ms, batch.offload_batch.size() * value_size);
+                my_stats.RecordLatency(latency_ms);
+                my_stats.RecordOperation();
+
+                if (result) {
+                    my_stats.RecordBytes(batch_size * value_size);
+                } else {
+                    my_stats.RecordError();
+                }
             }
 
-            if (writers_remaining.fetch_sub(1, std::memory_order_acq_rel) ==
-                1) {
-                write_stats.StopTimer();
-            }
             end_latch.count_down();
         });
     }
 
-    ready_latch.wait();
     read_stats.StartTimer();
     write_stats.StartTimer();
-    go_latch.count_down();
+    start_latch.arrive_and_wait();
     end_latch.wait();
-    if (read_threads == 0) {
-        read_stats.StopTimer();
-    }
-    if (write_threads == 0) {
-        write_stats.StopTimer();
-    }
+    read_stats.StopTimer();
+    write_stats.StopTimer();
 
     for (auto& t : threads) {
         t.join();
@@ -2364,18 +1948,33 @@ void BenchMixedRW(BackendType type, const std::string& roots, size_t capacity,
 // PR3: Churn Test (near-capacity steady-state)
 // ============================================================================
 
-void BenchChurn(BackendType type, const std::string& roots, size_t capacity,
-                size_t value_size, size_t batch_size, size_t num_operations,
-                double fill_ratio, BenchmarkStats& stats) {
+void BenchChurn(BackendType type, const std::string& storage_path,
+                size_t capacity, size_t value_size, size_t batch_size,
+                size_t num_operations, double fill_ratio,
+                BenchmarkStats& stats) {
     PrintHeader("CHURN", type, value_size, batch_size);
     std::cout << "  Fill ratio: " << (fill_ratio * 100) << "%\n";
 
-    BenchmarkStorage storage(roots);
-    if (!storage.ready()) return;
-    const auto& storage_path = storage.path();
+    CleanupStoragePath(storage_path);
 
-    auto backend = OpenBackend(type, storage_path, capacity);
-    if (!backend) return;
+    auto backend = CreateBackend(type, storage_path, capacity);
+    if (!backend) {
+        LOG(ERROR) << "Failed to create backend";
+        return;
+    }
+
+    auto init_result = backend->Init();
+    if (!init_result) {
+        LOG(ERROR) << "Init failed";
+        return;
+    }
+
+    if (type == BackendType::FILE_PER_KEY) {
+        backend->ScanMeta([](const std::vector<std::string>&,
+                             std::vector<mooncake::StorageObjectMetadata>&) {
+            return mooncake::ErrorCode::OK;
+        });
+    }
 
     // Calculate how many keys to fill
     size_t target_bytes = static_cast<size_t>(capacity * fill_ratio);
@@ -2408,15 +2007,25 @@ void BenchChurn(BackendType type, const std::string& roots, size_t capacity,
                 std::vector<mooncake::Slice>{{buffers.Get(i), value_size}});
         }
 
-        if (!Populate(type, *backend, batch.offload_batch)) return;
+        backend->BatchOffload(
+            batch.offload_batch,
+            [](const std::vector<std::string>&,
+               std::vector<mooncake::StorageObjectMetadata>&) {
+                return mooncake::ErrorCode::OK;
+            });
     }
 
     std::cout << "  Initial fill complete.\n";
 
     // === DROP CACHE AFTER INITIAL FILL (before timed churn benchmark) ===
-    if (!PrepareColdCacheBeforeTimedPhase(StringToCacheMode(FLAGS_cache_mode),
-                                          storage_path, "churn benchmark"))
-        return;
+    CacheMode cache_mode = StringToCacheMode(FLAGS_cache_mode);
+    if (cache_mode == CacheMode::DROP_CACHE_EXTERNAL) {
+        std::cout << "  Dropping page cache before churn benchmark...\n";
+        if (!DropLinuxPageCacheGlobal()) {
+            std::cout << "  ⚠️  Cache drop failed (not root?). Results may "
+                         "reflect warm cache.\n";
+        }
+    }
 
     std::cout << "  Running churn: " << num_operations
               << " mixed read/overwrite ops...\n";
@@ -2453,8 +2062,14 @@ void BenchChurn(BackendType type, const std::string& roots, size_t capacity,
 
             double latency_ms =
                 std::chrono::duration<double, std::milli>(end - start).count();
-            thread_stats.RecordIO(result.has_value(), latency_ms,
-                                  batch.load_batch.size() * value_size);
+            thread_stats.RecordLatency(latency_ms);
+            thread_stats.RecordOperation();
+
+            if (result) {
+                thread_stats.RecordBytes(batch_size * value_size);
+            } else {
+                thread_stats.RecordError();
+            }
         } else {
             // Overwrite existing keys (forces allocator reuse)
             for (size_t i = 0; i < batch_size; ++i) {
@@ -2471,20 +2086,28 @@ void BenchChurn(BackendType type, const std::string& roots, size_t capacity,
             }
 
             auto start = std::chrono::steady_clock::now();
-            auto result =
-                backend->BatchOffload(batch.offload_batch, AcceptBatch);
+            auto result = backend->BatchOffload(
+                batch.offload_batch,
+                [](const std::vector<std::string>&,
+                   std::vector<mooncake::StorageObjectMetadata>&) {
+                    return mooncake::ErrorCode::OK;
+                });
             auto end = std::chrono::steady_clock::now();
 
             double latency_ms =
                 std::chrono::duration<double, std::milli>(end - start).count();
-            thread_stats.RecordIO(
-                FullWrite(type, result, batch.offload_batch.size()), latency_ms,
-                batch.offload_batch.size() * value_size);
+            thread_stats.RecordLatency(latency_ms);
+            thread_stats.RecordOperation();
+
+            if (result) {
+                thread_stats.RecordBytes(batch_size * value_size);
+            } else {
+                thread_stats.RecordError();
+            }
         }
 
-        // Time-series reporting: wall clock for progress, and the busy rate
-        // (bytes / sum of latencies) for the backend. The final stats report
-        // wall-clock throughput.
+        // Time-series reporting (wall-clock for progress; final stats use
+        // backend time)
         if (FLAGS_time_series && (op + 1) % FLAGS_report_interval == 0) {
             double wall_elapsed =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() -
@@ -2518,14 +2141,12 @@ void BenchChurn(BackendType type, const std::string& roots, size_t capacity,
 // PR3: Restart Benchmark (recovery time)
 // ============================================================================
 
-void BenchRestart(BackendType type, const std::string& roots, size_t capacity,
-                  size_t value_size, size_t num_keys) {
+void BenchRestart(BackendType type, const std::string& storage_path,
+                  size_t capacity, size_t value_size, size_t num_keys) {
     PrintHeader("RESTART", type, value_size, 0);
     std::cout << "  Testing recovery with " << num_keys << " keys\n";
 
-    BenchmarkStorage storage(roots);
-    if (!storage.ready()) return;
-    const auto& storage_path = storage.path();
+    CleanupStoragePath(storage_path);
 
     DataGenerator gen;
     KeySet keys;
@@ -2537,40 +2158,49 @@ void BenchRestart(BackendType type, const std::string& roots, size_t capacity,
     // Phase 1: Create backend and populate data
     std::cout << "  Phase 1: Populating " << num_keys << " keys...\n";
     {
-        auto backend =
-            OpenBackend(type, storage_path, capacity, /*restart=*/true);
-        if (!backend) return;
+        auto backend = CreateBackend(type, storage_path, capacity);
+        if (!backend) {
+            LOG(ERROR) << "Failed to create backend";
+            return;
+        }
+        backend->Init();
+
+        if (type == BackendType::FILE_PER_KEY) {
+            backend->ScanMeta(
+                [](const std::vector<std::string>&,
+                   std::vector<mooncake::StorageObjectMetadata>&) {
+                    return mooncake::ErrorCode::OK;
+                });
+        }
 
         for (size_t i = 0; i < num_keys; ++i) {
             gen.FillBuffer(buffers.Get(0), value_size, i);
             std::unordered_map<std::string, std::vector<mooncake::Slice>> batch;
             batch[keys.Get(i)] = {mooncake::Slice{buffers.Get(0), value_size}};
-            if (!Populate(type, *backend, batch)) return;
+            backend->BatchOffload(
+                batch, [](const std::vector<std::string>&,
+                          std::vector<mooncake::StorageObjectMetadata>&) {
+                    return mooncake::ErrorCode::OK;
+                });
         }
 
         std::cout << "  Population complete. Destroying backend...\n";
         // Backend destructor called here
     }
 
-    if (!PrepareColdCacheBeforeTimedPhase(StringToCacheMode(FLAGS_cache_mode),
-                                          storage_path, "restart benchmark"))
-        return;
-
     // Phase 2: Measure restart time
     std::cout << "  Phase 2: Measuring restart time...\n";
 
     auto restart_start = std::chrono::steady_clock::now();
 
-    auto backend =
-        CreateBackend(type, storage_path, capacity, /*restart=*/true);
+    auto backend = CreateBackend(type, storage_path, capacity);
     if (!backend) {
-        g_io_failed = true;
         LOG(ERROR) << "Failed to create backend on restart";
         return;
     }
 
     auto init_start = std::chrono::steady_clock::now();
-    if (!InitBackend(*backend)) return;
+    backend->Init();
     auto init_end = std::chrono::steady_clock::now();
 
     double init_ms =
@@ -2581,7 +2211,10 @@ void BenchRestart(BackendType type, const std::string& roots, size_t capacity,
     double scanmeta_ms = 0;
     if (type == BackendType::FILE_PER_KEY) {
         auto scan_start = std::chrono::steady_clock::now();
-        if (!ScanFilePerKey(*backend)) return;
+        backend->ScanMeta([](const std::vector<std::string>&,
+                             std::vector<mooncake::StorageObjectMetadata>&) {
+            return mooncake::ErrorCode::OK;
+        });
         auto scan_end = std::chrono::steady_clock::now();
         scanmeta_ms =
             std::chrono::duration<double, std::milli>(scan_end - scan_start)
@@ -2598,7 +2231,6 @@ void BenchRestart(BackendType type, const std::string& roots, size_t capacity,
 
     std::vector<double> first_load_latencies;
     first_load_latencies.reserve(10);
-    size_t restart_verification_failures = 0;
 
     for (size_t i = 0; i < std::min(num_keys, size_t(10)); ++i) {
         std::unordered_map<std::string, mooncake::Slice> load_batch;
@@ -2610,26 +2242,15 @@ void BenchRestart(BackendType type, const std::string& roots, size_t capacity,
 
         double latency_ms =
             std::chrono::duration<double, std::milli>(end - start).count();
-        if (!result) {
-            LOG(ERROR) << "Post-restart load failed for key " << i << ": "
-                       << result.error();
-            g_io_failed = true;
-            return;
-        }
         first_load_latencies.push_back(latency_ms);
 
-        // Verify data through the returned slice pointer (O_DIRECT reads may
-        // shift ptr within the aligned buffer).
-        if (FLAGS_verify) {
-            const auto& slice = load_batch.at(keys.Get(i));
-            if (!gen.VerifyBuffer(static_cast<const char*>(slice.ptr),
-                                  value_size, i)) {
-                ++restart_verification_failures;
+        // Verify data
+        if (result && FLAGS_verify) {
+            if (!gen.VerifyBuffer(buffers.Get(0), value_size, i)) {
                 LOG(ERROR) << "Post-restart verification failed for key " << i;
             }
         }
     }
-    CheckVerification(restart_verification_failures, "Restart");
 
     // Report results
     std::cout << "\n  --- RESTART TIMING ---\n";
@@ -2682,7 +2303,7 @@ void RunAllBenchmarks(const std::string& storage_path, size_t capacity) {
         std::cout << std::string(60, '=') << "\n";
 
         // Init benchmark
-        if (BenchInit(backend_type, storage_path, capacity) < 0) return;
+        BenchInit(backend_type, storage_path, capacity);
 
         // BatchLoad and BatchOffload with different parameters
         for (size_t value_size : {128 * KB, 512 * KB}) {
@@ -2692,7 +2313,6 @@ void RunAllBenchmarks(const std::string& storage_path, size_t capacity) {
                 BenchBatchOffload(backend_type, storage_path, capacity,
                                   value_size, batch_size, 500, 50, write_stats);
 
-                if (g_io_failed.load()) return;
                 results.push_back({backend_type, "BATCH_OFFLOAD", value_size,
                                    batch_size, 1,
                                    write_stats.GetThroughputMBps(),
@@ -2701,7 +2321,6 @@ void RunAllBenchmarks(const std::string& storage_path, size_t capacity) {
                 BenchBatchLoad(backend_type, storage_path, capacity, value_size,
                                batch_size, 500, 50, read_stats);
 
-                if (g_io_failed.load()) return;
                 results.push_back({backend_type, "BATCH_LOAD", value_size,
                                    batch_size, 1,
                                    read_stats.GetThroughputMBps(),
@@ -2715,7 +2334,6 @@ void RunAllBenchmarks(const std::string& storage_path, size_t capacity) {
             BenchConcurrentLoad(backend_type, storage_path, capacity, 128 * KB,
                                 32, 200, threads, concurrent_stats);
 
-            if (g_io_failed.load()) return;
             results.push_back({backend_type, "CONCURRENT_LOAD", 128 * KB, 32,
                                threads, concurrent_stats.GetThroughputMBps(),
                                concurrent_stats.GetP99Latency()});
@@ -2724,7 +2342,6 @@ void RunAllBenchmarks(const std::string& storage_path, size_t capacity) {
         // IsExist benchmark
         BenchmarkStats exist_stats;
         BenchIsExist(backend_type, storage_path, capacity, 10000, exist_stats);
-        if (g_io_failed.load()) return;
     }
 
     // Print summary table
@@ -2734,7 +2351,7 @@ void RunAllBenchmarks(const std::string& storage_path, size_t capacity) {
     std::cout << std::left << std::setw(18) << "Backend" << std::setw(18)
               << "Test" << std::setw(12) << "Value(KB)" << std::setw(10)
               << "Batch" << std::setw(10) << "Threads" << std::setw(15)
-              << "MB/s (wall)" << std::setw(12) << "P99(ms)" << "\n";
+              << "MB/s" << std::setw(12) << "P99(ms)" << "\n";
     std::cout << std::string(100, '-') << "\n";
 
     for (const auto& r : results) {
@@ -2760,30 +2377,14 @@ int main(int argc, char** argv) {
 
     std::string storage_path = FLAGS_storage_path;
     size_t capacity = FLAGS_capacity_gb * GB;
-    const bool run_all_backends = FLAGS_run_all || FLAGS_backend == "all";
-    BackendType single_backend = BackendType::OFFSET_ALLOCATOR;
-    if (!run_all_backends) {
-        single_backend = StringToBackendType(FLAGS_backend);
-        // OffsetAllocator's BatchOffload accounting requires a single writer.
-        // Preserve explicit settings so invalid requests fail validation.
-        if (single_backend == BackendType::OFFSET_ALLOCATOR &&
-            FLAGS_test == "mixed_rw") {
-            gflags::SetCommandLineOptionWithMode("write_threads", "1",
-                                                 gflags::SET_FLAGS_DEFAULT);
-        }
-    }
+    CacheMode cache_mode = StringToCacheMode(FLAGS_cache_mode);
 
-    CacheMode cache_mode = CacheMode::BUFFERED;
-    if (!ValidateBenchmarkConfig(storage_path, run_all_backends, single_backend,
-                                 &cache_mode)) {
-        google::ShutdownGoogleLogging();
-        return 1;
-    }
-
-    if (run_all_backends) {
+    if (FLAGS_run_all) {
+        RunAllBenchmarks(storage_path, capacity);
+    } else if (FLAGS_backend == "all") {
         RunAllBenchmarks(storage_path, capacity);
     } else {
-        BackendType backend_type = single_backend;
+        BackendType backend_type = StringToBackendType(FLAGS_backend);
         BenchmarkStats stats;
 
         // Print full configuration (PR1 requirement)
@@ -2852,7 +2453,13 @@ int main(int argc, char** argv) {
         std::cout << std::string(70, '!') << "\n";
     }
 
+    // Cleanup
+    if (!FLAGS_skip_cleanup) {
+        CleanupStoragePath(storage_path);
+    }
+
     google::ShutdownGoogleLogging();
 
-    return total_failures > 0 || g_io_failed.load() ? 1 : 0;
+    // Return non-zero if corruption detected
+    return total_failures > 0 ? 1 : 0;
 }

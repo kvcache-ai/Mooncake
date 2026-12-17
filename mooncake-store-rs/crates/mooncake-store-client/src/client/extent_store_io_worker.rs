@@ -2031,21 +2031,13 @@ fn submit_write_batch_io_worker(
         let mut batch_indices = Vec::new();
         let mut entries = Vec::new();
         for index in 0..writes.len() {
-            let total_len = writes[index].1.record.written_len();
-            if results[index].is_err() || written[index] >= total_len {
+            if results[index].is_err()
+                || written[index] >= writes[index].1.record.record_len as usize
+            {
                 continue;
             }
             let write = &writes[index].1;
-            let Some((chunk_delta, chunk_len, chunk_skip)) =
-                write.record.chunk_at(written[index])
-            else {
-                continue;
-            };
-            let offset = write
-                .locator
-                .offset
-                .saturating_add(chunk_delta)
-                .saturating_add(chunk_skip as u64);
+            let offset = write.locator.offset.saturating_add(written[index] as u64);
             let lane = if buffered_fallback[index] {
                 ExtentStoreWriteLane::Buffered
             } else {
@@ -2081,7 +2073,7 @@ fn submit_write_batch_io_worker(
                                     .buffered_write_ops
                                     .fetch_add(1, AtomicOrdering::Relaxed);
                                 inflight_buffers[index] = Some(ExtentStoreWriteBuffers::Iovecs(
-                                    write.record.chunk_iovecs(chunk_delta, chunk_skip),
+                                    write.record.iovecs_from(written[index]),
                                 ));
                             }
                         }
@@ -2129,7 +2121,7 @@ fn submit_write_batch_io_worker(
                             .fetch_add(1, AtomicOrdering::Relaxed);
                     }
                     inflight_buffers[index] = Some(ExtentStoreWriteBuffers::Iovecs(
-                        write.record.chunk_iovecs(chunk_delta, chunk_skip),
+                        write.record.iovecs_from(written[index]),
                     ));
                     let iovecs = match inflight_buffers[index].as_ref() {
                         Some(ExtentStoreWriteBuffers::Iovecs(iovecs)) => iovecs,
@@ -2157,7 +2149,7 @@ fn submit_write_batch_io_worker(
                             .fetch_add(1, AtomicOrdering::Relaxed);
                     }
                     inflight_buffers[index] = Some(ExtentStoreWriteBuffers::Iovecs(
-                        write.record.chunk_iovecs(chunk_delta, chunk_skip),
+                        write.record.iovecs_from(written[index]),
                     ));
                     let iovecs = match inflight_buffers[index].as_ref() {
                         Some(ExtentStoreWriteBuffers::Iovecs(iovecs)) => iovecs,
@@ -2174,7 +2166,7 @@ fn submit_write_batch_io_worker(
                     }
                 }
             };
-            let len = chunk_len - chunk_skip;
+            let len = write.record.record_len as usize - written[index];
             batch_indices.push(index);
             entries.push(ExtentStoreIoSubmission { op, len });
         }
@@ -2214,13 +2206,8 @@ fn submit_write_batch_io_worker(
                 remaining = remaining.saturating_sub(1);
                 continue;
             }
-            let record = &writes[index].1.record;
-            let total_len = record.written_len();
-            let chunk_len = record
-                .chunk_at(written[index])
-                .map(|(_, len, skip)| len - skip)
-                .unwrap_or(0);
-            let remaining_len = chunk_len;
+            let record_len = writes[index].1.record.record_len as usize;
+            let remaining_len = record_len.saturating_sub(written[index]);
             if result > remaining_len {
                 results[index] = Err(StoreError::Transport(format!(
                     "extent store write completed beyond request: remaining {remaining_len} actual {result}"
@@ -2231,7 +2218,7 @@ fn submit_write_batch_io_worker(
             if !buffered_fallback[index]
                 && !matches!(write_lane(&writes[index].1), ExtentStoreWriteLane::Buffered)
                 && result < remaining_len
-                && !result.is_multiple_of(record.write_granularity() as usize)
+                && !result.is_multiple_of(EXTENT_STORE_ALIGNMENT as usize)
             {
                 results[index] = Err(StoreError::Transport(format!(
                     "extent store direct write completed at unaligned boundary: {result} bytes"
@@ -2240,7 +2227,7 @@ fn submit_write_batch_io_worker(
                 continue;
             }
             written[index] = written[index].saturating_add(result);
-            if written[index] >= total_len {
+            if written[index] >= record_len {
                 remaining = remaining.saturating_sub(1);
             }
         }

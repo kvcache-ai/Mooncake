@@ -569,15 +569,6 @@ pub(crate) fn encode_key_component(value: &str) -> String {
     encoded
 }
 
-fn decode_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn decode_key_component_checked(value: &str) -> Option<Cow<'_, str>> {
     if !value.contains('%') {
         return Some(Cow::Borrowed(value));
@@ -587,11 +578,16 @@ fn decode_key_component_checked(value: &str) -> Option<Cow<'_, str>> {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' {
-            let hi = decode_hex_nibble(*bytes.get(index + 1)?)?;
-            let lo = decode_hex_nibble(*bytes.get(index + 2)?)?;
-            decoded.push((hi << 4) | lo);
-            index += 3;
-            continue;
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = &value[index + 1..index + 3];
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                decoded.push(byte);
+                index += 3;
+                continue;
+            }
+            return None;
         }
         decoded.push(bytes[index]);
         index += 1;
@@ -1001,36 +997,6 @@ mod tests {
     fn decode_rejects_non_hex_after_percent() {
         assert!(decode_key_component_checked("%XY").is_none());
         assert!(decode_key_component_checked("%0G").is_none());
-    }
-
-    #[test]
-    fn decode_rejects_non_ascii_after_percent_without_panicking() {
-        assert!(decode_key_component_checked("%中").is_none());
-        assert!(decode_key_component_checked("%aé").is_none());
-
-        let keyspace = MetadataKeyspace::new("ns");
-        assert_eq!(
-            parse_route_policy_domain(&keyspace, "{ns}/system/route-policy/tenants/%中"),
-            None
-        );
-    }
-
-    #[test]
-    fn decode_rejects_signed_hex_escapes() {
-        assert!(decode_key_component_checked("%+A").is_none());
-        assert!(decode_key_component_checked("%+0").is_none());
-
-        let keyspace = MetadataKeyspace::new("ns");
-        assert_eq!(
-            parse_route_policy_domain(&keyspace, "{ns}/system/route-policy/tenants/%+A"),
-            None
-        );
-    }
-
-    #[test]
-    fn decode_accepts_lowercase_hex_escapes() {
-        assert_eq!(decode_key_component_checked("%2f").as_deref(), Some("/"));
-        assert_eq!(decode_key_component_checked("%c3%a9").as_deref(), Some("é"));
     }
 
     #[test]

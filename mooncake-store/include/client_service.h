@@ -1,7 +1,5 @@
 #pragma once
 
-#include "cold_write.h"
-
 #include <atomic>
 #include <boost/functional/hash.hpp>
 #include <condition_variable>
@@ -18,7 +16,6 @@
 #include <unordered_set>
 
 #include "client_metric.h"
-#include "timer_scheduler.h"
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
 #include "storage_backend.h"
@@ -35,13 +32,8 @@
 
 namespace mooncake {
 
-class NvmeKvObjectStore;
-class SharedNvmeKvBackend;
-struct SharedKvIORequest;
-
 class PutOperation;
 class DistributedStorageBackend;
-class RealClient;
 
 std::optional<size_t> GetTransportRegistrationLimit(
     const std::string& protocol);
@@ -61,20 +53,16 @@ class QueryResult {
     /** @brief Tenant scope the master resolved the query to, when the master
      * reports it; readers forward it to disk-replica verify requests */
     const std::optional<std::string> resolved_tenant_id;
-    /** @brief Local cache state before fetching these replica descriptors. */
-    const HotCachePutToken hot_cache_token;
 
     QueryResult(
         std::vector<Replica::Descriptor>&& replicas_param,
         std::chrono::steady_clock::time_point lease_timeout_param,
         std::optional<uint64_t> object_checksum_param = std::nullopt,
-        std::optional<std::string> resolved_tenant_id_param = std::nullopt,
-        HotCachePutToken hot_cache_token_param = {})
+        std::optional<std::string> resolved_tenant_id_param = std::nullopt)
         : replicas(std::move(replicas_param)),
           lease_timeout(lease_timeout_param),
           object_checksum(object_checksum_param),
-          resolved_tenant_id(std::move(resolved_tenant_id_param)),
-          hot_cache_token(hot_cache_token_param) {}
+          resolved_tenant_id(std::move(resolved_tenant_id_param)) {}
 
     bool IsLeaseExpired() const {
         return std::chrono::steady_clock::now() >= lease_timeout;
@@ -121,37 +109,9 @@ class Client {
         return ReadReplicaSelector(this);
     }
 
-    ErrorCode ReadColdStagingChunk(const std::string& endpoint,
-                                   uint64_t address, void* destination,
-                                   size_t size);
-    using ColdWriteHandler = std::function<tl::expected<void, ErrorCode>(
-        const std::string&, const Replica::Descriptor&,
-        const std::vector<Slice>&, std::optional<uint64_t>)>;
-    void SetColdWriteHandler(ColdWriteHandler handler) {
-        cold_write_handler_ = std::move(handler);
-    }
-    tl::expected<std::string, ErrorCode> ValidateColdWrite(
-        const ColdWriteRequest& request) {
-        return master_client_.ValidateColdWrite(request);
-    }
-    tl::expected<void, ErrorCode> FinishColdWrite(
-        const ColdWriteRequest& request) {
-        return master_client_.FinishColdWrite(request);
-    }
-
-    tl::expected<void, ErrorCode> ReattachColdWrite(
-        const ColdWriteRequest& request) {
-        return master_client_.ReattachColdWrite(client_id_, request);
-    }
-
     using WriteBufferStager =
         std::function<tl::expected<std::vector<Slice>, ErrorCode>(
             const std::vector<Slice>&)>;
-
-    // Configure once before IO; every host must use the same ordered NS list.
-    // Each object resides entirely in one namespace, selected by its key hash.
-    void SetSharedKvBackends(
-        std::vector<std::shared_ptr<NvmeKvObjectStore>> backends);
 
     const UUID& getClientId() const { return client_id_; }
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
@@ -345,30 +305,6 @@ class Client {
         std::unordered_map<std::string, std::vector<Slice>>& slices,
         bool group_by_target = false);
 
-    struct PutItem {
-        ObjectKey key;
-        SliceBuffer buffer;
-        PieceTarget target;
-    };
-
-    /**
-     * @brief Multi-producer PiecePut entry point writing contiguous
-     * PieceTarget slices into a shared MEMORY object.
-     *
-     * Callers must keep all slice buffers registered and alive until this call
-     * returns. Per-item validation failures (empty key, invalid slices, or
-     * out-of-bounds PieceTarget) fail only their own slot locally before RPC,
-     * while a replica-validation or transfer failure rolls back only that
-     * item's uncompleted span on the master (discarding the whole round only if
-     * no other spans remain). Unsupported client modes (`rpc_only`, `cxl`,
-     * TENT, TCP v1, KVCS, object checksum), unsupported/invalid config rules
-     * (`replica_num == 0`, `prefer_alloc_in_same_node`, NoF/DFS/SharedKV), and
-     * per-key hint mismatches fail locally before RPC (and are also enforced by
-     * MasterService).
-     */
-    std::vector<tl::expected<void, ErrorCode>> BatchPut(
-        std::span<const PutItem> items, const ReplicateConfig& config = {});
-
     /**
      * @brief Stores data with replication
      * @param key Object key
@@ -376,10 +312,9 @@ class Client {
      * @param config Replication configuration
      * @return ErrorCode indicating success/failure
      */
-    tl::expected<void, ErrorCode> Put(
-        const ObjectKey& key, std::vector<Slice>& slices,
-        const ReplicateConfig& config,
-        const WriteBufferStager& prepare_memory = {});
+    tl::expected<void, ErrorCode> Put(const ObjectKey& key,
+                                      std::vector<Slice>& slices,
+                                      const ReplicateConfig& config);
 
     /**
      * @brief Batch put data with replication
@@ -490,10 +425,6 @@ class Client {
      */
     tl::expected<void, ErrorCode> Remove(const ObjectKey& key,
                                          bool force = false);
-
-    // Literal prefix union; empty prefixes are invalid.
-    tl::expected<long, ErrorCode> RemoveByPrefixes(
-        const std::vector<std::string>& prefixes, bool force = false);
 
     /**
      * @brief Removes objects from the store whose keys match a regex pattern.
@@ -727,8 +658,7 @@ class Client {
      * @brief Mounts a local disk segment into the master.
      * @param enable_offloading If true, enables offloading (write-to-file).
      */
-    tl::expected<void, ErrorCode> MountLocalDiskSegment(
-        bool enable_offloading, const std::string& write_endpoint = "");
+    tl::expected<void, ErrorCode> MountLocalDiskSegment(bool enable_offloading);
 
     /**
      * @brief Deregisters this client's local disk segment from the master.
@@ -924,9 +854,6 @@ class Client {
         return transfer_engine_->getLocalIpAndPort();
     }
 
-    std::function<tl::expected<void, ErrorCode>()> WeightMemoryRelease(
-        void* address) const;
-
     [[nodiscard]] const std::string& GetProtocol() const { return protocol_; }
 
     [[nodiscard]] bool HasClassicTransport(const std::string& protocol) const {
@@ -1104,22 +1031,6 @@ class Client {
                                     uint64_t quota_bytes = 0);
 
    private:
-    friend class RealClient;
-
-    struct CreateFailure {
-        ErrorCode code;
-        bool retryable_on_new_endpoint = false;
-    };
-
-    static tl::expected<std::shared_ptr<Client>, CreateFailure> CreateWithError(
-        const std::string& local_hostname,
-        const std::string& metadata_connstring, const std::string& protocol,
-        const std::optional<std::string>& device_names,
-        const std::string& master_server_entry,
-        const std::shared_ptr<TransferEngine>& transfer_engine,
-        std::map<std::string, std::string> labels, const std::string& tenant_id,
-        std::shared_ptr<NVMeoFInitiator> nof_initiator);
-
     /**
      * @brief Internal helper functions for initialization and data transfer
      */
@@ -1137,11 +1048,10 @@ class Client {
         const ReplicateConfig& config);
 
     void EnterHaRuntimeMode();
-    ErrorCode InitTransferEngine(const std::string& local_hostname,
-                                 const std::string& metadata_connstring,
-                                 const std::string& protocol,
-                                 const std::optional<std::string>& device_names,
-                                 bool& retryable_on_new_endpoint);
+    ErrorCode InitTransferEngine(
+        const std::string& local_hostname,
+        const std::string& metadata_connstring, const std::string& protocol,
+        const std::optional<std::string>& device_names);
     void InitTransferSubmitter();
     // Submits one transfer without waiting for it. The caller must get() the
     // returned future before it releases the slices or the replica.
@@ -1227,8 +1137,7 @@ class Client {
      */
     void ProcessSlicesAsync(const std::string& key,
                             const std::vector<Slice>& slices,
-                            const Replica::Descriptor& replica,
-                            HotCachePutToken token);
+                            const Replica::Descriptor& replica);
 
     /**
      * @brief Find the first complete replica from a replica list
@@ -1262,9 +1171,6 @@ class Client {
     std::vector<tl::expected<void, ErrorCode>> CollectResults(
         const std::vector<PutOperation>& ops);
 
-    // Multi-producer PiecePut batch pipeline (defined in client_service.cpp).
-    struct PiecePutPipeline;
-
     std::vector<ErrorCode> WriteDfsReplicas(
         const std::vector<std::string>& keys,
         const std::vector<const std::vector<Slice>*>& slice_lists,
@@ -1274,24 +1180,9 @@ class Client {
     HcaAffinity MakeHcaAffinity() const;
     void AttachHcaAffinity(ReplicateConfig& config,
                            const std::vector<Slice>& slices) const;
-    template <typename SlicesAt>
-    void AttachBatchHcaAffinity(ReplicateConfig& request, size_t count,
-                                SlicesAt&& slices_at) const;
-    template <typename SlicesAt>
-    std::optional<ReplicateConfig> PrepareBatchStartConfig(
-        const ReplicateConfig& base_config, size_t active_count,
-        std::span<const size_t> subset_indices, SlicesAt&& slices_at) const;
-
-    // Shared NVMe KV IO helpers.
-    tl::expected<void, ErrorCode> InitSharedNvmeKv();
-
-    void SubmitSharedKvWrites(std::vector<PutOperation>& ops);
-
-    std::vector<tl::expected<void, ErrorCode>> ReadSharedKvReplicas(
-        const std::vector<SharedKvIORequest>& requests);
-
-    std::vector<tl::expected<void, ErrorCode>> WriteSharedKvReplicas(
-        const std::vector<SharedKvIORequest>& requests);
+    ReplicateConfig AttachBatchHcaAffinity(
+        const ReplicateConfig& config, const std::vector<PutOperation>& ops,
+        const std::vector<size_t>& indices) const;
 
     // Client identification
     const UUID client_id_;
@@ -1315,7 +1206,6 @@ class Client {
     std::unordered_map<std::string, std::shared_ptr<GatherPeer>>
         gather_clients_;
     MasterClient master_client_;
-    ColdWriteHandler cold_write_handler_;
     std::unique_ptr<TransferSubmitter> transfer_submitter_;
     // NoF initiator injected by RealClient; nullptr when NoF is unavailable.
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;
@@ -1350,7 +1240,6 @@ class Client {
     // Configuration
     const std::string local_hostname_;
     const std::string host_id_;
-    const std::optional<PhysicalPlacement> physical_placement_;
     const std::string metadata_connstring_;
     const std::string protocol_;
     const bool object_checksum_enabled_;
@@ -1362,7 +1251,6 @@ class Client {
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
-    std::shared_ptr<SharedNvmeKvBackend> shared_kv_backend_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed
     // LOCAL_DISK replica's backing file is gone. Installed by the owner of
@@ -1379,19 +1267,18 @@ class Client {
     std::string direct_master_address_;
     std::thread leader_monitor_thread_;
     std::atomic<bool> leader_monitor_running_{false};
-    struct StorageHeartbeatState;
-    std::once_flag storage_control_plane_once_;
-    std::unique_ptr<StorageHeartbeatState> storage_heartbeat_state_;
-    TimerScheduler control_plane_scheduler_{2};
-    TimerScheduler::TimerPtr storage_heartbeat_timer_;
-    TimerScheduler::TimerPtr task_poll_timer_;
+    std::thread storage_heartbeat_thread_;
+    std::atomic<bool> storage_heartbeat_running_{false};
+    std::thread task_poll_thread_;
+    std::atomic<bool> task_poll_running_{false};
     std::atomic<bool> last_ping_success_{false};
     std::atomic<bool> segment_desc_publish_pending_{false};
     std::atomic<bool> rpc_meta_publish_pending_{false};
     ErrorCode ConnectMasterEndpoint(const std::string& address);
     ErrorCode SwitchLeader(const ha::MasterView& target_view);
     void LeaderMonitorThreadMain();
-    TimerScheduler::Duration RunStorageHeartbeatTick();
+    void StorageHeartbeatThreadMain();
+    void TaskPollThreadMain();
     void EnsureStorageControlPlaneStarted();
     void PollAndDispatchTasks();
     void SubmitTask(const TaskAssignment& assignment);
@@ -1447,11 +1334,11 @@ class Client {
     tl::expected<void, ErrorCode> Move(const std::string& key,
                                        const std::string& source,
                                        const std::string& target);
-    tl::expected<void, ErrorCode> Move(
-        const std::string& key, const std::string& tenant_id,
-        const std::string& source, const std::string& target,
-        const UUID* task_id = nullptr,
-        bool* target_allocation_failed = nullptr);
+    tl::expected<void, ErrorCode> Move(const std::string& key,
+                                       const std::string& tenant_id,
+                                       const std::string& source,
+                                       const std::string& target,
+                                       const UUID* task_id = nullptr);
 
     // Task thread pool for async task execution
     ThreadPool task_thread_pool_;

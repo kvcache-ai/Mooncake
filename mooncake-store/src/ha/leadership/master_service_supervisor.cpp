@@ -26,7 +26,6 @@
 #include "rpc_service.h"
 #include "rpc_worker_pool.h"
 #include "shutdown_request.h"
-#include "sibling_rpc_services.h"
 
 namespace mooncake {
 namespace ha {
@@ -80,11 +79,6 @@ tl::expected<HABackendSpec, ErrorCode> BuildHABackendSpec(
 
     auto connstring = ResolveHABackendConnstring(config);
     if (connstring.empty()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (backend_type.value() == HABackendType::REDIS &&
-        !IsValidRedisReplicaCount(
-            config.ha_redis_expected_replicas_per_shard)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -437,7 +431,9 @@ ErrorCode ClaimProducerViewForServing(
 
 void EnterStandbyMode(MasterAdminServer& admin_server,
                       StandbyController& standby_controller,
+                      std::atomic<bool>& accept_runtime_updates,
                       const std::optional<MasterView>& leader_view) {
+    accept_runtime_updates.store(true, std::memory_order_release);
     UpdateObservedLeader(admin_server, standby_controller, leader_view);
 
     auto err = standby_controller.StartStandby(leader_view);
@@ -449,19 +445,25 @@ void EnterStandbyMode(MasterAdminServer& admin_server,
     }
 
     SetRuntimeState(admin_server, standby_controller.GetStandbyRuntimeState());
-    admin_server.SetRuntimeStateProvider([&standby_controller] {
-        return standby_controller.GetStandbyRuntimeState();
-    });
 }
 
 int RunSupervisorLoop(const HABackendSpec& spec,
                       const MasterServiceSupervisorConfig& config,
                       MasterAdminServer& admin_server,
-                      StandbyController& standby_controller,
+                      std::unique_ptr<StandbyController> standby_controller,
                       const std::function<bool()>& shutdown_requested) {
     auto label_reconciler = MakeLeaderLabelReconciler(config);
     label_reconciler.SetLeader(false);
     SetRuntimeState(admin_server, MasterRuntimeState::kStarting);
+    std::atomic<bool> accept_standby_runtime_updates{false};
+    standby_controller->SetStandbyRuntimeStateCallback(
+        [&](MasterRuntimeState state) {
+            if (!accept_standby_runtime_updates.load(
+                    std::memory_order_acquire)) {
+                return;
+            }
+            SetRuntimeState(admin_server, state);
+        });
 
     // Every supervisor-selected shutdown ends here without unwinding.
     // Returning would destroy the per-iteration coordinator, and the etcd
@@ -470,7 +472,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                              const ShutdownLease& lease) -> int {
         LOG(INFO) << "Shutdown requested, finishing from phase=" << phase;
         admin_server.Stop();
-        standby_controller.StopStandby();
+        accept_standby_runtime_updates.store(false, std::memory_order_release);
+        standby_controller->StopStandby();
         ExitAfterShutdown(FinishShutdown(lease));
     };
     // Result of the ordinary release that ended the previous term, for a
@@ -480,7 +483,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
     if (ShutdownObserved(shutdown_requested)) {
         return shutdown_exit("starting", ShutdownLease{});
     }
-    EnterStandbyMode(admin_server, standby_controller, std::nullopt);
+    EnterStandbyMode(admin_server, *standby_controller,
+                     accept_standby_runtime_updates, std::nullopt);
 
     while (true) {
         if (ShutdownObserved(shutdown_requested)) {
@@ -511,8 +515,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 return shutdown_exit("candidate", ShutdownLease{});
             }
             if (!current_view) {
-                EnterStandbyMode(admin_server, standby_controller,
-                                 std::nullopt);
+                EnterStandbyMode(admin_server, *standby_controller,
+                                 accept_standby_runtime_updates, std::nullopt);
                 if (HandleSupervisorError("read current leader view",
                                           current_view.error(), spec.type)) {
                     return -1;
@@ -520,7 +524,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 break;
             }
 
-            UpdateObservedLeader(admin_server, standby_controller,
+            UpdateObservedLeader(admin_server, *standby_controller,
                                  current_view.value());
             if (!current_view.value().has_value()) {
                 if (ShutdownObserved(shutdown_requested)) {
@@ -532,7 +536,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     if (ShutdownObserved(shutdown_requested)) {
                         return shutdown_exit("candidate", ShutdownLease{});
                     }
-                    EnterStandbyMode(admin_server, standby_controller,
+                    EnterStandbyMode(admin_server, *standby_controller,
+                                     accept_standby_runtime_updates,
                                      std::nullopt);
                     if (HandleSupervisorError("acquire leadership",
                                               acquire.error(), spec.type)) {
@@ -542,7 +547,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 }
 
                 if (acquire->observed_view.has_value()) {
-                    UpdateObservedLeader(admin_server, standby_controller,
+                    UpdateObservedLeader(admin_server, *standby_controller,
                                          acquire->observed_view);
                 }
 
@@ -556,7 +561,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 if (ShutdownObserved(shutdown_requested)) {
                     return shutdown_exit("candidate", ShutdownLease{});
                 }
-                EnterStandbyMode(admin_server, standby_controller,
+                EnterStandbyMode(admin_server, *standby_controller,
+                                 accept_standby_runtime_updates,
                                  acquire->observed_view);
                 std::optional<ViewVersionId> observed_version = std::nullopt;
                 if (acquire->observed_view.has_value()) {
@@ -571,11 +577,12 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     }
                     break;
                 }
-                ApplyCurrentView(admin_server, standby_controller, *wait);
+                ApplyCurrentView(admin_server, *standby_controller, *wait);
                 continue;
             }
 
-            EnterStandbyMode(admin_server, standby_controller,
+            EnterStandbyMode(admin_server, *standby_controller,
+                             accept_standby_runtime_updates,
                              current_view.value());
             const auto& known_view = current_view.value().value();
             auto wait = leader_coordinator.WaitForViewChange(
@@ -587,7 +594,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 }
                 break;
             }
-            ApplyCurrentView(admin_server, standby_controller, *wait);
+            ApplyCurrentView(admin_server, *standby_controller, *wait);
         }
 
         if (!leadership_session.has_value()) {
@@ -629,7 +636,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             return shutdown_exit("claim", term_lease);
         }
         if (claim_error != ErrorCode::OK) {
-            EnterStandbyMode(admin_server, standby_controller,
+            EnterStandbyMode(admin_server, *standby_controller,
+                             accept_standby_runtime_updates,
                              leadership_session->view);
             if (HandleLeadershipPhaseError(
                     "producer view claim failure", "claim producer view",
@@ -639,13 +647,14 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             continue;
         }
 
-        admin_server.SetRuntimeStateProvider({});
-        auto promotion_ctx = standby_controller.PromoteStandbyAndExport();
+        accept_standby_runtime_updates.store(false, std::memory_order_release);
+        auto promotion_ctx = standby_controller->PromoteStandbyAndExport();
         if (ShutdownObserved(shutdown_requested)) {
             return shutdown_exit("promotion", term_lease);
         }
         if (!promotion_ctx) {
-            EnterStandbyMode(admin_server, standby_controller,
+            EnterStandbyMode(admin_server, *standby_controller,
+                             accept_standby_runtime_updates,
                              leadership_session->view);
             if (HandleLeadershipPhaseError("standby promotion failure",
                                            "promote standby for serve",
@@ -667,7 +676,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     const uint64_t applied_seq =
                         promotion_ctx->applied_cursor.last_seq;
                     auto restore_err =
-                        standby_controller.RestorePromotionBaseline(
+                        standby_controller->RestorePromotionBaseline(
                             std::move(*promotion_ctx));
                     if (restore_err != ErrorCode::OK) {
                         LOG(ERROR)
@@ -678,7 +687,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                   << "applied_seq=" << applied_seq;
                     }
                 }
-                EnterStandbyMode(admin_server, standby_controller, leader_view);
+                EnterStandbyMode(admin_server, *standby_controller,
+                                 accept_standby_runtime_updates, leader_view);
             };
 
         if (renewal.Lost()) {
@@ -740,9 +750,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         auto wrapped_master_service = std::make_shared<WrappedMasterService>(
             wrapped_config, config.http_metadata_server,
             config.http_metadata_remote_url);
-        // Ephemeral per-term sibling RPC services; declared before worker_pool
-        // so queued handlers drain before sibling_services is destroyed.
-        SiblingRpcServices sibling_services;
         // Runs the term's handlers once they are registered. It drains before
         // the service goes, so release the service through release_service.
         std::unique_ptr<RpcWorkerPool> worker_pool;
@@ -918,8 +925,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 : config.rpc_thread_num);
         mooncake::RegisterRpcService(server, *wrapped_master_service,
                                      worker_pool.get());
-        mooncake::RegisterSiblingRpcServices(server, sibling_services,
-                                             worker_pool.get());
 
         auto leadership_monitor = leader_coordinator.StartLeadershipMonitor(
             *leadership_session,
@@ -1088,10 +1093,12 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             return_to_standby(current_view ? current_view.value()
                                            : std::nullopt);
         } else if (current_view) {
-            EnterStandbyMode(admin_server, standby_controller,
+            EnterStandbyMode(admin_server, *standby_controller,
+                             accept_standby_runtime_updates,
                              current_view.value());
         } else {
-            EnterStandbyMode(admin_server, standby_controller, std::nullopt);
+            EnterStandbyMode(admin_server, *standby_controller,
+                             accept_standby_runtime_updates, std::nullopt);
         }
     }
 
@@ -1116,9 +1123,7 @@ int MasterServiceSupervisor::Start() {
 
     std::unique_ptr<StandbyController> standby_controller;
     try {
-        standby_controller = CreateStandbyController(*spec, config_, [this] {
-            return ShutdownObserved(shutdown_requested_);
-        });
+        standby_controller = CreateStandbyController(*spec, config_);
     } catch (const std::exception& error) {
         LOG(ERROR) << "Standby dependency initialization failed: "
                    << error.what();
@@ -1133,7 +1138,8 @@ int MasterServiceSupervisor::Start() {
                    << metrics.port;
         return -1;
     }
-    return RunSupervisorLoop(*spec, config_, admin_server, *standby_controller,
+    return RunSupervisorLoop(*spec, config_, admin_server,
+                             std::move(standby_controller),
                              shutdown_requested_);
 }
 

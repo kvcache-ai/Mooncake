@@ -8,10 +8,10 @@ use mooncake_store_core::{
     ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate, ColdTierPutDeviceResult,
     ColdTierUsageDelta, HandoffPlan, LogicalObjectId, MetadataBackend, NamespaceScope, ObjectKey,
     ObjectRoute, Result, ReuseIdentity, RoutePolicy, RoutePolicyDomain, RouteVersion,
-    SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError, TenantObjectAccounting,
-    TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
-    TenantQuotaFinalizeRequest, TenantQuotaReservation, TenantQuotaReservationOutcome,
-    TenantQuotaReservationRequest, TenantQuotaState,
+    SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentReservation, StoreError,
+    TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
+    TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest, TenantQuotaReservation,
+    TenantQuotaReservationOutcome, TenantQuotaReservationRequest, TenantQuotaState,
 };
 
 // ---------------------------------------------------------------------------
@@ -29,6 +29,8 @@ pub struct OperationCounts {
     pub get_segment: AtomicU64,
     pub list_segments: AtomicU64,
     pub update_segment_state: AtomicU64,
+    pub reserve_segment: AtomicU64,
+    pub release_segment: AtomicU64,
     pub get_object_route: AtomicU64,
     pub list_object_routes: AtomicU64,
     pub compare_and_swap_object_route: AtomicU64,
@@ -151,6 +153,28 @@ impl MetadataBackend for CountingMetadataBackend {
             .update_segment_state
             .fetch_add(1, Ordering::Relaxed);
         self.inner.update_segment_state(owner, segment, next)
+    }
+
+    fn reserve_segment(
+        &self,
+        owner: &ClientRuntimeId,
+        segment: &SegmentName,
+        length_bytes: u64,
+    ) -> Result<SegmentReservation> {
+        self.counts.reserve_segment.fetch_add(1, Ordering::Relaxed);
+        self.inner.reserve_segment(owner, segment, length_bytes)
+    }
+
+    fn release_segment(
+        &self,
+        owner: &ClientRuntimeId,
+        segment: &SegmentName,
+        offset_bytes: u64,
+        length_bytes: u64,
+    ) -> Result<()> {
+        self.counts.release_segment.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .release_segment(owner, segment, offset_bytes, length_bytes)
     }
 
     fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
@@ -466,6 +490,28 @@ impl MetadataBackend for FaultyMetadataBackend {
     ) -> Result<()> {
         self.check()?;
         self.inner.update_segment_state(owner, segment, next)
+    }
+
+    fn reserve_segment(
+        &self,
+        owner: &ClientRuntimeId,
+        segment: &SegmentName,
+        length_bytes: u64,
+    ) -> Result<SegmentReservation> {
+        self.check()?;
+        self.inner.reserve_segment(owner, segment, length_bytes)
+    }
+
+    fn release_segment(
+        &self,
+        owner: &ClientRuntimeId,
+        segment: &SegmentName,
+        offset_bytes: u64,
+        length_bytes: u64,
+    ) -> Result<()> {
+        self.check()?;
+        self.inner
+            .release_segment(owner, segment, offset_bytes, length_bytes)
     }
 
     fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {

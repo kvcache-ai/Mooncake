@@ -33,17 +33,11 @@ def _run_python(
 
 
 _CENTRALIZED_PUBLIC_NAMES = {
-    "NOF_ENABLED",
     "RangedReadSnapshot",
-    "KeyProber",
     "ObjectDataType",
-    "KVCacheKind",
     "SoftPinAction",
     "ReplicateConfig",
     "ExistOptions",
-    "PieceTarget",
-    "PutItem",
-    "PhysicalPlacement",
     "ReplicaStatus",
     "MemoryDescriptor",
     "DiskDescriptor",
@@ -117,14 +111,8 @@ sys.modules[native.__name__] = native
 
 store = importlib.import_module("mooncake.store")
 assert store._BACKEND == "centralized"
-assert "mooncake._store_rs" not in sys.modules
-assert "mooncake._store_p2p" not in sys.modules
 assert set(expected) == set(store.__all__)
-assert all(
-    getattr(store, name) is getattr(native, name)
-    for name in expected
-    if name != "EngramStore"
-)
+assert all(getattr(store, name) is getattr(native, name) for name in expected if name != "EngramStore")
 from mooncake.engram import EngramStore
 assert store.EngramStore is EngramStore
 assert not hasattr(store, "EngramStoreConfig")
@@ -231,21 +219,13 @@ class NativeStore:
 
 native = types.ModuleType("mooncake._store_p2p")
 native.MooncakeDistributedStore = NativeStore
-native.P2PRouteDescriptor = object()
 sys.modules[native.__name__] = native
 
-import mooncake.store as facade
 from mooncake.store import MooncakeDistributedStore
 from mooncake.store.p2p.store import MooncakeDistributedStore as P2PStore
 
-assert facade._BACKEND == "p2p"
 assert MooncakeDistributedStore is P2PStore
-assert not hasattr(MooncakeDistributedStore, "init_all")
-assert "Descriptor" not in facade.__all__
-assert not hasattr(facade, "Descriptor")
-assert facade.P2PRouteDescriptor is native.P2PRouteDescriptor
 assert "mooncake._store" not in sys.modules
-assert "mooncake._store_rs" not in sys.modules
 store = MooncakeDistributedStore()
 assert isinstance(store, NativeStore)
 tier = {"tiers": [{"type": "DRAM", "capacity": "64MB"}]}
@@ -344,16 +324,13 @@ for name in (
     "_serialize_tensor",
     "_tensor_metadata_size",
     "_deserialize_tensor",
-    "PieceTarget",
-    "PutItem",
-    "PhysicalPlacement",
 ):
     try:
         getattr(store, name)
     except AttributeError as error:
         assert "centralized Store API" in str(error)
     else:
-        raise AssertionError(f"Store-RS must reject centralized-only Store API {name}")
+        raise AssertionError(f"Store-RS must reject centralized Store internal helper {name}")
 """,
         backend="rs",
     )
@@ -376,7 +353,7 @@ def test_rs_selection_without_private_extension_has_a_feature_error(
     assert "requires a Mooncake wheel built with WITH_STORE_RS=ON" in result.stderr
 
 
-@pytest.mark.parametrize("backend", ["centralized", "rs", "p2p"])
+@pytest.mark.parametrize("backend", ["rs", "p2p"])
 def test_importing_mooncake_does_not_load_a_store_backend(
     tmp_path: Path, backend: str
 ) -> None:

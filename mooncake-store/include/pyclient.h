@@ -1,7 +1,5 @@
 #pragma once
 
-#include "cold_write.h"
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -9,7 +7,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -150,15 +147,6 @@ class ClientRequester {
     // Drains in-flight offload RPCs before the pools member is released
     // (#3909).
     ~ClientRequester();
-
-    tl::expected<void, ErrorCode> cold_write_begin(
-        const std::string &endpoint, const ColdWriteRequest &request);
-    tl::expected<void, ErrorCode> cold_write_chunk(const std::string &endpoint,
-                                                   const ColdWriteChunk &chunk);
-    tl::expected<void, ErrorCode> cold_write_cancel(
-        const std::string &endpoint, const ColdWriteRequest &request);
-    tl::expected<void, ErrorCode> cold_write_finish(
-        const std::string &endpoint, const ColdWriteRequest &request);
 
     /**
      * @brief Retrieves multiple objects from a remote Transfer Engine (TE)
@@ -461,11 +449,6 @@ class PyClient {
         const std::vector<std::string> &keys,
         const std::vector<std::vector<void *>> &all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
-        const ReplicateConfig &config = ReplicateConfig{}) = 0;
-
-    // PiecePut entry point (zero-copy registered buffers).
-    virtual std::vector<int> batch_put(
-        std::span<const Client::PutItem> items,
         const ReplicateConfig &config = ReplicateConfig{}) = 0;
 
     // Put/get sessions. Default stubs keep DummyClient unchanged; RealClient

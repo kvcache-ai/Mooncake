@@ -115,7 +115,6 @@ class StandbyMetadataStore final : public MetadataStore {
     std::unordered_map<uint64_t, WeightRevisionLease> weight_leases_;
     std::unordered_map<uint64_t, WeightRevisionLease> weight_lease_tombstones_;
     std::unordered_map<uint64_t, WeightResidencyOperation> weight_operations_;
-    std::map<WeightLineageIdentity, WeightLineageMetadata> weight_lineages_;
     uint64_t next_weight_lease_id_{1};
     uint64_t next_weight_operation_id_{1};
 };

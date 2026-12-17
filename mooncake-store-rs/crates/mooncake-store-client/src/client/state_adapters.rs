@@ -3,11 +3,19 @@ struct LocalAuthorityAdapter {
     route_write_gate: SharedRouteWriteGate,
 }
 
-
+fn lifecycle_accepts_writes(lifecycle_state: &SharedLifecycleState, component: &str) -> Result<()> {
+    let state = decode_lifecycle_state(lifecycle_state.load(Ordering::SeqCst));
+    if state == ClientLifecycleState::Active {
+        return Ok(());
+    }
+    Err(StoreError::InvalidState(format!(
+        "{component} is {state:?}; refusing new writes"
+    )))
+}
 
 impl LocalAuthorityAdapter {
     fn ensure_accepting_writes(&self) -> Result<()> {
-        self.lifecycle_state.ensure_accepting_writes("route authority")
+        lifecycle_accepts_writes(&self.lifecycle_state, "route authority")
     }
 
     fn write_guard(&self) -> Result<RouteWritePermit<'_>> {
@@ -209,7 +217,7 @@ struct LocalAllocatorAdapter {
 
 impl LocalAllocatorAdapter {
     fn ensure_accepting_writes(&self) -> Result<()> {
-        self.lifecycle_state.ensure_accepting_writes("storage allocator")
+        lifecycle_accepts_writes(&self.lifecycle_state, "storage allocator")
     }
 
     fn pending_publish_deadline_ms(&self, length_bytes: u64) -> u64 {

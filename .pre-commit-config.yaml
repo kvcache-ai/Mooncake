@@ -37,7 +37,7 @@ repos:
         files: '\.(c|cc|cpp|cxx|cu|cuh|h|hpp)$'
         exclude: '^(extern/|build/|.*/build/|FAST25-release/|.*cachelib_memory_allocator/|.*/thirdparty/.*)'
         require_serial: true
-      # Regenerate the committed dlopen bindings when either header or the generator
+      # Regenerate the committed dlopen bindings when store_c.h or the generator
       # inputs change; a resulting diff fails the commit so they can't go stale.
       - id: store-rust-dlopen-bindings
         name: Regenerate Mooncake Store Rust dlopen bindings
@@ -45,7 +45,7 @@ repos:
         language: system
         pass_filenames: false
         require_serial: true
-        files: '^(mooncake-store/include/store_c\.h|mooncake-store/rust/(native/master_rpc\.h|Cargo\.(toml|lock)|examples/generate_dlopen_bindings\.rs|src/generated/ffi_dlopen_bindings\.rs))$'
+        files: '^(mooncake-store/include/store_c\.h|mooncake-store/rust/(Cargo\.(toml|lock)|examples/generate_dlopen_bindings\.rs|src/generated/ffi_dlopen_bindings\.rs))$'
       - id: store-rs-rustfmt
         name: Check Store-RS Rust formatting
         entry: cargo fmt --all --manifest-path mooncake-store-rs/Cargo.toml -- --check
@@ -75,7 +75,7 @@ repos:
     hooks:
       - id: codespell
         exclude: '^(extern/|FAST25-release/)'
-        args: ['--ignore-words-list=te,mooncake,KVCache,cann,hsa,crate,coo,renderd']
+        args: ['--ignore-words-list=te,mooncake,KVCache,cann,hsa,crate,coo']
 
   - repo: https://github.com/cheshirekow/cmake-format-precommit
     rev: v0.6.13

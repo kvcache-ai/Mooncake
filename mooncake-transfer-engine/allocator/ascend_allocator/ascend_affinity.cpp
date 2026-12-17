@@ -37,8 +37,6 @@
 #include <acl/acl.h>
 #include <glog/logging.h>
 
-#include "ascend_device_index.h"
-
 namespace mooncake {
 namespace {
 
@@ -152,12 +150,6 @@ std::vector<int> IntersectAllowed(const std::vector<int>& cpus) {
 
 using DsmiInfoFn = int (*)(unsigned int, unsigned int, unsigned int, void*,
                            unsigned int*);
-using DsmiPhyIdFromLogicIdFn = int (*)(unsigned int, unsigned int*);
-
-struct DsmiApi {
-    DsmiInfoFn get_device_info = nullptr;
-    DsmiPhyIdFromLogicIdFn get_phyid_from_logicid = nullptr;
-};
 
 // DSMI_MAIN_CMD_UB / URMA device name. A5 Server affinity is the NUMA node
 // of that UB device; the cpulist is every CPU on the node.
@@ -165,9 +157,8 @@ constexpr unsigned int kDsmiMainCmdUb = 62;
 constexpr unsigned int kDsmiUbSubUrmaName = 3;
 constexpr size_t kUrmaNameCap = 64;
 
-const DsmiApi& LoadDsmiApi() {
-    static const DsmiApi api = []() -> DsmiApi {
-        DsmiApi loaded;
+DsmiInfoFn LoadDsmiInfo() {
+    static DsmiInfoFn fn = []() -> DsmiInfoFn {
         const char* paths[] = {
             "libdrvdsmi_host.so",
             "/usr/local/Ascend/driver/lib64/driver/libdrvdsmi_host.so",
@@ -182,22 +173,17 @@ const DsmiApi& LoadDsmiApi() {
             (void)dlerror();
         }
         if (handle == nullptr) {
-            return loaded;
+            return nullptr;
         }
-        auto load_sym = [handle](const char* name) -> void* {
-            dlerror();
-            void* sym = dlsym(handle, name);
-            (void)dlerror();
-            return sym;
-        };
-        loaded.get_device_info =
-            reinterpret_cast<DsmiInfoFn>(load_sym("dsmi_get_device_info"));
-        loaded.get_phyid_from_logicid =
-            reinterpret_cast<DsmiPhyIdFromLogicIdFn>(
-                load_sym("dsmi_get_phyid_from_logicid"));
-        return loaded;
+        dlerror();
+        void* sym = dlsym(handle, "dsmi_get_device_info");
+        (void)dlerror();
+        if (sym == nullptr) {
+            return nullptr;
+        }
+        return reinterpret_cast<DsmiInfoFn>(sym);
     }();
-    return api;
+    return fn;
 }
 
 bool ReadFirstLine(const std::string& path, std::string* line) {
@@ -211,48 +197,12 @@ bool ReadFirstLine(const std::string& path, std::string* line) {
     return true;
 }
 
-// Resolve a host-global physical device ID (falling back to driver logical ID,
-// then user ID) so independent single-device processes and multi-device
-// standalone holders agree on the same NUMA node even under
-// ASCEND_RT_VISIBLE_DEVICES remapping.
-//
-// Note on AscendCL naming: despite its parameter name,
-// aclrtGetPhyDevIdByLogicDevId() takes an ACL process-visible user device ID
-// (consistent with ascend_allocator.cpp, utils.cpp, and resource_config.cpp).
-// Passing the driver logical ID from aclrtGetLogicDevIdByUserDevId() into
-// aclrtGetPhyDevIdByLogicDevId() fails with ACL_ERROR_RT_INVALID_DEVICE or
-// resolves a different device under ASCEND_RT_VISIBLE_DEVICES remapping. Only
-// the DSMI fallback (dsmi_get_phyid_from_logicid) expects the driver logical
-// ID returned by aclrtGetLogicDevIdByUserDevId().
-int32_t ResolvePhysicalDeviceId(const DsmiApi& dsmi, int32_t user_id) {
-    int32_t physical_id = -1;
-    if (aclrtGetPhyDevIdByLogicDevId(user_id, &physical_id) == ACL_ERROR_NONE &&
-        physical_id >= 0) {
-        return physical_id;
-    }
-    int32_t logic_id = -1;
-    if (aclrtGetLogicDevIdByUserDevId(user_id, &logic_id) == ACL_ERROR_NONE &&
-        logic_id >= 0) {
-        if (dsmi.get_phyid_from_logicid != nullptr) {
-            unsigned int phy = 0;
-            if (dsmi.get_phyid_from_logicid(static_cast<unsigned int>(logic_id),
-                                            &phy) == 0) {
-                return static_cast<int32_t>(phy);
-            }
-        }
-        return logic_id;
-    }
-    return user_id;
-}
-
-// A5 (Ascend950) hardware NUMA lookup via DSMI URMA sysfs.
 // numa_out is the node id. The returned CPUs are that node's cpulist,
-// intersected with this process's cpuset. Empty means hardware NUMA could not
-// be read directly.
+// intersected with this process's cpuset. Empty means do not bind.
 // ACL callers provide a user device ID. DSMI expects the driver logical ID;
 // ASCEND_RT_VISIBLE_DEVICES may make these differ even inside a container.
-std::vector<int> CpusForUserDeviceA5(const DsmiApi& dsmi, int32_t user_id,
-                                     int* numa_out) {
+std::vector<int> CpusForUserDevice(DsmiInfoFn info, int32_t user_id,
+                                   int* numa_out) {
     *numa_out = -1;
     int32_t logic_id = -1;
     const aclError logic_ret =
@@ -263,18 +213,15 @@ std::vector<int> CpusForUserDeviceA5(const DsmiApi& dsmi, int32_t user_id,
         return {};
     }
 
-    if (dsmi.get_device_info == nullptr) {
-        return {};
-    }
     char name[kUrmaNameCap];
     std::memset(name, 0, sizeof(name));
     unsigned int size = sizeof(name);
-    const int ret =
-        dsmi.get_device_info(static_cast<unsigned int>(logic_id),
-                             kDsmiMainCmdUb, kDsmiUbSubUrmaName, name, &size);
+    const int ret = info(static_cast<unsigned int>(logic_id), kDsmiMainCmdUb,
+                         kDsmiUbSubUrmaName, name, &size);
     if (ret != 0 || name[0] == '\0') {
-        LOG(INFO) << "[affinity] DSMI URMA name unavailable for logic device "
-                  << logic_id << ", ret=" << ret;
+        LOG(WARNING)
+            << "[affinity] DSMI URMA name unavailable for logic device "
+            << logic_id << ", ret=" << ret;
         return {};
     }
 
@@ -349,21 +296,32 @@ const std::vector<std::pair<int, std::vector<int>>>& NodeCpuLists() {
     return nodes;
 }
 
+void SpreadDevicesAcrossNumaNodes(
+    AscendAffinityPlan& plan, const std::vector<int32_t>& logic_device_ids) {
+    const auto& nodes = NodeCpuLists();
+    const auto assignment =
+        AllocateUnreadDevicesToNumaNodes(logic_device_ids.size(), nodes);
+    if (assignment.empty()) {
+        return;
+    }
+    for (size_t i = 0; i < plan.per_device_cpus.size() && i < assignment.size();
+         ++i) {
+        if (!plan.per_device_cpus[i].empty()) {
+            continue;
+        }
+        const auto& node = nodes[assignment[i]];
+        plan.per_device_cpus[i] = node.second;
+        LOG(INFO) << "[affinity] device " << logic_device_ids[i]
+                  << " has no readable NUMA node, spread onto node "
+                  << node.first
+                  << ", cpus=" << FormatCpuRanges(plan.per_device_cpus[i]);
+    }
+}
+
 }  // namespace
 
 const std::vector<std::pair<int, std::vector<int>>>& NumaNodeCpuLists() {
     return NodeCpuLists();
-}
-
-std::optional<size_t> SelectNumaNodeForDevice(
-    int32_t global_device_id,
-    const std::vector<std::pair<int, std::vector<int>>>& nodes) {
-    if (nodes.size() < 2) {
-        return std::nullopt;
-    }
-    const size_t id =
-        global_device_id < 0 ? 0 : static_cast<size_t>(global_device_id);
-    return id % nodes.size();
 }
 
 std::vector<size_t> AllocateUnreadDevicesToNumaNodes(
@@ -390,110 +348,42 @@ std::vector<size_t> AllocateUnreadDevicesToNumaNodes(
     return assignment;
 }
 
-namespace {
-
-AscendAffinityPlan BuildNonA5AffinityPlan(
-    const std::vector<int32_t>& user_device_ids) {
-    AscendAffinityPlan plan;
-    plan.per_device_cpus.assign(user_device_ids.size(), {});
-    const auto& nodes = NodeCpuLists();
-    if (nodes.size() < 2) {
-        return plan;
-    }
-
-    const DsmiApi& dsmi = LoadDsmiApi();
-    bool all_same_numa = true;
-    int shared_numa = -1;
-    for (size_t i = 0; i < user_device_ids.size(); ++i) {
-        const int32_t user_id = user_device_ids[i];
-        const int32_t phy_id = ResolvePhysicalDeviceId(dsmi, user_id);
-        const auto node_idx = SelectNumaNodeForDevice(phy_id, nodes);
-        if (!node_idx.has_value()) {
-            all_same_numa = false;
-            continue;
-        }
-        const auto& node = nodes[*node_idx];
-        plan.per_device_cpus[i] = node.second;
-        const int numa = node.first;
-        LOG(INFO) << "[affinity] device " << user_id << " (phy=" << phy_id
-                  << ") mapped to node " << numa
-                  << ", cpus=" << FormatCpuRanges(plan.per_device_cpus[i]);
-        if (shared_numa < 0) {
-            shared_numa = numa;
-        } else if (numa != shared_numa) {
-            all_same_numa = false;
-        }
-    }
-
-    if (all_same_numa && shared_numa >= 0 && !plan.per_device_cpus[0].empty()) {
-        plan.shared_cpus = plan.per_device_cpus[0];
-        LOG(INFO) << "[affinity] set success, numa=" << shared_numa
-                  << ", cpus=" << FormatCpuRanges(plan.shared_cpus);
-    }
-    return plan;
-}
-
-AscendAffinityPlan BuildA5AffinityPlan(
-    const std::vector<int32_t>& user_device_ids) {
-    AscendAffinityPlan plan;
-    plan.per_device_cpus.assign(user_device_ids.size(), {});
-
-    const DsmiApi& dsmi = LoadDsmiApi();
-    bool all_same_numa = true;
-    int shared_numa = -1;
-    std::vector<size_t> unread;
-    for (size_t i = 0; i < user_device_ids.size(); ++i) {
-        int numa = -1;
-        plan.per_device_cpus[i] =
-            CpusForUserDeviceA5(dsmi, user_device_ids[i], &numa);
-        if (plan.per_device_cpus[i].empty() || numa < 0) {
-            all_same_numa = false;
-            unread.push_back(i);
-            continue;
-        }
-        if (shared_numa < 0) {
-            shared_numa = numa;
-        } else if (numa != shared_numa) {
-            all_same_numa = false;
-        }
-    }
-
-    if (all_same_numa && shared_numa >= 0 && !plan.per_device_cpus[0].empty()) {
-        plan.shared_cpus = plan.per_device_cpus[0];
-        LOG(INFO) << "[affinity] set success, numa=" << shared_numa
-                  << ", cpus=" << FormatCpuRanges(plan.shared_cpus);
-        return plan;
-    }
-
-    if (!unread.empty() && user_device_ids.size() > 1) {
-        const auto& nodes = NodeCpuLists();
-        const auto assignment =
-            AllocateUnreadDevicesToNumaNodes(unread.size(), nodes);
-        for (size_t k = 0; k < assignment.size(); ++k) {
-            const size_t idx = unread[k];
-            const auto& node = nodes[assignment[k]];
-            plan.per_device_cpus[idx] = node.second;
-            LOG(INFO) << "[affinity] device " << user_device_ids[idx]
-                      << " has no readable NUMA node, assigned to node "
-                      << node.first
-                      << ", cpus=" << FormatCpuRanges(node.second);
-        }
-    }
-    return plan;
-}
-
-}  // namespace
-
 AscendAffinityPlan BuildAscendAffinityPlan(
     const std::vector<int32_t>& logic_device_ids) {
-    if (logic_device_ids.empty()) {
-        return {};
+    AscendAffinityPlan plan;
+    plan.per_device_cpus.assign(logic_device_ids.size(), {});
+    bool same = !logic_device_ids.empty();
+    int shared_numa = -1;
+    const DsmiInfoFn info = logic_device_ids.empty() ? nullptr : LoadDsmiInfo();
+    if (info == nullptr) {
+        same = false;
     }
-    // Historical parameter name; values originate from ACL user device IDs.
-    if (IsAscendA5Soc()) {
-        return BuildA5AffinityPlan(logic_device_ids);
+    for (size_t i = 0; info != nullptr && i < logic_device_ids.size(); ++i) {
+        // Historical parameter name; these values originate from ACL user IDs.
+        const int32_t user_id = logic_device_ids[i];
+        int numa = -1;
+        plan.per_device_cpus[i] = CpusForUserDevice(info, user_id, &numa);
+        if (plan.per_device_cpus[i].empty()) {
+            same = false;
+            continue;
+        }
+        if (shared_numa < 0) {
+            shared_numa = numa;
+        } else if (numa != shared_numa) {
+            same = false;
+        }
     }
-    return BuildNonA5AffinityPlan(logic_device_ids);
+    const bool set = same && shared_numa >= 0 &&
+                     !plan.per_device_cpus.empty() &&
+                     !plan.per_device_cpus[0].empty();
+    if (set) {
+        plan.shared_cpus = plan.per_device_cpus[0];
+        LOG(INFO) << "[affinity] set success, numa=" << shared_numa
+                  << ", cpus=" << FormatCpuRanges(plan.shared_cpus);
+    } else if (logic_device_ids.size() > 1) {
+        SpreadDevicesAcrossNumaNodes(plan, logic_device_ids);
+    }
+    return plan;
 }
 
 bool TryBindCurrentThread(const std::vector<int>& cpus) {

@@ -23,7 +23,6 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -43,7 +42,6 @@
 #include "transport/device/nccl_device_transport.h"
 #endif
 #ifdef WITH_METRICS
-#include "timer_scheduler.h"
 #include "ylt/metric/counter.hpp"
 #include "ylt/metric/histogram.hpp"
 #endif
@@ -134,10 +132,6 @@ class TransferEngineImpl {
     int closeSegment(SegmentHandle handle);
 
     int removeLocalSegment(const std::string& segment_name);
-
-    int enableMemoryRegistrationReuse();
-
-    void releaseFailedRegistrationBuffer(TransferEngine::OwnedBuffer buffer);
 
     int registerLocalMemory(void* addr, size_t length,
                             const std::string& location = kWildcardLocation,
@@ -237,10 +231,6 @@ class TransferEngineImpl {
             RWSpinlock::WriteGuard guard(send_notifies_lock_);
             notifies_to_send_.erase(batch_id);
         });
-    }
-
-    Status cancelBatch(BatchID batch_id) {
-        return multi_transports_->cancelBatch(batch_id);
     }
 
     int getNotifies(std::vector<TransferMetadata::NotifyDesc>& notifies);
@@ -451,21 +441,6 @@ class TransferEngineImpl {
         auto_discover_config_ = config;
     }
 
-    // See TransferEngine::setRdmaNotifyEnabled().
-    void setRdmaNotifyEnabled(bool enabled) {
-        if (multi_transports_) {
-            LOG(ERROR) << "setRdmaNotifyEnabled() must be called before "
-                          "init(); ignoring it";
-            return;
-        }
-        rdma_notify_enabled_ = enabled;
-    }
-
-    bool rdmaNotifyEnabled() const {
-        return rdma_notify_enabled_.value_or(
-            globalConfig().rdma_notify_enabled);
-    }
-
     // Optional transport hint carried by the protocol argument of init(). An
     // empty value keeps the config written by setAutoDiscover(), which Store
     // uses to pass the protocol of the client before calling init(). A hint
@@ -498,39 +473,15 @@ class TransferEngineImpl {
         return local_topology_;
     }
 
-    bool supportsParallelBatchSubmit(Transport::SegmentID peer) const {
-        return multi_transports_ &&
-               multi_transports_->supportsParallelBatchSubmit(peer);
-    }
-
    private:
     struct MemoryRegion {
         void* addr;
         uint64_t length;
         std::string location;
         bool remote_accessible;
-        size_t users = 0;
-        bool releasing = false;
     };
 
     using MemoryRegionMap = std::map<uintptr_t, MemoryRegion>;
-
-    int registerReusableMemory(const std::vector<BufferEntry>& buffers,
-                               const std::string& location);
-    int unregisterReusableMemory(const std::vector<void*>& addresses);
-    int releaseReusableRegions(const std::vector<void*>& regions);
-    void retryFailedRollbacks();
-    int registerLocalMemoryBatchImpl(const std::vector<BufferEntry>& buffers,
-                                     const std::string& location);
-    int unregisterLocalMemoryBatchImpl(const std::vector<void*>& addresses);
-
-    std::atomic<bool> memory_registration_reuse_{false};
-    std::mutex registration_reuse_mutex_;
-    std::map<uintptr_t, size_t> registration_users_;
-    std::vector<void*> failed_rollbacks_;
-    // Declared before multi_transports_ so any outstanding allocations
-    // outlive the transports during engine destruction.
-    std::vector<TransferEngine::OwnedBuffer> failed_rollback_buffers_;
 
     bool hasOverlapLocked(uintptr_t addr, uint64_t length) const;
 
@@ -550,8 +501,8 @@ class TransferEngineImpl {
     void clearSkipRegistrationLocked(void* addr);
 
     std::shared_ptr<TransferMetadata> metadata_;
-    bool rpc_meta_entry_conflict_ = false;
     std::string local_server_name_;
+    std::shared_ptr<MultiTransport> multi_transports_;
     std::shared_mutex mutex_;
     MemoryRegionMap local_memory_regions_;
     MemoryRegionMap registering_memory_regions_;
@@ -588,8 +539,6 @@ class TransferEngineImpl {
 
     // Discover topology and install transports automatically when enabled.
     AutoDiscoverConfig auto_discover_config_;
-    // Set by setRdmaNotifyEnabled(); unset follows MC_RDMA_NOTIFY_ENABLED.
-    std::optional<bool> rdma_notify_enabled_;
     std::vector<std::string> filter_;
     bool use_barex_ = false;
 
@@ -620,8 +569,8 @@ class TransferEngineImpl {
     std::vector<int64_t> prev_bucket_counts_;
     std::mutex metrics_snapshot_mutex_;
 
-    TimerScheduler metrics_reporting_scheduler_{1};
-    TimerScheduler::TimerPtr metrics_reporting_timer_;
+    std::thread metrics_reporting_thread_;
+    std::atomic<bool> should_stop_metrics_thread_{false};
     bool metrics_enabled_{false};
     uint64_t metrics_interval_seconds_{5};
 
@@ -630,9 +579,6 @@ class TransferEngineImpl {
     void StartMetricsReportingThread();
     void StopMetricsReportingThread();
 #endif
-
-    // Join deferred cleanup before destroying state used by its callbacks.
-    std::unique_ptr<MultiTransport> multi_transports_;
 };
 }  // namespace mooncake
 

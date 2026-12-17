@@ -21,10 +21,6 @@ use std::ffi::NulError;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoreError {
-    /// The native library returned a malformed or incompatible MasterClient response.
-    #[error("invalid MasterClient response for {0}")]
-    InvalidRpcResponse(&'static str),
-
     /// A required pointer argument was null (e.g. the store handle has not
     /// been initialised yet, or an internal allocation failed).
     #[error("null handle or pointer")]

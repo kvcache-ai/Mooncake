@@ -198,7 +198,9 @@ impl RouteMembershipProvider for ClientRouteMembership {
     }
 
     fn reconcile_suspects(&self, leases: &[ClientLease]) {
-        self.suspect_runtime_cache.reconcile_with_leases(leases);
+        self.suspect_runtime_cache
+            .lock()
+            .reconcile_with_leases(leases);
     }
 
     fn retained_live_clients(&self, _operation: &'static str) -> Result<Vec<ClientLease>> {
@@ -206,7 +208,7 @@ impl RouteMembershipProvider for ClientRouteMembership {
     }
 
     fn is_suspect(&self, runtime: &ClientRuntimeId) -> bool {
-        self.suspect_runtime_cache.contains(runtime)
+        self.suspect_runtime_cache.lock().contains(runtime)
     }
 
     fn mark_suspect(
@@ -216,11 +218,12 @@ impl RouteMembershipProvider for ClientRouteMembership {
         observed: Option<&ClientLease>,
     ) {
         self.suspect_runtime_cache
+            .lock()
             .mark(runtime, quarantine_until, observed);
     }
 
     fn clear_suspect(&self, runtime: &ClientRuntimeId) {
-        self.suspect_runtime_cache.clear(runtime);
+        self.suspect_runtime_cache.lock().clear(runtime);
     }
 }
 
@@ -234,6 +237,14 @@ impl RouteMetricsSink for ClientRouteMetricsSink {
 
     fn record_route_cas(&self, outcome: &'static str) {
         registry::record_route_cas(outcome);
+    }
+
+    fn record_route(&self, route: &ObjectRoute) {
+        registry::record_route(route);
+    }
+
+    fn remove_route(&self, key: &ObjectKey) {
+        registry::remove_route(key);
     }
 
     fn record_delete_marker_state(&self, entries: u64, bytes: u64, budget_bytes: u64) {

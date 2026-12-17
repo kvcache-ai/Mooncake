@@ -1,4 +1,4 @@
-# High Availability Design
+# Mooncake Store High Availability Design
 
 ## Overview
 

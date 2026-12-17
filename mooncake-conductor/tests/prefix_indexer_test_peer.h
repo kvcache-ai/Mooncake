@@ -25,7 +25,6 @@ struct BlockPresenceSnapshot {
 
 struct ContextStateSnapshot {
     HashProfile profile;
-    std::optional<VllmExtraKeyFormat> extra_key_format;
     std::map<std::string, std::set<int64_t>> instance_ranks;
     std::map<std::string, std::map<int64_t, common::PublisherKind>>
         instance_publishers;
@@ -117,7 +116,6 @@ class PrefixCacheTableTestPeer {
             std::shared_lock state_lock(state->mutex);
             ContextStateSnapshot state_snapshot;
             state_snapshot.profile = state->profile;
-            state_snapshot.extra_key_format = state->extra_key_format;
             state_snapshot.instance_ranks = state->instance_ranks;
             state_snapshot.instance_publishers = state->instance_publishers;
             for (const auto& [prefix, presence] : state->blocks) {

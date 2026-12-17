@@ -10,10 +10,6 @@
 #include "master_service.h"
 #include "master_service/master_service_test_peer.h"
 #include "object_test_helpers.h"
-#include "segment/pool.h"
-#include "segment/pool_read_access.h"
-#include "segment/pool_write_access.h"
-#include "segment/transaction.h"
 #include "types.h"
 
 #include <glog/logging.h>
@@ -26,7 +22,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace mooncake::test {
@@ -57,11 +52,12 @@ class MasterServiceTest : public ::testing::Test {
     static constexpr uint64_t kStrictTenantQuotaBytes = 4 * 1024 * 1024;
 
     void PauseReplicaCleanup(MasterService& service) {
-        MasterServiceTestPeer::PauseReplicaCleanup(service);
+        MasterServiceTestPeer::ReplicaCleanupWorker(service).Stop();
     }
 
     void ResumeReplicaCleanup(MasterService& service) {
-        MasterServiceTestPeer::ResumeReplicaCleanup(service);
+        MasterServiceTestPeer::ReplicaCleanupWorker(service).Start();
+        MasterServiceTestPeer::ReplicaCleanupWorker(service).Schedule();
     }
 
     std::shared_ptr<ClientLivenessRecord> FindClientLivenessForTest(
@@ -70,7 +66,8 @@ class MasterServiceTest : public ::testing::Test {
             MasterServiceTestPeer::ClientSessions(service), client_id);
     }
 
-    // Stop expiry and close retirement publication so offboarding can drain.
+    // Stop publishing and delivering transitions, leaving residual offboarding
+    // running.
     void QuiesceClientSessionsForTest(MasterService& service) {
         MasterServiceTestPeer::ClientSessions(service).Stop();
     }
@@ -94,38 +91,18 @@ class MasterServiceTest : public ::testing::Test {
                                            const UUID& segment_id,
                                            size_t& metrics_dec_capacity) {
         auto access =
-            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
-        const auto* mounted = access.Catalog().Find(segment_id);
-        if (!mounted) {
-            metrics_dec_capacity = 0;
-            return ErrorCode::SEGMENT_NOT_FOUND;
-        }
-        auto txn = access.PrepareUnmount(segment_id, mounted->client_id);
-        if (!txn) {
-            metrics_dec_capacity = 0;
-            return txn.error();
-        }
-        metrics_dec_capacity = txn->segment().size;
-        prepared_unmounts_for_test_.insert_or_assign(segment_id,
-                                                     std::move(*txn));
-        return ErrorCode::OK;
+            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+        return access.PrepareUnmountSegment(segment_id, metrics_dec_capacity);
     }
 
     ErrorCode CommitUnmountSegmentForTest(MasterService& service,
                                           const UUID& segment_id,
                                           const UUID& client_id,
                                           size_t metrics_dec_capacity) {
-        (void)client_id;
-        (void)metrics_dec_capacity;
-        auto it = prepared_unmounts_for_test_.find(segment_id);
-        if (it == prepared_unmounts_for_test_.end()) {
-            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-        }
-        auto txn = std::move(it->second);
-        prepared_unmounts_for_test_.erase(it);
         auto access =
-            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
-        return std::move(txn).Commit(access);
+            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+        return access.CommitUnmountSegment(segment_id, client_id,
+                                           metrics_dec_capacity);
     }
 
     std::chrono::seconds ClientOffboardingRetryDelayForTest(
@@ -540,37 +517,7 @@ class MasterServiceTest : public ::testing::Test {
         return ns->objects.GroupMembers(group_id);
     }
 
-    struct WeightGroupMemberResidencyForTest {
-        std::string key;
-        std::string residency_affinity_id;
-        ObjectDataType data_type;
-        bool has_memory;
-        bool has_cold;
-    };
-
-    std::vector<WeightGroupMemberResidencyForTest>
-    GetWeightGroupResidencyForTest(MasterService& service,
-                                   const WeightRevisionIdentity& identity,
-                                   const std::string& group_id) {
-        auto result =
-            MasterStoreBackend(service).SnapshotWeightGroup(identity, group_id);
-        EXPECT_TRUE(result.has_value());
-        std::vector<WeightGroupMemberResidencyForTest> members;
-        if (!result) return members;
-        members.reserve(result->size());
-        for (const auto& member : *result) {
-            members.push_back(WeightGroupMemberResidencyForTest{
-                .key = member.key,
-                .residency_affinity_id = member.residency_affinity_id,
-                .data_type = member.data_type,
-                .has_memory = member.has_memory,
-                .has_cold = member.has_cold,
-            });
-        }
-        return members;
-    }
-
-    std::shared_ptr<const Lease> GetGroupLeaseForTest(
+    std::shared_ptr<Lease> GetGroupLeaseForTest(
         MasterService& service, const std::string& group_id,
         const std::string& tenant_id = "default") {
         const TenantId normalized_tenant =
@@ -585,14 +532,11 @@ class MasterServiceTest : public ::testing::Test {
         }
         for (const auto& member_key : ns->objects.GroupMembers(group_id)) {
             if (auto hold = ns->objects.Read(member_key)) {
-                return hold->metadata().GroupLeaseShared();
+                return hold->metadata().lease_;
             }
         }
         return nullptr;
     }
-
-    std::unordered_map<UUID, RegionUnmountTxn, boost::hash<UUID>>
-        prepared_unmounts_for_test_;
 };
 
 }  // namespace mooncake::test

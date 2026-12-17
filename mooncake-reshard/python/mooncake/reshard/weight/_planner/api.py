@@ -44,9 +44,7 @@ def plan_placement_transfer(
         source_fragments,
         target_tensors,
         target_fragments,
-        target_topology=target_placement.topology,
         planning_limits=planning_limits,
-        source_topology=source_placement.topology,
     )
     return _logical_transfer_plan(
         transfer,
@@ -103,8 +101,6 @@ def plan_placement_transfer_to_local_target(
         source_fragments,
         target_tensors,
         target_fragments,
-        target_topology=target_placement.topology,
-        source_topology=source_placement.topology,
         local_target=True,
         planning_limits=planning_limits,
     )
@@ -149,7 +145,6 @@ def plan_stored_transfer_to_target_placement(
         source_manifest.fragments,
         target_tensors,
         target_fragments,
-        target_topology=target_placement.topology,
         planning_limits=planning_limits,
     )
     return _logical_transfer_plan(

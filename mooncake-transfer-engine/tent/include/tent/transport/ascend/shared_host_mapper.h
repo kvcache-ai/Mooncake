@@ -23,7 +23,6 @@
 #include <unordered_map>
 
 #include "tent/runtime/segment.h"
-#include "transport/ascend_transport/ascend_direct_transport/host_memory_pin.h"
 
 namespace mooncake {
 namespace tent {
@@ -50,16 +49,9 @@ class SharedHostMapper {
     // Rebase [dest_addr, dest_addr+length) onto this process's mapping of the
     // owning buffer. Returns false, leaving `local_addr` untouched, when the
     // segment advertises no handle, when the handle cannot be imported, or
-    // when the range escapes the buffer it started in. When `out_region_base`
-    // is non-null, writes the imported base pointer corresponding to
-    // `buffer.addr` so callers can rebase subsequent slices in the same buffer
-    // without re-acquiring the mapper mutex.
+    // when the range escapes the buffer it started in.
     bool Translate(const SegmentDesc& segment, uint64_t dest_addr,
-                   uint64_t length, void** local_addr,
-                   void* acl_context = nullptr,
-                   uint64_t* out_buf_addr = nullptr,
-                   uint64_t* out_buf_length = nullptr,
-                   void** out_region_base = nullptr);
+                   uint64_t length, void** local_addr);
 
    private:
     struct ImportedRegion {
@@ -68,16 +60,13 @@ class SharedHostMapper {
         // Owned mappings are unmapped on destruction. A handle exported by this
         // same process is used in place, so there is nothing to release.
         bool owns_mapping = false;
-        bool pin_attempted = false;
-        HostPinHandle pin{};
     };
 
     // Returns the local base for `handle`, importing it on first use. Negative
     // results are cached too: a handle we cannot open will not become openable,
     // and retrying an open() per transfer would be costly.
     const ImportedRegion* ResolveHandle(const std::string& handle,
-                                        uint64_t remote_base, uint64_t length,
-                                        void* acl_context);
+                                        uint64_t remote_base, uint64_t length);
 
     // Keyed by the handle string, which already encodes the owner pid and fd.
     // A remounted segment therefore gets a new key rather than reusing a stale

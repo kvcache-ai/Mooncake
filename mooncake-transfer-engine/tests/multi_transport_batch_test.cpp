@@ -108,20 +108,6 @@ class BatchRouting : public ::testing::Test {
         return status;
     }
 };
-TEST_F(BatchRouting, CancelKeepsNonRdmaTasksAndClosesTheBatch) {
-    add(1, "tcp");
-    Transport::TransferRequest request{};
-    request.target_id = 1;
-    request.target_offset = 64;
-    request.length = 16;
-    const auto id = multi.allocateBatchID(2);
-    ASSERT_TRUE(multi.submitTransfer(id, {request}).ok());
-    EXPECT_TRUE(multi.cancelBatch(id).ok());
-    EXPECT_TRUE(multi.submitTransfer(id, {request}).IsInvalidArgument());
-    EXPECT_EQ(tcp->addresses, std::vector<uint64_t>{64});
-    EXPECT_TRUE(multi.freeBatchID(id).ok());
-}
-
 TEST_F(BatchRouting, RepeatedAndAlternatingTargetsReachCorrectTransport) {
     add(1, "rdma");
     add(2, "tcp");

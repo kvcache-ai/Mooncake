@@ -8,9 +8,35 @@ use mooncake_store_core::{
     RouteVersion, StoreError,
 };
 
-pub use mooncake_store_authority::{
-    RouteAuthorityPresence, RouteAuthorityRecord, RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE,
-};
+pub const DEFAULT_ROUTE_OWNER_PAGE_SIZE: usize = 256;
+
+/// Authority-local state for one object key.
+///
+/// A record may temporarily contain both a live route and a delete version while
+/// authorities converge. Callers must prefer the delete version when it is
+/// greater than or equal to the live route version.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RouteAuthorityRecord {
+    /// The live route currently retained by this authority, if any.
+    pub route: Option<ObjectRoute>,
+    /// The highest retained delete version for the key, if any.
+    pub delete_version: Option<RouteVersion>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RouteAuthorityPresence {
+    pub live_version: Option<RouteVersion>,
+    pub delete_version: Option<RouteVersion>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteOwnerPage {
+    pub routes: Vec<ObjectRoute>,
+    /// The final route key returned by this page. Callers resume strictly after it.
+    pub next_cursor: Option<String>,
+    /// The owner-local route epoch used to validate the complete paged scan.
+    pub snapshot_epoch: Option<u64>,
+}
 
 /// Parameters for one bounded owner-route page request.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -21,46 +47,17 @@ pub struct RouteOwnerPageQuery {
     pub limit: usize,
 }
 
+impl RouteOwnerPage {
+    pub fn empty() -> Self {
+        Self {
+            routes: Vec::new(),
+            next_cursor: None,
+            snapshot_epoch: None,
+        }
+    }
+}
+
 pub(crate) trait RouteAuthorityClient: Send + Sync {
-    fn batch_get_routes_many(
-        &self,
-        namespace: &str,
-        batches: &[(&ClientLease, &[ObjectKey])],
-    ) -> Vec<Result<Vec<Result<RouteAuthorityRecord>>>> {
-        batches
-            .iter()
-            .map(|(lease, keys)| {
-                self.batch_get_routes(lease, namespace, &lease.runtime.stable_id, keys)
-            })
-            .collect()
-    }
-
-    fn batch_get_route_presence_many(
-        &self,
-        namespace: &str,
-        batches: &[(&ClientLease, &[ObjectKey])],
-    ) -> Vec<Result<Vec<Result<RouteAuthorityPresence>>>> {
-        batches
-            .iter()
-            .map(|(lease, keys)| {
-                self.batch_get_route_presence(lease, namespace, &lease.runtime.stable_id, keys)
-            })
-            .collect()
-    }
-
-    fn batch_contains_routes_many(
-        &self,
-        namespace: &str,
-        batches: &[(&ClientLease, &[ObjectKey])],
-    ) -> Vec<Result<Vec<Result<bool>>>> {
-        batches
-            .iter()
-            .map(|(lease, keys)| {
-                self.batch_contains_routes(lease, namespace, &lease.runtime.stable_id, keys)
-            })
-            .collect()
-    }
-
     fn batch_get_routes(
         &self,
         lease: &ClientLease,

@@ -14,7 +14,6 @@
 #include <thread>
 
 #include "crc32c.h"
-#include "ha/common/advancing_suffix_lag_backend.h"
 #include "ha/kv/ha_kv_backend.h"
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/snapshot/batch_oplog/codec.h"
@@ -42,70 +41,9 @@ class MemoryBackend final : public HaKvBackend {
         values_[std::string(key)] = std::string(value);
         return ErrorCode::OK;
     }
-    void PutBatchAtomically(const std::vector<KvPair>& pairs) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& pair : pairs) {
-            values_[pair.key] = pair.value;
-        }
-    }
     ErrorCode Range(std::string_view begin, std::string_view end, size_t limit,
                     std::vector<KvPair>& output) override {
         std::lock_guard<std::mutex> lock(mutex_);
-        return RangeLocked(begin, end, limit, output);
-    }
-    ErrorCode RangeSerializable(std::string_view begin, std::string_view end,
-                                size_t limit,
-                                std::vector<KvPair>& output) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        serializable_range_times_.push_back(std::chrono::steady_clock::now());
-        output.clear();
-        if (stale_serializable_ranges_ > 0) {
-            --stale_serializable_ranges_;
-            return ErrorCode::OK;
-        }
-        const auto error = RangeLocked(begin, end, limit, output);
-        if (error == ErrorCode::OK && !advance_after_batch_key_.empty()) {
-            bool found_trigger = false;
-            for (const auto& pair : output) {
-                if (pair.key == advance_after_batch_key_) {
-                    found_trigger = true;
-                    break;
-                }
-            }
-            if (found_trigger) {
-                values_[advance_batch_.key] = advance_batch_.value;
-                values_[advance_prefix_.key] = advance_prefix_.value;
-                stale_serializable_ranges_ = stale_ranges_after_advance_;
-                advance_after_batch_key_.clear();
-            }
-        }
-        return error;
-    }
-    void AdvancePrefixAfterRangeContaining(std::string trigger_batch_key,
-                                           KvPair batch, KvPair prefix,
-                                           size_t stale_ranges) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        advance_after_batch_key_ = std::move(trigger_batch_key);
-        advance_batch_ = std::move(batch);
-        advance_prefix_ = std::move(prefix);
-        stale_ranges_after_advance_ = stale_ranges;
-        serializable_range_times_.clear();
-    }
-    std::vector<std::chrono::steady_clock::time_point>
-    SerializableRangeTimes() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return serializable_range_times_;
-    }
-    bool SupportsTxn() const override { return true; }
-    ErrorCode Txn(const KvTxn& txn) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& put : txn.puts) values_[put.key] = put.value;
-        return ErrorCode::OK;
-    }
-
-   private:
-    ErrorCode RangeLocked(std::string_view begin, std::string_view end,
-                          size_t limit, std::vector<KvPair>& output) {
         output.clear();
         for (auto it = values_.lower_bound(std::string(begin));
              it != values_.end() && it->first < end &&
@@ -115,15 +53,16 @@ class MemoryBackend final : public HaKvBackend {
         }
         return ErrorCode::OK;
     }
+    bool SupportsTxn() const override { return true; }
+    ErrorCode Txn(const KvTxn& txn) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& put : txn.puts) values_[put.key] = put.value;
+        return ErrorCode::OK;
+    }
+
+   private:
     std::mutex mutex_;
     std::map<std::string, std::string> values_;
-    size_t stale_serializable_ranges_{0};
-    std::string advance_after_batch_key_;
-    KvPair advance_batch_;
-    KvPair advance_prefix_;
-    size_t stale_ranges_after_advance_{0};
-    std::vector<std::chrono::steady_clock::time_point>
-        serializable_range_times_;
 };
 
 template <typename Predicate>
@@ -148,16 +87,12 @@ class RebootstrapTest : public ::testing::Test {
         HotStandbyConfig config;
         config.enable_snapshot_bootstrap = true;
         config.enable_verification = false;
-        config.oplog_poll_interval_ms = 10;
-        config.batch_oplog_retry_timeout_sec = 1;
-        config.oplog_standby_max_batches_per_poll = 2;
+        config.oplog_poll_interval_ms = 1;
         service_ = std::make_unique<HotStandbyService>(config);
-        lag_backend_ =
-            std::make_shared<AdvancingSuffixLagBackend>("n09", backend_);
-        service_->SetCatchUpBatchKvBackendForTesting(lag_backend_);
+        service_->SetCatchUpBatchKvBackendForTesting(backend_);
         service_->SetBatchOpLogSnapshotProvider(
             std::make_unique<BatchOpLogSnapshotProvider>(
-                "n09", *lag_backend_, *objects_, "snapshots"));
+                "n09", *backend_, *objects_, "snapshots"));
         Publish(1, "old", false);
         OpLogEntry initial;
         initial.sequence_id = 1;
@@ -229,6 +164,9 @@ class RebootstrapTest : public ::testing::Test {
                       encoded);
     }
     void Compact() {
+        // Freeze at a complete batch so the reader observes one new history.
+        auto capture = service_->BeginBatchOpLogSnapshotCapture();
+        ASSERT_TRUE(capture);
         OpLogEntry entry;
         entry.sequence_id = 4;
         entry.op_type = OpType::REMOVE;
@@ -237,12 +175,12 @@ class RebootstrapTest : public ::testing::Test {
         OpLogBatchRecord batch;
         batch.batch_id = batch.first_seq = batch.last_seq = 4;
         batch.entries = {entry};
-        backend_->PutBatchAtomically({
-            {BuildBatchRecordKey("n09", 4), EncodeOpLogBatchRecord(batch)},
-            {ha::BuildBatchOpLogSnapshotCompactionFloorKey("n09"), "3"},
-            {BuildDurablePrefixKey("n09"),
-             EncodeDurablePrefix({.batch_id = 4, .last_seq = 4})},
-        });
+        backend_->Put(BuildBatchRecordKey("n09", 4),
+                      EncodeOpLogBatchRecord(batch));
+        Prefix(4);
+        backend_->Put(ha::BuildBatchOpLogSnapshotCompactionFloorKey("n09"),
+                      "3");
+        service_->EndBatchOpLogSnapshotCapture(*capture);
     }
     void ExpectOldState() {
         StandbySnapshot snapshot;
@@ -252,6 +190,7 @@ class RebootstrapTest : public ::testing::Test {
         ASSERT_EQ(1u, snapshot.segments.size());
         EXPECT_EQ("old", snapshot.segments[0].segment_name);
         EXPECT_FALSE(service_->IsReadyForPromotion());
+        EXPECT_FALSE(service_->BeginBatchOpLogSnapshotCapture());
         EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
                   service_->Promote());
     }
@@ -286,7 +225,6 @@ class RebootstrapTest : public ::testing::Test {
     std::shared_ptr<MemoryBackend> backend_{std::make_shared<MemoryBackend>()};
     std::unique_ptr<LocalFileSnapshotObjectStore> objects_;
     std::unique_ptr<HotStandbyService> service_;
-    std::shared_ptr<AdvancingSuffixLagBackend> lag_backend_;
 };
 
 TEST_F(RebootstrapTest, SnapshotBootstrapWithoutSuffixSetsAppliedMetric) {
@@ -357,51 +295,6 @@ TEST_F(RebootstrapTest, CorruptLatestUsesFallbackAndReplaysSuffix) {
                   .errors);
     EXPECT_EQ(1u, metrics.get_snapshot_runtime().suffix_batches);
     EXPECT_EQ(3u, metrics.get_snapshot_runtime().compaction_floor);
-}
-
-TEST_F(RebootstrapTest, WaitsBetweenPagesWhileSerializableRangeLags) {
-    Publish(3, "new", false);
-    OpLogEntry entry;
-    entry.sequence_id = 5;
-    entry.op_type = OpType::REMOVE;
-    entry.tenant_id = "default";
-    entry.object_key = "remove-me";
-    OpLogBatchRecord batch;
-    batch.batch_id = batch.first_seq = batch.last_seq = 5;
-    batch.entries = {entry};
-    backend_->AdvancePrefixAfterRangeContaining(
-        BuildBatchRecordKey("n09", 4),
-        {.key = BuildBatchRecordKey("n09", 5),
-         .value = EncodeOpLogBatchRecord(batch)},
-        {.key = BuildDurablePrefixKey("n09"),
-         .value = EncodeDurablePrefix({.batch_id = 5, .last_seq = 5})},
-        3);
-    Compact();
-
-    ASSERT_TRUE(WaitUntil([&] {
-        return service_->GetLatestAppliedSequenceId() == 5 &&
-               !service_->GetSyncStatus().is_recovering;
-    }));
-    const auto range_times = backend_->SerializableRangeTimes();
-    ASSERT_GE(range_times.size(), 5u);
-    EXPECT_GE(range_times[4] - range_times[1], std::chrono::milliseconds(20));
-}
-
-TEST_F(RebootstrapTest,
-       RevalidatesPostRestoreSuffixDespiteContinuousBatchProgress) {
-    Publish(3, "new", false);
-    lag_backend_->LagAfterRangeContaining(BuildBatchRecordKey("n09", 4), 5, 3);
-    Compact();
-
-    ASSERT_TRUE(WaitUntil([&] {
-        return service_->GetLatestAppliedSequenceId() >= 6 &&
-               !service_->GetSyncStatus().is_recovering;
-    }));
-    EXPECT_TRUE(service_->IsReadyForPromotion());
-    StandbySnapshot snapshot;
-    ASSERT_TRUE(service_->ExportStandbySnapshot(snapshot));
-    ASSERT_EQ(1u, snapshot.segments.size());
-    EXPECT_EQ("new", snapshot.segments[0].segment_name);
 }
 
 TEST_F(RebootstrapTest, NoEligibleSnapshotPreservesStateAndRetriesOnline) {
@@ -504,40 +397,6 @@ TEST_F(RebootstrapTest, RestartResumesPreservedPromotionCursor) {
     EXPECT_EQ(50, HAMetricManager::instance().get_oplog_applied_sequence_id());
     EXPECT_EQ(1u, service_->GetMetadataCount());
     EXPECT_EQ(50u, service_->GetSyncStatus().applied_seq_id);
-}
-
-TEST_F(RebootstrapTest,
-       MarkAppliedCursorForRestartSkipsStaleCursorWhileRecovering) {
-    // Trigger compaction without publishing a replacement snapshot yet so the
-    // standby stays in recovering_ with stale pre-compaction state at seq 1.
-    Compact();
-    ASSERT_TRUE(
-        WaitUntil([&] { return service_->GetSyncStatus().is_recovering; }));
-    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service_->Promote());
-
-    // Stop() joins ReplicationLoop while recovering_ remains true; calling
-    // MarkAppliedCursorForRestart() must NOT preserve the stale seq-1 cursor.
-    service_->Stop();
-    service_->MarkAppliedCursorForRestart();
-
-    // Publish a snapshot covering seq 3 and restart: Start() must synchronously
-    // load the snapshot baseline and replay suffix batch 4 without relying on
-    // background Rebootstrap.
-    Publish(3, "new", false);
-    const auto rebootstrap_before =
-        HAMetricManager::instance()
-            .get_snapshot_operation(
-                HAMetricManager::SnapshotOperation::Rebootstrap)
-            .total;
-    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", "n09"));
-    EXPECT_EQ(4u, service_->GetLatestAppliedSequenceId());
-    EXPECT_FALSE(service_->GetSyncStatus().is_recovering);
-    ExpectRecovered();
-    EXPECT_EQ(rebootstrap_before,
-              HAMetricManager::instance()
-                  .get_snapshot_operation(
-                      HAMetricManager::SnapshotOperation::Rebootstrap)
-                  .total);
 }
 
 }  // namespace

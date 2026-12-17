@@ -3,16 +3,13 @@
 #include <chrono>
 #include <future>
 #include <optional>
-#include <stop_token>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
-#include "client_offboarding.h"
 #include "client_session/client_session_registry_test_peer.h"
-#include "master_metric_manager.h"
+#include "client_session_event.h"
 #include "replica.h"
 
 namespace mooncake::test {
@@ -25,9 +22,9 @@ using Clock = ClientSessionRegistry::Clock;
 const UUID kClient{1, 2};
 const ClientLivenessRecord::TimePoint kInitial{};
 
-// One deterministic expiry pass.
+// One deterministic tick: evaluate, then deliver on the caller's thread.
 void Poll(ClientSessionRegistry& registry, Clock::time_point now) {
-    ClientSessionRegistryTestPeer::ExpireSessions(registry, now);
+    ClientSessionRegistryTestPeer::Poll(registry, now);
 }
 
 // A heartbeat at an explicit time.
@@ -47,205 +44,126 @@ ClientSessionRegistryTestPeer::Record Register(ClientSessionRegistry& registry,
     return ClientSessionRegistryTestPeer::Find(registry, id);
 }
 
-TEST(ClientSessionExpiryTest, OnlyTerminalTransitionPublishesOnce) {
+TEST(ClientSessionExpiryTest, OrderedTransitionsAndMultipleListeners) {
+    std::vector<ClientSessionEvent> events;
+    std::vector<State> second_listener;
     ClientSessionRegistry registry(10s, 20s);
+    ASSERT_TRUE(registry.AddListener(
+        [&](const auto& event) { events.push_back(event); }));
+    ASSERT_TRUE(registry.AddListener(
+        [&](const auto& event) { second_listener.push_back(event.current); }));
     auto record = Register(registry);
     Poll(registry, kInitial + 10s);
-    EXPECT_EQ(record->state(), State::SUSPECTED);
-    EXPECT_FALSE(registry.PopExpired());
+    ASSERT_EQ(events.size(), 1);
     EXPECT_EQ(Ping(registry, kInitial + 11s), ClientStatus::NEED_REMOUNT);
     EXPECT_EQ(record->state(), State::ACTIVE);
-    EXPECT_FALSE(registry.PopExpired());
+    // Recovery is queued by the heartbeat itself, before the next expiry.
     Poll(registry, kInitial + 21s);
-    EXPECT_EQ(record->state(), State::SUSPECTED);
-    EXPECT_FALSE(registry.PopExpired());
     Poll(registry, kInitial + 41s);
-
-    auto retired = registry.PopExpired();
-    ASSERT_TRUE(retired);
-    EXPECT_EQ(retired->client_id, kClient);
-    EXPECT_EQ(retired->incarnation, record);
-    EXPECT_TRUE(registry.HasRetiredSession());
-    EXPECT_FALSE(registry.TryAcquireRetainingSession(kClient));
-    EXPECT_FALSE(registry.BeginRegistration(kClient));
-    EXPECT_EQ(Ping(registry, kInitial + 42s), ClientStatus::NEED_REMOUNT);
-    EXPECT_EQ(record->Observe(kInitial + 43s), Observation::REJECTED_OFFLINE);
     Poll(registry, kInitial + 100s);
-    EXPECT_EQ(record->state(), State::OFFLINE);
-    EXPECT_FALSE(registry.PopExpired());
-
-    EXPECT_TRUE(registry.Remove(kClient, retired->incarnation));
-    EXPECT_FALSE(registry.HasRetiredSession());
-    auto replacement = Register(registry);
-    EXPECT_NE(replacement, record);
-    EXPECT_FALSE(registry.Remove(kClient, retired->incarnation));
-    Poll(registry, kInitial + 110s);
-    Poll(registry, kInitial + 130s);
-    retired = registry.PopExpired();
-    ASSERT_TRUE(retired);
-    EXPECT_EQ(retired->incarnation, replacement);
-    EXPECT_FALSE(registry.PopExpired());
+    EXPECT_EQ(record->Observe(kInitial + 101s), Observation::REJECTED_OFFLINE);
+    ASSERT_EQ(events.size(), 4);
+    EXPECT_EQ(second_listener,
+              (std::vector<State>{State::SUSPECTED, State::ACTIVE,
+                                  State::SUSPECTED, State::OFFLINE}));
+    EXPECT_EQ(events.front().previous, State::ACTIVE);
+    EXPECT_EQ(events[1].previous, State::SUSPECTED);
+    for (const auto& event : events) {
+        EXPECT_EQ(event.client_id, kClient);
+        EXPECT_EQ(event.session, record);
+    }
 }
 
-TEST(ClientSessionExpiryTest, RefreshDefersRetirement) {
+TEST(ClientSessionExpiryTest, RefreshEmitsNoEvents) {
+    std::vector<State> states;
     ClientSessionRegistry registry(10s, 20s);
-    auto record = Register(registry);
+    ASSERT_TRUE(registry.AddListener(
+        [&](const auto& event) { states.push_back(event.current); }));
+    Register(registry);
     EXPECT_EQ(Ping(registry, kInitial + 1s), ClientStatus::NEED_REMOUNT);
     Poll(registry, kInitial + 10s);
-    EXPECT_EQ(record->state(), State::ACTIVE);
+    EXPECT_TRUE(states.empty());
     Poll(registry, kInitial + 11s);
-    EXPECT_EQ(record->state(), State::SUSPECTED);
-    EXPECT_FALSE(registry.PopExpired());
     Poll(registry, kInitial + 31s);
-    auto retired = registry.PopExpired();
-    ASSERT_TRUE(retired);
-    EXPECT_EQ(retired->incarnation, record);
+    EXPECT_EQ(states, (std::vector<State>{State::SUSPECTED, State::OFFLINE}));
 }
 
-TEST(ClientSessionExpiryTest, StopDrainsAllRetirementsFromFinalPass) {
-    using WaitResult = ClientSessionRegistry::WaitResult;
-    constexpr size_t kSessions = 1025;
+TEST(ClientSessionExpiryTest,
+     RetiredSessionIsVisibleToListenerAndListenerIsUnlocked) {
+    ClientSessionRegistryTestPeer::Record record;
+    bool notified = false;
+    ClientSessionRegistry registry(10s, 20s);
+    ASSERT_TRUE(registry.AddListener([&](const auto& event) {
+        // The registry and operation locks must be released before invoking
+        // a listener.
+        EXPECT_EQ(ClientSessionRegistryTestPeer::Find(registry, kClient),
+                  record);
+        const bool offline = event.current == State::OFFLINE;
+        // OFFLINE is the cleanup barrier, with no separate reservation.
+        EXPECT_EQ(registry.HasRetiredSession(), offline);
+        EXPECT_EQ(registry.TryAcquireRetainingSession(kClient).has_value(),
+                  !offline);
+        notified = notified || offline;
+    }));
+    record = Register(registry);
+    Poll(registry, kInitial + 10s);
+    Poll(registry, kInitial + 30s);
+    EXPECT_TRUE(notified);
+    // Only removal lifts the barrier, not event delivery.
+    EXPECT_TRUE(registry.HasRetiredSession());
+    EXPECT_TRUE(registry.Remove(kClient, record));
+    EXPECT_FALSE(registry.HasRetiredSession());
+}
+
+TEST(ClientSessionExpiryTest, StopPreservesInFlightRetirementNotification) {
+    int offline_events = 0;
     bool pause_next_pass = false;
     std::promise<void> pass_entered;
     ClientSessionRegistry registry(0s, 0s, [&] {
         if (!std::exchange(pause_next_pass, false)) return true;
         pass_entered.set_value();
-        // Publish after Stop begins, with no later pass to retry overflow.
+        // Let the in-flight pass publish OFFLINE only after Stop has started.
         const bool stopping =
             ClientSessionRegistryTestPeer::WaitForExpiryStop(registry, 5s);
         EXPECT_TRUE(stopping);
         return stopping;
     });
-
-    std::vector<ClientSessionSharedPtr> sessions;
-    for (size_t i = 0; i < kSessions; ++i) {
-        sessions.push_back(Register(registry, UUID{1, i}));
-        ASSERT_TRUE(sessions.back());
-    }
-    Poll(registry, kInitial);
-    for (const auto& session : sessions) {
-        ASSERT_EQ(session->state(), State::SUSPECTED);
-    }
+    ASSERT_TRUE(registry.AddListener([&](const auto& event) {
+        if (event.current == State::OFFLINE) {
+            ++offline_events;
+        }
+    }));
+    auto record = Register(registry);
+    Poll(registry, Clock::now());
+    ASSERT_EQ(record->state(), State::SUSPECTED);
     pause_next_pass = true;
     registry.Start();
     EXPECT_EQ(pass_entered.get_future().wait_for(5s),
               std::future_status::ready);
     registry.Stop();
-
-    EXPECT_EQ(registry.WaitForExpired(), WaitResult::Ready);
-    for (size_t i = 0; i < kSessions; ++i) {
-        EXPECT_EQ(registry.WaitForExpiredUntil(Clock::now()),
-                  WaitResult::Ready);
-        auto retired = registry.PopExpired();
-        ASSERT_TRUE(retired);
-        ASSERT_LT(retired->client_id.second, sessions.size());
-        EXPECT_EQ(retired->incarnation, sessions[retired->client_id.second]);
-        EXPECT_EQ(retired->incarnation->state(), State::OFFLINE);
-        EXPECT_TRUE(registry.Remove(retired->client_id, retired->incarnation));
-    }
-    EXPECT_FALSE(registry.PopExpired());
-    EXPECT_FALSE(registry.HasRetiredSession());
-    EXPECT_EQ(registry.WaitForExpiredUntil(Clock::now()), WaitResult::Closed);
+    // Stop drains what the awaited pass published instead of dropping it.
+    EXPECT_EQ(record->state(), State::OFFLINE);
+    EXPECT_EQ(offline_events, 1);
 }
 
-TEST(ClientSessionExpiryTest, StopWakesEmptyRetirementWaiter) {
-    using WaitResult = ClientSessionRegistry::WaitResult;
-    ClientSessionRegistry registry;
-    EXPECT_EQ(registry.WaitForExpiredUntil(Clock::now()), WaitResult::TimedOut);
-    auto waiter = std::async(std::launch::async, [&] {
-        return registry.WaitForExpiredUntil(Clock::now() + 5s);
-    });
-    std::stop_source stop;
-    auto interrupted = std::async(std::launch::async, [&] {
-        return registry.WaitForExpired(stop.get_token());
-    });
-    stop.request_stop();
-    const auto status = interrupted.wait_for(5s);
-    EXPECT_EQ(status, std::future_status::ready);
-    registry.Stop();
-    EXPECT_EQ(waiter.get(), WaitResult::Closed);
-    if (status == std::future_status::ready) {
-        EXPECT_EQ(interrupted.get(), WaitResult::TimedOut);
-    }
-    EXPECT_EQ(registry.WaitForExpired(), WaitResult::Closed);
-}
-
-TEST(ClientSessionExpiryTest, StartEnablesExpiryAndWaitReportsReady) {
-    using WaitResult = ClientSessionRegistry::WaitResult;
-    ClientSessionRegistry registry(0s, 0s);
-    auto record = Register(registry);
-    EXPECT_EQ(record->state(), State::ACTIVE);
-    EXPECT_EQ(registry.WaitForExpiredUntil(Clock::now()), WaitResult::TimedOut);
-    registry.Start();
-    EXPECT_EQ(registry.WaitForExpiredUntil(Clock::now() + 5s),
-              WaitResult::Ready);
-    auto retired = registry.PopExpired();
-    ASSERT_TRUE(retired);
-    EXPECT_EQ(retired->incarnation, record);
-    registry.Stop();
-    EXPECT_TRUE(registry.HasRetiredSession());
-    registry.Reset();
-    EXPECT_FALSE(registry.HasRetiredSession());
-}
-
-TEST(ClientSessionExpiryTest, RetirementsAreDeliveredInPublicationOrder) {
-    const UUID other{3, 4};
+TEST(ClientSessionExpiryTest, OfflineClearsHostHintBeforeNotifyingListeners) {
+    bool offline_notified = false;
     ClientSessionRegistry registry(10s, 20s);
-    auto first = Register(registry);
-    auto second = Register(registry, other);
-    ClientSessionRegistryTestPeer::Ping(registry, other, kInitial + 5s);
-    Poll(registry, kInitial + 10s);
-    Poll(registry, kInitial + 15s);
-    Poll(registry, kInitial + 30s);
-    Poll(registry, kInitial + 35s);
-    registry.Stop();
-
-    auto retired = registry.PopExpired();
-    ASSERT_TRUE(retired);
-    EXPECT_EQ(retired->incarnation, first);
-    retired = registry.PopExpired();
-    ASSERT_TRUE(retired);
-    EXPECT_EQ(retired->incarnation, second);
-    EXPECT_FALSE(registry.PopExpired());
-}
-
-TEST(ClientSessionExpiryTest, WorkerStopDropsRetirementsAwaitingDelivery) {
-    ClientSessionRegistry registry(10s, 20s);
-    ClientOffboardingWorker worker(registry, [](ClientOffboardingJob&) {
-        ADD_FAILURE() << "Shutdown must be able to abandon pending cleanup";
-        return true;
-    });
-    auto queue_depth_is = [](int depth) {
-        return MasterMetricManager::instance().serialize_metrics().find(
-                   "\nmaster_client_offboarding_queue_depth " +
-                   std::to_string(depth) + "\n") != std::string::npos;
-    };
-
+    ASSERT_TRUE(registry.AddListener([&](const auto& event) {
+        if (event.current == State::OFFLINE) {
+            EXPECT_TRUE(registry.GetHostId(kClient).empty());
+            offline_notified = true;
+        } else {
+            EXPECT_EQ(registry.GetHostId(kClient), "host-a");
+        }
+    }));
     Register(registry);
+    registry.UpdateHostId(kClient, "host-a");
     Poll(registry, kInitial + 10s);
-    Poll(registry, kInitial + 30s);
-    EXPECT_TRUE(queue_depth_is(0));
-
-    registry.Stop();
-    worker.Stop();
-    EXPECT_FALSE(registry.PopExpired());
-    EXPECT_TRUE(queue_depth_is(0));
-    EXPECT_TRUE(registry.HasRetiredSession());
-}
-
-TEST(ClientSessionExpiryTest, ResetClearsUndeliveredRetirement) {
-    ClientSessionRegistry registry(10s, 20s);
-    Register(registry);
-    Poll(registry, kInitial + 10s);
-    Poll(registry, kInitial + 30s);
-    registry.Stop();
-    ASSERT_EQ(registry.WaitForExpiredUntil(Clock::now()),
-              ClientSessionRegistry::WaitResult::Ready);
-    registry.Reset();
-    EXPECT_FALSE(registry.HasRetiredSession());
-    EXPECT_FALSE(registry.PopExpired());
-    EXPECT_EQ(registry.WaitForExpiredUntil(Clock::now()),
-              ClientSessionRegistry::WaitResult::Closed);
+    (void)Ping(registry, kInitial + 11s);
+    Poll(registry, kInitial + 21s);
+    Poll(registry, kInitial + 41s);
+    EXPECT_TRUE(offline_notified);
 }
 
 TEST(ClientSessionExpiryTest, OfflineDropsReadinessWithoutWaitingForDelivery) {
@@ -257,21 +175,22 @@ TEST(ClientSessionExpiryTest, OfflineDropsReadinessWithoutWaitingForDelivery) {
         remount->Commit();
     }
     // Expire without delivering: the registry's own state for a terminal
-    // incarnation must not depend on the consumer taking the retirement.
+    // incarnation must not depend on the delivery thread getting to the event.
     ClientSessionRegistryTestPeer::ExpireSessions(registry, kInitial + 10s);
     EXPECT_EQ(registry.GetHostId(kClient), "host-a");
     ClientSessionRegistryTestPeer::ExpireSessions(registry, kInitial + 30s);
     ASSERT_EQ(record->state(), State::OFFLINE);
     EXPECT_TRUE(registry.GetHostId(kClient).empty());
     ASSERT_TRUE(registry.Remove(kClient, record));
-    // The replacement starts without the old incarnation's readiness.
+    // The replacement starts without the old incarnation's readiness, and
+    // delivering the old OFFLINE event afterwards does not touch it.
     {
         auto remount = registry.BeginRemount(kClient);
         EXPECT_TRUE(remount->NeedsRemount());
         remount->UpdateHostId("new-host");
         remount->Commit();
     }
-    EXPECT_FALSE(registry.PopExpired());
+    ClientSessionRegistryTestPeer::Drain(registry);
     EXPECT_EQ(registry.GetHostId(kClient), "new-host");
     EXPECT_EQ(registry.Ping(kClient), ClientStatus::OK);
 }
@@ -352,10 +271,6 @@ TEST(ClientSessionExpiryTest, RemountOnlySerializesItsOwnIncarnation) {
         }).get();
         EXPECT_EQ(record->state(), State::ACTIVE);
         EXPECT_EQ(other_record->state(), State::OFFLINE);
-        auto retired = registry.PopExpired();
-        ASSERT_TRUE(retired);
-        EXPECT_EQ(retired->incarnation, other_record);
-        EXPECT_FALSE(registry.PopExpired());
     }
     EXPECT_TRUE(same.get());
     EXPECT_TRUE(different.get());
@@ -446,50 +361,16 @@ TEST(ClientSessionExpiryTest,
 TEST(ClientSessionExpiryTest, RestoreDefersExpiryWithoutHoldingRegistry) {
     ClientSessionRegistry registry(10s, 20s);
     auto record = Register(registry);
-    std::future<ClientStatus> heartbeat;
     {
         auto restore = registry.BeginRestore();
         std::async(std::launch::async, [&] {
             Poll(registry, kInitial + 10s);
         }).get();
         EXPECT_EQ(record->state(), State::ACTIVE);
-        heartbeat = std::async(std::launch::async,
-                               [&] { return Ping(registry, kInitial + 5s); });
-        EXPECT_EQ(heartbeat.wait_for(1s), std::future_status::ready);
         restore.Commit();
     }
-    EXPECT_EQ(heartbeat.get(), ClientStatus::NEED_REMOUNT);
-    Poll(registry, kInitial + 15s);
+    Poll(registry, kInitial + 10s);
     EXPECT_EQ(record->state(), State::SUSPECTED);
-}
-
-TEST(ClientSessionExpiryTest, ResetDefersExpiryWhileHeartbeatContinues) {
-    ClientSessionRegistry registry(10s, 20s);
-    auto record = Register(registry);
-    auto guard = registry.TryAcquireRetainingSession(kClient);
-    ASSERT_TRUE(guard);
-    auto reset = std::async(std::launch::async, [&] { registry.Reset(); });
-    const auto deadline = Clock::now() + 5s;
-    while (!ClientSessionRegistryTestPeer::LifecycleWriteHeld(registry) &&
-           Clock::now() < deadline) {
-        std::this_thread::yield();
-    }
-    EXPECT_TRUE(ClientSessionRegistryTestPeer::LifecycleWriteHeld(registry));
-
-    auto heartbeat = std::async(std::launch::async,
-                                [&] { return Ping(registry, kInitial + 1s); });
-    EXPECT_EQ(heartbeat.wait_for(1s), std::future_status::ready);
-    auto expiry =
-        std::async(std::launch::async, [&] { Poll(registry, kInitial + 11s); });
-    EXPECT_EQ(expiry.wait_for(1s), std::future_status::ready);
-    EXPECT_EQ(record->state(), State::ACTIVE);
-    EXPECT_FALSE(registry.PopExpired());
-
-    guard.reset();
-    EXPECT_EQ(heartbeat.get(), ClientStatus::NEED_REMOUNT);
-    expiry.get();
-    reset.get();
-    EXPECT_FALSE(ClientSessionRegistryTestPeer::Find(registry, kClient));
 }
 
 TEST(ClientSessionExpiryTest, LocalDiskCleanupUsesBoundSessionState) {

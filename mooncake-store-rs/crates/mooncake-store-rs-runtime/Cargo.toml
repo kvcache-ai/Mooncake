@@ -12,7 +12,6 @@ test-support = []
 libc = "0.2"
 mooncake-store-rs-metadata = { path = "../mooncake-store-rs-metadata" }
 mooncake-store-client = { path = "../mooncake-store-client" }
-mooncake-store-lifecycle = { path = "../mooncake-store-lifecycle" }
 mooncake-store-core = { path = "../mooncake-store-core" }
 mooncake-store-rs-transport = { path = "../mooncake-store-rs-transport" }
 parking_lot.workspace = true

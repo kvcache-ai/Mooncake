@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <tuple>
 #include <type_traits>
@@ -76,16 +75,15 @@ class RpcWorkerPool {
     RpcWorkerPool(const RpcWorkerPool&) = delete;
     RpcWorkerPool& operator=(const RpcWorkerPool&) = delete;
 
-    // Registers Method under route_key (defaults to the route key coro_rpc
-    // derives from Method's name; pass an explicit contract route key to bind
-    // an adapter method without changing wire IDs).
+    // Registers Method under the route key coro_rpc derives from its name,
+    // so clients call it exactly as before.
     template <auto Method, typename Service>
-    void Register(coro_rpc::coro_rpc_server& server, Service& service,
-                  uint32_t route_key = coro_rpc::func_id<Method>()) {
+    void Register(coro_rpc::coro_rpc_server& server, Service& service) {
         using Handler = rpc_worker_pool_detail::PooledHandler<Method, Service>;
         auto handler =
             std::make_shared<Handler>(service, threads_.get_executor());
-        server.register_handler<&Handler::Handle>(handler.get(), route_key);
+        server.register_handler<&Handler::Handle>(handler.get(),
+                                                  coro_rpc::func_id<Method>());
         handlers_.push_back(std::move(handler));
     }
 

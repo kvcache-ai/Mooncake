@@ -413,9 +413,7 @@ uint64_t ImmutableBucketAllocator::GetFileCount() const {
 }
 
 ImmutableBucketAllocator::PendingEviction
-ImmutableBucketAllocator::PrepareEviction(
-    bool force_one, const std::unordered_set<int64_t>& excluded) {
-    std::lock_guard lock(mutex_);
+ImmutableBucketAllocator::PrepareEvictionLocked(bool force_one) {
     PendingEviction pending;
     if (!eviction_enabled_) return pending;
     const uint64_t capacity = GetTotalCapacity();
@@ -432,7 +430,6 @@ ImmutableBucketAllocator::PrepareEviction(
     }
 
     for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
-        if (excluded.contains(*it)) continue;
         const auto bucket_it = buckets_.find(*it);
         if (bucket_it == buckets_.end()) continue;
         auto& bucket = *bucket_it->second;
@@ -477,12 +474,14 @@ ImmutableBucketAllocator::PrepareEviction(
 
 ImmutableBucketAllocator::PendingEviction
 ImmutableBucketAllocator::PrepareEviction() {
-    return PrepareEviction(false, {});
+    std::lock_guard lock(mutex_);
+    return PrepareEvictionLocked(false);
 }
 
 ImmutableBucketAllocator::PendingEviction
 ImmutableBucketAllocator::PrepareEvictionForAllocationFailure() {
-    return PrepareEviction(true, {});
+    std::lock_guard lock(mutex_);
+    return PrepareEvictionLocked(true);
 }
 
 void ImmutableBucketAllocator::AbortEvictionLocked(PendingEviction& pending,

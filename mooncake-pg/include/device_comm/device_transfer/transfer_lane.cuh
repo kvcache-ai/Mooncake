@@ -14,7 +14,6 @@
 #include "device_comm/device_transfer/transfer_types.cuh"
 #include "device_comm/device_transfer/routes/p2p_route/p2p_route.cuh"
 #include "device_comm/device_transfer/routes/rdma_route/rdma_route.cuh"
-#include "device_comm/device_transfer/routes/nccl_device_route/nccl_device_route.cuh"
 #include "device_comm/device_transfer/routes/host_proxy_route/host_proxy_route.cuh"
 
 namespace mooncake {
@@ -47,7 +46,6 @@ inline __device__ __noinline__ void DeviceTransferHandle::drain(
     // One thread drains after all producers stop submitting. P2P has no
     // outstanding asynchronous transport work to drain.
     drainRdmaTransfers(*this, peers, peer_count);
-    drainNcclDeviceTransfers(*this, peers, peer_count);
     drainHostProxyTransfers(*this);
 }
 
@@ -73,8 +71,6 @@ class TransferTicket {
                 return p2p_.wait(block);
             case DeviceRouteType::Rdma:
                 return rdma_.wait(block);
-            case DeviceRouteType::NcclDevice:
-                return nccl_.wait(block);
             case DeviceRouteType::HostProxy:
                 return host_proxy_.wait(block);
             case DeviceRouteType::Unreachable:
@@ -97,10 +93,6 @@ class TransferTicket {
         : route_(DeviceRouteType::Rdma), rdma_(ticket) {}
 
     __device__ __forceinline__ explicit TransferTicket(
-        NcclDeviceTransferTicket ticket)
-        : route_(DeviceRouteType::NcclDevice), nccl_(ticket) {}
-
-    __device__ __forceinline__ explicit TransferTicket(
         HostProxyTransferTicket ticket)
         : route_(DeviceRouteType::HostProxy), host_proxy_(ticket) {}
 
@@ -108,7 +100,6 @@ class TransferTicket {
     union {
         P2pTransferTicket p2p_;
         RdmaTransferTicket rdma_;
-        NcclDeviceTransferTicket nccl_;
         HostProxyTransferTicket host_proxy_;
     };
 };
@@ -144,12 +135,6 @@ class TransferLane {
                     request.remote_offset, request.size, request.signal,
                     request.timeout_ticks, lane_index_, block));
 
-            case DeviceRouteType::NcclDevice:
-                return TransferTicket(ncclDevicePut(
-                    route.nccl, service_->route_context.nccl, request.local_ptr,
-                    request.remote_offset, request.size, request.signal,
-                    request.timeout_ticks, lane_index_, block));
-
             case DeviceRouteType::HostProxy:
                 return TransferTicket(hostProxyPut(
                     route.host_proxy, service_->route_context.host_proxy, rank,
@@ -180,11 +165,6 @@ class TransferLane {
             case DeviceRouteType::Rdma:
                 return TransferTicket(rdmaSignal(
                     route.rdma, service_->route_context.rdma, request.signal,
-                    request.timeout_ticks, lane_index_, block));
-
-            case DeviceRouteType::NcclDevice:
-                return TransferTicket(ncclDeviceSignal(
-                    route.nccl, service_->route_context.nccl, request.signal,
                     request.timeout_ticks, lane_index_, block));
 
             case DeviceRouteType::HostProxy:

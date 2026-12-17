@@ -13,9 +13,7 @@
 #include <glog/logging.h>
 
 #include "common.h"
-#include "config.h"
 #include "error_types.h"
-#include "control_plane/collective_algorithm_policy.h"
 #include "gpu_runtime.h"
 #include "memory_location.h"
 #include "pg_host_ip_resolve.h"
@@ -72,8 +70,6 @@ PGResult<DeviceRouteConfig> loadDeviceRouteConfigFromEnvironment() {
                                         config.p2p.enabled));
     PG_TRY(applyRouteDisableEnvironment("MOONCAKE_PG_DISABLE_RDMA_ROUTE",
                                         config.rdma.enabled));
-    PG_TRY(applyRouteDisableEnvironment("MOONCAKE_PG_DISABLE_NCCL_DEVICE_ROUTE",
-                                        config.nccl_device.enabled));
     PG_TRY(applyRouteDisableEnvironment("MOONCAKE_PG_DISABLE_HOST_PROXY_ROUTE",
                                         config.host_proxy.enabled));
     return config;
@@ -83,23 +79,20 @@ PGResult<DeviceRouteConfig> loadDeviceRouteConfigFromEnvironment() {
 PGResult<std::optional<DeviceAllReduceAlgorithm>>
 loadCollectiveAlgorithmFromEnvironment() {
     const char* raw_value = std::getenv("MOONCAKE_PG_COLLECTIVE_ALGORITHM");
-    return parseCollectiveAlgorithm(raw_value ? std::string_view(raw_value)
-                                              : std::string_view("auto"));
-}
-
-#if defined(USE_CUDA)
-PGResult<void> applyNvlinkCopyEnvironment(bool& enabled, bool& nvlink_only) {
-    const char* raw_value = std::getenv("MOONCAKE_PG_NVLINK_COPY");
-    if (!raw_value) return {};
-
+    if (!raw_value || std::string_view(raw_value) == "auto") {
+        return std::optional<DeviceAllReduceAlgorithm>{};
+    }
     const std::string_view value(raw_value);
-    PG_VALIDATE_ARG(value == "auto" || value == "on" || value == "off",
-                    "MOONCAKE_PG_NVLINK_COPY must be 'auto', 'on', or 'off'");
-    enabled = value != "off";
-    nvlink_only = value == "auto";
-    return {};
+    if (value == "ring") {
+        return std::optional{DeviceAllReduceAlgorithm::Ring};
+    }
+    if (value == "oneshot") {
+        return std::optional{DeviceAllReduceAlgorithm::OneShot};
+    }
+    return makePGError(PGErrorCode::InvalidArgument,
+                       "MOONCAKE_PG_COLLECTIVE_ALGORITHM must be 'auto', "
+                       "'ring', or 'oneshot'");
 }
-#endif
 
 void copyDeviceToDevice(void* dst, const void* src, size_t bytes,
                         cudaStream_t stream) {
@@ -187,7 +180,6 @@ PGResult<void> checkReduction(DataType datatype, ReduceOp op, bool is_cpu) {
         case DataType::Float64:
         case DataType::Bool:
             break;
-        case DataType::Float16:
         case DataType::Bfloat16:
             if (!is_cpu) break;
             [[fallthrough]];
@@ -251,8 +243,8 @@ PGResult<void> MooncakePGContext::initialize(int rank, int world_size) {
     // initialized before connectCoordinator starts the AgentHost.
     if (!engine_initialized) {
 #ifdef USE_MACA
-        PG_VALIDATE_ARG(globalConfig().maca_host_transport,
-                        "MACA PG requires MC_MACA_HOST_TRANSPORT=1|true");
+        PG_VALIDATE_ARG(std::getenv("MC_MACA_HOST_TRANSPORT") != nullptr,
+                        "MACA PG requires MC_MACA_HOST_TRANSPORT=1");
 #endif
         // P2PHANDSHAKE publishes host_ip:<rpc_port> as the segment name. The
         // default host_ip is 127.0.0.1, which hangs multi-node jobs that forget
@@ -572,16 +564,6 @@ PGResult<void> MooncakeCommunicator::initialize(
                     "rank");
     auto initial_rank_order = std::move(config.global_ranks);
 
-#if defined(USE_CUDA)
-    // Same-host peers store collective chunks straight into the receive
-    // buffers through peer copies, by default only those reached over NVLink.
-    // The device backend's P2P route has a switch of its own.
-    bool peer_copy_enabled = true;
-    bool peer_copy_nvlink_only = true;
-    PG_TRY(
-        applyNvlinkCopyEnvironment(peer_copy_enabled, peer_copy_nvlink_only));
-#endif
-
     // Memory location for device-specific buffers. Always kWildcardLocation for
     // a CPU communicator.
     std::optional<GpuDeviceGuard> device_guard;
@@ -664,14 +646,6 @@ PGResult<void> MooncakeCommunicator::initialize(
             kWildcardLocation));
     }
 
-#if defined(USE_CUDA)
-    if (!is_cpu_ && peer_copy_enabled) {
-        peer_mappings_.initialize(device_index_, rank_, recv_buffer_[0],
-                                  recv_buffer_[1], kBufferSize,
-                                  peer_copy_nvlink_only);
-    }
-#endif
-
     if (is_cpu_) {
         p2p_device_worker_ =
             context_.p2p_device_worker_manager.getCPUWorker(context_.engine);
@@ -716,10 +690,6 @@ PGResult<void> MooncakeCommunicator::initialize(
         active_ranks_mirror_device_index_ == device_index_) {
         meta_->activeRanksMirrorDevice = active_ranks_mirror_;
     }
-    if (peer_mappings_.enabled()) {
-        meta_->peerMappings = &peer_mappings_;
-        meta_->peerReplacedAt = peer_mappings_.replacedAtHostPointer();
-    }
     p2p_proxy_->bindMeta(meta_);
 
     // Active ranks will be filled by applyGroupState, so only allocate their
@@ -736,8 +706,8 @@ PGResult<void> MooncakeCommunicator::initialize(
                                              meta_->activeRanks, 0));
         std::fill_n(meta_->activeRanks, max_group_size_, false);
     }
-    meta_->halfReads = reinterpret_cast<HalfSendSync*>(cpu_sync_send_region_[0])
-                           ->readCounts.halfReads;
+    meta_->halfReads =
+        reinterpret_cast<HalfSendSync*>(cpu_sync_send_region_[0])->halfReads;
     if (is_cpu_) {
         meta_->halfReadsDevice = meta_->halfReads;
     } else {
@@ -765,7 +735,6 @@ PGResult<void> MooncakeCommunicator::initialize(
             reinterpret_cast<uint64_t>(p2p_proxy_->credit_region()),
         .p2p_ack_region = reinterpret_cast<uint64_t>(p2p_proxy_->ack_region()),
         .device_collective = std::move(device_group_endpoint),
-        .collective_peer = peer_mappings_.localEndpoint(),
     };
 
 #if MOONCAKE_PG_HAS_COLLECTIVE_V2
@@ -853,9 +822,6 @@ PGResult<void> MooncakeCommunicator::initialize(
     for (int local = 0; local < max_group_size_; ++local) {
         refreshSegmentID(local);
     }
-    // Map the founding peers now, so that a collective first issued under a
-    // stream capture can still use peer copies.
-    peer_mappings_.refresh();
     return {};
 }
 
@@ -1602,10 +1568,6 @@ PGResult<void> MooncakeCommunicator::shutdown() {
     // Phase 4: Release resources.
     if (has_hung_operation && p2p_proxy_) p2p_proxy_->abandonResources();
 
-    // The device is idle, so no peer copy can still store through a mapping.
-    // A hung operation might, so its mappings are leaked instead.
-    if (!has_hung_operation) peer_mappings_.release();
-
     if (!has_hung_operation && meta_) {
         for (size_t index = 0; index < 2; ++index) {
             context_.engine->unregisterLocalMemory(
@@ -1637,7 +1599,6 @@ PGResult<void> MooncakeCommunicator::shutdown() {
         meta_->activeRanks = nullptr;
         meta_->activeRanksDevice = nullptr;
         meta_->maybeActivatable = nullptr;
-        meta_->peerReplacedAt = nullptr;
     }
     if (!has_hung_operation && active_ranks_mirror_staging_) {
         cudaFreeHost(active_ranks_mirror_staging_);
@@ -1646,10 +1607,7 @@ PGResult<void> MooncakeCommunicator::shutdown() {
     // Prevent zombie P2PProxy workers from dereferencing this communicator
     // after destruction. Must happen after drainTasks so in-flight failures can
     // still be reported during shutdown.
-    if (meta_) {
-        meta_->communicator = nullptr;
-        meta_->peerMappings = nullptr;
-    }
+    if (meta_) meta_->communicator = nullptr;
 
     // The data-plane teardown has finished. Remove the group from the local
     // Agent and notify the Coordinator that this rank has left it.
@@ -1689,7 +1647,7 @@ PGResult<void> MooncakeCommunicator::syncActiveRanksMirror() const {
             cudaMemcpyHostToDevice, active_ranks_mirror_stream_.value().get()));
         // Outside same-device kernel recovery, complete this independent
         // mirror stream before publishing the new GroupView epoch.
-        PG_TRY(active_ranks_mirror_stream_.value().synchronizeIndependent());
+        PG_TRY(active_ranks_mirror_stream_.value().synchronize());
     } else {
         auto active_ranks = getActiveRanks();
         std::memcpy(active_ranks_mirror_, active_ranks.data(), bytes);
@@ -1809,9 +1767,6 @@ PGResult<void> MooncakeCommunicator::joinGroup() {
     PG_ASSERT(normal_and_active, "Bad waitUntilRankActive");
     LOG(INFO) << "joinGroup rank=" << meta_->globalRank
               << " group=" << meta_->group_id << " activated";
-    // As after initialize(): map the peers now, so that a collective first
-    // issued under a stream capture can still use peer copies.
-    peer_mappings_.refresh();
     return {};
 }
 
@@ -1836,14 +1791,6 @@ void MooncakeCommunicator::applyGroupState(
     if (view.epoch < current_epoch) {
         return;
     }
-
-    // Retire the mapping of a peer that exports new buffers before activeRanks
-    // can admit that peer: the worker reads a peer's active bit and then its
-    // retire version before it trusts a peer copy to it. The fence keeps the
-    // retirement ahead of the plain writes of activeRanks below. This makes no
-    // CUDA call; the next issuing thread opens the new mappings.
-    peer_mappings_.updatePeers(view);
-    std::atomic_thread_fence(std::memory_order_release);
 
     bool epoch_changed = current_epoch != view.epoch;
     PG_ASSERT(is_cpu_ || view.status == GroupStatus::Bootstrapping ||
@@ -1930,26 +1877,8 @@ void MooncakeCommunicator::applyGroupState(
                             !previous_active_ranks[local_rank];
         }
         if (any_admitted) {
-            // A rank admitted here took no part in the runs before, and a peer
-            // may still be reading some of them. It learns how many reads the
-            // peer must reach first from the runs the peer had started when
-            // it applied this view, which the restart of the counts hands
-            // over. A view's epoch is never 0.
-            const uint32_t tag = static_cast<uint32_t>(view.epoch);
-            auto& counts =
-                reinterpret_cast<HalfSendSync*>(cpu_sync_send_region_[0])
-                    ->readCounts;
-            for (int half = 0; half < 2; ++half) {
-                admission_half_runs_[half] +=
-                    meta_->bufferHalfRuns[half].exchange(
-                        0, std::memory_order_relaxed);
-                std::atomic_ref<uint64_t>(counts.admissionHalfRuns[half])
-                    .store(syncFlagWord(tag, admission_half_runs_[half]),
-                           std::memory_order_release);
-            }
-            // The founding members of a group take part in all its runs.
-            if (self_admitted && mode != CollectiveExtensionState::Isolated) {
-                meta_->admissionTag.store(tag, std::memory_order_release);
+            for (auto& runs : meta_->bufferHalfRuns) {
+                runs.store(0, std::memory_order_relaxed);
             }
         }
     }
@@ -2024,7 +1953,7 @@ void MooncakeCommunicator::applyGroupState(
         switch (next_mode) {
             case CollectiveExtensionState::Isolated:
             case CollectiveExtensionState::Quiescing:
-                PG_ASSERT_OK(device_collective_->useLocalOnly(view));
+                PG_ASSERT_OK(device_collective_->useLocalOnly(view.epoch));
                 break;
             case CollectiveExtensionState::Normal:
                 PG_ASSERT_OK(device_collective_->applyGroupView(view));

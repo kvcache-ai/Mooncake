@@ -75,9 +75,9 @@ Control-plane route APIs already accept a `namespace` string.
 
 Relevant code:
 
-- `crates/mooncake-store-peer-rpc/src/lib.rs`
-- `crates/mooncake-store-peer-rpc/src/client.rs`
-- `crates/mooncake-store-peer-rpc/src/server.rs`
+- `crates/mooncake-store-client/src/control_plane/mod.rs`
+- `crates/mooncake-store-client/src/control_plane/client.rs`
+- `crates/mooncake-store-client/src/control_plane/server.rs`
 
 #### Scope-aware metadata helpers
 
@@ -710,7 +710,7 @@ Why this set first:
 
 #### Optional later control-plane admin helpers
 
-- `crates/mooncake-store-peer-rpc/src/*`
+- `crates/mooncake-store-client/src/control_plane/*`
   - only if inspection/maintenance needs new RPCs
 
 ---

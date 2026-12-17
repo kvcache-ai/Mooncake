@@ -431,10 +431,9 @@ fn main() {
     let include_dir =
         env::var("MOONCAKE_STORE_INCLUDE_DIR").unwrap_or_else(|_| "../include".to_string());
 
-    // The crate's private RPC header includes the SDK's public store_c.h.
-    let header = manifest_dir.join("native/master_rpc.h");
-    println!("cargo:rerun-if-changed={}", header.display());
-    println!("cargo:rerun-if-changed={include_dir}/store_c.h");
+    let header = format!("{include_dir}/store_c.h");
+
+    println!("cargo:rerun-if-changed={header}");
     println!("cargo:rerun-if-env-changed=MOONCAKE_BUILD_DIR");
     println!("cargo:rerun-if-env-changed=MOONCAKE_STORE_LIB_DIR");
     println!("cargo:rerun-if-env-changed=MOONCAKE_STORE_INCLUDE_DIR");
@@ -445,8 +444,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MOONCAKE_LINK_ASAN");
 
     let bindings = bindgen::Builder::default()
-        .header(header.to_string_lossy())
-        .clang_arg(format!("-I{include_dir}"))
+        .header(&header)
         .allowlist_function("mooncake_store_.*")
         .allowlist_type("mooncake_.*")
         .generate()

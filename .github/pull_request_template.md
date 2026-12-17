@@ -18,7 +18,6 @@
 
 - [ ] Transfer Engine (`mooncake-transfer-engine`)
 - [ ] Mooncake Store (`mooncake-store`)
-- [ ] Mooncake Store Rust (`mooncake-store-rs`)
 - [ ] Mooncake Conductor (`mooncake-conductor`)
 - [ ] Reshard (`mooncake-reshard`)
 - [ ] Mooncake EP (`mooncake-ep`)
@@ -48,9 +47,7 @@
 
 **Test commands:**
 ```bash
-git fetch origin main
-pre-commit run --files $(git diff --name-only --diff-filter=ACMR origin/main...HEAD)
-./scripts/code_format.sh --check --changed-lines --base origin/main
+# Example: bash scripts/run_ci_test.sh
 ```
 
 **Test results:**

@@ -9,11 +9,6 @@ Store-RS is an optional root CMake component. The default Python Store facade
 selects the centralized Store. To select Store-RS, build the unified root wheel
 with Store-RS enabled.
 
-Store-RS disables native RDMA notifications on its own classic Transfer Engine
-before initialization, even when `MC_RDMA_NOTIFY_ENABLED=1`. This avoids
-registering 32 MiB of unused buffers per RDMA endpoint. Deploy the Rust
-component and its matching classic shim together.
-
 ## Source-checkout quickstart
 
 Run the following from the Mooncake repository root. Initialize the checkout's
