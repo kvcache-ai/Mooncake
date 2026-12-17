@@ -754,6 +754,7 @@ fn physical_nof_eviction_publishes_cold_backing_and_stays_readable() {
     }
 }
 
+#[test]
 fn managed_nof_persists_route_reads_cold_and_releases_locator() {
     let _cold_tier_env = enable_cold_tier_for_test();
     let metadata = Arc::new(InMemoryMetadataBackend::new());

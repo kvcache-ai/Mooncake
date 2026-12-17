@@ -620,9 +620,13 @@ mod low_level {
     }
 
     impl NofPhysicalWrite for KvcsCapiExecutor {
+        fn validate_request(&self, request: &NofPhysicalWriteRequest<'_>) -> Result<()> {
+            self.validate_value(request.value)
+        }
+
         fn put_batch(&self, requests: &[NofPhysicalWriteRequest<'_>]) -> Vec<Result<()>> {
             let (mut results, valid) = prepare_positional(requests, |request| {
-                self.validate_value(request.value)?;
+                self.validate_request(request)?;
                 Ok((&request.key, request.value))
             });
             let batch_items = pipeline_batch_items(self.tuning.max_keys_per_batch);
