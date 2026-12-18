@@ -1637,6 +1637,32 @@ TEST(VllmObjectKeyParser, AcceptsCurrentAscendCacheMetadataLayouts) {
             .empty());
     EXPECT_EQ(parsed.full_hash, hash);
     EXPECT_EQ(parsed.prefix.value, 0x000000000000002eULL);
+
+    const std::string key =
+        "model-a@dcp:2@head_or_tp_rank:3@pp_rank:0@group:0@"
+        "cache_role:kv@cache_family:default@" +
+        hash;
+    ASSERT_TRUE(ParseVllmObjectKey(key, &parsed).empty());
+    EXPECT_EQ(parsed.logical_key, key);
+    EXPECT_EQ(parsed.namespace_prefix, "model-a");
+    EXPECT_EQ(parsed.full_hash, hash);
+    EXPECT_EQ(parsed.prefix.value, 0x000000000000002eULL);
+}
+
+TEST(VllmObjectKeyParser, RejectsInvalidAscendStoreKeysWithoutPcp) {
+    const std::string prefix = "model-a@dcp:0@head_or_tp_rank:0@pp_rank:0@";
+    const std::string hash(64, 'a');
+    for (const auto& metadata : {
+             "group:1@cache_role:kv@cache_family:default@",
+             "group:0@cache_role:mtp@cache_family:default@",
+             "group:0@cache_role:kv@cache_family:c2@",
+             "group:0@cache_role:kv@cache_family:default@layer_id:1@",
+         }) {
+        SCOPED_TRACE(metadata);
+        ParsedSglangObjectKey parsed;
+        EXPECT_FALSE(
+            ParseVllmObjectKey(prefix + metadata + hash, &parsed).empty());
+    }
 }
 
 TEST(VllmObjectKeyParser, AcceptsCompactAscendLayerwiseLayouts) {

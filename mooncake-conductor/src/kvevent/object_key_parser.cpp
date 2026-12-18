@@ -239,7 +239,21 @@ std::string ParseVllmObjectKey(const std::string& object_key,
         return FillProjectedHash(parts[hash_index], result);
     }
 
-    // vLLM-Ascend keys have pcp/dcp/head_or_tp_rank, followed by optional
+    // AscendStoreConnector also writes whole blocks without a PCP field.
+    // Keep this fallback specific to default KV so auxiliary entries cannot
+    // advertise a shared prefix on their own.
+    if (parts.size() == 8 && !parts[0].empty() &&
+        HasDecimalLabel(parts[1], "dcp:") &&
+        HasDecimalLabel(parts[2], "head_or_tp_rank:") &&
+        HasDecimalLabel(parts[3], "pp_rank:") && parts[4] == "group:0" &&
+        parts[5] == "cache_role:kv" && parts[6] == "cache_family:default" &&
+        IsVllmHashText(parts[7])) {
+        result->logical_key = object_key;
+        result->namespace_prefix = std::string(parts[0]);
+        return FillProjectedHash(parts[7], result);
+    }
+
+    // Other vLLM-Ascend keys have pcp/dcp/head_or_tp_rank, followed by optional
     // pp/group/cache metadata.  Layerwise keys either use the current
     // `layer_id:N@hash` form or the historical `hash@N` form.
     for (size_t index = 1; index < parts.size(); ++index) {
