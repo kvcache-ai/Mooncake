@@ -186,7 +186,7 @@ def probe():
 
     # Exercise the dedicated keepalive connection and its independence from reset.
     lease = I64()
-    wrapper.call("EtcdStoreGrantLeaseWrapper", [I64, C.POINTER(I64)], 3, C.byref(lease))
+    wrapper.call("EtcdStoreGrantLeaseWrapper", [I64, C.POINTER(I64)], 2, C.byref(lease))
     keepalive_result = []
     thread = threading.Thread(
         target=lambda: keepalive_result.append(
@@ -230,7 +230,7 @@ def probe():
         os.environ[TLS_ENV[1]] = str(root / "rotated-client.pem")
         os.environ[TLS_ENV[2]] = str(root / "rotated-client.key")
     wrapper.call("EtcdStoreResetClientWrapper", [STR], endpoint)
-    time.sleep(5)  # Longer than the original lease TTL: requires successful renewal.
+    time.sleep(3.5)  # Longer than the original lease TTL: requires successful renewal.
     assert wrapper.read("EtcdStoreGetWrapper", lease_key, True) == value
     wrapper.call("EtcdStoreCancelKeepAliveWrapper", [I64], lease.value)
     thread.join(5)

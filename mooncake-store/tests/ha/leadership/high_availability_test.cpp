@@ -2458,7 +2458,7 @@ TEST_F(HighAvailabilityTest, EtcdBasicOperations) {
     }
 
     // == Test keep alive and cancel keep alive ==
-    lease_ttl = 2;
+    lease_ttl = 1;
     EtcdLeaseId lease_id;
     ASSERT_EQ(ErrorCode::OK, EtcdHelper::GrantLease(lease_ttl, lease_id));
 
@@ -2506,7 +2506,7 @@ TEST_F(HighAvailabilityTest, EtcdBasicOperations) {
                               revoke_value, version));
 
     // == Test watch key and cancel watch ==
-    lease_ttl = 2;
+    lease_ttl = 1;
     ASSERT_EQ(ErrorCode::OK, EtcdHelper::GrantLease(lease_ttl, lease_id));
     std::string watch_key =
         FLAGS_etcd_test_key_prefix + std::string("watch_key");

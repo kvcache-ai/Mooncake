@@ -136,7 +136,7 @@ class StorageBackendE2ETest : public ::testing::Test {
         auto deadline = std::chrono::steady_clock::now() + timeout;
         while (std::chrono::steady_clock::now() < deadline) {
             if (client->HasDiskReplica(key)) return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         return false;
     }
@@ -148,7 +148,7 @@ class StorageBackendE2ETest : public ::testing::Test {
         auto deadline = std::chrono::steady_clock::now() + timeout;
         while (std::chrono::steady_clock::now() < deadline) {
             if (!client->HasMemoryReplica(key)) return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         return false;
     }
@@ -264,16 +264,14 @@ TEST_F(StorageBackendE2ETest, DiskOnlyReadAfterEviction) {
     WaitForAllDiskReplicas(client, seed_keys);
 
     // Wait for leases to expire (lease_ttl = 1s, add margin).
-    std::this_thread::sleep_for(std::chrono::seconds(3));
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(opts.default_kv_lease_ttl + 300));
 
     // Phase 2: pressure keys push past watermark.
     std::vector<std::string> pressure_keys;
     std::vector<std::string> pressure_values;
     PutKeys(client, "sbe2e_evict_press_", kPressureCount, kValueSize,
             pressure_keys, pressure_values);
-
-    // Give eviction thread time to run and settle.
-    std::this_thread::sleep_for(std::chrono::seconds(3));
 
     // Phase 3: verify eviction happened for at least one expired seed key,
     // then prove that the surviving disk replica remains readable.
@@ -322,32 +320,42 @@ TEST_F(StorageBackendE2ETest, DiskReplicaSurvivesWriterDeath) {
         WaitForAllDiskReplicas(writer, keys);
     }
 
-    // Wait for client TTL expiry so master cleans up the writer.
-    sleep(DEFAULT_CLIENT_LIVE_TTL_SEC + 5);
-
-    // Phase 2: new client reads from disk.
-    {
-        auto reader = CreateClient(/*port_offset=*/1);
-        ASSERT_NE(reader, nullptr);
-
-        for (int i = 0; i < kKeyCount; ++i) {
-            EXPECT_TRUE(reader->HasDiskReplica(keys[i]))
-                << "DISK replica gone for " << keys[i]
-                << " after writer death.";
-            EXPECT_FALSE(reader->HasMemoryReplica(keys[i]))
-                << "Memory replica should not exist "
-                << "after writer death for " << keys[i];
-
-            std::string got;
-            auto err = reader->GetWithExpectedSize(keys[i], kValueSize, got);
-            if (err == ErrorCode::OK) {
-                EXPECT_EQ(got, expected_values[i])
-                    << "Data mismatch for " << keys[i];
-            } else {
-                LOG(WARNING)
-                    << "Key " << keys[i] << " not readable after writer "
-                    << "death: " << toString(err);
+    // Phase 2: wait for client TTL expiry so master cleans up the writer,
+    // polling for the memory replicas to disappear instead of oversleeping.
+    auto reader = CreateClient(/*port_offset=*/1);
+    ASSERT_NE(reader, nullptr);
+    const auto ttl_deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::seconds(DEFAULT_CLIENT_LIVE_TTL_SEC + 5);
+    while (std::chrono::steady_clock::now() < ttl_deadline) {
+        bool has_memory_replica = false;
+        for (const auto& key : keys) {
+            if (reader->HasMemoryReplica(key)) {
+                has_memory_replica = true;
+                break;
             }
+        }
+        if (!has_memory_replica) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    for (int i = 0; i < kKeyCount; ++i) {
+        EXPECT_TRUE(reader->HasDiskReplica(keys[i]))
+            << "DISK replica gone for " << keys[i]
+            << " after writer death.";
+        EXPECT_FALSE(reader->HasMemoryReplica(keys[i]))
+            << "Memory replica should not exist "
+            << "after writer death for " << keys[i];
+
+        std::string got;
+        auto err = reader->GetWithExpectedSize(keys[i], kValueSize, got);
+        if (err == ErrorCode::OK) {
+            EXPECT_EQ(got, expected_values[i])
+                << "Data mismatch for " << keys[i];
+        } else {
+            LOG(WARNING)
+                << "Key " << keys[i] << " not readable after writer "
+                << "death: " << toString(err);
         }
     }
 }
@@ -370,8 +378,32 @@ TEST_F(StorageBackendE2ETest, QuotaExhaustionGracefulBehavior) {
     std::vector<std::string> values;
     PutKeys(writer, "sbe2e_quota_", kKeyCount, kValueSize, keys, values);
 
-    // Give async disk writes time to settle.
-    std::this_thread::sleep_for(std::chrono::seconds(10));
+    // Wait for async disk writes to settle under the tight quota: wait for at
+    // least one DISK replica, then require the count to stay stable briefly.
+    const auto quota_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    int last_disk_count = 0;
+    auto stable_since = std::chrono::steady_clock::now();
+    bool settled = false;
+    while (std::chrono::steady_clock::now() < quota_deadline) {
+        int disk_count = 0;
+        for (const auto& key : keys) {
+            if (writer->HasDiskReplica(key)) ++disk_count;
+        }
+        if (disk_count > 0 && disk_count == last_disk_count) {
+            if (std::chrono::steady_clock::now() - stable_since >=
+                std::chrono::milliseconds(200)) {
+                settled = true;
+                break;
+            }
+        } else {
+            last_disk_count = disk_count;
+            stable_since = std::chrono::steady_clock::now();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(settled)
+        << "Expected async DISK replica writes to settle under quota";
 
     // All keys readable from memory while writer alive.
     for (int i = 0; i < kKeyCount; ++i) {

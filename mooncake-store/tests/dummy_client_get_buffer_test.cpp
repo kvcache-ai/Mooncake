@@ -193,8 +193,21 @@ class DummyClientGetBufferTest : public ::testing::Test {
             auto buf = real_client_->get_buffer(key);
             ASSERT_NE(buf, nullptr);
         }
-        // Async hot cache fill — larger payloads need more time
-        std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+        // Poll the hot cache instead of sleeping a fixed duration for the
+        // async fill — larger payloads need more time.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            auto buf = dummy_client_->get_buffer(key);
+            ASSERT_NE(buf, nullptr)
+                << "get_buffer failed while waiting for hot cache key=" << key;
+            if (dummy_client_->is_hot_cache_ptr(buf->ptr())) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        FAIL() << "hot cache entry for key=" << key
+               << " was not admitted within timeout";
     }
 
     // Trigger hot-cache admission via DummyClient fallback reads (CMS threshold
