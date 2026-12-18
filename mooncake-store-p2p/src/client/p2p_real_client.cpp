@@ -24,7 +24,6 @@
 #include <utility>
 #include <vector>
 
-#include "client/p2p_client_config_builder.h"
 #include "client/p2p_uds_transport.h"
 #include "client_buffer.h"
 #include "common/mutex.h"
@@ -920,8 +919,35 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
     }
-    auto result =
-        (*service)->RegisterTransferBuffer(buffer, size, kWildcardLocation);
+    size_t registration_size = size;
+    auto shm = ShmHelper::getInstance()->get_mapping_for_registration(buffer);
+    if (shm) {
+        const bool at_base = buffer == shm->base_addr;
+        size_t available = shm->requested_size;
+        if (!at_base) {
+            // A caller may register a view starting inside the allocation.
+            const auto offset = reinterpret_cast<uintptr_t>(buffer) -
+                                reinterpret_cast<uintptr_t>(shm->base_addr);
+            if (offset >= shm->requested_size) {
+                LOG(ERROR) << "Registration starts in SHM padding, offset="
+                           << offset
+                           << ", requested_size=" << shm->requested_size;
+                return tl::unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            available -= offset;
+        }
+        if (size > available) {
+            LOG(ERROR) << "Registration exceeds SHM bounds, buffer=" << buffer
+                       << ", size=" << size << ", available=" << available;
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        // Widen only the TE registration for a nonempty HugeTLB base request.
+        if (at_base && shm->is_hugetlb && size > 0) {
+            registration_size = shm->size;
+        }
+    }
+    auto result = (*service)->RegisterTransferBuffer(buffer, registration_size,
+                                                     kWildcardLocation);
     if (!result) {
         LOG(ERROR) << "register_buffer_internal failed"
                    << ", error=" << result.error();

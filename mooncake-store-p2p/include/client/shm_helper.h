@@ -20,6 +20,7 @@ class ShmHelper {
         std::string name;
         bool registered = false;
         bool is_local = false;
+        bool is_hugetlb = false;  // Actual memfd backing for this allocation.
     };
 
     static ShmHelper* getInstance();
@@ -29,9 +30,11 @@ class ShmHelper {
 
     bool cleanup();
 
-    // Get the shm that contains the given address
-    // Returns a shared_ptr to ensure the segment remains valid
+    // Normal lookup only exposes the caller's requested range.
     std::shared_ptr<ShmSegment> get_shm(void* addr);
+
+    // Registration must distinguish padding from unrelated external memory.
+    std::shared_ptr<ShmSegment> get_mapping_for_registration(void* addr);
 
     const std::vector<std::shared_ptr<ShmSegment>>& get_shms() const {
         return shms_;
@@ -70,6 +73,7 @@ class ShmHelper {
     ShmHelper();
     ~ShmHelper();
 
+    std::shared_ptr<ShmSegment> find_segment(void* addr, bool include_padding);
     std::vector<std::shared_ptr<ShmSegment>> shms_;
     static std::mutex shm_mutex_;
     bool use_hugepage_ = false;

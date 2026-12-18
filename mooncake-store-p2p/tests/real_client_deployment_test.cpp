@@ -54,8 +54,33 @@ class ScopedMaxMrSize {
     ~ScopedMaxMrSize() { globalConfig().max_mr_size = original_; }
 
    private:
-    size_t original_;
+    uint64_t original_;
 };
+
+void BorrowTcpEngine(ClientConfig& config) {
+    auto engine = std::make_shared<TransferEngine>();
+    ASSERT_EQ(engine->init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    if (!engine->isUsingTent()) {
+        ASSERT_NE(engine->installTransport("tcp", nullptr), nullptr);
+    }
+    config.local_hostname = engine->getLocalIpAndPort();
+    config.transfer_engine = std::move(engine);
+}
+
+void ExpectRegistration(TransferEngine& engine, void* addr, size_t length) {
+    std::vector<SegmentBufferInfo> buffers;
+    ASSERT_EQ(engine.getSegmentBuffers(LOCAL_SEGMENT_ID, buffers), 0);
+    const auto it = std::find_if(
+        buffers.begin(), buffers.end(), [addr](const auto& buffer) {
+            return buffer.addr == reinterpret_cast<uintptr_t>(addr);
+        });
+    if (length == 0) {
+        EXPECT_TRUE(it == buffers.end());
+    } else {
+        ASSERT_TRUE(it != buffers.end());
+        EXPECT_EQ(it->length, length);
+    }
+}
 
 void ExpectFdConsumed(int fd, const struct stat& original) {
     struct stat after{};
@@ -941,7 +966,7 @@ TEST_F(RealClientDeploymentTest, PingConcurrentWithMapMutation) {
 }
 
 TEST_F(RealClientDeploymentTest,
-       InvalidShmRegistrationClosesFdAndLeavesNoContext) {
+       RejectedShmRegistrationClosesFdAndLeavesNoContext) {
     auto client = RealClient::create();
     auto config = DeploymentConfig();
     ASSERT_EQ(client->setup(config), 0);
@@ -953,17 +978,17 @@ TEST_F(RealClientDeploymentTest,
     ASSERT_EQ(ftruncate(fd, 4096), 0);
     struct stat original{};
     ASSERT_EQ(fstat(fd, &original), 0);
+    // Reject registration after mmap, before the new mapping is published.
+    ASSERT_TRUE(RealClientTestHelper::NativeClient(*client)
+                    ->local_inflight_tracker_.Close());
     const int passed_fd = dup(fd);
     ASSERT_GE(passed_fd, 0);
-    {
-        // Reject the shared size check before calling the transfer engine.
-        ScopedMaxMrSize limit(1);
-        auto result = RealClientTestHelper::MapShm(*client, passed_fd, 0x100000,
-                                                   4096, false, {1, 2});
-        EXPECT_FALSE(result);
-        if (!result) EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
-    }
+    auto result = RealClientTestHelper::MapShm(*client, passed_fd, 0x100000,
+                                               4096, false, {1, 2});
     ExpectFdConsumed(passed_fd, original);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::SHUTTING_DOWN);
+    EXPECT_EQ(RealClientTestHelper::FindShmContext(*client, {1, 2}), nullptr);
     auto ping = client->ping({1, 2});
     ASSERT_TRUE(ping);
     EXPECT_EQ(ping->status, DummyClientStatus::HEALTH);
@@ -989,7 +1014,8 @@ TEST_F(RealClientDeploymentTest, CompetingShmPoolsPublishExactlyOne) {
               ErrorCode::OBJECT_ALREADY_EXISTS);
     const uint64_t winner = result ? 0x100000 : 0x200000;
     // A duplicate is idempotent. A different pool must fail before TE checks.
-    ScopedMaxMrSize limit(1);
+    ASSERT_TRUE(RealClientTestHelper::NativeClient(*owner.client)
+                    ->local_inflight_tracker_.Close());
     EXPECT_TRUE(attempt(winner));
     const auto conflict = attempt(0x300000);
     ASSERT_FALSE(conflict);
@@ -1083,20 +1109,95 @@ TEST_F(RealClientDeploymentTest, ShmBatchBoundsOnFirstLookupAndCacheHit) {
               std::string(16, 'z'));
 }
 
+TEST_F(RealClientDeploymentTest, TcpIgnoresMrLimitForPoolAndUserBuffer) {
+    SharedFile file;
+    ASSERT_NO_FATAL_FAILURE(file.Init());
+    ScopedMaxMrSize limit(1);
+    ClientOwner owner;
+    auto config = DeploymentConfig();
+    ASSERT_EQ(owner.client->setup(config), 0);
+    auto native = RealClientTestHelper::NativeClient(*owner.client);
+    auto& engine = *native->transfer_engine_;
+    ASSERT_NE(native->local_buffer_allocator_, nullptr);
+    void* pool_base = native->local_buffer_allocator_->getBase();
+    ExpectRegistration(engine, pool_base, config.local_buffer_size);
+
+    const int invalid = toInt(ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(owner.client->register_buffer(nullptr, 1), invalid);
+    EXPECT_EQ(owner.client->register_buffer(file.data, 0), invalid);
+    EXPECT_EQ(owner.client->register_buffer(file.data,
+                                            std::numeric_limits<size_t>::max()),
+              invalid);
+    EXPECT_EQ(owner.client->unregister_buffer(nullptr), invalid);
+    ASSERT_EQ(owner.client->register_buffer(file.data, SharedFile::kSize), 0);
+    ExpectRegistration(engine, file.data, SharedFile::kSize);
+    ASSERT_EQ(owner.client->unregister_buffer(file.data), 0);
+    ExpectRegistration(engine, file.data, 0);
+    auto observer = native->transfer_engine_;
+    native.reset();
+    ASSERT_EQ(owner.client->tearDownAll(), 0);
+    ExpectRegistration(*observer, pool_base, 0);
+}
+
+TEST_F(RealClientDeploymentTest, RealAndDummyRespectLogicalShmBounds) {
+    DummyDeployment deployment;
+    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    auto& dummy = deployment.dummy;
+    auto& real = *deployment.real.client;
+    auto native = RealClientTestHelper::NativeClient(real);
+    auto* buffer =
+        reinterpret_cast<char*>(dummy.alloc_from_mem_pool(SharedFile::kSize));
+    ASSERT_NE(buffer, nullptr);
+    auto shm = ShmHelper::getInstance()->get_shm(buffer);
+    ASSERT_NE(shm, nullptr);
+    // Also exercise the padding checks on hosts with regular pages only.
+    constexpr size_t requested = 3073;
+    shm->requested_size = requested;
+    EXPECT_EQ(ShmHelper::getInstance()->get_shm(buffer + requested), nullptr);
+    EXPECT_NE(dummy.register_buffer(buffer, requested - 1), 0);
+    EXPECT_NE(dummy.register_buffer(buffer, requested + 1), 0);
+    EXPECT_NE(dummy.register_buffer(buffer + 1, requested), 0);
+    EXPECT_NE(dummy.register_buffer(buffer, SIZE_MAX), 0);
+    for (const auto size : {requested, shm->size}) {
+        ASSERT_EQ(dummy.register_buffer(buffer, size), 0);
+        EXPECT_NE(dummy.unregister_buffer(buffer + 1), 0);
+        ASSERT_EQ(dummy.unregister_buffer(buffer), 0);
+    }
+
+    const int invalid = toInt(ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(real.register_buffer(buffer, 0), invalid);
+    EXPECT_EQ(real.register_buffer(buffer, requested + 1), invalid);
+    EXPECT_EQ(real.register_buffer(buffer + requested, 1), invalid);
+    EXPECT_EQ(real.register_buffer(buffer + 1, requested), invalid);
+    // A shorter registration at the base still starts at the same address.
+    for (const auto length : {requested, requested / 2}) {
+        ASSERT_EQ(real.register_buffer(buffer, length), 0);
+        const auto expected =
+            ShmHelper::getInstance()->is_hugepage() ? shm->size : length;
+        ExpectRegistration(*native->transfer_engine_, buffer, expected);
+        ASSERT_EQ(real.unregister_buffer(buffer), 0);
+        ExpectRegistration(*native->transfer_engine_, buffer, 0);
+    }
+    // An interior registration keeps both its own address and its length.
+    ASSERT_EQ(real.register_buffer(buffer + 1, requested - 1), 0);
+    ExpectRegistration(*native->transfer_engine_, buffer + 1, requested - 1);
+    EXPECT_EQ(real.unregister_buffer(buffer + 1), 0);
+    ExpectRegistration(*native->transfer_engine_, buffer + 1, 0);
+}
+
 TEST_F(RealClientDeploymentTest, FailedLocalPoolRegistrationRejectsSetup) {
     auto config = DeploymentConfig();
-    auto client = RealClient::create();
+    ASSERT_NO_FATAL_FAILURE(BorrowTcpEngine(config));
     {
-        ScopedMaxMrSize limit(1);
-        EXPECT_EQ(client->setup(config), toInt(ErrorCode::INVALID_PARAMS));
-        EXPECT_FALSE(client->is_initialized());
-        EXPECT_EQ(RealClientTestHelper::NativeClient(*client), nullptr);
+        P2PClientService service(config.metadata_connstring, 0, false, {},
+                                 false);
+        ASSERT_TRUE(service.local_inflight_tracker_.Close());
+        EXPECT_EQ(service.Init(config), ErrorCode::SHUTTING_DOWN);
+        EXPECT_EQ(service.local_buffer_allocator_, nullptr);
     }
-    EXPECT_EQ(client->tearDownAll(), 0);
-    // Recovery uses a fresh object after restoring the registration limit.
-    client = RealClient::create();
-    ASSERT_EQ(client->setup(config), 0);
-    EXPECT_EQ(client->tearDownAll(), 0);
+    // The borrowed engine remains usable after the failed setup.
+    ClientOwner owner;
+    ASSERT_EQ(owner.client->setup(config), 0);
 }
 
 TEST_F(RealClientDeploymentTest, IpcRecoveryAndClose) {
@@ -1903,15 +2004,7 @@ TEST_F(RealClientDeploymentTest, CloseWaitsForRegisteredShmPublication) {
     SharedFile file;
     ASSERT_NO_FATAL_FAILURE(file.Init());
     auto config = DeploymentConfig();
-    {
-        auto engine = std::make_shared<TransferEngine>();
-        ASSERT_EQ(engine->init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
-        if (!engine->isUsingTent()) {
-            ASSERT_NE(engine->installTransport("tcp", nullptr), nullptr);
-        }
-        config.local_hostname = engine->getLocalIpAndPort();
-        config.transfer_engine = std::move(engine);
-    }
+    ASSERT_NO_FATAL_FAILURE(BorrowTcpEngine(config));
     const auto id = generate_uuid();
     config.ipc_socket_path = "ipc_publish_" + std::to_string(getpid()) + "_" +
                              std::to_string(id.first);

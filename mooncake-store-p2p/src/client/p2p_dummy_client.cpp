@@ -13,7 +13,6 @@
 #include "client/p2p_real_client.h"
 #include "client/p2p_dummy_client.h"
 #include "client/p2p_uds_transport.h"
-#include "common/client_buffer_allocation.h"
 #include "common/utils.h"
 #include "common/result.h"
 #include "common/scoped_vlog_timer.h"
@@ -282,17 +281,14 @@ int DummyClient::register_buffer(void* buffer, size_t size) {
         LOG(ERROR) << "Buffer is not in any registered shared memory";
         return -1;
     }
-    if (shm_helper_->is_hugepage()) {
-        size = align_up(size, get_hugepage_size_from_env());
-    }
-    // Check bounds
-    if (reinterpret_cast<uint8_t*>(buffer) !=
-            reinterpret_cast<uint8_t*>(shm->base_addr) ||
-        size != shm->size) {
-        LOG(ERROR) << "Invalid buffer address or size for registration: "
-                      "Buffer addr: "
-                   << buffer << ", need addr: " << shm->base_addr
-                   << ", buffer size: " << size << ", need size: " << shm->size;
+    // Both exact lengths identify the same segment. IPC always sends the
+    // original request, even when the caller supplied the padded length.
+    if (buffer != shm->base_addr ||
+        (size != shm->requested_size && size != shm->size)) {
+        LOG(ERROR) << "Invalid SHM registration, addr=" << buffer
+                   << ", base=" << shm->base_addr << ", size=" << size
+                   << ", requested_size=" << shm->requested_size
+                   << ", mapped_size=" << shm->size;
         return -1;
     }
 
@@ -323,8 +319,7 @@ int DummyClient::unregister_buffer(void* buffer) {
         LOG(ERROR) << "Buffer is not registered with RealClient";
         return -1;
     }
-    if (reinterpret_cast<uint8_t*>(buffer) !=
-        reinterpret_cast<uint8_t*>(shm->base_addr)) {
+    if (buffer != shm->base_addr) {
         LOG(ERROR) << "Invalid buffer address for unregistration";
         return -1;
     }

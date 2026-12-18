@@ -109,6 +109,7 @@ void* ShmHelper::allocate(size_t size) {
     shm->base_addr = base_addr;
     shm->size = size;
     shm->requested_size = requested_size;
+    shm->is_hugetlb = (flags & MFD_HUGETLB) != 0;
     shm->name = MOONCAKE_SHM_NAME;
     shm->registered = false;
     shms_.push_back(shm);
@@ -117,11 +118,22 @@ void* ShmHelper::allocate(size_t size) {
 }
 
 std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::get_shm(void* addr) {
+    return find_segment(addr, /*include_padding=*/false);
+}
+
+std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::get_mapping_for_registration(
+    void* addr) {
+    return find_segment(addr, /*include_padding=*/true);
+}
+
+std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::find_segment(
+    void* addr, bool include_padding) {
     std::lock_guard<std::mutex> lock(shm_mutex_);
     const auto address = reinterpret_cast<uintptr_t>(addr);
     for (const auto& shm : shms_) {
         const auto base = reinterpret_cast<uintptr_t>(shm->base_addr);
-        if (address >= base && address - base < shm->requested_size) {
+        const size_t size = include_padding ? shm->size : shm->requested_size;
+        if (address >= base && address - base < size) {
             return shm;
         }
     }

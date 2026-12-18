@@ -454,26 +454,6 @@ bool ConfigureDiscovery(TransferEngine& engine, const P2PClientConfig& config) {
     return enabled;
 }
 
-tl::expected<void, ErrorCode> CheckRegisterMemoryParams(const void* addr,
-                                                        size_t length) {
-    if (addr == nullptr) {
-        LOG(ERROR) << "addr is nullptr";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (length == 0) {
-        LOG(ERROR) << "length is 0";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    // Tcp is not limited by max_mr_size, but we ignore it for now.
-    auto max_mr_size = globalConfig().max_mr_size;  // Max segment size
-    if (length > max_mr_size) {
-        LOG(ERROR) << "length " << length
-                   << " is larger than max_mr_size: " << max_mr_size;
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return {};
-}
-
 }  // namespace
 
 // ============================================================================
@@ -991,15 +971,18 @@ ErrorCode P2PClientService::InitLocalBufferAllocator(
 // Memory registration
 // ============================================================================
 
+bool P2PClientService::TransferBufferNeedsRemoteAccess() const {
+    // REVERSE uses the request buffer on the peer. Local TE copies also use
+    // it as a target on the local segment, which can require an RDMA rkey.
+    return transfer_direction_mode_ == TransferDirectionMode::REVERSE ||
+           local_transfer_mode_ == LocalTransferMode::TE;
+}
+
 tl::expected<void, ErrorCode> P2PClientService::RegisterTransferBuffer(
     void* addr, size_t length, const std::string& location,
     bool update_metadata) {
-    // REVERSE uses the request buffer on the peer. Local TE copies also use
-    // it as a target on the local segment, which can require an RDMA rkey.
-    const bool remote_accessible =
-        transfer_direction_mode_ == TransferDirectionMode::REVERSE ||
-        local_transfer_mode_ == LocalTransferMode::TE;
-    return RegisterLocalMemory(addr, length, location, remote_accessible,
+    return RegisterLocalMemory(addr, length, location,
+                               TransferBufferNeedsRemoteAccess(),
                                update_metadata);
 }
 
@@ -1011,22 +994,24 @@ tl::expected<void, ErrorCode> P2PClientService::RegisterLocalMemory(
         LOG(ERROR) << "Cannot register memory during shutdown";
         return tl::unexpected(ErrorCode::SHUTTING_DOWN);
     }
-    auto check_result = CheckRegisterMemoryParams(addr, length);
-    if (!check_result) {
-        LOG(ERROR) << "RegisterLocalMemory param check failed, addr=" << addr
-                   << ", length=" << length << ", location=" << location
-                   << ", error=" << toString(check_result.error());
-        return tl::unexpected(check_result.error());
+    // RDMA can split one buffer across multiple MRs in the transfer engine.
+    if (!addr || length == 0 ||
+        length > UINTPTR_MAX - reinterpret_cast<uintptr_t>(addr)) {
+        LOG(ERROR) << "Invalid registration address range, addr=" << addr
+                   << ", length=" << length;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (!transfer_engine_) {
         LOG(ERROR) << "Memory registration requires a transfer engine";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (transfer_engine_->registerLocalMemory(
-            addr, length, location, remote_accessible, update_metadata) != 0) {
+    const int rc = transfer_engine_->registerLocalMemory(
+        addr, length, location, remote_accessible, update_metadata);
+    if (rc != 0) {
         LOG(ERROR) << "transfer_engine registerLocalMemory failed, addr="
                    << addr << ", length=" << length << ", location=" << location
-                   << ", remote_accessible=" << remote_accessible;
+                   << ", remote_accessible=" << remote_accessible
+                   << ", rc=" << rc;
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     return {};
@@ -1035,9 +1020,16 @@ tl::expected<void, ErrorCode> P2PClientService::RegisterLocalMemory(
 tl::expected<void, ErrorCode> P2PClientService::unregisterLocalMemory(
     void* addr, bool update_metadata) {
     // Cleanup (including SHM rollback) must still work after admission closes.
-    if (transfer_engine_->unregisterLocalMemory(addr, update_metadata) != 0) {
+    if (!addr || !transfer_engine_) {
+        LOG(ERROR) << "Cannot unregister memory, addr=" << addr
+                   << ", engine=" << transfer_engine_.get();
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const int rc =
+        transfer_engine_->unregisterLocalMemory(addr, update_metadata);
+    if (rc != 0) {
         LOG(ERROR) << "transfer_engine unregisterLocalMemory failed, addr="
-                   << addr;
+                   << addr << ", rc=" << rc;
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     return {};
