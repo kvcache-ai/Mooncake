@@ -83,6 +83,125 @@ impl StorageOwnerState {
         }
         stats
     }
+    /// Reclaims extent store payload that no route references any more.
+    ///
+    /// Runs at most once per interval. The live locator index is rebuilt from
+    /// the route index for each device before a pass; a failed listing skips
+    /// that device because a partial view would make live payload look
+    /// orphaned.
+    pub(crate) fn sweep_extent_store_orphans(&self) -> Result<()> {
+        let now = current_time_ms();
+        let last = self
+            .extent_orphan_sweep_at_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        if now.saturating_sub(last) < extent_orphan_sweep_interval_ms() {
+            return Ok(());
+        }
+        if self
+            .extent_orphan_sweep_at_ms
+            .compare_exchange(
+                last,
+                now,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Ok(());
+        }
+        let Some(devices) = self.cold_tier_devices.devices.lock().snapshot() else {
+            return Ok(());
+        };
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_millis(
+                extent_orphan_sweep_grace_ms(),
+            ))
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let max_segments = extent_orphan_sweep_max_segments();
+        for device in devices {
+            let backing = mooncake_store_core::ColdBackingRoute {
+                owner: self.runtime.clone(),
+                cold_tier_id: device.device_id.clone(),
+                object_locator: String::new(),
+                length: 0,
+                checksum: None,
+                state: mooncake_store_core::ColdBackingState::Materialized,
+                replicas: Vec::new(),
+            };
+            let Ok(backend) = self.cold_tier_devices.backend_for(&backing) else {
+                continue;
+            };
+            if !backend.wants_orphan_sweep() {
+                continue;
+            }
+            // The route snapshot must not overlap a materialization that has
+            // written payload but has not published or rolled it back yet.
+            #[cfg(test)]
+            self.pending_offloads.note_orphan_sweep_wait();
+            let _publication_guard = self.pending_offloads.publication_gate.write();
+            #[cfg(test)]
+            self.pending_offloads.note_orphan_sweep_acquired();
+            let live = match self.extent_store_live_index(&device.device_id) {
+                Ok(live) => live,
+                Err(error) => {
+                    warn!(
+                        cold_tier_id = %device.device_id,
+                        %error,
+                        "extent store orphan sweep skipped: route index unavailable"
+                    );
+                    continue;
+                }
+            };
+            match backend.orphan_sweep(&live, max_segments, cutoff) {
+                Ok(Some(stats)) if stats.scanned_segments > 0 => {
+                    info!(
+                        cold_tier_id = %device.device_id,
+                        scanned_segments = stats.scanned_segments,
+                        reclaimed_records = stats.reclaimed_records,
+                        reclaimed_bytes = stats.reclaimed_bytes,
+                        unlinked_segments = stats.unlinked_segments,
+                        skipped_segments = stats.skipped_segments,
+                        deferred_records = stats.deferred_records,
+                        "extent store orphan sweep finished"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(
+                        cold_tier_id = %device.device_id,
+                        %error,
+                        "extent store orphan sweep failed"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds the set of payload blocks that live routes still reference on
+    /// one device. Primary and secondary copies on that device are both pinned.
+    /// Any listing error fails the whole pass for that device.
+    fn extent_store_live_index(
+        &self,
+        device_id: &str,
+    ) -> Result<super::super::extent_store_format::ExtentStoreLiveIndex> {
+        let routes = self.metadata.as_ref().list_object_routes_by_cold_backing(
+            &mooncake_store_core::ColdBackingRouteFilter {
+                device_id: Some(device_id.to_string()),
+                ..mooncake_store_core::ColdBackingRouteFilter::default()
+            },
+        )?;
+        let mut live = super::super::extent_store_format::ExtentStoreLiveIndex::default();
+        for route in routes {
+            let Some(cold_backing) = route.cold_backing.as_ref() else {
+                continue;
+            };
+            for locator in cold_backing.locators_on_cold_tier(device_id) {
+                live.insert_locator(locator);
+            }
+        }
+        Ok(live)
+    }
 
     pub(in super::super) fn garbage_collect_pending_delete_backings_bounded_for_device(
         &self,
@@ -118,6 +237,14 @@ impl StorageOwnerState {
                 let Some(listed_backing) = listed_route.cold_backing.as_ref() else {
                     continue;
                 };
+                // Device-scoped GC reclaims the primary record. Replica copies are
+                // removed with that primary, not by a sweep of the replica device.
+                if scope
+                    .as_deref()
+                    .is_some_and(|device_id| listed_backing.cold_tier_id != device_id)
+                {
+                    continue;
+                }
                 if listed_backing.state != mooncake_store_core::ColdBackingState::PendingDelete
                     && !(listed_route.state == RouteState::Deleting
                         && listed_backing.state
@@ -1579,4 +1706,41 @@ impl StorageOwnerState {
         self.cold_tier_devices
             .release_nof_ownership_on_shutdown(control_client);
     }
+}
+
+const DEFAULT_EXTENT_ORPHAN_SWEEP_INTERVAL_MS: u64 = 300_000;
+const DEFAULT_EXTENT_ORPHAN_SWEEP_GRACE_MS: u64 = 300_000;
+const DEFAULT_EXTENT_ORPHAN_SWEEP_SEGMENTS: usize = 8;
+
+fn extent_orphan_sweep_env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn extent_orphan_sweep_interval_ms() -> u64 {
+    extent_orphan_sweep_env_u64(
+        "MC_STORE_RS_EXTENT_ORPHAN_SWEEP_INTERVAL_MS",
+        DEFAULT_EXTENT_ORPHAN_SWEEP_INTERVAL_MS,
+    )
+    .max(1_000)
+}
+
+/// Payload written this recently may still be waiting for its route CAS, so a
+/// sweep never treats it as an orphan.
+fn extent_orphan_sweep_grace_ms() -> u64 {
+    extent_orphan_sweep_env_u64(
+        "MC_STORE_RS_EXTENT_ORPHAN_SWEEP_GRACE_MS",
+        DEFAULT_EXTENT_ORPHAN_SWEEP_GRACE_MS,
+    )
+}
+
+fn extent_orphan_sweep_max_segments() -> usize {
+    usize::try_from(extent_orphan_sweep_env_u64(
+        "MC_STORE_RS_EXTENT_ORPHAN_SWEEP_SEGMENTS",
+        DEFAULT_EXTENT_ORPHAN_SWEEP_SEGMENTS as u64,
+    ))
+    .unwrap_or(DEFAULT_EXTENT_ORPHAN_SWEEP_SEGMENTS)
+    .max(1)
 }
