@@ -69,17 +69,36 @@ void ProxyManager::flushPendingCleanups(bool unpin_remote_buffers) {
                 batch_it = it->batches.erase(batch_it);
             }
 
-            internal::pollRemoteOperations(it->remote_operations);
+            bool has_pending_remote = false;
+            internal::pollRemoteOperations(it->remote_operations,
+                                           &has_pending_remote);
             if (it->batches.empty()) {
                 local_addrs_to_unpin.insert(local_addrs_to_unpin.end(),
                                             it->local_addrs.begin(),
                                             it->local_addrs.end());
                 it->local_addrs.clear();
-                if (it->remote_operations.empty() && unpin_remote_buffers) {
-                    remote_addrs_to_unpin.insert(remote_addrs_to_unpin.end(),
-                                                 it->remote_addrs.begin(),
-                                                 it->remote_addrs.end());
+                if (!has_pending_remote && unpin_remote_buffers) {
+                    size_t kept_pinned = 0;
+                    for (const auto& [server, addr] : it->remote_addrs) {
+                        const bool keep_pinned = std::any_of(
+                            it->remote_operations.begin(),
+                            it->remote_operations.end(), [&](const auto& op) {
+                                return op && op->ownsRemoteBuffer(server, addr);
+                            });
+                        if (keep_pinned) {
+                            ++kept_pinned;
+                        } else {
+                            remote_addrs_to_unpin.emplace_back(server, addr);
+                        }
+                    }
+                    if (kept_pinned != 0) {
+                        LOG(WARNING)
+                            << "Keeping " << kept_pinned
+                            << " deferred remote stage buffer(s) pinned due "
+                               "to unconfirmed remote staging completion";
+                    }
                     it->remote_addrs.clear();
+                    it->remote_operations.clear();
                 }
             }
 
@@ -392,18 +411,31 @@ struct StageBufferCache {
         return addr;
     }
 
-    void reset() {
+    size_t reset(const std::vector<internal::RemoteStageOperationPtr>&
+                     pinned_remote_ops = {}) {
         for (auto& entry : local_stage_buffers) {
             mgr.unpinStageBuffer(entry.second);
         }
         local_stage_buffers.clear();
+        size_t kept_pinned = 0;
         for (auto& server_entry : remote_stage_buffers) {
             for (auto& entry : server_entry.second) {
-                ControlClient::unpinStageBuffer(server_entry.first,
-                                                entry.second);
+                const bool keep_pinned = std::any_of(
+                    pinned_remote_ops.begin(), pinned_remote_ops.end(),
+                    [&](const auto& op) {
+                        return op && op->ownsRemoteBuffer(server_entry.first,
+                                                          entry.second);
+                    });
+                if (keep_pinned) {
+                    ++kept_pinned;
+                } else {
+                    ControlClient::unpinStageBuffer(server_entry.first,
+                                                    entry.second);
+                }
             }
         }
         remote_stage_buffers.clear();
+        return kept_pinned;
     }
 
     std::unordered_map<std::string, uint64_t> local_stage_buffers;
@@ -441,10 +473,22 @@ void ProxyManager::runner(size_t id) {
             transferEventLoop(task, &cache, buffers_safe_to_release,
                               undrained_batches, undrained_remote_operations);
         // A failed sibling does not stop copies already using the caller's
-        // buffer. Keep the parent PENDING until those copies are terminal.
-        // Shutdown still uses the existing bounded deferred-teardown path.
+        // buffer. Keep the parent PENDING until local/cross batches and any
+        // still-in-flight remote staging RPCs settle. Unconfirmed remote RPC
+        // failures are already terminal (no further callback will arrive) and
+        // must not wedge this worker in an infinite drain loop; keep only their
+        // remote stage buffers pinned. Shutdown still uses the bounded
+        // deferred-teardown path.
+        bool has_pending_remote = false;
+        if (!buffers_safe_to_release) {
+            internal::pollRemoteOperations(undrained_remote_operations,
+                                           &has_pending_remote);
+        }
+        bool operations_settled =
+            buffers_safe_to_release ||
+            (undrained_batches.empty() && !has_pending_remote);
         uint64_t drain_polls = 0;
-        while (!buffers_safe_to_release &&
+        while (!operations_settled &&
                running_.load(std::memory_order_acquire)) {
             for (auto it = undrained_batches.begin();
                  it != undrained_batches.end();) {
@@ -461,13 +505,26 @@ void ProxyManager::runner(size_t id) {
                     ++it;
                 }
             }
-            internal::pollRemoteOperations(undrained_remote_operations);
-            buffers_safe_to_release = undrained_batches.empty() &&
-                                      undrained_remote_operations.empty();
-            if (!buffers_safe_to_release) waitBeforeNextPoll(drain_polls++);
+            internal::pollRemoteOperations(undrained_remote_operations,
+                                           &has_pending_remote);
+            operations_settled =
+                undrained_batches.empty() && !has_pending_remote;
+            if (!operations_settled) {
+                drain_wait_count_.fetch_add(1, std::memory_order_release);
+                waitBeforeNextPoll(drain_polls++);
+            }
         }
-        if (buffers_safe_to_release) {
-            cache.reset();
+        if (operations_settled) {
+            const size_t kept_pinned = cache.reset(undrained_remote_operations);
+            if (kept_pinned != 0) {
+                LOG(WARNING)
+                    << "Keeping " << kept_pinned
+                    << " remote stage buffer(s) pinned due to unconfirmed "
+                       "remote staging completion";
+            }
+            task.native->staging_status.store(status.ok() ? COMPLETED : FAILED,
+                                              std::memory_order_release);
+            impl_->notifyBatchMaybeReady(task.batch);
         } else {
             LOG(WARNING) << "Staging cleanup could not drain all in-flight "
                             "operations; deferring stage buffer cleanup";
@@ -488,11 +545,6 @@ void ProxyManager::runner(size_t id) {
                 pending_cleanups_.push_back(std::move(pending));
                 has_pending_cleanups_.store(true, std::memory_order_relaxed);
             }
-        }
-        if (buffers_safe_to_release) {
-            task.native->staging_status.store(status.ok() ? COMPLETED : FAILED,
-                                              std::memory_order_release);
-            impl_->notifyBatchMaybeReady(task.batch);
         }
     }
 }

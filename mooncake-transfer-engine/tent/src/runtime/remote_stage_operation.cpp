@@ -36,14 +36,18 @@ void RemoteStageOperation::complete(Status status, bool confirmed) {
     DeferredCleanup cleanup;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ != State::kPending) return;
+        state_ = confirmed ? State::kConfirmed : State::kUnconfirmed;
         result_ = RemoteStageResult{std::move(status), confirmed};
         cleanup = takeCleanupIfReadyLocked();
     }
     runDeferredCleanup(std::move(cleanup));
 }
 
-std::optional<RemoteStageResult> RemoteStageOperation::tryTakeResult() {
+std::optional<RemoteStageResult> RemoteStageOperation::tryTakeResult(
+    bool* is_pending) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (is_pending) *is_pending = (state_ == State::kPending);
     if (abandoned_ || !result_) return std::nullopt;
     auto result = std::move(result_);
     result_.reset();
@@ -67,8 +71,8 @@ bool RemoteStageOperation::ownsRemoteBuffer(const std::string& server_addr,
 
 RemoteStageOperation::DeferredCleanup
 RemoteStageOperation::takeCleanupIfReadyLocked() {
-    if (!abandoned_ || !result_ || !result_->confirmed || cleanup_started_ ||
-        !deferred_cleanup_) {
+    if (!abandoned_ || state_ != State::kConfirmed || !result_ ||
+        !result_->confirmed || cleanup_started_ || !deferred_cleanup_) {
         return {};
     }
     cleanup_started_ = true;
@@ -76,14 +80,18 @@ RemoteStageOperation::takeCleanupIfReadyLocked() {
 }
 
 bool pollRemoteOperations(
-    std::vector<RemoteStageOperationPtr>& remote_operations) {
+    std::vector<RemoteStageOperationPtr>& remote_operations,
+    bool* has_pending) {
+    bool pending = false;
     for (auto it = remote_operations.begin(); it != remote_operations.end();) {
         if (!*it) {
             it = remote_operations.erase(it);
             continue;
         }
-        auto result = (*it)->tryTakeResult();
+        bool op_pending = false;
+        auto result = (*it)->tryTakeResult(&op_pending);
         if (!result) {
+            if (op_pending) pending = true;
             ++it;
             continue;
         }
@@ -99,6 +107,7 @@ bool pollRemoteOperations(
         }
         it = remote_operations.erase(it);
     }
+    if (has_pending) *has_pending = pending;
     return remote_operations.empty();
 }
 
