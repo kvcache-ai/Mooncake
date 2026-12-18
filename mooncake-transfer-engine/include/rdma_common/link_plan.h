@@ -11,10 +11,13 @@
 //
 //   k >= ceil(C_m / Q)      queue pairs per member
 //
-// Q is measured, not assumed: without a measurement the plan keeps the count
-// the operator configured, or one pair per member when that is all the shape
-// allows. Every input is read from the kernel or measured at start-up; nothing
-// keys off a device name, a GPU model, or a fixed port count.
+// Q is measured, not assumed. Auto-scaling is opt-in: without it the plan
+// keeps the operator-configured count, so peers that share that count open
+// the same number of pairs. With auto-scaling and without a measurement, the
+// count is two pairs per member, capped by the CPUs this process may use, and
+// never below one pair per member. Every input is read from the kernel or
+// measured at start-up; nothing keys off a device name, a GPU model, or a
+// fixed port count.
 
 #include <sched.h>
 #include <unistd.h>
@@ -114,15 +117,24 @@ inline uint32_t usableCores() {
 // fixed total, which is what a striped port needs.
 constexpr size_t kUnprobedQpPerMember = 2;
 
-// Queue pairs one endpoint should open.
-//
-// An operator value from MC_NUM_QP_PER_EP wins outright. Otherwise, when the
-// member line rate and the single-pair ceiling are known, the count comes from
-// the lane model: pairs per member that make the member's rate reachable, plus
-// a spare pair for hash skew only when one pair really is short of the port.
-// Without measurements the count follows the CPUs this process may use, and is
-// still floored at one pair per member so a striped port is never driven by a
-// single pair.
+// True only for an explicit auto-scale request that does not also pin the
+// count. A classic handshake has no QP-count negotiation, so the default must
+// stay the shared configured value. "0" and an empty request are off. Any
+// set MC_NUM_QP_PER_EP wins, including an empty value.
+inline bool qpAutoScaleRequested(const char *autoscale_env,
+                                 const char *explicit_count_env) {
+    if (explicit_count_env) return false;
+    if (!autoscale_env || autoscale_env[0] == '\0') return false;
+    return !(autoscale_env[0] == '0' && autoscale_env[1] == '\0');
+}
+
+// Queue pairs one endpoint should open once the caller has decided whether to
+// auto-scale. auto_scale is an explicit request, not the default. With it
+// false, the configured count is returned unchanged. With it true, a known
+// member rate and single-pair ceiling select the pairs that make the member
+// reachable, plus a spare pair for hash skew only when one pair is short of
+// the port. Without measurements the count is two pairs per member, capped by
+// the CPUs this process may use, and still floored at one pair per member.
 inline size_t endpointQpCount(size_t configured, bool auto_scale,
                               uint32_t lanes, uint32_t cores,
                               double member_gbitps = 0.0,

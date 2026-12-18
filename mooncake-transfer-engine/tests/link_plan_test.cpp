@@ -6,6 +6,7 @@
 
 using mooncake::rdma::endpointQpCount;
 using mooncake::rdma::planEndpointQps;
+using mooncake::rdma::qpAutoScaleRequested;
 using mooncake::rdma::qpPerMember;
 using mooncake::rdma::qpPerMemberCeiling;
 using mooncake::rdma::usableCores;
@@ -32,6 +33,15 @@ TEST(UsableCores, NeverExceedsTheAffinityMask) {
     EXPECT_LE(usableCores(), static_cast<uint32_t>(CPU_COUNT(&allowed)));
     EXPECT_GE(usableCores(), 1u);
 #endif
+}
+
+TEST(QpAutoScaleRequested, StaysOffUnlessExplicitlyEnabled) {
+    EXPECT_FALSE(qpAutoScaleRequested(nullptr, nullptr));
+    EXPECT_FALSE(qpAutoScaleRequested("", nullptr));
+    EXPECT_FALSE(qpAutoScaleRequested("0", nullptr));
+    EXPECT_TRUE(qpAutoScaleRequested("1", nullptr));
+    EXPECT_FALSE(qpAutoScaleRequested("1", "4"));
+    EXPECT_FALSE(qpAutoScaleRequested("1", ""));
 }
 
 TEST(EndpointQpCount, WithoutMeasurementsScalesWithMemberPorts) {
