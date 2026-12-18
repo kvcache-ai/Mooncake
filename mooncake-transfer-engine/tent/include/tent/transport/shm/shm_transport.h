@@ -109,8 +109,13 @@ class ShmTransport : public Transport {
 
     std::string machine_id_;
 
+    struct AllocatedShmEntry {
+        std::string path;
+        size_t length;
+    };
+
     std::mutex shm_path_mutex_;
-    std::unordered_map<void *, std::string> shm_path_map_;
+    std::unordered_map<void *, AllocatedShmEntry> shm_path_map_;
 
     std::string cxl_mount_path_;
 
