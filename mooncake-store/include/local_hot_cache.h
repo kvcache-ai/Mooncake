@@ -142,7 +142,9 @@ class LocalHotCache {
 
     /**
      * @brief Remove cached keys matching a regex from the hot cache.
-     * Bumps key generation for matching published entries.
+     * Bumps the cache-wide epoch, invalidating all outstanding async fills
+     * (not only matching keys). If regex_pattern is invalid, returns 0 without
+     * invalidating anything.
      * @return number of published cache entries removed.
      */
     size_t RemoveHotKeysByRegex(const std::string& regex_pattern);

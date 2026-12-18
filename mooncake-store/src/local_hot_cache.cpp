@@ -273,28 +273,15 @@ size_t LocalHotCache::RemoveHotKeysByRegex(const std::string& regex_pattern) {
         return 0;
     }
 
-    std::vector<std::string> matching_keys;
-    {
-        std::shared_lock<std::shared_mutex> lk(lru_mutex_);
-        matching_keys.reserve(key_to_lru_it_.size());
-        for (const auto& [key, _] : key_to_lru_it_) {
-            if (std::regex_search(key, pattern)) {
-                matching_keys.emplace_back(key);
-            }
-        }
-    }
-
-    if (matching_keys.empty()) {
-        return 0;
-    }
-
     std::unique_lock<std::shared_mutex> lk(lru_mutex_);
+    BumpCacheEpoch();
     drainDeferredTouches();
 
     size_t removed = 0;
-    for (const auto& key : matching_keys) {
-        key_generation_[key]++;
-        if (removeHotKeyLocked(key)) {
+    for (auto it = key_to_lru_it_.begin(); it != key_to_lru_it_.end();) {
+        const auto current = it++;
+        if (std::regex_search(current->first, pattern)) {
+            removeHotKeyLocked(current->first);
             ++removed;
         }
     }
