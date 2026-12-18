@@ -1960,8 +1960,10 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     auto bucket_id = bucket_id_generator_->NextId();
     std::vector<iovec> iovs;
     std::vector<StorageObjectMetadata> metadatas;
+    bool values_copied = false;
     auto build_bucket_result = BuildBucket(bucket_id, batch_object, iovs,
-                                           metadatas, writer != nullptr);
+                                           metadatas, writer != nullptr,
+                                           &values_copied);
     if (!build_bucket_result) {
         LOG(ERROR) << "Failed to build bucket with id: " << bucket_id;
         return tl::make_unexpected(build_bucket_result.error());
@@ -2013,7 +2015,8 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     bucket->disk_index = disk_index;
 
     auto write_bucket_result = WriteBucket(bucket_id, bucket, iovs, disk_index,
-                                           serialized_meta, writer);
+                                           serialized_meta, writer,
+                                           values_copied);
     if (!write_bucket_result) {
         LOG(ERROR) << "Failed to write bucket with id: " << bucket_id;
         // Not every failed write removes what it left on disk: the packed
@@ -3287,10 +3290,11 @@ BucketStorageBackend::BuildBucket(
     int64_t bucket_id,
     const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
     std::vector<iovec>& iovs, std::vector<StorageObjectMetadata>& metadatas,
-    bool streaming) {
+    bool streaming, bool* values_copied) {
+    if (values_copied) *values_copied = false;
     if (bucket_backend_config_.aligned_direct_write && !streaming) {
         return BuildAlignedDirectBucket(bucket_id, batch_object, iovs,
-                                        metadatas);
+                                        metadatas, values_copied);
     }
     auto bucket = std::make_shared<BucketMetadata>();
     int64_t storage_offset = 0;
@@ -3379,10 +3383,12 @@ tl::expected<std::shared_ptr<BucketMetadata>, ErrorCode>
 BucketStorageBackend::BuildAlignedDirectBucket(
     int64_t bucket_id,
     const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
-    std::vector<iovec>& iovs, std::vector<StorageObjectMetadata>& metadatas) {
+    std::vector<iovec>& iovs, std::vector<StorageObjectMetadata>& metadatas,
+    bool* values_copied) {
     constexpr size_t kBlock = kDirectIOAlignment;
     const bool copy_values =
         aligned_direct_copy_values_.load(std::memory_order_relaxed);
+    if (values_copied) *values_copied = copy_values;
     size_t scratch_size = 0;
     for (const auto& [key, slices] : batch_object) {
         if (slices.empty()) {
@@ -3477,7 +3483,8 @@ BucketStorageBackend::BuildAlignedDirectBucket(
 tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
     int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
     std::vector<iovec>& iovs, int disk_index,
-    const std::string& serialized_meta, const StreamWriter* writer) {
+    const std::string& serialized_meta, const StreamWriter* writer,
+    bool values_copied) {
     namespace fs = std::filesystem;
     auto bucket_data_path_res = GetBucketDataPath(bucket_id, disk_index);
     if (!bucket_data_path_res) {
@@ -3539,10 +3546,12 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         auto write_result =
             write_iovs(*file, iovs.data(), iovs.size(), write_errno);
         // O_DIRECT pins the pages it writes from. Host memory that the kernel
-        // cannot pin, such as Ascend aclrtMallocHost segments, fails with
+        // cannot pin, such as USM, FabricMem or ubshmem segments, fails with
         // EFAULT although it is readable: copy the bucket into heap memory and
-        // write it once more. Later buckets copy their values when built.
-        if (!write_result && write_errno == EFAULT) {
+        // write it once more. Later buckets copy their values when built, so
+        // an EFAULT on those is not about the caller's memory and is returned
+        // as is. Buckets built before the flag was set are still rescued.
+        if (!write_result && write_errno == EFAULT && !values_copied) {
             if (!aligned_direct_copy_values_.exchange(true)) {
                 LOG(WARNING) << "O_DIRECT write of bucket " << bucket_id
                              << " failed with EFAULT: the value buffers "

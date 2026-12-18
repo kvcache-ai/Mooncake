@@ -9104,6 +9104,37 @@ TEST_F(StorageBackendTest, AlignedDirectWriteRetriesEfaultOnce) {
     EXPECT_EQ(offload_result.error(), ErrorCode::FILE_WRITE_FAIL);
 }
 
+// A bucket built after the first EFAULT already holds copies of its values,
+// so an EFAULT on it is returned without another copy and retry.
+TEST_F(StorageBackendTest, AlignedDirectWriteDoesNotRetryCopiedBucket) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_direct_write = true;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init().has_value());
+    storage_backend.SetDirectWriteEfaultsForTest(1);
+
+    const auto objects = MixedAlignedTestObjects();
+    auto offload_result =
+        storage_backend.BatchOffload(BatchOf(objects), AcceptAll);
+    ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
+
+    storage_backend.SetDirectWriteEfaultsForTest(1);
+    std::vector<AlignedTestObject> second;
+    second.push_back(
+        MakeAlignedTestObject("ad_copied_efault", {{0, 65536}}, 7));
+    offload_result = storage_backend.BatchOffload(BatchOf(second), AcceptAll);
+    ASSERT_FALSE(offload_result.has_value());
+    EXPECT_EQ(offload_result.error(), ErrorCode::FILE_WRITE_FAIL);
+
+    std::vector<AlignedTestObject> third;
+    third.push_back(MakeAlignedTestObject("ad_after_copied", {{0, 65536}}, 9));
+    offload_result = storage_backend.BatchOffload(BatchOf(third), AcceptAll);
+    ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
+    ExpectLoadsBack(storage_backend, third);
+}
+
 // A backend with the option off reads aligned direct buckets after a
 // restart, and the restart counts the same total size as the writer did
 // (logical sizes, not the padded file).

@@ -1249,27 +1249,30 @@ class BucketStorageBackend : public StorageBackendInterface {
         int64_t bucket_id,
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
         std::vector<iovec>& iovs, std::vector<StorageObjectMetadata>& metadatas,
-        bool streaming = false);
+        bool streaming = false, bool* values_copied = nullptr);
 
     // BuildBucket for bucket_backend_config_.aligned_direct_write: every
     // iovec starts and ends on a 4 KiB boundary of the file. The copied
     // bytes live in a per-thread buffer that stays valid until the next
-    // call on the same thread.
+    // call on the same thread. values_copied, if given, is set to whether
+    // every value was copied into that buffer, so that no iovec points at
+    // the caller's memory.
     tl::expected<std::shared_ptr<BucketMetadata>, ErrorCode>
     BuildAlignedDirectBucket(
         int64_t bucket_id,
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
-        std::vector<iovec>& iovs,
-        std::vector<StorageObjectMetadata>& metadatas);
+        std::vector<iovec>& iovs, std::vector<StorageObjectMetadata>& metadatas,
+        bool* values_copied = nullptr);
 
     // serialized_meta: the bucket's encoded metadata, as reserved by
     // BatchOffload (bucket_metadata->meta_size); written to the .meta file as
-    // is.
+    // is. values_copied: BuildBucket copied every value of an aligned direct
+    // bucket, so an EFAULT is not retried from another copy.
     tl::expected<void, ErrorCode> WriteBucket(
         int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
         std::vector<iovec>& iovs, int disk_index,
         const std::string& serialized_meta,
-        const StreamWriter* writer = nullptr);
+        const StreamWriter* writer = nullptr, bool values_copied = false);
 
     tl::expected<void, ErrorCode> StoreBucketMetadata(
         int64_t bucket_id, int disk_index, const std::string& serialized_meta);
