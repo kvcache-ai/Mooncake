@@ -44,6 +44,7 @@ set(MOONCAKE_STORE_P2P_MASTER_SOURCES
 
 set(MOONCAKE_STORE_P2P_CLIENT_SOURCES
     common/client_buffer_allocation.cpp
+    config/hugepage_config.cpp
     common/mmap_buffer.cpp
     config/client_auto_port_config.cpp
     common/posix_file.cpp
@@ -164,7 +165,8 @@ add_library(mooncake_store_p2p_client_objects OBJECT
 set_target_properties(mooncake_store_p2p_client_objects
                       PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(mooncake_store_p2p_client_objects BEFORE
-                           PRIVATE ${MOONCAKE_STORE_P2P_INCLUDE_DIRS})
+                           PRIVATE ${MOONCAKE_STORE_P2P_INCLUDE_DIRS}
+                                   ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(
   mooncake_store_p2p_client_objects
   PRIVATE Mooncake::boost
@@ -224,16 +226,6 @@ endif()
 if(USE_ASCEND_DIRECT)
   target_include_directories(mooncake_store_p2p_client_objects PRIVATE
                              "${ASCEND_INCLUDE_DIR}")
-  set(P2P_ACL_RUNTIME_HEADER "${ASCEND_INCLUDE_DIR}/acl/acl_rt.h")
-  if(EXISTS "${P2P_ACL_RUNTIME_HEADER}")
-    file(READ "${P2P_ACL_RUNTIME_HEADER}" P2P_ACL_RUNTIME_CONTENT)
-    if(P2P_ACL_RUNTIME_CONTENT MATCHES "ACL_MEM_P2P_HUGE1G")
-      target_compile_definitions(mooncake_store_p2p_client_objects
-                                 PRIVATE ASCEND_SUPPORT_FABRIC_MEM)
-    endif()
-  else()
-    message(WARNING "P2P Store could not read the ACL runtime header: ${P2P_ACL_RUNTIME_HEADER}")
-  endif()
   target_link_libraries(mooncake_store_p2p PRIVATE ascendcl)
 endif()
 

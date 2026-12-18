@@ -17,6 +17,7 @@
 #include <glog/logging.h>
 
 #include "common/client_buffer_allocation.h"
+#include "config/hugepage_config.h"
 #include "environ.h"
 
 namespace mooncake {
@@ -37,8 +38,7 @@ ShmHelper* ShmHelper::getInstance() {
 }
 
 ShmHelper::ShmHelper() {
-    const char* hp = std::getenv("MC_STORE_USE_HUGEPAGE");
-    use_hugepage_ = (hp != nullptr);
+    use_hugepage_ = HugepageConfig::IsEnabledFromEnvironment();
 }
 
 ShmHelper::~ShmHelper() { cleanup(); }
@@ -116,12 +116,13 @@ void* ShmHelper::allocate(size_t size) {
     unsigned int flags = MFD_CLOEXEC;
     if (use_hugepage_) {
         const auto page = get_hugepage_size_from_env(&flags, true);
-        if (page && size > SIZE_MAX - (page - 1)) {
+        const auto aligned = try_align_to_page(size, page);
+        if (!aligned) {
             LOG(ERROR) << "SHM alignment overflow, size=" << size
                        << ", page=" << page;
             throw std::overflow_error("SHM alignment overflow");
         }
-        size = align_up(size, page);
+        size = *aligned;
         LOG(INFO) << "Using huge pages for shared memory, size: " << size;
     }
     if (size == 0 || !std::in_range<off_t>(size)) {
