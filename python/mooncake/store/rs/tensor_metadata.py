@@ -98,8 +98,7 @@ def parse_tensor_payload(raw):
         raise ValueError("sharded tensor metadata has no layout axes")
     if data_offset < TENSOR_METADATA_WIRE_SIZE:
         raise ValueError(
-            "tensor data_offset is inside the metadata header: "
-            f"{data_offset}"
+            "tensor data_offset is inside the metadata header: " f"{data_offset}"
         )
     if data_offset > len(view) or data_bytes > len(view) - data_offset:
         raise ValueError(
@@ -121,9 +120,7 @@ def parse_tensor_payload(raw):
     numel = 1
     for index in range(ndim):
         local_dim = struct.unpack_from("<q", view, _LOCAL_SHAPE_OFFSET + index * 8)[0]
-        global_dim = struct.unpack_from(
-            "<q", view, _GLOBAL_SHAPE_OFFSET + index * 8
-        )[0]
+        global_dim = struct.unpack_from("<q", view, _GLOBAL_SHAPE_OFFSET + index * 8)[0]
         if local_dim < 0 or global_dim < 0:
             raise ValueError(
                 "tensor metadata has a negative dimension: "
