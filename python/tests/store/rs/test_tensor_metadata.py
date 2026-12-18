@@ -9,7 +9,9 @@ from pathlib import Path
 _MODULE_PATH = (
     Path(__file__).resolve().parents[3] / "mooncake/store/rs/tensor_metadata.py"
 )
-_SPEC = importlib.util.spec_from_file_location("tensor_metadata_under_test", _MODULE_PATH)
+_SPEC = importlib.util.spec_from_file_location(
+    "tensor_metadata_under_test", _MODULE_PATH
+)
 assert _SPEC is not None and _SPEC.loader is not None
 _METADATA = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_METADATA)
