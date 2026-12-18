@@ -173,6 +173,8 @@ if(USE_UBSHMEM)
   add_subdirectory(ubshmem-allocator)
 endif()
 
+add_subdirectory(memory-engine EXCLUDE_FROM_ALL)
+
 if(USE_TENT)
   add_subdirectory(tent)
 endif()
