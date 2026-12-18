@@ -2194,9 +2194,6 @@ impl ExtentStoreEngine {
                     error = %error,
                     "failed to remove dead extent store segment after rollover"
                 );
-            } else {
-                let inner = self.inner.lock();
-                persist_extent_store_device_meta_best_effort(&self.root, &inner);
             }
         }
     }
@@ -2640,6 +2637,11 @@ impl ExtentStoreEngine {
         let path = segment.path.clone();
         drop(segment);
         remove_extent_store_segment_file(&path)?;
+        // Every unlink goes through here: normal delete, write rollback, and
+        // rollover cleanup. Refresh after the file is gone so a later reader
+        // does not wait for restart to drop the segment from the inventory.
+        let inner = self.inner.lock();
+        persist_extent_store_device_meta_best_effort(&self.root, &inner);
         Ok(())
     }
 
@@ -8049,6 +8051,59 @@ mod extent_store_engine_tests {
         )
         .expect("new segment epoch should exist");
         assert_eq!(second_epoch.trim(), "0");
+    }
+
+    #[test]
+    fn extent_store_device_meta_drops_segment_removed_by_delete() {
+        let root = test_extent_store_root("device-meta-delete");
+        let segment_size = EXTENT_STORE_ALIGNMENT * 2;
+        let engine = ExtentStoreEngine::new_with_segment_size(root.path(), segment_size)
+            .expect("engine should start");
+        let payload = vec![1u8; EXTENT_STORE_ALIGNMENT as usize];
+        let first = engine
+            .put("device-meta/delete-a", &payload)
+            .expect("first put should succeed");
+        let second = engine
+            .put("device-meta/delete-b", &payload)
+            .expect("second put should seal the first segment");
+        let first_id = ExtentStoreLocator::decode(&first)
+            .expect("first locator should decode")
+            .segment_id;
+        let second_id = ExtentStoreLocator::decode(&second)
+            .expect("second locator should decode")
+            .segment_id;
+        assert!(second_id > first_id);
+        let first_path = root
+            .path()
+            .join("segments")
+            .join(format!("{first_id:016x}.seg"));
+        assert!(first_path.exists());
+
+        assert!(engine.delete(&first).expect("delete should succeed"));
+
+        assert!(
+            !first_path.exists(),
+            "the sealed segment file should be removed without a restart"
+        );
+        let meta = read_device_meta(root.path());
+        let listed = meta["segments"]
+            .as_array()
+            .expect("segments")
+            .iter()
+            .filter_map(|segment| segment["segment_id"].as_u64())
+            .collect::<Vec<_>>();
+        assert!(
+            !listed.contains(&first_id),
+            "a removed segment must leave the inventory without a restart: {listed:?}"
+        );
+        assert!(listed.contains(&second_id));
+        assert_eq!(
+            engine
+                .get(&second, payload.len() as u64)
+                .expect("second read should succeed")
+                .expect("second payload should remain"),
+            payload
+        );
     }
 
     #[test]
