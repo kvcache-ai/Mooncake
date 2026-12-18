@@ -916,6 +916,7 @@ impl AllocSlot {
         }
     }
 
+    #[cfg(test)]
     fn is_inline(&self) -> bool {
         matches!(self, Self::One(_))
     }
