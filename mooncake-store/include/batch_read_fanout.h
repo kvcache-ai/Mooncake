@@ -1,15 +1,15 @@
-// Duplicate-key handling for batch reads.
+// Duplicate-key and identical-range handling for batch reads.
 //
 // The transfer batch structures are keyed by string, so a batch that names
 // the same key more than once would collapse every occurrence onto one
-// destination. These helpers give every read path the same contract instead:
+// destination. Whole-object reads use these helpers to:
 // transfer each unique key exactly once (first occurrence is the primary),
 // then fan the verified bytes out to each duplicate's own destination with a
 // device-aware copy, and mirror the primary's result (success or error).
 //
-// PlanDuplicateKeys decides who transfers, FanOutDuplicates propagates
-// results, and CopyMaybeDevice / CopySlicesMaybeDevice move the bytes for
-// contiguous and scatter-gather destinations that may live on host or device.
+// Session reads can reuse a transfer only when their source ranges also match.
+// CopyMaybeDevice / CopySlicesMaybeDevice move bytes for destinations that may
+// live on host or device.
 
 #pragma once
 
@@ -20,7 +20,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <numeric>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -49,6 +53,103 @@ DuplicateKeyPlan PlanDuplicateKeys(const std::vector<Op> &ops) {
         } else {
             plan.duplicates.emplace_back(i, it->second);
         }
+    }
+    return plan;
+}
+
+namespace detail {
+
+struct RangeReadSource {
+    std::string_view key;
+    std::span<const size_t> offsets;
+    std::span<const size_t> sizes;
+
+    bool operator==(const RangeReadSource &other) const {
+        return key == other.key && std::ranges::equal(offsets, other.offsets) &&
+               std::ranges::equal(sizes, other.sizes);
+    }
+};
+
+struct RangeReadSourceHash {
+    size_t operator()(const RangeReadSource &source) const {
+        size_t hash = std::hash<std::string_view>{}(source.key);
+        auto combine = [&hash](size_t value) {
+            hash ^= value + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        };
+        for (size_t i = 0; i < source.offsets.size(); ++i) {
+            combine(source.offsets[i]);
+            combine(source.sizes[i]);
+        }
+        return hash;
+    }
+};
+
+// A primary destination must still contain the original bytes when fan-out
+// starts. Fall back to direct reads if unrelated ranges can overwrite it.
+template <typename Op>
+bool RangeReadDestinationsConflict(const std::vector<Op> &ops) {
+    struct Destination {
+        uintptr_t begin;
+        uintptr_t end;
+        std::string_view key;
+        size_t source_offset;
+    };
+    std::vector<Destination> destinations;
+    for (const auto &op : ops) {
+        for (size_t i = 0; i < op.range_sizes.size(); ++i) {
+            const size_t size = op.range_sizes[i];
+            if (size == 0) continue;
+            const auto begin =
+                reinterpret_cast<uintptr_t>(op.destination_buffers[i]);
+            if (size > std::numeric_limits<uintptr_t>::max() - begin)
+                return true;
+            destinations.push_back(
+                {begin, begin + size, op.object_key, op.source_offsets[i]});
+        }
+    }
+    std::ranges::sort(destinations, {}, &Destination::begin);
+    for (size_t i = 1; i < destinations.size(); ++i) {
+        const auto &previous = destinations[i - 1];
+        const auto &current = destinations[i];
+        if (current.begin < previous.end &&
+            (current.begin != previous.begin || current.end != previous.end ||
+             current.key != previous.key ||
+             current.source_offset != previous.source_offset)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace detail
+
+// Session reads share a source only when the key and the ordered (offset,
+// size) lists match. Inputs have already been validated against the session.
+template <typename Op>
+DuplicateKeyPlan PlanDuplicateRangeReads(const std::vector<Op> &ops) {
+    DuplicateKeyPlan plan;
+    plan.primaries.reserve(ops.size());
+    std::unordered_map<detail::RangeReadSource, size_t,
+                       detail::RangeReadSourceHash>
+        first_op_by_source;
+    first_op_by_source.reserve(ops.size());
+    for (size_t i = 0; i < ops.size(); ++i) {
+        const auto &op = ops[i];
+        auto [it, inserted] = first_op_by_source.try_emplace(
+            detail::RangeReadSource{op.object_key, op.source_offsets,
+                                    op.range_sizes},
+            i);
+        if (inserted) {
+            plan.primaries.push_back(i);
+        } else {
+            plan.duplicates.emplace_back(i, it->second);
+        }
+    }
+    if (!plan.duplicates.empty() &&
+        detail::RangeReadDestinationsConflict(ops)) {
+        plan.duplicates.clear();
+        plan.primaries.resize(ops.size());
+        std::iota(plan.primaries.begin(), plan.primaries.end(), size_t{0});
     }
     return plan;
 }

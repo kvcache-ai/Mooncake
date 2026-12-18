@@ -1,5 +1,6 @@
 #include "batch_read_fanout.h"
 
+#include <array>
 #include <cstring>
 
 #include <gtest/gtest.h>
@@ -28,6 +29,53 @@ TEST(PlanDuplicateKeysTest, DuplicatesPairWithFirstOccurrence) {
     EXPECT_EQ(plan.primaries, (std::vector<size_t>{0, 1}));
     EXPECT_EQ(plan.duplicates,
               (std::vector<std::pair<size_t, size_t>>{{2, 0}, {3, 0}, {4, 1}}));
+}
+
+struct FakeRangeOp {
+    std::string object_key;
+    std::vector<void *> destination_buffers;
+    std::vector<size_t> source_offsets;
+    std::vector<size_t> range_sizes;
+};
+
+TEST(PlanDuplicateRangeReadsTest, RequiresSameKeyAndOrderedRanges) {
+    std::array<std::array<char, 16>, 6> pages{};
+    std::vector<FakeRangeOp> ops{
+        {"k", {pages[0].data(), pages[0].data() + 8}, {1, 7}, {4, 4}},
+        {"k", {pages[1].data(), pages[1].data() + 8}, {1, 7}, {4, 4}},
+        {"k", {pages[2].data(), pages[2].data() + 8}, {7, 1}, {4, 4}},
+        {"k", {pages[3].data(), pages[3].data() + 8}, {1, 7}, {2, 6}},
+        {"other", {pages[4].data(), pages[4].data() + 8}, {1, 7}, {4, 4}},
+        {"k", {pages[5].data(), pages[5].data() + 8}, {7, 1}, {4, 4}},
+    };
+
+    const auto plan = PlanDuplicateRangeReads(ops);
+    EXPECT_EQ(plan.primaries, (std::vector<size_t>{0, 2, 3, 4}));
+    EXPECT_EQ(plan.duplicates,
+              (std::vector<std::pair<size_t, size_t>>{{1, 0}, {5, 2}}));
+}
+
+TEST(PlanDuplicateRangeReadsTest, AllowsSameDestinationForSameSource) {
+    char page[8]{};
+    std::vector<FakeRangeOp> ops{{"k", {page}, {0}, {8}},
+                                 {"k", {page}, {0}, {8}}};
+
+    const auto plan = PlanDuplicateRangeReads(ops);
+    EXPECT_EQ(plan.primaries, (std::vector<size_t>{0}));
+    EXPECT_EQ(plan.duplicates,
+              (std::vector<std::pair<size_t, size_t>>{{1, 0}}));
+}
+
+TEST(PlanDuplicateRangeReadsTest, OverlappingWritesFallBackToDirectReads) {
+    char primary[12]{};
+    char duplicate[8]{};
+    std::vector<FakeRangeOp> ops{{"k", {primary}, {0}, {8}},
+                                 {"k", {duplicate}, {0}, {8}},
+                                 {"other", {primary + 4}, {0}, {8}}};
+
+    const auto plan = PlanDuplicateRangeReads(ops);
+    EXPECT_EQ(plan.primaries, (std::vector<size_t>{0, 1, 2}));
+    EXPECT_TRUE(plan.duplicates.empty());
 }
 
 TEST(CopySlicesMaybeDeviceTest, ContiguousSingleSlice) {
