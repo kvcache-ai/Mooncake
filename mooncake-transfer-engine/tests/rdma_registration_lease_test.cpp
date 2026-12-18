@@ -171,6 +171,52 @@ TEST(RdmaRegistrationLeases, AddKeepsInflightEntryAfterDrainTimeout) {
     EXPECT_EQ(leases.inflightForTest(base), -1);
 }
 
+// A re-register that races an owned drain must not erase the draining entry:
+// the MR is about to be deregistered, so submit must stay rejected until the
+// unregister's forget() drops only that gated generation.
+TEST(RdmaRegistrationLeases,
+     AddKeepsActiveDrainEntryAndForgetKeepsNewGeneration) {
+    RdmaRegistrationLeases leases;
+    alignas(64) unsigned char region[1024];
+    const auto base = reinterpret_cast<uint64_t>(region);
+    leases.add(base, sizeof(region));
+    ASSERT_EQ(leases.drain(base, /*timeout_ms=*/100), 0);
+    ASSERT_TRUE(leases.drainingForTest(base));
+
+    leases.add(base, sizeof(region));
+    RdmaRegistrationLeases::Entry *rejected = nullptr;
+    EXPECT_FALSE(leases.tryAcquire(base + 16, 16, &rejected));
+    EXPECT_EQ(rejected, nullptr);
+    EXPECT_TRUE(leases.drainingForTest(base));
+
+    leases.forget(base);
+    EXPECT_FALSE(leases.drainingForTest(base));
+    EXPECT_EQ(leases.inflightForTest(base), 0);
+    RdmaRegistrationLeases::Entry *fresh = nullptr;
+    ASSERT_TRUE(leases.tryAcquire(base + 16, 16, &fresh));
+    ASSERT_NE(fresh, nullptr);
+    RdmaRegistrationLeases::release(fresh);
+}
+
+// add() supersedes a gate that was only closed (pending-republish cleanup with
+// no active owner) once the same range is registered again.
+TEST(RdmaRegistrationLeases, AddSupersedesClosedGate) {
+    RdmaRegistrationLeases leases;
+    alignas(64) unsigned char region[1024];
+    const auto base = reinterpret_cast<uint64_t>(region);
+    leases.add(base, sizeof(region));
+    leases.closeGate(base);
+    RdmaRegistrationLeases::Entry *rejected = nullptr;
+    EXPECT_FALSE(leases.tryAcquire(base + 16, 16, &rejected));
+
+    leases.add(base, sizeof(region));
+    EXPECT_FALSE(leases.drainingForTest(base));
+    RdmaRegistrationLeases::Entry *entry = nullptr;
+    ASSERT_TRUE(leases.tryAcquire(base + 16, 16, &entry));
+    ASSERT_NE(entry, nullptr);
+    RdmaRegistrationLeases::release(entry);
+}
+
 class RdmaRegistrationLeaseFakeVerbsTest : public ::testing::Test {
    protected:
     void SetUp() override {
@@ -317,6 +363,8 @@ TEST(RdmaRegistrationLeases, ForgetKeepsInflightEntryAlive) {
     ASSERT_TRUE(leases.tryAcquire(base, 16, &entry));
     ASSERT_NE(entry, nullptr);
 
+    // Real skips drain only after closeGate() (pending-republish cleanup).
+    leases.closeGate(base);
     leases.forget(base);
     EXPECT_TRUE(leases.retiredForTest(base));
     EXPECT_EQ(leases.inflightForTest(base), 1);

@@ -105,14 +105,17 @@ class RdmaRegistrationLeases {
         entry->base = base;
         entry->length = length;
         std::unique_lock<std::shared_mutex> lock(mu_);
-        // Drop only idle same-base leftovers (e.g. a successful drain that
-        // forgot to forget, or a retired entry whose last lease is gone).
-        // Never erase an entry with inflight > 0: Slice::cleanup_arg holds a
-        // raw Entry* and a timed-out drain leaves such an entry for the live
-        // WRs.
+        // Drop only idle same-base leftovers that do not belong to an
+        // unregister in progress (plain duplicates, a retired entry whose last
+        // lease is gone, or a closed gate left by an abandoned
+        // pending-republish cleanup that this re-register supersedes). Never
+        // erase an entry with inflight > 0 (Slice::cleanup_arg holds a raw
+        // Entry*), and never erase an entry whose drain is actively owned:
+        // that gate is about to ibv_dereg_mr and must keep rejecting submits
+        // until forget() retires it.
         auto range = entries_.equal_range(base);
         for (auto it = range.first; it != range.second;) {
-            if (idleAndQuiesced(it->second.get())) {
+            if (supersededIdle(it->second.get())) {
                 it = entries_.erase(it);
             } else {
                 ++it;
@@ -283,33 +286,43 @@ class RdmaRegistrationLeases {
         return 0;
     }
 
-    // Drop drained entries for base after verbs/metadata teardown. An entry
-    // that still has leases out is retired instead of erased, so the raw
-    // Entry* in Slice::cleanup_arg stays valid until its last release().
+    // Drop entries whose gate this unregister closed (drain/closeGate) for
+    // base, after verbs/metadata teardown. An entry that still has leases out
+    // is retired instead of erased, so the raw Entry* in Slice::cleanup_arg
+    // stays valid until its last release(). A plain entry added by a
+    // concurrent re-register after the drain snapshot has no gate bit and is
+    // left untouched: it belongs to the newer registration, not this teardown.
     void forget(uint64_t base) {
         std::unique_lock<std::shared_mutex> lock(mu_);
         auto range = entries_.equal_range(base);
         bool erased = false;
         for (auto it = range.first; it != range.second;) {
             Entry *entry = it->second.get();
+            bool gated = false;
             bool idle = false;
             {
                 std::lock_guard<std::mutex> lock(entry->mu);
                 uint64_t cur = entry->state.load(std::memory_order_acquire);
-                for (;;) {
-                    if (inflightOf(cur) == 0) {
-                        idle = true;
-                        break;
-                    }
-                    if (cur & kRetiredBit) break;
-                    if (entry->state.compare_exchange_weak(
-                            cur, cur | kRetiredBit, std::memory_order_acq_rel,
-                            std::memory_order_acquire)) {
-                        break;
+                gated = (cur & (kDrainingBit | kRetiredBit)) != 0;
+                if (gated) {
+                    for (;;) {
+                        if (inflightOf(cur) == 0) {
+                            idle = true;
+                            break;
+                        }
+                        if (cur & kRetiredBit) break;
+                        if (entry->state.compare_exchange_weak(
+                                cur, cur | kRetiredBit,
+                                std::memory_order_acq_rel,
+                                std::memory_order_acquire)) {
+                            break;
+                        }
                     }
                 }
             }
-            if (idle) {
+            if (!gated) {
+                ++it;
+            } else if (idle) {
                 it = entries_.erase(it);
                 erased = true;
             } else {
@@ -379,10 +392,12 @@ class RdmaRegistrationLeases {
     // slow path that is decrementing/notifying cannot still be using the
     // entry when the caller erases it. Safe to erase afterwards: inflight == 0
     // means no lease holder exists and tryAcquire() is excluded by the table
-    // lock.
-    static bool idleAndQuiesced(Entry *entry) {
+    // lock. An entry whose drain owns the active bit is kept: the MR is about
+    // to be deregistered and submits must stay rejected until forget().
+    static bool supersededIdle(Entry *entry) {
         std::lock_guard<std::mutex> lock(entry->mu);
-        return inflightOf(entry->state.load(std::memory_order_acquire)) == 0;
+        const uint64_t state = entry->state.load(std::memory_order_acquire);
+        return inflightOf(state) == 0 && !(state & kDrainActiveBit);
     }
 
     // Claim the gate for this caller. Fails when another drain owns it (active
