@@ -4545,7 +4545,8 @@ TEST_F(MasterServiceHATest, WeightDurabilityWaitDoesNotBlockTaskCleanup) {
                       .set_enable_oplog(true)
                       .set_weight_management_oplog_capability_confirmed(true)
                       .set_cluster_id("weight_cleanup_isolation")
-                      .set_weight_import_idle_timeout_ms(1)
+                      .set_weight_import_idle_timeout_ms(1000)
+                      .set_weight_reconciliation_interval_ms(100)
                       .set_pending_task_timeout_sec(1)
                       .set_max_retry_attempts(0)
                       .build();
