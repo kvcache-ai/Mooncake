@@ -1743,6 +1743,7 @@ mod owner_page_tests {
 
     fn route(index: usize, padding_len: usize) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(format!("route-{index:03}-{}", "x".repeat(padding_len))),
             namespace: None,
             logical_key: None,
