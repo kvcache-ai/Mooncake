@@ -33,9 +33,9 @@
 namespace mooncake::rdma {
 
 // Extra queue pairs per member kept for hash skew. With exactly
-// ceil(C_m/Q) pairs, one pair on the wrong member knocks that member back to the
-// single-pair ceiling, which costs ~45% of the path. Two spare pairs absorb a
-// drop of one and still leave the member at line rate.
+// ceil(C_m/Q) pairs, one pair on the wrong member knocks that member back to
+// the single-pair ceiling, which costs ~45% of the path. Two spare pairs absorb
+// a drop of one and still leave the member at line rate.
 constexpr uint32_t kSkewSlackQp = 2;
 // Pairs one member port needs before its line rate is reachable, without any
 // skew margin. A port slower than one pair needs exactly one.
