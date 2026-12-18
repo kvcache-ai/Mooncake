@@ -3284,11 +3284,13 @@ entire object. Existing callers can continue to pass
 
 With `src_offsets`, the native C++ client reads one contiguous range per
 key from a memory replica. Row `i` starts at byte `src_offsets[i]` and
-reads exactly `sum(all_sizes[i])` bytes. Use zero to read a prefix.
-Each size corresponds to one destination address. The same key can appear
-more than once with different offsets. Range reads bypass the whole-object
-hot cache. The client verifies the object checksum only when the range covers
-the entire object. The grouping option applies to both modes.
+reads exactly `sum(all_sizes[i])` bytes (up to `INT_MAX` bytes per row).
+Use zero to read a prefix. Each size corresponds to one destination address;
+zero-length slices are ignored. The same key can appear more than once with
+different offsets. Range reads bypass the whole-object hot cache. The client
+verifies the object checksum only when the range covers the entire object.
+The grouping option applies to both modes. The dummy client and disk-only
+objects return errors in this mode.
 
 For example, to read bytes 8 through 15 into two separate buffers, use
 

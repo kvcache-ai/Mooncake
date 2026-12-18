@@ -1077,7 +1077,8 @@ class Replica {
             if (!is_memory_replica()) return false;
             auto& buf = get_memory_descriptor().buffer_descriptor;
             if (offset > buf.size_ || length > buf.size_ - offset ||
-                offset > UINTPTR_MAX - buf.buffer_address_) {
+                offset > UINTPTR_MAX - buf.buffer_address_ ||
+                length > UINTPTR_MAX - (buf.buffer_address_ + offset)) {
                 return false;
             }
             buf.buffer_address_ += offset;

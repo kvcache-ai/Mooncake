@@ -2842,6 +2842,101 @@ TEST_F(RealClientTest, TestBatchMultiBuffersGroupedByTarget) {
     ASSERT_EQ(py_client_->unregister_buffer(dst_data.data()), 0);
 }
 
+TEST_F(RealClientTest,
+       TestBatchMultiBuffersSourceOffsetsMultiRegionAndHotCache) {
+    ScopedEnvVar cache_size("MC_STORE_LOCAL_HOT_CACHE_SIZE", "1048576");
+    ScopedEnvVar block_size("MC_STORE_LOCAL_HOT_BLOCK_SIZE", "4096");
+    ScopedEnvVar shared_cache("MC_STORE_LOCAL_HOT_CACHE_USE_SHM", "1");
+    ScopedEnvVar admission("MC_STORE_LOCAL_HOT_ADMISSION_THRESHOLD", "1");
+    StartMasterAndSetupClient();
+
+    const std::string key = "multi_buf_offsets_key";
+    const std::string control_key = "multi_buf_offsets_hot_cache_control_key";
+    const std::string payload = "0123456789abcdef";
+    ASSERT_EQ(py_client_->put(key, std::span<const char>(payload)), 0);
+    ASSERT_EQ(py_client_->put(control_key, std::span<const char>(payload)), 0);
+
+    // Register three separate buffers so snapshot sorting, binary search,
+    // and last_region switching are all exercised.
+    std::string dst_a(16, '.');
+    std::string dst_b(16, '.');
+    std::string dst_c(16, '.');
+    std::string unregistered(8, 'x');
+    ASSERT_EQ(py_client_->register_buffer(dst_a.data(), dst_a.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst_b.data(), dst_b.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst_c.data(), dst_c.size()), 0);
+
+    const std::vector<size_t> offsets = {
+        0,   // full object via explicit offset
+        4,   // partial range across 2 registered buffers + zero-length slice
+        10,  // tail range into third buffer
+        0,   // zero-byte row with empty slices
+        12,  // out-of-bounds source range (fails alone)
+        0,   // unregistered buffer (fails alone)
+    };
+    const std::vector<std::string> keys(offsets.size(), key);
+    const std::vector<std::vector<void*>> all_buffers = {
+        {dst_a.data()},     {dst_b.data(), nullptr, dst_c.data()},
+        {dst_c.data() + 8}, {},
+        {dst_b.data() + 8}, {unregistered.data()},
+    };
+    const std::vector<std::vector<size_t>> all_sizes = {
+        {16}, {3, 0, 4}, {6}, {}, {8}, {4},
+    };
+
+    for (const bool group_by_target : {false, true}) {
+        std::fill(dst_a.begin(), dst_a.end(), '.');
+        std::fill(dst_b.begin(), dst_b.end(), '.');
+        std::fill(dst_c.begin(), dst_c.end(), '.');
+        auto results = py_client_->batch_get_into_multi_buffers(
+            keys, all_buffers, all_sizes, group_by_target,
+            std::span<const size_t>(offsets));
+        ASSERT_EQ(results.size(), offsets.size());
+        EXPECT_EQ(results[0], 16) << "group_by_target=" << group_by_target;
+        EXPECT_EQ(results[1], 7) << "group_by_target=" << group_by_target;
+        EXPECT_EQ(results[2], 6) << "group_by_target=" << group_by_target;
+        EXPECT_EQ(results[3], 0) << "group_by_target=" << group_by_target;
+        EXPECT_LT(results[4], 0) << "group_by_target=" << group_by_target;
+        EXPECT_LT(results[5], 0) << "group_by_target=" << group_by_target;
+
+        EXPECT_EQ(dst_a, payload);
+        EXPECT_EQ(dst_b.substr(0, 3), "456");
+        EXPECT_EQ(dst_c.substr(0, 4), "789a");
+        EXPECT_EQ(dst_c.substr(8, 6), "abcdef");
+    }
+
+    // Use a whole-object read of a control key as a deterministic barrier
+    // proving that the hot cache is active and its async worker drained past
+    // the ranged reads above.
+    std::string control_dst(payload.size(), '.');
+    ASSERT_EQ(
+        py_client_->register_buffer(control_dst.data(), control_dst.size()), 0);
+    auto control_results = py_client_->batch_get_into_multi_buffers(
+        {control_key}, {{control_dst.data()}}, {{control_dst.size()}}, false);
+    ASSERT_EQ(control_results, (std::vector<int>{16}));
+    EXPECT_EQ(control_dst, payload);
+
+    bool control_cached = false;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (py_client_->acquire_hot_cache(control_key).has_value()) {
+            ASSERT_TRUE(py_client_->release_hot_cache(control_key).has_value());
+            control_cached = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(control_cached) << "Expected hot cache to admit control_key";
+    // Explicit src_offsets reads must not admit the key into the hot cache.
+    EXPECT_FALSE(py_client_->acquire_hot_cache(key).has_value());
+
+    ASSERT_EQ(py_client_->unregister_buffer(control_dst.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst_a.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst_b.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst_c.data()), 0);
+}
+
 TEST_F(RealClientTest, TestPutGetSessionRanges) {
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()))
         << "Failed to start in-proc master";

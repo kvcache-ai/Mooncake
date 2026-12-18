@@ -4242,17 +4242,25 @@ NB_MODULE(_store, m) {
                const std::vector<std::vector<size_t>> &all_sizes,
                bool prefer_alloc_in_same_node,
                const std::optional<std::vector<size_t>> &src_offsets) {
+                const bool use_dummy = self.use_dummy_client_;
+                auto real_client = self.real_client_;
+                auto store = self.store_;
                 py::gil_scoped_release release;
                 if (src_offsets) {
-                    if (self.use_dummy_client_ || !self.real_client_) {
+                    if (use_dummy || !real_client) {
                         return std::vector<int>(
                             keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
                     }
-                    return self.real_client_->batch_get_into_multi_buffers(
+                    return real_client->batch_get_into_multi_buffers(
                         keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
                         prefer_alloc_in_same_node, *src_offsets);
                 }
-                return self.store_->batch_get_into_multi_buffers(
+                if (!store) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
+                return store->batch_get_into_multi_buffers(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
                     prefer_alloc_in_same_node);
             },

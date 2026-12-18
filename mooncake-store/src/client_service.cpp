@@ -1940,15 +1940,21 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     }
 
     // Collect all transfer operations for parallel execution
-    // Tuple: (index, key, future, replica, cache_used)
-    std::vector<std::tuple<size_t, std::string, TransferFuture,
-                           Replica::Descriptor, bool>>
-        pending_transfers;
+    struct PendingTransfer {
+        size_t index;
+        std::string key;
+        TransferFuture future;
+        Replica::Descriptor replica;
+        bool cache_used;
+        bool verify_checksum;
+    };
+    std::vector<PendingTransfer> pending_transfers;
     struct TargetReadGroup {
         std::vector<size_t> indexes;
         std::vector<Replica::Descriptor> replicas;
         std::vector<std::vector<Slice>> slices;
         std::vector<bool> cache_used;
+        std::vector<bool> verify_checksum;
     };
     std::unordered_map<std::string, TargetReadGroup> target_groups;
     std::vector<DfsReadRequest> dfs_read_requests;
@@ -1986,14 +1992,25 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         // Validate the requested length without accessing the replica's
         // buffer. A malformed request keeps its transfer error even when the
         // lease has expired.
+        bool verify_checksum = true;
         if (src_offset) {
+            const size_t slice_size = CalculateSliceSize(*slices);
+            const uint64_t original_size =
+                replica.is_memory_replica()
+                    ? replica.get_memory_descriptor().buffer_descriptor.size_
+                    : 0;
             // Use the same bounded view as PiecePut, after selecting the
             // replica for this destination. Both submit paths read it as-is.
-            if (!replica.try_slice_memory(*src_offset,
-                                          CalculateSliceSize(*slices))) {
+            if (!replica.try_slice_memory(*src_offset, slice_size)) {
+                LOG(ERROR) << "Invalid source range for key '" << key
+                           << "': src_offset=" << *src_offset
+                           << ", slice_size=" << slice_size
+                           << ", replica_size=" << original_size
+                           << ", is_memory=" << replica.is_memory_replica();
                 results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
                 continue;
             }
+            verify_checksum = (*src_offset == 0 && slice_size == original_size);
         } else if (replica.is_memory_replica() &&
                    CalculateSliceSize(*slices) !=
                        replica.get_memory_descriptor()
@@ -2053,6 +2070,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             group.replicas.push_back(replica);
             group.slices.push_back(*slices);
             group.cache_used.push_back(cache_used);
+            group.verify_checksum.push_back(verify_checksum);
             continue;
         } else {
             future = transfer_submitter_->submit(
@@ -2073,8 +2091,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         VLOG(1) << "Submitted transfer for key " << key
                 << " using strategy: " << static_cast<int>(future->strategy());
 
-        pending_transfers.emplace_back(i, key, std::move(*future), replica,
-                                       cache_used);
+        pending_transfers.push_back(PendingTransfer{
+            .index = i,
+            .key = key,
+            .future = std::move(*future),
+            .replica = replica,
+            .cache_used = cache_used,
+            .verify_checksum = verify_checksum,
+        });
     }
 
     for (auto& [endpoint, group] : target_groups) {
@@ -2093,9 +2117,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 results[index] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
                 continue;
             }
-            pending_transfers.emplace_back(index, key, future->share(),
-                                           group.replicas[j],
-                                           group.cache_used[j]);
+            pending_transfers.push_back(PendingTransfer{
+                .index = index,
+                .key = key,
+                .future = future->share(),
+                .replica = group.replicas[j],
+                .cache_used = group.cache_used[j],
+                .verify_checksum = group.verify_checksum[j],
+            });
         }
         VLOG(1) << "Submitted batch read of " << group.indexes.size()
                 << " keys from " << endpoint;
@@ -2190,8 +2219,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     }
 
     // Wait for all transfers to complete
-    for (auto& [index, key, future, stored_replica, cache_used] :
-         pending_transfers) {
+    for (auto& [index, key, future, stored_replica, cache_used,
+                verify_checksum] : pending_transfers) {
         ErrorCode result = future.get();
 
         // Release the cache block after transfer completes (memcpy is done)
@@ -2206,12 +2235,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             VLOG(1) << "Transfer completed successfully for key: " << key;
 
             const auto& slices = *reads[index].slices;
-            auto checksum_result = VerifyObjectChecksum(
-                key, slices, calculate_total_size(stored_replica),
-                reads[index].query.object_checksum);
-            if (!checksum_result) {
-                results[index] = tl::unexpected(checksum_result.error());
-                continue;
+            if (verify_checksum) {
+                auto checksum_result = VerifyObjectChecksum(
+                    key, slices, calculate_total_size(stored_replica),
+                    reads[index].query.object_checksum);
+                if (!checksum_result) {
+                    results[index] = tl::unexpected(checksum_result.error());
+                    continue;
+                }
             }
             results[index] = {};
 

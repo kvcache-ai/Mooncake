@@ -116,6 +116,9 @@ TEST(ReplicaDescriptorTest, InvalidMemoryRangeLeavesDescriptorUnchanged) {
     EXPECT_FALSE(replica.try_slice_memory(2, 1));
     EXPECT_EQ(buffer.buffer_address_, UINTPTR_MAX - 1);
     EXPECT_EQ(buffer.size_, 1024u);
+    EXPECT_FALSE(replica.try_slice_memory(1, 2));
+    EXPECT_EQ(buffer.buffer_address_, UINTPTR_MAX - 1);
+    EXPECT_EQ(buffer.size_, 1024u);
     EXPECT_FALSE(MakeDisk("file").try_slice_memory(0, 1));
 }
 

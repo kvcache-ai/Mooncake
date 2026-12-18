@@ -1104,6 +1104,7 @@ class Client {
                                     uint64_t quota_bytes = 0);
 
    private:
+    friend class ClientBatchReadTestPeer;
     friend class RealClient;
 
     // Borrowed for the duration of BatchGet. A key can have several

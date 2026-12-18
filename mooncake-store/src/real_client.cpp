@@ -458,11 +458,12 @@ size_t sum_positive_results(const std::vector<int64_t> &results) {
     return total;
 }
 
-size_t sum_positive_results(const std::vector<int> &results) {
+size_t sum_positive_results(
+    const std::vector<tl::expected<int64_t, ErrorCode>> &results) {
     size_t total = 0;
-    for (int result : results) {
-        if (result > 0) {
-            total += static_cast<size_t>(result);
+    for (const auto &result : results) {
+        if (result && *result > 0) {
+            total += static_cast<size_t>(*result);
         }
     }
     return total;
@@ -5106,6 +5107,37 @@ int RealClient::unregister_buffer(void *buffer) {
     return to_py_ret(unregister_buffer_internal(buffer));
 }
 
+namespace {
+
+bool ContainsHostLocalRegion(
+    const std::optional<RealClient::WritableBufferRegion> &local_region,
+    void *buffer, size_t length,
+    const device::RuntimeAccelerator *runtime_accelerator) {
+    if (!local_region.has_value() || local_region->size == 0) {
+        return false;
+    }
+    const auto base = reinterpret_cast<uintptr_t>(local_region->base);
+    const auto target = reinterpret_cast<uintptr_t>(buffer);
+    if (target < base) {
+        return false;
+    }
+    const size_t offset = target - base;
+    if (offset >= local_region->size || length > local_region->size - offset) {
+        return false;
+    }
+    // A CUDA/UVA address can numerically fall inside the host-side local
+    // buffer range. Only treat that range as an implicit writable region for
+    // host pointers; device destinations must be explicitly registered.
+    if (runtime_accelerator != nullptr) {
+        return runtime_accelerator->FindDeviceForPointer(buffer) == nullptr;
+    }
+    return device::GetAcceleratorRegistry()
+               .RuntimeAccelerators()
+               .FindDeviceForPointer(buffer) == nullptr;
+}
+
+}  // namespace
+
 std::optional<RealClient::WritableBufferRegion>
 RealClient::resolve_writable_buffer_region(void *buffer) const {
     std::shared_lock<std::shared_mutex> lock(registered_buffer_mutex_);
@@ -5124,25 +5156,93 @@ RealClient::resolve_writable_buffer_region(void *buffer) const {
             };
         }
     }
-    // A CUDA/UVA address can numerically fall inside the host-side local
-    // buffer range.  Only treat that range as an implicit writable region for
-    // host pointers; device destinations must be explicitly registered.
-    const bool is_device_pointer = device::GetAcceleratorRegistry()
-                                       .RuntimeAccelerators()
-                                       .FindDeviceForPointer(buffer) != nullptr;
-    if (!is_device_pointer && local_buffer_region_.has_value()) {
+    if (ContainsHostLocalRegion(local_buffer_region_, buffer, 0, nullptr)) {
         const auto base =
             reinterpret_cast<uintptr_t>(local_buffer_region_->base);
-        if (target >= base) {
-            const auto offset = target - base;
-            if (offset < local_buffer_region_->size) {
-                WritableBufferRegion region = *local_buffer_region_;
-                region.offset = static_cast<size_t>(offset);
-                return region;
-            }
-        }
+        WritableBufferRegion region = *local_buffer_region_;
+        region.offset = static_cast<size_t>(target - base);
+        return region;
     }
     return std::nullopt;
+}
+
+bool RealClient::WritableBufferSnapshot::contains_slice(
+    void *buffer, size_t length,
+    const device::RuntimeAccelerator *runtime_accelerator) const {
+    const auto target = reinterpret_cast<uintptr_t>(buffer);
+    if (last_region.size > 0 && last_region.contains(target, length)) {
+        return true;
+    }
+    auto it = std::upper_bound(
+        registered_regions.begin(), registered_regions.end(), target,
+        [](uintptr_t addr, const Region &r) { return addr < r.base; });
+    while (it != registered_regions.begin()) {
+        --it;
+        if (it->contains(target, length)) {
+            last_region = *it;
+            return true;
+        }
+        if (it->max_end <= target) {
+            break;
+        }
+    }
+    return ContainsHostLocalRegion(local_region, buffer, length,
+                                   runtime_accelerator);
+}
+
+RealClient::WritableBufferSnapshot
+RealClient::snapshot_writable_buffer_regions() const {
+    WritableBufferSnapshot snapshot;
+    {
+        std::shared_lock<std::shared_mutex> lock(registered_buffer_mutex_);
+        snapshot.registered_regions.reserve(registered_buffer_sizes_.size());
+        for (const auto &[registered_buffer, record] :
+             registered_buffer_sizes_) {
+            if (!record.cleanup && record.size > 0) {
+                snapshot.registered_regions.push_back(
+                    {reinterpret_cast<uintptr_t>(registered_buffer),
+                     record.size, 0});
+            }
+        }
+        snapshot.local_region = local_buffer_region_;
+    }
+    if (snapshot.registered_regions.size() > 1) {
+        std::sort(snapshot.registered_regions.begin(),
+                  snapshot.registered_regions.end(),
+                  [](const WritableBufferSnapshot::Region &a,
+                     const WritableBufferSnapshot::Region &b) {
+                      return a.base < b.base ||
+                             (a.base == b.base && a.size > b.size);
+                  });
+    }
+    uintptr_t running_max = 0;
+    for (auto &region : snapshot.registered_regions) {
+        const uintptr_t end = (region.size > UINTPTR_MAX - region.base)
+                                  ? UINTPTR_MAX
+                                  : (region.base + region.size);
+        running_max = std::max(running_max, end);
+        region.max_end = running_max;
+    }
+    return snapshot;
+}
+
+bool RealClient::is_writable_buffer_slice(
+    void *buffer, size_t length,
+    const device::RuntimeAccelerator *runtime_accelerator) const {
+    std::shared_lock<std::shared_mutex> lock(registered_buffer_mutex_);
+    const auto target = reinterpret_cast<uintptr_t>(buffer);
+    for (const auto &[registered_buffer, record] : registered_buffer_sizes_) {
+        if (record.cleanup || record.size == 0) {
+            continue;
+        }
+        const WritableBufferSnapshot::Region region{
+            reinterpret_cast<uintptr_t>(registered_buffer), record.size, 0};
+        if (region.contains(target, length)) {
+            return true;
+        }
+    }
+    return ContainsHostLocalRegion(local_buffer_region_, buffer, length,
+                                   runtime_accelerator);
 }
 
 bool RealClient::can_use_direct_memory_read(const Replica::Descriptor &replica,
@@ -9214,8 +9314,8 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
             [&](uint64_t latency_us, const auto &ret) {
                 client_->ObserveTransferOperation(
                     TransferOperationKind::kRead,
-                    "batch_get_into_multi_buffers",
-                    sum_positive_results(ToPyResults(ret)), latency_us);
+                    "batch_get_into_multi_buffers", sum_positive_results(ret),
+                    latency_us);
             });
     return ToPyResults(internal_results);
 }
@@ -9329,80 +9429,37 @@ RealClient::batch_get_into_multi_buffers_impl(
     std::vector<DuplicateDiskOp> duplicate_disk_ops;
     valid_operations.reserve(num_keys);
     auto local_endpoints = client_->GetLocalEndpoints();
-    struct WritableRegion {
-        uintptr_t base;
-        size_t size;
-        bool contains(uintptr_t target, size_t length) const {
-            if (target < base) return false;
-            const size_t offset = target - base;
-            return offset < size && length <= size - offset;
-        }
-    };
-    std::vector<WritableRegion> registered_regions;
-    std::optional<WritableRegion> local_region;
-    bool regions_disjoint = true;
-    WritableRegion last_region{0, 0};
+    bool multiple_ranged_slices = false;
     if (src_offsets) {
-        {
-            std::shared_lock<std::shared_mutex> lock(registered_buffer_mutex_);
-            registered_regions.reserve(registered_buffer_sizes_.size());
-            for (const auto &[registered_buffer, record] :
-                 registered_buffer_sizes_) {
-                if (!record.cleanup && record.size > 0) {
-                    registered_regions.push_back(
-                        {reinterpret_cast<uintptr_t>(registered_buffer),
-                         record.size});
-                }
-            }
-            if (local_buffer_region_.has_value()) {
-                local_region = WritableRegion{
-                    reinterpret_cast<uintptr_t>(local_buffer_region_->base),
-                    local_buffer_region_->size};
-            }
-        }
-        if (registered_regions.size() > 1) {
-            std::sort(registered_regions.begin(), registered_regions.end(),
-                      [](const WritableRegion &a, const WritableRegion &b) {
-                          return a.base < b.base ||
-                                 (a.base == b.base && a.size > b.size);
-                      });
-            for (size_t r = 1; r < registered_regions.size(); ++r) {
-                const auto &prev = registered_regions[r - 1];
-                if (registered_regions[r].base - prev.base < prev.size) {
-                    regions_disjoint = false;
+        size_t nonzero_slices = 0;
+        for (const auto &row_sizes : all_sizes) {
+            for (size_t slice_size : row_sizes) {
+                if (slice_size > 0 && ++nonzero_slices > 1) {
+                    multiple_ranged_slices = true;
                     break;
                 }
             }
+            if (multiple_ranged_slices) {
+                break;
+            }
         }
     }
+    std::optional<device::RuntimeAccelerator> runtime_accelerator;
+    std::optional<WritableBufferSnapshot> writable_regions;
     auto is_writable_slice = [&](void *buffer, size_t length) -> bool {
-        const auto target = reinterpret_cast<uintptr_t>(buffer);
-        if (last_region.size > 0 && last_region.contains(target, length)) {
-            return true;
+        if (!runtime_accelerator) {
+            runtime_accelerator.emplace(
+                device::GetAcceleratorRegistry().RuntimeAccelerators());
         }
-        auto it = std::upper_bound(registered_regions.begin(),
-                                   registered_regions.end(), target,
-                                   [](uintptr_t addr, const WritableRegion &r) {
-                                       return addr < r.base;
-                                   });
-        while (it != registered_regions.begin()) {
-            --it;
-            if (it->contains(target, length)) {
-                last_region = *it;
-                return true;
-            }
-            if (regions_disjoint) break;
+        if (!multiple_ranged_slices) {
+            return is_writable_buffer_slice(buffer, length,
+                                            &*runtime_accelerator);
         }
-        if (local_region && local_region->contains(target, length)) {
-            const bool is_device_pointer =
-                device::GetAcceleratorRegistry()
-                    .RuntimeAccelerators()
-                    .FindDeviceForPointer(buffer) != nullptr;
-            if (!is_device_pointer) {
-                return true;
-            }
+        if (!writable_regions) {
+            writable_regions.emplace(snapshot_writable_buffer_regions());
         }
-        return false;
+        return writable_regions->contains_slice(buffer, length,
+                                                &*runtime_accelerator);
     };
 
     if (!src_offsets) {
@@ -9442,6 +9499,9 @@ RealClient::batch_get_into_multi_buffers_impl(
         const auto &sizes = all_sizes[i];
         const auto &buffers = all_buffers[i];
         if (buffers.size() != sizes.size()) {
+            LOG(ERROR) << "Mismatched buffer and size counts for key '" << key
+                       << "': buffers=" << buffers.size()
+                       << ", sizes=" << sizes.size();
             results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
             continue;
         }
@@ -9449,9 +9509,24 @@ RealClient::batch_get_into_multi_buffers_impl(
         bool valid = true;
         for (size_t j = 0; j < sizes.size(); ++j) {
             if (src_offsets) {
-                if (!is_writable_slice(buffers[j], sizes[j]) ||
-                    sizes[j] >
-                        std::numeric_limits<int>::max() - dst_total_size) {
+                if (sizes[j] == 0) {
+                    continue;
+                }
+                if (!is_writable_slice(buffers[j], sizes[j])) {
+                    LOG(ERROR)
+                        << "Destination slice out of registered buffer "
+                           "bounds for key '"
+                        << key << "': slice_index=" << j
+                        << ", buffer=" << buffers[j] << ", size=" << sizes[j];
+                    valid = false;
+                    break;
+                }
+                if (sizes[j] >
+                    std::numeric_limits<int>::max() - dst_total_size) {
+                    LOG(ERROR) << "Requested range exceeds INT_MAX bytes for "
+                                  "key '"
+                               << key << "': accumulated=" << dst_total_size
+                               << ", slice_size=" << sizes[j];
                     valid = false;
                     break;
                 }
@@ -9460,8 +9535,15 @@ RealClient::batch_get_into_multi_buffers_impl(
         }
         if (src_offsets) {
             const auto offset = (*src_offsets)[i];
-            if (!valid ||
-                is_object_range_overflow(offset, dst_total_size, total_size)) {
+            if (!valid) {
+                results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+                continue;
+            }
+            if (is_object_range_overflow(offset, dst_total_size, total_size)) {
+                LOG(ERROR) << "Source range out of bounds for key '" << key
+                           << "': src_offset=" << offset
+                           << ", length=" << dst_total_size
+                           << ", object_size=" << total_size;
                 results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
                 continue;
             }
@@ -9482,7 +9564,16 @@ RealClient::batch_get_into_multi_buffers_impl(
             replica.is_shared_kv_replica() ||
             (replica.is_dfs_replica() &&
              can_use_direct_dfs_read(replica, buffers))) {
-            key_slices = SlicesFromBuffers(buffers, sizes);
+            if (src_offsets) {
+                key_slices.reserve(buffers.size());
+                for (size_t j = 0; j < buffers.size(); ++j) {
+                    if (sizes[j] > 0) {
+                        key_slices.push_back(Slice{buffers[j], sizes[j]});
+                    }
+                }
+            } else {
+                key_slices = SlicesFromBuffers(buffers, sizes);
+            }
         } else if (replica.is_local_disk_replica() ||
                    replica.is_disk_replica() || replica.is_dfs_replica()) {
             // LOCAL_DISK: GPU buffers passed directly as scatter-gather slices
@@ -9504,7 +9595,7 @@ RealClient::batch_get_into_multi_buffers_impl(
                 key,
                 DiskKeyInfo{.key = key,
                             .original_index = i,
-                            .query_result = std::move(query_result_values),
+                            .query_result = query_result_values,
                             .buffers = all_buffers[i],
                             .sizes = all_sizes[i],
                             .total_size = total_size,
