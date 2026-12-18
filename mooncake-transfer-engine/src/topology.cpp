@@ -15,6 +15,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -1105,6 +1106,76 @@ int Topology::resolve() {
     precomputeResolvedHcaPeerAffinity(matrix_, hca_id_map,
                                       resolved_hca_peer_affinity_by_local_);
     return 0;
+}
+
+// A common host bridge or root port alone is insufficient. On a native PCIe
+// tree use the first PCI bridge below the root port, so cascaded switches
+// share a group. QEMU's conventional PCI bridge can instead expose a group
+// of passed-through endpoints directly on its secondary bus.
+static std::string pciSwitchGroup(const std::string &device) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto endpoint = fs::canonical(device, ec);
+    if (ec) return {};
+    fs::path child;
+    for (auto bridge = endpoint.parent_path(); bridge.has_relative_path();
+         child = bridge, bridge = bridge.parent_path()) {
+        if (!bridge.parent_path().filename().string().starts_with("pci"))
+            continue;
+        if (child.empty()) {
+            std::string vendor, id;
+            std::ifstream(bridge / "vendor") >> vendor;
+            std::ifstream(bridge / "device") >> id;
+            if (vendor != "0x1b36" || id != "0x0001") return {};
+            child = bridge;
+        }
+        std::string pci_class;
+        std::ifstream(child / "class") >> pci_class;
+        return pci_class.starts_with("0x0604") ? child.string() : "";
+    }
+    return {};
+}
+
+void Topology::preferSameSwitch(const std::vector<std::string> &gpu_bdfs,
+                                const std::string &sysfs) {
+    std::unordered_map<std::string, std::string> groups;
+    TopologyEntry fallback;
+    for (const auto &name : hca_list_) {
+        if (getDeviceIndex(kWildcardLocation, name) < 0) continue;
+        fallback.preferred_hca.push_back(name);
+        groups[name] =
+            pciSwitchGroup(sysfs + "/class/infiniband/" + name + "/device");
+    }
+    if (auto it = matrix_.find(kWildcardLocation); it != matrix_.end())
+        fallback = it->second;
+
+    bool changed = false;
+    for (size_t gpu = 0; gpu < gpu_bdfs.size(); ++gpu) {
+        if (gpu_bdfs[gpu].empty()) continue;
+        const auto group =
+            pciSwitchGroup(sysfs + "/bus/pci/devices/" + gpu_bdfs[gpu]);
+        if (group.empty()) continue;
+        const auto location = GPU_PREFIX + std::to_string(gpu);
+        const auto it = matrix_.find(location);
+        const auto &entry = it == matrix_.end() ? fallback : it->second;
+        TopologyEntry ranked{location, {}, {}};
+        std::vector<std::string> remote;
+        // Keep the original tiers within the switch. Promote local backups
+        // only when none of the original preferred devices are local.
+        for (auto tier : {&entry.preferred_hca, &entry.avail_hca}) {
+            auto &local = ranked.preferred_hca.empty() ? ranked.preferred_hca
+                                                       : ranked.avail_hca;
+            for (const auto &name : *tier)
+                (groups[name] == group ? local : remote).push_back(name);
+        }
+        if (ranked.preferred_hca.empty()) continue;
+        ranked.avail_hca.insert(ranked.avail_hca.end(), remote.begin(),
+                                remote.end());
+        if (ranked == entry) continue;
+        matrix_[location] = std::move(ranked);
+        changed = true;
+    }
+    if (changed) resolve();
 }
 
 int Topology::disableDevice(const std::string &device_name) {

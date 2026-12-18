@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -135,6 +137,91 @@ GlobalConfig loadedConfig() {
     GlobalConfig config;
     loadGlobalConfig(config);
     return config;
+}
+
+class SwitchPreference : public ::testing::Test {
+   protected:
+    std::filesystem::path sysfs;
+    const std::string gpu = GPU_PREFIX + "0";
+    const std::string bdf = "0000:04:00.0";
+    void SetUp() override {
+        char path[] = "/tmp/mc-switch-XXXXXX";
+        ASSERT_NE(mkdtemp(path), nullptr);
+        sysfs = path;
+    }
+    void TearDown() override {
+        if (!sysfs.empty()) std::filesystem::remove_all(sysfs);
+    }
+    void link(const std::string &name, const std::string &path) {
+        auto endpoint = sysfs / "devices/pci0000:00" / path;
+        auto alias = name == gpu ? sysfs / "bus/pci/devices" / bdf
+                                 : sysfs / "class/infiniband" / name / "device";
+        std::filesystem::create_directories(endpoint);
+        std::filesystem::create_directories(alias.parent_path());
+        std::filesystem::create_directory_symlink(endpoint, alias);
+    }
+};
+
+TEST_F(SwitchPreference, SamePreferenceForRegistrationAndRouting) {
+    const std::string sw = "0000:00:01.0/0000:01:00.0/";
+    link(gpu, sw + "0000:02:01.0/" + bdf);
+    link("near", sw + "0000:02:02.0/0000:05:00.0");
+    link("spare", sw + "0000:02:03.0/0000:06:00.0/0000:07:00.0");
+    link("far", "0000:00:02.0/0000:11:00.0/0000:12:00.0");
+    std::ofstream(sysfs / "devices/pci0000:00" / sw / "class") << "0x060400";
+    std::ofstream(sysfs / "devices/pci0000:00/0000:00:02.0/0000:11:00.0/class")
+        << "0x060400";
+
+    Topology t;
+    ASSERT_EQ(t.parse(gpus(R"({"gpu:0":[["far","near"],["spare"]]})")), 0);
+    t.preferSameSwitch({bdf}, sysfs);
+    const auto &slots = t.getHcaList();
+    const auto registered = buildPreferredNicIndexMap(t.getMatrix(), slots);
+    ASSERT_EQ(registered.at(gpu).size(), 1u);
+    EXPECT_EQ(slots.at(registered.at(gpu).front()), "near");
+    Topology peer;
+    ASSERT_EQ(peer.parse(t.toString()), 0);
+    EXPECT_EQ(peer, t);
+    for (int retry = 0; retry < 4; ++retry) {
+        const std::vector<std::string> order{"near", "near", "spare", "far"};
+        EXPECT_EQ(slots.at(t.selectDevice(gpu, retry)), order[retry]);
+    }
+    EXPECT_EQ(slots.at(t.selectDevice(gpu, "far", 0)), "far");
+    ASSERT_EQ(t.disableDevice("near"), 0);
+    EXPECT_EQ(slots.at(t.selectDevice(gpu, 1)), "spare");
+}
+
+TEST_F(SwitchPreference, PreservesUnknownAndRespectsCustomCandidates) {
+    const auto bridge = sysfs / "devices/pci0000:00/0000:00:01.0";
+    link(gpu, "0000:00:01.0/" + bdf);
+    link("near", "0000:00:01.0/0000:04:01.0");
+    std::ofstream(bridge / "class") << "0x060400";
+    Topology t;
+    ASSERT_EQ(t.parse(R"({"cpu:0":[["far"],["near"]]})"), 0);
+    const auto original = t;
+    t.preferSameSwitch({bdf}, sysfs);
+    EXPECT_TRUE(t == original);
+    std::ofstream(bridge / "vendor") << "0x1b36";
+    std::ofstream(bridge / "device") << "0x0001";
+    t.preferSameSwitch({bdf}, sysfs);
+    EXPECT_EQ(t.getMatrix().at("cpu:0"), original.getMatrix().at("cpu:0"));
+    EXPECT_EQ(t.selectDevice(gpu), t.getDeviceIndex(gpu, "near"));
+    ASSERT_EQ(t.parse(gpus(R"({"*":[["far"],["near"]],"gpu:0":[["far"],[]]})")),
+              0);
+    auto restricted = t;
+    t.preferSameSwitch({bdf, "missing"}, sysfs);
+    EXPECT_TRUE(t == restricted);
+    ASSERT_EQ(t.parse(R"({"*":[["far"],["near"]]})"), 0);
+    t.preferSameSwitch({bdf}, sysfs);
+    EXPECT_EQ(t.getHcaList().at(t.selectDevice(gpu)), "near");
+    EXPECT_EQ(t.getHcaList().at(t.selectDevice(gpu, 2)), "far");
+}
+
+TEST(DestinationNicConfig, SameSwitchIsOptIn) {
+    EnvVar off("MC_RDMA_PREFER_SAME_SWITCH", nullptr);
+    EXPECT_FALSE(loadedConfig().rdma_prefer_same_switch);
+    EnvVar on("MC_RDMA_PREFER_SAME_SWITCH", "1");
+    EXPECT_TRUE(loadedConfig().rdma_prefer_same_switch);
 }
 
 TEST(DestinationNicConfig, ImpliesDestinationAffinity) {
