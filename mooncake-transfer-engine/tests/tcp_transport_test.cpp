@@ -345,6 +345,65 @@ TEST_F(TCPTransportTest, CApiBatchTransferStatus) {
     numa_free(addr, ram_buffer_size);
 }
 
+// Many small requests over several I/O threads: a lane that finishes starts
+// the next queued request on its own thread, so this runs that path across
+// threads and checks every byte.
+TEST_F(TCPTransportTest, ManySmallTransfersOnSeveralIoThreads) {
+    const size_t kBlock = 64 * 1024;
+    const size_t kCount = 512;
+    const size_t kTotal = kBlock * kCount;
+    const size_t ram_buffer_size = 3 * kTotal;
+    ASSERT_EQ(setenv("MC_NUM_TCP_IO_THREADS", "4", 1), 0);
+    // disable topology auto discovery for testing.
+    auto engine = std::make_unique<TransferEngine>(false);
+    auto hostname_port = parseHostNameWithPort(local_server_name);
+    auto rc = engine->init(metadata_server, local_server_name,
+                           hostname_port.first.c_str(), hostname_port.second);
+    auto *xport = engine->installTransport("tcp", nullptr);
+    unsetenv("MC_NUM_TCP_IO_THREADS");
+    ASSERT_EQ(rc, 0);
+    ASSERT_NE(xport, nullptr);
+
+    auto *addr = (uint8_t *)allocateMemoryPool(ram_buffer_size, 0, false);
+    ASSERT_EQ(engine->registerLocalMemory(addr, ram_buffer_size, "cpu:0"), 0);
+    for (size_t offset = 0; offset < kTotal; ++offset)
+        addr[offset] = 'a' + lrand48() % 26;
+
+    auto segment_id = engine->openSegment(local_server_name);
+    auto segment_desc = engine->getMetadata()->getSegmentDescByID(segment_id);
+    uint64_t remote_base = (uint64_t)segment_desc->buffers[0].addr;
+
+    auto run = [&](TransferRequest::OpCode opcode, uint8_t *local,
+                   uint64_t remote) {
+        std::vector<TransferRequest> entries(kCount);
+        for (size_t i = 0; i < kCount; ++i) {
+            entries[i].opcode = opcode;
+            entries[i].length = kBlock;
+            entries[i].source = local + i * kBlock;
+            entries[i].target_id = segment_id;
+            entries[i].target_offset = remote + i * kBlock;
+        }
+        auto batch_id = engine->allocateBatchID(kCount);
+        ASSERT_TRUE(engine->submitTransfer(batch_id, entries).ok());
+        for (size_t i = 0; i < kCount; ++i) {
+            TransferStatus status;
+            do {
+                ASSERT_TRUE(
+                    engine->getTransferStatus(batch_id, i, status).ok());
+                ASSERT_NE(status.s, TransferStatusEnum::FAILED);
+            } while (status.s != TransferStatusEnum::COMPLETED);
+        }
+        auto freed = engine->freeBatchID(batch_id);
+        ASSERT_TRUE(freed.ok() || freed.IsBatchCleanupDeferred());
+    };
+    run(TransferRequest::WRITE, addr, remote_base + kTotal);
+    run(TransferRequest::READ, addr + 2 * kTotal, remote_base + kTotal);
+    EXPECT_EQ(0, memcmp(addr, addr + 2 * kTotal, kTotal));
+
+    ASSERT_EQ(engine->unregisterLocalMemory(addr), 0);
+    numa_free(addr, ram_buffer_size);
+}
+
 }  // namespace mooncake
 
 int main(int argc, char **argv) {
