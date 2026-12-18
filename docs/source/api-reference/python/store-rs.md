@@ -55,6 +55,10 @@ Real-mode `batch_put_from(...)` keeps the caller's batch together by default so 
 can coalesce placement, remote transfer, route publication, and replica tracking. Operators that
 prefer Python-side sharding for a specific workload can set
 `MC_STORE_RS_PY_BATCH_PUT_FROM_FANOUT` to an explicit positive fanout width.
+The client filters repeated keys before splitting the batch. Each shard
+protects all original keys during allocation and tenant quota eviction.
+If one shard fails, the other shards keep their individual results.
+
 Real-mode callers use `register_buffer(ptr, size)` for registered source buffers,
 matching the upstream Mooncake Python API. CUDA buffers are transferred as
 registered sources and are not read by the CPU; writes therefore require remote
@@ -459,6 +463,8 @@ can create that key again.
 `batch_put` returns one integer status per input key in the original order.
 The first occurrence of a new scoped key can succeed. Later duplicates receive
 a negative status, and unrelated keys can still succeed.
+In dummy mode, an individual put RPC failure gives that item a negative
+status. The client continues with the remaining distinct keys.
 
 For raw multi-buffer writes, keep the source
 buffers valid and unchanged until the call returns. These calls wait for the

@@ -320,5 +320,30 @@ stop_metrics_server()
 scoped_store.close()
 store_peer.close()
 store.close()
+
+# A shard must not evict a sibling key to make room for its own write.
+os.environ["MC_STORE_RS_PY_BATCH_PUT_FROM_FANOUT"] = "2"
+fanout = MooncakeDistributedStore()
+assert fanout.setup(
+    "127.0.0.1", redis_url, 4 << 20, 8 << 20, "tcp", "", redis_url,
+    stable_id=f"py-fanout-{stamp}", keyspace=f"{keyspace}/fanout",
+    labels={"storage": "true"}, routed_writes=True,
+) == 0
+size = 5 << 19
+source = ctypes.create_string_buffer(b"x" * size, size)
+ptr = ctypes.addressof(source)
+assert fanout.register_buffer(ptr, size) == 0
+try:
+    assert fanout.batch_put_from(["a", "b", "a"], [ptr] * 3, [8] * 3) == [0, 0, -1]
+    assert fanout.batch_remove(["a", "b"]) == [0, 0]
+    assert fanout.put("existing", source.raw) == 0
+    original = fanout.query_route("existing")
+    assert fanout.batch_put_from(["fresh", "existing"], [ptr] * 2, [size] * 2) == [-1, -1]
+    assert fanout.query_route("existing") == original
+    assert fanout.get("existing") == source.raw
+    assert not fanout.is_exist("fresh")
+finally:
+    assert fanout.unregister_buffer(ptr) == 0
+    fanout.close()
 print("python compat ok")
 PY
