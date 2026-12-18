@@ -183,6 +183,10 @@ Status LocalCopyEngine::allocHostFlags(Group& group) {
 }
 
 void LocalCopyEngine::freeHostFlags(Group& group) {
+    for (auto event : group.events) {
+        if (event) (void)aclrtDestroyEvent(event);
+    }
+    group.events.clear();
     if (group.host_flags != nullptr) {
         (void)aclrtFreeHost(group.host_flags);
         group.host_flags = nullptr;
@@ -262,6 +266,7 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
     // copies that preceded it on that stream.
     group->stream_count =
         std::min(streams_.size(), std::max<size_t>(ops.size(), 1));
+    group->events.resize(group->stream_count, nullptr);
     CHECK_STATUS(allocHostFlags(*group));
 
     // Abort and destroy the streams first, then release this group's flags.
@@ -306,6 +311,15 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
                            << ", errmsg:" << aclGetRecentErrMsg();
                 return false;
             }
+        }
+        // Snapshot this group's tail, never a later submission that could
+        // depend on the consumer. Keep host flags for polling and retirement.
+        auto& event = group->events[stream_index];
+        if (aclrtCreateEventWithFlag(&event, ACL_EVENT_SYNC) !=
+                ACL_ERROR_NONE ||
+            aclrtRecordEvent(event, stream) != ACL_ERROR_NONE) {
+            LOG(ERROR) << "Cannot record local copy completion event";
+            return false;
         }
         auto* host_flag = const_cast<uint32_t*>(flagAt(*group, stream_index));
         auto ret =
@@ -381,6 +395,29 @@ bool LocalCopyEngine::issueGroupLocked(
         return state->done == stream_count;
     });
     return !state->failed;
+}
+
+Status LocalCopyEngine::streamWait(void* req, aclrtStream stream,
+                                   bool enqueue) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = groups_.find(req);
+    if (!stream || it == groups_.end() || !it->second || it->second->failed ||
+        it->second->events.empty()) {
+        return Status::InvalidArgument(
+            "Invalid local copy stream wait" LOC_MARK);
+    }
+    int32_t device = -1;
+    if (aclrtGetDevice(&device) != ACL_ERROR_NONE || device != device_id_) {
+        return Status::InvalidArgument("Different Ascend device" LOC_MARK);
+    }
+    for (auto event : it->second->events) {
+        if (!event) return Status::InternalError("Missing ACL event" LOC_MARK);
+        if (enqueue && aclrtStreamWaitEvent(stream, event) != ACL_ERROR_NONE) {
+            return Status::InternalError(
+                "aclrtStreamWaitEvent failed" LOC_MARK);
+        }
+    }
+    return Status::OK();
 }
 
 TransferStatusEnum LocalCopyEngine::poll(void* req) {

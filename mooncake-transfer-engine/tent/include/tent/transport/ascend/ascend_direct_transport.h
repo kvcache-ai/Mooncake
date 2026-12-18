@@ -145,6 +145,12 @@ class AscendDirectTransport : public Transport {
     Status getTransferStatus(SubBatchRef batch, int task_id,
                              TransferStatus& status) override;
 
+    bool supportsCancellation() const override { return true; }
+    Status cancelTransferTask(SubBatchRef batch, int task_id) override;
+    Status validateSubBatchStreamWait(SubBatchRef batch,
+                                      void* stream) const override;
+    Status waitSubBatchOnStream(SubBatchRef batch, void* stream) override;
+
     Status addMemoryBuffer(BufferDesc& desc,
                            const MemoryOptions& options) override;
     Status addMemoryBuffer(std::vector<BufferDesc>& desc_list,
@@ -211,6 +217,7 @@ class AscendDirectTransport : public Transport {
         std::vector<HixlTask*> tasks;
     };
 
+    Status streamWait(SubBatchRef batch, void* stream, bool enqueue) const;
     Status initEngines();
     void finalizeEngines();
     void startPools(const std::vector<std::vector<int>>& engine_cpus);
@@ -314,7 +321,7 @@ class AscendDirectTransport : public Transport {
     // AscendDirectTransportTestPeer::failNextLocalCopyPublish().
     bool fail_local_copy_publish_{false};
 
-    std::mutex req_mutex_;
+    mutable std::mutex req_mutex_;
     std::unordered_map<GroupKey, GroupState, GroupKeyHash> groups_;
     std::map<std::pair<size_t, std::string>, std::vector<void*>> route_groups_;
 

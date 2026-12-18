@@ -350,6 +350,10 @@ Status TransferEngine::getBatchTransferStatus(BatchID batch_id,
     return impl_->getBatchTransferStatus(batch_id, status);
 }
 
+Status TransferEngine::waitBatchOnStream(BatchID, void*) {
+    return Status::NotImplemented("waitBatchOnStream requires TENT");
+}
+
 int TransferEngine::completionFd() const { return impl_->completionFd(); }
 
 Status TransferEngine::enableBatchCompletionNotification(BatchID batch_id) {
@@ -592,6 +596,14 @@ void detachShutdownToken(std::shared_ptr<ShutdownToken>& token) {
 
 }  // namespace
 
+// SegmentManager interns peer names but does not count opens. Independent
+// scatter operations may overlap on one peer (including simultaneous PUT
+// and GET). Share the handle until the final operation has retired.
+struct TransferEngine::ScatterSegments {
+    std::mutex mutex;
+    std::unordered_map<SegmentHandle, size_t> users;
+};
+
 TransferEngine::TransferEngine(bool auto_discover) {
     if (isTransferEngineEnvEnabled("MC_USE_TENT") ||
         isTransferEngineEnvEnabled("MC_USE_TEV1")) {
@@ -651,6 +663,7 @@ TransferEngine::TransferEngine(TransferEngine&& other) noexcept
     : impl_(std::move(other.impl_)),
       batch_submit_executor_(std::move(other.batch_submit_executor_)),
       impl_tent_(std::move(other.impl_tent_)),
+      scatter_segments_(std::move(other.scatter_segments_)),
       tent_compat_transport_(std::move(other.tent_compat_transport_)),
       shutdown_token_(nullptr),
       tent_device_filter_(std::move(other.tent_device_filter_)),
@@ -670,6 +683,7 @@ TransferEngine& TransferEngine::operator=(TransferEngine&& other) noexcept {
     impl_ = std::move(other.impl_);
     batch_submit_executor_ = std::move(other.batch_submit_executor_);
     impl_tent_ = std::move(other.impl_tent_);
+    scatter_segments_ = std::move(other.scatter_segments_);
     tent_compat_transport_ = std::move(other.tent_compat_transport_);
     tent_device_filter_ = std::move(other.tent_device_filter_);
     metadata_conn_string_ = std::move(other.metadata_conn_string_);
@@ -795,6 +809,7 @@ int TransferEngine::init(const std::string& metadata_conn_string,
                     globalConfig().ascend_store_te_init);
 #endif
         impl_tent_ = std::make_shared<mooncake::tent::TransferEngine>(config);
+        scatter_segments_ = std::make_shared<ScatterSegments>();
         if (!impl_tent_->available()) return ERR_CONTEXT;
         metadata_conn_string_ = metadata_conn_string;
         return 0;
@@ -1203,6 +1218,19 @@ Status TransferEngine::getBatchTransferStatus(BatchID batch_id,
             return Status::OK();
     } else
         return impl_->getBatchTransferStatus(batch_id, status);
+}
+
+Status TransferEngine::waitBatchOnStream(BatchID batch_id, void* stream) {
+    if (!use_tent_ || !impl_tent_) {
+        return Status::NotImplemented("waitBatchOnStream requires TENT");
+    }
+    auto status = impl_tent_->waitBatchOnStream(batch_id, stream);
+    if (status.ok()) return Status::OK();
+    if (status.IsInvalidArgument())
+        return Status::InvalidArgument(status.message());
+    if (status.IsNotImplemented())
+        return Status::NotImplemented(status.message());
+    return Status::Context(status.ToString());
 }
 
 int TransferEngine::completionFd() const {
@@ -1737,6 +1765,7 @@ class TransferEngine::ScatterTransferOperation::Impl {
         std::shared_ptr<TransferEngineImpl> legacy;
 #ifdef USE_TENT
         std::shared_ptr<mooncake::tent::TransferEngine> tent;
+        std::shared_ptr<ScatterSegments> segments;
 #endif
     };
 
@@ -1762,6 +1791,23 @@ class TransferEngine::ScatterTransferOperation::Impl {
             if (!completed_) std::this_thread::sleep_for(kPollInterval);
         }
         return aggregate_status_;
+    }
+
+    Status waitOnStream(void* stream) {
+        if (!stream || completed_ || abort_requested_ ||
+            !aggregate_status_.ok() || batch_id_ == INVALID_BATCH_ID) {
+            return Status::InvalidArgument("Invalid scatter stream wait");
+        }
+#ifdef USE_TENT
+        if (backend_.tent) {
+            auto status = backend_.tent->waitBatchOnStream(batch_id_, stream);
+            if (status.ok()) return Status::OK();
+            if (status.IsNotImplemented())
+                return Status::NotImplemented(status.message());
+            return Status::Context(status.ToString());
+        }
+#endif
+        return Status::NotImplemented("Stream wait requires TENT");
     }
 
     Status waitFor(std::chrono::nanoseconds timeout) {
@@ -1799,9 +1845,16 @@ class TransferEngine::ScatterTransferOperation::Impl {
 
     int closeSegment(SegmentHandle handle) {
 #ifdef USE_TENT
-        if (backend_.tent)
+        if (backend_.tent) {
+            auto& segments = *backend_.segments;
+            std::lock_guard<std::mutex> lock(segments.mutex);
+            auto it = segments.users.find(handle);
+            if (it == segments.users.end()) return ERR_INVALID_ARGUMENT;
+            if (--it->second != 0) return 0;
+            segments.users.erase(it);
             return tentToClassicError(
                 backend_.tent->closeSegment(handle).code());
+        }
 #endif
         return backend_.legacy->closeSegment(handle);
     }
@@ -2031,10 +2084,15 @@ class TransferEngine::ScatterTransferOperation::Impl {
                     if (inserted) {
 #ifdef USE_TENT
                         if (useTent()) {
+                            auto& segments = *backend_.segments;
+                            std::lock_guard<std::mutex> lock(segments.mutex);
                             tent::SegmentID segment_id;
                             auto status = backend_.tent->openSegment(
                                 segment_id, range.remote_segment);
-                            if (status.ok()) segment->second = segment_id;
+                            if (status.ok()) {
+                                ++segments.users[segment_id];
+                                segment->second = segment_id;
+                            }
                         } else
 #endif
                         {
@@ -2286,6 +2344,12 @@ Status TransferEngine::ScatterTransferOperation::wait() {
                : Status::InvalidArgument("invalid scatter transfer operation");
 }
 
+Status TransferEngine::ScatterTransferOperation::waitOnStream(void* stream) {
+    return impl_
+               ? impl_->waitOnStream(stream)
+               : Status::InvalidArgument("invalid scatter transfer operation");
+}
+
 Status TransferEngine::ScatterTransferOperation::waitFor(
     std::chrono::nanoseconds timeout) {
     return impl_
@@ -2299,6 +2363,7 @@ TransferEngine::ScatterTransferOperation TransferEngine::submitScatter(
     backend.legacy = impl_;
 #ifdef USE_TENT
     backend.tent = impl_tent_;
+    backend.segments = scatter_segments_;
 #endif
 
     return ScatterTransferOperation(

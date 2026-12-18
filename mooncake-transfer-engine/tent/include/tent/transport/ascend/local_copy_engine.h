@@ -62,6 +62,9 @@ class LocalCopyEngine {
                   std::vector<void*>& failed_handles,
                   bool uniform_kind = false);
 
+    // Preflight and enqueue use the same checks. A request is owned by the
+    // batch until the caller polls it to a terminal state.
+    Status streamWait(void* req, aclrtStream stream, bool enqueue) const;
     TransferStatusEnum poll(void* req);
     void release(void* req);
     std::vector<void*> failAndRecreate();
@@ -72,6 +75,7 @@ class LocalCopyEngine {
         // never land their completion write in the same cache line.
         void* host_flags = nullptr;
         size_t stream_count = 0;
+        std::vector<aclrtEvent> events;
         bool failed = false;
     };
 

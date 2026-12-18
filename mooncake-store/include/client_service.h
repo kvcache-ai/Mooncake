@@ -85,6 +85,20 @@ class QueryResult {
     }
 };
 
+// Single-consumer ticket for one ranged read. Keep the store, session and
+// destination buffers live through wait(). Stream order alone is not success.
+struct RangeReadFence {
+    explicit RangeReadFence(void* target) : stream(target) {}
+    bool wait();
+    void* const stream;
+    std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::time_point::max();
+    // The scatter callbacks point into this storage. Destroy the operation
+    // first, including when a caller drops an unconsumed ticket.
+    std::shared_ptr<void> callback_storage;
+    std::optional<TransferEngine::ScatterTransferOperation> operation;
+};
+
 /**
  * @brief Client for interacting with the mooncake distributed object store
  */
@@ -422,7 +436,8 @@ class Client {
         const std::vector<std::vector<Slice>>& slices,
         const std::vector<std::vector<uint64_t>>& src_offsets,
         TransferIntent intent = TransferIntent::kUnspecified,
-        std::span<const QueryResult* const> query_results = {});
+        std::span<const QueryResult* const> query_results = {},
+        RangeReadFence* fence = nullptr);
 
     /**
      * @brief Batch ranged read from restored LOCAL_DISK arenas.

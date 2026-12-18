@@ -301,6 +301,13 @@ class RealClient : public PyClient {
         const std::vector<std::vector<size_t>> &all_sizes,
         const std::vector<std::vector<size_t>> &all_src_offsets) override;
 
+    std::vector<int> batch_get_ranges_on_stream(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::vector<size_t>> &all_src_offsets,
+        RangeReadFence *fence);
+
     int batch_get_session_end(const std::vector<std::string> &keys) override;
 
     std::vector<int> batch_put_session_start(
@@ -1611,7 +1618,7 @@ class RealClient : public PyClient {
 
     void execute_session_memory_range_reads(
         const std::vector<SessionRangeReadRequest> &requests,
-        std::vector<int> &results);
+        std::vector<int> &results, RangeReadFence *fence = nullptr);
 
     DfsSessionStagingArena build_dfs_session_staging_arena(
         const std::vector<SessionRangeReadRequest> &requests,

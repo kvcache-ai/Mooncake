@@ -275,6 +275,10 @@ class TransferEngine {
         // fragment completion callback.
         Status wait();
 
+        // Enqueue completion on a caller stream. This does not release the
+        // batch: callers must still wait() before retiring its buffers.
+        Status waitOnStream(void* stream);
+
         // A wait timeout does not cancel the transfer. Keep this operation and
         // its CPU/GPU buffers alive until a later wait reaches completion.
         Status waitFor(std::chrono::nanoseconds timeout);
@@ -359,6 +363,11 @@ class TransferEngine {
                                    TaskCongestionDetail& detail) const;
 
     Status getBatchTransferStatus(BatchID batch_id, TransferStatus& status);
+
+    // TENT only. Order a non-default device stream behind all submitted tasks.
+    // Once a transport wait starts, the batch stays sealed even on error.
+    // If the call fails, check completion on the host before reusing buffers.
+    Status waitBatchOnStream(BatchID batch_id, void* stream);
 
     // Engine-owned counter-mode eventfd for batch completion. -1 on
     // non-Linux, when eventfd() failed, or when this engine is the TENT
@@ -466,6 +475,8 @@ class TransferEngine {
     std::shared_ptr<TransferEngineImpl> impl_;
     std::shared_ptr<BatchSubmitExecutor> batch_submit_executor_;
     std::shared_ptr<mooncake::tent::TransferEngine> impl_tent_;
+    struct ScatterSegments;
+    std::shared_ptr<ScatterSegments> scatter_segments_;
     std::unique_ptr<Transport> tent_compat_transport_;
     std::mutex tent_compat_transport_mutex_;
     std::once_flag tent_compat_log_once_;

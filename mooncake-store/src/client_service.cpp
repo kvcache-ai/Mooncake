@@ -5509,11 +5509,26 @@ std::optional<TransferFuture> Client::SubmitRangeWrite(
                                                  dst_offset, intent);
 }
 
+bool RangeReadFence::wait() {
+    if (!operation) return true;
+    auto status = operation->wait();
+    if (!status.ok()) {
+        LOG(ERROR) << "Stream range GET failed: " << status.ToString();
+        return false;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+        LOG(ERROR) << "Stream range GET retired after its read lease expired";
+        return false;
+    }
+    return true;
+}
+
 std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
     const std::vector<Replica::Descriptor>& replicas,
     const std::vector<std::vector<Slice>>& slices,
     const std::vector<std::vector<uint64_t>>& src_offsets,
-    TransferIntent intent, std::span<const QueryResult* const> query_results) {
+    TransferIntent intent, std::span<const QueryResult* const> query_results,
+    RangeReadFence* fence) {
     std::vector<tl::expected<int64_t, ErrorCode>> results(
         replicas.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     if (replicas.size() != slices.size() ||
@@ -5573,6 +5588,29 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
                          : tl::expected<int64_t, ErrorCode>(transferred);
     }
 
+    if (fence && !builder.empty()) {
+        // Moving a vector with its allocator preserves element addresses.
+        auto states = std::make_shared<std::vector<ScatterEntryState>>(
+            std::move(entry_states));
+        auto op = SubmitScatter(builder.ranges(), intent);
+        if (op) {
+            auto status = op->waitOnStream(fence->stream);
+            if (status.ok()) {
+                fence->callback_storage = std::move(states);
+                fence->operation = std::move(op);
+                return results;
+            }
+            // Never resubmit. A partial enqueue may already have sealed the
+            // batch. Only unsupported routes can return synchronous success.
+            auto terminal = op->wait();
+            if (status.IsNotImplemented() && terminal.ok()) return results;
+            LOG(ERROR) << "Stream wait failed: " << status.ToString();
+        }
+        for (auto& result : results) {
+            if (result) result = tl::unexpected(ErrorCode::TRANSFER_FAIL);
+        }
+        return results;
+    }
     CompleteScatterRanges(*this, builder, results, entry_states,
                           "Failed to submit batch range read",
                           "Range read failed");

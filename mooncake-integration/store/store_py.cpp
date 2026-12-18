@@ -25,6 +25,8 @@
 #include "pyclient.h"
 #include "master_client.h"
 #include "dummy_client.h"
+#include <nanobind/stl/shared_ptr.h>
+#include <nanobind/stl/pair.h>
 #include "real_client.h"
 #include "common.h"
 #include "types.h"
@@ -3319,6 +3321,14 @@ NB_MODULE(_store, m) {
 
     // Create a wrapper that exposes DistributedObjectStore with Python-specific
     // methods
+    py::class_<RangeReadFence>(m, "RangeReadFence")
+        .def_prop_ro("enqueued",
+                     [](const RangeReadFence &fence) {
+                         return fence.operation.has_value();
+                     })
+        .def("wait", &RangeReadFence::wait,
+             py::call_guard<py::gil_scoped_release>());
+
     py::class_<MooncakeStorePyWrapper> store_cls(m, "MooncakeDistributedStore");
     store_cls.def(py::init<>())
         .def(
@@ -4283,6 +4293,34 @@ NB_MODULE(_store, m) {
             py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
             py::arg("all_src_offsets"),
             "Ranged get into multiple buffers using a get session")
+        .def(
+            "batch_get_into_multi_buffer_ranges_on_stream",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys,
+               const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
+               const std::vector<std::vector<size_t>> &all_sizes,
+               const std::vector<std::vector<size_t>> &all_src_offsets,
+               uintptr_t stream) {
+                auto client =
+                    std::dynamic_pointer_cast<RealClient>(self.store_);
+                if (!stream || !client || !self.is_client_initialized()) {
+                    throw py::value_error(
+                        "Expected a stream and live real client");
+                }
+                py::gil_scoped_release release;
+                auto fence = std::make_shared<RangeReadFence>(
+                    reinterpret_cast<void *>(stream));
+                auto results = client->batch_get_ranges_on_stream(
+                    keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
+                    all_src_offsets, fence.get());
+                return std::make_pair(std::move(results), std::move(fence));
+            },
+            py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
+            py::arg("all_src_offsets"), py::arg("stream"),
+            "Return (submitted bytes per key, fence). Keep session and buffers "
+            "alive and check fence.wait() before release. Unsupported "
+            "transports "
+            "complete synchronously with fence.enqueued false.")
         .def(
             "batch_get_session_end",
             [](MooncakeStorePyWrapper &self,

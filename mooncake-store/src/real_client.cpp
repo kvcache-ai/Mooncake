@@ -7969,7 +7969,7 @@ RealClient::classify_session_range_read_requests(
 
 void RealClient::execute_session_memory_range_reads(
     const std::vector<SessionRangeReadRequest> &requests,
-    std::vector<int> &results) {
+    std::vector<int> &results, RangeReadFence *fence) {
     if (requests.empty()) return;
 
     const bool select_by_destination =
@@ -8007,7 +8007,7 @@ void RealClient::execute_session_memory_range_reads(
 
     auto transfer_results = client_->BatchTransferReadRanges(
         replicas, destination_slices, source_offsets,
-        TransferIntent::kUnspecified, query_results);
+        TransferIntent::kUnspecified, query_results, fence);
     if (!SessionBackendResultCountMatches(
             "Session memory range", requests.size(), transfer_results.size())) {
         for (const auto &request : requests) {
@@ -8022,6 +8022,9 @@ void RealClient::execute_session_memory_range_reads(
     for (size_t request_index = 0; request_index < requests.size();
          ++request_index) {
         const auto &request = requests[request_index];
+        if (fence) {
+            fence->deadline = std::min(fence->deadline, request.lease_deadline);
+        }
         if (!transfer_results[request_index]) {
             results[request.result_index] = static_cast<int>(
                 toInt(transfer_results[request_index].error()));
@@ -8528,6 +8531,16 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const std::vector<std::vector<size_t>> &all_src_offsets) {
+    return batch_get_ranges_on_stream(keys, all_buffers, all_sizes,
+                                      all_src_offsets, nullptr);
+}
+
+std::vector<int> RealClient::batch_get_ranges_on_stream(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes,
+    const std::vector<std::vector<size_t>> &all_src_offsets,
+    RangeReadFence *fence) {
     std::vector<int> results(
         keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     if (!validate_session_range_batch_arguments(keys, all_buffers, all_sizes,
@@ -8540,7 +8553,8 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
     auto read_plan =
         classify_session_range_read_requests(std::move(requests), results);
 
-    execute_session_memory_range_reads(read_plan.memory_requests, results);
+    execute_session_memory_range_reads(read_plan.memory_requests, results,
+                                       fence);
     execute_session_dfs_range_reads(read_plan.dfs_requests, results);
     execute_session_local_disk_range_reads(read_plan.local_disk_requests,
                                            results);

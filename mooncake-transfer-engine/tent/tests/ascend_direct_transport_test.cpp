@@ -68,6 +68,8 @@ bool g_skip_memcpy_copy = false;
 uintptr_t g_next_stream = 0x3000;
 // Ordered ACL events, so a test can assert that the streams were aborted
 // before the host flags of the failed group were released.
+std::atomic<int> g_event_waits{0};
+std::atomic<int> g_live_events{0};
 int g_acl_event_seq = 0;
 int g_last_stream_abort_seq = 0;
 std::vector<void*> g_host_allocs;
@@ -102,6 +104,8 @@ void ResetAcl() {
     g_memcpy_async_fail = false;
     g_skip_memcpy_copy = false;
     g_next_stream = 0x3000;
+    g_event_waits = 0;
+    g_live_events = 0;
     g_acl_event_seq = 0;
     g_last_stream_abort_seq = 0;
     g_host_allocs.clear();
@@ -111,6 +115,36 @@ void ResetAcl() {
 }  // namespace
 
 extern "C" {
+
+aclError aclrtCreateEventWithFlag(aclrtEvent* event, uint32_t) {
+    *event = new int(0);
+    ++g_live_events;
+    return ACL_ERROR_NONE;
+}
+
+aclError aclrtRecordEvent(aclrtEvent event, aclrtStream) {
+    *static_cast<int*>(event) = 1;
+    return ACL_ERROR_NONE;
+}
+
+aclError aclrtStreamWaitEvent(aclrtStream, aclrtEvent event) {
+    if (!*static_cast<int*>(event)) return 1;
+    ++g_event_waits;
+    return ACL_ERROR_NONE;
+}
+
+aclError aclrtDestroyEvent(aclrtEvent event) {
+    delete static_cast<int*>(event);
+    --g_live_events;
+    return ACL_ERROR_NONE;
+}
+
+aclError aclmdlRICaptureGetInfo(aclrtStream, aclmdlRICaptureStatus* status,
+                                aclmdlRI* model) {
+    *status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+    *model = nullptr;
+    return ACL_ERROR_NONE;
+}
 
 aclError aclrtGetDeviceCount(uint32_t* count) {
     *count = static_cast<uint32_t>(g_device_count);
@@ -909,6 +943,24 @@ TEST_F(AscendDirectTransportTest, LocalCopyPublishFailureAbortsBeforeRelease) {
     EXPECT_TRUE(transport_->freeSubBatch(failed_batch).ok());
 }
 
+TEST_F(AscendDirectTransportTest, CompletedCopySurvivesLateStreamRetirement) {
+    auto conf = std::make_shared<Config>();
+    conf->set("transports/ascend_direct/transfer_timeout_ms", 1);
+    ASSERT_TRUE(Install(conf).ok());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 1).ok());
+    char src[16]{};
+    ASSERT_TRUE(
+        transport_->submitTransferTasks(batch_, {MakeWrite(src, 0x1000, 16)})
+            .ok());
+    auto consumer = reinterpret_cast<aclrtStream>(0x5000);
+    ASSERT_TRUE(transport_->waitSubBatchOnStream(batch_, consumer).ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    TransferStatus status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(g_live_events.load(), 0);
+}
+
 TEST_F(AscendDirectTransportTest, LocalCopyTimeoutRecreatesStream) {
     auto conf = std::make_shared<Config>();
     conf->set("transports/ascend_direct/transfer_timeout_ms", 1);
@@ -943,6 +995,12 @@ TEST_F(AscendDirectTransportTest, MultiStreamLocalCopyCompletes) {
         requests.push_back(MakeWrite(src + i, 0x1000 + i * 64, 16));
     }
     ASSERT_TRUE(transport_->submitTransferTasks(batch_, requests).ok());
+    auto consumer = reinterpret_cast<aclrtStream>(0x5000);
+    ASSERT_FALSE(transport_->validateSubBatchStreamWait(batch_, nullptr).ok());
+    ASSERT_TRUE(transport_->validateSubBatchStreamWait(batch_, consumer).ok());
+    EXPECT_EQ(g_event_waits.load(), 0);
+    ASSERT_TRUE(transport_->waitSubBatchOnStream(batch_, consumer).ok());
+    EXPECT_EQ(g_event_waits.load(), 6);
     // One group of eight ops over the six existing streams: no stream is
     // recreated on the success path.
     EXPECT_EQ(g_stream_creates, creates_before);
@@ -953,6 +1011,7 @@ TEST_F(AscendDirectTransportTest, MultiStreamLocalCopyCompletes) {
         EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
         EXPECT_EQ(status.transferred_bytes, 16u);
     }
+    EXPECT_EQ(g_live_events.load(), 0);
     EXPECT_EQ(g_stream_creates % 6, 0);
     EXPECT_EQ(AscendDirectTransportTestPeer::inflight(*transport_), 0);
 }
