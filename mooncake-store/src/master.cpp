@@ -31,6 +31,7 @@
 
 #include "http_metadata_server.h"
 #include "master_admin_service.h"
+#include "metrics_reporter.h"
 #include "rpc_worker_pool.h"
 #include "rpc_service.h"
 #include "sibling_rpc_services.h"
@@ -1997,23 +1998,27 @@ int main(int argc, char* argv[]) {
             std::make_shared<mooncake::WrappedMasterService>(
                 mooncake::WrappedMasterServiceConfig(master_config, version),
                 metadata_server_ptr, http_metadata_remote_url);
+        mooncake::AdminRuntime admin_runtime;
+        mooncake::MetricsReporter reporter(admin_runtime);
         mooncake::MasterAdminServer admin_server(
-            static_cast<uint16_t>(master_config.metrics.port),
-            master_config.metrics.enabled, master_config.metrics.host);
+            static_cast<uint16_t>(master_config.metrics.port), admin_runtime,
+            reporter, master_config.metrics.host);
         if (!admin_server.Start()) {
             LOG(ERROR) << "Failed to start master admin server";
             return 1;
         }
-        admin_server.SetRuntimeState(
-            mooncake::ha::MasterRuntimeState::kServing);
-        admin_server.SetServiceDelegate(wrapped_master_service);
-        admin_server.SetServiceAvailable(true);
-
         // Open the restore lifecycle (RFC #4700, slice 1): the non-HA path
         // has no promotion restore, so it moves Constructed -> Ready ->
         // Serving explicitly, before the RPC service is registered.
         wrapped_master_service->MarkReadyForServing();
         wrapped_master_service->ActivateServing();
+        admin_runtime.SetRuntimeState(
+            mooncake::ha::MasterRuntimeState::kServing);
+        admin_runtime.SetServiceDelegate(
+            mooncake::WrappedMasterService::MakeAdminServicePort(
+                wrapped_master_service));
+        admin_runtime.SetServiceAvailable(true);
+        if (master_config.metrics.enabled) reporter.Start();
 
         // Sibling services hold ephemeral runtime-only state with zero
         // MasterService dependency; declared before worker_pool so queued
@@ -2047,8 +2052,12 @@ int main(int argc, char* argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
+        reporter.RequestStop();
+        admin_runtime.SetServiceAvailable(false);
         server.stop();
         server_thread.join();
+        admin_server.Stop();
+        reporter.Join();
 
         if (shutdown_requested.load()) {
             LOG(INFO) << "Shutdown signal received, exiting gracefully";

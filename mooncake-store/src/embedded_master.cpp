@@ -66,9 +66,10 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
             }
         }
 
+        admin_runtime_.SetRuntimeState(ha::MasterRuntimeState::kStarting);
         admin_server_ = std::make_unique<MasterAdminServer>(
-            static_cast<uint16_t>(http_metrics_port_),
-            /*enable_metric_reporting=*/false, /*http_host=*/"127.0.0.1");
+            static_cast<uint16_t>(http_metrics_port_), admin_runtime_,
+            reporter_, /*http_host=*/"127.0.0.1");
         if (!admin_server_->Start()) {
             LOG(ERROR) << "Failed to start embedded master admin server on "
                           "port "
@@ -147,10 +148,6 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         }
 
         wrapped_ = std::make_shared<WrappedMasterService>(wms_cfg);
-        admin_server_->SetRuntimeState(ha::MasterRuntimeState::kServing);
-        admin_server_->SetServiceDelegate(wrapped_);
-        admin_server_->SetServiceAvailable(true);
-
         // Commit the restore lifecycle before the RPC service is registered,
         // exactly as the non-HA master path does (RFC #4700, slice 1). The
         // embedded master runs no restore, so it opens the lifecycle
@@ -161,6 +158,10 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         // not have to special-case.
         wrapped_->MarkReadyForServing();
         wrapped_->ActivateServing();
+        admin_server_->SetRuntimeState(ha::MasterRuntimeState::kServing);
+        admin_server_->SetServiceDelegate(
+            WrappedMasterService::MakeAdminServicePort(wrapped_));
+        admin_server_->SetServiceAvailable(true);
 
         sibling_services_ = std::make_unique<SiblingRpcServices>();
         RegisterRpcService(*server_, *wrapped_);
@@ -191,6 +192,7 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
 
 void EmbeddedMaster::Stop() {
     if (admin_server_) {
+        admin_runtime_.SetServiceDelegate(nullptr);
         admin_server_->Stop();
         admin_server_.reset();
     }
