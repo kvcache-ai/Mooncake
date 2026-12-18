@@ -759,6 +759,7 @@ WorkerPool::WorkerPool(RdmaContext &context, int numa_socket_id)
         adaptive_congestion_control_.mode());
 #endif
     collective_slice_queue_.resize(worker_count_);
+    collective_slice_cancel_epoch_.assign(worker_count_, 0);
     pending_setups_.resize(worker_count_);
     pending_redispatch_.resize(worker_count_);
     for (int i = 0; i < worker_count_; ++i)
@@ -1272,11 +1273,22 @@ void WorkerPool::performPostSend(int thread_id) {
         }
         ++it;
     }
-    for (auto &entry : incoming) {
-        if (entry.second.empty()) continue;
-        auto &local_entry = local_slice_queue[entry.first];
-        local_entry.insert(local_entry.end(), entry.second.begin(),
-                           entry.second.end());
+    if (!incoming.empty()) {
+        // Acquire cancel_epoch so any batch already counted in it is visible
+        // to failCancelledSlices() below.
+        (void)Transport::BatchDesc::cancelEpoch();
+        for (auto &entry : incoming) {
+            if (entry.second.empty()) continue;
+            failCancelledSlices(entry.second);
+            if (entry.second.empty()) continue;
+            auto &local_entry = local_slice_queue[entry.first];
+            if (local_entry.empty()) {
+                local_entry.swap(entry.second);
+            } else {
+                local_entry.insert(local_entry.end(), entry.second.begin(),
+                                   entry.second.end());
+            }
+        }
     }
     performPendingRedispatch(thread_id);
 
@@ -1331,12 +1343,23 @@ void WorkerPool::performPostSend(int thread_id) {
         context_.dcContext()->processDciRecovery(thread_id);
     }
 
+    uint64_t &worker_cancel_epoch = collective_slice_cancel_epoch_[thread_id];
+    const uint64_t pre_cancel_epoch = Transport::BatchDesc::cancelEpoch();
+    if (worker_cancel_epoch != pre_cancel_epoch) {
+        for (auto &entry : local_slice_queue) {
+            if (!entry.second.empty()) failCancelledSlices(entry.second);
+        }
+        worker_cancel_epoch = pre_cancel_epoch;
+    }
+
     SliceList failed_slice_list;
     for (auto &entry : local_slice_queue) {
         if (entry.second.empty()) continue;
-
-        if (Transport::BatchDesc::cancelled_batches.load(
-                std::memory_order_relaxed)) {
+        // Re-check before posting each peer (including DC and fake-post paths)
+        // in case a cancellation arrived while posting an earlier peer.
+        // Do not advance worker_cancel_epoch here so other peers remain
+        // eligible for a full sweep on the next tick.
+        if (Transport::BatchDesc::cancelEpoch() != worker_cancel_epoch) {
             failCancelledSlices(entry.second);
             if (entry.second.empty()) continue;
         }
@@ -1579,7 +1602,8 @@ void WorkerPool::performPostSend(int thread_id) {
         }
         // This includes short posts, a rejected chain, and zero CQ credit.
         // No terminal callbacks under the endpoint lifecycle lock.
-        if (!entry.second.empty()) {
+        if (!entry.second.empty() &&
+            Transport::BatchDesc::cancelEpoch() != worker_cancel_epoch) {
             if (endpoint_lifecycle_lock.owns_lock())
                 endpoint_lifecycle_lock.unlock();
             failCancelledSlices(entry.second);
@@ -2284,7 +2308,12 @@ void WorkerPool::performPendingRedispatch(int thread_id) {
         auto &retry = it->second;
         // The RPC owns only metadata. A cancelled batch need not retain
         // slices while an unrelated or stalled lookup runs.
-        failCancelledSlices(retry.slices);
+        const uint64_t pending_cancel_epoch =
+            Transport::BatchDesc::cancelEpoch();
+        if (retry.clean_cancel_epoch != pending_cancel_epoch) {
+            failCancelledSlices(retry.slices);
+            retry.clean_cancel_epoch = pending_cancel_epoch;
+        }
         if (retry.slices.empty()) {
             it = pending.erase(it);
             continue;
@@ -2985,6 +3014,10 @@ bool WorkerPool::shouldRetrySlice(Transport::Slice *slice) {
 }
 
 size_t WorkerPool::failCancelledSlices(SliceList &slice_list) {
+    if (!Transport::BatchDesc::cancelled_batches.load(
+            std::memory_order_relaxed)) {
+        return 0;
+    }
     auto end = std::remove_if(slice_list.begin(), slice_list.end(),
                               [](Transport::Slice *slice) {
                                   if (!Transport::isSliceCancelled(slice))
