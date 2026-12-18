@@ -1082,8 +1082,7 @@ MasterScenario& MasterScenario::When(ExpireAtAction action) {
             MasterServiceTestPeer::ObjectIdentity{tenant, action.key})) {
         auto& metadata = hold->metadata();
         metadata.SetLeaseDeadline(action.lease_timeout);
-        SpinLocker locker(&metadata.lock);
-        metadata.soft_pin_timeout = action.soft_pin_timeout;
+        metadata.SetSoftPinTimeoutForTest(action.soft_pin_timeout);
         return *this;
     }
     Fail("ExpireAt(" + action.key + ") could not find object");

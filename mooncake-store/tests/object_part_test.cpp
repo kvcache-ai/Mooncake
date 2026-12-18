@@ -74,16 +74,11 @@ class OplogPayloadTest : public ::testing::Test {
     void TearDown() override { google::ShutdownGoogleLogging(); }
 };
 
-TEST(ObjectPartTest, HoldsItsLengthAndChecksum) {
+TEST(ObjectPartTest, HoldsItsLength) {
     ObjectPart part(kObjectLength, std::vector<Replica>{});
 
     EXPECT_EQ(part.length(), kObjectLength);
-    EXPECT_FALSE(part.checksum().has_value());
     EXPECT_TRUE(part.replicas().empty());
-
-    part.SetChecksum(kChecksum);
-    ASSERT_TRUE(part.checksum().has_value());
-    EXPECT_EQ(*part.checksum(), kChecksum);
 }
 
 TEST(ObjectPartTest, AppendsReplicasAndReadsThemThroughTheSpan) {
@@ -160,19 +155,22 @@ TEST(ObjectPartTest, OneReplicaStaysInsideThePart) {
 TEST(EnvelopePartTest, TheEnvelopeReadsAndWritesItsSinglePart) {
     auto metadata = MakeEnvelope(kObjectLength,
                                  MakeDiskReplicas({ReplicaStatus::COMPLETE}));
-    metadata->MutablePart(0).SetChecksum(kChecksum);
+    metadata->SetObjectChecksum(kChecksum);
 
     // The read accessor and the write accessor name the same part, and the
     // envelope's own operations answer with what that part holds.
     const ObjectPart& part = metadata->GetPart(0);
     EXPECT_EQ(&metadata->MutablePart(0), &part);
     EXPECT_EQ(part.length(), kObjectLength);
-    EXPECT_EQ(*part.checksum(), kChecksum);
+    ASSERT_TRUE(metadata->object_checksum().has_value());
+    EXPECT_EQ(*metadata->object_checksum(), kChecksum);
     EXPECT_EQ(metadata->TotalLength(), part.length());
     EXPECT_EQ(metadata->CountReplicas(), part.replicas().size());
     EXPECT_EQ(metadata->GetAllReplicas().data(), part.replicas().data());
     EXPECT_EQ(metadata->GetAllReplicas().size(), part.replicas().size());
     EXPECT_TRUE(metadata->HasReplica(&Replica::fn_is_completed));
+    EXPECT_THROW((void)metadata->GetPart(1), std::out_of_range);
+    EXPECT_THROW((void)metadata->MutablePart(1), std::out_of_range);
 }
 
 // The first part lives in the envelope itself, so the common one-part object
@@ -233,7 +231,7 @@ TEST(EnvelopePartTest, ValidityFollowsThePartsLengthAndReplicas) {
 TEST_F(OplogPayloadTest, EveryOplogMetadataSerializerCarriesTheChecksum) {
     MasterService service{MasterServiceConfig{}};
     auto metadata = MakeEnvelope(kObjectLength, {});
-    metadata->MutablePart(0).SetChecksum(kChecksum);
+    metadata->SetObjectChecksum(kChecksum);
 
     const auto& object_metadata = *metadata;
     const std::vector<std::string> serialized_payloads{
@@ -256,6 +254,110 @@ TEST_F(OplogPayloadTest, EveryOplogMetadataSerializerCarriesTheChecksum) {
         ASSERT_TRUE(payload.object_checksum.has_value());
         EXPECT_EQ(payload.object_checksum.value(), kChecksum);
     }
+}
+
+TEST(EnvelopePartTest, ColdMetadataAllocatesLazilyAndReclaimsWhenIdle) {
+    auto bare = std::make_unique<ObjectMetadata>(
+        UUID{1, 2}, std::chrono::system_clock::now(), kObjectLength,
+        std::vector<Replica>{});
+    EXPECT_FALSE(bare->HasColdMetadata());
+    EXPECT_EQ(bare->group_id(), "");
+    EXPECT_EQ(bare->residency_affinity_id(), "");
+    EXPECT_EQ(bare->session_id(), "");
+    EXPECT_EQ(bare->shared_kv_allocation_id(), 0u);
+    EXPECT_FALSE(bare->object_checksum().has_value());
+    EXPECT_FALSE(bare->GetCommittedSoftPinTimeout().has_value());
+    EXPECT_FALSE(bare->IsGrouped());
+
+    // Clearing absent cold fields must never allocate ColdMetadata.
+    bare->SetObjectChecksum(std::nullopt);
+    bare->SetSessionId("");
+    bare->SetSharedKvAllocationId(0);
+    bare->SetSoftPinTimeoutForTest(std::nullopt);
+    EXPECT_FALSE(bare->ApplySoftPin({SoftPinAction::PRESERVE, {}},
+                                    std::chrono::system_clock::now())
+                     .active);
+    EXPECT_FALSE(bare->ApplySoftPin({SoftPinAction::DISABLE, {}},
+                                    std::chrono::system_clock::now())
+                     .active);
+    EXPECT_FALSE(bare->HasColdMetadata());
+
+    // Each cold field allocates on write and reclaims on clear.
+    bare->SetObjectChecksum(kChecksum);
+    EXPECT_TRUE(bare->HasColdMetadata());
+    EXPECT_EQ(bare->object_checksum(), std::optional<uint64_t>(kChecksum));
+    bare->SetObjectChecksum(std::nullopt);
+    EXPECT_FALSE(bare->HasColdMetadata());
+
+    bare->SetSessionId("sess-1");
+    EXPECT_TRUE(bare->HasColdMetadata());
+    EXPECT_EQ(bare->session_id(), "sess-1");
+    bare->SetSessionId("");
+    EXPECT_FALSE(bare->HasColdMetadata());
+
+    bare->SetSharedKvAllocationId(42);
+    EXPECT_TRUE(bare->HasColdMetadata());
+    EXPECT_EQ(bare->shared_kv_allocation_id(), 42u);
+    bare->SetSharedKvAllocationId(0);
+    EXPECT_FALSE(bare->HasColdMetadata());
+
+    const auto now = std::chrono::system_clock::now();
+    const auto enabled = bare->ApplySoftPin(
+        {SoftPinAction::ENABLE, std::chrono::seconds(60)}, now);
+    EXPECT_TRUE(enabled.active);
+    EXPECT_EQ(enabled.metric_delta, 1);
+    EXPECT_TRUE(bare->HasColdMetadata());
+    const auto disabled = bare->ApplySoftPin({SoftPinAction::DISABLE, {}}, now);
+    EXPECT_FALSE(disabled.active);
+    EXPECT_EQ(disabled.metric_delta, -1);
+    EXPECT_FALSE(bare->HasColdMetadata());
+
+    // Extreme time_point::min() must not collide with the unset sentinel.
+    const auto min_tp = std::chrono::system_clock::time_point::min();
+    bare->SetSoftPinTimeoutForTest(min_tp);
+    EXPECT_TRUE(bare->HasColdMetadata());
+    EXPECT_TRUE(bare->GetCommittedSoftPinTimeout().has_value());
+    EXPECT_FALSE(bare->EvaluateSoftPin(min_tp).active);
+    // Shared-lock EvaluateSoftPin must not release cold_.
+    EXPECT_TRUE(bare->HasColdMetadata());
+    bare->SetSoftPinTimeoutForTest(std::nullopt);
+    EXPECT_FALSE(bare->HasColdMetadata());
+
+    // Pending session tag and soft-pin action reclaim once cleared.
+    auto replicas = MakeDiskReplicas({ReplicaStatus::PROCESSING});
+    const ReplicaID rid = replicas.front().id();
+    bare->AddReplicas(std::move(replicas));
+    bare->BeginSessionTag("pending-sess", {rid});
+    EXPECT_TRUE(bare->HasColdMetadata());
+    bare->CommitSessionTag(rid);
+    EXPECT_EQ(bare->session_id(), "pending-sess");
+    bare->SetSessionId("");
+    EXPECT_FALSE(bare->HasColdMetadata());
+
+    bare->BeginSoftPinAction({SoftPinAction::ENABLE, std::chrono::seconds(10)},
+                             {rid});
+    EXPECT_TRUE(bare->HasPendingSoftPinAction());
+    EXPECT_TRUE(bare->HasColdMetadata());
+    bare->ClearPendingSoftPinAction();
+    EXPECT_FALSE(bare->HasPendingSoftPinAction());
+    EXPECT_FALSE(bare->HasColdMetadata());
+
+    // Group lease attach/detach updates ActiveLease and preserves group_id.
+    auto grouped = MakeEnvelope(kObjectLength, {});
+    EXPECT_TRUE(grouped->IsGrouped());
+    EXPECT_TRUE(grouped->HasColdMetadata());
+    EXPECT_EQ(grouped->GroupLeaseRaw(), nullptr);
+    auto lease = std::make_shared<Lease>();
+    const auto deadline = now + std::chrono::seconds(120);
+    lease->SetDeadline(deadline);
+    grouped->SetGroupLease(lease);
+    EXPECT_EQ(grouped->GroupLeaseRaw(), lease.get());
+    EXPECT_EQ(grouped->GroupLeaseShared().get(), lease.get());
+    EXPECT_EQ(grouped->EvictionDeadline(), deadline);
+    grouped->SetGroupLease(nullptr);
+    EXPECT_EQ(grouped->GroupLeaseRaw(), nullptr);
+    EXPECT_TRUE(grouped->IsGrouped());
+    EXPECT_TRUE(grouped->HasColdMetadata());
 }
 
 }  // namespace mooncake

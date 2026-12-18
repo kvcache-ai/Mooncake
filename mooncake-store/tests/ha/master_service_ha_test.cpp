@@ -946,7 +946,7 @@ class MasterServiceHATest : public ::testing::Test {
                                          const std::string& key) {
         MasterServiceTestPeer::MetadataAccessorRO accessor(
             &service, MasterServiceTestPeer::ObjectIdentity{tenant_id, key});
-        return accessor.Exists() ? accessor.Get().group_id
+        return accessor.Exists() ? std::string(accessor.Get().group_id())
                                  : std::string("<absent>");
     }
 
@@ -1404,10 +1404,10 @@ TEST_F(MasterServiceHATest, PromotionRestoresObjectChecksum) {
         &legacy_service, MasterServiceTestPeer::ObjectIdentity{
                              kDefaultTenant, legacy_object.key});
     ASSERT_TRUE(legacy_accessor.Exists());
-    EXPECT_EQ(legacy_accessor.Get().GetPart(0).checksum(),
+    EXPECT_EQ(legacy_accessor.Get().object_checksum(),
               std::optional<uint64_t>(0x1234));
-    EXPECT_EQ("legacy-session", legacy_accessor.Get().session_id);
-    EXPECT_EQ("legacy-affinity", legacy_accessor.Get().residency_affinity_id);
+    EXPECT_EQ("legacy-session", legacy_accessor.Get().session_id());
+    EXPECT_EQ("legacy-affinity", legacy_accessor.Get().residency_affinity_id());
 
     auto source = std::make_unique<StandbyMetadataStore>();
     ASSERT_TRUE(source->PutMetadata(batch_object.tenant_id, batch_object.key,
@@ -1426,10 +1426,10 @@ TEST_F(MasterServiceHATest, PromotionRestoresObjectChecksum) {
         &batch_service, MasterServiceTestPeer::ObjectIdentity{
                             kDefaultTenant, batch_object.key});
     ASSERT_TRUE(batch_accessor.Exists());
-    EXPECT_EQ(batch_accessor.Get().GetPart(0).checksum(),
+    EXPECT_EQ(batch_accessor.Get().object_checksum(),
               std::optional<uint64_t>(0));
-    EXPECT_EQ("batch-session", batch_accessor.Get().session_id);
-    EXPECT_EQ("batch-affinity", batch_accessor.Get().residency_affinity_id);
+    EXPECT_EQ("batch-session", batch_accessor.Get().session_id());
+    EXPECT_EQ("batch-affinity", batch_accessor.Get().residency_affinity_id());
 }
 
 TEST_F(MasterServiceHATest, RestoreFromStandbyPreservesReplicaIds) {

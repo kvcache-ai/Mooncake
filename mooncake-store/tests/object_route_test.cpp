@@ -237,7 +237,7 @@ TEST(ObjectRouteTest, PublishAfterTearDownOnTheSameGuardReplacesTheObject) {
         second = test::PublishEnvelope(guard, "g2");
         ASSERT_TRUE(guard.has_object());
         EXPECT_EQ(guard.generation(), second);
-        EXPECT_EQ(guard.metadata().group_id, "g2");
+        EXPECT_EQ(guard.metadata().group_id(), "g2");
     }
     EXPECT_NE(second, first);
     EXPECT_EQ(route.ObjectCount(), 1u);
@@ -820,14 +820,14 @@ TEST(ObjectRouteTest, WriteCursorChangesMetadataAndState) {
     // A write cursor may change a task, but not whether the object has work
     // in flight: it does not run the observer.
     for (auto object : route.WriteCursor()) {
-        object.metadata().MutablePart(0).SetChecksum(42);
+        object.metadata().SetObjectChecksum(42);
         object.state().offloading_task()->mirror_clients.push_back(UUID{3, 4});
     }
     for (const char* key : {"k1", "k2"}) {
         auto guard = route.Read(key);
         ASSERT_TRUE(guard.has_value());
-        ASSERT_TRUE(guard->metadata().GetPart(0).checksum().has_value());
-        EXPECT_EQ(*guard->metadata().GetPart(0).checksum(), 42u);
+        ASSERT_TRUE(guard->metadata().object_checksum().has_value());
+        EXPECT_EQ(*guard->metadata().object_checksum(), 42u);
         ASSERT_TRUE(guard->state().offloading_task());
         EXPECT_EQ(guard->state().offloading_task()->mirror_clients.size(), 1u);
     }
@@ -1122,7 +1122,7 @@ TEST(ObjectRouteTest, ObserverIsNotCalledForReadsOrCursors) {
     // A write cursor does not run the observer, which is why it must not
     // start or finish in-flight work.
     for (auto object : route.WriteCursor()) {
-        object.metadata().MutablePart(0).SetChecksum(7);
+        object.metadata().SetObjectChecksum(7);
     }
     EXPECT_TRUE(observer.releases.empty());
 }
@@ -1644,6 +1644,71 @@ TEST(ObjectRouteTest, BatchReadNotifiesObserverWhenReportReadsEnabled) {
     route.BatchRead(keys, [&](size_t, const ObjectMetadata&) { ++hits; });
     EXPECT_EQ(hits, 3);
     EXPECT_EQ(observer.read_releases.load(), 3);
+}
+
+#if defined(__GLIBCXX__) && defined(__x86_64__)
+static_assert(sizeof(route::KeySlot) <= 328,
+              "KeySlot grew past 328 B; keep SlotMap nodes in 384 B jemalloc "
+              "bin");
+static_assert(sizeof(std::pair<const std::string, route::KeySlot>) + 16 <= 384,
+              "SlotMap node (+16 B header/hash for #6498/#6502) exceeds 384 B "
+              "jemalloc bin");
+#endif
+
+TEST(ObjectRouteTest, ConcurrentSharedLockSoftPinLazyExpiryIsSafe) {
+    ObjectRoute route;
+    const auto expired =
+        std::chrono::system_clock::now() - std::chrono::seconds(1);
+    const auto now = expired + std::chrono::seconds(2);
+    {
+        auto guard = route.WriteKey("soft-pin-key");
+        guard.Publish(UUID{1, 2}, now, 1024, std::vector<Replica>{}, expired);
+        EXPECT_TRUE(guard.metadata().HasColdMetadata());
+    }
+
+    constexpr int kReaders = 8;
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<int> metric_delta_sum{0};
+    std::atomic<int> removed_deadline_count{0};
+    std::vector<std::thread> readers;
+    readers.reserve(kReaders);
+    for (int i = 0; i < kReaders; ++i) {
+        readers.emplace_back([&]() {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+            }
+            auto guard = route.Read("soft-pin-key");
+            ASSERT_TRUE(guard.has_value());
+            const auto eval = guard->metadata().EvaluateSoftPin(now);
+            EXPECT_FALSE(eval.active);
+            EXPECT_TRUE(guard->metadata().HasColdMetadata());
+            metric_delta_sum.fetch_add(eval.metric_delta,
+                                       std::memory_order_relaxed);
+            if (eval.removed_deadline.has_value()) {
+                removed_deadline_count.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) < kReaders) {
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& t : readers) {
+        t.join();
+    }
+
+    EXPECT_EQ(metric_delta_sum.load(), -1);
+    EXPECT_EQ(removed_deadline_count.load(), 1);
+
+    // Exclusive-lock path reclaims the now-idle ColdMetadata.
+    {
+        auto guard = route.Write("soft-pin-key");
+        ASSERT_TRUE(guard.has_value());
+        EXPECT_TRUE(guard->metadata().HasColdMetadata());
+        (void)guard->metadata().ApplySoftPin({SoftPinAction::PRESERVE, {}},
+                                             now);
+        EXPECT_FALSE(guard->metadata().HasColdMetadata());
+    }
 }
 
 }  // namespace
