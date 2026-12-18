@@ -349,6 +349,13 @@ the key itself, using the convention selected by the registered hash profile:
   projected to its first 64 bits. Several component keys of one block, such as
   separate K and V objects, count as one block until the last is removed.
 
+When `connector_block_hash` is absent, `vllm_v1` also accepts this whole-block
+key from vLLM-Ascend's `AscendStoreConnector` (ranks are nonnegative integers):
+
+```text
+<model>@dcp:<rank>@head_or_tp_rank:<rank>@pp_rank:<rank>@group:0@cache_role:kv@cache_family:default@<hash>
+```
+
 To index a master stream:
 
 1. Start the master with `--kv_events_model_name` and `--kv_events_block_size`
