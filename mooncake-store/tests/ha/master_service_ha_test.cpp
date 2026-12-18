@@ -6439,6 +6439,9 @@ TEST_F(MasterServiceHATest, PutEndRejectedByOpLogAdmissionDoesNotPublish) {
             ReplicaDescriptorsForTesting(service, kDefaultTenant, key);
         ASSERT_EQ(1u, descriptors.size());
         EXPECT_EQ(ReplicaStatus::PROCESSING, descriptors.front().status);
+        auto exists = service.ProbeKey(key, kDefaultTenant);
+        ASSERT_TRUE(exists.has_value());
+        EXPECT_FALSE(*exists);
     };
     {
         auto held = ReserveBatchSlotForTesting(service);
