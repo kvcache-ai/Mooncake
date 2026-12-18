@@ -120,6 +120,10 @@ class TransferEngineImplTestPeer {
         return engine.autoDiscoverUsesEfa();
     }
 
+    static bool autoDiscoverUsesTcp(const TransferEngineImpl& engine) {
+        return engine.autoDiscoverUsesTcp();
+    }
+
     static void setUseBarex(TransferEngineImpl& engine, bool use_barex) {
         engine.use_barex_ = use_barex;
     }
@@ -387,6 +391,61 @@ TEST(TransferEngineAutoDiscoverTest, BoolSetterPreservesDefaultSelection) {
     EXPECT_EQ(TransferEngineImplTestPeer::autoDiscoverTransport(engine),
               "rdma");
 }
+
+TEST(TransferEngineAutoDiscoverTest, SelectsTcpForTcpProtocol) {
+    TransferEngineImpl engine(false);
+    engine.setAutoDiscover({.enabled = true, .protocol = "tcp"});
+    EXPECT_TRUE(TransferEngineImplTestPeer::autoDiscoverUsesTcp(engine));
+
+    for (const char* protocol : {"", "rdma", "efa"}) {
+        engine.setAutoDiscover({.enabled = true, .protocol = protocol});
+        EXPECT_FALSE(TransferEngineImplTestPeer::autoDiscoverUsesTcp(engine))
+            << "protocol=" << protocol;
+    }
+}
+
+#if defined(USE_TCP) && !defined(USE_UBSHMEM) && !defined(USE_ASCEND) && \
+    !defined(USE_ASCEND_DIRECT)
+TEST(TransferEngineAutoDiscoverTest,
+     TcpProtocolSkipsRdmaDiscoveryAndInstallsTcp) {
+    char path[] = "/tmp/mc_tcp_custom_topo_XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT_NE(fd, -1);
+    const std::string json = R"({"cpu:0": [["mc_fake_0"], ["mc_fake_1"]]})";
+    const ssize_t written = write(fd, json.data(), json.size());
+    close(fd);
+    ASSERT_EQ(written, static_cast<ssize_t>(json.size()));
+
+    {
+        ScopedEnvVar use_tent("MC_USE_TENT", nullptr);
+        ScopedEnvVar use_tev1("MC_USE_TEV1", nullptr);
+        ScopedEnvVar custom_topology("MC_CUSTOM_TOPO_JSON", path);
+        ScopedEnvVar force_tcp("MC_FORCE_TCP", nullptr);
+        ScopedEnvVar force_shm("MC_FORCE_SHM", nullptr);
+        ScopedEnvVar force_hca("MC_FORCE_HCA", nullptr);
+        ScopedEnvVar force_mnnvl("MC_FORCE_MNNVL", nullptr);
+        ScopedEnvVar intra_nvlink("MC_INTRANODE_NVLINK", nullptr);
+        TransferEngine engine(/*auto_discover=*/true);
+        ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:0", "", 0, "tcp"), 0);
+        EXPECT_NE(engine.getTransport("tcp"), nullptr);
+        EXPECT_EQ(engine.getTransport("rdma"), nullptr);
+        EXPECT_TRUE(engine.getLocalTopology()->getHcaList().empty());
+    }
+    unlink(path);
+}
+
+TEST(TransferEngineAutoDiscoverTest, TcpProtocolRespectsAutoDiscoverDisabled) {
+    ScopedEnvVar use_tent("MC_USE_TENT", nullptr);
+    ScopedEnvVar use_tev1("MC_USE_TEV1", nullptr);
+    ScopedEnvVar force_tcp("MC_FORCE_TCP", nullptr);
+    ScopedEnvVar force_shm("MC_FORCE_SHM", nullptr);
+    ScopedEnvVar force_hca("MC_FORCE_HCA", nullptr);
+    TransferEngine engine(/*auto_discover=*/false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:0", "", 0, "tcp"), 0);
+    EXPECT_EQ(engine.getTransport("tcp"), nullptr);
+    EXPECT_NE(engine.installTransport("tcp", nullptr), nullptr);
+}
+#endif
 
 #if !defined(USE_UBSHMEM) && !defined(USE_ASCEND) && !defined(USE_ASCEND_DIRECT)
 TEST(TransferEngineDeviceFilterTest,
