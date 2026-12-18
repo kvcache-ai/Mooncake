@@ -27,6 +27,10 @@
 #include <thread>
 #include <unistd.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
 #ifdef MOONCAKE_TEST_CUDA_H2D
 #include <cuda_runtime_api.h>
 #endif
@@ -4212,13 +4216,39 @@ TEST_F(RealClientTest, ErrSetupWithInvalidConfigDictSize) {
 
 TEST_F(RealClientTest, ErrSetupWithInvalidArgument) {
     GLogMuter muter;
-    // Case 1: Setup with unreachable master address
+    // Case 1: Setup with unreachable master address. Reserve a loopback port
+    // without listening on it so connect() is refused immediately instead of
+    // waiting out four 30-second connect timeouts against a black-hole IP.
     const std::string rdma_devices = (FLAGS_protocol == std::string("rdma"))
                                          ? FLAGS_device_name
                                          : std::string("");
+    struct ScopedFd {
+        int fd = -1;
+        ~ScopedFd() {
+            if (fd >= 0) ::close(fd);
+        }
+    } probe;
+    probe.fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(probe.fd, 0) << "failed to create probe socket";
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = ::inet_addr("127.0.0.1");
+    addr.sin_port = 0;
+    ASSERT_EQ(::bind(probe.fd, reinterpret_cast<sockaddr*>(&addr),
+                     sizeof(addr)),
+              0)
+        << "failed to reserve loopback port";
+    socklen_t len = sizeof(addr);
+    ASSERT_EQ(
+        ::getsockname(probe.fd, reinterpret_cast<sockaddr*>(&addr), &len), 0)
+        << "failed to query reserved loopback port";
+    const auto port = ntohs(addr.sin_port);
+    ASSERT_GT(port, 0);
+    const std::string refused_master =
+        "127.0.0.1:" + std::to_string(port);
     int result = py_client_->setup_real(
         "localhost:17813", "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
-        FLAGS_protocol, rdma_devices, "192.0.2.1:1");
+        FLAGS_protocol, rdma_devices, refused_master);
     EXPECT_NE(result, 0) << "Setup with unreachable master should fail";
 
     // Case 2: Setup with invalid protocol
