@@ -21,9 +21,10 @@ MASTER_PORT_ENV_VAR = "MOONCAKE_PGTEST_MASTER_PORT"
 DEFAULT_MASTER_ADDR = "127.0.0.1"
 DEFAULT_WAIT_TIMEOUT_S = 30.0
 DEFAULT_SPAWN_TIMEOUT_S = 30.0
+ROCM_TORCH = bool(getattr(torch.version, "hip", None))
 
 # Mooncake PG on ROCm requires the host transport; spawned ranks inherit it.
-if getattr(torch.version, "hip", None):
+if ROCM_TORCH:
     os.environ.setdefault("MC_HIP_HOST_TRANSPORT", "1")
 
 
