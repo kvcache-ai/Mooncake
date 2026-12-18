@@ -85,6 +85,14 @@ namespace {
 constexpr size_t kObjectChecksumD2HChunkSize = 8 * 1024 * 1024;
 constexpr auto kInitialLeaderReadyTimeout = std::chrono::seconds(30);
 
+const std::string& ResolveProbeTenant(
+    const std::optional<std::string>& resolved_tenant_id,
+    const std::string& fallback_tenant_id) {
+    return resolved_tenant_id && !resolved_tenant_id->empty()
+               ? *resolved_tenant_id
+               : fallback_tenant_id;
+}
+
 std::vector<RemoteBufferRange> QueryRemoteBufferRanges(
     TransferEngine* transfer_engine, const std::string& endpoint) {
     if (!transfer_engine) {
@@ -1886,6 +1894,8 @@ tl::expected<uint64_t, ErrorCode> Client::ComputeObjectChecksumForSlices(
                 *pinned_buffer_pool_,
                 std::min(kObjectChecksumD2HChunkSize, object_size));
         }
+        if (!staging->data())
+            return tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         size_t offset = 0;
         while (offset < bytes) {
             const size_t chunk =
@@ -2585,20 +2595,41 @@ tl::expected<void, ErrorCode> Client::Put(
         return tl::unexpected(err);
     }
 
-    uint64_t shared_kv_allocation_id = 0;
-    for (const auto& replica : *start_result) {
-        if (replica.is_local_disk_replica()) {
-            if (!cold_write_handler_)
-                return tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD);
-            auto result =
-                cold_write_handler_(key, replica, slices, object_checksum);
-            if (!result) {
-                // An unknown remote completion retains the reservation until
-                // its timeout.
-                return result;
+    if (start_result->size() == 1 &&
+        start_result->front().is_local_disk_replica()) {
+        const auto& replica = start_result->front();
+        if (require_direct) {
+            auto revoked = master_client_.BatchFinishLocalDiskPut(
+                {{key, replica.id, {}}}, false);
+            if (!revoked.empty() && !revoked[0]) {
+                LOG(ERROR) << "Strict direct put local-disk revoke failed for "
+                              "key="
+                           << key << ": " << toString(revoked[0].error());
             }
-            return {};
+            return tl::unexpected(ErrorCode::NOT_SUPPORTED);
         }
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto& groups = client_cfg.group_ids;
+        const bool is_cold_weight =
+            groups && !groups->empty() && !groups->front().empty();
+        bool has_handler = false;
+        auto outcome = DispatchLocalDiskWrites(
+            {{key, replica, slices, object_checksum, is_cold_weight}},
+            has_handler);
+        if (metrics_) {
+            const auto us =
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0);
+            metrics_->transfer_metric.put_latency_us.observe(us.count());
+        }
+        if (has_handler &&
+            (is_cold_weight ||
+             replica.get_local_disk_descriptor().client_id != client_id_)) {
+            return outcome.results[0];
+        }
+        LocalDiskSettlementItem item{key, replica.id, object_checksum,
+                                     outcome.results[0]};
+        return SettleLocalDiskWrites({&item, 1}, &outcome.lease)[0];
     }
 
     if (prepare_memory) {
@@ -2610,6 +2641,7 @@ tl::expected<void, ErrorCode> Client::Put(
         slices = std::move(*prepared);
     }
 
+    uint64_t shared_kv_allocation_id = 0;
     ReplicaTransferSummary transfer_summary;
     if (require_direct &&
         std::any_of(start_result->begin(), start_result->end(),
@@ -2787,7 +2819,8 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
     // the file is still there. Only a proven-gone answer evicts; present or
     // unknown (transport/config trouble) keeps the old idempotent path, so a
     // healthy replica can never be evicted by mistake.
-    const std::optional<bool> file_gone = local_disk_probe_fn_(key);
+    const std::optional<bool> file_gone = local_disk_probe_fn_(
+        key, ResolveProbeTenant(replicas->resolved_tenant_id, tenant_id()));
     if (file_gone == false) {
         return DiskReplicaHealResult::kPresent;
     }
@@ -2996,6 +3029,9 @@ class PutOperation {
     size_t requested_dfs_replicas = 0;
     size_t requested_shared_replicas = 0;
     uint64_t shared_kv_allocation_id = 0;
+    ReplicaID local_disk_reservation = 0;
+    bool local_disk_direct = false;
+    tl::expected<void, ErrorCode> local_disk_result;
     ReplicaTransferSummary transfer_summary;
 
     // Error context for debugging
@@ -3063,13 +3099,23 @@ class PutOperation {
 
     void RecordAllocatedReplicas() {
         transfer_summary = ReplicaTransferSummary{};
+        shared_kv_allocation_id = 0;
+        local_disk_reservation = 0;
+        local_disk_direct = false;
+        local_disk_result = {};
         for (const auto& replica : replicas) {
             transfer_summary.RecordAllocatedReplica(replica);
             if (replica.is_shared_kv_replica()) {
                 shared_kv_allocation_id =
                     replica.get_shared_kv_descriptor().allocation_id;
+            } else if (replica.is_local_disk_replica()) {
+                local_disk_reservation = replica.id;
             }
         }
+    }
+
+    bool IsLocalDiskOnly() const {
+        return replicas.size() == 1 && replicas.front().is_local_disk_replica();
     }
 
     bool IsResolved() const { return state != PutOperationState::PENDING; }
@@ -3188,8 +3234,10 @@ void Client::healDanglingLocalDiskBatchStarts(
                                      replica_lists[j]->replicas, client_id_)) {
             continue;
         }
-        const std::optional<bool> file_gone =
-            local_disk_probe_fn_(candidate_keys[j]);
+        const std::optional<bool> file_gone = local_disk_probe_fn_(
+            candidate_keys[j],
+            ResolveProbeTenant(replica_lists[j]->resolved_tenant_id,
+                               tenant_id()));
         if (file_gone != true) {
             continue;
         }
@@ -3470,7 +3518,9 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
     if (!transfer_submitter_) {
         LOG(ERROR) << "TransferSubmitter not initialized";
         for (auto& op : ops) {
-            if (op.IsResolved()) {
+            if (op.IsResolved() ||
+                (op.transfer_summary.allocated_memory_replicas == 0 &&
+                 op.transfer_summary.allocated_nof_replicas == 0)) {
                 continue;
             }
             op.SetTerminalError(ErrorCode::INVALID_PARAMS,
@@ -3695,7 +3745,8 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
             staging_performed = true;
             device->SetContext(info.device_id);
             auto buffer = pinned_buffer_pool_->Acquire(slice.size);
-            if (!device->Copy(buffer.data, slice.ptr, slice.size,
+            if (!buffer.data ||
+                !device->Copy(buffer.data, slice.ptr, slice.size,
                               device::CopyDirection::kDeviceToHost)) {
                 LOG(ERROR) << "DFS D2H staging failed, action=stage, key="
                            << keys[i] << ", size=" << slice.size
@@ -3903,7 +3954,93 @@ std::vector<uint64_t> CollectSharedKvAllocationIds(
 
 }  // namespace
 
-void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
+std::vector<tl::expected<void, ErrorCode>> Client::SettleLocalDiskWrites(
+    std::span<const LocalDiskSettlementItem> items,
+    LocalDiskWriteLease* lease) {
+    auto err = [](ErrorCode ec) { return tl::make_unexpected(ec); };
+    std::vector<tl::expected<void, ErrorCode>> results(
+        items.size(), err(ErrorCode::INTERNAL_ERROR));
+    std::vector<LocalDiskObjectRef> commit_refs;
+    std::vector<LocalDiskObjectRef> revoke_refs;
+    std::vector<size_t> commit_indices;
+    std::vector<std::string> committed_keys;
+    std::vector<std::string> rollback_keys;
+
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        if (item.write_result) {
+            commit_refs.push_back({item.key, item.reservation, item.checksum});
+            commit_indices.push_back(i);
+        } else {
+            results[i] = err(item.write_result.error());
+            rollback_keys.push_back(item.key);
+            if (item.reservation != 0) {
+                revoke_refs.push_back({item.key, item.reservation, {}});
+            }
+        }
+    }
+
+    if (!commit_refs.empty()) {
+        auto end_results =
+            master_client_.BatchFinishLocalDiskPut(commit_refs, true);
+        end_results.resize(commit_refs.size(), err(ErrorCode::RPC_FAIL));
+        std::vector<size_t> retry_indices;
+        std::vector<LocalDiskObjectRef> retry_refs;
+        for (size_t j = 0; j < commit_refs.size(); ++j) {
+            if (!end_results[j] &&
+                end_results[j].error() == ErrorCode::RPC_FAIL) {
+                retry_indices.push_back(j);
+                retry_refs.push_back(commit_refs[j]);
+            }
+        }
+        if (!retry_refs.empty()) {
+            auto retry_results =
+                master_client_.BatchFinishLocalDiskPut(retry_refs, true);
+            const size_t count =
+                std::min(retry_indices.size(), retry_results.size());
+            for (size_t r = 0; r < count; ++r) {
+                end_results[retry_indices[r]] = retry_results[r];
+            }
+        }
+        for (size_t j = 0; j < commit_refs.size(); ++j) {
+            const auto& item = items[commit_indices[j]];
+            if (end_results[j]) {
+                results[commit_indices[j]] = {};
+                committed_keys.push_back(item.key);
+                continue;
+            }
+            const ErrorCode ec = end_results[j].error();
+            results[commit_indices[j]] = err(ec);
+            const bool was_retried = std::binary_search(retry_indices.begin(),
+                                                        retry_indices.end(), j);
+            if (ec == ErrorCode::RPC_FAIL || ec == ErrorCode::RPC_TIMEOUT ||
+                ec == ErrorCode::RPC_INCOMPATIBLE ||
+                (was_retried && (ec == ErrorCode::INVALID_WRITE ||
+                                 ec == ErrorCode::OBJECT_NOT_FOUND))) {
+                // Preserve local data when master completion is unknown.
+                continue;
+            }
+            rollback_keys.push_back(item.key);
+            if (ec != ErrorCode::INVALID_WRITE &&
+                ec != ErrorCode::OBJECT_NOT_FOUND &&
+                ec != ErrorCode::ILLEGAL_CLIENT &&
+                ec != ErrorCode::RPC_NOT_SUPPORTED && item.reservation != 0) {
+                revoke_refs.push_back({item.key, item.reservation, {}});
+            }
+        }
+    }
+
+    if (lease) {
+        lease->Settle(committed_keys, rollback_keys);
+    }
+    if (!revoke_refs.empty()) {
+        (void)master_client_.BatchFinishLocalDiskPut(revoke_refs, false);
+    }
+    return results;
+}
+
+void Client::FinalizeBatchPut(std::vector<PutOperation>& ops,
+                              LocalDiskWriteLease* disk_lease) {
     struct BatchFinalizeGroup {
         std::vector<std::string> keys;
         std::vector<size_t> indices;
@@ -3922,6 +4059,8 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
     std::vector<bool> should_succeed(ops.size(), false);
     std::vector<ErrorCode> terminal_errors(ops.size(), ErrorCode::OK);
     std::vector<std::optional<ErrorCode>> finalize_rpc_errors(ops.size());
+    std::vector<LocalDiskSettlementItem> local_disk_items;
+    std::vector<size_t> local_disk_op_indices;
 
     auto add_group_entry = [](BatchFinalizeGroup& group, const std::string& key,
                               size_t index) {
@@ -3972,6 +4111,11 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         }
     };
 
+    auto add_disk = [&](size_t i, tl::expected<void, ErrorCode> r) {
+        local_disk_items.push_back({ops[i].key, ops[i].local_disk_reservation,
+                                    ops[i].object_checksum, r});
+        local_disk_op_indices.push_back(i);
+    };
     for (size_t i = 0; i < ops.size(); ++i) {
         auto& op = ops[i];
         if (op.IsResolved()) {
@@ -3979,7 +4123,10 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
                 terminal_errors[i] = op.result.has_value()
                                          ? ErrorCode::INTERNAL_ERROR
                                          : op.result.error();
-                add_finalize_action(ReplicaType::ALL, false, op.key, i);
+                if (!op.IsLocalDiskOnly())
+                    add_finalize_action(ReplicaType::ALL, false, op.key, i);
+                else if (op.local_disk_reservation)
+                    add_disk(i, tl::make_unexpected(terminal_errors[i]));
             }
             continue;
         }
@@ -3987,6 +4134,18 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
             op.SetTerminalError(ErrorCode::INTERNAL_ERROR,
                                 PutOperationState::MASTER_FAILED,
                                 "Operation has no replicas to finalize");
+            continue;
+        }
+        if (op.IsLocalDiskOnly()) {
+            if (op.local_disk_direct)
+                add_disk(i, op.local_disk_result);
+            else if (op.local_disk_result)
+                op.SetSuccess();
+            else
+                op.SetTerminalError(
+                    op.local_disk_result.error(),
+                    PutOperationState::TRANSFER_FAILED,
+                    op.failure_context.value_or("Local disk write failed"));
             continue;
         }
 
@@ -4067,6 +4226,23 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
     process_revoke_group(revoke_memory_group, ReplicaType::MEMORY);
     process_revoke_group(revoke_nof_group, ReplicaType::NOF_SSD);
     process_revoke_group(revoke_shared_group, ReplicaType::SHARED_NVME_KV);
+
+    if (!local_disk_items.empty()) {
+        auto res = SettleLocalDiskWrites(local_disk_items, disk_lease);
+        for (size_t j = 0; j < local_disk_op_indices.size(); ++j) {
+            auto& op = ops[local_disk_op_indices[j]];
+            if (op.IsResolved()) continue;
+            if (res[j])
+                op.SetSuccess();
+            else
+                op.SetTerminalError(
+                    res[j].error(),
+                    local_disk_items[j].write_result
+                        ? PutOperationState::FINALIZE_FAILED
+                        : PutOperationState::TRANSFER_FAILED,
+                    op.failure_context.value_or("Local disk settle failed"));
+        }
+    }
 
     auto append_finalize_error_context = [&](PutOperation& op, size_t index) {
         if (finalize_rpc_errors[index].has_value()) {
@@ -4280,6 +4456,81 @@ std::vector<tl::expected<void, ErrorCode>> Client::CollectResults(
     return results;
 }
 
+Client::LocalDiskWriteOutcome Client::DispatchLocalDiskWrites(
+    const std::vector<LocalDiskWriteRequest>& requests, bool& has_handler) {
+    LocalDiskWriteHandler handler;
+    {
+        std::lock_guard lock(local_disk_write_handler_mutex_);
+        handler = local_disk_write_handler_;
+    }
+    has_handler = static_cast<bool>(handler);
+    if (!has_handler) {
+        return {
+            {requests.size(), tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD)},
+            {}};
+    }
+    auto outcome = handler(requests);
+    outcome.results.resize(requests.size(),
+                           tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+    return outcome;
+}
+
+LocalDiskWriteLease Client::SubmitLocalDiskWrites(
+    std::vector<PutOperation>& ops, const ReplicateConfig& config,
+    const std::function<void()>& run_non_disk) {
+    std::vector<LocalDiskWriteRequest> requests;
+    std::vector<size_t> op_indices;
+    for (size_t i = 0; i < ops.size(); ++i) {
+        auto& op = ops[i];
+        if (op.IsResolved() || !op.IsLocalDiskOnly()) continue;
+        const auto& replica = op.replicas.front();
+        const bool is_cold_weight = config.group_ids &&
+                                    i < config.group_ids->size() &&
+                                    !config.group_ids->at(i).empty();
+        op.local_disk_direct =
+            !is_cold_weight &&
+            replica.get_local_disk_descriptor().client_id == client_id_;
+        requests.push_back(
+            {op.key, replica, op.slices, op.object_checksum, is_cold_weight});
+        op_indices.push_back(i);
+    }
+    if (requests.empty()) {
+        if (run_non_disk) run_non_disk();
+        return {};
+    }
+    bool has_handler = false;
+    LocalDiskWriteOutcome outcome;
+    if (run_non_disk) {
+        auto disk_future = std::async(std::launch::async, [&] {
+            bool async_has_handler = false;
+            auto async_outcome =
+                DispatchLocalDiskWrites(requests, async_has_handler);
+            return std::pair{std::move(async_outcome), async_has_handler};
+        });
+        try {
+            run_non_disk();
+        } catch (...) {
+            if (disk_future.valid()) disk_future.wait();
+            throw;
+        }
+        std::tie(outcome, has_handler) = disk_future.get();
+    } else {
+        outcome = DispatchLocalDiskWrites(requests, has_handler);
+    }
+    for (size_t j = 0; j < op_indices.size(); ++j) {
+        auto& op = ops[op_indices[j]];
+        if (!has_handler) {
+            op.local_disk_direct = true;
+        }
+        op.local_disk_result = outcome.results[j];
+        if (!op.local_disk_result && has_handler) {
+            op.AppendFailureContext("Local disk write failed: " +
+                                    toString(op.local_disk_result.error()));
+        }
+    }
+    return std::move(outcome.lease);
+}
+
 void Client::StageWriteBuffersForRemoteReplicas(
     std::vector<PutOperation>& ops, const WriteBufferStager& stager) {
     if (!stager) return;
@@ -4288,7 +4539,8 @@ void Client::StageWriteBuffersForRemoteReplicas(
         if (op.IsResolved() || op.replicas.empty() ||
             std::all_of(op.replicas.begin(), op.replicas.end(),
                         [this](const Replica::Descriptor& replica) {
-                            return CanUseLocalMemcpy(replica);
+                            return CanUseLocalMemcpy(replica) ||
+                                   replica.is_local_disk_replica();
                         })) {
             continue;
         }
@@ -4333,75 +4585,33 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
         }
     }
     StartBatchPut(ops, client_cfg);
-    std::vector<size_t> cold_indices;
-    for (size_t i = 0; i < ops.size(); ++i) {
-        auto& op = ops[i];
-        if (op.IsResolved()) continue;
-        auto cold = std::find_if(op.replicas.begin(), op.replicas.end(),
-                                 [](const auto& replica) {
-                                     return replica.is_local_disk_replica();
-                                 });
-        if (cold == op.replicas.end()) continue;
-        cold_indices.push_back(i);
-        // Exclude COLD from HOT staging/submission. The actual result is set
-        // below before any operation can be finalized or published.
-        op.SetSuccess();
-    }
-
     StageWriteBuffersForRemoteReplicas(ops, stager);
 
-    auto transfer_cold = [&] {
-        std::vector<tl::expected<void, ErrorCode>> results;
-        results.reserve(cold_indices.size());
-        for (const auto i : cold_indices) {
-            const auto& op = ops[i];
-            auto cold = std::find_if(op.replicas.begin(), op.replicas.end(),
-                                     [](const auto& replica) {
-                                         return replica.is_local_disk_replica();
-                                     });
-            results.push_back(
-                cold_write_handler_
-                    ? cold_write_handler_(op.key, *cold, op.slices,
-                                          op.object_checksum)
-                    : tl::expected<void, ErrorCode>(
-                          tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD)));
-        }
-        return results;
-    };
-    const bool has_hot =
-        std::any_of(ops.begin(), ops.end(),
-                    [](const auto& op) { return !op.IsResolved(); });
-    // Keep HOT submission on the caller's device context. One MIXED-only task
-    // streams all COLD objects; it never mutates ops while HOT scans them.
-    std::future<std::vector<tl::expected<void, ErrorCode>>> cold_transfer;
-    std::vector<tl::expected<void, ErrorCode>> cold_results;
-    if (!cold_indices.empty() && has_hot)
-        cold_transfer = std::async(std::launch::async, transfer_cold);
-    else
-        cold_results = transfer_cold();
+    bool has_non_disk = std::any_of(ops.begin(), ops.end(), [](const auto& o) {
+        return !o.IsResolved() && !o.IsLocalDiskOnly();
+    });
     auto t0 = std::chrono::steady_clock::now();
-    SubmitTransfers(ops,
-                    group_by_target || client_cfg.prefer_alloc_in_same_node);
-    WaitForTransfers(ops);
-    SubmitSharedKvWrites(ops);
-    SubmitDfsWrites(ops);
+    std::function<void()> run_non_disk;
+    if (has_non_disk) {
+        run_non_disk = [&] {
+            SubmitTransfers(
+                ops, group_by_target || client_cfg.prefer_alloc_in_same_node);
+            WaitForTransfers(ops);
+            SubmitSharedKvWrites(ops);
+            SubmitDfsWrites(ops);
+        };
+    }
+    // Keep non-disk transfers on the caller thread while mixed local-disk
+    // writes overlap asynchronously without touching ops concurrently.
+    auto disk_lease = SubmitLocalDiskWrites(ops, client_cfg, run_non_disk);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
                   .count();
     if (metrics_) {
         metrics_->transfer_metric.batch_put_latency_us.observe(us);
     }
-    if (cold_transfer.valid()) cold_results = cold_transfer.get();
-    for (size_t i = 0; i < cold_indices.size(); ++i) {
-        if (cold_results[i]) continue;
-        auto& op = ops[cold_indices[i]];
-        op.SetTerminalError(cold_results[i].error(),
-                            PutOperationState::TRANSFER_FAILED,
-                            "Cold write did not confirm completion");
-        op.replicas.clear();
-    }
 
-    FinalizeBatchPut(ops);
+    FinalizeBatchPut(ops, &disk_lease);
     return CollectResults(ops);
 }
 
@@ -6004,7 +6214,8 @@ void Client::PutToLocalFile(const std::string& key,
         if (device) {
             device->SetContext(info.device_id);
             auto buf = pinned_buffer_pool_->Acquire(slice.size);
-            if (!device->Copy(buf.data, slice.ptr, slice.size,
+            if (!buf.data ||
+                !device->Copy(buf.data, slice.ptr, slice.size,
                               device::CopyDirection::kDeviceToHost)) {
                 LOG(ERROR) << "D2H copy failed for key: " << key
                            << ", triggering PutRevoke for disk replica";

@@ -214,6 +214,7 @@ record! { LocalDiskDescriptor {
     client_id: Uuid,
     object_size: u64,
     transport_endpoint: String,
+    resolved_tenant_id: Option<String>,
 } }
 record! { DistributedFSDescriptor {
     file_path: String,

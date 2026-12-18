@@ -1007,6 +1007,8 @@ class RealClient : public PyClient {
     tl::expected<void, ErrorCode> TransferColdRanges(
         const ColdWriteRequest &request, const std::string &endpoint,
         const std::vector<Slice> &slices, const std::vector<uint64_t> &offsets);
+    Client::LocalDiskWriteOutcome HandleLocalDiskWrites(
+        const std::vector<Client::LocalDiskWriteRequest> &requests);
     tl::expected<void, ErrorCode> WriteColdObject(
         const std::string &key, const Replica::Descriptor &replica,
         const std::vector<Slice> &slices, std::optional<uint64_t> checksum);
@@ -1074,7 +1076,8 @@ class RealClient : public PyClient {
         const std::string &target_rpc_service_addr,
         std::unordered_map<std::string, std::vector<Slice>> &objects,
         const OffloadReadRange *read_range = nullptr,
-        bool chunk_of_split_read = false);
+        bool chunk_of_split_read = false,
+        const std::optional<std::string> &resolved_tenant_id = std::nullopt);
 
     // Whether a key's master lease has expired (IsLocalDiskMasterLeaseExpired
     // on the key's query result). Called concurrently from the threads of one
@@ -1104,7 +1107,8 @@ class RealClient : public PyClient {
     LocalDiskReadResult read_local_disk_objects(
         const std::string &endpoint, LocalDiskOffloadObjects &objects,
         const LocalDiskLeaseCheck &lease_expired,
-        const LocalDiskOffloadReader *read_chunk = nullptr);
+        const LocalDiskOffloadReader *read_chunk = nullptr,
+        const std::optional<std::string> &resolved_tenant_id = std::nullopt);
 
     // Read when the client is created (MOONCAKE_OFFLOAD_READ_CHUNK_BYTES,
     // MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY).
@@ -1127,7 +1131,8 @@ class RealClient : public PyClient {
         const std::unordered_map<std::string, std::vector<Slice>> &objects,
         bool allow_pinned = true,
         const std::vector<int64_t> *value_offsets = nullptr,
-        const std::vector<int64_t> *object_sizes = nullptr);
+        const std::vector<int64_t> *object_sizes = nullptr,
+        const std::optional<std::string> &resolved_tenant_id = std::nullopt);
 
     bool can_use_pinned_restore_arena(
         const FileStorage *storage, const std::string &target_rpc_service_addr,

@@ -2174,7 +2174,8 @@ class MasterService {
                          ReadFollowUps& follow_ups)
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
     // An admin read of an object, which leaves it as it is.
-    auto ReadReplicaListForAdmin(const ObjectMetadata& metadata) const
+    auto ReadReplicaListForAdmin(const TenantId& tenant_id,
+                                 const ObjectMetadata& metadata) const
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
 
     ViewVersionId view_version_;

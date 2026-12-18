@@ -63,6 +63,16 @@ namespace mooncake {
 
 namespace {
 
+void AttachLocalDiskResolvedTenant(std::vector<Replica::Descriptor>& replicas,
+                                   const TenantId& tenant_id) {
+    for (auto& desc : replicas) {
+        if (desc.is_local_disk_replica()) {
+            desc.get_local_disk_descriptor().resolved_tenant_id =
+                tenant_id.value();
+        }
+    }
+}
+
 tl::expected<OpLogEntry, ErrorCode> BuildSegmentMountOpLogEntry(
     const Segment& segment, const std::string& key) {
     SegmentMountOp op;
@@ -5255,8 +5265,8 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
     }
 
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    const metadata::Namespace* ns =
-        namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
+    const TenantId resolved_tenant = ResolveRequestTenantId(tenant_id);
+    const metadata::Namespace* ns = namespaces_.Lookup(resolved_tenant);
     if (ns == nullptr) {
         return results;
     }
@@ -5273,6 +5283,7 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
                 continue;
             }
 
+            AttachLocalDiskResolvedTenant(replica_list, resolved_tenant);
             results.emplace(key, std::move(replica_list));
             metadata.GrantReadLease(
                 std::chrono::milliseconds(default_kv_lease_ttl_));
@@ -5371,9 +5382,12 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
         }
     }
 
-    return GetReplicaListResponse(std::move(replica_list),
-                                  default_kv_lease_ttl_,
-                                  metadata.GetPart(0).checksum());
+    AttachLocalDiskResolvedTenant(replica_list, tenant_id);
+    GetReplicaListResponse response(std::move(replica_list),
+                                    default_kv_lease_ttl_,
+                                    metadata.GetPart(0).checksum());
+    response.resolved_tenant_id = tenant_id.value();
+    return response;
 }
 
 void MasterService::ReadFollowUps::Run(MasterService& service) const {
@@ -5399,24 +5413,28 @@ auto MasterService::GetReplicaListForAdmin(const std::string& key,
         VLOG(1) << "key=" << key << ", info=object_not_found";
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
-    auto resp = ReadReplicaListForAdmin(accessor.Get());
+    auto resp = ReadReplicaListForAdmin(object_id.tenant_id, accessor.Get());
     if (!resp.has_value()) {
         LOG(WARNING) << "key=" << key << ", error=replica_not_ready";
     }
     return resp;
 }
 
-auto MasterService::ReadReplicaListForAdmin(const ObjectMetadata& metadata)
-    const -> tl::expected<GetReplicaListResponse, ErrorCode> {
+auto MasterService::ReadReplicaListForAdmin(
+    const TenantId& tenant_id, const ObjectMetadata& metadata) const
+    -> tl::expected<GetReplicaListResponse, ErrorCode> {
     auto replica_list = GetReadableReplicaDescriptors(metadata);
 
     if (replica_list.empty()) {
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
     }
 
-    return GetReplicaListResponse(std::move(replica_list),
-                                  default_kv_lease_ttl_,
-                                  metadata.GetPart(0).checksum());
+    AttachLocalDiskResolvedTenant(replica_list, tenant_id);
+    GetReplicaListResponse response(std::move(replica_list),
+                                    default_kv_lease_ttl_,
+                                    metadata.GetPart(0).checksum());
+    response.resolved_tenant_id = tenant_id.value();
+    return response;
 }
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
@@ -5466,7 +5484,7 @@ MasterService::BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
     for (size_t i = 0; i < keys.size(); ++i) {
         MetadataAccessorRO accessor(this, tenant_id, keys[i]);
         if (accessor.Exists()) {
-            results[i] = ReadReplicaListForAdmin(accessor.Get());
+            results[i] = ReadReplicaListForAdmin(tenant_id, accessor.Get());
         }
     }
     return results;
@@ -5854,6 +5872,10 @@ auto MasterService::AllocateAndInsertMetadata(
             if (mount->valid.load(std::memory_order_seq_cst) &&
                 mount->owner_session &&
                 mount->owner_session->ShouldRetainResources()) {
+                if (replica_list) {
+                    AttachLocalDiskResolvedTenant(*replica_list,
+                                                  accessor.GetTenantId());
+                }
                 return replica_list;
             }
             accessor.Erase();
