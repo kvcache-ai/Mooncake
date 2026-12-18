@@ -761,6 +761,7 @@ fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool)
         )
         .unwrap();
     assert_eq!(donor.replicas[0].owner, *recovered_owner.runtime_id());
+    let used_before = owner.allocator.lock().usage_bytes().0;
     owner
         .put_with_policy(key, payload, &ReplicationPolicy::new().prefer_local(true))
         .unwrap();
@@ -768,7 +769,12 @@ fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool)
     assert!(owner.storage_owner.evict_one_blocking(None).unwrap());
     let cold = owner.query_route(key).unwrap().unwrap();
     assert!(cold.replicas.is_empty());
-    let used_before = owner.allocator.lock().usage_bytes().0;
+    // The offload worker can still pin the evicted replica after publishing the cold route.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while owner.allocator.lock().usage_bytes().0 != used_before {
+        assert!(Instant::now() < deadline, "evicted replica was not released");
+        sleep(Duration::from_millis(1));
+    }
     let mut recovered = cold.clone();
     recovered.version = cold.version.next();
     // Reuse a real allocation on another active owner with identical bytes.
