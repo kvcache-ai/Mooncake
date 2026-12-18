@@ -119,6 +119,39 @@ func (s *Store) Close() {
 	}
 }
 
+// SetupDummy starts the handle as a lightweight standalone client instead of
+// an embedded RealClient. The client does not mount segments or drive RDMA
+// itself: it talks to a RealClient service on the same host over RPC and moves
+// data through shared memory.
+//
+// Parameters:
+//   - memPoolSize: size of the shared memory pool used by Alloc, in bytes
+//   - localBufferSize: size of the local transfer buffer, in bytes
+//   - serverAddress: address of the RealClient service (e.g. "127.0.0.1:50052")
+//   - ipcSocketPath: Unix socket used to pass shared memory fds. Empty falls
+//     back to $MOONCAKE_IPC_SOCKET_PATH, then to @mooncake_client_<port>.sock.
+//
+// Call either Setup or SetupDummy once per Store.
+func (s *Store) SetupDummy(memPoolSize, localBufferSize uint64,
+	serverAddress, ipcSocketPath string) error {
+	if s.handle == nil {
+		return ErrStoreNil
+	}
+
+	cServerAddr := C.CString(serverAddress)
+	cIpcPath := C.CString(ipcSocketPath)
+	defer C.free(unsafe.Pointer(cServerAddr))
+	defer C.free(unsafe.Pointer(cIpcPath))
+
+	ret := C.mooncake_store_setup_dummy(s.handle,
+		C.uint64_t(memPoolSize), C.uint64_t(localBufferSize),
+		cServerAddr, cIpcPath)
+	if ret != 0 {
+		return ErrSetupFailed
+	}
+	return nil
+}
+
 // ---------------------------------------------------------------------------
 // Put operations
 // ---------------------------------------------------------------------------
@@ -544,6 +577,48 @@ func (s *Store) UnregisterBuffer(ptr uintptr) error {
 	ret := C.mooncake_store_unregister_buffer(s.handle, unsafe.Pointer(ptr))
 	if ret != 0 {
 		return ErrUnregisterBuffer
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Memory pool (standalone client only)
+// ---------------------------------------------------------------------------
+
+// Alloc takes a buffer from the dummy client's shared memory pool.
+//
+// The buffer is not visible to the RealClient service until it is registered,
+// so call RegisterBuffer(ptr, size) before using it with PutFrom / GetInto.
+// This mirrors alloc_from_mem_pool + register_buffer on the Python side.
+//
+// It returns ErrAllocFailed when the store is not in standalone mode or the
+// pool cannot satisfy the request. Use Store.Free to release the buffer.
+func (s *Store) Alloc(size uint64) (uintptr, error) {
+	if s.handle == nil {
+		return 0, ErrStoreNil
+	}
+	if size == 0 {
+		return 0, ErrInvalidArgument
+	}
+	ptr := C.mooncake_store_alloc(s.handle, C.size_t(size))
+	if ptr == 0 {
+		return 0, ErrAllocFailed
+	}
+	return uintptr(ptr), nil
+}
+
+// Free releases a buffer obtained from Alloc. It also drops the RealClient
+// side mapping if the buffer was registered, so it is safe to call on a buffer
+// that was never registered.
+func (s *Store) Free(ptr uintptr) error {
+	if s.handle == nil {
+		return ErrStoreNil
+	}
+	if ptr == 0 {
+		return ErrInvalidArgument
+	}
+	if ret := C.mooncake_store_free(s.handle, C.uint64_t(ptr)); ret != 0 {
+		return ErrFreeFailed
 	}
 	return nil
 }
