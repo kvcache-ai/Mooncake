@@ -51,6 +51,7 @@ class SegmentTracker;
 class Platform;
 class ProxyManager;
 class ProgressWorker;
+struct MergeResult;
 
 // How long a poll loop should pause before polling again. Zero means poll
 // immediately.
@@ -499,6 +500,7 @@ class TransferEngineImpl {
     class BatchRef;
 
     struct PreparedSubmit;
+    struct SubmitRoutes;
 
     Status submitTransferRequiringPostSubmitCancellation(
         BatchID batch_id, const std::vector<Request>& request_list);
@@ -525,6 +527,29 @@ class TransferEngineImpl {
     Status commitPreparedSubmit(
         Batch* batch, const PreparedSubmit& prepared, QueueOwnerKind owner_kind,
         const std::vector<Request>* original_requests = nullptr);
+
+    void startPreparedSubmit(PreparedSubmit& prepared,
+                             bool require_post_submit_cancellation);
+
+    // Merges the list into `merged`, or returns true when it goes through
+    // unmerged (public task i is then its own merged request and `merged` is
+    // left empty).
+    bool mergeForSubmit(const std::vector<Request>& request_list,
+                        const std::unordered_set<SegmentID>& unreachable,
+                        MergeResult& merged, SubmitRoutes& routes);
+
+    Status addPreparedOwner(PreparedSubmit& prepared, const Request& request,
+                            const std::unordered_set<SegmentID>& unreachable,
+                            SubmitRoutes& routes, size_t public_idx);
+
+    bool shouldSubmitInSegments(const std::vector<Request>& request_list,
+                                QueueOwnerKind owner_kind,
+                                bool require_post_submit_cancellation) const;
+
+    Status submitInSegments(Batch* batch,
+                            const std::vector<Request>& request_list,
+                            const std::unordered_set<SegmentID>& unreachable,
+                            QueueOwnerKind owner_kind);
 
     void attachProgressNotifier(Batch* batch, Transport::SubBatchRef sub_batch);
 
@@ -720,6 +745,9 @@ class TransferEngineImpl {
     std::unique_ptr<TransportSelector> transport_selector_;
     bool available_;
 
+    // Fresh selections, observed by the route reuse tests.
+    std::atomic<uint64_t> owner_route_selections_{0};
+
     std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
         transport_list_;
     std::unique_ptr<SegmentTracker> local_segment_tracker_;
@@ -739,6 +767,11 @@ class TransferEngineImpl {
 
     std::unique_ptr<ProxyManager> staging_proxy_;
     bool merge_requests_;
+    // About how many requests a segment holds when a direct-mode submit is
+    // split so that the first segment reaches the transport before the rest
+    // is prepared; 0 submits every request list in one piece
+    // ("submit_segment_size").
+    size_t submit_segment_size_{1024};
     std::shared_ptr<const RuntimeConfigSnapshot> runtime_config_snapshot_;
     bool notify_rpc_fallback_{true};
     bool enable_progress_worker_{false};
