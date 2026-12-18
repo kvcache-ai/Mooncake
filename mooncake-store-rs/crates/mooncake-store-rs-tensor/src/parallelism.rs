@@ -610,6 +610,52 @@ pub fn calculate_strided_shard_ranges(
     Some(transfers)
 }
 
+/// Compute cross-dimension transfers; equal-sized write ranges give offsets as index * size.
+pub fn calculate_reshard_ranges(
+    shape: &[i64],
+    (src_dim, tgt_dim): (usize, usize),
+    element_size: usize,
+    src_rank: usize,
+    src_count: usize,
+    tgt_rank: usize,
+    tgt_count: usize,
+) -> Option<Vec<ByteRangeTransfer>> {
+    if src_dim == tgt_dim {
+        return calculate_strided_shard_ranges(
+            shape,
+            src_dim,
+            element_size,
+            src_rank,
+            src_count,
+            tgt_rank,
+            tgt_count,
+        );
+    }
+
+    let src = build_raw_shard_write_plan(shape, src_dim, src_rank, src_count, element_size)?;
+    let tgt = build_raw_shard_write_plan(shape, tgt_dim, tgt_rank, tgt_count, element_size)?;
+    let (mut s, mut t) = (0, 0);
+    let mut transfers = Vec::new();
+    while s < src.data_ranges.len() && t < tgt.data_ranges.len() {
+        let (src_start, src_size) = src.data_ranges[s];
+        let (tgt_start, tgt_size) = tgt.data_ranges[t];
+        let src_end = src_start + src_size;
+        let tgt_end = tgt_start + tgt_size;
+        let start = src_start.max(tgt_start);
+        let end = src_end.min(tgt_end);
+        if start < end {
+            transfers.push(ByteRangeTransfer {
+                src_offset: s * src_size + (start - src_start),
+                dst_offset: t * tgt_size + (start - tgt_start),
+                size: end - start,
+            });
+        }
+        s += usize::from(src_end <= tgt_end);
+        t += usize::from(tgt_end <= src_end);
+    }
+    Some(transfers)
+}
+
 // ─── Raw shard write planning ─────────────────────────────────────────────
 
 /// Plan for extracting a shard from a full-tensor raw buffer.
