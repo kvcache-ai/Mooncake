@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -90,6 +91,32 @@ struct BufferDesc {
                                    shm_path, mnnvl_handle, internal);
 };
 
+class BufferIndex {
+   public:
+    void rebuild(const std::vector<BufferDesc>& buffers);
+    bool validFor(const std::vector<BufferDesc>& buffers) const {
+        return unique_cover_ && indexed_count_ == buffers.size();
+    }
+
+   private:
+    friend struct SegmentDesc;
+
+    struct Entry {
+        uint64_t begin;
+        uint64_t end;
+        size_t position;
+    };
+
+    std::optional<size_t> find(uint64_t base, uint64_t length) const;
+    std::optional<size_t> findRange(uint64_t base, uint64_t length) const;
+    std::optional<size_t> findPoint(uint64_t base) const;
+
+    std::vector<Entry> entries_;
+    std::vector<Entry> empty_entries_;
+    size_t indexed_count_ = 0;
+    bool unique_cover_ = false;
+};
+
 struct FileBufferDesc {
     std::string path;
     uint64_t length;
@@ -103,6 +130,7 @@ struct MemorySegmentDesc {
     Topology topology;
     std::unordered_map<std::string, std::string> device_attrs;
     std::vector<BufferDesc> buffers;
+    BufferIndex buffer_index;
     std::vector<DeviceDesc> devices;
 
     // Transport-specific attributes (key-value pairs per transport type)
@@ -136,6 +164,7 @@ inline void to_json(json& j, const MemorySegmentDesc& m) {
 inline void from_json(const json& j, MemorySegmentDesc& m) {
     j.at("device_attrs").get_to(m.device_attrs);
     j.at("buffers").get_to(m.buffers);
+    m.buffer_index.rebuild(m.buffers);
     j.at("devices").get_to(m.devices);
     if (j.contains("topology")) {
         auto s = j.at("topology").get<std::string>();
