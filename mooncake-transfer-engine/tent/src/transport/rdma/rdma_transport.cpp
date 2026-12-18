@@ -260,6 +260,7 @@ static Status convertConfToRdmaParams(std::shared_ptr<Config> conf,
 
     SET_WORKERS(max_retry_count, params->workers.max_retry_count);
     SET_WORKERS(block_size, params->workers.block_size);
+    SET_WORKERS(single_rail_block_size, params->workers.single_rail_block_size);
     SET_WORKERS(grace_period_ns, params->workers.grace_period_ns);
     SET_WORKERS(rail_topo_path, params->workers.rail_topo_path);
 
@@ -394,7 +395,8 @@ Status RdmaTransport::install(std::string& local_segment_name,
     }
 
     local_buffer_manager_.setTopology(local_topology);
-    const bool context_empty = initializeContexts() == 0;
+    rdma_device_count_ = initializeContexts();
+    const bool context_empty = rdma_device_count_ == 0;
     const bool topology_empty = local_topology_->empty();
     if (context_empty || topology_empty) {
         const char* error_message = "No RDMA device initialized successfully";
@@ -480,6 +482,7 @@ Status RdmaTransport::uninstall() {
         local_buffer_manager_.clear();
         context_set_.clear();
         context_name_lookup_.clear();
+        rdma_device_count_ = 0;
         installed_ = false;
     }
     return Status::OK();
@@ -548,7 +551,10 @@ Status RdmaTransport::submitTransferTasks(
         rdma_batch->max_size)
         return Status::TooManyRequests("Exceed batch capacity" LOC_MARK);
 
-    const size_t default_block_size = params_->workers.block_size;
+    const uint64_t default_block_size = params_->workers.block_size;
+    const uint64_t single_rail_block_size = rdmaSliceBlockSize(
+        default_block_size, params_->workers.single_rail_block_size,
+        rdma_device_count_);
     const int num_workers = params_->workers.num_workers;
     const size_t steady_watermark = params_->endpoint.max_qp_wr;
     // Lower first-flush watermark to reduce worker first-post latency
@@ -587,6 +593,7 @@ Status RdmaTransport::submitTransferTasks(
     // Distribute starting worker across threads to avoid contention
     static std::atomic<int> g_caller_threads(0);
     thread_local int tl_caller_id = g_caller_threads.fetch_add(1);
+    thread_local int tl_single_rail_lane = tl_caller_id;
     int next_worker_idx = tl_caller_id;
     for (auto& request : request_list) {
         bool flush_ready = false;
@@ -609,8 +616,14 @@ Status RdmaTransport::submitTransferTasks(
         task->cancel_requested.store(false, std::memory_order_relaxed);
         task->ref();  // Batch holds a reference to the task
 
-        const auto plan =
-            planRdmaSlices(request.length, default_block_size, max_slice_count);
+        const bool single_rail_slices =
+            single_rail_block_size != default_block_size &&
+            request.length > default_block_size;
+        const auto plan = planRdmaSlices(
+            request.length,
+            single_rail_slices ? single_rail_block_size : default_block_size,
+            max_slice_count);
+        int& lane = single_rail_slices ? tl_single_rail_lane : next_worker_idx;
         const uint64_t block_size = plan.block_size;
         const uint64_t num_slices = plan.count;
 
@@ -656,13 +669,13 @@ Status RdmaTransport::submitTransferTasks(
                 slice->charged_dev = slice->source_dev_id;
             }
             offset += length;
-            int part_id = next_worker_idx % num_workers;
+            int part_id = lane % num_workers;
             auto& list = slice_lists[part_id];
             auto& tail = slice_tails[part_id];
             list.num_slices++;
             if (static_cast<size_t>(list.num_slices) >= watermarks[part_id])
                 flush_ready = true;
-            next_worker_idx++;
+            lane++;
             if (list.first) {
                 tail->next = slice;
                 tail = slice;
@@ -683,6 +696,7 @@ Status RdmaTransport::submitTransferTasks(
     }
 
     for (int i = 0; i < num_workers; ++i) flush_lane(i);
+    tl_single_rail_lane %= num_workers;
     return Status::OK();
 }
 

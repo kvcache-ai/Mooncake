@@ -2136,6 +2136,37 @@ TEST(RdmaSlicePlanTest, DegenerateInputsStayInRange) {
     EXPECT_EQ(walkPlan(no_block, 4096).size(), no_block.count);
 }
 
+TEST(RdmaSlicePlanTest, SeveralNicsKeepTheConfiguredBlock) {
+    constexpr uint64_t kBase = 65536;
+    constexpr uint64_t kSingleRail = 1ull << 20;
+    for (size_t nics : {0ul, 2ul, 3ul, 8ul}) {
+        const uint64_t block = rdmaSliceBlockSize(kBase, kSingleRail, nics);
+        EXPECT_EQ(block, kBase);
+        const auto plan = planRdmaSlices(1ull << 20, block, 32);
+        EXPECT_EQ(plan.count, 16u);
+        EXPECT_EQ(plan.block_size, kBase);
+    }
+}
+
+TEST(RdmaSlicePlanTest, OneNicCutsLargeRequestsIntoFewerSlices) {
+    constexpr uint64_t kBase = 65536;
+    constexpr uint64_t kSingleRail = 1ull << 20;
+    const uint64_t block = rdmaSliceBlockSize(kBase, kSingleRail, 1);
+    EXPECT_EQ(block, kSingleRail);
+
+    const auto one_mib = planRdmaSlices(1ull << 20, block, 32);
+    EXPECT_EQ(one_mib.count, 1u);
+    const auto small = planRdmaSlices(kBase, block, 32);
+    EXPECT_EQ(small.count, 1u);
+    const auto large = planRdmaSlices(16ull << 20, block, 32);
+    EXPECT_EQ(large.count, 16u);
+    EXPECT_EQ(large.block_size, kSingleRail);
+
+    EXPECT_EQ(rdmaSliceBlockSize(kBase, 0, 1), kBase);
+    EXPECT_EQ(rdmaSliceBlockSize(4 * kSingleRail, kSingleRail, 1),
+              4 * kSingleRail);
+}
+
 // ibv_query_port_speed() exists only in rdma-core >= 62. It must be resolved
 // as an optional symbol: present -> non-null, absent -> null, and either way
 // the mandatory verbs are still there (an older libibverbs must not lose

@@ -161,6 +161,7 @@ class RdmaTransport : public Transport {
     std::shared_ptr<ControlService> metadata_;
     LocalBufferManager local_buffer_manager_;
     RdmaContextSet context_set_;
+    size_t rdma_device_count_ = 0;
     std::unordered_map<std::string, int> context_name_lookup_;
     std::unique_ptr<Workers> workers_;
     std::shared_ptr<RdmaParams> params_;
