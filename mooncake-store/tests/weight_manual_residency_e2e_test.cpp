@@ -52,11 +52,12 @@ class WeightManualResidencyE2ETest : public ::testing::Test {
         std::string pattern = (root / "weight-manual-XXXXXX").string();
         ASSERT_NE(nullptr, ::mkdtemp(pattern.data()));
         directory_ = pattern;
-        ASSERT_TRUE(server_.Start(InProcMasterConfigBuilder()
-                                      .set_enable_offload(true)
-                                      .set_default_kv_lease_ttl(100)
-                                      .set_weight_reconciliation_interval_ms(100)
-                                      .build()));
+        ASSERT_TRUE(
+            server_.Start(InProcMasterConfigBuilder()
+                              .set_enable_offload(true)
+                              .set_default_kv_lease_ttl(100)
+                              .set_weight_reconciliation_interval_ms(100)
+                              .build()));
         auto ports = getFreeTcpPorts(2);
         ASSERT_EQ(ports.size(), 2u);
         storage_ = std::make_unique<RealClient>();

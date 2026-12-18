@@ -1573,7 +1573,8 @@ class MasterServiceConfig {
         weight_management_oplog_capability_confirmed =
             config.weight_management_oplog_capability_confirmed;
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
-        weight_reconciliation_interval_ms = config.weight_reconciliation_interval_ms;
+        weight_reconciliation_interval_ms =
+            config.weight_reconciliation_interval_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
         oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;

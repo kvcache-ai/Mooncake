@@ -112,8 +112,7 @@ class HealthCheckTest : public ::testing::Test {
     }
 
     bool WaitForMetricsReady(
-        int port,
-        std::chrono::milliseconds timeout = std::chrono::seconds(10),
+        int port, std::chrono::milliseconds timeout = std::chrono::seconds(10),
         std::chrono::milliseconds interval = std::chrono::milliseconds(50)) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         while (std::chrono::steady_clock::now() < deadline) {

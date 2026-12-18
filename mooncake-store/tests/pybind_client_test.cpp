@@ -4234,18 +4234,16 @@ TEST_F(RealClientTest, ErrSetupWithInvalidArgument) {
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = ::inet_addr("127.0.0.1");
     addr.sin_port = 0;
-    ASSERT_EQ(::bind(probe.fd, reinterpret_cast<sockaddr*>(&addr),
-                     sizeof(addr)),
-              0)
+    ASSERT_EQ(
+        ::bind(probe.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0)
         << "failed to reserve loopback port";
     socklen_t len = sizeof(addr);
-    ASSERT_EQ(
-        ::getsockname(probe.fd, reinterpret_cast<sockaddr*>(&addr), &len), 0)
+    ASSERT_EQ(::getsockname(probe.fd, reinterpret_cast<sockaddr*>(&addr), &len),
+              0)
         << "failed to query reserved loopback port";
     const auto port = ntohs(addr.sin_port);
     ASSERT_GT(port, 0);
-    const std::string refused_master =
-        "127.0.0.1:" + std::to_string(port);
+    const std::string refused_master = "127.0.0.1:" + std::to_string(port);
     int result = py_client_->setup_real(
         "localhost:17813", "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
         FLAGS_protocol, rdma_devices, refused_master);

@@ -4203,7 +4203,8 @@ TEST_F(MasterServiceHATest,
                     .manifest_key =
                         "weights/production/llama-70b/step-100/7/manifest",
                     .manifest_sha256 = std::string(64, 'a'),
-                    .payload_group_id = MakeWeightPayloadGroupId(lease_identity),
+                    .payload_group_id =
+                        MakeWeightPayloadGroupId(lease_identity),
                     .payload_keys_sha256 = std::string(64, 'b'),
                     .payload_count = 1,
                     .logical_bytes = 1024,
@@ -4287,17 +4288,15 @@ TEST_F(MasterServiceHATest,
         acquiring.get();
         FAIL() << "Expected one durable weight lease entry";
     }
-    EXPECT_EQ(OpType::WEIGHT_LEASE_UPSERT,
-              lease_batch.entries.front().op_type);
+    EXPECT_EQ(OpType::WEIGHT_LEASE_UPSERT, lease_batch.entries.front().op_type);
 
     // One shared wait window covers both durable-callback waits.
     const auto metadata_pending = accepted.wait_for(std::chrono::seconds(31));
     const auto lease_pending = acquiring.wait_for(std::chrono::seconds(0));
-    EXPECT_FALSE(
-        metadata_service
-            .GetWeightRevision(
-                GetWeightRevisionRequest{.identity = metadata_identity})
-            .has_value());
+    EXPECT_FALSE(metadata_service
+                     .GetWeightRevision(GetWeightRevisionRequest{
+                         .identity = metadata_identity})
+                     .has_value());
     auto before = lease_service.GetWeightRevision(
         GetWeightRevisionRequest{.identity = lease_identity});
     EXPECT_TRUE(before.has_value());
@@ -4311,8 +4310,8 @@ TEST_F(MasterServiceHATest,
     if (!metadata_callbacks_completed) {
         metadata_writer->Stop();
     }
-    const bool lease_callbacks_completed =
-        lease_writer->RunCallbacksThrough(lease_batch.entries.front().sequence_id);
+    const bool lease_callbacks_completed = lease_writer->RunCallbacksThrough(
+        lease_batch.entries.front().sequence_id);
     if (!lease_callbacks_completed) {
         lease_writer->Stop();
     }

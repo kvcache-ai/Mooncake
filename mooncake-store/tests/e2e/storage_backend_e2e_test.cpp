@@ -341,8 +341,7 @@ TEST_F(StorageBackendE2ETest, DiskReplicaSurvivesWriterDeath) {
 
     for (int i = 0; i < kKeyCount; ++i) {
         EXPECT_TRUE(reader->HasDiskReplica(keys[i]))
-            << "DISK replica gone for " << keys[i]
-            << " after writer death.";
+            << "DISK replica gone for " << keys[i] << " after writer death.";
         EXPECT_FALSE(reader->HasMemoryReplica(keys[i]))
             << "Memory replica should not exist "
             << "after writer death for " << keys[i];
@@ -353,9 +352,8 @@ TEST_F(StorageBackendE2ETest, DiskReplicaSurvivesWriterDeath) {
             EXPECT_EQ(got, expected_values[i])
                 << "Data mismatch for " << keys[i];
         } else {
-            LOG(WARNING)
-                << "Key " << keys[i] << " not readable after writer "
-                << "death: " << toString(err);
+            LOG(WARNING) << "Key " << keys[i] << " not readable after writer "
+                         << "death: " << toString(err);
         }
     }
 }
