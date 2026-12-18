@@ -70,7 +70,7 @@ struct SharedRegisteredBuffer {
 
 fn shared_registered_buffer(
     client: &StoreClient,
-) -> Result<std::sync::MutexGuard<'static, SharedRegisteredBuffer>, String> {
+) -> mooncake_store_core::Result<std::sync::MutexGuard<'static, SharedRegisteredBuffer>> {
     static SHARED: std::sync::OnceLock<std::sync::Mutex<SharedRegisteredBuffer>> =
         std::sync::OnceLock::new();
     let shared = SHARED.get_or_init(|| {
@@ -85,21 +85,27 @@ fn shared_registered_buffer(
     });
     let guard = shared
         .lock()
-        .map_err(|_| "verify shared buffer lock poisoned".to_string())?;
+        .map_err(|_| StoreError::InvalidState("verify shared buffer lock poisoned".to_string()))?;
     if guard.client != client as *const StoreClient as usize {
-        return Err("verify shared buffer was registered for a different client".to_string());
+        return Err(StoreError::InvalidState(
+            "verify shared buffer was registered for a different client".to_string(),
+        ));
     }
     Ok(guard)
 }
 
-fn with_registered_buffer<T, F>(client: &StoreClient, size: usize, f: F) -> Result<T, String>
+fn with_registered_buffer<T, F>(
+    client: &StoreClient,
+    size: usize,
+    f: F,
+) -> mooncake_store_core::Result<T>
 where
-    F: FnOnce(&mut [u8]) -> Result<T, String>,
+    F: FnOnce(&mut [u8]) -> mooncake_store_core::Result<T>,
 {
     if size > VERIFY_SHARED_BUFFER_BYTES {
-        return Err(format!(
+        return Err(StoreError::InvalidState(format!(
             "verify buffer request {size} exceeds shared buffer {VERIFY_SHARED_BUFFER_BYTES}"
-        ));
+        )));
     }
     let mut shared = shared_registered_buffer(client)?;
     f(&mut shared.buffer.as_mut_slice()[..size])
@@ -109,13 +115,11 @@ fn execute_verify_write(
     writer: &StoreClient,
     interface: WriteInterface,
     requests: &[VerifyPut<'_>],
-) -> Result<(), String> {
+) -> mooncake_store_core::Result<()> {
     match interface {
         WriteInterface::Put => {
             for request in requests {
-                writer
-                    .put_in_tenant(request.tenant, request.key, request.value)
-                    .map_err(|error| error.to_string())?;
+                writer.put_in_tenant(request.tenant, request.key, request.value)?;
             }
             Ok(())
         }
@@ -124,7 +128,7 @@ fn execute_verify_write(
                 .iter()
                 .map(|request| PutRequest::new(request.key, request.value).tenant(request.tenant))
                 .collect::<Vec<_>>();
-            writer.batch_put(&puts).map_err(|error| error.to_string())?;
+            writer.batch_put(&puts)?;
             Ok(())
         }
         WriteInterface::BatchPutFrom => {
@@ -146,9 +150,7 @@ fn execute_verify_write(
                         .tenant(request.tenant)
                     })
                     .collect::<Vec<_>>();
-                writer
-                    .batch_put_from(&puts)
-                    .map_err(|error| error.to_string())?;
+                writer.batch_put_from(&puts)?;
                 Ok(())
             })
         }
@@ -220,7 +222,7 @@ fn write_verify_all(
 ) -> Result<(), String> {
     let width = verify_write_width(interface, batch_size);
     for chunk in requests.chunks(width) {
-        execute_verify_write(writer, interface, chunk)?;
+        execute_verify_write(writer, interface, chunk).map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -461,7 +463,12 @@ pub fn run_verify(global: GlobalArgs, args: VerifyArgs) -> Result<(), Box<dyn st
                 }],
             )?;
             let second: Vec<_> = first.iter().map(|byte| !byte).collect();
-            match writer.put_in_tenant(&tenant, &key, &second) {
+            let duplicate = [VerifyPut {
+                tenant: &tenant,
+                key: &key,
+                value: &second,
+            }];
+            match execute_verify_write(writer, write_interface, &duplicate) {
                 Err(StoreError::Conflict(_)) => {}
                 Err(error) => {
                     return Err(format!("duplicate put returned {error}, expected Conflict"))

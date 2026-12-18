@@ -496,7 +496,7 @@ def batch_put_worker_main(
     replicate = remote_only_replication(config)
     prepare_start = time.perf_counter()
     for batch_keys in build_batch_keys(
-        phase, worker_index, config.warmup_iters, config.batch_size
+        f"{phase}/warmup", worker_index, config.warmup_iters, config.batch_size
     ):
         items = [(key, value) for key in batch_keys]
         ensure_status(

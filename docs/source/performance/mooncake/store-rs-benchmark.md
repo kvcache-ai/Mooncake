@@ -163,7 +163,7 @@ mooncake-store-rs-bench --metadata-url redis://127.0.0.1:6379/0 verify \
 | `--value-size <BYTES>` | `4096` | Payload size |
 | `--key-count <N>` | `256` | Keys exercised in multi-key tests |
 | `--batch-size <N>` | `8` | Objects per `batch_put` / `batch_put_from` / `batch_get` / `batch_get_into`; ignored by single-key `put` / `get` |
-| `--verify-put-conflict` | off | Verify that a duplicate put fails and preserves the first value |
+| `--verify-put-conflict` | off | Use the selected write interface for both writes and verify that the duplicate returns a conflict and preserves the first value |
 | `--verify-delete` | off | Enable delete + reclaim test |
 | `--verify-multi-tenant` | off | Enable tenant isolation test |
 
