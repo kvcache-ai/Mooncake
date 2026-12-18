@@ -77,8 +77,12 @@ DEFINE_uint64(target_window_size, 0,
               "Bytes of target each thread spreads its operations over, e.g. "
               "file size / thread count. Requires --target_access=random "
               "and a multiple of 4096. Threads' windows do not overlap. 0 "
-              "uses max_block_size x max_batch_size, which is also the "
-              "minimum.");
+              "uses the largest operation span, which is also the minimum.");
+DEFINE_string(addr_layout, "",
+              "Per-batch address layout: \"\"|contiguous (default), "
+              "uniform:<N>, skewed:<N>, random:<N>[:<seed>], or "
+              "comma-separated run lengths summing to batch_size. Adjacent "
+              "runs are separated by one empty block.");
 DEFINE_string(
     qos_classes, "",
     "QoS classes as name:threads:slo_us:weight[:isolated_gbps],...; "
@@ -189,6 +193,7 @@ size_t XferBenchConfig::target_offset = 0;
 size_t XferBenchConfig::target_range_size = 0;
 std::string XferBenchConfig::target_access;
 size_t XferBenchConfig::target_window_size = 0;
+std::string XferBenchConfig::addr_layout;
 std::string XferBenchConfig::qos_classes;
 std::string XferBenchConfig::qos_classes_json;
 std::string XferBenchConfig::workload_classes_json;
@@ -285,6 +290,7 @@ void XferBenchConfig::loadFromFlags() {
     target_range_size = FLAGS_target_range_size;
     target_access = FLAGS_target_access;
     target_window_size = FLAGS_target_window_size;
+    addr_layout = FLAGS_addr_layout;
     qos_classes = FLAGS_qos_classes;
     qos_classes_json = FLAGS_qos_classes_json;
     workload_classes_json = FLAGS_workload_classes_json;
@@ -337,41 +343,57 @@ bool XferBenchConfig::validateLocalNuma(std::string& error) {
         error = "--local_numa_id requires DRAM in --seg_type or --seg_type_mix";
         return false;
     }
-    int start_idx = 0, num_buffers = 0;
-    return resolveDramNumaRange(start_idx, num_buffers, error);
+    std::vector<int> nodes;
+    return resolveDramNumaNodes(nodes, error);
 }
 
-bool XferBenchConfig::resolveDramNumaRange(int& start_idx, int& num_buffers,
-                                           std::string& error) {
+bool selectDramNumaNodes(int local_numa_id, bool numa_ok, int max_node,
+                         const std::function<bool(int)>& usable,
+                         std::vector<int>& nodes, std::string& error) {
     error.clear();
-    start_idx = 0;
-    num_buffers = 0;
-    if (local_numa_id == -1) {
-        num_buffers = numa_num_configured_nodes();
-        return true;
-    }
+    nodes.clear();
     if (local_numa_id < -1) {
         error = "--local_numa_id must be -1 or a non-negative NUMA node ID";
         return false;
     }
+    if (local_numa_id == -1) {
+        if (!numa_ok) {
+            nodes.push_back(0);
+            return true;
+        }
+        for (int n = 0; n <= max_node; ++n) {
+            if (usable(n)) nodes.push_back(n);
+        }
+        if (nodes.empty()) {
+            error = "no NUMA node with memory is available for DRAM buffers";
+            return false;
+        }
+        return true;
+    }
     // Check node IDs, not the node count: NUMA IDs can be sparse. This does
     // not assert Fabric capability, which remains the transport's job.
-    if (numa_available() < 0 || local_numa_id > numa_max_node() ||
-        !numa_all_nodes_ptr ||
-        !numa_bitmask_isbitset(numa_all_nodes_ptr, local_numa_id)) {
+    if (!numa_ok || local_numa_id > max_node || !usable(local_numa_id)) {
         error = "--local_numa_id=" + std::to_string(local_numa_id) +
-                " is not an available memory NUMA node";
+                " is not an available NUMA node with host memory";
         return false;
     }
-    long long free_bytes = 0;
-    if (numa_node_size64(local_numa_id, &free_bytes) <= 0) {
-        error = "--local_numa_id=" + std::to_string(local_numa_id) +
-                " has no usable host memory";
-        return false;
-    }
-    start_idx = local_numa_id;
-    num_buffers = 1;
+    nodes.push_back(local_numa_id);
     return true;
+}
+
+bool XferBenchConfig::resolveDramNumaNodes(std::vector<int>& nodes,
+                                           std::string& error) {
+    const bool numa_ok = numa_available() >= 0;
+    // numa_all_nodes_ptr is the set this process may allocate from, so it
+    // honors cpuset.mems and numactl --membind.
+    auto usable = [](int n) {
+        return numa_all_nodes_ptr &&
+               numa_bitmask_isbitset(numa_all_nodes_ptr, n) &&
+               numa_node_size64(n, nullptr) > 0;
+    };
+    return selectDramNumaNodes(local_numa_id, numa_ok,
+                               numa_ok ? numa_max_node() : -1, usable, nodes,
+                               error);
 }
 
 const std::vector<double>& XferMetricStats::sortedSamples() const {

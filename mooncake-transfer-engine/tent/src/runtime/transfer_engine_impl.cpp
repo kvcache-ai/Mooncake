@@ -911,56 +911,62 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
 
 Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
                                                MemoryOptions& options) {
-    if (options.global_address && options.type == UNSPEC) {
+    TransportType selected_type = options.type;
+    if (options.global_address && selected_type == UNSPEC) {
         for (auto type : getSupportedTransports(UNSPEC)) {
             if (transport_list_[type]->supportsGlobalAddressing()) {
-                options.type = type;
+                selected_type = type;
                 break;
             }
         }
-        if (options.type == UNSPEC)
+        if (selected_type == UNSPEC)
             return Status::NotImplemented(
                 "No global-address transport" LOC_MARK);
     }
-    if (options.type == UNSPEC) {
-        auto location_type = LocationParser(options.location).type();
-        bool host_location =
-            options.location == kWildcardLocation || location_type == "cpu";
+    const auto location_type = LocationParser(options.location).type();
+    const bool host_location =
+        options.location == kWildcardLocation || location_type == "cpu";
+    // XPU memory reaches RDMA only when the NIC accepts its dma-buf, and
+    // otherwise relies on XPU IPC or host staging. When the caller left the
+    // transport unspecified, the allocator picked here must not limit later
+    // registration of the buffer to that transport.
+    const bool unspecified_xpu =
+        selected_type == UNSPEC &&
+        (options.location == "xpu" || location_type == "xpu");
+    if (selected_type == UNSPEC) {
         if (mnnvl_config_.require_fabric &&
             (location_type == "cuda" ||
              (host_location && mnnvl_config_.egm_enabled)))
-            options.type = MNNVL;
+            selected_type = MNNVL;
         else if (host_location && transport_list_[MNNVL] &&
                  transport_list_[MNNVL]->capabilities().dram_to_dram)
-            options.type = MNNVL;  // EGM: host memory NVLink peers can address
+            selected_type = MNNVL;  // EGM: host memory NVLink peers can address
         else if (transport_list_[RDMA])
-            options.type = RDMA;
+            selected_type = RDMA;
         else if (transport_list_[UB])
-            options.type = UB;
+            selected_type = UB;
         else if (transport_list_[FABRIC])
-            options.type = FABRIC;
+            selected_type = FABRIC;
         else if (transport_list_[TCP])
-            options.type = TCP;
+            selected_type = TCP;
         else if (transport_list_[HP_TCP])
-            options.type = HP_TCP;
+            selected_type = HP_TCP;
         else if (host_location && transport_list_[SHM])
-            options.type = SHM;
+            selected_type = SHM;
         else
             return Status::InvalidArgument(
                 "Not supported type in memory options" LOC_MARK);
     }
     if (mnnvl_config_.require_fabric &&
-        (LocationParser(options.location).type() == "cuda" ||
-         (mnnvl_config_.egm_enabled &&
-          (options.location == kWildcardLocation ||
-           LocationParser(options.location).type() == "cpu"))) &&
-        options.type != MNNVL)
+        (location_type == "cuda" ||
+         (mnnvl_config_.egm_enabled && host_location)) &&
+        selected_type != MNNVL)
         return Status::InvalidArgument(
             "Strict MNNVL allocation cannot use another transport");
-    if (options.type <= UNSPEC || options.type >= kNumTransportTypes)
+    if (selected_type <= UNSPEC || selected_type >= kNumTransportTypes)
         return Status::InvalidArgument(
             "Invalid memory transport type" LOC_MARK);
-    auto& transport = transport_list_[options.type];
+    auto& transport = transport_list_[selected_type];
     if (!transport)
         return Status::InvalidArgument(
             "Not supported type in memory options" LOC_MARK);
@@ -968,17 +974,19 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
         return Status::NotImplemented(
             "Transport has no global-address allocator" LOC_MARK);
     const bool default_shm =
-        options.type == SHM && options.location == kWildcardLocation;
+        selected_type == SHM && options.location == kWildcardLocation;
     if (default_shm) options.location = "cpu:0";
     auto status = transport->allocateLocalMemory(addr, size, options);
     // Keep wildcard registration based on the actual memory-location probe.
     if (default_shm) options.location = kWildcardLocation;
     if (!status.ok()) return status;
-    std::lock_guard<std::mutex> lock(mutex_);
     AllocatedMemory entry{.addr = *addr,
                           .size = size,
                           .transport = transport.get(),
                           .options = options};
+    entry.options.type = selected_type;
+    if (!unspecified_xpu) options.type = selected_type;
+    std::lock_guard<std::mutex> lock(mutex_);
     allocated_memory_.push_back(entry);
     return Status::OK();
 }
@@ -2387,7 +2395,9 @@ struct DirectRouteCache {
         } else {
             out_local_mtype = Platform::getLoader().getMemoryType(req.source);
         }
-        if (out_local_mtype == MTYPE_XPU || out_local_mtype == MTYPE_MLU) {
+        if ((out_local_mtype == MTYPE_XPU &&
+             !boundary.source_key.has_value()) ||
+            out_local_mtype == MTYPE_MLU) {
             return false;
         }
         const size_t key_len = key_by_length_ ? req.length : 0;
@@ -2415,7 +2425,8 @@ struct DirectRouteCache {
                MemoryType mtype, const SelectionResult& resolved_route,
                bool is_staging,
                const std::vector<std::string>& staging_params) {
-        if (!boundary.target_key.has_value() || mtype == MTYPE_XPU ||
+        if (!boundary.target_key.has_value() ||
+            (mtype == MTYPE_XPU && !boundary.source_key.has_value()) ||
             mtype == MTYPE_MLU || resolved_route.transport == UNSPEC ||
             resolved_route.transport == XPU ||
             resolved_route.transport == MLU ||

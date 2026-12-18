@@ -133,6 +133,27 @@ Intel DPC++ compiler (`CXX=icpx`). In this build,
 `--backend=tent --seg_type=VRAM` allocates XPU device memory. `--local_gpu_id`
 works as in Section 3.4.
 
+For XPU-to-XPU runs between two processes:
+
+```bash
+source /opt/intel/oneapi/setvars.sh
+
+# Target on GPU 1
+./tebench --backend=tent --seg_type=VRAM --local_gpu_id=1
+
+# Initiator on GPU 0, using the printed segment name
+./tebench --backend=tent --seg_type=VRAM --local_gpu_id=0 \
+  --target_seg_name=<SEG_NAME_FROM_TARGET> --op_type=read --duration=5
+```
+
+Leave `--xport_type` empty so the engine chooses the path per request.
+The engine then registers XPU buffers with every enabled transport: XPU IPC
+between processes on one node, dma-buf RDMA when the NIC accepts XPU memory,
+or host staging otherwise (see the XPU notes in the build guide). An explicit
+`--xport_type` registers the buffer with that transport only and fails when
+it cannot register XPU memory. `--seg_type_mix=dram,vram` also works with XPU
+memory; the NVLink example in Section 5.8 requires CUDA.
+
 A `file://<path>` target segment name makes the initiator transfer to and from
 a local file, so no target process is needed. Create the file first; it must
 cover `--target_offset` plus `max_num_threads * max_block_size *
@@ -487,6 +508,27 @@ against the same target range. `read_verify` performs pure READs and validates
 the local buffer without modifying the remote data. Do not combine these modes
 with `--check_consistency`; `--check_consistency` remains the existing
 WRITE→READ self-check mode.
+
+#### Discrete address layouts
+
+By default each batch covers adjacent blocks on both sides, so coalescing
+engines (such as TENT) merge the batch into one run. Use `--addr_layout` to
+split a batch into contiguous runs separated by one empty gap block:
+
+* `""` or `contiguous` (default): single contiguous run
+* `uniform:<N>`: `N` equal runs (`1 <= N <= batch_size`)
+* `skewed:<N>`: one large run plus `N - 1` single-block runs
+* `random:<N>[:<seed>]`: `N` deterministic random runs (default seed `0`)
+* `<r1>,<r2>,...`: explicit positive run lengths summing to `batch_size`
+
+Buffer spans and `--target_window_size` minimum checks include gap blocks,
+while throughput and latency metrics count only payload bytes.
+
+```bash
+./tebench --target_seg_name=<SEG> --backend=tent --op_type=read \
+  --start_block_size=4096 --max_block_size=4096 \
+  --start_batch_size=64 --max_batch_size=64 --addr_layout=skewed:8
+```
 
 #### Multi-node orchestration
 

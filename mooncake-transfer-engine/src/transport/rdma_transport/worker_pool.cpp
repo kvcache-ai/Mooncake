@@ -41,6 +41,7 @@
 #include "rdma_error_classifier.h"
 #endif
 #include "transport/rdma_transport/rdma_context.h"
+#include "transport/rdma_transport/rdma_dc_context.h"
 #include "transport/rdma_transport/rdma_endpoint.h"
 #include "transport/rdma_transport/rdma_transport.h"
 
@@ -829,7 +830,8 @@ WorkerPool::~WorkerPool() {
 }
 
 int WorkerPool::submitPostSend(
-    const std::vector<Transport::Slice *> &slice_list) {
+    const std::vector<Transport::Slice *> &slice_list,
+    LastPeerDevice *last_peer) {
 #ifdef CONFIG_CACHE_SEGMENT_DESC
     thread_local uint64_t tl_last_cache_ts = getCurrentTimeInNano();
     thread_local std::unordered_map<SegmentID,
@@ -897,6 +899,10 @@ int WorkerPool::submitPostSend(
             last_peer_desc_slot = &it->second;
             last_buffer_id = -1;
             last_device_id = -1;
+            if (last_peer && last_peer->target_id == slice->target_id) {
+                last_buffer_id = last_peer->buffer_id;
+                last_device_id = last_peer->device_id;
+            }
             last_target_id = slice->target_id;
         }
         auto &peer_segment_desc = *last_peer_desc_slot;
@@ -996,6 +1002,9 @@ int WorkerPool::submitPostSend(
         prepared_slice_list.push_back(slice);
         submitted_slice_count++;
     }
+
+    if (last_peer && last_peer_desc_slot)
+        *last_peer = {last_target_id, last_buffer_id, last_device_id};
 
     enqueuePreparedSlices(prepared_slice_list, submitted_slice_count);
 
@@ -1115,7 +1124,8 @@ void WorkerPool::markContextSuccess() {
 
 bool WorkerPool::tryReactivateContext(uint64_t now_ns) {
     std::lock_guard<std::mutex> lock(context_state_lock_);
-    if (breaker_reactivate_after_ns_ == 0 ||
+    if (dct_recovery_pending_.load(std::memory_order_acquire) ||
+        breaker_reactivate_after_ns_ == 0 ||
         now_ns < breaker_reactivate_after_ns_ ||
         recovery_activate_after_ns_.load(std::memory_order_relaxed) != 0) {
         return false;
@@ -1143,6 +1153,49 @@ void WorkerPool::resetContextBreaker(bool context_active) {
     if (context_active)
         context_disabling_event_.store(-1, std::memory_order_relaxed);
     context_.set_active(context_active);
+}
+
+void WorkerPool::pauseContextForDctRecovery() {
+    {
+        std::lock_guard<std::mutex> lock(context_state_lock_);
+        dct_recovery_pending_.store(true, std::memory_order_release);
+        breaker_reactivate_after_ns_ = 0;
+        context_failure_count_.store(0, std::memory_order_relaxed);
+        context_.set_active(false);
+    }
+    refreshPublishedLocalTopology();
+    LOG(WARNING) << "Worker: Context " << context_.deviceName()
+                 << " marked unavailable until recovered DCT descriptor "
+                    "publication succeeds";
+}
+
+void WorkerPool::maybeRecoverLocalDct(uint64_t now_ns) {
+    if (!context_.dcEnabled() ||
+        !dct_recovery_pending_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto status = context_.dcContext()->processPendingDctRecovery(now_ns);
+    if (status != DctRecoveryStatus::kRecovered &&
+        status != DctRecoveryStatus::kIdle) {
+        return;
+    }
+
+    bool reactivated = false;
+    {
+        std::lock_guard<std::mutex> lock(context_state_lock_);
+        dct_recovery_pending_.store(false, std::memory_order_release);
+        if (context_disabling_event_.load(std::memory_order_relaxed) == -1 &&
+            recovery_activate_after_ns_.load(std::memory_order_relaxed) == 0 &&
+            breaker_reactivate_after_ns_ == 0) {
+            context_.set_active(true);
+            reactivated = true;
+        }
+    }
+    if (reactivated) {
+        refreshPublishedLocalTopology();
+        LOG(INFO) << "Worker: Context " << context_.deviceName()
+                  << " reactivated after publishing recovered DCT metadata";
+    }
 }
 
 void WorkerPool::trackPostedSlices(
@@ -1274,6 +1327,10 @@ void WorkerPool::performPostSend(int thread_id) {
     }
 #endif
 
+    if (context_.dcEnabled()) {
+        context_.dcContext()->processDciRecovery(thread_id);
+    }
+
     SliceList failed_slice_list;
     for (auto &entry : local_slice_queue) {
         if (entry.second.empty()) continue;
@@ -1311,6 +1368,37 @@ void WorkerPool::performPostSend(int thread_id) {
 #endif
             for (auto &slice : entry.second) failed_slice_list.push_back(slice);
             entry.second.clear();
+            continue;
+        }
+        if (context_.dcEnabled()) {
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+            if (adaptive_congestion_control_.enabled()) {
+                adaptive_congestion_control_.prepare(entry.second, entry.first);
+                const size_t admitted_count =
+                    adaptive_congestion_control_.gate(entry.second);
+                if (admitted_count != 0) {
+                    const size_t failed_before = failed_slice_list.size();
+                    const size_t queued_before = entry.second.size();
+                    context_.dcContext()->submitPostSend(
+                        thread_id, entry.first, entry.second, failed_slice_list,
+                        admitted_count);
+                    const size_t consumed = queued_before - entry.second.size();
+                    for (size_t i = failed_before; i < failed_slice_list.size();
+                         ++i) {
+                        adaptive_congestion_control_.releaseUnposted(
+                            failed_slice_list[i]);
+                    }
+                    for (size_t i = 0; i < admitted_count - consumed; ++i)
+                        adaptive_congestion_control_.releaseUnposted(
+                            entry.second[i]);
+                }
+            } else {
+#endif
+                context_.dcContext()->submitPostSend(
+                    thread_id, entry.first, entry.second, failed_slice_list);
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+            }
+#endif
             continue;
         }
         auto endpoint_lifecycle_lock =
@@ -1550,10 +1638,17 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
         LOG(ERROR) << "Worker: Failed to poll completion queues";
         return nr_poll;
     }
-    if (nr_poll == 0) return 0;
+    if (nr_poll == 0) {
+        if (context_.dcEnabled() &&
+            context_.dcContext()->hasPendingRecovery(thread_id)) {
+            context_.dcContext()->processDciRecovery(thread_id);
+        }
+        return 0;
+    }
 
     int wr_retired = 0;
-    const bool use_fifo = globalConfig().rdma_signal_interval > 1;
+    const bool use_fifo =
+        !context_.dcEnabled() && globalConfig().rdma_signal_interval > 1;
     const bool track_posted = globalConfig().track_rdma_posted_slices;
 
     std::atomic<int> *last_qp_depth = nullptr;
@@ -1609,9 +1704,13 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
 #ifdef WITH_METRICS
             // Registry entries remain valid after endpoint reclamation, so
             // batching RailCounters updates across CQEs is lifetime-safe.
-            auto *rail = completed->rdma.endpoint
-                             ? completed->rdma.endpoint->railCounters()
-                             : nullptr;
+            auto *rail =
+                completed->rdma.endpoint
+                    ? completed->rdma.endpoint->railCounters()
+                    : (context_.dcEnabled()
+                           ? context_.dcContext()->railCountersForSlice(
+                                 completed)
+                           : nullptr);
             if (rail) {
                 if (rail != last_rail) {
                     flush_rail_metrics();
@@ -1629,6 +1728,9 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
                 ++rail_completions;
             }
 #endif
+            if (context_.dcEnabled()) {
+                context_.dcContext()->onSliceCompleted(thread_id, completed);
+            }
             if (valid_count != static_cast<size_t>(i)) wc[valid_count] = wc[i];
             ++valid_count;
         }
@@ -1649,6 +1751,10 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
         if (valid_count > 0)
             processCompletions(thread_id, wc, valid_count,
                                defer_local_redispatch);
+        if (context_.dcEnabled() &&
+            context_.dcContext()->hasPendingRecovery(thread_id)) {
+            context_.dcContext()->processDciRecovery(thread_id);
+        }
         return nr_poll;
     }
 
@@ -1898,6 +2004,10 @@ void WorkerPool::processCompletions(int thread_id, const ibv_wc *wc_arr,
                        << ", retry_cnt: " << slice->rdma.retry_cnt
                        << ", max_retry_cnt: " << slice->rdma.max_retry_cnt
                        << "): " << ibv_wc_status_str(wc.status);
+            if (context_.dcEnabled()) {
+                context_.dcContext()->onDciWcError(
+                    thread_id, slice->rdma.qp_index, slice->peerNicPath());
+            }
             auto *retry_list = &failed_slice_list;
             const bool local_wc_failure = isLocalWcFailure(wc);
             if (!context_.active() || local_wc_failure) {
@@ -2266,6 +2376,7 @@ bool WorkerPool::tryHandoffToAnotherLocalWorker(Transport::Slice *slice) {
 
         slice->rdma.source_lkey = lkey[device_id];
         slice->rdma.endpoint = nullptr;
+        slice->rdma.dc_target = nullptr;
         slice->ts = 0;
 
         std::vector<Transport::Slice *> handoff{slice};
@@ -2347,39 +2458,53 @@ int WorkerPool::doProcessContextEvents() {
                      << ibv_event_type_str(event.event_type) << " for context "
                      << context_.deviceName();
         if (event.event_type == IBV_EVENT_QP_FATAL) {
-            auto endpoint_ptr = (RdmaEndPoint *)event.element.qp->qp_context;
-            auto endpoint = context_.getEndpointByPtr(endpoint_ptr);
-
-            /**
-             * There might be a deadlock if we call endpoint->set_active(false)
-             * before ack the event:
-             *
-             * Thread A:
-             *     Holding endpoint->lock_ and calling ibv_destroy_qp (if using
-             * eRDMA), ibv_destroy_qp will block until the event is acked.
-             *
-             * Thread B (this thread):
-             *     Calling endpoint->set_active(false), which blocks as
-             * endpoint->lock_ is held by Thread A.
-             */
-            ibv_ack_async_event(&event);
-            event_acked = true;
-
-            /**
-             * After ack the event, use the tracked endpoint's peer path to
-             * serialize deletion with the same lifecycle gate as post/send and
-             * passive setup.
-             */
-            if (endpoint) {
-                auto endpoint_lifecycle_lock =
-                    context_.lockEndpointLifecycle(endpoint->peerNicPath());
-#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
-                adaptive_congestion_control_.retireEndpoint(
-                    endpoint->peerNicPath(), endpoint.get());
-#endif
-                context_.deleteEndpointByPtr(endpoint.get());
+            if (context_.dcEnabled()) {
+                const uint32_t qp_num =
+                    event.element.qp ? event.element.qp->qp_num : 0;
+                ibv_ack_async_event(&event);
+                event_acked = true;
+                if (context_.dcContext()->onQpFatalAsyncEvent(qp_num) ==
+                    QpFatalEventResult::kLocalDctRecoveryPending) {
+                    pauseContextForDctRecovery();
+                }
             } else {
-                LOG(WARNING) << "QP fatal event endpoint is no longer tracked";
+                auto endpoint_ptr =
+                    (RdmaEndPoint *)event.element.qp->qp_context;
+                auto endpoint = context_.getEndpointByPtr(endpoint_ptr);
+
+                /**
+                 * There might be a deadlock if we call
+                 * endpoint->set_active(false) before ack the event:
+                 *
+                 * Thread A:
+                 *     Holding endpoint->lock_ and calling ibv_destroy_qp (if
+                 * using eRDMA), ibv_destroy_qp will block until the event is
+                 * acked.
+                 *
+                 * Thread B (this thread):
+                 *     Calling endpoint->set_active(false), which blocks as
+                 * endpoint->lock_ is held by Thread A.
+                 */
+                ibv_ack_async_event(&event);
+                event_acked = true;
+
+                /**
+                 * After ack the event, use the tracked endpoint's peer path to
+                 * serialize deletion with the same lifecycle gate as
+                 * post/send and passive setup.
+                 */
+                if (endpoint) {
+                    auto endpoint_lifecycle_lock =
+                        context_.lockEndpointLifecycle(endpoint->peerNicPath());
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+                    adaptive_congestion_control_.retireEndpoint(
+                        endpoint->peerNicPath(), endpoint.get());
+#endif
+                    context_.deleteEndpointByPtr(endpoint.get());
+                } else {
+                    LOG(WARNING)
+                        << "QP fatal event endpoint is no longer tracked";
+                }
             }
         } else if (handleContextEvent(event.event_type, false, &event)) {
             event_acked = true;
@@ -2452,6 +2577,20 @@ bool WorkerPool::handleContextEvent(ibv_event_type event_type,
                       << static_cast<int>(gid_refresh_result)
                       << ", disconnected all endpoints";
         }
+        if (gid_refresh_result == GidRefreshResult::FAILED &&
+            context_.dcEnabled()) {
+            resetContextBreaker(false);
+            refreshPublishedLocalTopology();
+            scheduleContextRecovery();
+        } else if (gid_refresh_result == GidRefreshResult::CHANGED &&
+                   context_.dcEnabled()) {
+            context_.dcContext()->clearPendingDctRecovery();
+            // The refreshed GID already republishes the local DCT. Keep the
+            // worker pending flag set so maybeRecoverLocalDct() can run its
+            // state-aware reactivation for a context paused on DCT recovery;
+            // clearing the flag directly would leave the RNIC inactive.
+            maybeRecoverLocalDct(static_cast<uint64_t>(getCurrentTimeInNano()));
+        }
     } else if (event_type == IBV_EVENT_PORT_ACTIVE) {
         // PORT_ACTIVE only means the link started coming back. Real mlx5/RoCE
         // data path can still reject RTR for a while after link-up, so delay
@@ -2510,8 +2649,32 @@ void WorkerPool::maybeActivateRecoveredContext() {
     if (gid_refresh_result == GidRefreshResult::CHANGED) {
         auto endpoint_lifecycle_locks = context_.lockAllEndpointLifecycles();
         context_.disconnectAllEndpoints();
+        if (context_.dcEnabled()) {
+            context_.dcContext()->clearPendingDctRecovery();
+            dct_recovery_pending_.store(false, std::memory_order_release);
+        }
         LOG(INFO) << "Worker: Context " << context_.deviceName()
                   << " GID changed during recovery, disconnected all endpoints";
+    } else if (context_.dcEnabled() &&
+               dct_recovery_pending_.load(std::memory_order_acquire)) {
+        const auto dct_status = context_.dcContext()->processPendingDctRecovery(
+            static_cast<uint64_t>(getCurrentTimeInNano()));
+        if (dct_status == DctRecoveryStatus::kRecovered ||
+            dct_status == DctRecoveryStatus::kIdle) {
+            dct_recovery_pending_.store(false, std::memory_order_release);
+        } else {
+            resetContextBreaker(false);
+            refreshPublishedLocalTopology();
+            if (dct_status != DctRecoveryStatus::kExhausted) {
+                scheduleContextRecovery();
+            } else {
+                // Recovery budget is spent: disarm the expired probe so the
+                // monitor loop stops re-running GID refresh and topology
+                // publication while the context stays unavailable.
+                recovery_activate_after_ns_.store(0, std::memory_order_relaxed);
+            }
+            return;
+        }
     }
 
     resetContextBreaker(true);
@@ -2532,6 +2695,9 @@ void WorkerPool::resumePausedContext() {
         std::lock_guard<std::mutex> lock(context_state_lock_);
         if (breaker_reactivate_after_ns_ != 0) return;
     }
+    // DCT recovery owns the inactive period, including when its retry budget
+    // is exhausted; do not rearm the recovery probe from the periodic poll.
+    if (dct_recovery_pending_.load(std::memory_order_acquire)) return;
     // CQ_ERR / DEVICE_FATAL / WQ_FATAL / LID_CHANGE leave the same inactive
     // state, but the port is often still ACTIVE. Republishing that RNIC does
     // not rebuild the failed CQ or device, so only a missed PORT_ACTIVE is
@@ -2642,6 +2808,7 @@ void WorkerPool::monitorWorker() {
         maybeActivateRecoveredContext();
         // Check short breaker TTLs on every loop, like GID recovery.
         maybeReactivateContext();
+        maybeRecoverLocalDct(current_ts);
         if (current_ts - last_reset_ts > 1000000000ll) {
             // Drain endpoint_store_->waiting_list_ even when no new
             // insertions are happening. Without this, reclaim only runs

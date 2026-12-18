@@ -47,6 +47,9 @@ def _require_load_plan(plan: WeightLoadPlan) -> None:
 
 
 class WeightStore:
+    _backend_factory = StoreBackend
+    _default_config_factory = staticmethod(default_config_factory)
+
     def __init__(
         self,
         store: object,
@@ -63,9 +66,9 @@ class WeightStore:
             or max_region_segments <= 0
         ):
             raise ValueError("range limits must be positive")
-        self.store = StoreBackend(store)
+        self.store = self._backend_factory(store)
         self.key_prefix = key_prefix.strip("/")
-        self.config_factory = config_factory or default_config_factory
+        self.config_factory = config_factory or self._default_config_factory
         self.max_range_bytes = max_range_bytes
         self.max_ranges_per_request = max_ranges_per_request
         self.max_region_segments = max_region_segments

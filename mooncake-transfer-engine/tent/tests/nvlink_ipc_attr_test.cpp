@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <set>
 #include <string>
@@ -65,6 +66,8 @@ MockCudaState& mockCuda() {
     static MockCudaState state;
     return state;
 }
+
+int cuda_driver_handle;
 
 cudaIpcMemHandle_t makeHandle(uint8_t tag) {
     cudaIpcMemHandle_t handle{};
@@ -137,6 +140,26 @@ CUresult CUDAAPI __wrap_cuMemGetAddressRange_v2(CUdeviceptr* pbase,
         }
     }
     return CUDA_ERROR_INVALID_VALUE;
+}
+
+void* __real_dlopen(const char* filename, int flags);
+void* __real_dlsym(void* handle, const char* name);
+
+void* __wrap_dlopen(const char* filename, int flags) {
+    if (filename && std::strcmp(filename, "libcuda.so.1") == 0)
+        return &cuda_driver_handle;
+    return __real_dlopen(filename, flags);
+}
+
+void* __wrap_dlsym(void* handle, const char* name) {
+    if (handle != &cuda_driver_handle) return __real_dlsym(handle, name);
+    if (std::strcmp(name, "cuMemRetainAllocationHandle") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuMemRetainAllocationHandle);
+    if (std::strcmp(name, "cuMemRelease") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuMemRelease);
+    if (std::strcmp(name, "cuMemGetAddressRange_v2") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuMemGetAddressRange_v2);
+    return nullptr;
 }
 
 cudaError_t CUDARTAPI __wrap_cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle,
