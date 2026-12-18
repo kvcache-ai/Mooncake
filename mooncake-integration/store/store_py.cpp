@@ -63,27 +63,33 @@ std::string compressed_storage_key(const std::string &key) {
     return "__mc_codec__/deflate-raw-v1/" + key;
 }
 
-std::string compression_result(compression::Result result) {
+std::string compression_result(compression::Result result,
+                               std::optional<size_t> index = std::nullopt) {
     if (result) return std::move(*result);
+    const std::string prefix =
+        index ? "get_compressed_batch: item[" + std::to_string(*index) + "]: "
+              : "";
     switch (result.error()) {
         case ErrorCode::CHECKSUM_MISMATCH:
-            throw std::invalid_argument("compressed object checksum mismatch");
+            throw std::invalid_argument(prefix +
+                                        "compressed object checksum mismatch");
         case ErrorCode::BUFFER_OVERFLOW:
-            throw std::length_error("compressed object exceeds limit");
+            throw std::length_error(prefix + "compressed object exceeds limit");
         case ErrorCode::INVALID_PARAMS:
             throw std::invalid_argument(
-                "invalid compressed record or codec parameters");
+                prefix + "invalid compressed record or codec parameters");
         case ErrorCode::NOT_SUPPORTED:
-            throw std::runtime_error("Mooncake built without QAT");
+            throw std::runtime_error(prefix + "Mooncake built without QAT");
         case ErrorCode::NO_AVAILABLE_HANDLE:
             throw std::bad_alloc();
         default:
-            throw std::runtime_error("compression backend failed");
+            throw std::runtime_error(prefix + "compression backend failed");
     }
 }
 
 py::object decode_compressed(const std::shared_ptr<BufferHandle> &handle,
-                             compression::Backend backend, size_t max_output) {
+                             compression::Backend backend, size_t max_output,
+                             std::optional<size_t> index = std::nullopt) {
     if (!handle) return py::none();
     std::string decoded;
     {
@@ -93,9 +99,11 @@ py::object decode_compressed(const std::shared_ptr<BufferHandle> &handle,
                 .FindDeviceForPointer(handle->ptr()))
             throw std::invalid_argument(
                 "get_compressed requires a host buffer");
-        decoded = compression_result(compression::Decode(
-            {static_cast<const char *>(handle->ptr()), handle->size()}, backend,
-            max_output));
+        decoded = compression_result(
+            compression::Decode(
+                {static_cast<const char *>(handle->ptr()), handle->size()},
+                backend, max_output),
+            index);
     }
     return py::bytes(decoded.data(), decoded.size());
 }
@@ -752,20 +760,25 @@ class MooncakeStorePyWrapper {
     MooncakeStorePyWrapper() = default;
 
 #ifdef MOONCAKE_STORE_COMPRESSION
+    std::mutex kv_lifecycle_mutex_;
     size_t active_kv_operations_{};
 
     struct KvOperation {
-        explicit KvOperation(MooncakeStorePyWrapper &owner)
-            : client(owner.store_), active(owner.active_kv_operations_) {
+        explicit KvOperation(MooncakeStorePyWrapper &owner) : owner_(owner) {
+            std::lock_guard lock(owner.kv_lifecycle_mutex_);
             if (!owner.is_client_initialized())
                 throw std::runtime_error("Store not initialized");
-            ++active;
+            client = owner.store_;
+            ++owner.active_kv_operations_;
         }
         KvOperation(const KvOperation &) = delete;
-        ~KvOperation() { --active; }
+        ~KvOperation() {
+            std::lock_guard lock(owner_.kv_lifecycle_mutex_);
+            --owner_.active_kv_operations_;
+        }
 
+        MooncakeStorePyWrapper &owner_;
         std::shared_ptr<PyClient> client;
-        size_t &active;
     };
 #endif
 
@@ -3646,9 +3659,9 @@ NB_MODULE(_store, m) {
                     throw std::runtime_error("KV batch read failed");
                 py::gil_scoped_acquire acquire;
                 py::list result;
-                for (const auto &handle : handles)
-                    result.append(
-                        decode_compressed(handle, engine, max_output));
+                for (size_t index = 0; index < handles.size(); ++index)
+                    result.append(decode_compressed(handles[index], engine,
+                                                    max_output, index));
                 return result;
             },
             py::arg("keys"), py::arg("max_output"), py::arg("backend") = "cpu")
@@ -3812,6 +3825,7 @@ NB_MODULE(_store, m) {
             "close",
             [](MooncakeStorePyWrapper &self) {
 #ifdef MOONCAKE_STORE_COMPRESSION
+                std::lock_guard lock(self.kv_lifecycle_mutex_);
                 if (self.active_kv_operations_)
                     throw std::runtime_error("Store has active KV operations");
 #endif

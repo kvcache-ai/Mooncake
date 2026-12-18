@@ -161,6 +161,74 @@ def check_mutable_inputs(store, prefix):
         assert store.remove(store.compressed_storage_key(key), True) == 0
 
 
+def check_batch_error(store, prefix):
+    keys = [prefix + suffix for suffix in ("small", "large")]
+    assert store.put_compressed_batch(keys, [b"a", b"bc"], "cpu") == 0
+    try:
+        mixed = [keys[0], prefix + "absent", keys[1]]
+        assert store.get_compressed_batch(mixed, 2) == [b"a", None, b"bc"]
+        try:
+            store.get_compressed_batch(keys, 1)
+        except ValueError as error:
+            assert "item[1]" in str(error) and "exceeds limit" in str(error), error
+        else:
+            raise AssertionError("accepted oversized batch item")
+        corrupt = prefix + "corrupt"
+        frame = bytearray(store.get(store.compressed_storage_key(keys[1])))
+        frame[-1] ^= 1
+        assert store.put(store.compressed_storage_key(corrupt), bytes(frame)) == 0
+        keys.append(corrupt)
+        try:
+            store.get_compressed_batch(mixed + [corrupt], 2)
+        except ValueError as error:
+            assert "item[3]" in str(error) and "checksum mismatch" in str(error), error
+        else:
+            raise AssertionError("accepted corrupt batch item")
+    finally:
+        for key in keys:
+            assert store.remove(store.compressed_storage_key(key), True) == 0
+
+
+def check_active_close(store, prefix):
+    if sys.version_info < (3, 12):
+        return
+
+    class PausedBuffer:
+        def __init__(self):
+            self.entered = threading.Event()
+            self.resume = threading.Event()
+
+        def __buffer__(self, flags):
+            self.entered.set()
+            assert self.resume.wait(15)
+            return memoryview(b"payload")
+
+    buffers = [PausedBuffer(), PausedBuffer()]
+    keys = [prefix + suffix for suffix in ("first", "second")]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(store.put_compressed, key, buf, "cpu")
+            for key, buf in zip(keys, buffers)
+        ]
+        try:
+            assert all(buf.entered.wait(15) for buf in buffers)
+            for buf, future in zip(buffers, futures):
+                try:
+                    store.close()
+                except RuntimeError as error:
+                    assert "active" in str(error)
+                else:
+                    raise AssertionError("closed a store with active writes")
+                buf.resume.set()
+                assert future.result(timeout=15) == 0
+        finally:
+            for buf in buffers:
+                buf.resume.set()
+    for key in keys:
+        assert store.get_compressed(key, 7) == b"payload"
+        assert store.remove(store.compressed_storage_key(key), True) == 0
+
+
 def concurrent_run(store, args, value, mode, workload, threads):
     prefix = uuid.uuid4().hex
     keys = [f"{prefix}:{index}" for index in range(args.samples)]
@@ -297,6 +365,8 @@ def main():
     workers = []
     try:
         check_mutable_inputs(store, prefix)
+        check_batch_error(store, prefix)
+        check_active_close(store, prefix)
         if args.threads:
             concurrent_matrix(store, args)
             return

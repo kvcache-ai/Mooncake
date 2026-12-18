@@ -88,11 +88,16 @@ assert store.get_compressed_batch(["a", "b"], max_output=len(payload)) == [paylo
 store.remove(store.compressed_storage_key("a"))
 ```
 
-`get_compressed` returns `None` when no object is returned. Malformed records raise,
-including inside a batch.
+`get_compressed` returns `None` when no object is returned. `get_compressed_batch`
+keeps those `None` entries in input order. On a malformed record, checksum
+mismatch or output limit violation, the batch raises instead of returning a
+partial list. The exception identifies the zero-based position in `keys`, e.g.
+`get_compressed_batch: item[2]: compressed object checksum mismatch`.
 
-If a compression operation is active, `close()` raises `RuntimeError` without
-tearing down the client. Retry after all calls have returned.
+While any of the four compressed read/write calls is active, `close()` raises
+`RuntimeError` without tearing down the client. Retry after all calls return.
+This guard does not cover ordinary `put`/`get` or other Store methods. Callers
+must coordinate those operations with shutdown and initialization themselves.
 
 Both `put_compressed` and `put_compressed_batch` accept the optional `config` argument used
 by `put`. For example, pass a `ReplicateConfig` with `replica_num = 2` to
