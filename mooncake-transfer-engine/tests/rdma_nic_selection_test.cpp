@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Hardware-free tests for MC_RDMA_NIC_SELECTION=local: the preferred-NIC map,
+// Hardware-free tests for MC_RDMA_NIC_SELECTION: the registration maps,
 // the environment knob, and device selection over sparse (zero-key) MRs,
 // including segments whose topology a peer rebuilt after an HCA went down.
 
@@ -21,11 +21,14 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "config.h"
+#include "cuda_alike.h"
 #include "error.h"
 #include "topology.h"
 #include "transport/rdma_transport/rdma_transport.h"
@@ -54,6 +57,69 @@ TEST(RdmaPreferredNicIndexMapTest, MissingAndDuplicatePreferredDevices) {
     EXPECT_TRUE(buildPreferredNicIndexMap(matrix, {}).empty());
 }
 
+class RdmaSwitchMapTest : public ::testing::Test {
+   protected:
+    std::filesystem::path sysfs;
+    const std::string gpu = GPU_PREFIX + "0";
+    const std::string bdf = "0000:04:00.0";
+    void SetUp() override {
+        char path[] = "/tmp/mc-switch-XXXXXX";
+        ASSERT_NE(mkdtemp(path), nullptr);
+        sysfs = path;
+    }
+    void TearDown() override {
+        if (!sysfs.empty()) std::filesystem::remove_all(sysfs);
+    }
+    void link(const std::string &name, const std::string &path) {
+        auto endpoint = sysfs / "devices/pci0000:00" / path;
+        auto alias = name == gpu ? sysfs / "bus/pci/devices" / bdf
+                                 : sysfs / "class/infiniband" / name / "device";
+        std::filesystem::create_directories(endpoint);
+        std::filesystem::create_directories(alias.parent_path());
+        std::filesystem::create_directory_symlink(endpoint, alias);
+    }
+};
+
+TEST_F(RdmaSwitchMapTest, IncludesLocalSparesAndRejectsCrossRootPreferred) {
+    const std::string sw = "0000:00:01.0/0000:01:00.0/";
+    link(gpu, sw + "0000:02:01.0/" + bdf);
+    link("near", sw + "0000:02:02.0/0000:05:00.0");
+    link("spare", sw + "0000:02:03.0/0000:06:00.0/0000:07:00.0");
+    link("far", "0000:00:02.0/0000:11:00.0/0000:12:00.0");
+    std::ofstream(sysfs / "devices/pci0000:00" / sw / "class") << "0x060400";
+    std::ofstream(sysfs / "devices/pci0000:00/0000:00:02.0/0000:11:00.0/class")
+        << "0x060400";
+    auto select = [&](const TopologyMatrix &matrix) {
+        return buildSwitchLocalNicIndexMap(
+            matrix, {"far", "", "spare", "near", "missing"}, {bdf}, sysfs);
+    };
+    TopologyMatrix matrix;
+    matrix["cpu:0"] = {"cpu:0", {"far"}, {}};
+    EXPECT_EQ(select(matrix).at(gpu), (std::vector<size_t>{2, 3}));
+    matrix["*"] = {"*", {"near"}, {}};
+    EXPECT_EQ(select(matrix).at(gpu), (std::vector<size_t>{3}));
+    matrix[gpu] = {gpu, {"far"}, {"spare"}};
+    EXPECT_EQ(select(matrix).at(gpu), (std::vector<size_t>{2}));
+    matrix[gpu] = {gpu, {"far"}, {}};
+    EXPECT_TRUE(select(matrix).empty());
+    matrix[gpu] = {gpu, {}, {}};
+    EXPECT_TRUE(select(matrix).empty());
+}
+
+TEST_F(RdmaSwitchMapTest, RejectsRootPortAndUnknownPaths) {
+    link(gpu, "0000:00:01.0/" + bdf);
+    link("nic", "0000:00:01.0/0000:04:01.0");
+    const auto bridge = sysfs / "devices/pci0000:00/0000:00:01.0";
+    std::ofstream(bridge / "class") << "0x060400";
+    EXPECT_TRUE(buildSwitchLocalNicIndexMap({}, {"nic"}, {bdf}, sysfs).empty());
+    std::ofstream(bridge / "vendor") << "0x1b36";
+    std::ofstream(bridge / "device") << "0x0001";
+    const auto map = buildSwitchLocalNicIndexMap({}, {"missing", "nic"},
+                                                 {bdf, "", "missing"}, sysfs);
+    ASSERT_EQ(map.size(), 1u);
+    EXPECT_EQ(map.at(gpu), (std::vector<size_t>{1}));
+}
+
 class RdmaNicSelectionEnvTest : public ::testing::Test {
    protected:
     void SetUp() override {
@@ -78,8 +144,11 @@ TEST_F(RdmaNicSelectionEnvTest, DefaultsToAll) {
     EXPECT_EQ(config.rdma_nic_selection, NicSelection::ALL);
 }
 
-TEST_F(RdmaNicSelectionEnvTest, LocalAndExplicitAllAreCaseInsensitive) {
+TEST_F(RdmaNicSelectionEnvTest, PoliciesAreCaseInsensitive) {
     GlobalConfig config;
+    ASSERT_EQ(::setenv("MC_RDMA_NIC_SELECTION", "SwItCh", 1), 0);
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.rdma_nic_selection, NicSelection::SWITCH);
     ASSERT_EQ(::setenv("MC_RDMA_NIC_SELECTION", "LoCaL", 1), 0);
     loadGlobalConfig(config);
     EXPECT_EQ(config.rdma_nic_selection, NicSelection::LOCAL);

@@ -203,6 +203,14 @@ class Topology {
 std::unordered_map<std::string, std::vector<size_t>> buildPreferredNicIndexMap(
     const TopologyMatrix &matrix, const std::vector<std::string> &device_names);
 
+// Local RDMA registration only. GPU BDFs are indexed by visible GPU ordinal,
+// and empty device names preserve the slots of HCAs that failed to open.
+std::unordered_map<std::string, std::vector<size_t>>
+buildSwitchLocalNicIndexMap(const TopologyMatrix &matrix,
+                            const std::vector<std::string> &device_names,
+                            const std::vector<std::string> &gpu_bdfs,
+                            const std::string &sysfs = "/sys");
+
 }  // namespace mooncake
 
 #endif  // TOPOLOGY_H

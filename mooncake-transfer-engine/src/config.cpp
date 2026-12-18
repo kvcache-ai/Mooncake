@@ -63,19 +63,22 @@ bool parseBoolConfigEnv(const char* value, const char* env_name, bool& output) {
     return false;
 }
 
-// Parses an all|local NIC selection variable; an unset or invalid value
-// keeps the current setting.
-void parseNicSelectionEnv(const char* env_name, NicSelection& output) {
+void parseNicSelectionEnv(const char* env_name, NicSelection& output,
+                          bool allow_switch = false) {
     const char* value = std::getenv(env_name);
     if (!value) return;
     if (strcasecmp(value, "all") == 0) {
         output = NicSelection::ALL;
     } else if (strcasecmp(value, "local") == 0) {
         output = NicSelection::LOCAL;
+    } else if (allow_switch && strcasecmp(value, "switch") == 0) {
+        output = NicSelection::SWITCH;
     } else {
         LOG(WARNING) << "Invalid " << env_name
                      << " environment value: " << value
-                     << ", expected all|local, keeping default";
+                     << ", expected all|local"
+                     << (allow_switch ? "|switch" : "")
+                     << ", keeping current setting";
     }
 }
 
@@ -830,7 +833,8 @@ void loadGlobalConfig(GlobalConfig& config) {
     }
 
     parseNicSelectionEnv("MC_EFA_NIC_SELECTION", config.efa_nic_selection);
-    parseNicSelectionEnv("MC_RDMA_NIC_SELECTION", config.rdma_nic_selection);
+    parseNicSelectionEnv("MC_RDMA_NIC_SELECTION", config.rdma_nic_selection,
+                         /*allow_switch=*/true);
 
     if (const char* value = std::getenv("MC_HIP_KFD_PIN_FIX")) {
         const auto parsed = TryParseBool(value);
@@ -1150,8 +1154,9 @@ void dumpGlobalConfig() {
               << (config.efa_nic_selection == EfaNicSelection::LOCAL ? "local"
                                                                      : "all");
     LOG(INFO) << "rdma_nic_selection = "
-              << (config.rdma_nic_selection == NicSelection::LOCAL ? "local"
-                                                                   : "all");
+              << (config.rdma_nic_selection == NicSelection::SWITCH  ? "switch"
+                  : config.rdma_nic_selection == NicSelection::LOCAL ? "local"
+                                                                     : "all");
     LOG(INFO) << "ib_traffic_class = " << config.ib_traffic_class;
     LOG(INFO) << "ib_service_level = " << config.ib_service_level;
     LOG(INFO) << "ib_timeout = " << config.ib_timeout;

@@ -41,6 +41,7 @@
 #include <dlfcn.h>
 
 #include "buffer_range_index.h"
+#include "char_util.h"
 #include "common.h"
 #include "config.h"
 #include "cuda_alike.h"
@@ -617,8 +618,7 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
     std::string resolved_name = name;
 
     // The HCAs this buffer is registered on, as indices into context_list_.
-    // By default every HCA. With MC_RDMA_NIC_SELECTION=local, GPU memory is
-    // registered only on the HCAs the topology prefers for its GPU. Skipped
+    // Local and switch restrict GPU memory to the eligible contexts. Skipped
     // HCAs keep their slots in the published lkey/rkey arrays with zero keys,
     // which device selection already skips, so a device index still names the
     // same NIC in context_list_, the segment's devices and every key array.
@@ -626,9 +626,38 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
     // a NUMA node's preferred set is not a GPU rail group.
     std::vector<size_t> registration_nics;
     bool narrowed = false;
-    if (globalConfig().rdma_nic_selection == NicSelection::LOCAL) {
+    const auto selection = globalConfig().rdma_nic_selection;
+    if (selection != NicSelection::ALL) {
         std::string location = name;
-        if (name == kWildcardLocation) {
+#ifdef USE_CUDA
+        if (selection == NicSelection::SWITCH) {
+            // A location hint must not authorize a different GPU's NICs.
+            cudaPointerAttributes attr{};
+            auto rc = cudaPointerGetAttributes(&attr, addr);
+            if (rc == cudaErrorNoDevice || rc == cudaErrorInsufficientDriver) {
+                // A CUDA build can also run on a host-only Store client.
+                (void)cudaGetLastError();
+            } else if (rc != cudaSuccess) {
+                LOG(ERROR) << "Cannot determine GPU for " << addr << ": "
+                           << cudaGetErrorString(rc);
+                return ERR_DEVICE_NOT_FOUND;
+            } else if (attr.type == cudaMemoryTypeManaged) {
+                LOG(ERROR) << "Switch-local registration requires a fixed GPU "
+                              "for managed memory at "
+                           << addr;
+                return ERR_INVALID_ARGUMENT;
+            } else if (attr.type == cudaMemoryTypeDevice) {
+                location = GPU_PREFIX + std::to_string(attr.device);
+                if (name != kWildcardLocation && name != location) {
+                    LOG(ERROR) << "GPU buffer " << addr << " is on " << location
+                               << ", requested " << name;
+                    return ERR_INVALID_ARGUMENT;
+                }
+                resolved_name = location;
+            }
+        }
+#endif
+        if (location == kWildcardLocation) {
             // For device memory this is a pointer-attribute query; it does not
             // depend on the pages having been touched.
             const auto entries = getMemoryLocation(addr, length, true);
@@ -638,11 +667,12 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
             auto it = local_nic_map_.find(location);
             if (it == local_nic_map_.end()) {
                 // Fail closed rather than silently registering on every HCA.
-                LOG(ERROR) << "MC_RDMA_NIC_SELECTION=local: no opened "
-                              "topology-preferred HCA for "
-                           << location << " (buffer " << addr
-                           << "); check the topology and device filters, or "
-                              "set MC_RDMA_NIC_SELECTION=all";
+                LOG(ERROR) << "No opened "
+                           << (selection == NicSelection::SWITCH
+                                   ? "switch-local"
+                                   : "topology-preferred")
+                           << " HCA for " << location << " (buffer " << addr
+                           << "); check the topology and device filters";
                 return ERR_DEVICE_NOT_FOUND;
             }
             registration_nics = it->second;
@@ -1099,7 +1129,7 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
             // Registration faults in untouched host pages. Resolve the original
             // buffer's first page only after it has been pinned, or NUMA
             // discovery can retain "*" and select NICs on unrelated NUMA nodes.
-            if (ci == 0 && name == kWildcardLocation) {
+            if (ci == 0 && resolved_name == kWildcardLocation) {
                 const auto entries = getMemoryLocation(addr, length, true);
                 resolved_name = entries[0].location;
             }
@@ -1123,11 +1153,8 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
                 std::all_of(
                     buffer_desc.lkey.begin(), buffer_desc.lkey.end(),
                     [](BufferDesc::mr_key_t key) { return key == 0; })) {
-                LOG(ERROR) << "MC_RDMA_NIC_SELECTION=local: no "
-                              "topology-preferred HCA of "
-                           << resolved_name << " holds an MR for " << chunk_addr
-                           << "; fix the topology or set "
-                              "MC_RDMA_NIC_SELECTION=all";
+                LOG(ERROR) << "No eligible HCA of " << resolved_name
+                           << " holds an MR for " << chunk_addr;
                 unregisterChunkMRs(chunk_addr);
                 rollbackPlan(plan, ci);
                 err = ERR_DEVICE_NOT_FOUND;
@@ -2537,16 +2564,39 @@ int RdmaTransport::initializeRdmaResources() {
         LOG(ERROR) << "RdmaTransport: No available RNIC";
         return ERR_DEVICE_NOT_FOUND;
     }
-    if (globalConfig().rdma_nic_selection == NicSelection::LOCAL) {
-        // Index by context_list_ slot. A failed RNIC keeps its placeholder
-        // slot but disableDevice() already removed it from every preferred
-        // list, so it never enters the map.
+    const auto selection = globalConfig().rdma_nic_selection;
+    if (selection != NicSelection::ALL) {
+        // Keep context slots stable even for failed RNICs. An implicit GPU
+        // entry in a CPU-only matrix must also skip inactive placeholders.
         std::vector<std::string> context_names;
         context_names.reserve(context_list_.size());
         for (const auto &context : context_list_)
-            context_names.push_back(context->deviceName());
-        local_nic_map_ = buildPreferredNicIndexMap(local_topology_->getMatrix(),
-                                                   context_names);
+            context_names.push_back(selection == NicSelection::SWITCH &&
+                                            !context->active()
+                                        ? ""
+                                        : context->deviceName());
+        if (selection == NicSelection::SWITCH) {
+            std::vector<std::string> gpu_bdfs;
+#ifdef USE_CUDA
+            int count = 0;
+            if (cudaGetDeviceCount(&count) == cudaSuccess) {
+                gpu_bdfs.resize(count);
+                for (int i = 0; i < count; ++i) {
+                    char bdf[32];
+                    if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), i) !=
+                        cudaSuccess)
+                        continue;
+                    for (char *p = bdf; *p; ++p) *p = to_lower(*p);
+                    gpu_bdfs[i] = bdf;
+                }
+            }
+#endif
+            local_nic_map_ = buildSwitchLocalNicIndexMap(
+                local_topology_->getMatrix(), context_names, gpu_bdfs);
+        } else {
+            local_nic_map_ = buildPreferredNicIndexMap(
+                local_topology_->getMatrix(), context_names);
+        }
         for (const auto &entry : local_nic_map_) {
             if (entry.first.rfind(GPU_PREFIX, 0) != 0) continue;
             std::string nic_list;
@@ -2554,8 +2604,11 @@ int RdmaTransport::initializeRdmaResources() {
                 if (!nic_list.empty()) nic_list += ",";
                 nic_list += context_names[i];
             }
-            LOG(INFO) << "RdmaTransport: MC_RDMA_NIC_SELECTION=local, "
-                      << entry.first << " registers on [" << nic_list << "]";
+            LOG(INFO) << "RdmaTransport: MC_RDMA_NIC_SELECTION="
+                      << (selection == NicSelection::SWITCH ? "switch"
+                                                            : "local")
+                      << ", " << entry.first << " registers on [" << nic_list
+                      << "]";
         }
     }
     return 0;

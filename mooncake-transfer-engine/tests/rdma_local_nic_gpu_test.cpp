@@ -52,7 +52,7 @@ struct GpuBuffer {
 };
 
 class RdmaLocalNicGpuTest
-    : public ::testing::TestWithParam<std::tuple<bool, int, bool>> {};
+    : public ::testing::TestWithParam<std::tuple<NicSelection, int, bool>> {};
 
 TEST_P(RdmaLocalNicGpuTest, TwoEnginesRegisterAndTransferAcrossMrBoundaries) {
     if (!std::getenv("MC_RUN_RDMA_GPU_TESTS"))
@@ -61,7 +61,12 @@ TEST_P(RdmaLocalNicGpuTest, TwoEnginesRegisterAndTransferAcrossMrBoundaries) {
     int gpu_count = 0;
     ASSERT_EQ(cudaGetDeviceCount(&gpu_count), cudaSuccess);
     ASSERT_GE(gpu_count, 1);
-    auto [local, parallel, chunked] = GetParam();
+    auto [selection, parallel, chunked] = GetParam();
+    // For switch tests expose GPUs sharing exactly one local HCA and leave
+    // at least one other HCA visible. The expected NIC is independent of TE.
+    const auto *switch_nic = std::getenv("MC_TEST_SWITCH_NIC");
+    if (selection == NicSelection::SWITCH && !switch_nic)
+        GTEST_SKIP() << "Set MC_TEST_SWITCH_NIC to the expected local HCA";
     auto &config = globalConfig();
     struct RestoreConfig {
         GlobalConfig &config;
@@ -77,7 +82,7 @@ TEST_P(RdmaLocalNicGpuTest, TwoEnginesRegisterAndTransferAcrossMrBoundaries) {
         }
     } restore{config, config.rdma_nic_selection, config.max_mr_size,
               config.parallel_reg_mr, config.enable_dest_device_affinity};
-    config.rdma_nic_selection = local ? NicSelection::LOCAL : NicSelection::ALL;
+    config.rdma_nic_selection = selection;
     config.parallel_reg_mr = parallel;
     // Ionic cannot hairpin between different ports on the same host. Keep
     // loopback on the same port even when ALL-mode retries pick another rail.
@@ -122,7 +127,13 @@ TEST_P(RdmaLocalNicGpuTest, TwoEnginesRegisterAndTransferAcrossMrBoundaries) {
             size_t chunks = 0;
             const auto location = GPU_PREFIX + std::to_string(buffer->gpu);
             std::vector<size_t> expected_nics;
-            if (local) {
+            if (selection == NicSelection::SWITCH) {
+                ASSERT_GE(device_names.size(), 2u);
+                auto it = std::find(device_names.begin(), device_names.end(),
+                                    switch_nic);
+                ASSERT_NE(it, device_names.end());
+                expected_nics.push_back(it - device_names.begin());
+            } else if (selection == NicSelection::LOCAL) {
                 ASSERT_TRUE(preferred.count(location));
                 expected_nics = preferred.at(location);
             } else {
@@ -148,9 +159,9 @@ TEST_P(RdmaLocalNicGpuTest, TwoEnginesRegisterAndTransferAcrossMrBoundaries) {
                 }
             }
             EXPECT_EQ(chunks, chunked ? 4u : 1u);
-            std::cout << "GPU_MR_CHECK local=" << local
-                      << " parallel=" << parallel << " gpu=" << buffer->gpu
-                      << " chunks=" << chunks
+            std::cout << "GPU_MR_CHECK selection="
+                      << static_cast<int>(selection) << " parallel=" << parallel
+                      << " gpu=" << buffer->gpu << " chunks=" << chunks
                       << " registered_nics=" << expected_nics.size() << "/"
                       << desc->devices.size() << std::endl;
         }
@@ -189,6 +200,11 @@ TEST_P(RdmaLocalNicGpuTest, TwoEnginesRegisterAndTransferAcrossMrBoundaries) {
                     ASSERT_EQ(cudaMemcpy(buffer->ptr, initial.data(), size,
                                          cudaMemcpyHostToDevice),
                               cudaSuccess);
+#ifdef USE_CUDA
+                    // A pageable H2D copy can return after staging. Finish
+                    // initializing both ranges before the RNIC touches them.
+                    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+#endif
                     auto batch = rdma->allocateBatchID(1);
                     Transport::TransferRequest request;
                     request.opcode = opcode;
@@ -231,7 +247,7 @@ TEST_P(RdmaLocalNicGpuTest, TwoEnginesRegisterAndTransferAcrossMrBoundaries) {
                 }
             }
             ASSERT_EQ(engine->unregisterLocalMemory(buffer->ptr), 0);
-            if (local) {
+            if (selection == NicSelection::LOCAL) {
                 // A GPU location without a preferred HCA must fail before
                 // creating any MR, and a later valid registration must still
                 // succeed.
@@ -239,6 +255,11 @@ TEST_P(RdmaLocalNicGpuTest, TwoEnginesRegisterAndTransferAcrossMrBoundaries) {
                     rdma->registerLocalMemory(buffer->ptr, size,
                                               GPU_PREFIX + "999", true, true),
                     ERR_DEVICE_NOT_FOUND);
+            }
+            if (selection == NicSelection::SWITCH) {
+                EXPECT_EQ(rdma->registerLocalMemory(buffer->ptr, size, "cpu:0",
+                                                    true, true),
+                          ERR_INVALID_ARGUMENT);
             }
             // True same-address re-registration checks cleanup of every chunk.
             ASSERT_EQ(engine->registerLocalMemory(buffer->ptr, size, "*"), 0);
@@ -248,10 +269,11 @@ TEST_P(RdmaLocalNicGpuTest, TwoEnginesRegisterAndTransferAcrossMrBoundaries) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(Modes, RdmaLocalNicGpuTest,
-                         ::testing::Combine(::testing::Bool(),
-                                            ::testing::Values(0, 1),
-                                            ::testing::Bool()));
+INSTANTIATE_TEST_SUITE_P(
+    Modes, RdmaLocalNicGpuTest,
+    ::testing::Combine(::testing::Values(NicSelection::ALL, NicSelection::LOCAL,
+                                         NicSelection::SWITCH),
+                       ::testing::Values(0, 1), ::testing::Bool()));
 #endif
 }  // namespace
 }  // namespace mooncake

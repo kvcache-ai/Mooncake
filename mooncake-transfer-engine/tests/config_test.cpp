@@ -538,6 +538,13 @@ TEST_F(EfaNicSelectionEnvTest, UnknownValueKeepsDefault) {
     EXPECT_EQ(config.efa_nic_selection, EfaNicSelection::ALL);
 }
 
+TEST_F(EfaNicSelectionEnvTest, SwitchIsRdmaOnly) {
+    ASSERT_EQ(::setenv("MC_EFA_NIC_SELECTION", "switch", 1), 0);
+    GlobalConfig config;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.efa_nic_selection, EfaNicSelection::LOCAL);
+}
+
 TEST_F(EfaNicSelectionEnvTest, EmptyStringKeepsDefault) {
     ASSERT_EQ(::setenv("MC_EFA_NIC_SELECTION", "", 1), 0);
     GlobalConfig config;

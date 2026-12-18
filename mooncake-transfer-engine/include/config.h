@@ -36,8 +36,9 @@ enum class EndpointStoreType {
 
 // Which NICs the EFA or RDMA transport registers a buffer on.
 enum class NicSelection {
-    ALL = 0,    // every NIC, the historical behavior
-    LOCAL = 1,  // device memory only on that GPU's topology-local NICs
+    ALL = 0,     // every NIC, the historical behavior
+    LOCAL = 1,   // device memory only on that GPU's topology-local NICs
+    SWITCH = 2,  // RDMA only: GPU memory on switch-local NICs, including spares
 };
 
 // Former EFA-only name, kept so existing code keeps building.
@@ -193,7 +194,8 @@ struct GlobalConfig {
     // (default) registers every buffer on every opened HCA. LOCAL registers
     // GPU memory only on the HCAs the topology prefers for that GPU and
     // publishes zero keys for the others; host memory keeps every HCA. Set via
-    // MC_RDMA_NIC_SELECTION=all|local.
+    // MC_RDMA_NIC_SELECTION=all|local|switch. SWITCH restricts registration
+    // to the GPU's PCI switch group, even for custom topology entries.
     NicSelection rdma_nic_selection = NicSelection::ALL;
     // Cap on EFA CQ poller threads. Set via MC_EFA_CQ_THREADS; 0 disables the
     // cap.

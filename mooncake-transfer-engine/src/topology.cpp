@@ -15,6 +15,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -1180,5 +1181,72 @@ std::unordered_map<std::string, std::vector<size_t>> buildPreferredNicIndexMap(
         if (!indices.empty()) nic_map.emplace(entry.first, std::move(indices));
     }
     return nic_map;
+}
+
+// A common host bridge or root port alone is insufficient. On a native PCIe
+// tree use the first PCI bridge below the root port, so cascaded switches
+// share a group. QEMU's conventional PCI bridge can instead expose a group
+// of passed-through endpoints directly on its secondary bus.
+static std::string pciSwitchGroup(const std::string &device) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto endpoint = fs::canonical(device, ec);
+    if (ec) return {};
+    fs::path child;
+    for (auto bridge = endpoint.parent_path(); bridge.has_relative_path();
+         child = bridge, bridge = bridge.parent_path()) {
+        if (!bridge.parent_path().filename().string().starts_with("pci"))
+            continue;
+        if (child.empty()) {
+            std::string vendor, id;
+            std::ifstream(bridge / "vendor") >> vendor;
+            std::ifstream(bridge / "device") >> id;
+            if (vendor != "0x1b36" || id != "0x0001") return {};
+            child = bridge;
+        }
+        std::string pci_class;
+        std::ifstream(child / "class") >> pci_class;
+        return pci_class.starts_with("0x0604") ? child.string() : "";
+    }
+    return {};
+}
+
+std::unordered_map<std::string, std::vector<size_t>>
+buildSwitchLocalNicIndexMap(const TopologyMatrix &matrix,
+                            const std::vector<std::string> &device_names,
+                            const std::vector<std::string> &gpu_bdfs,
+                            const std::string &sysfs) {
+    std::vector<std::string> groups(device_names.size());
+    for (size_t i = 0; i < device_names.size(); ++i) {
+        if (!device_names[i].empty())
+            groups[i] = pciSwitchGroup(sysfs + "/class/infiniband/" +
+                                       device_names[i] + "/device");
+    }
+
+    std::unordered_map<std::string, std::vector<size_t>> result;
+    for (size_t gpu = 0; gpu < gpu_bdfs.size(); ++gpu) {
+        if (gpu_bdfs[gpu].empty()) continue;
+        const auto group =
+            pciSwitchGroup(sysfs + "/bus/pci/devices/" + gpu_bdfs[gpu]);
+        if (group.empty()) continue;
+        const auto location = GPU_PREFIX + std::to_string(gpu);
+        auto entry = matrix.find(location);
+        if (entry == matrix.end()) entry = matrix.find(kWildcardLocation);
+        // A CPU-only matrix has no GPU allow-list. Still require a shared
+        // switch. An explicitly empty GPU entry must stay empty.
+        for (size_t i = 0; i < groups.size(); ++i) {
+            if (groups[i] != group) continue;
+            if (entry != matrix.end()) {
+                const auto &e = entry->second;
+                const auto listed = [&](const auto &names) {
+                    return std::find(names.begin(), names.end(),
+                                     device_names[i]) != names.end();
+                };
+                if (!listed(e.preferred_hca) && !listed(e.avail_hca)) continue;
+            }
+            result[location].push_back(i);
+        }
+    }
+    return result;
 }
 }  // namespace mooncake
