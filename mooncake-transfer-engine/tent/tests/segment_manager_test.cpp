@@ -25,11 +25,16 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
+#include <limits>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "tent/runtime/segment_manager.h"
@@ -960,6 +965,284 @@ TEST(SegmentTrackerTest, ConcurrentWritersVsSnapshotReaders) {
 
     EXPECT_EQ(failures.load(), 0);
     EXPECT_TRUE(buffersOf(manager->getLocal()).empty());
+}
+
+namespace {
+
+using Range = std::pair<uint64_t, uint64_t>;
+
+BufferDesc* referenceLinearFindBuffer(SegmentDesc& desc, uint64_t base,
+                                      uint64_t length) {
+    if (desc.type != SegmentType::Memory || base + length < base)
+        return nullptr;
+    for (auto& entry : std::get<MemorySegmentDesc>(desc.detail).buffers) {
+        if (entry.addr + entry.length < entry.addr) continue;
+        if (entry.addr <= base && base + length <= entry.addr + entry.length) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+SegmentDesc makeMemorySegment(const std::vector<Range>& ranges,
+                              bool sort_by_addr = false,
+                              bool build_index = true) {
+    SegmentDesc seg;
+    seg.type = SegmentType::Memory;
+    auto& mem = std::get<MemorySegmentDesc>(seg.detail);
+    mem.buffers.reserve(ranges.size());
+    for (const auto& [addr, length] : ranges) {
+        mem.buffers.push_back(makeBuffer(addr, length));
+    }
+    if (sort_by_addr) {
+        std::sort(mem.buffers.begin(), mem.buffers.end(),
+                  [](const BufferDesc& a, const BufferDesc& b) {
+                      return a.addr < b.addr;
+                  });
+    }
+    if (build_index) mem.rebuildBufferIndex();
+    return seg;
+}
+
+void setLocalBuffers(SegmentManager& manager,
+                     const std::vector<Range>& ranges) {
+    ASSERT_TRUE(manager
+                    .updateLocal([&](SegmentDesc& desc) -> Status {
+                        auto& buffers =
+                            std::get<MemorySegmentDesc>(desc.detail).buffers;
+                        buffers.clear();
+                        for (const auto& [addr, length] : ranges) {
+                            buffers.push_back(makeBuffer(addr, length));
+                        }
+                        return Status::OK();
+                    })
+                    .ok());
+}
+
+void expectMatchesLinear(SegmentDesc& seg, const std::vector<Range>& queries) {
+    for (const auto& [base, len] : queries) {
+        EXPECT_EQ(seg.findBuffer(base, len),
+                  referenceLinearFindBuffer(seg, base, len));
+    }
+}
+
+}  // namespace
+
+TEST(SegmentDescTest, FindBufferIndexedHandlesOverlappingNestedAndAliased) {
+    auto manager = makeManager();
+    // Sorted by (addr asc, length desc): outer, nested, deeper nested,
+    // staggered overlap, equal-start aliases (longer/shorter), and disjoint.
+    const std::vector<Range> ranges = {
+        {0x1000, 0x8000},  {0x3000, 0x1000},  {0x3200, 0x0600},
+        {0x3500, 0x7000},  {0x10000, 0x8000}, {0x10000, 0x4000},
+        {0x20000, 0x1000},
+    };
+    setLocalBuffers(*manager, ranges);
+
+    auto snapshot = manager->getLocal();
+    ASSERT_TRUE(snapshot->getMemory().hasValidBufferIndex());
+    const auto& buffers = buffersOf(snapshot);
+
+    EXPECT_EQ(snapshot->findBuffer(0x5000, 0x1000), &buffers[0]);
+    EXPECT_EQ(snapshot->findBuffer(0x3300, 0x0100), &buffers[0]);
+    EXPECT_EQ(snapshot->findBuffer(0x2000, 0x8500), nullptr);
+    EXPECT_EQ(snapshot->findBuffer(0x4000, 0x5500), &buffers[3]);
+    EXPECT_EQ(snapshot->findBuffer(0x10000, 0x2000), &buffers[4]);
+    EXPECT_EQ(snapshot->findBuffer(0x20000, 0x1000), &buffers[6]);
+    EXPECT_EQ(snapshot->findBuffer(0x20000, 0x1001), nullptr);
+    EXPECT_EQ(snapshot->findBuffer(0, 0), nullptr);
+    EXPECT_EQ(snapshot->findBuffer(0x1000, 0), &buffers[0]);
+    EXPECT_EQ(snapshot->findBuffer(0xA500, 0), &buffers[3]);
+    EXPECT_EQ(
+        snapshot->findBuffer(std::numeric_limits<uint64_t>::max() - 8, 16),
+        nullptr);
+}
+
+TEST(SegmentDescTest, FindBufferZeroLengthAndOverflowingEntriesFallback) {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+
+    // {0, UINT64_MAX} does not overflow u64 addition; {0, 0} falls through the
+    // query_end > 0 guard and still matches linear scan.
+    const std::vector<Range> max_ranges = {
+        {0, kMax},        {0, 0},           {0x1000, 0x1000},
+        {0x2000, 0x1000}, {0x3000, 0x1000}, {0x4000, 0x1000},
+    };
+    const std::vector<Range> max_queries = {
+        {0, 0},          {0, 1},    {0, kMax}, {0x1500, 0x100},
+        {kMax - 16, 16}, {kMax, 0}, {kMax, 1},
+    };
+    auto seg = makeMemorySegment(max_ranges);
+    EXPECT_TRUE(seg.getMemory().hasValidBufferIndex());
+    expectMatchesLinear(seg, max_queries);
+
+    // Any overflowing descriptor aborts index build and falls back to linear.
+    for (uint64_t overflow_addr : {uint64_t{1}, uint64_t{0xD000}}) {
+        auto ov = makeMemorySegment({{0, 0},
+                                     {overflow_addr, kMax},
+                                     {0x10000, 0x1000},
+                                     {0x20000, 0x1000},
+                                     {0x30000, 0x1000},
+                                     {0x40000, 0x1000}},
+                                    /*sort_by_addr=*/true);
+        EXPECT_FALSE(ov.getMemory().hasValidBufferIndex());
+        expectMatchesLinear(ov, {{0, 0},
+                                 {0, 1},
+                                 {overflow_addr, 0},
+                                 {overflow_addr, 0x100},
+                                 {0x10000, 0x500},
+                                 {0x40000, 0x1000},
+                                 {kMax - 4, 8}});
+    }
+}
+
+TEST(SegmentDescTest, FindBufferFallsBackOnUnsortedAndDirectlyMutatedDesc) {
+    const std::vector<Range> unsorted = {
+        {0x5000, 0x1000}, {0x1000, 0x1000}, {0x3000, 0x1000},
+        {0x2000, 0x1000}, {0x4000, 0x1000},
+    };
+    auto raw = makeMemorySegment(unsorted, /*sort_by_addr=*/false,
+                                 /*build_index=*/false);
+    auto& mem = std::get<MemorySegmentDesc>(raw.detail);
+    EXPECT_FALSE(mem.hasValidBufferIndex());
+    EXPECT_EQ(raw.findBuffer(0x1200, 0x100), &mem.buffers[1]);
+
+    // rebuildBufferIndex() refuses unsorted buffers.
+    mem.rebuildBufferIndex();
+    EXPECT_FALSE(mem.hasValidBufferIndex());
+    EXPECT_EQ(raw.findBuffer(0x3200, 0x100), &mem.buffers[2]);
+
+    // Direct post-build mutation invalidates stamp.
+    std::sort(mem.buffers.begin(), mem.buffers.end(),
+              [](const BufferDesc& a, const BufferDesc& b) {
+                  return a.addr < b.addr;
+              });
+    mem.rebuildBufferIndex();
+    ASSERT_TRUE(mem.hasValidBufferIndex());
+    mem.buffers.push_back(makeBuffer(0x6000, 0x1000));
+    EXPECT_FALSE(mem.hasValidBufferIndex());
+    EXPECT_EQ(raw.findBuffer(0x6100, 0x100), &mem.buffers.back());
+}
+
+TEST(SegmentDescTest, UpdateLocalClearsIndexBeforeCallbackOnInPlaceMutation) {
+    auto manager = makeManager();
+    setLocalBuffers(*manager, {{0, 2}, {10, 2}, {20, 2}, {30, 2}, {40, 2}});
+    auto before = manager->getLocal();
+    ASSERT_TRUE(before->getMemory().hasValidBufferIndex());
+    EXPECT_EQ(before->findBuffer(16, 1), nullptr);
+
+    // Same-size in-place mutation keeps front/back and size unchanged;
+    // updateLocal() must clear the cloned index before invoking the callback.
+    ASSERT_TRUE(manager
+                    ->updateLocal([](SegmentDesc& desc) -> Status {
+                        auto& mem = std::get<MemorySegmentDesc>(desc.detail);
+                        EXPECT_FALSE(mem.hasValidBufferIndex());
+                        mem.buffers[1].length = 8;
+                        EXPECT_EQ(desc.findBuffer(16, 1), &mem.buffers[1]);
+                        EXPECT_EQ(desc.findBuffer(18, 1), nullptr);
+                        return Status::OK();
+                    })
+                    .ok());
+
+    auto after = manager->getLocal();
+    ASSERT_TRUE(after->getMemory().hasValidBufferIndex());
+    EXPECT_EQ(after->findBuffer(16, 1), &buffersOf(after)[1]);
+    EXPECT_EQ(after->findBuffer(18, 1), nullptr);
+    EXPECT_TRUE(before->getMemory().hasValidBufferIndex());
+    EXPECT_EQ(before->findBuffer(16, 1), nullptr);
+}
+
+TEST(SegmentDescTest, JsonRoundTripKeepsWireSchemaAndRebuildsIndex) {
+    auto manager = makeManager();
+    std::vector<Range> ranges;
+    for (uint64_t i = 0; i < 8; ++i) {
+        ranges.emplace_back(0x10000 + i * 0x2000, 0x1000);
+    }
+    setLocalBuffers(*manager, ranges);
+
+    auto snapshot = manager->getLocal();
+    ASSERT_TRUE(snapshot->getMemory().hasValidBufferIndex());
+
+    json encoded = *snapshot;
+    const auto& detail_json = encoded.at("detail");
+    std::set<std::string> keys;
+    for (auto it = detail_json.begin(); it != detail_json.end(); ++it) {
+        keys.insert(it.key());
+    }
+    EXPECT_EQ(keys, (std::set<std::string>{"buffers", "device_attrs", "devices",
+                                           "topology", "transport_attrs"}));
+
+    SegmentDesc decoded = encoded.get<SegmentDesc>();
+    EXPECT_TRUE(decoded.getMemory().hasValidBufferIndex());
+    EXPECT_EQ(decoded.getMemory().buffer_prefix_max_end.size(), 8u);
+    for (uint64_t i = 0; i < 8; ++i) {
+        const uint64_t addr = 0x10000 + i * 0x2000;
+        EXPECT_EQ(decoded.findBuffer(addr + 0x100, 0x200),
+                  &decoded.getMemory().buffers[i]);
+        EXPECT_EQ(decoded.findBuffer(addr + 0x1200, 0x100), nullptr);
+    }
+
+    // Deserializing a small segment into an indexed object clears stale index.
+    MemorySegmentDesc small_target = decoded.getMemory();
+    ASSERT_TRUE(small_target.hasValidBufferIndex());
+    json small_json = detail_json;
+    small_json["buffers"] = std::vector<BufferDesc>{makeBuffer(0x1000, 0x1000)};
+    from_json(small_json, small_target);
+    EXPECT_FALSE(small_target.hasValidBufferIndex());
+}
+
+TEST(SegmentDescTest, FindBufferIndexedMatchesLinearScanFuzz) {
+    std::mt19937_64 rng(0x5E63E47D00000038ULL);
+    for (int layout = 0; layout < 50; ++layout) {
+        const size_t count = static_cast<size_t>(1 + (rng() % 128));
+        std::vector<Range> ranges;
+        ranges.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const uint64_t kind = rng() % 10;
+            if (kind == 0 && i > 0) {
+                ranges.emplace_back(ranges[rng() % i].first, rng() % 0x10000);
+            } else if (kind == 1 && i > 0) {
+                const auto& ref = ranges[rng() % i];
+                ranges.emplace_back(ref.first + (rng() % (ref.second + 1)),
+                                    rng() % 0x20000);
+            } else {
+                ranges.emplace_back(rng() % 0x100000, rng() % 0x20000);
+            }
+        }
+        auto seg = makeMemorySegment(ranges, /*sort_by_addr=*/false,
+                                     /*build_index=*/false);
+        auto& mem = std::get<MemorySegmentDesc>(seg.detail);
+        const bool tie_break_len = (layout % 2 == 0);
+        std::sort(mem.buffers.begin(), mem.buffers.end(),
+                  [tie_break_len](const BufferDesc& a, const BufferDesc& b) {
+                      if (a.addr != b.addr) return a.addr < b.addr;
+                      return tie_break_len ? (a.length > b.length) : false;
+                  });
+        mem.rebuildBufferIndex();
+        EXPECT_EQ(mem.hasValidBufferIndex(),
+                  count > MemorySegmentDesc::kLinearSearchThreshold);
+
+        for (int q = 0; q < 1000; ++q) {
+            uint64_t base = 0, len = 0;
+            const uint64_t qkind = rng() % 6;
+            if (qkind == 0) {
+                const auto& ref = mem.buffers[rng() % count];
+                base = ref.addr + (rng() % (ref.length + 1));
+                len = rng() % (ref.length + 0x1000);
+            } else if (qkind == 1) {
+                base = mem.buffers[rng() % count].addr;
+            } else if (qkind == 3) {
+                base = std::numeric_limits<uint64_t>::max() - (rng() % 64);
+                len = rng() % 128;
+            } else if (qkind != 2) {
+                base = rng() % 0x140000;
+                len = rng() % 0x20000;
+            }
+            ASSERT_EQ(seg.findBuffer(base, len),
+                      referenceLinearFindBuffer(seg, base, len))
+                << "layout=" << layout << " q=" << q << " base=" << base
+                << " len=" << len;
+        }
+    }
 }
 
 }  // namespace tent
