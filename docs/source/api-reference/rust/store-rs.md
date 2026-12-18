@@ -226,6 +226,12 @@ identities within a batch, the first occurrence is eligible to create the
 object. Later occurrences report conflicts. Other distinct keys are processed
 independently. An identity includes tenant, domain, object set, and key.
 
+When a routed batch needs space, foreground eviction skips objects named
+in that batch. A duplicate cannot free its own last replica to make a
+create succeed. The allocator can still evict unrelated objects. This
+protection lasts only for the reservation and does not pin objects against
+independent eviction or explicit removal.
+
 `query_route`, `get_size`, and successful reads are treated as access signals when they find active
 routes. They report route hits to the storage owners best-effort through the same CLOCK hit-report
 path used by reads, so storage-owner eviction protects recently observed replicas. `is_exist` and

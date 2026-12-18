@@ -116,6 +116,103 @@ fn routed_batch_statuses_preserve_mixed_publish_results_without_replay() {
 }
 
 #[test]
+fn routed_duplicate_cannot_evict_its_only_replica() {
+    for remote in [false, true] {
+        let (storage, writer) = pressure_clients(12);
+        let client = if remote { &writer } else { &storage };
+        let initial = client.put("existing", b"original").unwrap();
+        wait_for_storage_clock_route(&storage, &initial, false);
+
+        // Either payload fits alone. The duplicate would have to evict its
+        // own route to fit a second allocation before the create CAS.
+        let items = [PutRequest::new("existing", b"replaced")];
+        let result = client.batch_put(&items);
+        assert!(matches!(result, Err(StoreError::Conflict(_))), "{result:?}");
+        let statuses = registered_batch_statuses(client, &items);
+        assert!(
+            matches!(statuses[0], Err(StoreError::Conflict(_))),
+            "{statuses:?}"
+        );
+        assert_eq!(client.query_route("existing").unwrap(), Some(initial));
+        assert_eq!(client.get("existing").unwrap(), b"original");
+    }
+}
+
+#[test]
+fn split_batch_keeps_sibling_keys_protected_during_eviction() {
+    let (storage, writer) = pressure_clients(12);
+    let initial = writer.put("existing", b"original").unwrap();
+    wait_for_storage_clock_route(&storage, &initial, false);
+
+    // Neither write can reserve space. The fresh key must not evict its
+    // sibling when the client retries the two items separately.
+    let statuses = writer.batch_put_statuses(&[
+        PutRequest::new("fresh", b"new-data"),
+        PutRequest::new("existing", b"replaced"),
+    ]);
+    assert!(statuses[0].is_err(), "{statuses:?}");
+    assert!(
+        matches!(statuses[1], Err(StoreError::Conflict(_))),
+        "{statuses:?}"
+    );
+    assert_eq!(writer.query_route("existing").unwrap(), Some(initial));
+    assert_eq!(writer.get("existing").unwrap(), b"original");
+    assert!(!writer.is_exist("fresh").unwrap());
+}
+
+#[test]
+fn mixed_batch_evicts_only_unrelated_keys_on_a_specific_segment() {
+    let (storage, writer) = pressure_clients(24);
+    let initial = writer.put("existing", b"original").unwrap();
+    wait_for_storage_clock_route(&storage, &initial, false);
+    for key in ["victim-a", "victim-b"] {
+        let route = writer.put(key, b"evict-me").unwrap();
+        wait_for_storage_clock_route(&storage, &route, false);
+    }
+    let policy =
+        ReplicationPolicy::new().preferred_segment(initial.replicas[0].segment_name.0.clone());
+    let statuses = registered_batch_statuses(
+        &writer,
+        &[
+            PutRequest::new("fresh", b"new-data").replication(policy.clone()),
+            PutRequest::new("existing", b"replaced").replication(policy),
+        ],
+    );
+    assert!(statuses[0].is_ok(), "{statuses:?}");
+    assert!(
+        matches!(statuses[1], Err(StoreError::Conflict(_))),
+        "{statuses:?}"
+    );
+    assert_eq!(writer.query_route("existing").unwrap(), Some(initial));
+    assert_eq!(writer.get("existing").unwrap(), b"original");
+    assert_eq!(writer.get("fresh").unwrap(), b"new-data");
+}
+
+fn pressure_clients(capacity: usize) -> (StoreClient, StoreClient) {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("pressure-storage-segment"));
+    let peer = Arc::new(transport.peer("pressure-writer-segment"));
+    let planner = PlacementPlanner::new(metadata.clone()).require_label("storage", "true");
+    let build = |name: &str, transport: Arc<TestTransport>, bytes| {
+        let client = StoreClientBuilder::new(metadata.clone(), name)
+            .state(ClientLifecycleState::Active)
+            .label("storage", if bytes == 0 { "false" } else { "true" })
+            .live_client_sync_interval(fast_live_client_sync_interval())
+            .local_memory(storage_config_with_bytes(bytes))
+            .transport(transport)
+            .routed_writes(planner.clone(), 1)
+            .build(test_future_expiry_ms())
+            .unwrap();
+        client.register_local_memory().unwrap();
+        client
+    };
+    let storage = build("pressure-storage", transport, capacity);
+    let writer = build("pressure-writer", peer, 0);
+    wait_for_membership_convergence(&[&storage, &writer]);
+    (storage, writer)
+}
+
+#[test]
 fn routed_batch_statuses_quota_prefilters_existing_items_without_splitting() {
     let inner = Arc::new(InMemoryMetadataBackend::new());
     let scope = TenantPolicyScope::new("default", None::<String>, None::<String>);

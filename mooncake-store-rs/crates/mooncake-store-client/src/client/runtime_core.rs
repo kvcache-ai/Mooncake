@@ -748,6 +748,23 @@ impl StoreClient {
         length_bytes: u64,
         require_local_memory: bool,
     ) -> Result<mooncake_store_core::SegmentReservation> {
+        self.reserve_segment_allocation_with_protected_keys(
+            owner,
+            segment_name,
+            length_bytes,
+            require_local_memory,
+            &[],
+        )
+    }
+
+    fn reserve_segment_allocation_with_protected_keys(
+        &self,
+        owner: &ClientRuntimeId,
+        segment_name: Option<&SegmentName>,
+        length_bytes: u64,
+        require_local_memory: bool,
+        protected_keys: &[ObjectKey],
+    ) -> Result<mooncake_store_core::SegmentReservation> {
         if *owner == self.lease.runtime {
             self.lifecycle_state.ensure_accepting_writes("local storage allocator")?;
             let _ = self
@@ -796,13 +813,22 @@ impl StoreClient {
                         self.storage_owner.as_ref(),
                     );
                 }
-                if !self.storage_owner.evict_one_for_reservation(segment_name)? {
+                if !self
+                    .storage_owner
+                    .evict_one_for_reservation(segment_name, protected_keys)?
+                {
                     break;
                 }
             }
             return Err(StoreError::Allocator(last_error.unwrap_or_else(|| {
                 format!("no writable active segment available for {}", owner)
             })));
+        }
+
+        if !protected_keys.is_empty() {
+            return Err(StoreError::Unsupported(
+                "protected create reservation requires batch allocator RPC".to_string(),
+            ));
         }
 
         let owner_lease = self.lookup_runtime_lease(owner)?;

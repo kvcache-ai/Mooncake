@@ -516,7 +516,11 @@ impl StoreClient {
             unique_requests.push(request.clone());
         }
 
-        let unique_statuses = self.batch_put_scoped_routed_statuses_inner(&unique_requests, policy);
+        // A sibling sub-batch can need space before this key reaches its CAS.
+        // Keep the original identities through splits, filtering and retries.
+        let protected_keys = first_indices.into_keys().collect::<Vec<_>>();
+        let unique_statuses =
+            self.batch_put_scoped_routed_statuses_inner(&unique_requests, policy, &protected_keys);
         for (index, status) in unique_indices.into_iter().zip(unique_statuses) {
             statuses[index] = Some(status);
         }
@@ -530,8 +534,9 @@ impl StoreClient {
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
+        protected_keys: &[ObjectKey],
     ) -> Vec<Result<ObjectRoute>> {
-        match self.batch_put_scoped_routed_unique_items(requests, policy, true) {
+        match self.batch_put_scoped_routed_unique_items(requests, policy, true, protected_keys) {
             Ok(statuses) if statuses.len() == requests.len() => statuses,
             Ok(statuses) => {
                 let error = StoreError::InvalidState(format!(
@@ -560,10 +565,12 @@ impl StoreClient {
                 let mut statuses = self.batch_put_scoped_routed_statuses_inner(
                     &requests[..mid],
                     policy,
+                    protected_keys,
                 );
                 statuses.extend(self.batch_put_scoped_routed_statuses_inner(
                     &requests[mid..],
                     policy,
+                    protected_keys,
                 ));
                 statuses
             }
@@ -575,8 +582,8 @@ impl StoreClient {
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
     ) -> Result<Vec<Result<ObjectRoute>>> {
-        self.validate_unique_requests(requests)?;
-        self.batch_put_scoped_routed_unique_items(requests, policy, false)
+        let protected_keys = self.validate_unique_requests(requests)?;
+        self.batch_put_scoped_routed_unique_items(requests, policy, false, &protected_keys)
     }
 
     // Outer errors precede route publication and may safely split the batch.
@@ -586,6 +593,7 @@ impl StoreClient {
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
         per_item_statuses: bool,
+        protected_keys: &[ObjectKey],
     ) -> Result<Vec<Result<ObjectRoute>>> {
         if requests.is_empty() {
             return Ok(Vec::new());
@@ -597,7 +605,7 @@ impl StoreClient {
             .map(|policy| &policy.storage_policy)
             .filter(|policy| policy.with_hard_pin);
         if storage_policy.is_none() && !self.batch_put_reserve_needs_current_routes(requests)? {
-            return self.batch_put_scoped_routed_publish_statuses(requests, policy);
+            return self.batch_put_scoped_routed_publish_statuses(requests, policy, protected_keys);
         }
         let keys = requests
             .iter()
@@ -608,7 +616,7 @@ impl StoreClient {
         route_load_tracker.finish(&existing_result, 0);
         let existing = existing_result?;
         if existing.iter().all(Option::is_none) {
-            return self.batch_put_scoped_routed_publish_statuses(requests, policy);
+            return self.batch_put_scoped_routed_publish_statuses(requests, policy, protected_keys);
         }
         let mut statuses = vec![None; requests.len()];
         let mut missing = Vec::new();
@@ -644,7 +652,8 @@ impl StoreClient {
             }
         }
         if !missing.is_empty() {
-            let results = self.batch_put_scoped_routed_publish_statuses(&missing, policy)?;
+            let results =
+                self.batch_put_scoped_routed_publish_statuses(&missing, policy, protected_keys)?;
             for (index, result) in missing_indices.into_iter().zip(results) {
                 statuses[index] = Some(result);
             }
@@ -659,6 +668,7 @@ impl StoreClient {
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
+        protected_keys: &[ObjectKey],
     ) -> Result<Vec<Result<ObjectRoute>>> {
         self.ensure_local_memory()?;
         self.flush_due_reclaims_best_effort();
@@ -1007,9 +1017,10 @@ impl StoreClient {
                 }
 
                 let round_results = self
-                    .reserve_storage_runtime_segments_batch(&round_requests)
+                    .reserve_storage_runtime_segments_batch_for_create(&round_requests, protected_keys)
                     .map_err(BatchPutReserveStageError::terminal)?;
                 let mut exhausted_candidates = 0usize;
+                let mut terminal_error = None;
                 for (((index, request), candidate), result) in round_indices
                     .into_iter()
                     .zip(round_requests)
@@ -1039,10 +1050,14 @@ impl StoreClient {
                             );
                         }
                         Err(error) => {
-                            release_pending(&pending, "batch_put_reserve_failed");
-                            return Err(BatchPutReserveStageError::terminal(error));
+                            // Account for later successes in the same RPC before releasing.
+                            terminal_error.get_or_insert(error);
                         }
                     }
+                }
+                if let Some(error) = terminal_error {
+                    release_pending(&pending, "batch_put_reserve_failed");
+                    return Err(BatchPutReserveStageError::terminal(error));
                 }
                 if exhausted_candidates == 0 {
                     continue;
@@ -1100,6 +1115,27 @@ impl StoreClient {
             Ok(prepared) => prepared,
             Err(reserve_error) => {
                 let error = reserve_error.error;
+                // When eviction skips the only replica, there may be no room
+                // to reach the create CAS. Confirm conflicts on this path only.
+                if matches!(error, StoreError::Allocator(_))
+                    || matches!(
+                        reserve_error.retry_reason,
+                        Some(BatchPutReserveRetryReason::NotEnoughWritableOwners
+                            | BatchPutReserveRetryReason::ExhaustedCandidates)
+                    )
+                {
+                    let keys = requests
+                        .iter()
+                        .map(|request| self.batch_put_object_key(request))
+                        .collect::<Vec<_>>();
+                    let current = self.route_ops().load_routes(&keys)?;
+                    if let Some(route) = current.into_iter().flatten().next() {
+                        return Err(StoreError::Conflict(format!(
+                            "object already exists for key {}",
+                            route.key.0
+                        )));
+                    }
+                }
                 if write_attempt < max_write_attempts
                     && resolved_policy.required_preferred_segments.is_empty()
                     && matches!(
@@ -1784,7 +1820,7 @@ impl StoreClient {
         Ok(statuses)
     }
 
-    fn validate_unique_requests(&self, requests: &[BatchPutItem<'_>]) -> Result<()> {
+    fn validate_unique_requests(&self, requests: &[BatchPutItem<'_>]) -> Result<Vec<ObjectKey>> {
         let mut seen = std::collections::BTreeSet::new();
         for request in requests {
             let key = self.batch_put_object_key(request);
@@ -1795,7 +1831,7 @@ impl StoreClient {
                 )));
             }
         }
-        Ok(())
+        Ok(seen.into_iter().collect())
     }
 
     fn batch_put_object_key(&self, request: &BatchPutItem<'_>) -> ObjectKey {
