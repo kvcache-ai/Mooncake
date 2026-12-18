@@ -531,7 +531,7 @@ impl StoreClient {
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
     ) -> Vec<Result<ObjectRoute>> {
-        match self.batch_put_scoped_routed_unique_items(requests, policy) {
+        match self.batch_put_scoped_routed_unique_items(requests, policy, true) {
             Ok(statuses) if statuses.len() == requests.len() => statuses,
             Ok(statuses) => {
                 let error = StoreError::InvalidState(format!(
@@ -576,7 +576,7 @@ impl StoreClient {
         policy: Option<&ReplicationPolicy>,
     ) -> Result<Vec<Result<ObjectRoute>>> {
         self.validate_unique_requests(requests)?;
-        self.batch_put_scoped_routed_unique_items(requests, policy)
+        self.batch_put_scoped_routed_unique_items(requests, policy, false)
     }
 
     // Outer errors precede route publication and may safely split the batch.
@@ -585,48 +585,59 @@ impl StoreClient {
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
+        per_item_statuses: bool,
     ) -> Result<Vec<Result<ObjectRoute>>> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(storage_policy) = policy
-            .map(|policy| &policy.storage_policy)
-            .filter(|policy| policy.with_hard_pin)
-        else {
-            return self.batch_put_scoped_routed_publish_statuses(requests, policy);
-        };
-        let mut keys = Vec::with_capacity(requests.len());
         for request in requests {
-            let tenant = request.tenant.unwrap_or(self.default_tenant());
-            self.ensure_control_plane_tenant(tenant)?;
-            let object = LogicalObjectId::new(
-                NamespaceScope::with_defaults(Some(tenant), request.domain, request.object_set),
-                request.key,
-            );
-            keys.push(ObjectKey::from_logical_id(&object));
+            self.ensure_control_plane_tenant(request.tenant.unwrap_or(self.default_tenant()))?;
         }
-        let existing = self.route_ops().load_routes(&keys)?;
+        let storage_policy = policy
+            .map(|policy| &policy.storage_policy)
+            .filter(|policy| policy.with_hard_pin);
+        if storage_policy.is_none() && !self.batch_put_reserve_needs_current_routes(requests)? {
+            return self.batch_put_scoped_routed_publish_statuses(requests, policy);
+        }
+        let keys = requests
+            .iter()
+            .map(|request| self.batch_put_object_key(request))
+            .collect::<Vec<_>>();
+        let route_load_tracker = OperationTracker::new("batch_put_stage_load_routes");
+        let existing_result = self.route_ops().load_routes(&keys);
+        route_load_tracker.finish(&existing_result, 0);
+        let existing = existing_result?;
+        if existing.iter().all(Option::is_none) {
+            return self.batch_put_scoped_routed_publish_statuses(requests, policy);
+        }
         let mut statuses = vec![None; requests.len()];
         let mut missing = Vec::new();
         let mut missing_indices = Vec::new();
         for (index, (request, route)) in requests.iter().zip(existing).enumerate() {
-            match route {
-                Some(route)
-                    if self.existing_snapshot_matches(
-                        &route,
-                        storage_policy,
-                        request.value_len,
-                    ) =>
+            match (route, storage_policy) {
+                (Some(_), None) => {
+                    let conflict = StoreError::Conflict(format!(
+                        "object already exists for key {}",
+                        request.key
+                    ));
+                    // Aggregate quota admission must fail before publishing any new key.
+                    if !per_item_statuses {
+                        return Err(conflict);
+                    }
+                    statuses[index] = Some(Err(conflict));
+                }
+                (Some(route), Some(policy))
+                    if self.existing_snapshot_matches(&route, policy, request.value_len) =>
                 {
                     statuses[index] = Some(Ok(route));
                 }
-                Some(_) => {
+                (Some(_), Some(_)) => {
                     statuses[index] = Some(Err(StoreError::Conflict(format!(
                         "snapshot object policy or size differs for key {}",
                         request.key,
                     ))));
                 }
-                None => {
+                (None, _) => {
                     missing_indices.push(index);
                     missing.push(request.clone());
                 }
@@ -640,7 +651,7 @@ impl StoreClient {
         }
         Ok(statuses
             .into_iter()
-            .map(|status| status.expect("each snapshot request has a result"))
+            .map(|status| status.expect("each batch request has a result"))
             .collect())
     }
 
@@ -649,17 +660,11 @@ impl StoreClient {
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
     ) -> Result<Vec<Result<ObjectRoute>>> {
-        for request in requests {
-            self.ensure_control_plane_tenant(
-                request.tenant.unwrap_or(self.default_tenant()),
-            )?;
-        }
         self.ensure_local_memory()?;
         self.flush_due_reclaims_best_effort();
         let transport = self.transport()?;
         let planner = self.request_placement_planner();
         let resolved_policy = self.resolve_replication_policy(policy)?;
-        let reserve_needs_current_routes = self.batch_put_reserve_needs_current_routes(requests)?;
         let mut write_attempt = 0usize;
 
         let object_refs = requests
@@ -849,19 +854,6 @@ impl StoreClient {
                 });
             }
 
-            let current_routes = if reserve_needs_current_routes {
-                let route_load_tracker = OperationTracker::new("batch_put_stage_load_routes");
-                let object_keys = requests
-                    .iter()
-                    .map(|request| self.batch_put_object_key(request))
-                    .collect::<Vec<_>>();
-                let current_routes_result = self.route_ops().load_routes(&object_keys);
-                route_load_tracker.finish(&current_routes_result, 0);
-                current_routes_result.map_err(BatchPutReserveStageError::terminal)?
-            } else {
-                vec![None; requests.len()]
-            };
-
             let suspect_runtimes = self.suspect_runtime_snapshot();
             let log_skipped_suspect_ranked = |key: &str, owner: &ClientRuntimeId| {
                 debug!(
@@ -876,18 +868,8 @@ impl StoreClient {
             // so adjacent comparison detects any duplicate runtime entries in O(N).
             let dedup_ranked_owners = ranked_owners.windows(2).any(|pair| pair[0] == pair[1]);
             let mut pending = Vec::with_capacity(requests.len());
-            for (object_index, ((request, object_ref), current)) in requests
-                .iter()
-                .zip(object_refs.iter())
-                .zip(current_routes)
-                .enumerate()
-            {
+            for (object_index, request) in requests.iter().enumerate() {
                 let tenant = request.tenant.unwrap_or(self.default_tenant());
-                if current.is_some() {
-                    return Err(BatchPutReserveStageError::terminal(StoreError::Conflict(
-                        format!("object already exists for key {}", request.key),
-                    )));
-                }
                 // C++ Store always has a master-chosen segment. A masterless
                 // client can race peer announcements, so keep the local
                 // segment as a last resort instead of failing the whole put.

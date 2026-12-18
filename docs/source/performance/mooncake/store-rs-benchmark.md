@@ -103,7 +103,9 @@ mooncake-store-rs-bench --metadata-url redis://127.0.0.1:6379/0 bench \
 - mixed mode splits each worker's key shard into a stable read half and a write
   half
 - before each timed write, the harness removes the bounded key outside the latency window; measured
-  writes therefore exercise create-only put while the fixed keyspace remains reusable
+  writes therefore exercise create-only put while the fixed keyspace remains reusable.
+  Deletes still consume client, metadata, and allocator resources in bench and soak.
+  Report this workload separately from earlier overwrite results.
 - prefill, warmup, and measured phases heartbeat per-worker writer/reader
   clients so long scratch-only benchmark setup does not let route authorities
   expire before measured reads start

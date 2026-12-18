@@ -10,6 +10,7 @@
 //   Phase 5 — performance benchmarks (latency and throughput logging)
 //   Phase 6 — FaultyTransport network-fault integration
 
+use std::collections::BTreeSet;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -27,8 +28,8 @@ use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 use mooncake_store_test_utils::transport::{FaultyTransport, TestTransport};
 
 use crate::{
-    metrics_test_lock, snapshot_metrics, MooncakeCompatibilityFacade, ObjectRef, PutRequest,
-    ReplicationPolicy, StoreClientBuilder,
+    metrics_test_lock, snapshot_metrics, MooncakeCompatibilityFacade, MultiBufferPutRequest,
+    ObjectRef, PutRequest, ReplicationPolicy, StoreClientBuilder,
 };
 
 use super::{
@@ -1531,6 +1532,31 @@ fn snapshot_policy_survives_public_put_and_requires_force_cleanup() {
 }
 
 #[test]
+fn snapshot_policy_upsert_with_changed_same_size_payload_conflicts() {
+    let meta = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("snapshot-upsert-conflict"));
+    let client = make_writer(&meta, &transport);
+    client.register_local_memory().unwrap();
+
+    let original = b"original";
+    client
+        .put_with_policy("snapshot-upsert", original, &snapshot_policy())
+        .unwrap();
+
+    let replacement = b"newbytes";
+    assert_eq!(original.len(), replacement.len());
+    let buffers = [replacement.as_slice()];
+    let request =
+        MultiBufferPutRequest::new("snapshot-upsert", &buffers).replication(snapshot_policy());
+    let error = client
+        .batch_upsert_from_multi_buffers(&[request])
+        .expect_err("hard-pinned upsert must reject changed bytes");
+    assert!(matches!(error, StoreError::Conflict(_)));
+    assert_eq!(client.get("snapshot-upsert").unwrap(), original);
+    client.remove("snapshot-upsert", true).unwrap();
+}
+
+#[test]
 fn snapshot_policy_survives_public_batch_put() {
     let meta = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("snapshot-batch-policy"));
@@ -1582,6 +1608,52 @@ fn snapshot_hard_pin_survives_public_allocation_pressure() {
     assert!(client.put("pressure", &[9; 32]).is_err());
     assert_eq!(client.get("snapshot").unwrap(), vec![7; 32]);
     client.remove("snapshot", true).unwrap();
+}
+
+#[test]
+fn flatten_single_host_buffer_reuses_input_slice() {
+    let input = b"single-buffer";
+    let buffers = [input.as_slice()];
+    let flattened = crate::client::flatten_buffers_with_device_staging(&buffers).unwrap();
+    assert_eq!(flattened.as_ptr(), input.as_ptr());
+    assert_eq!(flattened.as_ref(), input);
+}
+
+#[test]
+fn upsert_reclaims_bounded_segment_capacity() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("upsert-capacity-segment"));
+    let segment_name = "upsert-capacity-segment";
+    let client = StoreClientBuilder::new(metadata, "upsert-capacity-writer")
+        .state(ClientLifecycleState::Active)
+        .segment_name(segment_name)
+        .transport(transport)
+        .local_memory(storage_config_with_bytes(16))
+        .build(test_future_expiry_ms())
+        .expect("client should build");
+    client.register_local_memory().unwrap();
+
+    let policy = ReplicationPolicy::new().preferred_segment(segment_name);
+    let mut offsets = BTreeSet::new();
+    for round in 0..16u8 {
+        let payload = vec![round; 8];
+        let buffers = [payload.as_slice()];
+        let request =
+            MultiBufferPutRequest::new("upsert-capacity-key", &buffers).replication(policy.clone());
+        let route = client
+            .batch_upsert_from_multi_buffers(&[request])
+            .expect("upsert should fit after reclaim")
+            .pop()
+            .expect("upsert should return one route");
+        let replica = route.replicas.first().expect("route should have a replica");
+        assert_eq!(replica.segment_name, SegmentName::new(segment_name));
+        offsets.insert(replica.segment_offset);
+        assert!(
+            offsets.len() <= 2,
+            "upsert leaked bounded capacity: offsets={offsets:?}"
+        );
+        assert_eq!(client.get("upsert-capacity-key").unwrap(), payload);
+    }
 }
 
 #[test]

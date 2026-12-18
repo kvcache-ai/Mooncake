@@ -841,11 +841,21 @@ impl StoreClient {
         statuses
     }
 
-    fn write_multi_buffers(
+    /// Return a status for every request, continuing after individual failures.
+    pub fn batch_put_from_multi_buffers_statuses(
+        &self,
+        requests: &[MultiBufferPutRequest<'_>],
+    ) -> Vec<Result<ObjectRoute>> {
+        self.write_multi_buffers(requests, true)
+    }
+
+    // Collecting into Result stops on the first error. Collecting into Vec
+    // keeps each result so that Python can invalidate only successful keys.
+    fn write_multi_buffers<T: FromIterator<Result<ObjectRoute>>>(
         &self,
         requests: &[MultiBufferPutRequest<'_>],
         create_only: bool,
-    ) -> Result<Vec<ObjectRoute>> {
+    ) -> T {
         let bytes_in = requests
             .iter()
             .flat_map(|request| request.buffers.iter())
@@ -866,33 +876,38 @@ impl StoreClient {
         let tracker = OperationTracker::new(operation)
             .attribute_u64("mooncake.item_count", requests.len() as u64)
             .input_bytes(bytes_in);
-        let mut routes = Vec::with_capacity(requests.len());
-        for request in requests {
-            self.ensure_control_plane_tenant(
-                request.tenant.unwrap_or(self.default_tenant()),
-            )?;
-            // NPU device buffers cannot be flattened with a CPU copy; stage
-            // them into host memory with an ACL D2H copy first.
-            let payload = flatten_buffers_with_device_staging(request.buffers)?;
-            let mut object = ObjectRef::new(request.key);
-            if let Some(tenant) = request.tenant {
-                object = object.tenant(tenant);
-            }
-            if let Some(domain) = request.domain {
-                object = object.domain(domain);
-            }
-            if let Some(object_set) = request.object_set {
-                object = object.object_set(object_set);
-            }
-            if let Some(qos_tier) = request.qos_tier {
-                object = object.qos_tier(qos_tier);
-            }
-            let policy = compat_put_policy(request.policy.as_ref());
-            routes.push(self.put_object_with_mode(&object, &payload, policy.as_ref(), create_only)?);
-        }
-        let result = Ok(routes);
-        tracker.finish(&result, bytes_in);
-        result
+        let mut outcome = Ok(());
+        let results = requests
+            .iter()
+            .map(|request| self.write_multi_buffer(request, create_only))
+            .inspect(|result| {
+                if let Err(error) = result {
+                    if outcome.is_ok() {
+                        outcome = Err(error.clone());
+                    }
+                }
+            })
+            .collect();
+        tracker.finish(&outcome, bytes_in);
+        results
+    }
+
+    fn write_multi_buffer(
+        &self,
+        request: &MultiBufferPutRequest<'_>,
+        create_only: bool,
+    ) -> Result<ObjectRoute> {
+        self.ensure_control_plane_tenant(request.tenant.unwrap_or(self.default_tenant()))?;
+        let payload = flatten_buffers_with_device_staging(request.buffers)?;
+        let object = ObjectRef {
+            tenant: request.tenant,
+            domain: request.domain,
+            object_set: request.object_set,
+            qos_tier: request.qos_tier,
+            key: request.key,
+        };
+        let policy = compat_put_policy(request.policy.as_ref());
+        self.put_object_with_mode(&object, &payload, policy.as_ref(), create_only)
     }
 
     fn batch_put_statuses_serial(
@@ -2716,8 +2731,19 @@ fn compat_put_policy(policy: Option<&ReplicationPolicy>) -> Option<ReplicationPo
     }
 }
 
-fn flatten_buffers_with_device_staging(buffers: &[&[u8]]) -> Result<Vec<u8>> {
+fn flatten_buffers_with_device_staging<'a>(
+    buffers: &'a [&'a [u8]],
+) -> Result<std::borrow::Cow<'a, [u8]>> {
     use std::ffi::c_void;
+    if let [buffer] = buffers {
+        if buffer.is_empty()
+            || mooncake_store_rs_transport::ascend_pointer_is_device(
+                buffer.as_ptr() as *mut c_void,
+            ) != Some(true)
+        {
+            return Ok(std::borrow::Cow::Borrowed(buffer));
+        }
+    }
     let total = buffers.iter().map(|buffer| buffer.len()).sum::<usize>();
     let mut flattened = Vec::with_capacity(total);
     for buffer in buffers {
@@ -2738,5 +2764,5 @@ fn flatten_buffers_with_device_staging(buffers: &[&[u8]]) -> Result<Vec<u8>> {
             flattened.extend_from_slice(buffer);
         }
     }
-    Ok(flattened)
+    Ok(std::borrow::Cow::Owned(flattened))
 }

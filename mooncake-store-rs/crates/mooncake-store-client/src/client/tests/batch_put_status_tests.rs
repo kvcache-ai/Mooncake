@@ -115,6 +115,75 @@ fn routed_batch_statuses_preserve_mixed_publish_results_without_replay() {
         .expect("batch source should unregister");
 }
 
+#[test]
+fn routed_batch_statuses_quota_prefilters_existing_items_without_splitting() {
+    let inner = Arc::new(InMemoryMetadataBackend::new());
+    let scope = TenantPolicyScope::new("default", None::<String>, None::<String>);
+    inner
+        .put_tenant_policy(
+            &TenantPolicy {
+                scope,
+                spec: TenantPolicySpec {
+                    quota: Some(TenantQuotaPolicy {
+                        max_bytes: Some(1 << 20),
+                        max_objects: Some(1024),
+                    }),
+                    ..TenantPolicySpec::default()
+                },
+                version: 1,
+                updated_at_ms: 10,
+                updated_by: "test".to_string(),
+            },
+            None,
+        )
+        .expect("quota policy should store");
+    let (_storage, mut writer, transport) = routed_status_writer(inner, "quota-prefilter");
+    writer
+        .put("existing", b"old")
+        .expect("initial put should succeed");
+    let directory = Arc::new(CountingRouteDirectory::new(writer.route_directory.clone()));
+    writer.route_directory = directory.clone();
+
+    let reads_before = directory.full_reads() + directory.bounded_reads();
+    let transfers_before = transport.submitted_batch_bytes().len();
+    let statuses = registered_batch_statuses(
+        &writer,
+        &[
+            PutRequest::new("existing", b"replacement"),
+            PutRequest::new("new-a", b"alpha"),
+            PutRequest::new("new-b", b"bravo"),
+        ],
+    );
+
+    assert!(matches!(statuses[0], Err(StoreError::Conflict(_))));
+    assert!(statuses[1].is_ok(), "{statuses:?}");
+    assert!(statuses[2].is_ok(), "{statuses:?}");
+    assert_eq!(
+        directory.full_reads() + directory.bounded_reads() - reads_before,
+        1,
+        "quota batch should preload routes once"
+    );
+    assert_eq!(directory.batch_cas_calls(), 1);
+    assert_eq!(directory.max_cas_batch_size(), 2);
+    assert_eq!(
+        &transport.submitted_batch_bytes()[transfers_before..],
+        &[10]
+    );
+    assert_eq!(
+        writer.get("existing").expect("existing value should read"),
+        b"old"
+    );
+    assert_eq!(writer.get("new-a").expect("new-a should read"), b"alpha");
+    assert_eq!(writer.get("new-b").expect("new-b should read"), b"bravo");
+
+    let aggregate = writer.batch_put(&[
+        PutRequest::new("aggregate-new", b"new"),
+        PutRequest::new("existing", b"replacement"),
+    ]);
+    assert!(matches!(aggregate, Err(StoreError::Conflict(_))));
+    assert!(!writer.is_exist("aggregate-new").unwrap());
+}
+
 struct BatchReplyFaultRouteDirectory {
     inner: Arc<dyn RouteDirectory>,
     key: ObjectKey,

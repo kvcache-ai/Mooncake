@@ -471,7 +471,9 @@ impl StoreClient {
         let mut attempt = 0usize;
         loop {
             if let Some(route) = current.as_ref() {
-                if self.existing_snapshot_matches(route, &policy.storage_policy, value.len()) {
+                if create_only
+                    && self.existing_snapshot_matches(route, &policy.storage_policy, value.len())
+                {
                     return Ok(route.clone());
                 }
                 if route.is_hard_pinned() || policy.storage_policy.with_hard_pin {

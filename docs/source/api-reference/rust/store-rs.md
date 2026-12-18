@@ -211,6 +211,15 @@ published. A successful remove permits a subsequent create.
 Hard-pinned snapshots allow idempotent retries. When `with_hard_pin` is set,
 a retry with the same storage policy and payload length can reuse an active,
 readable route. The client keeps the original bytes without comparing payloads.
+An explicit upsert of an existing hard-pinned snapshot returns
+`StoreError::Conflict`, even when the policy and length match.
+
+A failed read alone does not make a key available for creation. In
+`EmbeddedWrh` mode, an existence probe can evict a route when the authority's
+readable set excludes every replica and the route has no materialized cold
+backing. A subsequent create uses a higher route version. This cleanup runs
+on a probe, not on a timer. In `MetadataOnly` mode, remove the stale route
+explicitly before recreating the key.
 
 `batch_put_statuses` returns a result for each input in order. For repeated
 identities within a batch, the first occurrence is eligible to create the
@@ -233,9 +242,17 @@ path used by reads, so storage-owner eviction protects recently observed replica
 ### Multi-buffer APIs
 
 - `batch_put_from_multi_buffers`
+- `batch_put_from_multi_buffers_statuses`
+- `batch_upsert_from_multi_buffers`
 - `batch_get_into_multi_buffers`
 
 Use the buffer-oriented forms when the application already owns stable memory and wants to avoid extra copies.
+
+`StoreClient::batch_put_from_multi_buffers_statuses` returns one result per
+request in input order and continues after a conflict. The aggregate
+`batch_put_from_multi_buffers` stops at the first error. Earlier successful
+writes remain visible. Use `batch_upsert_from_multi_buffers` to explicitly
+replace mutable objects.
 
 Behavior boundary:
 
@@ -244,7 +261,7 @@ Behavior boundary:
 - registered source buffers that are not host-readable, such as CUDA buffers, are used only as direct transfer sources; they cannot satisfy local-storage writes or staged scratch writes, and the published replica route omits the CPU payload checksum for those writes
 - `put_from` and routed `batch_put_from` reject existing object routes with `StoreError::Conflict`; concurrent creators use create-only route CAS, the losing writer releases its temporary reservation, and the first published payload remains authoritative
 - `ReplicaRoute::offset` is the transport target address for the payload; `segment_offset` is allocator bookkeeping, so writers translate allocator reservations through the segment announcement's published storage target chunks, and local reads plus drain migration translate `offset` back through the same storage target map before copying from local storage
-- unregistered `get_into` targets and `batch_put_from_multi_buffers` still fall back to the staged copy paths
+- unregistered `get_into` targets use staged copies. A single host buffer can be written without flattening. Multiple buffers are combined, and device buffers that require staging are copied to host memory first.
 
 ## Huge Pages for Local Memory
 

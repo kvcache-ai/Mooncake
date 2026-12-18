@@ -1030,7 +1030,7 @@ impl PyMooncakeDistributedStore {
         prefer_local: bool,
         prefer_alloc_in_same_node: bool,
         with_soft_pin: bool,
-    ) -> PyResult<i32> {
+    ) -> PyResult<Vec<i32>> {
         let policy = replication_policy(
             replica_count,
             preferred_segment,
@@ -1043,18 +1043,14 @@ impl PyMooncakeDistributedStore {
         );
         match self.backend_ref()? {
             StoreBackend::Dummy(dummy) => run_without_gil(move || {
-                for (key, buffers) in &items {
-                    let total = buffers.iter().map(Vec::len).sum();
-                    let mut payload = Vec::with_capacity(total);
-                    for buffer in buffers {
-                        payload.extend_from_slice(buffer);
-                    }
-                    let status = dummy.put(key, &payload, tenant, policy.as_ref())?;
-                    if status != 0 {
-                        return Ok(status);
-                    }
-                }
-                Ok(0)
+                Ok(items
+                    .iter()
+                    .map(|(key, buffers)| {
+                        dummy
+                            .put(key, &buffers.concat(), tenant, policy.as_ref())
+                            .unwrap_or(-1)
+                    })
+                    .collect())
             })
             .map_err(store_error_to_py),
             StoreBackend::Real(dispatcher) => {
@@ -1062,7 +1058,7 @@ impl PyMooncakeDistributedStore {
                 let cache_keys = items.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
                 let cache_tenant = tenant.clone();
                 let scope = dispatcher.object_scope(tenant);
-                run_without_gil(move || {
+                let statuses = run_without_gil(move || {
                     dispatcher.run(move |client| {
                         let borrowed = items
                             .iter()
@@ -1076,28 +1072,20 @@ impl PyMooncakeDistributedStore {
                         let requests = items
                             .iter()
                             .zip(borrowed.iter())
-                            .map(|((key, _), slices)| {
-                                let mut request =
-                                    MultiBufferPutRequest::new(key, slices.as_slice())
-                                        .tenant(scope.tenant());
-                                if scope.domain() != mooncake_store_core::DEFAULT_DOMAIN {
-                                    request = request.domain(scope.domain());
-                                }
-                                if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
-                                    request = request.object_set(scope.object_set());
-                                }
-                                if let Some(policy) = policy.clone() {
-                                    request = request.replication(policy);
-                                }
-                                request
+                            .map(|((key, _), buffers)| {
+                                scoped_multi_put(key, buffers, &scope, policy.clone())
                             })
                             .collect::<Vec<_>>();
-                        client.batch_put_from_multi_buffers(&requests).map(|_| ())
+                        Ok(client.batch_put_from_multi_buffers_statuses(&requests))
                     })
                 })
                 .map_err(store_error_to_py)?;
-                dispatcher.invalidate_keys(cache_keys, cache_tenant);
-                Ok(0)
+                Ok(finish_multi_put(
+                    dispatcher,
+                    cache_keys,
+                    cache_tenant,
+                    statuses,
+                ))
             }
         }
     }
@@ -1186,13 +1174,12 @@ impl PyMooncakeDistributedStore {
                         let _ = pointer_from_usize(*buffer_ptr)?;
                     }
                 }
-                let key_count = keys.len();
                 let tenant = tenant.map(str::to_string);
                 let cache_keys = keys.clone();
                 let cache_tenant = tenant.clone();
                 let scope = dispatcher.object_scope(tenant);
-                run_without_gil(move || {
-                    dispatcher.run(move |client| {
+                let statuses = run_without_gil(move || {
+                    dispatcher.run_borrowed(move |client| {
                         let borrowed = all_buffer_ptrs
                             .iter()
                             .zip(all_sizes.iter())
@@ -1210,27 +1197,19 @@ impl PyMooncakeDistributedStore {
                             .iter()
                             .zip(borrowed.iter())
                             .map(|(key, buffers)| {
-                                let mut request =
-                                    MultiBufferPutRequest::new(key, buffers.as_slice())
-                                        .tenant(scope.tenant());
-                                if scope.domain() != mooncake_store_core::DEFAULT_DOMAIN {
-                                    request = request.domain(scope.domain());
-                                }
-                                if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
-                                    request = request.object_set(scope.object_set());
-                                }
-                                if let Some(policy) = policy.clone() {
-                                    request = request.replication(policy);
-                                }
-                                request
+                                scoped_multi_put(key, buffers, &scope, policy.clone())
                             })
                             .collect::<Vec<_>>();
-                        client.batch_put_from_multi_buffers(&requests).map(|_| ())
+                        Ok(client.batch_put_from_multi_buffers_statuses(&requests))
                     })
                 })
                 .map_err(store_error_to_py)?;
-                dispatcher.invalidate_keys(cache_keys, cache_tenant);
-                Ok(vec![0; key_count])
+                Ok(finish_multi_put(
+                    dispatcher,
+                    cache_keys,
+                    cache_tenant,
+                    statuses,
+                ))
             }
         }
     }
@@ -1971,6 +1950,45 @@ pub(crate) fn pointer_from_usize(pointer: usize) -> PyResult<*mut c_void> {
         return Err(PyValueError::new_err("buffer pointer must not be null"));
     }
     Ok(pointer as *mut c_void)
+}
+
+fn scoped_multi_put<'a>(
+    key: &'a str,
+    buffers: &'a [&'a [u8]],
+    scope: &'a CompatObjectScope,
+    policy: Option<ReplicationPolicy>,
+) -> MultiBufferPutRequest<'a> {
+    let mut request = MultiBufferPutRequest::new(key, buffers).tenant(scope.tenant());
+    if scope.domain() != mooncake_store_core::DEFAULT_DOMAIN {
+        request = request.domain(scope.domain());
+    }
+    if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
+        request = request.object_set(scope.object_set());
+    }
+    if let Some(policy) = policy {
+        request = request.replication(policy);
+    }
+    request
+}
+
+fn finish_multi_put(
+    dispatcher: &StoreDispatcher,
+    keys: Vec<String>,
+    tenant: Option<String>,
+    results: Vec<Result<ObjectRoute, StoreError>>,
+) -> Vec<i32> {
+    let mut statuses = Vec::with_capacity(keys.len());
+    let mut successful_keys = Vec::with_capacity(keys.len());
+    for (key, result) in keys.into_iter().zip(results) {
+        if result.is_ok() {
+            successful_keys.push(key);
+            statuses.push(0);
+        } else {
+            statuses.push(-1);
+        }
+    }
+    dispatcher.invalidate_keys(successful_keys, tenant);
+    statuses
 }
 
 fn batch_put_from_fanout_width(item_count: usize) -> usize {
@@ -3708,7 +3726,7 @@ mod tests {
                             false,
                         )
                         .expect("batch_put_from_multi_buffers should succeed"),
-                    0
+                    vec![0]
                 );
             });
         });
@@ -3998,8 +4016,40 @@ mod tests {
             )
             .expect("dummy raw multi-buffer put should succeed");
         assert_eq!(raw_statuses, vec![0]);
+        let raw_mixed_statuses = store
+            .batch_put_from_multi_buffers_raw(
+                vec![
+                    "raw-new-a".to_string(),
+                    "raw-multi".to_string(),
+                    "raw-new-b".to_string(),
+                ],
+                vec![
+                    vec![write_ptr, write_ptr + 2],
+                    vec![write_ptr, write_ptr + 2],
+                    vec![write_ptr, write_ptr + 2],
+                ],
+                vec![vec![2, 3], vec![2, 3], vec![2, 3]],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+                false,
+            )
+            .expect("dummy mixed raw multi-buffer put should return statuses");
+        assert_eq!(raw_mixed_statuses, vec![0, -1, 0]);
+        let raw_preserved = store
+            .get_into("raw-multi", read_ptr, 64, None)
+            .expect("dummy raw multi-buffer conflict should preserve the value");
+        assert_eq!(raw_preserved, 5);
+        unsafe {
+            assert_eq!(&slice::from_raw_parts(read_ptr as *const u8, 5), b"hello");
+        }
 
-        store
+        let statuses = store
             .batch_put_from_multi_buffers(
                 vec![(
                     "vec-multi".to_string(),
@@ -4016,6 +4066,33 @@ mod tests {
                 false,
             )
             .expect("dummy vec multi-buffer put should succeed");
+        assert_eq!(statuses, vec![0]);
+        let mixed_statuses = store
+            .batch_put_from_multi_buffers(
+                vec![
+                    ("vec-new-a".to_string(), vec![b"new".to_vec()]),
+                    ("vec-multi".to_string(), vec![b"replacement".to_vec()]),
+                    ("vec-new-b".to_string(), vec![b"new".to_vec()]),
+                ],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+                false,
+            )
+            .expect("dummy mixed multi-buffer put should return statuses");
+        assert_eq!(mixed_statuses, vec![0, -1, 0]);
+        let preserved = store
+            .get_into("vec-multi", read_ptr, 64, None)
+            .expect("dummy mixed multi-buffer conflict should preserve the value");
+        assert_eq!(preserved, 6);
+        unsafe {
+            assert_eq!(&slice::from_raw_parts(read_ptr as *const u8, 6), b"abcdef");
+        }
 
         let lengths = store
             .batch_get_into(vec![("from-batch".to_string(), read_ptr, 64)], None)

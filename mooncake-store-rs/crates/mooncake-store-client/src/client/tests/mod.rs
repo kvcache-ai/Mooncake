@@ -21523,6 +21523,98 @@ fn batch_put_from_rejects_stale_route_when_readable_filter_excludes_replica_owne
 }
 
 #[test]
+fn embedded_wrh_is_exist_evicts_stale_route_before_batch_put_from_recreate() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let dead_transport = Arc::new(TestTransport::new("embedded-evict-dead-segment"));
+    let writer_transport = Arc::new(dead_transport.peer("embedded-evict-writer-segment"));
+
+    let dead_store = StoreClientBuilder::new(metadata.clone(), "embedded-evict-dead")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .route_control(RouteControlMode::EmbeddedWrh)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(dead_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("dead store build should succeed");
+    let writer = StoreClientBuilder::new(metadata.clone(), "embedded-evict-writer")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .route_control(RouteControlMode::EmbeddedWrh)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(writer_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("writer build should succeed");
+
+    dead_store
+        .register_local_memory()
+        .expect("dead store memory should register");
+    writer
+        .register_local_memory()
+        .expect("writer memory should register");
+    wait_for_membership_convergence(&[&dead_store, &writer]);
+
+    let initial_data = b"embedded-evict-initial-data";
+    let policy = ReplicationPolicy::new()
+        .prefer_local(false)
+        .preferred_storage_owner(dead_store.runtime_id().storage_key());
+    dead_store
+        .put_with_policy("embedded-evict-key", initial_data, &policy)
+        .expect("initial put should succeed");
+    let initial_route = writer
+        .query_route("embedded-evict-key")
+        .expect("initial route lookup should succeed")
+        .expect("initial route should exist");
+
+    let namespace = metadata.route_namespace();
+    mooncake_store_route::update_readable_filter(
+        &namespace,
+        Some(BTreeSet::from([writer.runtime_id().clone()])),
+    );
+
+    let replacement = b"embedded-evict-replacement-data";
+    writer
+        .register_buffer(replacement.as_ptr() as *mut c_void, replacement.len())
+        .expect("replacement source should register");
+    let duplicate = writer
+        .batch_put_from(&[PutFromRequest::new(
+            "embedded-evict-key",
+            replacement.as_ptr().cast(),
+            replacement.len(),
+        )])
+        .expect_err("unreadable stale route must reject duplicate put");
+    assert!(matches!(duplicate, StoreError::Conflict(_)));
+
+    assert!(
+        !writer
+            .is_exist("embedded-evict-key")
+            .expect("is_exist should succeed"),
+        "is_exist should evict an unreadable embedded WRH route"
+    );
+    mooncake_store_route::update_readable_filter(&namespace, None);
+
+    let recreated = writer
+        .batch_put_from(&[PutFromRequest::new(
+            "embedded-evict-key",
+            replacement.as_ptr().cast(),
+            replacement.len(),
+        )])
+        .expect("batch put should recreate the evicted route");
+    assert_eq!(recreated.len(), 1);
+    assert!(recreated[0].version > initial_route.version);
+    assert_eq!(
+        writer
+            .get("embedded-evict-key")
+            .expect("recreated value should be readable"),
+        replacement
+    );
+    writer
+        .unregister_buffer(replacement.as_ptr() as *mut c_void, replacement.len())
+        .expect("replacement source should unregister");
+}
+
+#[test]
 fn batch_put_from_succeeds_when_authority_has_version_floor_but_no_route() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("floor-test-segment"));
