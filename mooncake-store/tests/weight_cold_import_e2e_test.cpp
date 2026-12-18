@@ -66,6 +66,33 @@ extern "C" int __wrap_posix_memalign(void** pointer, size_t alignment,
 namespace mooncake::testing {
 namespace {
 
+class ScopedEnvVar {
+   public:
+    ScopedEnvVar(const char* name, const char* value) : name_(name) {
+        if (const char* current = std::getenv(name)) {
+            previous_ = current;
+            had_previous_ = true;
+        }
+        ::setenv(name, value, 1);
+    }
+
+    ~ScopedEnvVar() {
+        if (had_previous_) {
+            ::setenv(name_.c_str(), previous_.c_str(), 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+   private:
+    std::string name_;
+    std::string previous_;
+    bool had_previous_{false};
+};
+
 class WeightColdImportE2ETest : public ::testing::Test {
    protected:
     static constexpr size_t kMiB = 1024 * 1024;
@@ -79,6 +106,7 @@ class WeightColdImportE2ETest : public ::testing::Test {
         ASSERT_TRUE(server_.Start(InProcMasterConfigBuilder()
                                       .set_enable_offload(true)
                                       .set_default_kv_lease_ttl(100)
+                                      .set_weight_reconciliation_interval_ms(100)
                                       .build()));
         auto ports = getFreeTcpPorts(2);
         ASSERT_EQ(ports.size(), 2u);
@@ -535,6 +563,8 @@ class WeightColdImportE2ETest : public ::testing::Test {
         EXPECT_EQ(0, source_->unregister_buffer(control_readback.data()));
     }
 
+    ScopedEnvVar offload_heartbeat_env_{
+        "MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1"};
     std::optional<WeightRevisionMetadata> committed_;
     InProcMaster server_;
     std::unique_ptr<RealClient> owner_;
