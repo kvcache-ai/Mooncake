@@ -43,10 +43,8 @@ namespace mooncake {
 class ClientBatchReadTestPeer {
    public:
     using BatchRead = Client::BatchRead;
-
-    static std::vector<tl::expected<void, ErrorCode>> BatchGet(
-        Client& client, std::span<const BatchRead> reads,
-        bool group_by_target) {
+    static auto BatchGet(Client& client, std::span<const BatchRead> reads,
+                         bool group_by_target) {
         return client.BatchGet(reads, group_by_target);
     }
 };
@@ -931,72 +929,46 @@ TEST_F(ClientIntegrationTest, ObjectChecksumBatchGetSourceOffsetGuard) {
 
     const std::string key = "checksum_batch_get_src_offset_key";
     const std::string payload = "0123456789abcdef";
-    void* source = client_buffer_allocator_->allocate(payload.size());
-    ASSERT_NE(source, nullptr);
-    memcpy(source, payload.data(), payload.size());
-    std::vector<Slice> put_slices{{source, payload.size()}};
-
+    void* buf = client_buffer_allocator_->allocate(payload.size() * 3);
+    ASSERT_NE(buf, nullptr);
+    memcpy(buf, payload.data(), payload.size());
+    std::vector<Slice> put_slices{{buf, payload.size()}};
     ReplicateConfig config;
     config.replica_num = 1;
-    auto put_result = test_client_->Put(key, put_slices, config);
-    ASSERT_TRUE(put_result.has_value()) << toString(put_result.error());
-    client_buffer_allocator_->deallocate(source, payload.size());
+    ASSERT_TRUE(test_client_->Put(key, put_slices, config).has_value());
 
     auto query_result = test_client_->Query(key);
-    ASSERT_TRUE(query_result.has_value()) << toString(query_result.error());
+    ASSERT_TRUE(query_result.has_value());
     ASSERT_TRUE(query_result->object_checksum.has_value());
-
     QueryResult bad_checksum_query(
         std::vector<Replica::Descriptor>(query_result->replicas),
         query_result->lease_timeout, *query_result->object_checksum ^ 1ULL,
         query_result->resolved_tenant_id, query_result->hot_cache_token);
 
-    void* partial_dst = client_buffer_allocator_->allocate(6);
-    void* full_ok_dst = client_buffer_allocator_->allocate(payload.size());
-    void* full_bad_dst = client_buffer_allocator_->allocate(payload.size());
-    ASSERT_NE(partial_dst, nullptr);
-    ASSERT_NE(full_ok_dst, nullptr);
-    ASSERT_NE(full_bad_dst, nullptr);
-
+    char* partial_dst = static_cast<char*>(buf);
+    char* full_ok_dst = partial_dst + payload.size();
+    char* full_bad_dst = full_ok_dst + payload.size();
     for (const bool group_by_target : {false, true}) {
-        memset(partial_dst, '.', 6);
-        memset(full_ok_dst, '.', payload.size());
-        memset(full_bad_dst, '.', payload.size());
-
+        memset(buf, '.', payload.size() * 3);
         std::vector<Slice> partial_slices{{partial_dst, 6}};
         std::vector<Slice> full_ok_slices{{full_ok_dst, payload.size()}};
         std::vector<Slice> full_bad_slices{{full_bad_dst, payload.size()}};
-
-        // Keep query_result->object_checksum populated on the partial row to
-        // verify Client::BatchGet guards checksum verification itself.
         std::vector<ClientBatchReadTestPeer::BatchRead> reads = {
             {key, *query_result, &partial_slices, size_t{4}},
             {key, *query_result, &full_ok_slices, size_t{0}},
             {key, bad_checksum_query, &full_bad_slices, size_t{0}},
         };
-
         auto results = ClientBatchReadTestPeer::BatchGet(*test_client_, reads,
                                                          group_by_target);
         ASSERT_EQ(results.size(), 3u);
-        EXPECT_TRUE(results[0].has_value())
-            << "group_by_target=" << group_by_target
-            << " err=" << toString(results[0].error());
-        EXPECT_TRUE(results[1].has_value())
-            << "group_by_target=" << group_by_target
-            << " err=" << toString(results[1].error());
-        ASSERT_FALSE(results[2].has_value())
-            << "group_by_target=" << group_by_target;
-        EXPECT_EQ(results[2].error(), ErrorCode::CHECKSUM_MISMATCH)
-            << "group_by_target=" << group_by_target;
-
-        EXPECT_EQ(std::string(static_cast<char*>(partial_dst), 6), "456789");
-        EXPECT_EQ(std::string(static_cast<char*>(full_ok_dst), payload.size()),
-                  payload);
+        EXPECT_TRUE(results[0].has_value());
+        EXPECT_TRUE(results[1].has_value());
+        ASSERT_FALSE(results[2].has_value());
+        EXPECT_EQ(results[2].error(), ErrorCode::CHECKSUM_MISMATCH);
+        EXPECT_EQ(std::string(partial_dst, 6), "456789");
+        EXPECT_EQ(std::string(full_ok_dst, payload.size()), payload);
     }
-
-    client_buffer_allocator_->deallocate(partial_dst, 6);
-    client_buffer_allocator_->deallocate(full_ok_dst, payload.size());
-    client_buffer_allocator_->deallocate(full_bad_dst, payload.size());
+    client_buffer_allocator_->deallocate(buf, payload.size() * 3);
 }
 
 TEST_F(ClientIntegrationTest, BatchPutPreservesObjectChecksumPairing) {

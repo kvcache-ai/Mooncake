@@ -1940,15 +1940,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     }
 
     // Collect all transfer operations for parallel execution
-    struct PendingTransfer {
-        size_t index;
-        std::string key;
-        TransferFuture future;
-        Replica::Descriptor replica;
-        bool cache_used;
-        bool verify_checksum;
-    };
-    std::vector<PendingTransfer> pending_transfers;
+    // Tuple: (index, key, future, replica, cache_used, verify_checksum)
+    std::vector<std::tuple<size_t, std::string, TransferFuture,
+                           Replica::Descriptor, bool, bool>>
+        pending_transfers;
     struct TargetReadGroup {
         std::vector<size_t> indexes;
         std::vector<Replica::Descriptor> replicas;
@@ -2003,10 +1998,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             // replica for this destination. Both submit paths read it as-is.
             if (!replica.try_slice_memory(*src_offset, slice_size)) {
                 LOG(ERROR) << "Invalid source range for key '" << key
-                           << "': src_offset=" << *src_offset
-                           << ", slice_size=" << slice_size
-                           << ", replica_size=" << original_size
-                           << ", is_memory=" << replica.is_memory_replica();
+                           << "': offset=" << *src_offset
+                           << ", len=" << slice_size
+                           << ", size=" << original_size;
                 results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
                 continue;
             }
@@ -2091,14 +2085,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         VLOG(1) << "Submitted transfer for key " << key
                 << " using strategy: " << static_cast<int>(future->strategy());
 
-        pending_transfers.push_back(PendingTransfer{
-            .index = i,
-            .key = key,
-            .future = std::move(*future),
-            .replica = replica,
-            .cache_used = cache_used,
-            .verify_checksum = verify_checksum,
-        });
+        pending_transfers.emplace_back(i, key, std::move(*future), replica,
+                                       cache_used, verify_checksum);
     }
 
     for (auto& [endpoint, group] : target_groups) {
@@ -2117,14 +2105,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 results[index] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
                 continue;
             }
-            pending_transfers.push_back(PendingTransfer{
-                .index = index,
-                .key = key,
-                .future = future->share(),
-                .replica = group.replicas[j],
-                .cache_used = group.cache_used[j],
-                .verify_checksum = group.verify_checksum[j],
-            });
+            pending_transfers.emplace_back(
+                index, key, future->share(), group.replicas[j],
+                group.cache_used[j], group.verify_checksum[j]);
         }
         VLOG(1) << "Submitted batch read of " << group.indexes.size()
                 << " keys from " << endpoint;

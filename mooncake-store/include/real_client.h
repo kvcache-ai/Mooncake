@@ -49,9 +49,6 @@ class RealClient;
 namespace test {
 class PrefetchTeardownTest;
 }  // namespace test
-namespace device {
-class RuntimeAccelerator;
-}  // namespace device
 class NvlinkHostNumaAllocation;
 struct EgmStorePoolConfig;
 class RegisteredPinnedRegion;
@@ -1496,33 +1493,6 @@ class RealClient : public PyClient {
     static constexpr uint64_t kDummyClientMonitorSleepMs =
         1000;  // 1000 ms sleep between client monitor checks
    private:
-    struct WritableBufferSnapshot {
-        struct Region {
-            uintptr_t base{0};
-            size_t size{0};
-            uintptr_t max_end{0};
-
-            bool contains(uintptr_t target, size_t length) const noexcept {
-                if (target < base) return false;
-                const size_t offset = target - base;
-                return offset < size && length <= size - offset;
-            }
-        };
-
-        std::vector<Region> registered_regions;
-        std::optional<WritableBufferRegion> local_region;
-        mutable Region last_region{0, 0, 0};
-
-        bool contains_slice(void *buffer, size_t length,
-                            const device::RuntimeAccelerator
-                                *runtime_accelerator = nullptr) const;
-    };
-
-    WritableBufferSnapshot snapshot_writable_buffer_regions() const;
-    bool is_writable_buffer_slice(
-        void *buffer, size_t length,
-        const device::RuntimeAccelerator *runtime_accelerator = nullptr) const;
-
     std::vector<tl::expected<int64_t, ErrorCode>>
     batch_get_into_multi_buffers_impl(
         const std::vector<std::string> &keys,

@@ -17,24 +17,6 @@ class DirectGpuReadTest : public ::testing::Test {
         client_.registered_buffer_sizes_[buffer] = {size};
     }
 
-    void MarkCleanupPending(void *buffer) {
-        client_.registered_buffer_sizes_.at(buffer).cleanup =
-            std::make_shared<RealClient::BufferCleanup>();
-    }
-
-    void SetLocalBufferRegion(void *base, size_t size) {
-        client_.local_buffer_region_ =
-            RealClient::WritableBufferRegion{.base = base, .size = size};
-    }
-
-    RealClient::WritableBufferSnapshot SnapshotWritableRegions() const {
-        return client_.snapshot_writable_buffer_regions();
-    }
-
-    bool IsWritableSlice(void *buffer, size_t size) const {
-        return client_.is_writable_buffer_slice(buffer, size);
-    }
-
     static Replica::Descriptor MemoryReplica(const std::string &protocol) {
         AllocatedBuffer::Descriptor buffer_descriptor{
             .size_ = 16,
@@ -149,50 +131,6 @@ TEST_F(DirectGpuReadTest, DummyMappingPinDelaysUnmapUntilReadersFinish) {
     EXPECT_EQ(status, std::future_status::timeout);
     EXPECT_TRUE(unmap.get());
     EXPECT_FALSE(HasDummyContext(client_id));
-}
-
-TEST_F(DirectGpuReadTest,
-       WritableBufferSnapshotHandlesMultipleDisjointAndOverlappingRegions) {
-    alignas(64) char arena[256] = {};
-    char *outer = arena + 16;   // [16, 80)
-    char *inner = arena + 24;   // [24, 32) nested inside outer
-    char *second = arena + 96;  // [96, 128) disjoint
-    char *stale = arena + 144;  // [144, 176) cleanup pending
-    char *local = arena + 192;  // [192, 224) local_buffer_region_
-
-    RegisterRange(second, 32);
-    RegisterRange(outer, 64);
-    RegisterRange(inner, 8);
-    RegisterRange(stale, 32);
-    MarkCleanupPending(stale);
-    SetLocalBufferRegion(local, 32);
-
-    auto snapshot = SnapshotWritableRegions();
-    ASSERT_EQ(snapshot.registered_regions.size(), 3u);
-
-    // Hit in nested inner region and switch to outer tail beyond inner end.
-    EXPECT_TRUE(snapshot.contains_slice(inner, 8));
-    EXPECT_TRUE(snapshot.contains_slice(outer + 20, 44));
-    EXPECT_FALSE(snapshot.contains_slice(outer + 20, 45));
-
-    // Hit in disjoint second region, then repeat via last_region cache.
-    EXPECT_TRUE(snapshot.contains_slice(second + 4, 28));
-    EXPECT_TRUE(snapshot.contains_slice(second, 32));
-    EXPECT_FALSE(snapshot.contains_slice(second + 1, 32));
-
-    // Gap between regions and cleanup-pending region must be rejected.
-    EXPECT_FALSE(snapshot.contains_slice(arena + 80, 16));
-    EXPECT_FALSE(snapshot.contains_slice(stale, 16));
-
-    // Host local_buffer_region_ accepts in-bounds slices and rejects overflow.
-    EXPECT_TRUE(snapshot.contains_slice(local + 8, 24));
-    EXPECT_FALSE(snapshot.contains_slice(local + 8, 25));
-
-    // Single-slice direct check matches snapshot behavior.
-    EXPECT_TRUE(IsWritableSlice(outer + 20, 44));
-    EXPECT_FALSE(IsWritableSlice(stale, 16));
-    EXPECT_TRUE(IsWritableSlice(local + 8, 24));
-    EXPECT_FALSE(IsWritableSlice(local + 8, 25));
 }
 
 }  // namespace mooncake

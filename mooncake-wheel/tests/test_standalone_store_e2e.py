@@ -133,34 +133,22 @@ class TestStandaloneStoreE2E(unittest.TestCase):
         key = f"offsets_{os.getpid()}_{time.time_ns()}"
         self.assertEqual(self.store.put(key, b"0123456789"), 0)
         dst = ctypes.create_string_buffer(b"." * 24)
-        dst2 = ctypes.create_string_buffer(b"." * 12)
         ptr = ctypes.addressof(dst)
-        ptr2 = ctypes.addressof(dst2)
         self.assertEqual(self.store.register_buffer(ptr, len(dst)), 0)
-        self.assertEqual(self.store.register_buffer(ptr2, len(dst2)), 0)
         try:
             read = self.store.batch_get_into_multi_buffers
-            # The same key may supply different windows across multiple
-            # registered buffers in a single batch; zero-length slices are
+            # The same key may supply different windows; zero-length slices are
             # ignored.
             result = read(
                 [key, key, key, key, key],
-                [
-                    [ptr, 0, ptr + 6],
-                    [ptr + 10],
-                    [ptr + 14],
-                    [ptr + 18, ptr2 + 2],
-                    [],
-                ],
-                [[2, 0, 3], [2], [3], [2, 3], []],
+                [[ptr, 0, ptr + 6], [ptr + 10], [ptr + 14], [ptr + 18], []],
+                [[2, 0, 3], [2], [3], [2], []],
                 src_offsets=[5, 0, 8, 1, 10],
             )
             self.assertEqual(result[:2], [5, 2])
             self.assertLess(result[2], 0)
-            self.assertEqual(result[3], 5)
-            self.assertEqual(result[4], 0)
+            self.assertEqual(result[3:], [2, 0])
             self.assertEqual(dst.value, b"56....789.01......12....")
-            self.assertEqual(dst2.value, b"..345.......")
             self.assertEqual(read([], [], [], src_offsets=[]), [])
             self.assertLess(read([key], [[ptr]], [[1]], src_offsets=[])[0], 0)
             # Reject source overflow, an unregistered destination, and a
@@ -192,7 +180,6 @@ class TestStandaloneStoreE2E(unittest.TestCase):
             self.assertEqual(read([key], [[ptr]], [[10]], True), [10])
             self.assertEqual(dst.raw[:10], b"0123456789")
         finally:
-            self.assertEqual(self.store.unregister_buffer(ptr2), 0)
             self.assertEqual(self.store.unregister_buffer(ptr), 0)
 
     def test_session_ranges_put_get(self) -> None:
