@@ -15,6 +15,7 @@
 #include "tent/metastore/http.h"
 
 #include <glog/logging.h>
+#include <cstdlib>
 #include <mutex>
 
 namespace mooncake {
@@ -41,6 +42,8 @@ Status HttpMetaStore::connect(const std::string &endpoint) {
     }
     ensureCurlGlobalInit();
     endpoint_ = endpoint;
+    const char *token = std::getenv("MC_METADATA_HTTP_TOKEN");
+    auth_token_ = token ? token : "";
     connected_ = true;
     return Status::OK();
 }
@@ -62,6 +65,26 @@ struct ScopedCurl {
     operator CURL *() const { return h; }
     explicit operator bool() const { return h != nullptr; }
 };
+
+struct ScopedCurlHeaders {
+    curl_slist *list{nullptr};
+    ~ScopedCurlHeaders() {
+        if (list) curl_slist_free_all(list);
+    }
+    ScopedCurlHeaders() = default;
+    ScopedCurlHeaders(const ScopedCurlHeaders &) = delete;
+    ScopedCurlHeaders &operator=(const ScopedCurlHeaders &) = delete;
+    bool append(const std::string &header) {
+        auto *next = curl_slist_append(list, header.c_str());
+        if (!next) return false;
+        list = next;
+        return true;
+    }
+};
+
+bool appendAuthHeader(ScopedCurlHeaders &headers, const std::string &token) {
+    return token.empty() || headers.append("Authorization: Bearer " + token);
+}
 }  // namespace
 
 Status HttpMetaStore::get(const std::string &key, std::string &value) {
@@ -80,6 +103,13 @@ Status HttpMetaStore::get(const std::string &key, std::string &value) {
     std::string url = encodeUrl(client.h, key);
     curl_easy_setopt(client.h, CURLOPT_URL, url.c_str());
     curl_easy_setopt(client.h, CURLOPT_WRITEFUNCTION, writeCallback);
+
+    ScopedCurlHeaders headers;
+    if (!appendAuthHeader(headers, auth_token_)) {
+        return Status::InternalError(
+            "HTTP cannot allocate request headers" LOC_MARK);
+    }
+    curl_easy_setopt(client.h, CURLOPT_HTTPHEADER, headers.list);
 
     // get response body
     std::string readBuffer;
@@ -131,19 +161,15 @@ Status HttpMetaStore::set(const std::string &key, const std::string &value) {
     curl_easy_setopt(client.h, CURLOPT_WRITEDATA, &readBuffer);
 
     // set content-type to application/json
-    struct curl_slist *headers = NULL;
-    headers = curl_slist_append(headers, "Content-Type: application/json");
+    ScopedCurlHeaders headers;
     // The value is already buffered; do not wait for 100 Continue.
-    auto *without_expect = curl_slist_append(headers, "Expect:");
-    if (!without_expect) {
-        curl_slist_free_all(headers);
+    if (!headers.append("Content-Type: application/json") ||
+        !headers.append("Expect:") || !appendAuthHeader(headers, auth_token_)) {
         return Status::InternalError(
             "HTTP cannot allocate request headers" LOC_MARK);
     }
-    headers = without_expect;
-    curl_easy_setopt(client.h, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(client.h, CURLOPT_HTTPHEADER, headers.list);
     CURLcode res = curl_easy_perform(client.h);
-    curl_slist_free_all(headers);  // free headers
     if (res != CURLE_OK) {
         return Status::MetadataError(
             std::string("HTTP failed to post request: ") +
@@ -179,6 +205,13 @@ Status HttpMetaStore::remove(const std::string &key) {
     curl_easy_setopt(client.h, CURLOPT_URL, url.c_str());
     curl_easy_setopt(client.h, CURLOPT_WRITEFUNCTION, writeCallback);
     curl_easy_setopt(client.h, CURLOPT_CUSTOMREQUEST, "DELETE");
+
+    ScopedCurlHeaders headers;
+    if (!appendAuthHeader(headers, auth_token_)) {
+        return Status::InternalError(
+            "HTTP cannot allocate request headers" LOC_MARK);
+    }
+    curl_easy_setopt(client.h, CURLOPT_HTTPHEADER, headers.list);
 
     // get response body
     std::string readBuffer;
