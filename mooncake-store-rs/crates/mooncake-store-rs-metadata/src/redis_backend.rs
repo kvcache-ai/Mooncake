@@ -115,6 +115,7 @@ local key = KEYS[1]
 local index_key = KEYS[2]
 local expected = ARGV[1]
 local payload = ARGV[2]
+local is_delete = payload == '__delete__'
 
 local index_type = redis.call('TYPE', index_key)
 if type(index_type) == 'table' then
@@ -126,6 +127,10 @@ end
 
 local current_payload = redis.call('GET', key)
 if not current_payload then
+    if is_delete then
+        redis.call('SREM', index_key, key)
+        return {0, ''}
+    end
     if expected ~= '__none__' then
         return {0, ''}
     end
@@ -133,12 +138,14 @@ else
     local current = cjson.decode(current_payload)
     local current_version = tonumber(current['version'])
     local expected_version = tonumber(expected)
-    if expected == '__none__' or current_version ~= expected_version then
+    if (not is_delete and expected == '__none__')
+        or (expected ~= '__none__' and current_version ~= expected_version)
+    then
         return {0, current_payload}
     end
 end
 
-if payload == '__delete__' then
+if is_delete then
     redis.call('DEL', key)
     redis.call('SREM', index_key, key)
     return {1, current_payload or ''}
@@ -2333,14 +2340,10 @@ impl MetadataBackend for RedisMetadataBackend {
             )?)
         };
         match (expected_version, current.as_ref()) {
-            (None, None) => Ok(false),
+            (_, None) => Ok(false),
             (Some(expected), Some(current)) => Err(StoreError::Conflict(format!(
                 "tenant policy version mismatch for {}: expected={} actual={}",
                 scope.tenant, expected, current.version
-            ))),
-            (Some(expected), None) => Err(StoreError::Conflict(format!(
-                "tenant policy missing for {} at expected version {}",
-                scope.tenant, expected
             ))),
             (None, Some(_)) => Err(StoreError::Conflict(format!(
                 "tenant policy delete rejected for {}",
@@ -4669,6 +4672,63 @@ mod tests {
             .smembers(tenant_keyspace.tenant_policy_index("tenant/a"))
             .expect("tenant policy index should load after delete");
         assert!(tenant_index.is_empty());
+    }
+
+    #[test]
+    fn redis_backend_tenant_policy_delete_matches_backend_contract() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(RedisMetadataConfig::new(server.url()).keyspace(
+            MetadataKeyspace::new("test/redis-tenant-policy-delete-contract"),
+        ))
+        .expect("redis backend should initialize");
+        let scope = TenantPolicyScope::new("tenant/a", Some("domain-1"), None::<String>);
+        let policy = TenantPolicy {
+            scope: scope.clone(),
+            spec: TenantPolicySpec::default(),
+            version: 1,
+            updated_at_ms: 10,
+            updated_by: "admin".to_string(),
+        };
+        backend
+            .put_tenant_policy(&policy, None)
+            .expect("tenant policy insert should succeed");
+        assert!(matches!(
+            backend.put_tenant_policy(&policy, None),
+            Err(StoreError::Conflict(_))
+        ));
+
+        let keyspace = backend.keyspace.tenant_prefixed("tenant/a");
+        let policy_key = keyspace.tenant_policy(&scope);
+        let index_key = keyspace.tenant_policy_index("tenant/a");
+        let mut connection = redis::Client::open(server.url())
+            .expect("redis client should open")
+            .get_connection()
+            .expect("redis connection should succeed");
+        let index_members = |conn: &mut redis::Connection| -> Vec<String> {
+            conn.smembers(&index_key)
+                .expect("tenant policy index should load")
+        };
+
+        assert!(matches!(
+            backend.delete_tenant_policy(&scope, Some(99)),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(backend.get_tenant_policy(&scope).unwrap(), Some(policy));
+        assert_eq!(index_members(&mut connection), vec![policy_key.clone()]);
+
+        assert!(backend.delete_tenant_policy(&scope, None).unwrap());
+        assert_eq!(backend.get_tenant_policy(&scope).unwrap(), None);
+        assert!(index_members(&mut connection).is_empty());
+
+        for expected in [None, Some(1)] {
+            connection
+                .sadd::<_, _, ()>(&index_key, &policy_key)
+                .expect("stale tenant policy index member should be added");
+            assert!(!backend.delete_tenant_policy(&scope, expected).unwrap());
+            assert!(index_members(&mut connection).is_empty());
+        }
     }
 
     #[test]

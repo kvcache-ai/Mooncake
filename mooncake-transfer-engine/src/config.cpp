@@ -1002,6 +1002,82 @@ void loadGlobalConfig(GlobalConfig& config) {
                              << val;
         }
     }
+    auto trim_dc_token = [](const char* raw) -> std::string {
+        if (!raw) return "";
+        std::string s(raw);
+        size_t first = 0;
+        while (first < s.size() &&
+               (s[first] == ' ' || s[first] == '\t' || s[first] == '\n' ||
+                s[first] == '\r' || s[first] == '\v' || s[first] == '\f')) {
+            ++first;
+        }
+        size_t last = s.size();
+        while (last > first && (s[last - 1] == ' ' || s[last - 1] == '\t' ||
+                                s[last - 1] == '\n' || s[last - 1] == '\r' ||
+                                s[last - 1] == '\v' || s[last - 1] == '\f')) {
+            --last;
+        }
+        return s.substr(first, last - first);
+    };
+    auto to_lower_ascii = [](std::string s) -> std::string {
+        for (char& ch : s) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+        return s;
+    };
+    if (const char* val = std::getenv("MC_USE_RDMA_DC")) {
+        std::string lower = to_lower_ascii(trim_dc_token(val));
+        if (lower == "1" || lower == "true" || lower == "yes" ||
+            lower == "on") {
+            config.use_rdma_dc = true;
+        } else if (lower == "0" || lower == "false" || lower == "no" ||
+                   lower == "off") {
+            config.use_rdma_dc = false;
+        } else {
+            LOG(WARNING) << "Ignore MC_USE_RDMA_DC: expected 0/1/true/false, "
+                            "got: "
+                         << val;
+        }
+    }
+    if (const char* val = std::getenv("MC_RDMA_DC_NUM_DCI")) {
+        std::string token = trim_dc_token(val);
+        bool valid = !token.empty() && token[0] != '-';
+        size_t idx = (valid && token[0] == '+') ? 1 : 0;
+        if (idx >= token.size()) valid = false;
+        uint64_t parsed = 0;
+        for (; valid && idx < token.size(); ++idx) {
+            if (token[idx] < '0' || token[idx] > '9') {
+                valid = false;
+                break;
+            }
+            parsed = parsed * 10 + static_cast<uint64_t>(token[idx] - '0');
+            if (parsed > 64) {
+                valid = false;
+                break;
+            }
+        }
+        if (valid && parsed >= 1 && parsed <= 64) {
+            config.rdma_dc_num_dci = static_cast<size_t>(parsed);
+        } else {
+            LOG(WARNING) << "Ignore MC_RDMA_DC_NUM_DCI: expected integer in "
+                            "[1, 64], got: "
+                         << val;
+        }
+    }
+    if (const char* val = std::getenv("MC_RDMA_DC_DCI_SELECTION")) {
+        std::string lower = to_lower_ascii(trim_dc_token(val));
+        if (lower == "peer_hash") {
+            config.rdma_dc_dci_selection = RdmaDcDciSelection::PEER_HASH;
+        } else if (lower == "round_robin") {
+            config.rdma_dc_dci_selection = RdmaDcDciSelection::ROUND_ROBIN;
+        } else {
+            LOG(WARNING) << "Ignore MC_RDMA_DC_DCI_SELECTION: expected "
+                            "peer_hash or round_robin, got: "
+                         << val;
+        }
+    }
 }
 
 std::string mtuLengthToString(ibv_mtu mtu) {
@@ -1112,6 +1188,13 @@ void dumpGlobalConfig() {
               << config.rdma_notify_max_pending_sends;
     LOG(INFO) << "rdma_notify_oob_fallback = "
               << (config.rdma_notify_oob_fallback ? "true" : "false");
+    LOG(INFO) << "use_rdma_dc = " << (config.use_rdma_dc ? "true" : "false");
+    LOG(INFO) << "rdma_dc_num_dci = " << config.rdma_dc_num_dci;
+    LOG(INFO) << "rdma_dc_dci_selection = "
+              << (config.rdma_dc_dci_selection ==
+                          RdmaDcDciSelection::ROUND_ROBIN
+                      ? "round_robin"
+                      : "peer_hash");
 }
 
 GlobalConfig& globalConfig() {

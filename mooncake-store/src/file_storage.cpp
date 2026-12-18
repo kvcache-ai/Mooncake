@@ -174,6 +174,32 @@ std::shared_ptr<AlignedClientBufferAllocator> CreateStagingBufferAllocator(
 
 }  // namespace
 
+bool FileStorageHeartbeatSchedule::ShouldRunMaintenance(
+    Clock::time_point now) const {
+    return now >= next_maintenance_;
+}
+
+void FileStorageHeartbeatSchedule::RecordMaintenance(
+    Clock::time_point now, Clock::duration regular_interval) {
+    next_maintenance_ = now + regular_interval;
+}
+
+void FileStorageHeartbeatSchedule::RecordFailure() { busy_until_ = {}; }
+
+FileStorageHeartbeatSchedule::Clock::time_point
+FileStorageHeartbeatSchedule::NextPoll(Clock::time_point now, bool productive,
+                                       Clock::duration regular_interval,
+                                       Clock::duration busy_interval) {
+    if (productive) {
+        busy_until_ = now + regular_interval;
+        return now;
+    }
+    if (now < busy_until_) {
+        return std::min(now + busy_interval, next_maintenance_);
+    }
+    return next_maintenance_;
+}
+
 FileStorage::DiskErrorAction FileStorage::ClassifyDiskErrno(int err) {
     switch (err) {
         case ENODEV:
@@ -349,8 +375,14 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
             shutdown_error_ = result.error();
             LOG(ERROR) << "Retaining FileStorage staging arena after "
                           "unregister failure";
-            (void)new std::shared_ptr<ClientBufferAllocator>(
-                std::move(client_buffer_allocator_));
+            // Keep the intentionally retained arena reachable from a static
+            // root so LeakSanitizer does not report it as an unintentional
+            // leak, while never destroying the vector at process exit.
+            static std::mutex retained_arenas_mutex;
+            static auto* retained_arenas =
+                new std::vector<std::shared_ptr<ClientBufferAllocator>>();
+            std::lock_guard arena_lock(retained_arenas_mutex);
+            retained_arenas->push_back(std::move(client_buffer_allocator_));
         }
         staging_registered_ = false;
     }
@@ -491,21 +523,39 @@ tl::expected<void, ErrorCode> FileStorage::Init(
         }
     }
 
-    LOG(INFO) << "Starting periodic task with interval: "
-              << config_.heartbeat_interval_seconds << "s";
+    LOG(INFO) << "Starting periodic task with regular interval: "
+              << config_.heartbeat_interval_seconds << "s, busy poll interval: "
+              << config_.heartbeat_busy_poll_interval_ms << "ms";
     background_scheduler_.emplace(2);
     {
         std::lock_guard<std::mutex> lock(heartbeat_wake_mutex_);
         heartbeat_timer_ = background_scheduler_->CreateTimer(
             [this](TimerScheduler::Timer& self) {
-                Heartbeat();
+                using Clock = FileStorageHeartbeatSchedule::Clock;
+                const auto regular_interval =
+                    std::chrono::seconds(config_.heartbeat_interval_seconds);
+                const auto busy_interval = std::chrono::milliseconds(
+                    config_.heartbeat_busy_poll_interval_ms);
+                const bool run_maintenance =
+                    heartbeat_schedule_.ShouldRunMaintenance(Clock::now());
+                bool productive = false;
+                auto heartbeat_result = Heartbeat(run_maintenance, &productive);
+                const auto finished = Clock::now();
+                if (run_maintenance) {
+                    heartbeat_schedule_.RecordMaintenance(finished,
+                                                          regular_interval);
+                }
+                if (!heartbeat_result) {
+                    heartbeat_schedule_.RecordFailure();
+                }
+                auto next_poll = heartbeat_schedule_.NextPoll(
+                    finished, heartbeat_result.has_value() && productive,
+                    regular_interval, busy_interval);
+                if (disk_fenced_.load() && !draining_.load()) {
+                    next_poll = finished;
+                }
                 std::lock_guard<std::mutex> wake_lock(heartbeat_wake_mutex_);
-                const auto next_delay =
-                    (disk_fenced_.load() && !draining_.load())
-                        ? TimerScheduler::Duration::zero()
-                        : std::chrono::seconds(
-                              config_.heartbeat_interval_seconds);
-                self.Enable(next_delay);
+                self.EnableAt(next_poll);
             });
         heartbeat_timer_->Enable();
     }
@@ -849,7 +899,8 @@ bool FileStorage::IsPerBucketSoftOffloadError(ErrorCode error) {
 }
 
 tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
-    const std::vector<OffloadTaskItem>& offloading_objects) {
+    const std::vector<OffloadTaskItem>& offloading_objects, bool* productive) {
+    if (productive) *productive = false;
     std::lock_guard<std::mutex> cycle_lock(offload_cycle_mutex_);
     if (offloading_objects.empty() && deferred_task_by_storage_key_.empty()) {
         return {};
@@ -861,6 +912,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         }
         return {};
     }
+    bool stored_any = false;
     for (const auto& task : offloading_objects) {
         if (!task.managed_weight) continue;
         std::unordered_map<std::string, std::vector<Slice>> sources;
@@ -889,6 +941,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                     return notified ? ErrorCode::OK : notified.error();
                 });
             success = result.has_value();
+            if (success) stored_any = true;
         }
         if (!success) {
             StorageObjectMetadata metadata;
@@ -1286,6 +1339,17 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                 << " deferred offload task(s) to the next cycle";
     }
     deferred_task_by_storage_key_ = std::move(carried_tasks);
+    if (productive) {
+        *productive = stored_any;
+        // Derived after the workers join: a bucket's unreported set shrank
+        // only when complete_handler acknowledged stored keys.
+        for (size_t i = 0; i < outcomes.size(); ++i) {
+            if (outcomes[i].unreported_keys.size() < buckets_keys[i].size()) {
+                *productive = true;
+                break;
+            }
+        }
+    }
 
     NotifyFailedOffloads(failed_tasks);
 
@@ -1531,7 +1595,9 @@ tl::expected<bool, ErrorCode> FileStorage::IsEnableOffloading() {
     return enable_offloading;
 }
 
-tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
+tl::expected<void, ErrorCode> FileStorage::Heartbeat(bool run_maintenance,
+                                                     bool* productive) {
+    if (productive) *productive = false;
     if (client_ == nullptr) {
         LOG(ERROR) << "client is nullptr";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -1652,9 +1718,11 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         }
     }
 
-    // Retry a failed rescan, or one owed to a later segment loss; only after
-    // a successful heartbeat, as an unmounted segment registers nothing.
-    if ((metadata_resync_pending_.load() ||
+    // Retry a failed rescan, or one owed to a later segment loss, on regular
+    // maintenance ticks; only after a successful heartbeat, as an unmounted
+    // segment registers nothing.
+    if (run_maintenance &&
+        (metadata_resync_pending_.load() ||
          rescanned_epoch_.load() != segment_lost_epoch_.load()) &&
         !rescan_future_.valid()) {
         LOG(INFO) << "Retrying background metadata rescan";
@@ -1674,7 +1742,9 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     // Generic removal reclaims files through metadata-checked eviction, not a
     // backend-wide wipe that could remove managed objects or another tenant.
     // === STEP 2: Persist offloaded objects (trigger actual data migration) ===
-    auto offload_result = OffloadObjects(offloading_objects);
+    bool offload_productive = false;
+    auto offload_result =
+        OffloadObjects(offloading_objects, &offload_productive);
     if (!offload_result) {
         LOG(ERROR) << "Failed to persist objects with error: "
                    << offload_result.error();
@@ -1682,25 +1752,30 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         ReclaimRemovedObjects();
         return offload_result;
     }
+    if (productive) *productive = offload_productive;
 
     VLOG(1) << "Completed heartbeat with offloaded objects count: "
             << offloading_objects.size();
     offload_pass.unlock();
 
-    ReclaimRemovedObjects();
+    if (run_maintenance) {
+        // Reclaim, promotion, and watermark maintenance retain the regular
+        // cadence even while offload-only ticks are polling for more work.
+        ReclaimRemovedObjects();
 
-    // Drive any pending L2->L1 promotion work for this client. Failures
-    // inside ProcessPromotionTasks are logged per-key and do not propagate;
-    // promotion is best-effort and must never break offload.
-    (void)ProcessPromotionTasks();
+        // Drive any pending L2->L1 promotion work for this client. Failures
+        // inside ProcessPromotionTasks are logged per-key and do not propagate;
+        // promotion is best-effort and must never break offload.
+        (void)ProcessPromotionTasks();
 
-    // Proactive disk watermarks keep LOCAL_DISK usage below the configured
-    // low watermark even when no new write arrives to trigger reactive
-    // eviction.
-    auto disk_eviction_result = RunDiskWatermarkEviction();
-    if (!disk_eviction_result) {
-        LOG(WARNING) << "Disk watermark eviction failed: "
-                     << disk_eviction_result.error();
+        // Proactive disk watermarks keep LOCAL_DISK usage below the configured
+        // low watermark even when no new write arrives to trigger reactive
+        // eviction.
+        auto disk_eviction_result = RunDiskWatermarkEviction();
+        if (!disk_eviction_result) {
+            LOG(WARNING) << "Disk watermark eviction failed: "
+                         << disk_eviction_result.error();
+        }
     }
     return {};
 }
