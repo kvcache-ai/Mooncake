@@ -166,7 +166,8 @@ Status ShmTransport::addMemoryBuffer(BufferDesc &desc,
         std::lock_guard<std::mutex> lock(shm_path_mutex_);
         auto it = shm_path_map_.find(reinterpret_cast<void *>(desc.addr));
         if (it != shm_path_map_.end() &&
-            (it->second->releasing || it->second->path.empty())) {
+            (it->second->releasing || it->second->release_pending ||
+             it->second->path.empty())) {
             return Status::InvalidArgument("SHM allocation is being released");
         }
         desc.shm_path = options.shm_path;
@@ -248,6 +249,7 @@ Status ShmTransport::freeLocalMemory(void *addr, size_t size) {
                                : joinPath(cxl_mount_path_, allocation->path);
         }
         allocation->releasing = true;
+        allocation->release_pending = true;
     }
 
     // Remove the name first so a failed unlink leaves the mapping reserved.
