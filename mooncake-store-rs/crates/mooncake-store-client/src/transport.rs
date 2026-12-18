@@ -90,6 +90,12 @@ impl BatchWaitError {
         self.kind
     }
 
+    /// Whether the engine may still be reading the batch's buffers: the wait
+    /// ended before the batch reached a terminal status.
+    pub(crate) fn completion_unconfirmed(&self) -> bool {
+        !matches!(self.kind, BatchWaitFailureKind::TerminalStatus(_))
+    }
+
     pub(crate) fn marks_runtime_suspect(&self) -> bool {
         !matches!(self.kind, BatchWaitFailureKind::RequestDeadlineExceeded)
     }
@@ -1943,6 +1949,26 @@ pub fn wait_for_batch_completion(
 ) -> Result<()> {
     wait_for_batch_completion_detailed(transport, batch_id, timeout, Instant::now() + timeout)
         .map_err(StoreError::from)
+}
+
+/// Whether every task of a batch has finished, so the engine no longer reads
+/// the batch's buffers. A failed batch status does not show this: the classic
+/// engine reports `FAILED` once one task has failed or timed out, or when a
+/// task's status query fails, while other tasks of the batch may still run.
+pub(crate) fn batch_tasks_finished(
+    transport: &dyn StoreTransport,
+    batch_id: u64,
+    task_count: usize,
+) -> bool {
+    (0..task_count).all(|task_id| {
+        matches!(
+            transport.task_status(batch_id, task_id),
+            Ok(TransferProgress {
+                status: TransferStatus::Completed | TransferStatus::Failed,
+                ..
+            })
+        )
+    })
 }
 
 pub(crate) fn wait_for_batch_completion_detailed(

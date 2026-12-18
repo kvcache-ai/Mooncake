@@ -425,6 +425,13 @@ impl LocalMemoryState {
         self.scratch.plan_batch(items)
     }
 
+    /// Scratch bytes held back after transfers whose completion was not
+    /// confirmed.
+    #[cfg(test)]
+    pub(crate) fn quarantined_scratch_bytes(&self) -> usize {
+        self.scratch.quarantined_bytes()
+    }
+
     pub fn has_storage_segment(&self, segment: &SegmentName) -> bool {
         self.storage.contains_key(segment)
     }
@@ -778,6 +785,16 @@ impl ScratchSpace {
         Ok((accepted, scratch))
     }
 
+    #[cfg(test)]
+    fn quarantined_bytes(&self) -> usize {
+        let state = self.state.lock();
+        state
+            .quarantined
+            .iter()
+            .map(|reservation| reservation.len)
+            .sum()
+    }
+
     fn release(self, transport: &dyn StoreTransport) -> Result<()> {
         release_registered_regions(transport, self.regions)
     }
@@ -786,6 +803,9 @@ impl ScratchSpace {
 #[derive(Debug)]
 struct ScratchAllocatorState {
     regions: Vec<ScratchRegionState>,
+    /// Ranges read by a transfer whose completion was never confirmed. They
+    /// stay out of the free lists, since the engine may still read them.
+    quarantined: Vec<ScratchRegionReservation>,
 }
 
 impl ScratchAllocatorState {
@@ -795,6 +815,7 @@ impl ScratchAllocatorState {
                 .iter()
                 .map(|region| ScratchRegionState::new(region.capacity))
                 .collect(),
+            quarantined: Vec::new(),
         }
     }
 
@@ -964,6 +985,19 @@ impl Deref for ScratchReservation {
 
     fn deref(&self) -> &Self::Target {
         self.allocations.as_slice()
+    }
+}
+
+impl ScratchReservation {
+    /// Keeps the reserved ranges out of the allocator instead of freeing them,
+    /// and returns their size in bytes. Use it when a transfer that reads the
+    /// ranges was not confirmed finished: a later reservation must not
+    /// overwrite bytes the engine may still read.
+    pub(crate) fn quarantine(mut self) -> usize {
+        let reservations = std::mem::take(&mut self.reservations);
+        let bytes = reservations.iter().map(|reservation| reservation.len).sum();
+        self.state.lock().quarantined.extend(reservations);
+        bytes
     }
 }
 

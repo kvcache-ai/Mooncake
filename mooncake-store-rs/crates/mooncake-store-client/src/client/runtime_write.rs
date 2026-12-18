@@ -368,7 +368,7 @@ impl StoreClient {
                 let tracker =
                     OperationTracker::new("put_remote_batch_write").input_bytes(remote_bytes);
                 let result = (|| {
-                    let prepared_source = self.prepare_put_source(value, registered_source)?;
+                    let mut prepared_source = self.prepare_put_source(value, registered_source)?;
                     let source = prepared_source.as_slice();
                     let mut requests = Vec::new();
                     for (handle, target_offset, info) in &remote_requests {
@@ -414,11 +414,26 @@ impl StoreClient {
                             self.transfer_stall_timeout,
                             request_deadline.instant(),
                         );
+                        // The engine may still read the source after a timeout
+                        // or a failed poll, and after a failed batch status while
+                        // a task has not finished; a successful free_batch does
+                        // not show otherwise. Task status is read before the
+                        // batch is freed, and an unconfirmed completion keeps
+                        // the staged copy out of the scratch allocator.
+                        let completion_unconfirmed = wait_result.as_ref().is_err_and(|error| {
+                            error.completion_unconfirmed()
+                                || !batch_tasks_finished(transport, batch_id, chunk.len())
+                        });
                         let free_result = transport.free_batch(batch_id);
                         if let Err(error) = wait_result {
+                            let quarantined_bytes = if completion_unconfirmed {
+                                prepared_source._scratch.take().map(ScratchReservation::quarantine)
+                            } else {
+                                None
+                            };
                             let store_error = StoreError::from(error.clone());
                             eprintln!(
-                                "[mooncake-store] remote put wait failed runtime={} batch_id={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} targets={} error={}",
+                                "[mooncake-store] remote put wait failed runtime={} batch_id={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} quarantined_scratch_bytes={} targets={} error={}",
                                 self.lease.runtime,
                                 batch_id,
                                 chunk.len(),
@@ -426,6 +441,7 @@ impl StoreClient {
                                 self.transfer_stall_timeout.as_millis(),
                                 request_timeout_ms,
                                 error.marks_runtime_suspect(),
+                                quarantined_bytes.unwrap_or(0),
                                 Self::describe_write_targets(targets),
                                 store_error
                             );
@@ -1475,7 +1491,7 @@ impl StoreClient {
                         planned_bytes = planned_bytes.saturating_add(write_remote_bytes);
                         Some(write.registered_source.is_none().then_some(write.value_len))
                     });
-                    let (accepted_count, scratch) = {
+                    let (accepted_count, mut scratch) = {
                         let state = self.state.lock();
                         state.memory_ref()?.plan_scratch_batch(&mut scratch_items)?
                     };
@@ -1587,11 +1603,23 @@ impl StoreClient {
                         self.transfer_stall_timeout,
                         request_deadline.instant(),
                     );
+                    // As for a single PUT: without a terminal status, or with a
+                    // failed status while a task still runs, the engine may still
+                    // read the staged copies.
+                    let completion_unconfirmed = wait_result.as_ref().is_err_and(|error| {
+                        error.completion_unconfirmed()
+                            || !batch_tasks_finished(transport, batch_id, transfer_requests.len())
+                    });
                     let free_result = transport.free_batch(batch_id);
                     if let Err(error) = wait_result {
+                        let quarantined_bytes = if completion_unconfirmed {
+                            scratch.take().map(ScratchReservation::quarantine)
+                        } else {
+                            None
+                        };
                         let store_error = StoreError::from(error.clone());
                         eprintln!(
-                            "[mooncake-store] remote batch put wait failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} targets={} error={}",
+                            "[mooncake-store] remote batch put wait failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} quarantined_scratch_bytes={} targets={} error={}",
                             self.lease.runtime,
                             batch_id,
                             tenant,
@@ -1601,6 +1629,7 @@ impl StoreClient {
                             self.transfer_stall_timeout.as_millis(),
                             request_timeout_ms,
                             error.marks_runtime_suspect(),
+                            quarantined_bytes.unwrap_or(0),
                             target_summary,
                             store_error
                         );
