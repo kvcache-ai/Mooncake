@@ -664,11 +664,13 @@ if [[ -f "$log_file" ]]; then
 fi
 if [[ -n "$segment" ]]; then
     printf 'SEGMENT=%s\n' "$segment"
-elif [[ -f "$pid_file" ]] &&
-     kill -0 "$(cat "$pid_file")" 2>/dev/null; then
-    echo "STATE=RUNNING"
 else
-    echo "STATE=EXITED"
+    pid="$(cat "$pid_file" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        echo "STATE=RUNNING"
+    else
+        echo "STATE=EXITED"
+    fi
 fi
 REMOTE_SEGMENT
 )"
@@ -750,7 +752,7 @@ log_file="$5"
 pid_file="$6"
 shift 6
 mkdir -p "$run_dir"
-rm -f "$ready_file" "$rc_file"
+rm -f "$ready_file" "$rc_file" "$rc_file.tmp"
 nohup setsid bash -c '
 ready_file="$1"
 start_file="$2"
@@ -762,7 +764,8 @@ shift 5
 while [[ ! -e "$start_file" ]]; do sleep 0.05; done
 "$@" >"$log_file" 2>&1
 rc=$?
-printf "%s\n" "$rc" >"$rc_file"
+printf "%s\n" "$rc" >"$rc_file.tmp"
+mv -f "$rc_file.tmp" "$rc_file"
 rm -f "$pid_file"
 exit "$rc"
 ' _ "$ready_file" "$start_file" "$rc_file" "$log_file" "$pid_file" "$@" \
@@ -825,11 +828,15 @@ rc_file="$1"
 pid_file="$2"
 if [[ -f "$rc_file" ]]; then
     printf 'RC=%s\n' "$(cat "$rc_file")"
-elif [[ -f "$pid_file" ]] &&
-     kill -0 "$(cat "$pid_file")" 2>/dev/null; then
-    echo "STATE=RUNNING"
 else
-    echo "STATE=EXITED"
+    pid="$(cat "$pid_file" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        echo "STATE=RUNNING"
+    elif [[ -f "$rc_file" ]]; then
+        printf 'RC=%s\n' "$(cat "$rc_file")"
+    else
+        echo "STATE=EXITED"
+    fi
 fi
 REMOTE_STATUS
 )"
