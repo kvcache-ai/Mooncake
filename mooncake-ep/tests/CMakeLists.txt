@@ -20,9 +20,13 @@ set_target_properties(
 
 add_executable(
   ep_jit_compile_failure_test
-  jit_compile_failure_test.cpp ../src/jit/jit_cache.cpp
-  ../src/jit/jit_runtime.cpp ../src/jit/jit_utils.cpp
-  ../src/jit/nvcc_compiler.cpp)
+  jit_compile_failure_test.cpp
+  ../src/jit/jit_cache.cpp
+  ../src/jit/jit_runtime.cpp
+  ../src/jit/jit_utils.cpp
+  ../src/jit/nvcc_compiler.cpp
+  ../src/jit/elastic_dispatch_copy_epilogue_jit.cpp
+  ../src/jit/elastic_combine_reduce_epilogue_jit.cpp)
 target_include_directories(
   ep_jit_compile_failure_test
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cuda_stubs
