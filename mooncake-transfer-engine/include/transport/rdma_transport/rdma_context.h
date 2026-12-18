@@ -69,6 +69,7 @@ inline int resolveRdAtomicDepth(int requested, int device_max) {
 }
 
 class RdmaEndPoint;
+class RdmaDcContext;
 class RdmaTransport;
 class RdmaContextTestPeer;
 class WorkerPool;
@@ -151,6 +152,7 @@ class RdmaContext {
     friend class RdmaContextTestPeer;
     friend class WorkerPool;
     friend class RdmaEndPoint;
+    friend class RdmaDcContext;
     friend class RdmaTransport;
 
     RdmaContext(RdmaTransport &engine, const std::string &device_name);
@@ -227,6 +229,10 @@ class RdmaContext {
 
    public:
     bool nativeNotifyEnabled() const { return native_notify_enabled_; }
+    bool dcEnabled() const;
+    RdmaDcContext *dcContext() const { return dc_context_.get(); }
+    uint32_t dctNum() const;
+    uint64_t dcKey() const;
 
     // Non-blocking completion channel of the notification CQs: notify_cq_
     // here and the CtrlChannel CQs of rdma_twosided. Their workers sleep on
@@ -467,6 +473,7 @@ class RdmaContext {
     std::vector<std::unique_ptr<std::mutex>> endpoint_lifecycle_locks_;
 
     std::shared_ptr<WorkerPool> worker_pool_;
+    std::unique_ptr<RdmaDcContext> dc_context_;
 
     std::atomic<bool> active_;
 };

@@ -21733,7 +21733,7 @@ fn put_version_floor_works_with_remote_storage_authority() {
 }
 
 #[test]
-fn batch_is_exist_returns_false_when_readable_filter_excludes_all_replica_owners() {
+fn readable_filter_miss_retains_route_until_snapshot_recovers() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let dead_transport = Arc::new(TestTransport::new("is-exist-filter-dead-segment"));
     let reader_transport = Arc::new(dead_transport.peer("is-exist-filter-reader-seg"));
@@ -21794,15 +21794,16 @@ fn batch_is_exist_returns_false_when_readable_filter_excludes_all_replica_owners
     mooncake_store_route::update_readable_filter(&namespace, None);
 
     assert!(
-        !reader
+        reader
             .is_exist("is-exist-filter-key")
             .expect("is_exist should succeed"),
-        "route should remain absent after eviction even when readable filter is deactivated"
+        "a suspect route should recover when the readable filter is deactivated"
     );
+    assert_eq!(reader.get("is-exist-filter-key").unwrap(), data);
 }
 
 #[test]
-fn is_exist_evicts_unreadable_route_and_sets_version_floor() {
+fn readable_filter_suspect_preserves_create_conflict_and_explicit_delete() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let dead_transport = Arc::new(TestTransport::new("evict-floor-dead-seg"));
     let writer_transport = Arc::new(dead_transport.peer("evict-floor-writer-seg"));
@@ -21862,9 +21863,31 @@ fn is_exist_evicts_unreadable_route_and_sets_version_floor() {
     mooncake_store_route::update_readable_filter(&namespace, None);
 
     let new_data = b"evict-floor-test-data-updated";
+    assert!(
+        !writer
+            .cas_route("evict-floor-key", None, Some(&initial_route))
+            .unwrap()
+            .applied
+    );
+    assert_eq!(writer.get("evict-floor-key").unwrap(), data);
+    assert_eq!(
+        writer
+            .query_route("evict-floor-key")
+            .unwrap()
+            .unwrap()
+            .version,
+        initial_version
+    );
+
+    // Explicit deletion still fences the retained suspect version.
+    mooncake_store_route::update_readable_filter(&namespace, Some(BTreeSet::new()));
+    assert!(!writer.is_exist("evict-floor-key").unwrap());
+    writer.remove("evict-floor-key", true).unwrap();
+    mooncake_store_route::update_readable_filter(&namespace, None);
+    assert!(!writer.is_exist("evict-floor-key").unwrap());
     writer
         .put("evict-floor-key", new_data)
-        .expect("re-put after eviction should succeed");
+        .expect("re-put after explicit deletion should succeed");
 
     let new_route = writer
         .query_route("evict-floor-key")
@@ -21872,7 +21895,7 @@ fn is_exist_evicts_unreadable_route_and_sets_version_floor() {
         .expect("route should exist after re-put");
     assert!(
         new_route.version > initial_version,
-        "re-put version {:?} must exceed evicted version {:?} due to version_floor",
+        "re-put version {:?} must exceed explicitly deleted version {:?}",
         new_route.version,
         initial_version
     );
