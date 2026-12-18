@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -412,6 +413,74 @@ TEST(ToplogyTest, SelectDeviceByLocalHcaFilterStaysInMapping) {
             hcaIndex(topology, "P1"))
             << retry;
     }
+}
+
+TEST(ToplogyTest, BuildCudaTopologyEntryPrefersDataDirectOnlyWhenCrossRoot) {
+    int dd_queries = 0;
+    const std::map<std::string, std::string> dd_roots = {
+        {"nic_a", "pci0010:00"},
+        {"nic_b", "pci0011:00"},
+        {"nic_remote", "pci0011:00"},
+    };
+    const auto lookup_dd = [&]() -> const std::map<std::string, std::string> & {
+        ++dd_queries;
+        return dd_roots;
+    };
+
+    // Shared PCI root: skips Data Direct lookup and selects minimum distance.
+    const std::vector<mooncake::CudaHcaCandidate> shared_root = {
+        {"nic_a", "pci0000:00", 4, true},
+        {"nic_b", "pci0000:00", 8, true},
+    };
+    const auto shared = mooncake::buildCudaTopologyEntry(
+        "cuda:0", "pci0000:00", shared_root, lookup_dd);
+    EXPECT_EQ(dd_queries, 0);
+    EXPECT_EQ(shared.preferred_hca, (std::vector<std::string>{"nic_a"}));
+    EXPECT_EQ(shared.avail_hca, (std::vector<std::string>{"nic_b"}));
+
+    // Empty candidate list and unknown roots skip Data Direct lookup.
+    const auto empty =
+        mooncake::buildCudaTopologyEntry("cuda:0", "pci0011:00", {}, lookup_dd);
+    EXPECT_EQ(dd_queries, 0);
+    EXPECT_TRUE(empty.preferred_hca.empty());
+    EXPECT_TRUE(empty.avail_hca.empty());
+
+    const std::vector<mooncake::CudaHcaCandidate> unknown_hca_root = {
+        {"aux_0", "", 4, true},
+        {"nic_b", "pci0001:00", 6, true},
+    };
+    const auto unknown_hca = mooncake::buildCudaTopologyEntry(
+        "cuda:0", "pci0011:00", unknown_hca_root, lookup_dd);
+    EXPECT_EQ(dd_queries, 0);
+    EXPECT_EQ(unknown_hca.preferred_hca, (std::vector<std::string>{"aux_0"}));
+    EXPECT_EQ(unknown_hca.avail_hca, (std::vector<std::string>{"nic_b"}));
+
+    // Separate PCI roots: Data Direct breaks same-NUMA ties, beats a shallower
+    // non-paired RNIC, respects NUMA filtering, and keeps others in avail_hca.
+    const std::vector<mooncake::CudaHcaCandidate> separate_roots = {
+        {"aux_0", "pci0002:00", 4, true},
+        {"nic_a", "pci0000:00", 6, true},
+        {"nic_b", "pci0001:00", 6, true},
+        {"nic_remote", "pci0003:00", 6, false},
+    };
+    const auto empty_gpu = mooncake::buildCudaTopologyEntry(
+        "cuda:0", "", separate_roots, lookup_dd);
+    EXPECT_EQ(dd_queries, 0);
+    EXPECT_EQ(empty_gpu.preferred_hca, (std::vector<std::string>{"aux_0"}));
+
+    const auto paired = mooncake::buildCudaTopologyEntry(
+        "cuda:0", "pci0011:00", separate_roots, lookup_dd);
+    EXPECT_EQ(dd_queries, 1);
+    EXPECT_EQ(paired.preferred_hca, (std::vector<std::string>{"nic_b"}));
+    EXPECT_EQ(paired.avail_hca,
+              (std::vector<std::string>{"aux_0", "nic_a", "nic_remote"}));
+
+    // Separate PCI roots with no Data Direct match: falls back to pci_distance.
+    const auto fallback = mooncake::buildCudaTopologyEntry(
+        "cuda:0", "pci0099:00", separate_roots, lookup_dd);
+    EXPECT_EQ(fallback.preferred_hca, (std::vector<std::string>{"aux_0"}));
+    EXPECT_EQ(fallback.avail_hca,
+              (std::vector<std::string>{"nic_a", "nic_b", "nic_remote"}));
 }
 
 int main(int argc, char **argv) {
