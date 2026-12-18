@@ -377,6 +377,29 @@ class MasterService {
     bool KvEventsEnabled() const;
     KvEventPublisher::Stats GetKvEventStats() const;
 
+    struct KvEventSnapshot {
+        std::string publisher_id;
+        // Highest sequence reserved before the scan, including queue drops.
+        uint64_t sequence{0};
+        size_t object_count{0};
+        // Stripe to resume from; empty once the whole tenant is listed.
+        std::optional<size_t> next_stripe;
+        // One `stored` batch in the live-stream encoding.
+        std::string batch;
+    };
+
+    /**
+     * @brief Lists the available media for the objects of a tenant, for a
+     *        subscriber that rebuilds its view of the KV event stream. One
+     *        call walks whole metadata stripes from `first_stripe` and stops
+     *        after the stripe that brings the page to `max_objects`. Applying
+     *        every page and then every live message after the first page's
+     *        `sequence` reconciles the subscriber with this publisher.
+     */
+    auto GetKvEventSnapshot(const TenantId& tenant_id, size_t first_stripe = 0,
+                            size_t max_objects = SIZE_MAX)
+        -> tl::expected<KvEventSnapshot, ErrorCode>;
+
     /**
      * @brief Batch clear KV cache replicas for specified object keys.
      * @param object_keys Vector of object key strings to clear.

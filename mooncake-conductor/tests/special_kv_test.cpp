@@ -946,6 +946,40 @@ TEST(SpecialKVDeployment, UnrelatedStoreCannotInheritAnotherPoolsReadDomain) {
     EXPECT_EQ(kvevent::EventManagerTestPeer::ActiveConfigCount(manager), 1u);
 }
 
+TEST(SpecialKVDeployment, SnapshotSourceRemainsUsableWhileWaitingForLayout) {
+    auto engine = Service(PublisherKind::kVllm);
+    engine.model_name = "GLM-5.3-Flash";
+    auto pool = engine;
+    pool.publisher_kind = PublisherKind::kMooncake;
+    pool.replay_endpoint = "http://127.0.0.1:9003";
+    const ContextKey context{"default", engine.model_name, "", 16};
+    EventManager manager({}, 0);
+    auto placeholder = ResolveModelLayout(pool);
+    auto registration = Registration(placeholder.layout, engine.instance_id,
+                                     engine.dp_rank, engine.hash_profile);
+    registration.context = context;
+    ASSERT_EQ(manager.GetIndexer()->Register(registration).error, "");
+    KVEventHandler store(&manager, pool, placeholder);
+
+    // A populated Store can have far more entries than the live-only
+    // startup buffer can retain. The authoritative snapshot can wait.
+    EXPECT_FALSE(store.ReadyForSnapshot());
+    zmq::MooncakeEventBatch page;
+    page.events.resize(4097);
+    EXPECT_FALSE(store.HandleBatch(page, Metadata(pool)).empty());
+
+    SourceLayout deployment;
+    ASSERT_EQ(ResolveVllmDeployment(engine, AscendDeployment().toStyledString(),
+                                    &deployment),
+              "");
+    ASSERT_EQ(manager.GetIndexer()->ActivateDeployment(
+                  context, engine.hash_profile, deployment, engine.instance_id,
+                  engine.dp_rank),
+              "");
+    EXPECT_TRUE(store.ReadyForSnapshot());
+    EXPECT_EQ(store.HandleBatch(zmq::MooncakeEventBatch{}, Metadata(pool)), "");
+}
+
 TEST_P(SpecialKVDeploymentFormats,
        EarlyObjectEventsReplayAndRequiredStateShardRemovalRetractsHit) {
     auto service = Service(PublisherKind::kVllm);
