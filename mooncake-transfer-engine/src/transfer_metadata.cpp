@@ -514,6 +514,11 @@ static int encodeMultiProtocolSegmentDesc(
                 deviceJSON["name"] = device.name;
                 deviceJSON["lid"] = device.lid;
                 deviceJSON["gid"] = device.gid;
+                if (device.dct_num != 0) {
+                    deviceJSON["dct_num"] = device.dct_num;
+                    deviceJSON["dc_key"] =
+                        static_cast<Json::UInt64>(device.dc_key);
+                }
                 devicesJSON.append(deviceJSON);
             }
             segmentJSON["devices"] = devicesJSON;
@@ -629,6 +634,10 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
             deviceJSON["name"] = device.name;
             deviceJSON["lid"] = device.lid;
             deviceJSON["gid"] = device.gid;
+            if (device.dct_num != 0) {
+                deviceJSON["dct_num"] = device.dct_num;
+                deviceJSON["dc_key"] = static_cast<Json::UInt64>(device.dc_key);
+            }
             devicesJSON.append(deviceJSON);
         }
         segmentJSON["devices"] = devicesJSON;
@@ -906,6 +915,14 @@ decodeMultiProtocolSegmentDesc(Json::Value &segmentJSON,
                     device.name = deviceJSON["name"].asString();
                     device.lid = deviceJSON["lid"].asUInt();
                     device.gid = deviceJSON["gid"].asString();
+                    if (deviceJSON.isMember("dct_num") &&
+                        deviceJSON["dct_num"].isUInt()) {
+                        device.dct_num = deviceJSON["dct_num"].asUInt();
+                    }
+                    if (deviceJSON.isMember("dc_key") &&
+                        deviceJSON["dc_key"].isUInt64()) {
+                        device.dc_key = deviceJSON["dc_key"].asUInt64();
+                    }
                     if (device.name.empty() || device.gid.empty()) {
                         LOG(WARNING) << "Corrupted segment descriptor, name "
                                      << segment_name << " protocol " << proto;
@@ -1106,6 +1123,14 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
             device.name = deviceJSON["name"].asString();
             device.lid = deviceJSON["lid"].asUInt();
             device.gid = deviceJSON["gid"].asString();
+            if (deviceJSON.isMember("dct_num") &&
+                deviceJSON["dct_num"].isUInt()) {
+                device.dct_num = deviceJSON["dct_num"].asUInt();
+            }
+            if (deviceJSON.isMember("dc_key") &&
+                deviceJSON["dc_key"].isUInt64()) {
+                device.dc_key = deviceJSON["dc_key"].asUInt64();
+            }
             if (device.name.empty() || device.gid.empty()) {
                 LOG(WARNING) << "Corrupted segment descriptor, name "
                              << segment_name << " protocol " << desc->protocol;
@@ -1801,6 +1826,8 @@ TransferMetadata::getSegmentDescByID(SegmentID segment_id, bool force_update) {
                                              segment_desc)) {
             return old_desc;
         }
+        if (old_desc)
+            segment_desc->topology.continueRoundRobinFrom(old_desc->topology);
         segment_id_to_desc_map_[segment_id] = segment_desc;
         return segment_id_to_desc_map_[segment_id];
     } else {

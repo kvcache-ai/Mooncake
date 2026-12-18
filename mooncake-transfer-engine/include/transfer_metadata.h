@@ -64,6 +64,8 @@ class TransferMetadata {
         uint32_t lid{0};
         std::string gid;
         std::string eid;  // for ub
+        uint32_t dct_num{0};
+        uint64_t dc_key{0};
 
         bool operator==(const DeviceDesc &other) const = default;
     };

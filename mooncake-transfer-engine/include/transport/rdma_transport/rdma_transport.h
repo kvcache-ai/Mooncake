@@ -40,6 +40,7 @@ namespace mooncake {
 
 struct DmabufExport;
 class RdmaContext;
+class RdmaDcContext;
 class RdmaEndPoint;
 class TransferMetadata;
 class RdmaTransportTestPeer;
@@ -47,6 +48,7 @@ class WorkerPool;
 
 class RdmaTransport : public Transport {
     friend class RdmaContext;
+    friend class RdmaDcContext;
     friend class RdmaEndPoint;
     friend class RdmaTransportTestPeer;
     friend class RdmaNotificationTestPeer;
@@ -165,7 +167,8 @@ class RdmaTransport : public Transport {
     int allocateLocalSegmentID();
 
     int refreshLocalDeviceDesc(const std::string &device_name, uint32_t lid,
-                               const std::string &gid);
+                               const std::string &gid, uint32_t dct_num = 0,
+                               uint64_t dc_key = 0);
 
     // Pre-touches through context_list_[context_index], which must be a NIC
     // the buffer is being registered on.
@@ -250,6 +253,9 @@ class RdmaTransport : public Transport {
     const std::vector<std::shared_ptr<RdmaContext>> &getContextList() const {
         return context_list_;
     }
+
+    // After publishing cancellation, wait out workers already posting to a QP.
+    void synchronizePosts() const;
 
     bool supportsParallelBatchSubmit() const override { return true; }
 

@@ -1,8 +1,9 @@
+use mooncake_store_lifecycle::NodeLifecycle;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::fs;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -27,18 +28,17 @@ use super::{
     align_up_u64, backend_store_cold_payload_batch, bootstrap_route_policy,
     cached_live_client_snapshot, compatibility_matches, control_bind_host, copy_into_region,
     decode_backend_payload, effective_route_policy, encode_backend_component,
-    encode_backend_payload, encode_lifecycle_state, flatten_slices, now_ms, payload_checksum,
-    record_success_metric, refresh_live_client_cache, restore_payload_from_cold_backing,
-    route_topk_from_tenant_spec, run_bounded_parallel_jobs, scatter_into_buffers,
-    shared_cold_tier_device_cache, shared_suspect_runtime_cache, stable_debug_log_sample,
-    startup_prewarm_delay, AllocationSpan, ColdObjectRead, ColdObjectWrite,
-    ColdTierBackendResolver, ColdTierKind, ColdTierOffloadMode, ColdTierOffloadPriorityConfig,
-    ColdTierRateLimitConfig, ColdTierTargetConfig, ColdTierWatermarkConfig, DeletePendingEntry,
-    LiveClientCache, LocalAllocatorAdapter, LocalAllocatorState, LocalAuthorityAdapter,
-    LocalDirPersistentStorageBackend, PendingEvictionPhase, PendingReclaim,
-    PersistentStorageBackend, ReplicaWriteTarget, ResolvedObject, RouteWriteGate, SegmentAllocator,
-    StorageOwnerColdTierConfig, StorageOwnerState, StoreState, SuspectRuntimeCache,
-    PENDING_EVICTION_RETRY_MAX_MS,
+    encode_backend_payload, flatten_slices, now_ms, payload_checksum, record_success_metric,
+    refresh_live_client_cache, restore_payload_from_cold_backing, route_topk_from_tenant_spec,
+    run_bounded_parallel_jobs, scatter_into_buffers, shared_cold_tier_device_cache,
+    shared_suspect_runtime_cache, stable_debug_log_sample, startup_prewarm_delay, AllocationSpan,
+    ColdObjectRead, ColdObjectWrite, ColdTierBackendResolver, ColdTierKind, ColdTierOffloadMode,
+    ColdTierOffloadPriorityConfig, ColdTierRateLimitConfig, ColdTierTargetConfig,
+    ColdTierWatermarkConfig, DeletePendingEntry, LiveClientCache, LocalAllocatorAdapter,
+    LocalAllocatorState, LocalAuthorityAdapter, LocalDirPersistentStorageBackend,
+    PendingEvictionPhase, PendingReclaim, PersistentStorageBackend, ReplicaWriteTarget,
+    ResolvedObject, RouteWriteGate, SegmentAllocator, SharedSuspectRuntimeCache,
+    StorageOwnerColdTierConfig, StorageOwnerState, StoreState, PENDING_EVICTION_RETRY_MAX_MS,
 };
 use crate::{
     control_plane::{
@@ -56,8 +56,8 @@ use mooncake_store_route::RouteAuthorityService;
 
 use mooncake_store_test_utils::transport::TestTransport;
 
-fn test_lifecycle_state(state: ClientLifecycleState) -> Arc<AtomicU8> {
-    Arc::new(AtomicU8::new(encode_lifecycle_state(state)))
+fn test_lifecycle_state(state: ClientLifecycleState) -> Arc<NodeLifecycle> {
+    Arc::new(NodeLifecycle::new(state))
 }
 
 fn test_route_write_gate() -> Arc<RouteWriteGate> {
@@ -3134,7 +3134,7 @@ fn test_storage_owner_state(
         &lease,
         control_client.clone(),
         live_client_cache.clone(),
-        Arc::new(Mutex::new(SuspectRuntimeCache::default())),
+        SharedSuspectRuntimeCache::default(),
     );
     Arc::new(StorageOwnerState::new(
         runtime.clone(),
@@ -5826,10 +5826,7 @@ fn routed_read_probes_cached_remote_segment_before_reuse() {
         b"cached-probe-payload"
     );
     assert!(
-        reader
-            .suspect_runtime_cache
-            .lock()
-            .contains(store_a.runtime_id()),
+        reader.suspect_runtime_cache.contains(store_a.runtime_id()),
         "dead primary must be quarantined even when its segment handle is cached"
     );
     let repaired = reader
@@ -6766,20 +6763,18 @@ fn suspect_authority_quarantine_is_shared_across_clients() {
         true,
     );
     assert!(
-        suspect_runtime_cache.lock().contains(&dead_runtime),
+        suspect_runtime_cache.contains(&dead_runtime),
         "first reader should mark the dead replica runtime as suspect in the shared cache"
     );
     assert!(
         reader_a
             .suspect_runtime_cache
-            .lock()
             .contains(store_a.runtime_id()),
         "first reader should quarantine the failed storage runtime"
     );
     assert!(
         reader_b
             .suspect_runtime_cache
-            .lock()
             .contains(store_a.runtime_id()),
         "second reader should observe the shared quarantine entry"
     );
@@ -6863,10 +6858,7 @@ fn request_deadline_failure_does_not_quarantine_remote_runtime() {
     );
 
     assert!(
-        !reader
-            .suspect_runtime_cache
-            .lock()
-            .contains(store.runtime_id()),
+        !reader.suspect_runtime_cache.contains(store.runtime_id()),
         "request deadline exhaustion must not quarantine a runtime without a stall signal"
     );
 }
@@ -7047,10 +7039,7 @@ fn routed_put_retries_after_mid_transfer_failure_and_uses_surviving_peer() {
     assert_eq!(route.replicas.len(), 1);
     assert_eq!(route.replicas[0].owner, *store_b.runtime_id());
     assert!(
-        writer
-            .suspect_runtime_cache
-            .lock()
-            .contains(store_a.runtime_id()),
+        writer.suspect_runtime_cache.contains(store_a.runtime_id()),
         "failed write target should be quarantined before retrying placement"
     );
     assert_eq!(
@@ -7134,10 +7123,7 @@ fn routed_put_default_policy_retries_after_mid_transfer_failure() {
     assert_eq!(route.replicas.len(), 1);
     assert_eq!(route.replicas[0].owner, *store_b.runtime_id());
     assert!(
-        writer
-            .suspect_runtime_cache
-            .lock()
-            .contains(store_a.runtime_id()),
+        writer.suspect_runtime_cache.contains(store_a.runtime_id()),
         "failed write target should be quarantined before retrying placement"
     );
 }
@@ -7221,10 +7207,7 @@ fn routed_put_retries_past_default_limit_for_soft_preferred_owners() {
     assert_eq!(route.replicas[0].owner, *stores[5].runtime_id());
     for store in stores.iter().take(5) {
         assert!(
-            writer
-                .suspect_runtime_cache
-                .lock()
-                .contains(store.runtime_id()),
+            writer.suspect_runtime_cache.contains(store.runtime_id()),
             "failed write target should be quarantined before trying later soft owners"
         );
     }
@@ -7339,10 +7322,7 @@ fn routed_batch_put_from_retries_after_mid_transfer_failure_and_uses_surviving_p
         assert_eq!(route.replicas[0].owner, *store_b.runtime_id());
     }
     assert!(
-        writer
-            .suspect_runtime_cache
-            .lock()
-            .contains(store_a.runtime_id()),
+        writer.suspect_runtime_cache.contains(store_a.runtime_id()),
         "failed batch write target should be quarantined before retrying placement"
     );
     assert_eq!(
@@ -7397,7 +7377,7 @@ fn ambiguous_remote_write_failure_does_not_quarantine_every_target() {
         "test_ambiguous_remote_write_failure",
     );
 
-    let mut suspects = writer.suspect_runtime_cache.lock();
+    let suspects = &writer.suspect_runtime_cache;
     assert!(!suspects.contains(&runtime_a));
     assert!(!suspects.contains(&runtime_b));
 }
@@ -7491,10 +7471,7 @@ fn routed_put_skips_owner_with_full_publication_ledger() {
     assert_eq!(route.replicas.len(), 1);
     assert_eq!(route.replicas[0].owner, *store_b.runtime_id());
     assert!(
-        !writer
-            .suspect_runtime_cache
-            .lock()
-            .contains(store_a.runtime_id()),
+        !writer.suspect_runtime_cache.contains(store_a.runtime_id()),
         "allocator backpressure must not quarantine the saturated owner"
     );
 }
@@ -7749,10 +7726,7 @@ fn routed_batch_put_from_replans_after_membership_refresh_and_uses_new_runtime()
     assert_eq!(routes[0].replicas.len(), 1);
     assert_eq!(routes[0].replicas[0].owner, *store_b.runtime_id());
     assert!(
-        writer
-            .suspect_runtime_cache
-            .lock()
-            .contains(store_a.runtime_id()),
+        writer.suspect_runtime_cache.contains(store_a.runtime_id()),
         "failed stale target should be quarantined before replanning"
     );
     assert_eq!(
@@ -8311,11 +8285,9 @@ fn assert_hard_pin_recovers_suspect_owner_during_segment_lookup(with_alternate_o
     // 2. `lookup_preferred_segment` misses store-a on its cached pass, then force-refreshes
     //    metadata, observes `renewed_lease`, and clears store-a's suspect entry.
     let elapsed = Instant::now() - Duration::from_millis(1);
-    writer.suspect_runtime_cache.lock().mark(
-        store_a.runtime_id().clone(),
-        elapsed,
-        Some(&stale_lease),
-    );
+    writer
+        .suspect_runtime_cache
+        .mark(store_a.runtime_id().clone(), elapsed, Some(&stale_lease));
     let mut cached_leases = vec![stale_lease.clone(), writer.lease()];
     if let Some(store_b) = store_b.as_ref() {
         cached_leases.push(store_b.lease());
@@ -14392,7 +14364,7 @@ fn suspect_runtime_cache_requires_fresh_lease_before_recovery() {
         expires_at_ms: test_future_expiry_ms(),
     };
     let elapsed = Instant::now() - Duration::from_millis(1);
-    let mut cache = SuspectRuntimeCache::default();
+    let cache = SharedSuspectRuntimeCache::default();
     cache.mark(runtime.clone(), elapsed, Some(&lease));
     cache.reconcile_with_leases(std::slice::from_ref(&lease));
     assert!(cache.contains(&runtime));
@@ -14402,7 +14374,7 @@ fn suspect_runtime_cache_requires_fresh_lease_before_recovery() {
     cache.reconcile_with_leases(&[renewed]);
     assert!(!cache.contains(&runtime));
 
-    let mut cache = SuspectRuntimeCache::default();
+    let cache = SharedSuspectRuntimeCache::default();
     cache.mark(runtime.clone(), elapsed, Some(&lease));
     let mut moved = lease.clone();
     moved.endpoints.labels.insert(
@@ -18304,7 +18276,7 @@ fn evacuation_blocks_stale_release_after_incomplete_owner_scan() {
                 .expect("control client should build"),
         ),
         live_client_cache,
-        Arc::new(Mutex::new(SuspectRuntimeCache::default())),
+        SharedSuspectRuntimeCache::default(),
     );
     client.route_directory = route_directory;
 
@@ -21761,7 +21733,7 @@ fn put_version_floor_works_with_remote_storage_authority() {
 }
 
 #[test]
-fn batch_is_exist_returns_false_when_readable_filter_excludes_all_replica_owners() {
+fn readable_filter_miss_retains_route_until_snapshot_recovers() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let dead_transport = Arc::new(TestTransport::new("is-exist-filter-dead-segment"));
     let reader_transport = Arc::new(dead_transport.peer("is-exist-filter-reader-seg"));
@@ -21822,15 +21794,16 @@ fn batch_is_exist_returns_false_when_readable_filter_excludes_all_replica_owners
     mooncake_store_route::update_readable_filter(&namespace, None);
 
     assert!(
-        !reader
+        reader
             .is_exist("is-exist-filter-key")
             .expect("is_exist should succeed"),
-        "route should remain absent after eviction even when readable filter is deactivated"
+        "a suspect route should recover when the readable filter is deactivated"
     );
+    assert_eq!(reader.get("is-exist-filter-key").unwrap(), data);
 }
 
 #[test]
-fn is_exist_evicts_unreadable_route_and_sets_version_floor() {
+fn readable_filter_suspect_preserves_create_conflict_and_explicit_delete() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let dead_transport = Arc::new(TestTransport::new("evict-floor-dead-seg"));
     let writer_transport = Arc::new(dead_transport.peer("evict-floor-writer-seg"));
@@ -21890,9 +21863,31 @@ fn is_exist_evicts_unreadable_route_and_sets_version_floor() {
     mooncake_store_route::update_readable_filter(&namespace, None);
 
     let new_data = b"evict-floor-test-data-updated";
+    assert!(
+        !writer
+            .cas_route("evict-floor-key", None, Some(&initial_route))
+            .unwrap()
+            .applied
+    );
+    assert_eq!(writer.get("evict-floor-key").unwrap(), data);
+    assert_eq!(
+        writer
+            .query_route("evict-floor-key")
+            .unwrap()
+            .unwrap()
+            .version,
+        initial_version
+    );
+
+    // Explicit deletion still fences the retained suspect version.
+    mooncake_store_route::update_readable_filter(&namespace, Some(BTreeSet::new()));
+    assert!(!writer.is_exist("evict-floor-key").unwrap());
+    writer.remove("evict-floor-key", true).unwrap();
+    mooncake_store_route::update_readable_filter(&namespace, None);
+    assert!(!writer.is_exist("evict-floor-key").unwrap());
     writer
         .put("evict-floor-key", new_data)
-        .expect("re-put after eviction should succeed");
+        .expect("re-put after explicit deletion should succeed");
 
     let new_route = writer
         .query_route("evict-floor-key")
@@ -21900,7 +21895,7 @@ fn is_exist_evicts_unreadable_route_and_sets_version_floor() {
         .expect("route should exist after re-put");
     assert!(
         new_route.version > initial_version,
-        "re-put version {:?} must exceed evicted version {:?} due to version_floor",
+        "re-put version {:?} must exceed explicitly deleted version {:?}",
         new_route.version,
         initial_version
     );

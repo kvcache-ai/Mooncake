@@ -1984,6 +1984,36 @@ TEST(TransportSelectorTest, DeviceMaskAllowsAllWithoutTopology) {
     EXPECT_EQ(selectDeviceMask(selector), ~0ULL);
 }
 
+TEST(TransportSelectorTest, HasSizeConstraintReflectsPolicyConfig) {
+    auto default_conf = std::make_shared<Config>();
+    TransportSelector default_selector(default_conf);
+    EXPECT_FALSE(default_selector.hasSizeConstraint());
+
+    auto unconstrained_conf = std::make_shared<Config>();
+    unconstrained_conf->set("policy",
+                            json::array({{{"name", "mem"},
+                                          {"segment_type", "memory"},
+                                          {"transports", {"rdma", "tcp"}}}}));
+    TransportSelector unconstrained_selector(unconstrained_conf);
+    EXPECT_FALSE(unconstrained_selector.hasSizeConstraint());
+
+    auto min_conf = std::make_shared<Config>();
+    min_conf->set("policy", json::array({{{"name", "large"},
+                                          {"segment_type", "memory"},
+                                          {"min_size", 4096},
+                                          {"transports", {"rdma"}}}}));
+    TransportSelector min_selector(min_conf);
+    EXPECT_TRUE(min_selector.hasSizeConstraint());
+
+    auto max_conf = std::make_shared<Config>();
+    max_conf->set("policy", json::array({{{"name", "small"},
+                                          {"segment_type", "memory"},
+                                          {"max_size", 256},
+                                          {"transports", {"tcp"}}}}));
+    TransportSelector max_selector(max_conf);
+    EXPECT_TRUE(max_selector.hasSizeConstraint());
+}
+
 }  // namespace
 }  // namespace tent
 }  // namespace mooncake
