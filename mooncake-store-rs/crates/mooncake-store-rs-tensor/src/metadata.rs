@@ -311,10 +311,7 @@ impl TensorMetadata {
         let Ok(data_bytes) = usize::try_from(self.header.data_bytes) else {
             return false;
         };
-        match data_offset.checked_add(data_bytes) {
-            Some(end) if end == total_length => true,
-            _ => false,
-        }
+        data_offset.checked_add(data_bytes) == Some(total_length)
     }
 
     /// Validate fixed-prefix metadata invariants that do not require the object
@@ -365,10 +362,7 @@ impl TensorMetadata {
         let Some(expected) = self.expected_local_data_bytes() else {
             return false;
         };
-        if self.header.data_bytes != expected {
-            return false;
-        }
-        true
+        self.header.data_bytes == expected
     }
 
     /// Total object size (metadata + data). Returns `None` on overflow.
