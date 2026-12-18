@@ -1052,6 +1052,15 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
                                             const std::string& location,
                                             bool remote_accessible,
                                             bool update_metadata) {
+    return registerLocalMemory(addr, length, location, remote_accessible,
+                               update_metadata, false);
+}
+
+int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
+                                            const std::string& location,
+                                            bool remote_accessible,
+                                            bool update_metadata,
+                                            bool pre_populated) {
     if (memory_registration_reuse_)
         return registerReusableMemory({{addr, length}}, location);
     if (length == 0) {
@@ -1071,8 +1080,9 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
     std::vector<Transport*> attempted_transports;
     for (auto transport : multi_transports_->listTransports()) {
         attempted_transports.push_back(transport);
-        int ret = transport->registerLocalMemory(
-            addr, length, location, remote_accessible, update_metadata);
+        int ret = transport->registerLocalMemoryPrePopulated(
+            addr, length, location, remote_accessible, update_metadata,
+            pre_populated);
         if (ret < 0) {
             // Roll back the transports that already registered so a partial
             // failure doesn't leave the region registered on some of them.
