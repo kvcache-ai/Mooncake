@@ -125,6 +125,10 @@ class MasterRpcContract {
         ReplicaType replica_type = ReplicaType::ALL,
         const std::string& tenant_id = "default");
 
+    std::vector<tl::expected<void, ErrorCode>> BatchFinishLocalDiskPut(
+        const UUID& client_id, const std::vector<LocalDiskObjectRef>& objects,
+        bool commit = true, const std::string& tenant_id = "default");
+
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> UpsertStart(
         const UUID& client_id, const std::string& key,
         const uint64_t slice_length, const ReplicateConfig& config,
@@ -513,6 +517,7 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(MoveStart);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(MoveEnd);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(MoveRevoke);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchRevokeSharedKv);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchFinishLocalDiskPut);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(InvalidateSharedKv);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(EvictDiskReplica);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(EvictDiskReplicaIfCurrent);
