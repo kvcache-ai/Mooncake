@@ -79,8 +79,14 @@ elseif(
     set(_pg_platform_name HIP)
     set(_pg_device_compiler_name hipcc)
     set(_pg_device_compiler_hint "${hip_BIN_INSTALL_DIR}")
-    set(_pg_platform_device_flags -x hip -fPIC --offload-arch=gfx942
-                                  --offload-arch=gfx950)
+    # hipcc defaults to the build host's GPUs, or to gfx906 if it has none.
+    if(NOT CMAKE_HIP_ARCHITECTURES)
+      set(CMAKE_HIP_ARCHITECTURES gfx942 gfx950)
+    endif()
+    set(_pg_platform_device_flags -x hip -fPIC)
+    foreach(_pg_hip_arch IN LISTS CMAKE_HIP_ARCHITECTURES)
+      list(APPEND _pg_platform_device_flags "--offload-arch=${_pg_hip_arch}")
+    endforeach()
   endif()
 
   find_program(
