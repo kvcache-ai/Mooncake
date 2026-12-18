@@ -1225,6 +1225,37 @@ TEST(TransportSelectorTest, NvLinkAvailableSameMachine) {
         << "NVLINK should be available for same-machine transfers";
 }
 
+TEST(TransportSelectorTest, NvLinkRequiresPeerExportAcrossProcesses) {
+    auto conf = std::make_shared<Config>();
+    ASSERT_TRUE(
+        conf->load(
+                R"({"policy":[{"name":"prefer_nvlink","segment_type":"memory","transports":["nvlink","rdma"]}]})")
+            .ok());
+    TransportSelector selector(conf);
+
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    transports[NVLINK] = std::make_shared<FakeTransport>(NVLINK);
+    static_cast<FakeTransport*>(transports[NVLINK].get())->setGpuToDram(true);
+    transports[RDMA] = std::make_shared<FakeTransport>(RDMA);
+    static_cast<FakeTransport*>(transports[RDMA].get())->setGpuToDram(true);
+
+    std::vector<TransportType> buffer_transports = {NVLINK, RDMA};
+    SelectionContext ctx{};
+    ctx.segment_type = SegmentType::Memory;
+    ctx.same_machine = true;
+    ctx.local_memory_type = MTYPE_CUDA;
+    ctx.remote_memory_type = MTYPE_CPU;
+    ctx.buffer_transports = &buffer_transports;
+    ctx.nvlink_peer_ready = false;
+
+    // Cross-process peer buffer without NVLink export must skip NVLINK.
+    EXPECT_EQ(selector.select(ctx, transports).transport, RDMA);
+    // Same-process local segment bypasses relocation and keeps NVLINK.
+    ctx.local_segment = true;
+    EXPECT_EQ(selector.select(ctx, transports).transport, NVLINK);
+}
+
 TEST(TransportSelectorTest, HylinkAvailableSameMachine) {
     auto conf = std::make_shared<Config>();
     TransportSelector selector(conf);

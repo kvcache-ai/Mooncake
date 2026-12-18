@@ -189,9 +189,13 @@ class FakeTransport : public Transport {
         return Status::OK();
     }
 
+    std::string export_attr;
+
     Status addMemoryBuffer(BufferDesc& desc, const MemoryOptions&) override {
         ++registration_calls;
         desc.transports.push_back(self_type_);
+        if (!export_attr.empty())
+            desc.transport_attrs[self_type_] = export_attr;
         return Status::OK();
     }
     Status addMemoryBuffer(std::vector<BufferDesc>& list,
@@ -937,6 +941,96 @@ TEST(TransportPolicy, DirectRouteCacheInvalidatesAfterMetadataRefresh) {
     EXPECT_TRUE(
         peer.unregisterLocalMemory(remote_buf_b.data(), remote_buf_b.size())
             .ok());
+}
+
+TEST(TransportHintTest, CrossProcessNvLinkRequiresPeerExportAttr) {
+    for (int mode : {0, 1, 2}) {
+        SCOPED_TRACE("mode=" + std::to_string(mode));
+        auto peer_cfg = makeMinimalP2PConfig();
+        auto client_cfg = makeMinimalP2PConfig();
+        if (mode == 1) {
+            json policy;
+            policy["name"] = "nvlink_first";
+            policy["segment_type"] = "memory";
+            policy["transports"] = {"nvlink", "tcp"};
+            client_cfg->set("policy", json::array({policy}));
+        } else if (mode == 2) {
+            client_cfg->set("use_legacy_transport_selection", true);
+        }
+        std::vector<uint8_t> peer_no_export(4096, 0x11);
+        std::vector<uint8_t> peer_with_export(4096, 0x22);
+        std::vector<uint8_t> local_buf(4096, 0x33);
+
+        TransferEngineImpl peer(peer_cfg);
+        TransferEngineImpl client(client_cfg);
+        ASSERT_TRUE(peer.available());
+        ASSERT_TRUE(client.available());
+
+        auto peer_nvlink = std::make_shared<FakeTransport>(NVLINK);
+        auto peer_tcp = std::make_shared<FakeTransport>(TCP);
+        auto client_nvlink = std::make_shared<FakeTransport>(NVLINK);
+        auto client_tcp = std::make_shared<FakeTransport>(TCP);
+        std::string peer_seg = peer.getSegmentName();
+        std::string client_seg = client.getSegmentName();
+        ASSERT_TRUE(peer_nvlink->install(peer_seg, nullptr, nullptr).ok());
+        ASSERT_TRUE(peer_tcp->install(peer_seg, nullptr, nullptr).ok());
+        ASSERT_TRUE(client_nvlink->install(client_seg, nullptr, nullptr).ok());
+        ASSERT_TRUE(client_tcp->install(client_seg, nullptr, nullptr).ok());
+        peer.swapTransportForTest(NVLINK, peer_nvlink);
+        peer.swapTransportForTest(TCP, peer_tcp);
+        client.swapTransportForTest(NVLINK, client_nvlink);
+        client.swapTransportForTest(TCP, client_tcp);
+
+        ASSERT_TRUE(peer.registerLocalMemory(peer_no_export.data(),
+                                             peer_no_export.size())
+                        .ok());
+        peer_nvlink->export_attr = "fake-nvlink-handle";
+        ASSERT_TRUE(peer.registerLocalMemory(peer_with_export.data(),
+                                             peer_with_export.size())
+                        .ok());
+        ASSERT_TRUE(
+            client.registerLocalMemory(local_buf.data(), local_buf.size())
+                .ok());
+
+        SegmentID peer_id = 0;
+        ASSERT_TRUE(client.openSegment(peer_id, peer.getSegmentName()).ok());
+
+        auto run_one = [&](SegmentID target_id, void* target_ptr) {
+            BatchID batch = client.allocateBatch(1);
+            Request req;
+            req.opcode = Request::READ;
+            req.source = local_buf.data();
+            req.target_id = target_id;
+            req.target_offset = reinterpret_cast<uint64_t>(target_ptr);
+            req.length = 64;
+            ASSERT_TRUE(client.submitTransfer(batch, {req}).ok());
+            ASSERT_TRUE(client.freeBatch(batch).ok());
+        };
+
+        // Peer CPU buffer tagged NVLINK+TCP without export attr skips NVLINK.
+        run_one(peer_id, peer_no_export.data());
+        EXPECT_EQ(client_nvlink->submit_calls.load(), 0);
+        EXPECT_EQ(client_tcp->submit_calls.load(), 1);
+
+        // Peer buffer with NVLink export attr still selects NVLINK.
+        run_one(peer_id, peer_with_export.data());
+        EXPECT_EQ(client_nvlink->submit_calls.load(), 1);
+
+        // Local-segment transfer without export attr still selects NVLINK.
+        run_one(LOCAL_SEGMENT_ID, local_buf.data());
+        EXPECT_EQ(client_nvlink->submit_calls.load(), 2);
+
+        EXPECT_TRUE(client.closeSegment(peer_id).ok());
+        EXPECT_TRUE(
+            client.unregisterLocalMemory(local_buf.data(), local_buf.size())
+                .ok());
+        EXPECT_TRUE(peer.unregisterLocalMemory(peer_with_export.data(),
+                                               peer_with_export.size())
+                        .ok());
+        EXPECT_TRUE(peer.unregisterLocalMemory(peer_no_export.data(),
+                                               peer_no_export.size())
+                        .ok());
+    }
 }
 
 }  // namespace
