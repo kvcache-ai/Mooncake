@@ -639,31 +639,63 @@ int EfaTransport::unregisterLocalMemoryInternal(void* addr,
         std::lock_guard<std::mutex> lock(chunk_map_mutex_);
         auto it = chunk_map_.find((uint64_t)addr);
         if (it != chunk_map_.end()) {
-            chunk_regs = std::move(it->second);
-            chunk_map_.erase(it);
+            // Copy, but keep the entry until the whole unregister succeeds:
+            // a retry re-enumerates the chunks through this map. Same contract
+            // as RdmaTransport (Mooncake#2017); moving the entry out here left
+            // the remaining chunks registered but unreachable when a later
+            // chunk failed to unregister.
+            chunk_regs = it->second;
         }
     }
 
     if (!chunk_regs.empty()) {
-        // Unregister each chunk from its assigned NICs only
+        // Unregister every chunk even if one fails; report the first error and
+        // keep the chunk_map_ entry until all MR deregistrations succeed so a
+        // retry re-runs the whole cleanup (same contract as RdmaTransport,
+        // Mooncake#2017). Moving the entry out of the map first left the
+        // remaining chunks registered but unreachable to any later retry.
+        int first_err = 0;
         for (auto& reg : chunk_regs) {
             void* ca = (void*)reg.addr;
-            int rc = metadata_->removeLocalMemoryBuffer(ca, update_metadata);
-            if (rc) {
+            // update_metadata=false: publish once after all chunks left the
+            // local desc instead of republishing the whole segment per chunk.
+            int rc = metadata_->removeLocalMemoryBuffer(ca, false);
+            // ERR_ADDRESS_NOT_REGISTERED means an earlier attempt already
+            // removed this chunk's metadata and then failed partway through
+            // deregistration: tolerate it so the retry reaches the MR cleanup.
+            if (rc && rc != ERR_ADDRESS_NOT_REGISTERED && !first_err) {
                 LOG(ERROR) << "Failed to remove chunk metadata at " << ca;
-                return rc;
+                first_err = rc;
             }
+        }
 
+        int mr_err = 0;
+        for (auto& reg : chunk_regs) {
+            void* ca = (void*)reg.addr;
             for (size_t nic_idx : reg.nic_indices) {
                 int ret = context_list_[nic_idx]->unregisterMemoryRegion(ca);
-                if (ret) {
+                if (ret && !mr_err) {
                     LOG(ERROR) << "Failed to unregister chunk " << ca
                                << " with EFA context " << nic_idx;
-                    return ret;
+                    mr_err = ret;
                 }
             }
         }
-        return 0;
+
+        if (!mr_err) {
+            std::lock_guard<std::mutex> lock(chunk_map_mutex_);
+            chunk_map_.erase((uint64_t)addr);
+        }
+        if (!first_err) first_err = mr_err;
+        if (mr_err) return first_err;
+
+        // Publish the removals even when a metadata removal failed: the local
+        // desc no longer lists these chunks either way, and a stale
+        // advertisement would keep peers targeting MRs that are already gone.
+        int pub_rc = 0;
+        if (update_metadata) pub_rc = metadata_->updateLocalSegmentDesc();
+        if (!pub_rc && !first_err) return 0;
+        return first_err ? first_err : pub_rc;
     }
 
     // Non-chunked buffer: original path
