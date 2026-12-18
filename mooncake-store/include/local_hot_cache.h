@@ -81,6 +81,9 @@ class LocalHotCache {
      * @return true if inserted successfully, false if race condition or error.
      */
     bool PutHotKey(HotMemBlock* block);
+    // `block` must come from this cache's GetFreeBlock()/TryGetFreeBlock().
+    // Lower `prefix_pos` within the same `epoch` ranks closer to MRU.
+    bool PutHotKey(HotMemBlock* block, uint64_t epoch, uint32_t prefix_pos);
 
     /**
      * @brief Insert a populated block only if its async fill token is still
@@ -90,6 +93,8 @@ class LocalHotCache {
      * @return true if the block was published, false if cancelled or on error.
      */
     bool PutHotKey(HotMemBlock* block, const HotCachePutToken& token);
+    bool PutHotKey(HotMemBlock* block, const HotCachePutToken& token,
+                   uint64_t epoch, uint32_t prefix_pos);
 
     /**
      * @brief Check if the key exists in cache.
@@ -105,6 +110,8 @@ class LocalHotCache {
      * @return HotMemBlock* on hit; nullptr on miss.
      */
     HotMemBlock* GetHotKey(const std::string& key);
+    HotMemBlock* GetHotKey(const std::string& key, uint64_t epoch,
+                           uint32_t prefix_pos);
 
     /**
      * @brief Release a hot key block, marking it as no longer in use.
@@ -120,6 +127,8 @@ class LocalHotCache {
      * @return true if key exists and was touched, false otherwise.
      */
     bool TouchHotKey(const std::string& key);
+    bool TouchHotKey(const std::string& key, uint64_t epoch,
+                     uint32_t prefix_pos);
 
     /**
      * @brief Remove a key from the hot cache immediately.
@@ -194,6 +203,11 @@ class LocalHotCache {
      * @return Pointer to a HotMemBlock, or nullptr if no block is available.
      */
     HotMemBlock* GetFreeBlock();
+    // When `epoch` or `prefix_pos` is non-zero, refuses to evict blocks ranked
+    // at or above `(epoch, prefix_pos)` and seeds the detached block's rank.
+    HotMemBlock* TryGetFreeBlock(uint64_t epoch = 0, uint32_t prefix_pos = 0);
+    // Monotonic batch epoch generator for prefix-ordered touches/admissions.
+    uint64_t NextTouchEpoch() noexcept;
 
     /**
      * @brief Get the number of cache blocks available.
@@ -239,9 +253,24 @@ class LocalHotCache {
     size_t GetBlockOffset(const void* addr) const;
 
    private:
-    // Drain deferred LRU touches: splice accessed blocks to front
+    // Keep ranking metadata private so the public block layout stays stable.
+    struct RankedBlock : HotMemBlock {
+        std::atomic<uint64_t> pending_touch_stamp{0};
+        uint64_t rank_stamp{0};  // Exclusive lru_mutex_ only.
+        void ResetRank(uint64_t pending = 0) {
+            pending_touch_stamp.store(pending, std::memory_order_relaxed);
+            accessed.store(false, std::memory_order_relaxed);
+            rank_stamp = 0;
+        }
+    };
+    static constexpr uint64_t kMaxTouchEpoch = (1ULL << 40) - 1;
+    static constexpr uint32_t kMaxPrefixPos = 0xFFFFFFu;
+    std::atomic<uint64_t> next_touch_epoch_{1};
+    static uint64_t MakeTouchStamp(uint64_t epoch, uint32_t prefix_pos);
+    void RecordTouch(RankedBlock* block, uint64_t epoch, uint32_t prefix_pos);
     void drainDeferredTouches();
-    bool putHotKeyLocked(HotMemBlock* block);
+    void rebaseTouchEpochsLocked();
+    bool putHotKeyLocked(HotMemBlock* raw, uint64_t epoch, uint32_t prefix_pos);
     bool removeHotKeyLocked(const std::string& key);
     bool hasActiveBlockForKeyLocked(const std::string& key) const;
     HotCachePutToken getPutTokenLocked(const std::string& key) const;
@@ -251,7 +280,7 @@ class LocalHotCache {
     size_t block_size_;  // Actual block size used by this cache
 
     // All blocks owned by this cache (auto-cleaned on destruction)
-    std::vector<std::unique_ptr<HotMemBlock>> blocks_;
+    std::vector<std::unique_ptr<RankedBlock>> blocks_;
 
     // Bulk allocated memory pointer (nullptr if allocation failed)
     void* bulk_memory_standard_;
@@ -262,9 +291,9 @@ class LocalHotCache {
     bool use_shm_ = false;
 
     mutable std::shared_mutex lru_mutex_;
-    std::list<HotMemBlock*> lru_queue_ GUARDED_BY(lru_mutex_);  // prefilled LRU
+    std::list<RankedBlock*> lru_queue_ GUARDED_BY(lru_mutex_);  // prefilled LRU
     // key -> iterator of lru_queue_
-    std::unordered_map<std::string, std::list<HotMemBlock*>::iterator>
+    std::unordered_map<std::string, std::list<RankedBlock*>::iterator>
         key_to_lru_it_ GUARDED_BY(lru_mutex_);
     std::unordered_map<std::string, uint64_t> key_generation_
         GUARDED_BY(lru_mutex_);
@@ -334,6 +363,9 @@ class LocalHotCacheHandler {
      */
     bool SubmitPutTask(const std::string& key, const Slice& slice,
                        HotCachePutToken token);
+    bool SubmitPutTask(const std::string& key, const Slice& slice,
+                       HotCachePutToken token, uint64_t epoch,
+                       uint32_t prefix_pos = 0);
 
    private:
     void workerThread();
