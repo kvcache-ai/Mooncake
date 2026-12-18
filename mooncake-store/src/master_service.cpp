@@ -678,6 +678,9 @@ struct MasterService::MemoryEviction {
 
     MasterService& service;
     const AsyncOffload async;
+    // Access history outlives individual objects. CountMinSketch serializes
+    // updates across keys, while the route lock protects each admission bit.
+    std::unique_ptr<CountMinSketch> offload_sketch;
     Policy policy;
     Policy dfs_policy;
     ImmediateReclaimer immediate;
@@ -900,6 +903,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
     nof_probe_fn_ = &DefaultProbeNofSegment;
 #endif
 
+    offload_admission_threshold_ = OffloadConfig::ClampAdmissionThreshold(
+        offload_config_.offload_admission_threshold);
+    const bool require_admission =
+        offload_config_.enable_offload && offload_admission_threshold_ > 1;
     // Offload-on-evict: defer LOCAL_DISK offload to eviction time
     const bool offload_on_evict = offload_config_.ShouldOffloadOnEvict();
     if (offload_on_evict) {
@@ -961,7 +968,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
                               ? "force_evict drops what it cannot queue only "
                                 "after a failed allocation or above usage "
                                 "(1 + eviction_high_watermark_ratio) / 2"
-                              : "force_evict off: nothing is dropped")
+                              : "force_evict off: unqueued admitted objects "
+                                "stay in memory")
                       << ", backoff_ms=" << async_offload.backoff.count()
                       << ", stall_ms=" << async_offload.stall_window.count();
         }
@@ -982,8 +990,12 @@ MasterService::MasterService(const MasterServiceConfig& config)
             .offload_on_evict = offload_on_evict,
             .offload = {.cap = offload_config_.OffloadCap(),
                         .force_evict = offload_config_.offload_force_evict,
-                        .async = offload_async_},
+                        .async = offload_async_,
+                        .require_admission = require_admission},
             .async = async_offload});
+    if (require_admission) {
+        memory_eviction_->offload_sketch = std::make_unique<CountMinSketch>();
+    }
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY. Only meaningful when offload is enabled
     // (otherwise no LOCAL_DISK replicas exist in the first place).
@@ -3953,6 +3965,9 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
         const uint8_t live_media = KvMediaMasksForMetadata(metadata).live;
         accessor.GetState().announced_kv_media = live_media;
         accessor.GetState().live_kv_media = live_media;
+        if (metadata.HasReplica(&Replica::fn_is_local_disk_replica)) {
+            accessor.GetState().offload_admitted = true;
+        }
         route::ObjectRef ref{object.user_key, generation};
         // Record each live memory replica on its orphaned segment while the
         // object is already held, avoiding a second pass over installed keys.
@@ -5139,11 +5154,8 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
     // Grant the lease while the key still protects the advertised replicas.
     metadata.GrantReadLease(std::chrono::milliseconds(default_kv_lease_ttl_));
 
-    // Promotion-on-hit eligibility: only when no MEMORY replica is
-    // present but at least one LOCAL_DISK replica is. Decided here while
-    // the key is held; the actual enqueue happens once it is released, to
-    // avoid lock-upgrade complexity.
-    if (promotion_on_hit_) {
+    // Decide under the read lock, then take a fresh write lock to enqueue.
+    if (promotion_on_hit_ || memory_eviction_->offload_sketch) {
         const bool any_memory =
             std::any_of(replica_list.begin(), replica_list.end(),
                         [](const auto& descriptor) {
@@ -5154,8 +5166,11 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
                         [](const auto& descriptor) {
                             return descriptor.is_local_disk_replica();
                         });
-        if (!any_memory && any_local_disk) {
+        if (promotion_on_hit_ && !any_memory && any_local_disk) {
             follow_ups.Promote(tenant_id, key);
+        } else if (memory_eviction_->offload_sketch && any_memory &&
+                   !any_local_disk) {
+            follow_ups.AdmitOffload(tenant_id, key);
         }
     }
     if (dynamic_replication_.Enabled()) {
@@ -5177,6 +5192,9 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
 void MasterService::ReadFollowUps::Run(MasterService& service) const {
     for (const auto& object_id : promotions_) {
         service.TryPushPromotionQueue(object_id);
+    }
+    for (const auto& object_id : offloads_) {
+        service.TryAdmitOffloadOnHit(object_id);
     }
     for (const auto& object_id : accesses_) {
         service.dynamic_replication_.RecordAccess(object_id.tenant_id,
@@ -5849,7 +5867,8 @@ void MasterService::PublishPieceWriteLocked(
     const auto pin = metadata.CommitPendingSoftPin(now);
     ApplySoftPinEvaluation(accessor.View(), pin);
     accessor.EraseFromProcessing();
-    FinishWritePublicationLocked(accessor, ReplicaType::MEMORY);
+    FinishWritePublicationLocked(accessor, ReplicaType::MEMORY,
+                                 /*completed_memory=*/true);
 }
 
 void MasterService::DiscardExpiredProcessingObjectLocked(
@@ -6625,18 +6644,21 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         metadata.HasReplica([&is_target_replica](const Replica& replica) {
             return replica.is_processing() && is_target_replica(replica);
         });
+    bool completed_memory = false;
     bool completed_pending_replica = false;
     metadata.VisitReplicas(
         [&is_target_replica](const Replica& replica) {
             return replica.is_processing() && is_target_replica(replica);
         },
-        [this, &key, &metadata, &completed_pending_replica](Replica& replica) {
+        [this, &key, &metadata, &completed_pending_replica,
+         &completed_memory](Replica& replica) {
             if (replica.is_processing() &&
                 metadata.PendingSoftPinOwnsReplica(replica.id())) {
                 completed_pending_replica = true;
             }
             metadata.CommitSessionTag(replica.id());
             replica.mark_complete();
+            completed_memory |= replica.is_memory_replica();
             if (replica.is_dfs_replica()) {
                 dfs_manager_.Touch(key, replica.get_dfs_descriptor());
             }
@@ -6662,7 +6684,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         accessor.EraseFromProcessing();
     }
 
-    FinishWritePublicationLocked(accessor, replica_type);
+    FinishWritePublicationLocked(accessor, replica_type, completed_memory);
 
     if (ha_journal_.IsActive()) {
         std::string payload = SerializeMetadataForOpLog(metadata);
@@ -6680,24 +6702,88 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
 }
 
 void MasterService::FinishWritePublicationLocked(MetadataAccessorRW& accessor,
-                                                 ReplicaType replica_type) {
+                                                 ReplicaType replica_type,
+                                                 bool completed_memory) {
     auto& metadata = accessor.Get();
-    if (replica_type != ReplicaType::DFS &&
-        offload_config_.ShouldOffloadOnPutEnd() &&
-        !accessor.GetState().offloading_task() &&
+    const bool eager = replica_type != ReplicaType::DFS &&
+                       offload_config_.ShouldOffloadOnPutEnd();
+    if (memory_eviction_->offload_sketch ? completed_memory : eager) {
+        ConsiderMemoryOffloadLocked(accessor);
+    } else if (replica_type == ReplicaType::DFS &&
+               offload_config_.ShouldOffloadOnPutEnd() &&
+               accessor.GetState().offload_admitted &&
+               !metadata.HasReplica([](const Replica& replica) {
+                   return replica.is_local_disk_replica() &&
+                          replica.is_completed();
+               })) {
+        const bool managed_weight =
+            metadata.data_type == ObjectDataType::WEIGHT &&
+            weight_manager_.IsManagedGroup(metadata.group_id);
+        EnqueueMemoryOffloadLocked({accessor.GetTenantId(), accessor.GetKey()},
+                                   metadata, accessor.GetState(),
+                                   managed_weight);
+    }
+    SyncCacheTotalAccounting(metadata);
+    // TODO: add inc_nof_cache_nums() (ranhaojia)
+    metadata.GrantReadLease(std::chrono::milliseconds::zero());
+}
+
+void MasterService::TryAdmitOffloadOnHit(const ObjectIdentity& object_id) {
+    if (!memory_eviction_->offload_sketch) {
+        return;
+    }
+    MetadataAccessorRW accessor(this, object_id);
+    if (!accessor.Exists() || accessor.GetState().offloading_task()) {
+        return;
+    }
+    auto& metadata = accessor.Get();
+    if (metadata.HasReplica([](const Replica& replica) {
+            return replica.is_local_disk_replica() && replica.is_completed();
+        })) {
+        accessor.GetState().offload_admitted = true;
+        return;
+    }
+    ConsiderMemoryOffloadLocked(accessor);
+}
+
+void MasterService::ConsiderMemoryOffloadLocked(MetadataAccessorRW& accessor) {
+    auto& metadata = accessor.Get();
+    auto& state = accessor.GetState();
+    const bool managed_weight =
+        metadata.data_type == ObjectDataType::WEIGHT &&
+        weight_manager_.IsManagedGroup(metadata.group_id);
+    const auto& sketch = memory_eviction_->offload_sketch;
+    if (sketch && !metadata.HasReplica([this](const Replica& replica) {
+            return replica.is_memory_replica() && IsReplicaReadable(replica);
+        })) {
+        return;
+    }
+    if (sketch && !managed_weight && !state.offload_admitted) {
+        const auto key =
+            accessor.GetTenantId().MakeScopedKey(accessor.GetKey());
+        if (sketch->increment(key) < offload_admission_threshold_) {
+            return;
+        }
+        state.offload_admitted = true;
+    }
+    if (offload_config_.ShouldOffloadOnPutEnd()) {
+        EnqueueMemoryOffloadLocked({accessor.GetTenantId(), accessor.GetKey()},
+                                   metadata, state, managed_weight);
+    }
+}
+
+void MasterService::EnqueueMemoryOffloadLocked(const ObjectIdentity& object_id,
+                                               ObjectMetadata& metadata,
+                                               route::ObjectState& state,
+                                               bool managed_weight) {
+    if (!state.offloading_task() &&
         !metadata.HasReplica([](const Replica& replica) {
             return replica.is_dfs_replica() && replica.is_processing();
         })) {
-        const ObjectIdentity object_id{accessor.GetTenantId(),
-                                       accessor.GetKey()};
-        auto& state = accessor.GetState();
         // One marker covers every mirror pushed below, so the mirrors are
         // collected before the marker is recorded.
         ReplicaPin source_pin;
         std::vector<UUID> mirror_clients;
-        const bool managed_weight =
-            metadata.data_type == ObjectDataType::WEIGHT &&
-            weight_manager_.IsManagedGroup(metadata.group_id);
         metadata.VisitReplicas(
             [](const Replica& replica) {
                 return replica.is_completed() && replica.is_memory_replica();
@@ -6718,10 +6804,6 @@ void MasterService::FinishWritePublicationLocked(MetadataAccessorRW& accessor,
                  std::move(mirror_clients), std::move(source_pin)});
         }
     }
-
-    SyncCacheTotalAccounting(metadata);
-    // TODO: add inc_nof_cache_nums() (ranhaojia)
-    metadata.GrantReadLease(std::chrono::milliseconds::zero());
 }
 
 auto MasterService::AddReplica(const UUID& client_id, const std::string& key,
@@ -6829,6 +6911,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         }
     }
 
+    accessor.GetState().offload_admitted = true;
     if (!replacing_existing) {
         std::vector<Replica> replicas;
         replicas.emplace_back(std::move(replica));
@@ -7356,6 +7439,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         });
                     // Pending durable removals may still retain a tier, but
                     // no replica may advertise the contents being overwritten.
+                    accessor.GetState().offload_admitted = false;
                     accessor.GetState().kv_content_invalidated =
                         !eligible_replica_ids.empty();
                     metadata.BeginSessionTag(config.SessionId(),
@@ -10487,6 +10571,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
     promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
     MasterMetricManager::instance().dec_promotion_in_flight();
     if (committed) {
+        accessor.GetState().offload_admitted = true;
         SyncCacheTotalAccounting(metadata);
         MasterMetricManager::instance().inc_promotion_completed();
         MasterMetricManager::instance().inc_promotion_completed_bytes(
@@ -12882,9 +12967,9 @@ void MasterService::OnKvWriteRelease(const TenantId& tenant_id,
     const uint8_t old_mask = state.announced_kv_media;
 
     const KvMediaMasks masks = KvMediaMasksForMetadata(metadata);
-    const uint8_t removed = std::exchange(state.kv_content_invalidated, false)
-                                ? old_mask
-                                : old_mask & ~masks.retained;
+    const uint8_t removed =
+        state.kv_content_invalidated ? old_mask : old_mask & ~masks.retained;
+    state.kv_content_invalidated = false;
     // A retained announcement is not proof that a tier stayed available: a
     // tenant-wide clear may have followed its pending removal. Re-announce
     // recovery even on the same tier, and order it against any racing clear.

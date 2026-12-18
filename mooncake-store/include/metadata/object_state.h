@@ -28,7 +28,10 @@ struct ObjectState {
     uint8_t live_kv_media{0};
     // An in-place overwrite invalidates the old contents even if a pending
     // REMOVED replica still retains their tier. Consumed on write release.
-    bool kv_content_invalidated{false};
+    bool kv_content_invalidated : 1 = false;
+    // The exclusive route lock protects admission for this payload. Share
+    // the flags byte so the retry deadline and task pointer stay in place.
+    bool offload_admitted : 1 = false;
     // Async offload-on-evict: eviction does not try to queue this object's
     // offload again before this second of the system clock (0: no wait), set
     // when its copy failed or could not be queued for a reason other than a
@@ -239,6 +242,8 @@ struct ObjectState {
         }
     }
 };
+
+static_assert(sizeof(ObjectState) == 8 + sizeof(void*));
 
 }  // namespace route
 }  // namespace mooncake

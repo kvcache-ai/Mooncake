@@ -256,6 +256,7 @@ struct MasterConfig {
     bool kv_events_emit_legacy_compat = true;
     bool kv_events_emit_object_key = true;
     uint32_t kv_events_queue_capacity = 65536;
+    uint32_t offload_admission_threshold = 1;
 };
 
 class MasterServiceSupervisorConfig {
@@ -349,6 +350,7 @@ class MasterServiceSupervisorConfig {
     bool enable_cxl = false;
     bool offload_on_evict = false;
     bool offload_force_evict = false;
+    uint32_t offload_admission_threshold = 1;
     size_t offloading_queue_limit = 50000;
     double offload_cap_ratio = 0.5;
     bool offload_on_evict_async = false;
@@ -419,6 +421,7 @@ class MasterServiceSupervisorConfig {
         enable_offload = config.enable_offload;
         offload_on_evict = config.offload_on_evict;
         offload_force_evict = config.offload_force_evict;
+        offload_admission_threshold = config.offload_admission_threshold;
         offloading_queue_limit = config.offloading_queue_limit;
         offload_cap_ratio = config.offload_cap_ratio;
         offload_on_evict_async = config.offload_on_evict_async;
@@ -604,6 +607,7 @@ class MasterServiceSupervisorConfig {
             .offload_on_evict_async = offload_on_evict_async,
             .offload_on_evict_stall_ms = offload_on_evict_stall_ms,
             .offload_on_evict_backoff_ms = offload_on_evict_backoff_ms,
+            .offload_admission_threshold = offload_admission_threshold,
         }
             .Validate();
     }
@@ -646,6 +650,7 @@ class WrappedMasterServiceConfig {
     bool enable_offload = false;
     bool offload_on_evict = false;
     bool offload_force_evict = false;
+    uint32_t offload_admission_threshold = 1;
     size_t offloading_queue_limit = 50000;
     double offload_cap_ratio = 0.5;
     bool offload_on_evict_async = false;
@@ -754,6 +759,7 @@ class WrappedMasterServiceConfig {
         enable_offload = config.enable_offload;
         offload_on_evict = config.offload_on_evict;
         offload_force_evict = config.offload_force_evict;
+        offload_admission_threshold = config.offload_admission_threshold;
         offloading_queue_limit = config.offloading_queue_limit;
         offload_cap_ratio = config.offload_cap_ratio;
         offload_on_evict_async = config.offload_on_evict_async;
@@ -897,6 +903,7 @@ class WrappedMasterServiceConfig {
         enable_offload = config.enable_offload;
         offload_on_evict = config.offload_on_evict;
         offload_force_evict = config.offload_force_evict;
+        offload_admission_threshold = config.offload_admission_threshold;
         offloading_queue_limit = config.offloading_queue_limit;
         offload_cap_ratio = config.offload_cap_ratio;
         offload_on_evict_async = config.offload_on_evict_async;
@@ -1009,6 +1016,7 @@ class MasterServiceConfigBuilder {
         DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD;
     bool enable_ha_ = false;
     bool enable_offload_ = false;
+    uint32_t offload_admission_threshold_ = 1;
     std::string ha_backend_type_ = "etcd";
     std::string ha_backend_connstring_;
     uint32_t ha_redis_expected_replicas_per_shard_ = 0;
@@ -1168,6 +1176,12 @@ class MasterServiceConfigBuilder {
 
     MasterServiceConfigBuilder& set_enable_ha(bool enable) {
         enable_ha_ = enable;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_offload_admission_threshold(
+        uint32_t threshold) {
+        offload_admission_threshold_ = threshold;
         return *this;
     }
 
@@ -1531,6 +1545,8 @@ class MasterServiceConfig {
         offload_config.offload_on_evict_backoff_ms =
             config.offload_on_evict_backoff_ms;
         offload_config.offload_ordered_buckets = config.offload_ordered_buckets;
+        offload_config.offload_admission_threshold =
+            config.offload_admission_threshold;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -1645,6 +1661,8 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.nof_heartbeat_failures_threshold = nof_heartbeat_failures_threshold_;
     config.enable_ha = enable_ha_;
     config.offload_config.enable_offload = enable_offload_;
+    config.offload_config.offload_admission_threshold =
+        offload_admission_threshold_;
     config.ha_backend_type = ha_backend_type_;
     config.ha_backend_connstring = ha_backend_connstring_;
     config.ha_redis_expected_replicas_per_shard =
@@ -1720,6 +1738,7 @@ struct InProcMasterConfig {
     std::optional<uint64_t> quota_bytes;
     std::optional<bool> enable_multi_tenants;
     std::optional<std::string> tenant_quota_connector_uri;
+    uint32_t offload_admission_threshold = 1;
 };
 
 // Builder class for InProcMasterConfig
@@ -1734,6 +1753,7 @@ class InProcMasterConfigBuilder {
     std::optional<bool> offload_on_evict_async_ = std::nullopt;
     std::optional<bool> offload_ordered_buckets_ = std::nullopt;
     std::optional<bool> enable_cxl_ = std::nullopt;
+    uint32_t offload_admission_threshold_ = 1;
     std::optional<std::string> cxl_path_ = std::nullopt;
     std::optional<size_t> cxl_size_ = std::nullopt;
     std::optional<double> eviction_high_watermark_ratio_ = std::nullopt;
@@ -1763,6 +1783,12 @@ class InProcMasterConfigBuilder {
 
     InProcMasterConfigBuilder& set_default_kv_lease_ttl(uint64_t ttl) {
         default_kv_lease_ttl_ = ttl;
+        return *this;
+    }
+
+    InProcMasterConfigBuilder& set_offload_admission_threshold(
+        uint32_t threshold) {
+        offload_admission_threshold_ = threshold;
         return *this;
     }
 
@@ -1850,6 +1876,7 @@ inline InProcMasterConfig InProcMasterConfigBuilder::build() const {
     config.offload_on_evict = offload_on_evict_;
     config.offload_on_evict_async = offload_on_evict_async_;
     config.offload_ordered_buckets = offload_ordered_buckets_;
+    config.offload_admission_threshold = offload_admission_threshold_;
     config.enable_cxl = enable_cxl_;
     config.cxl_path = cxl_path_;
     config.cxl_size = cxl_size_;

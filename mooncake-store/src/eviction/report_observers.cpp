@@ -44,7 +44,8 @@ void LogObserver::OnRunEnd(const Scope& scope, const Report& report) {
                 << ", offload_deferred=" << offloads
                 << ", offload_cap_forced=" << report.offload_cap_drops
                 << ", offload_push_failed_forced="
-                << report.offload_rejected_drops
+                << report.offload_rejected_drops << ", offload_not_admitted="
+                << report.offload_not_admitted_drops
                 << ", total_freed_size=" << report.released_bytes
                 << ", eviction_base=" << report.filed
                 << ", actual_evict_ratio=" << actual_evict_ratio;

@@ -2,6 +2,7 @@
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,17 @@ struct OffloadConfig {
     // order; clients pack buckets in the order they get them, so objects
     // queued together share a bucket. Only takes effect with enable_offload.
     bool offload_ordered_buckets = false;
+
+    uint32_t offload_admission_threshold = 1;
+
+    static uint32_t ClampAdmissionThreshold(uint32_t value) {
+        const auto threshold = std::clamp<uint32_t>(value, 1, UINT8_MAX);
+        if (value != threshold) {
+            LOG(WARNING) << "offload_admission_threshold=" << value
+                         << " outside [1, 255], clamping to " << threshold;
+        }
+        return threshold;
+    }
 
     void Validate() const {
         if (std::isnan(offload_cap_ratio) || offload_cap_ratio < 0.0 ||

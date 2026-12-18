@@ -23,6 +23,10 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
     if (hold.state().offloading_task()) {
         return inner_.Apply(ns, hold, plan, so_far);
     }
+    if (options_.require_admission && !hold.state().offload_admitted) {
+        return WithoutOffload(ns, hold, plan, so_far,
+                              DropReason::kOffloadNotAdmitted);
+    }
     if (!options_.async && options_.force_evict &&
         static_cast<long>(so_far.Count(Outcome::kOffloadQueued)) >=
             options_.cap) {

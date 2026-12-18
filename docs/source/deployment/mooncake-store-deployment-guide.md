@@ -1020,6 +1020,7 @@ Flags for controlling data movement between DRAM and SSD.
 |------|---------|-------------|
 | `--enable_offload` | `false` | Enable offload from DRAM to SSD |
 | `--offload_on_evict` | `false` | Defer offload to eviction time rather than at `Put` |
+| `--offload_admission_threshold` | `1` | Minimum estimated access count before SSD offload is admitted, clamped to `[1, 255]` (`1` = admit first write; `2` = filter one-hit scans) |
 | `--offload_force_evict` | `false` | Force-evict objects exceeding capacity without offload |
 | `--offloading_queue_limit` | `50000` | Max number of objects allowed in the offloading queue per local disk segment. Increase to allow more objects to be offloaded to SSD before force-eviction kicks in |
 | `--offload_cap_ratio` | `0.5` | Per-cycle offload cap as a fraction of `offloading_queue_limit` (range `[0.0, 1.0]`). Controls how many objects can be queued for offload in a single eviction cycle before falling back to force-evict |
