@@ -58,7 +58,7 @@ class MapReader {
     const object* Get(std::string_view name) const;
 
    private:
-    std::map<std::string, const object*> fields_;
+    std::map<std::string_view, const object*> fields_;
     std::string error_;
 };
 
