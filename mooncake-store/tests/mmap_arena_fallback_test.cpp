@@ -6,6 +6,7 @@
 #include <numa.h>
 #include <numaif.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <cstdint>
 #include <cstring>
@@ -293,6 +294,38 @@ TEST_F(MmapArenaFallbackTest, ThpInterleavedKeepsExplicitTaskPolicy) {
     EXPECT_EQ(mode, MPOL_DEFAULT);
 
     free_buffer_mmap_memory(ptr, alloc_size);
+}
+
+TEST_F(MmapArenaFallbackTest, HostMemoryPrefaultInwardAlignmentAndMultiChunk) {
+    const size_t ps = static_cast<size_t>(getpagesize());
+    void* ptr = mmap(nullptr, 4 * ps, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(ptr, MAP_FAILED);
+    (void)madvise(ptr, 4 * ps, MADV_NOHUGEPAGE);
+    auto* base = static_cast<char*>(ptr);
+
+    EXPECT_FALSE(populate_host_memory_parallel(nullptr, ps));
+    EXPECT_FALSE(populate_host_memory_parallel(base, 0));
+    EXPECT_FALSE(populate_host_memory_parallel(base + 1, ps));
+    ASSERT_TRUE(populate_host_memory_parallel(base + 1, 4 * ps - 2));
+
+    std::vector<unsigned char> res(4, 0);
+    ASSERT_EQ(mincore(base, 4 * ps, res.data()), 0);
+    EXPECT_EQ(res[0] & 1, 0);
+    EXPECT_EQ(res[1] & 1, 1);
+    EXPECT_EQ(res[2] & 1, 1);
+    EXPECT_EQ(res[3] & 1, 0);
+    munmap(ptr, 4 * ps);
+
+    constexpr size_t kLargeBytes = 68ULL * 1024 * 1024;
+    void* large = mmap(nullptr, kLargeBytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(large, MAP_FAILED);
+    ASSERT_TRUE(populate_host_memory_parallel(large, kLargeBytes));
+    std::vector<unsigned char> large_res(kLargeBytes / ps, 0);
+    ASSERT_EQ(mincore(large, kLargeBytes, large_res.data()), 0);
+    for (auto s : large_res) EXPECT_EQ(s & 1, 1);
+    munmap(large, kLargeBytes);
 }
 
 }  // namespace mooncake

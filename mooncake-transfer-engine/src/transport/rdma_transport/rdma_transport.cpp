@@ -583,14 +583,41 @@ int RdmaTransport::registerLocalMemory(void *addr, size_t length,
                                        bool remote_accessible,
                                        bool update_metadata) {
     return registerLocalMemoryInternal(addr, length, name, remote_accessible,
-                                       update_metadata, false);
+                                       update_metadata, false, false);
 }
 
-int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
-                                               const std::string &name,
-                                               bool remote_accessible,
-                                               bool update_metadata,
-                                               bool force_sequential) {
+int RdmaTransport::registerLocalMemoryPrePopulated(void *addr, size_t length,
+                                                   const std::string &name,
+                                                   bool remote_accessible,
+                                                   bool update_metadata,
+                                                   bool pre_populated) {
+    return registerLocalMemoryInternal(addr, length, name, remote_accessible,
+                                       update_metadata, false, pre_populated);
+}
+
+RdmaTransport::LocalMemoryRegPlan RdmaTransport::planLocalMemoryRegistration(
+    size_t length, size_t context_count, size_t registration_nic_count,
+    unsigned int hwc, int parallel_reg_mr_config, bool force_sequential,
+    bool is_dmabuf, bool pre_populated) {
+    LocalMemoryRegPlan plan;
+    const bool host_large_enough = !is_dmabuf && context_count > 0 &&
+                                   hwc >= 4 &&
+                                   length >= (size_t)4 * 1024 * 1024 * 1024;
+    plan.do_pre_touch = !pre_populated && host_large_enough;
+    if (!force_sequential) {
+        if (parallel_reg_mr_config == -1) {
+            plan.use_parallel_reg =
+                registration_nic_count > 1 && host_large_enough;
+        } else {
+            plan.use_parallel_reg = parallel_reg_mr_config != 0;
+        }
+    }
+    return plan;
+}
+
+int RdmaTransport::registerLocalMemoryInternal(
+    void *addr, size_t length, const std::string &name, bool remote_accessible,
+    bool update_metadata, bool force_sequential, bool pre_populated) {
 #if defined(USE_HYLINK) && defined(ENABLE_MULTI_PROTOCOL)
     // When HyLink is installed, device memory registration is delegated
     // to HyLink, which rejects allocations it cannot export.
@@ -972,20 +999,22 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
         }
     };
 
-    // Pre-touch decision is loop-invariant: it depends only on context_list_,
-    // hardware_concurrency(), and the ORIGINAL buffer length (never chunk_len,
-    // which is capped at max_mr_size and would silently disable pre-touch for a
-    // >=4GiB buffer). Compute once above the attempts to avoid repeated
+    // Registration plan is loop-invariant: it depends only on context_list_,
+    // registration_nics, hardware_concurrency(), dmabuf mode, pre_populated,
+    // and the ORIGINAL buffer length (never chunk_len, which is capped at
+    // max_mr_size and would silently disable pre-touch/parallel registration
+    // for a >=4GiB buffer). Compute once above the attempts to avoid repeated
     // hardware_concurrency() OS queries per chunk.
     //
-    // Pre-touch faults host pages in before the real registration. It gains
-    // nothing for device memory registered through DMA-BUF, where each
-    // pre-touch thread only adds a DMA-BUF import (and a BAR1 mapping) of its
-    // block, so skip it there.
-    const bool do_pre_touch =
-        dmabuf_exp.method != DmabufExport::Method::kDmabufReg &&
-        context_list_.size() > 0 && std::thread::hardware_concurrency() >= 4 &&
-        length >= (size_t)4 * 1024 * 1024 * 1024;
+    // Pre-touch faults host pages in before the real registration. Skip it for
+    // DMA-BUF device memory (where each pre-touch thread adds a DMA-BUF import
+    // and BAR1 mapping) and for host buffers already pre-populated by the
+    // caller (e.g. MADV_POPULATE_WRITE, cudaHostRegister, or HugeTLB prefault).
+    const auto reg_plan = planLocalMemoryRegistration(
+        length, context_list_.size(), registration_nics.size(),
+        std::thread::hardware_concurrency(), globalConfig().parallel_reg_mr,
+        force_sequential, dmabuf_exp.method == DmabufExport::Method::kDmabufReg,
+        pre_populated);
 
     auto runChunks = [&](const RegisteredPlan &plan, int &err) {
         err = 0;
@@ -1002,7 +1031,7 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
             if (chunk_dmabuf_exp.method == DmabufExport::Method::kDmabufReg)
                 chunk_dmabuf_exp.offset += chunk_offset;
 
-            if (do_pre_touch) {
+            if (reg_plan.do_pre_touch) {
                 // Parallel pre-touch the memory to speed up registration.
                 int ret = preTouchMemory(chunk_addr, chunk_len,
                                          registration_nics.front());
@@ -1018,18 +1047,12 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
 
             /* Parallel register when:
             1. parallel_reg_mr is enabled via MC_ENABLE_PARALLEL_REG_MR;
-            2. parallel_reg_mr not set, multiple contexts exist, memory
-            pre-touched. force_sequential is used by batch operations to avoid
-            nested parallelism.
+            2. parallel_reg_mr not set, multiple contexts exist, and host memory
+            has been pre-touched or pre-populated by the caller.
+            force_sequential is used by batch operations to avoid nested
+            parallelism.
             */
-            int use_parallel_reg = 0;
-            if (!force_sequential) {
-                use_parallel_reg = globalConfig().parallel_reg_mr;
-                if (use_parallel_reg == -1) {
-                    use_parallel_reg =
-                        registration_nics.size() > 1 && do_pre_touch;
-                }
-            }
+            const bool use_parallel_reg = reg_plan.use_parallel_reg;
 
             auto reg_start = std::chrono::steady_clock::now();
 
@@ -1091,7 +1114,9 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
                           << chunks.size() << ", addr=" << chunk_addr
                           << ", length=" << chunk_len
                           << ", contexts=" << registration_nics.size() << "/"
-                          << context_list_.size() << ", parallel="
+                          << context_list_.size() << ", pre_touch="
+                          << (reg_plan.do_pre_touch ? "true" : "false")
+                          << ", parallel="
                           << (use_parallel_reg ? "true" : "false")
                           << ", duration=" << reg_duration_ms << "ms";
             }
