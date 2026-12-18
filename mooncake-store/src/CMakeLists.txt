@@ -59,6 +59,9 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     tenant/quota_policy_store.cpp
     weight_metadata_store.cpp
     master_admin_service.cpp
+    master_admin_adapter.cpp
+    admin_runtime.cpp
+    metrics_reporter.cpp
     offset_allocator.cpp
     http_metadata_server.cpp
     embedded_master.cpp

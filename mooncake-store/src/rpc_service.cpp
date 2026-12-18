@@ -17,20 +17,13 @@
 #include "ha/oplog/oplog_test_failpoint.h"
 #include "rpc_worker_pool.h"
 #include "rpc_helper.h"
+#include "request_tenant.h"
 #include "types.h"
 #include "common/scoped_vlog_timer.h"
 #include "version.h"
 
 namespace mooncake {
 namespace {
-
-tl::expected<TenantId, ErrorCode> ResolveRequestTenantId(std::string_view raw) {
-    TenantId tenant_id{std::string(raw)};
-    if (!tenant_id.IsValid()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return tenant_id;
-}
 
 tl::expected<TenantId, ErrorCode> ResolveTenantIdForWrite(
     std::string_view raw, bool enable_multi_tenants) {
@@ -45,29 +38,6 @@ tl::expected<TenantId, ErrorCode> ResolveTenantIdForWrite(
         return tl::make_unexpected(ErrorCode::TENANT_NOT_REGISTERED);
     }
     return tenant_id;
-}
-
-template <typename Fn>
-auto WithRequestTenant(std::string_view raw, Fn&& fn) {
-    using Result = std::invoke_result_t<Fn, const TenantId&>;
-    auto tenant_id = ResolveRequestTenantId(raw);
-    if (!tenant_id) {
-        return Result(tl::make_unexpected(tenant_id.error()));
-    }
-    return std::invoke(std::forward<Fn>(fn), tenant_id.value());
-}
-
-template <typename Fn>
-auto WithRequestTenantBatch(std::string_view raw, size_t result_count,
-                            Fn&& fn) {
-    using Results = std::invoke_result_t<Fn, const TenantId&>;
-    auto tenant_id = ResolveRequestTenantId(raw);
-    if (!tenant_id) {
-        using Result = typename Results::value_type;
-        return Results(result_count,
-                       Result(tl::make_unexpected(tenant_id.error())));
-    }
-    return std::invoke(std::forward<Fn>(fn), tenant_id.value());
 }
 
 template <typename Fn>
@@ -510,13 +480,7 @@ WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 WrappedMasterService::BatchGetReplicaListForAdmin(
     const std::vector<std::string>& keys, const std::string& tenant_id) {
-    return WithRequestTenantBatch(
-        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
-                                               : TenantId::kDefaultValue,
-        keys.size(), [&](const TenantId& resolved_tenant_id) {
-            return master_service_.BatchGetReplicaListForAdmin(
-                keys, resolved_tenant_id);
-        });
+    return admin_adapter_.BatchGetReplicaListForAdmin(keys, tenant_id);
 }
 
 tl::expected<GetReplicaListResponse, ErrorCode>
@@ -524,16 +488,7 @@ WrappedMasterService::GetReplicaListForAdmin(const std::string& key,
                                              const std::string& tenant_id) {
     return execute_rpc(
         "GetReplicaListForAdmin",
-        [&] {
-            return WithRequestTenant(
-                master_service_.IsTenantQuotaEnabled()
-                    ? std::string_view(tenant_id)
-                    : TenantId::kDefaultValue,
-                [&](const TenantId& resolved_tenant_id) {
-                    return master_service_.GetReplicaListForAdmin(
-                        key, resolved_tenant_id);
-                });
-        },
+        [&] { return admin_adapter_.GetReplicaListForAdmin(key, tenant_id); },
         [&](auto& timer) { timer.LogRequest("key=", key); }, [] {}, [] {});
 }
 
@@ -1230,73 +1185,20 @@ tl::expected<long, ErrorCode> WrappedMasterService::RemoveByRegex(
 }
 
 long WrappedMasterService::RemoveAll(bool force, const std::string& tenant_id) {
-    ScopedVLogTimer timer(1, "RemoveAll");
-    timer.LogRequest("action=remove_all_objects, force=", force,
-                     ", tenant_id=", tenant_id);
-    MasterMetricManager::instance().inc_remove_all_requests();
-    // Empty tenant_id => clear ALL tenants (broadcast SSD signal to every
-    // client, overlapping with metadata deletion). A specific tenant_id =>
-    // scoped clear (only signal clients owning that tenant's disk replicas).
-    if (tenant_id.empty()) {
-        long result = master_service_.RemoveAll(force);
-        timer.LogResponse("items_removed=", result);
-        return result;
-    }
-    auto resolved_tenant_id = ResolveRequestTenantId(
-        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
-                                               : TenantId::kDefaultValue);
-    if (!resolved_tenant_id) {
-        // Keep the legacy scalar wire result; unlike the other tenant-bearing
-        // RPCs, RemoveAll cannot propagate an ErrorCode without a wire change.
-        LOG(WARNING) << "RemoveAll rejected an invalid tenant id";
-        timer.LogResponse("error=", toString(resolved_tenant_id.error()));
-        return 0;
-    }
-    long result = master_service_.RemoveAll(*resolved_tenant_id, force);
-    timer.LogResponse("items_removed=", result);
-    return result;
+    return admin_adapter_.RemoveAll(force, tenant_id);
 }
 
 std::vector<tl::expected<void, ErrorCode>>
 WrappedMasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
                                          uint64_t ttl_ms,
                                          const std::string& tenant_id) {
-    return WithRequestTenantBatch(
-        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
-                                               : TenantId::kDefaultValue,
-        keys.size(), [&](const TenantId& resolved_tenant_id) {
-            return master_service_.BatchUpdateSoftPin(keys, resolved_tenant_id,
-                                                      ttl_ms);
-        });
+    return admin_adapter_.BatchUpdateSoftPin(keys, ttl_ms, tenant_id);
 }
 
 std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchRemove(
     const std::vector<std::string>& keys, bool force,
     const std::string& tenant_id) {
-    ScopedVLogTimer timer(1, "BatchRemove");
-    const size_t total_keys = keys.size();
-    timer.LogRequest("keys_count=", total_keys, ", force=", force);
-    MasterMetricManager::instance().inc_remove_requests(total_keys);
-
-    auto results = WithRequestTenantBatch(
-        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
-                                               : TenantId::kDefaultValue,
-        keys.size(), [&](const TenantId& resolved_tenant_id) {
-            return master_service_.BatchRemove(keys, resolved_tenant_id, force);
-        });
-
-    size_t failure_count = 0;
-    for (const auto& result : results) {
-        if (!result.has_value()) {
-            failure_count++;
-        }
-    }
-    if (failure_count > 0) {
-        MasterMetricManager::instance().inc_remove_failures(failure_count);
-    }
-
-    timer.LogResponse("total=", total_keys, ", failures=", failure_count);
-    return results;
+    return admin_adapter_.BatchRemove(keys, force, tenant_id);
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::MountSegment(
@@ -1970,93 +1872,49 @@ TieredStorageUsageSnapshot WrappedMasterService::GetStorageUsageSnapshot()
 
 tl::expected<std::vector<TenantQuotaSnapshot>, ErrorCode>
 WrappedMasterService::ListTenantQuotaSnapshots() {
-    const TenantQuotaPolicy* quota = master_service_.tenant_quota_policy();
-    if (quota == nullptr) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    }
-    return quota->ListSnapshots();
+    return admin_adapter_.ListTenantQuotaSnapshots();
 }
 
 tl::expected<TenantQuotaSnapshot, ErrorCode>
 WrappedMasterService::GetTenantQuotaSnapshot(const std::string& tenant_id) {
-    const TenantQuotaPolicy* quota = master_service_.tenant_quota_policy();
-    if (quota == nullptr) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    }
-    return WithRequestTenant(
-        tenant_id,
-        [&](const TenantId& resolved_tenant_id)
-            -> tl::expected<TenantQuotaSnapshot, ErrorCode> {
-            auto snapshot = quota->GetSnapshot(resolved_tenant_id);
-            if (!snapshot.has_value()) {
-                return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-            }
-            return snapshot.value();
-        });
+    return admin_adapter_.GetTenantQuotaSnapshot(tenant_id);
 }
 
 tl::expected<TenantQuotaSnapshot, ErrorCode>
 WrappedMasterService::UpsertTenantQuotaPolicy(const std::string& tenant_id,
                                               uint64_t requested_quota_bytes) {
-    TenantQuotaPolicy* quota = master_service_.tenant_quota_policy();
-    if (quota == nullptr) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    }
-    if (tenant_id.empty()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    TenantId resolved_tenant_id(tenant_id);
-    if (!resolved_tenant_id.IsValid()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return quota->UpsertPolicy(resolved_tenant_id, requested_quota_bytes);
+    return admin_adapter_.UpsertTenantQuotaPolicy(tenant_id,
+                                                  requested_quota_bytes);
 }
 
 tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode>
 WrappedMasterService::DeleteTenantQuotaPolicy(const std::string& tenant_id) {
-    TenantQuotaPolicy* quota = master_service_.tenant_quota_policy();
-    if (quota == nullptr) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    }
-    if (tenant_id.empty()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    TenantId resolved_tenant_id(tenant_id);
-    if (!resolved_tenant_id.IsValid()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return quota->DeletePolicy(resolved_tenant_id);
+    return admin_adapter_.DeleteTenantQuotaPolicy(tenant_id);
 }
 
 tl::expected<uint64_t, ErrorCode>
 WrappedMasterService::GetTenantQuotaAllocatableCapacityBytes() {
-    const TenantQuotaPolicy* quota = master_service_.tenant_quota_policy();
-    if (quota == nullptr) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    }
-    return quota->AllocatableCapacityBytes();
+    return admin_adapter_.GetTenantQuotaAllocatableCapacityBytes();
 }
 
 tl::expected<std::vector<std::string>, ErrorCode>
 WrappedMasterService::GetAllKeysForAdmin() {
-    // Compatibility endpoint: /get_all_keys historically listed only the
-    // default tenant's keys.
-    return master_service_.GetAllKeys(TenantId::Default());
+    return admin_adapter_.GetAllKeysForAdmin();
 }
 
 tl::expected<std::vector<std::string>, ErrorCode>
 WrappedMasterService::GetAllSegmentsForAdmin() {
-    return master_service_.GetAllSegments();
+    return admin_adapter_.GetAllSegmentsForAdmin();
 }
 
 tl::expected<std::vector<MasterService::SegmentDetailInfo>, ErrorCode>
 WrappedMasterService::GetSegmentsDetailForAdmin() {
-    return master_service_.GetSegmentsDetail();
+    return admin_adapter_.GetSegmentsDetailForAdmin();
 }
 
 tl::expected<std::pair<uint64_t, uint64_t>, ErrorCode>
 WrappedMasterService::QuerySegmentForAdmin(const std::string& segment) {
-    return master_service_.QuerySegments(segment);
+    return admin_adapter_.QuerySegmentForAdmin(segment);
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::MountLocalDiskSegment(

@@ -44,6 +44,7 @@
 #include "master_metric_manager.h"
 #include "mutex.h"
 #include "segment/pool.h"
+#include "segment/status.h"
 #include "segment/pool_read_access.h"
 #include "segment/pool_write_access.h"
 #include "local_ssd/manager.h"
@@ -322,18 +323,7 @@ class MasterService {
      * Keeps original types so callers can use values directly without
      * needing to parse strings back to uuid/address/enum.
      */
-    struct SegmentDetailInfo {
-        std::string segment_name;
-        UUID segment_id{0, 0};
-        UUID client_id{0, 0};
-        uintptr_t base_address{0};
-        uint64_t size_bytes{0};
-        std::string te_endpoint;
-        std::string protocol;
-        SegmentStatus status{SegmentStatus::UNDEFINED};
-        uint64_t allocator_used_bytes{0};
-        uint64_t allocator_capacity_bytes{0};
-    };
+    using SegmentDetailInfo = mooncake::SegmentDetailInfo;
 
     /**
      * @brief Get detailed information of all segments, including the
