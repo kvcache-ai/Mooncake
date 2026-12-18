@@ -1568,14 +1568,13 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             [](MooncakeStorePyWrapper& self, const std::string& local_hostname,
                const std::string& metadata_server,
                const std::string& tiered_backend_config_json =
-                   "conf/tiered_backend.json",
+                   P2PClientConfigBuilder::kDefaultTieredBackendConfigPath,
                size_t local_buffer_size = 1024 * 1024 * 16,
                const std::string& protocol = "tcp",
                const std::string& rdma_devices = "",
                const std::string& master_server_addr = "127.0.0.1:50051",
                uint16_t client_rpc_port = 12345,
                uint32_t client_rpc_thread_num = 16,
-               size_t lock_shard_count = 1024,
                size_t route_cache_max_memory = 0,
                uint64_t route_cache_ttl_ms = 60 * 1000,
                const std::string& local_transfer_mode = "te",
@@ -1609,17 +1608,17 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                         : std::optional<std::string>(rdma_devices),
                     master_server_addr, tiered_backend_config_json,
                     local_buffer_size, transfer_engine, "", client_rpc_port,
-                    client_rpc_thread_num, lock_shard_count,
-                    route_cache_max_memory, route_cache_ttl_ms,
-                    local_transfer_mode, local_io_worker_num, http_port,
-                    enable_http_server, {}, async_sender_thread_count,
-                    async_max_batch_size, async_route_queue_size,
-                    p2p_key_lease_duration_ms, p2p_key_lease_scan_interval_ms,
-                    p2p_transfer_direction_mode, runtime_config,
-                    enable_metric_collection, metric_report_interval_seconds,
-                    DEFAULT_CLUSTER_ID, "", 0, 4, 1, "", heartbeat_rpc_port,
-                    te_async_poll_worker_num, start_local_only,
-                    business_coro_worker_num, heartbeat_rpc_timeout_ms);
+                    client_rpc_thread_num, route_cache_max_memory,
+                    route_cache_ttl_ms, local_transfer_mode,
+                    local_io_worker_num, http_port, enable_http_server, {},
+                    async_sender_thread_count, async_max_batch_size,
+                    async_route_queue_size, p2p_key_lease_duration_ms,
+                    p2p_key_lease_scan_interval_ms, p2p_transfer_direction_mode,
+                    runtime_config, enable_metric_collection,
+                    metric_report_interval_seconds, DEFAULT_CLUSTER_ID, "", 0,
+                    4, 1, "", heartbeat_rpc_port, te_async_poll_worker_num,
+                    start_local_only, business_coro_worker_num,
+                    heartbeat_rpc_timeout_ms);
 
                 if (!config) {
                     LOG(ERROR) << "Store setup configuration failed: "
@@ -1642,7 +1641,6 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             py::arg("protocol"), py::arg("rdma_devices"),
             py::arg("master_server_addr"), py::arg("client_rpc_port") = 12345,
             py::arg("client_rpc_thread_num") = 16,
-            py::arg("lock_shard_count") = 1024,
             py::arg("route_cache_max_memory") = 0,
             py::arg("route_cache_ttl_ms") = 60 * 1000,
             py::arg("local_transfer_mode") = "te",
@@ -1703,19 +1701,17 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             "  master_server_addr: Master server address (default "
             "'127.0.0.1:50051').\n"
             "  local_buffer_size: Local buffer size (default 16MB).\n"
-            "  tiered_backend_config: Tiered backend JSON config path or "
+            "  tiered_backend_config: DataManager JSON config path or "
             "content.\n"
             "  client_rpc_port: P2P RPC port (default 12345).\n"
             "  rpc_thread_num: P2P RPC thread count (default 2).\n"
-            "  lock_shard_count: Key lock shard count (default 1024).\n"
             "  route_cache_max_memory_bytes: Route cache max memory in bytes "
             "(default 0, disabled).\n"
             "  route_cache_ttl_ms: Route cache TTL in ms.\n"
             "  local_transfer_mode: Local transfer mode, 'te' or 'memcpy' "
             "(default 'te').\n"
             "  local_io_worker_num: Local I/O worker count "
-            "(default 32; 0 = deferred until Wait; V2: both modes; "
-            "V1: memcpy only).\n"
+            "for TE and memcpy (default 32, 0 defers until Wait).\n"
             "  te_async_poll_worker_num: TE batch poll worker count "
             "(default 32; 0 = sync TE wait).\n"
             "  business_coro_worker_num: Business coroutine worker count "

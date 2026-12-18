@@ -27,7 +27,7 @@ DEFINE_int32(batch_size, 1, "Batch size for PUT/GET operations");
 // Client configurations
 DEFINE_string(tiered_backend_config,
               "{\"tiers\": [{\"type\": \"DRAM\", \"capacity\": 16106127360, "
-              "\"priority\": 10, \"allocator_type\": \"OFFSET\" }]}",
+              "\"priority\": 10 }]}",
               "Tiered backend config json for P2P mode");
 
 DEFINE_int32(value_size, 1048576, "Size of values in bytes (default: 1MB)");
@@ -43,7 +43,7 @@ DEFINE_string(metadata_connection_string, "P2PHANDSHAKE",
 DEFINE_string(p2p_local_transfer_mode, "te",
               "Local transfer mode for P2P local Get/Put path: memcpy|te");
 DEFINE_uint64(local_io_worker_num, 32,
-              "Local I/O worker count (V1: memcpy only; V2: both modes)");
+              "Local I/O worker count for TE and memcpy");
 DEFINE_uint64(route_cache_max_memory_mb, 0,
               "Max memory for RouteCache in MB (P2P mode; 0 disables it)");
 DEFINE_uint64(route_cache_ttl_ms, 60000,
@@ -105,13 +105,13 @@ bool initialize_client() {
             FLAGS_ram_buffer_size_gb * 1024ull * 1024 * 1024;
         tiered_config = "{\"tiers\": [{\"type\": \"DRAM\", \"capacity\": " +
                         std::to_string(capacity_bytes) +
-                        ", \"priority\": 10, \"allocator_type\": \"OFFSET\"}]}";
+                        ", \"priority\": 10}]}";
     }
     auto config = P2PClientConfigBuilder::build_p2p_real_client(
         FLAGS_local_hostname, FLAGS_metadata_connection_string, FLAGS_protocol,
         device_names, FLAGS_master_address, tiered_config, 0, nullptr, "",
         12345,
-        /*rpc_thread_num=*/2, /*lock_shard_count=*/1024,
+        /*rpc_thread_num=*/2,
         /*route_cache_max_memory_bytes=*/FLAGS_route_cache_max_memory_mb *
             1024 * 1024,
         /*route_cache_ttl_ms=*/FLAGS_route_cache_ttl_ms,

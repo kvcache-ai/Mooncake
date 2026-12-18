@@ -1,72 +1,201 @@
 #pragma once
 
-// The stable DataManager abstraction used by every P2P caller
-// (P2PClientService, ClientRpcService, MetadataRecoveryWorker). It carries only
-// methods that have a real production caller, so that an alternative local
-// data plane can be dropped in without touching any of those callers.
+// DataManager is the local data plane used by P2PClientService,
+// ClientRpcService and MetadataRecoveryWorker. It coordinates the block
+// registry, logical tiers, leases, transfers and shutdown. RPC handlers use
+// the asynchronous transfer methods so they can suspend while I/O completes.
 //
-// Two implementations live behind it:
-//   - DataManagerV1 (p2p/client/data_manager/v1/data_manager_v1.h)  —
-//   TieredBackend based
-//   - DataManagerV2 (p2p/client/data_manager/v2/data_manager_v2.h)  —
-//   Tiler/Block based
-//
-// Deliberately NOT on this interface:
-//   - ReadRemoteData / WriteRemoteData / TransferData: the synchronous
-//     variants have no production caller (the RPC handlers use the *Async
-//     forms), so they stay as DataManagerV1-only public methods.
-//   - DrainForTest and friends: see p2p/client/data_manager_test_hook.h.
+// A LifecycleGate::Guard travels with the TaskHandle because a deferred
+// Put/Get may run in Wait() after the API call has returned. DataManager owns
+// the movement workers so it can join them before destroying the migration
+// and eviction engines they use.
 
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include <async_simple/Executor.h>
 #include <async_simple/Future.h>
 #include <async_simple/coro/Lazy.h>
+#include <json/value.h>
+#include <ylt/coro_io/io_context_pool.hpp>
 #include <ylt/util/tl/expected.hpp>
 
 #include "client_buffer.h"
+#include "client/async_memcpy_executor.h"
 #include "client/client_rpc_types.h"
 #include "client/data_manager_types.h"
 #include "client/task_handle.h"
+#include "client/data_manager/block_index.h"
+#include "client/data_manager/block_registry.h"
+#include "client/data_manager/copier.h"
+#include "client/data_manager/evict_engine.h"
+#include "client/data_manager/event_center.h"
+#include "client/data_manager/frequency_tracker.h"
+#include "client/data_manager/lease_manager.h"
+#include "client/data_manager/migration_engine.h"
+#include "client/data_manager/p2p_local_copy_engine.h"
+#include "client/data_manager/movement_consumers.h"
+#include "client/data_manager/tier_graph.h"
+#include "client/data_manager/tiler_manager.h"
+#include "client/data_manager/transfer_coordinator.h"
+#include "client/data_manager/common.h"
 #include "transfer_engine.h"
 #include "common/types.h"
 
 namespace mooncake {
+
+struct TierMetric;
+struct KeyRetentionMetric;
+
+// Null members disable the corresponding metric sink.
+struct DataManagerMetrics {
+    std::shared_ptr<TierMetric> tier_metric;
+    std::shared_ptr<KeyRetentionMetric> key_retention;
+};
+
+// Effective settings for a DataManager, parsed from tier JSON or built in C++.
+struct DataManagerOptions {
+    BlockRegistryConfig registry;
+    BlockIndexConfig block_index;
+    FrequencyTrackerConfig frequency_tracker;
+    EventCenterConfig events;
+    MovementConsumerConfig movement;
+    TierPlacementPolicyConfig tier_placement;
+    AllocationFailurePolicyConfig allocation_failure;
+    LocalTransferConfig local_transfer;
+    CopierConfig copier;
+    MovementTrackerConfig movement_tracker;
+    MigrationSchedulerConfig migration;
+    KeyLeaseConfig key_lease;
+    std::vector<TilerConfig> tilers;
+
+    // Bound on the "take handle -> take guard -> found retired -> retry" loop.
+    // Sustained put/delete churn on one key would otherwise livelock it.
+    uint32_t max_registration_retry = 8;
+
+    // Initial in-flight wait. On timeout deferred handles are cancelled;
+    // already executing I/O still drains. Service callers drain before Stop().
+    std::chrono::milliseconds stop_drain_timeout{5000};
+
+    // Shard count for the lease tables.
+    size_t lease_shard_count = 64;
+
+    // Threads consuming the movement queue. They belong to DataManager, not
+    // to the EventCenter: they call the migration and eviction engines, so
+    // owning them here is what makes the member destruction order safe.
+    size_t movement_worker_count = 2;
+
+    // A local-only configuration may opt out of memory registration.
+    bool register_tiers_with_transfer_engine = true;
+};
+
+/**
+ * @brief Parse tier JSON. Each entry maps to a distinct logical tier with
+ *        its own UUID, priority and Master segment. Unsupported media fail
+ *        initialization before any pool can allocate or open a file.
+ */
+tl::expected<DataManagerOptions, ErrorCode> ParseDataManagerOptions(
+    const Json::Value& tier_config);
+
+// Both JSON and directly constructed options must pass validation.
+tl::expected<void, ErrorCode> ValidateDataManagerOptions(
+    const DataManagerOptions& config);
+
+/**
+ * @struct DataManagerStats
+ * @brief DataManager counters beyond the shared tier metrics.
+ */
+struct DataManagerStats {
+    /** Rising means the event queue is saturated: the policy is still correct
+     *  but is no longer producing movement commands for those events. */
+    uint64_t lifecycle_event_inline_applied = 0;
+    /** Non-zero means a key is being put and deleted fast enough to starve
+     *  its own registration; those Puts failed with INTERNAL_ERROR. */
+    uint64_t registration_retry_exhausted = 0;
+    /** Operations or deferred handles that exceeded the initial shutdown
+     *  timeout. Executing I/O still drains before resources are destroyed. */
+    uint64_t stop_drain_timeout_hit = 0;
+    /** Rising means RectifyReadRoute asked Master to drop replicas that were
+     *  in fact live: rectify is best-effort and can race a concurrent commit.
+     */
+    uint64_t rectify_false_positive_suspected = 0;
+    /**
+     * Objects destroyed by reclamation because they existed on only one tier.
+     *
+     * Reclamation is tier-local by design: it does not demote and
+     * does not wait for an offload, so an object the offload pipeline has not
+     * copied down yet is lost when its tier fills. This is the number that says
+     * how often that is actually happening. Non-zero means offload is not
+     * keeping ahead of the write rate, or its threshold sits too close to the
+     * point where reclamation starts.
+     */
+    uint64_t reclaim_destroyed_sole_replica = 0;
+    /**
+     * Movement commands the queue refused. With durability delegated to the
+     * offload pipeline, a dropped offload command is a step towards the loss
+     * above rather than a missed optimisation.
+     */
+    uint64_t movement_commands_dropped = 0;
+};
 
 /**
  * @class DataManager
  * @brief Local data plane for one P2P client: local IO, remote IO, the
  *        PreWrite/Pin forward protocol, topology reporting and route rectify.
  *
- * Lifetime rules that both implementations must honour:
- *  - the destructor is virtual, and `Stop()` / `Destroy()` are idempotent;
- *  - no `std::string_view` argument may be retained past the call. Task
+ * Lifetime rules:
+ *  - `Stop()` and `Destroy()` are idempotent.
+ *  - No `std::string_view` argument may be retained past the call. Task
  *    handles returned by Put/Get own a copy of the key; the caller only has to
  *    keep the *slices* alive until I/O completes. Zero local workers defer the
  *    copy until Wait(); configured workers may start it before Wait().
  */
-class DataManager {
+class DataManager final {
    public:
-    virtual ~DataManager() = default;
-
     // ================================================================
     // Lifecycle
     // ================================================================
 
-    /** After callers and peer leases drain, stop internal background work. */
-    virtual void Stop() = 0;
+    // Return a fully initialized manager or the initialization error.
+    static tl::expected<std::unique_ptr<DataManager>, ErrorCode> Create(
+        const DataManagerOptions& config,
+        std::shared_ptr<TransferEngine> transfer_engine,
+        MetadataCallbacks callbacks, DataManagerMetrics metrics = {});
 
-    virtual void WaitForLeaseDrain() = 0;
+    // Direct construction from typed options requires a subsequent Init().
+    DataManager(const DataManagerOptions& config,
+                std::shared_ptr<TransferEngine> transfer_engine,
+                MetadataCallbacks callbacks,
+                std::shared_ptr<TierMetric> tier_metric = nullptr,
+                std::shared_ptr<KeyRetentionMetric> key_retention = nullptr,
+                std::shared_ptr<Clock> clock = std::make_shared<SteadyClock>());
+
+    /** Stops background work and releases the tiers. */
+    ~DataManager();
+
+    tl::expected<void, ErrorCode> Init();
+
+    /** After callers and peer leases drain, stop internal background work. */
+    void Stop();
+
+    void WaitForLeaseDrain();
 
     /** Release tiers and notify the external metadata system. After Stop(). */
-    virtual void Destroy() = 0;
+    void Destroy();
 
     // ================================================================
     // Local IO
@@ -79,41 +208,39 @@ class DataManager {
     //
     // IMPORTANT: the caller must keep the memory referenced by `slices` alive
     // from the time Put() returns until TaskHandle::Wait() completes. The key
-    // does NOT have to outlive the call: implementations copy it.
-    virtual tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> Put(
-        std::string_view key, std::vector<Slice>& slices) = 0;
+    // does NOT have to outlive the call: the manager copies it.
+    tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> Put(
+        std::string_view key, std::vector<Slice>& slices);
 
     // IMPORTANT: the caller must keep the memory referenced by `slices` alive
     // from the time Get() returns until TaskHandle::Wait() completes. The key
     // does NOT have to outlive the call.
-    virtual tl::expected<ReadTaskHandle, ErrorCode> Get(
-        std::string_view key, const std::vector<Slice>& slices) = 0;
+    tl::expected<ReadTaskHandle, ErrorCode> Get(
+        std::string_view key, const std::vector<Slice>& slices);
 
-    virtual tl::expected<ReadTaskHandle, ErrorCode> Get(
-        std::string_view key,
-        std::shared_ptr<ClientBufferAllocator> allocator) = 0;
+    tl::expected<ReadTaskHandle, ErrorCode> Get(
+        std::string_view key, std::shared_ptr<ClientBufferAllocator> allocator);
 
     // ================================================================
     // Metadata
     // ================================================================
 
     /** @return (tier id of a readable replica, object size). */
-    virtual tl::expected<std::pair<UUID, uint64_t>, ErrorCode> Query(
-        std::string_view key) = 0;
+    tl::expected<std::pair<UUID, uint64_t>, ErrorCode> Query(
+        std::string_view key);
 
-    virtual tl::expected<size_t, ErrorCode> QueryObjectSize(
-        std::string_view key) = 0;
+    tl::expected<size_t, ErrorCode> QueryObjectSize(std::string_view key);
 
     /** Exact existence check; never satisfied from a cached presence hint. */
-    virtual bool Exist(std::string_view key,
-                       std::optional<UUID> tier_id = std::nullopt) const = 0;
+    bool Exist(std::string_view key,
+               std::optional<UUID> tier_id = std::nullopt) const;
 
-    virtual tl::expected<void, ErrorCode> Delete(
+    tl::expected<void, ErrorCode> Delete(
         std::string_view key, std::optional<UUID> tier_id = std::nullopt,
-        bool notify_master = true) = 0;
+        bool notify_master = true);
 
     /** @return number of distinct keys removed. */
-    virtual tl::expected<long, ErrorCode> RemoveAll() = 0;
+    tl::expected<long, ErrorCode> RemoveAll();
 
     tl::expected<long, ErrorCode> RemoveByRegex(const std::regex& pattern);
 
@@ -121,10 +248,10 @@ class DataManager {
     // Topology / HA
     // ================================================================
 
-    virtual std::vector<TierView> GetTierViews() const = 0;
+    std::vector<TierView> GetTierViews() const;
 
     /** All tier ids that currently hold an exact replica of `key`. */
-    virtual std::vector<UUID> GetReplicaTierIds(std::string_view key) const = 0;
+    std::vector<UUID> GetReplicaTierIds(std::string_view key) const;
 
     /**
      * @brief Iterate all local replicas in batches.
@@ -135,51 +262,51 @@ class DataManager {
      * changing this to per-key would change both. Returning false stops the
      * walk.
      */
-    virtual void ForEachKeyBatch(
+    void ForEachKeyBatch(
         const std::function<bool(std::vector<ReplicaLocation>&&)>& callback)
-        const = 0;
+        const;
 
     /**
      * @param hot_key_num nullopt = implementation default; 0 = all tracked
      *        keys (subject to an internal snapshot cap).
      */
-    virtual AccessStats GetHotKeyStats(
-        std::optional<size_t> hot_key_num = std::nullopt) const = 0;
+    AccessStats GetHotKeyStats(
+        std::optional<size_t> hot_key_num = std::nullopt) const;
 
     // ================================================================
     // Remote IO
     // ================================================================
 
     /** Reverse read: local object -> peer buffers, via TransferEngine. */
-    virtual async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
-    ReadRemoteDataAsync(std::string_view key,
-                        const std::vector<RemoteBufferDesc>& dest_buffers) = 0;
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> ReadRemoteDataAsync(
+        std::string_view key,
+        const std::vector<RemoteBufferDesc>& dest_buffers);
 
     /** Reverse write: peer buffers -> local object. @return target tier id. */
-    virtual async_simple::coro::Lazy<tl::expected<UUID, ErrorCode>>
+    async_simple::coro::Lazy<tl::expected<UUID, ErrorCode>>
     WriteRemoteDataAsync(std::string_view key,
                          const std::vector<RemoteBufferDesc>& src_buffers,
-                         std::optional<UUID> tier_id = std::nullopt) = 0;
+                         std::optional<UUID> tier_id = std::nullopt);
 
     // ================================================================
     // Forward (PreWrite / Pin) protocol
     // ================================================================
 
-    virtual tl::expected<PreWriteResponse, ErrorCode> PreWrite(
+    tl::expected<PreWriteResponse, ErrorCode> PreWrite(
         std::string_view key, size_t size_bytes,
-        std::optional<UUID> tier_id = std::nullopt) = 0;
+        std::optional<UUID> tier_id = std::nullopt);
 
-    virtual tl::expected<void, ErrorCode> WriteCommit(
-        std::string_view key, const UUID& write_operation_id) = 0;
+    tl::expected<void, ErrorCode> WriteCommit(std::string_view key,
+                                              const UUID& write_operation_id);
 
-    virtual tl::expected<void, ErrorCode> WriteRevoke(
-        std::string_view key, const UUID& write_operation_id) = 0;
+    tl::expected<void, ErrorCode> WriteRevoke(std::string_view key,
+                                              const UUID& write_operation_id);
 
-    virtual tl::expected<PinKeyResponse, ErrorCode> PinKey(
-        std::string_view key, std::optional<UUID> tier_id = std::nullopt) = 0;
+    tl::expected<PinKeyResponse, ErrorCode> PinKey(
+        std::string_view key, std::optional<UUID> tier_id = std::nullopt);
 
-    virtual tl::expected<void, ErrorCode> UnPinKey(
-        std::string_view key, const UUID& read_operation_id) = 0;
+    tl::expected<void, ErrorCode> UnPinKey(std::string_view key,
+                                           const UUID& read_operation_id);
 
     // ================================================================
     // TransferEngine
@@ -191,13 +318,13 @@ class DataManager {
      *
      * The returned Future must always complete, including after Stop().
      */
-    virtual async_simple::Future<tl::expected<void, ErrorCode>>
-    TransferDataAsync(void* local_transfer_base, size_t total_size,
-                      const std::vector<RemoteBufferDesc>& peer_buffers,
-                      Transport::TransferRequest::OpCode opcode) = 0;
+    async_simple::Future<tl::expected<void, ErrorCode>> TransferDataAsync(
+        void* local_transfer_base, size_t total_size,
+        const std::vector<RemoteBufferDesc>& peer_buffers,
+        Transport::TransferRequest::OpCode opcode);
 
     /** Never null; owned by the DataManager. */
-    virtual async_simple::Executor* GetCoroExecutor() const = 0;
+    async_simple::Executor* GetCoroExecutor() const;
 
     // ================================================================
     // Route rectification
@@ -212,11 +339,192 @@ class DataManager {
      * replica that has just become visible) is possible and accepted; holding
      * a metadata lock across a Master RPC costs more.
      */
-    virtual void RectifyReadRoute(
-        std::string_view key, std::optional<UUID> tier_id = std::nullopt) = 0;
+    void RectifyReadRoute(std::string_view key,
+                          std::optional<UUID> tier_id = std::nullopt);
 
     /** Later calls replace earlier ones; an empty function disables rectify. */
-    virtual void SetRectifyCallback(RectifyRouteCallback fn) = 0;
+    void SetRectifyCallback(RectifyRouteCallback fn);
+
+    /** Snapshot of the DataManager counters. */
+    DataManagerStats Metrics() const;
+
+    /** Hot-key snapshots that returned a partial answer because of the cap. */
+    uint64_t HotKeyTruncationCount() const;
+
+   private:
+    // Wait for background events and the migrations they trigger to settle.
+    void DrainForTest();
+
+    struct ReplicaSite {
+        TilerManager* tiler = nullptr;
+        ImmutableBlock block;
+    };
+
+    /**
+     * @brief Allocate on one tiler, applying that tiler's allocation-failure
+     *        policy. Never falls back to another tiler: a request-path source
+     *        that cannot be served from a TE-addressable tiler fails with
+     *        NO_AVAILABLE_HANDLE rather than quietly landing on a slow tier.
+     */
+    tl::expected<MutableBlock, ErrorCode> AllocateWithPolicy(
+        TilerManager& tiler, size_t size_bytes, size_t alignment,
+        AllocationSource source);
+
+    AllocationFailurePolicyConfig AllocationPolicyFor(
+        const UUID& tiler_id) const;
+
+    /** Candidate tilers for `source`, in placement order. */
+    std::vector<TilerManager*> CandidateTilers(AllocationSource source) const;
+
+    /** Exact lookup across tilers, in priority order. */
+    std::optional<ReplicaSite> FindReplica(
+        const BlockRegistrationHandle& registration,
+        std::optional<UUID> tier_id) const;
+
+    /**
+     * @brief Size of any exact replica of `key`, without touching the access
+     *        statistics.
+     *
+     * Get(key, allocator) needs the size before it can size its buffer, and it
+     * then delegates to the slice-based Get, which records the access itself.
+     * Going through the public QueryObjectSize would count that one read
+     * twice.
+     */
+    tl::expected<size_t, ErrorCode> LookupReplicaSize(
+        std::string_view key) const;
+
+    /** Commit a completed block under a fresh canonical registration. */
+    tl::expected<void, ErrorCode> CommitBlock(const std::string& key,
+                                              TilerManager& tiler,
+                                              CompletedBlock&& block,
+                                              size_t size_bytes);
+
+    /**
+     * @brief Resolve the tiler a forward write should land on.
+     *
+     * An explicitly requested tiler that cannot hand out a TransferEngine
+     * address is refused rather than silently redirected: the caller is about
+     * to publish that address to a peer, so quietly substituting a different
+     * tiler would return an address for storage the caller did not ask for.
+     */
+    tl::expected<TilerManager*, ErrorCode> ResolveForwardWriteTiler(
+        std::optional<UUID> tier_id) const;
+
+    /** Build the descriptor a peer will RDMA into or out of. */
+    tl::expected<RemoteBufferDesc, ErrorCode> MakeRemoteBufferDesc(
+        const std::optional<TransferAddress>& address) const;
+
+    /**
+     * @struct RemoteReadPlan
+     * @brief Everything a reverse read needs to keep alive while the transfer
+     *        runs: the lifecycle guard, the source snapshot, and -- when the
+     *        source cannot be addressed directly -- the staging block its
+     *        bytes were copied into.
+     */
+    struct RemoteReadPlan {
+        LifecycleGate::Guard guard;
+        ImmutableBlock source;
+        MutableBlock staging;
+        void* base = nullptr;
+        size_t size = 0;
+    };
+
+    /** Resolve the source and, if needed, stage it into addressable memory. */
+    tl::expected<RemoteReadPlan, ErrorCode> PrepareRemoteRead(
+        std::string_view key);
+
+    void NotifyAddReplica(const std::string& key, const UUID& tier_id,
+                          size_t size);
+    void NotifyRemoveReplica(const std::string& key, const UUID& tier_id);
+
+    /** Consumes the movement queue until the EventCenter closes it. */
+    void MovementWorkerMain();
+    void MaintainTiers();
+    void ObserveReplica(const BlockRegistrationHandle& registration,
+                        const UUID& tiler_id, bool added);
+    std::unique_ptr<TaskHandle<void>> DispatchLocalTask(
+        std::unique_ptr<TaskHandle<void>> task);
+
+    /** Remember that rectify just asked Master to drop `key`. */
+    void NoteRectifyWitness(std::string_view key) const;
+    /** Count a commit of a key rectify recently dropped as a false positive. */
+    void NoteCommitForRectifyWitness(std::string_view key) const;
+
+    DataManagerOptions config_;
+    std::shared_ptr<Clock> clock_;
+    /**
+     * Restrict nested reclaim on the current call stack so it cannot start
+     * another wait with a fresh deadline. Other threads can still reclaim
+     * space independently.
+     */
+    static thread_local bool reclaiming_;
+    // Held by pointer so an outstanding Guard -- which Stop() explicitly
+    // allows to survive this object -- keeps the gate alive.
+    std::shared_ptr<LifecycleGate> lifecycle_ =
+        std::make_shared<LifecycleGate>();
+    // Unlike lifecycle_, contains no deferred handles. Stop must drain it.
+    std::shared_ptr<LifecycleGate> execution_ =
+        std::make_shared<LifecycleGate>();
+    std::atomic<uint64_t> access_tick_{0};
+    std::unique_ptr<AsyncMemcpyExecutor> local_io_executor_;
+
+    BlockRegistry block_registry_;
+    MultiTiler tilers_;
+    std::unique_ptr<LeaseManager> leases_;
+    // Shared with the placement policy so hot-key reporting has exactly one
+    // source of truth.
+    std::shared_ptr<FrequencyTracker> frequency_tracker_;
+    std::unique_ptr<AllocationFailureMetrics> allocation_failure_metrics_;
+
+    std::shared_ptr<TransferEngine> transfer_engine_;
+    std::shared_ptr<coro_io::io_context_pool> coro_executor_pool_;
+    std::shared_ptr<coro_io::io_context_pool> te_wait_pool_;
+    std::unique_ptr<P2PLocalCopyEngine> local_copy_engine_;
+    std::unique_ptr<TransferCoordinator> transfer_coordinator_;
+
+    MetadataCallbacks metadata_callbacks_;
+    mutable std::mutex rectify_mu_;
+    RectifyRouteCallback rectify_callback_;
+
+    std::shared_ptr<TierMetric> tier_metric_;
+    std::shared_ptr<KeyRetentionMetric> key_retention_metric_;
+
+    std::atomic<uint64_t> registration_retry_exhausted_{0};
+    std::atomic<uint64_t> stop_drain_timeout_hit_{0};
+    // Mutable: the witness is updated from RectifyReadRoute, which is const on
+    // neither path, and from the commit path via a const helper.
+    mutable std::atomic<uint64_t> rectify_false_positive_suspected_{0};
+    /**
+     * Keys RectifyReadRoute recently asked Master to drop. A commit of one of
+     * them means the miss was a false positive. Bounded and sampled rather
+     * than exact: observing this risk must not put a lock on the commit path.
+     */
+    static constexpr size_t kRectifyWitnessSlots = 256;
+    mutable std::array<std::atomic<uint64_t>, kRectifyWitnessSlots>
+        rectify_witness_{};
+
+    bool initialized_ = false;
+
+    // Declaration order is destruction order reversed, and it is deliberate:
+    // movement_workers_ is destroyed first, so the threads are joined before
+    // the engines, the EventCenter and the policy they call into disappear.
+    // If the EventCenter owned the workers instead, a destructor that skipped
+    // Stop() would be a use-after-free.
+    std::shared_ptr<const TierGraph> tier_graph_;
+    std::unique_ptr<TierPlacementPolicy> tier_placement_;
+    std::unique_ptr<MovementTracker> movement_tracker_;
+    // Declared after everything they borrow and before the center they
+    // register with, so they outlive neither.
+    std::unique_ptr<EventConsumer> offload_consumer_;
+    std::unique_ptr<EventConsumer> onboard_consumer_;
+    std::shared_ptr<EventCenter> event_center_;
+    std::unique_ptr<MigrationEngine> migration_engine_;
+    std::unique_ptr<EvictEngine> evict_engine_;
+    std::vector<std::thread> movement_workers_;
+    std::mutex maintenance_mu_;
+    std::condition_variable maintenance_cv_;
+    bool maintenance_stopped_ = false;
+    std::thread maintenance_worker_;
 };
 
 }  // namespace mooncake

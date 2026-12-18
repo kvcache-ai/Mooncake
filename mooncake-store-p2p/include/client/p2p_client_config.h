@@ -120,15 +120,8 @@ struct P2PClientConfig {
     // Num threads for P2P RPC service.
     uint32_t rpc_thread_num = 2;
 
-    // Parsed custom tiered backend configuration
+    // Parsed DataManager configuration.
     Json::Value tiered_backend_config;
-
-    // Select the local data-plane implementation through the tier JSON.
-    std::string data_manager_version = "v1";
-
-    // Number of TieredBackend metadata index shards (and matching DataManager
-    // pending-write/pinned-key lease shards). Higher values reduce contention.
-    size_t lock_shard_count = 1024;
 
     // RouteCache is disabled by default
     // each size of route entry is about 240B:
@@ -150,7 +143,7 @@ struct P2PClientConfig {
     // - TE: transfer through local TransferEngine path
     LocalTransferMode local_transfer_mode = LocalTransferMode::TE;
 
-    // Local I/O workers: both modes in V2, MEMCPY only in V1.
+    // Local I/O workers for both TE and MEMCPY.
     // 0 defers local I/O until the caller waits on the task.
     size_t local_io_worker_num = 32;
 

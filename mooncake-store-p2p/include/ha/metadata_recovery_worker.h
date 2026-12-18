@@ -12,9 +12,10 @@
 #include <boost/functional/hash.hpp>
 
 #include "client/async_metadata_notifier.h"
-#include "client/data_manager.h"
 
 namespace mooncake {
+
+class DataManager;
 
 // Replays local replica metadata. Service owns registration, service state and
 // notifier lifetime; this worker owns only one cancellable recovery task.

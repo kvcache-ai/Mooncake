@@ -45,7 +45,7 @@ class P2PClientHttpEndpointsTest : public ::testing::Test {
                 host_name, "P2PHANDSHAKE", "tcp", std::nullopt, master_address_,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})",
                 /*local_buffer_size=*/0, nullptr, "", rpc_port,
-                /*rpc_thread_num=*/2, /*lock_shard_count=*/1024,
+                /*rpc_thread_num=*/2,
                 /*route_cache_max_memory_bytes=*/300 * 1024 * 1024,
                 /*route_cache_ttl_ms=*/60 * 1000,
                 /*local_transfer_mode=*/"te",

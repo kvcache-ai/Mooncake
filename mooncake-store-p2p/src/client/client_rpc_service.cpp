@@ -1,4 +1,5 @@
 #include "client/client_rpc_service.h"
+#include "client/data_manager.h"
 #include "util/metric_util.h"
 
 #include <utility>

@@ -61,12 +61,11 @@ if(STORE_USE_ETCD)
 endif()
 
 set(P2P_CONFIG_SAMPLES
-    conf/datamanager_v2_full_example.json
+    conf/data_manager.json
+    conf/data_manager_full_example.json
     conf/p2p_master.json
     conf/p2p_master.yaml
-    conf/p2p_runtime_config.json
-    conf/tiered_backend.json
-    conf/tiered_backend_dram_ssd.json)
+    conf/p2p_runtime_config.json)
 install(FILES ${P2P_CONFIG_SAMPLES} DESTINATION share/mooncake/p2p/conf)
 
 add_subdirectory(src)

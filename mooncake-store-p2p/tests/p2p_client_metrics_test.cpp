@@ -13,7 +13,6 @@
 
 #include "client/p2p_client_metric.h"
 #include "util/metric_util.h"
-#include "client/tiered_cache/tiers/cache_tier.h"
 
 namespace mooncake::test {
 
@@ -445,38 +444,6 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricRetryCountersTest) {
     EXPECT_TRUE(summary.find("Retries: write=3, read=2") != std::string::npos);
 }
 
-namespace {
-// Minimal CacheTier stub with fixed capacity/usage for TierMetric tests.
-class StubStatsTier : public CacheTier {
-   public:
-    StubStatsTier(UUID id, size_t capacity, size_t usage, MemoryType type)
-        : id_(id), capacity_(capacity), usage_(usage), type_(type) {}
-
-    tl::expected<void, ErrorCode> Init(TieredBackend*,
-                                       TransferEngine*) override {
-        return {};
-    }
-    tl::expected<void, ErrorCode> Allocate(size_t, DataSource&) override {
-        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-    }
-    tl::expected<void, ErrorCode> Free(DataSource) override { return {}; }
-    UUID GetTierId() const override { return id_; }
-    size_t GetCapacity() const override { return capacity_; }
-    size_t GetUsage() const override { return usage_; }
-    MemoryType GetMemoryType() const override { return type_; }
-    const std::vector<std::string>& GetTags() const override { return tags_; }
-
-    void SetUsage(size_t usage) { usage_ = usage; }
-
-   private:
-    UUID id_;
-    size_t capacity_;
-    size_t usage_;
-    MemoryType type_;
-    std::vector<std::string> tags_;
-};
-}  // namespace
-
 TEST_F(P2PClientMetricsTest, TierMetricEmptyTest) {
     TierMetric metric;
 
@@ -493,13 +460,9 @@ TEST_F(P2PClientMetricsTest, TierMetricRegisterAndCountTest) {
     TierMetric metric;
     const UUID tier_id{1, 2};
     const std::string label = "tier_1_2";
-    auto tier =
-        std::make_shared<StubStatsTier>(tier_id, /*capacity=*/1024,
-                                        /*usage=*/256, MemoryType::DRAM);
-
-    metric.RegisterTier(tier_id, label, tier->GetMemoryType(), /*priority=*/10,
-                        tier->GetCapacity(),
-                        [tier]() { return tier->GetUsage(); });
+    size_t usage = 256;
+    metric.RegisterTier(tier_id, label, MemoryType::DRAM, 10, 1024,
+                        [&usage] { return usage; });
 
     std::array<std::string, 1> label_array = {label};
     EXPECT_EQ(metric.capacity_bytes.value(label_array), 1024);
@@ -515,7 +478,7 @@ TEST_F(P2PClientMetricsTest, TierMetricRegisterAndCountTest) {
     EXPECT_EQ(metric.key_count.value(label_array), 2);
 
     // Usage is refreshed from the tier only on serialize/summary reads.
-    tier->SetUsage(512);
+    usage = 512;
     EXPECT_EQ(metric.used_bytes.value(label_array), 256);  // stale before read
     std::string serialized;
     metric.serialize(serialized);
@@ -547,18 +510,15 @@ TEST_F(P2PClientMetricsTest, TierMetricUsageSourceOutlivesCallerTest) {
     TierMetric metric;
     const UUID tier_id{3, 4};
     const std::string label = "tier_3_4";
-    auto tier =
-        std::make_shared<StubStatsTier>(tier_id, /*capacity=*/2048,
-                                        /*usage=*/100, MemoryType::NVME);
-    metric.RegisterTier(tier_id, label, tier->GetMemoryType(), /*priority=*/5,
-                        tier->GetCapacity(),
-                        [tier]() { return tier->GetUsage(); });
+    auto usage = std::make_shared<size_t>(100);
+    metric.RegisterTier(tier_id, label, MemoryType::NVME, 5, 2048,
+                        [usage] { return *usage; });
 
-    tier->SetUsage(999);
+    *usage = 999;
     std::string serialized;
     metric.serialize(serialized);  // refresh while the tier is alive
 
-    tier.reset();                  // the callback retains the usage source
+    usage.reset();                 // the callback retains the usage source
     metric.serialize(serialized);  // must remain safe after the caller lets go
 
     std::array<std::string, 1> label_array = {label};
@@ -568,15 +528,10 @@ TEST_F(P2PClientMetricsTest, TierMetricUsageSourceOutlivesCallerTest) {
 TEST_F(P2PClientMetricsTest, TierMetricDuplicateRegistrationTest) {
     TierMetric metric;
     const UUID tier_id{5, 6};
-    auto tier = std::make_shared<StubStatsTier>(tier_id, /*capacity=*/1024,
-                                                /*usage=*/0, MemoryType::DRAM);
-
-    metric.RegisterTier(tier_id, "tier_5_6", tier->GetMemoryType(),
-                        /*priority=*/1, tier->GetCapacity(),
-                        [tier]() { return tier->GetUsage(); });
-    metric.RegisterTier(tier_id, "tier_5_6_dup", tier->GetMemoryType(),
-                        /*priority=*/1, tier->GetCapacity(),
-                        [tier]() { return tier->GetUsage(); });
+    metric.RegisterTier(tier_id, "tier_5_6", MemoryType::DRAM, 1, 1024,
+                        [] { return 0; });
+    metric.RegisterTier(tier_id, "tier_5_6_dup", MemoryType::DRAM, 1, 1024,
+                        [] { return 0; });
 
     // The duplicate registration is rejected; only the first label exists.
     std::string summary = metric.summary_metrics();
@@ -599,17 +554,10 @@ TEST_F(P2PClientMetricsTest, TierMetricMovementCountersTest) {
     TierMetric metric;
     const UUID high{1, 1};
     const UUID low{2, 2};
-    auto high_tier = std::make_shared<StubStatsTier>(
-        high, /*capacity=*/1024, /*usage=*/0, MemoryType::DRAM);
-    auto low_tier = std::make_shared<StubStatsTier>(
-        low, /*capacity=*/2048, /*usage=*/0, MemoryType::NVME);
-
-    metric.RegisterTier(high, "tier_1_1", high_tier->GetMemoryType(),
-                        /*priority=*/20, high_tier->GetCapacity(),
-                        [high_tier]() { return high_tier->GetUsage(); });
-    metric.RegisterTier(low, "tier_2_2", low_tier->GetMemoryType(),
-                        /*priority=*/10, low_tier->GetCapacity(),
-                        [low_tier]() { return low_tier->GetUsage(); });
+    metric.RegisterTier(high, "tier_1_1", MemoryType::DRAM, 20, 1024,
+                        [] { return 0; });
+    metric.RegisterTier(low, "tier_2_2", MemoryType::NVME, 10, 2048,
+                        [] { return 0; });
 
     std::array<std::string, 1> high_label = {"tier_1_1"};
     std::array<std::string, 1> low_label = {"tier_2_2"};
@@ -638,11 +586,8 @@ TEST_F(P2PClientMetricsTest, TierMetricMovementCountersTest) {
 
     // Same-priority movements are neither offload nor onboard.
     const UUID peer{3, 3};
-    auto peer_tier = std::make_shared<StubStatsTier>(
-        peer, /*capacity=*/512, /*usage=*/0, MemoryType::DRAM);
-    metric.RegisterTier(peer, "tier_3_3", peer_tier->GetMemoryType(),
-                        /*priority=*/20, peer_tier->GetCapacity(),
-                        [peer_tier]() { return peer_tier->GetUsage(); });
+    metric.RegisterTier(peer, "tier_3_3", MemoryType::DRAM, 20, 512,
+                        [] { return 0; });
     metric.OnMoved(high, peer);
     std::array<std::string, 1> peer_label = {"tier_3_3"};
     EXPECT_EQ(metric.offloaded_keys.value(high_label), 1);

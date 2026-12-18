@@ -33,8 +33,7 @@
 #include "transfer_engine.h"
 #include <ylt/coro_http/coro_http_server.hpp>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
-#include "client/data_manager.h"
-#include "client/data_manager_factory.h"
+#include "client/data_manager_types.h"
 #include "client/client_rpc_service.h"
 #include "ha/metadata_recovery_worker.h"
 #include "ha/p2p_master_view.h"
@@ -47,6 +46,7 @@
 namespace mooncake {
 
 class AutoPortBinder;
+class DataManager;
 struct ClientAutoPortConfig;
 
 class P2PClientService final {
@@ -276,12 +276,7 @@ class P2PClientService final {
    private:
     tl::expected<P2PRouteDescriptor, ErrorCode> QueryLocalRoute(
         const std::string& key);
-    /**
-     * @brief init TieredBackend and DataManager
-     *        1. build metadata and segment sync callback
-     *        2. build tiered config
-     *        3. init tiered backend and data manager
-     */
+    // Initialize the DataManager with metadata callbacks and metric sinks.
     ErrorCode InitStorage(const P2PClientConfig& config);
 
     /**
