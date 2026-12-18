@@ -364,11 +364,14 @@ about 8 KiB more disk space (measured: 3% with 128 KiB values; about 12% with
 size of written buckets count only keys and values, so it suits large values.
 Offloaded data is not left in the page cache. Where the filesystem refuses
 `O_DIRECT`, the same aligned writes go through the page cache. Where the kernel
-cannot pin the value buffers for `O_DIRECT` (for example Ascend segments
-allocated with `aclrtMallocHost`), the first write fails with `EFAULT`; that
+cannot pin the value buffers for `O_DIRECT` (for example USM, FabricMem,
+`ubshmem`, or external segments), the first write fails with `EFAULT`; that
 bucket is copied and written again, a warning is logged once, and from then on
-every value is copied into the per-thread buffer before it is written. Buckets
-written this way remain readable with the option off.
+every value is copied into the per-thread buffer before it is written. That
+buffer then grows to one padded bucket per writer thread (about
+`MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES`, 256 MB by default) and is kept until the thread exits, which adds to
+the process's RSS. Buckets written this way remain readable with the option
+off.
 
 (ssd-offload-ordered-buckets)=
 
