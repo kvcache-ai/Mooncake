@@ -1734,9 +1734,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             });
     }
     client_requester_ = std::make_shared<ClientRequester>();
-    client_->SetColdWriteHandler([this](const auto &key, const auto &replica,
-                                        const auto &slices, auto checksum) {
-        return WriteColdObject(key, replica, slices, checksum);
+    client_->SetLocalDiskWriteHandler([this](const auto &requests) {
+        return HandleLocalDiskWrites(requests);
     });
     if (enable_ssd_prefetch_) {
         // Prefetch needs the master-facing client for metadata and task
@@ -2023,7 +2022,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         prefetcher_->Shutdown();
     }
 
-    if (client_) client_->SetColdWriteHandler({});
+    if (client_) client_->SetLocalDiskWriteHandler({});
     StopColdWrites();
     if (offload_rpc_server_) {
         offload_rpc_server_->stop();
@@ -8658,6 +8657,7 @@ std::vector<int> RealClient::batch_put_session_start(
     auto start_responses =
         client_->StartBatchPutForSizes(start_keys, start_sizes, start_config);
     std::vector<std::string> keys_to_revoke;
+    std::vector<LocalDiskObjectRef> direct_disk_revokes;
     {
         for (size_t j = 0; j < start_keys.size(); ++j) {
             const size_t i = start_indices[j];
@@ -8678,6 +8678,15 @@ std::vector<int> RealClient::batch_put_session_start(
             if (!has_memory_replica) {
                 if (replicas.size() == 1 &&
                     replicas.front().is_local_disk_replica()) {
+                    const bool has_group = config.group_ids.has_value() &&
+                                           i < config.group_ids->size() &&
+                                           !config.group_ids->at(i).empty();
+                    if (!has_group) {
+                        direct_disk_revokes.push_back(LocalDiskObjectRef{
+                            keys[i], replicas.front().id, std::nullopt});
+                        results[i] = toInt(ErrorCode::NOT_SUPPORTED);
+                        continue;
+                    }
                     const auto &replica = replicas.front();
                     const auto &disk = replica.get_local_disk_descriptor();
                     const auto now =
@@ -8697,13 +8706,15 @@ std::vector<int> RealClient::batch_put_session_start(
                         disk.transport_endpoint, *cold_request);
                     if (!begin) {
                         results[i] = toInt(begin.error());
-                        keys_to_revoke.push_back(keys[i]);
+                        direct_disk_revokes.push_back(LocalDiskObjectRef{
+                            keys[i], replica.id, std::nullopt});
                         std::lock_guard lock(session_mutex_);
                         put_sessions_[keys[i]] = PutSessionEntry{
                             .replicas = std::move(replicas),
                             .object_size = static_cast<uint64_t>(sizes[i]),
                             .write_mode = write_mode,
                             .writable = false,
+                            .cold_request = std::nullopt,
                         };
                         continue;
                     }
@@ -8716,6 +8727,7 @@ std::vector<int> RealClient::batch_put_session_start(
                         .object_size = static_cast<uint64_t>(sizes[i]),
                         .write_mode = write_mode,
                         .writable = false,
+                        .cold_request = std::nullopt,
                     };
                     continue;
                 }
@@ -8728,6 +8740,10 @@ std::vector<int> RealClient::batch_put_session_start(
                 .cold_request = std::move(cold_request),
             };
         }
+    }
+    if (!direct_disk_revokes.empty()) {
+        (void)client_->BatchFinishLocalDiskPut(direct_disk_revokes,
+                                               /*commit=*/false);
     }
     if (!keys_to_revoke.empty()) {
         if (auto hot_cache = client_->GetHotCache()) {
@@ -10764,6 +10780,50 @@ RealClient::cold_write_finish(const ColdWriteRequest &request) {
     };
     auto result = co_await coro_io::post(std::move(job));
     co_return result.value();
+}
+
+Client::LocalDiskWriteOutcome RealClient::HandleLocalDiskWrites(
+    const std::vector<Client::LocalDiskWriteRequest> &requests) {
+    Client::LocalDiskWriteOutcome out;
+    out.results.assign(requests.size(),
+                       tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD));
+    out.needs_master_finalize.assign(requests.size(), false);
+    if (requests.empty()) return out;
+    if (closed_.load(std::memory_order_acquire)) {
+        std::fill(
+            out.results.begin(), out.results.end(),
+            tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        return out;
+    }
+
+    const UUID self_id = client_->getClientId();
+    const TenantId tenant(client_->tenant_id());
+    std::vector<size_t> direct_pos;
+    std::vector<FileStorage::DirectWriteItem> direct_items;
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const auto &req = requests[i];
+        if (req.is_cold_weight ||
+            req.replica.get_local_disk_descriptor().client_id != self_id) {
+            out.results[i] =
+                WriteColdObject(req.key, req.replica, req.slices, req.checksum);
+            continue;
+        }
+        out.needs_master_finalize[i] = true;
+        direct_pos.push_back(i);
+        direct_items.push_back({req.key, tenant.MakeScopedKey(req.key),
+                                req.slices, req.replica.id});
+    }
+    if (direct_items.empty() || !file_storage_) return out;
+
+    auto batch_res = file_storage_->WriteDirectBatch(direct_items);
+    for (size_t j = 0; j < direct_pos.size(); ++j) {
+        out.results[direct_pos[j]] =
+            j < batch_res.item_results.size()
+                ? batch_res.item_results[j]
+                : tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    out.lease = std::move(batch_res.lease);
+    return out;
 }
 
 tl::expected<void, ErrorCode> RealClient::WriteColdObject(

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -494,6 +495,11 @@ class StorageBackendInterface {
     // clean up physical SSD files alongside master metadata deletion.
     virtual void RemoveAll() {}
 
+    // Best-effort removal of specific keys (used to roll back failed direct
+    // writes on non-bucket backends). Bucket backends roll back whole buckets
+    // or unmap individual keys via UnmapKeys().
+    virtual void RemoveKeys(const std::vector<std::string>&) {}
+
     virtual tl::expected<std::vector<std::string>, ErrorCode>
     EvictAboveDiskWatermark(double /* high_watermark_ratio */,
                             double /* low_watermark_ratio */,
@@ -907,6 +913,7 @@ class StorageBackendAdaptor : public StorageBackendInterface {
     }
 
     void RemoveAll() override;
+    void RemoveKeys(const std::vector<std::string>& keys) override;
 
     tl::expected<std::vector<std::string>, ErrorCode> EvictAboveDiskWatermark(
         double high_watermark_ratio, double low_watermark_ratio,
@@ -1234,6 +1241,42 @@ class BucketStorageBackend : public StorageBackendInterface {
     void UnmapKeys(const std::unordered_map<int64_t, std::vector<std::string>>&
                        keys_by_bucket);
 
+    // A duplicate write can publish its index while the old bucket awaits
+    // eviction. If restored, keep that bucket eligible for rollback until
+    // the new write's notification finishes.
+    struct RollbackSource {
+        size_t key_index;
+        StorageObjectMetadata metadata;
+        BucketScanPin pin;
+    };
+
+    // Committed bucket held with offload_notification_pending_ set until
+    // SettleDeferredBucket commits, unmaps, or rolls it back.
+    struct PendingBucketCommit {
+        int64_t bucket_id{-1};
+        int disk_index{-1};
+        std::vector<std::string> committed_keys;
+        std::vector<StorageObjectMetadata> committed_metadatas;
+        std::vector<RollbackSource> rollback_sources;
+    };
+
+    tl::expected<PendingBucketCommit, ErrorCode> BatchOffloadDeferred(
+        const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
+        EvictionHandler eviction_handler = nullptr);
+
+    void SettleDeferredBucket(PendingBucketCommit&& commit,
+                              std::span<const std::string> rollback_keys);
+
+    bool HasPendingNotificationBuckets() const;
+
+    size_t GetDiskCount() const { return disk_paths_.size(); }
+    int64_t GetBucketSizeLimit() const {
+        return bucket_backend_config_.bucket_size_limit;
+    }
+    int64_t GetBucketKeysLimit() const {
+        return bucket_backend_config_.bucket_keys_limit;
+    }
+
     tl::expected<std::vector<std::string>, ErrorCode> EvictAboveDiskWatermark(
         double high_watermark_ratio, double low_watermark_ratio,
         EvictionHandler eviction_handler = nullptr) override;
@@ -1242,7 +1285,8 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<int64_t, ErrorCode> BatchOffloadImpl(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
         CompleteHandler complete_handler, EvictionHandler eviction_handler,
-        const StreamWriter* writer);
+        const StreamWriter* writer,
+        PendingBucketCommit* deferred_out = nullptr);
 
     tl::expected<void, ErrorCode> ReadBucketValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
@@ -1317,15 +1361,6 @@ class BucketStorageBackend : public StorageBackendInterface {
      * @param disk_index The disk holding the bucket's files.
      */
     void CleanupOrphanedBucket(int64_t bucket_id, int disk_index);
-
-    // A duplicate write can publish its index while the old bucket awaits
-    // eviction. If restored, keep that bucket eligible for rollback until
-    // the new write's notification finishes.
-    struct RollbackSource {
-        size_t key_index;
-        StorageObjectMetadata metadata;
-        BucketScanPin pin;
-    };
 
     /**
      * @brief Rollback a committed bucket from the local index when
@@ -1756,6 +1791,7 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     }
 
     void RemoveAll() override;
+    void RemoveKeys(const std::vector<std::string>& keys) override;
 
     // On-disk record layout v3 (single definition, shared by the write,
     // read and recovery paths of this backend, and by future DMA writers

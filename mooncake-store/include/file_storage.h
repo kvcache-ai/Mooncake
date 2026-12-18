@@ -9,10 +9,12 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "client_service.h"
+#include "local_disk_write_lease.h"
 #include "common/read_singleflight.h"
 #include "cold_write_journal.h"
 #include "timer_scheduler.h"
@@ -42,6 +44,8 @@ class FileStorageHeartbeatSchedule {
     Clock::time_point next_maintenance_{};
     Clock::time_point busy_until_{};
 };
+
+struct DirectWriteCoordinator;
 
 class FileStorage {
    public:
@@ -173,6 +177,22 @@ class FileStorage {
      * divergence a dangling-replica probe needs to detect.
      */
     tl::expected<bool, ErrorCode> Exists(const std::string& key);
+
+    struct DirectWriteItem {
+        std::string user_key;
+        std::string storage_key;
+        std::vector<Slice> slices;
+        ReplicaID reservation{0};
+    };
+
+    struct DirectWriteResult {
+        std::vector<tl::expected<void, ErrorCode>> item_results;
+        LocalDiskWriteLease lease;
+    };
+
+    // Persist direct-SSD objects locally in balanced per-disk groups and return
+    // an RAII LocalDiskWriteLease so the caller owns Master settlement.
+    DirectWriteResult WriteDirectBatch(std::span<const DirectWriteItem> items);
 
     // What one failed disk syscall's errno means for the disk tier.
     enum class DiskErrorAction { kIgnore, kCheckFilesystem, kFence };
@@ -583,9 +603,8 @@ class FileStorage {
     std::unique_ptr<ColdWriteJournal> cold_write_journal_;
     std::shared_ptr<std::atomic<uint64_t>> cold_staging_bytes_{
         std::make_shared<std::atomic<uint64_t>>(0)};
-    // Bucket writers share this lock. Stream writes and RemoveAll need it
-    // exclusively. Acquire after offload_cycle_mutex_ when both are needed.
-    std::shared_mutex disk_write_mutex_;
+    std::shared_ptr<DirectWriteCoordinator> direct_coord_;
+    BucketStorageBackend* bucket_backend_{nullptr};
     mutable Mutex offloading_mutex_;
     bool GUARDED_BY(offloading_mutex_) enable_offloading_;
     // Held by Heartbeat from before it takes offload tasks until its offload

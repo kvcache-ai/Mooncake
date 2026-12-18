@@ -493,8 +493,16 @@ inline std::ostream& operator<<(std::ostream& os,
  * @brief Represents a contiguous memory region
  */
 struct Slice {
+    enum class BufferKind : uint8_t {
+        kUnknown = 0,
+        kHost,
+        kHostPinned,
+        kDevice,
+    };
+
     void* ptr{nullptr};
     size_t size{0};
+    BufferKind kind{BufferKind::kUnknown};
 };
 
 /**

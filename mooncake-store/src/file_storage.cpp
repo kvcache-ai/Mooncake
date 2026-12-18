@@ -221,6 +221,18 @@ FileStorage::DiskErrorAction FileStorage::ClassifyDiskErrno(int err) {
     }
 }
 
+struct DirectWriteCoordinator {
+    // Bucket writers share disk_write_mutex; stream writes, non-bucket
+    // direct writes/rollbacks, Shutdown, and RemoveAll take it exclusively.
+    std::shared_mutex disk_write_mutex;
+    std::mutex key_mutex;
+    std::condition_variable key_cv;
+    std::unordered_set<std::string> inflight_keys;
+    std::unordered_map<std::string, std::vector<ReplicaID>> pending_ids;
+    std::atomic<bool> owner_alive{true};
+    SsdMetric* ssd_metric{nullptr};
+};
+
 FileStorage::FileStorage(const FileStorageConfig& config,
                          std::shared_ptr<Client> client,
                          const std::string& local_rpc_addr,
@@ -237,6 +249,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
 #endif
     : config_(config),
       client_(client),
+      direct_coord_(std::make_shared<DirectWriteCoordinator>()),
       ssd_metric_(ssd_metric),
       local_rpc_addr_(local_rpc_addr),
       pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()),
@@ -285,12 +298,14 @@ FileStorage::FileStorage(const FileStorageConfig& config,
 
     storage_backend_ = create_storage_backend_result.value();
     if (auto buckets =
-            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
-        buckets && client_) {
-        buckets->SetBucketEvictionHandler(
-            [this](const auto& keys, const auto& ends) {
-                return client_->BatchEvictLocalDiskBuckets(keys, ends);
-            });
+            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_)) {
+        bucket_backend_ = buckets.get();
+        if (client_) {
+            buckets->SetBucketEvictionHandler(
+                [this](const auto& keys, const auto& ends) {
+                    return client_->BatchEvictLocalDiskBuckets(keys, ends);
+                });
+        }
     }
     if (auto distributed_backend =
             std::dynamic_pointer_cast<DistributedStorageBackend>(
@@ -310,6 +325,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     }
     storage_backend_->SetDiskErrorObserver(
         [this](int err, const char* op) { OnDiskError(err, op); });
+    direct_coord_->ssd_metric = ssd_metric_;
     // Export 0 from the start: an unset gauge has no series at all.
     if (ssd_metric_) ssd_metric_->ssd_disk_fenced.update(0);
 
@@ -362,6 +378,14 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
         // concurrent I/O threads calling WakeHeartbeat() cannot race with
         // reset().
         background_scheduler_->Stop();
+    }
+    {
+        // Wait for any in-flight WriteDirectBatch using ExecuteOffloadBatches
+        // before stopping backend offload workers, and detach raw metrics from
+        // any outstanding LocalDiskWriteLease.
+        std::unique_lock disk_write_lock(direct_coord_->disk_write_mutex);
+        direct_coord_->owner_alive.store(false, std::memory_order_release);
+        direct_coord_->ssd_metric = nullptr;
     }
     if (storage_backend_) {
         storage_backend_->StopOffloadWorkers();
@@ -1219,7 +1243,8 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                 return res;
             };
             auto offload_res = [&] {
-                std::shared_lock disk_write_lock(disk_write_mutex_);
+                std::shared_lock disk_write_lock(
+                    direct_coord_->disk_write_mutex);
                 ColdReadInvalidation invalidate(*this);
                 return storage_backend_->BatchOffload(
                     host_batch_object, bucket_complete_handler,
@@ -1914,7 +1939,7 @@ tl::expected<int64_t, ErrorCode> FileStorage::OffloadStream(
     std::function<ErrorCode(const std::vector<std::string>&,
                             std::vector<StorageObjectMetadata>&)>
         complete) {
-    std::unique_lock lock(disk_write_mutex_);
+    std::unique_lock lock(direct_coord_->disk_write_mutex);
     return storage_backend_->OffloadStream(
         key, size, writer, std::move(complete),
         [this](const std::vector<std::string>& keys) {
@@ -1924,7 +1949,7 @@ tl::expected<int64_t, ErrorCode> FileStorage::OffloadStream(
 
 void FileStorage::RemoveAll() {
     std::lock_guard<std::mutex> cycle_lock(offload_cycle_mutex_);
-    std::unique_lock disk_write_lock(disk_write_mutex_);
+    std::unique_lock disk_write_lock(direct_coord_->disk_write_mutex);
     CancelDeferredOffloads();
     // Explicit physical reset: this bypasses per-object metadata protection
     // and clears every tenant sharing the backend. Generic Client::RemoveAll
@@ -2683,6 +2708,693 @@ tl::expected<void, ErrorCode> FileStorage::ReRegisterOffloadedObjects() {
               << " total_batches=" << total_batches
               << " total_failures=" << total_failures;
     return {};
+}
+
+namespace {
+
+using DirectCoordPtr = std::shared_ptr<DirectWriteCoordinator>;
+using PendingIdEntry = std::pair<std::string, ReplicaID>;
+
+bool HasNewerPendingReservation(
+    const std::unordered_map<std::string, std::vector<ReplicaID>>& pending_ids,
+    const std::string& storage_key, ReplicaID reservation) {
+    if (reservation == 0) return false;
+    auto it = pending_ids.find(storage_key);
+    return it != pending_ids.end() &&
+           std::any_of(
+               it->second.begin(), it->second.end(),
+               [reservation](ReplicaID id) { return id > reservation; });
+}
+
+struct DirectKeyGuard {
+    DirectCoordPtr coord;
+    std::vector<PendingIdEntry> registered_ids;
+    std::vector<std::string> acquired_keys;
+
+    DirectKeyGuard() = default;
+    explicit DirectKeyGuard(DirectCoordPtr c) : coord(std::move(c)) {}
+    ~DirectKeyGuard() { Release(); }
+
+    DirectKeyGuard(DirectKeyGuard&& o) noexcept
+        : coord(std::exchange(o.coord, nullptr)),
+          registered_ids(std::move(o.registered_ids)),
+          acquired_keys(std::move(o.acquired_keys)) {}
+    DirectKeyGuard& operator=(DirectKeyGuard&&) = delete;
+    DirectKeyGuard(const DirectKeyGuard&) = delete;
+    DirectKeyGuard& operator=(const DirectKeyGuard&) = delete;
+
+    static void Unlock(DirectWriteCoordinator& c,
+                       const std::vector<std::string>& keys,
+                       const std::vector<PendingIdEntry>& ids) noexcept {
+        if (keys.empty() && ids.empty()) return;
+        {
+            std::lock_guard<std::mutex> lock(c.key_mutex);
+            for (const auto& k : keys) c.inflight_keys.erase(k);
+            for (const auto& [sk, rid] : ids) {
+                auto it = c.pending_ids.find(sk);
+                if (it == c.pending_ids.end()) continue;
+                auto p = std::find(it->second.begin(), it->second.end(), rid);
+                if (p != it->second.end()) it->second.erase(p);
+                if (it->second.empty()) c.pending_ids.erase(it);
+            }
+        }
+        if (!keys.empty()) c.key_cv.notify_all();
+    }
+
+    void Release() noexcept {
+        if (!coord) return;
+        Unlock(*coord, acquired_keys, registered_ids);
+        acquired_keys.clear();
+        registered_ids.clear();
+    }
+
+    // Keep only persisted keys serialized across Master settlement.
+    void RetainOnly(const std::unordered_set<std::string>& keep) {
+        std::vector<std::string> keep_k, drop_k;
+        for (auto& k : acquired_keys) {
+            (keep.contains(k) ? keep_k : drop_k).push_back(std::move(k));
+        }
+        std::vector<PendingIdEntry> keep_id, drop_id;
+        for (auto& e : registered_ids) {
+            (keep.contains(e.first) ? keep_id : drop_id)
+                .push_back(std::move(e));
+        }
+        if (coord) Unlock(*coord, drop_k, drop_id);
+        acquired_keys = std::move(keep_k);
+        registered_ids = std::move(keep_id);
+    }
+};
+
+struct SliceResidency {
+    const device::AcceleratorDevice* device{nullptr};
+    int32_t device_id{-1};
+};
+
+// Resolve slice residency once on the caller's device context; host-tagged
+// slices skip driver queries.
+std::vector<size_t> ResolveDirectSliceResidency(
+    std::span<const FileStorage::DirectWriteItem> items,
+    const std::vector<size_t>& active_indices,
+    std::vector<std::vector<SliceResidency>>& item_residency,
+    std::vector<uint64_t>& item_bytes,
+    std::vector<tl::expected<void, ErrorCode>>& item_results) {
+    auto acc = device::GetAcceleratorRegistry().RuntimeAccelerators();
+    item_residency.resize(items.size());
+    item_bytes.assign(items.size(), 0);
+    std::vector<size_t> validated;
+    validated.reserve(active_indices.size());
+    for (size_t idx : active_indices) {
+        auto& res_vec = item_residency[idx];
+        res_vec.reserve(items[idx].slices.size());
+        bool valid = true;
+        uint64_t bytes = 0;
+        for (const auto& s : items[idx].slices) {
+            bytes += s.size;
+            if (s.size == 0) {
+                res_vec.push_back({});
+                continue;
+            }
+            if (!s.ptr) {
+                valid = false;
+                break;
+            }
+            if (s.kind == Slice::BufferKind::kHost ||
+                s.kind == Slice::BufferKind::kHostPinned) {
+                res_vec.push_back({});
+                continue;
+            }
+            device::PointerInfo info{};
+            auto* dev = acc.FindDeviceForPointer(s.ptr, &info);
+            if (s.kind == Slice::BufferKind::kDevice && !dev) {
+                valid = false;
+                break;
+            }
+            res_vec.push_back({dev, dev ? info.device_id : -1});
+        }
+        if (!valid) {
+            item_results[idx] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            continue;
+        }
+        item_bytes[idx] = bytes;
+        validated.push_back(idx);
+    }
+    return validated;
+}
+
+// Rebalance remaining bytes across remaining disks to avoid a straggler tail
+// bucket on multi-NVMe batches (e.g. 64x4 MiB across 3 disks).
+std::vector<std::vector<size_t>> PartitionBalancedDiskGroups(
+    const std::vector<size_t>& validated_indices,
+    const std::vector<uint64_t>& item_bytes, int64_t max_bytes,
+    int64_t max_keys, size_t disk_count) {
+    std::vector<std::vector<size_t>> groups;
+    if (validated_indices.empty()) return groups;
+    max_bytes = std::max<int64_t>(1, max_bytes);
+    max_keys = std::max<int64_t>(1, max_keys);
+    disk_count = std::max<size_t>(1, disk_count);
+    const int64_t floor_bytes = std::max<int64_t>(1, max_bytes / 8);
+
+    uint64_t rem = 0;
+    for (size_t idx : validated_indices) rem += item_bytes[idx];
+    auto target_for = [&](size_t g, uint64_t left) -> int64_t {
+        if (disk_count <= 1 || g >= disk_count) return max_bytes;
+        const size_t d = disk_count - g;
+        return std::min(
+            max_bytes,
+            std::max(floor_bytes, static_cast<int64_t>((left + d - 1) / d)));
+    };
+
+    std::vector<size_t> cur;
+    int64_t cur_bytes = 0;
+    int64_t target = target_for(0, rem);
+    for (size_t idx : validated_indices) {
+        const int64_t b = static_cast<int64_t>(item_bytes[idx]);
+        if (!cur.empty() && (cur_bytes + b > target ||
+                             static_cast<int64_t>(cur.size()) >= max_keys)) {
+            groups.push_back(std::move(cur));
+            cur.clear();
+            const uint64_t sub = static_cast<uint64_t>(cur_bytes);
+            rem = rem >= sub ? rem - sub : 0;
+            cur_bytes = 0;
+            target = target_for(groups.size(), rem);
+        }
+        cur.push_back(idx);
+        cur_bytes += b;
+    }
+    if (!cur.empty()) groups.push_back(std::move(cur));
+    return groups;
+}
+
+struct StagedGroupBatch {
+    PinnedBufferPool* pool{nullptr};
+    PinnedBufferPool::Buffer staged_buf;
+    std::unordered_map<std::string, std::vector<Slice>> batch_map;
+    std::vector<size_t> active_indices;
+
+    StagedGroupBatch() = default;
+    StagedGroupBatch(StagedGroupBatch&&) noexcept = default;
+    StagedGroupBatch& operator=(StagedGroupBatch&&) noexcept = default;
+    StagedGroupBatch(const StagedGroupBatch&) = delete;
+    StagedGroupBatch& operator=(const StagedGroupBatch&) = delete;
+    ~StagedGroupBatch() {
+        if (pool && staged_buf.data) pool->Release(std::move(staged_buf));
+    }
+};
+
+// Stage all device slices in one group into a single pooled host buffer.
+StagedGroupBatch StageGroupDeviceSlices(
+    std::span<const FileStorage::DirectWriteItem> items,
+    const std::vector<size_t>& ready_indices,
+    const std::vector<std::vector<SliceResidency>>& item_residency,
+    PinnedBufferPool* pool,
+    std::vector<tl::expected<void, ErrorCode>>& item_results) {
+    StagedGroupBatch staged;
+    staged.pool = pool;
+    uint64_t device_bytes = 0;
+    const device::AcceleratorDevice* first_dev = nullptr;
+    int32_t first_dev_id = -1;
+    for (size_t idx : ready_indices) {
+        const auto& slices = items[idx].slices;
+        const auto& res_vec = item_residency[idx];
+        for (size_t s = 0; s < slices.size(); ++s) {
+            if (!res_vec[s].device) continue;
+            device_bytes += slices[s].size;
+            if (!first_dev) {
+                first_dev = res_vec[s].device;
+                first_dev_id = res_vec[s].device_id;
+            }
+        }
+    }
+
+    char* cursor = nullptr;
+    if (device_bytes > 0) {
+        if (first_dev && first_dev_id >= 0) first_dev->SetContext(first_dev_id);
+        if (pool) staged.staged_buf = pool->Acquire(device_bytes);
+        if (!staged.staged_buf.data) {
+            staged.staged_buf =
+                PinnedBufferPool::Buffer::Pageable(device_bytes);
+        }
+        if (!staged.staged_buf.data) {
+            LOG(ERROR) << "WriteDirectBatch: D2H staging alloc failed ("
+                       << device_bytes << " bytes)";
+            for (size_t idx : ready_indices) {
+                item_results[idx] =
+                    tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+            }
+            return staged;
+        }
+        cursor = staged.staged_buf.data;
+    }
+
+    staged.batch_map.reserve(ready_indices.size());
+    staged.active_indices.reserve(ready_indices.size());
+    int32_t ctx_dev = first_dev_id;
+    for (size_t idx : ready_indices) {
+        const auto& slices = items[idx].slices;
+        const auto& res_vec = item_residency[idx];
+        std::vector<Slice> host_slices;
+        host_slices.reserve(slices.size());
+        bool ok = true;
+        for (size_t s = 0; s < slices.size(); ++s) {
+            const auto& sl = slices[s];
+            if (sl.size == 0 || !res_vec[s].device) {
+                host_slices.push_back(sl);
+                continue;
+            }
+            if (res_vec[s].device_id >= 0 && res_vec[s].device_id != ctx_dev) {
+                res_vec[s].device->SetContext(res_vec[s].device_id);
+                ctx_dev = res_vec[s].device_id;
+            }
+            char* dst = cursor;
+            cursor += sl.size;
+            if (!res_vec[s].device->Copy(
+                    dst, sl.ptr, sl.size,
+                    device::CopyDirection::kDeviceToHost)) {
+                LOG(ERROR) << "WriteDirectBatch: D2H copy failed for key="
+                           << items[idx].user_key;
+                ok = false;
+                break;
+            }
+            host_slices.push_back(
+                Slice{dst, sl.size, Slice::BufferKind::kHost});
+        }
+        if (!ok) {
+            item_results[idx] = tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
+            continue;
+        }
+        staged.batch_map.emplace(items[idx].storage_key,
+                                 std::move(host_slices));
+        staged.active_indices.push_back(idx);
+    }
+    return staged;
+}
+
+class DirectWriteLeaseImpl final : public LocalDiskWriteLease::Impl {
+   public:
+    enum class EntryState : uint8_t {
+        kPending = 0,
+        kCommitted,
+        kRolledBack,
+        kPreserved,
+    };
+    struct Entry {
+        std::string storage_key;
+        int64_t data_size{0};
+        int32_t bucket_slot{-1};
+        EntryState state{EntryState::kPending};
+    };
+    struct BucketSlot {
+        BucketStorageBackend::PendingBucketCommit commit;
+        size_t pending_count{0};
+        std::vector<std::string> rollback_storage_keys;
+        bool settled{false};
+    };
+    using ReadyBuckets =
+        std::vector<std::pair<BucketStorageBackend::PendingBucketCommit,
+                              std::vector<std::string>>>;
+
+    DirectWriteLeaseImpl(DirectCoordPtr coord,
+                         std::shared_ptr<StorageBackendInterface> backend,
+                         BucketStorageBackend* bucket_backend,
+                         std::chrono::steady_clock::time_point t0,
+                         DirectKeyGuard&& guard)
+        : coord_(std::move(coord)),
+          backend_(std::move(backend)),
+          bucket_backend_(bucket_backend),
+          t0_(t0),
+          key_guard_(std::move(guard)) {}
+
+    ~DirectWriteLeaseImpl() override {
+        ReadyBuckets to_settle;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (auto& slot : buckets_) {
+                if (slot.settled) continue;
+                slot.settled = true;
+                to_settle.emplace_back(std::move(slot.commit),
+                                       std::move(slot.rollback_storage_keys));
+            }
+        }
+        SettleReadyBuckets(to_settle);
+        key_guard_.Release();
+    }
+
+    void AddCommitted(
+        std::span<const FileStorage::DirectWriteItem> items,
+        const std::vector<std::pair<size_t, int64_t>>& committed_items,
+        std::optional<BucketStorageBackend::PendingBucketCommit> bucket) {
+        int32_t slot_idx = -1;
+        if (bucket.has_value()) {
+            slot_idx = static_cast<int32_t>(buckets_.size());
+            buckets_.push_back(BucketSlot{
+                std::move(*bucket), committed_items.size(), {}, false});
+        }
+        for (const auto& [idx, bytes] : committed_items) {
+            user_key_to_entry_.emplace(items[idx].user_key, entries_.size());
+            entries_.push_back({items[idx].storage_key, bytes, slot_idx,
+                                EntryState::kPending});
+            ++total_pending_;
+        }
+    }
+
+    void CommitKeys(std::span<const std::string> keys) override {
+        Settle(keys, EntryState::kCommitted);
+    }
+    void PreserveUnknownKeys(std::span<const std::string> keys) override {
+        Settle(keys, EntryState::kPreserved);
+    }
+    void RollbackKeys(std::span<const std::string> keys) override {
+        Settle(keys, EntryState::kRolledBack);
+    }
+
+   private:
+    void Settle(std::span<const std::string> keys, EntryState target) {
+        size_t committed_ops = 0;
+        int64_t committed_bytes = 0;
+        std::vector<std::string> non_bucket_removes;
+        ReadyBuckets ready_buckets;
+        bool all_done = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (const auto& uk : keys) {
+                auto it = user_key_to_entry_.find(uk);
+                if (it == user_key_to_entry_.end()) continue;
+                auto& e = entries_[it->second];
+                if (e.state != EntryState::kPending) continue;
+                e.state = target;
+                --total_pending_;
+                if (target == EntryState::kCommitted) {
+                    ++committed_ops;
+                    committed_bytes += e.data_size;
+                }
+                if (e.bucket_slot >= 0) {
+                    auto& slot = buckets_[e.bucket_slot];
+                    if (target == EntryState::kRolledBack) {
+                        slot.rollback_storage_keys.push_back(e.storage_key);
+                    }
+                    if (slot.pending_count > 0 && --slot.pending_count == 0 &&
+                        !slot.settled) {
+                        slot.settled = true;
+                        ready_buckets.emplace_back(
+                            std::move(slot.commit),
+                            std::move(slot.rollback_storage_keys));
+                    }
+                } else if (target == EntryState::kRolledBack) {
+                    non_bucket_removes.push_back(e.storage_key);
+                }
+            }
+            all_done = (total_pending_ == 0);
+        }
+
+        if (committed_ops > 0) {
+            std::shared_lock metric_lock(coord_->disk_write_mutex);
+            if (coord_->owner_alive.load(std::memory_order_acquire) &&
+                coord_->ssd_metric) {
+                const auto us =
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t0_)
+                        .count();
+                auto* m = coord_->ssd_metric;
+                m->ssd_write_ops.inc(committed_ops);
+                m->ssd_write_bytes.inc(committed_bytes);
+                m->ssd_write_latency_us.observe(us);
+                m->ssd_write_latency_summary.observe(us);
+                m->ssd_total_ops.inc(committed_ops);
+                m->ssd_total_bytes.inc(committed_bytes);
+                m->ssd_total_latency_us.observe(us);
+                m->ssd_total_latency_summary.observe(us);
+            }
+        }
+        if (!non_bucket_removes.empty() && backend_) {
+            std::unique_lock disk_lock(coord_->disk_write_mutex);
+            if (coord_->owner_alive.load(std::memory_order_acquire)) {
+                backend_->RemoveKeys(non_bucket_removes);
+            }
+        }
+        SettleReadyBuckets(ready_buckets);
+        if (all_done) key_guard_.Release();
+    }
+
+    void SettleReadyBuckets(ReadyBuckets& ready_buckets) {
+        if (!bucket_backend_) return;
+        for (auto& [commit, rb_keys] : ready_buckets) {
+            bucket_backend_->SettleDeferredBucket(std::move(commit), rb_keys);
+        }
+    }
+
+    std::mutex mu_;
+    DirectCoordPtr coord_;
+    std::shared_ptr<StorageBackendInterface> backend_;
+    BucketStorageBackend* bucket_backend_{nullptr};
+    std::chrono::steady_clock::time_point t0_;
+    DirectKeyGuard key_guard_;
+    std::vector<Entry> entries_;
+    std::unordered_map<std::string, size_t> user_key_to_entry_;
+    std::vector<BucketSlot> buckets_;
+    size_t total_pending_{0};
+};
+
+}  // namespace
+
+FileStorage::DirectWriteResult FileStorage::WriteDirectBatch(
+    std::span<const DirectWriteItem> items) {
+    DirectWriteResult out;
+    out.item_results.assign(items.size(),
+                            tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD));
+    if (items.empty()) return out;
+    if (disk_fenced_.load(std::memory_order_acquire) ||
+        draining_.load(std::memory_order_acquire)) {
+        std::fill(
+            out.item_results.begin(), out.item_results.end(),
+            tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        return out;
+    }
+    if (!storage_backend_) return out;
+
+    std::vector<size_t> active_indices;
+    std::vector<std::string> keys_to_acquire;
+    std::unordered_set<std::string> seen_keys;
+    active_indices.reserve(items.size());
+    keys_to_acquire.reserve(items.size());
+    seen_keys.reserve(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (!seen_keys.insert(items[i].storage_key).second) {
+            out.item_results[i] =
+                tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+            continue;
+        }
+        active_indices.push_back(i);
+        keys_to_acquire.push_back(items[i].storage_key);
+    }
+    std::sort(keys_to_acquire.begin(), keys_to_acquire.end());
+
+    DirectKeyGuard key_guard(direct_coord_);
+    {
+        std::unique_lock<std::mutex> lock(direct_coord_->key_mutex);
+        for (size_t idx : active_indices) {
+            if (items[idx].reservation != 0) {
+                direct_coord_->pending_ids[items[idx].storage_key].push_back(
+                    items[idx].reservation);
+                key_guard.registered_ids.emplace_back(items[idx].storage_key,
+                                                      items[idx].reservation);
+            }
+        }
+        direct_coord_->key_cv.wait(lock, [&] {
+            return std::none_of(
+                keys_to_acquire.begin(), keys_to_acquire.end(),
+                [&](const std::string& k) {
+                    return direct_coord_->inflight_keys.contains(k);
+                });
+        });
+        for (const auto& k : keys_to_acquire) {
+            direct_coord_->inflight_keys.insert(k);
+            key_guard.acquired_keys.push_back(k);
+        }
+    }
+
+    std::vector<std::vector<SliceResidency>> item_residency;
+    std::vector<uint64_t> item_bytes;
+    auto validated_indices = ResolveDirectSliceResidency(
+        items, active_indices, item_residency, item_bytes, out.item_results);
+
+    std::vector<std::vector<size_t>> groups;
+    if (!validated_indices.empty()) {
+        groups = bucket_backend_
+                     ? PartitionBalancedDiskGroups(
+                           validated_indices, item_bytes,
+                           bucket_backend_->GetBucketSizeLimit(),
+                           bucket_backend_->GetBucketKeysLimit(),
+                           bucket_backend_->GetDiskCount())
+                     : std::vector<std::vector<size_t>>{validated_indices};
+    }
+
+    struct GroupCommitOutcome {
+        std::optional<BucketStorageBackend::PendingBucketCommit> bucket_commit;
+        std::vector<std::pair<size_t, int64_t>> committed_items;
+    };
+    std::vector<GroupCommitOutcome> group_outcomes(groups.size());
+    const auto batch_t0 = std::chrono::steady_clock::now();
+
+    auto process_group = [&](size_t g) -> bool {
+        auto& outcome = group_outcomes[g];
+        std::vector<size_t> ready_indices;
+        ready_indices.reserve(groups[g].size());
+        for (size_t idx : groups[g]) {
+            bool stale = false;
+            {
+                std::lock_guard<std::mutex> lock(direct_coord_->key_mutex);
+                stale = HasNewerPendingReservation(direct_coord_->pending_ids,
+                                                   items[idx].storage_key,
+                                                   items[idx].reservation);
+            }
+            if (stale) {
+                out.item_results[idx] =
+                    tl::make_unexpected(ErrorCode::INVALID_WRITE);
+                continue;
+            }
+            if (!bucket_backend_) {
+                auto exists = storage_backend_->IsExist(items[idx].storage_key);
+                if (!exists || *exists) {
+                    out.item_results[idx] = tl::make_unexpected(
+                        exists ? ErrorCode::FILE_WRITE_FAIL : exists.error());
+                    continue;
+                }
+            }
+            ready_indices.push_back(idx);
+        }
+        if (ready_indices.empty()) return true;
+
+        auto staged =
+            StageGroupDeviceSlices(items, ready_indices, item_residency,
+                                   pinned_buffer_pool_.get(), out.item_results);
+        if (staged.active_indices.empty()) return true;
+
+        auto fail_group = [&](ErrorCode mapped) {
+            if (mapped == ErrorCode::OBJECT_ALREADY_EXISTS) {
+                mapped = ErrorCode::FILE_WRITE_FAIL;
+            }
+            for (size_t idx : staged.active_indices) {
+                out.item_results[idx] = tl::make_unexpected(mapped);
+            }
+        };
+        auto evict_cb = [this](const std::vector<std::string>& evicted) {
+            return NotifyEvictedDiskReplicas(evicted);
+        };
+        std::unordered_map<std::string, int64_t> committed_sizes;
+        committed_sizes.reserve(staged.active_indices.size());
+
+        if (bucket_backend_) {
+            auto deferred_res = [&] {
+                ColdReadInvalidation invalidate(*this);
+                return bucket_backend_->BatchOffloadDeferred(staged.batch_map,
+                                                             evict_cb);
+            }();
+            if (!deferred_res) {
+                fail_group(deferred_res.error());
+                return true;
+            }
+            auto pending = std::move(*deferred_res);
+            for (size_t k = 0; k < pending.committed_keys.size(); ++k) {
+                committed_sizes.emplace(
+                    pending.committed_keys[k],
+                    k < pending.committed_metadatas.size()
+                        ? pending.committed_metadatas[k].data_size
+                        : 0);
+            }
+            if (!pending.committed_keys.empty()) {
+                outcome.bucket_commit = std::move(pending);
+            }
+        } else {
+            bool complete_invoked = false;
+            auto offload_res = [&] {
+                ColdReadInvalidation invalidate(*this);
+                return storage_backend_->BatchOffload(
+                    staged.batch_map,
+                    [&](const std::vector<std::string>& keys,
+                        std::vector<StorageObjectMetadata>& metas) {
+                        complete_invoked = true;
+                        for (size_t k = 0; k < keys.size(); ++k) {
+                            committed_sizes.emplace(
+                                keys[k],
+                                k < metas.size() ? metas[k].data_size : 0);
+                        }
+                        return ErrorCode::OK;
+                    },
+                    evict_cb);
+            }();
+            if (!offload_res && !complete_invoked) {
+                std::vector<std::string> attempted_keys;
+                attempted_keys.reserve(staged.active_indices.size());
+                for (size_t idx : staged.active_indices) {
+                    attempted_keys.push_back(items[idx].storage_key);
+                }
+                storage_backend_->RemoveKeys(attempted_keys);
+                fail_group(offload_res.error());
+                return true;
+            }
+        }
+
+        for (size_t idx : staged.active_indices) {
+            auto it = committed_sizes.find(items[idx].storage_key);
+            if (it == committed_sizes.end()) {
+                out.item_results[idx] =
+                    tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                continue;
+            }
+            const int64_t bytes = it->second > 0
+                                      ? it->second
+                                      : static_cast<int64_t>(item_bytes[idx]);
+            out.item_results[idx] = {};
+            outcome.committed_items.emplace_back(idx, bytes);
+        }
+        return true;
+    };
+
+    auto dispatch_groups = [&]() {
+        if (disk_fenced_.load(std::memory_order_acquire) ||
+            draining_.load(std::memory_order_acquire)) {
+            for (size_t idx : validated_indices) {
+                out.item_results[idx] = tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+            return;
+        }
+        if (bucket_backend_ && groups.size() > 1) {
+            storage_backend_->ExecuteOffloadBatches(groups.size(),
+                                                    process_group);
+        } else {
+            for (size_t g = 0; g < groups.size(); ++g) (void)process_group(g);
+        }
+    };
+
+    if (bucket_backend_) {
+        std::shared_lock disk_lock(direct_coord_->disk_write_mutex);
+        dispatch_groups();
+    } else {
+        std::unique_lock disk_lock(direct_coord_->disk_write_mutex);
+        dispatch_groups();
+    }
+
+    std::unordered_set<std::string> persisted_storage_keys;
+    for (const auto& outcome : group_outcomes) {
+        for (const auto& [idx, _] : outcome.committed_items) {
+            persisted_storage_keys.insert(items[idx].storage_key);
+        }
+    }
+    if (!persisted_storage_keys.empty()) {
+        key_guard.RetainOnly(persisted_storage_keys);
+        auto impl = std::make_unique<DirectWriteLeaseImpl>(
+            direct_coord_, storage_backend_, bucket_backend_, batch_t0,
+            std::move(key_guard));
+        for (auto& outcome : group_outcomes) {
+            if (!outcome.committed_items.empty()) {
+                impl->AddCommitted(items, outcome.committed_items,
+                                   std::move(outcome.bucket_commit));
+            }
+        }
+        out.lease = LocalDiskWriteLease(std::move(impl));
+    }
+    return out;
 }
 
 }  // namespace mooncake

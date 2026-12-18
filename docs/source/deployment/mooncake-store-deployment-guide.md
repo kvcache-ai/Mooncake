@@ -1027,6 +1027,7 @@ Flags for controlling data movement between DRAM and SSD.
 | `--offload_on_evict_stall_ms` | `30000` | Async offload-on-evict: a store that has reported none of its copies in flight (landed or failed) for this long is stalled and gets no new copies. Keep it at least 3x the stores' heartbeat interval |
 | `--offload_on_evict_backoff_ms` | `200` | Async offload-on-evict: how long a cycle that queued and freed nothing holds back the next one, unless a copy ends sooner |
 | `--offload_ordered_buckets` | `false` | Hand each client its offload tasks in the order they were queued instead of hash order, so that objects queued together share a bucket; see {ref}`Ordered bucket packing <ssd-offload-ordered-buckets>` |
+| `--direct_ssd_mode` | `false` | Route qualifying single-replica KV puts directly to the writer's mounted local SSD without a DRAM segment (requires `--enable_offload=true`; incompatible with `--enable_oplog=true`) |
 | `--promotion_on_hit` | `false` | Promote SSD-resident keys to DRAM on read hit |
 | `--promotion_admission_threshold` | `2` | Min CountMinSketch count to allow promotion (`1` = disable gating) |
 | `--promotion_max_per_heartbeat` | `1` | Max promotion tasks handed to a single client per heartbeat. Each task is a synchronous SSD-read + RDMA-write on the client; serializing them avoids blocking past the client-liveness window |

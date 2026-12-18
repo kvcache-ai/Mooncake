@@ -210,17 +210,18 @@ std::optional<ContiguousSliceRange> GetContiguousSliceRange(
 std::vector<Slice> split_into_slices(BufferHandle& handle) {
     auto base = static_cast<uint8_t*>(handle.ptr());
     auto length = handle.size();
-    return split_into_slices(base, length);
+    return split_into_slices(base, length, Slice::BufferKind::kHost);
 }
 
-std::vector<Slice> split_into_slices(void* buffer, size_t length) {
+std::vector<Slice> split_into_slices(void* buffer, size_t length,
+                                     Slice::BufferKind kind) {
     std::vector<Slice> slices;
     auto base = static_cast<uint8_t*>(buffer);
     size_t offset = 0;
 
     while (offset < length) {
         size_t chunk_size = std::min(length - offset, kMaxSliceSize);
-        slices.push_back({base + offset, chunk_size});
+        slices.push_back(Slice{base + offset, chunk_size, kind});
         offset += chunk_size;
     }
     return slices;

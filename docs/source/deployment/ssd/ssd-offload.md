@@ -777,3 +777,11 @@ A client fences its SSD tier when a disk call fails in a way that retrying canno
 After a fence, the client stops reading from and offloading to that disk, hands its queued offload tasks back to the master, and unmounts its `LOCAL_DISK` segment so the master stops handing out its disk replicas. The memory segment and other clients keep working. The fence lasts until the client restarts; the gauge `mooncake_ssd_disk_fenced` is `1` while it holds. Fix or replace the disk, then restart the client. With several disks in `storage_filepath`, the filesystem check covers every disk, and one dead disk fences the whole SSD tier of that client.
 
 Only `bucket_storage_backend` (the default) reports disk errors; with the other backends the fence never triggers.
+
+## Direct-SSD Mode (`--direct_ssd_mode`)
+
+Enable `--direct_ssd_mode=true` together with `--enable_offload=true` on `mooncake_master` to route qualifying single-replica KV cache puts (`Put` / `BatchPut`) directly to the writer's mounted local SSD without allocating a DRAM segment (`global_segment_size=0`).
+
+- **Compatibility**: `--direct_ssd_mode=true` is incompatible with `--enable_oplog=true` (master startup rejects the combination). Grouped weight imports, multi-replica puts, pinned puts, and range put sessions (`batch_put_session_start`) do not use the direct-SSD path.
+- **Upgrade and rollback order**: Upgrade writer clients before enabling `--direct_ssd_mode=true` on `mooncake_master`; older writers cannot finalize direct `LOCAL_DISK` reservations and fail until the reservation discard timeout. Disabling the flag or rolling back keeps existing `.bucket`/`.meta` files readable.
+- **Multi-NVMe write scaling**: When a client configures multiple NVMe directories in `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH`, set `MOONCAKE_OFFLOAD_WRITE_WORKERS=<num_disks>` (valid range `[1, 16]`, default `1`) so `WriteDirectBatch` dispatches balanced bucket groups across all disks in parallel via `BucketStorageBackend::ExecuteOffloadBatches`.
