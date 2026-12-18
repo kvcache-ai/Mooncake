@@ -186,6 +186,23 @@ TEST_F(P2PClientIntegrationTest, MissingTransferEngineFailsBeforePublication) {
     pending.Destroy();
 }
 
+TEST_F(P2PClientIntegrationTest, RejectsInvalidProtocolBeforeBorrowingEngine) {
+    P2PClientConfig config;
+    config.local_hostname = "localhost";
+    config.transfer_engine = client_->transfer_engine_;
+    ASSERT_NE(config.transfer_engine, nullptr);
+    for (const auto* protocol : {"rpc_only", "unknown"}) {
+        SCOPED_TRACE(protocol);
+        config.protocol = protocol;
+        P2PClientService pending("P2PHANDSHAKE", 0, false, {}, false);
+        EXPECT_EQ(pending.Init(config), ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(pending.transfer_engine_, nullptr);
+        EXPECT_EQ(pending.GetRpcPort(), 0);
+        pending.Stop();
+        pending.Destroy();
+    }
+}
+
 TEST_F(P2PClientIntegrationTest, QueryReturnsReplicas) {
     const std::string key = "p2p_query_replica";
     const auto data = MakeBuffer(client_, "replica_data");
@@ -446,9 +463,61 @@ TEST_F(P2PClientIntegrationTest, RemoveMissingAndInvalidKeys) {
     auto invalid = client_->Remove("");
     ASSERT_FALSE(invalid.has_value());
     EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
-    auto regex = client_->RemoveByRegex(".*");
-    ASSERT_FALSE(regex.has_value());
-    EXPECT_EQ(regex.error(), ErrorCode::NOT_IMPLEMENTED);
+}
+
+TEST_F(P2PClientIntegrationTest, RemoveByRegexIncludesUnpublishedKeys) {
+    const std::string published = "local_regex_drop_1";
+    const std::string unpublished = "local_regex_drop_2";
+    const std::string keep = "local_regex_keep";
+    const std::string pattern = "regex_drop_[0-9]";
+    auto data = MakeBuffer(client_, "regex_payload");
+    std::vector<Slice> slices{{data.data(), data.size()}};
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    for (const auto& key : {published, unpublished, keep}) {
+        ASSERT_TRUE(client_->Put(key, slices, local).has_value());
+    }
+
+    // Hide one route without deleting its replica.
+    auto& master = client_->GetMasterClient();
+    auto routes = master.GetReadRoute(unpublished, P2PReadRouteConfig{});
+    ASSERT_TRUE(routes.has_value());
+    ASSERT_EQ(routes->size(), 1u);
+    P2PWithdrawRouteRequest request{unpublished, client_->GetClientID(),
+                                    routes->front().segment_id};
+    ASSERT_TRUE(master.WithdrawRoute(request).has_value());
+    auto hidden = master.ExistKey(unpublished);
+    ASSERT_TRUE(hidden.has_value());
+    ASSERT_FALSE(*hidden);
+    ASSERT_TRUE(master.GetKeyClients(published).has_value());
+
+    auto invalid = client_->RemoveByRegex("[");
+    ASSERT_FALSE(invalid.has_value());
+    EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
+    ASSERT_TRUE(client_->data_manager_->Exist(published));
+    ASSERT_TRUE(client_->data_manager_->Exist(unpublished));
+    auto removed = client_->RemoveByRegex(pattern);
+    ASSERT_TRUE(removed.has_value()) << removed.error();
+    EXPECT_EQ(*removed, 2);
+    EXPECT_FALSE(client_->data_manager_->Exist(published));
+    EXPECT_FALSE(client_->data_manager_->Exist(unpublished));
+    auto withdrawn = master.ExistKey(published);
+    ASSERT_TRUE(withdrawn.has_value());
+    EXPECT_FALSE(*withdrawn);
+    EXPECT_TRUE(master.GetKeyClients(keep).has_value());
+    EXPECT_TRUE(client_->RemoveLocal(keep).has_value());
+}
+
+TEST_F(P2PClientIntegrationTest, RemoveByRegexChecksLifetime) {
+    P2PClientService pending("P2PHANDSHAKE", 0, false, {}, false);
+    auto uninitialized = pending.RemoveByRegex(".*");
+    ASSERT_FALSE(uninitialized.has_value());
+    EXPECT_EQ(uninitialized.error(), ErrorCode::INTERNAL_ERROR);
+
+    pending.Stop();
+    auto stopped = pending.RemoveByRegex(".*");
+    ASSERT_FALSE(stopped.has_value());
+    EXPECT_EQ(stopped.error(), ErrorCode::SHUTTING_DOWN);
 }
 
 // ============================================================================

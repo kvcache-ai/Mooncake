@@ -1,0 +1,61 @@
+name: K8s Lease wheel smoke test
+
+on:
+  workflow_dispatch:
+    inputs:
+      wheel_url:
+        description: HTTPS URL of a K8s Lease-enabled Linux x86_64 wheel compatible with Python 3.12
+        required: true
+        type: string
+      wheel_sha256:
+        description: SHA256 of the published wheel
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  failover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: mooncake-common/k8s-lease/go.mod
+          cache: false
+
+      - name: Install the published wheel into a fresh environment
+        env:
+          WHEEL_URL: ${{ inputs.wheel_url }}
+          WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
+        run: |
+          [[ "$WHEEL_URL" == https://*.whl && "$WHEEL_URL" != *'#'* ]]
+          [[ "$WHEEL_SHA256" =~ ^[[:xdigit:]]{64}$ ]]
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libibverbs1 librdmacm1 libnuma1
+          python -m venv "$RUNNER_TEMP/wheel"
+          "$RUNNER_TEMP/wheel/bin/python" -m pip install "$WHEEL_URL#sha256=$WHEEL_SHA256"
+
+      - name: Prepare the isolated Kubernetes API server
+        working-directory: mooncake-common/k8s-lease
+        run: |
+          go build -mod=mod -o "$RUNNER_TEMP/envtest-server" ./cmd/envtest-server
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 -o envtest.tar.gz \
+            https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-v1.34.1/envtest-v1.34.1-linux-amd64.tar.gz
+          echo 'c5e7c237ae18a8c65d0df1214b864ecd19aa9ff4f1383dbd477c202546d778c0f74efe15750ec38f57d8de26ba17cd62f404446cdd3c975399a5d4589de35cdd  envtest.tar.gz' | sha512sum --check
+          tar -xzf envtest.tar.gz
+
+      - name: Verify lease renewal, leader failover and Store access
+        run: |
+          "$RUNNER_TEMP/wheel/bin/python" -I scripts/ci/smoke_k8s_lease_wheel.py \
+            --envtest-server "$RUNNER_TEMP/envtest-server" --assets "$RUNNER_TEMP/controller-tools/envtest"

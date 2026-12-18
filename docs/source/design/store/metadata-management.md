@@ -60,8 +60,8 @@ Each key maps to one `ObjectMetadata` record:
 | Field | Meaning |
 |---|---|
 | `client_id`, `put_start_time` | Writer identity and write-start time (used to reap stale `PutStart`s) |
-| `data_type` | Data-type classification |
-| `tenant_id`, `user_key`, `group_id` | Identity (the key is stored again inside the record) and optional group for shared-TTL lifecycle |
+| `data_type`, `kv_cache_kind` | Data-type classification, and the KV cache kind when `data_type` is `KVCACHE` |
+| `group_id` | Optional group for shared-TTL lifecycle (tenant and key live on `Namespace` and `KeySlot`, bound on demand via read-only `metadata::ObjectView`) |
 | `lease_`, `soft_pin_timeout`, `hard_pinned` | Read lease and pin state that control eviction eligibility |
 | `parts_` | `boost::container::small_vector<ObjectPart, 1>`. Each object currently has one part, which holds the length, optional checksum, and replicas in a `small_vector<Replica, 1>`. |
 
@@ -78,6 +78,54 @@ location variant determined by the storage tier.
 
 The Master returns replicas that are `COMPLETE`, available, and ready to serve
 after any required remount.
+
+## KV Cache Kinds
+
+`ObjectDataType::KVCACHE` says an object is KV cache. `kv_cache_kind` says
+which kind, so a master can treat those objects differently. A put names the
+kind per key on `ReplicateConfig.kv_cache_kinds`, in the same order as the
+keys. Omitting the list stores `UNSPECIFIED`, which is also what objects
+written before this field restore as. An upsert on existing KV cache keeps
+its kind when the writer omits the list, including when the payload changes
+size. Supply a kind to reclassify the object or `UNSPECIFIED` to clear it.
+
+| Kind | What it stores |
+|---|---|
+| `UNSPECIFIED` | Legacy KV cache, or a put that did not name a kind |
+| `FULL` | Full-attention KV |
+| `SWA` | Sliding-window attention KV |
+| `DSA` | DeepSeek sparse-attention latent KV |
+| `INDEXER` | DSA indexer vectors that address the DSA KV |
+| `MLA` | Multi-head latent attention cache that is not DSA |
+| `MAMBA` | Mamba / SSM recurrent state |
+| `LINEAR` | Other linear-attention recurrent state |
+
+The master flag and config key `kv_cache_kind_evict` assigns each kind one
+eviction control. An empty value leaves every kind on `NORMAL`, so existing
+clusters keep today's lease order.
+
+| Control | Eviction |
+|---|---|
+| `NORMAL` | Ordinary lease order |
+| `DEFER` | Only in the fallback pass, after ordinary objects |
+| `PROTECT` | Left in place after the lease expires |
+
+`PROTECT` does not override a hard pin's earlier check, and it does not
+expire a live lease. It is the control for a small state whose loss forces a
+full recompute, such as Mamba state or a DSA indexer. Example:
+
+```text
+--kv_cache_kind_evict=MAMBA=PROTECT,INDEXER=DEFER,SWA=DEFER
+```
+
+The same string is the `kv_cache_kind_evict` field in the master config file.
+An explicit command-line flag overrides the file, including an empty value.
+The policy applies to memory, NoF SSD and DFS replicas. A DFS bucket can be
+reclaimed only when every live member is eligible for the current pass. The
+master skips buckets held by protected members, active leases or hard pins
+and continues scanning. If the pass frees no space from ordinary buckets, it
+rechecks buckets held back only by deferred members. Names are case-sensitive,
+and a kind may appear once.
 
 ## Put Path: Two-Phase Metadata
 
@@ -179,9 +227,10 @@ Engine connection metadata.
 ## Summary: Where Key, Metadata, and Data Live
 
 - **Master memory**: the key and its metadata are stored together — the key
-  is the slot-map key in the tenant's route, and `ObjectMetadata` also
-  keeps a copy of `user_key`/`tenant_id` for serialization and reverse
-  lookup.
+  is owned once by the slot-map node in the tenant's route (`KeySlot`), and
+  the tenant ID is owned once by `metadata::Namespace`. Read-only helpers
+  receive stack-only, immovable `metadata::ObjectView` views produced by the
+  namespace rather than duplicating either string in `ObjectMetadata`.
 - **Storage backends**: Bucket, Offset Allocator, and FilePerKey store the
   storage key alongside the value. FilePerKey can also derive a lookup path
   directly from that key. NVMe KV and object storage use backend-specific

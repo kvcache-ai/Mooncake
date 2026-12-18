@@ -12,9 +12,8 @@ pip install mooncake-transfer-engine
 📦 **Package Details**: [https://pypi.org/project/mooncake-transfer-engine/](https://pypi.org/project/mooncake-transfer-engine/)
 
 ### Required Service
-The only always-required service is:
-
-- `mooncake_master` — Master service for cluster membership and object placement
+The centralized Store requires `mooncake_master` for cluster membership and
+object placement.
 
 For Transfer Engine metadata, use the `P2PHANDSHAKE` connection string for
 decentralized peer discovery, enable the master's embedded HTTP metadata
@@ -24,9 +23,14 @@ server, or provide an external metadata service.
 
 The Python facade reads `MOONCAKE_STORE_BACKEND` when `mooncake.store` is first
 imported. It accepts `centralized`, `rs`, and `p2p`. When the variable is unset,
-the facade selects the centralized Store. The selected backend must be included
-in the installed wheel. For Store-RS, build with `WITH_STORE_RS=ON`. For P2P,
-build with `WITH_STORE_P2P=ON`.
+the facade selects the centralized Store. If you previously set the variable
+to `cpp`, change it to `centralized` or unset it. The old value raises `ValueError`.
+
+The facade loads only the selected extension. If the wheel lacks that extension,
+the import raises `ImportError` without switching backends. Build with
+`WITH_STORE=ON` for the centralized Store, `WITH_STORE_RS=ON` for Store-RS, or
+`WITH_STORE_P2P=ON` for P2P. This choice is independent of Transfer Engine
+selection and the standalone commands.
 
 This page describes the shared facade and the default centralized backend. See
 the [Store-RS Python API](store-rs.md) for backend-specific runtime behavior, API
@@ -144,7 +148,7 @@ weights = np.frombuffer(store.get("weights"), dtype=np.float32).reshape(1000, 10
 
 print("Config OK:", config["model"])
 print("Weights OK, mean =", round(float(weights.mean()), 4))
-print("Cache exists?", bool(store.is_exist("cache")))
+print("Cache exists?", store.is_exist("cache") == 1)
 
 # 4. Close
 store.close()
@@ -1577,6 +1581,9 @@ def remove_by_regex(self, regex: str) -> int
 **Returns:**
 - `int`: The number of objects removed, or a negative value on error.
 
+With HA OpLog enabled, the regex API returns the count of successful removals
+when an individual deletion fails to persist.
+
 **Example:**
 ```python
 # Remove all keys starting with "user_session_"
@@ -1584,6 +1591,38 @@ count = store.remove_by_regex("^user_session_.*")
 if count >= 0:
     print(f"Removed {count} objects")
 ```
+
+---
+
+#### remove_by_prefixes()
+
+Delete objects in the client's tenant whose keys start with any of the supplied
+literal prefixes. For example, one call can remove the KV
+blocks of several completed sessions. The master scans the tenant once and
+counts each removed object once, including when prefixes overlap. It keeps one
+temporary object reference per removable match while it rechecks and deletes
+the candidates. A broad prefix can therefore use memory proportional to the
+number of matches.
+
+```python
+count = store.remove_by_prefixes(["session/17/", "session/23/"], force=False)
+```
+
+Each request accepts up to 4,096 prefixes and 1 MiB of prefix bytes in total,
+including duplicates. An empty list returns zero. An empty prefix or a request
+over either limit returns `INVALID_PARAMS` before deletion. `force=True`
+bypasses leases. Incomplete replicas and active replication tasks still
+protect their objects. The return value is the number removed or a negative
+error code. If an HA OpLog write fails, the call returns the first persistence
+error. Other matches may already have been deleted, so callers can retry the
+same prefixes.
+
+Prefix deletion requires a direct client of the centralized Store and a
+compatible master.
+Dummy clients and KVCS return `NOT_SUPPORTED` for nonempty lists. Upgrade the
+master before enabling this RPC on clients. Existing clients can continue
+using their deletion APIs. Rebuild native C++ callers when replacing the
+client library because the layout of `QueryResult` has changed.
 
 ---
 
@@ -1807,6 +1846,57 @@ compatibility. `is_exist()`, `batch_is_exist()`, and `probe_key()` are unchanged
 
 ---
 
+#### create_key_prober()
+Prepare existence checks for keys built from block hashes, such as the
+per-block keys of a prefix-cache lookup. The keys are built in C++ with the
+GIL released, so a lookup of tens of thousands of keys does not create one
+Python string per key or hold the caller's GIL while doing so.
+
+```python
+def create_key_prober(self, groups: List[List[str]], hash_len: int) -> KeyProber
+```
+
+**Parameters:**
+- `groups` (List[List[str]]): Key templates per group. Each template contains
+  `{hash}` exactly once; it is replaced by the lowercase hex of a hash.
+- `hash_len` (int): Length in bytes of each hash.
+
+The prober reads the Store's client on each call: after `close()` its calls
+return -1 for every key.
+
+#### KeyProber.is_exist() / KeyProber.probe()
+
+```python
+def is_exist(self, hashes, indices=None, options=ExistOptions()) -> List[bytes]
+def probe(self, hashes, indices=None, policy="none", candidate_size=1) -> List[bytes]
+```
+
+**Parameters:**
+- `hashes` (buffer): `hash_len`-byte hashes back to back (e.g. `bytes`).
+- `indices` (optional): one 1-D int64 array or sequence of ints per group,
+  the hashes the group probes. `None` probes every hash in every group.
+- `options`: as for `batch_is_exist()`.
+- `policy`, `candidate_size`: as for `batch_probe_key()`, applied to all keys
+  in result order.
+
+**Returns:** one `bytes` object per group, one signed byte per key ordered by
+hash index, then template: 1=exists, 0=missing, -1=error. `is_exist()` has
+the semantics of `batch_is_exist()` and `probe()` those of `batch_probe_key()`.
+
+**Example:**
+```python
+prober = store.create_key_prober(
+    groups=[["model@g0@tp0@{hash}", "model@g0@tp1@{hash}"],
+            ["{hash}_0_k", "{hash}_0_v"]],
+    hash_len=32,
+)
+hashes = b"".join(block_hashes)
+g0, g1 = prober.is_exist(hashes, indices=[np.arange(8), np.array([6, 7])])
+g0 = np.frombuffer(g0, dtype=np.int8).reshape(-1, 2)  # one row per hash
+```
+
+---
+
 #### get_size()
 Get the size of a stored object in bytes.
 
@@ -1937,8 +2027,8 @@ def init_all(self, protocol: str, device_name: str, mount_segment_size: int = 16
 ---
 
 #### mount_segment()
-Mount a local file or shared-memory region as one or more Mooncake store
-segments.
+Mount a local file or shared-memory region, or a buffer the caller allocated,
+as one or more Mooncake store segments.
 
 ```python
 def mount_segment(
@@ -1949,13 +2039,26 @@ def mount_segment(
     protocol: str = "tcp",
     location: str = "",
 ) -> dict
+
+def mount_segment(
+    self,
+    buffer_ptr: int,
+    size: int,
+    protocol: str,
+    location: str = "",
+) -> dict
 ```
 
 **Parameters:**
 - `path` (str): File or shared-memory path to map and mount.
+- `buffer_ptr` (int): Address of a buffer the caller allocated and keeps
+  owning, such as device memory an inference engine lends to the pool. Keep it
+  allocated until `unmount_segment()` returns for every returned segment id.
 - `size` (int): Number of bytes to mount.
 - `offset` (int, optional): File offset in bytes. Defaults to `0`.
-- `protocol` (str, optional): Transfer protocol. Defaults to `"tcp"`.
+- `protocol` (str): Transfer protocol. Defaults to `"tcp"` for a path.
+  Protocols with a registration limit (`efa`, `cxi`) split the region into
+  several segments.
 - `location` (str, optional): Device or locality hint. Defaults to an empty
   string.
 
@@ -2003,7 +2106,9 @@ def unmount_segment(
 - `grace_period_seconds` (int, optional): Grace period before the segment is
   fully unmounted. Defaults to `0`, which keeps the existing immediate unmount
   behavior. During a positive grace period, the segment remains readable but no
-  longer accepts new allocations.
+  longer accepts new allocations. Segments mounted from a caller-owned buffer
+  reject a positive grace period, because the caller would free the buffer
+  while it can still be read.
 
 **Returns:**
 - `int`: Status code (0 = success, non-zero = error code)
@@ -2143,14 +2248,14 @@ for desc in descriptors:
 Get descriptors of replicas for a tuple of keys.
 
 ```python
-def batch_get_replica_desc(self, keys: List[str]) -> Dict[str, List[Replica::Descriptor]]
+def batch_get_replica_desc(self, keys: List[str]) -> Dict[str | bytes, List[Replica::Descriptor]]
 ```
 
 **Parameters:**
 - `keys` (List[str]): List of mooncake store keys
 
 **Returns:**
-- `Dict[str, List[Replica::Descriptor]]`: Dictionary mapping keys to their list of replica descriptors
+- `Dict[str | bytes, List[Replica::Descriptor]]`: Dictionary mapping keys to their list of replica descriptors. A key that is valid UTF-8 is `str`; any other key is `bytes`.
 
 **Example:**
 ```python

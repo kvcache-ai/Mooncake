@@ -12,6 +12,7 @@
 #include "client/tiered_cache/tiers/dram_tier.h"
 #include "common/client_buffer_allocation.h"
 #include "common/utils.h"
+#include "config/hugepage_config.h"
 #include "client/tiered_cache/tiered_backend.h"
 #include "client/tiered_cache/copier_registry.h"
 #include "transfer_engine.h"
@@ -114,10 +115,15 @@ tl::expected<std::string, ErrorCode> DramCacheTier::AllocateMemory() {
 tl::expected<std::string, ErrorCode> DramCacheTier::AllocateMemory() {
     int node = -1;
 
-    const bool use_hugepage = (std::getenv("MC_STORE_USE_HUGEPAGE") != nullptr);
+    const bool use_hugepage = HugepageConfig::IsEnabledFromEnvironment();
     if (use_hugepage) {
         const size_t hugepage_size = get_hugepage_size_from_env();
-        const size_t mapped_size = align_up(capacity_, hugepage_size);
+        const auto aligned = try_align_to_page(capacity_, hugepage_size);
+        if (!aligned) {
+            LOG(ERROR) << "DRAM tier alignment overflow, capacity=" << capacity_
+                       << ", page=" << hugepage_size << ", tier=" << tier_id_;
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
 
         struct bitmask* saved_nodemask = nullptr;
         if (numa_node_.has_value()) {
@@ -137,8 +143,9 @@ tl::expected<std::string, ErrorCode> DramCacheTier::AllocateMemory() {
             numa_free_nodemask(nodemask);
         }
 
+        size_t mapped_size;
         char* hp_ptr = static_cast<char*>(
-            allocate_buffer_mmap_memory(mapped_size, hugepage_size));
+            allocate_buffer_mmap_memory(*aligned, hugepage_size, mapped_size));
 
         if (saved_nodemask != nullptr) {
             numa_set_membind(saved_nodemask);
@@ -146,7 +153,7 @@ tl::expected<std::string, ErrorCode> DramCacheTier::AllocateMemory() {
         }
 
         if (!hp_ptr) {
-            LOG(ERROR) << "Failed to allocate hugepage memory (" << mapped_size
+            LOG(ERROR) << "Failed to allocate hugepage memory (" << *aligned
                        << " bytes) for DramCacheTier " << tier_id_;
             return tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         }

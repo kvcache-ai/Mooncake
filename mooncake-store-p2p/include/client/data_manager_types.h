@@ -22,7 +22,7 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "client_buffer.h"
-#include "client/p2p_client_config_builder.h"
+#include "client/p2p_client_config.h"
 #include "client/task_handle.h"
 #include "common/types.h"
 

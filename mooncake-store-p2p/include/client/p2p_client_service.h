@@ -26,7 +26,7 @@
 #include "client/async_metadata_notifier.h"
 #include "client_buffer.h"
 #include "common/p2p_rpc_types.h"
-#include "client/p2p_client_config_builder.h"
+#include "client/p2p_client_config.h"
 #include "common/mutex.h"
 #include "common/inflight_tracker.h"
 #include "client/runtime_config_store.h"
@@ -202,7 +202,7 @@ class P2PClientService final {
     /**
      * @brief Removes objects from the store whose keys match a regex pattern.
      * @param str The regular expression string to match against object keys.
-     * @param force If true, skip lease and replication task checks.
+     * @param force Ignored in P2P mode.
      * @return An expected object containing the number of removed objects on
      * success, or an ErrorCode on failure.
      */

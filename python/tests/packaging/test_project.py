@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 
 import pytest
 
@@ -407,8 +408,8 @@ def test_legacy_store_rs_wheel_build_is_explicitly_opt_in() -> None:
     ).read_text()
     assert 'INCLUDE_STORE_RS="${INCLUDE_STORE_RS:-0}"' in legacy_builder
     assert 'if [ "$INCLUDE_STORE_RS" = "1" ]' in legacy_builder
-    assert "--target" in store_rs_builder
-    assert "build_store_rs" in store_rs_builder
+    assert "build_store_rs" in legacy_builder
+    assert "--install" in store_rs_builder
     assert "INCLUDE_STORE_RS=1" in store_rs_builder
 
 
@@ -426,9 +427,95 @@ def test_legacy_store_p2p_wheel_build_is_explicitly_opt_in() -> None:
     ).read_text()
     assert 'INCLUDE_STORE_P2P="${INCLUDE_STORE_P2P:-0}"' in legacy_builder
     assert 'if [ "$INCLUDE_STORE_P2P" = "1" ]' in legacy_builder
-    assert "--target" in store_p2p_builder
-    assert "build_store_p2p" in store_p2p_builder
+    assert "build_store_p2p" in legacy_builder
+    assert "--install" in store_p2p_builder
     assert "INCLUDE_STORE_P2P=1" in store_p2p_builder
+
+
+@pytest.mark.parametrize("include_p2p", [False, True])
+@pytest.mark.parametrize("include_rs", [False, True])
+def test_legacy_wheel_prepares_only_selected_stores(
+    tmp_path: Path, include_p2p: bool, include_rs: bool
+) -> None:
+    # Both backends are configured. Only the explicit wheel flags select them.
+    (tmp_path / "CMakeCache.txt").write_text(
+        "WITH_STORE:BOOL=ON\nWITH_STORE_RS:BOOL=ON\nWITH_STORE_P2P:BOOL=ON\n"
+        "WITH_CONDUCTOR:BOOL=ON\nWITH_TE:BOOL=ON\nUSE_TENT:BOOL=ON\nUSE_REDIS:BOOL=ON\n"
+    )
+    suffix = sysconfig.get_config_var("EXT_SUFFIX")
+    p2p_files = {f"_store_p2p{suffix}", *STORE_P2P_CLI_ENTRY_POINTS}
+    rs_files = {
+        f"_store_rs{suffix}",
+        "libmooncake_classic_shim.so",
+        "libmooncake_tent_shim.so",
+        *STORE_RS_CLI_ENTRY_POINTS,
+    }
+    for backend, files in (
+        ("p2p", p2p_files),
+        ("rs", rs_files | {"libtent_shared.so"}),
+    ):
+        package = tmp_path / f"mooncake-store-{backend}/mooncake"
+        package.mkdir(parents=True)
+        for name in files:
+            (package / name).touch(mode=0o755)
+
+    config = tmp_path / "mooncake-store-p2p/mooncake/store/p2p/conf/p2p_master.json"
+    config.parent.mkdir(parents=True)
+    config.touch()
+
+    # Emulate CMake's per-subdirectory install without compiling native code.
+    script = """
+set -eu
+source "$1"
+unset STORE_RS_PYTHON_PREFIX
+INCLUDE_STORE_P2P=$2
+INCLUDE_STORE_RS=$3
+PYTHON_VERSION=-test
+PATH="$PWD:$PATH"
+cmake() {
+    case "$1" in
+        --build) echo "$*" >> targets ;;
+        --install) mkdir -p "$6" && cp -R "$2/mooncake" "$6/" ;;
+        *) echo "Unexpected CMake command: $*" >&2; return 1 ;;
+    esac
+}
+build_store_backends "$PWD"
+prepare_store_backends "$PWD" "$PWD/staging" "$PWD/package"
+"""
+    (tmp_path / "python-test").symlink_to(sys.executable)
+    package = tmp_path / "package"
+    (package / "store/p2p").mkdir(parents=True)
+    targets = tmp_path / "targets"
+    targets.touch()
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            script,
+            "wheel-test",
+            str(REPOSITORY_ROOT / "scripts/build_wheel.sh"),
+            str(int(include_p2p)),
+            str(int(include_rs)),
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    expected_targets = []
+    expected_files = set()
+    if include_p2p:
+        expected_targets.append("build_store_p2p")
+        expected_files.update(p2p_files)
+    if include_rs:
+        expected_targets.append("build_store_rs")
+        expected_files.update(rs_files)
+    calls = targets.read_text().splitlines()
+    assert len(calls) == int(include_p2p or include_rs)
+    selected = [
+        arg for call in calls for arg in call.split() if arg.startswith("build_store_")
+    ]
+    assert sorted(selected) == expected_targets
+    assert {file.name for file in package.iterdir() if file.is_file()} == expected_files
+    assert (package / "store/p2p/conf/p2p_master.json").exists() == include_p2p
 
 
 def test_cli_build_inputs_use_the_canonical_sources() -> None:

@@ -55,7 +55,7 @@ class P2PMasterRpcService final {
     P2PMasterRpcService(const P2PMasterRpcService&) = delete;
     P2PMasterRpcService& operator=(const P2PMasterRpcService&) = delete;
 
-    void init();
+    [[nodiscard]] tl::expected<void, std::string> init();
     uint16_t GetHttpPort() const { return http_server_.port(); }
     // The embedding supervisor supplies this callback so that accepting a
     // stepdown request can stop the active RPC server, drain the OpLog, and
@@ -120,7 +120,7 @@ class P2PMasterRpcService final {
         const P2PBatchSyncRoutesRequest& req);
 
    private:
-    void init_http_server();
+    void RegisterHttpHandlers();
 
     P2PMasterService master_service_;
     std::thread metric_report_thread_;

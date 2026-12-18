@@ -1,16 +1,20 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <future>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "client_service.h"
 #include "common/read_singleflight.h"
+#include "cold_write_journal.h"
+#include "timer_scheduler.h"
 #include "client_buffer.h"
 #include "storage_backend.h"
 #include "pinned_buffer_pool.h"
@@ -33,6 +37,22 @@ class FileStorage {
     tl::expected<void, ErrorCode> Init();
 
     void RemoveAll();
+    tl::expected<std::shared_ptr<ColdWriteBuffer>, ErrorCode>
+    CreateColdWriteBuffer(uint64_t size);
+    tl::expected<void, ErrorCode> PrepareColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> CancelUnpublishedColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> RecoverOffloadedObjects(
+        const std::vector<std::string>& keys,
+        std::vector<StorageObjectMetadata>& metadatas);
+
+    tl::expected<int64_t, ErrorCode> OffloadStream(
+        const std::string& key, uint64_t size,
+        const StorageBackendInterface::StreamWriter& writer,
+        std::function<ErrorCode(const std::vector<std::string>&,
+                                std::vector<StorageObjectMetadata>&)>
+            complete);
 
     /**
      * @brief Deregisters this store's disk tier from the master, then waits out
@@ -55,6 +75,11 @@ class FileStorage {
      * acquires the lock. The latch is never reversed; the process is
      * expected to exit. If the unmount RPC fails, the latch stays and every
      * heartbeat tick retries the unmount until the master acknowledges it.
+     *
+     * An offload pass in progress stops at its next bucket (the rest are
+     * NACKed) and the deregistration waits for it to end: the master ends
+     * this store's copies with it and may free their source buffers, which
+     * the pass reads without a lease.
      */
     tl::expected<void, ErrorCode> DrainLocalDiskSegment(
         uint64_t grace_period_ms);
@@ -164,6 +189,8 @@ class FileStorage {
         PrefetchKeyCallback on_key_done = nullptr,
         const std::string& tenant_id = "");
 
+    void RecordPrefetchFailure();
+
     /**
      * @brief Local SSD object size from the storage backend's authoritative
      * metadata (with tenant-scoped key fallback). Remote callers' size hints
@@ -182,6 +209,12 @@ class FileStorage {
 
    private:
     friend class FileStorageTest;
+#ifdef USE_URING
+    // Inject the capability probe without changing process-global state.
+    FileStorage(const FileStorageConfig& config, std::shared_ptr<Client> client,
+                const std::string& local_rpc_addr, SsdMetric* ssd_metric,
+                bool (*uring_supported)());
+#endif
     friend class FileStorageShutdownTestPeer;
     std::mutex shutdown_mutex_;
     bool staging_registered_ = false;
@@ -350,7 +383,7 @@ class FileStorage {
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
         bool prefer_pinned);
 
-    void ClientBufferGCThreadFunc();
+    void RunClientBufferGC();
 
     /**
      * @brief Re-registers all offloaded objects with the master.
@@ -358,6 +391,27 @@ class FileStorage {
      * This is the same logic as the ScanMeta step in Init().
      */
     tl::expected<void, ErrorCode> ReRegisterOffloadedObjects();
+
+    // Each pass records stored keys the master no longer has; the next tick
+    // deletes buckets whose keys are all dead. Heartbeat thread only.
+    void ReclaimRemovedObjects();
+
+    // True unless a metadata rescan is running or still owed to a master
+    // that lost our LOCAL_DISK segment.
+    bool MasterKnowsOurObjects() const;
+
+    // Adds the keys the master no longer has (or, for offload_targets, has
+    // without our LOCAL_DISK replica). False if any key went unanswered.
+    bool FindDeadKeys(
+        const std::vector<std::pair<int64_t, std::string>>& bucket_keys,
+        bool offload_targets,
+        std::unordered_map<int64_t, std::vector<std::string>>& dead_keys);
+
+    // Unmaps stale local copies of offload targets, so a removed key that
+    // was put again is offloaded afresh instead of skipped (#4487).
+    void DropStaleCopiesOfOffloadTargets(
+        BucketStorageBackend& backend,
+        const std::unordered_map<std::string, int64_t>& storage_object_sizes);
 
     // Backend disk-error observer. Runs inline on the failing I/O thread, so
     // it makes no RPC and takes no lock that I/O or the heartbeat holds.
@@ -376,9 +430,6 @@ class FileStorage {
     int CheckFilesystem(bool sync_first) const;
     // Heartbeat: latch the drain and hand pending offload work back.
     void ApplyDiskFence();
-    // Heartbeat thread: NACK the tasks carried for the backend's ungrouped
-    // pool and drop the pool (see deferred_task_by_storage_key_).
-    void NackCarriedOffloadTasks();
     // Heartbeat, while draining_: unmount until the master acknowledges it
     // (the master treats an already-unmounted segment as success).
     void UnmountLocalDiskIfPending();
@@ -478,11 +529,16 @@ class FileStorage {
     // Tasks for keys the bucket backend deferred to its ungrouped pool, keyed
     // by tenant-scoped storage key. Consumed (merged into task_by_storage_key)
     // on the next OffloadObjects call, when the backend re-emits those keys in
-    // a bucket. Only touched from the offload worker path (single-threaded);
+    // a bucket. Only touched by the coordinator under offload_cycle_mutex_;
     // lost on restart together with the backend's in-memory ungrouped pool,
     // in which case the master's TTL reaper reclaims the orphaned tasks.
     std::unordered_map<std::string, OffloadTaskItem>
         deferred_task_by_storage_key_;
+
+    // The coordinator joins every worker before releasing the cycle lock.
+    std::mutex offload_cycle_mutex_;
+    void NotifyFailedOffloads(const std::vector<OffloadTaskItem>& tasks);
+    void CancelDeferredOffloads();  // Caller holds offload_cycle_mutex_.
 
     // Singleflight for cold reads. The first reader of an exact batch becomes
     // the leader and does the SSD I/O; readers that request the same key/size
@@ -492,21 +548,39 @@ class FileStorage {
     // unwinds, the destroyed promise reports a broken promise instead of
     // parking the waiters forever.
     ReadSingleFlight<std::string, ColdReadOutcome> inflight_cold_reads_;
+    // Tests that assert coalescing set this to the number of followers that
+    // must join before the leader reads. Production leaves it at zero, so a
+    // fast read is never delayed.
+    std::atomic<int> cold_read_waiters_required_for_test_{0};
 
+    std::unique_ptr<ColdWriteJournal> cold_write_journal_;
+    std::shared_ptr<std::atomic<uint64_t>> cold_staging_bytes_{
+        std::make_shared<std::atomic<uint64_t>>(0)};
+    // Bucket writers share this lock. Stream writes and RemoveAll need it
+    // exclusively. Acquire after offload_cycle_mutex_ when both are needed.
+    std::shared_mutex disk_write_mutex_;
     mutable Mutex offloading_mutex_;
     bool GUARDED_BY(offloading_mutex_) enable_offloading_;
-    std::atomic<bool> heartbeat_running_;
-    std::thread heartbeat_thread_;
-    std::atomic<bool> client_buffer_gc_running_;
-    std::thread client_buffer_gc_thread_;
+    // Held by Heartbeat from before it takes offload tasks until its offload
+    // pass is over: the time the pass may read the tasks' source buffers,
+    // which BatchQuerySegmentSlices hands it without a lease.
+    // DrainLocalDiskSegment takes it before it deregisters the disk tier, as
+    // the master then ends this store's copies and may free their sources
+    // (async offload-on-evict). Taken before offloading_mutex_.
+    mutable Mutex offload_pass_mutex_ ACQUIRED_BEFORE(offloading_mutex_);
+    std::optional<TimerScheduler> background_scheduler_;
+    std::mutex heartbeat_wake_mutex_;
+    TimerScheduler::TimerPtr heartbeat_timer_;
+    TimerScheduler::TimerPtr client_buffer_gc_timer_;
     std::future<void> rescan_future_;
     std::atomic<bool> metadata_resync_pending_{false};
-    // Set by DrainLocalDiskSegment under offloading_mutex_. Stops the
-    // heartbeat -- which would otherwise re-mount the segment the drain just
-    // deregistered -- and aborts an in-flight metadata rescan. Checked at
+    // Set by DrainLocalDiskSegment (again under offloading_mutex_). Stops
+    // the heartbeat -- which would otherwise re-mount the segment the drain
+    // just deregistered -- and aborts an in-flight metadata rescan. Checked at
     // Heartbeat entry (fast path, also guards the rescan-retry block) and
     // again under offloading_mutex_ before the heartbeat RPC, because a tick
     // parked on that lock passed the entry check before the drain latched.
+    // An offload pass checks it before each bucket, and stops there.
     std::atomic<bool> draining_{false};
     bool GUARDED_BY(offloading_mutex_) local_disk_unmounted_{false};
 
@@ -528,8 +602,18 @@ class FileStorage {
         queued_disk_failure_;
     // Test-only replacement for CheckFilesystem; returns errno.
     std::function<int(bool sync_first)> test_filesystem_check_;
-    std::mutex heartbeat_wake_mutex_;
-    std::condition_variable heartbeat_wake_cv_;
+
+    // Reclaim state, touched by the heartbeat thread only.
+    std::unordered_map<int64_t, std::vector<std::string>> reclaim_dead_keys_;
+    int64_t reclaim_cursor_ = -1;
+    // Bumped each time the master reports our segment lost; a rescan that
+    // started at epoch E and succeeded publishes E. Reclaim needs them equal.
+    std::atomic<uint64_t> segment_lost_epoch_{0};
+    std::atomic<uint64_t> rescanned_epoch_{0};
+    bool reclaim_disabled_ = false;
+    uint32_t reclaim_passes_left_ = 0;
+    size_t reclaim_keys_per_pass_ = 0;
+    std::chrono::steady_clock::time_point next_reclaim_at_{};
 };
 
 }  // namespace mooncake

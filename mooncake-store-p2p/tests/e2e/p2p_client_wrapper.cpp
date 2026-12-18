@@ -67,8 +67,7 @@ ClientTestWrapper::CreateClientWrapper(
     }
 
     auto register_result = client->RegisterTransferBuffer(
-        allocator->getBase(), local_buffer_size, "cpu:0",
-        /*update_metadata=*/false);
+        allocator->getBase(), local_buffer_size, "cpu:0");
     ErrorCode error_code =
         register_result.has_value() ? ErrorCode::OK : register_result.error();
     if (error_code != ErrorCode::OK) {

@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "client/p2p_client_config_builder.h"
+#include "common.h"
 
 namespace mooncake {
 namespace {
@@ -146,6 +147,23 @@ TEST_F(RuntimeConfigBuilderTest, DictConnectsHttpLeaseAndDirectionControls) {
     auto error_result = P2PClientConfigBuilder::build_p2p_real_client(values);
     ASSERT_FALSE(error_result);
     EXPECT_EQ(error_result.error(), ErrorCode::INVALID_PARAMS);
+}
+
+TEST_F(RuntimeConfigBuilderTest, AcceptsOnlyP2PDataProtocols) {
+    std::unordered_map<std::string, std::string> values = {
+        {"tiered_backend_config", kTieredConfigJson}};
+    for (const auto* protocol : {"tcp", "rdma", "ascend"}) {
+        values["protocol"] = protocol;
+        auto config = P2PClientConfigBuilder::build_p2p_real_client(values);
+        ASSERT_TRUE(config) << protocol;
+        EXPECT_EQ(config->protocol, protocol);
+    }
+    for (const auto* protocol : {"", "rpc_only", "unknown"}) {
+        values["protocol"] = protocol;
+        auto config = P2PClientConfigBuilder::build_p2p_real_client(values);
+        ASSERT_FALSE(config) << protocol;
+        EXPECT_EQ(config.error(), ErrorCode::INVALID_PARAMS);
+    }
 }
 
 TEST_F(RuntimeConfigBuilderTest, DictSeparatesByteSizesFromIntegers) {

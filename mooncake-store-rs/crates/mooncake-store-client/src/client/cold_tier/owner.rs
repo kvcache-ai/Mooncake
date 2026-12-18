@@ -1334,6 +1334,7 @@ mod tests {
             )]),
         );
         let route = ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("handoff-route"),
             namespace: None,
             logical_key: None,

@@ -14,6 +14,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -32,6 +33,7 @@
 #include "common/scoped_vlog_timer.h"
 #include "common/utils.h"
 #include "config.h"
+#include "config/hugepage_config.h"
 #include "environ.h"
 #include "environment_variables.h"
 #include "transfer_engine.h"
@@ -531,6 +533,11 @@ ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
         // SetHeartbeatRpcTimeoutMs already logs the configuration error.
         return heartbeat_config_result;
     }
+    // Native callers can pass a config directly, including a borrowed engine.
+    if (!IsP2PDataProtocol(config.protocol)) {
+        LOG(ERROR) << "unsupported_protocol protocol=" << config.protocol;
+        return ErrorCode::INVALID_PARAMS;
+    }
     transfer_direction_mode_ = config.transfer_direction_mode;
     master_client_.SetHeartbeatRpcPort(config.heartbeat_rpc_port);
     // Reuse this entry when a LOCAL_ONLY service rejoins the cluster.
@@ -560,10 +567,9 @@ ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
     constexpr size_t kDefaultHttpPoolSize = 64ULL * 1024 * 1024;
     size_t pool_size = config.local_buffer_size > 0 ? config.local_buffer_size
                                                     : kDefaultHttpPoolSize;
-    err = InitLocalBufferAllocator(
-        pool_size, config.protocol,
-        std::getenv("MC_STORE_USE_HUGEPAGE") != nullptr &&
-            config.protocol != "ascend");
+    err = InitLocalBufferAllocator(pool_size, config.protocol,
+                                   HugepageConfig::IsEnabledFromEnvironment() &&
+                                       config.protocol != "ascend");
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "Failed to allocate/register the P2P local buffer"
                    << ", error=" << err;
@@ -657,11 +663,6 @@ ErrorCode P2PClientService::InitTransferEngine(const P2PClientConfig& config) {
         }
         LOG(INFO) << "Using the existing transfer engine and its listener";
     } else {
-        if (config.protocol == "rpc_only") {
-            LOG(ERROR) << "P2P data service requires a transfer engine";
-            return ErrorCode::INVALID_PARAMS;
-        }
-
         const bool auto_port = port == 0;
         const auto ports = auto_port ? ClientAutoPortConfig::FromEnvironment()
                                      : ClientAutoPortConfig{};
@@ -718,12 +719,6 @@ std::shared_ptr<TransferEngine> P2PClientService::CreateTransferEngine(
     auto engine = std::make_shared<TransferEngine>();
     const auto& protocol = config.protocol;
     const bool use_tent = engine->isUsingTent();
-    if (!use_tent && protocol != "tcp" && protocol != "rdma" &&
-        protocol != "ascend" && protocol != "cxl") {
-        LOG(ERROR) << "unsupported_protocol protocol=" << protocol;
-        error = ErrorCode::INVALID_PARAMS;
-        return nullptr;
-    }
 
     auto server_name = config.local_hostname;
     if (auto_ports) {
@@ -779,8 +774,8 @@ std::shared_ptr<TransferEngine> P2PClientService::CreateTransferEngine(
     }
     if (auto_discover) return engine;
 
-    // Manual RDMA selects devices before installation. TCP, Ascend and CXL
-    // share the same installation and exception handling.
+    // Manual RDMA selects devices before installation. TCP and Ascend share
+    // the same installation and exception handling.
     Transport* transport = nullptr;
     if (protocol == "rdma") {
         if (!devices || devices->empty()) {
@@ -3517,17 +3512,82 @@ tl::expected<void, ErrorCode> P2PClientService::Remove(const ObjectKey& key,
 }
 
 tl::expected<long, ErrorCode> P2PClientService::RemoveByRegex(
-    const ObjectKey& str, bool force) {
-    // TODO(v6 S2-12): Implement regex deletion through replica owners.
-    // Define distinct-key counts, partial failures, and force semantics,
-    // then re-enable the P2P async regression test (UPG-T0057).
+    const ObjectKey& pattern, bool /*force*/) {
     auto guard = AcquireInflightGuard();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
     }
-    LOG(WARNING) << "RemoveByRegex is not supported in P2P mode";
-    return tl::unexpected(ErrorCode::NOT_IMPLEMENTED);
+    if (!data_manager_) {
+        LOG(ERROR) << "RemoveByRegex: data manager is not initialized";
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+
+    std::regex regex;
+    try {
+        regex.assign(pattern, std::regex::ECMAScript);
+    } catch (const std::regex_error& e) {
+        LOG(ERROR) << "RemoveByRegex: invalid regex: " << e.what();
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (IsLocalService()) {
+        return data_manager_->RemoveByRegex(regex);
+    }
+
+    auto clients = master_client_.ListClients();
+    if (!clients) {
+        LOG(ERROR) << "RemoveByRegex: failed to discover clients, error="
+                   << clients.error();
+        return tl::unexpected(clients.error());
+    }
+
+    // Report peer errors in client ID order.
+    std::sort(
+        clients->begin(), clients->end(),
+        [](const auto& a, const auto& b) { return a.client_id < b.client_id; });
+    std::vector<RemoteRemoveByRegexRequest> requests;
+    std::vector<async_simple::coro::Lazy<tl::expected<long, ErrorCode>>> tasks;
+    requests.reserve(clients->size());
+    tasks.reserve(clients->size());
+    for (const auto& client : *clients) {
+        if (client.client_id == client_id_) continue;
+        auto& peer = GetOrCreatePeerClient(
+            buildHostNameWithPort(client.ip_address, client.rpc_port));
+        requests.push_back({pattern, client.client_id});
+        tasks.push_back(peer.AsyncRemoveByRegexRemoteData(requests.back()));
+    }
+    auto results = async_simple::coro::syncAwait(
+        async_simple::coro::collectAllPara(std::move(tasks))
+            .via(GetCoroExecutor()));
+
+    long removed = 0;
+    ErrorCode first_error = ErrorCode::OK;
+    auto record = [&](const UUID& id,
+                      const tl::expected<long, ErrorCode>& result) {
+        if (result) {
+            removed += *result;
+            return;
+        }
+        LOG(ERROR) << "RemoveByRegex failed, client_id=" << id
+                   << ", error=" << result.error();
+        if (first_error == ErrorCode::OK) first_error = result.error();
+    };
+    for (size_t i = 0; i < results.size(); ++i) {
+        auto& result = results[i];
+        if (result.hasError()) {
+            record(requests[i].client_id,
+                   tl::unexpected(ErrorCode::INTERNAL_ERROR));
+        } else {
+            record(requests[i].client_id, result.value());
+        }
+    }
+    record(client_id_, data_manager_->RemoveByRegex(regex));
+    if (first_error != ErrorCode::OK) {
+        LOG(ERROR) << "RemoveByRegex incomplete, confirmed_removed_keys="
+                   << removed << ", error=" << first_error;
+        return tl::unexpected(first_error);
+    }
+    return removed;
 }
 
 tl::expected<long, ErrorCode> P2PClientService::RemoveAll(bool force) {
@@ -4147,7 +4207,7 @@ void P2PClientService::RegisterBusinessHttpMethods() {
             }
 
             const std::span<const char> bytes(body.data(), body.size());
-            auto result = Put(key, {&bytes, 1}, P2PWriteRouteConfig{});
+            auto result = Put(key, {&bytes, 1});
             if (!result) {
                 resp.set_status_and_content(
                     ErrorToHttpStatus(result.error()),
@@ -4283,16 +4343,25 @@ void P2PClientService::RegisterBusinessHttpMethods() {
 
 void P2PClientService::StartHttpServer() {
     if (!http_server_) return;
+    std::string error;
     try {
         RegisterHttpMethods();
-        http_server_->async_start();
-        http_port_ = http_server_->port();
-        LOG(INFO) << "Client HTTP server started on port " << http_port_;
+        // Binding is synchronous. The future completes when the server exits.
+        auto result = http_server_->async_start();
+        if (!result.hasResult()) {
+            http_port_ = http_server_->port();
+            LOG(INFO) << "Client HTTP server started on port " << http_port_;
+            return;
+        }
+        error = result.value().message();
     } catch (const std::exception& e) {
-        LOG(ERROR) << "Failed to start client HTTP server: " << e.what();
-        http_server_.reset();
-        http_port_ = 0;
+        error = e.what();
     }
+    LOG(ERROR) << "Failed to start client HTTP server on port " << http_port_
+               << ": " << error;
+    http_server_.reset();
+    http_port_ = 0;
+    LOG(WARNING) << "Continuing without client HTTP endpoints";
 }
 
 void P2PClientService::StopHttpServer() {

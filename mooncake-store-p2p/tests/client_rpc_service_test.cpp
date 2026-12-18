@@ -146,6 +146,8 @@ TEST_F(ClientRpcServiceTest, RejectsPeerRequestsUntilReadyAndAfterStop) {
         pending.RemoveRemoteData(RemoteRemoveRequest{"key", client_id_})));
     unavailable(async_simple::coro::syncAwait(
         pending.RemoveAllRemoteData(RemoteRemoveAllRequest{client_id_})));
+    unavailable(async_simple::coro::syncAwait(
+        pending.RemoveByRegexRemoteData({".*", client_id_})));
     unavailable(pending.PreWrite(PreWriteRequest{}));
     unavailable(pending.WriteCommit(WriteCommitRequest{}));
     unavailable(pending.WriteRevoke(WriteRevokeRequest{}));
@@ -167,6 +169,32 @@ TEST_F(ClientRpcServiceTest, RejectsPeerRequestsUntilReadyAndAfterStop) {
         pending.RemoveRemoteData(RemoteRemoveRequest{"key", client_id_})));
     unavailable(async_simple::coro::syncAwait(
         pending.RemoveAllRemoteData(RemoteRemoveAllRequest{client_id_})));
+    unavailable(async_simple::coro::syncAwait(
+        pending.RemoveByRegexRemoteData({".*", client_id_})));
+}
+
+TEST_F(ClientRpcServiceTest, RegexDeleteChecksIdentityAndPatternBeforeDelete) {
+    std::string data = "local payload";
+    std::vector<Slice> slices{{data.data(), data.size()}};
+    auto put = data_manager_->Put("peer_regex_key", slices);
+    ASSERT_TRUE(put.has_value());
+    ASSERT_TRUE((*put)->Wait().has_value());
+
+    auto wrong = async_simple::coro::syncAwait(
+        rpc_service_->RemoveByRegexRemoteData({".*", generate_uuid()}));
+    ASSERT_FALSE(wrong.has_value());
+    EXPECT_EQ(wrong.error(), ErrorCode::CLIENT_NOT_FOUND);
+    auto invalid = async_simple::coro::syncAwait(
+        rpc_service_->RemoveByRegexRemoteData({"[", client_id_}));
+    ASSERT_FALSE(invalid.has_value());
+    EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
+    ASSERT_TRUE(data_manager_->Exist("peer_regex_key"));
+
+    auto removed = async_simple::coro::syncAwait(
+        rpc_service_->RemoveByRegexRemoteData({"", client_id_}));
+    ASSERT_TRUE(removed.has_value());
+    EXPECT_EQ(*removed, 1);
+    EXPECT_FALSE(data_manager_->Exist("peer_regex_key"));
 }
 
 // Test ReadRemoteData - success case (without initialized TransferEngine)

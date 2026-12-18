@@ -118,7 +118,10 @@ class InProcP2PMaster {
             }
 
             wrapped_ = std::make_unique<P2PMasterRpcService>(wms_cfg);
-            wrapped_->init();
+            if (!wrapped_->init()) {
+                Stop();
+                return false;
+            }
             const bool dedicated_heartbeat =
                 config.heartbeat_rpc_port.has_value() &&
                 config.heartbeat_rpc_port.value() > 0;

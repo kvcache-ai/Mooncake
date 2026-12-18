@@ -166,6 +166,24 @@ TEST_F(P2PClientHttpEndpointsTest, HttpPutThenGet) {
     EXPECT_EQ(get_resp.resp_body, body);
 }
 
+TEST_F(P2PClientHttpEndpointsTest, HttpPutUsesCurrentWriteConfig) {
+    const auto original = HttpGet(Url("/config/write"));
+    ASSERT_EQ(original.status, 200);
+    const auto update = Url("/config/update_write");
+    const auto put = Url("/put", "key=http_runtime_write");
+
+    // The only client in this fixture cannot satisfy a remote-only write.
+    ASSERT_EQ(HttpPost(update, R"({"remote_weight":1.0})").status, 200);
+    const auto blocked = HttpPost(put, "blocked");
+    ASSERT_EQ(HttpPost(update, original.resp_body).status, 200);
+    EXPECT_EQ(blocked.status, 500);
+    EXPECT_EQ(blocked.resp_body, toString(ErrorCode::NO_AVAILABLE_CANDIDATE));
+
+    ASSERT_EQ(HttpPost(put, "allowed").status, 200);
+    EXPECT_EQ(HttpGet(Url("/get", "key=http_runtime_write")).resp_body,
+              "allowed");
+}
+
 TEST_F(P2PClientHttpEndpointsTest, HttpPutRecoversAfterPoolExhaustion) {
     const auto url = Url("/put", "key=http_pool_full");
     {

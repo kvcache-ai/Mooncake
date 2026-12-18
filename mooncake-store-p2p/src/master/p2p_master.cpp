@@ -205,17 +205,6 @@ struct SnapshotReadinessResetOnExit {
     }
 };
 
-std::unique_ptr<P2PMasterRpcService> CreateActiveService(
-    const P2PMasterConfig& config, ViewVersionId view_version,
-    P2PMasterRpcService::StepdownCallback stepdown_callback = {}) {
-    auto service = std::make_unique<P2PMasterRpcService>(config, view_version);
-    if (stepdown_callback) {
-        service->SetStepdownCallback(std::move(stepdown_callback));
-    }
-    service->init();
-    return service;
-}
-
 struct P2PPrimaryDemotionHandoff {
     P2PStandbyMetadataStore::ExportedMetadata metadata;
     uint64_t sequence_id{0};
@@ -398,7 +387,10 @@ int P2PMaster::RunStandalone() {
         config_.oplog.catchup_stall_timeout_sec);
     HAStatusManager::instance().SetRoleState("disabled", "STANDALONE");
     auto server = CreateRpcServer(config_);
-    auto active_service = CreateActiveService(config_, /*view_version=*/0);
+    auto active_service = std::make_unique<P2PMasterRpcService>(config_);
+    if (!active_service->init()) {
+        return -1;
+    }
     return RunActiveRpcServers(
         *server, *active_service, /*after_start=*/{}, /*after_stop=*/{},
         [this] { return P2PMaster::IsShutdownRequested(); });
@@ -798,12 +790,18 @@ int P2PMaster::RunWithHA() {
                 shutdown ? kShutdownDrainTimeoutMs : stepdown_drain_timeout_ms,
                 shutdown ? "shutdown" : "stepdown");
         };
-        auto stepdown_callback = stop_for_active_stepdown;
         // The active service serves the full HTTP surface (including
         // business endpoints) on the same metrics port, so hand it over now.
         status_http_server.Stop();
         auto active_service =
-            CreateActiveService(config_, view_version, stepdown_callback);
+            std::make_unique<P2PMasterRpcService>(config_, view_version);
+        active_service->SetStepdownCallback(stop_for_active_stepdown);
+        if (auto result = active_service->init(); !result) {
+            RecordHAStartupFailure("primary", result.error());
+            master_view->CancelKeepAlive(lease_id);
+            keep_leader_thread.join();
+            return -1;
+        }
         {
             auto* manager =
                 active_service->GetMasterService().GetOpLogManager();

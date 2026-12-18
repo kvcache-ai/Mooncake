@@ -1,19 +1,14 @@
 #pragma once
 
-#include <algorithm>
-#include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
-#include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <glog/logging.h>
-#include "bool_parser.h"
-#include "common/byte_size.h"
-#include "integer_parser.h"
-#include "common.h"
+#include <string_view>
+#include <json/value.h>
+
 #include "common/types.h"
 
 namespace mooncake {
@@ -35,7 +30,16 @@ struct DummyClientConfig {
     std::string ipc_socket_path;
 };
 
-struct RealClientConfigBase {
+enum class LocalTransferMode {
+    MEMCPY = 0,
+    TE = 1,
+};
+
+[[nodiscard]] inline bool IsP2PDataProtocol(std::string_view protocol) {
+    return protocol == "tcp" || protocol == "rdma" || protocol == "ascend";
+}
+
+struct P2PClientConfig {
     // Original TE server name, including any transport-specific information.
     std::string local_hostname;
 
@@ -72,115 +76,106 @@ struct RealClientConfigBase {
     // The IPC socket path between dummy and real clients.
     // If use integrated deployment, this could be empty.
     std::string ipc_socket_path;
-};
 
-class ClientConfigBuilder {
-   public:
-    static DummyClientConfig build_dummy(size_t mem_pool_size,
-                                         size_t local_buffer_size,
-                                         const std::string& real_client_addr,
-                                         const std::string& ipc_socket_path) {
-        DummyClientConfig config;
-        config.mem_pool_size = mem_pool_size;
-        config.local_buffer_size = local_buffer_size;
-        config.real_client_addr = real_client_addr;
-        config.ipc_socket_path = ipc_socket_path;
-        return config;
-    }
+    // Dedicated master heartbeat port; must match --heartbeat_rpc_port.
+    // Zero sends heartbeats to the main RPC port.
+    uint16_t heartbeat_rpc_port = 0;
+    // Client connection/request timeout for heartbeat RPCs; must be positive.
+    int32_t heartbeat_rpc_timeout_ms = 1000;
 
-   protected:
-    // Parsing helpers are available only to architecture-specific builders.
-    struct DictCommon {
-        static constexpr const char* kLocalHostname = "local_hostname";
-        static constexpr const char* kMetadataServer = "metadata_server";
-        static constexpr const char* kLocalBufferSize = "local_buffer_size";
-        static constexpr const char* kProtocol = "protocol";
-        static constexpr const char* kRdmaDevices = "rdma_devices";
-        static constexpr const char* kMasterServerAddr = "master_server_addr";
-        static constexpr const char* kIpcSocketPath = "ipc_socket_path";
-        static constexpr size_t kDefaultLocalBufferSize = 1024 * 1024 * 16;
-        static constexpr const char* kDefaultProtocol = "tcp";
-        static constexpr const char* kDefaultMasterServerAddr =
-            "127.0.0.1:50051";
-    };
+    // Port for HTTP server.
+    // Only used when enable_http_server is true.
+    uint16_t http_port = 9003;
 
-    static std::string get_config_str(
-        const std::unordered_map<std::string, std::string>& config,
-        const std::string& key, const std::string& default_value = "") {
-        auto it = config.find(key);
-        return (it != config.end()) ? it->second : default_value;
-    }
+    // Whether to enable HTTP server.
+    bool enable_http_server = true;
 
-    // Byte capacities only; counts, ports and durations use get_config_integer.
-    static std::optional<size_t> get_config_size(
-        const std::unordered_map<std::string, std::string>& config,
-        const std::string& key, size_t default_value) {
-        auto it = config.find(key);
-        if (it == config.end()) {
-            return default_value;
-        }
-        auto parsed = try_string_to_byte_size(it->second);
-        if (!parsed) {
-            LOG(ERROR) << "Invalid size value for config key '" << key
-                       << "': " << it->second;
-            return std::nullopt;
-        }
-        return static_cast<size_t>(*parsed);
-    }
+    // P2P metrics; centralized metrics use native environment controls.
+    bool enable_metric_collection = true;
+    uint64_t metric_report_interval_seconds = 60;
 
-    template <typename Integer>
-    static std::optional<Integer> get_config_integer(
-        const std::unordered_map<std::string, std::string>& config,
-        const std::string& key, Integer default_value) {
-        auto it = config.find(key);
-        if (it == config.end()) {
-            return default_value;
-        }
-        auto parsed = TryParseInteger<Integer>(
-            it->second,
-            {.trim_ascii_whitespace = true, .allow_leading_plus = true});
-        if (!parsed) {
-            LOG(ERROR) << "Invalid integer value for config key '" << key
-                       << "': " << it->second;
-        }
-        return parsed;
-    }
+    // Master discovery cluster ID for both redis:// and etcd://.
+    std::string redis_cluster_id = DEFAULT_CLUSTER_ID;
 
-    static bool get_config_bool(
-        const std::unordered_map<std::string, std::string>& config,
-        const std::string& key, bool default_value) {
-        auto it = config.find(key);
-        if (it == config.end()) {
-            return default_value;
-        }
-        const auto parsed = TryParseBool(it->second);
-        if (parsed) {
-            return *parsed;
-        }
-        LOG(WARNING) << "Invalid boolean value for config key '" << key
-                     << "': " << it->second
-                     << ", using default: " << default_value;
-        return default_value;
-    }
+    // Redis-only discovery settings.
+    std::string redis_username;
+    std::string redis_password;
+    int redis_db_index = 0;
+    int redis_master_view_ttl_sec = 4;  // Redis master_view TTL in seconds.
+    // Master-side Redis master_view refresh interval. Must be less than
+    // redis_master_view_ttl_sec.
+    int redis_heartbeat_interval_sec = 1;
 
-    static void fill_real_client_config_base(
-        RealClientConfigBase& config, const std::string& local_hostname,
-        const std::string& metadata_connstring, const std::string& protocol,
-        const std::optional<std::string>& rdma_devices,
-        const std::string& master_server_entry, uint64_t local_buffer_size,
-        const std::shared_ptr<TransferEngine>& transfer_engine,
-        const std::string& ipc_socket_path,
-        const std::map<std::string, std::string>& labels = {}) {
-        config.local_hostname = local_hostname;
-        config.metadata_connstring = metadata_connstring;
-        config.protocol = protocol;
-        config.rdma_devices = rdma_devices;
-        config.master_server_entry = master_server_entry;
-        config.local_buffer_size = local_buffer_size;
-        config.transfer_engine = transfer_engine;
-        config.ipc_socket_path = ipc_socket_path;
-        config.labels = labels;
-    }
+    // Skip Master discovery/registration/heartbeat until an explicit /register.
+    // Startup-only policy; master_server_entry is retained for the later join.
+    bool start_local_only = false;
+
+    // Parsed runtime read/write config JSON.
+    // Loaded from file path, inline JSON string, or env MC_RUNTIME_CONFIG
+    Json::Value runtime_config_json;
+
+    // Port for P2P RPC service.
+    uint16_t client_rpc_port = 12345;
+
+    // Num threads for P2P RPC service.
+    uint32_t rpc_thread_num = 2;
+
+    // Parsed custom tiered backend configuration
+    Json::Value tiered_backend_config;
+
+    // Select the local data-plane implementation through the tier JSON.
+    std::string data_manager_version = "v1";
+
+    // Number of TieredBackend metadata index shards (and matching DataManager
+    // pending-write/pinned-key lease shards). Higher values reduce contention.
+    size_t lock_shard_count = 1024;
+
+    // RouteCache is disabled by default
+    // each size of route entry is about 240B:
+    // Aligned Node(64B) + hash_bucket(8B) + Key(assume 64B)
+    // + P2PRouteData(each item is 96B and count is 8B)
+    size_t route_cache_max_memory_bytes = 0;  // 0 disables RouteCache.
+    uint64_t route_cache_ttl_ms = 60 * 1000;  // 1min
+
+    // Async route notification.
+    // async_sender_thread_count > 0 enables async notifier.
+    // async_route_queue_size controls queue capacity
+    // (minimum async_max_batch_size * async_sender_thread_count).
+    size_t async_sender_thread_count = 4;
+    size_t async_max_batch_size = 2000;
+    size_t async_route_queue_size = 0;
+
+    // Local transfer mode for P2P local Get/Put path.
+    // - MEMCPY: copy through local CPU memory path
+    // - TE: transfer through local TransferEngine path
+    LocalTransferMode local_transfer_mode = LocalTransferMode::TE;
+
+    // Local I/O workers: both modes in V2, MEMCPY only in V1.
+    // 0 defers local I/O until the caller waits on the task.
+    size_t local_io_worker_num = 32;
+
+    // Size of the dedicated coro_io pool for TE wait coroutines
+    // (poll getTransferStatus, yield via sleep_for) in DataManager: local TE
+    // Put/Get and remote forward TE (co_await) paths. Independent of
+    // local_transfer_mode. 0 means synchronous TE wait on the caller thread.
+    size_t te_async_poll_worker_num = 32;
+
+    // Business coroutine pool, independent of TE polling.
+    // 0 selects hardware_concurrency(), with a minimum of one worker.
+    size_t business_coro_worker_num = 32;
+
+    // PreWrite / PinKey key lease: maximum time (ms) a key may stay in
+    // intermediate (lease-protected) state before expiring.
+    static constexpr uint32_t kP2pDefaultKeyLeaseDurationMs = 5000;
+    // Interval (ms) for the background scanner that removes expired leases.
+    static constexpr uint32_t kP2pDefaultKeyLeaseScanIntervalMs = 1000;
+    uint32_t p2p_key_lease_duration_ms = kP2pDefaultKeyLeaseDurationMs;
+    uint32_t p2p_key_lease_scan_interval_ms = kP2pDefaultKeyLeaseScanIntervalMs;
+
+    // Cross-node transfer direction (reverse = owner TE, forward = accessor
+    // TE). Configured at client startup only.
+    TransferDirectionMode transfer_direction_mode =
+        TransferDirectionMode::REVERSE;
 };
 
 }  // namespace mooncake

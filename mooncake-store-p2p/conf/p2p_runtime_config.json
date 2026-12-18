@@ -1,7 +1,7 @@
 {
     "write": {
         "max_candidates": 2,
-        "strategy": 2,
+        "strategy": 1,
         "remote_weight": 0.5,
         "local_write_waterline": 0.5,
         "top_tier_only": true,

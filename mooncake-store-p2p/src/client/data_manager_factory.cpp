@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <regex>
+#include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <glog/logging.h>
 
@@ -115,6 +118,39 @@ tl::expected<std::unique_ptr<DataManager>, ErrorCode> CreateDataManager(
                             std::move(callbacks), metrics);
     }
     return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+}
+
+tl::expected<long, ErrorCode> DataManager::RemoveByRegex(
+    const std::regex& pattern) {
+    // Collect distinct keys before mutating the index.
+    std::set<ObjectKey> keys;
+    ForEachKeyBatch([&](std::vector<ReplicaLocation>&& batch) {
+        for (auto& replica : batch) {
+            if (std::regex_search(replica.key, pattern)) {
+                keys.insert(std::move(replica.key));
+            }
+        }
+        return true;
+    });
+
+    long removed = 0;
+    ErrorCode first_error = ErrorCode::OK;
+    for (const auto& key : keys) {
+        auto result = Delete(key);
+        if (result) {
+            ++removed;
+        } else if (result.error() != ErrorCode::OBJECT_NOT_FOUND) {
+            LOG(ERROR) << "RemoveByRegex: failed to delete key=" << key
+                       << ", error=" << result.error();
+            if (first_error == ErrorCode::OK) first_error = result.error();
+        }
+    }
+    if (first_error != ErrorCode::OK) {
+        LOG(ERROR) << "RemoveByRegex incomplete, removed_local_keys=" << removed
+                   << ", error=" << first_error;
+        return tl::unexpected(first_error);
+    }
+    return removed;
 }
 
 }  // namespace mooncake

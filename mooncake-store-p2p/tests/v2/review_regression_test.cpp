@@ -8,8 +8,12 @@
 #include <latch>
 #include <memory>
 #include <mutex>
+#include <regex>
+#include <set>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 #include "client/data_manager_factory.h"
 #include "client/p2p_client_metric.h"
@@ -152,6 +156,64 @@ TEST_F(ReviewRegressionTest, ResidencyAndBurstOffloadUseProductionHooks) {
     CheckCounts();
     EXPECT_TRUE(manager_->RemoveAll());
     EXPECT_EQ(retention_->Snapshot().live_count, 0);
+}
+
+TEST_F(ReviewRegressionTest, RegexDeleteCountsOneKeyAndWithdrawsBothTiers) {
+    auto withdrawn = std::make_shared<std::multiset<UUID>>();
+    MetadataCallbacks callbacks;
+    callbacks.remove_replica =
+        [withdrawn](std::string_view key,
+                    const UUID& tier) -> tl::expected<void, ErrorCode> {
+        EXPECT_EQ(key, "two_tiers");
+        withdrawn->insert(tier);
+        return {};
+    };
+    ASSERT_NO_FATAL_FAILURE(Build(0, std::move(callbacks)));
+
+    // Reach the DRAM watermark, then promote the SSD copy by reading it.
+    const auto tiers = manager_->GetTierViews();
+    ASSERT_EQ(tiers.size(), 2u);
+    std::string data(tiers.front().capacity / 2, 'x');
+    ASSERT_TRUE(Put("two_tiers", data));
+    clock_->Advance(1001ms);
+    manager_->DrainForTest();
+    ASSERT_TRUE(manager_->Exist("two_tiers", tiers.back().id));
+    ASSERT_FALSE(manager_->Exist("two_tiers", tiers.front().id));
+
+    clock_->Advance(1001ms);
+    const std::vector<Slice> slices{{data.data(), data.size()}};
+    for (int i = 0; i < 12; ++i) {
+        auto read = manager_->Get("two_tiers", slices);
+        ASSERT_TRUE(read);
+        ASSERT_TRUE(read->task_handle->Wait());
+    }
+    manager_->DrainForTest();
+    ASSERT_EQ(manager_->GetReplicaTierIds("two_tiers").size(), 2u);
+    withdrawn->clear();  // Exclude the earlier offload.
+
+    auto removed = manager_->RemoveByRegex(std::regex("^two_"));
+    ASSERT_TRUE(removed);
+    EXPECT_EQ(*removed, 1);
+    EXPECT_FALSE(manager_->Exist("two_tiers"));
+    for (const auto& tier : tiers) {
+        EXPECT_EQ(withdrawn->count(tier.id), 1u);
+        EXPECT_EQ(metric_->key_count.value({tier.GetName()}), 0);
+    }
+    CheckCounts();
+}
+
+TEST_F(ReviewRegressionTest, RegexDeleteSkipsUncommittedPut) {
+    ASSERT_NO_FATAL_FAILURE(Build(0));  // Put commits on Wait().
+    std::string data(4096, 'x');
+    std::vector<Slice> slices{{data.data(), data.size()}};
+    auto pending = manager_->Put("pending", slices);
+    ASSERT_TRUE(pending);
+
+    auto removed = manager_->RemoveByRegex(std::regex("^pending$"));
+    ASSERT_TRUE(removed);
+    EXPECT_EQ(*removed, 0);
+    ASSERT_TRUE((*pending)->Wait());
+    EXPECT_TRUE(manager_->Exist("pending"));
 }
 
 TEST_F(ReviewRegressionTest,

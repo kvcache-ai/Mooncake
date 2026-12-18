@@ -440,6 +440,7 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteLocalFirstBeatsCapacityOrdering) {
     req.key = "k";
     req.client_id = local_id;  // the requesting client is the local one
     req.object_size = 50;
+    req.config.strategy = P2PClientSelectionStrategy::CAPACITY_PRIORITY;
     req.config.max_candidates = 1;
     req.config.early_return = false;  // collect all, then sort
     req.config.remote_weight = 0.02;  // strong local preference
@@ -468,6 +469,7 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteWeightedRemoteCanWin) {
     req.key = "k";
     req.client_id = local_id;
     req.object_size = 50;
+    req.config.strategy = P2PClientSelectionStrategy::CAPACITY_PRIORITY;
     req.config.max_candidates = 1;
     req.config.early_return = false;  // collect all, then sort
     req.config.remote_weight = 0.4;   // weak local preference
@@ -497,6 +499,7 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteEarlyReturnStopsAtFirstCandidate) {
     req.key = "k";
     req.client_id = local_id;
     req.object_size = 50;
+    req.config.strategy = P2PClientSelectionStrategy::CAPACITY_PRIORITY;
     req.config.max_candidates = 1;
     req.config.early_return = true;
     req.config.remote_weight = 0.02;
@@ -542,6 +545,7 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteTopTierCapacityAffectsScore) {
     req.key = "k";
     req.client_id = generate_uuid();  // non-local requester
     req.object_size = 50;
+    req.config.strategy = P2PClientSelectionStrategy::CAPACITY_PRIORITY;
     req.config.max_candidates = P2PWriteRouteConfig::RETURN_ALL_CANDIDATES;
     req.config.early_return = false;
     req.config.remote_weight = 0.5;
@@ -751,10 +755,12 @@ TEST_F(P2PMasterServiceTest, BatchWriteRoutesMatchSingleRequests) {
             for (double weight : {0.0, 0.2, 1.0}) {
                 request.config.strategy = strategy;
                 request.config.early_return = early_return;
-                // Random early selection has no deterministic single-request
-                // oracle. Its limited-candidate behavior is tested separately.
+                // A limit could select different subsets on independent
+                // RANDOM calls, even with early return disabled.
                 request.config.max_candidates =
-                    strategy == P2PClientSelectionStrategy::RANDOM ? 0 : 1;
+                    strategy == P2PClientSelectionStrategy::RANDOM
+                        ? P2PWriteRouteConfig::RETURN_ALL_CANDIDATES
+                        : 1;
                 request.config.remote_weight = weight;
                 request.config.top_tier_only = early_return;
                 request.config.tag_filters =
@@ -782,6 +788,16 @@ TEST_F(P2PMasterServiceTest, BatchWriteRoutesMatchSingleRequests) {
                         continue;
                     }
                     ASSERT_EQ(batch.responses[i].size(), single->size());
+                    if (strategy == P2PClientSelectionStrategy::RANDOM) {
+                        // Independent shuffles return the same full set in
+                        // potentially different orders.
+                        const auto by_id = [](const auto& a, const auto& b) {
+                            return a.client_id < b.client_id;
+                        };
+                        auto& candidates = batch.responses[i];
+                        std::sort(candidates.begin(), candidates.end(), by_id);
+                        std::sort(single->begin(), single->end(), by_id);
+                    }
                     for (size_t j = 0; j < single->size(); ++j) {
                         const auto& actual = batch.responses[i][j];
                         const auto& expected = (*single)[j];
@@ -892,34 +908,43 @@ TEST_F(P2PMasterServiceTest, RandomBatchWriteRouteSharesClientOrder) {
     auto owner_segment = MakeP2PSegment("owner", 4096);
     RegisterP2PClient(*service, owner, {owner_segment});
     AddReplicaHelper(*service, "owned", 64, owner, owner_segment.id);
+    AddReplicaHelper(*service, "other", 64, owner, owner_segment.id);
     for (uint64_t i = 2; i <= 4; ++i) {
-        RegisterP2PClient(
-            *service, UUID{i, i},
-            {MakeP2PSegment("remote-" + std::to_string(i), i * 4096)});
+        auto segment = MakeP2PSegment("remote-" + std::to_string(i), i * 4096);
+        segment.usage = 4096;
+        RegisterP2PClient(*service, UUID{i, i}, {segment});
     }
     P2PBatchGetWriteRouteRequest request;
     request.client_id = owner;
-    request.keys = {"owned", "owned", "owned", "owned"};
+    request.keys = {"owned", "other", "owned", "other"};
     request.object_sizes.assign(request.keys.size(), 64);
-    request.config.strategy = P2PClientSelectionStrategy::RANDOM;
+    ASSERT_EQ(request.config.strategy, P2PClientSelectionStrategy::RANDOM);
     request.config.early_return = true;
     request.config.max_candidates = 2;
-    auto result = service->BatchGetWriteRoute(request);
-    ASSERT_EQ(result.responses.size(), request.keys.size());
-    for (size_t i = 0; i < result.responses.size(); ++i) {
-        ASSERT_EQ(result.error_codes[i], ErrorCode::OK);
-        const auto& candidates = result.responses[i];
-        ASSERT_EQ(candidates.size(), 2);
-        EXPECT_NE(candidates[0].client_id, candidates[1].client_id);
-        EXPECT_EQ(candidates[0].client_id,
-                  result.responses.front()[0].client_id);
-        EXPECT_EQ(candidates[1].client_id,
-                  result.responses.front()[1].client_id);
-        for (const auto& candidate : candidates) {
-            EXPECT_NE(candidate.client_id, owner);
-            EXPECT_GE(candidate.available_capacity, 64);
+
+    // Re-ranking each pair by score would keep the smallest client out of
+    // first place. Stop as soon as all three clients have been first.
+    std::unordered_set<UUID, boost::hash<UUID>> primaries;
+    for (int attempt = 0; attempt < 96 && primaries.size() < 3; ++attempt) {
+        auto result = service->BatchGetWriteRoute(request);
+        ASSERT_EQ(result.responses.size(), request.keys.size());
+        ASSERT_EQ(result.error_codes.size(), request.keys.size());
+        const auto& first = result.responses.front();
+        for (size_t i = 0; i < result.responses.size(); ++i) {
+            ASSERT_EQ(result.error_codes[i], ErrorCode::OK);
+            const auto& candidates = result.responses[i];
+            ASSERT_EQ(candidates.size(), 2u);
+            EXPECT_NE(candidates[0].client_id, candidates[1].client_id);
+            EXPECT_EQ(candidates[0].client_id, first[0].client_id);
+            EXPECT_EQ(candidates[1].client_id, first[1].client_id);
+            for (const auto& candidate : candidates) {
+                EXPECT_NE(candidate.client_id, owner);
+                EXPECT_GE(candidate.available_capacity, 64);
+            }
         }
+        primaries.insert(first[0].client_id);
     }
+    EXPECT_EQ(primaries.size(), 3u);
 }
 
 TEST_F(P2PMasterServiceTest, BatchWriteRouteCompletesKeysAtDifferentClients) {
@@ -944,6 +969,7 @@ TEST_F(P2PMasterServiceTest, BatchWriteRouteCompletesKeysAtDifferentClients) {
     request.keys = {"new",      "owned-a",    "capped", "large",
                     "owned-ab", "impossible", "owned-a"};
     request.object_sizes = {64, 64, 64, 250, 64, 400, 64};
+    request.config.strategy = P2PClientSelectionStrategy::CAPACITY_PRIORITY;
     request.config.max_candidates = 1;
     auto result = service->BatchGetWriteRoute(request);
     ASSERT_EQ(result.responses.size(), request.keys.size());
@@ -986,6 +1012,7 @@ TEST_F(P2PMasterServiceTest, BatchWriteRouteStopsBeforeUnusedClient) {
     request.client_id = UUID{99, 99};
     request.keys = {"new", "owned"};
     request.object_sizes = {64, 64};
+    request.config.strategy = P2PClientSelectionStrategy::CAPACITY_PRIORITY;
     request.config.max_candidates = 1;
     std::promise<P2PBatchGetWriteRouteResponse> completed;
     auto result = completed.get_future();
@@ -1029,6 +1056,7 @@ TEST_F(P2PMasterServiceTest,
     request.client_id = UUID{99, 99};
     request.keys = {"new", "owned"};
     request.object_sizes = {64, 64};
+    request.config.strategy = P2PClientSelectionStrategy::CAPACITY_PRIORITY;
     request.config.max_candidates = 1;
     request.config.early_return = false;
     auto result = service->BatchGetWriteRoute(request);
@@ -1079,6 +1107,7 @@ TEST_F(P2PMasterServiceTest, BatchWriteRouteUsesCurrentCapacityTiersAndHealth) {
     request.client_id = UUID{99, 99};
     request.keys = {"small", "large", "zero"};
     request.object_sizes = {64, 128, 0};
+    request.config.strategy = P2PClientSelectionStrategy::CAPACITY_PRIORITY;
     request.config.tag_filters = {"skip"};
     request.config.priority_limit = 5;
     request.config.max_candidates = 1;
@@ -1142,7 +1171,9 @@ TEST_F(P2PMasterServiceTest, BatchWriteRouteAppliesWeightsOncePerClient) {
     request.object_sizes = {64, 64};
     request.config.tag_filters = {"skip"};
     request.config.max_candidates = P2PWriteRouteConfig::RETURN_ALL_CANDIDATES;
-    for (double weight : {0.0, 1.0, 0.25}) {
+    auto check = [&](P2PClientSelectionStrategy strategy, double weight) {
+        SCOPED_TRACE(strategy);
+        request.config.strategy = strategy;
         request.config.remote_weight = weight;
         auto result = service->BatchGetWriteRoute(request);
         ASSERT_EQ(result.error_codes, std::vector<ErrorCode>(2, ErrorCode::OK));
@@ -1160,6 +1191,10 @@ TEST_F(P2PMasterServiceTest, BatchWriteRouteAppliesWeightsOncePerClient) {
                 }
             }
         }
+    };
+    for (double weight : {0.0, 1.0, 0.25}) {
+        check(P2PClientSelectionStrategy::CAPACITY_PRIORITY, weight);
+        check(P2PClientSelectionStrategy::RANDOM, weight);
     }
 }
 

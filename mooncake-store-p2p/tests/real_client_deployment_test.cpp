@@ -516,7 +516,7 @@ struct DummyDeployment {
             config, /*enable_dummy_service=*/true, 4, 0));
         const auto port = RealClientTestHelper::DummyRpcPort(*real.client);
         ASSERT_NE(port, 0);
-        auto dummy_config = ClientConfigBuilder::build_dummy(
+        auto dummy_config = P2PClientConfigBuilder::build_dummy(
             4 * 1024 * 1024, 4 * 1024 * 1024,
             "127.0.0.1:" + std::to_string(port), config.ipc_socket_path);
         ASSERT_EQ(dummy.setup(dummy_config), 0);
@@ -1832,6 +1832,74 @@ TEST_F(RealClientDeploymentTest, DummyRpcStopWaitsBeforeNativeEntry) {
 
 TEST_F(RealClientDeploymentTest, DummyRpcStopWaitsAfterNativeReturn) {
     CheckDummyRpcDrain(DeploymentConfig(), LocalWriteConfig(), true);
+}
+
+TEST_F(RealClientDeploymentTest, DummyBatchIoUsesCurrentRealClientConfig) {
+    const auto config = DeploymentConfig();
+    ClientOwner peer;
+    ASSERT_EQ(peer.client->setup(config), 0);
+    DummyDeployment deployment;
+    ASSERT_NO_FATAL_FAILURE(deployment.Init(config));
+    auto service = RealClientTestHelper::NativeClient(*deployment.real.client);
+    auto remote = RealClientTestHelper::NativeClient(*peer.client);
+    ASSERT_NE(service, nullptr);
+    ASSERT_NE(remote, nullptr);
+    ASSERT_TRUE(WaitForRoutableClient(service->GetMasterClient(),
+                                      remote->GetClientID()));
+
+    // Both clients have a single priority-100 tier. Force writes through
+    // the master and keep reads remote so local hits cannot bypass the filter.
+    auto& runtime = service->getRuntimeConfigStore();
+    Json::Value patch;
+    patch["write"]["remote_weight"] = 1.0;
+    patch["write"]["priority_limit"] = 101;
+    patch["read"]["p2p_config"]["priority_limit"] = 101;
+    ASSERT_TRUE(runtime.loadFromJson(patch));
+
+    auto& dummy = deployment.dummy;
+    auto* source = deployment.host_buffer;
+    auto* destination = source + 64;
+    std::memcpy(source, "onetwo", 6);
+    const std::vector<void*> sources{source, source + 3};
+    const std::vector<void*> targets{destination, destination + 3};
+    const std::vector<size_t> sizes{3, 3};
+    const std::vector<std::string> keys{"first", "second"};
+    const std::vector<int> no_route(2,
+                                    toInt(ErrorCode::NO_AVAILABLE_CANDIDATE));
+    const std::vector<int64_t> filtered(2,
+                                        toInt(ErrorCode::REPLICA_IS_NOT_READY));
+    const std::vector<int> written(2, 0);
+    const std::vector<int64_t> bytes_read{3, 3};
+
+    EXPECT_EQ(dummy.batch_put_from(keys, sources, sizes), no_route);
+    EXPECT_EQ(dummy.batch_put_from(keys, sources, sizes, std::nullopt),
+              no_route);
+    ASSERT_EQ(dummy.batch_put_from({"local-a", "local-b"}, sources, sizes,
+                                   WriteConfig{}),
+              written);
+    WriteConfig remote_only;
+    remote_only.remote_weight = 1.0;
+    ASSERT_EQ(dummy.batch_put_from(keys, sources, sizes, remote_only), written);
+    EXPECT_EQ(dummy.batch_get_into(keys, targets, sizes), filtered);
+    EXPECT_EQ(dummy.batch_get_into(keys, targets, sizes, std::nullopt),
+              filtered);
+    ASSERT_EQ(dummy.batch_get_into(keys, targets, sizes, ReadConfig{}),
+              bytes_read);
+    EXPECT_EQ(std::string(destination, 6), "onetwo");
+
+    // Use fresh keys after the update to avoid reusing a cached route.
+    patch["write"]["priority_limit"] = 0;
+    patch["read"]["p2p_config"]["priority_limit"] = 0;
+    ASSERT_TRUE(runtime.loadFromJson(patch));
+    const std::vector<std::string> updated{"third", "fourth"};
+    ASSERT_EQ(dummy.batch_put_from(updated, sources, sizes), written);
+    ReadConfig restrictive;
+    restrictive.priority_limit = 101;
+    EXPECT_EQ(dummy.batch_get_into(updated, targets, sizes, restrictive),
+              filtered);
+    std::memset(destination, 0, 6);
+    ASSERT_EQ(dummy.batch_get_into(updated, targets, sizes), bytes_read);
+    EXPECT_EQ(std::string(destination, 6), "onetwo");
 }
 
 TEST_F(RealClientDeploymentTest, CloseDrainsNativeReadBeforeStoppingDummyRpc) {

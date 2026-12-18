@@ -833,7 +833,7 @@ TEST_F(P2PMasterRpcTest, StepdownDrainsOpLogAfterActiveWritesStop) {
     auto* oplog_manager = service->GetMasterService().GetOpLogManager();
     ASSERT_NE(oplog_manager, nullptr);
     oplog_manager->SetOpLogStore(oplog_store);
-    service->init();
+    ASSERT_TRUE(service->init().has_value());
 
     const int port = getFreeTcpPort();
     ASSERT_GT(port, 0);
