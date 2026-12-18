@@ -23,7 +23,9 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -33,6 +35,78 @@
 #include "tent/common/config.h"
 #include "tent/runtime/control_plane.h"
 #include "tent/transport/shm/shm_transport.h"
+
+#ifdef __linux__
+namespace {
+struct ShmReleaseCalls {
+    void* addr;
+    const char* path;
+    bool fail_unlink = false;
+    bool fail_unmap = false;
+    int unlinks = 0;
+    int unmaps = 0;
+    size_t unmapped_size = 0;
+    std::function<void()> after_unmap{};
+
+    bool shouldFailUnlink(const char* name) {
+        if (std::strcmp(name, path) != 0) return false;
+        ++unlinks;
+        return std::exchange(fail_unlink, false);
+    }
+};
+
+thread_local ShmReleaseCalls* release_calls = nullptr;
+thread_local void* next_mmap_address = nullptr;
+}  // namespace
+
+extern "C" int __real_shm_unlink(const char* path);
+extern "C" int __real_unlink(const char* path);
+extern "C" int __real_munmap(void* addr, size_t size);
+extern "C" void* __real_mmap(void* addr, size_t size, int prot, int flags,
+                             int fd, off_t offset);
+
+extern "C" void* __wrap_mmap(void* addr, size_t size, int prot, int flags,
+                             int fd, off_t offset) {
+    if (next_mmap_address && !addr && flags == MAP_SHARED) {
+        addr = std::exchange(next_mmap_address, nullptr);
+        flags |= MAP_FIXED_NOREPLACE;
+    }
+    return __real_mmap(addr, size, prot, flags, fd, offset);
+}
+
+extern "C" int __wrap_shm_unlink(const char* path) {
+    if (release_calls && release_calls->shouldFailUnlink(path)) {
+        errno = EACCES;
+        return -1;
+    }
+    return __real_shm_unlink(path);
+}
+
+extern "C" int __wrap_unlink(const char* path) {
+    if (release_calls && release_calls->shouldFailUnlink(path)) {
+        errno = EACCES;
+        return -1;
+    }
+    return __real_unlink(path);
+}
+
+extern "C" int __wrap_munmap(void* addr, size_t size) {
+    if (release_calls && addr == release_calls->addr) {
+        ++release_calls->unmaps;
+        if (std::exchange(release_calls->fail_unmap, false)) {
+            errno = EINVAL;
+            return -1;
+        }
+        int result = __real_munmap(addr, size);
+        if (result == 0) {
+            release_calls->unmapped_size = size;
+            if (release_calls->after_unmap) release_calls->after_unmap();
+        }
+        return result;
+    }
+    return __real_munmap(addr, size);
+}
+#endif
 
 namespace mooncake {
 namespace tent {
@@ -110,6 +184,153 @@ Status installLocalSegmentWithShm(ControlService& metadata,
             return Status::OK();
         });
 }
+
+#ifdef __linux__
+class ShmReleaseTest : public ::testing::TestWithParam<bool> {
+   protected:
+    void SetUp() override {
+        if (GetParam()) {
+            char dir[] = "/tmp/mooncake_shm_release_XXXXXX";
+            ASSERT_NE(mkdtemp(dir), nullptr);
+            directory_ = dir;
+            auto conf = std::make_shared<Config>();
+            conf->set("transports/shm/cxl_mount_path", directory_);
+            auto metadata =
+                std::make_shared<ControlService>("p2p", "", nullptr);
+            std::string name = "shm_release_test";
+            ASSERT_TRUE(transport_.install(name, metadata, nullptr, conf).ok());
+        }
+        const long page_size = sysconf(_SC_PAGESIZE);
+        ASSERT_GT(page_size, 0);
+        size_ = 2 * static_cast<size_t>(page_size);
+        options_.location = "cpu:0";
+        ASSERT_TRUE(
+            transport_.allocateLocalMemory(&addr_, size_, options_).ok());
+        path_ = directory_.empty() ? options_.shm_path
+                                   : directory_ + "/" + options_.shm_path;
+        calls_ = {addr_, path_.c_str()};
+        release_calls = &calls_;
+    }
+
+    void TearDown() override {
+        release_calls = nullptr;
+        // Reclaim the test's resources even if the transport lost its record.
+        if (addr_ && calls_.unmapped_size < size_) {
+            munmap(static_cast<char*>(addr_) + calls_.unmapped_size,
+                   size_ - calls_.unmapped_size);
+        }
+        if (!path_.empty()) removeBackingName();
+        if (!directory_.empty()) rmdir(directory_.c_str());
+    }
+
+    int removeBackingName() {
+        return directory_.empty() ? shm_unlink(path_.c_str())
+                                  : unlink(path_.c_str());
+    }
+
+    ShmTransport transport_;
+    MemoryOptions options_;
+    void* addr_ = nullptr;
+    size_t size_ = 0;
+    std::string directory_;
+    std::string path_;
+    ShmReleaseCalls calls_{};
+};
+
+TEST_P(ShmReleaseTest, FreeRequiresOriginalAllocationSize) {
+    EXPECT_TRUE(
+        transport_.freeLocalMemory(addr_, size_ / 2).IsInvalidArgument());
+    EXPECT_EQ(calls_.unlinks, 0);
+    EXPECT_EQ(calls_.unmaps, 0);
+    EXPECT_TRUE(transport_.freeLocalMemory(addr_, size_).ok());
+}
+
+TEST_P(ShmReleaseTest, FreeRetriesFailedUnlink) {
+    calls_.fail_unlink = true;
+    EXPECT_TRUE(transport_.freeLocalMemory(addr_, size_).IsInternalError());
+    EXPECT_EQ(calls_.unlinks, 1);
+    EXPECT_EQ(calls_.unmaps, 0);
+
+    BufferDesc desc;
+    desc.addr = reinterpret_cast<uint64_t>(addr_);
+    desc.length = size_;
+    EXPECT_TRUE(transport_.addMemoryBuffer(desc, options_).IsInvalidArgument());
+    EXPECT_TRUE(desc.shm_path.empty());
+
+    EXPECT_TRUE(transport_.freeLocalMemory(addr_, size_).ok());
+    EXPECT_EQ(calls_.unlinks, 2);
+    EXPECT_EQ(calls_.unmaps, 1);
+}
+
+TEST_P(ShmReleaseTest, FreeRetriesFailedUnmapWithoutUnlinkingAgain) {
+    calls_.fail_unmap = true;
+    EXPECT_TRUE(transport_.freeLocalMemory(addr_, size_).IsInternalError());
+    EXPECT_EQ(calls_.unlinks, 1);
+    EXPECT_EQ(calls_.unmaps, 1);
+
+    BufferDesc desc;
+    desc.addr = reinterpret_cast<uint64_t>(addr_);
+    desc.length = size_;
+    EXPECT_TRUE(transport_.addMemoryBuffer(desc, options_).IsInvalidArgument());
+    EXPECT_TRUE(desc.shm_path.empty());
+
+    EXPECT_TRUE(transport_.freeLocalMemory(addr_, size_).ok());
+    EXPECT_EQ(calls_.unlinks, 1);
+    EXPECT_EQ(calls_.unmaps, 2);
+}
+
+TEST_P(ShmReleaseTest, FreeAcceptsAlreadyAbsentBackingName) {
+    ASSERT_EQ(removeBackingName(), 0);
+    EXPECT_TRUE(transport_.freeLocalMemory(addr_, size_).ok());
+    EXPECT_EQ(calls_.unmaps, 1);
+}
+
+TEST(ShmTransportTest, FreePreservesNewAllocationAtReusedAddress) {
+    const long page_size = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(page_size, 0);
+    const auto size = static_cast<size_t>(page_size);
+    ShmTransport transport;
+    MemoryOptions original;
+    original.location = "cpu:0";
+    void* addr = nullptr;
+    ASSERT_TRUE(transport.allocateLocalMemory(&addr, size, original).ok());
+
+    MemoryOptions replacement;
+    replacement.location = "cpu:0";
+    void* reused_addr = nullptr;
+    ShmReleaseCalls calls{addr, original.shm_path.c_str()};
+    calls.after_unmap = [&] {
+        // Register the new mapping before the old free can erase its record.
+        next_mmap_address = addr;
+        EXPECT_TRUE(
+            transport.allocateLocalMemory(&reused_addr, size, replacement)
+                .ok());
+        next_mmap_address = nullptr;
+    };
+    release_calls = &calls;
+    const auto status = transport.freeLocalMemory(addr, size);
+    release_calls = nullptr;
+    EXPECT_TRUE(status.ok()) << status.ToString();
+    EXPECT_EQ(reused_addr, addr);
+
+    if (reused_addr) {
+        const auto free_status = transport.freeLocalMemory(reused_addr, size);
+        EXPECT_TRUE(free_status.ok()) << free_status.ToString();
+        if (!free_status.ok()) {
+            munmap(reused_addr, size);
+            shm_unlink(replacement.shm_path.c_str());
+        }
+    } else if (!status.ok()) {
+        if (!calls.unmapped_size) munmap(addr, size);
+        shm_unlink(original.shm_path.c_str());
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Backing, ShmReleaseTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                             return info.param ? "File" : "Posix";
+                         });
+#endif
 
 TEST(ShmTransportTest, SharesAndReleasesRelocationAcrossThreads) {
     const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
