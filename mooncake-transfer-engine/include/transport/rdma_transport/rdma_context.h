@@ -57,11 +57,32 @@ inline int clampRdAtomicDepth(int device_max) {
     return device_max < kIdealRdAtomicDepth ? device_max : kIdealRdAtomicDepth;
 }
 
+// Resolve a QP's RD-atomic depth from an operator request (MC_MAX_RD_ATOMIC /
+// MC_MAX_DEST_RD_ATOMIC) and the device's advertised limit.  requested <= 0
+// means "not set" and keeps the clampRdAtomicDepth() default.  Otherwise the
+// request is honored up to the device limit (floored at 1 as above), so it may
+// lower the depth below kIdealRdAtomicDepth or raise it up to the device max.
+inline int resolveRdAtomicDepth(int requested, int device_max) {
+    if (requested <= 0) return clampRdAtomicDepth(device_max);
+    int cap = device_max <= 0 ? 1 : device_max;
+    return requested < cap ? requested : cap;
+}
+
 class RdmaEndPoint;
+class RdmaDcContext;
 class RdmaTransport;
 class RdmaContextTestPeer;
 class WorkerPool;
 class EndpointStore;
+
+// The peer buffer and HCA that submitPostSend() used last. Passing it to every
+// submitPostSend() of one submission keeps later flushes to that buffer on the
+// same HCA.
+struct LastPeerDevice {
+    Transport::SegmentID target_id = static_cast<Transport::SegmentID>(-1);
+    int buffer_id = -1;
+    int device_id = -1;
+};
 
 // Enum to represent the network state of the GID found
 enum class GidNetworkState {
@@ -131,6 +152,7 @@ class RdmaContext {
     friend class RdmaContextTestPeer;
     friend class WorkerPool;
     friend class RdmaEndPoint;
+    friend class RdmaDcContext;
     friend class RdmaTransport;
 
     RdmaContext(RdmaTransport &engine, const std::string &device_name);
@@ -207,6 +229,18 @@ class RdmaContext {
 
    public:
     bool nativeNotifyEnabled() const { return native_notify_enabled_; }
+    bool dcEnabled() const;
+    RdmaDcContext *dcContext() const { return dc_context_.get(); }
+    uint32_t dctNum() const;
+    uint64_t dcKey() const;
+
+    // Non-blocking completion channel of the notification CQs: notify_cq_
+    // here and the CtrlChannel CQs of rdma_twosided. Their workers sleep on
+    // its fd. Null when notifications are off or it could not be created;
+    // the workers then poll.
+    ibv_comp_channel *notifyChannel() const { return notify_channel_; }
+    // Acknowledges the events queued on notifyChannel().
+    void ackNotifyEvents();
 
     // EndPoint Management
     std::shared_ptr<RdmaEndPoint> endpoint(const std::string &peer_nic_path);
@@ -363,7 +397,8 @@ class RdmaContext {
     std::vector<AutoGidCandidate> queryAutoGidCandidates() const;
 
    public:
-    int submitPostSend(const std::vector<Transport::Slice *> &slice_list);
+    int submitPostSend(const std::vector<Transport::Slice *> &slice_list,
+                       LastPeerDevice *last_peer = nullptr);
 
     void trackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
                            size_t first, size_t count);
@@ -413,11 +448,15 @@ class RdmaContext {
     std::mutex notify_mutex_;
     // One fixed-size notification CQ per device, separate from the data CQs.
     ibv_cq *notify_cq_ = nullptr;
+    ibv_comp_channel *notify_channel_ = nullptr;
     std::unordered_map<uint32_t, std::weak_ptr<RdmaEndPoint>> notify_endpoints_;
     void registerNotifyQp(uint32_t qp_num,
                           const std::weak_ptr<RdmaEndPoint> &endpoint);
     void unregisterNotifyQp(uint32_t qp_num);
     int pollNotificationCq();
+    // Acknowledges the queued events and requests one on notifyChannel() for
+    // the next completion of notify_cq_.
+    bool armNotificationCq();
     void dispatchNotificationCompletion(
         const ibv_wc &wc, std::vector<TransferMetadata::NotifyDesc> &received);
 
@@ -434,6 +473,7 @@ class RdmaContext {
     std::vector<std::unique_ptr<std::mutex>> endpoint_lifecycle_locks_;
 
     std::shared_ptr<WorkerPool> worker_pool_;
+    std::unique_ptr<RdmaDcContext> dc_context_;
 
     std::atomic<bool> active_;
 };

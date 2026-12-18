@@ -19,6 +19,9 @@ class GpuEvent;
 // compatibility restriction will be fixed as the new collective runtime
 // matures.
 #if MOONCAKE_PG_HAS_COLLECTIVE_V2
+// Convert microseconds to clock64() ticks.
+PGResult<uint64_t> gpuTimeoutTicks(int device_index, size_t timeout_us);
+
 struct GpuCaptureInfo {
     bool active = false;
     cudaStream_t origin = nullptr;
@@ -106,6 +109,8 @@ class GpuStream {
 
     [[nodiscard]] PGResult<void> waitEvent(const GpuEvent& event) const;
     [[nodiscard]] PGResult<void> synchronize() const;
+    // Synchronize a private stream while another thread captures a graph.
+    [[nodiscard]] PGResult<void> synchronizeIndependent() const;
 
 #if MOONCAKE_PG_HAS_COLLECTIVE_V2
     [[nodiscard]] PGResult<GpuCaptureInfo> captureInfo() const;

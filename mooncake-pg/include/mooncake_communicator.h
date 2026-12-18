@@ -13,6 +13,7 @@
 
 #include <transfer_engine.h>
 
+#include "collective_peer_mappings.h"
 #include "common_types.h"
 #include "control_plane/agent_host.h"
 #include "control_plane/coordinator_host.h"
@@ -68,9 +69,11 @@ struct MooncakePGContext {
     std::unique_ptr<AgentHost> agent_host;
 
 #if MOONCAKE_PG_HAS_COLLECTIVE_V2
+    // Created in order: StrongStream -> DTS -> workspace -> recovery worker.
+    // Destroyed in reverse order.
+    std::unique_ptr<StrongStream> device_collective_strong_stream;
     std::unique_ptr<DeviceTransferService> device_transfer_service;
     std::unique_ptr<DeviceCollectiveWorkspace> device_collective_workspace;
-    std::unique_ptr<StrongStream> device_collective_strong_stream;
     std::unique_ptr<DeviceCollectiveRecoveryWorker>
         device_collective_recovery_worker;
 #endif
@@ -331,6 +334,12 @@ class MooncakeCommunicator {
     std::array<void*, 2> recv_buffer_{};
     std::array<int32_t*, 2> cpu_sync_send_region_{};
     std::array<int32_t*, 2> cpu_sync_recv_region_{};
+    // Runs of each buffer half that started before the last admission: what
+    // TransferGroupMeta::bufferHalfRuns held at each restart, added up. The
+    // host worker counts a run as it starts, a replayed one too, and every
+    // run is read once.
+    std::array<uint32_t, 2> admission_half_runs_{};
+    CollectivePeerMappings peer_mappings_;
     std::shared_ptr<TransferGroupMeta> meta_;
 
     // P2P async infrastructure. p2p_proxy_ is created by this communicator but

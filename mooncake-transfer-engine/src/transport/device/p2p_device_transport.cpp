@@ -27,6 +27,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "cuda_alike.h"
@@ -36,6 +37,25 @@ namespace mooncake {
 namespace device {
 
 namespace {
+
+enum class P2pHandleKind : int32_t { Ipc = 1, Fabric = 2 };
+
+std::vector<int32_t> encodeP2pHandle(P2pHandleKind kind,
+                                     std::vector<int32_t> payload) {
+    if (payload.empty()) return {};
+    payload.insert(payload.begin(), static_cast<int32_t>(kind));
+    return payload;
+}
+
+bool decodeP2pHandle(const std::vector<int32_t>& encoded, P2pHandleKind& kind,
+                     std::vector<int32_t>& payload) {
+    if (encoded.size() < 2) return false;
+    kind = static_cast<P2pHandleKind>(encoded[0]);
+    if (kind != P2pHandleKind::Ipc && kind != P2pHandleKind::Fabric)
+        return false;
+    payload.assign(encoded.begin() + 1, encoded.end());
+    return true;
+}
 
 bool parseBoolEnv(const char* name) {
     const char* value = std::getenv(name);
@@ -59,9 +79,11 @@ bool supportFabricMem() {
 
     for (int device_id = 0; device_id < num_devices; ++device_id) {
         CUdevice cu_device;
-        if (cuDeviceGet(&cu_device, device_id) != CUDA_SUCCESS) return false;
+        if (MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&cu_device, device_id) !=
+            CUDA_SUCCESS)
+            return false;
         int supported = 0;
-        if (cuDeviceGetAttribute(
+        if (MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
                 &supported, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED,
                 cu_device) != CUDA_SUCCESS ||
             !supported)
@@ -241,6 +263,279 @@ bool macaP2pPairAllowed(int src_physical, int dst_physical) {
 }  // namespace
 #endif
 
+namespace {
+
+// The P2P memory functions report a failed runtime call by their result. The
+// runtime also keeps that error pending on the calling thread, where the
+// caller's next cudaGetLastError() would return it, so take it off here.
+cudaError_t takeError(cudaError_t err) {
+    if (err != cudaSuccess) cudaGetLastError();
+    return err;
+}
+
+struct P2pMappingImpl : P2pMapping {
+    ~P2pMappingImpl() override {
+        if (!ptr) return;
+        int previous_device = -1;
+        if (takeError(cudaGetDevice(&previous_device)) != cudaSuccess ||
+            (previous_device != import_device &&
+             takeError(cudaSetDevice(import_device)) != cudaSuccess)) {
+            LOG(ERROR) << "[P2P] failed to select device for mapping cleanup";
+            return;
+        }
+        cudaError_t close_err = cudaSuccess;
+#if defined(USE_CUDA)
+        if (kind == P2pHandleKind::Fabric) {
+            MOONCAKE_CUDA_SYMBOL(cuMemUnmap)(reinterpret_cast<CUdeviceptr>(ptr),
+                                             size);
+            MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(
+                reinterpret_cast<CUdeviceptr>(ptr), size);
+            MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
+        } else {
+            close_err = takeError(cudaIpcCloseMemHandle(ptr));
+        }
+#else
+        close_err = takeError(cudaIpcCloseMemHandle(ptr));
+#endif
+        if (close_err != cudaSuccess)
+            LOG(ERROR) << "[P2P] IPC handle close failed: "
+                       << cudaGetErrorString(close_err);
+        if (previous_device != import_device &&
+            takeError(cudaSetDevice(previous_device)) != cudaSuccess)
+            LOG(ERROR)
+                << "[P2P] failed to restore device after mapping cleanup";
+    }
+    void* address() const override { return ptr; }
+
+    int import_device = -1;
+    void* ptr = nullptr;
+#if defined(USE_CUDA)
+    P2pHandleKind kind = P2pHandleKind::Ipc;
+    size_t size = 0;
+    CUmemGenericAllocationHandle handle = 0;
+#endif
+};
+
+std::vector<int32_t> exportIpcMemory(void* ptr) {
+#ifdef USE_MACA
+    if (parseBoolEnv("MOONCAKE_EP_MACA_DISABLE_IPC")) {
+        LOG(INFO) << "[P2P] MACA IPC handle export disabled by "
+                     "MOONCAKE_EP_MACA_DISABLE_IPC";
+        return {};
+    }
+
+    cudaPointerAttributes attr{};
+    cudaError_t attr_err = takeError(cudaPointerGetAttributes(&attr, ptr));
+    if (attr_err != cudaSuccess || attr.type != cudaMemoryTypeDevice ||
+        attr.devicePointer == nullptr) {
+        LOG(WARNING) << "[P2P] skip MACA IPC handle export for "
+                     << "non-device pointer=" << ptr
+                     << ", attr_err=" << cudaGetErrorString(attr_err)
+                     << ", type=" << attr.type
+                     << ", devicePointer=" << attr.devicePointer
+                     << ", allocationFlags=" << attr.allocationFlags;
+        return {};
+    }
+
+    std::string ipc_mode = macaIpcMode();
+    if (ipc_mode == "cross-v2" || ipc_mode == "cross_v2") {
+        mcIpcCrossMemHandle_t handle;
+        cudaError_t err = mcIpcGetMemHandleCross_v2(&handle, ptr);
+        if (takeError(err) != cudaSuccess) {
+            LOG(ERROR) << "[P2P] mcIpcGetMemHandleCross_v2 failed: "
+                       << cudaGetErrorString(err);
+            return {};
+        }
+        constexpr size_t kHandleBytes = sizeof(mcIpcCrossMemHandle_t);
+        constexpr size_t kNumInt32s =
+            (kHandleBytes + sizeof(int32_t) - 1) / sizeof(int32_t);
+        std::vector<int32_t> result(kNumInt32s);
+        memcpy(result.data(), &handle, kHandleBytes);
+        return result;
+    }
+#endif
+    cudaIpcMemHandle_t handle;
+#ifdef USE_MACA
+    cudaError_t err = macaIpcMode() == "cross"
+                          ? mcIpcGetMemHandleCross(&handle, ptr)
+                          : cudaIpcGetMemHandle(&handle, ptr);
+#else
+    cudaError_t err = cudaIpcGetMemHandle(&handle, ptr);
+#endif
+    if (takeError(err) != cudaSuccess) {
+        LOG(ERROR) << "[P2P] IPC handle export failed: "
+                   << cudaGetErrorString(err);
+        return {};
+    }
+    constexpr size_t kHandleBytes = sizeof(cudaIpcMemHandle_t);
+    constexpr size_t kNumInt32s =
+        (kHandleBytes + sizeof(int32_t) - 1) / sizeof(int32_t);
+    std::vector<int32_t> result(kNumInt32s);
+    memcpy(result.data(), &handle, kHandleBytes);
+    return result;
+}
+
+void* importIpcMemory(const std::vector<int32_t>& payload) {
+    void* peer_ptr = nullptr;
+    cudaError_t err;
+#ifdef USE_MACA
+    std::string ipc_mode = macaIpcMode();
+    if (ipc_mode == "cross-v2" || ipc_mode == "cross_v2") {
+        constexpr size_t kHandleBytes = sizeof(mcIpcCrossMemHandle_t);
+        constexpr size_t kNumInt32s =
+            (kHandleBytes + sizeof(int32_t) - 1) / sizeof(int32_t);
+        if (payload.size() < kNumInt32s) return nullptr;
+        mcIpcCrossMemHandle_t handle;
+        memcpy(&handle, payload.data(), kHandleBytes);
+        err = mcIpcOpenMemHandleCross_v2(&peer_ptr, &handle,
+                                         cudaIpcMemLazyEnablePeerAccess);
+    } else
+#endif
+    {
+        constexpr size_t kHandleBytes = sizeof(cudaIpcMemHandle_t);
+        constexpr size_t kNumInt32s =
+            (kHandleBytes + sizeof(int32_t) - 1) / sizeof(int32_t);
+        if (payload.size() < kNumInt32s) return nullptr;
+        cudaIpcMemHandle_t handle;
+        memcpy(&handle, payload.data(), kHandleBytes);
+#ifdef USE_MACA
+        err = ipc_mode == "cross"
+                  ? mcIpcOpenMemHandleCross(&peer_ptr, handle,
+                                            cudaIpcMemLazyEnablePeerAccess)
+                  : cudaIpcOpenMemHandle(&peer_ptr, handle,
+                                         cudaIpcMemLazyEnablePeerAccess);
+#else
+        err = cudaIpcOpenMemHandle(&peer_ptr, handle,
+                                   cudaIpcMemLazyEnablePeerAccess);
+#endif
+    }
+    if (takeError(err) != cudaSuccess) {
+        LOG(WARNING) << "[P2P] IPC handle import failed: "
+                     << cudaGetErrorString(err);
+        return nullptr;
+    }
+    return peer_ptr;
+}
+
+#if defined(USE_CUDA)
+std::vector<int32_t> exportFabricMemory(CUmemGenericAllocationHandle handle,
+                                        size_t bytes) {
+    CUmemFabricHandle exported;
+    const auto result = MOONCAKE_CUDA_SYMBOL(cuMemExportToShareableHandle)(
+        &exported, handle, CU_MEM_HANDLE_TYPE_FABRIC, 0);
+    if (result != CUDA_SUCCESS) {
+        LOG(ERROR) << "[P2P] cuMemExportToShareableHandle(FABRIC) failed: "
+                   << result;
+        return {};
+    }
+    return serializeFabricHandle(exported, bytes);
+}
+
+std::unique_ptr<P2pMapping> importFabricMemory(
+    const std::vector<int32_t>& payload, const CUmemAccessDesc* access,
+    size_t device_count) {
+    CUmemFabricHandle exported{};
+    size_t size = 0;
+    if (!deserializeFabricHandle(payload, &exported, &size)) return nullptr;
+    auto mapping = std::make_unique<P2pMappingImpl>();
+    if (takeError(cudaGetDevice(&mapping->import_device)) != cudaSuccess)
+        return nullptr;
+    CUmemGenericAllocationHandle handle = 0;
+    auto result = MOONCAKE_CUDA_SYMBOL(cuMemImportFromShareableHandle)(
+        &handle, &exported, CU_MEM_HANDLE_TYPE_FABRIC);
+    if (result != CUDA_SUCCESS) return nullptr;
+    CUdeviceptr address = 0;
+    result = MOONCAKE_CUDA_SYMBOL(cuMemAddressReserve)(&address, size, 0, 0, 0);
+    if (result != CUDA_SUCCESS) {
+        MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
+        return nullptr;
+    }
+    result = MOONCAKE_CUDA_SYMBOL(cuMemMap)(address, size, 0, handle, 0);
+    if (result != CUDA_SUCCESS) {
+        MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(address, size);
+        MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
+        return nullptr;
+    }
+    mapping->ptr = reinterpret_cast<void*>(address);
+    mapping->kind = P2pHandleKind::Fabric;
+    mapping->size = size;
+    mapping->handle = handle;
+    result = MOONCAKE_CUDA_SYMBOL(cuMemSetAccess)(address, size, access,
+                                                  device_count);
+    if (result != CUDA_SUCCESS) return nullptr;
+    return mapping;
+}
+#endif
+
+}  // namespace
+
+std::vector<int32_t> exportP2pMemory(void* ptr, size_t bytes) {
+    if (!ptr || bytes == 0) return {};
+#if defined(USE_CUDA)
+    cudaPointerAttributes attributes{};
+    int device = -1;
+    if (takeError(cudaGetDevice(&device)) != cudaSuccess ||
+        takeError(cudaPointerGetAttributes(&attributes, ptr)) != cudaSuccess ||
+        attributes.type != cudaMemoryTypeDevice || attributes.device != device)
+        return {};
+    CUmemGenericAllocationHandle handle = 0;
+    if (MOONCAKE_CUDA_SYMBOL(cuMemRetainAllocationHandle)(&handle, ptr) ==
+        CUDA_SUCCESS) {
+        CUmemAllocationProp properties{};
+        size_t granularity = 0;
+        if (MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationPropertiesFromHandle)(
+                &properties, handle) != CUDA_SUCCESS ||
+            properties.location.type != CU_MEM_LOCATION_TYPE_DEVICE ||
+            properties.location.id != device ||
+            !(properties.requestedHandleTypes & CU_MEM_HANDLE_TYPE_FABRIC) ||
+            MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationGranularity)(
+                &granularity, &properties, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
+                CUDA_SUCCESS ||
+            granularity == 0 ||
+            reinterpret_cast<uintptr_t>(ptr) % granularity != 0 ||
+            bytes % granularity != 0) {
+            MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
+            return {};
+        }
+        auto payload = exportFabricMemory(handle, bytes);
+        MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
+        return encodeP2pHandle(P2pHandleKind::Fabric, std::move(payload));
+    }
+    CUdeviceptr base = 0;
+    size_t allocated_size = 0;
+    if (MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange)(
+            &base, &allocated_size, reinterpret_cast<CUdeviceptr>(ptr)) !=
+            CUDA_SUCCESS ||
+        base != reinterpret_cast<CUdeviceptr>(ptr) || bytes > allocated_size)
+        return {};
+#endif
+    return encodeP2pHandle(P2pHandleKind::Ipc, exportIpcMemory(ptr));
+}
+
+std::unique_ptr<P2pMapping> importP2pMemory(
+    const std::vector<int32_t>& metadata) {
+    P2pHandleKind kind;
+    std::vector<int32_t> payload;
+    if (!decodeP2pHandle(metadata, kind, payload)) return nullptr;
+#if defined(USE_CUDA)
+    if (kind == P2pHandleKind::Fabric) {
+        CUmemAccessDesc access{};
+        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        if (takeError(cudaGetDevice(&access.location.id)) != cudaSuccess)
+            return nullptr;
+        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        return importFabricMemory(payload, &access, 1);
+    }
+#endif
+    if (kind != P2pHandleKind::Ipc) return nullptr;
+    auto mapping = std::make_unique<P2pMappingImpl>();
+    if (takeError(cudaGetDevice(&mapping->import_device)) != cudaSuccess)
+        return nullptr;
+    mapping->ptr = importIpcMemory(payload);
+    if (!mapping->ptr) return nullptr;
+    return mapping;
+}
+
 class P2pDeviceTransportImpl : public P2pTransport {
     struct StagedPeerMapping {
         bool staged = false;
@@ -307,7 +602,8 @@ class P2pDeviceTransportImpl : public P2pTransport {
             }
 
             CUdevice cu_dev;
-            CUresult res = cuDeviceGet(&cu_dev, device_id);
+            CUresult res =
+                MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&cu_dev, device_id);
             if (res != CUDA_SUCCESS) {
                 LOG(ERROR) << "[EP P2P] cuDeviceGet failed: " << res;
                 return nullptr;
@@ -320,14 +616,14 @@ class P2pDeviceTransportImpl : public P2pTransport {
             prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_FABRIC;
 
             int rdma_capable = 0;
-            cuDeviceGetAttribute(
+            MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
                 &rdma_capable,
                 CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED,
                 cu_dev);
             if (rdma_capable) prop.allocFlags.gpuDirectRDMACapable = 1;
 
             size_t granularity = 0;
-            res = cuMemGetAllocationGranularity(
+            res = MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationGranularity)(
                 &granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
             if (res != CUDA_SUCCESS) {
                 LOG(ERROR) << "[EP P2P] cuMemGetAllocationGranularity failed: "
@@ -338,26 +634,28 @@ class P2pDeviceTransportImpl : public P2pTransport {
             size_t fabric_alloc_size = std::max(
                 granularity, (bytes + granularity - 1) & ~(granularity - 1));
             CUmemGenericAllocationHandle fabric_mem_handle{};
-            res = cuMemCreate(&fabric_mem_handle, fabric_alloc_size, &prop, 0);
+            res = MOONCAKE_CUDA_SYMBOL(cuMemCreate)(
+                &fabric_mem_handle, fabric_alloc_size, &prop, 0);
             if (res != CUDA_SUCCESS) {
                 LOG(ERROR) << "[EP P2P] cuMemCreate(FABRIC) failed: " << res;
                 return nullptr;
             }
 
             CUdeviceptr reserved = 0;
-            res = cuMemAddressReserve(&reserved, fabric_alloc_size, granularity,
-                                      0, 0);
+            res = MOONCAKE_CUDA_SYMBOL(cuMemAddressReserve)(
+                &reserved, fabric_alloc_size, granularity, 0, 0);
             if (res != CUDA_SUCCESS) {
-                cuMemRelease(fabric_mem_handle);
+                MOONCAKE_CUDA_SYMBOL(cuMemRelease)(fabric_mem_handle);
                 LOG(ERROR) << "[EP P2P] cuMemAddressReserve failed: " << res;
                 return nullptr;
             }
 
-            res =
-                cuMemMap(reserved, fabric_alloc_size, 0, fabric_mem_handle, 0);
+            res = MOONCAKE_CUDA_SYMBOL(cuMemMap)(reserved, fabric_alloc_size, 0,
+                                                 fabric_mem_handle, 0);
             if (res != CUDA_SUCCESS) {
-                cuMemAddressFree(reserved, fabric_alloc_size);
-                cuMemRelease(fabric_mem_handle);
+                MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(reserved,
+                                                       fabric_alloc_size);
+                MOONCAKE_CUDA_SYMBOL(cuMemRelease)(fabric_mem_handle);
                 LOG(ERROR) << "[EP P2P] cuMemMap failed: " << res;
                 return nullptr;
             }
@@ -370,12 +668,13 @@ class P2pDeviceTransportImpl : public P2pTransport {
                 access[i].location.id = i;
                 access[i].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
             }
-            res = cuMemSetAccess(reserved, fabric_alloc_size, access.data(),
-                                 device_count);
+            res = MOONCAKE_CUDA_SYMBOL(cuMemSetAccess)(
+                reserved, fabric_alloc_size, access.data(), device_count);
             if (res != CUDA_SUCCESS) {
-                cuMemUnmap(reserved, fabric_alloc_size);
-                cuMemAddressFree(reserved, fabric_alloc_size);
-                cuMemRelease(fabric_mem_handle);
+                MOONCAKE_CUDA_SYMBOL(cuMemUnmap)(reserved, fabric_alloc_size);
+                MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(reserved,
+                                                       fabric_alloc_size);
+                MOONCAKE_CUDA_SYMBOL(cuMemRelease)(fabric_mem_handle);
                 LOG(ERROR) << "[EP P2P] cuMemSetAccess failed: " << res;
                 return nullptr;
             }
@@ -427,9 +726,10 @@ class P2pDeviceTransportImpl : public P2pTransport {
             }
             FabricAllocation allocation = it->second;
             fabric_allocations_.erase(it);
-            cuMemUnmap(allocation.ptr, allocation.size);
-            cuMemAddressFree(allocation.ptr, allocation.size);
-            cuMemRelease(allocation.handle);
+            MOONCAKE_CUDA_SYMBOL(cuMemUnmap)(allocation.ptr, allocation.size);
+            MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(allocation.ptr,
+                                                   allocation.size);
+            MOONCAKE_CUDA_SYMBOL(cuMemRelease)(allocation.handle);
             return;
         }
 #endif
@@ -445,9 +745,9 @@ class P2pDeviceTransportImpl : public P2pTransport {
                 return {};
             }
             CUmemFabricHandle export_handle;
-            CUresult res =
-                cuMemExportToShareableHandle(&export_handle, it->second.handle,
-                                             CU_MEM_HANDLE_TYPE_FABRIC, 0);
+            CUresult res = MOONCAKE_CUDA_SYMBOL(cuMemExportToShareableHandle)(
+                &export_handle, it->second.handle, CU_MEM_HANDLE_TYPE_FABRIC,
+                0);
             if (res != CUDA_SUCCESS) {
                 LOG(ERROR)
                     << "[EP P2P] cuMemExportToShareableHandle(FABRIC) failed: "
@@ -547,7 +847,7 @@ class P2pDeviceTransportImpl : public P2pTransport {
                 return -1;
             }
             CUmemGenericAllocationHandle handle;
-            CUresult res = cuMemImportFromShareableHandle(
+            CUresult res = MOONCAKE_CUDA_SYMBOL(cuMemImportFromShareableHandle)(
                 &handle, &export_handle, CU_MEM_HANDLE_TYPE_FABRIC);
             if (res != CUDA_SUCCESS) {
                 LOG(ERROR) << "[EP P2P] fabric IPC import failed for rank "
@@ -556,18 +856,21 @@ class P2pDeviceTransportImpl : public P2pTransport {
                 return -1;
             }
             CUdeviceptr peer_reserved = 0;
-            res = cuMemAddressReserve(&peer_reserved, mapped_size, 0, 0, 0);
+            res = MOONCAKE_CUDA_SYMBOL(cuMemAddressReserve)(
+                &peer_reserved, mapped_size, 0, 0, 0);
             if (res != CUDA_SUCCESS) {
-                cuMemRelease(handle);
+                MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
                 LOG(ERROR) << "[EP P2P] fabric address reserve failed for rank "
                            << rank << ": " << res;
                 staged = {};
                 return -1;
             }
-            res = cuMemMap(peer_reserved, mapped_size, 0, handle, 0);
+            res = MOONCAKE_CUDA_SYMBOL(cuMemMap)(peer_reserved, mapped_size, 0,
+                                                 handle, 0);
             if (res != CUDA_SUCCESS) {
-                cuMemAddressFree(peer_reserved, mapped_size);
-                cuMemRelease(handle);
+                MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(peer_reserved,
+                                                       mapped_size);
+                MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
                 LOG(ERROR) << "[EP P2P] fabric mapping failed for rank " << rank
                            << ": " << res;
                 staged = {};
@@ -581,12 +884,13 @@ class P2pDeviceTransportImpl : public P2pTransport {
                 access[i].location.id = i;
                 access[i].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
             }
-            res = cuMemSetAccess(peer_reserved, mapped_size, access.data(),
-                                 device_count);
+            res = MOONCAKE_CUDA_SYMBOL(cuMemSetAccess)(
+                peer_reserved, mapped_size, access.data(), device_count);
             if (res != CUDA_SUCCESS) {
-                cuMemUnmap(peer_reserved, mapped_size);
-                cuMemAddressFree(peer_reserved, mapped_size);
-                cuMemRelease(handle);
+                MOONCAKE_CUDA_SYMBOL(cuMemUnmap)(peer_reserved, mapped_size);
+                MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(peer_reserved,
+                                                       mapped_size);
+                MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
                 LOG(ERROR) << "[EP P2P] fabric access setup failed for rank "
                            << rank << ": " << res;
                 staged = {};
@@ -670,11 +974,13 @@ class P2pDeviceTransportImpl : public P2pTransport {
 #if defined(USE_CUDA)
             auto& old_mapping = fabric_peer_mappings_[rank];
             if (old_mapping.ptr != nullptr && old_mapping.ptr != next_ptr) {
-                cuMemUnmap(reinterpret_cast<CUdeviceptr>(old_mapping.ptr),
-                           old_mapping.size);
-                cuMemAddressFree(reinterpret_cast<CUdeviceptr>(old_mapping.ptr),
-                                 old_mapping.size);
-                cuMemRelease(old_mapping.handle);
+                MOONCAKE_CUDA_SYMBOL(cuMemUnmap)(
+                    reinterpret_cast<CUdeviceptr>(old_mapping.ptr),
+                    old_mapping.size);
+                MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(
+                    reinterpret_cast<CUdeviceptr>(old_mapping.ptr),
+                    old_mapping.size);
+                MOONCAKE_CUDA_SYMBOL(cuMemRelease)(old_mapping.handle);
                 old_mapping = {};
             }
             if (staged.owns_mapping) {
@@ -716,11 +1022,11 @@ class P2pDeviceTransportImpl : public P2pTransport {
         if (staged.owns_mapping && staged.ptr != nullptr) {
             if (use_fabric_mem_) {
 #if defined(USE_CUDA)
-                cuMemUnmap(reinterpret_cast<CUdeviceptr>(staged.ptr),
-                           staged.size);
-                cuMemAddressFree(reinterpret_cast<CUdeviceptr>(staged.ptr),
-                                 staged.size);
-                cuMemRelease(staged.fabric_handle);
+                MOONCAKE_CUDA_SYMBOL(cuMemUnmap)(
+                    reinterpret_cast<CUdeviceptr>(staged.ptr), staged.size);
+                MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(
+                    reinterpret_cast<CUdeviceptr>(staged.ptr), staged.size);
+                MOONCAKE_CUDA_SYMBOL(cuMemRelease)(staged.fabric_handle);
 #endif
             } else {
                 const auto status = cudaIpcCloseMemHandle(staged.ptr);
@@ -767,11 +1073,11 @@ class P2pDeviceTransportImpl : public P2pTransport {
 #if defined(USE_CUDA)
             auto& mapping = fabric_peer_mappings_[rank];
             if (mapping.ptr != nullptr) {
-                cuMemUnmap(reinterpret_cast<CUdeviceptr>(mapping.ptr),
-                           mapping.size);
-                cuMemAddressFree(reinterpret_cast<CUdeviceptr>(mapping.ptr),
-                                 mapping.size);
-                cuMemRelease(mapping.handle);
+                MOONCAKE_CUDA_SYMBOL(cuMemUnmap)(
+                    reinterpret_cast<CUdeviceptr>(mapping.ptr), mapping.size);
+                MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(
+                    reinterpret_cast<CUdeviceptr>(mapping.ptr), mapping.size);
+                MOONCAKE_CUDA_SYMBOL(cuMemRelease)(mapping.handle);
                 mapping = {};
             }
 #endif
@@ -836,8 +1142,9 @@ class P2pDeviceTransportImpl : public P2pTransport {
                 }
 
                 CUmemGenericAllocationHandle handle;
-                CUresult res = cuMemImportFromShareableHandle(
-                    &handle, &export_handle, CU_MEM_HANDLE_TYPE_FABRIC);
+                CUresult res =
+                    MOONCAKE_CUDA_SYMBOL(cuMemImportFromShareableHandle)(
+                        &handle, &export_handle, CU_MEM_HANDLE_TYPE_FABRIC);
                 if (res != CUDA_SUCCESS) {
                     LOG(ERROR)
                         << "[EP P2P] cuMemImportFromShareableHandle(FABRIC) "
@@ -848,9 +1155,10 @@ class P2pDeviceTransportImpl : public P2pTransport {
                 }
 
                 CUdeviceptr peer_reserved = 0;
-                res = cuMemAddressReserve(&peer_reserved, mapped_size, 0, 0, 0);
+                res = MOONCAKE_CUDA_SYMBOL(cuMemAddressReserve)(
+                    &peer_reserved, mapped_size, 0, 0, 0);
                 if (res != CUDA_SUCCESS) {
-                    cuMemRelease(handle);
+                    MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
                     LOG(ERROR)
                         << "[EP P2P] cuMemAddressReserve peer fabric mapping "
                            "failed for rank "
@@ -858,10 +1166,12 @@ class P2pDeviceTransportImpl : public P2pTransport {
                     all_peers_accessible_ = false;
                     break;
                 }
-                res = cuMemMap(peer_reserved, mapped_size, 0, handle, 0);
+                res = MOONCAKE_CUDA_SYMBOL(cuMemMap)(peer_reserved, mapped_size,
+                                                     0, handle, 0);
                 if (res != CUDA_SUCCESS) {
-                    cuMemAddressFree(peer_reserved, mapped_size);
-                    cuMemRelease(handle);
+                    MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(peer_reserved,
+                                                           mapped_size);
+                    MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
                     LOG(ERROR) << "[EP P2P] cuMemMap peer fabric mapping "
                                   "failed for rank "
                                << dst << ": " << res;
@@ -869,12 +1179,14 @@ class P2pDeviceTransportImpl : public P2pTransport {
                     break;
                 }
 
-                res = cuMemSetAccess(peer_reserved, mapped_size, access.data(),
-                                     device_count);
+                res = MOONCAKE_CUDA_SYMBOL(cuMemSetAccess)(
+                    peer_reserved, mapped_size, access.data(), device_count);
                 if (res != CUDA_SUCCESS) {
-                    cuMemUnmap(peer_reserved, mapped_size);
-                    cuMemAddressFree(peer_reserved, mapped_size);
-                    cuMemRelease(handle);
+                    MOONCAKE_CUDA_SYMBOL(cuMemUnmap)(peer_reserved,
+                                                     mapped_size);
+                    MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(peer_reserved,
+                                                           mapped_size);
+                    MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
                     LOG(ERROR) << "[EP P2P] cuMemSetAccess peer fabric mapping "
                                   "failed for rank "
                                << dst << ": " << res;
@@ -1158,11 +1470,11 @@ class P2pDeviceTransportImpl : public P2pTransport {
              ++i) {
             auto& mapping = fabric_peer_mappings_[i];
             if (mapping.ptr == nullptr) continue;
-            cuMemUnmap(reinterpret_cast<CUdeviceptr>(mapping.ptr),
-                       mapping.size);
-            cuMemAddressFree(reinterpret_cast<CUdeviceptr>(mapping.ptr),
-                             mapping.size);
-            cuMemRelease(mapping.handle);
+            MOONCAKE_CUDA_SYMBOL(cuMemUnmap)(
+                reinterpret_cast<CUdeviceptr>(mapping.ptr), mapping.size);
+            MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(
+                reinterpret_cast<CUdeviceptr>(mapping.ptr), mapping.size);
+            MOONCAKE_CUDA_SYMBOL(cuMemRelease)(mapping.handle);
             mapping = {};
             if (peer_ptrs_host_ && peer_ptrs_host_[i] != local_ptr_) {
                 peer_ptrs_host_[i] = nullptr;
@@ -1173,9 +1485,10 @@ class P2pDeviceTransportImpl : public P2pTransport {
     void cleanupFabricAllocations() {
         for (const auto& entry : fabric_allocations_) {
             const auto& allocation = entry.second;
-            cuMemUnmap(allocation.ptr, allocation.size);
-            cuMemAddressFree(allocation.ptr, allocation.size);
-            cuMemRelease(allocation.handle);
+            MOONCAKE_CUDA_SYMBOL(cuMemUnmap)(allocation.ptr, allocation.size);
+            MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(allocation.ptr,
+                                                   allocation.size);
+            MOONCAKE_CUDA_SYMBOL(cuMemRelease)(allocation.handle);
         }
         fabric_allocations_.clear();
     }
