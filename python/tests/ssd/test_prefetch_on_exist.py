@@ -177,23 +177,50 @@ class TestPrefetchOnExist(unittest.TestCase):
             cls.store.close()
             cls.store = None
 
+    def setUp(self):
+        self._tracked_keys = []
+
     def tearDown(self):
         # Clear keys left by the previous test so the next test's puts overflow
         # the shared 32 MB segment with its own keys instead of only evicting
         # older keys from an earlier test and settling below the 0.90 watermark.
+        # RemoveAll skips keys whose background offload replica is still
+        # PROCESSING, so retry briefly until in-flight offloads settle.
         self.store.remove_all(force=True)
+        if self._tracked_keys:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                remaining = self.store.batch_is_exist(self._tracked_keys)
+                if not any(status == 1 for status in remaining):
+                    break
+                time.sleep(0.2)
+                self.store.remove_all(force=True)
 
     def _make_cold_keys(self, tag, num_keys=96, value_size=1024 * 1024):
         """Overflow DRAM so eviction + offload leaves some keys
         LOCAL_DISK-only; returns {key: value} of successful puts."""
         timestamp = int(time.time() * 1000)
         keys = [f"prefetch_{tag}_{i}_{timestamp}" for i in range(num_keys)]
+        self._tracked_keys.extend(keys)
         reference = {}
-        for key in keys:
-            value = os.urandom(value_size)
-            # NO_AVAILABLE_HANDLE under pressure is expected and not fatal.
-            if self.store.put(key, value) == 0:
-                reference[key] = value
+        # Admitting strictly more bytes than SEGMENT_SIZE guarantees by
+        # pigeonhole that at least some of this test's own keys must leave DRAM.
+        min_puts = min(num_keys, max((SEGMENT_SIZE // value_size) + 8, 1))
+        pending = [(key, os.urandom(value_size)) for key in keys]
+        deadline = time.monotonic() + EVICTION_WAIT_SECONDS
+        while pending:
+            next_pending = []
+            for key, value in pending:
+                # NO_AVAILABLE_HANDLE under pressure is expected while async
+                # offload-on-evict is still flushing the previous batch to SSD.
+                if self.store.put(key, value) == 0:
+                    reference[key] = value
+                else:
+                    next_pending.append((key, value))
+            if len(reference) >= min_puts or time.monotonic() >= deadline:
+                break
+            pending = next_pending
+            time.sleep(0.2)
         self.assertGreater(
             len(reference), 0, "No PUTs succeeded - cannot run prefetch test"
         )
