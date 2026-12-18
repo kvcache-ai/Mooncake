@@ -36,6 +36,16 @@ enum FailurePoint {
     Poll,
     Timeout,
     Free,
+    /// The batch reports FAILED and every task has finished (completed or failed).
+    FailedTasksFinished,
+    /// The batch reports FAILED while its tasks report TIMEOUT: classic marks a
+    /// task timed out while its slices are still in flight.
+    FailedTaskTimedOut,
+    /// The batch reports FAILED while its task still runs: classic reports a
+    /// failed batch when a task's status query fails.
+    FailedTaskRunning,
+    /// The batch reports FAILED and a task's status cannot be read.
+    FailedTaskQuery,
 }
 
 #[derive(Default)]
@@ -170,7 +180,19 @@ impl StoreTransport for DelayedTransport {
     }
 
     fn task_status(&self, batch: u64, task: usize) -> Result<TransferProgress> {
-        self.inner.task_status(batch, task)
+        let status = match *self.failure.lock() {
+            Some(FailurePoint::FailedTasksFinished) => TransferStatus::Failed,
+            Some(FailurePoint::FailedTaskTimedOut) => TransferStatus::Timeout,
+            Some(FailurePoint::FailedTaskRunning) => TransferStatus::Waiting,
+            Some(FailurePoint::FailedTaskQuery) => {
+                return Err(StoreError::Transport("injected task status failure".into()))
+            }
+            _ => return self.inner.task_status(batch, task),
+        };
+        Ok(TransferProgress {
+            status,
+            transferred_bytes: 0,
+        })
     }
 
     fn overall_status(&self, batch: u64) -> Result<TransferProgress> {
@@ -182,6 +204,17 @@ impl StoreTransport for DelayedTransport {
             Some(FailurePoint::Timeout) => {
                 return Ok(TransferProgress {
                     status: TransferStatus::Pending,
+                    transferred_bytes: 0,
+                })
+            }
+            Some(
+                FailurePoint::FailedTasksFinished
+                | FailurePoint::FailedTaskTimedOut
+                | FailurePoint::FailedTaskRunning
+                | FailurePoint::FailedTaskQuery,
+            ) => {
+                return Ok(TransferProgress {
+                    status: TransferStatus::Failed,
                     transferred_bytes: 0,
                 })
             }
@@ -343,12 +376,17 @@ fn failed_reserved_write(failure: FailurePoint, expected: &str) -> StoreClient {
 
 #[test]
 fn remote_put_releases_scratch_on_error_return() {
-    // The transfer never started, or its batch reached a terminal status before
-    // cleanup failed: nothing can still read the staged copy.
+    // The transfer never started, its batch completed before cleanup failed,
+    // or the batch failed after every task had finished: nothing can still
+    // read the staged copy.
     for (failure, expected) in [
         (FailurePoint::Allocate, "injected allocation failure"),
         (FailurePoint::Submit, "injected submit failure"),
         (FailurePoint::Free, "injected cleanup failure"),
+        (
+            FailurePoint::FailedTasksFinished,
+            "failed with status Failed",
+        ),
     ] {
         let writer = failed_reserved_write(failure, expected);
         let state = writer.state.lock();
@@ -381,24 +419,76 @@ fn remote_put_quarantines_scratch_when_completion_is_unconfirmed() {
 }
 
 #[test]
+fn remote_put_quarantines_scratch_when_a_failed_batch_has_unfinished_tasks() {
+    // Classic getBatchTransferStatus reports FAILED once one task has failed or
+    // timed out, or when a task's status query fails, while other tasks of the
+    // batch may still read the source. Only per-task completion releases it.
+    for failure in [
+        FailurePoint::FailedTaskTimedOut,
+        FailurePoint::FailedTaskRunning,
+        FailurePoint::FailedTaskQuery,
+    ] {
+        let writer = failed_reserved_write(failure, "failed with status Failed");
+        let state = writer.state.lock();
+        let memory = state.memory_ref().unwrap();
+        assert!(
+            memory.plan_scratch(&[SCRATCH_BYTES]).is_err(),
+            "{failure:?}: the quarantined range must not be handed out again"
+        );
+        assert!(memory.quarantined_scratch_bytes() >= 64, "{failure:?}");
+    }
+}
+
+#[test]
 fn remote_batch_put_quarantines_scratch_when_completion_is_unconfirmed() {
+    // A stall, and a FAILED batch whose task has not finished.
+    for failure in [
+        FailurePoint::Timeout,
+        FailurePoint::FailedTaskTimedOut,
+        FailurePoint::FailedTaskRunning,
+    ] {
+        let (_owner, mut writer, transport) = clients(DelayPoint::Submit);
+        transport.armed.store(false, Ordering::SeqCst);
+        writer.transfer_stall_timeout = Duration::from_millis(5);
+        *transport.failure.lock() = Some(failure);
+        // The failure also marks the only storage runtime suspect, so the error
+        // the caller sees is the failed placement retry, not the wait error.
+        writer
+            .batch_put(&[
+                PutRequest::new("first", &[0x31; 64]),
+                PutRequest::new("second", &[0xa7; 64]),
+            ])
+            .expect_err("the failed batch should fail the PUT");
+        *transport.failure.lock() = None;
+        let state = writer.state.lock();
+        let memory = state.memory_ref().unwrap();
+        assert!(
+            memory.plan_scratch(&[SCRATCH_BYTES]).is_err(),
+            "{failure:?}"
+        );
+        assert!(memory.quarantined_scratch_bytes() >= 64, "{failure:?}");
+    }
+}
+
+#[test]
+fn remote_batch_put_releases_scratch_when_every_task_finished() {
     let (_owner, mut writer, transport) = clients(DelayPoint::Submit);
     transport.armed.store(false, Ordering::SeqCst);
     writer.transfer_stall_timeout = Duration::from_millis(5);
-    *transport.failure.lock() = Some(FailurePoint::Timeout);
-    // The stall also marks the only storage runtime suspect, so the error the
-    // caller sees is the failed placement retry, not the stall itself.
+    *transport.failure.lock() = Some(FailurePoint::FailedTasksFinished);
     writer
         .batch_put(&[
             PutRequest::new("first", &[0x31; 64]),
             PutRequest::new("second", &[0xa7; 64]),
         ])
-        .expect_err("the stalled batch should fail");
+        .expect_err("the failed batch should fail the PUT");
     *transport.failure.lock() = None;
     let state = writer.state.lock();
     let memory = state.memory_ref().unwrap();
-    assert!(memory.plan_scratch(&[SCRATCH_BYTES]).is_err());
-    assert!(memory.quarantined_scratch_bytes() >= 64);
+    memory
+        .plan_scratch(&[SCRATCH_BYTES])
+        .expect("a failed batch whose tasks all finished must release its scratch");
+    assert_eq!(memory.quarantined_scratch_bytes(), 0);
 }
 
 #[test]

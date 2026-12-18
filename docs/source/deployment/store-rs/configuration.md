@@ -244,6 +244,14 @@ Validation rules:
 
 `storage_bytes` may be `0`. This is how scratch-only rw clients are configured when storage and inference are deployed as separate roles.
 
+Scratch after an unconfirmed PUT:
+
+- a remote PUT whose payload is staged in scratch keeps that range out of reuse when its transfer wait ends without a terminal batch status (stall timeout, request deadline, failed poll), or with a failed batch status while a task of the batch has not finished or its status cannot be read, because the transfer engine may still read it; the `remote put wait failed` and `remote batch put wait failed` log lines report it as `quarantined_scratch_bytes`
+- a failed batch whose tasks have all finished, an allocation or submit failure, and a cleanup error after completion release the range as before
+- a held range is not reused while the client runs; it is freed only with the scratch pool, when the client restarts
+- once held ranges leave too little free scratch for a payload, staged PUTs fail with `scratch capacity exhausted` until the client restarts, so size `scratch_bytes` with headroom where transfer stalls are expected
+- a PUT from a registered source buffer is not staged in scratch, so it holds nothing back
+
 Storage-role normalization:
 
 - `storage=true` requires `storage_bytes > 0`

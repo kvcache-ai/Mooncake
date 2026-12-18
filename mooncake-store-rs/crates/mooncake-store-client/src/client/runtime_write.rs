@@ -309,13 +309,19 @@ impl StoreClient {
                             self.transfer_stall_timeout,
                             request_deadline.instant(),
                         );
+                        // The engine may still read the source after a timeout
+                        // or a failed poll, and after a failed batch status while
+                        // a task has not finished; a successful free_batch does
+                        // not show otherwise. Task status is read before the
+                        // batch is freed, and an unconfirmed completion keeps
+                        // the staged copy out of the scratch allocator.
+                        let completion_unconfirmed = wait_result.as_ref().is_err_and(|error| {
+                            error.completion_unconfirmed()
+                                || !batch_tasks_finished(transport, batch_id, chunk.len())
+                        });
                         let free_result = transport.free_batch(batch_id);
                         if let Err(error) = wait_result {
-                            // A timeout or a failed poll does not show that the
-                            // engine stopped reading the source, and a successful
-                            // free_batch does not either: keep the staged copy
-                            // out of the scratch allocator.
-                            let quarantined_bytes = if error.completion_unconfirmed() {
+                            let quarantined_bytes = if completion_unconfirmed {
                                 prepared_source._scratch.take().map(ScratchReservation::quarantine)
                             } else {
                                 None
@@ -1397,11 +1403,16 @@ impl StoreClient {
                     self.transfer_stall_timeout,
                     request_deadline.instant(),
                 );
+                // As for a single PUT: without a terminal status, or with a
+                // failed status while a task still runs, the engine may still
+                // read the staged copies.
+                let completion_unconfirmed = wait_result.as_ref().is_err_and(|error| {
+                    error.completion_unconfirmed()
+                        || !batch_tasks_finished(transport, batch_id, transfer_requests.len())
+                });
                 let free_result = transport.free_batch(batch_id);
                 if let Err(error) = wait_result {
-                    // As for a single PUT: without a terminal status the engine
-                    // may still read the staged copies.
-                    let quarantined_bytes = if error.completion_unconfirmed() {
+                    let quarantined_bytes = if completion_unconfirmed {
                         scratch.take().map(ScratchReservation::quarantine)
                     } else {
                         None
