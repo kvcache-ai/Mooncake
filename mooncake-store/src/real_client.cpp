@@ -267,11 +267,12 @@ tl::expected<std::vector<Slice>, ErrorCode> StageWriteSlices(
 }
 
 // prefer_alloc_in_same_node on the multi-buffer APIs selects group-by-target.
-// Ascend protocols group by default when the caller leaves that flag false.
+// RDMA and Ascend protocols group by default when the caller leaves that flag
+// false.
 bool GroupMultiBufferTransfers(const std::string &protocol,
                                bool prefer_alloc_in_same_node) {
-    return prefer_alloc_in_same_node || protocol == "ascend" ||
-           protocol == "ascend_direct";
+    return prefer_alloc_in_same_node || protocol == "rdma" ||
+           protocol == "ascend" || protocol == "ascend_direct";
 }
 
 using BatchWriteMethod = std::vector<tl::expected<void, ErrorCode>> (Client::*)(

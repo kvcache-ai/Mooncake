@@ -194,7 +194,7 @@ class RealClient : public PyClient {
      * @param all_sizes Vector of vectors of sizes of the buffers
      * @param prefer_alloc_in_same_node Group exact-size memory replicas on
      * one segment into one transfer. A size mismatch stays on the per-key
-     * path. Ascend and ascend_direct group even when this flag is false.
+     * path. RDMA, ascend, and ascend_direct group even when this flag is false.
      * @return Vector of integers, where each element is the number of bytes
      * read on success, or a negative value on error
      * @note The buffer addresses must resolve to Store-managed registered

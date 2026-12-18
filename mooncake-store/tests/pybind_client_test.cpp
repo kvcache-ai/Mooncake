@@ -2813,30 +2813,36 @@ TEST_F(RealClientTest, TestBatchMultiBuffersGroupedByTarget) {
         EXPECT_EQ(result, 0) << "Grouped put should succeed";
     }
 
-    auto get_results =
-        py_client_->batch_get_into_multi_buffers(keys, dst_ptrs, sizes, true);
-    for (auto result : get_results) {
-        EXPECT_EQ(result, static_cast<int>(kKeyBytes))
-            << "Grouped get should succeed";
-    }
-    EXPECT_EQ(dst_data.substr(0, src_data.size()), src_data);
+    for (bool prefer_same_node : {false, true}) {
+        SCOPED_TRACE(prefer_same_node);
+        std::fill(dst_data.begin(), dst_data.end(), '0');
+        auto get_results = py_client_->batch_get_into_multi_buffers(
+            keys, dst_ptrs, sizes, prefer_same_node);
+        for (auto result : get_results) {
+            EXPECT_EQ(result, static_cast<int>(kKeyBytes))
+                << "Multi-buffer get should succeed";
+        }
+        EXPECT_EQ(dst_data.substr(0, src_data.size()), src_data);
 
-    // A destination larger than its object cannot be read; it must fail on
-    // its own and leave the other keys on the same target intact.
-    std::fill(dst_data.begin(), dst_data.end(), '0');
-    dst_ptrs.back().push_back(dst_data.data() + kKeyCount * kKeyBytes);
-    sizes.back().push_back(kSliceSize);
-    get_results =
-        py_client_->batch_get_into_multi_buffers(keys, dst_ptrs, sizes, true);
-    ASSERT_EQ(get_results.size(), kKeyCount);
-    for (size_t i = 0; i + 1 < kKeyCount; ++i) {
-        EXPECT_EQ(get_results[i], static_cast<int>(kKeyBytes))
-            << "Key " << i << " should not fail with the oversized key";
+        // A destination larger than its object cannot be read; it must fail on
+        // its own and leave the other keys on the same target intact.
+        std::fill(dst_data.begin(), dst_data.end(), '0');
+        dst_ptrs.back().push_back(dst_data.data() + kKeyCount * kKeyBytes);
+        sizes.back().push_back(kSliceSize);
+        get_results = py_client_->batch_get_into_multi_buffers(
+            keys, dst_ptrs, sizes, prefer_same_node);
+        dst_ptrs.back().pop_back();
+        sizes.back().pop_back();
+        ASSERT_EQ(get_results.size(), kKeyCount);
+        for (size_t i = 0; i + 1 < kKeyCount; ++i) {
+            EXPECT_EQ(get_results[i], static_cast<int>(kKeyBytes))
+                << "Key " << i << " should not fail with the oversized key";
+        }
+        EXPECT_LT(get_results.back(), 0) << "Oversized key should fail";
+        const size_t intact_bytes = (kKeyCount - 1) * kKeyBytes;
+        EXPECT_EQ(dst_data.substr(0, intact_bytes),
+                  src_data.substr(0, intact_bytes));
     }
-    EXPECT_LT(get_results.back(), 0) << "Oversized key should fail";
-    const size_t intact_bytes = (kKeyCount - 1) * kKeyBytes;
-    EXPECT_EQ(dst_data.substr(0, intact_bytes),
-              src_data.substr(0, intact_bytes));
 
     ASSERT_EQ(py_client_->unregister_buffer(src_data.data()), 0);
     ASSERT_EQ(py_client_->unregister_buffer(dst_data.data()), 0);
