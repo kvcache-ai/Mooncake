@@ -124,7 +124,8 @@ inline LinkTopology readLinkTopology(const std::string &ib_device,
         // an uneven bond must not be planned as if every leg were the fastest.
         double slowest = 0.0;
         for (const std::string &slave : slaves) {
-            const double rate = detail::speedGbitps(net_root + slave + "/speed");
+            const double rate =
+                detail::speedGbitps(net_root + slave + "/speed");
             if (rate <= 0.0) continue;
             if (slowest == 0.0 || rate < slowest) slowest = rate;
         }

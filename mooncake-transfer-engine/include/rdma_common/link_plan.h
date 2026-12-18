@@ -39,8 +39,7 @@ namespace mooncake::rdma {
 constexpr uint32_t kSkewSlackQp = 2;
 // Pairs one member port needs before its line rate is reachable, without any
 // skew margin. A port slower than one pair needs exactly one.
-inline uint32_t qpPerMemberCeiling(double member_gbitps,
-                                   double qp_cap_gbitps) {
+inline uint32_t qpPerMemberCeiling(double member_gbitps, double qp_cap_gbitps) {
     if (member_gbitps <= 0.0 || qp_cap_gbitps <= 0.0) return 0;
     const double need = std::ceil(member_gbitps / qp_cap_gbitps);
     return static_cast<uint32_t>(std::max(1.0, need));
@@ -100,7 +99,8 @@ inline uint32_t usableCores() {
             std::fclose(period_file);
             if (got == 1 && got_period == 1 && quota > 0 && period > 0) {
                 const uint32_t by_quota = static_cast<uint32_t>(
-                    (static_cast<unsigned long long>(quota) + period - 1) / period);
+                    (static_cast<unsigned long long>(quota) + period - 1) /
+                    period);
                 if (by_quota) cores = std::min(cores, by_quota);
             }
         }
@@ -108,7 +108,6 @@ inline uint32_t usableCores() {
 #endif
     return cores ? cores : 1;
 }
-
 
 // Pairs per member assumed before the single-pair ceiling has been measured.
 // Two is the functional need of a port faster than one pair, and it is also
@@ -121,8 +120,8 @@ constexpr size_t kUnprobedQpPerMember = 2;
 // count. A classic handshake has no QP-count negotiation, so the default must
 // stay the shared configured value. "0" and an empty request are off. Any
 // set MC_NUM_QP_PER_EP wins, including an empty value.
-inline bool qpAutoScaleRequested(const char *autoscale_env,
-                                 const char *explicit_count_env) {
+inline bool qpAutoScaleRequested(const char* autoscale_env,
+                                 const char* explicit_count_env) {
     if (explicit_count_env) return false;
     if (!autoscale_env || autoscale_env[0] == '\0') return false;
     return !(autoscale_env[0] == '0' && autoscale_env[1] == '\0');
@@ -161,7 +160,7 @@ inline size_t endpointQpCount(size_t configured, bool auto_scale,
 inline size_t planEndpointQps(size_t configured, bool auto_scale,
                               uint32_t members, uint32_t cores,
                               double member_gbitps, double qp_cap_gbitps,
-                              size_t device_qp_total, size_t *store_capacity) {
+                              size_t device_qp_total, size_t* store_capacity) {
     const size_t planned = endpointQpCount(configured, auto_scale, members,
                                            cores, member_gbitps, qp_cap_gbitps);
     if (!store_capacity || planned <= configured || device_qp_total == 0)

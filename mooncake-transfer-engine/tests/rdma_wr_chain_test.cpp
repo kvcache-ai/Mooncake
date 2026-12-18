@@ -49,8 +49,8 @@ TEST(RdmaWrChainTest, EveryBadWrPositionMapsToAcceptedPrefix) {
         EXPECT_EQ(result.accepted_prefix, failed) << "failed=" << failed;
         EXPECT_TRUE(result.bad_wr_in_chain) << "failed=" << failed;
         EXPECT_TRUE(result.acceptanceKnown());
-        EXPECT_EQ(result.acceptance, failed == 0 ? PostAcceptance::None
-                                                : PostAcceptance::Prefix);
+        EXPECT_EQ(result.acceptance,
+                  failed == 0 ? PostAcceptance::None : PostAcceptance::Prefix);
     }
 }
 
@@ -59,8 +59,8 @@ TEST(RdmaWrChainTest, ForeignOrMissingBadWrHasUnknownAcceptance) {
     scratch.prepare(3, 3);
     ibv_send_wr foreign{};
 
-    for (ibv_send_wr* injected : {static_cast<ibv_send_wr*>(nullptr),
-                                  &foreign, scratch.wrs() + 3}) {
+    for (ibv_send_wr* injected :
+         {static_cast<ibv_send_wr*>(nullptr), &foreign, scratch.wrs() + 3}) {
         auto result = postLinkedChain(
             reinterpret_cast<ibv_qp*>(uintptr_t{1}), scratch.wrs(), 3,
             [&](ibv_qp*, ibv_send_wr*, ibv_send_wr** bad) {
@@ -90,12 +90,11 @@ TEST(RdmaWrChainTest, ScratchReusesCapacityAndClearsDescriptors) {
 
 TEST(RdmaWrChainTest, EmptyChainDoesNotCallProvider) {
     bool called = false;
-    auto result = postLinkedChain(
-        nullptr, nullptr, 0,
-        [&](ibv_qp*, ibv_send_wr*, ibv_send_wr**) {
-            called = true;
-            return EIO;
-        });
+    auto result = postLinkedChain(nullptr, nullptr, 0,
+                                  [&](ibv_qp*, ibv_send_wr*, ibv_send_wr**) {
+                                      called = true;
+                                      return EIO;
+                                  });
     EXPECT_FALSE(called);
     EXPECT_TRUE(result.acceptanceKnown());
     EXPECT_EQ(result.acceptance, PostAcceptance::None);

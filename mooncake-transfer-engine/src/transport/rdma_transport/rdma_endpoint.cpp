@@ -1355,7 +1355,7 @@ int RdmaEndPoint::submitPostSend(
     // Destruction needs the lifecycle write lock, so request it only after
     // this call and any concurrent submitter have released their read locks.
     struct RetireAfterUnlock {
-        RdmaEndPoint* endpoint;
+        RdmaEndPoint *endpoint;
         bool requested = false;
         ~RetireAfterUnlock() {
             if (requested) endpoint->beginDestroy();
@@ -1401,7 +1401,8 @@ int RdmaEndPoint::submitPostSend(
     const bool share_by_slots = num_qp <= kMaxQpShare;
     if (share_by_slots) {
         for (size_t i = 0; i < num_qp; ++i) {
-            const int available = max_wr_depth_ -
+            const int available =
+                max_wr_depth_ -
                 wr_depth_list_[i].load(std::memory_order_relaxed);
             slot_snapshot[i] = available > 0 ? available : 0;
         }
@@ -1420,7 +1421,7 @@ int RdmaEndPoint::submitPostSend(
     for (size_t qp_index = 0;
          qp_index < num_qp && cq_remaining > 0 && cursor < requested;
          ++qp_index) {
-        auto& lane = submit_lanes_[qp_index];
+        auto &lane = submit_lanes_[qp_index];
         // A busy first QP must not serialize callers that can use another
         // QP. Unconsumed slices stay queued for the worker's next pass.
         std::unique_lock<std::mutex> lane_guard(lane.mutex, std::try_to_lock);
@@ -1452,12 +1453,12 @@ int RdmaEndPoint::submitPostSend(
         wr_count = std::min(wr_count, std::min(cq_share, cq_remaining));
         if (wr_count <= 0) continue;
         lane.scratch.prepare(wr_count, wr_count);
-        auto* wr_list = lane.scratch.wrs();
-        auto* sge_list = lane.scratch.sges();
+        auto *wr_list = lane.scratch.wrs();
+        auto *sge_list = lane.scratch.sges();
         // CQ capacity is shared across endpoint/QP lanes. Reserve atomically;
         // the initial remaining snapshot is only a sizing hint.
-        const int previous_cq = cq_outstanding_->fetch_add(
-            wr_count, std::memory_order_acq_rel);
+        const int previous_cq =
+            cq_outstanding_->fetch_add(wr_count, std::memory_order_acq_rel);
         if (previous_cq > int(globalConfig().max_cqe) - wr_count) {
             cq_outstanding_->fetch_sub(wr_count, std::memory_order_acq_rel);
             continue;

@@ -44,8 +44,10 @@ class WrChainScratch {
         reserve(wr_count, sge_count);
         wrs_.resize(wr_count);
         sges_.resize(sge_count);
-        if (wr_count) std::memset(wrs_.data(), 0, wr_count * sizeof(ibv_send_wr));
-        if (sge_count) std::memset(sges_.data(), 0, sge_count * sizeof(ibv_sge));
+        if (wr_count)
+            std::memset(wrs_.data(), 0, wr_count * sizeof(ibv_send_wr));
+        if (sge_count)
+            std::memset(sges_.data(), 0, sge_count * sizeof(ibv_sge));
     }
 
     ibv_send_wr* wrs() { return wrs_.data(); }
@@ -96,10 +98,10 @@ PostChainResult postLinkedChain(ibv_qp* qp, ibv_send_wr* wrs, size_t count,
 
 inline PostChainResult postLinkedChain(ibv_qp* qp, ibv_send_wr* wrs,
                                        size_t count) {
-    return postLinkedChain(qp, wrs, count,
-                           [](ibv_qp* q, ibv_send_wr* first, ibv_send_wr** bad) {
-                               return ibv_post_send(q, first, bad);
-                           });
+    return postLinkedChain(
+        qp, wrs, count, [](ibv_qp* q, ibv_send_wr* first, ibv_send_wr** bad) {
+            return ibv_post_send(q, first, bad);
+        });
 }
 
 }  // namespace mooncake::rdma

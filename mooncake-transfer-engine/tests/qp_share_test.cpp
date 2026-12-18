@@ -32,7 +32,8 @@ TEST(QpShare, SingleSliceRotatesAcrossLanes) {
         auto out = split(slots, 4, 1, rotate);
         int expected[4] = {0, 0, 0, 0};
         expected[rotate] = 1;
-        EXPECT_EQ(out, (std::vector<int>{expected[0], expected[1], expected[2], expected[3]}));
+        EXPECT_EQ(out, (std::vector<int>{expected[0], expected[1], expected[2],
+                                         expected[3]}));
     }
 }
 
@@ -40,7 +41,8 @@ TEST(QpShare, IdleQueuesTakeNoSlices) {
     const int slots[4] = {12, 12, 0, 0};
     EXPECT_EQ(split(slots, 4, 8), (std::vector<int>{4, 4, 0, 0}));
     const int interleaved[8] = {12, 0, 12, 0, 12, 0, 12, 0};
-    EXPECT_EQ(split(interleaved, 8, 4), (std::vector<int>{1, 0, 1, 0, 1, 0, 1, 0}));
+    EXPECT_EQ(split(interleaved, 8, 4),
+              (std::vector<int>{1, 0, 1, 0, 1, 0, 1, 0}));
 }
 
 TEST(QpShare, SlicesFollowFreeSlotsNotQueueCount) {
@@ -67,15 +69,12 @@ TEST(QpShare, AssignmentIsExactAndBounded) {
     for (int draining = 0; draining <= 8; ++draining) {
         int slots[8];
         for (int i = 0; i < 8; ++i) slots[i] = 12 - (draining * 12 / 8);
-        const size_t room =
-            std::accumulate(slots, slots + 8, (size_t)0);
+        const size_t room = std::accumulate(slots, slots + 8, (size_t)0);
         for (size_t count = 0; count <= 32; ++count) {
             auto out = split(slots, 8, count);
             int assigned = std::accumulate(out.begin(), out.end(), 0);
             EXPECT_EQ((size_t)assigned, std::min(count, room));
-            for (int i = 0; i < 8; ++i)
-                EXPECT_LE(out[i], slots[i]);
+            for (int i = 0; i < 8; ++i) EXPECT_LE(out[i], slots[i]);
         }
     }
 }
-
