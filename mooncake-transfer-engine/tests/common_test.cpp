@@ -160,6 +160,15 @@ TEST(IsValidIpV6, RejectsInvalidAddress) {
     EXPECT_FALSE(isValidIpV6("not::an::ip"));
 }
 
+TEST(IsIpAddress, AcceptsNumericAddressesOnly) {
+    EXPECT_TRUE(isIpAddress("10.0.0.5"));
+    EXPECT_TRUE(isIpAddress("::1"));
+    EXPECT_TRUE(isIpAddress("fe80::1%eth0"));
+    EXPECT_FALSE(isIpAddress("localhost"));
+    EXPECT_FALSE(isIpAddress("gpu-node-1"));
+    EXPECT_FALSE(isIpAddress(""));
+}
+
 TEST(MaybeWrapIpV6, WrapsValidIp) {
     const std::string addr = "2001:db8::1";
     EXPECT_EQ(maybeWrapIpV6(addr), "[" + addr + "]");

@@ -1653,8 +1653,14 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     if (enable_ssd_offload && start_offload_rpc_server) {
         // Start RPC server for offload operations (batch_get / release_buffer).
         // Use port 0 to let the OS auto-allocate an available port.
-        offload_rpc_server_ =
-            std::make_unique<coro_rpc::coro_rpc_server>(1, 0, "0.0.0.0");
+        // Bound on local_hostname, the address peers are given below, when it
+        // is a numeric IP. A hostname keeps the bind on every interface:
+        // coro_rpc would bind only the first address the name resolves to
+        // locally, such as 127.0.1.1 from a default /etc/hosts.
+        const std::string offload_host =
+            getHostNameWithoutPort(this->local_hostname);
+        offload_rpc_server_ = std::make_unique<coro_rpc::coro_rpc_server>(
+            1, 0, isIpAddress(offload_host) ? offload_host : "0.0.0.0");
         offload_rpc_server_->register_handler<&RealClient::cold_write_begin>(
             this);
         offload_rpc_server_->register_handler<&RealClient::cold_write_chunk>(
