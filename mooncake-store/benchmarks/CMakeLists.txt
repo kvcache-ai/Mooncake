@@ -17,7 +17,7 @@ target_link_libraries(master_bench PRIVATE cachelib_memory_allocator
 # Add BatchGetReplicaList latency benchmark executable
 add_executable(batch_get_replica_bench batch_get_replica_bench.cpp)
 target_link_libraries(batch_get_replica_bench PRIVATE cachelib_memory_allocator
-                                                       mooncake_store)
+                                                      mooncake_store)
 
 # Add file interface benchmark executable
 add_executable(file_interface_bench file_interface_bench.cpp)
@@ -43,7 +43,7 @@ target_link_libraries(
 if(USE_NOF)
   add_executable(nof_worker_pool_bench nof_worker_pool_bench.cpp)
   target_link_libraries(nof_worker_pool_bench PRIVATE mooncake_store glog::glog
-                                                       gflags::gflags)
+                                                      gflags::gflags)
 endif()
 
 # Add BatchEvict benchmark executable
@@ -83,3 +83,9 @@ target_compile_definitions(
 target_link_libraries(
   master_trace_bench PRIVATE mooncake_store gflags::gflags glog::glog pthread
                              JsonCpp::JsonCpp)
+
+# Focused control-RPC benchmark; no object payload is transferred.
+add_executable(batch_put_start_rpc_bench batch_put_start_rpc_bench.cpp)
+target_link_libraries(
+  batch_put_start_rpc_bench PRIVATE mooncake_store cachelib_memory_allocator
+                                    gflags::gflags glog::glog)

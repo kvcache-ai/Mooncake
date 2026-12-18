@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -233,6 +234,13 @@ class BufferAllocatorBase {
     virtual ~BufferAllocatorBase() = default;
 
     virtual std::unique_ptr<AllocatedBuffer> allocate(size_t size) = 0;
+    virtual std::vector<std::unique_ptr<AllocatedBuffer>> allocateBatch(
+        std::span<const size_t> sizes) {
+        std::vector<std::unique_ptr<AllocatedBuffer>> buffers;
+        buffers.reserve(sizes.size());
+        for (size_t size : sizes) buffers.push_back(allocate(size));
+        return buffers;
+    }
     virtual void deallocate(AllocatedBuffer* handle) = 0;
     virtual size_t capacity() const = 0;
     virtual size_t size() const = 0;
@@ -448,6 +456,8 @@ class OffsetBufferAllocator
     ~OffsetBufferAllocator() override;
 
     std::unique_ptr<AllocatedBuffer> allocate(size_t size) override;
+    std::vector<std::unique_ptr<AllocatedBuffer>> allocateBatch(
+        std::span<const size_t> sizes) override;
 
     void deallocate(AllocatedBuffer* handle) override;
 
