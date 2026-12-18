@@ -91,7 +91,7 @@ Heartbeat Thread                                     Master                     
 
 Step by step:
 
-1. **Heartbeat**: Every `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` seconds, the heartbeat thread calls `client_->OffloadObjectHeartbeat(enable_offloading_, offloading_objects)`. The master returns a list of `OffloadTaskItem` entries (`{tenant_id, key, size}`) queued for this client.
+1. **Heartbeat**: The heartbeat timer calls `client_->OffloadObjectHeartbeat(enable_offloading_, offloading_objects)` after each regular or adaptive wait. The master returns a list of `OffloadTaskItem` entries (`{tenant_id, key, size}`) queued for this client. After a tick that stored work, including a successful managed-weight `OffloadStream` write, the client re-polls immediately and then every `MOONCAKE_OFFLOAD_BUSY_POLL_INTERVAL_MS` for one `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` period. A tick that only deferred work keeps the current cadence: the next busy poll during a busy burst, otherwise the regular interval. A failed heartbeat ends the busy window and returns to the regular maintenance deadline. Idle clients return to the regular interval. Fast ticks handle offload only; promotion, reclaim, and disk-watermark maintenance retain the regular cadence.
 2. **Read slices from memory**: `FileStorage::OffloadObjects` groups the keys into buckets (for `BucketStorageBackend`) and calls `BatchQuerySegmentSlices` to obtain `{key → Slice}` metadata via `client_->BatchQueryReadOnly` (without extending read leases) and read slice payloads from the local memory segment.
 3. **Write-time eviction** (when enabled and capacity is reached). Before writing, the backend asks the master to remove the selected `LOCAL_DISK` replicas and frees only the approved storage. The bucket protocol below also applies to watermark eviction.
 4. **Write to SSD**: `StorageBackend::BatchOffload` serializes and writes the key-value data to disk.
@@ -285,7 +285,7 @@ A single pre-allocated file (`kv_cache.data`) is shared by all objects. Space wi
 
 ### Proactive disk-watermark eviction
 
-`FileStorage::Heartbeat()` also calls the backend-level proactive disk watermark path when `MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION=true`. The high watermark decides when eviction starts and the low watermark decides the target usage after eviction. This path is independent of write admission, so disk usage can move back toward the low watermark even when no new write arrives.
+On regular heartbeat ticks, `FileStorage::Heartbeat()` calls the backend-level proactive disk watermark path when `MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION=true`. The high watermark decides when eviction starts and the low watermark decides the target usage after eviction. This path is independent of write admission, so disk usage can move back toward the low watermark even when no new write arrives.
 
 | Backend | Candidate source |
 |---------|------------------|

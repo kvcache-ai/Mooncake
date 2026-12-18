@@ -15,7 +15,8 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
 PY
 }
 
-TEMP_DIR=$(mktemp -d)
+mkdir -p "${TMPDIR:-/nvme/tmp}"
+TEMP_DIR=$(mktemp -d "${TMPDIR:-/nvme/tmp}/rsw.XXXXXX")
 PIDS=()
 
 cleanup() {
@@ -35,7 +36,8 @@ cleanup() {
   if [[ "${status}" != "0" && "${MC_STORE_RS_KEEP_TEMP:-0}" == "1" ]]; then
     echo "preserving temp dir: ${TEMP_DIR}" >&2
   else
-    rm -rf "${TEMP_DIR}"
+    rm -f "${TEMP_DIR}/daemon.log"
+    rmdir "${TEMP_DIR}"
   fi
   exit "${status}"
 }
@@ -56,7 +58,7 @@ if [[ ! -x "${BIN}" ]]; then
 fi
 
 RUN_ID=$(date +%s%N)
-KEYSPACE="mc/store-rs/test-unified-parallel-tensor/${RUN_ID}"
+KEYSPACE="mc/store-rs/test-weight-snapshot/${RUN_ID}"
 DUMMY_RPC_PORT=$(allocate_port)
 METRICS_PORT=$(allocate_port)
 TRANSPORT_PORT=$(allocate_port)
@@ -94,7 +96,7 @@ DAEMON_ARGS=(
   --protocol "${PROTOCOL}"
   --transport-rpc-port "${TRANSPORT_PORT}"
   --transport-backend "${TRANSPORT_BACKEND}"
-  --stable-id "upt-daemon-${RUN_ID}"
+  --stable-id "weight-daemon-${RUN_ID}"
   --keyspace "${KEYSPACE}"
   --client-server-address "127.0.0.1:${DUMMY_RPC_PORT}"
   --metrics-addr "127.0.0.1:${METRICS_PORT}"
@@ -106,10 +108,9 @@ fi
 PIDS+=($!)
 wait_for_healthz "127.0.0.1:${METRICS_PORT}"
 
-echo "==> running unified parallel tensor E2E tests"
-"${PYTHON_BIN}" ./python/tests/store/rs/client/test_unified_parallel_tensor.py \
-  --daemon_addr "127.0.0.1:${DUMMY_RPC_PORT}" \
-  --tenant default \
+echo "==> running weight snapshot E2E tests"
+"${PYTHON_BIN}" ./python/tests/store/rs/client/test_weight_snapshot.py \
+  --daemon-addr "127.0.0.1:${DUMMY_RPC_PORT}" \
   --keyspace "${KEYSPACE}"
 
-echo "unified parallel tensor E2E validation OK"
+echo "weight snapshot E2E validation OK"

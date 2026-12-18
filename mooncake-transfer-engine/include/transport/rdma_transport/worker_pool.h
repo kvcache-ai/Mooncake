@@ -210,6 +210,10 @@ class WorkerPool {
     // Serialize breaker transitions with physical-event recovery so a late
     // completion cannot arm TTL recovery after a fatal event.
     void resetContextBreaker(bool context_active);
+    // Pause this context when local DCT recovery recreated a DCT whose
+    // metadata publication failed, and retry publication in monitorWorker().
+    void pauseContextForDctRecovery();
+    void maybeRecoverLocalDct(uint64_t now_ns);
 
    private:
     RdmaContext &context_;
@@ -287,6 +291,7 @@ class WorkerPool {
     std::mutex context_state_lock_;
     std::atomic<int> context_failure_count_{0};
     uint64_t breaker_reactivate_after_ns_{0};
+    std::atomic<bool> dct_recovery_pending_{false};
     static constexpr int kLocalCompletionFailureThreshold = 32;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
     ClassicRdmaCongestionControl adaptive_congestion_control_;

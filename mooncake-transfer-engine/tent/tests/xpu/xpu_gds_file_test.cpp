@@ -131,9 +131,9 @@ class XpuGdsFileTest : public ::testing::TestWithParam<bool> {
         opts.location = location;
         ASSERT_TRUE(engine_->allocateLocalMemory(out, kLength, opts).ok());
         ASSERT_NE(*out, nullptr);
-        // allocateLocalMemory narrows opts.type to the allocating transport
-        // (TCP here); register with UNSPEC so GDS also sees the buffer.
-        opts.type = UNSPEC;
+        // Host allocations narrow opts.type to the allocating transport (TCP
+        // here); XPU allocations keep UNSPEC so GDS sees them directly.
+        if (std::string(location) == "cpu:0") opts.type = UNSPEC;
         ASSERT_TRUE(engine_->registerLocalMemory({*out}, {kLength}, opts).ok());
         // Only device memory can be registered with the library.
         EXPECT_EQ(TransferEngineImplTestPeer::hasTag(*engine_, *out, GDS),

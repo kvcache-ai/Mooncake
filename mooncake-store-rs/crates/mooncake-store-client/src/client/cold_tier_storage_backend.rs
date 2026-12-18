@@ -1580,38 +1580,38 @@ pub(super) fn encode_backend_component(value: &str) -> String {
 }
 
 #[cfg(test)]
+struct TestTempDir(std::path::PathBuf);
+
+#[cfg(test)]
+impl TestTempDir {
+    fn new(name: &str) -> Self {
+        // Use sibling directories. Removing a shared parent can race another
+        // test between mkdir calls in create_dir_all.
+        let path = default_cold_tier_root().with_extension(name);
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("test temp dir should be creatable");
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
 mod cold_tier_storage_backend_tests {
     use super::*;
 
-    struct TestTempDir(std::path::PathBuf);
-    impl TestTempDir {
-        fn new(path: std::path::PathBuf) -> Self {
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("test temp dir should be creatable");
-            Self(path)
-        }
-        fn path(&self) -> &std::path::Path {
-            &self.0
-        }
-    }
-    impl Drop for TestTempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-            if let Some(parent) = self.0.parent() {
-                if parent
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("mooncake-store-client-cold-backend-"))
-                {
-                    let _ = std::fs::remove_dir(parent);
-                }
-            }
-        }
-    }
-
     #[test]
     fn write_backend_payload_atomically_creates_file() {
-        let root = TestTempDir::new(default_cold_tier_root().join("atomic-write-test"));
+        let root = TestTempDir::new("atomic-write-test");
         let path = root.path().join("subdir").join("payload.bin");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let data = b"atomic payload content";
@@ -1657,7 +1657,7 @@ mod cold_tier_storage_backend_tests {
 
     #[test]
     fn backend_resolver_returns_backend_for_registered_device() {
-        let root = TestTempDir::new(default_cold_tier_root().join("resolver-registered"));
+        let root = TestTempDir::new("resolver-registered");
         let backend = Arc::new(LocalDirPersistentStorageBackend::new_with_root(root.path()));
         let resolver = ColdTierBackendResolver::single_local_dir("my-device".to_string(), backend);
         let cold_backing = mooncake_store_core::ColdBackingRoute {
@@ -1913,7 +1913,7 @@ mod cold_tier_storage_backend_tests {
 
     #[test]
     fn filesystem_capacity_bytes_returns_total_and_available() {
-        let root = TestTempDir::new(default_cold_tier_root().join("capacity-smoke"));
+        let root = TestTempDir::new("capacity-smoke");
         let (total, available) = filesystem_capacity_bytes(root.path()).unwrap();
         assert!(total > 0);
         assert!(available <= total);
@@ -1921,7 +1921,7 @@ mod cold_tier_storage_backend_tests {
 
     #[test]
     fn cold_tier_backend_from_device_record_resolves_directory_target() {
-        let root = TestTempDir::new(default_cold_tier_root().join("backend-from-record"));
+        let root = TestTempDir::new("backend-from-record");
         let device = mooncake_store_core::ColdTierDeviceRecord {
             device_id: "test-dir-device".to_string(),
             stable_id: "stable-1".to_string(),

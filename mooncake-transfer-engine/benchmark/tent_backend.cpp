@@ -606,15 +606,14 @@ double TENTBenchRunner::runSingleTransfer(
         return finish(-1.0);
     }
     if (overall_status.s == TransferStatusEnum::COMPLETED) {
+        // End the transfer sample before split logging and batch cleanup.
         const uint64_t total_ns = timer.lap_ns(false);
         if (splitOutputEnabled()) {
             logSplitXfer({block_size, batch_size, splitWarmup(), submit_ns,
                           total_ns - submit_ns, polls});
         }
-        auto duration = finish(0.0);
-        (void)duration;
-        return static_cast<double>(parent_timer.lap_ns(false)) /
-               kNanosecondsPerMicrosecond;
+        return finish(static_cast<double>(total_ns) /
+                      kNanosecondsPerMicrosecond);
     }
     if (overall_status.s == TransferStatusEnum::PENDING) {
         return finish(-1.0);  // stopped and abandoned
