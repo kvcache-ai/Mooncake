@@ -19,6 +19,7 @@
 #include "char_util.h"
 
 #include <atomic>
+#include <tuple>
 #include "tent/common/types.h"
 #include "tent/runtime/platform.h"
 #include "tent/runtime/topology.h"
@@ -317,8 +318,11 @@ int TENTBenchRunner::allocateBuffers() {
             // A network-selected MLU allocation also needs its local-copy
             // transport registered for host staging.
             if (device_prefix == "mlu") options.type = UNSPEC;
-            CHECK_FAIL(
-                engine_->registerLocalMemory(buf, total_buffer_size, options));
+            const uint64_t piece = XferBenchConfig::addrBufferBytes();
+            for (uint64_t k = 0; k < XferBenchConfig::addr_buffers; ++k) {
+                CHECK_FAIL(engine_->registerLocalMemory(
+                    static_cast<char*>(buf) + k * piece, piece, options));
+            }
             auto t2 = getCurrentTimeInNano();
 
             alloc_ns += (t1 - t0);
@@ -347,10 +351,12 @@ int TENTBenchRunner::freeBuffers() {
         pinned_buffer_list_.clear();
         return 0;
     }
-    auto total_buffer_size = XferBenchConfig::total_buffer_size;
+    const uint64_t piece = XferBenchConfig::addrBufferBytes();
     for (size_t i = 0; i < pinned_buffer_list_.size(); ++i) {
-        CHECK_FAIL(engine_->unregisterLocalMemory(pinned_buffer_list_[i],
-                                                  total_buffer_size));
+        for (uint64_t k = 0; k < XferBenchConfig::addr_buffers; ++k) {
+            CHECK_FAIL(engine_->unregisterLocalMemory(
+                static_cast<char*>(pinned_buffer_list_[i]) + k * piece, piece));
+        }
         CHECK_FAIL(engine_->freeLocalMemory(pinned_buffer_list_[i]));
     }
     pinned_buffer_list_.clear();
@@ -398,7 +404,8 @@ int TENTBenchRunner::startInitiator(int num_threads) {
         std::sort(
             info.buffers.begin(), info.buffers.end(),
             [](const SegmentInfo::Buffer& a, const SegmentInfo::Buffer& b) {
-                return a.location < b.location;
+                return std::tie(a.location, a.base) <
+                       std::tie(b.location, b.base);
             });
         target_handles_.push_back(handle);
         target_infos_.push_back(std::move(info));

@@ -15,6 +15,7 @@
 #ifndef TEBENCH_BENCH_CONFIG_H
 #define TEBENCH_BENCH_CONFIG_H
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -32,6 +33,7 @@ struct AddressLayout {
     std::vector<uint64_t> run_lengths;
     std::vector<uint64_t> offsets;
     uint64_t span_bytes = 0;
+    uint64_t piece_bytes = 0;
 
     bool isDiscrete() const { return !offsets.empty(); }
     const uint64_t* offsetData() const {
@@ -44,6 +46,13 @@ struct AddressLayout {
 bool buildAddressLayout(const std::string& spec, uint64_t block_size,
                         uint64_t batch_size, AddressLayout* layout,
                         std::string* error);
+
+bool spreadOverBuffers(uint64_t buffers, const std::string& split,
+                       uint64_t piece_bytes, uint64_t block_size,
+                       AddressLayout* layout, std::string* error);
+
+bool buildAddressLayoutFromFlags(uint64_t block_size, uint64_t batch_size,
+                                 AddressLayout* layout, std::string* error);
 
 inline void fillOrVerifyLayoutRuns(uint64_t base, uint64_t block_size,
                                    const AddressLayout& layout, uint8_t seed,
@@ -66,11 +75,18 @@ inline void fillOrVerifyLayoutRuns(uint64_t base, uint64_t block_size,
 inline void fillOrVerifyLayoutGaps(uint64_t base, uint64_t block_size,
                                    const AddressLayout& layout, uint8_t seed,
                                    bool verify) {
-    for (size_t i = 0; i + 1 < layout.offsets.size(); ++i) {
-        const uint64_t end = layout.offsets[i] + block_size;
-        if (layout.offsets[i + 1] > end) {
+    std::vector<uint64_t> offsets = layout.offsets;
+    std::sort(offsets.begin(), offsets.end());
+    for (size_t i = 0; i + 1 < offsets.size(); ++i) {
+        const uint64_t end = offsets[i] + block_size;
+        if (layout.piece_bytes != 0 &&
+            offsets[i] / layout.piece_bytes !=
+                offsets[i + 1] / layout.piece_bytes) {
+            continue;
+        }
+        if (offsets[i + 1] > end) {
             void* ptr = (void*)(base + end);
-            const size_t len = layout.offsets[i + 1] - end;
+            const size_t len = offsets[i + 1] - end;
             verify ? verifyData(ptr, len, seed) : fillData(ptr, len, seed);
         }
     }
