@@ -1572,7 +1572,20 @@ impl ExtentStoreEngine {
         validate_extent_store_locator(segment, &locator)?;
         Ok(true)
     }
-
+    fn payload_freed(&self, locator: &str, expected_len: u64) -> Result<bool> {
+        let locator = ExtentStoreLocator::decode(locator)?;
+        if locator.value_len != expected_len {
+            return Err(StoreError::InvalidState(format!(
+                "extent store locator length mismatch: expected {expected_len} actual {}",
+                locator.value_len
+            )));
+        }
+        let inner = self.inner.lock();
+        let Some(segment) = inner.segments.get(&locator.segment_id) else {
+            return Ok(false);
+        };
+        Ok(extent_store_locator_deleted(segment, &locator))
+    }
     fn get(&self, locator: &str, expected_len: u64) -> Result<Option<Vec<u8>>> {
         let locator = ExtentStoreLocator::decode(locator)?;
         if locator.value_len != expected_len {
@@ -5251,6 +5264,266 @@ mod extent_store_engine_tests {
             .expect("scan after delete should succeed");
         assert!(clean);
         assert!(recovered.is_empty());
+    }
+
+    #[test]
+    fn extent_store_manifest_tombstone_keeps_payload_until_delete() {
+        let root = test_extent_store_root("tombstone-before-payload");
+        let segment_size = 1024 * 1024;
+        let payload = b"tombstone-before-payload";
+        let backend = ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
+            .expect("backend should start");
+        let materialized = backend
+            .put_object(&kvcache_cold_backing("order-key", payload), payload)
+            .expect("put should succeed");
+        let device = legacy_manifest_device(root.path());
+        backend
+            .write_manifest(&extent_manifest(
+                "order-key",
+                &materialized,
+                payload.len() as u64,
+            ))
+            .expect("manifest should be written");
+        backend
+            .remove_manifest(&materialized.object_locator)
+            .expect("tombstone should be durable");
+        assert_eq!(
+            backend
+                .engine
+                .get(&materialized.object_locator, payload.len() as u64)
+                .expect("payload read should succeed")
+                .expect("payload should remain"),
+            payload
+        );
+        assert!(backend
+            .manifest_log
+            .scan(&device.cold_tier_id)
+            .expect("manifest scan should succeed")
+            .is_empty());
+        assert!(backend
+            .engine
+            .delete(&materialized.object_locator)
+            .expect("payload delete should succeed"));
+        assert!(backend
+            .engine
+            .get(&materialized.object_locator, payload.len() as u64)
+            .is_err());
+    }
+
+    #[test]
+    fn extent_store_delete_object_tombstones_manifest_and_frees_payload() {
+        let root = test_extent_store_root("delete-object-order");
+        let segment_size = 1024 * 1024;
+        let payload = b"delete-object-order";
+        let backend = ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
+            .expect("backend should start");
+        let materialized = backend
+            .put_object(&kvcache_cold_backing("delete-key", payload), payload)
+            .expect("put should succeed");
+        let device = legacy_manifest_device(root.path());
+        backend
+            .write_manifest(&extent_manifest(
+                "delete-key",
+                &materialized,
+                payload.len() as u64,
+            ))
+            .expect("manifest should be written");
+        assert!(backend
+            .delete_object(&materialized)
+            .expect("delete should succeed"));
+        assert!(backend
+            .engine
+            .get(&materialized.object_locator, payload.len() as u64)
+            .is_err());
+        assert!(backend
+            .manifest_log
+            .scan(&device.cold_tier_id)
+            .expect("manifest scan should succeed")
+            .is_empty());
+    }
+
+    #[test]
+    fn extent_store_delete_object_keeps_payload_when_manifest_tombstone_fails() {
+        let root = test_extent_store_root("tombstone-write-failure");
+        let segment_size = 1024 * 1024;
+        let payload = b"tombstone-write-failure";
+        let backend = ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
+            .expect("backend should start");
+        let materialized = backend
+            .put_object(&kvcache_cold_backing("failure-key", payload), payload)
+            .expect("put should succeed");
+        let device = legacy_manifest_device(root.path());
+        backend
+            .write_manifest(&extent_manifest(
+                "failure-key",
+                &materialized,
+                payload.len() as u64,
+            ))
+            .expect("manifest should be written");
+        let locator = ExtentStoreLocator::decode(&materialized.object_locator)
+            .expect("locator should decode");
+        let live_before = backend
+            .maintenance_stats()
+            .expect("maintenance stats should load")
+            .extent_live_bytes;
+
+        backend.manifest_log.fail_next_append();
+        backend
+            .delete_object(&materialized)
+            .expect_err("delete must fail when the manifest tombstone is not persisted");
+
+        assert_eq!(
+            backend
+                .engine
+                .get(&materialized.object_locator, payload.len() as u64)
+                .expect("payload read should succeed")
+                .expect("payload should remain after a failed tombstone"),
+            payload
+        );
+        assert_eq!(
+            backend
+                .maintenance_stats()
+                .expect("maintenance stats should load")
+                .extent_live_bytes,
+            live_before
+        );
+        {
+            let inner = backend.engine.inner.lock();
+            assert!(
+                !inner
+                    .free_extents
+                    .exact_offsets_by_len
+                    .get(&locator.record_len)
+                    .is_some_and(|offsets| offsets.contains(&(locator.segment_id, locator.offset))),
+                "a failed tombstone must not return the extent to the free list"
+            );
+        }
+        assert_eq!(
+            backend
+                .manifest_log
+                .scan(&device.cold_tier_id)
+                .expect("manifest scan should succeed")
+                .len(),
+            1,
+            "the live manifest should remain after a failed tombstone"
+        );
+
+        assert!(backend
+            .delete_object(&materialized)
+            .expect("retry after the tombstone failure should succeed"));
+        assert!(backend
+            .engine
+            .get(&materialized.object_locator, payload.len() as u64)
+            .is_err());
+        assert!(backend
+            .manifest_log
+            .scan(&device.cold_tier_id)
+            .expect("manifest scan should succeed")
+            .is_empty());
+        assert_eq!(
+            backend
+                .maintenance_stats()
+                .expect("maintenance stats should load")
+                .extent_live_bytes,
+            0
+        );
+        {
+            let inner = backend.engine.inner.lock();
+            assert!(
+                inner
+                    .free_extents
+                    .exact_offsets_by_len
+                    .get(&locator.record_len)
+                    .is_some_and(|offsets| offsets.contains(&(locator.segment_id, locator.offset))),
+                "a successful retry should return the extent to the free list"
+            );
+        }
+
+        let reused = backend
+            .put_object(&kvcache_cold_backing("reused-key", payload), payload)
+            .expect("put after delete should reuse the freed extent");
+        let reused_locator = ExtentStoreLocator::decode(&reused.object_locator)
+            .expect("reused locator should decode");
+        assert_eq!(reused_locator.segment_id, locator.segment_id);
+        assert_eq!(reused_locator.offset, locator.offset);
+        assert_eq!(reused_locator.record_len, locator.record_len);
+        assert_ne!(reused_locator.generation, locator.generation);
+    }
+
+    #[test]
+    fn extent_store_startup_tombstones_manifest_for_journaled_payload() {
+        let root = test_extent_store_root("startup-stale-manifest");
+        let segment_size = 1024 * 1024;
+        let payload = b"startup-stale-manifest";
+        let materialized = {
+            let backend =
+                ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
+                    .expect("backend should start");
+            let materialized = backend
+                .put_object(&kvcache_cold_backing("stale-key", payload), payload)
+                .expect("put should succeed");
+            backend
+                .write_manifest(&extent_manifest(
+                    "stale-key",
+                    &materialized,
+                    payload.len() as u64,
+                ))
+                .expect("manifest should be written");
+            assert!(backend
+                .engine
+                .delete(&materialized.object_locator)
+                .expect("payload delete should succeed"));
+            materialized
+        };
+        let device = legacy_manifest_device(root.path());
+        let backend = ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
+            .expect("backend should restart");
+        let (recovered, clean) = backend
+            .scan_recovered_objects(&device)
+            .expect("startup scan should succeed");
+        assert!(clean);
+        assert!(recovered.is_empty());
+        assert!(backend
+            .manifest_log
+            .scan(&device.cold_tier_id)
+            .expect("manifest scan should succeed")
+            .iter()
+            .all(|manifest| manifest.object_locator != materialized.object_locator));
+        drop(backend);
+        let backend = ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
+            .expect("backend should restart after repair");
+        assert!(backend
+            .manifest_log
+            .scan(&device.cold_tier_id)
+            .expect("repaired manifest scan should succeed")
+            .iter()
+            .all(|manifest| manifest.object_locator != materialized.object_locator));
+        let (recovered, clean) = backend
+            .scan_recovered_objects(&device)
+            .expect("second startup scan should succeed");
+        assert!(clean);
+        assert!(recovered.is_empty());
+    }
+
+    fn extent_manifest(
+        key: &str,
+        materialized: &mooncake_store_core::ColdBackingRoute,
+        length: u64,
+    ) -> ColdObjectManifest {
+        ColdObjectManifest {
+            key: ObjectKey::new(format!("tenant::{key}")),
+            namespace: None,
+            logical_key: Some(key.to_string()),
+            canonical_key: Some(format!("tenant/default/default/{key}")),
+            sharing_scope: None,
+            qos_tier: None,
+            storage_policy: None,
+            route_version: RouteVersion(1),
+            cold_tier_id: "kvcache-extent".to_string(),
+            object_locator: materialized.object_locator.clone(),
+            length,
+            checksum: materialized.checksum,
+        }
     }
 
     fn legacy_manifest_device(root: &std::path::Path) -> ResolvedColdTierTarget {

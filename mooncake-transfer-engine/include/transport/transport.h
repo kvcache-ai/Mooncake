@@ -248,6 +248,7 @@ class Transport {
                 uint32_t retry_cnt;
                 uint32_t max_retry_cnt;
                 RdmaEndPoint *endpoint;  // Endpoint used for this transfer
+                void *dc_target;  // Resolved DcPeerTarget* when DC mode is used
                 RdmaCompletionToken auto_gid_token;
                 int qp_index;
             } rdma;

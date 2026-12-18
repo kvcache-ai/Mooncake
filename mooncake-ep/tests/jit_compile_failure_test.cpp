@@ -13,7 +13,10 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <jit/elastic_combine_reduce_epilogue_jit.h>
+#include <jit/elastic_dispatch_copy_epilogue_jit.h>
 #include <jit/jit_runtime.hpp>
+#include <mooncake_ep_exception.cuh>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -27,6 +30,15 @@
 #include <iterator>
 #include <string>
 #include <system_error>
+
+extern "C" {
+void jit_test_stub_set_sm(int major, int minor);
+void jit_test_stub_reset_launch_record();
+void jit_test_stub_get_launch_record(int* total_launches, int* last_used_ex,
+                                     unsigned int* last_shared_bytes,
+                                     int* last_configured_smem_bytes,
+                                     int* last_cooperative, int* last_pdl);
+}
 
 namespace mooncake {
 namespace jit {
@@ -148,7 +160,8 @@ class TestDirectory {
 
 int RunChild(const fs::path& cache_root, const fs::path& nvcc,
              const std::string& mode, const fs::path& count_file,
-             const fs::path& source_dir, const fs::path& log_path) {
+             const fs::path& source_dir, const fs::path& log_path,
+             const char* child_flag = "--jit-child") {
     const pid_t pid = fork();
     if (pid == 0) {
         const int log_fd =
@@ -162,7 +175,10 @@ int RunChild(const fs::path& cache_root, const fs::path& nvcc,
         setenv("MOONCAKE_EP_JIT_NVCC", nvcc.c_str(), 1);
         setenv("MOONCAKE_EP_JIT_SOURCE_DIR", source_dir.c_str(), 1);
         setenv("MOONCAKE_EP_JIT_LOG", "1", 1);
-        setenv("FAKE_NVCC_MODE", mode.c_str(), 1);
+        setenv(
+            "FAKE_NVCC_MODE",
+            std::string(child_flag) == "--jit-child" ? mode.c_str() : "success",
+            1);
         setenv("FAKE_NVCC_COUNT_FILE", count_file.c_str(), 1);
         setenv("NVCC_ARCH_FLAGS", "-arch=sm_90", 1);
         unsetenv("NVCC");
@@ -173,7 +189,7 @@ int RunChild(const fs::path& cache_root, const fs::path& nvcc,
         unsetenv("MOONCAKE_EP_JIT_CUDA_INCLUDE_DIR");
         unsetenv("NCCL_HOME");
         unsetenv("NVCC_EXTRA_FLAGS");
-        execl(test_executable.c_str(), test_executable.c_str(), "--jit-child",
+        execl(test_executable.c_str(), test_executable.c_str(), child_flag,
               cache_root.c_str(), nvcc.c_str(), mode.c_str(),
               count_file.c_str(), source_dir.c_str(), nullptr);
         _exit(126);
@@ -374,6 +390,105 @@ TEST(JitCompileFailureTest, FailedVersionProbeDoesNotCreateCacheArtifacts) {
     EXPECT_NE(log.find("errno=2"), std::string::npos);
 }
 
+int EpilogueChild(int argc, char** argv) {
+    if (argc != 7) return 125;
+    setenv("MOONCAKE_EP_JIT_CACHE_DIR", argv[2], 1);
+    setenv("MOONCAKE_EP_JIT_NVCC", argv[3], 1);
+    setenv("FAKE_NVCC_MODE", "success", 1);
+    setenv("FAKE_NVCC_COUNT_FILE", argv[5], 1);
+    setenv("MOONCAKE_EP_JIT_SOURCE_DIR", argv[6], 1);
+
+    const int sm = std::atoi(argv[4]);
+    const int exp_pdl = sm >= 90 ? 1 : 0;
+    jit_test_stub_set_sm(sm / 10, sm % 10);
+    jit_test_stub_reset_launch_record();
+
+    alignas(64) char d_buf[256]{}, c_buf[256]{};
+    const auto& d_args =
+        *reinterpret_cast<const elastic::DispatchCopyEpilogueKernelArgs*>(
+            d_buf);
+    const auto& c_args =
+        *reinterpret_cast<const elastic::CombineReduceEpilogueKernelArgs*>(
+            c_buf);
+
+    auto check = [&](int total, int ex, unsigned int smem, int coop, int pdl) {
+        int t = 0, u = 0, cfg = 0, co = 0, p = 0;
+        unsigned int sh = 0;
+        jit_test_stub_get_launch_record(&t, &u, &sh, &cfg, &co, &p);
+        return t == total && u == ex && sh == smem &&
+               cfg == static_cast<int>(smem) && co == coop && p == pdl;
+    };
+
+    for (int i = 0; i < 2; ++i) {
+        launch_elastic_dispatch_copy_epilogue_jit(
+            false, false, 1, 8, 132, 1, 8, 7168, 56, 128, 256, 8,
+            i == 0 ? 232448 : 0, d_args, nullptr);
+        if (!check(i + 1, exp_pdl, 60416, 0, exp_pdl)) return 10 + i;
+    }
+    for (int i = 0; i < 2; ++i) {
+        launch_elastic_combine_reduce_epilogue_jit(8, 132, 1, 8, 4096, 128, 256,
+                                                   8, i == 0 ? 232448 : 0,
+                                                   c_args, nullptr);
+        if (!check(i + 3, exp_pdl, 65536, 0, exp_pdl)) return 12 + i;
+    }
+
+    static const char coop_src[] = "extern \"C\" __global__ void c() {}";
+    static const int coop_id = 0;
+    JitKernelVariant v{"coop_check", "default_coop", coop_src, "c", &coop_id};
+    v.runtime_key = 99;
+    v.num_blocks = 24;
+    v.block_dim = 256;
+    v.dynamic_smem_bytes = 4096;
+    v.min_sm = 80;
+    std::string err;
+    if (launch_jit_kernel(v, nullptr, 0, nullptr, &err) !=
+            JitKernelStatus::kLaunched ||
+        !check(5, 1, 4096, 1, 0)) {
+        return 14;
+    }
+    return 0;
+}
+
+TEST(JitCompileFailureTest, EpilogueRejectsUndersizedSmem) {
+    jit_test_stub_reset_launch_record();
+    alignas(64) char d_buf[256]{}, c_buf[256]{};
+    const auto& d_args =
+        *reinterpret_cast<const elastic::DispatchCopyEpilogueKernelArgs*>(
+            d_buf);
+    const auto& c_args =
+        *reinterpret_cast<const elastic::CombineReduceEpilogueKernelArgs*>(
+            c_buf);
+
+    for (int bad : {60415, 1, -1}) {
+        EXPECT_THROW(launch_elastic_dispatch_copy_epilogue_jit(
+                         false, false, 1, 8, 132, 1, 8, 7168, 56, 128, 256, 8,
+                         bad, d_args, nullptr),
+                     EPException);
+    }
+    for (int bad : {65535, 1024, -1}) {
+        EXPECT_THROW(launch_elastic_combine_reduce_epilogue_jit(
+                         8, 132, 1, 8, 4096, 128, 256, 8, bad, c_args, nullptr),
+                     EPException);
+    }
+    int total = -1;
+    jit_test_stub_get_launch_record(&total, nullptr, nullptr, nullptr, nullptr,
+                                    nullptr);
+    EXPECT_EQ(total, 0);
+}
+
+TEST(JitCompileFailureTest, EpilogueLaunchAttrsMatchSmArch) {
+    for (const char* sm : {"90", "89"}) {
+        TestDirectory dir;
+        const ChildCase item = MakeCase(dir.path());
+        WriteNvcc(item.nvcc);
+        ASSERT_EQ(RunChild(item.cache, item.nvcc, sm, item.count, item.source,
+                           item.log, "--epilogue-child"),
+                  0)
+            << "sm=" << sm << "\n"
+            << ReadFile(item.log);
+    }
+}
+
 }  // namespace
 }  // namespace jit
 }  // namespace mooncake
@@ -381,6 +496,9 @@ TEST(JitCompileFailureTest, FailedVersionProbeDoesNotCreateCacheArtifacts) {
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--jit-child") {
         return mooncake::jit::LaunchChild(argc, argv);
+    }
+    if (argc > 1 && std::string(argv[1]) == "--epilogue-child") {
+        return mooncake::jit::EpilogueChild(argc, argv);
     }
     mooncake::jit::test_executable = std::filesystem::absolute(argv[0]);
     testing::InitGoogleTest(&argc, argv);
