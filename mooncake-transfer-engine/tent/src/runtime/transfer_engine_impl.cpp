@@ -19,11 +19,13 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 
@@ -2316,8 +2318,10 @@ class CachedBufferLookup {
 // one prepareSubmit() call.
 //
 // Design trade-offs for 8 sets x 4 ways (vs 32x1 direct-mapped or 1x32 scan):
-// - Indexing by `target_id & (kSets - 1)` locates one set in O(1) and probes
-//   at most 4 ways (1 comparison in the common single-buffer hit case).
+// - Indexing mixes `target_id` with `target_key->addr` so requests targeting
+//   multiple remote buffers under the same `target_id` (e.g., multi-device
+//   standalone holders) spread across all 8 sets instead of colliding in one
+//   4-way set, while single-buffer peers remain O(1) with 1 comparison on hit.
 // - Even when no size-constrained policy is configured (key_by_length_ ==
 //   false), kWays = 4 prevents thrashing when one target_id accesses multiple
 //   separately registered local/remote buffers (distinct source_key/target_key)
@@ -2362,8 +2366,18 @@ struct DirectRouteCache {
     std::optional<BufferKey> last_source_key;
     MemoryType last_source_mtype = MTYPE_UNKNOWN;
 
-    static size_t setFor(SegmentID target_id) {
-        return static_cast<size_t>(target_id) & (kSets - 1);
+    static size_t setFor(SegmentID target_id,
+                         const std::optional<BufferKey>& target_key) {
+        size_t h = static_cast<size_t>(target_id);
+        if (target_key.has_value()) {
+            // Hash the raw address bytes rather than std::hash<uint64_t> (which
+            // is identity on libstdc++), so upper bits of MiB/GiB-aligned
+            // remote buffers spread across sets.
+            const uint64_t addr = target_key->addr;
+            h ^= std::hash<std::string_view>{}(std::string_view(
+                reinterpret_cast<const char*>(&addr), sizeof(addr)));
+        }
+        return h & (kSets - 1);
     }
 
     void clear() {
@@ -2393,7 +2407,7 @@ struct DirectRouteCache {
             return false;
         }
         const size_t key_len = key_by_length_ ? req.length : 0;
-        auto& set = sets[setFor(req.target_id)];
+        auto& set = sets[setFor(req.target_id, boundary.target_key)];
         for (size_t w = 0; w < kWays; ++w) {
             auto& e = set.ways[w];
             if (!e.valid || e.target_id != req.target_id ||
@@ -2431,7 +2445,7 @@ struct DirectRouteCache {
             last_source_mtype = mtype;
         }
         const size_t key_len = key_by_length_ ? req.length : 0;
-        auto& set = sets[setFor(req.target_id)];
+        auto& set = sets[setFor(req.target_id, boundary.target_key)];
         size_t slot = 0;
         uint64_t oldest_use = std::numeric_limits<uint64_t>::max();
         for (size_t w = 0; w < kWays; ++w) {
