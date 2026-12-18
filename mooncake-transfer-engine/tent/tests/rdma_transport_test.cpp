@@ -360,6 +360,12 @@ class RdmaTransportTestPeer {
                                      uint64_t now_ns) {
         workers.expireTimedOutSlices(ctx, now_ns);
     }
+    static uint64_t unpostableEpoch(const Workers& workers) {
+        return workers.unpostableEpoch();
+    }
+    static uint64_t cleanUnpostableEpoch(const WorkerContext& worker) {
+        return worker.clean_unpostable_epoch;
+    }
 
     static Status notifyStatusForEndpointFailure(const Status& failure) {
         return RdmaTransport::notifyStatusForEndpointFailure(failure);
@@ -5660,6 +5666,210 @@ TEST_F(RdmaWorkersSharedQpTest, SliceResolvedWhileQueuedIsDroppedNotPosted) {
 // read guard, so the queue pair's slice queue has to serialize them itself:
 // every slice posted is acknowledged exactly once, and the queue and its
 // work-request depth end empty.
+std::shared_ptr<RdmaEndPoint> setupLocalAbsentRnicEndpoint(
+    RdmaTransport& transport, RdmaContext& context,
+    const std::shared_ptr<ControlService>& metadata, const std::string& name,
+    const std::string& machine_id, std::vector<char>& buffer) {
+    RdmaTransportTestPeer::bindMetadata(transport, metadata);
+    const auto st =
+        metadata->segmentManager().updateLocal([&](SegmentDesc& segment) {
+            segment.type = SegmentType::Memory;
+            segment.name = name;
+            segment.machine_id = machine_id;
+            auto& memory = std::get<MemorySegmentDesc>(segment.detail);
+            auto status = memory.topology.parse(
+                R"({"nics":[{"name":"mc-tcp-0","type":1},
+                {"name":"mc-absent-rnic-1","type":0}],
+                "mems":[{"name":"cpu:0","type":0,
+                "device_list":{"rank0":[1]}}]})");
+            if (!status.ok()) return status;
+            BufferDesc desc;
+            desc.addr = reinterpret_cast<uint64_t>(buffer.data());
+            desc.length = buffer.size();
+            desc.location = "cpu:0";
+            desc.lkey = {0, 101};
+            desc.rkey = {0, 201};
+            memory.buffers = {desc};
+            return Status::OK();
+        });
+    EXPECT_TRUE(st.ok());
+    auto endpoint = context.endpointStore()->getOrInsert(
+        MakeNicPath(name, "mc-absent-rnic-1"));
+    EXPECT_NE(endpoint, nullptr);
+    if (endpoint) RdmaEndPointTestPeer::markReady(endpoint);
+    return endpoint;
+}
+
+TEST_F(RdmaWorkersSharedQpTest,
+       CancelEpochPrunesQueuedAndLateIncomingWithoutPosting) {
+    RdmaTransportTestPeer::setSliceTimeout(*workers_, UINT64_MAX);
+    selector_->setSmartSelection(false);
+    auto metadata = std::make_shared<ControlService>("p2p", "", nullptr);
+    std::vector<char> buffer(4096);
+    auto endpoint = setupLocalAbsentRnicEndpoint(transport_, *context_,
+                                                 metadata, "cancel-epoch-local",
+                                                 "cancel-epoch-host", buffer);
+    ASSERT_NE(endpoint, nullptr);
+    auto& worker = RdmaTransportTestPeer::workerContext(*workers_, 0);
+
+    RdmaTransportTestPeer::postSend(*workers_, 0);
+    const uint64_t epoch_before =
+        RdmaTransportTestPeer::unpostableEpoch(*workers_);
+    EXPECT_EQ(RdmaTransportTestPeer::cleanUnpostableEpoch(worker),
+              epoch_before);
+
+    auto* cancelled_queued = makeSlice();
+    auto* cancelled_incoming = makeSlice();
+    auto* cancelled_late = makeSlice();
+    cancelled_incoming->task = cancelled_queued->task;
+    cancelled_late->task = cancelled_queued->task;
+    cancelled_queued->task->num_slices = 3;
+    cancelled_queued->task->ref_count.store(4);
+
+    auto* live_queued = makeSlice();
+    for (auto* s :
+         {cancelled_queued, cancelled_incoming, cancelled_late, live_queued}) {
+        s->source_addr = buffer.data();
+        s->target_addr = reinterpret_cast<uint64_t>(buffer.data());
+        s->length = buffer.size();
+        s->source_dev_id = kDev;
+        s->target_dev_id = kDev;
+        s->task->request.target_id = LOCAL_SEGMENT_ID;
+        s->owner_worker = 0;
+        s->counted_lane = 0;
+        s->enqueue_ts = getCurrentTimeInNano();
+        worker.inflight_slices.fetch_add(1);
+    }
+
+    RdmaTransportTestPeer::queuePostPath(*workers_, 0, kDev, LOCAL_SEGMENT_ID,
+                                         kDev, cancelled_queued);
+    RdmaTransportTestPeer::queuePostPath(*workers_, 0, kDev, LOCAL_SEGMENT_ID,
+                                         kDev, live_queued);
+    RdmaSliceList incoming_list{cancelled_incoming, 1};
+    worker.queues[PRIO_HIGH].push(incoming_list);
+
+    ASSERT_TRUE(workers_->cancel(cancelled_queued->task).ok());
+    const uint64_t epoch_after =
+        RdmaTransportTestPeer::unpostableEpoch(*workers_);
+    EXPECT_EQ(epoch_after, epoch_before + 1);
+
+    RdmaTransportTestPeer::postSend(*workers_, 0);
+    ASSERT_EQ(post_order.size(), 1u);
+    EXPECT_EQ(post_order[0], live_queued);
+    EXPECT_EQ(cancelled_queued->word, CANCELED);
+    EXPECT_EQ(cancelled_queued->retry_count, 0u);
+    EXPECT_EQ(cancelled_incoming->word, CANCELED);
+    EXPECT_EQ(cancelled_incoming->retry_count, 0u);
+    EXPECT_EQ(RdmaTransportTestPeer::cleanUnpostableEpoch(worker), epoch_after);
+
+    RdmaSliceList late_list{cancelled_late, 1};
+    worker.queues[PRIO_HIGH].push(late_list);
+    RdmaTransportTestPeer::postSend(*workers_, 0);
+    EXPECT_EQ(post_order.size(), 1u);
+    EXPECT_EQ(cancelled_late->word, CANCELED);
+    EXPECT_EQ(cancelled_late->retry_count, 0u);
+    EXPECT_EQ(RdmaTransportTestPeer::unpostableEpoch(*workers_), epoch_after);
+
+    ibv_wc wc{};
+    wc.wr_id = reinterpret_cast<uint64_t>(live_queued);
+    wc.status = IBV_WC_SUCCESS;
+    cq_completions.push_back(wc);
+    RdmaTransportTestPeer::pollCompletions(*workers_, 0);
+    EXPECT_EQ(worker.inflight_slices.load(), 0);
+}
+
+TEST_F(RdmaWorkersSharedQpTest,
+       CrossLaneTimeoutAdvancesEpochAndPrunesQueuedRequest) {
+    auto* slice = postSlice(/*lane=*/1, /*enqueue_ts=*/0);
+    auto& lane0 = RdmaTransportTestPeer::workerContext(*workers_, 0);
+    auto& lane1 = RdmaTransportTestPeer::workerContext(*workers_, 1);
+
+    completeWith(slice, IBV_WC_RETRY_EXC_ERR);
+    ASSERT_EQ(lane0.inflight_slices.load(), 1);
+    RdmaSliceList popped = lane0.queues[PRIO_HIGH].pop();
+    ASSERT_EQ(popped.num_slices, 1);
+    RdmaTransportTestPeer::queuePostPath(*workers_, 0, kDev, LOCAL_SEGMENT_ID,
+                                         kDev, slice);
+
+    const uint64_t epoch_before =
+        RdmaTransportTestPeer::unpostableEpoch(*workers_);
+    RdmaTransportTestPeer::clearReclaimed(lane1);
+    RdmaTransportTestPeer::setSliceTimeout(*workers_, 1'000'000);
+    RdmaTransportTestPeer::expireTimedOutSlices(*workers_, lane1,
+                                                /*now_ns=*/2'000'000);
+    ASSERT_EQ(slice->word, TIMEOUT);
+    const uint64_t epoch_after =
+        RdmaTransportTestPeer::unpostableEpoch(*workers_);
+    EXPECT_GT(epoch_after, epoch_before);
+
+    const size_t posts_before = post_order.size();
+    RdmaTransportTestPeer::postSend(*workers_, 0);
+    EXPECT_EQ(post_order.size(), posts_before);
+    EXPECT_EQ(lane0.inflight_slices.load(), 0);
+    EXPECT_EQ(RdmaTransportTestPeer::cleanUnpostableEpoch(lane0), epoch_after);
+}
+
+TEST_F(RdmaWorkersSharedQpTest,
+       RetriedSliceTimedOutBeforeEpochAdvanceIsDroppedNotPosted) {
+    constexpr int kBudget = 1;
+    params_->endpoint.max_qp_wr = kBudget;
+    RdmaTransportTestPeer::params(transport_)->endpoint.max_qp_wr = kBudget;
+    RdmaTransportTestPeer::setSliceTimeout(*workers_, UINT64_MAX);
+    selector_->setSmartSelection(false);
+    auto metadata = std::make_shared<ControlService>("p2p", "", nullptr);
+    std::vector<char> buffer(4096);
+    auto endpoint = setupLocalAbsentRnicEndpoint(transport_, *context_,
+                                                 metadata, "retry-race-local",
+                                                 "retry-race-host", buffer);
+    ASSERT_NE(endpoint, nullptr);
+    auto& lane0 = RdmaTransportTestPeer::workerContext(*workers_, 0);
+
+    // Fill the single QP slot so the next retried slice parks in
+    // lane0.requests.
+    auto* blocker = makeSlice();
+    auto* retried = makeSlice();
+    retried->retry_count = 1;
+    for (auto* s : {blocker, retried}) {
+        s->source_addr = buffer.data();
+        s->target_addr = reinterpret_cast<uint64_t>(buffer.data());
+        s->length = buffer.size();
+        s->task->request.target_id = LOCAL_SEGMENT_ID;
+        s->owner_worker = 0;
+        s->counted_lane = 0;
+        s->enqueue_ts = getCurrentTimeInNano();
+        lane0.inflight_slices.fetch_add(1);
+    }
+    RdmaSliceList b_list{blocker, 1};
+    RdmaSliceList r_list{retried, 1};
+    lane0.queues[PRIO_HIGH].push(b_list);
+    RdmaTransportTestPeer::postSend(*workers_, 0);
+    ASSERT_EQ(post_order.size(), 1u);
+    ASSERT_EQ(post_order[0], blocker);
+
+    // Pop retried slice into lane0.requests while QP is full.
+    lane0.queues[PRIO_HIGH].push(r_list);
+    RdmaTransportTestPeer::postSend(*workers_, 0);
+    ASSERT_EQ(post_order.size(), 1u);
+
+    // Model lane 1 writing TIMEOUT and being preempted BEFORE
+    // noteUnpostableEvent(): unpostable_epoch_ does NOT advance, yet lane 0
+    // must still drop retried.
+    const uint64_t epoch_before =
+        RdmaTransportTestPeer::unpostableEpoch(*workers_);
+    updateSliceStatus(retried, TIMEOUT);
+    ASSERT_EQ(RdmaTransportTestPeer::unpostableEpoch(*workers_), epoch_before);
+
+    ibv_wc wc{};
+    wc.wr_id = reinterpret_cast<uint64_t>(blocker);
+    wc.status = IBV_WC_SUCCESS;
+    cq_completions.push_back(wc);
+    RdmaTransportTestPeer::pollCompletions(*workers_, 0);
+
+    RdmaTransportTestPeer::postSend(*workers_, 0);
+    EXPECT_EQ(post_order.size(), 1u);
+    EXPECT_EQ(lane0.inflight_slices.load(), 0);
+}
+
 TEST_F(RdmaWorkersSharedQpTest, TwoLanesOnOneQueuePairKeepTheSliceQueueIntact) {
     constexpr int kSlices = 20000;
     RdmaEndPointTestPeer::markReady(endpoint_);
