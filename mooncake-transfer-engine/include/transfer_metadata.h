@@ -22,6 +22,7 @@
 #include <json/json.h>  // CentOS
 #endif
 #include <netdb.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -63,6 +64,8 @@ class TransferMetadata {
         uint32_t lid{0};
         std::string gid;
         std::string eid;  // for ub
+        uint32_t dct_num{0};
+        uint64_t dc_key{0};
 
         bool operator==(const DeviceDesc &other) const = default;
     };
@@ -112,6 +115,8 @@ class TransferMetadata {
         uint64_t devicePort{0};
         uint64_t pid{0};
         std::vector<std::string> endpoints;
+        std::vector<int32_t> endpoint_physical_ids;
+        std::string boot_id;
 
         bool operator==(const RankInfoDesc &other) const = default;
     };
@@ -191,6 +196,9 @@ class TransferMetadata {
         uint64_t metadata_version{0};
 #ifdef USE_BAREX
         uint16_t barex_port{0};
+        // Holds barex_port bound until barex is about to listen on it, so the
+        // port cannot be stolen while RDMA resources are being set up.
+        int tmp_sockfd{-1};
 #endif
         int sockfd{-1};  // Local reservation; transferred by addRpcMetaEntry().
     };
@@ -336,6 +344,20 @@ class TransferMetadata {
 
     const RpcMetaDesc &localRpcMeta() const { return local_rpc_meta_; }
 
+    // Releases the socket reserving barex_port, if one is still held. It must
+    // be called right before barex binds that port: the reservation is not
+    // shared via SO_REUSEPORT, so keeping it open would make the bind fail.
+    // Also called on teardown so the port is not held when barex never
+    // starts. Idempotent.
+    void closeTmpFd() {
+#ifdef USE_BAREX
+        if (local_rpc_meta_.tmp_sockfd >= 0) {
+            close(local_rpc_meta_.tmp_sockfd);
+            local_rpc_meta_.tmp_sockfd = -1;
+        }
+#endif
+    }
+
     using OnReceiveHandShake = std::function<int(const HandShakeDesc &peer_desc,
                                                  HandShakeDesc &local_desc)>;
     int startHandshakeDaemon(OnReceiveHandShake on_receive_handshake,
@@ -381,7 +403,6 @@ class TransferMetadata {
     std::string getFullMetadataKey(const std::string &segment_name) const;
     void startMetadataRefreshPollingIfNeeded();
     void stopMetadataRefreshPollingThread();
-    void metadataRefreshPollingLoop(uint64_t refresh_interval_seconds);
 
     bool p2p_handshake_mode_{false};
     std::string common_key_prefix_;
@@ -413,10 +434,8 @@ class TransferMetadata {
 
     std::shared_ptr<HandShakePlugin> handshake_plugin_;
     std::shared_ptr<MetadataStoragePlugin> storage_plugin_;
-    std::mutex metadata_refresh_mutex_;
-    std::condition_variable metadata_refresh_cv_;
-    std::atomic<bool> should_stop_metadata_refresh_thread_{false};
-    std::thread metadata_refresh_thread_;
+    struct MetadataRefreshPoller;
+    std::unique_ptr<MetadataRefreshPoller> metadata_refresh_poller_;
 };
 
 }  // namespace mooncake

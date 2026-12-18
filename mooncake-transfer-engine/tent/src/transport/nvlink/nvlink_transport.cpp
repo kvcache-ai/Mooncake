@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "cuda_driver.h"
+
 #include "tent/transport/nvlink/nvlink_transport.h"
 
 #include <bits/stdint-uintn.h>
@@ -301,9 +303,7 @@ Status NVLinkTransport::install(std::string& local_segment_name,
     conf_ = conf;
     machine_id_ = metadata->segmentManager().getLocal()->machine_id;
     installed_ = true;
-    // Copies below this size run as a blocking cudaMemcpy instead of the
-    // async stream + completion-event pipeline (see startTransfer). KiB
-    // units; 0 disables the sync fast path.
+    // Single-copy threshold in KiB. Zero disables the synchronous fast path.
     async_memcpy_threshold_ =
         conf_->get("transports/nvlink/async_memcpy_threshold", 2048) * 1024;
     host_register_ = conf_->get("transports/nvlink/host_register", false);
@@ -515,14 +515,8 @@ void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
                                     NVLinkSubBatch* batch) {
     if (tasks.empty()) return;
 
-    // A single small copy completes faster with a blocking cudaMemcpy than
-    // with the async stream + completion-event pipeline: the sync call
-    // returns already-completed and saves the fixed event record/poll
-    // notification latency, while the copy itself runs at the same speed.
-    // Only single-task batches take this path: batched submissions amortize
-    // the per-copy submit cost across tasks, and blocking copies serialize
-    // inside the driver under concurrency, so multi-task batches and sizes
-    // at/above async_memcpy_threshold_ keep the async pipeline.
+    // Use the batch's nonblocking stream for a single small copy. The legacy
+    // default stream would also wait for unrelated work on blocking streams.
     if (async_memcpy_threshold_ > 0 && tasks.size() == 1 &&
         tasks[0]->request.length < async_memcpy_threshold_) {
         NVLinkTask* task = tasks[0];
@@ -552,8 +546,12 @@ void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
                 return;
             }
         }
-        auto err =
-            cudaMemcpy(dst, src, task->request.length, cudaMemcpyDefault);
+        const auto stream = batch->sync_stream.get();
+        auto err = cudaMemcpyAsync(dst, src, task->request.length,
+                                   cudaMemcpyDefault, stream);
+        if (err == cudaSuccess) {
+            err = cudaStreamSynchronize(stream);
+        }
         if (saved_device >= 0 && saved_device != batch->stream_device_id) {
             cudaSetDevice(saved_device);
         }
@@ -561,7 +559,7 @@ void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
             task->transferred_bytes = task->request.length;
             task->status_word = TransferStatusEnum::COMPLETED;
         } else {
-            LOG(ERROR) << "NVLinkTransport: synchronous cudaMemcpy failed: "
+            LOG(ERROR) << "NVLinkTransport: small copy or stream wait failed: "
                        << cudaGetErrorString(err);
             task->status_word = TransferStatusEnum::FAILED;
         }
@@ -750,10 +748,10 @@ Status NVLinkTransport::addMemoryBuffer(BufferDesc& desc,
         // VMM allocations have driver allocation handles, but
         // cudaIpcGetMemHandle only supports cudaMalloc-backed pointers.
         CUmemGenericAllocationHandle generic_handle;
-        CUresult retain_result =
-            cuMemRetainAllocationHandle(&generic_handle, (void*)desc.addr);
+        CUresult retain_result = MOONCAKE_CUDA_SYMBOL(
+            cuMemRetainAllocationHandle)(&generic_handle, (void*)desc.addr);
         if (retain_result == CUDA_SUCCESS) {
-            cuMemRelease(generic_handle);
+            MOONCAKE_CUDA_SYMBOL(cuMemRelease)(generic_handle);
             CHECK_STATUS(restoreCudaDeviceForLocation(location, saved_dev));
             LOG(INFO) << "NVLinkTransport: memory region " << (void*)desc.addr
                       << " is not cudaMalloc-backed; skip CUDA IPC export.";
@@ -767,8 +765,8 @@ Status NVLinkTransport::addMemoryBuffer(BufferDesc& desc,
         // preserving BufferDesc's logical addr and length.
         CUdeviceptr base_ptr = 0;
         size_t alloc_size = 0;
-        CUresult cu_err = cuMemGetAddressRange(&base_ptr, &alloc_size,
-                                               (CUdeviceptr)desc.addr);
+        CUresult cu_err = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange)(
+            &base_ptr, &alloc_size, (CUdeviceptr)desc.addr);
         if (cu_err != CUDA_SUCCESS) {
             LOG(ERROR) << "NVLinkTransport: cuMemGetAddressRange failed for "
                        << "addr 0x" << std::hex << desc.addr << std::dec

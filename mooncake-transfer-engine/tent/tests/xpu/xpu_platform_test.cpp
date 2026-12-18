@@ -39,9 +39,31 @@
 #include "tent/platform/xpu.h"
 #include "tent/runtime/platform.h"
 #include "tent/runtime/topology.h"
+#include "../../src/platform/xpu/xpu_sycl_backend.h"
 
 namespace mooncake {
 namespace tent {
+class XpuSyclBackendTestPeer {
+   public:
+    static sycl::queue fenceQueue(const XpuPlatform::CopyFence &fence) {
+        auto *f = static_cast<XpuSyclBackend::CopyFence *>(fence.get());
+        return f->pending_.at(0).cq.queue;
+    }
+    static std::shared_ptr<std::atomic<uint64_t>> fenceErrors(
+        const XpuPlatform::CopyFence &fence) {
+        auto *f = static_cast<XpuSyclBackend::CopyFence *>(fence.get());
+        return f->pending_.at(0).cq.errors;
+    }
+    static bool idlePoolContains(int device, const sycl::queue &q) {
+        auto &be = XpuSyclBackend::instance();
+        std::lock_guard<std::mutex> lock(be.pool_mu_);
+        for (const auto &cq : be.idle_copy_queues_.at(device)) {
+            if (cq.queue == q) return true;
+        }
+        return false;
+    }
+};
+
 namespace {
 
 // On hardware expected to support dma-buf export, set
@@ -541,6 +563,68 @@ TEST_F(XpuPlatformTest, SubmitCopiesReportsAndCompletesEachCopy) {
 
     EXPECT_TRUE(platform_->free(a, kSize).ok());
     EXPECT_TRUE(platform_->free(b, kSize).ok());
+}
+
+// Concurrent in-flight submitCopies() sub-batches on the same device must own
+// distinct SYCL queues and asynchronous-error counters, so an async error on
+// one sub-batch cannot fail a sibling sub-batch or re-enter the idle pool.
+TEST_F(XpuPlatformTest, InFlightSubmitCopiesIsolateQueuesAndErrors) {
+    const size_t kSize = 64 * 1024;
+    MemoryOptions opts;
+    opts.location = "xpu:0";
+    void *dev_a = nullptr;
+    void *dev_b = nullptr;
+    ASSERT_TRUE(platform_->allocate(&dev_a, kSize, opts).ok());
+    ASSERT_TRUE(platform_->allocate(&dev_b, kSize, opts).ok());
+
+    std::vector<uint8_t> seed_a(kSize, 0x3C), seed_b(kSize, 0xA5),
+        out_a(kSize, 0), out_b(kSize, 0), out_c(kSize, 0);
+    ASSERT_TRUE(platform_->copy(dev_a, seed_a.data(), kSize).ok());
+    ASSERT_TRUE(platform_->copy(dev_b, seed_b.data(), kSize).ok());
+
+    std::vector<XpuPlatform::CopyResult> res_a, res_b, res_c;
+    XpuPlatform::CopyFence fence_a, fence_b, fence_c;
+    platform_->submitCopies({{out_a.data(), dev_a, kSize}}, res_a, fence_a);
+    platform_->submitCopies({{out_b.data(), dev_b, kSize}}, res_b, fence_b);
+    ASSERT_NE(fence_a, nullptr);
+    ASSERT_NE(fence_b, nullptr);
+
+    const sycl::queue q_a = XpuSyclBackendTestPeer::fenceQueue(fence_a);
+    const sycl::queue q_b = XpuSyclBackendTestPeer::fenceQueue(fence_b);
+    const auto err_a = XpuSyclBackendTestPeer::fenceErrors(fence_a);
+    const auto err_b = XpuSyclBackendTestPeer::fenceErrors(fence_b);
+    EXPECT_NE(q_a, q_b);
+    EXPECT_NE(err_a.get(), err_b.get());
+
+    // Simulate an asynchronous SYCL queue error delivered to fence_a's queue
+    // while fence_b is simultaneously in flight on the same device.
+    err_a->fetch_add(1, std::memory_order_acq_rel);
+
+    using S = XpuPlatform::CopyStatus;
+    while (XpuPlatform::copyStatus(fence_a) == S::kPending)
+        std::this_thread::yield();
+    while (XpuPlatform::copyStatus(fence_b) == S::kPending)
+        std::this_thread::yield();
+
+    EXPECT_EQ(XpuPlatform::copyStatus(fence_a), S::kFailed);
+    EXPECT_EQ(XpuPlatform::copyStatus(fence_b), S::kCompleted);
+    EXPECT_EQ(0, std::memcmp(out_b.data(), seed_b.data(), kSize));
+
+    // The faulted queue must be discarded, while the healthy queue returns to
+    // the pool and is reused cleanly by a subsequent batch.
+    EXPECT_FALSE(XpuSyclBackendTestPeer::idlePoolContains(0, q_a));
+    EXPECT_TRUE(XpuSyclBackendTestPeer::idlePoolContains(0, q_b));
+
+    platform_->submitCopies({{out_c.data(), dev_b, kSize}}, res_c, fence_c);
+    ASSERT_NE(fence_c, nullptr);
+    EXPECT_NE(XpuSyclBackendTestPeer::fenceQueue(fence_c), q_a);
+    while (XpuPlatform::copyStatus(fence_c) == S::kPending)
+        std::this_thread::yield();
+    EXPECT_EQ(XpuPlatform::copyStatus(fence_c), S::kCompleted);
+    EXPECT_EQ(0, std::memcmp(out_c.data(), seed_b.data(), kSize));
+
+    EXPECT_TRUE(platform_->free(dev_a, kSize).ok());
+    EXPECT_TRUE(platform_->free(dev_b, kSize).ok());
 }
 
 // Cross-process sharing primitives, exercised within one process: exportIpc
