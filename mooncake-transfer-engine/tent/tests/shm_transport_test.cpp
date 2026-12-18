@@ -251,6 +251,12 @@ TEST_P(ShmReleaseTest, FreeRetriesFailedUnlink) {
     EXPECT_EQ(calls_.unlinks, 1);
     EXPECT_EQ(calls_.unmaps, 0);
 
+    BufferDesc desc;
+    desc.addr = reinterpret_cast<uint64_t>(addr_);
+    desc.length = size_;
+    EXPECT_TRUE(transport_.addMemoryBuffer(desc, options_).IsInvalidArgument());
+    EXPECT_TRUE(desc.shm_path.empty());
+
     EXPECT_TRUE(transport_.freeLocalMemory(addr_, size_).ok());
     EXPECT_EQ(calls_.unlinks, 2);
     EXPECT_EQ(calls_.unmaps, 1);

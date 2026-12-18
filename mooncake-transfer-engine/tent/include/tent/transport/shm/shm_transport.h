@@ -114,6 +114,7 @@ class ShmTransport : public Transport {
         std::string path;  // Empty once the backing name has been removed.
         size_t size;
         bool releasing = false;
+        bool release_pending = false;
     };
 
     // Protects the map and each allocation's cleanup state.
