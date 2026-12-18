@@ -2258,14 +2258,18 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
     // Copy identifiers for GPUDirect reachability learning in asyncPollCq.
     // RouteHint pins the metadata snapshot only through this call; completion
     // handling may happen after the segment publishes a replacement snapshot.
-    {
-        LocationParser s(source.location), d(target.location);
-        slice->source_gpu_ordinal = gdrOrdinal(s);
-        slice->target_gpu_ordinal = gdrOrdinal(d);
+    slice->source_gpu_ordinal = gdrOrdinal(source.location);
+    slice->target_gpu_ordinal = gdrOrdinal(target.location);
+    slice->source_nic_name.clear();
+    slice->target_nic_name.clear();
+    slice->target_machine_id.clear();
+    if (slice->source_gpu_ordinal >= 0) {
         const auto* lnic = source.topo->getNicEntry(slice->source_dev_id);
+        if (lnic) slice->source_nic_name = lnic->name;
+    }
+    if (slice->target_gpu_ordinal >= 0) {
         const auto* rnic = target.topo->getNicEntry(slice->target_dev_id);
-        slice->source_nic_name = lnic ? lnic->name : "";
-        slice->target_nic_name = rnic ? rnic->name : "";
+        if (rnic) slice->target_nic_name = rnic->name;
         slice->target_machine_id = target.segment->machine_id;
     }
     if (transport_->params_->log_slice_affinity) {

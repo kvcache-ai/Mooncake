@@ -109,6 +109,18 @@ TEST(TopologyPriorityMatrixTest, RejectsMalformedMatrixEntries) {
         topology.parsePriorityMatrix(R"({"cpu:0": [[1], ["mlx5_1"]]})").ok());
 }
 
+TEST(TopologyPriorityMatrixTest, GdrOrdinalFromLocationString) {
+    for (const std::string location :
+         {"cuda:3", "mlu:1", "cpu:0", "hip:0", "rocm:2", "*", "cuda", "cuda:x",
+          "", "cudax:1"}) {
+        EXPECT_EQ(gdrOrdinal(location), gdrOrdinal(LocationParser(location)))
+            << location;
+    }
+    EXPECT_EQ(gdrOrdinal(std::string("cuda:3")), 3);
+    EXPECT_EQ(gdrOrdinal(std::string("mlu:1")), 1);
+    EXPECT_EQ(gdrOrdinal(std::string("cpu:0")), -1);
+}
+
 TEST(TopologyPriorityMatrixTest, AmdGpuLocationUsesHipPrefixAndRocmAlias) {
     EXPECT_EQ(memTypeFromLocation("hip:0"), Topology::MEM_ROCM);
     EXPECT_EQ(memTypeFromLocation("rocm:3"), Topology::MEM_ROCM);

@@ -2519,7 +2519,7 @@ MergeResult mergeRequests(const std::vector<Request>& requests,
         items.push_back({requests[i], boundaries[i], i});
     }
 
-    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+    auto item_less = [](const Item& a, const Item& b) {
         if (a.req.opcode != b.req.opcode) return a.req.opcode < b.req.opcode;
         if (a.req.target_id != b.req.target_id)
             return a.req.target_id < b.req.target_id;
@@ -2528,7 +2528,9 @@ MergeResult mergeRequests(const std::vector<Request>& requests,
         if (a.req.target_offset != b.req.target_offset)
             return a.req.target_offset < b.req.target_offset;
         return requestSourceAddr(a.req) < requestSourceAddr(b.req);
-    });
+    };
+    if (!std::is_sorted(items.begin(), items.end(), item_less))
+        std::sort(items.begin(), items.end(), item_less);
 
     auto can_merge = [](const Item& last, const Item& curr) {
         if (last.req.opcode != curr.req.opcode ||

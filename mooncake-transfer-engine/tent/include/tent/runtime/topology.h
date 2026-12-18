@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -173,6 +174,14 @@ inline int gdrOrdinal(const LocationParser& location) {
     return (type == "cuda" || type == "mlu") ? location.index() : -1;
 }
 
+inline int gdrOrdinal(const std::string& location) {
+    const auto colon = location.find(':');
+    if (colon == std::string::npos) return -1;
+    const std::string_view type(location.data(), colon);
+    if (type != "cuda" && type != "mlu") return -1;
+    return LocationParser(location).index();
+}
+
 // Canonical AMD GPU location prefix and alias handling live in
 // amd_location.h, shared with the rocm device plugin.
 
@@ -185,10 +194,13 @@ inline std::string makeAmdGpuLocation(int device) {
 // Applied where names enter or leave topology storage so entries stored
 // under a legacy matrix key remain reachable via canonical names.
 inline std::string canonicalizeLocation(const std::string& location) {
+    const auto colon = location.find(':');
+    if (colon == std::string::npos) return location;
+    const std::string_view type(location.data(), colon);
+    if (type != kAmdGpuLocationType && type != kAmdGpuLocationTypeAlias)
+        return location;
     LocationParser parser(location);
-    if (isAmdGpuLocationType(parser.type()) && parser.index() >= 0) {
-        return makeAmdGpuLocation(parser.index());
-    }
+    if (parser.index() >= 0) return makeAmdGpuLocation(parser.index());
     return location;
 }
 
