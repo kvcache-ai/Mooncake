@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -255,7 +256,32 @@ impl CompatSetupArgs {
         } = self;
 
         let keyspace = keyspace.map(MetadataKeyspace::new).unwrap_or_default();
-        let stable_id = stable_id.unwrap_or_else(|| format!("py-store-{}", now_ms()));
+        // The default identity must separate clients: a bare timestamp
+        // collides when several clients (e.g. inference-server ranks or
+        // multiprocess benchmarks) initialize together, and the lease
+        // allocator then treats the later startups as restarts of one client —
+        // each new process takes over the previous lease (higher epoch) and
+        // the earlier clients silently lose their placement identity
+        // (observed as "not enough writable placement targets: reserved=1
+        // need=2" for every put). Combine the timestamp in nanoseconds
+        // (readable in logs; two containers that both run as pid 1 still
+        // differ unless their setup() calls land on the same nanosecond), the
+        // pid (process-local, so distinct processes on one host differ) and a
+        // process-local counter (separates clients created by one process
+        // within the same nanosecond). The id must not contain ':', which
+        // ClientRuntimeId::storage_key() uses as its epoch separator.
+        // Restart-takeover semantics remain available by passing an explicit
+        // stable_id (or MC_STORE_RS_STABLE_ID).
+        let stable_id = stable_id.unwrap_or_else(|| {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let counter = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            format!(
+                "py-store-{}-{}-{}",
+                now_nanos(),
+                std::process::id(),
+                counter
+            )
+        });
         let transport_backend = resolve_transport_backend(transport_backend.as_deref())?;
         let timeouts = timeouts.unwrap_or_else(CompatTimeoutConfig::from_env);
         let cold_tier_targets = resolve_cold_tier_target_config(
@@ -769,6 +795,13 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("time should be monotonic")
         .as_millis() as u64
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time should be monotonic")
+        .as_nanos()
 }
 
 #[cfg(test)]
@@ -1678,5 +1711,119 @@ mod tests {
     fn resolve_cold_tier_target_config_rejects_invalid_json() {
         let result = resolve_cold_tier_target_config(None, Some("not json".to_string()));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn default_stable_id_separates_clients_created_back_to_back() {
+        let build = |host: &str| {
+            CompatSetupArgs {
+                local_hostname: host.to_string(),
+                transport_metadata_url: "redis://cache.local:6381/0".to_string(),
+                metadata_url: "redis://127.0.0.1:6379/0".to_string(),
+                global_segment_size: 4096,
+                local_buffer_size: 1024,
+                eviction_high_watermark_percent: None,
+                eviction_low_watermark_percent: None,
+                max_pending_publications: None,
+                max_pending_publication_bytes: None,
+                protocol: "tcp".to_string(),
+                _rdma_devices: String::new(),
+                transport_rpc_port: None,
+                transport_backend: None,
+                stable_id: None,
+                tenant: "default".to_string(),
+                domain: None,
+                object_set: None,
+                labels: BTreeMap::new(),
+                routed_writes: false,
+                replica_count: 0,
+                route_topk: 2,
+                keyspace: None,
+                expires_at_ms: None,
+                use_hugepage: None,
+                hugepage_size_bytes: None,
+                madv_hugepage: None,
+                timeouts: None,
+                cold_tier_targets: None,
+            }
+            .build()
+            .expect("compat build plan should succeed")
+        };
+
+        // Several ranks (or multiprocess benchmarks) build back to back. A
+        // timestamp-only default collapses them into one client identity, and
+        // the lease allocator then treats every later startup as a restart of
+        // the first client. The test does not pin the clock: distinctness
+        // comes from the process-local counter, which is what makes it
+        // deterministic against the old default.
+        let ids: Vec<String> = (0..3)
+            .map(|index| build(&format!("127.0.0.1:{}", 20000 + index)).stable_id)
+            .collect();
+        assert_ne!(
+            ids[0], ids[1],
+            "distinct clients must not share a stable_id"
+        );
+        assert_ne!(
+            ids[1], ids[2],
+            "distinct clients must not share a stable_id"
+        );
+        assert_ne!(
+            ids[0], ids[2],
+            "distinct clients must not share a stable_id"
+        );
+        for id in &ids {
+            // `<prefix>-<ns>-<pid>-<counter>`; ':' is reserved as the
+            // epoch separator of ClientRuntimeId::storage_key().
+            assert!(
+                id.starts_with("py-store-"),
+                "unexpected default stable_id: {id}"
+            );
+            assert!(
+                !id.contains(':'),
+                "default stable_id must not contain ':': {id}"
+            );
+            assert_eq!(
+                id.split('-').count(),
+                5,
+                "default stable_id should be py-store-<ns>-<pid>-<counter>: {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_stable_id_is_preserved_verbatim() {
+        let plan = CompatSetupArgs {
+            local_hostname: "127.0.0.1:20010".to_string(),
+            transport_metadata_url: "redis://cache.local:6381/0".to_string(),
+            metadata_url: "redis://127.0.0.1:6379/0".to_string(),
+            global_segment_size: 4096,
+            local_buffer_size: 1024,
+            eviction_high_watermark_percent: None,
+            eviction_low_watermark_percent: None,
+            max_pending_publications: None,
+            max_pending_publication_bytes: None,
+            protocol: "tcp".to_string(),
+            _rdma_devices: String::new(),
+            transport_rpc_port: None,
+            transport_backend: None,
+            stable_id: Some("restart-takeover-client".to_string()),
+            tenant: "default".to_string(),
+            domain: None,
+            object_set: None,
+            labels: BTreeMap::new(),
+            routed_writes: false,
+            replica_count: 0,
+            route_topk: 2,
+            keyspace: None,
+            expires_at_ms: None,
+            use_hugepage: None,
+            hugepage_size_bytes: None,
+            madv_hugepage: None,
+            timeouts: None,
+            cold_tier_targets: None,
+        }
+        .build()
+        .expect("compat build plan should succeed");
+        assert_eq!(plan.stable_id, "restart-takeover-client");
     }
 }
