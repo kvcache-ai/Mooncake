@@ -97,6 +97,10 @@ class DistributedStorageBackend : public StorageBackendInterface {
 
     ObjectStorageIoResults BatchDeleteObjects(
         std::span<const std::string> logical_keys);
+    bool SupportsDirectWriteRollback() const override {
+        return UsesObjectStorage();
+    }
+    void RemoveKeys(const std::vector<std::string>& keys) override;
 
     // Key-only storage backend operations cannot safely address DFS objects;
     // callers must use BatchRead/BatchWrite with request-scoped descriptors.

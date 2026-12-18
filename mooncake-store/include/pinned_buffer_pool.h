@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <new>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -38,9 +39,11 @@ class PinnedBufferPool {
               data(static_cast<char*>(this->pinned_host.addr)),
               capacity(this->pinned_host.size) {}
 
+        // Returns an empty Buffer (data == nullptr) on OOM.
         static Buffer Pageable(size_t size) {
             Buffer buf;
-            buf.pageable_host = std::make_unique<char[]>(size);
+            buf.pageable_host.reset(new (std::nothrow) char[size]);
+            if (!buf.pageable_host) return buf;
             buf.data = buf.pageable_host.get();
             buf.capacity = size;
             return buf;
@@ -103,6 +106,7 @@ class PinnedBufferPool {
     }
 
     void Release(Buffer buf) {
+        if (!buf.pinned_host.addr) return;  // Never cache pageable fallback.
         std::lock_guard<std::mutex> lk(mutex_);
         if (pool_.size() < max_pool_size_) {
             pool_.push_back(std::move(buf));

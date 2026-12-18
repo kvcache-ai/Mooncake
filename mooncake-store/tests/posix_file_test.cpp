@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <climits>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -539,6 +540,30 @@ TEST_F(PosixFileTest, VectorReadIsShortOnlyAtEof) {
 }
 
 // Test vectorized read operation
+TEST_F(PosixFileTest, VectorWriteAndReadExceedingIovMax) {
+    PosixFile posix_file(test_filename, test_fd);
+    constexpr size_t kSlices = static_cast<size_t>(IOV_MAX) + 37;
+    constexpr size_t kSliceBytes = 16;
+    std::vector<std::array<char, kSliceBytes>> src(kSlices), dst(kSlices);
+    std::vector<iovec> wiov(kSlices), riov(kSlices);
+    for (size_t i = 0; i < kSlices; ++i) {
+        for (size_t j = 0; j < kSliceBytes; ++j)
+            src[i][j] = static_cast<char>((i * 29 + j * 7 + 3) & 0xff);
+        wiov[i] = {src[i].data(), kSliceBytes};
+        riov[i] = {dst[i].data(), kSliceBytes};
+    }
+    constexpr off_t kOffset = 137;
+    auto wr = posix_file.vector_write(wiov.data(), static_cast<int>(kSlices),
+                                      kOffset);
+    ASSERT_TRUE(wr.has_value());
+    EXPECT_EQ(wr.value(), kSlices * kSliceBytes);
+    auto rd =
+        posix_file.vector_read(riov.data(), static_cast<int>(kSlices), kOffset);
+    ASSERT_TRUE(rd.has_value());
+    EXPECT_EQ(rd.value(), kSlices * kSliceBytes);
+    EXPECT_EQ(dst, src);
+}
+
 TEST_F(PosixFileTest, VectorizedRead) {
     // Clear file content
     ASSERT_EQ(ftruncate(test_fd, 0), 0) << "Failed to truncate file";

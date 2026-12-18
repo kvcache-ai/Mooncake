@@ -317,6 +317,10 @@ The `ClientBuffer` staging area can be registered with `io_uring` as a **fixed b
 - **OffsetAllocatorStorageBackend**: When built with `USE_URING` and `MOONCAKE_OFFLOAD_USE_URING=true`, opens `kv_cache.data` with `O_DIRECT` and `UringFile`; otherwise uses buffered `PosixFile`. Global fixed-buffer registration is driven by `FileStorage` via `UringFile::register_global_buffer()`.
 - **StorageBackendAdaptor (FilePerKey)**: When `use_uring_` is enabled, uses `UringFile` for **both** reads (with `O_DIRECT`) and writes (buffered, without `O_DIRECT`).
 
+### Direct-SSD Write Path (`--direct_ssd_mode`)
+
+When `--direct_ssd_mode=true` is active on the master, eligible single-replica KV puts reserve a writer-local `LOCAL_DISK` replica through `LocalSsdManager::Reserve()` (`kAllowEviction`, `kWriterOnly`), skipping DRAM allocation. On the client, `Client::SubmitLocalDiskWrites` dispatches writer-local writes to `FileStorage::WriteDirectBatch`, which partitions balanced bucket groups, stages device slices per group into `PinnedBufferPool` (on the caller thread for single-group writes and on `BucketStorageBackend::ExecuteOffloadBatches` workers when `groups.size() > 1`), writes across active NVMe disks, and returns a single-shot RAII `LocalDiskWriteLease` holding bucket eviction pins. `Client::FinalizeBatchPut` (and `Client::Put`) then settles the batch in one `BatchFinishLocalDiskPut(client_id, objects, commit, tenant_id)` RPC and calls `LocalDiskWriteLease::Settle(ok_keys, rollback_keys)`.
+
 ---
 
 ## Metadata Recovery on Restart

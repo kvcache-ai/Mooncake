@@ -990,6 +990,8 @@ class RealClient : public PyClient {
     tl::expected<void, ErrorCode> TransferColdRanges(
         const ColdWriteRequest &request, const std::string &endpoint,
         const std::vector<Slice> &slices, const std::vector<uint64_t> &offsets);
+    Client::LocalDiskWriteOutcome HandleLocalDiskWrites(
+        const std::vector<Client::LocalDiskWriteRequest> &requests);
     tl::expected<void, ErrorCode> WriteColdObject(
         const std::string &key, const Replica::Descriptor &replica,
         const std::vector<Slice> &slices, std::optional<uint64_t> checksum);

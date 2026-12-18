@@ -246,6 +246,157 @@ FileStorage::DiskErrorAction FileStorage::ClassifyDiskErrno(int err) {
     }
 }
 
+namespace {
+using Clock = std::chrono::steady_clock;
+template <class F>
+struct ScopeGuard {
+    F fn;
+    ~ScopeGuard() { fn(); }
+};
+void RecordSsdWriteMetrics(SsdMetric* m, size_t ops, int64_t bytes,
+                           Clock::time_point t0) {
+    if (!m || !ops) return;
+    auto us =
+        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0)
+            .count();
+    m->ssd_write_ops.inc(ops), m->ssd_write_bytes.inc(bytes);
+    m->ssd_total_ops.inc(ops), m->ssd_total_bytes.inc(bytes);
+    m->ssd_write_latency_us.observe(us), m->ssd_total_latency_us.observe(us);
+    m->ssd_write_latency_summary.observe(us);
+    m->ssd_total_latency_summary.observe(us);
+}
+struct StagedBatch {
+    PinnedBufferPool& pool;
+    std::vector<PinnedBufferPool::Buffer> bufs;
+    explicit StagedBatch(PinnedBufferPool& p) : pool(p) {}
+    StagedBatch(StagedBatch&&) noexcept = default;
+    ~StagedBatch() {
+        for (auto& b : bufs) pool.Release(std::move(b));
+    }
+};
+StagedBatch StageDeviceBatch(
+    std::unordered_map<std::string, std::vector<Slice>>& batch,
+    PinnedBufferPool& pool,
+    const std::function<void(const std::string&, ErrorCode)>& on_fail) {
+    auto acc = device::GetAcceleratorRegistry().RuntimeAccelerators();
+    StagedBatch out(pool);
+    if (acc.Devices().empty()) return out;
+    std::erase_if(batch, [&](auto& kv) {
+        auto& slices = kv.second;
+        const size_t base = out.bufs.size();
+        auto fail = [&](ErrorCode ec) {
+            while (out.bufs.size() > base) {
+                pool.Release(std::move(out.bufs.back()));
+                out.bufs.pop_back();
+            }
+            on_fail(kv.first, ec);
+            return true;
+        };
+        std::vector<Slice> staged;
+        bool has_device = false;
+        for (size_t i = 0; i < slices.size();) {
+            device::PointerInfo info{};
+            auto* d = slices[i].size
+                          ? acc.FindDeviceForPointer(slices[i].ptr, &info)
+                          : nullptr;
+            if (!d) {
+                if (has_device) staged.push_back(slices[i]);
+                ++i;
+                continue;
+            }
+            if (!has_device) {
+                has_device = true;
+                staged.insert(staged.end(), slices.begin(),
+                              slices.begin() + static_cast<ptrdiff_t>(i));
+            }
+            size_t j = i + 1, run_bytes = slices[i].size;
+            while (j < slices.size()) {
+                if (!slices[j].size) {
+                    ++j;
+                    continue;
+                }
+                device::PointerInfo cur{};
+                auto* dj = acc.FindDeviceForPointer(slices[j].ptr, &cur);
+                if (dj != d || cur.device_id != info.device_id) break;
+                if (slices[j].size >
+                    std::numeric_limits<size_t>::max() - run_bytes)
+                    return fail(ErrorCode::INVALID_PARAMS);
+                run_bytes += slices[j].size;
+                ++j;
+            }
+            if (info.device_id >= 0) d->SetContext(info.device_id);
+            auto b = pool.Acquire(run_bytes);
+            if (!b.data) return fail(ErrorCode::NO_AVAILABLE_HANDLE);
+            size_t off = 0;
+            for (size_t k = i; k < j; ++k) {
+                if (!slices[k].size) continue;
+                if (!d->Copy(b.data + off, slices[k].ptr, slices[k].size,
+                             device::CopyDirection::kDeviceToHost)) {
+                    pool.Release(std::move(b));
+                    return fail(ErrorCode::TRANSFER_FAIL);
+                }
+                off += slices[k].size;
+            }
+            staged.push_back(Slice{b.data, run_bytes});
+            out.bufs.push_back(std::move(b));
+            i = j;
+        }
+        if (has_device) slices = std::move(staged);
+        return false;
+    });
+    return out;
+}
+}  // namespace
+
+struct DirectWriteCoordinator {
+    struct KeyState {
+        bool inflight{false};
+        uint32_t waiters{0};
+    };
+    using PC = BucketStorageBackend::PendingBucketCommit;
+    // Lock order: offload_write_pool_ -> disk_write_mutex -> key_mutex.
+    std::shared_mutex disk_write_mutex;
+    std::mutex key_mutex;
+    std::condition_variable key_cv, drain_cv;
+    std::unordered_map<std::string, KeyState> keys;
+    bool shutdown{false}, disk_fenced{false};
+    std::atomic<bool> closed{false};
+    std::atomic<size_t> inflight_direct_writes{0};
+    SsdMetric* ssd_metric{nullptr};
+    std::function<void()> invalidate_cold_reads;
+    void DropKeys(std::span<const std::string> drop, bool clear) noexcept {
+        if (drop.empty()) return;
+        {
+            std::lock_guard lk(key_mutex);
+            for (const auto& k : drop)
+                if (auto it = keys.find(k); it != keys.end()) {
+                    if (clear) it->second.inflight = false;
+                    if (--it->second.waiters == 0) keys.erase(it);
+                }
+        }
+        if (clear) key_cv.notify_all();
+    }
+    void SettleStorage(StorageBackendInterface* be, std::vector<PC>& bkts,
+                       const std::vector<std::string>& rb, size_t ops,
+                       int64_t bytes, Clock::time_point t0) {
+        auto* bb = dynamic_cast<BucketStorageBackend*>(be);
+        bool excl = !bb && !rb.empty() && be;
+        if (!bb && !excl && !ops) return bkts.clear();
+        std::shared_lock sl(disk_write_mutex, std::defer_lock);
+        std::unique_lock ul(disk_write_mutex, std::defer_lock);
+        excl ? ul.lock() : sl.lock();
+        RecordSsdWriteMetrics(ssd_metric, ops, bytes, t0);
+        bool inv = be && !rb.empty() && invalidate_cold_reads;
+        if (inv) invalidate_cold_reads();
+        if (bb)
+            for (auto& p : bkts) bb->SettleDeferredBucket(std::move(p), rb);
+        else if (excl)
+            be->RemoveKeys(rb);
+        if (inv) invalidate_cold_reads();
+        bkts.clear();
+    }
+};
+
 FileStorage::FileStorage(const FileStorageConfig& config,
                          std::shared_ptr<Client> client,
                          const std::string& local_rpc_addr,
@@ -272,7 +423,8 @@ FileStorage::FileStorage(const FileStorageConfig& config,
 #else
           nullptr
 #endif
-          )) {
+          )),
+      direct_coord_(std::make_shared<DirectWriteCoordinator>()) {
     if (!config_.Validate()) {
         throw std::invalid_argument("Invalid FileStorage configuration");
     }
@@ -318,10 +470,14 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     if (auto buckets =
             std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
         buckets && client_) {
-        buckets->SetBucketEvictionHandler(
-            [this](const auto& keys, const auto& ends) {
-                return client_->BatchEvictLocalDiskBuckets(keys, ends);
-            });
+        buckets->SetBucketEvictionHandler([this, c = direct_coord_](
+                                              const auto& ks, const auto& es) {
+            if (c->closed.load(std::memory_order_acquire))
+                return std::vector<tl::expected<void, ErrorCode>>(
+                    es.size(), tl::make_unexpected(
+                                   ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+            return client_->BatchEvictLocalDiskBuckets(ks, es);
+        });
     }
     if (auto distributed_backend =
             std::dynamic_pointer_cast<DistributedStorageBackend>(
@@ -340,7 +496,13 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         disk_roots_.push_back(DiskRoot{std::move(path), fd});
     }
     storage_backend_->SetDiskErrorObserver(
-        [this](int err, const char* op) { OnDiskError(err, op); });
+        [this, c = direct_coord_](int e, const char* op) {
+            if (!c->closed.load(std::memory_order_acquire)) OnDiskError(e, op);
+        });
+    direct_coord_->ssd_metric = ssd_metric_;
+    direct_coord_->invalidate_cold_reads = [this] {
+        inflight_cold_reads_.Clear();
+    };
     // Export 0 from the start: an unset gauge has no series at all.
     if (ssd_metric_) ssd_metric_->ssd_disk_fenced.update(0);
 
@@ -394,11 +556,25 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
         // reset().
         background_scheduler_->Stop();
     }
+    {
+        std::unique_lock kl(direct_coord_->key_mutex);
+        direct_coord_->shutdown = true, direct_coord_->key_cv.notify_all();
+        direct_coord_->drain_cv.wait(kl, [&] {
+            return !direct_coord_->inflight_direct_writes.load(
+                std::memory_order_acquire);
+        });
+    }
     if (storage_backend_) {
         storage_backend_->StopOffloadWorkers();
     }
     // A metadata rescan can still be reading through the storage backend.
     if (rescan_future_.valid()) rescan_future_.wait();
+    {
+        std::unique_lock disk_write_lock(direct_coord_->disk_write_mutex);
+        direct_coord_->closed.store(true, std::memory_order_release);
+        direct_coord_->ssd_metric = nullptr;
+        direct_coord_->invalidate_cold_reads = nullptr;
+    }
     if (staging_registered_) {
         auto result = client_->unregisterLocalMemory(
             client_buffer_allocator_->getBase(), true);
@@ -1172,52 +1348,14 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             }
 
             // D2H staging: replace device slices with host memory slices
-            // so that storage_backend (ConcatSlicesToString / BuildBucket /
-            // WriteBucket) always receives host pointers.
-            std::unordered_map<std::string, std::vector<Slice>>
-                host_batch_object;
-            std::vector<PinnedBufferPool::Buffer> staging_bufs;
-            auto runtime_accelerator =
-                device::GetAcceleratorRegistry().RuntimeAccelerators();
-
-            for (auto& [obj_key, slices] : batch_object) {
-                std::vector<Slice> host_slices;
-                bool obj_success = true;
-                for (const auto& slice : slices) {
-                    device::PointerInfo info{};
-                    auto* device = runtime_accelerator.FindDeviceForPointer(
-                        slice.ptr, &info);
-                    if (device) {
-                        device->SetContext(info.device_id);
-                        auto buf = pinned_buffer_pool_->Acquire(slice.size);
-                        if (!device->Copy(
-                                buf.data, slice.ptr, slice.size,
-                                device::CopyDirection::kDeviceToHost)) {
-                            LOG(ERROR)
-                                << "D2H staging failed for key: " << obj_key;
-                            pinned_buffer_pool_->Release(std::move(buf));
-                            obj_success = false;
-                            break;
-                        }
-                        host_slices.emplace_back(Slice{buf.data, slice.size});
-                        staging_bufs.push_back(std::move(buf));
-                    } else {
-                        host_slices.push_back(slice);
-                    }
-                }
-                if (obj_success) {
-                    host_batch_object[obj_key] = std::move(host_slices);
-                }
-            }
-
-            // Skip empty writes. The coordinator NACKs unreported keys
-            // after every worker has finished using its source slices.
-            if (host_batch_object.empty()) {
-                for (auto& buf : staging_bufs) {
-                    pinned_buffer_pool_->Release(std::move(buf));
-                }
-                return true;
-            }
+            // so that storage_backend always receives host pointers.
+            auto host_batch_object = batch_object;
+            auto staged = StageDeviceBatch(
+                host_batch_object, *pinned_buffer_pool_,
+                [](const std::string& k, ErrorCode) {
+                    LOG(ERROR) << "D2H staging failed for key: " << k;
+                });
+            if (host_batch_object.empty()) return true;
 
             auto offload_start = std::chrono::steady_clock::now();
             auto bucket_complete_handler =
@@ -1232,25 +1370,12 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                 }
                 if (res == ErrorCode::OK && ssd_metric_) {
                     try {
-                        auto elapsed_us = std::chrono::duration_cast<
-                                              std::chrono::microseconds>(
-                                              std::chrono::steady_clock::now() -
-                                              offload_start)
-                                              .count();
                         int64_t total_bytes = 0;
                         for (const auto& metadata : metadatas) {
                             total_bytes += metadata.data_size;
                         }
-                        ssd_metric_->ssd_write_ops.inc(keys.size());
-                        ssd_metric_->ssd_write_bytes.inc(total_bytes);
-                        ssd_metric_->ssd_write_latency_us.observe(elapsed_us);
-                        ssd_metric_->ssd_write_latency_summary.observe(
-                            elapsed_us);
-                        ssd_metric_->ssd_total_ops.inc(keys.size());
-                        ssd_metric_->ssd_total_bytes.inc(total_bytes);
-                        ssd_metric_->ssd_total_latency_us.observe(elapsed_us);
-                        ssd_metric_->ssd_total_latency_summary.observe(
-                            elapsed_us);
+                        RecordSsdWriteMetrics(ssd_metric_, keys.size(),
+                                              total_bytes, offload_start);
                     } catch (const std::exception& error) {
                         LOG(WARNING)
                             << "Offload metric update failed after success: "
@@ -1263,7 +1388,8 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                 return res;
             };
             auto offload_res = [&] {
-                std::shared_lock disk_write_lock(disk_write_mutex_);
+                std::shared_lock disk_write_lock(
+                    direct_coord_->disk_write_mutex);
                 ColdReadInvalidation invalidate(*this);
                 return storage_backend_->BatchOffload(
                     host_batch_object, bucket_complete_handler,
@@ -1271,11 +1397,6 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                         return NotifyEvictedDiskReplicas(evicted_keys);
                     });
             }();
-
-            // Release staging buffers back to pool.
-            for (auto& buf : staging_bufs) {
-                pinned_buffer_pool_->Release(std::move(buf));
-            }
 
             if (!offload_res) {
                 if (offload_res.error() == ErrorCode::NO_AVAILABLE_DISK) {
@@ -1449,6 +1570,10 @@ tl::expected<void, ErrorCode> FileStorage::RunDiskWatermarkEviction() {
     }
 
     auto eviction_result = [&] {
+        std::unique_lock non_bucket_lock(direct_coord_->disk_write_mutex,
+                                         std::defer_lock);
+        if (!dynamic_cast<BucketStorageBackend*>(storage_backend_.get()))
+            non_bucket_lock.lock();
         ColdReadInvalidation invalidate(*this);
         return storage_backend_->EvictAboveDiskWatermark(
             config_.disk_eviction_high_watermark_ratio,
@@ -1958,7 +2083,7 @@ tl::expected<int64_t, ErrorCode> FileStorage::OffloadStream(
     std::function<ErrorCode(const std::vector<std::string>&,
                             std::vector<StorageObjectMetadata>&)>
         complete) {
-    std::unique_lock lock(disk_write_mutex_);
+    std::unique_lock lock(direct_coord_->disk_write_mutex);
     return storage_backend_->OffloadStream(
         key, size, writer, std::move(complete),
         [this](const std::vector<std::string>& keys) {
@@ -1968,7 +2093,7 @@ tl::expected<int64_t, ErrorCode> FileStorage::OffloadStream(
 
 void FileStorage::RemoveAll() {
     std::lock_guard<std::mutex> cycle_lock(offload_cycle_mutex_);
-    std::unique_lock disk_write_lock(disk_write_mutex_);
+    std::unique_lock disk_write_lock(direct_coord_->disk_write_mutex);
     CancelDeferredOffloads();
     // Explicit physical reset: this bypasses per-object metadata protection
     // and clears every tenant sharing the backend. Generic Client::RemoveAll
@@ -2120,6 +2245,11 @@ void FileStorage::OnDiskError(int err, const char* op) {
         failure = *fencing;
     }
     if (disk_fenced_.exchange(true)) return;
+    {
+        std::lock_guard<std::mutex> kl(direct_coord_->key_mutex);
+        direct_coord_->disk_fenced = true;
+    }
+    direct_coord_->key_cv.notify_all();
     LOG(ERROR) << "action=disk_fence, op=" << failure.op
                << ", errno=" << failure.err << " (" << strerror(failure.err)
                << "), fs_check_errno=" << check_err
@@ -2727,6 +2857,234 @@ tl::expected<void, ErrorCode> FileStorage::ReRegisterOffloadedObjects() {
               << " total_batches=" << total_batches
               << " total_failures=" << total_failures;
     return {};
+}
+
+size_t FileStorage::DirectKeyWaiterCount(const std::string& key) const {
+    std::lock_guard lk(direct_coord_->key_mutex);
+    auto it = direct_coord_->keys.find(key);
+    return it == direct_coord_->keys.end() ? 0 : it->second.waiters;
+}
+
+FileStorage::DirectWriteResult FileStorage::WriteDirectBatch(
+    std::span<const DirectWriteItem> items) {
+    using EC = ErrorCode;
+    using BSB = BucketStorageBackend;
+    constexpr auto kUnavail = EC::UNAVAILABLE_IN_CURRENT_STATUS;
+    auto err = [](EC e) { return tl::make_unexpected(e); };
+    DirectWriteResult out;
+    auto fail_all = [&](EC e) -> DirectWriteResult {
+        return out.item_results.assign(items.size(), err(e)), std::move(out);
+    };
+    if (items.empty()) return out;
+    auto fenced = [&] {
+        return disk_fenced_.load(std::memory_order_acquire) ||
+               draining_.load(std::memory_order_acquire);
+    };
+    auto coord = direct_coord_;
+    {
+        std::lock_guard lk(coord->key_mutex);
+        if (coord->shutdown || coord->disk_fenced || fenced())
+            return fail_all(kUnavail);
+        coord->inflight_direct_writes.fetch_add(1, std::memory_order_relaxed);
+    }
+    ScopeGuard drain_guard{[coord] {
+        if (coord->inflight_direct_writes.fetch_sub(
+                1, std::memory_order_acq_rel) == 1) {
+            std::lock_guard lk(coord->key_mutex);
+            coord->drain_cv.notify_all();
+        }
+    }};
+    auto backend = storage_backend_;
+    if (!backend || !backend->SupportsDirectWriteRollback())
+        return fail_all(backend ? EC::NOT_SUPPORTED : EC::UNABLE_OFFLOAD);
+    out.item_results.assign(items.size(), err(EC::UNABLE_OFFLOAD));
+    auto* bucket = dynamic_cast<BSB*>(backend.get());
+
+    std::vector<size_t> active;
+    std::vector<int64_t> bytes(items.size(), 0);
+    std::unordered_set<std::string_view> sk, uk;
+    uint64_t rem = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        int64_t tot = 0;
+        bool ok = !items[i].slices.empty();
+        for (const auto& s : items[i].slices)
+            if ((s.size && !s.ptr) || s.size > uint64_t(INT64_MAX - tot))
+                ok = false;
+            else
+                tot += int64_t(s.size);
+        if (!ok || !sk.insert(items[i].storage_key).second ||
+            !uk.insert(items[i].user_key).second)
+            out.item_results[i] = err(EC::INVALID_PARAMS);
+        else
+            bytes[i] = tot, rem += tot, active.push_back(i);
+    }
+    if (active.empty()) return out;
+
+    std::vector<std::string> locked;
+    locked.reserve(active.size());
+    bool held = false;
+    ScopeGuard key_guard{[&] { coord->DropKeys(locked, held); }};
+    {
+        std::unique_lock lk(coord->key_mutex);
+        for (size_t i : active)
+            ++coord->keys[locked.emplace_back(items[i].storage_key)].waiters;
+        coord->key_cv.wait(lk, [&] {
+            return coord->shutdown || coord->disk_fenced ||
+                   std::none_of(locked.begin(), locked.end(), [&](auto& k) {
+                       return coord->keys.at(k).inflight;
+                   });
+        });
+        if (coord->shutdown || coord->disk_fenced) {
+            for (size_t i : active) out.item_results[i] = err(kUnavail);
+            return out;
+        }
+        for (const auto& k : locked) coord->keys[k].inflight = true;
+        held = true;
+    }
+
+    std::vector<std::vector<size_t>> groups;
+    if (!bucket) {
+        groups.push_back(active);
+    } else {
+        const auto& bc = bucket->GetBucketConfig();
+        int64_t mb = std::max<int64_t>(1, bc.bucket_size_limit),
+                mk = std::max<int64_t>(1, bc.bucket_keys_limit), cb = 0,
+                lim = mb;
+        size_t nd =
+            std::clamp<size_t>(bucket->GetDiskCount(), 1,
+                               std::max(1u, config_.offload_write_workers));
+        for (size_t i : active) {
+            if (groups.empty() || bytes[i] > lim - cb ||
+                int64_t(groups.back().size()) >= mk) {
+                rem -= cb, cb = 0;
+                size_t d = groups.size() < nd ? nd - groups.size() : 1;
+                lim = std::clamp<int64_t>((rem + d - 1) / d,
+                                          std::max<int64_t>(1, mb / 8), mb);
+                groups.emplace_back();
+            }
+            groups.back().push_back(i), cb += bytes[i];
+        }
+    }
+
+    const auto t0 = Clock::now();
+    std::vector<BSB::PendingBucketCommit> bkts(groups.size());
+    std::vector<std::string> written;
+    ScopeGuard outcome_guard{[&] {
+        std::vector<std::string> rb = std::move(written);
+        for (const auto& p : bkts)
+            if (p.bucket_id >= 0)
+                rb.insert(rb.end(), p.committed_keys.begin(),
+                          p.committed_keys.end());
+        if (!rb.empty())
+            coord->SettleStorage(backend.get(), bkts, rb, 0, 0, t0);
+    }};
+    StorageBackendInterface::EvictionHandler ev_cb;
+    if (client_)
+        ev_cb = [this](const auto& e) { return NotifyEvictedDiskReplicas(e); };
+
+    auto run_group = [&](size_t g) -> bool {
+        try {
+            std::unordered_map<std::string, std::vector<Slice>> batch;
+            std::unordered_map<std::string_view, size_t> k2i;
+            for (size_t i : groups[g])
+                batch.emplace(items[i].storage_key, items[i].slices),
+                    k2i.emplace(items[i].storage_key, i);
+            auto set_err = [&](const std::string& k, EC e) {
+                out.item_results[k2i.at(k)] = err(e);
+            };
+            auto staged =
+                StageDeviceBatch(batch, *pinned_buffer_pool_, set_err);
+            if (batch.empty()) return true;
+            auto fail_b = [&](EC e) {
+                if (e == EC::OBJECT_ALREADY_EXISTS) e = EC::FILE_WRITE_FAIL;
+                for (const auto& [k, _] : batch) set_err(k, e);
+                return true;
+            };
+            std::vector<std::string> cb_keys;
+            {
+                std::shared_lock sl(coord->disk_write_mutex, std::defer_lock);
+                std::unique_lock ul(coord->disk_write_mutex, std::defer_lock);
+                bucket ? sl.lock() : ul.lock();
+                if (fenced()) return fail_b(kUnavail);
+                if (!bucket) {
+                    std::erase_if(batch, [&](const auto& kv) {
+                        auto ex = backend->IsExist(kv.first);
+                        if (ex && !*ex) return false;
+                        set_err(kv.first,
+                                ex ? EC::FILE_WRITE_FAIL : ex.error());
+                        return true;
+                    });
+                    if (batch.empty()) return true;
+                    for (const auto& [k, _] : batch) written.push_back(k);
+                }
+                ColdReadInvalidation inv(*this);
+                if (bucket) {
+                    auto def = bucket->BatchOffloadDeferred(batch, ev_cb);
+                    if (!def) return fail_b(def.error());
+                    if (!def->committed_keys.empty()) bkts[g] = std::move(*def);
+                } else {
+                    auto r = backend->BatchOffload(
+                        batch,
+                        [&](const auto& ks, auto&) {
+                            return cb_keys = ks, EC::OK;
+                        },
+                        ev_cb);
+                    if (!r)
+                        return backend->RemoveKeys(written), written.clear(),
+                               fail_b(r.error());
+                }
+            }
+            fail_b(EC::FILE_WRITE_FAIL);
+            for (const auto& k : bucket ? bkts[g].committed_keys : cb_keys)
+                if (auto it = k2i.find(k); it != k2i.end())
+                    out.item_results[it->second] = {};
+            return true;
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "WriteDirectBatch group " << g << ": " << e.what();
+        } catch (...) {
+            LOG(ERROR) << "WriteDirectBatch group " << g << " threw";
+        }
+        for (size_t i : groups[g])
+            out.item_results[i] = err(EC::INTERNAL_ERROR);
+        return true;
+    };
+
+    if (bucket && groups.size() > 1)
+        backend->ExecuteOffloadBatches(groups.size(), run_group);
+    else
+        run_group(0);
+
+    struct Ctx {
+        std::vector<std::string> locked;
+        std::unordered_map<std::string, std::pair<std::string, int64_t>> map;
+        std::vector<BSB::PendingBucketCommit> bkts;
+    };
+    auto ctx = std::make_shared<Ctx>();
+    std::vector<std::string> drop;
+    for (size_t k = 0; k < active.size(); ++k)
+        if (size_t i = active[k]; out.item_results[i])
+            ctx->locked.push_back(locked[k]),
+                ctx->map[items[i].user_key] = {items[i].storage_key, bytes[i]};
+        else
+            drop.push_back(locked[k]);
+    if (!ctx->locked.empty()) {
+        LocalDiskWriteLease lease([coord, backend, t0, ctx](auto ok, auto rbu) {
+            ScopeGuard unlock{[&] { coord->DropKeys(ctx->locked, true); }};
+            size_t ops = 0;
+            int64_t bsum = 0;
+            std::vector<std::string> rb;
+            for (const auto& u : ok)
+                if (auto it = ctx->map.find(u); it != ctx->map.end())
+                    ++ops, bsum += it->second.second;
+            for (const auto& u : rbu)
+                if (auto it = ctx->map.find(u); it != ctx->map.end())
+                    rb.push_back(it->second.first);
+            coord->SettleStorage(backend.get(), ctx->bkts, rb, ops, bsum, t0);
+        });
+        ctx->bkts = std::move(bkts), written.clear();
+        locked = std::move(drop), out.lease = std::move(lease);
+    }
+    return out;
 }
 
 }  // namespace mooncake
