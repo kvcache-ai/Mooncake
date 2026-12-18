@@ -36,6 +36,7 @@
 #endif
 
 #include "config.h"
+#include "master_metric_manager.h"
 #include "real_client.h"
 #include "nof/dma_buffer_allocator.h"
 #include "nof/nvmeof_initiator.h"
@@ -2231,6 +2232,110 @@ TEST_F(RealClientTest, RangedSnapshotDoesNotRefreshExpiredOrMissingEntries) {
     snapshot.emplace(key, tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
     EXPECT_EQ(read(), (std::vector<std::vector<std::vector<int64_t>>>{
                           {{toInt(ErrorCode::OBJECT_NOT_FOUND)}}}));
+}
+
+TEST_F(RealClientTest,
+       GetIntoRangesBatchesUniqueColdKeysAndSkipsRedundantRefresh) {
+    StartMasterAndSetupClient();
+    constexpr size_t kNumKeys = 32;
+    constexpr size_t kObjSize = 64;
+    std::vector<std::string> keys;
+    keys.reserve(kNumKeys);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        keys.push_back("ranged_batch_key_" + std::to_string(i));
+        std::string payload(kObjSize, static_cast<char>('a' + (i % 26)));
+        ASSERT_EQ(py_client_->put(keys.back(), std::span<const char>(payload)),
+                  0);
+    }
+
+    std::string dst0(kNumKeys * 16, '.');
+    std::string dst1(kNumKeys * 16, '.');
+    ASSERT_EQ(py_client_->register_buffer(dst0.data(), dst0.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst1.data(), dst1.size()), 0);
+
+    // Build two valid buffers reading overlapping unique keys, plus a
+    // malformed group and a null buffer whose keys must not trigger RPCs.
+    std::vector<void*> buffers = {dst0.data(), dst1.data(), nullptr};
+    std::vector<std::vector<std::string>> all_keys(3);
+    std::vector<std::vector<std::vector<size_t>>> all_dst(3), all_src(3),
+        all_sz(3);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        all_keys[0].push_back(keys[i]);
+        all_dst[0].push_back({i * 16});
+        all_src[0].push_back({8});
+        all_sz[0].push_back({16});
+
+        all_keys[1].push_back(keys[i]);
+        all_dst[1].push_back({i * 16});
+        all_src[1].push_back({24});
+        all_sz[1].push_back({16});
+    }
+    all_keys[0].push_back("malformed_unqueried_key");
+    all_dst[0].push_back({0, 8});
+    all_src[0].push_back({0});
+    all_sz[0].push_back({4});
+    all_keys[2].push_back("null_buf_unqueried_key");
+    all_dst[2].push_back({0});
+    all_src[2].push_back({0});
+    all_sz[2].push_back({4});
+
+    auto& metrics = MasterMetricManager::instance();
+    const int64_t q_before = metrics.get_get_replica_list_requests();
+    const int64_t bq_before = metrics.get_batch_get_replica_list_requests();
+    const int64_t bq_items_before = metrics.get_batch_get_replica_list_items();
+
+    auto res = py_client_->get_into_ranges(buffers, all_keys, all_dst, all_src,
+                                           all_sz, nullptr);
+
+    EXPECT_EQ(metrics.get_get_replica_list_requests() - q_before, 0);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_requests() - bq_before, 1);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_items() - bq_items_before,
+              static_cast<int64_t>(kNumKeys));
+
+    ASSERT_EQ(res.size(), 3u);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        EXPECT_EQ(res[0][i], (std::vector<int64_t>{16}));
+        EXPECT_EQ(res[1][i], (std::vector<int64_t>{16}));
+        const std::string expected(16, static_cast<char>('a' + (i % 26)));
+        EXPECT_EQ(dst0.substr(i * 16, 16), expected);
+        EXPECT_EQ(dst1.substr(i * 16, 16), expected);
+    }
+    EXPECT_LT(res[0][kNumKeys][0], 0);
+    EXPECT_LT(res[2][0][0], 0);
+
+    // Snapshot mode with mixed cache states must issue strictly 0 master RPCs.
+    auto fresh = py_client_->batch_query({keys[0]});
+    ASSERT_EQ(fresh.size(), 1u);
+    ASSERT_TRUE(fresh[0].has_value());
+    PyClient::QueryResultCache snap;
+    snap.emplace(keys[0], *fresh[0]);
+    snap.emplace(keys[1], tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
+    snap.emplace(
+        keys[2],
+        QueryResult(
+            std::vector<Replica::Descriptor>(fresh[0]->replicas),
+            std::chrono::steady_clock::now() - std::chrono::seconds(1)));
+
+    const int64_t snap_q_before = metrics.get_get_replica_list_requests();
+    const int64_t snap_bq_before =
+        metrics.get_batch_get_replica_list_requests();
+    auto snap_res = py_client_->get_into_ranges_from_snapshot(
+        {dst0.data()}, {{keys[0], keys[1], keys[2], keys[3]}},
+        {{{0}, {16}, {32}, {48}}}, {{{0}, {0}, {0}, {0}}},
+        {{{16}, {16}, {16}, {16}}}, snap);
+    EXPECT_EQ(metrics.get_get_replica_list_requests() - snap_q_before, 0);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_requests() - snap_bq_before,
+              0);
+    EXPECT_EQ(snap_res[0][0], (std::vector<int64_t>{16}));
+    EXPECT_EQ(snap_res[0][1],
+              (std::vector<int64_t>{toInt(ErrorCode::OBJECT_NOT_FOUND)}));
+    EXPECT_EQ(snap_res[0][2],
+              (std::vector<int64_t>{toInt(ErrorCode::LEASE_EXPIRED)}));
+    EXPECT_EQ(snap_res[0][3],
+              (std::vector<int64_t>{toInt(ErrorCode::INVALID_PARAMS)}));
+
+    ASSERT_EQ(py_client_->unregister_buffer(dst0.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst1.data()), 0);
 }
 
 // Test Get Operation will fail if the lease has expired.
