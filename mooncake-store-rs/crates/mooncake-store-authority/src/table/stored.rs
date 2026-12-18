@@ -2,6 +2,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use super::ReadableOwners;
+
 use mooncake_store_core::{
     route_reuse_identity, AllocationRouteIdentity, ClientEpoch, ClientRuntimeId,
     ColdBackingReplica, ColdBackingRoute, ColdBackingState, CompatibilityDescriptor,
@@ -360,20 +362,16 @@ impl StoredRoute {
         }
     }
 
-    pub(super) fn has_readable_owner(
-        &self,
-        intern: &Interner,
-        readable: &BTreeSet<ClientRuntimeId>,
-    ) -> bool {
+    pub(super) fn has_readable_owner(&self, intern: &Interner, readable: &ReadableOwners) -> bool {
         self.replica_slice()
             .iter()
-            .any(|replica| readable.contains(&runtime_id(intern, replica.owner_id, replica.epoch)))
+            .any(|replica| readable.contains(intern.get(replica.owner_id), replica.epoch))
     }
 
     pub(super) fn has_readable_replica(
         &self,
         intern: &Interner,
-        readable: &BTreeSet<ClientRuntimeId>,
+        readable: &ReadableOwners,
     ) -> bool {
         if self.has_readable_owner(intern, readable) {
             return true;
@@ -391,15 +389,11 @@ impl StoredRoute {
     fn cold_owner_readable(
         &self,
         intern: &Interner,
-        readable: &BTreeSet<ClientRuntimeId>,
+        readable: &ReadableOwners,
         owner_id: u32,
         epoch: u64,
     ) -> bool {
-        let owner = runtime_id(intern, owner_id, epoch);
-        readable
-            .range(owner.clone()..)
-            .next()
-            .is_some_and(|runtime| runtime.stable_id == owner.stable_id)
+        readable.contains_at_or_after(intern.get(owner_id), epoch)
     }
 
     pub(super) fn owner_keys(&self) -> BTreeSet<OwnerKey> {

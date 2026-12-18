@@ -16,34 +16,29 @@ use super::stored::{
     alloc_key_for, owner_key_for, reuse_fingerprint, AllocKey, AllocationMatch, Interner, OwnerKey,
     StoredRoute,
 };
+use super::ReadableOwners;
 use crate::metrics::record_cas_outcome;
 use crate::metrics::{record_delete_marker_event, record_delete_marker_state};
 use crate::table::{DeleteMarkerStore, RouteGaugeSnapshot};
 use crate::{RouteAuthorityPresence, RouteAuthorityRecord};
 use crate::{RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE};
 
-pub fn route_has_readable_replicas(
-    route: &ObjectRoute,
-    readable: &BTreeSet<ClientRuntimeId>,
-) -> bool {
+pub fn route_has_readable_replicas(route: &ObjectRoute, readable: &ReadableOwners) -> bool {
     replicas_are_readable(&route.replicas, route.cold_backing.as_ref(), readable)
 }
 
 fn replicas_are_readable(
     replicas: &[ReplicaRoute],
     cold_backing: Option<&mooncake_store_core::ColdBackingRoute>,
-    readable: &BTreeSet<ClientRuntimeId>,
+    readable: &ReadableOwners,
 ) -> bool {
     replicas
         .iter()
-        .any(|replica| readable.contains(&replica.owner))
+        .any(|replica| readable.contains(replica.owner.stable_id.0.as_str(), replica.owner.epoch.0))
         || cold_backing.is_some_and(|cold| {
             // Persistent cold copies can be served by a successor of their owner.
             let owner_is_readable = |owner: &ClientRuntimeId| {
-                readable
-                    .range(owner.clone()..)
-                    .next()
-                    .is_some_and(|runtime| runtime.stable_id == owner.stable_id)
+                readable.contains_at_or_after(owner.stable_id.0.as_str(), owner.epoch.0)
             };
             cold.state == ColdBackingState::Materialized
                 && (owner_is_readable(&cold.owner)
@@ -61,7 +56,7 @@ struct SuspectRoute {
     accounted_bytes: usize,
 }
 
-fn route_is_suspect(route: &ObjectRoute, readable: &BTreeSet<ClientRuntimeId>) -> bool {
+fn route_is_suspect(route: &ObjectRoute, readable: &ReadableOwners) -> bool {
     // NoF backends have a lifecycle independent of the descriptor owner's lease.
     !route_has_readable_replicas(route, readable)
         && route.nof_backing.is_none()
@@ -154,6 +149,9 @@ pub struct LocalRouteTable {
     owner_index: HashMap<OwnerKey, BTreeSet<Arc<str>>>,
     allocation_start_index: HashMap<AllocKey, AllocSlot>,
     owner_epochs: HashMap<OwnerKey, u64>,
+    // Snapshot tokens are taken from this clock. Dropping an owner that no
+    // longer has routes must not let the next generation reuse an old token.
+    owner_epoch_clock: u64,
     scope_index: HashMap<NamespaceScope, HashSet<Arc<str>>>,
     reuse_index: HashMap<u128, AllocSlot>,
     delete_markers: DeleteMarkerStore,
@@ -244,7 +242,7 @@ impl LocalRouteTable {
     pub fn contains_and_evict_unreadable(
         &mut self,
         keys: &[ObjectKey],
-        readable: &BTreeSet<ClientRuntimeId>,
+        readable: &ReadableOwners,
     ) -> Vec<bool> {
         let results = self.contains_readable_many(keys, readable);
         for (key, is_readable) in keys.iter().zip(&results) {
@@ -258,11 +256,7 @@ impl LocalRouteTable {
         results
     }
 
-    fn contains_readable_many(
-        &self,
-        keys: &[ObjectKey],
-        readable: &BTreeSet<ClientRuntimeId>,
-    ) -> Vec<bool> {
+    fn contains_readable_many(&self, keys: &[ObjectKey], readable: &ReadableOwners) -> Vec<bool> {
         keys.iter()
             .map(|key| match self.routes.get(key.0.as_str()) {
                 None => false,
@@ -271,11 +265,7 @@ impl LocalRouteTable {
             .collect()
     }
 
-    fn quarantine_unreadable_routes(
-        &mut self,
-        keys: &[ObjectKey],
-        readable: &BTreeSet<ClientRuntimeId>,
-    ) {
+    fn quarantine_unreadable_routes(&mut self, keys: &[ObjectKey], readable: &ReadableOwners) {
         for key in keys {
             let map_key = key.0.as_str();
             let readable_now = self
@@ -798,8 +788,11 @@ impl LocalRouteTable {
         let mut owners = old.clone();
         owners.extend(next.iter().copied());
         for owner in owners {
-            let epoch = self.owner_epochs.entry(owner).or_default();
-            *epoch = epoch.wrapping_add(1);
+            self.owner_epoch_clock = self.owner_epoch_clock.wrapping_add(1);
+            if self.owner_epoch_clock == 0 {
+                self.owner_epoch_clock = 1;
+            }
+            self.owner_epochs.insert(owner, self.owner_epoch_clock);
         }
     }
 
@@ -1019,7 +1012,7 @@ mod tests {
         for (key, route) in keys.iter().zip(&routes) {
             table.replace(key, Some(route));
         }
-        table.quarantine_unreadable_routes(&keys[..2], &BTreeSet::new());
+        table.quarantine_unreadable_routes(&keys[..2], &ReadableOwners::default());
         assert!(table.get(&keys[0]).is_some());
         assert_eq!(table.delete_marker(&keys[0]), None);
         assert!(
@@ -1027,8 +1020,8 @@ mod tests {
                 .compare_and_swap(&keys[0], None, Some(&routes[0]))
                 .applied
         );
-        table.quarantine_unreadable_routes(&keys[..1], &BTreeSet::new());
-        table.quarantine_unreadable_routes(&keys[2..], &BTreeSet::new());
+        table.quarantine_unreadable_routes(&keys[..1], &ReadableOwners::default());
+        table.quarantine_unreadable_routes(&keys[2..], &ReadableOwners::default());
         assert!(table.get(&keys[0]).is_none());
         assert_eq!(table.delete_marker(&keys[0]), Some(RouteVersion(1)));
         assert!(table.get(&keys[1]).is_some());
@@ -1041,7 +1034,7 @@ mod tests {
         let route = test_route(&key, 2);
         let mut table = LocalRouteTable::default();
         table.replace(&key, Some(&route));
-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
+        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
         table.replace(&key, Some(&test_route(&key, 1)));
         assert_eq!(table.suspects[&key].version, RouteVersion(2));
         table.replace(&key, Some(&route));
@@ -1049,22 +1042,22 @@ mod tests {
         assert!(
             table.contains_readable_many(
                 std::slice::from_ref(&key),
-                &BTreeSet::from([route.replicas[0].owner.clone()])
+                &ReadableOwners::from_runtimes(BTreeSet::from([route.replicas[0].owner.clone()]))
             )[0]
         );
         table.quarantine_unreadable_routes(
             std::slice::from_ref(&key),
-            &BTreeSet::from([route.replicas[0].owner.clone()]),
+            &ReadableOwners::from_runtimes(BTreeSet::from([route.replicas[0].owner.clone()])),
         );
         assert!(table.suspects.is_empty());
-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
+        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
         assert!(
             table
                 .compare_and_swap(&key, Some(RouteVersion(2)), Some(&test_route(&key, 3)))
                 .applied
         );
         assert!(table.suspects.is_empty());
-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
+        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
         table.replace(&key, None);
         assert!(table.suspects.is_empty());
         assert_eq!(table.suspect_bytes, 0);
@@ -1077,8 +1070,9 @@ mod tests {
         let budget = suspect_route_bytes(&key, &route);
         let mut table = LocalRouteTable::with_suspect_budget(budget);
         table.replace(&key, Some(&route));
-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
-        let readable = BTreeSet::from([route.replicas[0].owner.clone()]);
+        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
+        let readable =
+            ReadableOwners::from_runtimes(BTreeSet::from([route.replicas[0].owner.clone()]));
         for index in 0..100 {
             let next_key = ObjectKey::new(format!("churn-{index}"));
             let mut next = test_route(&next_key, 1);
@@ -1123,13 +1117,13 @@ mod tests {
             table.replace(key, Some(route));
         }
         assert_eq!(
-            table.contains_readable_many(&keys, &BTreeSet::new()),
+            table.contains_readable_many(&keys, &ReadableOwners::default()),
             vec![false, false]
         );
-        table.quarantine_unreadable_routes(&keys[..1], &BTreeSet::new());
+        table.quarantine_unreadable_routes(&keys[..1], &ReadableOwners::default());
         assert!(table.suspects.contains_key(&keys[0]));
         assert!(table.get(&keys[0]).is_some());
-        table.quarantine_unreadable_routes(&keys[1..], &BTreeSet::new());
+        table.quarantine_unreadable_routes(&keys[1..], &ReadableOwners::default());
         assert!(table.get(&keys[0]).is_none());
         assert_eq!(table.delete_marker(&keys[0]), Some(RouteVersion(1)));
         assert!(table.get(&keys[1]).is_some());
@@ -1145,10 +1139,13 @@ mod tests {
             &cold.owner,
             &cold.replicas[0].owner,
         ] {
-            let readable = BTreeSet::from([owner.clone()]);
+            let readable = ReadableOwners::from_runtimes(BTreeSet::from([owner.clone()]));
             let mut table = LocalRouteTable::with_suspect_budget(suspect_route_bytes(&key, &route));
             table.replace(&key, Some(&route));
-            table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
+            table.quarantine_unreadable_routes(
+                std::slice::from_ref(&key),
+                &ReadableOwners::default(),
+            );
             assert!(table.suspects.contains_key(&key));
             assert_eq!(
                 table.contains_readable_many(std::slice::from_ref(&key), &readable),
@@ -1171,10 +1168,10 @@ mod tests {
         let key = ObjectKey::new("cold-epoch");
         let mut route = cold_route(&key);
         let cold = route.cold_backing.as_ref().unwrap();
-        let readable = BTreeSet::from([ClientRuntimeId::new(
+        let readable = ReadableOwners::from_runtimes(BTreeSet::from([ClientRuntimeId::new(
             cold.owner.stable_id.0.clone(),
             ClientEpoch(2),
-        )]);
+        )]));
         let mut table = LocalRouteTable::with_suspect_budget(0);
         table.replace(&key, Some(&route));
         assert_eq!(
@@ -1183,7 +1180,7 @@ mod tests {
         );
         table.quarantine_unreadable_routes(std::slice::from_ref(&key), &readable);
         assert!(table.get(&key).is_some());
-        let older = BTreeSet::from([ClientRuntimeId::new(
+        let older = ReadableOwners::from_runtimes(BTreeSet::from([ClientRuntimeId::new(
             route
                 .cold_backing
                 .as_ref()
@@ -1193,16 +1190,16 @@ mod tests {
                 .0
                 .clone(),
             ClientEpoch(0),
-        )]);
+        )]));
         assert_eq!(
             table.contains_readable_many(std::slice::from_ref(&key), &older),
             vec![false]
         );
         route.cold_backing = None;
-        let readable = BTreeSet::from([ClientRuntimeId::new(
+        let readable = ReadableOwners::from_runtimes(BTreeSet::from([ClientRuntimeId::new(
             route.replicas[0].owner.stable_id.0.clone(),
             ClientEpoch(2),
-        )]);
+        )]));
         table.replace(&key, Some(&route));
         assert_eq!(
             table.contains_readable_many(std::slice::from_ref(&key), &readable),
@@ -1223,14 +1220,19 @@ mod tests {
             route.cold_backing.as_mut().unwrap().state = state;
             let mut table = LocalRouteTable::with_suspect_budget(0);
             table.replace(&key, Some(&route));
-            let readable = BTreeSet::from([route.replicas[0].owner.clone()]);
+            let readable =
+                ReadableOwners::from_runtimes(BTreeSet::from([route.replicas[0].owner.clone()]));
             table.quarantine_unreadable_routes(std::slice::from_ref(&key), &readable);
             assert!(table.get(&key).is_some());
             assert_eq!(
-                table.contains_readable_many(std::slice::from_ref(&key), &BTreeSet::new()),
+                table
+                    .contains_readable_many(std::slice::from_ref(&key), &ReadableOwners::default()),
                 vec![false]
             );
-            table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
+            table.quarantine_unreadable_routes(
+                std::slice::from_ref(&key),
+                &ReadableOwners::default(),
+            );
             assert!(table.get(&key).is_none());
         }
         for state in [
@@ -1246,7 +1248,10 @@ mod tests {
             route.cold_backing = None;
             let mut table = LocalRouteTable::with_suspect_budget(0);
             table.replace(&key, Some(&route));
-            table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
+            table.quarantine_unreadable_routes(
+                std::slice::from_ref(&key),
+                &ReadableOwners::default(),
+            );
             assert!(table.get(&key).is_some());
             assert!(table.suspects.is_empty());
             assert_eq!(table.delete_marker(&key), None);
@@ -1282,7 +1287,7 @@ mod tests {
             .push_str(&"x".repeat(10_000));
         let mut table = LocalRouteTable::with_suspect_budget(baseline);
         table.replace(&key, Some(&route));
-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
+        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
         assert!(table.get(&key).is_none());
         assert_eq!(table.suspect_bytes, 0);
     }
@@ -1298,10 +1303,10 @@ mod tests {
         let mut table = LocalRouteTable::with_suspect_budget(0);
         table.replace(&key, Some(&route));
         assert_eq!(
-            table.contains_readable_many(std::slice::from_ref(&key), &BTreeSet::new()),
+            table.contains_readable_many(std::slice::from_ref(&key), &ReadableOwners::default()),
             vec![false]
         );
-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
+        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
         assert!(table.get(&key).is_some());
         assert!(table.suspects.is_empty());
         assert_eq!(table.delete_marker(&key), None);
@@ -1322,7 +1327,7 @@ mod tests {
         assert!(suspect_route_bytes(&key, &route) >= baseline + 30_000);
         let mut table = LocalRouteTable::with_suspect_budget(baseline);
         table.replace(&key, Some(&route));
-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
+        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
         assert!(table.get(&key).is_none());
         assert!(table.suspects.is_empty());
         assert_eq!(table.suspect_bytes, 0);
@@ -1795,7 +1800,7 @@ mod tests {
         route.version = RouteVersion(5);
         assert!(table.compare_and_swap(&key, None, Some(&route)).applied);
         assert_gauges_match_routes(&table);
-        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &BTreeSet::new());
+        table.quarantine_unreadable_routes(std::slice::from_ref(&key), &ReadableOwners::default());
         table.replace(&key, None);
         table.replace(&key, None);
         assert_eq!(table.gauge_snapshot(), &RouteGaugeSnapshot::default());
@@ -1858,7 +1863,7 @@ mod tests {
                     route.state = RouteState::Deleting;
                     table.replace(&key, Some(&route));
                 }
-                _ => table.quarantine_unreadable_routes(&[key], &BTreeSet::new()),
+                _ => table.quarantine_unreadable_routes(&[key], &ReadableOwners::default()),
             }
             assert_gauges_match_routes(&table);
         }
@@ -2421,7 +2426,7 @@ mod tests {
         table.replace(&pinned_key, Some(&pinned));
         table.replace(&ordinary_key, Some(&ordinary));
 
-        let readable = BTreeSet::new();
+        let readable = ReadableOwners::default();
         let present = table
             .contains_and_evict_unreadable(&[pinned_key.clone(), ordinary_key.clone()], &readable);
         assert_eq!(present, vec![false, false]);
@@ -2431,6 +2436,39 @@ mod tests {
         table.replace(&pinned_key, None);
         assert!(table.get(&pinned_key).is_none());
         assert!(owner_key_for(&table.intern, &owner).is_none());
+    }
+
+    #[test]
+    fn owner_page_rejects_a_cursor_after_the_owner_is_reused() {
+        let owner = ClientRuntimeId::new("owner", ClientEpoch(1));
+        let key_a = ObjectKey::new("a");
+        let key_b = ObjectKey::new("b");
+        let mut table = LocalRouteTable::default();
+        table.replace(&key_a, Some(&test_route(&key_a, 1)));
+        table.replace(&key_b, Some(&test_route(&key_b, 1)));
+
+        let first = table
+            .list_by_replica_owner_page_at_epoch(&owner, None, 1, None)
+            .expect("first owner page establishes an epoch");
+        let epoch = first.snapshot_epoch.expect("first page returns an epoch");
+        let cursor = first.next_cursor.expect("first page has a continuation");
+
+        table.replace(&key_a, None);
+        table.replace(&key_b, None);
+        assert!(table.owner_epochs.is_empty());
+
+        let key_c = ObjectKey::new("c");
+        let key_d = ObjectKey::new("d");
+        table.replace(&key_c, Some(&test_route(&key_c, 1)));
+        table.replace(&key_d, Some(&test_route(&key_d, 1)));
+        let current = table
+            .list_by_replica_owner_page_at_epoch(&owner, None, 1, None)
+            .expect("reused owner has a fresh snapshot");
+        assert!(current.snapshot_epoch.expect("fresh epoch") > epoch);
+
+        let resumed =
+            table.list_by_replica_owner_page_at_epoch(&owner, Some(&cursor), 1, Some(epoch));
+        assert!(matches!(resumed, Err(StoreError::StaleEpoch(_))));
     }
 }
 
