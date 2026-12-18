@@ -5,6 +5,7 @@ import importlib.util
 import logging
 import math
 import sys
+import time
 import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -102,6 +103,10 @@ def _load_connector_module():
         msgspec_mod = types.ModuleType("msgspec")
 
         class _Struct:
+            def __init_subclass__(cls, **kwargs: object) -> None:
+                # Accept msgspec's class options without emulating serialization.
+                super().__init_subclass__()
+
             def __init__(self, **kwargs: object) -> None:
                 for k, v in kwargs.items():
                     setattr(self, k, v)
@@ -239,6 +244,56 @@ def test_send_kv_to_decode_restores_finite_expiration_on_transfer_failure() -> N
         _expire, finished = loop.run_until_complete(_run())
         assert finished == {"req-fail"}
         assert "req-fail" not in worker.reqs_need_send
+    finally:
+        worker._sender_executor.shutdown(wait=True)
+        loop.close()
+
+
+def test_send_kv_to_decode_restores_fallback_expiration_when_started_waiting(
+) -> None:
+    """Waiting-entry inf deadline falls back to a fresh TTL if send fails."""
+    worker = _make_worker()
+    loop = worker.sender_loop
+    worker._send_blocks = lambda *args, **kwargs: -1
+    try:
+
+        async def _run() -> tuple[float, float, float, set[str]]:
+            worker.reqs_need_send["req-waiting-fail"] = mc.SendBlockMeta(
+                local_block_ids=[],
+                ready=asyncio.Event(),
+                expire_time=float("inf"),
+            )
+            agent_meta = mc.MooncakeAgentMetadata(
+                remote_hostname="127.0.0.1",
+                remote_port=5000,
+                request_ids=["req-waiting-fail"],
+                kv_caches_base_addr=[0x2000],
+                block_ids=[[0, 1]],
+            )
+
+            async def _finish_waiting_entry() -> None:
+                await asyncio.sleep(0)
+                meta = mc.MooncakeConnectorMetadata()
+                meta.reqs_to_send["req-waiting-fail"] = [0, 1]
+                await worker.record_send_reqs(meta)
+
+            updater = asyncio.create_task(_finish_waiting_entry())
+            before = time.perf_counter()
+            with pytest.raises(RuntimeError, match="batch_transfer_sync_write"):
+                await worker.send_kv_to_decode(agent_meta)
+            after = time.perf_counter()
+            await updater
+
+            restored_expire = worker.reqs_need_send["req-waiting-fail"].expire_time
+            finished = await worker.fetch_finished_sending_reqs()
+            return before, after, restored_expire, finished
+
+        before, after, restored_expire, finished = loop.run_until_complete(_run())
+        assert math.isfinite(restored_expire)
+        timeout = mc.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+        assert before + timeout - 1.0 <= restored_expire <= after + timeout + 1.0
+        assert finished == set()
+        assert "req-waiting-fail" in worker.reqs_need_send
     finally:
         worker._sender_executor.shutdown(wait=True)
         loop.close()
