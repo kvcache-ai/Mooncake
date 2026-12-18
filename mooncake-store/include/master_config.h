@@ -679,6 +679,8 @@ class WrappedMasterServiceConfig {
     bool enable_oplog = false;
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
+    // Background weight reconciliation cadence; default 30s, must be positive.
+    uint64_t weight_reconciliation_interval_ms = 30000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
     uint64_t oplog_prune_chunk_batch_count = 10;
@@ -1016,6 +1018,7 @@ class MasterServiceConfigBuilder {
     bool enable_oplog_ = false;
     bool weight_management_oplog_capability_confirmed_ = false;
     uint64_t weight_import_idle_timeout_ms_ = 5 * 60 * 1000;
+    uint64_t weight_reconciliation_interval_ms_ = 30000;
     bool enable_oplog_snapshot_ = false;
     uint64_t snapshot_chunk_object_count_ = 1000000;
     uint64_t oplog_prune_chunk_batch_count_ = 10;
@@ -1197,6 +1200,12 @@ class MasterServiceConfigBuilder {
     MasterServiceConfigBuilder& set_weight_import_idle_timeout_ms(
         uint64_t timeout_ms) {
         weight_import_idle_timeout_ms_ = timeout_ms;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_weight_reconciliation_interval_ms(
+        uint64_t interval_ms) {
+        weight_reconciliation_interval_ms_ = interval_ms;
         return *this;
     }
 
@@ -1450,6 +1459,8 @@ class MasterServiceConfig {
     bool enable_oplog = false;
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
+    // Background weight reconciliation cadence; default 30s, must be positive.
+    uint64_t weight_reconciliation_interval_ms = 30000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
     uint64_t oplog_prune_chunk_batch_count = 10;
@@ -1562,6 +1573,7 @@ class MasterServiceConfig {
         weight_management_oplog_capability_confirmed =
             config.weight_management_oplog_capability_confirmed;
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
+        weight_reconciliation_interval_ms = config.weight_reconciliation_interval_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
         oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
@@ -1653,6 +1665,8 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.weight_management_oplog_capability_confirmed =
         weight_management_oplog_capability_confirmed_;
     config.weight_import_idle_timeout_ms = weight_import_idle_timeout_ms_;
+    config.weight_reconciliation_interval_ms =
+        weight_reconciliation_interval_ms_;
     config.enable_oplog_snapshot = enable_oplog_snapshot_;
     config.snapshot_chunk_object_count = snapshot_chunk_object_count_;
     config.oplog_prune_chunk_batch_count = oplog_prune_chunk_batch_count_;
@@ -1720,6 +1734,7 @@ struct InProcMasterConfig {
     std::optional<uint64_t> quota_bytes;
     std::optional<bool> enable_multi_tenants;
     std::optional<std::string> tenant_quota_connector_uri;
+    std::optional<uint64_t> weight_reconciliation_interval_ms;
 };
 
 // Builder class for InProcMasterConfig
@@ -1742,6 +1757,7 @@ class InProcMasterConfigBuilder {
     std::optional<uint64_t> quota_bytes_ = std::nullopt;
     std::optional<bool> enable_multi_tenants_ = std::nullopt;
     std::optional<std::string> tenant_quota_connector_uri_ = std::nullopt;
+    std::optional<uint64_t> weight_reconciliation_interval_ms_ = std::nullopt;
 
    public:
     InProcMasterConfigBuilder() = default;
@@ -1836,6 +1852,12 @@ class InProcMasterConfigBuilder {
         return *this;
     }
 
+    InProcMasterConfigBuilder& set_weight_reconciliation_interval_ms(
+        uint64_t interval_ms) {
+        weight_reconciliation_interval_ms_ = interval_ms;
+        return *this;
+    }
+
     InProcMasterConfig build() const;
 };
 
@@ -1859,6 +1881,8 @@ inline InProcMasterConfig InProcMasterConfigBuilder::build() const {
     config.quota_bytes = quota_bytes_;
     config.enable_multi_tenants = enable_multi_tenants_;
     config.tenant_quota_connector_uri = tenant_quota_connector_uri_;
+    config.weight_reconciliation_interval_ms =
+        weight_reconciliation_interval_ms_;
     return config;
 }
 
