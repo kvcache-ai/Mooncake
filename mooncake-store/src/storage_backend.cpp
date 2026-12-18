@@ -2186,12 +2186,8 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             bucket->last_access_ns_.store(ts, std::memory_order_relaxed);
         }
         bucket->offload_notification_pending_ = complete_handler != nullptr;
-        const uint64_t fifo_seq = std::max<uint64_t>(
-            disk.next_fifo_seq + 1, static_cast<uint64_t>(bucket_id));
-        disk.next_fifo_seq = fifo_seq;
-        bucket->fifo_seq_ = fifo_seq;
         buckets_.emplace(bucket_id, std::move(bucket));
-        disk.fifo_index.emplace(fifo_seq, bucket_id);
+        disk.fifo_index.insert(bucket_id);
         disk.lru_index.emplace(ts, bucket_id);
     }
     // Lock released. From this point forward, concurrent BatchLoad
@@ -2584,7 +2580,6 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
             disk.pending_eviction_size = 0;
             disk.pending_physical_writes.clear();
             disk.fifo_index.clear();
-            disk.next_fifo_seq = 0;
             disk.lru_index.clear();
             disk.cached_disk_bytes = -1;
         }
@@ -2774,10 +2769,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
                     max_bucket_id = bucket_id;
                 }
                 disk.total_size += meta.data_size + meta.meta_size;
-                const uint64_t fifo_seq = static_cast<uint64_t>(bucket_id);
-                metadata->fifo_seq_ = fifo_seq;
-                disk.next_fifo_seq = std::max(disk.next_fifo_seq, fifo_seq);
-                disk.fifo_index.emplace(fifo_seq, bucket_id);
+                disk.fifo_index.insert(bucket_id);
                 disk.lru_index.emplace(0LL, bucket_id);
                 for (size_t i = 0; i < meta.keys.size(); i++) {
                     const StorageObjectMetadata object_metadata{
@@ -3860,7 +3852,7 @@ void BucketStorageBackend::RollbackCommittedBucket(
 
         // Remove bucket metadata
         disk.total_size -= bucket_meta->meta_size;
-        disk.fifo_index.erase({bucket_meta->fifo_seq_, bucket_id});
+        disk.fifo_index.erase(bucket_id);
         disk.lru_index.erase(
             {bucket_meta->last_access_ns_.load(std::memory_order_relaxed),
              bucket_id});
@@ -3938,10 +3930,8 @@ BucketStorageBackend::SelectEvictionCandidate(
             // write rejection for this disk. LRU below self-heals the same way.
             auto pos = disk.fifo_index.begin();
             while (pos != disk.fifo_index.end()) {
-                const auto [seq, id] = *pos;
-                auto bucket_it = buckets_.find(id);
-                if (bucket_it == buckets_.end() ||
-                    bucket_it->second->fifo_seq_ != seq) {
+                auto bucket_it = buckets_.find(*pos);
+                if (bucket_it == buckets_.end()) {
                     pos = disk.fifo_index.erase(pos);
                     continue;
                 }
@@ -3949,14 +3939,14 @@ BucketStorageBackend::SelectEvictionCandidate(
                 // pending, or while a scan batch has copied it but not yet
                 // registered its keys with the master (scan_pins_).
                 if (bucket_it->second->offload_notification_pending_ ||
-                    excluded.count(id)) {
+                    excluded.count(*pos)) {
                     ++pos;
                     continue;
                 }
                 if (bucket_it->second->scan_pins_.load(
                         std::memory_order_relaxed) > 0) {
                     VLOG(1) << "SelectEvictionCandidate: skipping scan-pinned "
-                            << "bucket_id=" << id;
+                            << "bucket_id=" << bucket_it->first;
                     ++pos;
                     continue;
                 }
@@ -4315,7 +4305,7 @@ BucketStorageBackend::PrepareEvictionOnDiskLocked(
         std::shared_ptr<BucketMetadata> evict_meta =
             std::move(evict_it->second);
         buckets_.erase(evict_it);
-        disk.fifo_index.erase({evict_meta->fifo_seq_, evict_id});
+        disk.fifo_index.erase(evict_id);
         disk.lru_index.erase(
             {evict_meta->last_access_ns_.load(std::memory_order_relaxed),
              evict_id});
@@ -4424,68 +4414,17 @@ BucketStorageBackend::ReserveAndEvict(
                     failure = ErrorCode::INTERNAL_ERROR;
                 }
             } else if (eviction_handler && !pending.keys.empty()) {
-                using Decision = tl::expected<void, ErrorCode>;
-                auto fold = [](const auto& results, size_t begin,
-                               size_t end) -> Decision {
-                    ErrorCode key_error = ErrorCode::OK;
-                    for (size_t i = begin; i < end; ++i) {
-                        const auto& result = results[i];
-                        if (result) continue;
-                        const auto error = result.error();
-                        const bool retryable =
-                            error == ErrorCode::OBJECT_HAS_LEASE ||
-                            error == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
-                            error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED;
-                        if (key_error == ErrorCode::OK || !retryable) {
-                            key_error = error;
-                        }
-                    }
-                    if (key_error == ErrorCode::OK) return {};
-                    return tl::make_unexpected(key_error);
-                };
-                auto results = eviction_handler(pending.keys);
-                if (!results &&
-                    results.error() ==
-                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS &&
-                    pending.bucket_ends.size() > 1) {
-                    decisions.reserve(pending.bucket_ends.size());
-                    size_t begin = 0;
-                    for (const auto end : pending.bucket_ends) {
-                        const std::vector<std::string> bucket_keys(
-                            pending.keys.begin() + begin,
-                            pending.keys.begin() + end);
-                        auto bucket_results = eviction_handler(bucket_keys);
-                        if (!bucket_results) {
-                            decisions.emplace_back(
-                                tl::make_unexpected(bucket_results.error()));
-                        } else if (bucket_results->size() != end - begin) {
-                            decisions.emplace_back(
-                                tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
-                        } else {
-                            decisions.push_back(fold(*bucket_results, 0,
-                                                     bucket_results->size()));
-                        }
-                        begin = end;
-                    }
-                } else if (!results &&
-                           results.error() ==
-                               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
-                    decisions.emplace_back(
-                        tl::make_unexpected(results.error()));
-                } else if (!results) {
-                    failure = results.error();
-                } else if (results->size() != pending.keys.size()) {
-                    LOG(ERROR)
-                        << "Invalid eviction reply on disk "
-                        << pending.disk_index << ": " << results->size()
-                        << " results for " << pending.keys.size() << " keys";
+                auto result = eviction_handler(pending.keys);
+                if (!result) {
+                    failure = result.error();
+                } else if (result->size() != pending.keys.size()) {
                     failure = ErrorCode::INTERNAL_ERROR;
                 } else {
-                    decisions.reserve(pending.bucket_ends.size());
-                    size_t begin = 0;
-                    for (const auto end : pending.bucket_ends) {
-                        decisions.push_back(fold(*results, begin, end));
-                        begin = end;
+                    for (const auto& r : *result) {
+                        if (!r) {
+                            failure = r.error();
+                            break;
+                        }
                     }
                 }
             }
@@ -4498,9 +4437,10 @@ BucketStorageBackend::ReserveAndEvict(
             RestorePreparedEviction(std::move(pending));
             return tl::make_unexpected(failure);
         }
-        // Standalone backends evict locally. Per-key and per-bucket decisions
-        // are normalized above, so protected buckets cannot be committed.
-        if (decisions.empty() ||
+        // Standalone backends evict locally. A legacy handler approves all
+        // matched keys at once and has nothing to do for a stale bucket.
+        // Only the bucket handler returns decisions, even for empty key sets.
+        if (!bucket_eviction_handler_ ||
             std::all_of(decisions.begin(), decisions.end(),
                         [](const auto& r) { return r.has_value(); })) {
             commit(pending);
@@ -4509,13 +4449,12 @@ BucketStorageBackend::ReserveAndEvict(
 
         // A successful decision already removed the master's records. Never
         // replay it or roll it back when another bucket failed.
-        PendingEviction approved, protected_buckets, retained;
-        approved.disk_index = protected_buckets.disk_index =
-            retained.disk_index = pending.disk_index;
+        PendingEviction approved, retained;
+        approved.disk_index = retained.disk_index = pending.disk_index;
         size_t throttled = 0;
         size_t next = 0;
         for (size_t i = 0; i < decisions.size(); ++i) {
-            auto* dst = decisions[i] ? &approved : &retained;
+            auto& dst = decisions[i] ? approved : retained;
             if (!decisions[i]) {
                 const auto error = decisions[i].error();
                 if (error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
@@ -4529,7 +4468,6 @@ BucketStorageBackend::ReserveAndEvict(
                            error == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
                     auto& [id, meta] = pending.buckets[i];
                     excluded.insert(id);
-                    dst = &protected_buckets;
                     const auto now = std::chrono::steady_clock::now();
                     meta->last_access_ns_.store(now.time_since_epoch().count(),
                                                 std::memory_order_relaxed);
@@ -4538,21 +4476,18 @@ BucketStorageBackend::ReserveAndEvict(
                 }
             }
             while (next < pending.bucket_ends[i]) {
-                dst->keys.push_back(std::move(pending.keys[next++]));
+                dst.keys.push_back(std::move(pending.keys[next++]));
             }
-            dst->bucket_ends.push_back(static_cast<uint32_t>(dst->keys.size()));
-            dst->evicted_size += pending.bucket_bytes[i];
-            dst->buckets.push_back(std::move(pending.buckets[i]));
+            dst.bucket_ends.push_back(static_cast<uint32_t>(dst.keys.size()));
+            dst.evicted_size += pending.bucket_bytes[i];
+            dst.buckets.push_back(std::move(pending.buckets[i]));
         }
 
         // Release the write reservation with the rollback. A retry must
         // reserve again under mutex_ against the restored quota and keys.
-        auto& write_rollback =
-            retained.buckets.empty() ? protected_buckets : retained;
-        write_rollback.write_keys = std::move(pending.write_keys);
-        write_rollback.write_size = pending.write_size;
-        write_rollback.write_bucket_id = pending.write_bucket_id;
-        RestorePreparedEviction(std::move(protected_buckets), true);
+        retained.write_keys = std::move(pending.write_keys);
+        retained.write_size = pending.write_size;
+        retained.write_bucket_id = pending.write_bucket_id;
         RestorePreparedEviction(std::move(retained));
         if (!approved.buckets.empty()) commit(approved);
         if (failure != ErrorCode::OK) return tl::make_unexpected(failure);
@@ -4569,14 +4504,13 @@ BucketStorageBackend::ReserveAndEvict(
     return tl::make_unexpected(ErrorCode::NO_AVAILABLE_DISK);
 }
 
-void BucketStorageBackend::RestorePreparedEviction(PendingEviction&& pending,
-                                                   bool rotate_protected) {
+void BucketStorageBackend::RestorePreparedEviction(PendingEviction&& pending) {
     SharedMutexLocker lock(&mutex_);
-    RestorePreparedEvictionLocked(std::move(pending), rotate_protected);
+    RestorePreparedEvictionLocked(std::move(pending));
 }
 
 void BucketStorageBackend::RestorePreparedEvictionLocked(
-    PendingEviction&& pending, bool rotate_protected) {
+    PendingEviction&& pending) {
     ReleasePreparedWriteLocked(pending);
 
     if (pending.evicted_size == 0 && pending.buckets.empty()) {
@@ -4586,26 +4520,15 @@ void BucketStorageBackend::RestorePreparedEvictionLocked(
     auto& disk = disks_[pending.disk_index];
     CHECK_GE(disk.pending_eviction_size, pending.evicted_size);
     disk.pending_eviction_size -= pending.evicted_size;
-    const int64_t now_ns =
-        rotate_protected
-            ? std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  std::chrono::steady_clock::now().time_since_epoch())
-                  .count()
-            : 0;
     for (auto& [bucket_id, bucket_meta] : pending.buckets) {
         if (!bucket_meta || buckets_.find(bucket_id) != buckets_.end()) {
             continue;
         }
         disk.total_size += bucket_meta->meta_size;
-        if (rotate_protected) {
-            bucket_meta->last_access_ns_.store(now_ns,
-                                               std::memory_order_relaxed);
-            bucket_meta->fifo_seq_ = ++disk.next_fifo_seq;
-        }
         // Both indexes must be restored. Forgetting fifo_index would leave the
         // bucket invisible to FIFO eviction for the rest of the process's life,
         // permanently holding quota that can never be reclaimed.
-        disk.fifo_index.emplace(bucket_meta->fifo_seq_, bucket_id);
+        disk.fifo_index.insert(bucket_id);
         disk.lru_index.emplace(
             bucket_meta->last_access_ns_.load(std::memory_order_relaxed),
             bucket_id);
@@ -4888,7 +4811,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
         // Move the shared_ptr out - we now own it
         bucket_metadata = std::move(bucket_it->second);
         auto& disk = disks_[bucket_metadata->disk_index];
-        disk.fifo_index.erase({bucket_metadata->fifo_seq_, bucket_id});
+        disk.fifo_index.erase(bucket_id);
         disk.lru_index.erase(
             {bucket_metadata->last_access_ns_.load(std::memory_order_relaxed),
              bucket_id});

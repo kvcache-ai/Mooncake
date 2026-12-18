@@ -63,9 +63,6 @@ struct BucketMetadata {
     // Last access timestamp in nanoseconds; used by LRU eviction policy.
     // Updated on every read with relaxed ordering (approximate is sufficient).
     mutable std::atomic<int64_t> last_access_ns_{0};
-    // Monotonic per-disk FIFO sequence; rotated when eviction is refused with
-    // UNAVAILABLE_IN_CURRENT_STATUS so protected buckets do not pin FIFO head.
-    uint64_t fifo_seq_ = 0;
     // Guarded by BucketStorageBackend::mutex_; not serialized.
     bool offload_notification_pending_ = false;
     // Index into BucketStorageBackend::disks_ identifying which disk holds
@@ -1010,10 +1007,10 @@ struct DiskState {
     uint64_t physical_block_size = 0;
     std::unordered_map<std::string, PendingPhysicalWrite>
         pending_physical_writes;
-    // FIFO eviction index: {fifo_seq, bucket_id} on this disk, ascending =
-    // oldest first. Protected buckets advance fifo_seq when refused by master.
-    std::set<std::pair<uint64_t, int64_t>> fifo_index;
-    uint64_t next_fifo_seq = 0;
+    // FIFO eviction index: bucket ids on this disk, ascending = oldest first.
+    // buckets_ alone is not enough once buckets live on several disks, since
+    // its begin() may point at a bucket on a different disk.
+    std::set<int64_t> fifo_index;
     // LRU eviction index: {last_access_ns, bucket_id} for buckets on this
     // disk. Maintained lazily; SelectEvictionCandidate() repairs stale entries.
     std::set<std::pair<int64_t, int64_t>> lru_index;
@@ -1465,11 +1462,9 @@ class BucketStorageBackend : public StorageBackendInterface {
         int disk_index, const std::unordered_set<int64_t>& excluded,
         const std::optional<PendingBucketFiles>& files);
 
-    void RestorePreparedEviction(PendingEviction&& pending,
-                                 bool rotate_protected = false);
+    void RestorePreparedEviction(PendingEviction&& pending);
 
-    void RestorePreparedEvictionLocked(PendingEviction&& pending,
-                                       bool rotate_protected = false);
+    void RestorePreparedEvictionLocked(PendingEviction&& pending);
 
     void CommitPreparedEviction(const PendingEviction& pending);
 

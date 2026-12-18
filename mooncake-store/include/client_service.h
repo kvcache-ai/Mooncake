@@ -544,6 +544,7 @@ class Client {
     std::vector<tl::expected<void, ErrorCode>> BatchEvictDiskReplica(
         const std::vector<std::string>& keys, const std::string& tenant_id,
         ReplicaType replica_type);
+
     std::vector<tl::expected<void, ErrorCode>> BatchEvictLocalDiskBuckets(
         const std::vector<std::string>& scoped_keys,
         const std::vector<uint32_t>& bucket_ends) {
