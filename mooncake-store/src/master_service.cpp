@@ -4015,7 +4015,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbySnapshot(
 }
 
 tl::expected<void, ErrorCode> MasterService::RestoreFromPromotionContext(
-    const ha::PromotionContext& context, size_t chunk_object_count) {
+    const ha::PromotionContext& context, size_t chunk_object_count,
+    ha::PromotionRestoreMode restore_mode) {
     if (!context.metadata_store) {
         if (context.applied_cursor.batch_id != 0 ||
             context.applied_cursor.last_seq != 0 ||
@@ -4034,6 +4035,29 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromPromotionContext(
     const uint64_t initial_seq = context.applied_cursor.last_seq != 0
                                      ? context.applied_cursor.last_seq
                                      : context.applied_seq_id;
+    if (restore_mode == ha::PromotionRestoreMode::kTolerantRepair) {
+        std::vector<StandbyObjectEntry> objects;
+        std::vector<StandbySegmentInfo> segments;
+        WeightMetadataSnapshot weight_metadata;
+        {
+            auto reader = context.metadata_store->OpenSnapshotReader();
+            segments = reader.Segments();
+            weight_metadata = reader.WeightMetadata();
+            std::vector<StandbyObjectEntry> chunk;
+            while (!reader.done()) {
+                if (!reader.NextChunk(chunk_object_count, chunk)) {
+                    return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+                }
+                objects.insert(objects.end(),
+                               std::make_move_iterator(chunk.begin()),
+                               std::make_move_iterator(chunk.end()));
+            }
+        }
+        return RestoreFromStandbyState(
+            LegacyRestoreSource{objects, segments, weight_metadata,
+                                context.max_replica_id},
+            initial_seq);
+    }
     return RestoreFromStandbyState(
         StoreRestoreSource{*context.metadata_store, chunk_object_count,
                            context.max_replica_id},
@@ -4225,6 +4249,10 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                 }
                 max_live_id = std::max(max_live_id, desc.id);
             }
+        }
+        if (legacy_source->expected_max_replica_id &&
+            max_live_id != *legacy_source->expected_max_replica_id) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
     }
 

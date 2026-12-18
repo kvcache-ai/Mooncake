@@ -243,8 +243,8 @@ HAMetricManager::HAMetricManager()
       // State Machine
       standby_state_(
           "ha_standby_state",
-          "Current phase of the Standby service (0=STOPPED, 1=BOOTSTRAPPING, "
-          "2=FOLLOWING, 3=REBOOTSTRAPPING, 4=PROMOTING, 5=FAILED)"),
+          "Current phase of the Standby service (0=STOPPED, 2=BOOTSTRAPPING, "
+          "3=FOLLOWING, 4=REBOOTSTRAPPING, 6=PROMOTING, 8=FAILED)"),
       state_transitions_total_(
           "ha_state_transitions_total",
           "Total number of Standby state machine transitions") {

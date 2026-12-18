@@ -3085,6 +3085,73 @@ TEST_F(MasterServiceHATest, RestoreDiscardRepairWritesDurableRecords) {
     EXPECT_EQ(2u, prefix.last_seq);
 }
 
+TEST_F(MasterServiceHATest,
+       TolerantPromotionContextRestoreDiscardsOverlapAndEmitsDurableRepair) {
+    const std::string cluster_id = "test_promotion_tolerant_repair";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto service_config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(50)
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .set_oplog_batch_max_entries(2)
+                              .build();
+    MasterService service(service_config);
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    ASSERT_TRUE(HasOpLogWriter(service));
+
+    const std::string endpoint = "promotion_tolerant_repair_segment";
+    auto survivor = MakeStandbyObject("promotion_repair_survivor", endpoint);
+    auto lost = MakeStandbyObject("promotion_repair_lost", endpoint);
+    survivor.metadata.replicas[0].id = 1;
+    survivor.metadata.replicas[0]
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    survivor.metadata.replicas.push_back(MakeStandbyMemoryReplica(endpoint));
+    survivor.metadata.replicas[1].id = 2;
+    survivor.metadata.replicas[1]
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase + 8192;
+    lost.metadata.replicas.front().id = 3;
+    lost.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+
+    auto store = std::make_unique<StandbyMetadataStore>();
+    store->PutObject(survivor.tenant_id, survivor.key, survivor.metadata);
+    store->PutObject(lost.tenant_id, lost.key, lost.metadata);
+    ASSERT_TRUE(store->Restore(
+        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
+
+    ha::PromotionContext handoff;
+    handoff.metadata_store = std::move(store);
+    handoff.applied_seq_id = 7;
+    handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
+    handoff.max_replica_id = 3;
+
+    auto result = service.RestoreFromPromotionContext(
+        handoff, /*chunk_object_count=*/1,
+        ha::PromotionRestoreMode::kTolerantRepair);
+    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(handoff.metadata_store);
+    EXPECT_EQ(2u, handoff.metadata_store->GetKeyCount());
+    EXPECT_EQ(1, ReplicaCountForTesting(service, kDefaultTenant,
+                                        "promotion_repair_survivor"));
+    EXPECT_EQ(0, ReplicaCountForTesting(service, kDefaultTenant,
+                                        "promotion_repair_lost"));
+
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord repair_batch;
+    ReadBatchEventually(storage, 1, repair_batch);
+    ASSERT_EQ(2u, repair_batch.entries.size());
+    EXPECT_EQ(OpType::REMOVE, repair_batch.entries[0].op_type);
+    EXPECT_EQ("promotion_repair_lost", repair_batch.entries[0].object_key);
+    EXPECT_EQ(OpType::PUT_END, repair_batch.entries[1].op_type);
+    EXPECT_EQ("promotion_repair_survivor", repair_batch.entries[1].object_key);
+}
+
 TEST_F(MasterServiceHATest, RestoreDiscardRepairFailureFailsRestore) {
     const std::string cluster_id = "test_restore_repair_rejected";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();

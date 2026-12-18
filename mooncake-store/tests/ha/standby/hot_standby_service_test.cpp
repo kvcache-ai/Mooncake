@@ -1718,6 +1718,220 @@ TEST_F(HotStandbyServiceTest,
         promoted->metadata_store->GetObject("tenant", "after_key").has_value());
 }
 
+TEST_F(HotStandbyServiceTest,
+       PreservedBaselineSurvivesCancelledAndFailedStartRetries) {
+    config_.enable_snapshot_bootstrap = false;
+    config_.enable_oplog_following = true;
+    config_.oplog_poll_interval_ms = 1;
+    config_.batch_oplog_retry_timeout_sec = 0;
+    service_ = std::make_unique<HotStandbyService>(config_);
+
+    auto preserved = std::make_unique<StandbyMetadataStore>();
+    StandbyObjectMetadata preserved_meta;
+    preserved_meta.size = 256;
+    preserved->PutObject("tenant", "preserved_key", preserved_meta);
+    ASSERT_EQ(ErrorCode::OK,
+              service_->PreservePromotionBaseline(
+                  std::move(preserved), {.batch_id = 2, .last_seq = 2}, 5));
+
+    // 1. Fail Start() while opening KV backend (no injected backend, empty
+    //    endpoints): preserve_promotion_baseline_ must remain set for retry.
+    const ErrorCode open_err = service_->Start("", "", cluster_id_);
+    ASSERT_NE(ErrorCode::OK, open_err);
+    EXPECT_EQ(ha::StandbyPhase::kFailed, service_->GetPhase());
+
+    // 2. Inject backend with ONLY batch 3 (batches 1..2 absent) and cancel
+    //    after PrepareBootstrapBaselineLocked() runs (2nd predicate call).
+    auto backend = std::make_shared<FakeHaKvBackend>();
+    ASSERT_EQ(ErrorCode::OK,
+              backend->Put(BuildBatchRecordKey(cluster_id_, 3),
+                           EncodeOpLogBatchRecord(MakeCaptureBatch(
+                               3, 3, OpType::PUT_END, "after_key",
+                               MakeValidPayload()))));
+    ASSERT_EQ(
+        ErrorCode::OK,
+        backend->Put(BuildDurablePrefixKey(cluster_id_),
+                     EncodeDurablePrefix({.batch_id = 3, .last_seq = 3})));
+    service_->SetBatchKvBackend(backend);
+
+    std::atomic<int> cancel_checks{0};
+    EXPECT_EQ(ErrorCode::ETCD_CTX_CANCELLED,
+              service_->Start("", "", cluster_id_, [&cancel_checks] {
+                  return cancel_checks.fetch_add(1) >= 1;
+              }));
+    EXPECT_EQ(2, cancel_checks.load());
+    EXPECT_EQ(ha::StandbyPhase::kStopped, service_->GetPhase());
+
+    // 3. Clean retry succeeds ONLY if preserve_promotion_baseline_ survived
+    //    both the failed open and the post-bootstrap cancellation.
+    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
+    ASSERT_TRUE(WaitForAppliedSequence(*service_, 3));
+    auto promoted = service_->PromoteAndDetach();
+    ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
+    EXPECT_EQ((DurablePrefix{.batch_id = 3, .last_seq = 3}),
+              promoted->applied_cursor);
+    EXPECT_TRUE(promoted->metadata_store->GetObject("tenant", "preserved_key")
+                    .has_value());
+    EXPECT_TRUE(
+        promoted->metadata_store->GetObject("tenant", "after_key").has_value());
+}
+
+TEST_F(HotStandbyServiceTest,
+       ValidateReplicaIdsFailureClearsCorruptStoreBeforeNextStart) {
+    auto make_payload_with_replica = [](ReplicaID replica_id) {
+        MetadataPayload payload;
+        payload.client_id = {1, 2};
+        payload.size = 1024;
+        payload.replicas.push_back(
+            {.id = replica_id,
+             .descriptor_variant =
+                 DiskDescriptor{.file_path = "disk-path", .object_size = 1024},
+             .status = ReplicaStatus::COMPLETE});
+        auto bytes = struct_pack::serialize(payload);
+        return std::string(bytes.begin(), bytes.end());
+    };
+
+    auto backend = std::make_shared<FakeHaKvBackend>();
+    ASSERT_EQ(ErrorCode::OK,
+              backend->Put(BuildBatchRecordKey(cluster_id_, 1),
+                           EncodeOpLogBatchRecord(MakeCaptureBatch(
+                               1, 1, OpType::PUT_END, "corrupt_key",
+                               make_payload_with_replica(0)))));
+    ASSERT_EQ(
+        ErrorCode::OK,
+        backend->Put(BuildDurablePrefixKey(cluster_id_),
+                     EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
+
+    config_.enable_snapshot_bootstrap = false;
+    config_.enable_oplog_following = true;
+    config_.oplog_poll_interval_ms = 1;
+    config_.batch_oplog_retry_timeout_sec = 0;
+    service_ = CreateOplogFollowingStandby(config_, cluster_id_, backend);
+    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
+    ASSERT_TRUE(WaitForAppliedSequence(*service_, 1));
+    EXPECT_EQ(1u, service_->GetMetadataCount());
+
+    auto failed = service_->PromoteAndDetach();
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS, failed.error());
+    EXPECT_EQ(ha::StandbyPhase::kFailed, service_->GetPhase());
+    EXPECT_EQ(0u, service_->GetMetadataCount());
+    EXPECT_EQ(0u, service_->GetLatestAppliedSequenceId());
+
+    // Replace batch 1 with valid metadata; next Start() must reload cleanly
+    // rather than reusing the discarded corrupt store.
+    ASSERT_EQ(ErrorCode::OK,
+              backend->Put(BuildBatchRecordKey(cluster_id_, 1),
+                           EncodeOpLogBatchRecord(MakeCaptureBatch(
+                               1, 1, OpType::PUT_END, "clean_key",
+                               make_payload_with_replica(42)))));
+    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
+    ASSERT_TRUE(WaitForAppliedSequence(*service_, 1));
+    auto promoted = service_->PromoteAndDetach();
+    ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
+    EXPECT_EQ(std::optional<ReplicaID>(42), promoted->max_replica_id);
+    EXPECT_FALSE(promoted->metadata_store->GetObject("tenant", "corrupt_key")
+                     .has_value());
+    EXPECT_TRUE(
+        promoted->metadata_store->GetObject("tenant", "clean_key").has_value());
+}
+
+TEST_F(HotStandbyServiceTest,
+       StopInterruptsFinalCatchUpAndPreserveRejectsZeroBatchId) {
+    // 1. PreservePromotionBaseline must reject malformed cursors with
+    //    batch_id == 0 or last_seq == 0.
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS,
+              service_->PreservePromotionBaseline(
+                  std::make_unique<StandbyMetadataStore>(),
+                  {.batch_id = 0, .last_seq = 5}, 1));
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS,
+              service_->PreservePromotionBaseline(
+                  std::make_unique<StandbyMetadataStore>(),
+                  {.batch_id = 1, .last_seq = 0}, 1));
+
+    // 2. Concurrent Stop() must immediately interrupt FinalCatchUpLocked()
+    //    instead of waiting out retry backoff / batch_oplog_retry_timeout_sec.
+    std::promise<void> catch_up_entered;
+    std::atomic<bool> catch_up_signaled{false};
+    class SignallingRetryBackend final : public FakeHaKvBackend {
+       public:
+        void SetOnGet(std::function<void()> hook) {
+            std::lock_guard<std::mutex> lock(hook_mutex_);
+            on_get_ = std::move(hook);
+        }
+        ErrorCode Get(std::string_view key, std::string& value) override {
+            std::function<void()> hook;
+            {
+                std::lock_guard<std::mutex> lock(hook_mutex_);
+                hook = on_get_;
+            }
+            if (hook) {
+                hook();
+            }
+            return FakeHaKvBackend::Get(key, value);
+        }
+
+       private:
+        std::mutex hook_mutex_;
+        std::function<void()> on_get_;
+    };
+    auto backend = std::make_shared<SignallingRetryBackend>();
+
+    config_.enable_snapshot_bootstrap = false;
+    config_.enable_oplog_following = true;
+    config_.oplog_poll_interval_ms = 5000;
+    config_.batch_oplog_retry_timeout_sec = 60;
+    service_ = CreateOplogFollowingStandby(config_, cluster_id_, backend);
+    std::future<tl::expected<ha::PromotionContext, ErrorCode>> promote_future;
+    // Reverse destruction order: Stop() drains ReplicationLoop and interrupts
+    // PromoteAndDetach() before clearing the hook and unwinding promote_future
+    // and stack promises even on early ASSERT failure.
+    struct StopGuard {
+        HotStandbyService& service;
+        std::shared_ptr<SignallingRetryBackend> backend;
+        ~StopGuard() {
+            service.Stop();
+            backend->SetOnGet({});
+        }
+    } stop_guard{*service_, backend};
+
+    backend->SetOnGet([this, &catch_up_entered, &catch_up_signaled] {
+        if (service_->GetPhase() == ha::StandbyPhase::kPromoting &&
+            !catch_up_signaled.exchange(true, std::memory_order_acq_rel)) {
+            catch_up_entered.set_value();
+        }
+    });
+    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
+
+    // Wait for ReplicationLoop's initial PollOnce() (ReadCompactionFloor +
+    // ReadDurablePrefix = 2 Get calls) before injecting read errors so only
+    // FinalCatchUpLocked() observes the retryable failure.
+    const auto poll_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (backend->get_calls() < 2 &&
+           std::chrono::steady_clock::now() < poll_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    backend->SetGetError(ErrorCode::ETCD_OPERATION_ERROR);
+
+    const auto started_at = std::chrono::steady_clock::now();
+    promote_future = std::async(
+        std::launch::async, [this] { return service_->PromoteAndDetach(); });
+    ASSERT_EQ(std::future_status::ready,
+              catch_up_entered.get_future().wait_for(std::chrono::seconds(5)));
+    service_->Stop();
+
+    ASSERT_EQ(std::future_status::ready,
+              promote_future.wait_for(std::chrono::seconds(2)));
+    const auto elapsed = std::chrono::steady_clock::now() - started_at;
+    EXPECT_LT(elapsed, std::chrono::seconds(3));
+    auto promoted = promote_future.get();
+    ASSERT_FALSE(promoted.has_value());
+    EXPECT_EQ(ErrorCode::ETCD_CTX_CANCELLED, promoted.error());
+    EXPECT_EQ(ha::StandbyPhase::kStopped, service_->GetPhase());
+    backend->SetOnGet({});
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

@@ -378,7 +378,9 @@ class WrappedMasterService {
     // ownership.
     tl::expected<void, ErrorCode> RestoreFromPromotionContext(
         const ha::PromotionContext& context,
-        size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
+        size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects,
+        ha::PromotionRestoreMode restore_mode =
+            ha::PromotionRestoreMode::kBoundedFailFast);
 
     tl::expected<UUID, ErrorCode> CreateCopyTask(
         const std::string& key, const std::string& tenant_id,

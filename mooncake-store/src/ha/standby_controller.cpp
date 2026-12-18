@@ -140,10 +140,6 @@ class CapabilityDrivenStandbyController final : public StandbyController {
     ErrorCode StartStandby(
         const std::optional<MasterView>& observed_leader) override {
         standby_service_->SetObservedLeaderPresent(observed_leader.has_value());
-        const StandbyPhase phase = standby_service_->GetPhase();
-        if (IsStandbyPhaseRunning(phase)) {
-            return ErrorCode::OK;
-        }
         if (startup_cancelled_ && startup_cancelled_()) {
             return ErrorCode::ETCD_CTX_CANCELLED;
         }
@@ -176,7 +172,8 @@ class CapabilityDrivenStandbyController final : public StandbyController {
     }
 
     ErrorCode RestorePromotionBaseline(PromotionContext context) override {
-        if (!context.metadata_store || context.applied_cursor.last_seq == 0) {
+        if (!context.metadata_store || context.applied_cursor.batch_id == 0 ||
+            context.applied_cursor.last_seq == 0) {
             return ErrorCode::OK;
         }
         return standby_service_->PreservePromotionBaseline(

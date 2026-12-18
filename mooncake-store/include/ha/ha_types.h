@@ -191,13 +191,15 @@ inline const char* MasterRuntimeRoleToString(MasterRuntimeState state) {
 }
 
 // Single source of truth for standby lifecycle state.
+// Numeric values preserve legacy StandbyState metric slots for dashboards and
+// alerting rules.
 enum class StandbyPhase : uint8_t {
     kStopped = 0,
-    kBootstrapping = 1,
-    kFollowing = 2,
-    kRebootstrapping = 3,
-    kPromoting = 4,
-    kFailed = 5,
+    kBootstrapping = 2,
+    kFollowing = 3,
+    kRebootstrapping = 4,
+    kPromoting = 6,
+    kFailed = 8,
 };
 
 inline const char* StandbyPhaseToString(StandbyPhase phase) {

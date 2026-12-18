@@ -444,8 +444,6 @@ void EnterStandbyMode(MasterAdminServer& admin_server,
     if (err != ErrorCode::OK) {
         LOG(WARNING) << "Failed to start standby replication: "
                      << toString(err);
-        SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
-        return;
     }
 
     SetRuntimeState(admin_server, standby_controller.GetStandbyRuntimeState());
@@ -667,6 +665,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                   term_lease);  // Does not return.
                 }
                 if (promotion_ctx->metadata_store &&
+                    promotion_ctx->applied_cursor.batch_id != 0 &&
                     promotion_ctx->applied_cursor.last_seq != 0) {
                     const uint64_t applied_seq =
                         promotion_ctx->applied_cursor.last_seq;
@@ -801,8 +800,9 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         // Restore is the serving gate: do not register or expose a candidate
         // service until the complete promotion context has been applied.
-        // Keep the handoff until serving is established so restore failure
-        // or a later lease loss can still resume from the applied cursor.
+        // Keep the handoff until serving is established so warmup or a later
+        // lease loss can still resume from the applied cursor; a failed
+        // restore clears the store so corrupt state is never re-preserved.
         SetRuntimeState(admin_server, MasterRuntimeState::kRecovering);
         // This review unit can replay and snapshot obligations but cannot yet
         // resume their Master lifecycle. Never serve after dropping that state.
@@ -814,8 +814,12 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 config.snapshot_chunk_object_count > 0
                     ? static_cast<size_t>(config.snapshot_chunk_object_count)
                     : kDefaultBatchOpLogPromotionChunkObjects;
+            const auto restore_mode =
+                config.enable_oplog_snapshot
+                    ? ha::PromotionRestoreMode::kBoundedFailFast
+                    : ha::PromotionRestoreMode::kTolerantRepair;
             return wrapped_master_service->RestoreFromPromotionContext(
-                *promotion_ctx, chunk_objects);
+                *promotion_ctx, chunk_objects, restore_mode);
         }();
         if (ShutdownObserved(shutdown_requested)) {
             std::unique_ptr<LeadershipMonitorHandle> no_monitor;
@@ -827,6 +831,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                        << toString(restore_result.error());
             release_service();
             DeactivateServingState(admin_server, label_reconciler);
+            promotion_ctx->metadata_store.reset();
             return_to_standby(leadership_session->view);
             SetRuntimeState(admin_server, MasterRuntimeState::kRecovering);
             if (HandleLeadershipPhaseError("standby restore failure",

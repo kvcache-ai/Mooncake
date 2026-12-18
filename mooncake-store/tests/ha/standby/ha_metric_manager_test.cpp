@@ -78,6 +78,36 @@ TEST_F(HAMetricManagerTest,
     M().set_standby_state(static_cast<int64_t>(ha::StandbyPhase::kStopped));
 }
 
+TEST_F(HAMetricManagerTest, StandbyStatePreservesLegacyNumericSlots) {
+    M().reset_snapshot_runtime(true);
+    const struct {
+        ha::StandbyPhase phase;
+        int64_t expected_slot;
+        int64_t expected_active;
+    } cases[] = {
+        {ha::StandbyPhase::kStopped, 0, 0},
+        {ha::StandbyPhase::kBootstrapping, 2, 1},
+        {ha::StandbyPhase::kFollowing, 3, 1},
+        {ha::StandbyPhase::kRebootstrapping, 4, 1},
+        {ha::StandbyPhase::kPromoting, 6, 0},
+        {ha::StandbyPhase::kFailed, 8, 0},
+    };
+    for (const auto& tc : cases) {
+        M().set_standby_state(static_cast<int64_t>(tc.phase));
+        const std::string text = M().serialize_metrics();
+        EXPECT_EQ(tc.expected_slot,
+                  FindSerializedMetricValue(text, "ha_standby_state"));
+        EXPECT_EQ(tc.expected_active,
+                  FindSerializedMetricValue(text, "ha_snapshot_active"));
+    }
+    const std::string text = M().serialize_metrics();
+    EXPECT_NE(std::string::npos,
+              text.find("0=STOPPED, 2=BOOTSTRAPPING, 3=FOLLOWING, "
+                        "4=REBOOTSTRAPPING, 6=PROMOTING, 8=FAILED"));
+    M().reset_snapshot_runtime(false);
+    M().set_standby_state(static_cast<int64_t>(ha::StandbyPhase::kStopped));
+}
+
 TEST_F(HAMetricManagerTest, SnapshotMetricsResetGaugesAndKeepCounters) {
     using Operation = HAMetricManager::SnapshotOperation;
     using Skip = HAMetricManager::SnapshotSkipReason;

@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <type_traits>
@@ -10,6 +12,8 @@
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_storage.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
+#include "ha/snapshot/batch_oplog/writer.h"
 #include "ha/snapshot/object/backends/local/local_file_snapshot_object_store.h"
 #include "ha/standby_controller.h"
 #include "hot_standby_service.h"
@@ -294,6 +298,72 @@ TEST(BatchOpLogPromotionTest, RejectsInvalidDuplicateOrMismatchedReplicaIds) {
     const auto valid_ctx = make_context({11}, 11);
     EXPECT_TRUE(
         valid_service.RestoreFromPromotionContext(valid_ctx, 1).has_value());
+}
+
+TEST(BatchOpLogPromotionTest,
+     SnapshotOnlyBootstrapPopulatesCursorProducerViewAndMaxReplicaId) {
+    char dir_template[] = "/tmp/mooncake-snapshot-only-promote-XXXXXX";
+    const char* root = ::mkdtemp(dir_template);
+    ASSERT_NE(nullptr, root);
+    struct DirCleanup {
+        std::string path;
+        ~DirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } cleanup{root};
+
+    LocalFileSnapshotObjectStore object_store(root);
+    StandbyMetadataStore source_store;
+    StandbyObjectMetadata object;
+    object.client_id = {3, 4};
+    object.size = 2048;
+    object.replicas.push_back(
+        {.id = 42,
+         .descriptor_variant = DiskDescriptor{.file_path = "snap-disk",
+                                              .object_size = object.size},
+         .status = ReplicaStatus::COMPLETE});
+    source_store.PutObject("tenant", "snap-key", object);
+
+    BatchOpLogSnapshotWriter writer(object_store);
+    const DurablePrefix cursor{.batch_id = 2, .last_seq = 3};
+    auto descriptor = writer.Write({.cursor = cursor,
+                                    .producer_view_version = 9,
+                                    .metadata_store = source_store},
+                                   "snapshots", "2-9", /*chunk_object_count=*/1,
+                                   /*created_at_ms=*/1000);
+    ASSERT_TRUE(descriptor.has_value()) << descriptor.error();
+
+    auto backend = std::make_shared<MemoryBackend>();
+    ASSERT_EQ(
+        ErrorCode::OK,
+        backend->Put(ha::BuildBatchOpLogSnapshotLatestKey("snapshot-only-test"),
+                     *descriptor));
+    ASSERT_EQ(ErrorCode::OK,
+              backend->Put(BuildDurablePrefixKey("snapshot-only-test"),
+                           EncodeDurablePrefix(cursor)));
+
+    HotStandbyConfig config;
+    config.enable_snapshot_bootstrap = true;
+    config.enable_oplog_following = false;
+    config.oplog_poll_interval_ms = 1;
+    config.batch_oplog_retry_timeout_sec = 0;
+    HotStandbyService standby(config);
+    standby.SetBatchKvBackend(backend);
+    standby.SetBatchOpLogSnapshotProvider(
+        std::make_unique<BatchOpLogSnapshotProvider>(
+            "snapshot-only-test", *backend, object_store, "snapshots"));
+    ASSERT_EQ(ErrorCode::OK, standby.Start("", "", "snapshot-only-test"));
+
+    auto promoted = standby.PromoteAndDetach();
+    ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
+    EXPECT_EQ(3u, promoted->applied_seq_id);
+    EXPECT_EQ(cursor, promoted->applied_cursor);
+    EXPECT_EQ(9, promoted->producer_view_version);
+    EXPECT_EQ(std::optional<ReplicaID>(42), promoted->max_replica_id);
+    ASSERT_NE(nullptr, promoted->metadata_store);
+    EXPECT_TRUE(
+        promoted->metadata_store->GetObject("tenant", "snap-key").has_value());
 }
 
 }  // namespace mooncake::test

@@ -1009,14 +1009,21 @@ class MasterService {
         uint64_t initial_oplog_sequence_id,
         const std::vector<StandbySegmentInfo>& segments,
         const WeightMetadataSnapshot& weight_metadata = {});
-    // Streams objects in bounded chunks out of the promotion context's
-    // StandbyMetadataStore (fail-fast per chunk; unlike legacy in-memory
-    // RestoreFromStandbySnapshot(), which performs tolerant ambiguity-discard
-    // and durable conflict-repair for #3760). The caller keeps ownership so a
-    // failed restore or a later lease loss can still PreservePromotionBaseline.
+    // Restores primary state from a detached PromotionContext:
+    // - kBoundedFailFast (default, batch-OpLog snapshot mode): streams objects
+    //   in bounded chunks out of StandbyMetadataStore (fail-fast per chunk,
+    //   preserving bounded-memory promotion).
+    // - kTolerantRepair (non-snapshot OpLog mode): atomically reads objects,
+    //   segments, and weight metadata under one ScopedSnapshotReader and
+    //   delegates to the #3760 tolerant ambiguity-discard and durable
+    //   conflict-repair path.
+    // The caller keeps ownership so warmup/lease-loss retries can still
+    // PreservePromotionBaseline.
     tl::expected<void, ErrorCode> RestoreFromPromotionContext(
         const ha::PromotionContext& context,
-        size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
+        size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects,
+        ha::PromotionRestoreMode restore_mode =
+            ha::PromotionRestoreMode::kBoundedFailFast);
 
     /**
      * @brief Restore lifecycle state machine (RFC #4700, slice 1).
@@ -1151,6 +1158,7 @@ class MasterService {
         const std::vector<StandbyObjectEntry>& objects;
         const std::vector<StandbySegmentInfo>& segments;
         const WeightMetadataSnapshot& weight_metadata;
+        std::optional<ReplicaID> expected_max_replica_id = std::nullopt;
     };
 
     struct StoreRestoreSource {

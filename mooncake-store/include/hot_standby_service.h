@@ -195,9 +195,9 @@ class HotStandbyService {
     ErrorCode StartOplogFollowingLocked();
     void ActivateSnapshotOnlyStandbyLocked(uint64_t baseline_seq_id);
     uint64_t GetLocalLastAppliedSequenceIdLocked() const;
-    ErrorCode FinalCatchUpLocked();
+    ErrorCode FinalCatchUpLocked(const std::function<bool()>& stop_requested);
     tl::expected<ha::PromotionContext, ErrorCode> FailPromotionLocked(
-        ErrorCode err);
+        ErrorCode err, bool preserve_cursor = true);
     void StopReplicationLoop();
     void MaybeTakeBatchOpLogSnapshot(const OpLogBatchStandbyPollResult& result);
 

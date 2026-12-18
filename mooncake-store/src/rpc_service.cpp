@@ -2386,9 +2386,10 @@ KvEventPublisher::Stats WrappedMasterService::GetKvEventStats() const {
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::RestoreFromPromotionContext(
-    const ha::PromotionContext& context, size_t chunk_object_count) {
-    return master_service_.RestoreFromPromotionContext(context,
-                                                       chunk_object_count);
+    const ha::PromotionContext& context, size_t chunk_object_count,
+    ha::PromotionRestoreMode restore_mode) {
+    return master_service_.RestoreFromPromotionContext(
+        context, chunk_object_count, restore_mode);
 }
 
 namespace {

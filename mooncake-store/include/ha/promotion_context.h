@@ -15,6 +15,11 @@ inline constexpr size_t kDefaultBatchOpLogPromotionChunkObjects = 1'000'000;
 
 namespace ha {
 
+enum class PromotionRestoreMode : uint8_t {
+    kBoundedFailFast,
+    kTolerantRepair,
+};
+
 /**
  * Unified context detached from standby at promotion time.
  * Always transfers ownership of StandbyMetadataStore (objects + segments +
