@@ -566,7 +566,8 @@ OffsetAllocator::OffsetAllocator(uint64_t base, size_t size,
         std::memory_order_relaxed);
 }
 
-std::optional<OffsetAllocationHandle> OffsetAllocator::allocate(size_t size) {
+std::optional<OffsetAllocator::RawAllocation> OffsetAllocator::allocateRaw(
+    size_t size) {
     if (size == 0) {
         return std::nullopt;
     }
@@ -615,14 +616,26 @@ std::optional<OffsetAllocationHandle> OffsetAllocator::allocate(size_t size) {
 
     const uint64_t real_base =
         m_base + (allocation.getOffset() << m_multiplier_bits);
-    guard.unlock();
+    return RawAllocation{allocation, real_base};
+}
+
+std::optional<OffsetAllocationHandle> OffsetAllocator::allocate(size_t size) {
+    // Fast-fail before calling allocateRaw() to preserve zero-overhead reject
+    // latency for oversized requests.
+    if (size == 0 || size > getLargestFreeRegion()) {
+        return std::nullopt;
+    }
+    auto raw = allocateRaw(size);
+    if (!raw) {
+        return std::nullopt;
+    }
 
     // Handle construction and weak_ptr reference-counting do not access
-    // allocator state and should not extend the serialized critical section.
+    // allocator state and run after the mutex in allocateRaw() is released.
     // The handle keeps only a weak reference; weak_from_this() avoids taking
     // and dropping a strong one.
-    return OffsetAllocationHandle(weak_from_this(), allocation, real_base,
-                                  size);
+    return OffsetAllocationHandle(weak_from_this(), raw->allocation,
+                                  raw->real_base, size);
 }
 
 uint64_t OffsetAllocator::normalizedAllocationSize(size_t size) const {

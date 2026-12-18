@@ -14,6 +14,10 @@
 
 #include "mutex.h"
 
+namespace mooncake {
+class OffsetBufferAllocator;
+}  // namespace mooncake
+
 namespace mooncake::offset_allocator {
 typedef unsigned char uint8;
 typedef unsigned short uint16;
@@ -38,6 +42,7 @@ struct OffsetAllocation {
     NodeIndex metadata = NO_SPACE;  // internal: node index
 
    public:
+    OffsetAllocation() = default;
     OffsetAllocation(uint32 offset_param, NodeIndex metadata_param)
         : offset(offset_param), metadata(metadata_param) {}
     // The real offset could be larger than uint32, so we need to cast it to
@@ -199,9 +204,20 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
     static std::shared_ptr<OffsetAllocator> deserialize_from(T& serializer);
 
    private:
+    // Internal raw allocate/free used only by RAII wrappers
+    // (OffsetAllocationHandle and OffsetBufferAllocator) so external callers
+    // still go through OffsetAllocationHandle. Thread-safe.
     friend class OffsetAllocationHandle;
+    friend class ::mooncake::OffsetBufferAllocator;
 
-    // Internal method for Handle to free allocation (thread-safe)
+    struct RawAllocation {
+        OffsetAllocation allocation;
+        uint64_t real_base;
+    };
+
+    // Internal raw allocate/free used by RAII wrappers (OffsetAllocationHandle
+    // and OffsetBufferAllocator). Thread-safe.
+    [[nodiscard]] std::optional<RawAllocation> allocateRaw(size_t size);
     void freeAllocation(const OffsetAllocation& allocation, uint64_t size);
 
     // Internal method to get metrics without locking (caller must hold m_mutex)
