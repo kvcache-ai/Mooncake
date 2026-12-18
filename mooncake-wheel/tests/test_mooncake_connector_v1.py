@@ -249,8 +249,7 @@ def test_send_kv_to_decode_restores_finite_expiration_on_transfer_failure() -> N
         loop.close()
 
 
-def test_send_kv_to_decode_restores_fallback_expiration_when_started_waiting(
-) -> None:
+def test_send_kv_to_decode_restores_fallback_expiration_when_started_waiting() -> None:
     """Waiting-entry inf deadline falls back to a fresh TTL if send fails."""
     worker = _make_worker()
     loop = worker.sender_loop
