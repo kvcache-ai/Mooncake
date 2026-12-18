@@ -847,6 +847,8 @@ int TransferEngine::uninstallTransport(const std::string& proto) {
 
 std::string TransferEngine::getLocalIpAndPort() {
     if (use_tent_) {
+        if (!impl_tent_) return {};
+
         // Store handshake and openSegment must use the advertised segment
         // name, not a reconstructed host:port that can disagree with it.
         auto name = impl_tent_->getSegmentName();

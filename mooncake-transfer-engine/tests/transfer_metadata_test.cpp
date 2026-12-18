@@ -2166,6 +2166,7 @@ int rejectTentMetadataAndRetry() {
                     ERR_CONTEXT)
                     return 2;
                 if (engine.getRpcPort() != 0) return 3;
+                if (!engine.getLocalIpAndPort().empty()) return 9;
                 if (openSocketCount() != before) return 7;
             }
         }
