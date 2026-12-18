@@ -1330,6 +1330,14 @@ TEST_F(MasterServiceTest, SoftPinDeadlineCalculationSaturatesAtMaximum) {
     EXPECT_EQ(
         ComputeSoftPinDeadlineForTest(near_max, std::chrono::milliseconds(10)),
         Clock::time_point::max());
+
+    const auto pre_epoch_now = Clock::time_point(-std::chrono::seconds(2600));
+    EXPECT_EQ(
+        ComputeSoftPinDeadlineForTest(pre_epoch_now, std::chrono::hours(1)),
+        pre_epoch_now + std::chrono::hours(1));
+    EXPECT_EQ(ComputeSoftPinDeadlineForTest(Clock::time_point::min(),
+                                            std::chrono::milliseconds::max()),
+              Clock::time_point::max());
 }
 
 #ifdef USE_NOF

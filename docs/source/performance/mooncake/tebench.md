@@ -133,6 +133,27 @@ Intel DPC++ compiler (`CXX=icpx`). In this build,
 `--backend=tent --seg_type=VRAM` allocates XPU device memory. `--local_gpu_id`
 works as in Section 3.4.
 
+For XPU-to-XPU runs between two processes:
+
+```bash
+source /opt/intel/oneapi/setvars.sh
+
+# Target on GPU 1
+./tebench --backend=tent --seg_type=VRAM --local_gpu_id=1
+
+# Initiator on GPU 0, using the printed segment name
+./tebench --backend=tent --seg_type=VRAM --local_gpu_id=0 \
+  --target_seg_name=<SEG_NAME_FROM_TARGET> --op_type=read --duration=5
+```
+
+Leave `--xport_type` empty so the engine chooses the path per request.
+The engine then registers XPU buffers with every enabled transport: XPU IPC
+between processes on one node, dma-buf RDMA when the NIC accepts XPU memory,
+or host staging otherwise (see the XPU notes in the build guide). An explicit
+`--xport_type` registers the buffer with that transport only and fails when
+it cannot register XPU memory. `--seg_type_mix=dram,vram` also works with XPU
+memory; the NVLink example in Section 5.8 requires CUDA.
+
 A `file://<path>` target segment name makes the initiator transfer to and from
 a local file, so no target process is needed. Create the file first; it must
 cover `--target_offset` plus `max_num_threads * max_block_size *
@@ -295,7 +316,7 @@ dropping targets from the result.
 phases, pass `--split_output_jsonl=<path>` on the **initiator**. Default is
 empty: the transfer loop is unchanged, with no extra clocks or I/O.
 
-When set, each completed transfer appends one JSON line:
+With split logging enabled, each completed non-parallel batch appends one JSON line:
 
 ```json
 {"block_size":4096,"batch_size":1,"warmup":false,"submit_us":2.613,"wait_us":10.874,"polls":901}
@@ -309,11 +330,17 @@ When set, each completed transfer appends one JSON line:
 | `wait_us` | Time from submit return until the batch reports COMPLETED, in microseconds with ns precision |
 | `polls` | Number of status polls in that wait |
 
-The file is opened once as `std::ofstream` and written with stream buffering.
-Filter on `warmup` when summarizing; warmup includes one-time costs such as
-connection setup. This log is for
-control-path analysis. Do not treat `wait_us` or table `BW` as a substitute
-for an application poll interval.
+For ordinary batches, Classic and TENT start timing after batch allocation and
+request construction and record completion before logging or releasing the
+batch. To reproduce Tx percentiles, exclude warmup rows and compute percentiles
+of the per-row sums of `submit_us + wait_us`. Buffered log writes can still
+delay the next batch, increasing `Avg Lat` and reducing `BW`.
+
+Batches accepted for parallel submission use one timer for the entire parallel
+call, including sub-batch setup and cleanup. Their submit and wait phases can
+overlap, so they emit no split row. Batches below the parallel threshold use
+ordinary timing. Neither `wait_us` nor table `BW` measures an application's
+poll interval.
 
 ```bash
 ./tebench \

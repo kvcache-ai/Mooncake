@@ -363,6 +363,15 @@ environment setup must be prepared separately.
 | Iluvatar CoreX | `-DUSE_COREX=ON` | Install CoreX SDK. | Set `COREX_HOME`, or pass `-DCOREX_ROOT=/path/to/corex`. Use `-DCOREX_INCLUDE_DIR` and `-DCOREX_LIB_DIR` for custom layouts. |
 | Biren GPU | `-DUSE_SUPA=ON` | Install Biren SUPA SDK. | Set `BIREN_HOME` to the SDK root containing `supa/include` and `supa/lib`, or pass `-DBIREN_HOME=/path/to/biren-sdk`. Uses a CUDA-compatible runtime. |
 
+```{admonition} CUDA Driver API loading
+:class: note
+CUDA builds require CUDA Toolkit headers and `libcudart`. Mooncake loads
+`libcuda.so.1` on the first driver request and resolves each API separately.
+CPU-only operations can proceed without a driver. GPU operations require a
+compatible NVIDIA driver and return a CUDA error if the library or a required
+symbol is missing.
+```
+
 ```{admonition} NCCL host RMA constraints
 :class: important
 The first valid NCCL host WRITE freezes the ordered CUDA-buffer catalog before

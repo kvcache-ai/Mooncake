@@ -413,7 +413,6 @@ if(USE_CUDA)
       PRIVATE
       "-Wl,--wrap=cudaEventRecord"
       "-Wl,--wrap=cudaEventQuery"
-      "-Wl,--wrap=cuDeviceGetAttribute"
       "-Wl,--wrap=dlsym"
       "-Wl,--wrap=cudaMemcpyAsync"
       "-Wl,--wrap=cudaStreamSynchronize")
@@ -997,9 +996,8 @@ if(USE_CUDA
     "-Wl,--wrap=cudaGetDeviceCount"
     "-Wl,--wrap=cudaDeviceCanAccessPeer"
     "-Wl,--wrap=cudaDeviceEnablePeerAccess"
-    "-Wl,--wrap=cuMemRetainAllocationHandle"
-    "-Wl,--wrap=cuMemRelease"
-    "-Wl,--wrap=cuMemGetAddressRange_v2"
+    "-Wl,--wrap=dlopen"
+    "-Wl,--wrap=dlsym"
     "-Wl,--wrap=cudaIpcGetMemHandle"
     "-Wl,--wrap=cudaIpcOpenMemHandle"
     "-Wl,--wrap=cudaIpcCloseMemHandle")
@@ -1057,6 +1055,10 @@ endif()
 target_include_directories(tent_segment_desc_retry_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME tent_segment_desc_retry_test COMMAND tent_segment_desc_retry_test)
+# Dead-peer checks leave the RPC port unbound while waiting for FIN. Another
+# parallel TENT test could claim it and answer the retry.
+set_tests_properties(tent_segment_desc_retry_test PROPERTIES TIMEOUT 60
+                                                             RUN_SERIAL TRUE)
 
 if(USE_MEMFABRIC)
   # Supply the real trans API and mock GVA API before the production archive.
@@ -1074,7 +1076,6 @@ if(USE_MEMFABRIC)
   add_test(NAME tent_memfabric_transport_test
            COMMAND tent_memfabric_transport_test)
 endif()
-set_tests_properties(tent_segment_desc_retry_test PROPERTIES TIMEOUT 60)
 
 # Fabric transport: attribute codec and slicing math, plus end-to-end cases on
 # libfabric's tcp;ofi_rxm provider (no fabric hardware needed). Each e2e case

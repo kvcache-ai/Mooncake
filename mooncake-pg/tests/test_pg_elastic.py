@@ -992,6 +992,7 @@ def _partial_regrow_worker(
         dist.all_reduce(initial)
         assert initial.cpu().item() == 10
         ctx.synchronize()
+        dist.barrier()
         if rank == 0:
             response = pg.deactivate_ranks(backend, [2, 3])
             assert response.status == pg.ProposalStatus.Applied, response.reject_reason
@@ -1002,6 +1003,7 @@ def _partial_regrow_worker(
             dist.destroy_process_group()
             ctx.record_result({"role": "retired"})
             return
+        expected_active = [1] * target_size + [0] * (6 - target_size)
         if rank == 0:
             targets = list(range(2, target_size))
             wait_until(
@@ -1014,6 +1016,11 @@ def _partial_regrow_worker(
             admitted.set()
         elif not admitted.wait(60):
             raise TimeoutError("rank 2 was not admitted")
+        wait_until(
+            lambda: pg.get_active_ranks(backend).cpu().tolist() == expected_active,
+            timeout_s=60.0,
+            description=f"rank {rank} waiting for regrown active view {expected_active}",
+        )
 
     final = torch.tensor([rank + 1], dtype=torch.int32, device=device)
     dist.all_reduce(final)

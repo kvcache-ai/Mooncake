@@ -30,7 +30,7 @@
 #include <vector>
 
 #ifdef USE_CUDA
-#include <cuda.h>
+#include "cuda_driver.h"
 #include <cuda_runtime.h>
 #endif
 
@@ -45,11 +45,11 @@ namespace {
 thread_local CUdeviceptr watched_pointer = 0;
 thread_local int pointer_queries = 0;
 thread_local int queries_before_failure = 0;
+using PointerGetAttributesFn = decltype(&::cuPointerGetAttributes);
+std::atomic<PointerGetAttributesFn> real_pointer_get_attributes{nullptr};
 }  // namespace
 
-extern "C" CUresult __real_cuPointerGetAttributes(
-    unsigned int count, CUpointer_attribute* attributes, void** values,
-    CUdeviceptr ptr);
+extern "C" void* __real_dlsym(void* handle, const char* name);
 
 extern "C" CUresult __wrap_cuPointerGetAttributes(
     unsigned int count, CUpointer_attribute* attributes, void** values,
@@ -57,7 +57,19 @@ extern "C" CUresult __wrap_cuPointerGetAttributes(
     if (watched_pointer && ptr == watched_pointer &&
         ++pointer_queries > queries_before_failure)
         return CUDA_ERROR_INVALID_CONTEXT;
-    return __real_cuPointerGetAttributes(count, attributes, values, ptr);
+    const auto real = real_pointer_get_attributes.load();
+    return real ? real(count, attributes, values, ptr)
+                : CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND;
+}
+
+extern "C" void* __wrap_dlsym(void* handle, const char* name) {
+    void* symbol = __real_dlsym(handle, name);
+    if (symbol && std::strcmp(name, "cuPointerGetAttributes") == 0) {
+        real_pointer_get_attributes.store(
+            reinterpret_cast<PointerGetAttributesFn>(symbol));
+        return reinterpret_cast<void*>(&__wrap_cuPointerGetAttributes);
+    }
+    return symbol;
 }
 #endif
 
