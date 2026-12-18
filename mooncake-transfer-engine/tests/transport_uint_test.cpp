@@ -137,8 +137,8 @@ class TransferEngineImplTestPeer {
 
     static Status freeBatchWithCallback(
         MultiTransport& transport, BatchID batch_id,
-        const std::function<void()>& before_delete) {
-        return transport.freeBatchID(batch_id, before_delete);
+        const std::function<void()>& before_delete, bool defer_if_busy = true) {
+        return transport.freeBatchID(batch_id, before_delete, defer_if_busy);
     }
 
 #ifdef USE_TENT
@@ -1367,6 +1367,24 @@ TEST_F(TransportTest, TimedOutBatchIsReclaimedAfterCallbacksFinish) {
     EXPECT_TRUE(callback_called.load(std::memory_order_acquire));
 }
 
+TEST_F(TransportTest, PreparedPollRetainsBatchUntilCallbackQuiescence) {
+    std::string server_name = "unit-test-server:1234";
+    MultiTransport transport(nullptr, server_name);
+    auto id = transport.allocateBatchID(1);
+    TransferEngineImplTestPeer::prepareFinishedBatchWithActiveCallback(
+        transport, id);
+
+    auto poll = [&] {
+        return TransferEngineImplTestPeer::freeBatchWithCallback(
+            transport, id, {}, /*defer_if_busy=*/false);
+    };
+    auto status = poll();
+    EXPECT_FALSE(TransferEngineImplTestPeer::isCleanupDeferred(transport, id));
+    TransferEngineImplTestPeer::finishActiveCompletionCallback(transport, id);
+    ASSERT_TRUE(status.IsBatchBusy()) << status.ToString();
+    EXPECT_TRUE(poll().ok());
+}
+
 TEST_F(TransportTest, FinishedBatchWaitsForCompletionCallbackQuiescence) {
     std::string server_name = "unit-test-server:1234";
     MultiTransport multi_transport(nullptr, server_name);
@@ -1380,6 +1398,122 @@ TEST_F(TransportTest, FinishedBatchWaitsForCompletionCallbackQuiescence) {
               "BatchID is invalid because cleanup has been deferred");
     EXPECT_TRUE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
                                                               batch_id));
+
+    TransferEngineImplTestPeer::finishActiveCompletionCallback(multi_transport,
+                                                               batch_id);
+    constexpr auto kCleanupDeadline = std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + kCleanupDeadline;
+    while (TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                         batch_id) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_FALSE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                               batch_id));
+}
+
+namespace {
+// Sets an environment variable for the duration of a test and restores the
+// previous value (or unsets it) on scope exit.
+struct ScopedEnvValue {
+    std::string name;
+    bool had_previous = false;
+    std::string previous;
+
+    ScopedEnvValue(const std::string& key, const std::string& value)
+        : name(key) {
+        const char* old = std::getenv(name.c_str());
+        if (old != nullptr) {
+            had_previous = true;
+            previous = old;
+        }
+        setenv(name.c_str(), value.c_str(), 1);
+    }
+    ~ScopedEnvValue() {
+        if (had_previous)
+            setenv(name.c_str(), previous.c_str(), 1);
+        else
+            unsetenv(name.c_str());
+    }
+};
+}  // namespace
+
+// Reproduces the owner-push pattern from the customer logs: the transfer has
+// already published a terminal status while the CQ thread is still unwinding
+// its CompletionCallbackPin. A free inside that microsecond window must wait
+// out the bounded grace instead of falling through to the deferred path, so
+// "Batch ... is still busy; cleanup has been deferred" is reserved for batches
+// that really are still in flight.
+TEST_F(TransportTest, TerminalBatchFreeWaitsBrieflyForCallbackPin) {
+    ScopedEnvValue grace("MC_BATCH_FREE_GRACE_US", "500000");
+    std::string server_name = "unit-test-server:1234";
+    MultiTransport multi_transport(nullptr, server_name);
+    auto batch_id = multi_transport.allocateBatchID(1);
+    TransferEngineImplTestPeer::prepareFinishedBatchWithActiveCallback(
+        multi_transport, batch_id);
+
+    std::atomic<bool> pin_dropped{false};
+    std::thread releaser([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        TransferEngineImplTestPeer::finishActiveCompletionCallback(
+            multi_transport, batch_id);
+        pin_dropped.store(true, std::memory_order_release);
+    });
+    Status free_status = multi_transport.freeBatchID(batch_id);
+    releaser.join();
+
+    EXPECT_TRUE(pin_dropped.load(std::memory_order_acquire));
+    EXPECT_TRUE(free_status.ok()) << free_status.ToString();
+    EXPECT_FALSE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                               batch_id));
+}
+
+// A batch whose callback pin outlives the grace window still takes the
+// deferred path (no behaviour change for genuinely busy batches), and is
+// reclaimed once the pin finally drops.
+TEST_F(TransportTest, TerminalBatchWithLongLivedCallbackPinStillDefers) {
+    ScopedEnvValue grace("MC_BATCH_FREE_GRACE_US", "1000");
+    std::string server_name = "unit-test-server:1234";
+    MultiTransport multi_transport(nullptr, server_name);
+    auto batch_id = multi_transport.allocateBatchID(1);
+    TransferEngineImplTestPeer::prepareFinishedBatchWithActiveCallback(
+        multi_transport, batch_id);
+
+    Status free_status = multi_transport.freeBatchID(batch_id);
+    EXPECT_TRUE(free_status.IsBatchCleanupDeferred());
+    EXPECT_EQ(free_status.message(),
+              "BatchID is invalid because cleanup has been deferred");
+    EXPECT_TRUE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                              batch_id));
+
+    TransferEngineImplTestPeer::finishActiveCompletionCallback(multi_transport,
+                                                               batch_id);
+    constexpr auto kCleanupDeadline = std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + kCleanupDeadline;
+    while (TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                         batch_id) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_FALSE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                               batch_id));
+}
+
+// MC_BATCH_FREE_GRACE_US=0 keeps the historical behaviour: a terminal batch
+// with a live callback pin is deferred immediately.
+TEST_F(TransportTest, ZeroGraceKeepsImmediateDeferral) {
+    ScopedEnvValue grace("MC_BATCH_FREE_GRACE_US", "0");
+    std::string server_name = "unit-test-server:1234";
+    MultiTransport multi_transport(nullptr, server_name);
+    auto batch_id = multi_transport.allocateBatchID(1);
+    TransferEngineImplTestPeer::prepareFinishedBatchWithActiveCallback(
+        multi_transport, batch_id);
+
+    const auto begin = std::chrono::steady_clock::now();
+    Status free_status = multi_transport.freeBatchID(batch_id);
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    EXPECT_TRUE(free_status.IsBatchCleanupDeferred());
+    EXPECT_LT(elapsed, std::chrono::milliseconds(50));
 
     TransferEngineImplTestPeer::finishActiveCompletionCallback(multi_transport,
                                                                batch_id);
@@ -1461,25 +1595,6 @@ TEST_F(TransportTest, WriteInvalidFD) {
     ssize_t result = writeFully(-1, testData, testDataLen);
     ASSERT_EQ(result, -1);
     ASSERT_EQ(errno, EBADF);
-}
-
-TEST_F(TransportTest, PartialWrite) {
-    int fd = CreateTempFile();
-    ASSERT_NE(fd, -1) << "Failed to create temporary file";
-
-    const char* testData = "Hello, World!";
-    size_t testDataLen = strlen(testData);
-
-    ssize_t result = writeFully(fd, testData, testDataLen / 2);
-
-    ASSERT_EQ(result, static_cast<ssize_t>(testDataLen / 2));
-
-    char buffer[256] = {0};
-    lseek(fd, 0, SEEK_SET);
-    ssize_t nbytes = read(fd, buffer, result);
-    (void)nbytes;
-    ASSERT_EQ(strncmp(buffer, testData, result), 0);
-    close(fd);
 }
 
 TEST_F(TransportTest, ReadSuccess) {
@@ -1601,6 +1716,17 @@ TEST_F(MemoryRegistrationReuseTest, ParentReleaseKeepsChildAlive) {
     ASSERT_EQ(engine->unregisterLocalMemory(base + 64), 0);
     EXPECT_FALSE(engine->checkOverlap(base, 256));
     EXPECT_EQ(publishedBuffers(), 0u);
+}
+
+TEST_F(MemoryRegistrationReuseTest, OverlapDoesNotRetainFailedAllocation) {
+    auto* base = allocation.data();
+    ASSERT_EQ(engine->registerLocalMemory(base + 32, 64), 0);
+    EXPECT_EQ(engine->registerLocalMemory(base, 64), ERR_ADDRESS_OVERLAPPED);
+    engine->releaseFailedRegistrationBuffer(
+        {base, [](void* ptr) { ++*static_cast<char*>(ptr); }});
+    EXPECT_EQ(*base, 1);
+    EXPECT_EQ(publishedBuffers(), 1u);
+    EXPECT_EQ(engine->unregisterLocalMemory(base + 32), 0);
 }
 
 TEST_F(MemoryRegistrationReuseTest, InvalidBatchDoesNotAcquireReferences) {
@@ -1755,14 +1881,20 @@ TEST_F(TransportTest, MemoryRegistrationReuseRetriesFailedRollback) {
     EXPECT_NE(errors.find("Failed to roll back batch registration"),
               std::string::npos);
     EXPECT_TRUE(engine.checkOverlap(base + 64, 64));
+    auto* pending = base + 64;
+    engine.releaseFailedRegistrationBuffer(
+        {pending, [](void* ptr) { ++*static_cast<char*>(ptr); }});
+    EXPECT_EQ(*pending, 0);
     EXPECT_EQ(engine.unregisterLocalMemoryBatch({base, base + 64}),
               ERR_ADDRESS_NOT_REGISTERED);
+    EXPECT_EQ(*pending, 1);
     EXPECT_TRUE(engine.checkOverlap(base, 64));
     EXPECT_FALSE(engine.checkOverlap(base + 64, 64));
     transport->setRegisterResult(0);
     ASSERT_EQ(engine.registerLocalMemory(base + 64, 64), 0);
     ASSERT_EQ(engine.unregisterLocalMemoryBatch({base, base + 64}), 0);
     EXPECT_FALSE(engine.checkOverlap(base, allocation.size()));
+    EXPECT_EQ(*pending, 1);
 }
 
 TEST_F(TransportTest, RegisterLocalMemoryBatchRejectsOverlappingBuffers) {

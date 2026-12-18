@@ -60,6 +60,7 @@
 use super::*;
 
 const COLD_OBJECT_MANIFEST_SCHEMA_VERSION: u16 = 1;
+const COLD_OBJECT_SNAPSHOT_MANIFEST_SCHEMA_VERSION: u16 = 2;
 
 /// Metadata extracted from a cold payload header (length + optional xxh3 checksum).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -71,6 +72,7 @@ pub(in crate::client) struct ColdPayloadMetadata {
 /// Route metadata embedded in a version-2 cold payload for reverse recovery.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::client) struct ColdObjectManifest {
+    pub(in crate::client) storage_policy: Option<Box<mooncake_store_core::ObjectStoragePolicy>>,
     pub(in crate::client) key: ObjectKey,
     pub(in crate::client) namespace: Option<NamespaceScope>,
     pub(in crate::client) logical_key: Option<String>,
@@ -268,7 +270,12 @@ pub(in crate::client) fn encode_cold_object_manifest(
     manifest: &ColdObjectManifest,
 ) -> Result<Vec<u8>> {
     let mut encoded = Vec::new();
-    encoded.extend_from_slice(&COLD_OBJECT_MANIFEST_SCHEMA_VERSION.to_le_bytes());
+    let schema_version = if manifest.storage_policy.is_some() {
+        COLD_OBJECT_SNAPSHOT_MANIFEST_SCHEMA_VERSION
+    } else {
+        COLD_OBJECT_MANIFEST_SCHEMA_VERSION
+    };
+    encoded.extend_from_slice(&schema_version.to_le_bytes());
     write_len_prefixed_string(&mut encoded, &manifest.key.0)?;
     write_optional_namespace(&mut encoded, manifest.namespace.as_ref())?;
     write_optional_len_prefixed_string(&mut encoded, manifest.logical_key.as_deref())?;
@@ -286,6 +293,12 @@ pub(in crate::client) fn encode_cold_object_manifest(
         }
         None => encoded.push(0),
     }
+    if let Some(policy) = manifest.storage_policy.as_ref() {
+        let policy = serde_json::to_string(policy).map_err(|error| {
+            StoreError::InvalidState(format!("invalid snapshot storage policy: {error}"))
+        })?;
+        write_len_prefixed_string(&mut encoded, &policy)?;
+    }
     Ok(encoded)
 }
 
@@ -298,7 +311,9 @@ pub(in crate::client) fn decode_cold_object_manifest(
         ));
     }
     let schema_version = u16::from_le_bytes([encoded[0], encoded[1]]);
-    if schema_version != COLD_OBJECT_MANIFEST_SCHEMA_VERSION {
+    if schema_version != COLD_OBJECT_MANIFEST_SCHEMA_VERSION
+        && schema_version != COLD_OBJECT_SNAPSHOT_MANIFEST_SCHEMA_VERSION
+    {
         return Err(StoreError::InvalidState(format!(
             "cold object manifest has unsupported schema version {schema_version}"
         )));
@@ -356,6 +371,14 @@ pub(in crate::client) fn decode_cold_object_manifest(
             )))
         }
     };
+    let storage_policy = if schema_version == COLD_OBJECT_SNAPSHOT_MANIFEST_SCHEMA_VERSION {
+        let policy = read_len_prefixed_string(&mut encoded, "storage_policy")?;
+        Some(Box::new(serde_json::from_str(&policy).map_err(
+            |error| StoreError::InvalidState(format!("invalid snapshot storage policy: {error}")),
+        )?))
+    } else {
+        None
+    };
     if !encoded.is_empty() {
         return Err(StoreError::InvalidState(format!(
             "cold object manifest has {} trailing bytes",
@@ -363,6 +386,7 @@ pub(in crate::client) fn decode_cold_object_manifest(
         )));
     }
     Ok(ColdObjectManifest {
+        storage_policy,
         key,
         namespace,
         logical_key,
@@ -382,6 +406,7 @@ pub(in crate::client) fn manifest_from_route(
     cold_backing: &mooncake_store_core::ColdBackingRoute,
 ) -> ColdObjectManifest {
     ColdObjectManifest {
+        storage_policy: route.storage_policy.clone(),
         key: route.key.clone(),
         namespace: route.namespace.clone(),
         logical_key: route.logical_key.clone(),
@@ -393,6 +418,20 @@ pub(in crate::client) fn manifest_from_route(
         object_locator: cold_backing.object_locator.clone(),
         length: cold_backing.length,
         checksum: cold_backing.checksum,
+    }
+}
+
+/// Manifest record for a route that is already published. Unlike
+/// `manifest_from_route`, this keeps the current route version: the route was
+/// not published again, and a later clean scan must not treat the rebuilt
+/// index entry as a newer route.
+pub(in crate::client) fn manifest_from_live_route(
+    route: &ObjectRoute,
+    cold_backing: &mooncake_store_core::ColdBackingRoute,
+) -> ColdObjectManifest {
+    ColdObjectManifest {
+        route_version: route.version,
+        ..manifest_from_route(route, cold_backing)
     }
 }
 
@@ -804,7 +843,6 @@ mod local_dir_cold_backend;
 pub(crate) use local_dir_cold_backend::LocalDirPersistentStorageBackend;
 #[cfg(test)]
 pub(crate) use local_dir_cold_backend::{decode_backend_payload, encode_backend_payload};
-pub(super) use local_dir_cold_backend::{read_file_optional, remove_file_optional};
 use local_dir_cold_backend::{reconcile_cold_tier_startup, RecoveredObjectOutcome};
 #[cfg(test)]
 pub(in crate::client) use local_dir_cold_backend::{
@@ -824,7 +862,8 @@ fn reconcile_extent_store_startup(
         return Ok(());
     }
     for device in devices {
-        let mut recovered_objects = backend.scan_recovered_objects(device)?;
+        let (mut recovered_objects, manifest_scan_clean) =
+            backend.scan_recovered_objects(device)?;
         recovered_objects.sort_by(|a, b| {
             a.manifest
                 .key
@@ -833,30 +872,44 @@ fn reconcile_extent_store_startup(
         });
 
         let mut recovered_used_bytes = 0u64;
-        for recovered in &recovered_objects {
-            match try_register_recovered_cold_object(
-                metadata,
-                route_directory,
-                observer,
-                recovered,
-                RecoveredBackingKind::Cold,
-            ) {
-                Ok(
-                    RecoveredObjectOutcome::Registered | RecoveredObjectOutcome::AlreadyConsistent,
-                ) => {
-                    recovered_used_bytes =
-                        recovered_used_bytes.saturating_add(recovered.metadata.length);
-                }
-                Ok(RecoveredObjectOutcome::Superseded) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        route_key = %recovered.manifest.key.0,
-                        cold_tier_id = %recovered.manifest.cold_tier_id,
-                        %error,
-                        "extent store startup recovery: skipping object due to error"
-                    );
+        if manifest_scan_clean {
+            for recovered in &recovered_objects {
+                match try_register_recovered_cold_object(
+                    metadata,
+                    route_directory,
+                    observer,
+                    recovered,
+                    RecoveredBackingKind::Cold,
+                ) {
+                    Ok(
+                        RecoveredObjectOutcome::Registered
+                        | RecoveredObjectOutcome::AlreadyConsistent,
+                    ) => {
+                        recovered_used_bytes =
+                            recovered_used_bytes.saturating_add(recovered.metadata.length);
+                    }
+                    Ok(RecoveredObjectOutcome::Superseded) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            route_key = %recovered.manifest.key.0,
+                            cold_tier_id = %recovered.manifest.cold_tier_id,
+                            %error,
+                            "extent store startup recovery: skipping object due to error"
+                        );
+                    }
                 }
             }
+        } else {
+            // The manifest lost bytes we could not read, so a record that looks
+            // live here may have been deleted later. Routes stay the authority:
+            // keep the ones that exist, recreate none. Payloads without a route
+            // are reclaimed by the orphan sweep instead of being promoted into
+            // a route that would serve data the user already deleted.
+            tracing::warn!(
+                cold_tier_id = %device.cold_tier_id,
+                recovered_records = recovered_objects.len(),
+                "extent store startup recovery: manifest scan was lossy, skipping route promotion"
+            );
         }
 
         let routes = route_directory.list_routes_by_cold_backing(
@@ -866,6 +919,19 @@ fn reconcile_extent_store_startup(
                 ..mooncake_store_core::ColdBackingRouteFilter::default()
             },
         )?;
+        match backend.rebuild_missing_manifests(&device.cold_tier_id, &routes) {
+            Ok(0) => {}
+            Ok(rebuilt) => tracing::info!(
+                cold_tier_id = %device.cold_tier_id,
+                rebuilt,
+                "extent store startup recovery: rebuilt missing manifest records"
+            ),
+            Err(error) => tracing::warn!(
+                cold_tier_id = %device.cold_tier_id,
+                %error,
+                "extent store startup recovery: skipped rebuilding missing manifest records"
+            ),
+        }
         let mut routes_used_bytes = 0u64;
         for route in &routes {
             let route_result: Result<()> = (|| {
@@ -1514,38 +1580,38 @@ pub(super) fn encode_backend_component(value: &str) -> String {
 }
 
 #[cfg(test)]
+struct TestTempDir(std::path::PathBuf);
+
+#[cfg(test)]
+impl TestTempDir {
+    fn new(name: &str) -> Self {
+        // Use sibling directories. Removing a shared parent can race another
+        // test between mkdir calls in create_dir_all.
+        let path = default_cold_tier_root().with_extension(name);
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("test temp dir should be creatable");
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
 mod cold_tier_storage_backend_tests {
     use super::*;
 
-    struct TestTempDir(std::path::PathBuf);
-    impl TestTempDir {
-        fn new(path: std::path::PathBuf) -> Self {
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("test temp dir should be creatable");
-            Self(path)
-        }
-        fn path(&self) -> &std::path::Path {
-            &self.0
-        }
-    }
-    impl Drop for TestTempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-            if let Some(parent) = self.0.parent() {
-                if parent
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("mooncake-store-client-cold-backend-"))
-                {
-                    let _ = std::fs::remove_dir(parent);
-                }
-            }
-        }
-    }
-
     #[test]
     fn write_backend_payload_atomically_creates_file() {
-        let root = TestTempDir::new(default_cold_tier_root().join("atomic-write-test"));
+        let root = TestTempDir::new("atomic-write-test");
         let path = root.path().join("subdir").join("payload.bin");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let data = b"atomic payload content";
@@ -1591,7 +1657,7 @@ mod cold_tier_storage_backend_tests {
 
     #[test]
     fn backend_resolver_returns_backend_for_registered_device() {
-        let root = TestTempDir::new(default_cold_tier_root().join("resolver-registered"));
+        let root = TestTempDir::new("resolver-registered");
         let backend = Arc::new(LocalDirPersistentStorageBackend::new_with_root(root.path()));
         let resolver = ColdTierBackendResolver::single_local_dir("my-device".to_string(), backend);
         let cold_backing = mooncake_store_core::ColdBackingRoute {
@@ -1847,7 +1913,7 @@ mod cold_tier_storage_backend_tests {
 
     #[test]
     fn filesystem_capacity_bytes_returns_total_and_available() {
-        let root = TestTempDir::new(default_cold_tier_root().join("capacity-smoke"));
+        let root = TestTempDir::new("capacity-smoke");
         let (total, available) = filesystem_capacity_bytes(root.path()).unwrap();
         assert!(total > 0);
         assert!(available <= total);
@@ -1855,7 +1921,7 @@ mod cold_tier_storage_backend_tests {
 
     #[test]
     fn cold_tier_backend_from_device_record_resolves_directory_target() {
-        let root = TestTempDir::new(default_cold_tier_root().join("backend-from-record"));
+        let root = TestTempDir::new("backend-from-record");
         let device = mooncake_store_core::ColdTierDeviceRecord {
             device_id: "test-dir-device".to_string(),
             stable_id: "stable-1".to_string(),

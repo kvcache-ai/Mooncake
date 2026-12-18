@@ -1,4 +1,7 @@
 #include "master_config.h"
+#include "ha/ha_types.h"
+
+#include <limits>
 
 #include <gtest/gtest.h>
 
@@ -6,6 +9,16 @@
 
 namespace mooncake::test {
 namespace {
+
+TEST(RedisHaConfigTest, ReplicaCountMustFitPositiveRedisInteger) {
+    EXPECT_FALSE(ha::IsValidRedisReplicaCount(0));
+    EXPECT_FALSE(ha::IsValidRedisReplicaCount(static_cast<size_t>(-1)));
+    EXPECT_TRUE(ha::IsValidRedisReplicaCount(1));
+    EXPECT_TRUE(ha::IsValidRedisReplicaCount(2));
+    const auto maximum = static_cast<size_t>(std::numeric_limits<int>::max());
+    EXPECT_TRUE(ha::IsValidRedisReplicaCount(maximum));
+    EXPECT_FALSE(ha::IsValidRedisReplicaCount(maximum + 1));
+}
 
 TEST(RedisHaConfigTest, ReplicaCountSurvivesAllConfigAdapters) {
     MasterConfig master{};
@@ -92,6 +105,23 @@ TEST(HALeaseTtlConfigTest, SupervisorConfigCarriesMasterConfigTtl) {
     const MasterServiceSupervisorConfig supervisor_config(master_config);
 
     EXPECT_EQ(17, supervisor_config.ha_leader_lease_ttl_sec);
+}
+
+TEST(HABackendConnstringTest, RemovesOnlyEtcdBackendSelector) {
+    EXPECT_EQ("127.0.0.1:2379;127.0.0.2:2379",
+              ResolveConfiguredHABackendConnstring(
+                  "etcd", "etcd://127.0.0.1:2379;127.0.0.2:2379", ""));
+    EXPECT_EQ("https://127.0.0.1:2379",
+              ResolveConfiguredHABackendConnstring(
+                  "etcd", "https://127.0.0.1:2379", ""));
+    EXPECT_EQ("etcd://127.0.0.1:2379",
+              ResolveConfiguredHABackendConnstring(
+                  "redis", "etcd://127.0.0.1:2379", ""));
+}
+
+TEST(HABackendConnstringTest, NormalizesLegacyEtcdEndpointsToo) {
+    EXPECT_EQ("127.0.0.1:2379", ResolveConfiguredHABackendConnstring(
+                                    "etcd", "", "etcd://127.0.0.1:2379"));
 }
 
 TEST(OffloadConfigTest, ConfigSurvivesAdaptersAndValidates) {

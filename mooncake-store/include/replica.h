@@ -9,8 +9,11 @@
 #include <ylt/struct_pack/compatible.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_set>
 #include <variant>
@@ -20,6 +23,7 @@
 #include <string_view>
 #include <ostream>
 
+#include "kv_cache_kind.h"
 #include "types.h"
 #include "allocator.h"
 #include "master_metric_manager.h"
@@ -85,6 +89,13 @@ inline std::ostream& operator<<(std::ostream& os,
     return os << "UNKNOWN";
 }
 
+struct ResolvedSoftPinRequest {
+    SoftPinAction action{SoftPinAction::PRESERVE};
+    std::chrono::milliseconds ttl{0};
+
+    bool operator==(const ResolvedSoftPinRequest&) const = default;
+};
+
 /**
  * @brief Stream operator for ReplicaStatus
  */
@@ -144,15 +155,37 @@ struct ReplicateConfig {
     // Per-key opaque residency affinity metadata.
     struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
 
+    bool HasPerKeyHints() const {
+        return group_ids || session_ids || residency_affinity_ids ||
+               per_key_preferred_hca_names || kv_cache_kinds;
+    }
+
+    bool ValidKVCacheKinds(size_t key_count) const {
+        if (!kv_cache_kinds) return true;
+        return kv_cache_kinds->size() == key_count &&
+               std::all_of(kv_cache_kinds->begin(), kv_cache_kinds->end(),
+                           IsKnownKVCacheKind);
+    }
+
+    // The kind selected for one key after SetKeyIds / ForSingleKey. An
+    // absent list is UNSPECIFIED.
+    KVCacheKind KVCacheKindForKey(size_t key_index) const {
+        if (!kv_cache_kinds || key_index >= kv_cache_kinds->size()) {
+            return KVCacheKind::UNSPECIFIED;
+        }
+        return kv_cache_kinds->at(key_index);
+    }
+
     bool HasValidKeyHints(size_t key_count) const {
         return (!group_ids || group_ids->size() == key_count) &&
                (!residency_affinity_ids ||
                 residency_affinity_ids->size() == key_count) &&
                (!per_key_preferred_hca_names ||
-                per_key_preferred_hca_names->size() == key_count);
+                per_key_preferred_hca_names->size() == key_count) &&
+               ValidKVCacheKinds(key_count);
     }
 
-    ReplicateConfig ForKeySubset(const std::vector<size_t>& indices) const {
+    ReplicateConfig ForKeySubset(std::span<const size_t> indices) const {
         ReplicateConfig result = *this;
         if (residency_affinity_ids) {
             result.residency_affinity_ids = std::vector<std::string>{};
@@ -178,7 +211,29 @@ struct ReplicateConfig {
                     per_key_preferred_hca_names->at(index));
             }
         }
+        if (kv_cache_kinds) {
+            result.kv_cache_kinds = std::vector<KVCacheKind>{};
+            for (auto index : indices) {
+                result.kv_cache_kinds->push_back(kv_cache_kinds->at(index));
+            }
+        }
         return result;
+    }
+
+    ReplicateConfig ForKeySubset(std::initializer_list<size_t> indices) const {
+        return ForKeySubset(
+            std::span<const size_t>(indices.begin(), indices.size()));
+    }
+
+    ReplicateConfig ForRepeatedKeySubset(const std::vector<size_t>& indices,
+                                         size_t shards_per_key) const {
+        if (!HasPerKeyHints()) return *this;
+        std::vector<size_t> shard_indices;
+        shard_indices.reserve(indices.size() * shards_per_key);
+        for (size_t index : indices) {
+            shard_indices.insert(shard_indices.end(), shards_per_key, index);
+        }
+        return ForKeySubset(shard_indices);
     }
 
     // Versioned RPC additions: physical identity is separate from host_id and
@@ -187,6 +242,11 @@ struct ReplicateConfig {
     struct_pack::compatible<std::string, 5> requester_self_id;
     struct_pack::compatible<std::string, 5> fabric_domain;
     struct_pack::compatible<PhysicalPlacement, 5> requester_placement;
+    // Per-key KV cache kind, aligned with the request's keys. Absent means
+    // every key is UNSPECIFIED, which keeps the legacy eviction behavior.
+    // Version 5 is physical placement on main, so the kind is the next
+    // extension and stays behind those fields on the wire.
+    struct_pack::compatible<std::vector<KVCacheKind>, 6> kv_cache_kinds;
 
     bool ValidSessionIds(size_t key_count) const {
         return !session_ids ||
@@ -205,6 +265,10 @@ struct ReplicateConfig {
                                 }
                                 return true;
                             }));
+    }
+
+    bool HasValidBatchPerKeyHints(size_t key_count) const {
+        return HasValidKeyHints(key_count) && ValidSessionIds(key_count);
     }
 
     std::string SessionId() const {
@@ -230,6 +294,10 @@ struct ReplicateConfig {
         if (batch_config.residency_affinity_ids) {
             residency_affinity_ids = std::vector<std::string>{
                 batch_config.residency_affinity_ids->at(key_index)};
+        }
+        if (batch_config.kv_cache_kinds) {
+            kv_cache_kinds = std::vector<KVCacheKind>{
+                batch_config.kv_cache_kinds->at(key_index)};
         }
     }
 
@@ -273,6 +341,14 @@ struct ReplicateConfig {
         os << ", prefer_alloc_in_same_node: "
            << config.prefer_alloc_in_same_node
            << ", data_type: " << config.data_type;
+        if (config.kv_cache_kinds.has_value()) {
+            os << ", kv_cache_kinds: [";
+            for (size_t i = 0; i < config.kv_cache_kinds->size(); ++i) {
+                os << config.kv_cache_kinds->at(i);
+                if (i + 1 < config.kv_cache_kinds->size()) os << ", ";
+            }
+            os << "]";
+        }
         if (!config.host_id.empty()) {
             os << ", host_id: " << config.host_id;
         }
@@ -629,6 +705,11 @@ class Replica {
     }
 
     [[nodiscard]] Descriptor get_descriptor() const;
+
+    // Descriptor shifted to a sub-range `[offset, offset + length)` of a
+    // memory replica's backing buffer. Callers validate bounds before calling.
+    [[nodiscard]] Descriptor get_sliced_descriptor(uint64_t offset,
+                                                   uint64_t length) const;
 
     // The endpoint get_descriptor() would send a reader to, without building
     // the descriptor; none for kinds whose descriptor names no endpoint.
@@ -1228,6 +1309,20 @@ inline Replica::Descriptor Replica::get_descriptor() const {
         desc.descriptor_variant = get_shared_kv_descriptor();
     }
 
+    return desc;
+}
+
+inline Replica::Descriptor Replica::get_sliced_descriptor(
+    uint64_t offset, uint64_t length) const {
+    auto desc = get_descriptor();
+    DCHECK(desc.is_memory_replica());
+    if (desc.is_memory_replica()) {
+        auto& buf = desc.get_memory_descriptor().buffer_descriptor;
+        DCHECK_LE(offset, buf.size_);
+        DCHECK_LE(length, buf.size_ - offset);
+        buf.buffer_address_ += offset;
+        buf.size_ = length;
+    }
     return desc;
 }
 

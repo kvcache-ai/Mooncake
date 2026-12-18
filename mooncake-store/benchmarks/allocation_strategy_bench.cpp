@@ -15,10 +15,12 @@
 #include <gflags/gflags.h>
 #include "types.h"
 
+#include "client_liveness.h"
 #include "offset_allocator/offset_allocator.h"
-#include "allocator.h"
-#include "allocation_strategy.h"
-#include "local_ssd/manager.h"
+#include "placement/replica_allocator.h"
+#include "segment/pool.h"
+#include "segment/pool_read_access.h"
+#include "segment/pool_write_access.h"
 
 // --- gflags definitions ---
 DEFINE_int64(segment_capacity, 1024,
@@ -311,17 +313,53 @@ static void setupResourceLimits() {
     setrlimit(RLIMIT_DATA, &rl);
 }
 
+static std::shared_ptr<BufferAllocatorBase> adoptOffsetSegment(
+    SegmentPool& pool, const std::string& name, uint64_t base_addr,
+    size_t capacity) {
+    auto allocator = std::make_shared<OffsetBufferAllocator>(
+        name, base_addr, capacity, name, "tcp");
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = name;
+    segment.base = base_addr;
+    segment.size = capacity;
+    segment.te_endpoint = name;
+    segment.protocol = "tcp";
+    auto session = std::make_shared<ClientLivenessRecord>(
+        generate_uuid(), ClientLivenessRecord::Clock::now());
+    MountedRegion mounted;
+    mounted.segment = std::move(segment);
+    mounted.client_id = session->ClientId();
+    mounted.status = SegmentStatus::OK;
+    mounted.kind = RegionKind::HOST_MEMORY;
+    mounted.owner_session = std::move(session);
+    auto access = pool.AcquireWriteAccess();
+    if (access.AdoptSegment(std::move(mounted), allocator, false) !=
+        ErrorCode::OK) {
+        std::abort();
+    }
+    return allocator;
+}
+
 /**
- * @brief Create an AllocatorManager populated with N OffsetBufferAllocators.
+ * @brief Create a SegmentPool populated with N OffsetBufferAllocators.
  *
  * Each allocator manages only offset metadata, so memory overhead is minimal
  * even for very large simulated capacities.
  *
  * @param id_offset Starting index for segment naming (for Scale-Out additions)
  */
-static AllocatorManager createCluster(int num_segments, size_t base_capacity,
-                                      bool skewed, int id_offset = 0) {
-    AllocatorManager manager;
+static std::unique_ptr<SegmentPool> createCluster(int num_segments,
+                                                  size_t base_capacity,
+                                                  bool skewed,
+                                                  int id_offset = 0) {
+    RegionDriverConfig config;
+    config.memory_allocator = BufferAllocatorType::OFFSET;
+    auto drivers = CreateRegionDrivers(config);
+    if (!drivers) {
+        std::abort();
+    }
+    auto pool = std::make_unique<SegmentPool>(std::move(*drivers));
     // Distribute segments evenly across kNumVirtualNodes virtual nodes if
     // num_segments > kNumVirtualNodes, otherwise 1 segment per node.
     int segments_per_node = std::max(1, num_segments / kNumVirtualNodes);
@@ -339,15 +377,28 @@ static AllocatorManager createCluster(int num_segments, size_t base_capacity,
                                     : base_capacity * (1.0 - kSkewRatio);
         }
         uint64_t base_addr = kPrimaryBaseAddr + (global_i * base_capacity);
-        auto allocator = std::make_shared<OffsetBufferAllocator>(
-            name, base_addr, capacity, name, "tcp");
-        manager.addAllocator(name, allocator);
+        adoptOffsetSegment(*pool, name, base_addr, capacity);
     }
-    return manager;
+    return pool;
+}
+
+static tl::expected<std::vector<Replica>, ErrorCode> allocateWithStrategy(
+    const SegmentPool& pool, AllocationStrategyType type, size_t size,
+    int replica_num) {
+    ReplicaAllocationRequest req;
+    req.replicas.size = size;
+    req.replicas.count = static_cast<size_t>(replica_num);
+    switch (type) {
+        case AllocationStrategyType::FREE_RATIO_FIRST:
+            return pool.AllocateReplicas(req, FreeRatioFirstPlacementPolicy{});
+        case AllocationStrategyType::RANDOM:
+        default:
+            return pool.AllocateReplicas(req, RandomPlacementPolicy{});
+    }
 }
 
 /**
- * @brief Inject `count` new, fully-empty segments into an existing manager.
+ * @brief Inject `count` new, fully-empty segments into an existing pool.
  *
  * New segments are named with the id_offset to avoid collisions.
  * Each new segment has the same capacity as the original segments
@@ -356,17 +407,15 @@ static AllocatorManager createCluster(int num_segments, size_t base_capacity,
  * @return The shared_ptrs of the newly added allocators (for tracking util)
  */
 static std::vector<std::shared_ptr<BufferAllocatorBase>> injectNewSegments(
-    AllocatorManager& manager, int count, size_t capacity, int id_offset) {
+    SegmentPool& pool, int count, size_t capacity, int id_offset) {
     std::vector<std::shared_ptr<BufferAllocatorBase>> new_allocs;
     new_allocs.reserve(count);
     for (int i = 0; i < count; ++i) {
         std::string name = "new_node_" + std::to_string(id_offset + i);
         uint64_t base_addr = kInjectedBaseAddr +
                              (static_cast<uint64_t>(id_offset + i) * capacity);
-        auto allocator = std::make_shared<OffsetBufferAllocator>(
-            name, base_addr, capacity, name, "tcp");
-        manager.addAllocator(name, allocator);
-        new_allocs.push_back(allocator);
+        new_allocs.push_back(
+            adoptOffsetSegment(pool, name, base_addr, capacity));
     }
     return new_allocs;
 }
@@ -374,32 +423,27 @@ static std::vector<std::shared_ptr<BufferAllocatorBase>> injectNewSegments(
 /**
  * @brief Compute average utilization ratio across all segments.
  */
-static double computeAverageUtilAll(const AllocatorManager& manager) {
-    const auto& names = manager.getNames();
-    if (names.empty()) return 0.0;
+static double computeAverageUtilAll(const SegmentPool& pool) {
+    auto access = pool.AcquireReadAccess();
     double sum = 0.0;
     int count = 0;
-    for (const auto& name : names) {
-        const auto* allocators = manager.getAllocators(name);
-        if (!allocators || allocators->empty()) continue;
-        for (const auto& registration : *allocators) {
-            const auto alloc = registration->GetAllocator();
-            double cap = static_cast<double>(alloc->capacity());
-            if (cap == 0) continue;
-            sum += static_cast<double>(alloc->size()) / cap;
-            ++count;
-        }
+    for (const auto& mounted : access.Catalog().Regions()) {
+        const auto alloc = access.GetAllocator(mounted.segment.id);
+        if (!alloc) continue;
+        double cap = static_cast<double>(alloc->capacity());
+        if (cap == 0) continue;
+        sum += static_cast<double>(alloc->size()) / cap;
+        ++count;
     }
     return count > 0 ? sum / count : 0.0;
 }
 
-static size_t computeTotalCapacity(const AllocatorManager& manager) {
+static size_t computeTotalCapacity(const SegmentPool& pool) {
+    auto access = pool.AcquireReadAccess();
     size_t total = 0;
-    for (const auto& name : manager.getNames()) {
-        const auto* allocs = manager.getAllocators(name);
-        if (!allocs) continue;
-        for (const auto& registration : *allocs) {
-            total += registration->GetAllocator()->capacity();
+    for (const auto& mounted : access.Catalog().Regions()) {
+        if (const auto alloc = access.GetAllocator(mounted.segment.id)) {
+            total += alloc->capacity();
         }
     }
     return total;
@@ -408,23 +452,16 @@ static size_t computeTotalCapacity(const AllocatorManager& manager) {
 /**
  * @brief Compute standard deviation of per-segment utilization ratios.
  */
-static double computeUtilizationStdDev(const AllocatorManager& manager) {
-    const auto& names = manager.getNames();
-    if (names.empty()) return 0.0;
-
+static double computeUtilizationStdDev(const SegmentPool& pool) {
+    auto access = pool.AcquireReadAccess();
     std::vector<double> ratios;
-    ratios.reserve(names.size());
-
-    for (const auto& name : names) {
-        const auto* allocators = manager.getAllocators(name);
-        if (!allocators || allocators->empty()) continue;
-        for (const auto& registration : *allocators) {
-            const auto alloc = registration->GetAllocator();
-            double cap = static_cast<double>(alloc->capacity());
-            if (cap == 0) continue;
-            double used = static_cast<double>(alloc->size());
-            ratios.push_back(used / cap);
-        }
+    for (const auto& mounted : access.Catalog().Regions()) {
+        const auto alloc = access.GetAllocator(mounted.segment.id);
+        if (!alloc) continue;
+        double cap = static_cast<double>(alloc->capacity());
+        if (cap == 0) continue;
+        double used = static_cast<double>(alloc->size());
+        ratios.push_back(used / cap);
     }
 
     if (ratios.empty()) return 0.0;
@@ -502,38 +539,33 @@ static DistributionStats computeDistributionStats(std::vector<double>& values) {
 }
 
 static FragmentationSnapshot computeFragmentationSnapshot(
-    const AllocatorManager& manager) {
+    const SegmentPool& pool) {
     FragmentationSnapshot snapshot;
     double weighted_fragmentation = 0.0;
+    auto access = pool.AcquireReadAccess();
 
-    for (const auto& name : manager.getNames()) {
-        const auto* allocs = manager.getAllocators(name);
-        if (!allocs) continue;
+    for (const auto& mounted : access.Catalog().Regions()) {
+        auto offset_alloc = std::dynamic_pointer_cast<OffsetBufferAllocator>(
+            access.GetAllocator(mounted.segment.id));
+        if (!offset_alloc) continue;
 
-        for (const auto& registration : *allocs) {
-            auto offset_alloc =
-                std::dynamic_pointer_cast<OffsetBufferAllocator>(
-                    registration->GetAllocator());
-            if (!offset_alloc) continue;
+        auto allocator = offset_alloc->getOffsetAllocator();
+        if (!allocator) continue;
 
-            auto allocator = offset_alloc->getOffsetAllocator();
-            if (!allocator) continue;
-
-            auto metrics = allocator->get_metrics();
-            snapshot.total_free_space += metrics.total_free_space_;
-            snapshot.capacity += metrics.capacity;
-            snapshot.largest_free_region = std::max(
-                snapshot.largest_free_region, metrics.largest_free_region_);
-            if (metrics.total_free_space_ > 0) {
-                double local_fragmentation =
-                    1.0 - (static_cast<double>(metrics.largest_free_region_) /
-                           static_cast<double>(metrics.total_free_space_));
-                local_fragmentation = std::clamp(local_fragmentation, 0.0, 1.0);
-                weighted_fragmentation +=
-                    local_fragmentation * metrics.total_free_space_;
-            }
-            snapshot.valid = true;
+        auto metrics = allocator->get_metrics();
+        snapshot.total_free_space += metrics.total_free_space_;
+        snapshot.capacity += metrics.capacity;
+        snapshot.largest_free_region = std::max(snapshot.largest_free_region,
+                                                metrics.largest_free_region_);
+        if (metrics.total_free_space_ > 0) {
+            double local_fragmentation =
+                1.0 - (static_cast<double>(metrics.largest_free_region_) /
+                       static_cast<double>(metrics.total_free_space_));
+            local_fragmentation = std::clamp(local_fragmentation, 0.0, 1.0);
+            weighted_fragmentation +=
+                local_fragmentation * metrics.total_free_space_;
         }
+        snapshot.valid = true;
     }
 
     if (snapshot.valid && snapshot.total_free_space > 0) {
@@ -602,7 +634,7 @@ static double computeWeightedAverageObjectSize(
 }
 
 static size_t deriveSizeClassPrefillMaxAttempts(
-    const AllocatorManager& manager, const BenchConfig& cfg,
+    const SegmentPool& pool, const BenchConfig& cfg,
     const std::vector<SizeClassSpec>& specs) {
     if (cfg.prefill_pct <= 0 || cfg.replica_num <= 0) return 0;
 
@@ -610,7 +642,7 @@ static size_t deriveSizeClassPrefillMaxAttempts(
     if (avg_object_size <= 0.0) return kSizeClassMinPrefillAttempts;
 
     const double target_bytes =
-        static_cast<double>(computeTotalCapacity(manager)) * cfg.prefill_pct /
+        static_cast<double>(computeTotalCapacity(pool)) * cfg.prefill_pct /
         100.0;
     const double bytes_per_attempt =
         avg_object_size * static_cast<double>(cfg.replica_num);
@@ -671,10 +703,8 @@ static void computeLatencyStats(std::vector<double>& latencies, double total_us,
  * No periodic sampling or convergence detection.
  */
 static FillUpResult runFillUpBenchmark(const BenchConfig& cfg) {
-    AllocatorManager manager =
+    auto pool =
         createCluster(cfg.num_segments, cfg.segment_capacity, cfg.skewed);
-    LocalSsdManager local_ssd;
-    auto strategy = CreateAllocationStrategy(cfg.strategy_type, local_ssd);
 
     std::vector<double> latencies;
     latencies.reserve(cfg.num_allocations);
@@ -717,11 +747,11 @@ static FillUpResult runFillUpBenchmark(const BenchConfig& cfg) {
             // Sample adaptively to avoid O(N) evaluation on every alloc,
             // while still stopping close to the target utilization.
             if (pre_count % pre_fill_sample_interval == 0) {
-                if (computeAverageUtilAll(manager) * 100.0 >= cfg.prefill_pct)
+                if (computeAverageUtilAll(*pool) * 100.0 >= cfg.prefill_pct)
                     break;
             }
-            auto r = strategy->Allocate(manager, pre_fill_alloc_size,
-                                        cfg.replica_num);
+            auto r = allocateWithStrategy(*pool, cfg.strategy_type,
+                                          pre_fill_alloc_size, cfg.replica_num);
             if (r.has_value()) {
                 active_allocations.push_back(std::move(r.value()));
                 pre_consec_failures = 0;
@@ -736,8 +766,8 @@ static FillUpResult runFillUpBenchmark(const BenchConfig& cfg) {
 
     for (int i = 0; i < cfg.num_allocations; ++i) {
         auto t0 = std::chrono::high_resolution_clock::now();
-        auto result =
-            strategy->Allocate(manager, cfg.alloc_size, cfg.replica_num);
+        auto result = allocateWithStrategy(*pool, cfg.strategy_type,
+                                           cfg.alloc_size, cfg.replica_num);
         auto t1 = std::chrono::high_resolution_clock::now();
 
         latencies.push_back(
@@ -770,8 +800,8 @@ static FillUpResult runFillUpBenchmark(const BenchConfig& cfg) {
     res.skewed = cfg.skewed;
     res.cluster_capacity_gb = computeClusterCapacityGB(
         cfg.num_segments, cfg.segment_capacity, cfg.skewed);
-    res.final_util_stddev = computeUtilizationStdDev(manager);
-    res.final_avg_util = computeAverageUtilAll(manager);
+    res.final_util_stddev = computeUtilizationStdDev(*pool);
+    res.final_avg_util = computeAverageUtilAll(*pool);
     res.success_count = success_count;
     res.total_count = total_count;
 
@@ -791,10 +821,8 @@ static FillUpResult runFillUpBenchmark(const BenchConfig& cfg) {
  * Measures throughput/latency + convergence + new-node adoption speed.
  */
 static ScaleOutResult runScaleOutBenchmark(const BenchConfig& cfg) {
-    AllocatorManager manager =
+    auto pool =
         createCluster(cfg.num_segments, cfg.segment_capacity, cfg.skewed);
-    LocalSsdManager local_ssd;
-    auto strategy = CreateAllocationStrategy(cfg.strategy_type, local_ssd);
 
     const double convergence_threshold = FLAGS_convergence_threshold;
 
@@ -807,7 +835,7 @@ static ScaleOutResult runScaleOutBenchmark(const BenchConfig& cfg) {
     res.alloc_size = cfg.alloc_size;
     res.replica_num = cfg.replica_num;
     res.skewed = cfg.skewed;
-    res.initial_capacity_gb = (double)computeTotalCapacity(manager) / GiB;
+    res.initial_capacity_gb = (double)computeTotalCapacity(*pool) / GiB;
     res.scaled_capacity_gb =
         res.initial_capacity_gb;  // Will be updated after injection
     res.cluster_capacity_gb = res.initial_capacity_gb;
@@ -834,13 +862,13 @@ static ScaleOutResult runScaleOutBenchmark(const BenchConfig& cfg) {
         // Sample periodically to avoid O(N) evaluation on every pre-fill
         // allocation
         if (pre_alloc_count % kPreFillSampleInterval == 0) {
-            if (computeAverageUtilAll(manager) * 100.0 >=
+            if (computeAverageUtilAll(*pool) * 100.0 >=
                 cfg.scale_out_trigger_pct) {
                 break;
             }
         }
-        auto result =
-            strategy->Allocate(manager, pre_fill_alloc_size, cfg.replica_num);
+        auto result = allocateWithStrategy(
+            *pool, cfg.strategy_type, pre_fill_alloc_size, cfg.replica_num);
         if (result.has_value()) {
             active_allocations.push_back(std::move(result.value()));
             consec_failures = 0;
@@ -851,13 +879,13 @@ static ScaleOutResult runScaleOutBenchmark(const BenchConfig& cfg) {
     }
 
     // --- Inject New Nodes ---
-    res.stddev_before_scale = computeUtilizationStdDev(manager);
+    res.stddev_before_scale = computeUtilizationStdDev(*pool);
     std::vector<std::shared_ptr<BufferAllocatorBase>> new_node_allocs =
-        injectNewSegments(manager, cfg.scale_out_new_segments,
+        injectNewSegments(*pool, cfg.scale_out_new_segments,
                           cfg.segment_capacity, cfg.num_segments);
-    res.scaled_capacity_gb = (double)computeTotalCapacity(manager) / GiB;
+    res.scaled_capacity_gb = (double)computeTotalCapacity(*pool) / GiB;
     res.cluster_capacity_gb = res.scaled_capacity_gb;
-    res.stddev_just_after_scale = computeUtilizationStdDev(manager);
+    res.stddev_just_after_scale = computeUtilizationStdDev(*pool);
     res.trigger_alloc_idx = 0;
 
     // Reset counters for the benchmarking phase
@@ -893,8 +921,8 @@ static ScaleOutResult runScaleOutBenchmark(const BenchConfig& cfg) {
     for (int i = 0; i < measurement_allocs; ++i) {
         // --- Allocate ---
         auto t0 = std::chrono::high_resolution_clock::now();
-        auto result =
-            strategy->Allocate(manager, cfg.alloc_size, cfg.replica_num);
+        auto result = allocateWithStrategy(*pool, cfg.strategy_type,
+                                           cfg.alloc_size, cfg.replica_num);
         auto t1 = std::chrono::high_resolution_clock::now();
 
         latencies.push_back(
@@ -914,8 +942,8 @@ static ScaleOutResult runScaleOutBenchmark(const BenchConfig& cfg) {
             auto s0 = std::chrono::high_resolution_clock::now();
 
             sample_points.push_back(i + 1);
-            stddev_over_time.push_back(computeUtilizationStdDev(manager));
-            avg_util_over_time.push_back(computeAverageUtilAll(manager));
+            stddev_over_time.push_back(computeUtilizationStdDev(*pool));
+            avg_util_over_time.push_back(computeAverageUtilAll(*pool));
 
             if (!new_node_allocs.empty()) {
                 res.new_node_util_over_time.push_back(
@@ -977,8 +1005,8 @@ static ScaleOutResult runScaleOutBenchmark(const BenchConfig& cfg) {
     }
 
     // Compute final metrics while active_allocations is still alive
-    res.final_util_stddev = computeUtilizationStdDev(manager);
-    res.final_avg_util = computeAverageUtilAll(manager);
+    res.final_util_stddev = computeUtilizationStdDev(*pool);
+    res.final_avg_util = computeAverageUtilAll(*pool);
     res.converge_avg_util = (converged_at != -1 && first_converge_avg_util >= 0)
                                 ? first_converge_avg_util
                                 : res.final_avg_util;
@@ -1008,13 +1036,13 @@ static void evictRandomFraction(std::vector<std::vector<Replica>>& live,
 
 // Try to allocate once; on failure, sample utilization before eviction.
 static bool dsaAllocateWithEvict(
-    const std::shared_ptr<AllocationStrategy>& strategy,
-    AllocatorManager& manager, size_t size, int replica_num,
-    std::vector<std::vector<Replica>>& live, std::mt19937& rng,
+    SegmentPool& pool, AllocationStrategyType strategy_type, size_t size,
+    int replica_num, std::vector<std::vector<Replica>>& live, std::mt19937& rng,
     int& evict_count, double evict_ratio,
     std::vector<double>* pre_evict_util = nullptr) {
     for (int attempt = 0; attempt <= kDsaMaxRetries; ++attempt) {
-        auto result = strategy->Allocate(manager, size, replica_num);
+        auto result =
+            allocateWithStrategy(pool, strategy_type, size, replica_num);
         if (result.has_value()) {
             live.push_back(std::move(result.value()));
             return true;
@@ -1024,7 +1052,7 @@ static bool dsaAllocateWithEvict(
         if (attempt == kDsaMaxRetries) return false;
 
         if (attempt == 0 && pre_evict_util != nullptr) {
-            pre_evict_util->push_back(computeAverageUtilAll(manager));
+            pre_evict_util->push_back(computeAverageUtilAll(pool));
         }
 
         evictRandomFraction(live, evict_ratio, rng);
@@ -1035,12 +1063,12 @@ static bool dsaAllocateWithEvict(
 }
 
 static SizeClassAllocationResult sizeClassAllocateWithEvict(
-    const std::shared_ptr<AllocationStrategy>& strategy,
-    AllocatorManager& manager, size_t size, int replica_num,
-    std::vector<std::vector<Replica>>& live, std::mt19937& rng,
+    SegmentPool& pool, AllocationStrategyType strategy_type, size_t size,
+    int replica_num, std::vector<std::vector<Replica>>& live, std::mt19937& rng,
     int& evict_count, double evict_ratio) {
     for (int attempt = 0; attempt <= kSizeClassMaxRetries; ++attempt) {
-        auto result = strategy->Allocate(manager, size, replica_num);
+        auto result =
+            allocateWithStrategy(pool, strategy_type, size, replica_num);
         if (result.has_value()) {
             size_t replica_count = result->size();
             if (replica_count == 0) {
@@ -1066,14 +1094,13 @@ static SizeClassAllocationResult sizeClassAllocateWithEvict(
 }
 
 static SizeClassPrefillStats prefillSizeClassChurn(
-    const std::shared_ptr<AllocationStrategy>& strategy,
-    AllocatorManager& manager, const BenchConfig& cfg,
+    SegmentPool& pool, const BenchConfig& cfg,
     const std::vector<SizeClassSpec>& specs,
     std::vector<std::vector<Replica>>& live_allocations, std::mt19937& rng) {
     SizeClassPrefillStats stats;
     if (cfg.prefill_pct <= 0 || specs.empty()) return stats;
     stats.requested_pct = cfg.prefill_pct;
-    stats.max_attempts = deriveSizeClassPrefillMaxAttempts(manager, cfg, specs);
+    stats.max_attempts = deriveSizeClassPrefillMaxAttempts(pool, cfg, specs);
 
     int consec_failures = 0;
     int evict_throwaway = 0;
@@ -1081,7 +1108,7 @@ static SizeClassPrefillStats prefillSizeClassChurn(
 
     while (stats.attempts < stats.max_attempts) {
         if (stats.attempts % kPreFillSampleInterval == 0) {
-            stats.achieved_util_pct = computeAverageUtilAll(manager) * 100.0;
+            stats.achieved_util_pct = computeAverageUtilAll(pool) * 100.0;
             if (stats.achieved_util_pct >= cfg.prefill_pct) {
                 stats.reached_target = true;
                 break;
@@ -1090,7 +1117,7 @@ static SizeClassPrefillStats prefillSizeClassChurn(
 
         size_t class_idx = chooseSizeClassIndex(specs, rng);
         auto alloc_result = sizeClassAllocateWithEvict(
-            strategy, manager, specs[class_idx].size, cfg.replica_num,
+            pool, cfg.strategy_type, specs[class_idx].size, cfg.replica_num,
             live_allocations, rng, evict_throwaway,
             FLAGS_size_class_evict_ratio);
         ++stats.attempts;
@@ -1108,7 +1135,7 @@ static SizeClassPrefillStats prefillSizeClassChurn(
         }
     }
 
-    stats.achieved_util_pct = computeAverageUtilAll(manager) * 100.0;
+    stats.achieved_util_pct = computeAverageUtilAll(pool) * 100.0;
     if (stats.achieved_util_pct >= cfg.prefill_pct) {
         stats.reached_target = true;
     }
@@ -1117,12 +1144,10 @@ static SizeClassPrefillStats prefillSizeClassChurn(
 
 // Run DSA workload; the allocation count is derived from cluster capacity.
 static FillUpResult runDsaBenchmark(const BenchConfig& cfg) {
-    AllocatorManager manager =
+    auto pool =
         createCluster(cfg.num_segments, cfg.segment_capacity, cfg.skewed);
-    LocalSsdManager local_ssd;
-    auto strategy = CreateAllocationStrategy(cfg.strategy_type, local_ssd);
 
-    const size_t total_capacity = computeTotalCapacity(manager);
+    const size_t total_capacity = computeTotalCapacity(*pool);
     const size_t avg_obj_size =
         cfg.dsa_paired ? (kDsaKvSize + kDsaIndexerSize) / 2 : kDsaKvSize;
     const size_t bytes_per_alloc = avg_obj_size * cfg.replica_num;
@@ -1160,9 +1185,9 @@ static FillUpResult runDsaBenchmark(const BenchConfig& cfg) {
         int warmup_evict_throwaway = 0;
         auto warmup_run = [&](size_t size,
                               std::vector<std::vector<Replica>>& live) {
-            (void)dsaAllocateWithEvict(strategy, manager, size, cfg.replica_num,
-                                       live, rng, warmup_evict_throwaway,
-                                       FLAGS_dsa_evict_ratio);
+            (void)dsaAllocateWithEvict(
+                *pool, cfg.strategy_type, size, cfg.replica_num, live, rng,
+                warmup_evict_throwaway, FLAGS_dsa_evict_ratio);
             ++warmup_count;
         };
 
@@ -1187,8 +1212,8 @@ static FillUpResult runDsaBenchmark(const BenchConfig& cfg) {
     auto run_one = [&](size_t size,
                        std::vector<std::vector<Replica>>& live) -> bool {
         auto t0 = std::chrono::high_resolution_clock::now();
-        bool ok = dsaAllocateWithEvict(strategy, manager, size, cfg.replica_num,
-                                       live, rng, evict_count,
+        bool ok = dsaAllocateWithEvict(*pool, cfg.strategy_type, size,
+                                       cfg.replica_num, live, rng, evict_count,
                                        FLAGS_dsa_evict_ratio, &util_ratios);
         auto t1 = std::chrono::high_resolution_clock::now();
 
@@ -1229,8 +1254,8 @@ static FillUpResult runDsaBenchmark(const BenchConfig& cfg) {
     res.skewed = cfg.skewed;
     res.cluster_capacity_gb = computeClusterCapacityGB(
         cfg.num_segments, cfg.segment_capacity, cfg.skewed);
-    res.final_util_stddev = computeUtilizationStdDev(manager);
-    res.final_avg_util = computeAverageUtilAll(manager);
+    res.final_util_stddev = computeUtilizationStdDev(*pool);
+    res.final_avg_util = computeAverageUtilAll(*pool);
     res.success_count = success_count;
     res.total_count = total_count;
     res.evict_count = evict_count;
@@ -1241,10 +1266,8 @@ static FillUpResult runDsaBenchmark(const BenchConfig& cfg) {
 }
 
 static SizeClassChurnResult runSizeClassChurnBenchmark(const BenchConfig& cfg) {
-    AllocatorManager manager =
+    auto pool =
         createCluster(cfg.num_segments, cfg.segment_capacity, cfg.skewed);
-    LocalSsdManager local_ssd;
-    auto strategy = CreateAllocationStrategy(cfg.strategy_type, local_ssd);
     auto specs = getSizeClassSpecs(cfg.size_class_pattern);
 
     std::vector<SizeClassStat> per_class_stats;
@@ -1270,8 +1293,8 @@ static SizeClassChurnResult runSizeClassChurnBenchmark(const BenchConfig& cfg) {
     live_allocations.reserve(std::min(cfg.num_allocations, 1 << 20));
 
     std::mt19937 rng(42);
-    SizeClassPrefillStats prefill_stats = prefillSizeClassChurn(
-        strategy, manager, cfg, specs, live_allocations, rng);
+    SizeClassPrefillStats prefill_stats =
+        prefillSizeClassChurn(*pool, cfg, specs, live_allocations, rng);
 
     int success_count = 0;
     int partial_count = 0;
@@ -1288,8 +1311,8 @@ static SizeClassChurnResult runSizeClassChurnBenchmark(const BenchConfig& cfg) {
 
         auto t0 = std::chrono::high_resolution_clock::now();
         auto alloc_result = sizeClassAllocateWithEvict(
-            strategy, manager, spec.size, cfg.replica_num, live_allocations,
-            rng, evict_count, FLAGS_size_class_evict_ratio);
+            *pool, cfg.strategy_type, spec.size, cfg.replica_num,
+            live_allocations, rng, evict_count, FLAGS_size_class_evict_ratio);
         auto t1 = std::chrono::high_resolution_clock::now();
 
         double latency_ns =
@@ -1312,7 +1335,7 @@ static SizeClassChurnResult runSizeClassChurnBenchmark(const BenchConfig& cfg) {
 
         if ((i + 1) % sample_interval == 0 || i == cfg.num_allocations - 1) {
             auto s0 = std::chrono::high_resolution_clock::now();
-            auto snapshot = computeFragmentationSnapshot(manager);
+            auto snapshot = computeFragmentationSnapshot(*pool);
             if (snapshot.valid) {
                 fragmentation_samples.push_back(snapshot.fragmentation_ratio);
                 largest_free_mb_samples.push_back(
@@ -1344,8 +1367,8 @@ static SizeClassChurnResult runSizeClassChurnBenchmark(const BenchConfig& cfg) {
     res.skewed = cfg.skewed;
     res.cluster_capacity_gb = computeClusterCapacityGB(
         cfg.num_segments, cfg.segment_capacity, cfg.skewed);
-    res.final_util_stddev = computeUtilizationStdDev(manager);
-    res.final_avg_util = computeAverageUtilAll(manager);
+    res.final_util_stddev = computeUtilizationStdDev(*pool);
+    res.final_avg_util = computeAverageUtilAll(*pool);
     res.success_count = success_count;
     res.partial_count = partial_count;
     res.failed_count = failed_count;
@@ -1356,7 +1379,7 @@ static SizeClassChurnResult runSizeClassChurnBenchmark(const BenchConfig& cfg) {
     res.fragmentation_stats = computeDistributionStats(fragmentation_samples);
     res.largest_free_mb_stats =
         computeDistributionStats(largest_free_mb_samples);
-    res.final_fragmentation = computeFragmentationSnapshot(manager);
+    res.final_fragmentation = computeFragmentationSnapshot(*pool);
     res.size_class_stats = std::move(per_class_stats);
     computeLatencyStats(latencies, total_us, total_count, res);
     return res;

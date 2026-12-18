@@ -11,10 +11,14 @@
 //
 // It has no ownership lock: whoever owns the envelope decides how the
 // envelope as a whole is guarded. The `lock` member below is internal and
-// narrower — it protects only `lease_` and `soft_pin_timeout`, so a holder of
-// the envelope can read either without them tearing.
+// narrower — it protects `soft_pin_timeout`, so a holder of the envelope can
+// read or lazily expire it under a shared route lock without tearing. The
+// lease union (`inline_lease_` / `group_lease_`) is only re-tagged via
+// non-`const` `SetGroupLease()` under the key's exclusive route lock, and
+// `Lease` itself is lock-free atomic, so all lease accessors are lock-free.
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -24,6 +28,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -40,11 +45,6 @@
 #include "types.h"
 
 namespace mooncake {
-
-struct ResolvedSoftPinRequest {
-    SoftPinAction action{SoftPinAction::PRESERVE};
-    std::chrono::milliseconds ttl{0};
-};
 
 struct ObjectMetadata {
     struct SoftPinEvaluation {
@@ -67,6 +67,11 @@ struct ObjectMetadata {
         if (soft_pin_timeout) {
             MasterMetricManager::instance().dec_soft_pin_key_count(1);
         }
+        if (has_group_lease_) {
+            std::destroy_at(&group_lease_);
+        } else {
+            std::destroy_at(&inline_lease_);
+        }
     }
 
     // Non-owning key view passed by ObjectRoute::PublishLocked so key-group
@@ -86,15 +91,19 @@ struct ObjectMetadata {
                    bool enable_hard_pin = false,
                    ObjectDataType data_type_ = ObjectDataType::UNKNOWN,
                    std::string group_id_ = "",
-                   std::string residency_affinity_id_ = "")
+                   std::string residency_affinity_id_ = "",
+                   KVCacheKind kv_cache_kind_ = KVCacheKind::UNSPECIFIED)
         : client_id(client_id_),
           put_start_time(put_start_time_),
           group_id(std::move(group_id_)),
           residency_affinity_id(std::move(residency_affinity_id_)),
           data_type(data_type_),
+          kv_cache_kind(kv_cache_kind_),
           key_group(
               MasterMetricManager::instance().classify_key_group(key_.value)),
           hard_pinned(enable_hard_pin),
+          has_group_lease_(false),
+          inline_lease_(),
           soft_pin_timeout(std::move(committed_soft_pin_timeout)) {
         parts_.emplace_back(value_length, std::move(reps));
         MasterMetricManager::instance().inc_key_count(1);
@@ -114,11 +123,12 @@ struct ObjectMetadata {
                    bool enable_hard_pin = false,
                    ObjectDataType data_type_ = ObjectDataType::UNKNOWN,
                    std::string group_id_ = "",
-                   std::string residency_affinity_id_ = "")
+                   std::string residency_affinity_id_ = "",
+                   KVCacheKind kv_cache_kind_ = KVCacheKind::UNSPECIFIED)
         : ObjectMetadata(KeyView{}, client_id_, put_start_time_, value_length,
                          std::move(reps), std::move(committed_soft_pin_timeout),
                          enable_hard_pin, data_type_, std::move(group_id_),
-                         std::move(residency_affinity_id_)) {}
+                         std::move(residency_affinity_id_), kv_cache_kind_) {}
 
     ObjectMetadata(const ObjectMetadata&) = delete;
     ObjectMetadata& operator=(const ObjectMetadata&) = delete;
@@ -171,15 +181,28 @@ struct ObjectMetadata {
     }
 
     mutable SpinLock lock;
-    const ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    // Same-size upsert may reclassify a KV cache object.
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    // Meaningful for KVCACHE objects. UNSPECIFIED keeps legacy eviction.
+    KVCacheKind kv_cache_kind{KVCacheKind::UNSPECIFIED};
     const uint8_t key_group;
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
-    // Authoritative lease: ungrouped objects own one; grouped objects share
-    // the group's. Never null after construction.
-    mutable std::shared_ptr<Lease> lease_ GUARDED_BY(lock) =
-        std::make_shared<Lease>();
+    // Occupies the existing 1-byte padding slot immediately before the 16-byte
+    // lease union so the tag and `inline_lease_` share one cache line with zero
+    // sizeof(ObjectMetadata) growth relative to a standalone shared_ptr<Lease>.
+    // Mutated only under the key's exclusive route lock via `SetGroupLease()`.
+    bool has_group_lease_{false};
+    // Authoritative lease: `inline_lease_` is active for ungrouped objects (and
+    // for grouped objects before PublishLocked / RebuildGroupState attaches a
+    // shared lease); `group_lease_` is active only once attached via
+    // `SetGroupLease()`. ObjectMetadata is non-movable, so `inline_lease_` has
+    // a stable address for the envelope's lifetime.
+    union {
+        mutable Lease inline_lease_;
+        std::shared_ptr<Lease> group_lease_;
+    };
     mutable std::optional<std::chrono::system_clock::time_point>
         soft_pin_timeout GUARDED_BY(lock);  // committed object soft-pin
                                             // deadline
@@ -386,37 +409,78 @@ struct ObjectMetadata {
         });
     }
 
-    // Grant a read lease at now() + ttl. Grouped objects extend the shared
-    // group TTL; a zero ttl is a no-op on a live lease (PutEnd cannot
-    // expire a live group).
+    // Assign or detach the shared group lease under the key's exclusive route
+    // lock (non-`const` enforces exclusive access at compile time). Passing
+    // nullptr reverts a grouped object back to a fresh `inline_lease_` (e.g.
+    // when simulating snapshot restore before RebuildGroupState runs).
+    void SetGroupLease(std::shared_ptr<Lease> lease) noexcept {
+        assert(IsGrouped());
+        if (lease) {
+            if (has_group_lease_) {
+                group_lease_ = std::move(lease);
+            } else {
+                std::destroy_at(&inline_lease_);
+                std::construct_at(&group_lease_, std::move(lease));
+                has_group_lease_ = true;
+            }
+        } else if (has_group_lease_) {
+            std::destroy_at(&group_lease_);
+            std::construct_at(&inline_lease_);
+            has_group_lease_ = false;
+        }
+    }
+
+    // Raw identity of the shared group lease, or nullptr when ungrouped (or
+    // before RebuildGroupState attaches one). Caller holds the key's route lock
+    // (shared or exclusive).
+    [[nodiscard]] const Lease* GroupLeaseRaw() const noexcept {
+        return has_group_lease_ ? group_lease_.get() : nullptr;
+    }
+
+    // Owning handle to the shared group lease, or nullptr when ungrouped (or
+    // before RebuildGroupState attaches one). Caller holds the key's route lock
+    // (shared or exclusive); copying an unmutated std::shared_ptr is
+    // thread-safe.
+    [[nodiscard]] std::shared_ptr<const Lease> GroupLeaseShared()
+        const noexcept {
+        return has_group_lease_ ? group_lease_ : nullptr;
+    }
+
+    // Grant a read lease at now() + ttl on the authoritative lease. Caller
+    // holds the key's route lock (shared or exclusive); Lease is lock-free
+    // atomic. A zero ttl is a no-op on a live lease (PutEnd cannot expire a
+    // live group).
     void GrantReadLease(std::chrono::milliseconds ttl) const {
-        SpinLocker locker(&lock);
-        lease_->GrantReadLease(ttl);
+        ActiveLease().GrantReadLease(ttl);
     }
 
     // Extend the read lease to a precomputed deadline while the caller holds
-    // the key's route lock (shared or exclusive). `lease_` is only reassigned
-    // under the key's exclusive write lock (PublishLocked / RebuildGroupState)
-    // and Lease::ExtendTo is lock-free atomic.
-    void ExtendReadLeaseTo(std::chrono::system_clock::time_point deadline) const
-        NO_THREAD_SAFETY_ANALYSIS {
-        lease_->ExtendTo(deadline);
+    // the key's route lock (shared or exclusive).
+    void ExtendReadLeaseTo(
+        std::chrono::system_clock::time_point deadline) const {
+        ActiveLease().ExtendTo(deadline);
+    }
+
+    // Overwrite the authoritative lease deadline (may lower it). Used by tests
+    // and benchmarks to force a precise expiry.
+    void SetLeaseDeadline(
+        std::chrono::system_clock::time_point deadline) const {
+        ActiveLease().SetDeadline(deadline);
     }
 
     // Whether the authoritative lease is expired.
     bool IsLeaseExpired() const {
-        SpinLocker locker(&lock);
-        return lease_->IsExpired(std::chrono::system_clock::now());
+        return IsLeaseExpired(std::chrono::system_clock::now());
     }
 
-    bool IsLeaseExpired(std::chrono::system_clock::time_point& now) const {
-        SpinLocker locker(&lock);
-        return lease_->IsExpired(now);
+    bool IsLeaseExpired(std::chrono::system_clock::time_point now) const {
+        return ActiveLease().IsExpired(now);
     }
 
-    // Lease deadline eviction ranks the object by.
+    // Lease deadline eviction ranks the object by. Precondition: caller holds
+    // the key's route lock (shared or exclusive).
     std::chrono::system_clock::time_point EvictionDeadline() const {
-        return lease_->ExpiresAt();
+        return ActiveLease().ExpiresAt();
     }
 
     SoftPinEvaluation EvaluateSoftPin(
@@ -454,11 +518,45 @@ struct ObjectMetadata {
     static std::chrono::system_clock::time_point ComputeSoftPinDeadline(
         const std::chrono::system_clock::time_point& now,
         std::chrono::milliseconds ttl) {
+        if (ttl <= std::chrono::milliseconds::zero()) {
+            return now;
+        }
         const auto max_time = std::chrono::system_clock::time_point::max();
-        const auto headroom = max_time - now;
+        const auto epoch = std::chrono::system_clock::time_point{};
+        if (now >= epoch) {
+            const auto headroom = max_time - now;
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(headroom);
+            return ttl > remaining ? max_time : now + ttl;
+        }
+        // For pre-epoch `now`, `max_time - now` would overflow rep. Step
+        // toward `epoch` by at most `max_span` first so every subtraction stays
+        // within representable range.
+        const auto max_span =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                max_time.time_since_epoch());
+        if (ttl <= max_span) {
+            return now + ttl;
+        }
+        const auto advanced = now + max_span;
+        const auto past_span = ttl - max_span;
+        if (advanced >= epoch) {
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(max_time -
+                                                                      advanced);
+            return past_span > remaining ? max_time : advanced + past_span;
+        }
+        // `advanced` can remain below `epoch` only by < 1ms when `now` is
+        // within 1ms of `time_point::min()`.
+        if (past_span <= std::chrono::milliseconds(1)) {
+            return advanced + past_span;
+        }
+        const auto crossed = advanced + std::chrono::milliseconds(1);
+        const auto rest = past_span - std::chrono::milliseconds(1);
         const auto remaining =
-            std::chrono::duration_cast<std::chrono::milliseconds>(headroom);
-        return ttl > remaining ? max_time : now + ttl;
+            std::chrono::duration_cast<std::chrono::milliseconds>(max_time -
+                                                                  crossed);
+        return rest > remaining ? max_time : crossed + rest;
     }
 
     std::optional<std::chrono::system_clock::time_point>
@@ -567,7 +665,7 @@ struct ObjectMetadata {
 
     bool IsHardPinned() const { return hard_pinned; }
 
-    bool IsGrouped() const { return !group_id.empty(); }
+    bool IsGrouped() const noexcept { return !group_id.empty(); }
 
     // Check if the metadata is valid
     // Valid means it has at least one valid replica and size is greater
@@ -631,8 +729,25 @@ struct ObjectMetadata {
         dynamic_replica_state_.reset();
     }
 
+    [[nodiscard]] Lease& ActiveLease() const noexcept {
+        if (!has_group_lease_) [[likely]] {
+            return inline_lease_;
+        }
+        return *group_lease_;
+    }
+
     // The first part sits in the object itself: every object has one today.
     boost::container::small_vector<ObjectPart, 1> parts_;
 };
+
+static_assert(std::is_trivially_destructible_v<Lease> &&
+                  std::is_nothrow_default_constructible_v<Lease>,
+              "Lease must be trivially destructible and nothrow default "
+              "constructible for union lifetime and SetGroupLease noexcept "
+              "safety");
+static_assert(!std::is_move_constructible_v<ObjectMetadata> &&
+                  !std::is_copy_constructible_v<ObjectMetadata>,
+              "ObjectMetadata must stay non-movable so inline_lease_ has a "
+              "stable address for the envelope's lifetime");
 
 }  // namespace mooncake

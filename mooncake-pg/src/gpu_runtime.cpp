@@ -127,6 +127,29 @@ PGResult<void> GpuStream::synchronize() const {
     return {};
 }
 
+PGResult<void> GpuStream::synchronizeIndependent() const {
+#ifdef USE_CUDA
+    PG_TRY(auto device_guard, GpuDeviceGuard::create(device_index_));
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    PG_TRY_CUDA(cudaStreamIsCapturing(stream_, &status));
+    PG_VALIDATE_STATE(status == cudaStreamCaptureStatusNone,
+                      "cannot synchronize a captured stream");
+
+    // Global capture on another thread otherwise rejects even synchronization
+    // of this independent nonblocking stream and invalidates that capture.
+    // The caller must own the stream and exclude concurrent capture on it.
+    cudaStreamCaptureMode previous = cudaStreamCaptureModeRelaxed;
+    PG_TRY_CUDA(cudaThreadExchangeStreamCaptureMode(&previous));
+    const auto sync_error = cudaStreamSynchronize(stream_);
+    const auto restore_error = cudaThreadExchangeStreamCaptureMode(&previous);
+    PG_TRY_CUDA(sync_error);
+    PG_TRY_CUDA(restore_error);
+    return {};
+#else
+    return synchronize();
+#endif
+}
+
 GpuStream::GpuStream(cudaStream_t stream, int device, bool owns_stream) noexcept
     : stream_(stream), device_index_(device), owns_stream_(owns_stream) {}
 
