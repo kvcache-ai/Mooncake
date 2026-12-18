@@ -3,7 +3,10 @@ mod table;
 
 use mooncake_store_core::{ObjectRoute, RouteVersion};
 
-pub use table::{LocalRouteTable, RouteGaugeSnapshot, DEFAULT_DELETE_MARKER_BUDGET_BYTES};
+pub use table::{
+    route_has_readable_replicas, LocalRouteTable, RouteGaugeSnapshot,
+    DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+};
 
 pub const DEFAULT_ROUTE_OWNER_PAGE_SIZE: usize = 256;
 
