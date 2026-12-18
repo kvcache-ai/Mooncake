@@ -73,6 +73,26 @@ class SegmentManager {
     // Invalidates all threads' caches.
     Status invalidateAllCacheForRemote(const std::string &segment_name);
 
+    // Generations observed by getLocal() and getRemoteCached() on the calling
+    // thread. prepareSubmit samples these around its findBuffer pass and stops
+    // reusing a route when any of them moves. remote_refresh counts every
+    // clear of this thread's remote cache, including TTL expiry, which does
+    // not touch the global version.
+    struct DescEpochs {
+        uint64_t local = 0;
+        uint64_t remote_version = 0;
+        uint64_t remote_refresh = 0;
+        bool operator==(const DescEpochs &) const = default;
+    };
+    DescEpochs descEpochs() {
+        return DescEpochs{local_desc_version_.load(std::memory_order_acquire),
+                          version_.load(std::memory_order_relaxed),
+                          tl_remote_cache_.get().refresh_count};
+    }
+
+    // Forces the next getRemoteCached() on this thread to take the TTL path.
+    void expireRemoteCacheForTest() { tl_remote_cache_.get().last_refresh = 0; }
+
     // Execute an operation with automatic cache invalidation and retry.
     //
     // This helper wraps segment cache lookups with automatic retry logic:
@@ -210,6 +230,8 @@ class SegmentManager {
     struct RemoteSegmentCache {
         uint64_t last_refresh = 0;
         uint64_t version = 0;
+        // Advances on every id_to_desc_map.clear(), TTL or version driven.
+        uint64_t refresh_count = 0;
         std::unordered_map<SegmentID, SegmentDescRef> id_to_desc_map;
     };
 

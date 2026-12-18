@@ -395,6 +395,25 @@ class TransferEngineImpl {
         }
     }
 
+    // How many times getTransportType ran. Test hook; the relaxed add is
+    // negligible next to findBuffer.
+    uint64_t transportResolveCallsForTest() const {
+        return transport_resolve_calls_.load(std::memory_order_relaxed);
+    }
+    void resetTransportResolveCallsForTest() {
+        transport_resolve_calls_.store(0, std::memory_order_relaxed);
+    }
+
+    // Move one segment generation without changing buffer contents. Route-cache
+    // tests fire these from inside one submit to show the newer generation is
+    // not reused.
+    enum class SegmentSnapshotEventForTest {
+        kLocalPublish,   // updateLocal() with no edits
+        kRemoteVersion,  // invalidateAllCacheForRemote()
+        kRemoteTtl,      // thread-local remote cache TTL expiry
+    };
+    void publishSegmentSnapshotForTest(SegmentSnapshotEventForTest event);
+
     Status publishRuntimeConfigForTest(
         std::shared_ptr<const RuntimeConfigSnapshot> snapshot) {
         if (!snapshot) {
@@ -739,6 +758,7 @@ class TransferEngineImpl {
 
     std::unique_ptr<ProxyManager> staging_proxy_;
     bool merge_requests_;
+    std::atomic<uint64_t> transport_resolve_calls_{0};
     std::shared_ptr<const RuntimeConfigSnapshot> runtime_config_snapshot_;
     bool notify_rpc_fallback_{true};
     bool enable_progress_worker_{false};
