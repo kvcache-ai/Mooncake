@@ -789,6 +789,16 @@ impl StoreClient {
         &self,
         requests: &[PutFromRequest<'_>],
     ) -> Vec<Result<ObjectRoute>> {
+        self.batch_put_from_statuses_with_protection(requests, &[])
+    }
+
+    /// Write a shard of a registered-buffer batch. When nonempty, protected_keys
+    /// contains all scoped keys from the original batch, including this shard.
+    pub fn batch_put_from_statuses_with_protection(
+        &self,
+        requests: &[PutFromRequest<'_>],
+        protected_keys: &[ObjectKey],
+    ) -> Vec<Result<ObjectRoute>> {
         let bytes_in = requests
             .iter()
             .map(|request| request.size as u64)
@@ -801,7 +811,7 @@ impl StoreClient {
         )
         .entered();
         let tracker = OperationTracker::new("batch_put_from").input_bytes(bytes_in);
-        let statuses = self.batch_put_from_statuses_inner(requests);
+        let statuses = self.batch_put_from_statuses_inner(requests, protected_keys);
         let aggregate = Self::aggregate_batch_put_statuses(&statuses);
         self.record_batch_put_from_items(&tracker, requests, &statuses, bytes_in);
         tracker.finish(&aggregate, bytes_in);
@@ -831,10 +841,10 @@ impl StoreClient {
                     .collect::<Vec<_>>();
                 self.batch_put_scoped_routed_statuses(&items, shared_policy.as_ref())
             } else {
-                self.batch_put_statuses_serial(requests)
+                self.batch_put_serial(requests)
             }
         } else {
-            self.batch_put_statuses_serial(requests)
+            self.batch_put_serial(requests)
         };
         let aggregate = Self::aggregate_batch_put_statuses(&statuses);
         tracker.finish(&aggregate, bytes_in);
@@ -876,10 +886,26 @@ impl StoreClient {
         let tracker = OperationTracker::new(operation)
             .attribute_u64("mooncake.item_count", requests.len() as u64)
             .input_bytes(bytes_in);
+        let mut plan = if create_only {
+            BatchCreatePlan::new(requests.iter().map(|request| {
+                self.batch_scoped_key(
+                    request.tenant,
+                    request.domain,
+                    request.object_set,
+                    request.key,
+                )
+            }))
+        } else {
+            BatchCreatePlan::default()
+        };
         let mut outcome = Ok(());
         let results = requests
             .iter()
-            .map(|request| self.write_multi_buffer(request, create_only))
+            .enumerate()
+            .map(|(index, request)| match plan.duplicates.remove(&index) {
+                Some(error) => Err(error),
+                None => self.write_multi_buffer(request, create_only, &plan.keys),
+            })
             .inspect(|result| {
                 if let Err(error) = result {
                     if outcome.is_ok() {
@@ -896,6 +922,7 @@ impl StoreClient {
         &self,
         request: &MultiBufferPutRequest<'_>,
         create_only: bool,
+        protected_keys: &[ObjectKey],
     ) -> Result<ObjectRoute> {
         self.ensure_control_plane_tenant(request.tenant.unwrap_or(self.default_tenant()))?;
         let payload = flatten_buffers_with_device_staging(request.buffers)?;
@@ -907,16 +934,34 @@ impl StoreClient {
             key: request.key,
         };
         let policy = compat_put_policy(request.policy.as_ref());
-        self.put_object_with_mode(&object, &payload, policy.as_ref(), create_only)
+        self.put_object_with_mode_protected(
+            &object,
+            &payload,
+            policy.as_ref(),
+            create_only,
+            protected_keys,
+        )
     }
 
-    fn batch_put_statuses_serial(
+    fn batch_put_serial<T: FromIterator<Result<ObjectRoute>>>(
         &self,
         requests: &[PutRequest<'_>],
-    ) -> Vec<Result<ObjectRoute>> {
+    ) -> T {
+        let mut plan = BatchCreatePlan::new(requests.iter().map(|request| {
+            self.batch_scoped_key(
+                request.tenant,
+                request.domain,
+                request.object_set,
+                request.key,
+            )
+        }));
         requests
             .iter()
-            .map(|request| {
+            .enumerate()
+            .map(|(index, request)| {
+                if let Some(error) = plan.duplicates.remove(&index) {
+                    return Err(error);
+                }
                 let object = ObjectRef {
                     tenant: request.tenant,
                     domain: request.domain,
@@ -925,7 +970,13 @@ impl StoreClient {
                     key: request.key,
                 };
                 let policy = compat_put_policy(request.policy.as_ref());
-                self.put_object(&object, request.value, policy.as_ref())
+                self.put_object_with_mode_protected(
+                    &object,
+                    request.value,
+                    policy.as_ref(),
+                    true,
+                    &plan.keys,
+                )
             })
             .collect()
     }
@@ -944,7 +995,21 @@ impl StoreClient {
     fn batch_put_from_statuses_inner(
         &self,
         requests: &[PutFromRequest<'_>],
+        protected_keys: &[ObjectKey],
     ) -> Vec<Result<ObjectRoute>> {
+        let mut plan = BatchCreatePlan::new(requests.iter().map(|request| {
+            self.batch_scoped_key(
+                request.tenant,
+                request.domain,
+                request.object_set,
+                request.key,
+            )
+        }));
+        let protected_keys = if protected_keys.is_empty() {
+            &plan.keys
+        } else {
+            protected_keys
+        };
         let mut statuses = std::iter::repeat_with(|| None)
             .take(requests.len())
             .collect::<Vec<_>>();
@@ -954,6 +1019,10 @@ impl StoreClient {
         let use_batch_put_from = shared_put_from_policy.is_some();
 
         for (index, request) in requests.iter().enumerate() {
+            if let Some(error) = plan.duplicates.remove(&index) {
+                statuses[index] = Some(Err(error));
+                continue;
+            }
             let tenant = request.tenant.unwrap_or(self.default_tenant());
             if let Err(error) = self.ensure_control_plane_tenant(tenant) {
                 statuses[index] = Some(Err(error));
@@ -1005,24 +1074,25 @@ impl StoreClient {
             if let Some(qos_tier) = request.qos_tier {
                 object = object.qos_tier(qos_tier);
             }
-            statuses[index] = Some(self.put_object_from_registered(
+            statuses[index] = Some(self.put_object_from_registered_protected(
                 &object,
                 request.buffer.cast_mut(),
                 request.size,
                 request.policy.as_ref(),
+                protected_keys,
             ));
         }
 
         if !routed_requests.is_empty() {
-            let routed_statuses =
-                if let Some(shared_policy) = shared_put_from_policy {
-                    self.batch_put_scoped_routed_statuses(
-                        &routed_requests,
-                        shared_policy.as_ref(),
-                    )
-                } else {
-                    unreachable!("routed requests are only built for shared put_from policy")
-                };
+            let routed_statuses = if let Some(shared_policy) = shared_put_from_policy {
+                self.batch_put_scoped_routed_statuses_inner(
+                    &routed_requests,
+                    shared_policy.as_ref(),
+                    protected_keys,
+                )
+            } else {
+                unreachable!("routed requests are only built for shared put_from policy")
+            };
 
             for (index, status) in routed_indices.into_iter().zip(routed_statuses) {
                 statuses[index] = Some(status);
@@ -1928,25 +1998,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
                 return result;
             }
         }
-        let mut routes = Vec::with_capacity(requests.len());
-        for request in requests {
-            let mut object = ObjectRef::new(request.key);
-            if let Some(tenant) = request.tenant {
-                object = object.tenant(tenant);
-            }
-            if let Some(domain) = request.domain {
-                object = object.domain(domain);
-            }
-            if let Some(object_set) = request.object_set {
-                object = object.object_set(object_set);
-            }
-            if let Some(qos_tier) = request.qos_tier {
-                object = object.qos_tier(qos_tier);
-            }
-            let policy = compat_put_policy(request.policy.as_ref());
-            routes.push(self.put_object(&object, request.value, policy.as_ref())?);
-        }
-        let result = Ok(routes);
+        let result = self.batch_put_serial(requests);
         tracker.finish(&result, bytes_in);
         result
     }

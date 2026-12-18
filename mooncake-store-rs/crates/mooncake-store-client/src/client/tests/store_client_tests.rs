@@ -1657,6 +1657,51 @@ fn upsert_reclaims_bounded_segment_capacity() {
 }
 
 #[test]
+fn batch_filter_respects_tenants_and_keeps_the_first_result_on_failure() {
+    let meta = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("batch-scope"));
+    let client = make_writer(&meta, &transport);
+    client.register_local_memory().unwrap();
+    let other = ReplicationPolicy::new().with_soft_pin(true);
+    let statuses = client.batch_put_statuses(&[
+        PutRequest::new("shared", b"value").tenant("a"),
+        PutRequest::new("shared", b"value")
+            .tenant("b")
+            .replication(other),
+        PutRequest::new("shared", b"value").tenant("a"),
+    ]);
+    assert!(statuses[0].is_ok() && statuses[1].is_ok(), "{statuses:?}");
+    assert!(matches!(statuses[2], Err(StoreError::Conflict(_))));
+    for tenant in ["a", "b"] {
+        assert_eq!(client.get_in_tenant(tenant, "shared").unwrap(), b"value");
+    }
+
+    // The first buffer is unregistered. Retrying the same key later in the
+    // batch would hide the invalid descriptor and publish an unexpected route.
+    let unregistered = b"value";
+    let mut registered = unregistered.to_vec();
+    let ptr = registered.as_mut_ptr().cast();
+    client.register_buffer(ptr, registered.len()).unwrap();
+    let statuses = client.batch_put_from_statuses(&[
+        crate::PutFromRequest::new(
+            "duplicate",
+            unregistered.as_ptr().cast(),
+            unregistered.len(),
+        ),
+        crate::PutFromRequest::new("duplicate", ptr, registered.len()),
+        crate::PutFromRequest::new("independent", ptr, registered.len()),
+    ]);
+    client.unregister_buffer(ptr, registered.len()).unwrap();
+    assert!(matches!(statuses[0], Err(StoreError::Allocator(_))));
+    assert!(
+        matches!(statuses[1], Err(StoreError::Conflict(_))),
+        "{statuses:?}"
+    );
+    assert!(statuses[2].is_ok());
+    assert!(!client.is_exist("duplicate").unwrap());
+}
+
+#[test]
 fn batch_put_statuses_keep_first_duplicate_and_continue_other_keys() {
     let meta = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("batch-duplicate-status-seg"));

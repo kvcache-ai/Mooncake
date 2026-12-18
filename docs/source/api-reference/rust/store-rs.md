@@ -225,10 +225,15 @@ explicitly before recreating the key.
 identities within a batch, the first occurrence is eligible to create the
 object. Later occurrences report conflicts. Other distinct keys are processed
 independently. An identity includes tenant, domain, object set, and key.
+Two tenants can create the same logical key with different replication
+policies. Set the tenant on each request. A placement policy alone does
+not create a separate namespace. The client filters duplicates before
+buffer validation, so a later duplicate cannot retry an invalid first item.
 
-When a routed batch needs space, foreground eviction skips objects named
-in that batch. A duplicate cannot free its own last replica to make a
-create succeed. The allocator can still evict unrelated objects. This
+When a batch needs space, foreground allocation and tenant quota eviction
+skip objects named in the original batch. This also applies to serial and
+multi-buffer creates. A duplicate cannot free its own last replica to make
+a create succeed. The allocator can still evict unrelated objects. This
 protection lasts only for the reservation and does not pin objects against
 independent eviction or explicit removal.
 

@@ -281,6 +281,100 @@ fn routed_batch_statuses_quota_prefilters_existing_items_without_splitting() {
     assert!(!writer.is_exist("aggregate-new").unwrap());
 }
 
+#[test]
+fn serial_and_multi_buffer_batches_keep_existing_and_new_siblings_under_pressure() {
+    for multi in [false, true] {
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let client = StoreClientBuilder::new(metadata, "serial-pressure")
+            .state(ClientLifecycleState::Active)
+            .label("storage", "true")
+            .transport(Arc::new(TestTransport::new("serial-pressure-seg")))
+            .local_memory(storage_config_with_bytes(12))
+            .build(test_future_expiry_ms())
+            .unwrap();
+        client.register_local_memory().unwrap();
+        let initial = client.put("existing", b"original").unwrap();
+        wait_for_storage_clock_route(&client, &initial, false);
+        let write = |first: &str, second: &str| {
+            if multi {
+                let parts = [b"orig".as_slice(), b"inal".as_slice()];
+                client.batch_put_from_multi_buffers_statuses(&[
+                    crate::MultiBufferPutRequest::new(first, &parts),
+                    crate::MultiBufferPutRequest::new(second, &parts),
+                ])
+            } else {
+                client.batch_put_statuses(&[
+                    PutRequest::new(first, b"original"),
+                    PutRequest::new(second, b"original"),
+                ])
+            }
+        };
+        let results = write("fresh", "existing");
+        assert!(results[0].is_err(), "{results:?}");
+        assert!(
+            matches!(results[1], Err(StoreError::Conflict(_))),
+            "{results:?}"
+        );
+        assert_eq!(client.query_route("existing").unwrap(), Some(initial));
+        client.remove("existing", true).unwrap();
+        let results = write("first", "second");
+        assert!(results[0].is_ok() && results[1].is_err(), "{results:?}");
+        assert_eq!(client.get("first").unwrap(), b"original");
+        assert!(!client.is_exist("second").unwrap());
+    }
+}
+
+#[test]
+fn batch_statuses_quota_protects_all_batch_keys_during_tenant_eviction() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    metadata
+        .put_tenant_policy(
+            &TenantPolicy {
+                scope: TenantPolicyScope::new("default", None::<String>, None::<String>),
+                spec: TenantPolicySpec {
+                    quota: Some(TenantQuotaPolicy {
+                        max_bytes: Some(8),
+                        max_objects: Some(2),
+                    }),
+                    ..TenantPolicySpec::default()
+                },
+                version: 1,
+                updated_at_ms: 10,
+                updated_by: "test".to_string(),
+            },
+            None,
+        )
+        .expect("quota policy should store");
+    let (_storage, writer, _) = routed_status_writer(metadata, "quota-protected-eviction");
+    writer
+        .put("existing", b"old!")
+        .expect("existing value should fit quota");
+    writer
+        .put("unrelated", b"keep")
+        .expect("unrelated value should fit quota");
+
+    let statuses = writer.batch_put_statuses(&[
+        PutRequest::new("fresh", b"new!"),
+        PutRequest::new("existing", b"old!"),
+    ]);
+    assert!(statuses[0].is_ok(), "{statuses:?}");
+    assert!(
+        matches!(statuses[1], Err(StoreError::Conflict(_))),
+        "{statuses:?}"
+    );
+    assert_eq!(
+        writer.get("existing").expect("existing should remain"),
+        b"old!"
+    );
+    assert_eq!(
+        writer.get("fresh").expect("fresh should be written"),
+        b"new!"
+    );
+    assert!(!writer
+        .is_exist("unrelated")
+        .expect("unrelated lookup should succeed"));
+}
+
 struct BatchReplyFaultRouteDirectory {
     inner: Arc<dyn RouteDirectory>,
     key: ObjectKey,

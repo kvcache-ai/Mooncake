@@ -175,6 +175,35 @@ impl<'a> BatchPutItem<'a> {
     }
 }
 
+// A batch can be split by policy, validation or retries. Decide which inputs
+// are eligible before any write and keep the same eviction exclusions throughout.
+#[derive(Default)]
+struct BatchCreatePlan {
+    keys: Vec<ObjectKey>,
+    duplicates: HashMap<usize, StoreError>,
+}
+
+impl BatchCreatePlan {
+    fn new(keys: impl ExactSizeIterator<Item = ObjectKey>) -> Self {
+        let mut first = HashMap::with_capacity(keys.len());
+        let mut duplicates = HashMap::new();
+        for (index, key) in keys.enumerate() {
+            if let Some(original) = first.get(&key) {
+                duplicates.insert(index, StoreError::Conflict(format!(
+                    "batch_put contains duplicate scoped key {} at index {index}; first seen at index {original}",
+                    key.0
+                )));
+            } else {
+                first.insert(key, index);
+            }
+        }
+        Self {
+            keys: first.into_keys().collect(),
+            duplicates,
+        }
+    }
+}
+
 struct PreparedPutSource<'a> {
     source: &'a [u8],
     // Transfer requests borrow raw addresses; keep staged bytes reserved for
@@ -495,7 +524,14 @@ impl StoreClient {
         if requests.is_empty() {
             return Vec::new();
         }
-        let mut first_indices = HashMap::with_capacity(requests.len());
+        let mut plan = BatchCreatePlan::new(
+            requests
+                .iter()
+                .map(|request| self.batch_put_object_key(request)),
+        );
+        if plan.duplicates.is_empty() {
+            return self.batch_put_scoped_routed_statuses_inner(requests, policy, &plan.keys);
+        }
         let mut unique_indices = Vec::with_capacity(requests.len());
         let mut unique_requests = Vec::with_capacity(requests.len());
         let mut statuses = std::iter::repeat_with(|| None)
@@ -503,24 +539,16 @@ impl StoreClient {
             .collect::<Vec<_>>();
 
         for (index, request) in requests.iter().enumerate() {
-            let key = self.batch_put_object_key(request);
-            if let Some(first_index) = first_indices.get(&key) {
-                statuses[index] = Some(Err(StoreError::Conflict(format!(
-                    "batch_put contains duplicate scoped key {} at index {index}; first seen at index {first_index}",
-                    key.0
-                ))));
+            if let Some(error) = plan.duplicates.remove(&index) {
+                statuses[index] = Some(Err(error));
                 continue;
             }
-            first_indices.insert(key, index);
             unique_indices.push(index);
             unique_requests.push(request.clone());
         }
 
-        // A sibling sub-batch can need space before this key reaches its CAS.
-        // Keep the original identities through splits, filtering and retries.
-        let protected_keys = first_indices.into_keys().collect::<Vec<_>>();
         let unique_statuses =
-            self.batch_put_scoped_routed_statuses_inner(&unique_requests, policy, &protected_keys);
+            self.batch_put_scoped_routed_statuses_inner(&unique_requests, policy, &plan.keys);
         for (index, status) in unique_indices.into_iter().zip(unique_statuses) {
             statuses[index] = Some(status);
         }
@@ -944,6 +972,7 @@ impl StoreClient {
                         &entry.scoped_key,
                         None,
                         entry.value_len,
+                        protected_keys,
                     )
                 };
                 match reserve_result {
@@ -1835,11 +1864,26 @@ impl StoreClient {
     }
 
     fn batch_put_object_key(&self, request: &BatchPutItem<'_>) -> ObjectKey {
-        let scope = NamespaceScope::with_defaults(
-            request.tenant.or(Some(self.default_tenant())),
+        self.batch_scoped_key(
+            request.tenant,
             request.domain,
             request.object_set,
+            request.key,
+        )
+    }
+
+    fn batch_scoped_key(
+        &self,
+        tenant: Option<&str>,
+        domain: Option<&str>,
+        object_set: Option<&str>,
+        key: &str,
+    ) -> ObjectKey {
+        let scope = NamespaceScope::with_defaults(
+            tenant.or(Some(self.default_tenant())),
+            domain,
+            object_set,
         );
-        ObjectKey::from_scope(&scope, request.key)
+        ObjectKey::from_scope(&scope, key)
     }
 }
