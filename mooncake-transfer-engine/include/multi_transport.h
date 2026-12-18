@@ -177,7 +177,8 @@ class MultiTransport {
     // `target_id`. False for mixed-protocol segments (comma in `protocol`) and
     // invalid IDs. Passing nullptr skips the flag.
     Status selectTransport(const TransferRequest &entry, Transport *&transport,
-                           bool *allows_reuse = nullptr);
+                           bool *allows_reuse = nullptr,
+                           bool refetched = false);
 
     // `pin_pending`, when non-null, is set on every return. True only when
     // every task has published a terminal status and the only thing keeping
@@ -208,6 +209,9 @@ class MultiTransport {
     std::string local_server_name_;
     std::optional<bool> rdma_notify_enabled_;
     std::map<std::string, std::shared_ptr<Transport>> transport_map_;
+    // Per target: when a refetched descriptor last failed to route a request.
+    std::mutex route_miss_mutex_;
+    std::unordered_map<Transport::SegmentID, int64_t> route_miss_ns_;
     RWSpinlock batch_desc_lock_;
     std::unordered_map<BatchID, std::shared_ptr<BatchDesc>> batch_desc_set_;
 
