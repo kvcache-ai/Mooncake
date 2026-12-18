@@ -1,5 +1,6 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
+#include "client_service.h"
 #include "gather_read.h"
 #include "gather_read_directory.h"
 #include "real_client.h"

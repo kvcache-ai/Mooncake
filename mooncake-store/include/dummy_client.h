@@ -117,7 +117,7 @@ class DummyClient : public PyClient {
         const ReplicateConfig &config = ReplicateConfig{});
 
     std::vector<int> batch_put(
-        std::span<const Client::PutItem> items,
+        std::span<const PutItem> items,
         const ReplicateConfig &config = ReplicateConfig{}) override;
 
     std::vector<int> batch_put_from_cuda_ipc(
