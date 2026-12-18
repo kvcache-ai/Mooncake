@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -71,6 +72,26 @@ class ScopedTempFile {
    private:
     int fd_{-1};
     std::string path_;
+};
+
+class ScopedFdExhaustion {
+   public:
+    ScopedFdExhaustion() {
+        if (getrlimit(RLIMIT_NOFILE, &original_) != 0) return;
+        auto exhausted = original_;
+        exhausted.rlim_cur = 0;
+        active_ = setrlimit(RLIMIT_NOFILE, &exhausted) == 0;
+    }
+
+    ~ScopedFdExhaustion() {
+        if (active_) EXPECT_EQ(setrlimit(RLIMIT_NOFILE, &original_), 0);
+    }
+
+    bool active() const { return active_; }
+
+   private:
+    struct rlimit original_{};
+    bool active_ = false;
 };
 
 Status installLocalFileSegment(ControlService& metadata,
@@ -168,6 +189,85 @@ TransferStatus pollUntilSettled(IOUringTransport& transport,
         usleep(1000);
     }
     return ts;
+}
+
+TEST(IOUringTransportTest, FailedFileOpenIsRetriedOnSameSegment) {
+    ScopedTempFile file(kPageSize);
+    ASSERT_GE(file.fd(), 0);
+    auto metadata = std::make_shared<ControlService>("p2p", "", nullptr);
+    ASSERT_TRUE(
+        installLocalFileSegment(*metadata, file.path(), kPageSize).ok());
+
+    IOUringTransport transport;
+    auto installed = installTransport(transport, metadata);
+    if (!installed.ok()) GTEST_SKIP() << installed.message();
+
+    void* allocation = nullptr;
+    ASSERT_EQ(posix_memalign(&allocation, kPageSize, kPageSize), 0);
+    std::unique_ptr<void, decltype(&free)> source(allocation, free);
+    std::memset(source.get(), 0x5a, kPageSize);
+
+    Transport::SubBatchRef first_batch = nullptr;
+    Transport::SubBatchRef same_thread_batch = nullptr;
+    Transport::SubBatchRef retry_batch = nullptr;
+    ASSERT_TRUE(transport.allocateSubBatch(first_batch, 1).ok());
+    ASSERT_TRUE(transport.allocateSubBatch(same_thread_batch, 1).ok());
+    ASSERT_TRUE(transport.allocateSubBatch(retry_batch, 1).ok());
+
+    Request request{};
+    request.opcode = Request::WRITE;
+    request.source = source.get();
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = 0;
+    request.length = kPageSize;
+
+    Status first_status = Status::OK();
+    {
+        ScopedFdExhaustion exhaustion;
+        EXPECT_TRUE(exhaustion.active());
+        if (exhaustion.active()) {
+            errno = 0;
+            int probe_fd = open("/dev/null", O_RDONLY);
+            EXPECT_EQ(probe_fd, -1);
+            EXPECT_EQ(errno, EMFILE);
+            if (probe_fd >= 0) close(probe_fd);
+            first_status =
+                transport.submitTransferTasks(first_batch, {request});
+        }
+    }
+    EXPECT_FALSE(first_status.ok()) << first_status.ToString();
+
+    Status same_thread_status =
+        transport.submitTransferTasks(same_thread_batch, {request});
+    TransferStatus same_thread_settled{};
+    if (same_thread_status.ok()) {
+        same_thread_settled = pollUntilSettled(transport, same_thread_batch, 0);
+    }
+    EXPECT_TRUE(same_thread_status.ok()) << same_thread_status.ToString();
+    if (same_thread_status.ok()) {
+        EXPECT_EQ(same_thread_settled.s, TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(same_thread_settled.transferred_bytes, kPageSize);
+    }
+
+    Status retry_status = Status::InternalError("retry did not run");
+    TransferStatus settled{};
+    std::thread retry([&] {
+        retry_status = transport.submitTransferTasks(retry_batch, {request});
+        if (retry_status.ok()) {
+            settled = pollUntilSettled(transport, retry_batch, 0);
+        }
+    });
+    retry.join();
+
+    EXPECT_TRUE(retry_status.ok()) << retry_status.ToString();
+    if (retry_status.ok()) {
+        EXPECT_EQ(settled.s, TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(settled.transferred_bytes, kPageSize);
+    }
+    EXPECT_TRUE(transport.freeSubBatch(first_batch).ok());
+    EXPECT_TRUE(transport.freeSubBatch(same_thread_batch).ok());
+    EXPECT_TRUE(transport.freeSubBatch(retry_batch).ok());
+    EXPECT_TRUE(transport.uninstall().ok());
 }
 
 class IOUringFileContextTest : public ::testing::TestWithParam<bool> {};
