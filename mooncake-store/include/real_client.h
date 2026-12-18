@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "common/client_buffer_allocation.h"
+#include "common/read_singleflight.h"
 #include "timer_scheduler.h"
 #include "client_buffer.h"
 #include "client_service.h"
@@ -1555,6 +1556,12 @@ class RealClient : public PyClient {
     std::shared_mutex teardown_mutex_;
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
     RpcDrainGuard offload_rpc_drain_;
+    RpcDrainGuard metadata_query_drain_;
+    ReadSingleFlight<std::string, tl::expected<QueryResult, ErrorCode>>
+        metadata_queries_;
+    ReadSingleFlight<std::string, tl::expected<bool, ErrorCode>>
+        existence_queries_;
+    tl::expected<QueryResult, ErrorCode> query_metadata(const std::string &key);
     friend class RealClientShutdownTestPeer;
     void InitColdWrites();
     void StopColdWrites();
