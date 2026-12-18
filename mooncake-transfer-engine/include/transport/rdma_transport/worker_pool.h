@@ -242,6 +242,9 @@ class WorkerPool {
 
     std::vector<std::unordered_map<std::string, SliceList>>
         collective_slice_queue_;
+    // Last BatchDesc::cancel_epoch observed as clean for each worker's
+    // collective_slice_queue_.
+    std::vector<uint64_t> collective_slice_cancel_epoch_;
     std::vector<std::unordered_map<std::string, SliceList>> worker_slice_queue_;
     std::vector<std::mutex> worker_slice_queue_lock_;
 
@@ -259,6 +262,7 @@ class WorkerPool {
         SliceList slices;
         std::future<int> result;
         std::chrono::steady_clock::time_point deadline;
+        uint64_t clean_cancel_epoch = 0;
     };
     std::vector<std::unordered_map<SegmentID, PendingRedispatch>>
         pending_redispatch_;
