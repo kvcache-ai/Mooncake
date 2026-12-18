@@ -33,15 +33,22 @@ namespace {
 
 // Queue pairs a new endpoint should open.
 //
-// MC_NUM_QP_PER_EP stays the operator's word. Without it the count follows the
-// device's member ports, because a striped port cannot reach its rate through
-// one pair per member; the lane model refines that when a single-pair ceiling
-// has been measured for this device (MC_RDMA_QP_CAP_GBITPS). Extra pairs are
-// paid for by caching fewer endpoints, never by overrunning the device's QP
-// budget.
+// The classic handshake rejects a peer whose QP list has a different length,
+// and each side would otherwise plan that length from its own CPUs and ports.
+// Auto-scaling therefore stays off unless MC_RDMA_QP_AUTOSCALE is set to a
+// value other than "0" and MC_NUM_QP_PER_EP is unset. The default remains
+// globalConfig().num_qp_per_ep, which both peers already share.
+//
+// When auto-scaling is requested, the count follows the device's member
+// ports. A striped port cannot reach its rate through one pair per member;
+// the lane model refines that when a single-pair ceiling has been measured
+// for this device (MC_RDMA_QP_CAP_GBITPS). Extra pairs are paid for by
+// caching fewer endpoints, never by overrunning the device's QP budget.
+// Both peers must observe the same inputs, or the handshake still fails.
 size_t plannedQpCount(RdmaContext *context, size_t configured,
                       size_t *store_capacity) {
-    const bool auto_scale = std::getenv("MC_NUM_QP_PER_EP") == nullptr;
+    const bool auto_scale = mooncake::rdma::qpAutoScaleRequested(
+        std::getenv("MC_RDMA_QP_AUTOSCALE"), std::getenv("MC_NUM_QP_PER_EP"));
     double qp_cap_gbitps = 0.0;
     if (const char *cap = std::getenv("MC_RDMA_QP_CAP_GBITPS")) {
         const double parsed = std::strtod(cap, nullptr);
