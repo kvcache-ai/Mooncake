@@ -8,6 +8,8 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -16,8 +18,11 @@
 #include <thread>
 #include <vector>
 
+#include "embedded_master.h"
+#include "master_client.h"
 #include "master_metric_manager.h"
 #include "object_test_helpers.h"
+#include "tenant/quota_policy_store.h"
 #include "types.h"
 #include "weight_management.h"
 
@@ -980,8 +985,8 @@ TEST_F(MasterServiceSSDTest, UnmountGateForOneClientDoesNotBlockOtherClients) {
 
 TEST_F(MasterServiceSSDTest, ColdPutRechecksEndpointAfterMountChange) {
     auto service = CreateSsdAwareOffloadService();
-    const UUID first{1, 1}, blocker{1, 2}, owner{1, 3};
-    for (const auto& client : {first, blocker, owner}) {
+    const UUID blocker{1, 2}, owner{1, 3};
+    for (const auto& client : {blocker, owner}) {
         ASSERT_TRUE(service->MountLocalDiskSegment(client, true, "old"));
     }
     ASSERT_TRUE(service->ReportSsdCapacity(owner, 400));
@@ -1005,39 +1010,19 @@ TEST_F(MasterServiceSSDTest, ColdPutRechecksEndpointAfterMountChange) {
         std::vector<std::string>{importing->manifest.payload_group_id};
     config.residency_affinity_ids = std::vector<std::string>{"key"};
 
-    // PutStart acquires sessions in UUID order. Once it holds the first
-    // session, discovery is complete but it cannot yet reach the only owner
-    // with capacity. Change that owner's mount in this window.
+    // Cold PutStart resolves mount state and endpoint atomically inside
+    // LocalSsdManager::Reserve without taking unrelated clients' session locks.
     auto& sessions = MasterServiceTestPeer::ClientSessions(*service);
-    const auto first_slot =
-        ClientSessionRegistryTestPeer::FindSlot(sessions, first);
     const auto blocker_slot =
         ClientSessionRegistryTestPeer::FindSlot(sessions, blocker);
-    ASSERT_TRUE(first_slot);
     ASSERT_TRUE(blocker_slot);
-    auto put_during = [&](auto change_mount) {
-        auto gate = blocker_slot->AcquireExclusive();
-        auto put = std::async(std::launch::async, [&] {
-            return service->PutStart(owner, "key", TenantId::Default(), 400,
-                                     config);
-        });
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (first_slot->AcquireExclusive(/*try_lock=*/true) &&
-               std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::yield();
-        }
-        EXPECT_FALSE(first_slot->AcquireExclusive(/*try_lock=*/true));
-        change_mount();
-        gate.reset();
-        return put.get();
-    };
+    auto gate = blocker_slot->AcquireExclusive();
 
-    auto revoked = put_during([&] {
-        ASSERT_TRUE(service->UnmountLocalDiskSegment(owner));
-        ASSERT_TRUE(service->MountLocalDiskSegment(owner, true, ""));
-        ASSERT_TRUE(service->ReportSsdCapacity(owner, 400));
-    });
+    ASSERT_TRUE(service->UnmountLocalDiskSegment(owner));
+    ASSERT_TRUE(service->MountLocalDiskSegment(owner, true, ""));
+    ASSERT_TRUE(service->ReportSsdCapacity(owner, 400));
+    auto revoked =
+        service->PutStart(owner, "key", TenantId::Default(), 400, config);
     ASSERT_FALSE(revoked.has_value());
     EXPECT_EQ(revoked.error(), ErrorCode::NO_AVAILABLE_HANDLE);
     auto usage =
@@ -1046,14 +1031,15 @@ TEST_F(MasterServiceSSDTest, ColdPutRechecksEndpointAfterMountChange) {
     EXPECT_EQ(usage->used_bytes, 0);
 
     ASSERT_TRUE(service->MountLocalDiskSegment(owner, true, "old"));
-    auto updated = put_during([&] {
-        ASSERT_TRUE(service->MountLocalDiskSegment(owner, true, "new"));
-    });
+    ASSERT_TRUE(service->MountLocalDiskSegment(owner, true, "new"));
+    auto updated =
+        service->PutStart(owner, "key", TenantId::Default(), 400, config);
     ASSERT_TRUE(updated.has_value());
     ASSERT_EQ(updated->size(), 1u);
     ASSERT_TRUE(updated->front().is_local_disk_replica());
     EXPECT_EQ(updated->front().get_local_disk_descriptor().transport_endpoint,
               "new");
+    gate.reset();
 }
 
 TEST_F(MasterServiceSSDTest,
@@ -1098,6 +1084,508 @@ TEST_F(MasterServiceSSDTest,
     EXPECT_TRUE(MasterServiceTestPeer::LocalSsdManager(*service)
                     .GetWriteEndpointClients()
                     .empty());
+}
+
+namespace {
+
+std::unique_ptr<MasterService> MakeDirectSsdService(
+    bool enable_oplog = false, bool promotion_on_hit = false) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.direct_ssd_mode = true;
+    config.default_kv_lease_ttl = 0;
+    config.promotion_on_hit = promotion_on_hit;
+    config.promotion_admission_threshold = 1;
+    if (enable_oplog) {
+        config.enable_ha = true;
+        config.ha_backend_type = "etcd";
+        config.enable_oplog = true;
+    }
+    return std::make_unique<MasterService>(config);
+}
+
+ReplicateConfig KvConfig(bool same_node = false) {
+    ReplicateConfig cfg;
+    cfg.replica_num = 1;
+    cfg.prefer_alloc_in_same_node = same_node;
+    cfg.data_type = ObjectDataType::KVCACHE;
+    return cfg;
+}
+
+tl::expected<void, ErrorCode> FinishLocalPut(
+    MasterService& svc, const UUID& writer, const std::string& key,
+    ReplicaID id, bool commit, std::optional<uint64_t> cksum = std::nullopt) {
+    auto res = svc.BatchFinishLocalDiskPut(writer,
+                                           {LocalDiskObjectRef{key, id, cksum}},
+                                           commit, TenantId::Default());
+    EXPECT_EQ(res.size(), 1u);
+    return res[0];
+}
+
+int64_t SsdUsedBytes(MasterService& svc, const UUID& writer) {
+    return MasterServiceTestPeer::LocalSsdManager(svc)
+        .GetUsage(writer)
+        ->used_bytes;
+}
+
+void MountDirectSsd(MasterService& svc, const UUID& writer,
+                    const std::string& ep = "w-ep:9000",
+                    int64_t cap = 64 * 1024) {
+    ASSERT_TRUE(svc.MountLocalDiskSegment(writer, true, ep));
+    ASSERT_TRUE(svc.ReportSsdCapacity(writer, cap));
+}
+
+OffloadTaskItem MakeOffloadItem(const TenantId& tenant, std::string key,
+                                int64_t size) {
+    OffloadTaskItem item{};
+    item.tenant_id = tenant.value();
+    item.key = std::move(key);
+    item.size = size;
+    return item;
+}
+
+StorageObjectMetadata MakeOffloadMeta(int64_t size, std::string ep) {
+    StorageObjectMetadata md{};
+    md.data_size = size;
+    md.transport_endpoint = std::move(ep);
+    return md;
+}
+
+}  // namespace
+
+TEST_F(MasterServiceSSDTest,
+       DirectSsdRoutesKvWithoutDramAndHandlesDuplicateCommitRevoke) {
+    auto svc = MakeDirectSsdService();
+    const UUID writer = generate_uuid(), other = generate_uuid();
+    MountDirectSsd(*svc, writer);
+    const auto cfg = KvConfig(/*same_node=*/true);
+
+    const auto t = TenantId::Default();
+    auto s1 = svc->PutStart(writer, "kv_k1", t, 4096, cfg);
+    ASSERT_TRUE(s1 && s1->size() == 1u && (*s1)[0].is_local_disk_replica());
+    EXPECT_EQ((*s1)[0].get_local_disk_descriptor().client_id, writer);
+    const ReplicaID id1 = (*s1)[0].id;
+
+    EXPECT_EQ(svc->PutStart(other, "kv_k1", t, 4096, cfg).error(),
+              ErrorCode::OBJECT_ALREADY_EXISTS);
+    EXPECT_EQ(
+        FinishLocalPut(*svc, writer, "kv_k1", id1 + 999, true, 0x12).error(),
+        ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(FinishLocalPut(*svc, writer, "kv_k1", 0, true).error(),
+              ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(FinishLocalPut(*svc, other, "kv_k1", id1, true).error(),
+              ErrorCode::ILLEGAL_CLIENT);
+    EXPECT_EQ(FinishLocalPut(*svc, writer, "kv_k1", id1 + 999, false).error(),
+              ErrorCode::INVALID_WRITE);
+    EXPECT_TRUE(svc->BatchFinishLocalDiskPut(writer, {}, true, t).empty());
+    ASSERT_TRUE(FinishLocalPut(*svc, writer, "kv_k1", id1, true, 0xCAFEBABE));
+    EXPECT_TRUE(FinishLocalPut(*svc, writer, "kv_k1", id1, true, 0xCAFEBABE));
+
+    auto list = svc->GetReplicaList("kv_k1", t);
+    ASSERT_TRUE(list && list->replicas.size() == 1u);
+    EXPECT_EQ(list->object_checksum, 0xCAFEBABE);
+
+    auto s2 = svc->PutStart(writer, "kv_k2", t, 8192, cfg);
+    ASSERT_TRUE(s2);
+    EXPECT_EQ(SsdUsedBytes(*svc, writer), 4096 + 8192);
+    ASSERT_TRUE(FinishLocalPut(*svc, writer, "kv_k2", (*s2)[0].id, false));
+    EXPECT_EQ(SsdUsedBytes(*svc, writer), 4096);
+
+    // Soft locality hints (used by vLLM/vllm-ascend) must still route to
+    // writer-local SSD under direct_ssd_mode.
+    auto local_hint_cfg = cfg;
+    local_hint_cfg.preferred_segment = "127.0.0.1:15000";
+    local_hint_cfg.prefer_alloc_in_same_node = true;
+    auto s_hint = svc->PutStart(writer, "kv_hint", t, 4096, local_hint_cfg);
+    ASSERT_TRUE(s_hint && (*s_hint)[0].is_local_disk_replica());
+    ASSERT_TRUE(
+        FinishLocalPut(*svc, writer, "kv_hint", (*s_hint)[0].id, false));
+
+    int idx = 0;
+    for (auto bad : {cfg, cfg, cfg}) {
+        if (idx == 0) bad.with_hard_pin = true;
+        if (idx == 1) bad.replica_num = 2;
+        if (idx == 2) bad.soft_pin_action = SoftPinAction::ENABLE;
+        EXPECT_EQ(
+            svc->PutStart(writer, "ex_" + std::to_string(idx++), t, 1024, bad)
+                .error(),
+            ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+
+    // Duplicate PutStart on an in-flight PROCESSING COLD weight returns
+    // REPLICA_IS_NOT_READY (unlike KV direct-SSD's OBJECT_ALREADY_EXISTS).
+    const std::vector<WeightAffinityMappingEntry> layout{
+        {"cold_dup_k", 4096, "a"}};
+    auto imp = svc->BeginWeightImport({
+        .identity = {"default", "t", "m", "r", 1},
+        .payload_group_id = {},
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 4096,
+        .policy = WeightStoragePolicy{WeightResidencyState::COLD},
+        .affinity_summary = {1, ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(imp);
+    ReplicateConfig wcfg;
+    wcfg.data_type = ObjectDataType::WEIGHT;
+    wcfg.group_ids = std::vector<std::string>{imp->manifest.payload_group_id};
+    wcfg.residency_affinity_ids = std::vector<std::string>{"a"};
+    auto c1 = svc->PutStart(writer, "cold_dup_k", t, 4096, wcfg);
+    ASSERT_TRUE(c1 && (*c1)[0].is_local_disk_replica());
+    auto c2 = svc->PutStart(writer, "cold_dup_k", t, 4096, wcfg);
+    ASSERT_FALSE(c2);
+    EXPECT_EQ(c2.error(), ErrorCode::REPLICA_IS_NOT_READY);
+}
+
+TEST_F(MasterServiceSSDTest,
+       DirectSsdUnmountWindowBlocksReadsAndReclaimsStaleBeforeSweep) {
+    auto svc = MakeDirectSsdService();
+    const UUID writer = generate_uuid();
+    MountDirectSsd(*svc, writer);
+    const auto cfg = KvConfig();
+
+    const auto t = TenantId::Default();
+    auto s_comp = svc->PutStart(writer, "k_comp", t, 4096, cfg);
+    auto s_proc = svc->PutStart(writer, "k_proc", t, 4096, cfg);
+    ASSERT_TRUE(s_comp && s_proc);
+    const ReplicaID stale_id = (*s_proc)[0].id;
+    ASSERT_TRUE(FinishLocalPut(*svc, writer, "k_comp", (*s_comp)[0].id, true));
+
+    // Deregister WITHOUT sweep: reads see unavailable, PutEnd rejects, and
+    // PutStart reclaims both COMPLETE and PROCESSING via CleanupStaleHandles.
+    MasterServiceTestPeer(*svc).UnregisterLocalSsdClient(writer);
+    EXPECT_FALSE(svc->GetReplicaList("k_comp", t));
+    EXPECT_FALSE(svc->ExistKey("k_comp", t).value_or(true));
+    EXPECT_EQ(svc->PutEnd(writer, "k_proc", t, ReplicaType::LOCAL_DISK).error(),
+              ErrorCode::INVALID_WRITE);
+
+    MountDirectSsd(*svc, writer, "w-ep:9001");
+    EXPECT_EQ(SsdUsedBytes(*svc, writer), 0);
+    auto r1 = svc->PutStart(writer, "k_comp", t, 4096, cfg);
+    auto r2 = svc->PutStart(writer, "k_proc", t, 4096, cfg);
+    ASSERT_TRUE(r1 && r2);
+    EXPECT_NE((*r2)[0].id, stale_id);
+    EXPECT_EQ(FinishLocalPut(*svc, writer, "k_proc", stale_id, true).error(),
+              ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(SsdUsedBytes(*svc, writer), 8192);
+}
+
+TEST_F(MasterServiceSSDTest,
+       DirectSsdLifecycleGuardsEvictionUpsertOffboardingRemountAndPromotion) {
+    auto svc = MakeDirectSsdService(/*enable_oplog=*/false,
+                                    /*promotion_on_hit=*/true);
+    const UUID writer = generate_uuid();
+    MountDirectSsd(*svc, writer);
+    const auto cfg = KvConfig();
+    const auto tenant = TenantId::Default();
+
+    // 1. Bucket eviction and EvictDiskReplica must skip PROCESSING replicas.
+    auto s_ev = svc->PutStart(writer, "k_ev", tenant, 4096, cfg);
+    ASSERT_TRUE(s_ev);
+    auto b_ev = svc->BatchEvictLocalDiskBuckets(
+        writer, {tenant.MakeScopedKey("k_ev")}, {1});
+    ASSERT_EQ(b_ev.size(), 1u);
+    EXPECT_TRUE(b_ev[0]);
+    EXPECT_TRUE(
+        svc->EvictDiskReplica(writer, "k_ev", tenant, ReplicaType::LOCAL_DISK));
+    ASSERT_TRUE(FinishLocalPut(*svc, writer, "k_ev", (*s_ev)[0].id, true));
+
+    // 2. Zero-DRAM promotion skips pinning instead of queueing doomed tasks.
+    EXPECT_EQ(MasterServiceTestPeer(*svc).TryPushPromotionQueue(
+                  {tenant, "k_ev"}, /*record_candidate=*/false),
+              PromotionQueueResult::kWatermarkRejected);
+    EXPECT_EQ(MasterServiceTestPeer::PromotionInFlight(*svc).load(), 0u);
+
+    // 3. UpsertStart excludes LOCAL_DISK from Case B and preserves key on
+    //    0-DRAM failure (no stuck PROCESSING / data loss).
+    EXPECT_EQ(svc->UpsertStart(writer, "k_ev", tenant, 4096, cfg).error(),
+              ErrorCode::NO_AVAILABLE_HANDLE);
+    ASSERT_TRUE(svc->GetReplicaList("k_ev", tenant));
+
+    // 4. Offboarding immediately unregisters SSD and sweeps PROCESSING direct
+    //    SSD replicas without stalling for put_start_release_timeout_sec.
+    auto s_off = svc->PutStart(writer, "k_off", tenant, 4096, cfg);
+    ASSERT_TRUE(s_off);
+    auto retired =
+        MasterServiceTestPeer::LocalSsdManager(*svc).GetMountState(writer);
+    ASSERT_TRUE(retired && retired->owner_session);
+    ClientOffboardingJob job{.client_id = writer,
+                             .retired_session = retired->owner_session};
+    EXPECT_TRUE(MasterServiceTestPeer(*svc).ProcessClientOffboardingJob(job));
+    EXPECT_FALSE(
+        MasterServiceTestPeer::LocalSsdManager(*svc).HasClient(writer));
+    EXPECT_FALSE(svc->ExistKey("k_off", tenant).value_or(true));
+}
+
+TEST_F(MasterServiceSSDTest,
+       DirectSsdFallbackWrongTypeGuardAndFastRemountOffloadRebind) {
+    auto svc = MakeDirectSsdService();
+    const UUID writer = generate_uuid();
+    MountMemoryAndLocalDisk(*svc, writer, "mixed-dram-node", 0x410000000);
+    ASSERT_TRUE(svc->UnmountLocalDiskSegment(writer));
+    ASSERT_TRUE(svc->MountLocalDiskSegment(writer, true, "w-ep:9000"));
+    const auto cfg = KvConfig();
+    const auto tenant = TenantId::Default();
+
+    auto pre_cap = svc->PutStart(writer, "pre_cap", tenant, 4096, cfg);
+    ASSERT_TRUE(pre_cap && (*pre_cap)[0].is_memory_replica());
+    ASSERT_TRUE(svc->ReportSsdCapacity(writer, 64 * 1024));
+    auto fits = svc->PutStart(writer, "fits", tenant, 4096, cfg);
+    ASSERT_TRUE(fits && (*fits)[0].is_local_disk_replica());
+    auto over = svc->PutStart(writer, "over", tenant, 128 * 1024, cfg);
+    ASSERT_TRUE(over && (*over)[0].is_memory_replica());
+
+    // Wrong-type PutEnd/PutRevoke and live-PROCESSING offload fail.
+    EXPECT_EQ(svc->PutEnd(writer, "fits", tenant, ReplicaType::MEMORY).error(),
+              ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(svc->PutEnd(writer, "fits", tenant, ReplicaType::ALL).error(),
+              ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(
+        svc->PutRevoke(writer, "fits", tenant, ReplicaType::MEMORY).error(),
+        ErrorCode::INVALID_WRITE);
+    auto md = MakeOffloadMeta(4096, "w-ep:9000");
+    EXPECT_EQ(svc->NotifyOffloadSuccess(
+                     writer, {MakeOffloadItem(tenant, "fits", 4096)}, {md})
+                  .error(),
+              ErrorCode::REPLICA_IS_NOT_READY);
+
+    // Stage genuine committed DRAM+SSD key; verify pre-unmount GetReplicaList.
+    auto dram_cfg = cfg;
+    dram_cfg.with_hard_pin = true;
+    auto d = svc->PutStart(writer, "rebind_k", tenant, 4096, dram_cfg);
+    ASSERT_TRUE(d && (*d)[0].is_memory_replica());
+    ASSERT_TRUE(svc->PutEnd(writer, "rebind_k", tenant, ReplicaType::MEMORY));
+    ASSERT_TRUE(svc->NotifyOffloadSuccess(
+        writer, {MakeOffloadItem(tenant, "rebind_k", 4096)}, {md}));
+    auto pre = svc->GetReplicaList("rebind_k", tenant);
+    ASSERT_TRUE(pre);
+    EXPECT_TRUE(std::any_of(
+        pre->replicas.begin(), pre->replicas.end(), [](const auto& r) {
+            return r.is_local_disk_replica() &&
+                   r.get_local_disk_descriptor().transport_endpoint ==
+                       "w-ep:9000";
+        }));
+
+    // Fast unmount+remount before sweep: rebind both committed ("rebind_k")
+    // and dead-PROCESSING ("fits"); delayed sweep keeps both and settles
+    // is_processing == false.
+    MasterServiceTestPeer(*svc).UnregisterLocalSsdClient(writer);
+    MountDirectSsd(*svc, writer, "w-ep:9001");
+    md.transport_endpoint = "w-ep:9001";
+    ASSERT_TRUE(
+        svc->NotifyOffloadSuccess(writer,
+                                  {MakeOffloadItem(tenant, "rebind_k", 4096),
+                                   MakeOffloadItem(tenant, "fits", 4096)},
+                                  {md, md}));
+    MasterServiceTestPeer(*svc).ClearLocalDiskHandlesOwnedBy(writer);
+    for (const char* k : {"rebind_k", "fits"}) {
+        auto list = svc->GetReplicaList(k, tenant);
+        ASSERT_TRUE(list);
+        EXPECT_TRUE(std::any_of(
+            list->replicas.begin(), list->replicas.end(), [](const auto& r) {
+                return r.is_local_disk_replica() &&
+                       r.get_local_disk_descriptor().transport_endpoint ==
+                           "w-ep:9001";
+            }));
+        auto rg = MasterServiceTestPeer::ReadObject(*svc, {tenant, k});
+        ASSERT_TRUE(rg);
+        EXPECT_FALSE(rg->state().is_processing);
+    }
+    EXPECT_EQ(SsdUsedBytes(*svc, writer), 8192);
+
+    // OpLog-enabled Master disables direct_ssd_mode.
+    auto oplog_svc = MakeDirectSsdService(/*enable_oplog=*/true);
+    MountDirectSsd(*oplog_svc, writer);
+    EXPECT_EQ(oplog_svc->PutStart(writer, "op_k", tenant, 4096, cfg).error(),
+              ErrorCode::NO_AVAILABLE_HANDLE);
+}
+
+TEST_F(MasterServiceSSDTest, DirectSsdBatchFinishLocalDiskPutLoopbackRpc) {
+    InProcMasterConfig mcfg;
+    mcfg.http_metadata_port = 0;
+    mcfg.default_kv_lease_ttl = 0;
+    mcfg.enable_offload = true;
+    mcfg.direct_ssd_mode = true;
+    EmbeddedMaster master;
+    ASSERT_TRUE(master.Start(mcfg));
+
+    const UUID writer = generate_uuid();
+    MasterClient client(writer, nullptr, "default");
+    ASSERT_EQ(client.Connect(master.master_address()), ErrorCode::OK);
+    ASSERT_TRUE(client.MountLocalDiskSegment(writer, true, "rpc-ep:9000"));
+    ASSERT_TRUE(client.ReportSsdCapacity(writer, 64 * 1024));
+
+    const auto cfg = KvConfig();
+    auto s_ok = client.PutStart("rpc_ok", {4096}, cfg);
+    auto s_rev = client.PutStart("rpc_rev", {4096}, cfg);
+    ASSERT_TRUE(s_ok && (*s_ok)[0].is_local_disk_replica());
+    ASSERT_TRUE(s_rev && (*s_rev)[0].is_local_disk_replica());
+
+    auto commit_res = client.BatchFinishLocalDiskPut(
+        {LocalDiskObjectRef{"rpc_ok", (*s_ok)[0].id, 0xABCD},
+         LocalDiskObjectRef{"rpc_ok", (*s_ok)[0].id + 99, std::nullopt}},
+        /*commit=*/true);
+    ASSERT_EQ(commit_res.size(), 2u);
+    EXPECT_TRUE(commit_res[0].has_value());
+    EXPECT_EQ(commit_res[1].error(), ErrorCode::INVALID_WRITE);
+    auto got = client.GetReplicaList("rpc_ok");
+    ASSERT_TRUE(got && got->replicas.size() == 1u);
+    EXPECT_EQ(got->object_checksum, 0xABCD);
+
+    auto revoke_res = client.BatchFinishLocalDiskPut(
+        {LocalDiskObjectRef{"rpc_rev", (*s_rev)[0].id, std::nullopt}},
+        /*commit=*/false);
+    ASSERT_EQ(revoke_res.size(), 1u);
+    EXPECT_TRUE(revoke_res[0].has_value());
+    EXPECT_EQ(client.GetReplicaList("rpc_rev").error(),
+              ErrorCode::OBJECT_NOT_FOUND);
+    master.Stop();
+}
+
+TEST_F(MasterServiceSSDTest, DirectSsdConcurrentPutStartAndUnmountZeroDrift) {
+    auto svc = MakeDirectSsdService();
+    const UUID writer = generate_uuid();
+    const auto cfg = KvConfig();
+    const auto tenant = TenantId::Default();
+    constexpr int kRounds = 64;
+    constexpr int kKeysPerRound = 6;
+
+    for (int round = 0; round < kRounds; ++round) {
+        MountDirectSsd(*svc, writer, "race-ep:9000");
+        auto mount =
+            MasterServiceTestPeer::LocalSsdManager(*svc).GetMountState(writer);
+        ASSERT_TRUE(mount);
+        std::barrier sync(2);
+        std::thread unmounter([&] {
+            sync.arrive_and_wait();
+            EXPECT_TRUE(svc->UnmountLocalDiskSegment(writer).has_value());
+        });
+        sync.arrive_and_wait();
+        for (int i = 0; i < kKeysPerRound; ++i) {
+            const std::string key =
+                "race_" + std::to_string(round) + "_" + std::to_string(i);
+            (void)svc->PutStart(writer, key, tenant, 4096, cfg);
+        }
+        unmounter.join();
+        for (int i = 0; i < kKeysPerRound; ++i) {
+            const std::string key =
+                "race_" + std::to_string(round) + "_" + std::to_string(i);
+            EXPECT_FALSE(MasterServiceTestPeer::ReadObject(*svc, {tenant, key})
+                             .has_value());
+        }
+        EXPECT_EQ(mount->used_bytes.load(std::memory_order_relaxed), 0);
+    }
+}
+
+TEST_F(MasterServiceSSDTest,
+       DirectSsdMixedClusterFallsBackToDramOnShrinkSuspectedAndUnmount) {
+    auto svc = MakeDirectSsdService();
+    const UUID writer = generate_uuid();
+    const UUID dram_peer = generate_uuid();
+    MountMemoryAndLocalDisk(*svc, dram_peer, "mixed-fb-peer", 0x418000000);
+    MountMemoryAndLocalDisk(*svc, writer, "mixed-fb-node", 0x420000000);
+    ASSERT_TRUE(svc->UnmountLocalDiskSegment(writer));
+    MountDirectSsd(*svc, writer, "fb-ep:9000", 64 * 1024);
+    const auto cfg = KvConfig();
+    const auto tenant = TenantId::Default();
+
+    // 1. Capacity shrink below value_length falls back cleanly to DRAM.
+    ASSERT_TRUE(svc->ReportSsdCapacity(writer, 2048));
+    auto shrink_res = svc->PutStart(writer, "shrink_fb", tenant, 4096, cfg);
+    ASSERT_TRUE(shrink_res && (*shrink_res)[0].is_memory_replica());
+
+    // 2. SUSPECTED writer session falls back cleanly to DRAM.
+    ASSERT_TRUE(svc->ReportSsdCapacity(writer, 64 * 1024));
+    auto suspected_mount =
+        MasterServiceTestPeer::LocalSsdManager(*svc).GetMountState(writer);
+    auto writer_record = MasterServiceTestPeer(*svc).FindClientRecord(writer);
+    ASSERT_TRUE(suspected_mount && writer_record);
+    ASSERT_EQ(writer_record->Evaluate(
+                  ClientLivenessRecord::Clock::now() + std::chrono::seconds(10),
+                  std::chrono::seconds(1), std::chrono::hours(1)),
+              ClientLivenessTransition::BECAME_SUSPECTED);
+    auto susp_res = svc->PutStart(writer, "suspected_fb", tenant, 4096, cfg);
+    ASSERT_TRUE(susp_res && (*susp_res)[0].is_memory_replica());
+    EXPECT_EQ(suspected_mount->used_bytes.load(std::memory_order_relaxed), 0);
+
+    // 3. Concurrent unmount during PutStart never returns NO_AVAILABLE_HANDLE
+    //    on a mixed DRAM+SSD cluster and leaves zero drift on raced mounts.
+    const UUID racer = generate_uuid();
+    MountMemoryAndLocalDisk(*svc, racer, "mixed-race-node", 0x430000000);
+    ASSERT_TRUE(svc->UnmountLocalDiskSegment(racer));
+    constexpr int kRounds = 64;
+    constexpr int kKeysPerRound = 6;
+    for (int round = 0; round < kRounds; ++round) {
+        MountDirectSsd(*svc, racer, "race-fb-ep:9000", 64 * 1024);
+        auto mount =
+            MasterServiceTestPeer::LocalSsdManager(*svc).GetMountState(racer);
+        ASSERT_TRUE(mount);
+        std::barrier sync(2);
+        std::thread unmounter([&] {
+            sync.arrive_and_wait();
+            EXPECT_TRUE(svc->UnmountLocalDiskSegment(racer).has_value());
+        });
+        sync.arrive_and_wait();
+        std::vector<std::string> dram_keys;
+        for (int i = 0; i < kKeysPerRound; ++i) {
+            const std::string key =
+                "mix_race_" + std::to_string(round) + "_" + std::to_string(i);
+            auto put = svc->PutStart(racer, key, tenant, 4096, cfg);
+            ASSERT_TRUE(put) << "unexpected error on mixed fallback: "
+                             << toString(put.error());
+            if ((*put)[0].is_memory_replica()) {
+                dram_keys.push_back(key);
+            }
+        }
+        unmounter.join();
+        EXPECT_EQ(mount->used_bytes.load(std::memory_order_relaxed), 0);
+        for (const auto& key : dram_keys) {
+            auto rg = MasterServiceTestPeer::ReadObject(*svc, {tenant, key});
+            ASSERT_TRUE(rg);
+            EXPECT_TRUE(
+                rg->metadata().HasReplica(&Replica::fn_is_memory_replica));
+        }
+    }
+
+    // 4. Tenant DRAM quota is untouched by SSD writes and enforced on fallback.
+    TenantQuotaPolicySnapshot snapshot;
+    snapshot.tenant_quotas.emplace("ssd_fb_tenant", 4096);
+    const auto policy_path =
+        std::filesystem::temp_directory_path() /
+        ("mooncake_direct_ssd_quota_" + std::to_string(::getpid()) + ".yaml");
+    struct RemovePolicyFile {
+        std::filesystem::path path;
+        ~RemovePolicyFile() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } cleanup{policy_path};
+    {
+        std::ofstream out(policy_path);
+        out << FormatTenantQuotaPolicyYaml(snapshot);
+    }
+    MasterServiceConfig qcfg;
+    qcfg.offload_config.enable_offload = true;
+    qcfg.direct_ssd_mode = true;
+    qcfg.default_kv_lease_ttl = 0;
+    qcfg.enable_multi_tenants = true;
+    qcfg.tenant_quota_connector_type = "file";
+    qcfg.tenant_quota_connector_uri = policy_path.string();
+    MasterService qsvc(qcfg);
+    const UUID qwriter = generate_uuid();
+    MountMemoryAndLocalDisk(qsvc, qwriter, "quota-fb-node", 0x440000000);
+    ASSERT_TRUE(qsvc.UnmountLocalDiskSegment(qwriter));
+    MountDirectSsd(qsvc, qwriter, "quota-ep:9000", 64 * 1024);
+    const TenantId qt("ssd_fb_tenant");
+
+    auto q_ssd = qsvc.PutStart(qwriter, "q_ssd", qt, 4096, cfg);
+    ASSERT_TRUE(q_ssd && (*q_ssd)[0].is_local_disk_replica());
+    ASSERT_TRUE(qsvc.ReportSsdCapacity(qwriter, 2048));
+    auto q_fb1 = qsvc.PutStart(qwriter, "q_fb1", qt, 4096, cfg);
+    ASSERT_TRUE(q_fb1 && (*q_fb1)[0].is_memory_replica());
+    auto q_fb2 = qsvc.PutStart(qwriter, "q_fb2", qt, 4096, cfg);
+    ASSERT_FALSE(q_fb2);
+    EXPECT_EQ(q_fb2.error(), ErrorCode::TENANT_QUOTA_EXCEEDED);
 }
 
 }  // namespace mooncake::test

@@ -224,6 +224,9 @@ struct MasterConfig {
     // queued together share a bucket. Only takes effect with enable_offload.
     bool offload_ordered_buckets = false;
 
+    // Route qualifying single-replica KV puts directly to writer local SSD.
+    bool direct_ssd_mode = false;
+
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY so the next Get is fast.
     bool promotion_on_hit = false;
@@ -355,6 +358,7 @@ class MasterServiceSupervisorConfig {
     uint64_t offload_on_evict_stall_ms = 30000;
     uint64_t offload_on_evict_backoff_ms = 200;
     bool offload_ordered_buckets = false;
+    bool direct_ssd_mode = false;
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -425,6 +429,7 @@ class MasterServiceSupervisorConfig {
         offload_on_evict_stall_ms = config.offload_on_evict_stall_ms;
         offload_on_evict_backoff_ms = config.offload_on_evict_backoff_ms;
         offload_ordered_buckets = config.offload_ordered_buckets;
+        direct_ssd_mode = config.direct_ssd_mode;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -652,6 +657,7 @@ class WrappedMasterServiceConfig {
     uint64_t offload_on_evict_stall_ms = 30000;
     uint64_t offload_on_evict_backoff_ms = 200;
     bool offload_ordered_buckets = false;
+    bool direct_ssd_mode = false;
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -760,6 +766,7 @@ class WrappedMasterServiceConfig {
         offload_on_evict_stall_ms = config.offload_on_evict_stall_ms;
         offload_on_evict_backoff_ms = config.offload_on_evict_backoff_ms;
         offload_ordered_buckets = config.offload_ordered_buckets;
+        direct_ssd_mode = config.direct_ssd_mode;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -903,6 +910,7 @@ class WrappedMasterServiceConfig {
         offload_on_evict_stall_ms = config.offload_on_evict_stall_ms;
         offload_on_evict_backoff_ms = config.offload_on_evict_backoff_ms;
         offload_ordered_buckets = config.offload_ordered_buckets;
+        direct_ssd_mode = config.direct_ssd_mode;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -1009,6 +1017,7 @@ class MasterServiceConfigBuilder {
         DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD;
     bool enable_ha_ = false;
     bool enable_offload_ = false;
+    bool direct_ssd_mode_ = false;
     std::string ha_backend_type_ = "etcd";
     std::string ha_backend_connstring_;
     uint32_t ha_redis_expected_replicas_per_shard_ = 0;
@@ -1173,6 +1182,11 @@ class MasterServiceConfigBuilder {
 
     MasterServiceConfigBuilder& set_enable_offload(bool enable) {
         enable_offload_ = enable;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_direct_ssd_mode(bool enable) {
+        direct_ssd_mode_ = enable;
         return *this;
     }
 
@@ -1423,6 +1437,7 @@ class MasterServiceConfig {
         DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD;
     bool enable_ha = false;
     OffloadConfig offload_config;
+    bool direct_ssd_mode = false;
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -1531,6 +1546,7 @@ class MasterServiceConfig {
         offload_config.offload_on_evict_backoff_ms =
             config.offload_on_evict_backoff_ms;
         offload_config.offload_ordered_buckets = config.offload_ordered_buckets;
+        direct_ssd_mode = config.direct_ssd_mode;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -1645,6 +1661,7 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.nof_heartbeat_failures_threshold = nof_heartbeat_failures_threshold_;
     config.enable_ha = enable_ha_;
     config.offload_config.enable_offload = enable_offload_;
+    config.direct_ssd_mode = direct_ssd_mode_;
     config.ha_backend_type = ha_backend_type_;
     config.ha_backend_connstring = ha_backend_connstring_;
     config.ha_redis_expected_replicas_per_shard =
@@ -1711,6 +1728,7 @@ struct InProcMasterConfig {
     std::optional<bool> offload_on_evict;
     std::optional<bool> offload_on_evict_async;
     std::optional<bool> offload_ordered_buckets;
+    std::optional<bool> direct_ssd_mode;
     std::optional<bool> enable_cxl;
     std::optional<std::string> cxl_path;
     std::optional<size_t> cxl_size;
@@ -1733,6 +1751,7 @@ class InProcMasterConfigBuilder {
     std::optional<bool> offload_on_evict_ = std::nullopt;
     std::optional<bool> offload_on_evict_async_ = std::nullopt;
     std::optional<bool> offload_ordered_buckets_ = std::nullopt;
+    std::optional<bool> direct_ssd_mode_ = std::nullopt;
     std::optional<bool> enable_cxl_ = std::nullopt;
     std::optional<std::string> cxl_path_ = std::nullopt;
     std::optional<size_t> cxl_size_ = std::nullopt;
@@ -1783,6 +1802,11 @@ class InProcMasterConfigBuilder {
 
     InProcMasterConfigBuilder& set_offload_ordered_buckets(bool enable) {
         offload_ordered_buckets_ = enable;
+        return *this;
+    }
+
+    InProcMasterConfigBuilder& set_direct_ssd_mode(bool enable) {
+        direct_ssd_mode_ = enable;
         return *this;
     }
 
@@ -1850,6 +1874,7 @@ inline InProcMasterConfig InProcMasterConfigBuilder::build() const {
     config.offload_on_evict = offload_on_evict_;
     config.offload_on_evict_async = offload_on_evict_async_;
     config.offload_ordered_buckets = offload_ordered_buckets_;
+    config.direct_ssd_mode = direct_ssd_mode_;
     config.enable_cxl = enable_cxl_;
     config.cxl_path = cxl_path_;
     config.cxl_size = cxl_size_;

@@ -209,6 +209,7 @@ TEST(MasterRpcContractIsolationTest, RegisteredRpcPayloadsMatchWireBaseline) {
     ExpectPayloadCodes<&Rpc::MoveRevoke>(1780548084u, 2938661068u);
 
     ExpectPayloadCodes<&Rpc::BatchRevokeSharedKv>(1680366360u, 972837582u);
+    ExpectPayloadCodes<&Rpc::BatchFinishLocalDiskPut>(1215238516u, 972837582u);
     ExpectPayloadCodes<&Rpc::InvalidateSharedKv>(275105056u, 2938661068u);
     ExpectPayloadCodes<&Rpc::EvictDiskReplica>(4101975658u, 2938661068u);
     ExpectPayloadCodes<&Rpc::EvictDiskReplicaIfCurrent>(2713804912u,
