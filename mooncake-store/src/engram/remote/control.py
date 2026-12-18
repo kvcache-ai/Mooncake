@@ -30,7 +30,9 @@ def master_address():
 def process_incarnation():
     # SGLang's scheduler children share a launch parent. Its start time guards
     # against PID reuse, while /proc boot_id distinguishes machine restarts.
-    parent = os.getppid()
+    # PID 1 in a container has no visible parent. Use its own start time so
+    # the incarnation remains stable for child workers in that container.
+    parent = os.getppid() or os.getpid()
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     stat = Path(f"/proc/{parent}/stat").read_text().rsplit(")", 1)[1].split()
     return fingerprint([boot, parent, stat[19]])
