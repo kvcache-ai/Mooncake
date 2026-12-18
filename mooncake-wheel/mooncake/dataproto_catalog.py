@@ -152,6 +152,12 @@ class DataProtoCatalog:
                 operation_id,
                 f"keys not found in partition {partition!r}: {missing}",
             )
+        # A live fragment can still have individual rows replaced in the catalog.
+        for row, key in enumerate(keys):
+            if (fragment_id, row) not in entries[key]["fields"].values():
+                return self._reject_append(
+                    operation_id, f"stale DataProto append row for key {key!r}"
+                )
         for row, key in enumerate(keys):
             for field in new_fields:
                 location = (fragment_id, row)

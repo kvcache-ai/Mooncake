@@ -1135,9 +1135,14 @@ def test_catalog_publish_append_rejects_reader_pinned_zero_refcount_fragment() -
     assert set(plan["handles"]) == {"manifest/replacement", "manifest/score"}
 
 
-def test_catalog_transfer_append_rejects_reader_pinned_overwritten_fragment() -> None:
-    initial = np.arange(2, dtype=np.float32).reshape(2, 1)
-    replaced = np.full((2, 1), 9.0, dtype=np.float32)
+@pytest.mark.parametrize("overwrite_all", [True, False], ids=["all-rows", "one-row"])
+def test_catalog_transfer_append_rejects_reader_pinned_overwritten_fragment(
+    overwrite_all: bool,
+) -> None:
+    initial = np.array([[10.0], [20.0]], dtype=np.float32)
+    keys = ["k0", "k1"]
+    replacement_keys = keys if overwrite_all else keys[1:]
+    replaced = np.full((len(replacement_keys), 1), 99.0, dtype=np.float32)
 
     class TrackingAppendTransfer(AppendTransfer):
         def __init__(self, fragments: dict[str, dict]) -> None:
@@ -1159,7 +1164,6 @@ def test_catalog_transfer_append_rejects_reader_pinned_overwritten_fragment() ->
     }
     transfer = TrackingAppendTransfer(fragments)
     catalog = DataProtoCatalog()
-    keys = ["k0", "k1"]
 
     def direct_call(method, *args, **kwargs):
         return getattr(catalog, method)(*args, **kwargs)
@@ -1181,18 +1185,25 @@ def test_catalog_transfer_append_rejects_reader_pinned_overwritten_fragment() ->
             pinned.update(writer_client.resolve("train", keys, ["score"]))
             writer_client.register(
                 "train",
-                keys,
-                handle("s1", ["score"], batch_size=2, partition="train"),
+                replacement_keys,
+                handle(
+                    "s1", ["score"], batch_size=len(replacement_keys), partition="train"
+                ),
                 overwrite=True,
             )
         return direct_call(method, *args, **kwargs)
 
     appender_client = DataProtoCatalogTransfer(transfer, racing_call)
-    with pytest.raises(ValueError, match="stale DataProto append handle"):
+    expected_error = (
+        "stale DataProto append handle"
+        if overwrite_all
+        else "stale DataProto append row for key 'k1'"
+    )
+    with pytest.raises(ValueError, match=expected_error):
         appender_client.append(
             fragment_id,
             fragment_handle,
-            BatchData(advantage=np.full((2, 1), 7.0, dtype=np.float32)),
+            BatchData(advantage=np.array([[101.0], [202.0]], dtype=np.float32)),
             partition="train",
             keys=keys,
             stage="advantage",
@@ -1205,11 +1216,13 @@ def test_catalog_transfer_append_rejects_reader_pinned_overwritten_fragment() ->
     assert transfer.cleaned == []
 
     writer_client.release_read(pinned["read_token"])
-    assert transfer.cleaned == ["manifest/s0"]
+    assert transfer.cleaned == (["manifest/s0"] if overwrite_all else [])
 
     plan = catalog.resolve("train", keys)
     assert plan["fields"] == ["score"]
-    assert set(plan["handles"]) == {"manifest/s1"}
     result = writer_client.read("train", keys)
-    np.testing.assert_array_equal(result["batch"]["score"], replaced)
+    expected_scores = (
+        replaced if overwrite_all else np.concatenate((initial[:1], replaced))
+    )
+    np.testing.assert_array_equal(result["batch"]["score"], expected_scores)
     appender_client.close()
