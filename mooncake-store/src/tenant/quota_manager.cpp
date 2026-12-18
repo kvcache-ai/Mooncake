@@ -83,16 +83,6 @@ TenantQuotaManager::DeletePolicy(
     const TenantId& tenant_id,
     const std::function<bool(const TenantId&)>& tenant_has_objects) {
     assert(tenant_id.IsValid());
-    if (!table_.IsTenantRegistered(tenant_id)) {
-        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-    }
-    // ObjectCount includes disk-only objects. Check before changing admission,
-    // without nesting a namespace lookup under either control-plane lock.
-    const auto completed = AccountFor(tenant_id).CompletedWrites();
-    if (tenant_has_objects(tenant_id)) {
-        return tl::make_unexpected(ErrorCode::TENANT_NOT_EMPTY);
-    }
-
     std::lock_guard update(update_mutex_);
     auto policy = BuildPolicySnapshot();
     auto policy_it = policy.tenant_quotas.find(tenant_id.value());
@@ -111,7 +101,15 @@ TenantQuotaManager::DeletePolicy(
         }
     };
 
+    // Wait for in-flight AdmitWrite requests before checking ObjectCount,
+    // while keeping admission open so a non-empty tenant is never transiently
+    // unregistered. Sampling CompletedWrites first catches zero-charge writes
+    // that race the empty check without holding policy_mutex_.
     std::unique_lock admission_lock(policy_mutex_);
+    const auto completed = AccountFor(tenant_id).CompletedWrites();
+    if (tenant_has_objects(tenant_id)) {
+        return tl::make_unexpected(ErrorCode::TENANT_NOT_EMPTY);
+    }
     auto disable_result =
         table_.DisableTenantPolicyIfEmpty(tenant_id, completed);
     admission_lock.unlock();
