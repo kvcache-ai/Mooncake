@@ -194,6 +194,9 @@ class HighPerformanceTcpServer::Session
         auto self = shared_from_this();
         asio::async_write(
             *socket_, asio::buffer(remoteDataAt(body_offset_), chunk),
+            [chunk](const std::error_code& error, size_t sent) -> size_t {
+                return error ? 0 : std::min<size_t>(chunk - sent, 256 << 10);
+            },
             [self, chunk](const std::error_code& error, size_t bytes) {
                 self->runHandler([&] {
                     if (self->forced_close_) {
@@ -211,6 +214,15 @@ class HighPerformanceTcpServer::Session
             });
     }
 
+    void recordWriteBodyProgress(size_t received) {
+        auto* progress_counter = parent_->write_body_bytes_for_test_;
+        if (progress_counter != nullptr && received > chunk_received_) {
+            progress_counter->fetch_add(received - chunk_received_,
+                                        std::memory_order_release);
+            chunk_received_ = received;
+        }
+    }
+
     void readWriteBodyChunk() {
         if (body_offset_ == request_.length) {
             // The final async_read callback has returned: every byte is now in
@@ -223,11 +235,21 @@ class HighPerformanceTcpServer::Session
         }
         const size_t chunk = static_cast<size_t>(std::min<uint64_t>(
             config_.chunk_size, request_.length - body_offset_));
+        chunk_received_ = 0;
         auto self = shared_from_this();
         asio::async_read(
             *socket_, asio::buffer(remoteDataAt(body_offset_), chunk),
+            [session = this, chunk](const std::error_code& error,
+                                    size_t received) -> size_t {
+                // The completion handler below holds self, keeping Session
+                // alive for the entire async_read operation.
+                session->recordWriteBodyProgress(received);
+                return error ? 0
+                             : std::min<size_t>(chunk - received, 256 << 10);
+            },
             [self, chunk](const std::error_code& error, size_t bytes) {
                 self->runHandler([&] {
+                    self->recordWriteBodyProgress(bytes);
                     if (self->forced_close_) {
                         self->finishClosed();
                         return;
@@ -335,6 +357,7 @@ class HighPerformanceTcpServer::Session
     HighPerformanceTcpBufferRegistry::Lease lease_;
     size_t header_offset_{0};
     uint64_t body_offset_{0};
+    size_t chunk_received_{0};
     uint64_t request_epoch_{0};
     uint64_t timer_generation_{0};
     bool forced_close_{false};
@@ -353,6 +376,12 @@ HighPerformanceTcpServer::~HighPerformanceTcpServer() {
     DCHECK(workers_ == nullptr ||
            active_sessions_.load(std::memory_order_acquire) == 0)
         << "HP TCP server destroyed with active sessions";
+}
+
+void HighPerformanceTcpServer::setWriteBodyBytesCounterForTest(
+    std::atomic<uint64_t>* counter) {
+    DCHECK(!started_.load(std::memory_order_acquire));
+    write_body_bytes_for_test_ = counter;
 }
 
 bool HighPerformanceTcpServer::reserveConnection() {
