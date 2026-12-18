@@ -1398,7 +1398,6 @@ bool EventManager::StartHTTPServer() {
     http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
     RegisterHttpHandlers();
 
-    LOG(INFO) << "HTTP server listening port=" << http_server_port_;
     // async_start returns a future that resolves on failure or stop;
     // errors surface asynchronously and are logged rather than returned.
     auto future = http_server_->async_start();
@@ -1411,6 +1410,7 @@ bool EventManager::StartHTTPServer() {
             return false;
         }
     }
+    LOG(INFO) << "HTTP server listening port=" << http_server_->port();
     return true;
 }
 
@@ -1436,6 +1436,10 @@ bool EventManager::StartRPCServer() {
 
 uint16_t EventManager::RpcPort() const {
     return rpc_server_ ? rpc_server_->port() : 0;
+}
+
+uint16_t EventManager::HttpPort() const {
+    return http_server_ ? http_server_->port() : 0;
 }
 
 }  // namespace mooncake::conductor::kvevent
