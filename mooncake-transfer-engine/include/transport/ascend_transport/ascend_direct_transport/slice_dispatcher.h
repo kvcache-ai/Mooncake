@@ -16,18 +16,12 @@
 #ifndef ASCEND_SLICE_DISPATCHER_H
 #define ASCEND_SLICE_DISPATCHER_H
 
-#include <atomic>
-#include <condition_variable>
-#include <functional>
 #include <memory>
-#include <mutex>
-#include <queue>
-#include <thread>
 #include <vector>
 
 #include <acl/acl.h>
 #include "transport/transport.h"
-#include "utils.h"
+#include "transport/ascend_transport/ascend_direct_transport/utils.h"
 
 namespace mooncake {
 
@@ -52,8 +46,13 @@ class ISliceDispatcher {
  * One local device keeps one transfer pool and one memcpy pool. Both pin to
  * the shared NPU CPU affinity when that device resolves a cpulist.
  * Several local devices (standalone) keep one transfer pool and one memcpy
- * pool per device. Each pool pins to that device's NUMA cpulist. Non-fabric
- * host allocation for a device runs on that device's transfer pool.
+ * pool per device. Each pool pins to that device's NUMA cpulist. When that
+ * node cannot be read, devices are spread across the machine's CPU nodes.
+ * Non-fabric host allocation for a device runs on that device's transfer pool.
+ * Slices that share a target segment are split by target adxl engine and each
+ * group is queued on its own, so those engines transfer together. The split
+ * happens here, on the caller, so a worker runs its group directly instead of
+ * resolving the segment and splitting it again.
  */
 class DefaultSliceDispatcher : public ISliceDispatcher {
    public:
@@ -76,42 +75,6 @@ class DefaultSliceDispatcher : public ISliceDispatcher {
     std::vector<std::unique_ptr<AscendThreadPool>> device_thread_pools_;
     std::vector<std::unique_ptr<AscendThreadPool>> device_memcpy_pools_;
     std::vector<aclrtContext> local_engine_contexts_;
-};
-
-/**
- * RoCE dummy-real dispatcher: one thread per ADXL engine, groups by
- * (engine_idx, target_id), dispatches to engine's dedicated queue.
- * Device copies run on a separate pool of 6 threads. Each engine thread
- * pins to that NPU's affinity CPUs. The memcpy pool pins only when every
- * NPU shares one CPU set.
- */
-class RoceDummyRealSliceDispatcher : public ISliceDispatcher {
-   public:
-    RoceDummyRealSliceDispatcher(
-        TransferExecutorBase* transfer_executor,
-        const std::vector<aclrtContext>& local_engine_contexts,
-        const std::vector<int32_t>& logic_device_ids);
-    ~RoceDummyRealSliceDispatcher() override;
-    void enqueue(std::vector<Transport::Slice*> slice_list) override;
-    void stop() override;
-
-   private:
-    void engineWorker(size_t engine_idx);
-
-    struct SliceTask {
-        std::vector<Transport::Slice*> slices;
-    };
-    size_t num_engines_;
-    std::vector<aclrtContext> local_engine_contexts_;
-    TransferExecutorBase* transfer_executor_;
-    std::vector<std::thread> engine_threads_;
-    std::vector<std::queue<SliceTask>> engine_queues_;
-    std::vector<std::mutex> queue_mutexes_;
-    std::vector<std::condition_variable> queue_cvs_;
-    std::unique_ptr<AscendThreadPool> memcpy_thread_pool_;
-    // Aligned with engine index. Empty means that engine thread is not pinned.
-    std::vector<std::vector<int>> engine_affinity_cpus_;
-    std::atomic<bool> running_{true};
 };
 
 }  // namespace mooncake

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "common/base/status.h"
@@ -114,6 +115,11 @@ class NvlinkHostNumaAllocation {
         std::function<CUresult(void*, CUmemGenericAllocationHandle,
                                CUmemAllocationHandleType, unsigned long long)>
             mem_export_to_shareable_handle;
+        std::function<CUresult(CUcontext*, CUdevice)> device_primary_ctx_retain;
+        std::function<CUresult(CUdevice)> device_primary_ctx_release;
+        // Frees enough pages on the NUMA node for a HOST_NUMA allocation of
+        // the given length before cuMemCreate; unset skips the step.
+        std::function<Status(int, size_t)> make_host_numa_pages_free;
     };
     struct OwnedRangeRegistry;
 
@@ -125,6 +131,17 @@ class NvlinkHostNumaAllocation {
     static Status GetAllocationGranularityWithDriverApi(int numa_node,
                                                         const DriverApi& api,
                                                         size_t& granularity);
+    // The first visible GPU attached to `numa_node`, or -1 when none is.
+    static CUdevice GpuLocalToNode(int numa_node, const DriverApi& api,
+                                   const std::vector<CUdevice>& devices);
+    struct HostNumaReclaimPlan {
+        size_t free_bytes = 0;
+        size_t reclaimable_bytes = 0;
+        size_t reclaim_bytes = 0;
+    };
+    static Status PlanHostNumaReclaim(int numa_node, const std::string& meminfo,
+                                      size_t length, HostNumaReclaimPlan& plan);
+    static Status MakeHostNumaPagesFree(int numa_node, size_t length);
     static Status CreateWithDriverApi(
         int numa_node, size_t requested_length, size_t required_va_alignment,
         const DriverApi& api,
@@ -156,6 +173,10 @@ class NvlinkHostNumaAllocation {
     uint64_t allocation_handle_ = 0;
 #if MOONCAKE_NVLINK_HOST_NUMA_ENABLED
     bool owned_range_registered_ = false;
+    // A GPU on the allocation's socket whose primary context stays retained
+    // until the handle is released.
+    CUdevice local_gpu_ = -1;
+    bool context_retained_ = false;
     DriverApi driver_api_;
 #endif
 };

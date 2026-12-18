@@ -29,6 +29,8 @@ from .part import WeightPlacementPart
 from .placement import WeightPlacementManifest
 from .topology import ParallelTopology, TopologyParticipant
 from .types import (
+    FlatSplitAxis,
+    ReplicaOrder,
     OwnershipAxis,
     ParallelAxis,
     ParallelAxisKind,
@@ -286,8 +288,18 @@ def _tensor_from_wire(value: object, index: int) -> TensorDescriptor:
 
 
 def _axis_to_wire(axis: ParallelAxis) -> dict[str, JsonValue]:
-    if isinstance(axis, SplitAxis):
-        return {"semantics": "split", "kind": axis.kind, "dim": axis.dim}
+    if isinstance(axis, (SplitAxis, FlatSplitAxis)):
+        result: dict[str, JsonValue] = {
+            "semantics": "split" if isinstance(axis, SplitAxis) else "flat_split",
+            "kind": axis.kind,
+        }
+        if isinstance(axis, SplitAxis):
+            result["dim"] = axis.dim
+        if axis.replicas != 1:
+            result["replicas"] = axis.replicas
+        if axis.replica_order != "shard_major":
+            result["replica_order"] = axis.replica_order
+        return result
     if isinstance(axis, ReplicatedAxis):
         return {"semantics": "replicated", "kind": axis.kind}
     if isinstance(axis, OwnershipAxis):
@@ -298,15 +310,38 @@ def _axis_to_wire(axis: ParallelAxis) -> dict[str, JsonValue]:
 def _axis_from_wire(value: object, index: int) -> ParallelAxis:
     axis = _require_mapping(value, f"placement tensor parallel axis {index}")
     semantics = _require_nonempty_string(axis.get("semantics"), "axis semantics")
-    if semantics == "split":
+    if semantics in {"split", "flat_split"}:
+        required = {"semantics", "kind"}
+        if semantics == "split":
+            required.add("dim")
+        optional = {"replicas", "replica_order"}
+        if set(axis) - (required | optional) or not required <= set(axis):
+            raise ValueError("placement tensor parallel axis schema fields are invalid")
         split = _require_exact_fields(
             axis,
-            {"semantics", "kind", "dim"},
+            required | (set(axis) & optional),
             f"placement tensor parallel axis {index}",
         )
+        replicas = _require_integer(
+            split.get("replicas", 1), "split axis replicas", minimum=1
+        )
+        order = cast(
+            ReplicaOrder,
+            _require_nonempty_string(
+                split.get("replica_order", "shard_major"), "replica_order"
+            ),
+        )
+        if semantics == "flat_split":
+            return FlatSplitAxis(
+                kind=_split_axis_kind(split["kind"]),
+                replicas=replicas,
+                replica_order=order,
+            )
         return SplitAxis(
             kind=_split_axis_kind(split["kind"]),
             dim=_require_integer(split["dim"], "split axis dim", minimum=0),
+            replicas=replicas,
+            replica_order=order,
         )
     if semantics == "replicated":
         replicated = _require_exact_fields(
@@ -492,6 +527,6 @@ def _parallel_axis_kind(value: object) -> ParallelAxisKind:
 
 def _split_axis_kind(value: object) -> SplitAxisKind:
     kind = _parallel_axis_kind(value)
-    if kind not in {"ep", "tp"}:
+    if kind not in {"dp", "ep", "tp"}:
         raise ValueError(f"{kind} cannot use split semantics")
     return cast(SplitAxisKind, kind)

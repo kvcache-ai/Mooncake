@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -108,6 +110,7 @@ static void ThrowStatus(const Status& s, const char* where) {
             throw MetadataError(full_msg);
         case Status::Code::kRpcServiceError:
         case Status::Code::kRpcConnectionError:
+        case Status::Code::kRpcFunctionNotFound:
             throw RpcServiceError(full_msg);
         case Status::Code::kNotImplemented:
             throw NotImplementedError(full_msg);
@@ -134,6 +137,16 @@ static inline std::vector<void*> U64VectorToPtrVector(
     ptrs.reserve(addr_list.size());
     for (auto a : addr_list) ptrs.push_back(U64ToPtr(a));
     return ptrs;
+}
+
+static inline bool IsUint64Vector(const py::array& array) {
+    if (array.ndim() != 1 || !array.dtype().is(py::dtype::of<uint64_t>())) {
+        return false;
+    }
+    // numpy reports a zero stride for empty arrays, so the stride check only
+    // applies when there is an element to address.
+    return array.size() == 0 ||
+           array.strides(0) == static_cast<py::ssize_t>(sizeof(uint64_t));
 }
 
 // =============================================================================
@@ -744,6 +757,94 @@ PYBIND11_MODULE(tent, m) {
                 ThrowStatus(s, "cancel_transfer");
             },
             py::arg("batch_id"), py::arg("task_id"))
+
+        // ---------------------------------------------------------------------
+        // blocking wait
+        // ---------------------------------------------------------------------
+        .def(
+            "wait_transfer",
+            [](TransferEngine& self, BatchID batch_id,
+               uint64_t timeout_ms) -> std::vector<TransferStatus> {
+                py::gil_scoped_release release;
+                std::vector<TransferStatus> status_list;
+                auto s = self.waitTransfer(batch_id, &status_list, timeout_ms);
+                ThrowStatus(s, "wait_transfer");
+                return status_list;
+            },
+            py::arg("batch_id"), py::arg("timeout_ms") = 0)
+
+        // ---------------------------------------------------------------------
+        // array submit and blocking wait
+        // ---------------------------------------------------------------------
+        .def(
+            "transfer_sync_arrays",
+            [](TransferEngine& self, py::array src, py::array dst,
+               py::array lengths, uint64_t target_id, Request::OpCode opcode,
+               uint64_t timeout_ms) -> py::array_t<uint8_t> {
+                const auto count = static_cast<size_t>(src.size());
+                const bool well_formed =
+                    IsUint64Vector(src) && IsUint64Vector(dst) &&
+                    IsUint64Vector(lengths) && src.size() == dst.size() &&
+                    src.size() == lengths.size();
+                if (!well_formed && count == 0) {
+                    ThrowStatus(
+                        Status::InvalidArgument(
+                            "src, dst and lengths must be one-dimensional "
+                            "uint64 arrays of equal length" LOC_MARK),
+                        "transfer_sync_arrays");
+                }
+                py::array_t<uint8_t> result(static_cast<py::ssize_t>(count));
+                if (count == 0) {
+                    return result;
+                }
+                auto* states = result.mutable_data();
+                if (!well_formed) {
+                    std::fill(
+                        states, states + count,
+                        static_cast<uint8_t>(TransferStatusEnum::INVALID));
+                    return result;
+                }
+                const auto* src_ptr = static_cast<const uint64_t*>(src.data());
+                const auto* dst_ptr = static_cast<const uint64_t*>(dst.data());
+                const auto* len_ptr =
+                    static_cast<const uint64_t*>(lengths.data());
+                Status transfer_error;
+                {
+                    py::gil_scoped_release release;
+                    transfer_error = self.transferSyncArrays(
+                        {src_ptr, count}, {dst_ptr, count}, {len_ptr, count},
+                        static_cast<SegmentID>(target_id), opcode,
+                        {states, count}, timeout_ms);
+                }
+                if (!transfer_error.ok()) {
+                    ThrowStatus(transfer_error, "transfer_sync_arrays");
+                }
+                return result;
+            },
+            "Submit src to dst descriptors in one batch and wait until every "
+            "descriptor reaches a terminal state. src, dst and lengths are "
+            "one-dimensional uint64 arrays of equal length and must not be "
+            "modified until the call returns. Malformed non-empty input is "
+            "reported as INVALID for every entry; an empty input that is not "
+            "three empty uint64 vectors raises InvalidArgumentError; running "
+            "out of batch slots raises an exception. Independent batches "
+            "use MC_BATCH_SUBMIT_THREADS and MC_BATCH_SUBMIT_MIN_SIZE. "
+            "A native failure stops unsubmitted ranges, returning CANCELED "
+            "for them; already submitted siblings continue to terminal or "
+            "the parent deadline. "
+            "timeout_ms bounds preparation, executor admission/queueing, "
+            "submission and completion together; all sub-batches share the "
+            "same deadline, including when parallel submission is disabled. "
+            "0 waits without a timeout. At timeout_ms, "
+            "queued descriptors are canceled and in-flight descriptors are "
+            "asked to stop; active sub-batches share an extra 600 ms drain "
+            "budget, and settled descriptors return their terminal states. "
+            "A failed submit or wait also cancels and drains with one shared "
+            "600 ms budget. There is no whole-batch retry. Native calls are "
+            "not forcibly interrupted; if descriptors remain unsettled, the "
+            "call raises InternalError warning not to reuse src and dst.",
+            py::arg("src"), py::arg("dst"), py::arg("lengths"),
+            py::arg("target_id"), py::arg("opcode"), py::arg("timeout_ms") = 0)
 
         // ---------------------------------------------------------------------
         // notification send/receive

@@ -86,9 +86,9 @@ Key implementation locations:
 - admin scheduling and retry:
   - [service.rs](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store-rs/crates/mooncake-store-rs-admin/src/admin/service.rs)
 - control-plane migration service:
-  - [control_plane/mod.rs](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store-rs/crates/mooncake-store-client/src/control_plane/mod.rs)
-  - [server.rs](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store-rs/crates/mooncake-store-client/src/control_plane/server.rs)
-  - [client.rs](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store-rs/crates/mooncake-store-client/src/control_plane/client.rs)
+  - [peer RPC entry point](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store-rs/crates/mooncake-store-peer-rpc/src/lib.rs)
+  - [server.rs](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store-rs/crates/mooncake-store-peer-rpc/src/server.rs)
+  - [client.rs](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store-rs/crates/mooncake-store-peer-rpc/src/client.rs)
 - executor-side worker:
   - [state_adapters.rs](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store-rs/crates/mooncake-store-client/src/client/state_adapters.rs)
 - migration execution kernel:

@@ -82,6 +82,11 @@ TENT metrics configuration is integrated into the main `transfer-engine.json` co
 ```
 
 **Note**:
+- `http_port` and `http_server_threads` must be JSON integers in `[1, 65535]`.
+  Invalid file values fail metrics configuration validation, even when a valid
+  environment value is available. Values are checked before conversion, so an
+  out-of-range value cannot wrap into a different port or thread count.
+  Absent or `null` keys keep their environment/default values.
 - `report_interval_seconds`: Set to 0 to disable periodic logging
 - Histogram buckets are fixed at compile time (see `kLatencyBuckets` / `kSizeBuckets` in `tent_metrics.h`) for reproducible observability across deployments.
 

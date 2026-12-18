@@ -22,8 +22,8 @@ static std::string elastic_combine_reduce_epilogue_jit_source(
     source << "#include "
            << "<elastic/mooncake_ep_elastic_combine_reduce_epilogue.cuh>\n"
            << "\n"
-           << "extern \"C\" __global__ "
-           << "__launch_bounds__(" << num_warps << " * 32, 1)\n"
+           << "extern \"C\" __global__ " << "__launch_bounds__(" << num_warps
+           << " * 32, 1)\n"
            << "void " << kElasticCombineReduceEpilogueJitEntryName << "(\n"
            << "    const mooncake::elastic::"
            << "CombineReduceEpilogueKernelArgs p) {\n"
@@ -36,12 +36,28 @@ static std::string elastic_combine_reduce_epilogue_jit_source(
     return source.str();
 }
 
+static constexpr int align_tma(int bytes) { return ((bytes + 31) / 32) * 32; }
+
 void launch_elastic_combine_reduce_epilogue_jit(
     int num_warps, int num_sms, int num_scaleout_ranks, int num_scaleup_ranks,
     int hidden, int num_max_tokens_per_rank, int num_experts, int num_topk,
     int smem_bytes, const elastic::CombineReduceEpilogueKernelArgs& args,
     cudaStream_t stream) {
     static const int variant_identity = 0;
+
+    // Exact TMA-aligned dynamic shared memory required by
+    // TokenLayout(hidden * sizeof(nv_bfloat16), 0, 0, false)
+    //     .get_num_bytes<false>() * num_warps.
+    constexpr int kBf16Bytes = 2;
+    const int required_smem_bytes = num_warps * align_tma(hidden * kBf16Bytes);
+    if (smem_bytes < 0 ||
+        (smem_bytes > 0 && smem_bytes < required_smem_bytes)) {
+        std::ostringstream message;
+        message << "elastic combine reduce epilogue requires at least "
+                << required_smem_bytes << " bytes of dynamic shared memory, "
+                << "got smem_bytes=" << smem_bytes;
+        throw EPException("JIT", __FILE__, __LINE__, message.str());
+    }
 
     std::uint64_t key = kRuntimeKeySeed;
     key = runtime_key_mix(key, static_cast<std::uint64_t>(num_warps));
@@ -60,9 +76,10 @@ void launch_elastic_combine_reduce_epilogue_jit(
     variant.runtime_key = key;
     variant.num_blocks = num_sms;
     variant.block_dim = num_warps * 32;
-    variant.dynamic_smem_bytes = smem_bytes;
+    variant.dynamic_smem_bytes = required_smem_bytes;
     variant.min_sm = 80;
-    variant.cooperative = true;
+    variant.cooperative = false;
+    variant.programmatic_stream_serialization = true;
 
     std::string error;
     JitKernelStatus status = launch_jit_kernel_cached(
