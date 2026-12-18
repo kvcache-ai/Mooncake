@@ -55,19 +55,18 @@ size_t plannedQpCount(RdmaContext *context, size_t configured,
         if (parsed > 0.0) qp_cap_gbitps = parsed;
     }
     const size_t before = store_capacity ? *store_capacity : 0;
-    const size_t budget =
-        context->maxQpTotal() > 0
-            ? static_cast<size_t>(context->maxQpTotal())
-            : configured * before;
+    const size_t budget = context->maxQpTotal() > 0
+                              ? static_cast<size_t>(context->maxQpTotal())
+                              : configured * before;
     const size_t planned = mooncake::rdma::planEndpointQps(
         configured, auto_scale, context->linkMembers(),
         mooncake::rdma::usableCores(), context->linkMemberGbitps(),
         qp_cap_gbitps, budget, store_capacity);
     if (store_capacity && *store_capacity != before) {
-        LOG(INFO) << "Lane plan opens " << planned
-                  << " QPs per endpoint on " << context->deviceName()
-                  << "; endpoint cache " << before << " -> " << *store_capacity
-                  << " to stay within " << budget << " device QPs";
+        LOG(INFO) << "Lane plan opens " << planned << " QPs per endpoint on "
+                  << context->deviceName() << "; endpoint cache " << before
+                  << " -> " << *store_capacity << " to stay within " << budget
+                  << " device QPs";
     }
     return planned;
 }

@@ -372,9 +372,9 @@ class RdmaEndPointTestPeer {
         Transport::Slice::RdmaCompletionToken token_{};
     };
 
-    static void bindSubmitQps(RdmaEndPoint& endpoint,
-                               const std::vector<ibv_qp*>& qps,
-                               std::atomic<int>& cq_outstanding) {
+    static void bindSubmitQps(RdmaEndPoint &endpoint,
+                              const std::vector<ibv_qp *> &qps,
+                              std::atomic<int> &cq_outstanding) {
         endpoint.qp_list_ = qps;
         endpoint.submit_lanes_ =
             std::make_unique<RdmaEndPoint::SubmitLane[]>(qps.size());
@@ -385,7 +385,7 @@ class RdmaEndPointTestPeer {
         endpoint.status_.store(RdmaEndPoint::CONNECTED);
     }
 
-    static void clearSubmitQps(RdmaEndPoint& endpoint) {
+    static void clearSubmitQps(RdmaEndPoint &endpoint) {
         // Fake QPs have no device resources to destroy.
         endpoint.qp_list_.clear();
         endpoint.posted_fifo_.clear();
@@ -394,11 +394,11 @@ class RdmaEndPointTestPeer {
         endpoint.wr_depth_list_ = nullptr;
     }
 
-    static int submitDepth(const RdmaEndPoint& endpoint) {
+    static int submitDepth(const RdmaEndPoint &endpoint) {
         return endpoint.wr_depth_list_[0].load();
     }
 
-    static size_t submitFifoSize(const RdmaEndPoint& endpoint) {
+    static size_t submitFifoSize(const RdmaEndPoint &endpoint) {
         return endpoint.posted_fifo_[0].size();
     }
 
@@ -683,8 +683,8 @@ struct SubmitLaneProbe {
     int post_rc = 0;
     int bad_index = 0;
 
-    static int post(ibv_qp* qp, ibv_send_wr* wr, ibv_send_wr** bad) {
-        auto& self = *static_cast<SubmitLaneProbe*>(qp->qp_context);
+    static int post(ibv_qp *qp, ibv_send_wr *wr, ibv_send_wr **bad) {
+        auto &self = *static_cast<SubmitLaneProbe *>(qp->qp_context);
         if (self.calls[qp->qp_num].fetch_add(1) == 0)
             self.first_flags[qp->qp_num].store(wr->send_flags);
         const auto cookie = wr->wr_id;
@@ -695,11 +695,13 @@ struct SubmitLaneProbe {
             self.cv.notify_all();
             self.cv.wait(lock, [&] { return self.released; });
         }
-        if (wr->wr_id != cookie || wr->sg_list->length != 64 || wr->next != next)
+        if (wr->wr_id != cookie || wr->sg_list->length != 64 ||
+            wr->next != next)
             self.descriptors_intact.store(false);
         if (self.post_rc) {
-            auto* failed = wr;
-            for (int i = 0; i < self.bad_index && failed; ++i) failed = failed->next;
+            auto *failed = wr;
+            for (int i = 0; i < self.bad_index && failed; ++i)
+                failed = failed->next;
             *bad = failed;
         }
         return self.post_rc;
@@ -737,13 +739,14 @@ class RdmaSubmitLaneTest : public RdmaEndPointStateTest {
                                 bool should_retire) {
         globalConfig().rdma_signal_interval = signal_interval;
         RdmaEndPointTestPeer::clearSubmitQps(*endpoint_);
-        RdmaEndPointTestPeer::bindSubmitQps(*endpoint_, {&qps_[0]}, outstanding_);
+        RdmaEndPointTestPeer::bindSubmitQps(*endpoint_, {&qps_[0]},
+                                            outstanding_);
         probe_.released = true;
         probe_.post_rc = ENOMEM;
         probe_.bad_index = accepted;
         Transport::Slice slices[2]{};
         slices[0].length = slices[1].length = 64;
-        std::vector<Transport::Slice*> queued{&slices[0], &slices[1]}, failed;
+        std::vector<Transport::Slice *> queued{&slices[0], &slices[1]}, failed;
         endpoint_->submitPostSend(queued, failed);
         EXPECT_TRUE(queued.empty());
         ASSERT_EQ(failed.size(), static_cast<size_t>(2 - accepted));
@@ -759,8 +762,8 @@ class RdmaSubmitLaneTest : public RdmaEndPointStateTest {
         if (!should_retire) {
             probe_.post_rc = 0;
             auto retry = failed;
-            for (auto* slice : retry) slice->status = Transport::Slice::PENDING;
-            std::vector<Transport::Slice*> retry_failed;
+            for (auto *slice : retry) slice->status = Transport::Slice::PENDING;
+            std::vector<Transport::Slice *> retry_failed;
             endpoint_->submitPostSend(retry, retry_failed);
             EXPECT_TRUE(retry.empty());
             EXPECT_TRUE(retry_failed.empty());
@@ -782,8 +785,8 @@ TEST_F(RdmaSubmitLaneTest, BusyFirstQpDoesNotBlockSecondQp) {
     Transport::Slice first{};
     Transport::Slice second{};
     first.length = second.length = 64;
-    std::vector<Transport::Slice*> first_list{&first}, second_list{&second};
-    std::vector<Transport::Slice*> first_failed, second_failed;
+    std::vector<Transport::Slice *> first_list{&first}, second_list{&second};
+    std::vector<Transport::Slice *> first_failed, second_failed;
     auto submitting = std::async(std::launch::async, [&] {
         endpoint_->submitPostSend(first_list, first_failed);
     });
@@ -822,8 +825,8 @@ TEST_F(RdmaSubmitLaneTest, SameQpIsNotPostedAgainUntilActiveSubmitExits) {
     RdmaEndPointTestPeer::bindSubmitQps(*endpoint_, {&qps_[0]}, outstanding_);
     Transport::Slice first{}, second{};
     first.length = second.length = 64;
-    std::vector<Transport::Slice*> first_list{&first}, second_list{&second};
-    std::vector<Transport::Slice*> first_failed, second_failed;
+    std::vector<Transport::Slice *> first_list{&first}, second_list{&second};
+    std::vector<Transport::Slice *> first_failed, second_failed;
     auto first_submit = std::async(std::launch::async, [&] {
         endpoint_->submitPostSend(first_list, first_failed);
     });
@@ -859,10 +862,9 @@ TEST_F(RdmaSubmitLaneTest, SameQpIsNotPostedAgainUntilActiveSubmitExits) {
 TEST_F(RdmaSubmitLaneTest, BeginDestroyWaitsForActiveSubmitAndStopsNewPosts) {
     Transport::Slice slice{};
     slice.length = 64;
-    std::vector<Transport::Slice*> queued{&slice}, failed;
-    auto submitting = std::async(std::launch::async, [&] {
-        endpoint_->submitPostSend(queued, failed);
-    });
+    std::vector<Transport::Slice *> queued{&slice}, failed;
+    auto submitting = std::async(
+        std::launch::async, [&] { endpoint_->submitPostSend(queued, failed); });
     bool entered;
     {
         std::unique_lock<std::mutex> lock(probe_.mutex);
@@ -889,7 +891,7 @@ TEST_F(RdmaSubmitLaneTest, BeginDestroyWaitsForActiveSubmitAndStopsNewPosts) {
     EXPECT_TRUE(blocked);
     EXPECT_FALSE(endpoint_->readyToSend());
     Transport::Slice later{};
-    std::vector<Transport::Slice*> later_list{&later};
+    std::vector<Transport::Slice *> later_list{&later};
     endpoint_->submitPostSend(later_list, failed);
     EXPECT_TRUE(later_list.empty());
     ASSERT_EQ(failed.size(), 1u);

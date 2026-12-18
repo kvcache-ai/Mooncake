@@ -24,8 +24,7 @@ inline size_t qpShare(const int *slots, size_t lanes, size_t count,
     }
     if (lanes == 0 || count == 0 || total == 0) return 0;
     if (count >= total) {
-        for (size_t i = 0; i < lanes; ++i)
-            out[i] = slots[i] > 0 ? slots[i] : 0;
+        for (size_t i = 0; i < lanes; ++i) out[i] = slots[i] > 0 ? slots[i] : 0;
         return total;
     }
     const size_t start = rotate % lanes;
@@ -62,4 +61,3 @@ inline size_t qpShare(const int *slots, size_t lanes, size_t count,
 }
 
 }  // namespace mooncake::rdma
-

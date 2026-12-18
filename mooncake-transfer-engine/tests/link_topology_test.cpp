@@ -58,8 +58,7 @@ class FakeSysfs {
 // two slaves
 // at 200000 Mb/s each while the master itself reads 400000.
 void makeBond(const FakeSysfs &sysfs, const std::string &slaves,
-              const std::string &first_speed,
-              const std::string &second_speed) {
+              const std::string &first_speed, const std::string &second_speed) {
     sysfs.dir("class/infiniband/mlx5_bond_0/device/net/reth0");
     sysfs.symlink("class/net/reth0/master", "../../virtual/net/bond0");
     sysfs.file("class/net/bond0/bonding/slaves", slaves + "\n");
