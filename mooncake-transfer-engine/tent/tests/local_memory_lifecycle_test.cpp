@@ -135,15 +135,21 @@ class AllocatorProbeTransport : public FailOnceRemoveTransport {
 
     Status allocateLocalMemory(void** addr, size_t size,
                                MemoryOptions& options) override {
+        last_seen_type = options.type;
+        last_seen_location = options.location;
         if (fail_allocate) {
+            options.shm_path = "/mutated-on-failure";
             return Status::InternalError("injected allocation failure");
         }
+        if (type == SHM) options.shm_path = "/probe-shm";
         return FailOnceRemoveTransport::allocateLocalMemory(addr, size,
                                                             options);
     }
 
     bool global_addressing;
     bool fail_allocate = false;
+    TransportType last_seen_type = UNSPEC;
+    Location last_seen_location;
 };
 
 class FabricRegistrationTransport : public FailOnceRemoveTransport {
@@ -618,7 +624,9 @@ TEST(LocalMemoryLifecycle, GenericPlatformAllocationsKeepUnspecifiedType) {
         void* failed_addr = nullptr;
         EXPECT_FALSE(
             engine.allocateLocalMemory(&failed_addr, 4096, failed_opts).ok());
+        EXPECT_EQ(generic->last_seen_type, allocator_type);
         EXPECT_EQ(failed_opts.type, UNSPEC);
+        EXPECT_TRUE(failed_opts.shm_path.empty());
         generic->fail_allocate = false;
 
         for (const auto& location : std::initializer_list<std::string>{
@@ -629,6 +637,7 @@ TEST(LocalMemoryLifecycle, GenericPlatformAllocationsKeepUnspecifiedType) {
             void* addr = nullptr;
             ASSERT_TRUE(engine.allocateLocalMemory(&addr, 4096, opts).ok());
             ASSERT_NE(addr, nullptr);
+            EXPECT_EQ(generic->last_seen_type, allocator_type);
             EXPECT_EQ(opts.type, UNSPEC);
             if (location != "mlu:0") {
                 ASSERT_TRUE(
@@ -682,6 +691,37 @@ TEST(LocalMemoryLifecycle, TransportOwnedAllocatorsWriteBackSelectedType) {
         }
         TransferEngineImpl engine(config);
         ASSERT_TRUE(engine.available());
+        auto shm = std::make_shared<AllocatorProbeTransport>(SHM);
+        engine.swapTransportForTest(SHM, shm);
+
+        shm->fail_allocate = true;
+        MemoryOptions failed_opts;
+        void* addr = nullptr;
+        EXPECT_FALSE(engine.allocateLocalMemory(&addr, 4096, failed_opts).ok());
+        EXPECT_EQ(shm->last_seen_type, SHM);
+        EXPECT_EQ(shm->last_seen_location, "cpu:0");
+        EXPECT_EQ(failed_opts.type, UNSPEC);
+        EXPECT_EQ(failed_opts.location, kWildcardLocation);
+        EXPECT_TRUE(failed_opts.shm_path.empty());
+
+        shm->fail_allocate = false;
+        MemoryOptions opts;
+        ASSERT_TRUE(engine.allocateLocalMemory(&addr, 4096, opts).ok());
+        EXPECT_EQ(shm->last_seen_type, SHM);
+        EXPECT_EQ(shm->last_seen_location, "cpu:0");
+        EXPECT_EQ(opts.type, SHM);
+        EXPECT_EQ(opts.location, kWildcardLocation);
+        EXPECT_EQ(opts.shm_path, "/probe-shm");
+        EXPECT_TRUE(engine.freeLocalMemory(addr).ok());
+    }
+
+    {
+        auto config = makeConfig();
+        for (const char* name : {"ub", "fabric", "hp_tcp", "xpu", "mpcomm"}) {
+            config->set(std::string("transports/") + name + "/enable", false);
+        }
+        TransferEngineImpl engine(config);
+        ASSERT_TRUE(engine.available());
         auto mnnvl =
             std::make_shared<AllocatorProbeTransport>(MNNVL, false, true);
         auto rdma = std::make_shared<FailOnceRemoveTransport>(RDMA);
@@ -693,12 +733,15 @@ TEST(LocalMemoryLifecycle, TransportOwnedAllocatorsWriteBackSelectedType) {
         failed_opts.location = "cpu:0";
         void* addr = nullptr;
         EXPECT_FALSE(engine.allocateLocalMemory(&addr, 4096, failed_opts).ok());
+        EXPECT_EQ(mnnvl->last_seen_type, MNNVL);
         EXPECT_EQ(failed_opts.type, UNSPEC);
+        EXPECT_TRUE(failed_opts.shm_path.empty());
 
         mnnvl->fail_allocate = false;
         MemoryOptions opts;
         opts.location = "cpu:0";
         ASSERT_TRUE(engine.allocateLocalMemory(&addr, 4096, opts).ok());
+        EXPECT_EQ(mnnvl->last_seen_type, MNNVL);
         EXPECT_EQ(opts.type, MNNVL);
         EXPECT_EQ(mnnvl->allocate_calls, 1);
         EXPECT_EQ(rdma->allocate_calls, 0);
@@ -723,13 +766,16 @@ TEST(LocalMemoryLifecycle, TransportOwnedAllocatorsWriteBackSelectedType) {
         failed_opts.global_address = 0x100000;
         void* addr = nullptr;
         EXPECT_FALSE(engine.allocateLocalMemory(&addr, 4096, failed_opts).ok());
+        EXPECT_EQ(gva->last_seen_type, gva_type);
         EXPECT_EQ(failed_opts.type, UNSPEC);
+        EXPECT_TRUE(failed_opts.shm_path.empty());
 
         gva->fail_allocate = false;
         MemoryOptions opts;
         opts.location = "cpu:0";
         opts.global_address = 0x100000;
         ASSERT_TRUE(engine.allocateLocalMemory(&addr, 4096, opts).ok());
+        EXPECT_EQ(gva->last_seen_type, gva_type);
         EXPECT_EQ(opts.type, gva_type);
         EXPECT_TRUE(engine.freeLocalMemory(addr).ok());
     }
