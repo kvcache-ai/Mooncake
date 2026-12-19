@@ -1496,6 +1496,8 @@ class RealClient : public PyClient {
     std::weak_ptr<Client> dummy_ping_client_;
     std::unordered_map<UUID, size_t, boost::hash<UUID>>
         pending_dummy_registrations_;
+    std::unordered_map<UUID, size_t, boost::hash<UUID>>
+        inflight_dummy_requests_;
     const int64_t dummy_client_live_ttl_sec_ = DEFAULT_CLIENT_LIVE_TTL_SEC;
     class DummyRegistrationGuard {
        public:
@@ -1511,6 +1513,23 @@ class RealClient : public PyClient {
         RealClient &owner_;
         UUID client_id_;
     };
+    // Keeps a client from expiring while one of its data requests runs. A
+    // request can occupy the only RPC worker for longer than the TTL (e.g. a
+    // transfer to a removed node waiting for its timeout), and the client's
+    // heartbeat queued behind it must not be mistaken for silence.
+    class DummyRequestGuard {
+       public:
+        DummyRequestGuard(RealClient &owner, const UUID &client_id);
+        ~DummyRequestGuard();
+        DummyRequestGuard(const DummyRequestGuard &) = delete;
+        DummyRequestGuard &operator=(const DummyRequestGuard &) = delete;
+
+       private:
+        RealClient &owner_;
+        UUID client_id_;
+    };
+    // Call with dummy_heartbeat_mutex_ held.
+    bool has_pending_dummy_work_locked(const UUID &client_id) const;
     // Call with dummy_client_mutex_ held exclusively.
     tl::expected<void, ErrorCode> unmap_shm_locked(const UUID &client_id);
     tl::expected<void, ErrorCode> ascend_unmap_shm_locked(

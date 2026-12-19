@@ -18,6 +18,7 @@ namespace mooncake {
 class RealClientHeartbeatTestPeer {
    public:
     using RegistrationGuard = RealClient::DummyRegistrationGuard;
+    using RequestGuard = RealClient::DummyRequestGuard;
     static auto& Mutex(RealClient& c) { return c.dummy_heartbeat_mutex_; }
     static auto& Heartbeats(RealClient& c) { return c.dummy_heartbeats_; }
     static auto& PingClient(RealClient& c) { return c.dummy_ping_client_; }
@@ -83,6 +84,54 @@ TEST(RealClientHeartbeatTest, RegistrationProtectsOnlyItsOwnClient) {
         EXPECT_TRUE(RealClientHeartbeatTestPeer::TryExpire(client, stale));
     }
     EXPECT_TRUE(RealClientHeartbeatTestPeer::TryExpire(client, registering));
+}
+
+TEST(RealClientHeartbeatTest, InflightRequestProtectsOnlyItsOwnClient) {
+    RealClient client;
+    const UUID busy{2, 1}, stale{2, 2};
+    Expire(client, busy);
+    Expire(client, stale);
+    {
+        RealClientHeartbeatTestPeer::RequestGuard request(client, busy);
+        EXPECT_FALSE(RealClientHeartbeatTestPeer::TryExpire(client, busy));
+        EXPECT_TRUE(RealClientHeartbeatTestPeer::TryExpire(client, stale));
+    }
+}
+
+// The heartbeat queued behind a long request runs only after the request
+// returns, so finishing the request has to renew the deadline by itself.
+TEST(RealClientHeartbeatTest, FinishedRequestRenewsHeartbeat) {
+    RealClient client;
+    const UUID id{2, 3};
+    Expire(client, id);
+    {
+        RealClientHeartbeatTestPeer::RequestGuard request(client, id);
+    }
+    EXPECT_FALSE(RealClientHeartbeatTestPeer::TryExpire(client, id));
+    EXPECT_FALSE(NeedsRemount(client, id));
+}
+
+TEST(RealClientHeartbeatTest, RequestFromUnknownClientDoesNotTrackIt) {
+    RealClient client;
+    const UUID id{2, 4};
+    {
+        RealClientHeartbeatTestPeer::RequestGuard request(client, id);
+    }
+    EXPECT_TRUE(RealClientHeartbeatTestPeer::Heartbeats(client).empty());
+}
+
+// A request that finishes after its client expired must not recreate the
+// heartbeat, otherwise the next ping would report OK instead of NEED_REMOUNT.
+TEST(RealClientHeartbeatTest, RequestAfterExpiryKeepsRemountPending) {
+    RealClient client;
+    const UUID id{2, 5};
+    Expire(client, id);
+    ASSERT_TRUE(RealClientHeartbeatTestPeer::TryExpire(client, id));
+    {
+        RealClientHeartbeatTestPeer::RequestGuard request(client, id);
+    }
+    EXPECT_TRUE(NeedsRemount(client, id));
+    EXPECT_TRUE(RealClientHeartbeatTestPeer::Heartbeats(client).empty());
 }
 
 TEST(RealClientHeartbeatTest, InvalidRegistrationDoesNotTrackClient) {

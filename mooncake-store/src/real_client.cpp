@@ -2912,6 +2912,7 @@ tl::expected<void, ErrorCode> RealClient::put_internal(
 tl::expected<void, ErrorCode> RealClient::put_dummy_helper(
     const std::string &key, std::span<const char> value,
     const ReplicateConfig &config, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -3036,6 +3037,7 @@ tl::expected<void, ErrorCode> RealClient::put_batch_dummy_helper(
     const std::vector<std::string> &keys,
     const std::vector<std::span<const char>> &values,
     const ReplicateConfig &config, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -3139,6 +3141,7 @@ tl::expected<void, ErrorCode> RealClient::put_parts_internal(
 tl::expected<void, ErrorCode> RealClient::put_parts_dummy_helper(
     const std::string &key, std::vector<std::span<const char>> values,
     const ReplicateConfig &config, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -4408,6 +4411,7 @@ tl::expected<void, ErrorCode> RealClient::release_hot_cache(
 tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>
 RealClient::acquire_buffer_dummy(const std::string &key,
                                  const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     // Pin mappings through I/O and publication without serializing readers.
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
@@ -4538,6 +4542,7 @@ tl::expected<void, ErrorCode> RealClient::batch_release_hot_cache(
 std::vector<tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>>
 RealClient::batch_acquire_buffer_dummy(const std::vector<std::string> &keys,
                                        const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     std::vector<tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>> results(
         keys.size(), tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
 
@@ -6200,6 +6205,7 @@ RealClient::batch_put_from_dummy_helper(
     const std::vector<uint64_t> &dummy_buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config,
     int32_t device_id, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     // Set the device context for the current thread
 #ifdef USE_ASCEND_DIRECT
     if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
@@ -6377,6 +6383,7 @@ int RealClient::upsert(const std::string &key, std::span<const char> value,
 tl::expected<void, ErrorCode> RealClient::upsert_dummy_helper(
     const std::string &key, std::span<const char> value,
     const ReplicateConfig &config, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -6486,6 +6493,7 @@ std::vector<int> RealClient::batch_upsert_from(
 tl::expected<void, ErrorCode> RealClient::upsert_from_dummy_helper(
     const std::string &key, uint64_t dummy_buffer, size_t size,
     const ReplicateConfig &config, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -6513,6 +6521,7 @@ RealClient::batch_upsert_from_dummy_helper(
     const std::vector<uint64_t> &dummy_buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config,
     const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -6619,6 +6628,7 @@ int RealClient::upsert_parts(const std::string &key,
 tl::expected<void, ErrorCode> RealClient::upsert_parts_dummy_helper(
     const std::string &key, std::vector<std::span<const char>> values,
     const ReplicateConfig &config, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -6706,6 +6716,7 @@ tl::expected<void, ErrorCode> RealClient::upsert_batch_dummy_helper(
     const std::vector<std::string> &keys,
     const std::vector<std::span<const char>> &values,
     const ReplicateConfig &config, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -6770,6 +6781,7 @@ RealClient::batch_get_into_dummy_helper(
     const std::vector<uint64_t> &dummy_buffers,
     const std::vector<size_t> &sizes, int32_t device_id,
     const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     // Hold shared_lock for the entire operation to prevent SHM from being
     // unmapped while batch_get_into_internal is using the translated buffers.
     auto lock = std::make_shared<std::shared_lock<std::shared_mutex>>(
@@ -6873,6 +6885,7 @@ RealClient::batch_put_from_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     return WithMappedDummyMultiBuffers<void>(
         client_id, device_id, keys, dummy_all_buffers, all_sizes,
         [&](const std::vector<std::vector<void *>> &real_buffers) {
@@ -6887,6 +6900,7 @@ std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_dummy_helper(
     const std::vector<std::vector<size_t>> &all_sizes,
     const std::vector<PieceTarget> &targets, const ReplicateConfig &config,
     int32_t device_id, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     if (keys.size() != dummy_all_buffers.size() ||
         keys.size() != all_sizes.size() || keys.size() != targets.size()) {
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -6937,6 +6951,7 @@ std::vector<tl::expected<void, ErrorCode>>
 RealClient::batch_write_from_cuda_ipc_dummy_helper(
     const std::vector<CudaIpcWriteRequest> &requests,
     const ReplicateConfig &config, const UUID &client_id, bool is_upsert) {
+    DummyRequestGuard request_guard(*this, client_id);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -7009,6 +7024,7 @@ RealClient::batch_write_from_cuda_ipc_dummy_helper(
 std::vector<tl::expected<int64_t, ErrorCode>>
 RealClient::batch_get_into_cuda_ipc_dummy_helper(
     const std::vector<CudaIpcReadRequest> &requests, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     {
         std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
         if (shm_contexts_.find(client_id) == shm_contexts_.end()) {
@@ -7046,6 +7062,7 @@ RealClient::batch_upsert_from_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     return WithMappedDummyMultiBuffers<void>(
         client_id, device_id, keys, dummy_all_buffers, all_sizes,
         [&](const std::vector<std::vector<void *>> &real_buffers) {
@@ -7060,6 +7077,7 @@ RealClient::batch_get_into_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node, int32_t device_id, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     return WithMappedDummyMultiBuffers<int64_t>(
         client_id, device_id, keys, dummy_all_buffers, all_sizes,
         [&](const std::vector<std::vector<void *>> &real_buffers) {
@@ -7072,6 +7090,7 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_shm_helper(
     const std::string &key, uint64_t dummy_buffer, size_t dst_offset,
     size_t src_offset, size_t size, bool size_is_buffer_capacity,
     bool verify_checksum, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -7139,6 +7158,7 @@ RealClient::get_into_ranges_shm_helper_impl(
     const std::map<std::string, CachedQueryResultResponse>
         &cached_query_results,
     int32_t device_id, const UUID &client_id) {
+    DummyRequestGuard request_guard(*this, client_id);
 #ifdef USE_ASCEND_DIRECT
     if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
             device_id)) {
@@ -9787,6 +9807,30 @@ RealClient::DummyRegistrationGuard::~DummyRegistrationGuard() {
     if (--it->second == 0) owner_.pending_dummy_registrations_.erase(it);
 }
 
+RealClient::DummyRequestGuard::DummyRequestGuard(RealClient &owner,
+                                                 const UUID &client_id)
+    : owner_(owner), client_id_(client_id) {
+    std::lock_guard<std::mutex> lock(owner_.dummy_heartbeat_mutex_);
+    ++owner_.inflight_dummy_requests_[client_id_];
+}
+
+RealClient::DummyRequestGuard::~DummyRequestGuard() {
+    std::lock_guard<std::mutex> lock(owner_.dummy_heartbeat_mutex_);
+    // Renew only a heartbeat that still exists. After an expiry the client's
+    // next ping must find no entry so that it receives NEED_REMOUNT.
+    auto heartbeat = owner_.dummy_heartbeats_.find(client_id_);
+    if (heartbeat != owner_.dummy_heartbeats_.end()) {
+        heartbeat->second.last_seen = std::chrono::steady_clock::now();
+    }
+    auto it = owner_.inflight_dummy_requests_.find(client_id_);
+    if (--it->second == 0) owner_.inflight_dummy_requests_.erase(it);
+}
+
+bool RealClient::has_pending_dummy_work_locked(const UUID &client_id) const {
+    return pending_dummy_registrations_.contains(client_id) ||
+           inflight_dummy_requests_.contains(client_id);
+}
+
 void RealClient::DummyRegistrationGuard::mark_registered(bool is_local_buffer) {
     std::lock_guard<std::mutex> lock(owner_.dummy_heartbeat_mutex_);
     if (owner_.dummy_ping_client_.expired()) return;
@@ -9838,7 +9882,7 @@ void RealClient::run_dummy_client_monitor_tick() {
         const auto now = std::chrono::steady_clock::now();
         for (const auto &[id, heartbeat] : dummy_heartbeats_) {
             if (now - heartbeat.last_seen > ttl &&
-                !pending_dummy_registrations_.contains(id)) {
+                !has_pending_dummy_work_locked(id)) {
                 expired_clients.push_back(id);
             }
         }
@@ -9855,10 +9899,10 @@ bool RealClient::try_expire_dummy_client(const UUID &client_id) {
         std::lock_guard<std::mutex> lock(dummy_heartbeat_mutex_);
         const auto now = std::chrono::steady_clock::now();
         auto it = dummy_heartbeats_.find(client_id);
-        // A ping or registration may have arrived while we waited for
-        // the SHM lock. Commit expiry only after checking again.
+        // A ping, registration or request may have arrived while we waited
+        // for the SHM lock. Commit expiry only after checking again.
         if (it == dummy_heartbeats_.end() ||
-            pending_dummy_registrations_.contains(client_id) ||
+            has_pending_dummy_work_locked(client_id) ||
             now - it->second.last_seen <= ttl) {
             return false;
         }
