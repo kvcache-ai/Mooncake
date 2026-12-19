@@ -41,6 +41,7 @@
 #include <dlfcn.h>
 
 #include "buffer_range_index.h"
+#include "char_util.h"
 #include "common.h"
 #include "config.h"
 #include "cuda_alike.h"
@@ -388,6 +389,24 @@ int RdmaTransport::install(std::string &local_server_name,
         rdma_server_name_ = local_server_name_;
     }
 
+#ifdef USE_CUDA
+    // Registration and routing must see the same preferred HCAs.
+    if (globalConfig().rdma_prefer_same_switch &&
+        !globalConfig().rdma_data_direct) {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) == cudaSuccess && count > 0) {
+            std::vector<std::string> gpu_bdfs(count);
+            for (int i = 0; i < count; ++i) {
+                char bdf[32];
+                if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), i) != cudaSuccess)
+                    continue;
+                for (char *p = bdf; *p; ++p) *p = to_lower(*p);
+                gpu_bdfs[i] = bdf;
+            }
+            local_topology_->preferSameSwitch(gpu_bdfs);
+        }
+    }
+#endif
     auto ret = initializeRdmaResources();
     if (ret) {
         LOG(ERROR) << "RdmaTransport: cannot initialize RDMA resources";

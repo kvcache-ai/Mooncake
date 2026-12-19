@@ -92,6 +92,10 @@ class Topology {
 
     int disableDevice(const std::string &device_name);
 
+    // Rank the local topology before RDMA assigns context and MR slots.
+    void preferSameSwitch(const std::vector<std::string> &gpu_bdfs,
+                          const std::string &sysfs = "/sys");
+
     std::string toString() const;
 
     Json::Value toJson() const;

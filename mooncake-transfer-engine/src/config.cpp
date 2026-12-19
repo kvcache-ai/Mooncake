@@ -651,6 +651,11 @@ void loadGlobalConfig(GlobalConfig& config) {
         }
     }
 
+    if (const char* value = std::getenv("MC_RDMA_PREFER_SAME_SWITCH")) {
+        parseBoolConfigEnv(value, "MC_RDMA_PREFER_SAME_SWITCH",
+                           config.rdma_prefer_same_switch);
+    }
+
     if (std::getenv("MC_ENABLE_DEST_DEVICE_AFFINITY")) {
         config.enable_dest_device_affinity = true;
     }
@@ -1174,6 +1179,7 @@ void dumpGlobalConfig() {
               << (config.mlx5_qp_lag_port_balance ? "true" : "false");
     LOG(INFO) << "rdma_write_prefer_dest_nic = "
               << (config.rdma_write_prefer_dest_nic ? "true" : "false");
+    LOG(INFO) << "rdma_prefer_same_switch = " << config.rdma_prefer_same_switch;
     LOG(INFO) << "log_rdma_slice_affinity = "
               << (config.log_rdma_slice_affinity ? "true" : "false");
     LOG(INFO) << "track_rdma_posted_slices = "

@@ -189,6 +189,10 @@ TEST_P(RdmaLocalNicGpuTest, TwoEnginesRegisterAndTransferAcrossMrBoundaries) {
                     ASSERT_EQ(cudaMemcpy(buffer->ptr, initial.data(), size,
                                          cudaMemcpyHostToDevice),
                               cudaSuccess);
+#ifdef USE_CUDA
+                    // Finish the pageable H2D initialization before RDMA.
+                    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+#endif
                     auto batch = rdma->allocateBatchID(1);
                     Transport::TransferRequest request;
                     request.opcode = opcode;
