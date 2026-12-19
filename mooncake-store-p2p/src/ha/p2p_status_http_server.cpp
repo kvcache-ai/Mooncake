@@ -6,6 +6,7 @@
 
 #include "ha/ha_metric_manager.h"
 #include "ha/ha_status.h"
+#include "http_body_limit.h"
 #include "master/p2p_master_metric_manager.h"
 #include "version.h"
 
@@ -69,6 +70,8 @@ void P2PStatusHttpServer::Start() {
 
     server_ = std::make_unique<coro_http::coro_http_server>(
         /*thread_num=*/1, port_, host_);
+    // Copied onto each connection at accept time.
+    server_->set_max_http_body_size(kMaxHttpBodyBytes);
     RegisterStatusHttpHandlers(*server_);
     // Component info is process scoped. Initialize it before the supervisor
     // HTTP server becomes reachable so standby /metrics scrapes are complete.

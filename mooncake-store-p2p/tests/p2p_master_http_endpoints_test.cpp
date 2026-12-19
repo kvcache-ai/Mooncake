@@ -40,6 +40,7 @@
 #include "ha/ha_metric_manager.h"
 #include "ha/ha_status.h"
 #include "ha/p2p_status_http_server.h"
+#include "http_body_limit_test_helper.h"
 #include "master/p2p_master.h"
 #include "master/p2p_rpc_service.h"
 #include "common/types.h"
@@ -376,11 +377,15 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointInvokesCallback) {
         });
     ASSERT_TRUE(service.init().has_value());
 
+    const auto url = "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
+                     "/ha/stepdown";
+    ExpectOversizedPostRejected(url);
+    ASSERT_EQ(accepted.wait_for(std::chrono::seconds(0)),
+              std::future_status::timeout);
+
     const auto before_ms = UnixTimeMs();
     const auto steady_before = std::chrono::steady_clock::now();
-    const auto response =
-        HttpPost("http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
-                 "/ha/stepdown");
+    const auto response = HttpPost(url);
     const auto steady_after = std::chrono::steady_clock::now();
     const auto after_ms = UnixTimeMs();
     ASSERT_EQ(response.status, 200) << "body=" << response.resp_body;
@@ -1459,6 +1464,9 @@ TEST_F(P2PMasterHttpEndpointsTest, StatusServerServesStandbyDiagnostics) {
     auto& status = HAStatusManager::instance();
     status.Configure(/*ha_enabled=*/true, "test_cluster", "");
     status.SetRoleState("standby", "WATCHING");
+
+    // The standby only registers GET routes. YLT checks POST length before routing.
+    ExpectOversizedPostRejected(status_base_url + "/ha/status");
 
     auto health = HttpGet(status_base_url + "/health");
     ASSERT_EQ(health.status, 200) << "body=" << health.resp_body;
