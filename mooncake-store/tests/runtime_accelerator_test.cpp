@@ -1,3 +1,4 @@
+#include "device/accelerator_registry.h"
 #include "device/runtime_accelerator.h"
 
 #include <cstring>
@@ -169,6 +170,21 @@ TEST(RuntimeAcceleratorTest, CopyAutoRejectsCrossRuntimeDevicePairs) {
     EXPECT_EQ(src_device.current_device_id(), -1);
     EXPECT_EQ(dst_device.current_device_id(), -1);
 }
+
+#if defined(USE_HIP)
+// The device registers itself from a static initializer; a test linked
+// against the static Store archive only sees it when the registry pulls its
+// object file in.
+TEST(AcceleratorRegistryTest, HipDeviceIsRegistered) {
+    const auto* device =
+        GetAcceleratorRegistry().GetDevice(AcceleratorVendor::kHip);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(device->Vendor(), AcceleratorVendor::kHip);
+    // Host memory stays host memory with or without a GPU.
+    char host[16] = {};
+    EXPECT_EQ(device->QueryPointer(host).kind, MemoryKind::kHost);
+}
+#endif
 
 }  // namespace
 }  // namespace mooncake::device

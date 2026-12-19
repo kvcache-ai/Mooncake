@@ -18,6 +18,7 @@
 #include "config/fileread_worker_pool_config.h"
 #include "config/nof_worker_pool_config.h"
 #include "device/accelerator_registry.h"
+#include "device_relay.h"
 #include "transfer_engine.h"
 #include "transport/transport.h"
 #ifdef USE_TENT
@@ -1281,6 +1282,21 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
         operation_count += all_slices[i].size();
     }
 
+    if (!use_local_memcpy && device_relay_) {
+        std::vector<DeviceRelayPart> parts;
+        parts.reserve(replicas.size());
+        for (size_t i = 0; i < replicas.size(); ++i) {
+            parts.push_back(
+                {&replicas[i].get_memory_descriptor().buffer_descriptor,
+                 &all_slices[i], 0});
+        }
+        if (auto relayed = submitDeviceRelay(parts, op_code, intent)) {
+            for (auto& slices : all_slices)
+                updateTransferMetrics(slices, op_code);
+            return relayed;
+        }
+    }
+
     std::vector<TransferRequest> requests;
     std::vector<MemcpyOperation> memcpy_operations;
     if (use_local_memcpy)
@@ -1925,6 +1941,11 @@ std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
                    << handle.buffer_address_;
         return std::nullopt;
     }
+    if (device_relay_) {
+        if (auto relayed = submitDeviceRelay({{&handle, &slices, src_offset}},
+                                             op_code, intent))
+            return relayed;
+    }
     SegmentHandle seg = 0;
 #ifdef USE_TENT
     if (tent_engine_) {
@@ -1969,6 +1990,63 @@ std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
         requests.emplace_back(request);
     }
     return submitTransfer(requests, intent);
+}
+
+void TransferSubmitter::setDeviceRelay(
+    std::shared_ptr<store::DeviceRelay> relay) {
+    device_relay_ = std::move(relay);
+}
+
+std::optional<TransferFuture> TransferSubmitter::submitDeviceRelay(
+    const std::vector<DeviceRelayPart>& parts, TransferRequest::OpCode op_code,
+    TransferIntent intent) {
+    if (tent_engine_ || parts.empty()) return std::nullopt;
+
+    std::vector<store::DeviceRelayTransfer> transfers;
+    for (const auto& part : parts) {
+        const std::string& endpoint = part.handle->transport_endpoint_;
+        const uint64_t remote =
+            static_cast<uint64_t>(part.handle->buffer_address_) + part.offset;
+        uint64_t length = 0;
+        for (const auto& slice : *part.slices) {
+            // The engine path decides what a slice without memory means.
+            if (!slice.ptr) return std::nullopt;
+            length += slice.size;
+        }
+        // All of it or none: a relayed transfer is redone as a whole.
+        if (!device_relay_->eligible(endpoint, remote, length, *part.slices))
+            return std::nullopt;
+        uint64_t offset = 0;
+        for (const auto& slice : *part.slices) {
+            transfers.push_back(
+                {endpoint, slice.ptr, remote + offset, slice.size});
+            offset += slice.size;
+        }
+    }
+
+    auto fallback = [this, transfers, op_code, intent]() -> ErrorCode {
+        std::vector<TransferRequest> requests;
+        requests.reserve(transfers.size());
+        for (const auto& transfer : transfers) {
+            const SegmentHandle segment =
+                engine_.openSegment(transfer.endpoint);
+            if (segment == static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT))
+                return ErrorCode::TRANSFER_FAIL;
+            TransferRequest request;
+            request.opcode = op_code;
+            request.source = static_cast<char*>(transfer.local);
+            request.target_id = segment;
+            request.target_offset = transfer.remote;
+            request.length = transfer.length;
+            requests.push_back(request);
+        }
+        auto future = submitTransfer(requests, intent);
+        return future ? future->get() : ErrorCode::TRANSFER_FAIL;
+    };
+    auto state = device_relay_->submit(std::move(transfers), op_code,
+                                       std::move(fallback));
+    if (!state) return std::nullopt;
+    return TransferFuture(std::move(state));
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitMemoryReadOperation(
