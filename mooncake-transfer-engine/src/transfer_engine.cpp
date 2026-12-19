@@ -233,6 +233,13 @@ int TransferEngine::freeSharedMemory(void* addr) {
     return impl_->freeSharedMemory(addr);
 }
 
+Status TransferEngine::submitReceiverVisibleWrite(
+    BatchID batch_id, const std::vector<TransferRequest>& entries) {
+    if (hasProducerEvent(entries))
+        return Status::NotImplemented("producer_event requires TENT");
+    return impl_->submitReceiverVisibleWrite(batch_id, entries);
+}
+
 Status TransferEngine::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
     if (hasProducerEvent(entries))
@@ -1019,6 +1026,16 @@ Status TransferEngine::cancelBatch(BatchID batch_id) {
         return Status::NotImplemented(
             "TransferEngine::cancelBatch is not supported with TENT");
     return impl_->cancelBatch(batch_id);
+}
+
+Status TransferEngine::submitReceiverVisibleWrite(
+    BatchID batch_id, const std::vector<TransferRequest>& entries) {
+    if (use_tent_)
+        return Status::NotImplemented(
+            "receiver-visible WRITE requires classic TE");
+    if (hasProducerEvent(entries))
+        return Status::NotImplemented("producer_event requires TENT");
+    return impl_->submitReceiverVisibleWrite(batch_id, entries);
 }
 
 Status TransferEngine::submitTransfer(
