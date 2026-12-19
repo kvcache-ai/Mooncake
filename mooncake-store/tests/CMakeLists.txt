@@ -264,6 +264,24 @@ add_store_test(master_admin_server_test master_admin_server_test.cpp)
 add_store_test(posix_file_test posix_file_test.cpp)
 add_store_test(thread_pool_test thread_pool_test.cpp)
 add_store_test(transfer_task_test transfer_task_test.cpp)
+if(UNIX
+   AND NOT APPLE
+   AND NOT BUILD_SHARED_LIBS)
+  target_compile_definitions(transfer_task_test
+                             PRIVATE MOONCAKE_TEST_WRAPPED_OPEN_SEGMENT)
+  target_link_options(
+    transfer_task_test
+    PRIVATE
+    "-Wl,--wrap=_ZN8mooncake14TransferEngine11openSegmentERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+  )
+  if(USE_TENT)
+    target_link_options(
+      transfer_task_test
+      PRIVATE
+      "-Wl,--wrap=_ZN8mooncake4tent14TransferEngine11openSegmentERmRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+    )
+  endif()
+endif()
 add_store_test(nvmeof_initiator_test nvmeof_initiator_test.cpp)
 add_store_test(nof_page_registry_test nof_page_registry_test.cpp)
 add_store_test(nof_probe_context_pool_test nof_probe_context_pool_test.cpp)
@@ -283,6 +301,12 @@ if(USE_TENT)
       transfer_task_test
       --gtest_filter=TransferTaskTest.NativeScatterPreservesSharedRemoteSegment)
   set_tests_properties(transfer_task_tent_shared_segment_test
+                       PROPERTIES ENVIRONMENT "MC_USE_TENT=1" TIMEOUT 30)
+  add_test(
+    NAME transfer_task_tent_batch_open_segment_test
+    COMMAND transfer_task_test
+            --gtest_filter=TransferTaskTest.SubmitBatchDeduplicatesOpenSegment)
+  set_tests_properties(transfer_task_tent_batch_open_segment_test
                        PROPERTIES ENVIRONMENT "MC_USE_TENT=1" TIMEOUT 30)
 endif()
 find_package(CUDAToolkit QUIET)

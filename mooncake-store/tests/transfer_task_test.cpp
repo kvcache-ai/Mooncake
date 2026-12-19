@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <limits>
@@ -20,6 +21,44 @@
 #include "pinned_buffer_pool.h"
 #if defined(USE_CUDA) || defined(MOONCAKE_TEST_CUDA_H2D)
 #include <cuda_runtime_api.h>
+#endif
+
+#ifdef MOONCAKE_TEST_WRAPPED_OPEN_SEGMENT
+namespace {
+std::atomic<size_t> g_classic_open_segment_calls{0};
+std::atomic<size_t> g_tent_open_segment_calls{0};
+
+void ResetOpenSegmentCallCounts() {
+    g_classic_open_segment_calls.store(0, std::memory_order_relaxed);
+    g_tent_open_segment_calls.store(0, std::memory_order_relaxed);
+}
+}  // namespace
+
+extern "C" {
+uint64_t
+__real__ZN8mooncake14TransferEngine11openSegmentERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE(
+    void* self, const std::string& name);
+uint64_t
+__wrap__ZN8mooncake14TransferEngine11openSegmentERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE(
+    void* self, const std::string& name) {
+    g_classic_open_segment_calls.fetch_add(1, std::memory_order_relaxed);
+    return __real__ZN8mooncake14TransferEngine11openSegmentERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE(
+        self, name);
+}
+
+#ifdef USE_TENT
+mooncake::Status
+__real__ZN8mooncake4tent14TransferEngine11openSegmentERmRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE(
+    void* self, uint64_t& handle, const std::string& name);
+mooncake::Status
+__wrap__ZN8mooncake4tent14TransferEngine11openSegmentERmRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE(
+    void* self, uint64_t& handle, const std::string& name) {
+    g_tent_open_segment_calls.fetch_add(1, std::memory_order_relaxed);
+    return __real__ZN8mooncake4tent14TransferEngine11openSegmentERmRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE(
+        self, handle, name);
+}
+#endif
+}
 #endif
 
 namespace mooncake {
@@ -720,6 +759,153 @@ TEST_F(TransferTaskTest, RemoteTransferWaitCompletesCorrectly) {
     }
     EXPECT_EQ(client.unregisterLocalMemory(local.data()), 0);
     EXPECT_EQ(server.unregisterLocalMemory(remote.data()), 0);
+}
+
+TEST_F(TransferTaskTest, SubmitBatchDeduplicatesOpenSegment) {
+    ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
+    ScopedEnvVar tent_config("MC_TENT_CONF", nullptr);
+    constexpr size_t kChunkSize = 64;
+    constexpr size_t kReplicas = 4;
+
+    TransferEngine client(false), server_a(false), server_b(false);
+    ASSERT_EQ(client.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    ASSERT_EQ(server_a.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    ASSERT_EQ(server_b.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    if (!client.isUsingTent()) {
+        ASSERT_NE(client.installTransport("tcp", nullptr), nullptr);
+        ASSERT_NE(server_a.installTransport("tcp", nullptr), nullptr);
+        ASSERT_NE(server_b.installTransport("tcp", nullptr), nullptr);
+    }
+
+    std::vector<char> local(kReplicas * kChunkSize, 0);
+    std::vector<char> remote_a(kReplicas * kChunkSize, 'A');
+    std::vector<char> remote_b(kReplicas * kChunkSize, 'B');
+    ASSERT_EQ(client.registerLocalMemory(local.data(), local.size(), "cpu:0"),
+              0);
+    ASSERT_EQ(
+        server_a.registerLocalMemory(remote_a.data(), remote_a.size(), "cpu:0"),
+        0);
+    ASSERT_EQ(
+        server_b.registerLocalMemory(remote_b.data(), remote_b.size(), "cpu:0"),
+        0);
+
+    auto make_replica = [](char* base, size_t size,
+                           const std::string& endpoint) {
+        MemoryDescriptor memory;
+        memory.buffer_descriptor.buffer_address_ =
+            reinterpret_cast<uintptr_t>(base);
+        memory.buffer_descriptor.size_ = size;
+        memory.buffer_descriptor.transport_endpoint_ = endpoint;
+        memory.buffer_descriptor.protocol_ = "tcp";
+        Replica::Descriptor replica;
+        replica.descriptor_variant = memory;
+        replica.status = ReplicaStatus::COMPLETE;
+        return replica;
+    };
+
+    std::vector<std::vector<Slice>> slices;
+    for (size_t i = 0; i < kReplicas; ++i) {
+        slices.push_back({{local.data() + i * kChunkSize, kChunkSize}});
+    }
+    const std::string ep_a = server_a.getLocalIpAndPort();
+    const std::string ep_b = server_b.getLocalIpAndPort();
+
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(client, backend, client.getLocalIpAndPort());
+
+    auto open_calls = [&]() -> size_t {
+#ifdef MOONCAKE_TEST_WRAPPED_OPEN_SEGMENT
+        return client.isUsingTent()
+                   ? g_tent_open_segment_calls.load(std::memory_order_relaxed)
+                   : g_classic_open_segment_calls.load(
+                         std::memory_order_relaxed);
+#else
+        return 0;
+#endif
+    };
+
+    // Case 1: All replicas share one endpoint (group_by_target hot path).
+    {
+        std::vector<Replica::Descriptor> same_ep_replicas;
+        for (size_t i = 0; i < kReplicas; ++i) {
+            same_ep_replicas.push_back(make_replica(
+                remote_a.data() + i * kChunkSize, kChunkSize, ep_a));
+        }
+        std::fill(local.begin(), local.end(), 0);
+#ifdef MOONCAKE_TEST_WRAPPED_OPEN_SEGMENT
+        ResetOpenSegmentCallCounts();
+#endif
+        auto future = submitter.submit_batch(same_ep_replicas, slices,
+                                             TransferRequest::READ,
+                                             TransferIntent::kForegroundGet);
+        ASSERT_TRUE(future);
+        ASSERT_EQ(future->get(), ErrorCode::OK);
+        EXPECT_EQ(local, remote_a);
+#ifdef MOONCAKE_TEST_WRAPPED_OPEN_SEGMENT
+        EXPECT_EQ(open_calls(), 1u);
+#endif
+    }
+
+    // Case 2: Mixed alternating endpoints [A, B, A, B].
+    {
+        std::vector<Replica::Descriptor> mixed_replicas;
+        for (size_t i = 0; i < kReplicas; ++i) {
+            const bool use_a = (i % 2 == 0);
+            mixed_replicas.push_back(make_replica(
+                (use_a ? remote_a.data() : remote_b.data()) + i * kChunkSize,
+                kChunkSize, use_a ? ep_a : ep_b));
+        }
+        std::fill(local.begin(), local.end(), 0);
+#ifdef MOONCAKE_TEST_WRAPPED_OPEN_SEGMENT
+        ResetOpenSegmentCallCounts();
+#endif
+        auto future = submitter.submit_batch(mixed_replicas, slices,
+                                             TransferRequest::READ,
+                                             TransferIntent::kForegroundGet);
+        ASSERT_TRUE(future);
+        ASSERT_EQ(future->get(), ErrorCode::OK);
+        for (size_t i = 0; i < kReplicas; ++i) {
+            const char expected = (i % 2 == 0) ? 'A' : 'B';
+            for (size_t j = 0; j < kChunkSize; ++j) {
+                EXPECT_EQ(local[i * kChunkSize + j], expected);
+            }
+        }
+#ifdef MOONCAKE_TEST_WRAPPED_OPEN_SEGMENT
+        EXPECT_EQ(open_calls(), 2u);
+#endif
+    }
+
+    // Case 3: Repeated valid endpoint followed by empty endpoint preserves
+    // each backend's existing error contract (Classic rejects at openSegment;
+    // TENT maps "" to LOCAL_SEGMENT_ID and fails when reading the remote addr).
+    {
+        std::vector<Replica::Descriptor> invalid_replicas{
+            make_replica(remote_a.data(), kChunkSize, ep_a),
+            make_replica(remote_a.data() + kChunkSize, kChunkSize, ep_a),
+            make_replica(remote_a.data() + 2 * kChunkSize, kChunkSize, ""),
+        };
+        std::vector<std::vector<Slice>> three_slices(slices.begin(),
+                                                     slices.begin() + 3);
+#ifdef MOONCAKE_TEST_WRAPPED_OPEN_SEGMENT
+        ResetOpenSegmentCallCounts();
+#endif
+        auto future = submitter.submit_batch(invalid_replicas, three_slices,
+                                             TransferRequest::READ,
+                                             TransferIntent::kForegroundGet);
+        if (client.isUsingTent()) {
+            ASSERT_TRUE(future);
+            EXPECT_NE(future->get(), ErrorCode::OK);
+        } else {
+            EXPECT_FALSE(future);
+        }
+#ifdef MOONCAKE_TEST_WRAPPED_OPEN_SEGMENT
+        EXPECT_EQ(open_calls(), 2u);
+#endif
+    }
+
+    EXPECT_EQ(client.unregisterLocalMemory(local.data()), 0);
+    EXPECT_EQ(server_a.unregisterLocalMemory(remote_a.data()), 0);
+    EXPECT_EQ(server_b.unregisterLocalMemory(remote_b.data()), 0);
 }
 
 // Test TransferStrategy enum and stream operator
