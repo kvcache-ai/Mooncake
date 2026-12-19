@@ -2,16 +2,20 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <future>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "client_service.h"
 #include "common/read_singleflight.h"
+#include "cold_write_journal.h"
+#include "timer_scheduler.h"
 #include "client_buffer.h"
 #include "storage_backend.h"
 #include "pinned_buffer_pool.h"
@@ -19,6 +23,25 @@
 namespace mooncake {
 
 struct SsdMetric;
+
+// Keeps fast offload polling separate from the regular maintenance deadline.
+// The heartbeat timer records a regular tick only after that tick has run.
+class FileStorageHeartbeatSchedule {
+   public:
+    using Clock = std::chrono::steady_clock;
+
+    bool ShouldRunMaintenance(Clock::time_point now) const;
+    void RecordMaintenance(Clock::time_point now,
+                           Clock::duration regular_interval);
+    void RecordFailure();
+    Clock::time_point NextPoll(Clock::time_point now, bool productive,
+                               Clock::duration regular_interval,
+                               Clock::duration busy_interval);
+
+   private:
+    Clock::time_point next_maintenance_{};
+    Clock::time_point busy_until_{};
+};
 
 class FileStorage {
    public:
@@ -34,6 +57,22 @@ class FileStorage {
     tl::expected<void, ErrorCode> Init();
 
     void RemoveAll();
+    tl::expected<std::shared_ptr<ColdWriteBuffer>, ErrorCode>
+    CreateColdWriteBuffer(uint64_t size);
+    tl::expected<void, ErrorCode> PrepareColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> CancelUnpublishedColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> RecoverOffloadedObjects(
+        const std::vector<std::string>& keys,
+        std::vector<StorageObjectMetadata>& metadatas);
+
+    tl::expected<int64_t, ErrorCode> OffloadStream(
+        const std::string& key, uint64_t size,
+        const StorageBackendInterface::StreamWriter& writer,
+        std::function<ErrorCode(const std::vector<std::string>&,
+                                std::vector<StorageObjectMetadata>&)>
+            complete);
 
     /**
      * @brief Deregisters this store's disk tier from the master, then waits out
@@ -170,6 +209,8 @@ class FileStorage {
         PrefetchKeyCallback on_key_done = nullptr,
         const std::string& tenant_id = "");
 
+    void RecordPrefetchFailure();
+
     /**
      * @brief Local SSD object size from the storage backend's authoritative
      * metadata (with tenant-scoped key fallback). Remote callers' size hints
@@ -188,6 +229,12 @@ class FileStorage {
 
    private:
     friend class FileStorageTest;
+#ifdef USE_URING
+    // Inject the capability probe without changing process-global state.
+    FileStorage(const FileStorageConfig& config, std::shared_ptr<Client> client,
+                const std::string& local_rpc_addr, SsdMetric* ssd_metric,
+                bool (*uring_supported)());
+#endif
     friend class FileStorageShutdownTestPeer;
     std::mutex shutdown_mutex_;
     bool staging_registered_ = false;
@@ -257,10 +304,14 @@ class FileStorage {
 
     /**
      * @brief Offload object data and metadata.
+     * @param productive On successful return, set to true when this cycle
+     *        stored at least one object. Deferred-only work keeps the current
+     *        polling cadence.
      * @return tl::expected<void, ErrorCode> indicating operation status.
      */
     tl::expected<void, ErrorCode> OffloadObjects(
-        const std::vector<OffloadTaskItem>& offloading_objects);
+        const std::vector<OffloadTaskItem>& offloading_objects,
+        bool* productive = nullptr);
 
     /**
      * @brief Classifies a BatchOffload error as affecting only the current
@@ -288,13 +339,16 @@ class FileStorage {
      * client.
      * 2. Receives feedback on which objects should be offloaded.
      * 3. Triggers asynchronous offloading of pending objects.
-     * 4. If offload work was returned, pulls and processes any pending L2->L1
-     *    promotion tasks queued by the master (mirror of step 1+2 in the
-     *    reverse direction).
-     * 5. Runs proactive local-disk watermark eviction.
+     * 4. On regular ticks, pulls and processes pending L2->L1 promotion tasks.
+     * 5. On regular ticks, runs proactive local-disk watermark eviction.
+     * @param run_maintenance Whether promotion and watermark maintenance are
+     *        due on this tick. Defaults to the legacy full heartbeat behavior.
+     * @param productive Set to true only when offload work was stored,
+     *        allowing the caller to schedule a fast re-poll.
      * @return tl::expected<void, ErrorCode> indicating operation status.
      */
-    tl::expected<void, ErrorCode> Heartbeat();
+    tl::expected<void, ErrorCode> Heartbeat(bool run_maintenance = true,
+                                            bool* productive = nullptr);
 
     /**
      * @brief Drives the L2->L1 promotion pipeline for one heartbeat tick.
@@ -356,7 +410,7 @@ class FileStorage {
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
         bool prefer_pinned);
 
-    void ClientBufferGCThreadFunc();
+    void RunClientBufferGC();
 
     /**
      * @brief Re-registers all offloaded objects with the master.
@@ -403,9 +457,6 @@ class FileStorage {
     int CheckFilesystem(bool sync_first) const;
     // Heartbeat: latch the drain and hand pending offload work back.
     void ApplyDiskFence();
-    // Heartbeat thread: NACK the tasks carried for the backend's ungrouped
-    // pool and drop the pool (see deferred_task_by_storage_key_).
-    void NackCarriedOffloadTasks();
     // Heartbeat, while draining_: unmount until the master acknowledges it
     // (the master treats an already-unmounted segment as success).
     void UnmountLocalDiskIfPending();
@@ -505,11 +556,16 @@ class FileStorage {
     // Tasks for keys the bucket backend deferred to its ungrouped pool, keyed
     // by tenant-scoped storage key. Consumed (merged into task_by_storage_key)
     // on the next OffloadObjects call, when the backend re-emits those keys in
-    // a bucket. Only touched from the offload worker path (single-threaded);
+    // a bucket. Only touched by the coordinator under offload_cycle_mutex_;
     // lost on restart together with the backend's in-memory ungrouped pool,
     // in which case the master's TTL reaper reclaims the orphaned tasks.
     std::unordered_map<std::string, OffloadTaskItem>
         deferred_task_by_storage_key_;
+
+    // The coordinator joins every worker before releasing the cycle lock.
+    std::mutex offload_cycle_mutex_;
+    void NotifyFailedOffloads(const std::vector<OffloadTaskItem>& tasks);
+    void CancelDeferredOffloads();  // Caller holds offload_cycle_mutex_.
 
     // Singleflight for cold reads. The first reader of an exact batch becomes
     // the leader and does the SSD I/O; readers that request the same key/size
@@ -524,6 +580,12 @@ class FileStorage {
     // fast read is never delayed.
     std::atomic<int> cold_read_waiters_required_for_test_{0};
 
+    std::unique_ptr<ColdWriteJournal> cold_write_journal_;
+    std::shared_ptr<std::atomic<uint64_t>> cold_staging_bytes_{
+        std::make_shared<std::atomic<uint64_t>>(0)};
+    // Bucket writers share this lock. Stream writes and RemoveAll need it
+    // exclusively. Acquire after offload_cycle_mutex_ when both are needed.
+    std::shared_mutex disk_write_mutex_;
     mutable Mutex offloading_mutex_;
     bool GUARDED_BY(offloading_mutex_) enable_offloading_;
     // Held by Heartbeat from before it takes offload tasks until its offload
@@ -533,10 +595,11 @@ class FileStorage {
     // the master then ends this store's copies and may free their sources
     // (async offload-on-evict). Taken before offloading_mutex_.
     mutable Mutex offload_pass_mutex_ ACQUIRED_BEFORE(offloading_mutex_);
-    std::atomic<bool> heartbeat_running_;
-    std::thread heartbeat_thread_;
-    std::atomic<bool> client_buffer_gc_running_;
-    std::thread client_buffer_gc_thread_;
+    std::optional<TimerScheduler> background_scheduler_;
+    std::mutex heartbeat_wake_mutex_;
+    TimerScheduler::TimerPtr heartbeat_timer_;
+    FileStorageHeartbeatSchedule heartbeat_schedule_;
+    TimerScheduler::TimerPtr client_buffer_gc_timer_;
     std::future<void> rescan_future_;
     std::atomic<bool> metadata_resync_pending_{false};
     // Set by DrainLocalDiskSegment (again under offloading_mutex_). Stops
@@ -567,8 +630,6 @@ class FileStorage {
         queued_disk_failure_;
     // Test-only replacement for CheckFilesystem; returns errno.
     std::function<int(bool sync_first)> test_filesystem_check_;
-    std::mutex heartbeat_wake_mutex_;
-    std::condition_variable heartbeat_wake_cv_;
 
     // Reclaim state, touched by the heartbeat thread only.
     std::unordered_map<int64_t, std::vector<std::string>> reclaim_dead_keys_;

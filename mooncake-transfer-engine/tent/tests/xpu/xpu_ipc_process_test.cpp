@@ -150,9 +150,6 @@ int peerMain(int cmd_fd, int reply_fd, bool undumpable) {
         XpuPlatform::IpcExport exported;
         if (!xpu || !xpu->exportIpc(buffer, kLength, exported).ok()) status = 2;
     }
-    // allocateLocalMemory picks a concrete transport in opts.type; register
-    // with every transport so the buffer carries the XPU tag and IPC handle.
-    opts.type = UNSPEC;
     if (status == 0 &&
         !engine->registerLocalMemory({buffer}, {kLength}, opts).ok())
         status = 1;
@@ -283,7 +280,7 @@ class XpuIpcProcessTest : public ::testing::TestWithParam<bool> {
         opts.location = location;
         ASSERT_TRUE(engine_->allocateLocalMemory(out, kLength, opts).ok());
         ASSERT_NE(*out, nullptr);
-        opts.type = UNSPEC;
+        if (std::string(location) == "cpu:0") opts.type = UNSPEC;
         ASSERT_TRUE(engine_->registerLocalMemory({*out}, {kLength}, opts).ok());
     }
     TransferStatus wait(BatchID batch) {

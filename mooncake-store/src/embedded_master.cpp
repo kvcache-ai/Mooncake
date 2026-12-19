@@ -4,7 +4,6 @@
 #include <cstdlib>
 #include <exception>
 #include <string_view>
-#include <thread>
 
 #include <glog/logging.h>
 #include "http_metadata_server.h"
@@ -98,6 +97,10 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
             wms_cfg.offload_on_evict_async =
                 config.offload_on_evict_async.value();
         }
+        if (config.offload_ordered_buckets.has_value()) {
+            wms_cfg.offload_ordered_buckets =
+                config.offload_ordered_buckets.value();
+        }
         wms_cfg.eviction_ratio = DEFAULT_EVICTION_RATIO;
         wms_cfg.eviction_high_watermark_ratio =
             config.eviction_high_watermark_ratio.has_value()
@@ -170,8 +173,7 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
             Stop();
             return false;
         }
-        rpc_port_ = static_cast<int>(server_->port());
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        rpc_port_ = server_->port();
         LOG(INFO) << "Embedded master started on " << master_address()
                   << ", metrics_port=" << http_metrics_port_
                   << ", metadata_port=" << http_metadata_port_;
