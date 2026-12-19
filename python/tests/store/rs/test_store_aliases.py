@@ -313,3 +313,57 @@ def test_raw_batch_put_accepts_positional_config(store_module, method, pointers,
     assert calls[0][2]["preferred_segments"] == ["rack-a"]
     with pytest.raises(TypeError, match="multiple values"):
         put(["key"], pointers, sizes, config, config=None)
+
+
+def _record_setup(store_module):
+    store = object.__new__(store_module.MooncakeDistributedStore)
+    calls = []
+
+    def record(name, *args, **kwargs):
+        calls.append((name, args, kwargs))
+        return 0
+
+    store._invoke = record
+    return store, calls
+
+
+_UPSTREAM_SETUP_CONFIG = {
+    "local_hostname": "node-a",
+    "metadata_server": "P2PHANDSHAKE",
+    "master_server_addr": "redis://127.0.0.1:6379/0",
+}
+
+
+def test_setup_config_accepts_upstream_tenant_id(store_module, monkeypatch) -> None:
+    monkeypatch.delenv("MC_STORE_RS_TENANT", raising=False)
+    store, calls = _record_setup(store_module)
+
+    assert store.setup({**_UPSTREAM_SETUP_CONFIG, "tenant_id": "tenant-a"}) == 0
+
+    assert calls[0][0] == "setup"
+    assert calls[0][2]["tenant"] == "tenant-a"
+
+
+def test_setup_config_tenant_id_overrides_env_default(
+    store_module, monkeypatch
+) -> None:
+    monkeypatch.setenv("MC_STORE_RS_TENANT", "tenant-from-env")
+    store, calls = _record_setup(store_module)
+
+    store.setup({**_UPSTREAM_SETUP_CONFIG, "tenant_id": "tenant-a"})
+
+    assert calls[0][2]["tenant"] == "tenant-a"
+
+
+def test_setup_config_rejects_conflicting_tenant_and_tenant_id(
+    store_module, monkeypatch
+) -> None:
+    monkeypatch.delenv("MC_STORE_RS_TENANT", raising=False)
+    store, calls = _record_setup(store_module)
+
+    store.setup({**_UPSTREAM_SETUP_CONFIG, "tenant": "same", "tenant_id": "same"})
+    assert calls[0][2]["tenant"] == "same"
+
+    with pytest.raises(ValueError, match="tenant_id"):
+        store.setup({**_UPSTREAM_SETUP_CONFIG, "tenant": "a", "tenant_id": "b"})
+    assert len(calls) == 1
