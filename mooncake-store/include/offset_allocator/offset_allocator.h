@@ -2,13 +2,17 @@
 // (C) Sebastian Aaltonen 2023
 // MIT License (see file: LICENSE)
 
+#include <algorithm>
 #include <atomic>
+#include <concepts>
+#include <cstring>
 #include <memory>
+#include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
-#include <algorithm>
 #include <glog/logging.h>
 #include <ylt/util/tl/expected.hpp>
 
@@ -237,20 +241,28 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
 
 class __Allocator {
    public:
+    static constexpr uint32 kChunkShift = 16;
+    static constexpr uint32 kChunkSize = 1u << kChunkShift;  // 65,536 slots
+    static constexpr uint32 kChunkMask = kChunkSize - 1;     // 0xFFFF
+    static constexpr uint32 kShrinkHysteresisChunks = 2;
+
     __Allocator(uint32 size, uint32 init_capacity, uint32 max_capacity);
     // Excludes __Allocator itself, so copy construction never resolves to this
     // serializer overload instead of the copy constructor.
     template <typename T>
         requires(!std::is_same_v<std::remove_cvref_t<T>, __Allocator>)
     __Allocator(T& serializer) noexcept(false);
-    __Allocator(__Allocator&& other);
+    __Allocator(const __Allocator&) = delete;
+    __Allocator& operator=(const __Allocator&) = delete;
+    __Allocator(__Allocator&& other) noexcept;
+    __Allocator& operator=(__Allocator&& other) = delete;
     ~__Allocator() = default;
     void reset();
 
     OffsetAllocation allocate(uint32 size);
     // Returns the size of the newly merged free region, or zero if allocator
     // metadata capacity still prevents another allocation.
-    uint32 free(OffsetAllocation allocation);
+    uint32 free(OffsetAllocation allocation) noexcept;
 
     uint32 allocationSize(OffsetAllocation allocation) const;
     OffsetAllocStorageReport storageReport() const;
@@ -261,9 +273,6 @@ class __Allocator {
     void serialize_to(T& serializer) const;
 
    private:
-    uint32 insertNodeIntoBin(uint32 size, uint32 dataOffset);
-    void removeNodeFromBin(uint32 nodeIndex);
-
     struct Node {
         static constexpr NodeIndex unused = 0xffffffff;
 
@@ -275,6 +284,111 @@ class __Allocator {
         NodeIndex neighborNext = unused;
         bool used = false;  // TODO: Merge as bit flag
     };
+    static_assert(sizeof(Node) == 28);
+    static_assert(alignof(Node) == 4);
+    static_assert(std::is_trivially_copyable_v<Node>);
+    static_assert(sizeof(NodeIndex) == 4);
+    static_assert(sizeof(Node) % alignof(NodeIndex) == 0);
+
+    // Owns a single raw paged block storing [Node[slots], NodeIndex[slots]].
+    // Intrusive next_retired links retired tail chunks without heap allocation.
+    struct ChunkControl {
+        std::unique_ptr<ChunkControl> next_retired;
+        void* mem = nullptr;
+        size_t bytes = 0;
+        uint32 slots = 0;
+
+        ChunkControl() = default;
+        ChunkControl(const ChunkControl&) = delete;
+        ChunkControl& operator=(const ChunkControl&) = delete;
+        ChunkControl(ChunkControl&&) = delete;
+        ChunkControl& operator=(ChunkControl&&) = delete;
+
+        ~ChunkControl() {
+            if (mem != nullptr) {
+                ::operator delete(mem, bytes);
+            }
+            // Iteratively unlink any remaining retired chain to avoid deep
+            // recursion on large shrink chains.
+            while (next_retired) {
+                auto next = std::move(next_retired->next_retired);
+                next_retired = std::move(next);
+            }
+        }
+
+        Node* nodes() noexcept { return static_cast<Node*>(mem); }
+        const Node* nodes() const noexcept {
+            return static_cast<const Node*>(mem);
+        }
+        NodeIndex* freeNodes() noexcept {
+            return reinterpret_cast<NodeIndex*>(static_cast<uint8*>(mem) +
+                                                static_cast<size_t>(slots) *
+                                                    sizeof(Node));
+        }
+        const NodeIndex* freeNodes() const noexcept {
+            return reinterpret_cast<const NodeIndex*>(
+                static_cast<const uint8*>(mem) +
+                static_cast<size_t>(slots) * sizeof(Node));
+        }
+    };
+
+    // Hot-path flat directory entry (16 B/chunk; max 16 KiB at 64 Mi nodes,
+    // L1d-resident). Eliminates the ChunkControl* indirection and slots*28
+    // arithmetic on every nodeAt() / freeNodeAt() call.
+    struct ChunkPtrs {
+        Node* nodes = nullptr;
+        NodeIndex* free_nodes = nullptr;
+    };
+
+    uint32 free(OffsetAllocation allocation,
+                std::unique_ptr<ChunkControl>& retired_head) noexcept;
+    bool shouldShrink() const noexcept;
+    void shrinkToInitial(std::unique_ptr<ChunkControl>& retired_head) noexcept;
+    static void releaseRetiredChunks(
+        std::unique_ptr<ChunkControl>& retired_head) noexcept;
+
+    uint32 chunkSlotCount(uint32 chunk_index) const noexcept {
+        const uint64_t chunk_base = static_cast<uint64_t>(chunk_index)
+                                    << kChunkShift;
+        if (chunk_base >= m_max_capacity) {
+            return 0;
+        }
+        return static_cast<uint32>(
+            std::min<uint64_t>(kChunkSize, m_max_capacity - chunk_base));
+    }
+
+    static std::unique_ptr<ChunkControl> allocateChunk(uint32 slots) {
+        auto ctrl = std::make_unique<ChunkControl>();
+        const size_t bytes =
+            static_cast<size_t>(slots) * (sizeof(Node) + sizeof(NodeIndex));
+        ctrl->mem = ::operator new(bytes);
+        ctrl->bytes = bytes;
+        ctrl->slots = slots;
+        return ctrl;
+    }
+
+    Node& nodeAt(uint32 index) noexcept {
+        return m_chunk_ptrs[index >> kChunkShift].nodes[index & kChunkMask];
+    }
+    const Node& nodeAt(uint32 index) const noexcept {
+        return m_chunk_ptrs[index >> kChunkShift].nodes[index & kChunkMask];
+    }
+    NodeIndex& freeNodeAt(uint32 index) noexcept {
+        return m_chunk_ptrs[index >> kChunkShift]
+            .free_nodes[index & kChunkMask];
+    }
+    const NodeIndex& freeNodeAt(uint32 index) const noexcept {
+        return m_chunk_ptrs[index >> kChunkShift]
+            .free_nodes[index & kChunkMask];
+    }
+
+    void resetBins() noexcept;
+    void initSlot(uint32 index) noexcept;
+    void ensureChunkForSlot(uint32 slot_index);
+    void growCapacityByOne();
+
+    uint32 insertNodeIntoBin(uint32 size, uint32 dataOffset);
+    void removeNodeFromBin(uint32 nodeIndex);
 
     uint32 m_size;
     uint32 m_current_capacity;
@@ -285,8 +399,8 @@ class __Allocator {
     uint8 m_usedBins[NUM_TOP_BINS];
     NodeIndex m_binIndices[NUM_LEAF_BINS];
 
-    std::vector<Node> m_nodes;
-    std::vector<NodeIndex> m_freeNodes;
+    std::vector<ChunkPtrs> m_chunk_ptrs;
+    std::vector<std::unique_ptr<ChunkControl>> m_chunks;
     uint32 m_freeOffset;
 
     friend class OffsetAllocatorTest;  // for unit tests
@@ -348,6 +462,8 @@ OffsetAllocator::OffsetAllocator(T& serializer) {
             static_cast<uint64_t>(m_allocator->m_size) << m_multiplier_bits;
         m_largest_free_region_tightened =
             largest_free_region < allocator_capacity;
+    } catch (const std::bad_alloc&) {
+        throw;
     } catch (const std::exception& e) {
         LOG(ERROR) << "Deserializing OffsetAllocator failed, error="
                    << e.what();
@@ -357,9 +473,24 @@ OffsetAllocator::OffsetAllocator(T& serializer) {
 
 template <typename T>
 void __Allocator::serialize_to(T& serializer) const {
-    if (m_nodes.empty() || m_freeNodes.empty()) {
+    if (m_current_capacity == 0 || m_chunks.empty()) {
         serializer.set_error("Allocator is not initialized");
         return;
+    }
+    const uint32 required_chunks =
+        (m_current_capacity + kChunkSize - 1) >> kChunkShift;
+    if (m_chunks.size() < required_chunks) {
+        serializer.set_error("Allocator chunk table is incomplete");
+        return;
+    }
+    for (uint32 c = 0; c < required_chunks; ++c) {
+        const uint32 chunk_base = c << kChunkShift;
+        const uint32 count =
+            std::min<uint32>(kChunkSize, m_current_capacity - chunk_base);
+        if (!m_chunks[c] || !m_chunks[c]->mem || m_chunks[c]->slots < count) {
+            serializer.set_error("Allocator chunk is invalid");
+            return;
+        }
     }
 
     serializer.write(&m_size, sizeof(m_size));
@@ -370,9 +501,24 @@ void __Allocator::serialize_to(T& serializer) const {
     serializer.write(&m_usedBins, sizeof(m_usedBins));
     serializer.write(&m_binIndices, sizeof(m_binIndices));
     serializer.write(&m_freeOffset, sizeof(m_freeOffset));
-    serializer.write(m_nodes.data(), m_current_capacity * sizeof(Node));
-    serializer.write(m_freeNodes.data(),
-                     m_current_capacity * sizeof(NodeIndex));
+
+    // Pass 1: stream Node elements in ascending chunk order (wire-compatible
+    // with the legacy contiguous m_nodes layout).
+    for (uint32 c = 0; c < required_chunks; ++c) {
+        const uint32 chunk_base = c << kChunkShift;
+        const uint32 count =
+            std::min<uint32>(kChunkSize, m_current_capacity - chunk_base);
+        serializer.write(m_chunks[c]->nodes(), count * sizeof(Node));
+    }
+
+    // Pass 2: stream NodeIndex elements in ascending chunk order
+    // (wire-compatible with the legacy contiguous m_freeNodes layout).
+    for (uint32 c = 0; c < required_chunks; ++c) {
+        const uint32 chunk_base = c << kChunkShift;
+        const uint32 count =
+            std::min<uint32>(kChunkSize, m_current_capacity - chunk_base);
+        serializer.write(m_chunks[c]->freeNodes(), count * sizeof(NodeIndex));
+    }
 }
 
 template <typename T>
@@ -394,12 +540,13 @@ __Allocator::__Allocator(T& serializer) {
         // corrupt-but-parseable meta could otherwise request billions of
         // nodes and trigger the OOM killer before bad_alloc is ever
         // thrown, defeating the "corrupt meta -> fresh start" fallback.
-        // 1<<24 (16.7M) stays above every legitimate configuration (the
-        // storage backend clamps node capacity to ~9.6M).
-        static constexpr uint32 kMaxSerializedNodes = 1u << 24;
-        if (m_max_capacity == 0 || m_max_capacity > kMaxSerializedNodes ||
+        // 1<<26 (64 Mi) covers 64 GiB DRAM segments while still guarding
+        // against corrupt headers.
+        static constexpr uint32 kMaxSerializedNodes = 1u << 26;
+        if (m_size == 0 || m_max_capacity == 0 ||
+            m_max_capacity > kMaxSerializedNodes || m_current_capacity == 0 ||
             m_current_capacity > m_max_capacity ||
-            m_freeOffset > m_current_capacity || m_size == 0) {
+            m_freeOffset > m_current_capacity) {
             LOG(ERROR) << "Deserializing __Allocator failed: corrupt "
                           "capacity fields (max_capacity="
                        << m_max_capacity
@@ -410,17 +557,52 @@ __Allocator::__Allocator(T& serializer) {
                 "Deserializing __Allocator failed: corrupt capacities");
         }
 
-        // Allocate memory for nodes and freeNodes
-        m_nodes.reserve(m_max_capacity);
-        m_freeNodes.reserve(m_max_capacity);
+        // Pre-allocation bounds check when the deserializer exposes remaining()
+        const uint64_t required_payload_bytes =
+            static_cast<uint64_t>(m_current_capacity) *
+            (sizeof(Node) + sizeof(NodeIndex));
+        if constexpr (requires(const T& s) {
+                          { s.remaining() } -> std::convertible_to<size_t>;
+                      }) {
+            if (required_payload_bytes > serializer.remaining()) {
+                LOG(ERROR) << "Deserializing __Allocator failed: truncated "
+                              "payload (required="
+                           << required_payload_bytes
+                           << ", remaining=" << serializer.remaining() << ")";
+                throw std::runtime_error(
+                    "Deserializing __Allocator failed: truncated payload");
+            }
+        }
 
-        m_nodes.resize(m_current_capacity);
-        m_freeNodes.resize(m_current_capacity);
+        // Allocate only the paged chunks required for m_current_capacity
+        const uint32 required_chunks =
+            (m_current_capacity + kChunkSize - 1) >> kChunkShift;
+        m_chunks.reserve(required_chunks);
+        m_chunk_ptrs.reserve(required_chunks);
+        for (uint32 c = 0; c < required_chunks; ++c) {
+            auto chunk = allocateChunk(chunkSlotCount(c));
+            m_chunk_ptrs.push_back({chunk->nodes(), chunk->freeNodes()});
+            m_chunks.push_back(std::move(chunk));
+        }
 
-        // Deserialize the arrays
-        serializer.read(m_nodes.data(), m_current_capacity * sizeof(Node));
-        serializer.read(m_freeNodes.data(),
-                        m_current_capacity * sizeof(NodeIndex));
+        // Pass 1: deserialize Node arrays across chunks
+        for (uint32 c = 0; c < required_chunks; ++c) {
+            const uint32 chunk_base = c << kChunkShift;
+            const uint32 count =
+                std::min<uint32>(kChunkSize, m_current_capacity - chunk_base);
+            serializer.read(m_chunks[c]->nodes(), count * sizeof(Node));
+        }
+
+        // Pass 2: deserialize NodeIndex arrays across chunks
+        for (uint32 c = 0; c < required_chunks; ++c) {
+            const uint32 chunk_base = c << kChunkShift;
+            const uint32 count =
+                std::min<uint32>(kChunkSize, m_current_capacity - chunk_base);
+            serializer.read(m_chunks[c]->freeNodes(),
+                            count * sizeof(NodeIndex));
+        }
+    } catch (const std::bad_alloc&) {
+        throw;
     } catch (const std::exception& e) {
         LOG(ERROR) << "Deserializing __Allocator failed, error=" << e.what();
         throw std::runtime_error("Deserializing __Allocator failed");
@@ -428,7 +610,7 @@ __Allocator::__Allocator(T& serializer) {
 }
 
 // Out-of-line template definition for visit_used_nodes (must be
-// after __Allocator is fully defined to access m_nodes etc.)
+// after __Allocator is fully defined to access nodeAt etc.)
 template <typename Func>
 void OffsetAllocator::visit_used_nodes(Func&& callback) const {
     struct NodeInfo {
@@ -444,7 +626,7 @@ void OffsetAllocator::visit_used_nodes(Func&& callback) const {
             static_cast<uint64_t>(m_allocator->m_current_capacity) / 4,
             m_allocated_num * 2ULL + 16));
         for (uint32_t i = 0; i < m_allocator->m_current_capacity; ++i) {
-            const auto& node = m_allocator->m_nodes[i];
+            const auto& node = m_allocator->nodeAt(i);
             if (node.used) {
                 infos.push_back(
                     {m_base + (static_cast<uint64_t>(node.dataOffset)

@@ -132,55 +132,133 @@ uint32 findLowestSetBitAfter(uint32 bitMask, uint32 startBitIndex) {
 // __Allocator...
 __Allocator::__Allocator(uint32 size, uint32 init_capacity, uint32 max_capacity)
     : m_size(size),
-      m_current_capacity(init_capacity),
-      m_max_capacity(std::max(init_capacity, max_capacity)) {
+      m_current_capacity(std::max<uint32>(1, init_capacity)),
+      m_max_capacity(std::max(m_current_capacity, max_capacity)) {
     if (sizeof(NodeIndex) == 2) {
         ASSERT(m_max_capacity <= 65536);
     }
     reset();
 }
 
-__Allocator::__Allocator(__Allocator&& other)
+__Allocator::__Allocator(__Allocator&& other) noexcept
     : m_size(other.m_size),
       m_current_capacity(other.m_current_capacity),
       m_max_capacity(other.m_max_capacity),
       m_freeStorage(other.m_freeStorage),
       m_usedBinsTop(other.m_usedBinsTop),
-      m_nodes(std::move(other.m_nodes)),
-      m_freeNodes(std::move(other.m_freeNodes)),
+      m_chunk_ptrs(std::move(other.m_chunk_ptrs)),
+      m_chunks(std::move(other.m_chunks)),
       m_freeOffset(other.m_freeOffset) {
     memcpy(m_usedBins, other.m_usedBins, sizeof(uint8) * NUM_TOP_BINS);
     memcpy(m_binIndices, other.m_binIndices, sizeof(NodeIndex) * NUM_LEAF_BINS);
 
-    other.m_nodes.clear();
-    other.m_freeNodes.clear();
+    other.m_chunk_ptrs.clear();
+    other.m_chunks.clear();
     other.m_freeOffset = 0;
+    other.m_freeStorage = 0;
     other.m_current_capacity = 0;
     other.m_max_capacity = 0;
     other.m_usedBinsTop = 0;
 }
 
-void __Allocator::reset() {
-    m_freeStorage = 0;
+void __Allocator::resetBins() noexcept {
     m_usedBinsTop = 0;
-    m_freeOffset = 0;
-
     for (uint32 i = 0; i < NUM_TOP_BINS; i++) m_usedBins[i] = 0;
-
     for (uint32 i = 0; i < NUM_LEAF_BINS; i++) m_binIndices[i] = Node::unused;
+}
 
-    m_nodes.clear();
-    m_freeNodes.clear();
+void __Allocator::initSlot(uint32 index) noexcept {
+    Node* slot = &nodeAt(index);
+    std::memset(slot, 0, sizeof(Node));
+    std::construct_at(slot);
+    freeNodeAt(index) = index;
+}
 
-    m_nodes.reserve(m_max_capacity);
-    m_freeNodes.reserve(m_max_capacity);
+void __Allocator::ensureChunkForSlot(uint32 slot_index) {
+    const uint32 chunk_index = slot_index >> kChunkShift;
+    if (chunk_index < m_chunks.size()) {
+        return;
+    }
+    m_chunks.reserve(chunk_index + 1);
+    m_chunk_ptrs.reserve(chunk_index + 1);
+    while (m_chunks.size() <= chunk_index) {
+        const uint32 next_index = static_cast<uint32>(m_chunks.size());
+        const uint32 slots = chunkSlotCount(next_index);
+        ASSERT(slots > 0);
+        auto chunk = allocateChunk(slots);
+        m_chunk_ptrs.push_back({chunk->nodes(), chunk->freeNodes()});
+        m_chunks.push_back(std::move(chunk));
+    }
+}
 
-    m_nodes.resize(m_current_capacity);
-    m_freeNodes.resize(m_current_capacity);
+void __Allocator::growCapacityByOne() {
+    ASSERT(m_current_capacity < m_max_capacity);
+    ensureChunkForSlot(m_current_capacity);
+    initSlot(m_current_capacity);
+    m_current_capacity++;
+}
 
-    // Freelist is a stack. Nodes in inverse order so that [0] pops first.
+bool __Allocator::shouldShrink() const noexcept {
+    return m_freeStorage == m_size && m_freeOffset == 1 &&
+           m_chunks.size() > 1 + kShrinkHysteresisChunks;
+}
+
+void __Allocator::shrinkToInitial(
+    std::unique_ptr<ChunkControl>& retired_head) noexcept {
+    if (m_chunks.size() <= 1) {
+        return;
+    }
+    // Detach tail chunks [1..N-1] onto the intrusive retired list with zero
+    // heap allocations so free() remains strictly noexcept.
+    while (m_chunks.size() > 1) {
+        auto chunk = std::move(m_chunks.back());
+        m_chunks.pop_back();
+        m_chunk_ptrs.pop_back();
+        if (chunk) {
+            chunk->next_retired = std::move(retired_head);
+            retired_head = std::move(chunk);
+        }
+    }
+
+    m_current_capacity = 1;
+    m_freeOffset = 0;
+    m_freeStorage = 0;
+    resetBins();
+    initSlot(0);
+    insertNodeIntoBin(m_size, 0);
+}
+
+void __Allocator::releaseRetiredChunks(
+    std::unique_ptr<ChunkControl>& retired_head) noexcept {
+    while (retired_head) {
+        auto next = std::move(retired_head->next_retired);
+        retired_head = std::move(next);
+    }
+}
+
+void __Allocator::reset() {
+    const uint32 num_chunks =
+        (m_current_capacity + kChunkSize - 1) >> kChunkShift;
+    std::vector<std::unique_ptr<ChunkControl>> new_chunks;
+    std::vector<ChunkPtrs> new_ptrs;
+    new_chunks.reserve(num_chunks);
+    new_ptrs.reserve(num_chunks);
+    for (uint32 c = 0; c < num_chunks; ++c) {
+        auto chunk = allocateChunk(chunkSlotCount(c));
+        new_ptrs.push_back({chunk->nodes(), chunk->freeNodes()});
+        new_chunks.push_back(std::move(chunk));
+    }
+
+    m_chunks = std::move(new_chunks);
+    m_chunk_ptrs = std::move(new_ptrs);
+    m_freeStorage = 0;
+    m_freeOffset = 0;
+    resetBins();
+
+    // Lazily initialize only exposed slots [0, m_current_capacity), leaving
+    // unexposed tail slots untouched so small segments do not fault extra RSS.
     for (uint32 i = 0; i < m_current_capacity; i++) {
-        m_freeNodes[i] = i;
+        initSlot(i);
     }
 
     // Start state: Whole storage as one big node
@@ -193,11 +271,6 @@ OffsetAllocation __Allocator::allocate(uint32 size) {
     if (m_freeOffset == m_max_capacity) {
         return OffsetAllocation(OffsetAllocation::NO_SPACE,
                                 OffsetAllocation::NO_SPACE);
-    }
-    if (m_freeOffset == m_current_capacity) {
-        m_freeNodes.push_back(m_current_capacity);
-        m_nodes.emplace_back();
-        m_current_capacity++;
     }
 
     // Round up to bin index to ensure that alloc >= bin
@@ -236,7 +309,7 @@ OffsetAllocation __Allocator::allocate(uint32 size) {
 
     // Pop the top node of the bin. Bin top = node.next.
     uint32 nodeIndex = m_binIndices[binIndex];
-    Node& node = m_nodes[nodeIndex];
+    Node& node = nodeAt(nodeIndex);
     uint32 nodeTotalSize = node.dataSize;
     // Modified in Mooncake project: Round up to bin size. Otherwise when this
     // node is freed, if it cannot be merged with neighbors, it will be inserted
@@ -247,11 +320,20 @@ OffsetAllocation __Allocator::allocate(uint32 size) {
     // In default, round up to bin size.
     uint32 roundupSize = SmallFloat::floatToUint(minBinIndex);
 #endif
+    uint32 reminderSize = nodeTotalSize - roundupSize;
+
+    // Confirm a split remainder actually needs a new slot before growing
+    // m_current_capacity or allocating a new chunk. Doing this before any
+    // state mutation preserves strong exception safety on std::bad_alloc.
+    if (reminderSize > 0 && m_freeOffset == m_current_capacity) {
+        growCapacityByOne();
+    }
+
     node.dataSize = roundupSize;
     node.used = true;
     m_binIndices[binIndex] = node.binListNext;
     if (node.binListNext != Node::unused)
-        m_nodes[node.binListNext].binListPrev = Node::unused;
+        nodeAt(node.binListNext).binListPrev = Node::unused;
     m_freeStorage -= nodeTotalSize;
 #ifdef DEBUG_VERBOSE
     printf("Free storage: %u (-%u) (allocate)\n", m_freeStorage, nodeTotalSize);
@@ -270,7 +352,6 @@ OffsetAllocation __Allocator::allocate(uint32 size) {
     }
 
     // Push back reminder N elements to a lower bin
-    uint32 reminderSize = nodeTotalSize - roundupSize;
     if (reminderSize > 0) {
         uint32 newNodeIndex =
             insertNodeIntoBin(reminderSize, node.dataOffset + roundupSize);
@@ -279,21 +360,29 @@ OffsetAllocation __Allocator::allocate(uint32 size) {
         // are free And update the old next neighbor to point to the new node
         // (in middle)
         if (node.neighborNext != Node::unused)
-            m_nodes[node.neighborNext].neighborPrev = newNodeIndex;
-        m_nodes[newNodeIndex].neighborPrev = nodeIndex;
-        m_nodes[newNodeIndex].neighborNext = node.neighborNext;
+            nodeAt(node.neighborNext).neighborPrev = newNodeIndex;
+        nodeAt(newNodeIndex).neighborPrev = nodeIndex;
+        nodeAt(newNodeIndex).neighborNext = node.neighborNext;
         node.neighborNext = newNodeIndex;
     }
 
     return OffsetAllocation(node.dataOffset, nodeIndex);
 }
 
-uint32 __Allocator::free(OffsetAllocation allocation) {
+uint32 __Allocator::free(OffsetAllocation allocation) noexcept {
+    std::unique_ptr<ChunkControl> retired_head;
+    const uint32 merged_size = free(allocation, retired_head);
+    releaseRetiredChunks(retired_head);
+    return merged_size;
+}
+
+uint32 __Allocator::free(OffsetAllocation allocation,
+                         std::unique_ptr<ChunkControl>& retired_head) noexcept {
     ASSERT(allocation.metadata != OffsetAllocation::NO_SPACE);
-    if (m_nodes.empty()) return 0;
+    if (m_chunks.empty() || m_current_capacity == 0) return 0;
 
     uint32 nodeIndex = allocation.metadata;
-    Node& node = m_nodes[nodeIndex];
+    Node& node = nodeAt(nodeIndex);
 
     // Double delete check
     ASSERT(node.used == true);
@@ -303,10 +392,10 @@ uint32 __Allocator::free(OffsetAllocation allocation) {
     uint32 size = node.dataSize;
 
     if ((node.neighborPrev != Node::unused) &&
-        (m_nodes[node.neighborPrev].used == false)) {
+        (nodeAt(node.neighborPrev).used == false)) {
         // Previous (contiguous) free node: Change offset to previous node
         // offset. Sum sizes
-        Node& prevNode = m_nodes[node.neighborPrev];
+        Node& prevNode = nodeAt(node.neighborPrev);
         offset = prevNode.dataOffset;
         size += prevNode.dataSize;
 
@@ -318,9 +407,9 @@ uint32 __Allocator::free(OffsetAllocation allocation) {
     }
 
     if ((node.neighborNext != Node::unused) &&
-        (m_nodes[node.neighborNext].used == false)) {
+        (nodeAt(node.neighborNext).used == false)) {
         // Next (contiguous) free node: Offset remains the same. Sum sizes.
-        Node& nextNode = m_nodes[node.neighborNext];
+        Node& nextNode = nodeAt(node.neighborNext);
         size += nextNode.dataSize;
 
         // Remove node from the bin linked list and put it in the freelist
@@ -338,19 +427,23 @@ uint32 __Allocator::free(OffsetAllocation allocation) {
     printf("Putting node %u into freelist[%u] (free)\n", nodeIndex,
            m_freeOffset - 1);
 #endif
-    m_freeNodes[--m_freeOffset] = nodeIndex;
+    freeNodeAt(--m_freeOffset) = nodeIndex;
 
     // Insert the (combined) free node to bin
     uint32 combinedNodeIndex = insertNodeIntoBin(size, offset);
 
     // Connect neighbors with the new combined node
     if (neighborNext != Node::unused) {
-        m_nodes[combinedNodeIndex].neighborNext = neighborNext;
-        m_nodes[neighborNext].neighborPrev = combinedNodeIndex;
+        nodeAt(combinedNodeIndex).neighborNext = neighborNext;
+        nodeAt(neighborNext).neighborPrev = combinedNodeIndex;
     }
     if (neighborPrev != Node::unused) {
-        m_nodes[combinedNodeIndex].neighborPrev = neighborPrev;
-        m_nodes[neighborPrev].neighborNext = combinedNodeIndex;
+        nodeAt(combinedNodeIndex).neighborPrev = neighborPrev;
+        nodeAt(neighborPrev).neighborNext = combinedNodeIndex;
+    }
+
+    if (shouldShrink()) {
+        shrinkToInitial(retired_head);
     }
 
     return m_freeOffset < m_max_capacity ? size : 0;
@@ -373,15 +466,20 @@ uint32 __Allocator::insertNodeIntoBin(uint32 size, uint32 dataOffset) {
     // Take a freelist node and insert on top of the bin linked list (next = old
     // top)
     uint32 topNodeIndex = m_binIndices[binIndex];
-    uint32 nodeIndex = m_freeNodes[m_freeOffset++];
+    uint32 nodeIndex = freeNodeAt(m_freeOffset++);
 #ifdef DEBUG_VERBOSE
     printf("Getting node %u from freelist[%u]\n", nodeIndex, m_freeOffset - 1);
 #endif
-    m_nodes[nodeIndex] = {.dataOffset = dataOffset,
-                          .dataSize = size,
-                          .binListNext = topNodeIndex};
+    Node& node = nodeAt(nodeIndex);
+    node.dataOffset = dataOffset;
+    node.dataSize = size;
+    node.binListPrev = Node::unused;
+    node.binListNext = topNodeIndex;
+    node.neighborPrev = Node::unused;
+    node.neighborNext = Node::unused;
+    node.used = false;
     if (topNodeIndex != Node::unused)
-        m_nodes[topNodeIndex].binListPrev = nodeIndex;
+        nodeAt(topNodeIndex).binListPrev = nodeIndex;
     m_binIndices[binIndex] = nodeIndex;
 
     m_freeStorage += size;
@@ -393,14 +491,14 @@ uint32 __Allocator::insertNodeIntoBin(uint32 size, uint32 dataOffset) {
 }
 
 void __Allocator::removeNodeFromBin(uint32 nodeIndex) {
-    Node& node = m_nodes[nodeIndex];
+    Node& node = nodeAt(nodeIndex);
 
     if (node.binListPrev != Node::unused) {
         // Easy case: We have previous node. Just remove this node from the
         // middle of the list.
-        m_nodes[node.binListPrev].binListNext = node.binListNext;
+        nodeAt(node.binListPrev).binListNext = node.binListNext;
         if (node.binListNext != Node::unused)
-            m_nodes[node.binListNext].binListPrev = node.binListPrev;
+            nodeAt(node.binListNext).binListPrev = node.binListPrev;
     } else {
         // Hard case: We are the first node in a bin. Find the bin.
 
@@ -412,7 +510,7 @@ void __Allocator::removeNodeFromBin(uint32 nodeIndex) {
 
         m_binIndices[binIndex] = node.binListNext;
         if (node.binListNext != Node::unused)
-            m_nodes[node.binListNext].binListPrev = Node::unused;
+            nodeAt(node.binListNext).binListPrev = Node::unused;
 
         // Bin empty?
         if (m_binIndices[binIndex] == Node::unused) {
@@ -432,7 +530,7 @@ void __Allocator::removeNodeFromBin(uint32 nodeIndex) {
     printf("Putting node %u into freelist[%u] (removeNodeFromBin)\n", nodeIndex,
            m_freeOffset - 1);
 #endif
-    m_freeNodes[--m_freeOffset] = nodeIndex;
+    freeNodeAt(--m_freeOffset) = nodeIndex;
 
     m_freeStorage -= node.dataSize;
 #ifdef DEBUG_VERBOSE
@@ -443,9 +541,9 @@ void __Allocator::removeNodeFromBin(uint32 nodeIndex) {
 
 uint32 __Allocator::allocationSize(OffsetAllocation allocation) const {
     if (allocation.metadata == OffsetAllocation::NO_SPACE) return 0;
-    if (m_nodes.empty()) return 0;
+    if (m_chunks.empty() || m_current_capacity == 0) return 0;
 
-    return m_nodes[allocation.metadata].dataSize;
+    return nodeAt(allocation.metadata).dataSize;
 }
 
 OffsetAllocStorageReport __Allocator::storageReport() const {
@@ -474,7 +572,7 @@ OffsetAllocStorageReportFull __Allocator::storageReportFull() const {
         uint32 count = 0;
         uint32 nodeIndex = m_binIndices[i];
         while (nodeIndex != Node::unused) {
-            nodeIndex = m_nodes[nodeIndex].binListNext;
+            nodeIndex = nodeAt(nodeIndex).binListNext;
             count++;
         }
         report.freeRegions[i] = {.size = SmallFloat::floatToUint(i),
@@ -705,40 +803,49 @@ void OffsetAllocator::refreshLargestFreeRegion() {
 
 void OffsetAllocator::freeAllocation(const OffsetAllocation& allocation,
                                      uint64_t size) {
-    MutexLocker lock(&m_mutex);
-    if (m_allocator) {
-        const uint64_t freed_region =
-            static_cast<uint64_t>(m_allocator->free(allocation))
-            << m_multiplier_bits;
-        if (m_largest_free_region_tightened) {
-            // Before free, the hint is an upper bound for every existing free
-            // region. Only the newly merged region can raise that bound.
-            const uint64_t current_hint =
-                m_largest_free_region.load(std::memory_order_relaxed);
-            if (freed_region > current_hint) {
-                m_largest_free_region.store(freed_region,
-                                            std::memory_order_relaxed);
+    std::unique_ptr<__Allocator::ChunkControl> retired_chunks;
+    {
+        MutexLocker lock(&m_mutex);
+        if (m_allocator) {
+            const uint64_t freed_region =
+                static_cast<uint64_t>(
+                    m_allocator->free(allocation, retired_chunks))
+                << m_multiplier_bits;
+            if (m_largest_free_region_tightened) {
+                // Before free, the hint is an upper bound for every existing
+                // free region. Only the newly merged region can raise that
+                // bound.
+                const uint64_t current_hint =
+                    m_largest_free_region.load(std::memory_order_relaxed);
+                if (freed_region > current_hint) {
+                    m_largest_free_region.store(freed_region,
+                                                std::memory_order_relaxed);
+                }
+                const uint64_t allocator_capacity =
+                    static_cast<uint64_t>(m_allocator->m_size)
+                    << m_multiplier_bits;
+                if (freed_region >= allocator_capacity) {
+                    m_largest_free_region_tightened = false;
+                }
             }
-            const uint64_t allocator_capacity =
-                static_cast<uint64_t>(m_allocator->m_size) << m_multiplier_bits;
-            if (freed_region >= allocator_capacity) {
-                m_largest_free_region_tightened = false;
+            // Update lightweight metrics.  Saturate instead of wrapping:
+            // recovery may free nodes whose exact requested size is unknown
+            // (corrupt record), and an unsigned underflow would poison the
+            // metric permanently.
+            if (size > m_allocated_size) {
+                LOG(WARNING) << "freeAllocation: size " << size
+                             << " exceeds allocated_size " << m_allocated_size
+                             << " -- clamping to 0";
+                m_allocated_size = 0;
+            } else {
+                m_allocated_size -= size;
             }
+            if (m_allocated_num > 0) m_allocated_num--;
         }
-        // Update lightweight metrics.  Saturate instead of wrapping:
-        // recovery may free nodes whose exact requested size is unknown
-        // (corrupt record), and an unsigned underflow would poison the
-        // metric permanently.
-        if (size > m_allocated_size) {
-            LOG(WARNING) << "freeAllocation: size " << size
-                         << " exceeds allocated_size " << m_allocated_size
-                         << " -- clamping to 0";
-            m_allocated_size = 0;
-        } else {
-            m_allocated_size -= size;
-        }
-        if (m_allocated_num > 0) m_allocated_num--;
     }
+    // Release retired tail chunks outside m_mutex so deallocation syscalls do
+    // not extend lock hold time.
+    __Allocator::releaseRetiredChunks(retired_chunks);
 }
 
 // Stream output operator implementation
@@ -770,7 +877,7 @@ std::optional<OffsetAllocationHandle> OffsetAllocator::createHandleAtNode(
     MutexLocker guard(&m_mutex);
     if (!m_allocator || node_index >= m_allocator->m_current_capacity)
         return std::nullopt;
-    const auto& node = m_allocator->m_nodes[node_index];
+    const auto& node = m_allocator->nodeAt(node_index);
     if (!node.used) return std::nullopt;
 
     // Cross-validate: real_offset must match the node's stored offset.

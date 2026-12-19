@@ -385,26 +385,21 @@ class OffsetAllocatorTest : public ::testing::Test {
 
         // Compare Node arrays
         for (uint32 i = 0; i < a->m_allocator->m_current_capacity; ++i) {
-            ASSERT_EQ(a->m_allocator->m_nodes[i].dataOffset,
-                      b->m_allocator->m_nodes[i].dataOffset);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].dataSize,
-                      b->m_allocator->m_nodes[i].dataSize);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].binListPrev,
-                      b->m_allocator->m_nodes[i].binListPrev);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].binListNext,
-                      b->m_allocator->m_nodes[i].binListNext);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].neighborPrev,
-                      b->m_allocator->m_nodes[i].neighborPrev);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].neighborNext,
-                      b->m_allocator->m_nodes[i].neighborNext);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].used,
-                      b->m_allocator->m_nodes[i].used);
+            const auto& node_a = a->m_allocator->nodeAt(i);
+            const auto& node_b = b->m_allocator->nodeAt(i);
+            ASSERT_EQ(node_a.dataOffset, node_b.dataOffset);
+            ASSERT_EQ(node_a.dataSize, node_b.dataSize);
+            ASSERT_EQ(node_a.binListPrev, node_b.binListPrev);
+            ASSERT_EQ(node_a.binListNext, node_b.binListNext);
+            ASSERT_EQ(node_a.neighborPrev, node_b.neighborPrev);
+            ASSERT_EQ(node_a.neighborNext, node_b.neighborNext);
+            ASSERT_EQ(node_a.used, node_b.used);
         }
 
         // Compare freeNodes array
         for (uint32 i = 0; i < a->m_allocator->m_current_capacity; ++i) {
-            ASSERT_EQ(a->m_allocator->m_freeNodes[i],
-                      b->m_allocator->m_freeNodes[i]);
+            ASSERT_EQ(a->m_allocator->freeNodeAt(i),
+                      b->m_allocator->freeNodeAt(i));
         }
     }
 
@@ -462,22 +457,50 @@ class OffsetAllocatorTest : public ::testing::Test {
             0)
             return false;
 
-        // Compare Node arrays
-        if (memcmp(a->m_allocator->m_nodes.data(),
-                   b->m_allocator->m_nodes.data(),
-                   a->m_allocator->m_current_capacity *
-                       sizeof(a->m_allocator->m_nodes[0])) != 0)
+        // Compare paged Node and freeNodes chunks byte-for-byte
+        const uint32 current_cap = a->m_allocator->m_current_capacity;
+        const uint32 required_chunks =
+            (current_cap + __Allocator::kChunkSize - 1) >>
+            __Allocator::kChunkShift;
+        if (a->m_allocator->m_chunks.size() < required_chunks ||
+            b->m_allocator->m_chunks.size() < required_chunks) {
             return false;
-
-        // Compare freeNodes array
-        if (memcmp(a->m_allocator->m_freeNodes.data(),
-                   b->m_allocator->m_freeNodes.data(),
-                   a->m_allocator->m_current_capacity *
-                       sizeof(a->m_allocator->m_freeNodes[0])) != 0)
-            return false;
+        }
+        for (uint32 c = 0; c < required_chunks; ++c) {
+            const uint32 chunk_base = c << __Allocator::kChunkShift;
+            const uint32 count = std::min<uint32>(__Allocator::kChunkSize,
+                                                  current_cap - chunk_base);
+            if (memcmp(a->m_allocator->m_chunks[c]->nodes(),
+                       b->m_allocator->m_chunks[c]->nodes(),
+                       count * sizeof(__Allocator::Node)) != 0) {
+                return false;
+            }
+            if (memcmp(a->m_allocator->m_chunks[c]->freeNodes(),
+                       b->m_allocator->m_chunks[c]->freeNodes(),
+                       count * sizeof(NodeIndex)) != 0) {
+                return false;
+            }
+        }
 
         // All comparisons passed, allocators are equal
         return true;
+    }
+
+    size_t chunkCount(const std::shared_ptr<OffsetAllocator>& alloc) const {
+        MutexLocker lock(&alloc->m_mutex);
+        return alloc->m_allocator ? alloc->m_allocator->m_chunks.size() : 0;
+    }
+
+    uint32 chunkSlots(const std::shared_ptr<OffsetAllocator>& alloc,
+                      size_t chunk_index) const {
+        MutexLocker lock(&alloc->m_mutex);
+        return alloc->m_allocator->m_chunks[chunk_index]->slots;
+    }
+
+    uint32 currentCapacity(
+        const std::shared_ptr<OffsetAllocator>& alloc) const {
+        MutexLocker lock(&alloc->m_mutex);
+        return alloc->m_allocator ? alloc->m_allocator->m_current_capacity : 0;
     }
 
     void testSerializeAllocator(
@@ -1889,6 +1912,299 @@ TEST_F(OffsetAllocatorTest, ChainedAllocationAndDeserialization) {
         for (auto& handle : handles) {
             substituteWithNewAllocator(handle, new_alloc);
         }
+    }
+}
+
+// ========== Paged Chunk Table & Hysteresis Shrink TESTS (#5923) ==========
+
+TEST_F(OffsetAllocatorTest, PagedChunkSizingAndLazyGrowth) {
+    // Compile-time noexcept guarantees for move & free paths
+    static_assert(std::is_nothrow_move_constructible_v<__Allocator>);
+    static_assert(!std::is_copy_constructible_v<__Allocator>);
+    static_assert(!std::is_copy_assignable_v<__Allocator>);
+    static_assert(noexcept(
+        std::declval<__Allocator&>().free(std::declval<OffsetAllocation>())));
+
+    // Tiny allocator (e.g., 4 KiB DFS shard): allocates only exact 4 slots.
+    {
+        auto tiny = OffsetAllocator::create(0, 4096, 1, 4);
+        EXPECT_EQ(chunkCount(tiny), 1u);
+        EXPECT_EQ(chunkSlots(tiny, 0), 4u);
+        EXPECT_EQ(currentCapacity(tiny), 1u);
+    }
+
+    // 64 GiB segment with 64 Mi max_capacity: only 1 chunk (64K slots) upfront.
+    {
+        auto large = OffsetAllocator::create(0, 64ull << 30, 65536, 1u << 26);
+        EXPECT_EQ(chunkCount(large), 1u);
+        EXPECT_EQ(chunkSlots(large, 0), __Allocator::kChunkSize);
+        EXPECT_EQ(currentCapacity(large), 65536u);
+    }
+
+    // Partial tail chunk when max_capacity is not a multiple of 64K.
+    {
+        constexpr uint32 kMaxCap = __Allocator::kChunkSize + 100;
+        auto alloc = OffsetAllocator::create(0, 1ull << 30, 1, kMaxCap);
+        EXPECT_EQ(chunkCount(alloc), 1u);
+        EXPECT_EQ(chunkSlots(alloc, 0), __Allocator::kChunkSize);
+
+        std::vector<OffsetAllocationHandle> handles;
+        handles.reserve(__Allocator::kChunkSize + 10);
+        // 65,535 allocations take slots 0..65535 (65535 used + 1 remainder)
+        for (uint32 i = 0; i < __Allocator::kChunkSize - 1; ++i) {
+            auto h = alloc->allocate(4096);
+            ASSERT_TRUE(h.has_value());
+            handles.push_back(std::move(*h));
+        }
+        EXPECT_EQ(chunkCount(alloc), 1u);
+        EXPECT_EQ(currentCapacity(alloc), __Allocator::kChunkSize);
+
+        // Next allocation crosses 64K boundary -> allocates tail chunk with 100
+        // slots.
+        auto h_cross = alloc->allocate(4096);
+        ASSERT_TRUE(h_cross.has_value());
+        handles.push_back(std::move(*h_cross));
+        EXPECT_EQ(chunkCount(alloc), 2u);
+        EXPECT_EQ(chunkSlots(alloc, 1), 100u);
+        EXPECT_EQ(currentCapacity(alloc), __Allocator::kChunkSize + 1);
+    }
+}
+
+TEST_F(OffsetAllocatorTest, CheckBinBeforeGrowPreventsSpuriousChunkAlloc) {
+    // Allocator with 1 chunk full logically (65535 allocations + 1 remainder),
+    // but max_capacity allows more chunks. A failing oversized allocation must
+    // NOT grow m_current_capacity or allocate chunk 1.
+    constexpr uint32 kBlock = 16;
+    constexpr uint32 kTotal = __Allocator::kChunkSize * kBlock;
+    auto alloc =
+        OffsetAllocator::create(0, kTotal, 1, __Allocator::kChunkSize * 4);
+
+    std::vector<OffsetAllocationHandle> handles;
+    handles.reserve(__Allocator::kChunkSize);
+    for (uint32 i = 0; i < __Allocator::kChunkSize - 1; ++i) {
+        auto h = alloc->allocate(kBlock);
+        ASSERT_TRUE(h.has_value());
+        handles.push_back(std::move(*h));
+    }
+    ASSERT_EQ(chunkCount(alloc), 1u);
+    ASSERT_EQ(currentCapacity(alloc), __Allocator::kChunkSize);
+
+    // Remaining free space is kBlock (16 B). Requesting 32 B must fail without
+    // allocating chunk 1.
+    EXPECT_FALSE(alloc->allocate(kBlock * 2).has_value());
+    EXPECT_EQ(chunkCount(alloc), 1u);
+    EXPECT_EQ(currentCapacity(alloc), __Allocator::kChunkSize);
+
+    // Exact-fit allocation of the last kBlock (reminderSize == 0) must also NOT
+    // allocate chunk 1 or grow m_current_capacity!
+    // Wait: m_freeOffset == 65536 < m_max_capacity, reminderSize == 0 -> exact
+    // fit reuses the last free node in place.
+    auto last = alloc->allocate(kBlock);
+    ASSERT_TRUE(last.has_value());
+    EXPECT_EQ(chunkCount(alloc), 1u);
+    EXPECT_EQ(currentCapacity(alloc), __Allocator::kChunkSize);
+}
+
+TEST_F(OffsetAllocatorTest, HysteresisShrinkAndPostShrinkRegrowth) {
+    constexpr uint32 kThresholdChunks =
+        1 + __Allocator::kShrinkHysteresisChunks;  // 3 chunks
+    auto alloc =
+        OffsetAllocator::create(0, 16ull << 30, 1, __Allocator::kChunkSize * 8);
+
+    // Phase 1: Fill to exactly kThresholdChunks (3 chunks) and drain.
+    // Hysteresis must keep the 3 chunks (no shrink at or below threshold).
+    {
+        const uint32 target =
+            __Allocator::kChunkSize * (kThresholdChunks - 1) + 100;
+        std::vector<OffsetAllocationHandle> handles;
+        handles.reserve(target);
+        for (uint32 i = 0; i < target; ++i) {
+            auto h = alloc->allocate(4096);
+            ASSERT_TRUE(h.has_value());
+            handles.push_back(std::move(*h));
+        }
+        EXPECT_EQ(chunkCount(alloc), kThresholdChunks);
+        handles.clear();
+        EXPECT_EQ(chunkCount(alloc), kThresholdChunks);
+        EXPECT_EQ(alloc->storageReport().totalFreeSpace, 16ull << 30);
+    }
+
+    // Phase 2: Fill past kThresholdChunks (4 chunks) and drain.
+    // Must shrink back to 1 chunk and m_current_capacity == 1.
+    {
+        const uint32 target = __Allocator::kChunkSize * kThresholdChunks + 100;
+        std::vector<OffsetAllocationHandle> handles;
+        handles.reserve(target);
+        for (uint32 i = 0; i < target; ++i) {
+            auto h = alloc->allocate(4096);
+            ASSERT_TRUE(h.has_value());
+            handles.push_back(std::move(*h));
+        }
+        EXPECT_EQ(chunkCount(alloc), kThresholdChunks + 1);
+        handles.clear();
+        EXPECT_EQ(chunkCount(alloc), 1u);
+        EXPECT_EQ(currentCapacity(alloc), 1u);
+        EXPECT_EQ(alloc->storageReport().totalFreeSpace, 16ull << 30);
+        EXPECT_EQ(alloc->storageReport().largestFreeRegion, 16ull << 30);
+        EXPECT_EQ(alloc->getLargestFreeRegion(), 16ull << 30);
+    }
+
+    // Phase 3: Post-shrink regrowth across chunk 0 -> chunk 1 boundary and
+    // verify serialization works cleanly on the shrunken/regrown allocator.
+    {
+        std::vector<SerializedByte> empty_buf;
+        ASSERT_EQ(serialize_to(alloc, empty_buf), ErrorCode::OK);
+        auto restored_empty = deserialize_from<OffsetAllocator>(empty_buf);
+        ASSERT_NE(restored_empty, nullptr);
+        assertAllocatorEQ(alloc, restored_empty);
+        EXPECT_EQ(currentCapacity(restored_empty), 1u);
+
+        std::vector<OffsetAllocationHandle> handles;
+        const uint32 regrow_count = __Allocator::kChunkSize + 50;
+        handles.reserve(regrow_count);
+        for (uint32 i = 0; i < regrow_count; ++i) {
+            auto h = alloc->allocate(4096);
+            ASSERT_TRUE(h.has_value());
+            handles.push_back(std::move(*h));
+        }
+        EXPECT_EQ(chunkCount(alloc), 2u);
+        EXPECT_EQ(currentCapacity(alloc), regrow_count + 1);
+        testSerializeAllocator(alloc, handles);
+    }
+}
+
+TEST_F(OffsetAllocatorTest, SerializationAcrossChunkBoundariesAnd64MiCap) {
+    // Partial last chunks: 1, 2, 1000, 65536, 65537
+    const std::vector<uint32> test_alloc_counts = {0, 1, 999, 65535, 65536};
+    for (uint32 n : test_alloc_counts) {
+        auto alloc = OffsetAllocator::create(0x20000, 16ull << 30, 1, 1u << 26);
+        std::vector<OffsetAllocationHandle> handles;
+        handles.reserve(n);
+        for (uint32 i = 0; i < n; ++i) {
+            auto h = alloc->allocate(4096);
+            ASSERT_TRUE(h.has_value());
+            handles.push_back(std::move(*h));
+        }
+        EXPECT_EQ(currentCapacity(alloc), n + 1);
+        testSerializeAllocator(alloc, handles);
+    }
+
+    // Verify 64 GiB segment with max_capacity = 1u << 26 round-trips cleanly
+    {
+        auto dram64g =
+            OffsetAllocator::create(0x100000, 64ull << 30, 65536, 1u << 26);
+        auto h = dram64g->allocate(1ull << 20);
+        ASSERT_TRUE(h.has_value());
+        std::vector<SerializedByte> buf;
+        ASSERT_EQ(serialize_to(dram64g, buf), ErrorCode::OK);
+        auto restored = deserialize_from<OffsetAllocator>(buf);
+        ASSERT_NE(restored, nullptr);
+        assertAllocatorEQ(dram64g, restored);
+        EXPECT_TRUE(isAllocatorEqual(dram64g, restored));
+    }
+}
+
+TEST_F(OffsetAllocatorTest, DeserializationRejectsCorruptHeadersBeforeAlloc) {
+    auto alloc = OffsetAllocator::create(0x1000, 1ull << 20, 10, 1000);
+    auto h = alloc->allocate(4096);
+    ASSERT_TRUE(h.has_value());
+    std::vector<SerializedByte> valid_buf;
+    ASSERT_EQ(serialize_to(alloc, valid_buf), ErrorCode::OK);
+
+    // OffsetAllocator header is 5 * uint64_t = 40 bytes.
+    // __Allocator header starts at offset 40:
+    //   +0: m_size (uint32)
+    //   +4: m_current_capacity (uint32)
+    //   +8: m_max_capacity (uint32)
+    constexpr size_t kAllocHeaderOff = 5 * sizeof(uint64_t);
+
+    auto log_level = FLAGS_minloglevel;
+    FLAGS_minloglevel = google::GLOG_FATAL;
+
+    // 1. Reject m_current_capacity == 0
+    {
+        auto bad = valid_buf;
+        uint32 zero = 0;
+        std::memcpy(bad.data() + kAllocHeaderOff + 4, &zero, sizeof(zero));
+        EXPECT_EQ(deserialize_from<OffsetAllocator>(bad), nullptr);
+    }
+
+    // 2. Reject m_max_capacity > (1u << 26)
+    {
+        auto bad = valid_buf;
+        uint32 too_large = (1u << 26) + 1;
+        std::memcpy(bad.data() + kAllocHeaderOff + 8, &too_large,
+                    sizeof(too_large));
+        EXPECT_EQ(deserialize_from<OffsetAllocator>(bad), nullptr);
+    }
+
+    // 3. Reject huge m_current_capacity exceeding remaining buffer bytes
+    //    (must fail pre-allocation check via SerializerReader::remaining()).
+    {
+        auto bad = valid_buf;
+        uint32 huge_cap = 1u << 25;  // 32M slots = 1 GiB payload
+        uint32 max_cap = 1u << 26;
+        std::memcpy(bad.data() + kAllocHeaderOff + 4, &huge_cap,
+                    sizeof(huge_cap));
+        std::memcpy(bad.data() + kAllocHeaderOff + 8, &max_cap,
+                    sizeof(max_cap));
+        EXPECT_EQ(deserialize_from<OffsetAllocator>(bad), nullptr);
+    }
+
+    FLAGS_minloglevel = log_level;
+}
+
+TEST_F(OffsetAllocatorTest, DeserializationRethrowsBadAlloc) {
+    // Layer 1: std::bad_alloc during OffsetAllocator header read propagates out
+    // of OffsetAllocator::deserialize_from().
+    {
+        struct ThrowingHeaderSerializer {
+            void read(void*, size_t) { throw std::bad_alloc(); }
+        };
+        ThrowingHeaderSerializer s;
+        EXPECT_THROW(OffsetAllocator::deserialize_from(s), std::bad_alloc);
+    }
+
+    // Layer 2: std::bad_alloc inside __Allocator::(T&) propagates through both
+    // __Allocator and OffsetAllocator constructors.
+    {
+        auto alloc = OffsetAllocator::create(0x1000, 1ull << 20, 10, 1000);
+        std::vector<SerializedByte> buf;
+        ASSERT_EQ(serialize_to(alloc, buf), ErrorCode::OK);
+
+        struct ThrowingInnerAllocatorSerializer {
+            const std::vector<SerializedByte>& data;
+            size_t offset = 0;
+            size_t reads = 0;
+
+            void read(void* dst, size_t n) {
+                ++reads;
+                // First 5 reads populate OffsetAllocator's header fields;
+                // throw std::bad_alloc on the 6th read inside __Allocator.
+                if (reads > 5) {
+                    throw std::bad_alloc();
+                }
+                std::memcpy(dst, data.data() + offset, n);
+                offset += n;
+            }
+            size_t remaining() const { return data.size() - offset; }
+        };
+        ThrowingInnerAllocatorSerializer s{buf};
+        EXPECT_THROW(OffsetAllocator::deserialize_from(s), std::bad_alloc);
+    }
+
+    // Layer 3: mooncake::deserialize_from<T>(buffer) rethrows std::bad_alloc
+    // instead of swallowing it into nullptr.
+    {
+        struct BadAllocDeserializable {
+            static std::shared_ptr<BadAllocDeserializable> deserialize_from(
+                SerializerReader&) {
+                throw std::bad_alloc();
+            }
+        };
+        std::vector<SerializedByte> empty_buf;
+        EXPECT_THROW((void)deserialize_from<BadAllocDeserializable>(empty_buf),
+                     std::bad_alloc);
     }
 }
 
