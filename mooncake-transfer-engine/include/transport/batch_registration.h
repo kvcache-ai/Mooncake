@@ -30,14 +30,12 @@ inline size_t maxConcurrentRegMr() {
     return configured > 0 ? configured : std::numeric_limits<size_t>::max();
 }
 
-// Run every item while bounding thread creation when
-// MC_MAX_CONCURRENT_REG_MR is configured. With the default value, this keeps
-// the historical one-worker-per-buffer behavior.
+// Attempt every item, including when another worker has already failed.
 template <typename Function>
-int runBoundedRegMrBatch(size_t count, Function &&function) {
+int runBoundedBatch(size_t count, size_t limit, Function &&function) {
     if (count == 0) return 0;
 
-    const size_t workers = std::min(count, maxConcurrentRegMr());
+    const size_t workers = std::clamp<size_t>(limit, 1, count);
     std::atomic<size_t> next{0};
     std::atomic<int> first_error{0};
 
@@ -58,6 +56,11 @@ int runBoundedRegMrBatch(size_t count, Function &&function) {
     for (auto &thread : threads) thread.join();
 
     return first_error.load();
+}
+
+template <typename Function>
+int runBoundedRegMrBatch(size_t count, Function &&function) {
+    return runBoundedBatch(count, maxConcurrentRegMr(), function);
 }
 
 }  // namespace mooncake

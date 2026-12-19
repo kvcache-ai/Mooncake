@@ -58,6 +58,11 @@ enum class GetResult {
 #define P2PHANDSHAKE "P2PHANDSHAKE"
 
 class TransferMetadata {
+    struct Watch {
+        uint64_t token;
+        std::atomic<bool> invalidated{false};
+    };
+
    public:
     struct DeviceDesc {
         std::string name;
@@ -176,6 +181,13 @@ class TransferMetadata {
         // of `name`.
         std::string rdma_server_name;
 
+        // Local only. An invalidation covers the fetch as well as the cached
+        // snapshot, even before a SegmentID has been assigned.
+        std::shared_ptr<const Watch> watch;
+        bool stale() const {
+            return watch && watch->invalidated.load(std::memory_order_relaxed);
+        }
+
         // Returns the server name to use for NIC path construction.
         // Uses rdma_server_name when available, otherwise falls back
         // to name.
@@ -289,7 +301,7 @@ class TransferMetadata {
     SegmentID getCachedSegmentID(const std::string &segment_name) {
         RWSpinlock::ReadGuard guard(segment_lock_);
         auto it = segment_name_to_id_map_.find(segment_name);
-        return it == segment_name_to_id_map_.end() ? static_cast<SegmentID>(-1)
+        return it == segment_name_to_id_map_.end() ? kInvalidSegmentID
                                                    : it->second;
     }
 
@@ -383,6 +395,11 @@ class TransferMetadata {
     void dumpMetadataContentUnlocked();
 
    private:
+    static constexpr SegmentID kInvalidSegmentID = static_cast<SegmentID>(-1);
+    std::shared_ptr<const Watch> watchSegment(const std::string &name);
+    std::shared_ptr<SegmentDesc> fetchAndCache(const std::string &name,
+                                               SegmentID expected_id);
+    void notifySubscribers();
     int syncSegmentCacheImpl(const std::string &segment_name, bool strict);
 
     std::shared_ptr<SegmentDesc> getSegmentDescInternal(
@@ -409,6 +426,8 @@ class TransferMetadata {
     std::string rpc_meta_prefix_;
     // local cache
     RWSpinlock segment_lock_;
+    std::unordered_map<uint64_t, std::weak_ptr<Watch>> watches_;
+    std::unordered_map<uint64_t, std::pair<std::string, uint16_t>> subscribers_;
     std::unordered_map<uint64_t, std::shared_ptr<SegmentDesc>>
         segment_id_to_desc_map_;
     std::unordered_map<std::string, uint64_t> segment_name_to_id_map_;
