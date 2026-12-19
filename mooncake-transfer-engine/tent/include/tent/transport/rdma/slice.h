@@ -15,7 +15,6 @@
 #ifndef TENT_SLICE_H
 #define TENT_SLICE_H
 
-#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -88,13 +87,6 @@ inline RdmaSlicePlan planRdmaSlices(uint64_t length, uint64_t base_block,
         if (static_cast<double>(tail) < merge_ratio * block_size) --count;
     }
     return {block_size, count};
-}
-
-inline uint64_t rdmaSliceBlockSize(uint64_t block_size,
-                                   uint64_t single_rail_block_size,
-                                   size_t rdma_device_count) {
-    if (rdma_device_count != 1) return block_size;
-    return std::max(block_size, single_rail_block_size);
 }
 
 // Forward declarations

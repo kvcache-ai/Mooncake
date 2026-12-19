@@ -56,7 +56,7 @@
             "workers" : {
                 "max_retry_count": 8,
                 "block_size": 65536,
-                "single_rail_block_size": 1048576,
+                "single_nic_block_size": 1048576,
                 "grace_period_ns": 50000,
                 "rail_topo_path": "/path/to/rail_topo.json"
             }
