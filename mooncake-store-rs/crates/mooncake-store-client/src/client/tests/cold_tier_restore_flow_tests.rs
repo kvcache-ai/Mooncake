@@ -292,7 +292,7 @@ fn allocator_pressure_batches_pending_cold_victims() {
     assert!(
         client
             .storage_owner
-            .evict_one_for_reservation_blocking(None)
+            .evict_one_for_reservation(None, &[])
             .expect("allocator-pressure eviction should succeed")
     );
     for key in &keys {
@@ -366,7 +366,7 @@ fn allocator_pressure_batches_hot_only_cold_victims() {
     assert!(
         client
             .storage_owner
-            .evict_one_for_reservation_blocking(None)
+            .evict_one_for_reservation(None, &[])
             .expect("allocator-pressure eviction should succeed")
     );
     for key in &keys {
