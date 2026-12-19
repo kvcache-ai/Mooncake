@@ -1707,4 +1707,17 @@ class RealClient : public PyClient {
     ErrorCode RetryQuarantinedShmsLocked();
 };
 
+namespace detail {
+
+// prefer_alloc_in_same_node on the multi-buffer APIs selects group-by-target.
+// RDMA and Ascend protocols group by default when the caller leaves that flag
+// false.
+inline bool GroupMultiBufferTransfers(const std::string &protocol,
+                                      bool prefer_alloc_in_same_node) {
+    return prefer_alloc_in_same_node || protocol == "rdma" ||
+           protocol == "ascend" || protocol == "ascend_direct";
+}
+
+}  // namespace detail
+
 }  // namespace mooncake

@@ -109,6 +109,14 @@ TEST(TransportRegistrationLimitTest, ClassifiesProtocols) {
     EXPECT_EQ(GetTransportRegistrationLimit("cxi"), kMaxMrSize);
 }
 
+TEST(GroupMultiBufferTransfersTest, ClassifiesProtocols) {
+    EXPECT_TRUE(detail::GroupMultiBufferTransfers("rdma", false));
+    EXPECT_TRUE(detail::GroupMultiBufferTransfers("ascend", false));
+    EXPECT_TRUE(detail::GroupMultiBufferTransfers("ascend_direct", false));
+    EXPECT_FALSE(detail::GroupMultiBufferTransfers("tcp", false));
+    EXPECT_TRUE(detail::GroupMultiBufferTransfers("tcp", true));
+}
+
 class RealClientTest : public ::testing::Test {
    protected:
     static void SetUpTestSuite() {
@@ -2813,6 +2821,8 @@ TEST_F(RealClientTest, TestBatchMultiBuffersGroupedByTarget) {
         EXPECT_EQ(result, 0) << "Grouped put should succeed";
     }
 
+    // prefer_same_node = false exercises default grouping when PROTOCOL=rdma
+    // (and the per-key path under default PROTOCOL=tcp).
     for (bool prefer_same_node : {false, true}) {
         SCOPED_TRACE(prefer_same_node);
         std::fill(dst_data.begin(), dst_data.end(), '0');
