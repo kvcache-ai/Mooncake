@@ -202,6 +202,9 @@ if(WITH_STORE)
       target_compile_definitions(store PRIVATE MOONCAKE_TENT_SHARED_RUNTIME)
     endif()
   endif()
+  if(COMMAND mooncake_set_heavy_compile_target)
+    mooncake_set_heavy_compile_target(store)
+  endif()
   # transfer_engine provides TENT (tent_shared or tent_link_group). Linking
   # static tent directly here would duplicate TENT singletons across DSOs.
   if(USE_ASCEND_DIRECT)
@@ -232,7 +235,7 @@ if(WITH_STORE)
     # Py_Initialize so nanobind internals are set up (otherwise SEGFAULT).
     nanobind_build_library(store_key_py_nanobind-static)
     target_link_libraries(store_key_py_test PRIVATE store_key_py_nanobind-static
-                                                     Python3::Python)
+                                                    Python3::Python)
     add_test(NAME store_key_py_test COMMAND store_key_py_test)
 
     if(USE_TENT

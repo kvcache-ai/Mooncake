@@ -928,12 +928,15 @@ for the configuration and execution boundaries.
 ## Model Weight Snapshot API
 
 Heterogeneous model-weight snapshots use the manifest-backed Reshard API.
+Set `MOONCAKE_STORE_BACKEND=cpp` or `rs` before importing `mooncake.store`.
+Both backends share Python snapshot orchestration; each uses its own native
+Store implementation through a backend adapter.
 The framework adapter owns model semantics and exports a complete source
 placement plus live runtime bindings. Mooncake Store persists the resulting
 payloads and the immutable stored manifest.
 
 ```python
-from mooncake.reshard.weight.store import WeightStore
+from mooncake.store import WeightStore
 
 weight_store = WeightStore(store)
 session = weight_store.begin_weight_snapshot(descriptor, adapter)

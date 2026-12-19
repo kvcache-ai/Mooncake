@@ -149,17 +149,6 @@ static inline bool IsUint64Vector(const py::array& array) {
            array.strides(0) == static_cast<py::ssize_t>(sizeof(uint64_t));
 }
 
-static bool AllTerminal(const std::vector<TransferStatus>& statuses,
-                        size_t count) {
-    return statuses.size() == count &&
-           std::none_of(statuses.begin(), statuses.end(),
-                        [](const TransferStatus& item) {
-                            return item.s == TransferStatusEnum::PENDING;
-                        });
-}
-
-constexpr uint64_t kSettleTimeoutMs = 600;
-
 constexpr const char* kTentEngineCapsuleName =
     "mooncake.tent.TransferEngine.shared_ptr";
 
@@ -840,111 +829,23 @@ PYBIND11_MODULE(tent, m) {
                     return result;
                 }
                 auto* states = result.mutable_data();
-                std::fill(states, states + count,
-                          static_cast<uint8_t>(TransferStatusEnum::INVALID));
                 if (!well_formed) {
+                    std::fill(
+                        states, states + count,
+                        static_cast<uint8_t>(TransferStatusEnum::INVALID));
                     return result;
                 }
                 const auto* src_ptr = static_cast<const uint64_t*>(src.data());
                 const auto* dst_ptr = static_cast<const uint64_t*>(dst.data());
                 const auto* len_ptr =
                     static_cast<const uint64_t*>(lengths.data());
-                std::string wait_error;
                 Status transfer_error;
                 {
                     py::gil_scoped_release release;
-                    std::vector<Request> request_list(count);
-                    for (size_t i = 0; i < count; ++i) {
-                        auto& request = request_list[i];
-                        request.opcode = opcode;
-                        request.source = U64ToPtr(src_ptr[i]);
-                        request.target_id = static_cast<SegmentID>(target_id);
-                        request.target_offset = dst_ptr[i];
-                        request.length = static_cast<size_t>(len_ptr[i]);
-                    }
-                    const auto batch_id = self.allocateBatch(count);
-                    if (!batch_id) {
-                        transfer_error = Status::TooManyRequests(
-                            "No free batch slot for a transfer_sync_arrays "
-                            "call" LOC_MARK);
-                    } else {
-                        BatchGuard guard(&self,
-                                         static_cast<uint64_t>(batch_id));
-                        constexpr const char* kUnsafeReuseWarning =
-                            "; the batch may still access src and dst, so do "
-                            "not reuse them";
-                        const auto settle =
-                            [&](std::vector<TransferStatus>* out = nullptr,
-                                Status* settle_err = nullptr) {
-                                std::vector<TransferStatus> scratch;
-                                auto* target = out ? out : &scratch;
-                                auto status = self.waitTransfer(
-                                    batch_id, target, kSettleTimeoutMs);
-                                if (settle_err) *settle_err = status;
-                                return status.ok() &&
-                                       AllTerminal(*target, count);
-                            };
-                        auto submit_status =
-                            self.submitTransfer(batch_id, request_list);
-                        if (!submit_status.ok()) {
-                            if (!settle()) {
-                                wait_error = "submitTransfer failed: " +
-                                             submit_status.ToString() +
-                                             kUnsafeReuseWarning;
-                            }
-                        } else {
-                            std::vector<TransferStatus> status_list;
-                            auto wait_status = self.waitTransfer(
-                                batch_id, &status_list, timeout_ms);
-                            if (!wait_status.ok()) {
-                                wait_error = "waitTransfer failed: " +
-                                             wait_status.ToString();
-                                if (!settle()) {
-                                    wait_error += kUnsafeReuseWarning;
-                                }
-                            } else if (status_list.size() != count) {
-                                wait_error =
-                                    "waitTransfer returned " +
-                                    std::to_string(status_list.size()) +
-                                    " statuses for " + std::to_string(count) +
-                                    " descriptors";
-                                if (!settle()) {
-                                    wait_error += kUnsafeReuseWarning;
-                                }
-                                wait_error += LOC_MARK;
-                            } else {
-                                Status settle_err;
-                                if (!AllTerminal(status_list, count) &&
-                                    !settle(&status_list, &settle_err)) {
-                                    wait_error =
-                                        timeout_ms != 0
-                                            ? "waitTransfer timed out after " +
-                                                  std::to_string(timeout_ms) +
-                                                  " ms"
-                                            : "waitTransfer returned pending "
-                                              "descriptors";
-                                    if (!settle_err.ok()) {
-                                        wait_error += " (settle failed: " +
-                                                      settle_err.ToString() +
-                                                      ")";
-                                    }
-                                    wait_error += kUnsafeReuseWarning;
-                                    if (settle_err.ok()) {
-                                        wait_error += LOC_MARK;
-                                    }
-                                } else {
-                                    for (size_t i = 0; i < count; ++i) {
-                                        states[i] = static_cast<uint8_t>(
-                                            status_list[i].s);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if (!wait_error.empty()) {
-                    ThrowStatus(Status::InternalError(wait_error),
-                                "transfer_sync_arrays");
+                    transfer_error = self.transferSyncArrays(
+                        {src_ptr, count}, {dst_ptr, count}, {len_ptr, count},
+                        static_cast<SegmentID>(target_id), opcode,
+                        {states, count}, timeout_ms);
                 }
                 if (!transfer_error.ok()) {
                     ThrowStatus(transfer_error, "transfer_sync_arrays");
@@ -957,14 +858,21 @@ PYBIND11_MODULE(tent, m) {
             "modified until the call returns. Malformed non-empty input is "
             "reported as INVALID for every entry; an empty input that is not "
             "three empty uint64 vectors raises InvalidArgumentError; running "
-            "out of batch slots raises TooManyRequests. timeout_ms bounds the "
-            "wait in milliseconds; 0 waits without a timeout. At timeout_ms, "
+            "out of batch slots raises an exception. Independent batches "
+            "use MC_BATCH_SUBMIT_THREADS and MC_BATCH_SUBMIT_MIN_SIZE. "
+            "A native failure stops unsubmitted ranges, returning CANCELED "
+            "for them; already submitted siblings continue to terminal or "
+            "the parent deadline. "
+            "timeout_ms bounds preparation, executor admission/queueing, "
+            "submission and completion together; all sub-batches share the "
+            "same deadline, including when parallel submission is disabled. "
+            "0 waits without a timeout. At timeout_ms, "
             "queued descriptors are canceled and in-flight descriptors are "
-            "asked to stop; pending descriptors drain for up to one RDMA retry "
-            "budget (600 ms), and settled descriptors return their terminal "
-            "states. A failed submit or wait also drains for up to one RDMA "
-            "retry budget (600 ms), canceling whatever still runs at the "
-            "deadline; if descriptors are still pending after the drain, the "
+            "asked to stop; active sub-batches share an extra 600 ms drain "
+            "budget, and settled descriptors return their terminal states. "
+            "A failed submit or wait also cancels and drains with one shared "
+            "600 ms budget. There is no whole-batch retry. Native calls are "
+            "not forcibly interrupted; if descriptors remain unsettled, the "
             "call raises InternalError warning not to reuse src and dst.",
             py::arg("src"), py::arg("dst"), py::arg("lengths"),
             py::arg("target_id"), py::arg("opcode"), py::arg("timeout_ms") = 0)
