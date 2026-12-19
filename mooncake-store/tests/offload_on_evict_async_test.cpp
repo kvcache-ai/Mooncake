@@ -617,6 +617,7 @@ TEST_F(OffloadOnEvictAsyncTest, PutsOverTheWatermarkDoNotEndTheBackoff) {
     config.offload_config.offload_on_evict_backoff_ms = kBackoffMs;
     // The eviction thread runs.
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
     MasterServiceTestPeer peer(*service);
     const Owner owner = MountOwner(*service, "seg_a", 0x300000000);
     PutAll(*service, owner, "k", 20);  // 20 of 32 MiB, watermark 0.5
@@ -1548,6 +1549,7 @@ TEST_P(OffloadOnEvictAsyncStressTest, ConcurrentPutsLandingsRemovesUnmounts) {
     config.put_start_release_timeout_sec = 2;
     config.offload_config.offloading_queue_limit = 32;  // room 16
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
     MasterServiceTestPeer peer(*service);
     ASSERT_TRUE(peer.OffloadAsync());
     std::vector<Owner> owners;

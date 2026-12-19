@@ -28,15 +28,21 @@
 
 #include <unistd.h>
 
-#include "hot_standby_service.h"
+#include <async_simple/coro/SyncAwait.h>
+#include <ylt/coro_rpc/coro_rpc_client.hpp>
+#include <ylt/coro_rpc/coro_rpc_server.hpp>
+
+#include "common/network.h"
 #include "ha/kv/ha_kv_backend.h"
 #include "ha/oplog/mock_metadata_store.h"
-#include "ha/oplog/oplog_batch_codec.h"
-#include "ha/oplog/oplog_batch_storage.h"
-#include "ha/oplog/oplog_batch_standby_reader.h"
-#include "ha/oplog/oplog_batch_types.h"
 #include "ha/oplog/oplog_applier.h"
+#include "ha/oplog/oplog_batch_codec.h"
+#include "ha/oplog/oplog_batch_standby_reader.h"
+#include "ha/oplog/oplog_batch_storage.h"
+#include "ha/oplog/oplog_batch_types.h"
 #include "ha/oplog/ordered_oplog_writer.h"
+#include "hot_standby_service.h"
+#include "rpc_worker_pool.h"
 #include "types.h"
 
 namespace mooncake::test {
@@ -175,6 +181,29 @@ class FailingBatchHaKvBackend : public FakeBatchHaKvBackend {
     std::condition_variable cv_;
     ErrorCode txn_error_{ErrorCode::OK};
     size_t txn_calls_{0};
+};
+
+class TrackingWeightRpcService {
+   public:
+    explicit TrackingWeightRpcService(MasterService& master_service)
+        : service_(master_service) {}
+
+    WeightMetadataStore::Result<WeightRevisionMetadata> BeginWeightImport(
+        const BeginWeightImportRequest& request) {
+        auto result = service_.BeginWeightImport(request);
+        handler_result_.set_value(result);
+        return result;
+    }
+
+    std::future<WeightMetadataStore::Result<WeightRevisionMetadata>>
+    GetHandlerResultFuture() {
+        return handler_result_.get_future();
+    }
+
+   private:
+    MasterService& service_;
+    std::promise<WeightMetadataStore::Result<WeightRevisionMetadata>>
+        handler_result_;
 };
 
 class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
@@ -496,7 +525,7 @@ class MasterServiceHATest : public ::testing::Test {
         writer->ResumeCallbacks();
         EXPECT_TRUE(first.get());
         second.get();
-        service.StopBatchOpLogWriter();
+        service.Stop();
 
         StandbyMetadataStore standby;
         ASSERT_TRUE(standby.RestoreWeightMetadata(baseline));
@@ -3032,9 +3061,9 @@ TEST_F(MasterServiceHATest, RestoreDiscardRepairWritesDurableRecords) {
                               .set_oplog_batch_max_entries(2)
                               .build();
     MasterService service(service_config);
-    ASSERT_EQ(
-        ErrorCode::OK,
-        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    ASSERT_EQ(ErrorCode::OK,
+              MasterServiceTestPeer(service).PrepareBatchOpLogBackendForTesting(
+                  backend));
     ASSERT_TRUE(HasOpLogWriter(service));
 
     const std::string endpoint = "standby_repair_durable_segment";
@@ -3222,6 +3251,61 @@ TEST_F(MasterServiceHATest,
         disk_owner));
 }
 
+TEST_F(MasterServiceHATest, RequestStopCancelsRetryingRestoreRepair) {
+    using namespace std::chrono_literals;
+    auto backend = std::make_shared<FailingBatchHaKvBackend>();
+    const auto config = MasterServiceConfig::builder()
+                            .set_enable_ha(true)
+                            .set_enable_oplog(true)
+                            .set_cluster_id("restore_repair_step_down")
+                            .set_oplog_batch_max_entries(2)
+                            .set_restore_repair_durable_timeout_ms(10000)
+                            .build();
+    MasterService service(config);
+    // Restore must start the prepared writer itself, before service.Start().
+    ASSERT_EQ(ErrorCode::OK,
+              MasterServiceTestPeer(service).PrepareBatchOpLogBackendForTesting(
+                  backend));
+    const auto* writer = MasterServiceTestPeer::OrderedOplogWriter(service);
+    ASSERT_NE(nullptr, writer);
+    EXPECT_FALSE(writer->IsRunning());
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}));
+    EXPECT_FALSE(writer->IsRunning());
+    backend->SetTxnError(ErrorCode::ETCD_OPERATION_ERROR);
+
+    // Two keys conflict at one address. A third would survive a successful
+    // repair, so its absence after cancellation also checks rollback.
+    const std::string endpoint = "repair_step_down";
+    auto make_entry = [&](const std::string& key, uintptr_t offset) {
+        auto entry = MakeStandbyObject(key, endpoint);
+        entry.metadata.replicas.front()
+            .get_memory_descriptor()
+            .buffer_descriptor.buffer_address_ = kDefaultSegmentBase + offset;
+        return entry;
+    };
+    auto restoring = std::async(std::launch::async, [&] {
+        return service.RestoreFromStandbySnapshot(
+            {make_entry("one", 0), make_entry("two", 0),
+             make_entry("survivor", 8192)},
+            7, {MakeStandbyMemorySegment(endpoint)});
+    });
+    // The repair timeout is only a watchdog. Step-down must wake the caller
+    // before that timeout, even though no successful callback will arrive.
+    EXPECT_TRUE(backend->WaitForTxnCalls(2, 5s));
+    EXPECT_TRUE(writer->IsRunning());
+    EXPECT_FALSE(writer->IsAccepting());
+    service.RequestStop();
+    EXPECT_EQ(std::future_status::ready, restoring.wait_for(2s));
+    const auto result = restoring.get();
+    ASSERT_FALSE(result);
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, result.error());
+    EXPECT_FALSE(
+        service.ExistKey("survivor", TenantId::Default()).value_or(true));
+    EXPECT_FALSE(service.KvEventsEnabled());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
+    service.Stop();
+}
+
 TEST_F(MasterServiceHATest, RestoreDiscardRepairTimeoutThenRetrySucceeds) {
     const std::string cluster_id = "test_restore_repair_timeout_retry";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();
@@ -3292,6 +3376,9 @@ TEST_F(MasterServiceHATest, PruningWorkerStopBeforeStartRemainsLatched) {
                               .set_default_kv_lease_ttl(50)
                               .set_enable_ha(true)
                               .set_enable_oplog(true)
+                              .set_enable_oplog_snapshot(true)
+                              .set_oplog_prune_chunk_batch_count(10)
+                              .set_oplog_prune_max_batches_per_second(50)
                               .set_cluster_id(cluster_id)
                               .build();
     MasterService service(service_config);
@@ -3300,10 +3387,9 @@ TEST_F(MasterServiceHATest, PruningWorkerStopBeforeStartRemainsLatched) {
         ErrorCode::OK,
         MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
 
-    service.RequestStopBatchOpLogPruningWorker();
+    service.RequestStop();
 
-    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
-              service.StartBatchOpLogPruningWorker(10, 50));
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
 }
 
 TEST_F(MasterServiceHATest, PruningWorkerStartRacesStopRequestSafely) {
@@ -3312,6 +3398,9 @@ TEST_F(MasterServiceHATest, PruningWorkerStartRacesStopRequestSafely) {
                               .set_default_kv_lease_ttl(50)
                               .set_enable_ha(true)
                               .set_enable_oplog(true)
+                              .set_enable_oplog_snapshot(true)
+                              .set_oplog_prune_chunk_batch_count(10)
+                              .set_oplog_prune_max_batches_per_second(50)
                               .set_cluster_id(cluster_id)
                               .build();
     MasterService service(service_config);
@@ -3324,11 +3413,11 @@ TEST_F(MasterServiceHATest, PruningWorkerStartRacesStopRequestSafely) {
     const auto start_calls_future = start_calls.get_future().share();
     auto start = std::async(std::launch::async, [&] {
         start_calls_future.wait();
-        return service.StartBatchOpLogPruningWorker(10, 50);
+        return service.Start();
     });
     auto stop = std::async(std::launch::async, [&] {
         start_calls_future.wait();
-        service.RequestStopBatchOpLogPruningWorker();
+        service.RequestStop();
     });
     start_calls.set_value();
 
@@ -3336,7 +3425,7 @@ TEST_F(MasterServiceHATest, PruningWorkerStartRacesStopRequestSafely) {
     stop.get();
     EXPECT_TRUE(start_result == ErrorCode::OK ||
                 start_result == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    service.StopBatchOpLogPruningWorker();
+    service.Stop();
 }
 
 TEST_F(MasterServiceHATest, RestoreDiscardRepairWithoutWriterFailsRestore) {
@@ -4149,7 +4238,7 @@ TEST_F(MasterServiceHATest,
     if (!acquired) {
         EXPECT_EQ(WeightManagementError::DURABILITY_FAILED, acquired.error());
     }
-    service.StopBatchOpLogWriter();
+    service.Stop();
     OpLogBatchStorage storage(cluster_id, *backend);
     OpLogBatchRecord batch;
     EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST, storage.ReadBatch(1, batch));
@@ -4452,6 +4541,7 @@ TEST_F(MasterServiceHATest, WeightDurabilityWaitDoesNotBlockTaskCleanup) {
     ASSERT_EQ(
         ErrorCode::OK,
         MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     const WeightRevisionIdentity identity{
         .tenant_id = "default",
         .name_space = "production",
@@ -4560,6 +4650,176 @@ TEST_F(MasterServiceHATest,
         service
             .GetWeightRevision(GetWeightRevisionRequest{.identity = identity})
             .has_value());
+}
+
+TEST_F(MasterServiceHATest,
+       StepDownUnblocksInFlightWeightRpcWaitingOnRetryableOpLogError) {
+    for (const auto stop_mode : {MasterService::StopMode::kImmediate,
+                                 MasterService::StopMode::kGracefulDrain}) {
+        SCOPED_TRACE(stop_mode == MasterService::StopMode::kImmediate
+                         ? "immediate_step_down"
+                         : "graceful_sigterm_drain");
+        auto backend = std::make_shared<FailingBatchHaKvBackend>();
+        auto config =
+            MasterServiceConfig::builder()
+                .set_enable_ha(true)
+                .set_enable_oplog(true)
+                .set_weight_management_oplog_capability_confirmed(true)
+                .set_cluster_id("stepdown_weight_rpc_retryable_error")
+                .build();
+        MasterService service(config);
+        ASSERT_EQ(
+            ErrorCode::OK,
+            MasterServiceTestPeer(service).PrepareBatchOpLogBackendForTesting(
+                backend));
+        ASSERT_EQ(ErrorCode::OK, service.Start());
+
+        // Retryable backend errors keep OrderedOpLogWriter retrying
+        // indefinitely (retry_timeout == 0), so an in-flight Weight RPC on
+        // RpcWorkerPool blocks in PersistAndPublish until RequestStop() cancels
+        // durability waits (both on immediate step-down and graceful SIGTERM).
+        backend->SetTxnError(ErrorCode::ETCD_OPERATION_ERROR);
+
+        const auto ports = getFreeTcpPorts(1);
+        ASSERT_EQ(1u, ports.size());
+        TrackingWeightRpcService rpc_service(service);
+        auto handler_future = rpc_service.GetHandlerResultFuture();
+        auto worker_pool = std::make_unique<RpcWorkerPool>(1);
+        coro_rpc::coro_rpc_server server(/*thread_num=*/1, ports.front(),
+                                         "127.0.0.1", std::chrono::seconds(0),
+                                         /*tcp_no_delay=*/true);
+        worker_pool->Register<&TrackingWeightRpcService::BeginWeightImport>(
+            server, rpc_service);
+        auto started = server.async_start();
+        ASSERT_FALSE(started.hasResult());
+
+        coro_rpc::coro_rpc_client client;
+        auto connect_ec = async_simple::coro::syncAwait(
+            client.connect("127.0.0.1", std::to_string(ports.front())));
+        ASSERT_FALSE(connect_ec) << connect_ec.message();
+
+        const WeightRevisionIdentity identity{
+            .tenant_id = "default",
+            .name_space = "production",
+            .resource_id = "llama-70b",
+            .revision = "step-100",
+            .weight_generation = 7,
+        };
+        const BeginWeightImportRequest request{
+            .identity = identity,
+            .expected_payload_count = 2,
+            .expected_logical_bytes = 2048,
+            // A layout-free import must be HOT to reach the durability wait.
+            .policy =
+                WeightStoragePolicy{
+                    .preferred_residency = WeightResidencyState::HOT,
+                    .migration_mode = WeightMigrationMode::MANUAL,
+                },
+            .affinity_summary =
+                WeightAffinitySummary{
+                    .affinity_count = 2,
+                    .affinity_digest = std::string(64, 'c'),
+                },
+        };
+
+        std::thread rpc_caller([&] {
+            [[maybe_unused]] auto rpc_resp = async_simple::coro::syncAwait(
+                client.call_for<&TrackingWeightRpcService::BeginWeightImport>(
+                    std::chrono::seconds(10), request));
+        });
+        struct ScopedCleanup {
+            coro_rpc::coro_rpc_server& server;
+            MasterService& service;
+            std::thread& rpc_caller;
+            std::unique_ptr<RpcWorkerPool>& worker_pool;
+            ~ScopedCleanup() {
+                service.RequestStop();
+                server.stop();
+                if (rpc_caller.joinable()) {
+                    rpc_caller.join();
+                }
+                worker_pool.reset();
+                service.Stop();
+            }
+        } cleanup{server, service, rpc_caller, worker_pool};
+
+        // Wait deterministically until the writer has retried at least once,
+        // proving the pooled Weight RPC is actively blocked waiting for
+        // durability.
+        ASSERT_TRUE(backend->WaitForTxnCalls(2, std::chrono::seconds(5)));
+        EXPECT_EQ(std::future_status::timeout,
+                  handler_future.wait_for(std::chrono::milliseconds(0)));
+
+        auto step_down = std::async(std::launch::async, [&] {
+            service.RequestStop(stop_mode);
+            server.stop();
+            worker_pool.reset();
+            service.Stop();
+        });
+
+        const auto shutdown_status =
+            step_down.wait_for(std::chrono::seconds(5));
+        if (shutdown_status != std::future_status::ready) {
+            // Break any regression deadlock so teardown completes and fails
+            // cleanly.
+            MasterServiceTestPeer::StopHaJournalForTesting(service);
+        }
+        step_down.get();
+        if (rpc_caller.joinable()) {
+            rpc_caller.join();
+        }
+
+        EXPECT_EQ(std::future_status::ready, shutdown_status);
+        EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
+        ASSERT_EQ(std::future_status::ready,
+                  handler_future.wait_for(std::chrono::seconds(5)));
+        const auto result = handler_future.get();
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(WeightManagementError::DURABILITY_FAILED, result.error());
+        EXPECT_FALSE(service.IsStarted());
+        EXPECT_FALSE(service
+                         .GetWeightRevision(
+                             GetWeightRevisionRequest{.identity = identity})
+                         .has_value());
+    }
+}
+
+TEST_F(MasterServiceHATest,
+       GracefulDrainAllowsHealthyAdmittedSegmentMountToPersist) {
+    const std::string cluster_id = "graceful_drain_admitted_mount";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .build();
+    MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK,
+              MasterServiceTestPeer(service).PrepareBatchOpLogBackendForTesting(
+                  backend));
+    ASSERT_EQ(ErrorCode::OK, service.Start());
+
+    // Simulate graceful SIGTERM before RpcWorkerPool finishes draining an
+    // already-admitted MountSegment handler.
+    service.RequestStop(MasterService::StopMode::kGracefulDrain);
+    EXPECT_EQ(MasterService::LifecycleState::kStopping,
+              service.GetLifecycleState());
+    EXPECT_FALSE(service.IsStarted());
+
+    const Segment segment = MakeSegment("graceful_drain_segment");
+    ASSERT_TRUE(service.MountSegment(segment, generate_uuid()).has_value());
+
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+    ASSERT_EQ(1u, batch.entries.size());
+    EXPECT_EQ(OpType::SEGMENT_MOUNT, batch.entries[0].op_type);
+    EXPECT_EQ(segment.name, batch.entries[0].object_key);
+
+    service.Stop();
+    EXPECT_EQ(MasterService::LifecycleState::kStopped,
+              service.GetLifecycleState());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
 }
 
 TEST_F(MasterServiceHATest,
@@ -5845,6 +6105,7 @@ TEST_F(MasterServiceBatchRecordE2ETest,
                 WriteTenantPolicyFile({{kDefaultTenant.value(), 1024}}))
             .build();
     MasterService service(service_config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     ASSERT_EQ(
         ErrorCode::OK,
         MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
@@ -5906,6 +6167,7 @@ TEST_F(MasterServiceBatchRecordE2ETest,
                               .set_cluster_id(cluster_id)
                               .set_oplog_batch_max_entries(1)
                               .build());
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     ASSERT_EQ(
         ErrorCode::OK,
         MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
@@ -8603,7 +8865,7 @@ TEST_F(MasterServiceHATest, WeightLeaseShorterTtlRenewalReplaysThroughReader) {
             .ttl_ms = 1'000,
         });
     ASSERT_TRUE(renewed.has_value());
-    service.StopBatchOpLogWriter();
+    service.Stop();
 
     StandbyMetadataStore standby_metadata;
     ASSERT_TRUE(standby_metadata.RestoreWeightMetadata(baseline));
@@ -8804,7 +9066,7 @@ TEST_F(MasterServiceHATest, PinnedPolicyRetryAndClockRollbackPreserveReplay) {
         EXPECT_EQ(*pinned, *retry);
     }
     EXPECT_EQ(pending, ExportWeightMetadata(service));
-    service.StopBatchOpLogWriter();
+    service.Stop();
 
     StandbyMetadataStore standby;
     ASSERT_TRUE(standby.RestoreWeightMetadata(baseline));
@@ -9053,7 +9315,7 @@ TEST_F(MasterServiceHATest,
     EXPECT_EQ(degraded->metadata_generation,
               pending->fenced_metadata_generation);
     EXPECT_NE("completed", pending->message);
-    service.StopBatchOpLogWriter();
+    service.Stop();
     verify_restored(*pending);
 }
 

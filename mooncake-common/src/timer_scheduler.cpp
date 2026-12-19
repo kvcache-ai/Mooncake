@@ -39,16 +39,16 @@ struct TimerScheduler::Impl {
 
     size_t thread_count;
     asio::io_context io_context;
-    std::optional<WorkGuard> work_guard;
+    std::optional<WorkGuard> work_guard;  // Protected by lifecycle_mutex.
 
     std::mutex lifecycle_mutex;
     std::mutex timers_mutex;
     bool destroyed{false};
     std::atomic<bool> running{false};
-    std::atomic<bool> io_active{false};
     std::vector<std::weak_ptr<Timer::State>> timers;
     std::vector<std::thread> threads;
 
+    void CancelTimersLocked(bool permanent);
     void StopLocked(bool permanent);
 };
 
@@ -128,37 +128,22 @@ struct TimerScheduler::Timer::State
 
     void OnSchedulerStop(bool permanent) {
         std::lock_guard<std::mutex> lock(mutex);
-        io_running = false;
-        enabled = false;
-        if (permanent) {
-            closed = true;
-        }
-        ++generation;
-        // Post cancel if the io_context may have a live timer armed; safe even
-        // when stopped because io_context is owned by `scheduler`.
-        if (scheduler->io_active.load(std::memory_order_acquire)) {
-            asio::post(strand,
-                       [self = shared_from_this()]() { self->timer.cancel(); });
-        }
-    }
-
-    void CloseOnly() {
-        std::lock_guard<std::mutex> lock(mutex);
         if (closed) {
             return;
         }
-        closed = true;
-        io_running = false;
+        closed = permanent;
         enabled = false;
         ++generation;
-        if (scheduler->io_active.load(std::memory_order_acquire)) {
+        // Only the first stop can have an armed wait. Posting again after
+        // run() exits would leave the queue holding its own scheduler alive.
+        if (std::exchange(io_running, false)) {
             asio::post(strand,
                        [self = shared_from_this()]() { self->timer.cancel(); });
         }
     }
 
     void CloseAndWait() {
-        CloseOnly();
+        OnSchedulerStop(/*permanent=*/true);
         if (current_timer_state == this) {
             return;
         }
@@ -289,35 +274,36 @@ void TimerScheduler::Timer::Disable() { state_->Disable(); }
 
 bool TimerScheduler::Timer::Enabled() const { return state_->Enabled(); }
 
+void TimerScheduler::Impl::CancelTimersLocked(bool permanent) {
+    if (destroyed) {
+        return;
+    }
+    running.store(false, std::memory_order_release);
+    if (permanent) {
+        destroyed = true;
+    }
+    std::vector<std::weak_ptr<Timer::State>> kept;
+    if (!permanent) {
+        kept.reserve(timers.size());
+    }
+    for (const auto& weak : timers) {
+        if (auto state = weak.lock()) {
+            state->OnSchedulerStop(permanent);
+            if (!permanent) {
+                kept.push_back(weak);
+            }
+        }
+    }
+    timers.swap(kept);
+}
+
 void TimerScheduler::Impl::StopLocked(bool permanent) {
-    std::vector<std::shared_ptr<Timer::State>> live_timers;
     {
         std::lock_guard<std::mutex> lock(timers_mutex);
         if (destroyed) {
             return;
         }
-        running.store(false, std::memory_order_release);
-        if (permanent) {
-            destroyed = true;
-        }
-        std::vector<std::weak_ptr<Timer::State>> kept;
-        if (!permanent) {
-            kept.reserve(timers.size());
-        }
-        live_timers.reserve(timers.size());
-        for (const auto& weak : timers) {
-            if (auto state = weak.lock()) {
-                live_timers.push_back(std::move(state));
-                if (!permanent) {
-                    kept.push_back(weak);
-                }
-            }
-        }
-        timers.swap(kept);
-    }
-
-    for (const auto& state : live_timers) {
-        state->OnSchedulerStop(permanent);
+        CancelTimersLocked(permanent);
     }
     work_guard.reset();
 
@@ -327,7 +313,6 @@ void TimerScheduler::Impl::StopLocked(bool permanent) {
         }
     }
     threads.clear();
-    io_active.store(false, std::memory_order_release);
 }
 
 TimerScheduler::Duration TimerScheduler::ClampSeconds(uint64_t seconds) {
@@ -375,11 +360,10 @@ void TimerScheduler::Start() {
         return;
     }
     std::lock_guard<std::mutex> lifecycle_lock(impl_->lifecycle_mutex);
-    if (impl_->running.load(std::memory_order_relaxed)) {
+    if (impl_->work_guard) {
         return;
     }
 
-    std::vector<std::shared_ptr<Timer::State>> live_timers;
     {
         std::lock_guard<std::mutex> lock(impl_->timers_mutex);
         if (impl_->destroyed) {
@@ -387,22 +371,16 @@ void TimerScheduler::Start() {
         }
         impl_->io_context.restart();
         impl_->work_guard.emplace(asio::make_work_guard(impl_->io_context));
-        impl_->io_active.store(true, std::memory_order_release);
         impl_->running.store(true, std::memory_order_release);
         std::vector<std::weak_ptr<Timer::State>> kept;
         kept.reserve(impl_->timers.size());
-        live_timers.reserve(impl_->timers.size());
         for (const auto& weak : impl_->timers) {
             if (auto state = weak.lock()) {
-                live_timers.push_back(std::move(state));
+                state->OnSchedulerStart();
                 kept.push_back(weak);
             }
         }
         impl_->timers.swap(kept);
-    }
-
-    for (const auto& state : live_timers) {
-        state->OnSchedulerStart();
     }
 
     impl_->threads.reserve(impl_->thread_count);
@@ -419,6 +397,11 @@ void TimerScheduler::Start() {
             impl->io_context.run();
         });
     }
+}
+
+void TimerScheduler::RequestStop() {
+    std::lock_guard<std::mutex> lock(impl_->timers_mutex);
+    impl_->CancelTimersLocked(/*permanent=*/false);
 }
 
 void TimerScheduler::Stop() {

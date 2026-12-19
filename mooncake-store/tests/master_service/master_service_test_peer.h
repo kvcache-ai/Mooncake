@@ -50,6 +50,9 @@ class MasterServiceTestPeer {
     static constexpr auto kPromotionCandidateMaxRetries =
         PromotionCandidateTracker::kMaxRetries;
 
+    ErrorCode PrepareBatchOpLogBackendForTesting(
+        std::shared_ptr<HaKvBackend> backend);
+
     ErrorCode SetBatchOpLogBackendForTesting(
         std::shared_ptr<HaKvBackend> backend);
 
@@ -434,6 +437,10 @@ class MasterServiceTestPeer {
         return service.ha_journal_.writer();
     }
 
+    static void StopHaJournalForTesting(MasterService& service) {
+        service.ha_journal_.Stop();
+    }
+
     static auto& PromotionAdmissionThreshold(MasterService& service) {
         return service.promotion_admission_threshold_;
     }
@@ -478,21 +485,11 @@ class MasterServiceTestPeer {
         return service.master_state_mutex_;
     }
 
-    // Restore lifecycle (RFC #4700, slice 1).
-    static MasterService::RestoreLifecycleState GetRestoreLifecycleState(
-        MasterService& service) {
-        return service.lifecycle_state_.load(std::memory_order_acquire);
-    }
-
     // Force a lifecycle state so worker-admission can be tested without
     // running a real promotion restore.
-    static void SetRestoreLifecycleStateForTesting(
-        MasterService& service, MasterService::RestoreLifecycleState state) {
-        service.lifecycle_state_.store(state, std::memory_order_release);
-    }
-
-    bool AdmitsBusinessWorkersForTesting() const {
-        return service_.AdmitsBusinessWorkers();
+    static void SetLifecycleStateForTesting(
+        MasterService& service, MasterService::LifecycleState state) {
+        service.state_.store(state, std::memory_order_release);
     }
 
     static auto& SoftPinDeadlineIndex(MasterService& service) {
@@ -510,7 +507,6 @@ class MasterServiceTestPeer {
     }
 
     static void StopDrainDispatchForTesting(MasterService& service) {
-        service.job_dispatch_active_.store(false, std::memory_order_release);
         service.job_dispatch_timer_.reset();
     }
 

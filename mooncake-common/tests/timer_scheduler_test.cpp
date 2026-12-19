@@ -296,5 +296,75 @@ TEST(TimerSchedulerTest, MultiThreadRunsDistinctTimersConcurrently) {
     scheduler.Stop();
 }
 
+TEST(TimerSchedulerTest, RequestStopDuringJoinReleasesCallbackCaptures) {
+    // Thread-local destruction runs after io_context::run() returns but
+    // before Stop() can finish joining the last worker.
+    struct ExitGate {
+        std::promise<void>& exiting;
+        std::shared_future<void> resume;
+        ~ExitGate() {
+            exiting.set_value();
+            resume.wait();
+        }
+    };
+    std::promise<void> entered, exiting, resume;
+    auto release = resume.get_future().share();
+    std::weak_ptr<int> captured;
+    {
+        TimerScheduler scheduler;
+        auto token = std::make_shared<int>(0);
+        captured = token;
+        auto timer = scheduler.CreateTimer([&, token = std::move(token)] {
+            thread_local ExitGate gate{exiting, release};
+            entered.set_value();
+        });
+        timer->Enable();
+        scheduler.Start();
+        EXPECT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+        auto stop = std::async(std::launch::async, [&] { scheduler.Stop(); });
+        EXPECT_EQ(exiting.get_future().wait_for(5s), std::future_status::ready);
+        auto signal =
+            std::async(std::launch::async, [&] { scheduler.RequestStop(); });
+        EXPECT_EQ(signal.wait_for(5s), std::future_status::ready);
+        resume.set_value();
+        signal.get();
+        stop.get();
+    }
+    EXPECT_TRUE(captured.expired());
+}
+
+TEST(TimerSchedulerTest, RequestStopIsNonBlockingAndPreventsRearming) {
+    TimerScheduler scheduler(2);
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::atomic<int> runs{0};
+    std::atomic<int> pending_runs{0};
+
+    auto active = scheduler.CreateTimer([&](TimerScheduler::Timer& self) {
+        if (runs.fetch_add(1) == 0) {
+            entered.set_value();
+            release.get_future().wait();
+        }
+        // Re-arming after RequestStop() must not fire until a future Start().
+        self.Enable(0ms);
+    });
+    auto pending = scheduler.CreateTimer([&] { pending_runs.fetch_add(1); });
+    active->Enable();
+    pending->Enable(60s);
+    scheduler.Start();
+
+    ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+    const auto before = std::chrono::steady_clock::now();
+    scheduler.RequestStop();
+    EXPECT_LT(std::chrono::steady_clock::now() - before, 500ms);
+    EXPECT_FALSE(scheduler.IsRunning());
+    EXPECT_FALSE(pending->Enabled());
+
+    release.set_value();
+    scheduler.Stop();
+    EXPECT_EQ(runs.load(), 1);
+    EXPECT_EQ(pending_runs.load(), 0);
+}
+
 }  // namespace
 }  // namespace mooncake
