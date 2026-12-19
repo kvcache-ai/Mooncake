@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <deque>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -38,6 +39,47 @@ enum class IntentType : int;
 inline int sweepExitStatus(bool interrupted, bool ran_any) {
     return interrupted || !ran_any ? EXIT_FAILURE : EXIT_SUCCESS;
 }
+
+struct PendingTransfer {
+    uint64_t batch_id = 0;
+    uint64_t block_size = 0;
+    uint64_t batch_size = 0;
+    XferBenchTimer timer;
+    uint64_t submit_ns = 0;
+};
+
+class InflightWindow {
+   public:
+    struct Entry {
+        size_t slot;
+        bool write_phase;
+        PendingTransfer transfer;
+    };
+
+    explicit InflightWindow(size_t depth) : depth_(depth) {}
+
+    bool full() const { return entries_.size() >= depth_; }
+    bool empty() const { return entries_.empty(); }
+    size_t nextSlot() const { return issued_ % depth_; }
+    bool nextInWritePhase() const { return (issued_ / depth_) % 2 == 0; }
+
+    void push(PendingTransfer transfer) {
+        entries_.push_back(
+            {nextSlot(), nextInWritePhase(), std::move(transfer)});
+        ++issued_;
+    }
+
+    Entry pop() {
+        Entry entry = std::move(entries_.front());
+        entries_.pop_front();
+        return entry;
+    }
+
+   private:
+    size_t depth_;
+    uint64_t issued_ = 0;
+    std::deque<Entry> entries_;
+};
 
 // Backend-independent parts of a benchmark runner: the initiator worker pool,
 // stop/abort state, and the thread-to-target layout. Backends open targets,
@@ -96,6 +138,13 @@ class BenchRunner {
         uint64_t block_size, uint64_t batch_size, OpCode opcode,
         uint64_t deadline_ns, IntentType intent_type,
         const uint64_t* block_offsets = nullptr) = 0;
+
+    virtual std::optional<PendingTransfer> startTransfer(
+        uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
+        uint64_t block_size, uint64_t batch_size, OpCode opcode,
+        uint64_t deadline_ns, IntentType intent_type,
+        const uint64_t* block_offsets = nullptr) = 0;
+    virtual double finishTransfer(PendingTransfer& pending) = 0;
 
     // True once SIGINT or SIGTERM has been received. Never reset.
     static bool stopRequested() noexcept;

@@ -27,6 +27,7 @@
 #endif
 
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -106,6 +107,10 @@ int processBatchSizes(
                 std::max<size_t>(address_stride_bytes, layouts[i].span_bytes);
         }
     }
+    const uint64_t depth = XferBenchConfig::inflight_batches;
+    const size_t slot_bytes = address_stride_bytes;
+    address_stride_bytes =
+        checkedMul(slot_bytes, depth, "in-flight region per thread");
     const size_t target_window_bytes = XferBenchConfig::target_window_size != 0
                                            ? XferBenchConfig::target_window_size
                                            : address_stride_bytes;
@@ -193,9 +198,76 @@ int processBatchSizes(
             return -1;
         };
 
+        std::vector<uint8_t> slot_patterns(depth, 0);
+        auto runPipelined =
+            [&](uint64_t duration_ns,
+                const std::function<void(double)>& record) -> bool {
+            InflightWindow window(depth);
+            bool ok = true;
+            auto waitForOldest = [&]() {
+                auto oldest = window.pop();
+                const double val = runner.finishTransfer(oldest.transfer);
+                if (val < 0) return false;
+                if (XferBenchConfig::check_consistency && !oldest.write_phase) {
+                    const uint64_t local =
+                        local_addr + oldest.slot * slot_bytes;
+                    const uint8_t pattern = slot_patterns[oldest.slot];
+                    fillOrVerifyLayoutRuns(local, thread_block_size, layout,
+                                           pattern, true);
+                    fillOrVerifyLayoutGaps(local, thread_block_size, layout,
+                                           pattern ^ 0xFF, true);
+                }
+                if (record) record(val);
+                return true;
+            };
+            XferBenchTimer clock;
+            while (clock.lap_ns(false) < duration_ns) {
+                if (window.full() && !waitForOldest()) {
+                    ok = false;
+                    break;
+                }
+                const size_t slot = window.nextSlot();
+                const uint64_t local = local_addr + slot * slot_bytes;
+                OpCode op = opcode;
+                if (mixed_opcode) {
+                    op = window.nextInWritePhase() ? WRITE : READ;
+                }
+                if (XferBenchConfig::check_consistency) {
+                    uint8_t& pattern = slot_patterns[slot];
+                    if (op == WRITE) {
+                        pattern =
+                            static_cast<uint8_t>(SimpleRandom::Get().next(256));
+                        fillOrVerifyLayoutGaps(local, thread_block_size, layout,
+                                               pattern ^ 0xFF, false);
+                    }
+                    fillOrVerifyLayoutRuns(
+                        local, thread_block_size, layout,
+                        op == WRITE ? pattern : pattern ^ 0xFF, false);
+                }
+                paceRequest();
+                auto transfer = runner.startTransfer(
+                    local, target_id, target_addr + slot * slot_bytes,
+                    thread_block_size, thread_batch_size, op, deadlineNs(),
+                    intent_type, layout.offsetData());
+                if (!transfer) {
+                    ok = false;
+                    break;
+                }
+                window.push(std::move(*transfer));
+            }
+            while (!window.empty()) {
+                if (!waitForOldest()) ok = false;
+            }
+            return ok;
+        };
+
         XferBenchTimer timer;
         setSplitWarmup(true);
-        while (timer.lap_ns(false) < warmup_ns) {
+        if (depth > 1 && !runPipelined(warmup_ns, nullptr)) {
+            setSplitWarmup(false);
+            return failTask();
+        }
+        while (depth == 1 && timer.lap_ns(false) < warmup_ns) {
             if (runner.runSingleTransfer(
                     local_addr, target_id, nextTargetAddr(), thread_block_size,
                     thread_batch_size, opcode, deadlineNs(), intent_type,
@@ -216,7 +288,16 @@ int processBatchSizes(
         timer.reset();
         std::vector<double> transfer_duration;
         std::vector<double> thread_instant_bandwidth;
-        if (mixed_opcode) {
+        if (depth > 1) {
+            auto record = [&](double val) {
+                thread_instant_bandwidth.push_back(gbPerSecond(op_bytes, val));
+                transfer_duration.push_back(val);
+            };
+            if (!runPipelined(XferBenchConfig::duration * 1000000000ull,
+                              record)) {
+                return failTask();
+            }
+        } else if (mixed_opcode) {
             while (timer.lap_us(false) <
                    XferBenchConfig::duration * 1000000ull) {
                 uint8_t pattern = 0;
@@ -444,7 +525,9 @@ int main(int argc, char* argv[]) {
                 LOG_ASSERT(buildAddressLayout(XferBenchConfig::addr_layout,
                                               block_size, batch_size, &layout,
                                               nullptr));
-                const size_t bytes_per_thread = layout.span_bytes;
+                const size_t bytes_per_thread = checkedMul(
+                    layout.span_bytes, XferBenchConfig::inflight_batches,
+                    "in-flight bytes per thread");
                 if (XferBenchConfig::target_range_size != 0 &&
                     bytes_per_thread > XferBenchConfig::target_range_size) {
                     LOG(ERROR) << "target range is smaller than one operation";
