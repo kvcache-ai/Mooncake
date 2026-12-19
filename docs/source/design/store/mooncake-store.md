@@ -365,6 +365,19 @@ lease. Grouped objects share a lease, so a hit on one member extends protection
 for the group. `PutEnd` updates the lease deadline with a zero TTL and preserves
 any later deadline already in effect.
 
+When an engine serves a prefix from local memory, it can report those hits
+with `BatchProbeKey(ProbeLeaseMode::Touch)`. The Master takes one timestamp
+per batch and advances each readable object's deadline to the later of its
+current deadline and that timestamp. A touch on one shard updates the group's
+shared lease. Missing or unreadable keys and soft-pin deadlines are unchanged.
+
+The update uses the same atomic maximum as a read under the batched read
+locks. The eviction index refiles stale entries lazily during a scan. With
+no outstanding lease, the deadline is already expired at the touch timestamp,
+so eviction, offload on eviction, and ordinary removal can proceed immediately.
+A leased read at the same time ranks later by its TTL. Touch neither queues
+SSD-to-memory promotion nor updates the client's local disk bucket LRU.
+
 Active leases protect objects during Master-managed memory eviction and
 ordinary removal. Passing `force=true` to `Remove`, `RemoveByRegex`, or
 `RemoveAll` bypasses the lease check. These operations still enforce replica

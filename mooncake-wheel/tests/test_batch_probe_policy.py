@@ -53,6 +53,19 @@ class TestBatchProbePolicy(unittest.TestCase):
         )
         self.assertEqual(self.store.get(c), b"checkpoint")
 
+    def test_touch_does_not_pin_hits(self):
+        a, b, _, missing = self.keys
+        self.assertEqual(
+            self.store.batch_probe_key(
+                [a, missing, b, a], policy="touch", candidate_size=0
+            ),
+            [1, 0, 1, 1],
+        )
+        self.assertEqual(self.store.remove(a, False), 0)
+        self.assertEqual(self.store.batch_probe_key([], policy="touch"), [])
+        with self.assertRaises(ValueError):
+            self.store.batch_probe_key([b], policy="Touch")
+
     def test_validation_duplicates_and_empty_input(self):
         a, b, _, _ = self.keys
         self.assertEqual(
@@ -75,7 +88,7 @@ class TestBatchProbePolicy(unittest.TestCase):
     def test_uninitialized_errors_are_not_misses(self):
         uninitialized = MooncakeDistributedStore()
         self.addCleanup(uninitialized.close)
-        for policy in ("none", "LastHitOnly"):
+        for policy in ("none", "touch", "LastHitOnly"):
             result = uninitialized.batch_probe_key(self.keys, policy, 2)
             self.assertEqual(len(result), len(self.keys))
             self.assertTrue(all(value < 0 for value in result))

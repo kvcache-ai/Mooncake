@@ -4687,6 +4687,18 @@ TEST_F(RealClientTest, BatchIsExistMixed) {
     EXPECT_EQ(results[3], 0) << "also_missing should not exist";
 }
 
+TEST_F(RealClientTest, BatchProbeTouchDoesNotPinReadableKeys) {
+    StartMasterAndSetupClient();
+    const std::string data = "cached";
+    ASSERT_EQ(py_client_->put("prefix", std::span<const char>(data),
+                              ReplicateConfig{}),
+              0);
+    EXPECT_EQ(py_client_->batchProbeKey({"prefix", "missing"},
+                                        {ProbeLeaseMode::Touch, 3}),
+              (std::vector<int>{1, 0}));
+    EXPECT_EQ(py_client_->remove("prefix", false), 0);
+}
+
 TEST_F(RealClientTest, ErrBatchIsExistBeforeSetup) {
     GLogMuter muter;
     std::vector<std::string> keys = {"k1", "k2"};
