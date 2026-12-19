@@ -35,6 +35,7 @@ fn recover_extent_store_segments(
         active_segment_id: 1,
         active_offset: 0,
         generation: 1,
+        device_epoch: 0,
         segments: BTreeMap::new(),
         free_extents: ExtentStoreFreeExtents::default(),
         pending_deletes: BTreeMap::new(),
@@ -88,6 +89,7 @@ fn recover_extent_store_segments(
     }
     compact_delete_journal(root, &inner)?;
     inner.delete_journal = open_delete_journal(root)?;
+    install_extent_store_device_meta(root, &mut inner);
     Ok(inner)
 }
 
@@ -1197,6 +1199,7 @@ fn open_segment(
         corrupt_records: BTreeSet::new(),
         allocation_generations: BTreeMap::new(),
         last_allocated_at: std::time::SystemTime::now(),
+        sealed_at_ms: None,
     })
 }
 
