@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import warnings
 
 if TYPE_CHECKING:
-    import torch
+    pass
 
 try:
     _native = importlib.import_module("mooncake._store_rs")
@@ -29,12 +29,31 @@ except ModuleNotFoundError as exc:
 _logger = logging.getLogger("mooncake.store.rs.store")
 BufferPool = _native.BufferPool
 RegisteredBufferPool = BufferPool
+NOF_ENABLED = getattr(_native, "NOF_ENABLED", False)
 
+# Do not resurrect removed APIs when loading an older native wheel.
+_REMOVED_PARALLEL_METHODS = frozenset(
+    {
+        "put_tensor_with_parallelism",
+        "upsert_tensor_with_parallelism",
+        "get_tensor_with_parallelism",
+        "get_tensor_with_parallelism_into",
+        "put_tensor_with_parallelism_from",
+        "upsert_tensor_with_parallelism_from",
+        "batch_put_tensor_with_parallelism",
+        "batch_upsert_tensor_with_parallelism",
+        "batch_put_tensor_with_parallelism_from",
+        "batch_upsert_tensor_with_parallelism_from",
+        "batch_get_tensor_with_parallelism",
+        "batch_get_tensor_with_parallelism_into",
+    }
+)
+
+_CONFIG_UNSET = object()
 _CACHE_STATUS = "status"
 _CACHE_STATUS_LIST = "status_list"
 _CACHE_BYTES = "bytes"
 _CACHE_BYTES_LIST = "bytes_list"
-_CACHE_BOOL = "bool"
 
 # Python compatibility policy: cache data-plane failures degrade to misses or
 # failed cache operations. Non-cache control-plane methods stay strict.
@@ -55,7 +74,7 @@ _CACHE_COMPAT_POLICY = {
     "batch_get_into_multi_buffers": _CACHE_STATUS_LIST,
     "get": _CACHE_BYTES,
     "get_into": _CACHE_STATUS,
-    "is_exist": _CACHE_BOOL,
+    "is_exist": _CACHE_STATUS,
     "batch_is_exist": _CACHE_STATUS_LIST,
     "get_size": _CACHE_STATUS,
     "remove": _CACHE_STATUS,
@@ -70,8 +89,6 @@ def _cache_compat_fallback(name: str, count: int | None = None):
         return -1
     if kind == _CACHE_BYTES:
         return b""
-    if kind == _CACHE_BOOL:
-        return False
     if count is None:
         raise ValueError(f"{name} soft-fail fallback requires an item count")
     if kind == _CACHE_STATUS_LIST:
@@ -92,6 +109,9 @@ def _normalize_hugepage_size(value) -> int | None:
             "2m": 2 * 1024 * 1024,
             "2mb": 2 * 1024 * 1024,
             "2097152": 2 * 1024 * 1024,
+            "512m": 512 * 1024 * 1024,
+            "512mb": 512 * 1024 * 1024,
+            "536870912": 512 * 1024 * 1024,
             "1g": 1024 * 1024 * 1024,
             "1gb": 1024 * 1024 * 1024,
             "1073741824": 1024 * 1024 * 1024,
@@ -99,7 +119,7 @@ def _normalize_hugepage_size(value) -> int | None:
         if normalized in mapping:
             return mapping[normalized]
     raise ValueError(
-        f"unsupported hugepage size {value!r}; supported values are 2MB and 1GB"
+        f"unsupported hugepage size {value!r}; supported values are 2MB, 512MB and 1GB"
     )
 
 
@@ -160,12 +180,15 @@ class MooncakeHostMemAllocator:
         self,
         use_hugepage: bool | None = None,
         hugepage_size: int | str | None = None,
+        *,
+        madv_hugepage: bool | None = None,
     ) -> None:
         self._use_hugepage = use_hugepage
         self._hugepage_size = _normalize_hugepage_size(hugepage_size)
         self._native_allocator = _native.MooncakeHostMemAllocator(
             use_hugepage=self._use_hugepage,
             hugepage_size=self._hugepage_size,
+            madv_hugepage=madv_hugepage,
         )
 
     def alloc(self, size: int) -> int:
@@ -272,6 +295,12 @@ def metrics_server_address() -> str | None:
 
 
 class MooncakeDistributedStore:
+    def begin_weight_snapshot(self, snapshot, adapter):
+        """Open a snapshot writer using this RS client and the RS executor."""
+        from .weight import WeightStore
+
+        return WeightStore(self).begin_weight_snapshot(snapshot, adapter)
+
     def __init__(self) -> None:
         self._native = _native.MooncakeDistributedStore()
         self._worker = None
@@ -281,7 +310,11 @@ class MooncakeDistributedStore:
         self._default_object_set: str | None = None
 
     def __getattr__(self, name: str):
-        if name.startswith("_"):
+        if (
+            name in _REMOVED_PARALLEL_METHODS
+            or name.startswith("_")
+            or not callable(getattr(_native.MooncakeDistributedStore, name, None))
+        ):
             raise AttributeError(name)
         return lambda *args, **kwargs: self._invoke(name, *args, **kwargs)
 
@@ -304,7 +337,7 @@ class MooncakeDistributedStore:
                 "replica_count=%s route_topk=%s transport_rpc_port=%s "
                 "transport_backend=%s domain=%s object_set=%s "
                 "local_segment_name=%s expires_at_ms=%s use_hugepage=%s "
-                "hugepage_size=%s route_control=%s",
+                "hugepage_size=%s madv_hugepage=%s route_control=%s",
                 local_hostname,
                 metadata_url,
                 transport_metadata_url,
@@ -327,6 +360,7 @@ class MooncakeDistributedStore:
                 setup_kwargs.get("expires_at_ms"),
                 setup_kwargs.get("use_hugepage"),
                 setup_kwargs.get("hugepage_size"),
+                setup_kwargs.get("madv_hugepage"),
                 setup_kwargs.get("route_control"),
             )
             keyspace = setup_kwargs.get("keyspace")
@@ -516,7 +550,8 @@ class MooncakeDistributedStore:
     ):
         return self.batch_put(keys=keys, values=values, tenant=tenant, config=config)
 
-    def batch_put_from(self, *args, tenant: str | None = None, config=None):
+    def batch_put_from(self, *args, tenant: str | None = None, config=_CONFIG_UNSET):
+        args, config = _split_raw_put_config(args, config)
         if len(args) == 1:
             items = _normalize_pointer_items(args[0])
             result = self._invoke_cache(
@@ -549,8 +584,9 @@ class MooncakeDistributedStore:
         self,
         *args,
         tenant: str | None = None,
-        config=None,
+        config=_CONFIG_UNSET,
     ):
+        args, config = _split_raw_put_config(args, config)
         if len(args) == 1:
             items = list(args[0])
             if _items_use_bytes_payloads(items):
@@ -750,305 +786,74 @@ class MooncakeDistributedStore:
         """Read a tensor into a pre-allocated buffer. Returns a TensorReadResult."""
         return self._invoke("get_tensor_into", key, buffer_ptr, size, tenant=tenant)
 
-    # ─── Parallel Tensor API ─────────────────────────────────────────────
-
-    def put_tensor_with_parallelism(
-        self,
-        key: str,
-        tensor: torch.Tensor,
-        *,
-        parallelism: TensorParallelism | None = None,
-        writer_partition: tuple[int, int, int] | None = None,
-        tenant: str | None = None,
-        config: ReplicateConfig | None = None,
-    ):
-        """Store a tensor with parallelism metadata.
-
-        Args:
-            key: Base key name (e.g. "model.layers.0.weight")
-            tensor: A contiguous torch.Tensor.
-            parallelism: A TensorParallelism object describing the parallelism layout.
-            writer_partition: A (rank, size, split_dim) tuple for writer-partition mode.
-            tenant: Optional tenant name.
-            config: Optional ReplicateConfig.
-        """
-        return self._invoke(
-            "put_tensor_with_parallelism",
-            key,
-            tensor,
-            parallelism=parallelism,
-            writer_partition=writer_partition,
-            tenant=tenant,
-            **_replication_kwargs_simple(config),
-        )
-
-    def upsert_tensor_with_parallelism(
-        self,
-        key: str,
-        tensor: torch.Tensor,
-        *,
-        parallelism: TensorParallelism | None = None,
-        writer_partition: tuple[int, int, int] | None = None,
-        tenant: str | None = None,
-        config: ReplicateConfig | None = None,
-    ):
-        """Upsert a tensor with parallelism: removes existing then puts."""
-        return self._invoke(
-            "upsert_tensor_with_parallelism",
-            key,
-            tensor,
-            parallelism=parallelism,
-            writer_partition=writer_partition,
-            tenant=tenant,
-            **_replication_kwargs_simple(config),
-        )
-
-    def get_tensor_with_parallelism(
-        self,
-        key: str,
-        *,
-        target: ReadTarget | None = None,
-        tensor: torch.Tensor | None = None,
-        tenant: str | None = None,
-    ):
-        """Read a tensor with parallelism-aware routing.
-
-        Args:
-            key: Base key name.
-            target: A ReadTarget specifying AsStored/Shard/Full mode.
-            tensor: Optional pre-allocated torch.Tensor to fill.
-            tenant: Optional tenant name.
-        """
-        result = self._invoke(
-            "get_tensor_with_parallelism",
-            key,
-            target=target,
-            tensor=tensor,
-            tenant=tenant,
-        )
-        if hasattr(result, "dtype") and hasattr(result, "shape"):
-            if isinstance(result.dtype, int):
-                return _tensor_from_read_result(result)
-            return result
-        if isinstance(result, (bytes, bytearray)):
-            return _tensor_from_raw_bytes(result)
-        return result
-
-    def get_tensor_with_parallelism_into(
-        self,
-        key: str,
-        buffer_ptr: int,
-        size: int,
-        *,
-        target: ReadTarget | None = None,
-        tenant: str | None = None,
-    ):
-        """Read a parallelism-aware tensor into a pre-registered buffer.
-
-        Returns a TensorReadResult with data_ptr, shape, dtype info.
-        """
-        return self._invoke(
-            "get_tensor_with_parallelism_into",
-            key,
-            buffer_ptr,
-            size,
-            target=target,
-            tenant=tenant,
-        )
-
-    # ─── _from Tensor API ──────────────────────────────────────────────────
-
-    def put_tensor_with_parallelism_from(
-        self,
-        key: str,
-        buffer_ptr: int,
-        size: int,
-        *,
-        parallelism: TensorParallelism | None = None,
-        writer_partition: tuple[int, int, int] | None = None,
-        tenant: str | None = None,
-        config: ReplicateConfig | None = None,
-    ):
-        """Put a tensor from a raw buffer [TensorMetadata | data] with parallelism."""
-        return self._invoke(
-            "put_tensor_with_parallelism_from",
-            key,
-            buffer_ptr,
-            size,
-            parallelism=parallelism,
-            writer_partition=writer_partition,
-            tenant=tenant,
-            **_replication_kwargs_simple(config),
-        )
-
-    def upsert_tensor_with_parallelism_from(
-        self,
-        key: str,
-        buffer_ptr: int,
-        size: int,
-        *,
-        parallelism: TensorParallelism | None = None,
-        writer_partition: tuple[int, int, int] | None = None,
-        tenant: str | None = None,
-        config: ReplicateConfig | None = None,
-    ):
-        """Upsert a tensor from a raw buffer with parallelism."""
-        return self._invoke(
-            "upsert_tensor_with_parallelism_from",
-            key,
-            buffer_ptr,
-            size,
-            parallelism=parallelism,
-            writer_partition=writer_partition,
-            tenant=tenant,
-            **_replication_kwargs_simple(config),
-        )
-
-    # ─── Batch Tensor API ────────────────────────────────────────────────
-
-    def batch_put_tensor_with_parallelism(
-        self,
-        keys: list[str],
-        tensors: list,
-        *,
-        parallelisms: list[TensorParallelism | None] | None = None,
-        writer_partitions: list[tuple[int, int, int] | None] | None = None,
-        tenant: str | None = None,
-        config: ReplicateConfig | None = None,
-    ):
-        """Batch put tensors with parallelism metadata."""
-        return self._invoke(
-            "batch_put_tensor_with_parallelism",
-            keys,
-            tensors,
-            parallelisms=parallelisms,
-            writer_partitions=writer_partitions,
-            tenant=tenant,
-            **_replication_kwargs_simple(config),
-        )
-
-    def batch_upsert_tensor_with_parallelism(
-        self,
-        keys: list[str],
-        tensors: list,
-        *,
-        parallelisms: list[TensorParallelism | None] | None = None,
-        writer_partitions: list[tuple[int, int, int] | None] | None = None,
-        tenant: str | None = None,
-        config: ReplicateConfig | None = None,
-    ):
-        """Batch upsert tensors with parallelism."""
-        return self._invoke(
-            "batch_upsert_tensor_with_parallelism",
-            keys,
-            tensors,
-            parallelisms=parallelisms,
-            writer_partitions=writer_partitions,
-            tenant=tenant,
-            **_replication_kwargs_simple(config),
-        )
-
-    def batch_put_tensor_with_parallelism_from(
-        self,
-        keys: list[str],
-        buffer_ptrs: list[int],
-        sizes: list[int],
-        *,
-        parallelisms: list[TensorParallelism | None] | None = None,
-        writer_partitions: list[tuple[int, int, int] | None] | None = None,
-        tenant: str | None = None,
-        config: ReplicateConfig | None = None,
-    ):
-        """Batch put tensors from raw buffers with parallelism."""
-        return self._invoke(
-            "batch_put_tensor_with_parallelism_from",
-            keys,
-            buffer_ptrs,
-            sizes,
-            parallelisms=parallelisms,
-            writer_partitions=writer_partitions,
-            tenant=tenant,
-            **_replication_kwargs_simple(config),
-        )
-
-    def batch_upsert_tensor_with_parallelism_from(
-        self,
-        keys: list[str],
-        buffer_ptrs: list[int],
-        sizes: list[int],
-        *,
-        parallelisms: list[TensorParallelism | None] | None = None,
-        writer_partitions: list[tuple[int, int, int] | None] | None = None,
-        tenant: str | None = None,
-        config: ReplicateConfig | None = None,
-    ):
-        """Batch upsert tensors from raw buffers with parallelism."""
-        return self._invoke(
-            "batch_upsert_tensor_with_parallelism_from",
-            keys,
-            buffer_ptrs,
-            sizes,
-            parallelisms=parallelisms,
-            writer_partitions=writer_partitions,
-            tenant=tenant,
-            **_replication_kwargs_simple(config),
-        )
-
-    def batch_get_tensor_with_parallelism(
-        self,
-        keys: list[str],
-        *,
-        targets: list[ReadTarget | None] | None = None,
-        tensors: list | None = None,
-        tenant: str | None = None,
-    ):
-        """Batch get tensors with parallelism-aware routing."""
-        results = self._invoke(
-            "batch_get_tensor_with_parallelism",
-            keys,
-            targets=targets,
-            tensors=tensors,
-            tenant=tenant,
-        )
-        if isinstance(results, list):
-            return [
-                _tensor_from_raw_bytes(r) if isinstance(r, (bytes, bytearray)) else r
-                for r in results
-            ]
-        return results
-
-    def batch_get_tensor_with_parallelism_into(
-        self,
-        keys: list[str],
-        buffer_ptrs: list[int],
-        sizes: list[int],
-        *,
-        targets: list[ReadTarget | None] | None = None,
-        tenant: str | None = None,
-    ):
-        """Batch get tensors into pre-registered buffers with parallelism."""
-        return self._invoke(
-            "batch_get_tensor_with_parallelism_into",
-            keys,
-            buffer_ptrs,
-            sizes,
-            targets=targets,
-            tenant=tenant,
-        )
-
     # ─── End Tensor API ───────────────────────────────────────────────────
 
-    def is_exist(self, key: str, *, tenant: str | None = None) -> bool:
-        return bool(self._invoke_cache("is_exist", key, tenant=tenant))
+    def is_exist(self, key: str, *, tenant: str | None = None) -> int:
+        result = self._invoke_cache("is_exist", key, tenant=tenant)
+        if type(result) is int:
+            if result <= 1:
+                return result
+            _logger.error(
+                "MooncakeDistributedStore.is_exist returned invalid status %r; "
+                "returning compat fallback status code",
+                result,
+            )
+            return -1
+        if type(result) is bool:
+            if result:
+                return 1
+            # Legacy native extensions collapsed dummy errors and empty replies
+            # into False; recheck once via batch_is_exist to distinguish a true
+            # miss (0) from a failure (<0) or malformed reply.
+            statuses = self._invoke_cache(
+                "batch_is_exist",
+                [key],
+                fallback_count=1,
+                tenant=tenant,
+            )
+            if (
+                isinstance(statuses, Sequence)
+                and not isinstance(statuses, (str, bytes, bytearray))
+                and len(statuses) == 1
+                and type(statuses[0]) is int
+                and statuses[0] <= 1
+            ):
+                return statuses[0]
+            _logger.error(
+                "MooncakeDistributedStore.batch_is_exist fallback for legacy False "
+                "returned invalid statuses %r; returning compat fallback status code",
+                statuses,
+            )
+            return -1
+        _logger.error(
+            "MooncakeDistributedStore.is_exist returned invalid status %r; "
+            "returning compat fallback status code",
+            result,
+        )
+        return -1
 
     def batch_is_exist(self, keys: Sequence[str], *, tenant: str | None = None):
         key_list = list(keys)
-        return self._invoke_cache(
+        result = self._invoke_cache(
             "batch_is_exist",
             key_list,
             fallback_count=len(key_list),
             tenant=tenant,
         )
+        if (
+            isinstance(result, Sequence)
+            and not isinstance(result, (str, bytes, bytearray))
+            and len(result) == len(key_list)
+            and all(type(item) is int and item <= 1 for item in result)
+        ):
+            return list(result)
+        _logger.error(
+            "MooncakeDistributedStore.batch_is_exist returned invalid statuses %r "
+            "for %d keys; returning compat fallback status codes",
+            result,
+            len(key_list),
+        )
+        return [-1] * len(key_list)
 
     def get_hostname(self) -> str:
         return self._invoke("get_hostname")
@@ -1181,6 +986,7 @@ class MooncakeDistributedStore:
             expires_at_ms=_coerce_optional_int(config.get("expires_at_ms")),
             use_hugepage=_coerce_optional_bool(config.get("use_hugepage")),
             hugepage_size=_normalize_hugepage_size(config.get("hugepage_size")),
+            madv_hugepage=_coerce_optional_bool(config.get("madv_hugepage")),
             eviction_high_watermark_percent=_coerce_optional_int(
                 config.get("eviction_high_watermark_percent")
             ),
@@ -1354,6 +1160,14 @@ def _normalize_key_value_items(
     if len(keys) != len(values):
         raise ValueError("keys and values must have the same length")
     return list(zip(keys, values))
+
+
+def _split_raw_put_config(args, config):
+    if len(args) == 4:
+        if config is not _CONFIG_UNSET:
+            raise TypeError("multiple values for argument 'config'")
+        return args[:3], args[3]
+    return args, None if config is _CONFIG_UNSET else config
 
 
 def _normalize_raw_batch_args(
@@ -1626,18 +1440,8 @@ def _items_use_bytes_payloads(items: Sequence[tuple]) -> bool:
     return isinstance(sample, (bytes, bytearray, memoryview))
 
 
-ParallelAxis = _native.ParallelAxis
-TensorParallelism = _native.TensorParallelism
-ReadTarget = _native.ReadTarget
-AXIS_DP = _native.AXIS_DP()
-AXIS_TP = _native.AXIS_TP()
-AXIS_EP = _native.AXIS_EP()
-AXIS_PP = _native.AXIS_PP()
-READ_MODE_AS_STORED = _native.READ_MODE_AS_STORED()
-READ_MODE_SHARD = _native.READ_MODE_SHARD()
-READ_MODE_FULL = _native.READ_MODE_FULL()
-
 __all__ = [
+    "NOF_ENABLED",
     "MooncakeDistributedStore",
     "MooncakeHostMemAllocator",
     "BufferPool",
@@ -1649,19 +1453,3 @@ __all__ = [
     "stop_metrics_server",
     "metrics_server_address",
 ]
-
-_PARALLEL_EXPORTS = [
-    "ParallelAxis",
-    "TensorParallelism",
-    "ReadTarget",
-    "AXIS_DP",
-    "AXIS_TP",
-    "AXIS_EP",
-    "AXIS_PP",
-    "READ_MODE_AS_STORED",
-    "READ_MODE_SHARD",
-    "READ_MODE_FULL",
-]
-for _name in _PARALLEL_EXPORTS:
-    if _name in globals():
-        __all__.append(_name)

@@ -29,10 +29,9 @@ using DeviceUUID = std::array<uint8_t, 16>;
 //   * Reject multiple exact matches and never modify an existing rank_order.
 //
 // AttachOrExtend:
-//   * Attach when exactly one existing group is an exact match.
-//   * Otherwise, extend only when exactly one existing rank_order is a proper
-//     prefix, max_group_size matches, and the registering rank is in the
-//     appended suffix.
+//   * Resolve exactly one matching or prefix-compatible existing order with
+//     the same max_group_size. An assigned slot can reattach or initiate an
+//     extension when it is not active.
 //   * Reject zero or multiple compatible groups and never create a new
 //     group.
 enum class GroupBootstrapIdResolvePolicy : uint8_t {
@@ -185,6 +184,21 @@ struct DeviceGroupEndpoint {
     bool operator==(const DeviceGroupEndpoint&) const = default;
 };
 
+// Transfer Engine P2P exports of the two collective receive buffers. A peer
+// whose host_id is equal and whose peer-copy policy (MOONCAKE_PG_NVLINK_COPY)
+// admits device_uuid may map them and store chunks directly instead of going
+// through Transfer Engine writes.
+struct CollectivePeerEndpoint {
+    // Kernel boot id of the publishing process.
+    std::string host_id;
+    // GPU that holds the receive buffers.
+    DeviceUUID device_uuid{};
+    // One device::exportP2pMemory() result per collective receive buffer.
+    std::vector<std::vector<int32_t>> recv_buffer_handles;
+
+    bool operator==(const CollectivePeerEndpoint&) const = default;
+};
+
 // Group-level, per-(group_id, rank) buffer/sync/P2P addresses.
 struct GroupEndpointInfo {
     // Coordinator-assigned endpoint version.
@@ -204,6 +218,11 @@ struct GroupEndpointInfo {
 
     // Empty for CPU communicators and ranks without device algorithms.
     DeviceGroupEndpoint device_collective;
+
+    // Absent when the rank does not export its receive buffers. A plain field
+    // would change struct_pack's wire type hash. compatible keeps the schema
+    // of older builds, which decode it as absent.
+    struct_pack::compatible<CollectivePeerEndpoint, 20261126> collective_peer;
 
     bool operator==(const GroupEndpointInfo&) const = default;
 };
