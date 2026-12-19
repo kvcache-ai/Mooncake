@@ -83,6 +83,13 @@ DEFINE_string(addr_layout, "",
               "uniform:<N>, skewed:<N>, random:<N>[:<seed>], or "
               "comma-separated run lengths summing to batch_size. Adjacent "
               "runs are separated by one empty block.");
+DEFINE_uint64(addr_buffers, 1,
+              "Register each DRAM buffer as this many equal pieces and spread "
+              "every batch over them (one thread only). Pass the same value "
+              "to the target and the initiator.");
+DEFINE_string(addr_buffer_split, "run",
+              "With --addr_buffers > 1: run moves each address run, request "
+              "moves each request, into the next piece.");
 DEFINE_string(
     qos_classes, "",
     "QoS classes as name:threads:slo_us:weight[:isolated_gbps],...; "
@@ -194,6 +201,8 @@ size_t XferBenchConfig::target_range_size = 0;
 std::string XferBenchConfig::target_access;
 size_t XferBenchConfig::target_window_size = 0;
 std::string XferBenchConfig::addr_layout;
+uint64_t XferBenchConfig::addr_buffers = 1;
+std::string XferBenchConfig::addr_buffer_split;
 std::string XferBenchConfig::qos_classes;
 std::string XferBenchConfig::qos_classes_json;
 std::string XferBenchConfig::workload_classes_json;
@@ -291,6 +300,8 @@ void XferBenchConfig::loadFromFlags() {
     target_access = FLAGS_target_access;
     target_window_size = FLAGS_target_window_size;
     addr_layout = FLAGS_addr_layout;
+    addr_buffers = FLAGS_addr_buffers;
+    addr_buffer_split = FLAGS_addr_buffer_split;
     qos_classes = FLAGS_qos_classes;
     qos_classes_json = FLAGS_qos_classes_json;
     workload_classes_json = FLAGS_workload_classes_json;
@@ -394,6 +405,10 @@ bool XferBenchConfig::resolveDramNumaNodes(std::vector<int>& nodes,
     return selectDramNumaNodes(local_numa_id, numa_ok,
                                numa_ok ? numa_max_node() : -1, usable, nodes,
                                error);
+}
+
+uint64_t XferBenchConfig::addrBufferBytes() {
+    return total_buffer_size / std::max<uint64_t>(addr_buffers, 1);
 }
 
 const std::vector<double>& XferMetricStats::sortedSamples() const {

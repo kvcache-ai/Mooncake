@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <tuple>
 
 #include "te_backend.h"
 #include "batch_submit.h"
@@ -425,6 +426,12 @@ static void freeMemoryPool(void* addr, size_t size) {
 int TEBenchRunner::allocateBuffers() {
     auto total_buffer_size = XferBenchConfig::total_buffer_size;
     const bool use_shm = engine_->getTransport("shm") != nullptr;
+    if (use_shm && XferBenchConfig::addr_buffers > 1) {
+        LOG(ERROR) << "tebench: --addr_buffers > 1 cannot register pieces of "
+                      "a shared-memory buffer; unset MC_FORCE_SHM or use "
+                      "--addr_buffers=1";
+        return -1;
+    }
     if (XferBenchConfig::seg_type == "DRAM") {
         // One buffer per NUMA node that has memory. Grace systems (GB200,
         // GH200) expose many memory-less GPU nodes; binding to them fails
@@ -505,10 +512,14 @@ int TEBenchRunner::allocateBuffers() {
                            << i;
                 return -1;
             }
-            if (engine_->registerLocalMemory(pinned_buffer_list_[i],
-                                             total_buffer_size, location)) {
-                LOG(ERROR) << "Failed to register DRAM buffer " << i;
-                return -1;
+            const uint64_t piece = XferBenchConfig::addrBufferBytes();
+            for (uint64_t k = 0; k < XferBenchConfig::addr_buffers; ++k) {
+                if (engine_->registerLocalMemory(
+                        static_cast<char*>(pinned_buffer_list_[i]) + k * piece,
+                        piece, location)) {
+                    LOG(ERROR) << "Failed to register DRAM buffer " << i;
+                    return -1;
+                }
             }
         }
         if (use_shm) {
@@ -588,7 +599,10 @@ int TEBenchRunner::freeBuffers() {
         if (dram_backing_ == DramBacking::kSharedMemory) {
             engine_->freeSharedMemory(pinned_buffer_list_[i]);
         } else {
-            engine_->unregisterLocalMemory(pinned_buffer_list_[i]);
+            const uint64_t piece = XferBenchConfig::addrBufferBytes();
+            for (uint64_t k = 0; k < XferBenchConfig::addr_buffers; ++k)
+                engine_->unregisterLocalMemory(
+                    static_cast<char*>(pinned_buffer_list_[i]) + k * piece);
             if (dram_backing_ == DramBacking::kIsolatedMmap) {
 #ifdef __linux__
                 IsolatedLayout layout;
@@ -708,7 +722,8 @@ int TEBenchRunner::startInitiator(int num_threads) {
         std::sort(info->buffers.begin(), info->buffers.end(),
                   [](const TransferMetadata::BufferDesc& a,
                      const TransferMetadata::BufferDesc& b) {
-                      return a.name < b.name;
+                      return std::tie(a.name, a.addr) <
+                             std::tie(b.name, b.addr);
                   });
         target_handles_.push_back(handle);
         target_infos_.push_back(std::move(info));
