@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -620,6 +621,17 @@ class InstalledWheelTest(unittest.TestCase):
                 self.modules[f"mooncake.{filename[:-3]}"] = SimpleNamespace(
                     __file__=str(path)
                 )
+        (self.package / "pg.py").write_text("")
+        (self.package / "_pg_jit").mkdir()
+        for name in VERIFY.PG_JIT_SOURCES:
+            (self.package / "_pg_jit" / name).write_text(name)
+        for name in ("libmooncake_pg.so", "libmooncake_pg_device.so"):
+            (self.package / name).write_bytes(name.encode())
+        self.records.append(
+            metadata.PackagePath(
+                "mooncake_transfer_engine_xpu.libs/libglog-1a2b3c4d.so.2"
+            )
+        )
         self.modules["mooncake.engine"].SUPPORT_XPU = True
         self.modules["mooncake.engine"].SUPPORT_TENT = True
         self.modules["mooncake.engine"].SUPPORT_CUDA = False
@@ -648,10 +660,52 @@ class InstalledWheelTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.popen = VERIFY.subprocess.Popen.return_value.__enter__.return_value
         self.popen.poll.return_value = None
+        self.set_pg_device_needs("libsycl.so.9", "libc.so.6")
+
+    @staticmethod
+    def set_pg_device_needs(*libraries):
+        VERIFY.subprocess.run.return_value.stdout = "".join(
+            f" 0x0000000000000001 (NEEDED)  Shared library: [{library}]\n"
+            for library in libraries
+        )
 
     def test_accepts_exact_wheel_and_stops_master(self):
         VERIFY.main()
         self.popen.terminate.assert_called_once()
+        VERIFY.subprocess.run.assert_any_call(
+            ["readelf", "--dynamic", str(self.package / "libmooncake_pg_device.so")],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_rejects_missing_pg_payload(self):
+        for name in ("_pg_jit/pg_py.cpp", "libmooncake_pg_device.so"):
+            with self.subTest(name=name):
+                moved = self.root / "moved"
+                (self.package / name).rename(moved)
+                with self.assertRaisesRegex(RuntimeError, "Wheel lacks"):
+                    VERIFY.main()
+                moved.rename(self.package / name)
+
+    def test_accepts_wheel_built_without_pg(self):
+        # build_wheel.sh ships none of these when WITH_PG is off.
+        shutil.rmtree(self.package / "_pg_jit")
+        for name in ("pg.py", "libmooncake_pg.so", "libmooncake_pg_device.so"):
+            (self.package / name).unlink()
+        VERIFY.main()
+        self.popen.terminate.assert_called_once()
+        VERIFY.subprocess.run.assert_called_once_with(
+            [str(self.package / "mooncake_master"), "--version"],
+            check=True,
+            timeout=15,
+        )
+
+    def test_rejects_pg_device_library_needing_a_bundled_library(self):
+        self.set_pg_device_needs("libglog.so.2", "libsycl.so.9")
+        with self.assertRaisesRegex(RuntimeError, "needs libglog.so.2,"):
+            VERIFY.main()
 
     def test_rejects_modified_extension(self):
         (self.package / "engine.so").write_bytes(b"different build")
