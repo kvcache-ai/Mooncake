@@ -169,6 +169,88 @@ TEST_F(ClientMetricsAggregatorTest, OnClientRemovedSubtractsContribution) {
     ExpectMetricValue(Serialize(), "master_cluster_total_get_requests", 25);
 }
 
+TEST_F(ClientMetricsAggregatorTest, DuplicateAndLateRemovalReports) {
+    const UUID client{1, 1};
+    auto first = MakeSnapshot();
+    first.removals.remove = {3, 1};
+    first.removals.remove_all = {1, 0};
+    first.removals.remove_by_regex = {2, 1};
+    Update(client, first);
+    Update(client, first);
+
+    auto second = first;
+    second.removals.remove = {5, 2};
+    second.removals.remove_all = {3, 1};
+    second.removals.remove_by_regex = {5, 3};
+    Update(client, second);
+    Update(client, first);  // A late report cannot lower the baseline.
+    Update(client, second);
+    Update({2, 2}, first);
+    const auto text = Serialize();
+    ExpectMetricValue(text, "master_remove_requests_total", 8);
+    ExpectMetricValue(text, "master_remove_failures_total", 3);
+    ExpectMetricValue(text, "master_remove_all_requests_total", 4);
+    ExpectMetricValue(text, "master_remove_all_failures_total", 1);
+    ExpectMetricValue(text, "master_remove_by_regex_requests_total", 7);
+    ExpectMetricValue(text, "master_remove_by_regex_failures_total", 4);
+}
+
+TEST_F(ClientMetricsAggregatorTest, RemovalBaselineIsPerRegistration) {
+    const UUID client{1, 1};
+    auto& metrics = P2PMasterMetricManager::instance();
+    auto snap = MakeSnapshot();
+    snap.removals.remove = {100, 2};
+    Update(client, snap);
+    Remove(client);
+    EXPECT_EQ(metrics.get_remove_requests(), 100);
+    EXPECT_EQ(metrics.get_remove_failures(), 2);
+
+    // Unregistering drops the baseline but retains the master's counters.
+    snap.removals.remove = {105, 3};
+    Update(client, snap);
+    EXPECT_EQ(metrics.get_remove_requests(), 205);
+    EXPECT_EQ(metrics.get_remove_failures(), 5);
+
+    // A fresh master also counts the first report in full.
+    metrics.reset_all_metrics();
+    Update(client, snap);
+    EXPECT_EQ(metrics.get_remove_requests(), 105);
+    EXPECT_EQ(metrics.get_remove_failures(), 3);
+}
+
+TEST_F(ClientMetricsAggregatorTest, InvalidRemovalsDoNotBlockOtherMetrics) {
+    auto snap = MakeSnapshot();
+    snap.removals.remove = {2, 1};
+    Update({1, 1}, snap);
+    snap.removals.remove = {3, 3};  // Two failures for one new request.
+    snap.total_request.get_requests = 5;
+    Update({1, 1}, snap);
+    ExpectMetricValue(Serialize(), "master_cluster_total_get_requests", 5);
+    snap.removals.remove = {4, 2};
+    snap.removals.remove_all = {1, -1};
+    snap.total_request.put_requests = 7;
+    Update({1, 1}, snap);
+    const auto partial = Serialize();
+    ExpectMetricValue(partial, "master_cluster_total_put_requests", 7);
+    ExpectMetricValue(partial, "master_remove_requests_total", 2);
+    ExpectMetricValue(partial, "master_remove_failures_total", 1);
+
+    snap.removals.remove_all = {1, 0};
+    snap.removals.remove_by_regex = {1, 2};
+    Update({1, 1}, snap);
+    ExpectMetricValue(Serialize(), "master_remove_by_regex_requests_total", 0);
+
+    snap.removals.remove_by_regex = {1, 1};
+    Update({1, 1}, snap);
+    const auto text = Serialize();
+    ExpectMetricValue(text, "master_remove_requests_total", 4);
+    ExpectMetricValue(text, "master_remove_failures_total", 2);
+    ExpectMetricValue(text, "master_remove_all_requests_total", 1);
+    ExpectMetricValue(text, "master_remove_all_failures_total", 0);
+    ExpectMetricValue(text, "master_remove_by_regex_requests_total", 1);
+    ExpectMetricValue(text, "master_remove_by_regex_failures_total", 1);
+}
+
 TEST_F(ClientMetricsAggregatorTest, RetryCountersSupportNegativeDeltas) {
     UUID client{1, 1};
 

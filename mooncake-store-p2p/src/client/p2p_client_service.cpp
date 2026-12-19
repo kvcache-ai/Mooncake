@@ -291,7 +291,12 @@ void P2PClientService::HeartbeatThreadMain() {
                     (void)HandleEventLocked(*event);
                 }
             } else {
-                LOG(ERROR) << "Failed to send heartbeat to P2P master";
+                LOG(ERROR) << "Failed to send heartbeat to P2P master"
+                           << ", client_id=" << client_id_
+                           << ", error=" << result.error();
+                if (metrics_) {
+                    metrics_->heartbeat_send_failures.inc();
+                }
                 if (heartbeat_fail_count < max_heartbeat_fail_count) {
                     ++heartbeat_fail_count;
                 }
@@ -3438,13 +3443,21 @@ tl::expected<P2PRouteDescriptor, ErrorCode> P2PClientService::QueryLocalRoute(
 }
 
 tl::expected<void, ErrorCode> P2PClientService::Remove(const ObjectKey& key,
-                                                       bool force) {
+                                                       bool /*force*/) {
     auto guard = AcquireInflightGuard();
+    tl::expected<void, ErrorCode> result;
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
-        return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
+        result = tl::unexpected(ErrorCode::SHUTTING_DOWN);
+    } else {
+        result = InnerRemove(key);
     }
-    (void)force;
+    if (metrics_) metrics_->remove.Record(result.has_value());
+    return result;
+}
+
+tl::expected<void, ErrorCode> P2PClientService::InnerRemove(
+    const ObjectKey& key) {
     if (key.empty()) {
         LOG(ERROR) << "Remove: empty key";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -3514,10 +3527,19 @@ tl::expected<void, ErrorCode> P2PClientService::Remove(const ObjectKey& key,
 tl::expected<long, ErrorCode> P2PClientService::RemoveByRegex(
     const ObjectKey& pattern, bool /*force*/) {
     auto guard = AcquireInflightGuard();
+    tl::expected<long, ErrorCode> result;
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
-        return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
+        result = tl::unexpected(ErrorCode::SHUTTING_DOWN);
+    } else {
+        result = InnerRemoveByRegex(pattern);
     }
+    if (metrics_) metrics_->remove_by_regex.Record(result.has_value());
+    return result;
+}
+
+tl::expected<long, ErrorCode> P2PClientService::InnerRemoveByRegex(
+    const ObjectKey& pattern) {
     if (!data_manager_) {
         LOG(ERROR) << "RemoveByRegex: data manager is not initialized";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
@@ -3590,13 +3612,20 @@ tl::expected<long, ErrorCode> P2PClientService::RemoveByRegex(
     return removed;
 }
 
-tl::expected<long, ErrorCode> P2PClientService::RemoveAll(bool force) {
+tl::expected<long, ErrorCode> P2PClientService::RemoveAll(bool /*force*/) {
     auto guard = AcquireInflightGuard();
+    tl::expected<long, ErrorCode> result;
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
-        return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
+        result = tl::unexpected(ErrorCode::SHUTTING_DOWN);
+    } else {
+        result = InnerRemoveAll();
     }
-    (void)force;
+    if (metrics_) metrics_->remove_all.Record(result.has_value());
+    return result;
+}
+
+tl::expected<long, ErrorCode> P2PClientService::InnerRemoveAll() {
     if (!data_manager_) {
         LOG(ERROR) << "RemoveAll: data manager is not initialized";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);

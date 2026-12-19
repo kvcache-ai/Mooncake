@@ -777,6 +777,9 @@ P2PClientMetric::P2PClientMetric(
     uint64_t interval_seconds, const std::map<std::string, std::string>& labels)
     : transfer_metric(labels),
       master_client_metric(labels),
+      heartbeat_send_failures("mooncake_p2p_heartbeat_send_failures_total",
+                              "Failed heartbeat calls to the P2P master",
+                              labels),
       total_request("mooncake_p2p_total", labels),
       local_request("mooncake_p2p_local", labels),
       remote_request("mooncake_p2p_remote", labels),
@@ -787,6 +790,8 @@ P2PClientMetric::P2PClientMetric(
           "mooncake_p2p_key_retention", labels)),
       should_stop_metrics_thread_(false),
       metrics_interval_seconds_(interval_seconds) {
+    // Export zero even before the first failed heartbeat.
+    heartbeat_send_failures.inc(0);
     // Start only after every metric used by the reporting thread exists.
     if (metrics_interval_seconds_ > 0) {
         StartMetricsReportingThread();
@@ -850,12 +855,16 @@ ClientMetricSnapshot P2PClientMetric::BuildSyncSnapshot() {
     snap.remote_request.read_retries = remote_request.read_retries.value();
     snap.remote_request.write_retries = remote_request.write_retries.value();
     snap.key_retention = key_retention->Snapshot();
+    snap.removals.remove = remove.Snapshot();
+    snap.removals.remove_all = remove_all.Snapshot();
+    snap.removals.remove_by_regex = remove_by_regex.Snapshot();
     return snap;
 }
 
 void P2PClientMetric::serialize(std::string& str) {
     transfer_metric.serialize(str);
     master_client_metric.serialize(str);
+    heartbeat_send_failures.serialize(str);
     total_request.serialize(str);
     local_request.serialize(str);
     remote_request.serialize(str);
@@ -870,6 +879,7 @@ std::string P2PClientMetric::summary_metrics() {
     ss << "Client Metrics Summary\n";
 
     ss << master_client_metric.summary_metrics();
+    ss << "Heartbeat send failures=" << heartbeat_send_failures.value() << "\n";
 
     ss << "=== P2P Total (per-request) ===\n";
     ss << total_request.summary_metrics();

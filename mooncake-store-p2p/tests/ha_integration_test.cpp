@@ -89,6 +89,7 @@ extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr,
 
 #include "client/data_manager.h"
 #include "master/p2p_client_meta.h"
+#include "master/p2p_master_metric_manager.h"
 #include "real_client_test_helper.h"
 #include "test_p2p_server_helpers.h"
 #include "common/types.h"
@@ -375,10 +376,11 @@ class HAIntegrationTest : public ::testing::Test {
     }
 
     static P2PClientConfig LifecycleConfig(uint16_t rpc_port = 0) {
+        // Let the client choose the TE port independently of the peer RPC port.
         auto config =
             P2PClientConfigBuilder::build_p2p_real_client(
-                "localhost:" + std::to_string(getFreeTcpPort()), "P2PHANDSHAKE",
-                "tcp", std::nullopt, master_address_,
+                "localhost", "P2PHANDSHAKE", "tcp", std::nullopt,
+                master_address_,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})",
                 /*local_buffer_size=*/0, nullptr, "", rpc_port)
                 .value();
@@ -394,8 +396,6 @@ class HAIntegrationTest : public ::testing::Test {
     static std::shared_ptr<P2PClientService> CreateP2PClient(
         const std::string& host_name, const std::string& master_addr,
         uint32_t rpc_port = 0, size_t async_sender_thread_count = 1) {
-        const uint16_t http_port = static_cast<uint16_t>(getFreeTcpPort());
-
         auto config =
             P2PClientConfigBuilder::build_p2p_real_client(
                 host_name, "P2PHANDSHAKE", "tcp", std::nullopt, master_addr,
@@ -405,7 +405,7 @@ class HAIntegrationTest : public ::testing::Test {
                 /*route_cache_max_memory_bytes=*/300 * 1024 * 1024,
                 /*route_cache_ttl_ms=*/60 * 1000,
                 /*local_transfer_mode=*/"memcpy",
-                /*local_io_worker_num=*/32, http_port,
+                /*local_io_worker_num=*/32, /*http_port=*/0,
                 /*enable_http_server=*/true,
                 /*labels=*/{}, async_sender_thread_count)
                 .value();
@@ -417,6 +417,7 @@ class HAIntegrationTest : public ::testing::Test {
         auto err = client->Init(config);
         EXPECT_EQ(err, ErrorCode::OK)
             << "Init failed: " << static_cast<int>(err);
+        EXPECT_NE(client->GetHttpPort(), 0) << host_name;
 
         EXPECT_TRUE(WaitForRoutableClient(client->GetMasterClient(),
                                           client->GetClientID()));
@@ -1101,6 +1102,97 @@ TEST_F(HAIntegrationTest, HeartbeatRequestReportsStoredLifecycleState) {
     client->service_state_.store(P2PClientServiceState::ONLINE);
 }
 
+TEST_F(HAIntegrationTest, RemovalResultsReachMasterOnMetricHeartbeat) {
+    auto created = P2PClientService::Create(LifecycleConfig());
+    ASSERT_TRUE(created.has_value());
+    auto client = *created;
+    StopHeartbeatForManualEvents(client);
+    ASSERT_NE(client->GetMetrics(), nullptr);
+    ForceDegraded(client);
+    ASSERT_TRUE(PutData(client, "remove_metric", "value").has_value());
+    ASSERT_TRUE(client->Remove("remove_metric").has_value());
+    ASSERT_FALSE(client->Remove("remove_metric").has_value());
+    ASSERT_FALSE(client->RemoveLocal("remove_metric").has_value());
+    ASSERT_TRUE(PutData(client, "regex_metric", "value").has_value());
+    auto removed = client->RemoveByRegex("^regex_metric$");
+    ASSERT_TRUE(removed.has_value());
+    EXPECT_EQ(*removed, 1);
+    ASSERT_FALSE(client->RemoveByRegex("[").has_value());
+    ASSERT_TRUE(client->RemoveAll().has_value());
+
+    auto& master = P2PMasterMetricManager::instance();
+    const auto requests = master.get_remove_requests();
+    const auto failures = master.get_remove_failures();
+    const auto all_requests = master.get_remove_all_requests();
+    const auto all_failures = master.get_remove_all_failures();
+    const auto regex_requests = master.get_remove_by_regex_requests();
+    const auto regex_failures = master.get_remove_by_regex_failures();
+    client->metric_sync_heartbeat_count_ = 0;
+    for (int i = 1; i < P2PClientService::METRIC_SYNC_FREQ; ++i) {
+        const auto req = client->build_heartbeat_request();
+        for (const auto& task : req.tasks) {
+            EXPECT_NE(task.type_, HeartbeatTaskType::SYNC_CLIENT_METRIC);
+        }
+    }
+    const auto report = client->build_heartbeat_request();
+    auto& rpc = client->GetMasterClient();
+
+    // An invalid removal sample leaves the heartbeat and other metrics intact.
+    auto invalid = report;
+    ASSERT_FALSE(invalid.tasks.empty());
+    auto* bad =
+        std::get_if<SyncClientMetricParam>(&invalid.tasks.back().param_);
+    ASSERT_NE(bad, nullptr);
+    bad->snapshot.removals.remove_all.failures = 2;
+    auto response = rpc.Heartbeat(invalid);
+    ASSERT_TRUE(response.has_value());
+    ASSERT_EQ(response->status, P2PClientStatus::HEALTH);
+    ASSERT_FALSE(response->task_results.empty());
+    EXPECT_EQ(response->task_results.back().error, ErrorCode::OK);
+    EXPECT_EQ(master.get_remove_requests(), requests);
+    EXPECT_EQ(master.get_remove_by_regex_requests(), regex_requests);
+
+    ASSERT_TRUE(rpc.Heartbeat(report).has_value());
+    ASSERT_TRUE(rpc.Heartbeat(report).has_value());  // Duplicate report.
+    EXPECT_EQ(master.get_remove_requests(), requests + 2);
+    EXPECT_EQ(master.get_remove_failures(), failures + 1);
+    EXPECT_EQ(master.get_remove_all_requests(), all_requests + 1);
+    EXPECT_EQ(master.get_remove_all_failures(), all_failures);
+    EXPECT_EQ(master.get_remove_by_regex_requests(), regex_requests + 2);
+    EXPECT_EQ(master.get_remove_by_regex_failures(), regex_failures + 1);
+
+    // Only the new single-key failure and empty regex retry contribute.
+    ASSERT_FALSE(client->Remove("").has_value());
+    auto retry = client->RemoveByRegex("^regex_metric$");
+    ASSERT_TRUE(retry.has_value());
+    EXPECT_EQ(*retry, 0);
+    client->metric_sync_heartbeat_count_ =
+        P2PClientService::METRIC_SYNC_FREQ - 1;
+    ASSERT_TRUE(rpc.Heartbeat(client->build_heartbeat_request()).has_value());
+    EXPECT_EQ(master.get_remove_requests(), requests + 3);
+    EXPECT_EQ(master.get_remove_failures(), failures + 2);
+    EXPECT_EQ(master.get_remove_by_regex_requests(), regex_requests + 3);
+    EXPECT_EQ(master.get_remove_by_regex_failures(), regex_failures + 1);
+    ForceRecover(client);
+}
+
+TEST_F(HAIntegrationTest, DisabledMetricsSkipRemovalReporting) {
+    P2PClientService client("P2PHANDSHAKE", 0, false, {}, false);
+    ASSERT_EQ(client.GetMetrics(), nullptr);
+    auto single = client.Remove("");
+    ASSERT_FALSE(single.has_value());
+    EXPECT_EQ(single.error(), ErrorCode::INVALID_PARAMS);
+    auto regex = client.RemoveByRegex(".*");
+    ASSERT_FALSE(regex.has_value());
+    EXPECT_EQ(regex.error(), ErrorCode::INTERNAL_ERROR);
+    auto all = client.RemoveAll();
+    ASSERT_FALSE(all.has_value());
+    EXPECT_EQ(all.error(), ErrorCode::INTERNAL_ERROR);
+    for (int i = 0; i < P2PClientService::METRIC_SYNC_FREQ; ++i) {
+        EXPECT_TRUE(client.build_heartbeat_request().tasks.empty());
+    }
+}
+
 TEST_F(HAIntegrationTest, RegistrationKeepsItsOriginStateUntilConfirmed) {
     for (auto origin :
          {P2PClientServiceState::INITIALIZING,
@@ -1484,6 +1576,8 @@ TEST_F(HAIntegrationTest, HeartbeatRecoversAfterDiscoveryAdapterFailure) {
     StopHeartbeatForManualEvents(client);
     EXPECT_GE(observed->lookups.load(), 2);
     EXPECT_EQ(client->GetServiceState(), P2PClientServiceState::ONLINE);
+    ASSERT_NE(client->GetMetrics(), nullptr);
+    EXPECT_GT(client->GetMetrics()->heartbeat_send_failures.value(), 0);
 }
 
 TEST_F(HAIntegrationTest,
@@ -1497,6 +1591,9 @@ TEST_F(HAIntegrationTest,
     auto client = *created;
     StopHeartbeatForManualEvents(client);
     endpoint.heartbeat_calls = 0;
+    ASSERT_NE(client->GetMetrics(), nullptr);
+    auto& failures = client->GetMetrics()->heartbeat_send_failures;
+    const auto before = failures.value();
     {
         std::lock_guard<std::mutex> lk(endpoint.history_mutex);
         endpoint.connection_times.clear();
@@ -1516,6 +1613,7 @@ TEST_F(HAIntegrationTest,
     std::lock_guard<std::mutex> lk(endpoint.history_mutex);
     ASSERT_GE(endpoint.heartbeat_times.size(), 12);
     ASSERT_EQ(endpoint.connection_times.size(), 1);
+    EXPECT_EQ(failures.value(), before + endpoint.heartbeat_calls.load());
     EXPECT_LT(endpoint.heartbeat_times[10] - endpoint.connection_times[0],
               std::chrono::milliseconds(500));
     EXPECT_EQ(endpoint.unregistration_calls.load(), 0);
@@ -1559,6 +1657,37 @@ TEST_F(HAIntegrationTest, LocalOnlyWaitResetsHeartbeatFailureStreak) {
     EXPECT_EQ(endpoint.connection_times.size(), connections);
 }
 
+TEST_F(HAIntegrationTest, HeartbeatTimeoutCountsOneSendFailure) {
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    StartupMaster endpoint(master_.GetWrapped());
+    endpoint.forward_heartbeats = true;
+    endpoint.before_heartbeat = [&] {
+        if (endpoint.heartbeat_calls.load() == 1) {
+            entered.set_value();
+            released.wait_for(std::chrono::seconds(10));
+        }
+    };
+    ASSERT_TRUE(endpoint.Start());
+    auto config = LifecycleConfig();
+    config.master_server_entry = endpoint.Address();
+    config.heartbeat_rpc_timeout_ms = 1000;
+    auto created = P2PClientService::Create(config);
+    ASSERT_TRUE(created.has_value());
+    auto client = *created;
+    if (entered.get_future().wait_for(std::chrono::seconds(5)) !=
+        std::future_status::ready) {
+        release.set_value();
+        FAIL() << "Heartbeat did not reach Master";
+    }
+    // The heartbeat holds the lifecycle lock until the RPC times out.
+    StopHeartbeatForManualEvents(client);
+    release.set_value();
+    ASSERT_NE(client->GetMetrics(), nullptr);
+    EXPECT_EQ(client->GetMetrics()->heartbeat_send_failures.value(), 1);
+}
+
 TEST_F(HAIntegrationTest, HeartbeatResponseCompletesBeforeUnregister) {
     StartupMaster endpoint(master_.GetWrapped());
     ASSERT_TRUE(endpoint.Start());
@@ -1568,6 +1697,8 @@ TEST_F(HAIntegrationTest, HeartbeatResponseCompletesBeforeUnregister) {
     auto created = P2PClientService::Create(config);
     ASSERT_TRUE(created.has_value());
     auto client = *created;
+    ASSERT_NE(client->GetMetrics(), nullptr);
+    auto& failures = client->GetMetrics()->heartbeat_send_failures;
     std::promise<void> entered;
     std::promise<void> release;
     auto released = release.get_future().share();
@@ -1585,6 +1716,7 @@ TEST_F(HAIntegrationTest, HeartbeatResponseCompletesBeforeUnregister) {
         release.set_value();
         FAIL() << "Heartbeat did not reach Master";
     }
+    EXPECT_EQ(failures.value(), 0);
     auto leaving = std::async(std::launch::async,
                               [&] { return client->UnregisterClient(); });
     EXPECT_EQ(leaving.wait_for(std::chrono::milliseconds(100)),
@@ -1594,6 +1726,7 @@ TEST_F(HAIntegrationTest, HeartbeatResponseCompletesBeforeUnregister) {
     EXPECT_TRUE(leaving.get().has_value());
     EXPECT_EQ(client->GetServiceState(), P2PClientServiceState::LOCAL_ONLY);
     EXPECT_TRUE(client->heartbeat_thread_.joinable());
+    EXPECT_EQ(failures.value(), 0);
 }
 
 TEST_F(HAIntegrationTest, RealPutDrainsWhileWaitingForPoolAllocation) {

@@ -28,6 +28,7 @@
 // Dedicated heartbeat routing is a P2P-only feature after the centralized
 // a00f757 protocol restoration.
 
+#include <glog/logging.h>
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -68,11 +69,30 @@ class HeartbeatTestMaster {
     // `hb_port` let a restart pin the same ports the previous instance used.
     bool Start(bool dedicated, std::optional<int> rpc_port = std::nullopt,
                std::optional<int> hb_port = std::nullopt) {
+        const bool need_rpc = !rpc_port;
+        const bool need_hb = dedicated && !hb_port;
+        const size_t needed = need_rpc + need_hb;
+        if (needed > 0) {
+            // A pinned port may still be free, so request both candidates
+            // in dedicated mode even when only one port is missing.
+            auto ports = getFreeTcpPorts(dedicated ? 2 : 1);
+            if (rpc_port) std::erase(ports, *rpc_port);
+            if (dedicated && hb_port) std::erase(ports, *hb_port);
+            if (ports.size() < needed) {
+                LOG(ERROR)
+                    << "Not enough free ports for heartbeat test master: "
+                    << "needed " << needed << ", got " << ports.size();
+                return false;
+            }
+            if (need_rpc) rpc_port = ports.front();
+            if (need_hb) hb_port = ports.back();
+        }
+
         InProcP2PMasterConfigBuilder builder;
-        rpc_port_ = rpc_port.value_or(getFreeTcpPort());
+        rpc_port_ = *rpc_port;
         builder.set_rpc_port(rpc_port_);
         if (dedicated) {
-            heartbeat_rpc_port_ = hb_port.value_or(getFreeTcpPort());
+            heartbeat_rpc_port_ = *hb_port;
             builder.set_heartbeat_rpc_port(heartbeat_rpc_port_);
         } else {
             heartbeat_rpc_port_ = 0;
@@ -262,6 +282,7 @@ TEST_F(HeartbeatDedicatedPortTest,
 // dedicated-server reachability probe and fails with HEARTBEAT_RPC_UNREACHABLE.
 TEST_F(HeartbeatDedicatedPortTest, DedicatedPortValueMismatchFailsConnect) {
     int wrong_port = getFreeTcpPort();
+    ASSERT_GT(wrong_port, 0);
     ASSERT_NE(wrong_port, master_->heartbeat_rpc_port());
     UUID client_id = generate_uuid();
     auto client = MakeClient(client_id);
@@ -333,6 +354,7 @@ TEST_F(HeartbeatLegacyMasterTest, HeartbeatPortMismatchFailsConnect) {
     // Client believes it is dedicated; the master reports legacy (port=0) via
     // HeartbeatServiceReady, so the routing-mode comparison catches it.
     int phantom_port = getFreeTcpPort();
+    ASSERT_GT(phantom_port, 0);
     UUID client_id = generate_uuid();
     auto client = MakeClient(client_id);
     client->SetHeartbeatRpcPort(PortOf(phantom_port));

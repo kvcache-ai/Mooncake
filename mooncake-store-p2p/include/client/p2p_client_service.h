@@ -276,6 +276,10 @@ class P2PClientService final {
    private:
     tl::expected<P2PRouteDescriptor, ErrorCode> QueryLocalRoute(
         const std::string& key);
+    tl::expected<void, ErrorCode> InnerRemove(const ObjectKey& key);
+    tl::expected<long, ErrorCode> InnerRemoveByRegex(const ObjectKey& pattern);
+    tl::expected<long, ErrorCode> InnerRemoveAll();
+
     // Initialize the DataManager with metadata callbacks and metric sinks.
     ErrorCode InitStorage(const P2PClientConfig& config);
 

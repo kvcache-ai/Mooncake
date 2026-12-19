@@ -33,10 +33,11 @@ class TransferCoordinatorTest : public ::testing::Test {
         if (std::getenv("MC_USE_TENT") || std::getenv("MC_USE_TEV1")) {
             GTEST_SKIP() << "These tests control Classic TE batch descriptors";
         }
+        const int port = getFreeTcpPort();
+        ASSERT_GT(port, 0);
         engine_ = std::make_shared<TransferEngine>(false);
         ASSERT_EQ(
-            engine_->init("P2PHANDSHAKE",
-                          "127.0.0.1:" + std::to_string(getFreeTcpPort())),
+            engine_->init("P2PHANDSHAKE", "127.0.0.1:" + std::to_string(port)),
             0);
         coordinator_ = std::make_unique<TransferCoordinator>(engine_, nullptr);
     }

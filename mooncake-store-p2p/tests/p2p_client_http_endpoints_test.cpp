@@ -77,14 +77,13 @@ class P2PClientHttpEndpointsTest : public ::testing::Test {
         master_address_ = master_.master_address();
         LOG(INFO) << "P2P master started at " << master_address_;
 
-        // Take a free HTTP port to avoid colliding with the default 9003.
-        const uint16_t http_port = static_cast<uint16_t>(getFreeTcpPort());
         const uint32_t rpc_port = 0;
-        client_ = CreateP2PClient("localhost:18901", rpc_port, http_port);
+        client_ = CreateP2PClient("localhost:18901", rpc_port, /*http_port=*/0);
         ASSERT_NE(client_, nullptr);
         ASSERT_TRUE(client_->IsHttpServerEnabled());
-        http_base_url_ =
-            "http://127.0.0.1:" + std::to_string(client_->GetHttpPort());
+        const auto http_port = client_->GetHttpPort();
+        ASSERT_NE(http_port, 0);
+        http_base_url_ = "http://127.0.0.1:" + std::to_string(http_port);
         LOG(INFO) << "P2P client HTTP server at " << http_base_url_;
     }
 
@@ -431,10 +430,12 @@ TEST_F(P2PClientHttpEndpointsTest, DisabledMetricsPreserveErrors) {
 
 TEST_F(P2PClientHttpEndpointsTest, LocalStartupCanJoinThroughHttp) {
     for (size_t senders : {0u, 1u}) {
+        const int port = getFreeTcpPort();
+        ASSERT_GT(port, 0);
         auto config =
             P2PClientConfigBuilder::build_p2p_real_client(
-                "localhost:" + std::to_string(getFreeTcpPort()), "P2PHANDSHAKE",
-                "tcp", std::nullopt, master_address_,
+                "localhost:" + std::to_string(port), "P2PHANDSHAKE", "tcp",
+                std::nullopt, master_address_,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})")
                 .value();
         config.start_local_only = true;
