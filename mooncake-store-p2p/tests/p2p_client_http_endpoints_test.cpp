@@ -408,8 +408,7 @@ TEST_F(P2PClientHttpEndpointsTest, MetricsUseConcreteClientOutput) {
 
     const auto summary = HttpGet(Url("/metrics/summary"));
     ASSERT_EQ(summary.status, 200);
-    EXPECT_NE(summary.resp_body.find("P2P Total (per-request)"),
-              std::string::npos);
+    EXPECT_NE(summary.resp_body.find("P2P Total (per-key)"), std::string::npos);
 }
 
 TEST_F(P2PClientHttpEndpointsTest, DisabledMetricsPreserveErrors) {

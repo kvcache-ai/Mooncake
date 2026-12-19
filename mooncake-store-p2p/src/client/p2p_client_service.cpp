@@ -1888,7 +1888,7 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPutImpl(
         }
     }
 
-    // Record batch-level metric and count successes in one pass.
+    // Record each key's result using the elapsed time of the whole batch.
     auto batch_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                              std::chrono::steady_clock::now() - batch_start)
                              .count();
@@ -2598,7 +2598,7 @@ std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::BatchGetImpl(
         }
     }
 
-    // Record batch-level metric and count successes in one pass.
+    // Record each key's result using the elapsed time of the whole batch.
     auto batch_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                              std::chrono::steady_clock::now() - batch_start)
                              .count();
@@ -3984,7 +3984,7 @@ void P2PClientService::RegisterStatusHttpMethods() {
                                             "Metrics not available");
                 return;
             }
-            resp.add_header("Content-Type", "text/plain; version=0.0.4");
+            resp.add_header("Content-Type", "text/plain");
             resp.set_status_and_content(status_type::ok,
                                         std::move(metrics.value()));
         });

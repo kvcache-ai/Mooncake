@@ -1,6 +1,7 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <optional>
@@ -164,14 +165,14 @@ TEST_F(ClientHttpMetricsTest, P2PClientMetricsHttpEndpointsTest) {
     ASSERT_NE(p2p_metrics, nullptr);
 
     // Add test data to P2P metrics
-    // Local Put metrics
+    // Total Put metrics
     p2p_metrics->total_request.put_requests.inc(10);
     p2p_metrics->total_request.put_bytes.inc(5 * 1024 * 1024);  // 5 MB
     p2p_metrics->total_request.put_latency_success.observe(200);
     p2p_metrics->total_request.put_latency_success.observe(300);
     p2p_metrics->total_request.put_latency_failure.observe(500);
 
-    // Local Get metrics
+    // Total Get metrics
     p2p_metrics->total_request.get_requests.inc(100);
     p2p_metrics->total_request.get_hits.inc(80);
     p2p_metrics->total_request.get_misses.inc(15);
@@ -188,6 +189,10 @@ TEST_F(ClientHttpMetricsTest, P2PClientMetricsHttpEndpointsTest) {
                                "/metrics");
         EXPECT_EQ(resp.status, 200)
             << "P2P metrics endpoint returned wrong status";
+        EXPECT_TRUE(std::ranges::any_of(resp.resp_headers, [](const auto& h) {
+            return h.name == "Content-Type" &&
+                   h.value == "text/plain; version=0.0.4";
+        }));
 
         // Check P2P Put metrics
         EXPECT_TRUE(
@@ -265,9 +270,12 @@ TEST_F(ClientHttpMetricsTest, P2PClientMetricsHttpEndpointsTest) {
                                "/metrics/summary");
         EXPECT_EQ(resp.status, 200)
             << "P2P metrics summary endpoint returned wrong status";
+        EXPECT_TRUE(std::ranges::any_of(resp.resp_headers, [](const auto& h) {
+            return h.name == "Content-Type" && h.value == "text/plain";
+        }));
 
         // Check summary contains expected P2P metrics
-        EXPECT_TRUE(resp.resp_body.find("P2P Total (per-request)") !=
+        EXPECT_TRUE(resp.resp_body.find("P2P Total (per-key)") !=
                     std::string::npos)
             << "Summary should contain P2P metrics header";
         EXPECT_TRUE(resp.resp_body.find("Put:") != std::string::npos)
@@ -324,7 +332,7 @@ TEST_F(ClientHttpMetricsTest, IndependentMetricsHttpEndpointsTest) {
         server.set_http_handler<GET>(
             prefix + "/metrics/summary",
             [metrics](coro_http_request&, coro_http_response& resp) {
-                resp.add_header("Content-Type", "text/plain; version=0.0.4");
+                resp.add_header("Content-Type", "text/plain");
                 resp.set_status_and_content(status_type::ok,
                                             metrics->summary_metrics());
             });
@@ -497,7 +505,7 @@ TEST_F(ClientHttpMetricsTest, P2PClientPeerMetricsHttpEndpointsTest) {
             << "P2P peer metrics summary endpoint returned wrong status";
 
         // Check summary contains both local and peer metrics
-        EXPECT_TRUE(resp.resp_body.find("P2P Total (per-request)") !=
+        EXPECT_TRUE(resp.resp_body.find("P2P Total (per-key)") !=
                     std::string::npos)
             << "Summary should contain local metrics header";
         EXPECT_TRUE(resp.resp_body.find("P2P Peer Request Metrics") !=

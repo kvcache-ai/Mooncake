@@ -237,7 +237,7 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricStandaloneContractTest) {
     std::string summary = p2p_metrics->summary_metrics();
     EXPECT_TRUE(summary.find("RPC Metrics Summary") !=
                 std::string::npos);  // RPC summary
-    EXPECT_TRUE(summary.find("P2P Total (per-request)") !=
+    EXPECT_TRUE(summary.find("P2P Total (per-key)") !=
                 std::string::npos);  // P2P-specific summary
     EXPECT_TRUE(summary.find("Get: 100 requests") != std::string::npos);
     EXPECT_TRUE(summary.find("Put: 50 requests") != std::string::npos);
@@ -323,7 +323,7 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricBothLocalAndPeerTest) {
                 std::string::npos);
 
     std::string summary = metrics.summary_metrics();
-    EXPECT_TRUE(summary.find("P2P Total (per-request)") != std::string::npos);
+    EXPECT_TRUE(summary.find("P2P Total (per-key)") != std::string::npos);
     EXPECT_TRUE(summary.find("P2P Peer Request Metrics") != std::string::npos);
 
     std::cout << "P2P Both Local and Peer Metrics Summary:\n"
@@ -366,7 +366,7 @@ TEST_F(P2PClientMetricsTest, DataMetricRecordGetSemanticsTest) {
 TEST_F(P2PClientMetricsTest, BuildSyncSnapshotGoldenValues) {
     P2PClientMetric metrics;
 
-    // total_request (batch granularity).
+    // total_request (per-key granularity).
     metrics.total_request.RecordGet(100, ErrorCode::OK, 64);
     metrics.total_request.RecordGet(200, ErrorCode::OK, 128);
     metrics.total_request.RecordGet(50, ErrorCode::OBJECT_NOT_FOUND, 0);

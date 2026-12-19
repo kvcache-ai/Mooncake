@@ -91,8 +91,7 @@ YLT_REFL(ClientRemovalMetrics, remove, remove_all, remove_by_regex);
 
 // Metric snapshot carried by the SYNC_CLIENT_METRIC heartbeat task.
 // Granularity:
-// - total_request: request (batch) granularity; one BatchPut/BatchGet counts
-//   as ONE request, all keys in the batch share its latency sample.
+// - total_request: per-key granularity, including BatchPut/BatchGet.
 // - local_request / remote_request: per-operation granularity;
 //   with multi-replica failure retries, the op counts may EXCEED total_request.
 struct ClientMetricSnapshot {

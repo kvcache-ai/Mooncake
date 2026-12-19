@@ -104,6 +104,14 @@ TEST_F(P2PMasterMetricsTest, SerializeMetricsContentTest) {
     EXPECT_NE(text.find("master_active_clients"), std::string::npos);
     EXPECT_NE(text.find("master_heartbeat_requests_total"), std::string::npos);
     EXPECT_NE(text.find("master_allocated_bytes"), std::string::npos);
+    EXPECT_NE(text.find("# HELP master_allocated_file_size_bytes "
+                        "Last reported usage in bytes across mounted SSD "
+                        "(NVMe) segments"),
+              std::string::npos);
+    EXPECT_NE(text.find("# HELP master_total_file_capacity_bytes "
+                        "Total capacity in bytes of mounted SSD (NVMe) "
+                        "segments"),
+              std::string::npos);
 
     EXPECT_NE(text.find("master_get_read_route_requests_total"),
               std::string::npos);

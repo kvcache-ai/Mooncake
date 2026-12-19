@@ -61,7 +61,7 @@ class ClientMetricsAggregator {
     // Per-client baselines. Only the gauges are subtracted on client removal.
     std::unordered_map<UUID, ClientMetricSnapshot> client_snapshots_;
 
-    CounterGroup total_;   // batch request granularity
+    CounterGroup total_;   // per-key granularity
     CounterGroup local_;   // per-op granularity
     CounterGroup remote_;  // per-op granularity
     ylt::metric::gauge_t remote_read_retries_;

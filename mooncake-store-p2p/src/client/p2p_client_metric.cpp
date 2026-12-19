@@ -852,7 +852,7 @@ std::string P2PClientMetric::summary_metrics() {
     ss << master_client_metric.summary_metrics();
     ss << "Heartbeat send failures=" << heartbeat_send_failures.value() << "\n";
 
-    ss << "=== P2P Total (per-request) ===\n";
+    ss << "=== P2P Total (per-key) ===\n";
     ss << total_request.summary_metrics();
 
     ss << "=== P2P Local (per-attempt) ===\n";

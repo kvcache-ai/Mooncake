@@ -131,12 +131,20 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
     struct HttpResponse {
         int status;
         std::string resp_body;
+        std::string content_type{};
     };
 
     static HttpResponse HttpGet(const std::string& url) {
         coro_http::coro_http_client client;
         auto resp = client.get(url);
-        return {resp.status, std::string(resp.resp_body)};
+        HttpResponse result{resp.status, std::string(resp.resp_body)};
+        for (const auto& header : resp.resp_headers) {
+            if (header.name == "Content-Type") {
+                result.content_type = header.value;
+                break;
+            }
+        }
+        return result;
     }
 
     static HttpResponse HttpPost(const std::string& url) {
@@ -1374,6 +1382,7 @@ TEST_F(P2PMasterHttpEndpointsTest, MetricsEndpointsExposeRedisHAHealthMetrics) {
     auto metrics_response = HttpGet(http_base_url_ + "/metrics");
     ASSERT_EQ(metrics_response.status, 200)
         << "body=" << metrics_response.resp_body;
+    EXPECT_EQ(metrics_response.content_type, "text/plain; version=0.0.4");
     for (const char* name : {
              "ha_election_last_successful_renew_timestamp_ms",
              "ha_oplog_last_successful_write_timestamp_ms",
@@ -1397,6 +1406,7 @@ TEST_F(P2PMasterHttpEndpointsTest, MetricsEndpointsExposeRedisHAHealthMetrics) {
     auto summary_response = HttpGet(http_base_url_ + "/metrics/summary");
     ASSERT_EQ(summary_response.status, 200)
         << "body=" << summary_response.resp_body;
+    EXPECT_EQ(summary_response.content_type, "text/plain");
     EXPECT_NE(summary_response.resp_body.find("HA Metrics Summary:"),
               std::string::npos);
     EXPECT_NE(summary_response.resp_body.find("consecutive_write_fail=1"),
@@ -1487,8 +1497,10 @@ TEST_F(P2PMasterHttpEndpointsTest, StatusServerServesStandbyDiagnostics) {
 
     auto metrics = HttpGet(status_base_url + "/metrics");
     ASSERT_EQ(metrics.status, 200);
+    EXPECT_EQ(metrics.content_type, "text/plain; version=0.0.4");
     auto summary = HttpGet(status_base_url + "/metrics/summary");
     ASSERT_EQ(summary.status, 200);
+    EXPECT_EQ(summary.content_type, "text/plain");
 
     // Binding to one loopback address must leave the same port available
     // on a different address. A wildcard listener would fail this probe.

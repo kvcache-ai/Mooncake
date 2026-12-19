@@ -52,7 +52,7 @@ void RegisterStatusHttpHandlers(coro_http::coro_http_server& server) {
                 P2PMasterMetricManager::instance().get_summary_string();
             summary += " | ";
             summary += HAMetricManager::instance().get_summary_string();
-            resp.add_header("Content-Type", "text/plain; version=0.0.4");
+            resp.add_header("Content-Type", "text/plain");
             resp.set_status_and_content(status_type::ok, std::move(summary));
         });
 
