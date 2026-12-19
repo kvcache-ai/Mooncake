@@ -1,15 +1,16 @@
 #pragma once
 
+#include <cstddef>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace mooncake {
 
-// Registration and publication only: callers retain their own I/O batching,
-// result ownership and validation. Completed results are never cached here.
+// Completed results are never cached here.
 template <typename Key, typename Value, typename Hash = std::hash<Key>>
 class ReadSingleFlight {
     struct State {
@@ -54,6 +55,10 @@ class ReadSingleFlight {
             producer_->set_value(std::move(result));
             producer_.reset();
         }
+        void PublishIfJoined(const Value& result) {
+            if (Retire()) producer_->set_value(result);
+            producer_.reset();
+        }
 
        private:
         friend class ReadSingleFlight;
@@ -80,6 +85,44 @@ class ReadSingleFlight {
             flights_.emplace(key, ticket.state_);
         }
         return ticket;
+    }
+
+    // fetch returns one result per leader key, in the same order.
+    template <typename Fetch>
+    std::vector<Value> RunBatch(const std::vector<Key>& keys, Fetch&& fetch) {
+        std::vector<Ticket> tickets;
+        std::vector<Key> leader_keys;
+        std::vector<size_t> leader_indices;
+        tickets.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            auto ticket = Acquire(keys[i]);
+            if (ticket.IsLeader()) {
+                leader_keys.push_back(keys[i]);
+                leader_indices.push_back(i);
+            }
+            tickets.push_back(std::move(ticket));
+        }
+        std::vector<Value> fetched;
+        if (!leader_keys.empty()) {
+            fetched = std::forward<Fetch>(fetch)(leader_keys);
+            // Publish leaders before waiting to avoid cycles between batches.
+            for (size_t i = 0; i < leader_indices.size(); ++i) {
+                tickets[leader_indices[i]].PublishIfJoined(fetched[i]);
+            }
+        }
+        if (fetched.size() == keys.size()) return fetched;
+
+        std::vector<Value> results;
+        results.reserve(keys.size());
+        size_t leader = 0;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (leader < leader_indices.size() && leader_indices[leader] == i) {
+                results.push_back(std::move(fetched[leader++]));
+            } else {
+                results.push_back(tickets[i].Result().get());
+            }
+        }
+        return results;
     }
 
     template <typename Predicate>
