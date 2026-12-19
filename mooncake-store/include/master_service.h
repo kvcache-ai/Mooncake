@@ -118,6 +118,15 @@ class PrefetchTaskMasterTest;
  * released before sweeping namespaces (ClearLocalDiskHandlesOwnedBy).
  */
 
+// RFC #4700 tags on each master_state_mutex_ acquisition in master_service.cpp.
+// [inv:...] identifies the subsystem. [needs:...] records the dependency to
+// check before narrowing the lock. Shared holders can run concurrently.
+//   lifecycle-order: preserve exclusion across remount commit, graceful
+//     unmount and restore, including access to metadata rebuilt by restore.
+//   cross-shard-view: keep lifecycle changes out of a multi-key scan.
+//     Concurrent per-key updates still prevent a point-in-time snapshot.
+//   none: task-manager-only operations use the task manager's own lock.
+// Local disk unmount now uses shared master access and per-client locking.
 class MasterService {
     friend class MasterStoreBackend;
     friend class test::MasterServiceTestPeer;
