@@ -5719,43 +5719,46 @@ RealClient::get_into_ranges_internal(
             return false;
         }
         if (a.is_memory_replica()) {
-            const auto &ba = a.get_memory_descriptor().buffer_descriptor;
-            const auto &bb = b.get_memory_descriptor().buffer_descriptor;
-            return ba.buffer_address_ == bb.buffer_address_ &&
-                   ba.transport_endpoint_ == bb.transport_endpoint_ &&
-                   ba.size_ == bb.size_ && ba.protocol_ == bb.protocol_;
+            const auto &buf_a = a.get_memory_descriptor().buffer_descriptor;
+            const auto &buf_b = b.get_memory_descriptor().buffer_descriptor;
+            return buf_a.buffer_address_ == buf_b.buffer_address_ &&
+                   buf_a.transport_endpoint_ == buf_b.transport_endpoint_ &&
+                   buf_a.size_ == buf_b.size_ &&
+                   buf_a.protocol_ == buf_b.protocol_;
         }
         if (a.is_disk_replica()) {
-            const auto &da = a.get_disk_descriptor();
-            const auto &db = b.get_disk_descriptor();
-            return da.file_path == db.file_path &&
-                   da.object_size == db.object_size;
+            const auto &desc_a = a.get_disk_descriptor();
+            const auto &desc_b = b.get_disk_descriptor();
+            return desc_a.file_path == desc_b.file_path &&
+                   desc_a.object_size == desc_b.object_size;
         }
         if (a.is_local_disk_replica()) {
-            const auto &da = a.get_local_disk_descriptor();
-            const auto &db = b.get_local_disk_descriptor();
-            return da.client_id == db.client_id &&
-                   da.object_size == db.object_size &&
-                   da.transport_endpoint == db.transport_endpoint;
+            const auto &desc_a = a.get_local_disk_descriptor();
+            const auto &desc_b = b.get_local_disk_descriptor();
+            return desc_a.client_id == desc_b.client_id &&
+                   desc_a.object_size == desc_b.object_size &&
+                   desc_a.transport_endpoint == desc_b.transport_endpoint;
         }
         if (a.is_dfs_replica()) {
-            const auto &da = a.get_dfs_descriptor();
-            const auto &db = b.get_dfs_descriptor();
-            return da.file_path == db.file_path && da.offset == db.offset &&
-                   da.object_size == db.object_size;
+            const auto &desc_a = a.get_dfs_descriptor();
+            const auto &desc_b = b.get_dfs_descriptor();
+            return desc_a.file_path == desc_b.file_path &&
+                   desc_a.offset == desc_b.offset &&
+                   desc_a.object_size == desc_b.object_size;
         }
         if (a.is_nof_replica()) {
-            const auto &ba = a.get_nof_descriptor().buffer_descriptor;
-            const auto &bb = b.get_nof_descriptor().buffer_descriptor;
-            return ba.buffer_address_ == bb.buffer_address_ &&
-                   ba.transport_endpoint_ == bb.transport_endpoint_ &&
-                   ba.size_ == bb.size_ && ba.protocol_ == bb.protocol_;
+            const auto &buf_a = a.get_nof_descriptor().buffer_descriptor;
+            const auto &buf_b = b.get_nof_descriptor().buffer_descriptor;
+            return buf_a.buffer_address_ == buf_b.buffer_address_ &&
+                   buf_a.transport_endpoint_ == buf_b.transport_endpoint_ &&
+                   buf_a.size_ == buf_b.size_ &&
+                   buf_a.protocol_ == buf_b.protocol_;
         }
         if (a.is_shared_kv_replica()) {
-            const auto &sa = a.get_shared_kv_descriptor();
-            const auto &sb = b.get_shared_kv_descriptor();
-            return sa.allocation_id == sb.allocation_id &&
-                   sa.object_size == sb.object_size;
+            const auto &shared_a = a.get_shared_kv_descriptor();
+            const auto &shared_b = b.get_shared_kv_descriptor();
+            return shared_a.allocation_id == shared_b.allocation_id &&
+                   shared_a.object_size == shared_b.object_size;
         }
         return true;
     };
@@ -5773,7 +5776,12 @@ RealClient::get_into_ranges_internal(
             tl::expected<RangedReadMetadata, ErrorCode> built,
             std::chrono::steady_clock::time_point now, bool from_caller_cache) {
             if (built) {
-                auto next_refresh = lease_refresh_at(built->query_result, now);
+                // Caller-cached entries have unknown age, so schedule an
+                // immediate pre-use renewal whenever query refresh is allowed.
+                auto next_refresh =
+                    from_caller_cache
+                        ? now
+                        : lease_refresh_at(built->query_result, now);
                 metadata_cache.emplace(
                     key, ResolvedMetadataEntry{
                              .metadata = std::move(*built),

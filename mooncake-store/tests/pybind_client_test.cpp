@@ -2334,6 +2334,24 @@ TEST_F(RealClientTest,
     EXPECT_EQ(snap_res[0][3],
               (std::vector<int64_t>{toInt(ErrorCode::INVALID_PARAMS)}));
 
+    // Caller-cached entries with allow_query_refresh=true must still renew
+    // before transfer submission because their original fetch time is unknown.
+    PyClient::QueryResultCache caller_cache;
+    caller_cache.emplace(keys[0], *fresh[0]);
+    const int64_t cache_q_before = metrics.get_get_replica_list_requests();
+    const int64_t cache_bq_before =
+        metrics.get_batch_get_replica_list_requests();
+    const int64_t cache_bq_items_before =
+        metrics.get_batch_get_replica_list_items();
+    auto cache_res = py_client_->get_into_ranges(
+        {dst0.data()}, {{keys[0]}}, {{{0}}}, {{{0}}}, {{{16}}}, &caller_cache);
+    EXPECT_EQ(cache_res[0][0], (std::vector<int64_t>{16}));
+    EXPECT_EQ(metrics.get_get_replica_list_requests() - cache_q_before, 0);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_requests() - cache_bq_before,
+              1);
+    EXPECT_EQ(
+        metrics.get_batch_get_replica_list_items() - cache_bq_items_before, 1);
+
     ASSERT_EQ(py_client_->unregister_buffer(dst0.data()), 0);
     ASSERT_EQ(py_client_->unregister_buffer(dst1.data()), 0);
 }
