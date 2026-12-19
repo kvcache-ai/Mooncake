@@ -2167,6 +2167,30 @@ TEST(RdmaSlicePlanTest, OneNicCutsLargeRequestsIntoFewerSlices) {
               4 * kSingleRail);
 }
 
+TEST(RdmaSlicePlanTest, InstallRejectsNegativeSingleRailBlockSize) {
+    if (!IbvLoader::Instance().available()) {
+        GTEST_SKIP() << "libibverbs not loadable";
+    }
+    auto topology = std::make_shared<Topology>();
+    ASSERT_TRUE(topology
+                    ->parse(R"({"nics":[
+                    {"name":"mc-absent-rnic-0","type":0,"numa_node":0}]})")
+                    .ok());
+    for (int value : {-1, 0, 1 << 20}) {
+        auto conf = std::make_shared<Config>();
+        conf->set("transports/rdma/workers/single_rail_block_size", value);
+        RdmaTransport transport;
+        std::string segment_name = "single-rail-config";
+        const auto status =
+            transport.install(segment_name, nullptr, topology, conf);
+        const bool rejected = status.message().find("single_rail_block_size") !=
+                              std::string_view::npos;
+        EXPECT_EQ(rejected, value < 0) << value << ": " << status.ToString();
+        if (value < 0) EXPECT_TRUE(status.IsInvalidArgument());
+        if (status.ok()) transport.uninstall();
+    }
+}
+
 // ibv_query_port_speed() exists only in rdma-core >= 62. It must be resolved
 // as an optional symbol: present -> non-null, absent -> null, and either way
 // the mandatory verbs are still there (an older libibverbs must not lose

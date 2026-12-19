@@ -264,6 +264,14 @@ static Status convertConfToRdmaParams(std::shared_ptr<Config> conf,
     SET_WORKERS(grace_period_ns, params->workers.grace_period_ns);
     SET_WORKERS(rail_topo_path, params->workers.rail_topo_path);
 
+    if (params->workers.single_rail_block_size < 0) {
+        std::stringstream ss;
+        ss << "Invalid RDMA workers.single_rail_block_size: "
+           << params->workers.single_rail_block_size
+           << ", expected 0 to disable or a positive size";
+        return Status::InvalidArgument(ss.str() + LOC_MARK);
+    }
+
     params->verbose = conf->get("verbose", false);
     params->log_slice_affinity =
         conf->get("transports/rdma/log_slice_affinity", false);
