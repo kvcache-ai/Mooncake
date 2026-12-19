@@ -181,13 +181,15 @@ __device__ __forceinline__ void combine_kernel_impl(
                                   ptx::get_master_lane_idx(reduce_valid_mask));
 
             // No reduce
-#ifdef MOONCAKE_EP_USE_MUSA
+#if defined(MOONCAKE_EP_USE_MUSA) || !defined(__CUDA_ARCH__) || \
+    (__CUDA_ARCH__ < 900)
             {
                 const auto src_ptr = math::advance_ptr<combine_vec_t>(
                     x, static_cast<int64_t>(token_idx_in_tensor) *
                            kNumHiddenBytes);
                 auto* dst_ptr = static_cast<combine_vec_t*>(
                     master_token_buffer.get_base_ptr());
+#ifdef MOONCAKE_EP_USE_MUSA
 #pragma unroll 1
                 for (int vec_idx = lane_idx; vec_idx < kHiddenVec;
                      vec_idx += 32) {
@@ -195,6 +197,24 @@ __device__ __forceinline__ void combine_kernel_impl(
                 }
                 __syncwarp();
                 __threadfence_system();
+#else
+                if (((reinterpret_cast<uintptr_t>(src_ptr) |
+                      reinterpret_cast<uintptr_t>(dst_ptr)) &
+                     (sizeof(combine_vec_t) - 1)) == 0) {
+                    UNROLLED_WARP_COPY(4, lane_idx, kHiddenVec, dst_ptr,
+                                       src_ptr, device::mc_ld_nc,
+                                       device::mc_st_na);
+                } else {
+                    const auto* src_bytes =
+                        reinterpret_cast<const char*>(src_ptr);
+                    auto* dst_bytes = reinterpret_cast<char*>(dst_ptr);
+                    for (int byte_idx = lane_idx; byte_idx < kNumHiddenBytes;
+                         byte_idx += 32) {
+                        dst_bytes[byte_idx] = src_bytes[byte_idx];
+                    }
+                }
+                __syncwarp();
+#endif
             }
 #else
             if (ptx::elect_one_sync()) {
@@ -257,11 +277,9 @@ __device__ __forceinline__ void combine_kernel_impl(
                 __threadfence_system();
             }
 #else
-            if (ptx::elect_one_sync()) {
-                ptx::tma_store_1d(master_token_buffer.get_base_ptr(),
-                                  tma_buffer.get_base_ptr(), kNumHiddenBytes);
-                ptx::tma_store_commit();
-            }
+            ptx::tma_store_1d_warp(master_token_buffer.get_base_ptr(),
+                                   tma_buffer.get_base_ptr(), kNumHiddenBytes,
+                                   lane_idx);
             __syncwarp();
 #endif
         } else {
@@ -369,19 +387,42 @@ __device__ __forceinline__ void combine_kernel_impl(
 
         // Wait send buffer's TMA store and issue RDMA send
         // NOTES: `kDoExpandedSend` mode has already issued
-        if (not kDoExpandedSend and not nvlink_bypass and
-            ptx::elect_one_sync()) {
-            ptx::tma_store_wait();
-            const auto dst_ptr =
-                recv_buffer
-                    .get_rank_buffer(kUseRankLayout ? rank_idx : src_topk_idx)
-                    .get_token_buffer(src_token_idx)
-                    .get_base_ptr();
-            gin.template put<team_t>(
-                dst_ptr, master_token_buffer.get_base_ptr(),
-                master_token_buffer.get_num_bytes<false>(), src_rank_idx);
+        if (not kDoExpandedSend and not nvlink_bypass) {
+#if !defined(MOONCAKE_EP_USE_MUSA) && \
+    (!defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 900))
+            // Ensure all warp lanes' stores to the local send buffer (hidden
+            // payload and top-k weights) are system-visible before Lane 0
+            // rings the NIC doorbell via gin.put.
+            __threadfence_system();
+            __syncwarp();
+#endif
+            if (ptx::elect_one_sync()) {
+                ptx::tma_store_wait();
+                const auto dst_ptr =
+                    recv_buffer
+                        .get_rank_buffer(kUseRankLayout ? rank_idx
+                                                        : src_topk_idx)
+                        .get_token_buffer(src_token_idx)
+                        .get_base_ptr();
+                gin.template put<team_t>(
+                    dst_ptr, master_token_buffer.get_base_ptr(),
+                    master_token_buffer.get_num_bytes<false>(), src_rank_idx);
+            }
         }
     }
+
+#if !defined(MOONCAKE_EP_USE_MUSA) && \
+    (!defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 900))
+    // On < SM90, warp stores replace TMA bulk stores on the NVLink/LSA bypass
+    // path, so tma_store_wait() inside gpu_barrier is a no-op.
+    // IbgdaOps::flush() already issues __threadfence_system() before the
+    // leading grid sync, while NcclOps skips gin.flush() when kNumScaleoutRanks
+    // == 1. Publish every lane's direct peer/global writes at system scope
+    // before gpu_barrier signals remote ranks.
+    if constexpr (Ops::kIsNccl) {
+        __threadfence_system();
+    }
+#endif
 
     // Final barrier to ensure data arrival
     comm::gpu_barrier<Ops, kIsScaleupNVLink, 1, kNumRanks, kNumSMs, kNumThreads,
