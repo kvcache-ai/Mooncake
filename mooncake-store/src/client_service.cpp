@@ -5766,6 +5766,10 @@ Client::BatchTransferReadOffloadRanges(
     const std::vector<size_t>& remote_sizes,
     const std::vector<std::vector<Slice>>& slices,
     const std::vector<std::vector<uint64_t>>& src_offsets) {
+    if (store::ForceReadViaWriteNoFallback()) {
+        return std::vector<tl::expected<int64_t, ErrorCode>>(
+            remote_bases.size(), tl::unexpected(ErrorCode::TRANSFER_FAIL));
+    }
     std::vector<tl::expected<int64_t, ErrorCode>> results(
         remote_bases.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     if (remote_bases.size() != remote_sizes.size() ||

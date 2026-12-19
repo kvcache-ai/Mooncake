@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "client_service.h"
 #include "gather_read.h"
 #include "types.h"
 #include "pinned_buffer_pool.h"
@@ -54,6 +55,18 @@ class ScopedEnvVar {
     std::string name_;
     bool had_old_value_ = false;
     std::string old_value_;
+};
+
+class ScopedGatherConfigReset {
+   public:
+    ScopedGatherConfigReset() { store::ResetGatherReadConfigForTest(); }
+    ~ScopedGatherConfigReset() { store::ResetGatherReadConfigForTest(); }
+};
+
+class OffloadRangeGuardTestClient : public Client {
+   public:
+    OffloadRangeGuardTestClient()
+        : Client("127.0.0.1:0", "P2PHANDSHAKE", "tcp") {}
 };
 
 class TransferTaskTest : public ::testing::Test {
@@ -683,6 +696,7 @@ TEST_F(TransferTaskTest, NoFallbackReadNeverSubmitsReaderInitiatedRead) {
     ScopedEnvVar read_via_write("MC_STORE_READ_VIA_WRITE", "1");
     ScopedEnvVar no_fallback("MC_STORE_READ_VIA_WRITE_STRICT", "1");
     ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
+    ScopedGatherConfigReset reset_config;
 
     TransferEngine engine(false);
     ASSERT_EQ(
@@ -718,6 +732,50 @@ TEST_F(TransferTaskTest, NoFallbackReadNeverSubmitsReaderInitiatedRead) {
         EXPECT_EQ(batch->get(), ErrorCode::TRANSFER_FAIL);
     }
     EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, NoFallbackRejectsOffloadReadObject) {
+    ScopedEnvVar read_via_write("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedEnvVar no_fallback("MC_STORE_READ_VIA_WRITE_STRICT", "1");
+    ScopedGatherConfigReset reset_config;
+
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+
+    std::vector<char> destination(64, 0);
+    const std::unordered_map<std::string, std::vector<Slice>> slices{
+        {"offload_key", {{destination.data(), destination.size()}}}};
+    std::shared_ptr<StorageBackend> storage_backend;
+    TransferSubmitter submitter(engine, storage_backend, "127.0.0.1:31001");
+
+    auto future = submitter.submit_batch_get_offload_object(
+        "127.0.0.1:31002", {"offload_key"}, {0x1000}, slices,
+        OffloadBufferAccess::kTransferEngine, TransferIntent::kForegroundGet);
+    ASSERT_TRUE(future);
+    EXPECT_EQ(future->get(), ErrorCode::TRANSFER_FAIL);
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, NoFallbackRejectsOffloadRangeRead) {
+    ScopedEnvVar read_via_write("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedEnvVar no_fallback("MC_STORE_READ_VIA_WRITE_STRICT", "1");
+    ScopedGatherConfigReset reset_config;
+
+    OffloadRangeGuardTestClient client;
+    const std::vector<uint64_t> remote_bases{0x1000, 0x2000};
+    const std::vector<size_t> remote_sizes{64, 64};
+    const std::vector<std::vector<Slice>> slices{
+        {{reinterpret_cast<void*>(0x3000), 64}},
+        {{reinterpret_cast<void*>(0x4000), 64}}};
+    const std::vector<std::vector<uint64_t>> src_offsets{{0}, {0}};
+
+    auto results = client.BatchTransferReadOffloadRanges(
+        "127.0.0.1:31003", remote_bases, remote_sizes, slices, src_offsets);
+    ASSERT_EQ(results.size(), remote_bases.size());
+    for (const auto& result : results) {
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), ErrorCode::TRANSFER_FAIL);
+    }
 }
 
 TEST_F(TransferTaskTest, RemoteTransferWaitCompletesCorrectly) {

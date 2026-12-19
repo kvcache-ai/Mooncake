@@ -1772,6 +1772,9 @@ TransferSubmitter::submit_batch_get_offload_object(
     const std::vector<std::string>& keys, const std::vector<uint64_t>& pointers,
     const std::unordered_map<std::string, std::vector<Slice>>& batched_slices,
     OffloadBufferAccess buffer_access, TransferIntent intent) {
+    if (store::ForceReadViaWriteNoFallback()) {
+        return store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
+    }
     if (keys.size() != pointers.size()) {
         LOG(ERROR) << "Mismatched offload transfer argument counts";
         return std::nullopt;
@@ -2028,10 +2031,11 @@ std::optional<TransferFuture> TransferSubmitter::trySubmitWriteRead(
     const Replica::Descriptor& /*replica*/,
     const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
     uint64_t src_offset, TransferIntent intent) {
-    const bool strict = store::ForceReadViaWriteStrict();
+    const bool no_fallback = store::ForceReadViaWriteNoFallback();
     const auto unavailable = [&]() -> std::optional<TransferFuture> {
-        return strict ? store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL)
-                      : std::nullopt;
+        return no_fallback
+                   ? store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL)
+                   : std::nullopt;
     };
     // Same-process replicas use memcpy; that is not a NIC read and needs no
     // owner-push conversion.
