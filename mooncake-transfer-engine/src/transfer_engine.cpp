@@ -1321,11 +1321,16 @@ void TransferEngine::setAutoDiscover(const AutoDiscoverConfig& config) {
 }
 
 void TransferEngine::setRdmaNotifyEnabled(bool enabled) {
-    if (use_tent_) {
-        tent_rdma_notify_enabled_ = enabled;
-    } else {
+    if (!use_tent_) {
         impl_->setRdmaNotifyEnabled(enabled);
+        return;
     }
+    if (impl_tent_) {
+        LOG(ERROR) << "setRdmaNotifyEnabled() must be called before "
+                      "init(); ignoring it";
+        return;
+    }
+    tent_rdma_notify_enabled_ = enabled;
 }
 
 void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {

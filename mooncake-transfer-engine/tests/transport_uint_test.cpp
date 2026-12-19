@@ -589,6 +589,21 @@ TEST(TransferEngineTentCompatibilityTest, NotifyByNamePreservesOpenSegment) {
     EXPECT_EQ(target.unregisterLocalMemory(destination.data()), 0);
 }
 
+TEST(TransferEngineTentCompatibilityTest, RdmaNotifySettingAfterInitIsIgnored) {
+    ScopedEnvVar use_tent("MC_USE_TENT", "1");
+    ScopedEnvVar force_tcp("MC_FORCE_TCP", nullptr);
+    ScopedEnvVar hostname("MOONCAKE_LOCAL_HOSTNAME", "127.0.0.1");
+    TransferEngine engine(true);
+    ASSERT_TRUE(engine.isUsingTent());
+    ASSERT_EQ(
+        engine.init(P2PHANDSHAKE, "compat-notify-after-init", "", 0, "tcp"), 0);
+    engine.setRdmaNotifyEnabled(false);
+    auto config = TransferEngineImplTestPeer::buildTentConfig(
+        engine, P2PHANDSHAKE, "compat-notify-after-init");
+    EXPECT_TRUE(
+        config->get("transports/rdma/endpoint/enable_notifications", true));
+}
+
 TEST(TransferEngineTentCompatibilityTest, TcpProtocolForcesTcpTransport) {
     ScopedEnvVar use_tent("MC_USE_TENT", "1");
     ScopedEnvVar force_tcp("MC_FORCE_TCP", nullptr);
