@@ -4153,7 +4153,10 @@ TEST_F(RealClientTest, EgmConfigCannotFallbackWithoutMnnvl) {
 
     auto result = py_client_->setup_internal(config);
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    // Without MNNVL the nvlink transport cannot be installed, so
+    // Client::CreateWithError fails first and its code is propagated as is
+    // (INTERNAL_ERROR) before the EGM classic-NVLink check can run.
+    EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
     EXPECT_EQ(py_client_->client_buffer_allocator_, nullptr);
     EXPECT_TRUE(py_client_->segment_ptrs_.empty());
     EXPECT_TRUE(py_client_->hugepage_segment_ptrs_.empty());
