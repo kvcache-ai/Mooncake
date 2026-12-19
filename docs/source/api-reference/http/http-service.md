@@ -589,13 +589,15 @@ cleanup is complete, the job reaches `CANCELED` for a user cancellation or
 `TIMED_OUT` for a deadline. After a timeout, unfinished source segments stay
 `DRAINING` so a new job can resume draining them.
 
-An object moves only to a target with room for it. When the job has no
-`target_segments`, the object counts as blocked until a target has room, and
-the master starts eviction to make room. With `target_segments`, the master
-does not evict. The object counts as blocked while it waits, and as failed
-after three rounds without room. The same limit applies when every target
-fails to allocate the object. An object larger than every target counts as
-failed right away.
+A drain accounts for in-flight moves when choosing targets. If only those
+moves occupy the available space, the object waits without spending a retry.
+If the whole pool is full and eviction is enabled, the master requests
+eviction and retries. An untimed job can keep waiting if no space is freed.
+
+With explicit `target_segments` or a fabric restriction, the master avoids
+pool-wide eviction. After three rounds without room, the object counts as
+failed. The same limit applies when all eligible targets fail to allocate
+the object. An object larger than every eligible target fails immediately.
 
 #### `POST /api/v1/drain_jobs`
 Create an untimed drain job for the given segments. To set a deadline, use
@@ -874,6 +876,29 @@ Malformed requests return HTTP 400. An inactive service plane returns HTTP
 retries with newer commands because replaying a pin resets its deadline.
 
 ### Data Deletion Endpoints
+
+#### `POST /api/v1/batch_remove`
+
+Remove 1–4096 exact object keys on the Master admin HTTP port. The optional
+`tenant_id` follows Store tenant resolution. An omitted or empty value uses
+`default`, and requests use that tenant when multi-tenancy is disabled. The
+endpoint always uses `force=false`, preserving read leases and other Store removal checks.
+
+```bash
+curl -X POST http://localhost:9003/api/v1/batch_remove \
+  -H 'Content-Type: application/json' \
+  -d '{"tenant_id":"default","keys":["object-a","object-b","object-c"]}'
+```
+
+HTTP 200 contains one result per input key, in input order. Each key is
+processed independently. For example, `0` means success, `-704` means the object
+was not found, and `-706` means the object has an active read lease.
+
+```json
+{"results":[{"key":"object-a","error_code":0},{"key":"object-b","error_code":-704},{"key":"object-c","error_code":-706}]}
+```
+
+Invalid requests return HTTP 400. An inactive Store service returns HTTP 503.
 
 #### `POST /api/v1/remove_all`
 Remove all stored objects. This is a destructive, cluster-wide operation.

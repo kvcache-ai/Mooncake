@@ -1,0 +1,13 @@
+[package]
+name = "mooncake-store-lifecycle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mooncake-store-core = { path = "../mooncake-store-core" }
+parking_lot.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -68,7 +68,7 @@ deployment variable is absent, the defaults are index `1` and mountpoint ID
 | `MOONCAKE_KVCS_EFC_CONFIG` | unset |
 | `MOONCAKE_KVCS_EFC_SOCKET` | `/var/run/kvcs/efc-grpc.sock` |
 | `MOONCAKE_KVCS_MAX_VALUE_SIZE` | 4 MiB |
-| `MOONCAKE_KVCS_MAX_KEY_SIZE` | 256 bytes |
+| `MOONCAKE_KVCS_MAX_KEY_SIZE` | 1024 bytes |
 | `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` | 8 |
 | `MOONCAKE_KVCS_GET_WORKERS` | 32 |
 | `MOONCAKE_KVCS_SET_WORKERS` | 4 |

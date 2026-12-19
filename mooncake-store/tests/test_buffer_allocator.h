@@ -16,11 +16,13 @@ class TestBufferAllocator final
       public std::enable_shared_from_this<TestBufferAllocator> {
    public:
     TestBufferAllocator(std::string name, std::string endpoint, size_t capacity,
-                        uintptr_t base = 0x100000000ULL)
+                        uintptr_t base = 0x100000000ULL,
+                        std::string protocol = "tcp")
         : name_(std::move(name)),
           endpoint_(std::move(endpoint)),
           capacity_(capacity),
           base_(base),
+          protocol_(std::move(protocol)),
           allow_allocation_(allow_allocation_promise_.get_future().share()) {}
 
     std::unique_ptr<AllocatedBuffer> allocate(size_t size) override {
@@ -57,7 +59,7 @@ class TestBufferAllocator final
     uintptr_t base() const override { return base_; }
     std::string getSegmentName() const override { return name_; }
     std::string getTransportEndpoint() const override { return endpoint_; }
-    std::string getTransportProtocol() const override { return "tcp"; }
+    std::string getTransportProtocol() const override { return protocol_; }
     size_t getLargestFreeRegion() const override {
         return capacity_ - std::min(size(), capacity_);
     }
@@ -81,6 +83,7 @@ class TestBufferAllocator final
     std::string endpoint_;
     size_t capacity_;
     uintptr_t base_;
+    std::string protocol_;
     std::atomic<size_t> used_{0};
     std::atomic<uintptr_t> next_offset_{0};
     std::atomic<size_t> allocation_calls_{0};
