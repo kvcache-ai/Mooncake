@@ -37,6 +37,19 @@ class TransferEngineImplTestPeer {
         RWSpinlock::ReadGuard guard(impl.send_notifies_lock_);
         return impl.notifies_to_send_.count(id) != 0;
     }
+    static size_t pendingNotifiesAtomicCount(const TransferEngine& engine) {
+        return engine.impl_->pending_notifies_count_.load(
+            std::memory_order_acquire);
+    }
+    static size_t pendingNotifiesMapSize(const TransferEngine& engine) {
+        auto& impl = *engine.impl_;
+        RWSpinlock::ReadGuard guard(impl.send_notifies_lock_);
+        return impl.notifies_to_send_.size();
+    }
+    static void setMetadata(TransferEngine& engine,
+                            std::shared_ptr<TransferMetadata> metadata) {
+        engine.impl_->metadata_ = std::move(metadata);
+    }
 #ifdef USE_TENT
     static tent::TransferEngineImpl& impl(tent::TransferEngine& engine) {
         return *engine.impl_;
@@ -952,6 +965,175 @@ TEST_F(ClassicBatchSubmit, DestructionFinishesDeferredNotifyCleanup) {
 TEST_F(ClassicBatchSubmit,
        ReadySubBatchSubmitsBeforeSlowSiblingFinishesBuilding) {
     expectIndependentSubmission(engine, 1, requests, transport->on_submit);
+}
+
+class StragglerPollProbe : public Transport {
+   public:
+    size_t straggler_index = SIZE_MAX;
+    std::atomic<bool> released{false};
+    std::atomic<size_t> poll_calls{0};
+
+    Status submitTransfer(BatchID,
+                          const std::vector<TransferRequest>&) override {
+        return Status::NotImplemented("Use MultiTransport");
+    }
+    Status submitTransferTask(
+        const std::vector<TransferTask*>& tasks) override {
+        for (auto* task : tasks) {
+            __atomic_store_n(&task->slice_count, 1, __ATOMIC_RELEASE);
+        }
+        return Status::OK();
+    }
+    Status getTransferStatus(BatchID id, size_t index,
+                             TransferStatus& status) override {
+        poll_calls.fetch_add(1, std::memory_order_relaxed);
+        auto& task = toBatchDesc(id).task_list[index];
+        if (__atomic_load_n(&task.is_finished, __ATOMIC_ACQUIRE)) {
+            status.s = TransferStatusEnum::COMPLETED;
+            status.transferred_bytes = task.request->length;
+            return Status::OK();
+        }
+        if (index == straggler_index &&
+            !released.load(std::memory_order_acquire)) {
+            status.s = TransferStatusEnum::WAITING;
+            status.transferred_bytes = 0;
+            return Status::OK();
+        }
+        __atomic_store_n(&task.is_finished, true, __ATOMIC_RELEASE);
+        status.s = TransferStatusEnum::COMPLETED;
+        status.transferred_bytes = task.request->length;
+        return Status::OK();
+    }
+    const char* getName() const override { return "straggler-poll-probe"; }
+
+   private:
+    int registerLocalMemory(void*, size_t, const std::string&, bool,
+                            bool) override {
+        return 0;
+    }
+    int unregisterLocalMemory(void*, bool) override { return 0; }
+    int registerLocalMemoryBatch(const std::vector<BufferEntry>&,
+                                 const std::string&) override {
+        return 0;
+    }
+    int unregisterLocalMemoryBatch(const std::vector<void*>&) override {
+        return 0;
+    }
+};
+
+TEST_F(ClassicBatchSubmit, PerTaskPollWithoutNotifyAvoidsSiblingWalk) {
+    constexpr size_t kNumTasks = 64;
+    auto probe = std::make_shared<StragglerPollProbe>();
+    probe->straggler_index = kNumTasks - 1;
+    MultiTransportBatchTestPeer::install(*multi, "straggler", probe);
+    add(2, "straggler");
+
+    auto entries = requests(0, kNumTasks);
+    for (auto& req : entries) req.target_id = 2;
+
+    const auto id = engine.allocateBatchID(kNumTasks);
+    ASSERT_TRUE(engine.submitTransfer(id, entries).ok());
+
+    TransferStatus status{};
+    for (size_t i = 0; i < kNumTasks; ++i) {
+        ASSERT_TRUE(engine.getTransferStatus(id, i, status).ok());
+        EXPECT_EQ(status.s, i + 1 == kNumTasks ? TransferStatusEnum::WAITING
+                                               : TransferStatusEnum::COMPLETED);
+    }
+    // Without pending notifies, polling each completed task must not trigger
+    // O(N) sibling walks via getBatchTransferStatus.
+    EXPECT_EQ(probe->poll_calls.load(), kNumTasks);
+
+    probe->released.store(true, std::memory_order_release);
+    ASSERT_TRUE(engine.getTransferStatus(id, kNumTasks - 1, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(probe->poll_calls.load(), kNumTasks + 1);
+
+    ASSERT_TRUE(engine.freeBatchID(id).ok());
+    EXPECT_EQ(TransferEngineImplTestPeer::pendingNotifiesAtomicCount(engine),
+              0u);
+
+    // An unrelated batch with a pending notify must still not trigger sibling
+    // walks when polling a batch that has no notify registered.
+    const auto other_notify_batch = engine.allocateBatchID(1);
+    ASSERT_TRUE(engine
+                    .submitTransferWithNotify(other_notify_batch,
+                                              requests(0, 1),
+                                              {"other", "payload"})
+                    .ok());
+    EXPECT_EQ(TransferEngineImplTestPeer::pendingNotifiesAtomicCount(engine),
+              1u);
+
+    probe->released.store(false, std::memory_order_release);
+    probe->poll_calls.store(0, std::memory_order_relaxed);
+    const auto id2 = engine.allocateBatchID(kNumTasks);
+    ASSERT_TRUE(engine.submitTransfer(id2, entries).ok());
+    for (size_t i = 0; i < kNumTasks; ++i) {
+        ASSERT_TRUE(engine.getTransferStatus(id2, i, status).ok());
+        EXPECT_EQ(status.s, i + 1 == kNumTasks ? TransferStatusEnum::WAITING
+                                               : TransferStatusEnum::COMPLETED);
+    }
+    EXPECT_EQ(probe->poll_calls.load(), kNumTasks);
+
+    probe->released.store(true, std::memory_order_release);
+    ASSERT_TRUE(engine.getTransferStatus(id2, kNumTasks - 1, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(probe->poll_calls.load(), kNumTasks + 1);
+
+    ASSERT_TRUE(engine.freeBatchID(id2).ok());
+    ASSERT_TRUE(engine.freeBatchID(other_notify_batch).ok());
+    EXPECT_EQ(TransferEngineImplTestPeer::pendingNotifiesAtomicCount(engine),
+              0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::pendingNotifiesMapSize(engine), 0u);
+}
+
+TEST_F(ClassicBatchSubmit, PendingNotifiesCountStaysExactAcrossLifecycle) {
+    // Empty metadata lets sendNotifyByID fail fast without network I/O after
+    // notifies_to_send_ has been erased and pending_notifies_count_ updated.
+    TransferEngineImplTestPeer::setMetadata(
+        engine, std::make_shared<TransferMetadata>(P2PHANDSHAKE));
+    auto expectNotifies = [&](size_t n) {
+        EXPECT_EQ(
+            TransferEngineImplTestPeer::pendingNotifiesAtomicCount(engine), n);
+        EXPECT_EQ(TransferEngineImplTestPeer::pendingNotifiesMapSize(engine),
+                  n);
+    };
+
+    expectNotifies(0u);
+    const auto entries_one = requests(0, 1);
+    const auto b1 = engine.allocateBatchID(2);
+    ASSERT_TRUE(
+        engine.submitTransferWithNotify(b1, entries_one, {"n1", "first"}).ok());
+    expectNotifies(1u);
+
+    // Overwriting notify on the same BatchID must not drift the atomic count.
+    ASSERT_TRUE(
+        engine.submitTransferWithNotify(b1, entries_one, {"n1", "second"})
+            .ok());
+    expectNotifies(1u);
+
+    const auto b2 = engine.allocateBatchID(1);
+    ASSERT_TRUE(
+        engine.submitTransferWithNotify(b2, entries_one, {"n2", "payload"})
+            .ok());
+    expectNotifies(2u);
+
+    // Polling a completed task on b1 consumes b1's pending notify via
+    // getBatchTransferStatus while keeping b2's notify intact.
+    TransferStatus status{};
+    ASSERT_TRUE(engine.getTransferStatus(b1, 0, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_FALSE(TransferEngineImplTestPeer::hasPendingNotify(engine, b1));
+    EXPECT_TRUE(TransferEngineImplTestPeer::hasPendingNotify(engine, b2));
+    expectNotifies(1u);
+
+    ASSERT_TRUE(engine.freeBatchID(b1).ok());
+    expectNotifies(1u);
+
+    // Freeing b2 without polling clears its pending notify via before_delete.
+    ASSERT_TRUE(engine.freeBatchID(b2).ok());
+    EXPECT_FALSE(TransferEngineImplTestPeer::hasPendingNotify(engine, b2));
+    expectNotifies(0u);
 }
 
 #ifdef USE_TENT

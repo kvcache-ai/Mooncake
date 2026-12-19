@@ -178,7 +178,10 @@ class TransferEngineImpl {
 
         // store notify
         RWSpinlock::WriteGuard guard(send_notifies_lock_);
-        notifies_to_send_[batch_id] = std::make_pair(target_id, notify_msg);
+        notifies_to_send_[batch_id] =
+            std::make_pair(target_id, std::move(notify_msg));
+        pending_notifies_count_.store(notifies_to_send_.size(),
+                                      std::memory_order_release);
 
         return s;
     }
@@ -215,7 +218,10 @@ class TransferEngineImpl {
 
         // store notify
         RWSpinlock::WriteGuard guard(send_notifies_lock_);
-        notifies_to_send_[batch_id] = std::make_pair(target_id, notify_msg);
+        notifies_to_send_[batch_id] =
+            std::make_pair(target_id, std::move(notify_msg));
+        pending_notifies_count_.store(notifies_to_send_.size(),
+                                      std::memory_order_release);
 
         return s;
     }
@@ -231,11 +237,17 @@ class TransferEngineImpl {
     }
 
     Status freeBatchID(BatchID batch_id) {
+        if (pending_notifies_count_.load(std::memory_order_acquire) == 0) {
+            return multi_transports_->freeBatchID(batch_id);
+        }
         return multi_transports_->freeBatchID(batch_id, [this, batch_id] {
             // BatchID is pointer-derived. Remove side-table state before the
             // descriptor is deleted and its address can be reused.
             RWSpinlock::WriteGuard guard(send_notifies_lock_);
-            notifies_to_send_.erase(batch_id);
+            if (notifies_to_send_.erase(batch_id) != 0) {
+                pending_notifies_count_.store(notifies_to_send_.size(),
+                                              std::memory_order_release);
+            }
         });
     }
 
@@ -329,16 +341,18 @@ class TransferEngineImpl {
             // counter. If a notification is pending, walk the tasks instead of
             // trusting that counter: the caller may free the batch next, and
             // that drops a notification not sent by then.
-            bool notify_pending;
-            {
+            bool notify_pending = false;
+            if (pending_notifies_count_.load(std::memory_order_acquire) != 0) {
                 RWSpinlock::ReadGuard guard(send_notifies_lock_);
                 notify_pending = notifies_to_send_.count(batch_id) != 0;
             }
-            TransferStatus dummy_status;
-            auto status = getBatchTransferStatus(batch_id, dummy_status, true,
-                                                 notify_pending);
-            if (!status.ok()) {
-                LOG(ERROR) << status.ToString();
+            if (notify_pending) {
+                TransferStatus dummy_status;
+                auto batch_status = getBatchTransferStatus(
+                    batch_id, dummy_status, true, /*walk_tasks=*/true);
+                if (!batch_status.ok()) {
+                    LOG(ERROR) << batch_status.ToString();
+                }
             }
         }
         return result;
@@ -364,7 +378,8 @@ class TransferEngineImpl {
             }
         }
 #endif
-        if (result.ok() && status.s == TransferStatusEnum::COMPLETED) {
+        if (result.ok() && status.s == TransferStatusEnum::COMPLETED &&
+            pending_notifies_count_.load(std::memory_order_acquire) != 0) {
             // Post a pending submitTransferWithNotify message once. Not
             // invoked from the eventfd / CQ completion path (RFC #5164).
             std::pair<SegmentID, TransferMetadata::NotifyDesc> value;
@@ -374,6 +389,8 @@ class TransferEngineImpl {
                 if (notify == notifies_to_send_.end()) return result;
                 value = std::move(notify->second);
                 notifies_to_send_.erase(notify);
+                pending_notifies_count_.store(notifies_to_send_.size(),
+                                              std::memory_order_release);
             }
             auto rc = sendNotifyByID(value.first, std::move(value.second));
             if (rc) {
@@ -561,6 +578,7 @@ class TransferEngineImpl {
     std::unordered_map<BatchID,
                        std::pair<SegmentID, TransferMetadata::NotifyDesc>>
         notifies_to_send_;
+    std::atomic<size_t> pending_notifies_count_{0};
 
     std::string autoDiscoverTransport() const {
         if (use_barex_) {
