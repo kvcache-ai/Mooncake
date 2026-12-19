@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -27,11 +28,6 @@ DEFINE_string(redis_password, "",
 
 namespace mooncake {
 namespace testing {
-
-struct ClientInfo {
-    std::shared_ptr<ClientTestWrapper> client;
-    std::string hostname;
-};
 
 class ClientCtl {
    public:
@@ -93,7 +89,7 @@ class ClientCtl {
             return;
         }
 
-        clients_[name] = ClientInfo{client_opt.value(), hostname};
+        clients_[name] = *client_opt;
         std::cout << "Successfully created client: " << name << std::endl;
     }
 
@@ -112,7 +108,7 @@ class ClientCtl {
             return;
         }
 
-        ErrorCode error_code = it->second.client->Put(key, value);
+        ErrorCode error_code = it->second->Put(key, value);
 
         if (error_code != ErrorCode::OK) {
             std::cout << "Failed to put value: " << toString(error_code)
@@ -139,7 +135,7 @@ class ClientCtl {
         }
 
         std::string value;
-        ErrorCode error_code = it->second.client->Get(key, value);
+        ErrorCode error_code = it->second->Get(key, value);
         if (error_code != ErrorCode::OK) {
             std::cout << "Failed to get value: " << toString(error_code)
                       << std::endl;
@@ -166,7 +162,7 @@ class ClientCtl {
         }
 
         std::string value;
-        ErrorCode error_code = it->second.client->Get(key, value);
+        ErrorCode error_code = it->second->Get(key, value);
         if (error_code != ErrorCode::OK) {
             std::cout << "Failed to expect value: " << toString(error_code)
                       << std::endl;
@@ -211,7 +207,8 @@ class ClientCtl {
         std::cout << "Slept for " << seconds << " seconds" << std::endl;
     }
 
-    std::unordered_map<std::string, ClientInfo> clients_;
+    std::unordered_map<std::string, std::shared_ptr<ClientTestWrapper>>
+        clients_;
 };
 
 }  // namespace testing

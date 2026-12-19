@@ -18,16 +18,8 @@ namespace testing {
                   "Metadata connection string for transfer engine");
 #define USE_engine_flags FLAG_protocol FLAG_device_name FLAG_engine_meta_url
 
-// Flags for master and client
-#define FLAG_etcd_endpoints \
-    DEFINE_string(etcd_endpoints, "localhost:2379", "Etcd endpoints");
 #define FLAG_out_dir \
     DEFINE_string(out_dir, "./output", "Directory for log files");
-
-// Flags for random seed
-#define FLAG_rand_seed                  \
-    DEFINE_int32(rand_seed, time(NULL), \
-                 "Random seed, 0 means use current time as seed");
 
 }  // namespace testing
 }  // namespace mooncake

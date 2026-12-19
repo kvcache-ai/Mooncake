@@ -9,14 +9,8 @@
 namespace mooncake {
 namespace testing {
 
-// Strings for test output. When the master or client runs in a different
-// process, the output is redirected to files. Marking lines with these strings
-// makes parsing the output easier.
+// Mark errors from the master process handler in the test output.
 inline const char* const TEST_ERROR_STR = "[TEST_ERROR]";
-inline const char* const TEST_PUT_SUCCESS_STR = "[TEST_PUT_SUCCESS]";
-inline const char* const TEST_PUT_FAILURE_STR = "[TEST_PUT_FAILURE]";
-inline const char* const TEST_GET_SUCCESS_STR = "[TEST_GET_SUCCESS]";
-inline const char* const TEST_GET_FAILURE_STR = "[TEST_GET_FAILURE]";
 
 /**
  * @brief A wrapper for the master process.
