@@ -154,9 +154,20 @@ __device__ __forceinline__ void combine_reduce_epilogue_kernel_impl(
         constexpr int kHiddenVec =
             kHidden * sizeof(nv_bfloat16) / sizeof(combine_vec_t);
         constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
+#if !defined(MOONCAKE_EP_USE_MUSA) && \
+    (!defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 900))
+        auto* out_ptr =
+            output_buffer.get_token_buffer(token_idx).get_base_ptr();
+        const bool direct_aligned = (reinterpret_cast<uintptr_t>(out_ptr) &
+                                     (sizeof(combine_vec_t) - 1)) == 0;
+        auto* reduce_dst_ptr = static_cast<combine_vec_t*>(
+            direct_aligned ? out_ptr : tma_buffer.get_base_ptr());
+#else
+        auto* reduce_dst_ptr =
+            static_cast<combine_vec_t*>(tma_buffer.get_base_ptr());
+#endif
         combine_reduce<kHiddenVec, kUnrollFactor, kNumTokensInLayout>(
-            lane_idx, topk_slot_idx,
-            static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
+            lane_idx, topk_slot_idx, reduce_dst_ptr,
             /* Get source base */
             [=](const int& slot_idx) {
                 return static_cast<combine_vec_t*>(
@@ -178,6 +189,18 @@ __device__ __forceinline__ void combine_reduce_epilogue_kernel_impl(
                 : static_cast<combine_vec_t*>(
                       bias_1_buffer.get_token_buffer(token_idx)
                           .get_base_ptr()));
+#if !defined(MOONCAKE_EP_USE_MUSA) && \
+    (!defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 900))
+        // Each warp writes disjoint tokens directly to output_buffer across
+        // lanes when 16-byte aligned; unaligned slices stage through SMEM and
+        // fall back to warp-parallel byte stores.
+        if (not direct_aligned) {
+            __syncwarp();
+            ptx::tma_store_1d_warp(out_ptr, tma_buffer.get_base_ptr(),
+                                   kNumHiddenBytes, lane_idx);
+        }
+        __syncwarp();
+#else
         ptx::tma_store_fence();
         __syncwarp();
 
@@ -202,6 +225,7 @@ __device__ __forceinline__ void combine_reduce_epilogue_kernel_impl(
             ptx::tma_store_commit();
         }
         __syncwarp();
+#endif
 #endif
 
         // Write top-k weights

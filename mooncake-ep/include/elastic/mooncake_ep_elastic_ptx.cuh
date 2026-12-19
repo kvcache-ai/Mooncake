@@ -252,6 +252,52 @@ __forceinline__ __device__ void tma_store_commit() {
 #endif
 }
 
+__forceinline__ __device__ void tma_store_1d_warp(
+    const void* dst_ptr, const void* src_ptr, const int& num_bytes,
+    const int& lane_idx,
+    const TMACacheHint& hint = TMACacheHint::kEvictNormal) {
+#if defined(MOONCAKE_EP_USE_MUSA) || !defined(__CUDA_ARCH__) || \
+    (__CUDA_ARCH__ < 900)
+    (void)hint;
+    const auto dst_addr = reinterpret_cast<uintptr_t>(dst_ptr);
+    const auto src_addr = reinterpret_cast<uintptr_t>(src_ptr);
+    if (((dst_addr | src_addr | static_cast<uintptr_t>(num_bytes)) &
+         (sizeof(int4) - 1)) == 0) {
+        auto* dst = reinterpret_cast<int4*>(const_cast<void*>(dst_ptr));
+        const auto* src = reinterpret_cast<const int4*>(src_ptr);
+        const int num_vecs = num_bytes / static_cast<int>(sizeof(int4));
+        for (int i = lane_idx; i < num_vecs; i += 32) {
+#ifdef MOONCAKE_EP_USE_MUSA
+            const volatile int* src_words =
+                reinterpret_cast<const volatile int*>(src + i);
+            volatile int* dst_words = reinterpret_cast<volatile int*>(dst + i);
+            dst_words[0] = src_words[0];
+            dst_words[1] = src_words[1];
+            dst_words[2] = src_words[2];
+            dst_words[3] = src_words[3];
+#else
+            dst[i] = src[i];
+#endif
+        }
+    } else {
+#ifdef MOONCAKE_EP_USE_MUSA
+        auto* dst = static_cast<volatile char*>(const_cast<void*>(dst_ptr));
+        const auto* src = static_cast<const volatile char*>(src_ptr);
+#else
+        auto* dst = static_cast<char*>(const_cast<void*>(dst_ptr));
+        const auto* src = static_cast<const char*>(src_ptr);
+#endif
+        for (int i = lane_idx; i < num_bytes; i += 32) dst[i] = src[i];
+    }
+#else
+    (void)lane_idx;
+    if (elect_one_sync()) {
+        tma_store_1d(dst_ptr, src_ptr, num_bytes, hint);
+        tma_store_commit();
+    }
+#endif
+}
+
 template <class dtype_t>
 __forceinline__ __device__ void cp_async_ca(const dtype_t* gmem_src,
                                             const dtype_t* smem_dst) {

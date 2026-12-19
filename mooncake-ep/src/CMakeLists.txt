@@ -241,6 +241,38 @@ if(USE_CUDA)
   if(USE_NCCL_DEVICE)
     target_link_libraries(mooncake_ep_device PRIVATE NCCL::nccl)
   endif()
+
+  if(BUILD_UNIT_TESTS)
+    add_executable(ep_elastic_combine_sm80_gpu_test
+                   ../tests/elastic_combine_sm80_gpu_test.cu)
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
+      set_target_properties(ep_elastic_combine_sm80_gpu_test
+                            PROPERTIES CUDA_ARCHITECTURES "80;90;103")
+    else()
+      set_target_properties(ep_elastic_combine_sm80_gpu_test
+                            PROPERTIES CUDA_ARCHITECTURES "80;90")
+    endif()
+    target_include_directories(
+      ep_elastic_combine_sm80_gpu_test
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+              ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-transfer-engine/include
+              ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-common/include)
+    target_compile_options(
+      ep_elastic_combine_sm80_gpu_test
+      PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-O3>
+              $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+    target_link_libraries(ep_elastic_combine_sm80_gpu_test
+                          PRIVATE CUDA::cudart gtest gtest_main pthread
+                                  ${CMAKE_DL_LIBS})
+    if(USE_NCCL_DEVICE)
+      target_link_libraries(ep_elastic_combine_sm80_gpu_test
+                            PRIVATE NCCL::nccl)
+    endif()
+    add_test(NAME ep_elastic_combine_sm80_gpu_test
+             COMMAND ep_elastic_combine_sm80_gpu_test)
+    set_tests_properties(ep_elastic_combine_sm80_gpu_test
+                         PROPERTIES LABELS "ep;gpu")
+  endif()
 elseif(USE_MUSA)
   # Define this before pybind11_add_module(_ep). GCC LTO with the mcc-built
   # object below leaves C++ constructor calls at address 0, which crashes _ep
