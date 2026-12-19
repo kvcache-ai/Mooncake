@@ -1960,8 +1960,10 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     auto bucket_id = bucket_id_generator_->NextId();
     std::vector<iovec> iovs;
     std::vector<StorageObjectMetadata> metadatas;
+    bool values_copied = false;
     auto build_bucket_result = BuildBucket(bucket_id, batch_object, iovs,
-                                           metadatas, writer != nullptr);
+                                           metadatas, writer != nullptr,
+                                           &values_copied);
     if (!build_bucket_result) {
         LOG(ERROR) << "Failed to build bucket with id: " << bucket_id;
         return tl::make_unexpected(build_bucket_result.error());
@@ -2013,7 +2015,8 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     bucket->disk_index = disk_index;
 
     auto write_bucket_result = WriteBucket(bucket_id, bucket, iovs, disk_index,
-                                           serialized_meta, writer);
+                                           serialized_meta, writer,
+                                           values_copied);
     if (!write_bucket_result) {
         LOG(ERROR) << "Failed to write bucket with id: " << bucket_id;
         // Not every failed write removes what it left on disk: the packed
@@ -3287,10 +3290,11 @@ BucketStorageBackend::BuildBucket(
     int64_t bucket_id,
     const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
     std::vector<iovec>& iovs, std::vector<StorageObjectMetadata>& metadatas,
-    bool streaming) {
+    bool streaming, bool* values_copied) {
+    if (values_copied) *values_copied = false;
     if (bucket_backend_config_.aligned_direct_write && !streaming) {
         return BuildAlignedDirectBucket(bucket_id, batch_object, iovs,
-                                        metadatas);
+                                        metadatas, values_copied);
     }
     auto bucket = std::make_shared<BucketMetadata>();
     int64_t storage_offset = 0;
@@ -3373,13 +3377,18 @@ struct AlignedCopyBuffer {
 // so readers find the value at offset + key_size either way. Aligned value
 // slices go into iovs as they are. The per-thread copy buffer holds the key
 // blocks, the last partial block of each value, and the values whose slices
-// are not aligned.
+// are not aligned, or every value once a direct write found memory that the
+// kernel cannot pin.
 tl::expected<std::shared_ptr<BucketMetadata>, ErrorCode>
 BucketStorageBackend::BuildAlignedDirectBucket(
     int64_t bucket_id,
     const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
-    std::vector<iovec>& iovs, std::vector<StorageObjectMetadata>& metadatas) {
+    std::vector<iovec>& iovs, std::vector<StorageObjectMetadata>& metadatas,
+    bool* values_copied) {
     constexpr size_t kBlock = kDirectIOAlignment;
+    const bool copy_values =
+        aligned_direct_copy_values_.load(std::memory_order_relaxed);
+    if (values_copied) *values_copied = copy_values;
     size_t scratch_size = 0;
     for (const auto& [key, slices] : batch_object) {
         if (slices.empty()) {
@@ -3389,7 +3398,7 @@ BucketStorageBackend::BuildAlignedDirectBucket(
         size_t value_size = 0;
         for (const auto& slice : slices) value_size += slice.size;
         scratch_size += align_up(key.size(), kBlock);
-        if (!SlicesAreDirectAligned(slices, kBlock)) {
+        if (copy_values || !SlicesAreDirectAligned(slices, kBlock)) {
             scratch_size += align_up(value_size, kBlock);
         } else if (value_size % kBlock != 0) {
             scratch_size += kBlock;
@@ -3425,7 +3434,7 @@ BucketStorageBackend::BuildAlignedDirectBucket(
         size_t value_size = 0;
         for (const auto& slice : slices) value_size += slice.size;
         const size_t value_block = align_up(value_size, kBlock);
-        if (SlicesAreDirectAligned(slices, kBlock)) {
+        if (!copy_values && SlicesAreDirectAligned(slices, kBlock)) {
             for (size_t i = 0; i + 1 < slices.size(); ++i) {
                 if (slices[i].size > 0) {
                     iovs.emplace_back(iovec{slices[i].ptr, slices[i].size});
@@ -3474,7 +3483,8 @@ BucketStorageBackend::BuildAlignedDirectBucket(
 tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
     int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
     std::vector<iovec>& iovs, int disk_index,
-    const std::string& serialized_meta, const StreamWriter* writer) {
+    const std::string& serialized_meta, const StreamWriter* writer,
+    bool values_copied) {
     namespace fs = std::filesystem;
     auto bucket_data_path_res = GetBucketDataPath(bucket_id, disk_index);
     if (!bucket_data_path_res) {
@@ -3505,21 +3515,85 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
     // The UringFile branch below packs data_size bytes; it must not see the
     // padded iovecs of an aligned direct bucket.
     else if (direct_write) {
-        // One pwritev takes at most IOV_MAX iovecs.
-        off_t offset = 0;
-        for (size_t i = 0; i < iovs.size(); i += IOV_MAX) {
-            const int count =
-                static_cast<int>(std::min<size_t>(IOV_MAX, iovs.size() - i));
-            auto write_result =
-                file->vector_write(iovs.data() + i, count, offset);
-            if (!write_result) {
-                const int write_errno = errno;
-                LOG(ERROR) << "vector_write failed for: " << bucket_id
-                           << ", error: " << write_result.error() << " ("
-                           << strerror(write_errno) << ")";
-                return tl::make_unexpected(write_result.error());
+        // One pwritev takes at most IOV_MAX iovecs. On failure err is the
+        // errno of the failed pwritev.
+        auto write_iovs = [this](StorageFile& out, const iovec* iov,
+                                 size_t count,
+                                 int& err) -> tl::expected<void, ErrorCode> {
+            int injected = test_direct_write_efaults_.load();
+            while (injected > 0 &&
+                   !test_direct_write_efaults_.compare_exchange_weak(
+                       injected, injected - 1)) {
             }
-            offset += static_cast<off_t>(write_result.value());
+            if (injected > 0) {
+                err = EFAULT;
+                return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+            }
+            off_t offset = 0;
+            for (size_t i = 0; i < count; i += IOV_MAX) {
+                const int n =
+                    static_cast<int>(std::min<size_t>(IOV_MAX, count - i));
+                auto result = out.vector_write(iov + i, n, offset);
+                if (!result) {
+                    err = out.sys_errno();
+                    return tl::make_unexpected(result.error());
+                }
+                offset += static_cast<off_t>(result.value());
+            }
+            return {};
+        };
+        int write_errno = 0;
+        auto write_result =
+            write_iovs(*file, iovs.data(), iovs.size(), write_errno);
+        // O_DIRECT pins the pages it writes from. Host memory that the kernel
+        // cannot pin, such as USM, FabricMem or ubshmem segments, fails with
+        // EFAULT although it is readable: copy the bucket into heap memory and
+        // write it once more. Later buckets copy their values when built, so
+        // an EFAULT on those is not about the caller's memory and is returned
+        // as is. Buckets built before the flag was set are still rescued.
+        if (!write_result && write_errno == EFAULT && !values_copied) {
+            if (!aligned_direct_copy_values_.exchange(true)) {
+                LOG(WARNING) << "O_DIRECT write of bucket " << bucket_id
+                             << " failed with EFAULT: the value buffers "
+                                "cannot be pinned, so aligned direct bucket "
+                                "writes copy every value from now on";
+            }
+            size_t total_size = 0;
+            for (const auto& iov : iovs) total_size += iov.iov_len;
+            void* buf = nullptr;
+            const int ret =
+                posix_memalign(&buf, kDirectIOAlignment, total_size);
+            if (ret != 0) {
+                LOG(ERROR) << "Failed to allocate " << total_size
+                           << " bytes to copy bucket " << bucket_id << ": "
+                           << strerror(ret);
+                return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+            std::unique_ptr<void, void (*)(void*)> copy_owner(buf, free);
+            char* dest = static_cast<char*>(buf);
+            for (const auto& iov : iovs) {
+                memcpy(dest, iov.iov_base, iov.iov_len);
+                dest += iov.iov_len;
+            }
+            // Reopen so that the file's sys_errno() reports later failures
+            // rather than this EFAULT.
+            file.reset();
+            auto reopen_result =
+                OpenFile(bucket_data_path, FileMode::Write, direct_write);
+            if (!reopen_result) {
+                LOG(ERROR) << "Failed to reopen file for bucket writing: "
+                           << bucket_data_path;
+                return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+            }
+            file = std::move(reopen_result.value());
+            const iovec copied{buf, total_size};
+            write_result = write_iovs(*file, &copied, 1, write_errno);
+        }
+        if (!write_result) {
+            LOG(ERROR) << "vector_write failed for: " << bucket_id
+                       << ", error: " << write_result.error() << " ("
+                       << strerror(write_errno) << ")";
+            return tl::make_unexpected(write_result.error());
         }
     }
 #ifdef USE_URING
