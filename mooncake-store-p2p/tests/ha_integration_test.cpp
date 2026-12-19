@@ -375,10 +375,11 @@ class HAIntegrationTest : public ::testing::Test {
     }
 
     static P2PClientConfig LifecycleConfig(uint16_t rpc_port = 0) {
+        // Let the client choose the TE port independently of the peer RPC port.
         auto config =
             P2PClientConfigBuilder::build_p2p_real_client(
-                "localhost:" + std::to_string(getFreeTcpPort()), "P2PHANDSHAKE",
-                "tcp", std::nullopt, master_address_,
+                "localhost", "P2PHANDSHAKE", "tcp", std::nullopt,
+                master_address_,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})",
                 /*local_buffer_size=*/0, nullptr, "", rpc_port)
                 .value();
@@ -394,8 +395,6 @@ class HAIntegrationTest : public ::testing::Test {
     static std::shared_ptr<P2PClientService> CreateP2PClient(
         const std::string& host_name, const std::string& master_addr,
         uint32_t rpc_port = 0, size_t async_sender_thread_count = 1) {
-        const uint16_t http_port = static_cast<uint16_t>(getFreeTcpPort());
-
         auto config =
             P2PClientConfigBuilder::build_p2p_real_client(
                 host_name, "P2PHANDSHAKE", "tcp", std::nullopt, master_addr,
@@ -405,7 +404,7 @@ class HAIntegrationTest : public ::testing::Test {
                 /*route_cache_max_memory_bytes=*/300 * 1024 * 1024,
                 /*route_cache_ttl_ms=*/60 * 1000,
                 /*local_transfer_mode=*/"memcpy",
-                /*local_io_worker_num=*/32, http_port,
+                /*local_io_worker_num=*/32, /*http_port=*/0,
                 /*enable_http_server=*/true,
                 /*labels=*/{}, async_sender_thread_count)
                 .value();
@@ -417,6 +416,7 @@ class HAIntegrationTest : public ::testing::Test {
         auto err = client->Init(config);
         EXPECT_EQ(err, ErrorCode::OK)
             << "Init failed: " << static_cast<int>(err);
+        EXPECT_NE(client->GetHttpPort(), 0) << host_name;
 
         EXPECT_TRUE(WaitForRoutableClient(client->GetMasterClient(),
                                           client->GetClientID()));

@@ -284,7 +284,9 @@ TEST_F(P2PClientCrossProcessTest, RemoteBatchPutAndBatchGet) {
     for (const auto& mode : transfer_modes) {
         SCOPED_TRACE("local_transfer_mode=" + mode);
 
-        std::string host = "localhost:" + std::to_string(getFreeTcpPort());
+        const int port = getFreeTcpPort();
+        ASSERT_GT(port, 0);
+        const std::string host = "localhost:" + std::to_string(port);
         auto remote_writer = CreateP2PClient(host, /*rpc_port=*/0, mode);
         ASSERT_NE(remote_writer, nullptr);
 
@@ -606,7 +608,9 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemotePutAndGet) {
     for (const auto& mode : transfer_modes) {
         SCOPED_TRACE("local_transfer_mode=" + mode);
 
-        std::string host = "localhost:" + std::to_string(getFreeTcpPort());
+        const int port = getFreeTcpPort();
+        ASSERT_GT(port, 0);
+        const std::string host = "localhost:" + std::to_string(port);
         auto remote_writer = CreateP2PClient(host, /*rpc_port=*/0, mode,
                                              TransferDirectionMode::FORWARD);
         ASSERT_NE(remote_writer, nullptr);
@@ -662,7 +666,9 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemoteBatchPutAndBatchGet) {
     for (const auto& mode : transfer_modes) {
         SCOPED_TRACE("local_transfer_mode=" + mode);
 
-        std::string host = "localhost:" + std::to_string(getFreeTcpPort());
+        const int port = getFreeTcpPort();
+        ASSERT_GT(port, 0);
+        const std::string host = "localhost:" + std::to_string(port);
         auto remote_writer = CreateP2PClient(host, /*rpc_port=*/0, mode,
                                              TransferDirectionMode::FORWARD);
         ASSERT_NE(remote_writer, nullptr);
@@ -768,7 +774,9 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollForwardRemoteBatchPutAndGet) {
     for (size_t te_async : te_async_poll_workers) {
         SCOPED_TRACE("te_async_poll_worker_num=" + std::to_string(te_async));
 
-        std::string host = "localhost:" + std::to_string(getFreeTcpPort());
+        const int port = getFreeTcpPort();
+        ASSERT_GT(port, 0);
+        const std::string host = "localhost:" + std::to_string(port);
         auto remote_writer =
             CreateP2PClient(host, /*rpc_port=*/0, "te",
                             TransferDirectionMode::FORWARD, te_async);
@@ -844,7 +852,9 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollReverseRemoteBatchPutAndGet) {
     for (size_t te_async : te_async_poll_workers) {
         SCOPED_TRACE("te_async_poll_worker_num=" + std::to_string(te_async));
 
-        std::string host = "localhost:" + std::to_string(getFreeTcpPort());
+        const int port = getFreeTcpPort();
+        ASSERT_GT(port, 0);
+        const std::string host = "localhost:" + std::to_string(port);
         auto remote_writer =
             CreateP2PClient(host, /*rpc_port=*/0, "te",
                             TransferDirectionMode::REVERSE, te_async);

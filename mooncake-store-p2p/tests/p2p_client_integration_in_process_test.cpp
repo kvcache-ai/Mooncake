@@ -563,8 +563,10 @@ TEST_F(P2PClientIntegrationTest, LargePutGet) {
 }
 
 TEST_F(P2PClientIntegrationTest, LocalPutGetWithTeTransferMode) {
-    auto te_client = CreateP2PClient(
-        "localhost:" + std::to_string(getFreeTcpPort()), /*rpc_port=*/0, "te");
+    const int port = getFreeTcpPort();
+    ASSERT_GT(port, 0);
+    auto te_client = CreateP2PClient("localhost:" + std::to_string(port),
+                                     /*rpc_port=*/0, "te");
     ASSERT_NE(te_client, nullptr);
 
     const std::string key = "p2p_local_te_put_get";
@@ -609,8 +611,10 @@ TEST_F(P2PClientIntegrationTest, LocalPutGetWithTeTransferMode) {
 }
 
 TEST_F(P2PClientIntegrationTest, LocalGetBufferHandleWithTeTransferMode) {
-    auto te_client = CreateP2PClient(
-        "localhost:" + std::to_string(getFreeTcpPort()), /*rpc_port=*/0, "te");
+    const int port = getFreeTcpPort();
+    ASSERT_GT(port, 0);
+    auto te_client = CreateP2PClient("localhost:" + std::to_string(port),
+                                     /*rpc_port=*/0, "te");
     ASSERT_NE(te_client, nullptr);
 
     const std::string key = "p2p_local_te_get_buffer";
