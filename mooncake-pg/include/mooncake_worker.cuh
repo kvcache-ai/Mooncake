@@ -363,14 +363,12 @@ class MooncakeWorker {
     bool drainTasks(const TransferGroupMeta* meta) const;
 
    private:
-    struct CudaTaskSubmissionToken {
-        size_t task_id;
-        uint64_t sequence;
-    };
+    friend class MooncakeWorkerTestAccess;
 
     void startWorker();
-    void waitUntilTasksSubmitted(
-        const std::vector<CudaTaskSubmissionToken>& tasks) const;
+    // Waits until the host worker has submitted task_id's chunk with the given
+    // sequence, and with it every earlier chunk of that task slot.
+    void waitUntilTasksSubmitted(size_t task_id, uint64_t sequence) const;
 
     static constexpr size_t kNumCpuTasks_ = 2;
     static constexpr size_t kNumCudaTasks_ = 2;
@@ -383,6 +381,12 @@ class MooncakeWorker {
     std::atomic<bool> started_{false};
     int cuda_device_index_;
     std::array<std::optional<GpuStream>, kNumCudaTasks_> enqueue_streams_;
+    // Per-slot entry and return events, reused by eager collectives. Each
+    // stream wait captures the event's current recording, so re-recording a
+    // slot's event for the next collective does not affect earlier waits.
+    // Captured collectives create their own events instead.
+    std::array<std::optional<GpuEvent>, kNumCudaTasks_> entry_events_;
+    std::array<std::optional<GpuEvent>, kNumCudaTasks_> return_events_;
 
     Task *tasks_, *tasks_device_;
     bool hasCallback_[kNumTasks_]{};
