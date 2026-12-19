@@ -452,6 +452,7 @@ HipTransport::HipTransport()
         int num_devices = 0;
         if (!checkHip(hipGetDeviceCount(&num_devices),
                       "HipTransport: hipGetDeviceCount failed")) {
+            (void)hipGetLastError();
             return;
         }
 
@@ -484,6 +485,16 @@ HipTransport::~HipTransport() {
 int HipTransport::install(std::string& local_server_name,
                           std::shared_ptr<TransferMetadata> metadata,
                           std::shared_ptr<Topology> topology) {
+    (void)topology;
+    int num_devices = 0;
+    if (!checkHip(hipGetDeviceCount(&num_devices),
+                  "HipTransport: hipGetDeviceCount failed") ||
+        num_devices <= 0) {
+        (void)hipGetLastError();
+        LOG(ERROR) << "HipTransport: no ROCm-capable device available";
+        return ERR_DEVICE_NOT_FOUND;
+    }
+
     metadata_ = metadata;
     local_server_name_ = local_server_name;
 
@@ -505,6 +516,13 @@ int HipTransport::install(std::string& local_server_name,
         desc->protocol += ",hip";
     }
 #else
+    if (!desc->protocol.empty() && desc->protocol != "hip") {
+        LOG(WARNING) << "HipTransport::install replaces segment protocol '"
+                     << desc->protocol
+                     << "' with 'hip'. Rebuild with "
+                        "-DENABLE_MULTI_PROTOCOL=ON to keep RDMA/TCP "
+                        "alongside HIP";
+    }
     desc->protocol = "hip";
 #endif
 
