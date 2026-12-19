@@ -13,27 +13,78 @@
 // limitations under the License.
 
 #include "tent_backend.h"
-
-#include <gtest/gtest.h>
-#include <numa.h>
+#include "tent/runtime/transfer_engine_impl.h"
+#include "tent/runtime/transport.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <gtest/gtest.h>
+#include <numa.h>
+#include <optional>
 #include <vector>
 
-namespace mooncake::tent {
+namespace mooncake {
+
+class TransferEngineImplTestPeer {
+   public:
+    static void install(tent::TransferEngine& engine, tent::TransportType type,
+                        std::shared_ptr<tent::Transport> transport) {
+        engine.impl_->swapTransportForTest(type, std::move(transport));
+    }
+    static std::vector<tent::BufferDesc> localBuffers(
+        const tent::TransferEngine& engine) {
+        const auto local = engine.impl_->metadata_->segmentManager().getLocal();
+        return std::get<tent::MemorySegmentDesc>(local->detail).buffers;
+    }
+};
+
+namespace tent {
 
 std::shared_ptr<Config> loadConfig();
 
+class TENTBenchRunnerTestPeer {
+   public:
+    static std::unique_ptr<TENTBenchRunner> make(
+        std::unique_ptr<TransferEngine> engine) {
+        return std::unique_ptr<TENTBenchRunner>(
+            new TENTBenchRunner(std::move(engine)));
+    }
+    static int allocateBuffers(TENTBenchRunner& runner) {
+        return runner.allocateBuffers();
+    }
+};
+
 namespace {
+
+class RecordingTransport : public Transport {
+   public:
+    explicit RecordingTransport(TransportType type) : type_(type) {}
+    Status addMemoryBuffer(BufferDesc& desc, const MemoryOptions&) override {
+        desc.transports.push_back(type_);
+        return Status::OK();
+    }
+    Status removeMemoryBuffer(BufferDesc& desc) override {
+        desc.transports.erase(
+            std::remove(desc.transports.begin(), desc.transports.end(), type_),
+            desc.transports.end());
+        return Status::OK();
+    }
+
+   private:
+    TransportType type_;
+};
 
 class TENTConfigTest : public testing::Test {
    protected:
     void SetUp() override {
+        if (const char* env = std::getenv("MC_TENT_CONF")) saved_env_ = env;
+        unsetenv("MC_TENT_CONF");
         saved_transport_ = XferBenchConfig::xport_type;
         saved_segment_ = XferBenchConfig::seg_type;
         saved_mix_ = XferBenchConfig::seg_type_mix;
         saved_backend_ = XferBenchConfig::backend;
         saved_numa_ = XferBenchConfig::local_numa_id;
+        saved_buffer_size_ = XferBenchConfig::total_buffer_size;
         XferBenchConfig::seg_type_mix.clear();
         XferBenchConfig::seg_type = "DRAM";
         XferBenchConfig::backend = "tent";
@@ -46,6 +97,11 @@ class TENTConfigTest : public testing::Test {
         XferBenchConfig::seg_type_mix = saved_mix_;
         XferBenchConfig::backend = saved_backend_;
         XferBenchConfig::local_numa_id = saved_numa_;
+        XferBenchConfig::total_buffer_size = saved_buffer_size_;
+        if (saved_env_)
+            setenv("MC_TENT_CONF", saved_env_->c_str(), 1);
+        else
+            unsetenv("MC_TENT_CONF");
     }
 
     static int usableNumaNode() {
@@ -60,7 +116,9 @@ class TENTConfigTest : public testing::Test {
     }
 
     std::string saved_transport_, saved_segment_, saved_mix_, saved_backend_;
+    std::optional<std::string> saved_env_;
     int saved_numa_ = -1;
+    size_t saved_buffer_size_ = 0;
 };
 
 TEST_F(TENTConfigTest, NetworkSelectionRetainsMluHostCopies) {
@@ -225,5 +283,69 @@ TEST(DramNumaNodeSelection, ExplicitNodeMustBeUsable) {
         selectDramNumaNodes(0, false, -1, graceLikeUsable, nodes, error));
 }
 
+TEST_F(TENTConfigTest, UnspecifiedTransportRegistersAllEnabledTransports) {
+    const int node = usableNumaNode();
+    if (node < 0) GTEST_SKIP() << "No usable NUMA node";
+    XferBenchConfig::local_numa_id = node;
+    XferBenchConfig::total_buffer_size = 4096;
+    XferBenchConfig::seg_type = "DRAM";
+
+    auto make_engine = [] {
+        auto conf = std::make_shared<Config>();
+        conf->set("metadata_type", "p2p");
+        conf->set("rpc_server_hostname", "127.0.0.1");
+        conf->set("rpc_server_port", 0);
+        conf->set("log_level", "warning");
+        for (int type = 1; type < kSupportedTransportTypes; ++type) {
+            conf->set("transports/" +
+                          std::string(transportTypeName(
+                              static_cast<TransportType>(type))) +
+                          "/enable",
+                      false);
+        }
+        auto engine = std::make_unique<TransferEngine>(conf);
+        TransferEngineImplTestPeer::install(
+            *engine, RDMA, std::make_shared<RecordingTransport>(RDMA));
+        TransferEngineImplTestPeer::install(
+            *engine, MLU, std::make_shared<RecordingTransport>(MLU));
+        return engine;
+    };
+
+    {
+        XferBenchConfig::xport_type.clear();
+        auto engine = make_engine();
+        ASSERT_TRUE(engine->available());
+        auto* raw_engine = engine.get();
+        auto runner = TENTBenchRunnerTestPeer::make(std::move(engine));
+        ASSERT_EQ(TENTBenchRunnerTestPeer::allocateBuffers(*runner), 0);
+        const auto buffers =
+            TransferEngineImplTestPeer::localBuffers(*raw_engine);
+        ASSERT_EQ(buffers.size(), 1u);
+        const auto& registered = buffers.front().transports;
+        EXPECT_NE(std::find(registered.begin(), registered.end(), RDMA),
+                  registered.end());
+        EXPECT_NE(std::find(registered.begin(), registered.end(), MLU),
+                  registered.end());
+    }
+
+    {
+        XferBenchConfig::xport_type = "rdma";
+        auto engine = make_engine();
+        ASSERT_TRUE(engine->available());
+        auto* raw_engine = engine.get();
+        auto runner = TENTBenchRunnerTestPeer::make(std::move(engine));
+        ASSERT_EQ(TENTBenchRunnerTestPeer::allocateBuffers(*runner), 0);
+        const auto buffers =
+            TransferEngineImplTestPeer::localBuffers(*raw_engine);
+        ASSERT_EQ(buffers.size(), 1u);
+        const auto& registered = buffers.front().transports;
+        EXPECT_NE(std::find(registered.begin(), registered.end(), RDMA),
+                  registered.end());
+        EXPECT_EQ(std::find(registered.begin(), registered.end(), MLU),
+                  registered.end());
+    }
+}
+
 }  // namespace
-}  // namespace mooncake::tent
+}  // namespace tent
+}  // namespace mooncake
