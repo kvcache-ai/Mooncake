@@ -1,29 +1,26 @@
 #pragma once
 
-#include <csignal>
-
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include <ylt/coro_http/coro_http_server.hpp>
 
-#include "timer_scheduler.h"
-#include "ha/ha_types.h"
+#include "admin_runtime.h"
 
 namespace mooncake {
 
-extern const uint64_t kMetricReportIntervalSeconds;
-
-class WrappedMasterService;
+class MetricsReporter;
 
 class MasterAdminServer {
    public:
-    MasterAdminServer(uint16_t http_port, bool enable_metric_reporting,
+    MasterAdminServer(uint16_t http_port, AdminRuntime& runtime,
+                      const MetricsReporter& reporter,
                       std::string http_host = "0.0.0.0");
 
     ~MasterAdminServer();
@@ -34,37 +31,28 @@ class MasterAdminServer {
 
     void Stop();
 
-    void SetRuntimeState(ha::MasterRuntimeState state);
-
-    // Optional pull provider queried outside state_mutex_ by SnapshotState().
-    // Cleared by SetRuntimeState(), Stop(), or an empty provider. Any object
-    // referenced by `provider` must outlive Stop().
+    void SetRuntimeState(ha::MasterRuntimeState state) {
+        runtime_.SetRuntimeState(state);
+    }
     void SetRuntimeStateProvider(
-        std::function<ha::MasterRuntimeState()> provider);
-
-    void SetObservedLeader(const std::optional<ha::MasterView>& leader_view);
-
-    void SetServiceDelegate(std::shared_ptr<WrappedMasterService> service);
-
-    void SetServiceAvailable(bool available);
+        std::function<ha::MasterRuntimeState()> provider) {
+        runtime_.SetRuntimeStateProvider(std::move(provider));
+    }
+    void SetObservedLeader(const std::optional<ha::MasterView>& leader_view) {
+        runtime_.SetObservedLeader(leader_view);
+    }
+    std::future<void> SetServiceDelegate(
+        std::shared_ptr<AdminServicePort> service) {
+        return runtime_.SetServiceDelegate(std::move(service));
+    }
+    void SetServiceAvailable(bool available) {
+        runtime_.SetServiceAvailable(available);
+    }
 
    private:
-    struct RuntimeSnapshot {
-        ha::MasterRuntimeState state = ha::MasterRuntimeState::kStarting;
-        std::optional<ha::MasterView> leader_view;
-        std::shared_ptr<WrappedMasterService> service;
-        bool service_available = false;
-    };
-
-    RuntimeSnapshot SnapshotState() const;
-
     std::string BuildMetricsText() const;
 
     std::string BuildTenantQuotaMetricsText() const;
-
-    std::string BuildMetricsSummaryText() const;
-
-    std::shared_ptr<WrappedMasterService> GetActiveService() const;
 
     template <typename Handler>
     void WithActiveService(coro_http::coro_http_response& resp,
@@ -128,28 +116,17 @@ class MasterAdminServer {
                        coro_http::coro_http_response& resp, bool unpin);
 
     void RegisterHandler();
-    void RefreshStorageMetrics() const;
 
     uint16_t http_port_;
     std::string http_host_;
-    bool enable_metric_reporting_ = false;
+    AdminRuntime& runtime_;
+    const MetricsReporter& reporter_;
     coro_http::coro_http_server http_server_;
-    TimerScheduler metric_report_scheduler_{1};
-    TimerScheduler::TimerPtr metric_report_timer_;
     std::atomic<bool> started_{false};
     // Retained by each handler across its blocking operation and completion.
     // Only one admin expansion may be pending, including disconnected requests.
     std::shared_ptr<std::atomic<bool>> dfs_expansion_running_{
         std::make_shared<std::atomic<bool>>(false)};
-    // Serializes storage projection with service-plane handoff so a refresh
-    // that sampled the old leader cannot publish after it becomes unavailable.
-    mutable std::mutex storage_metrics_refresh_mutex_;
-    mutable std::mutex state_mutex_;
-    ha::MasterRuntimeState state_{ha::MasterRuntimeState::kStarting};
-    std::function<ha::MasterRuntimeState()> runtime_state_provider_;
-    std::optional<ha::MasterView> leader_view_;
-    std::shared_ptr<WrappedMasterService> service_;
-    bool service_available_ = false;
 };
 
 }  // namespace mooncake

@@ -13,6 +13,7 @@
 
 #include "common/network.h"
 #include "master_admin_service.h"
+#include "metrics_reporter.h"
 #include "master_service.h"
 #include "segment/status.h"
 #include "segment/usage.h"
@@ -26,6 +27,8 @@ namespace mooncake::test {
 
 class MasterMetricsTest : public ::testing::Test {
    protected:
+    AdminRuntime runtime_;
+    MetricsReporter reporter_{runtime_};
     struct HttpResponse {
         int http_status;
         std::string body;
@@ -38,7 +41,10 @@ class MasterMetricsTest : public ::testing::Test {
 
     std::vector<Replica::Descriptor> replica_list;
 
-    void TearDown() override { google::ShutdownGoogleLogging(); }
+    void TearDown() override {
+        if (runtime_.GetActiveService()) runtime_.SetServiceDelegate(nullptr);
+        google::ShutdownGoogleLogging();
+    }
 
     HttpResponse FetchUrl(int port, const std::string& path) {
         coro_http::coro_http_client client;
@@ -489,8 +495,8 @@ TEST_F(MasterMetricsTest, AdminServerExposesStandbyStateWithoutService) {
     ASSERT_EQ(metrics.get_allocated_mem_size(), 4096);
 
     const int http_port = getFreeTcpPort();
-    MasterAdminServer admin_server(static_cast<uint16_t>(http_port),
-                                   /*enable_metric_reporting=*/false);
+    MasterAdminServer admin_server(static_cast<uint16_t>(http_port), runtime_,
+                                   reporter_);
     ASSERT_TRUE(admin_server.Start());
     admin_server.SetRuntimeState(ha::MasterRuntimeState::kStandby);
     admin_server.SetObservedLeader(ha::MasterView{
@@ -615,11 +621,12 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
                     .has_value());
 
     const int http_port = getFreeTcpPort();
-    MasterAdminServer admin_server(static_cast<uint16_t>(http_port),
-                                   /*enable_metric_reporting=*/false);
+    MasterAdminServer admin_server(static_cast<uint16_t>(http_port), runtime_,
+                                   reporter_);
     ASSERT_TRUE(admin_server.Start());
     admin_server.SetRuntimeState(ha::MasterRuntimeState::kServing);
-    admin_server.SetServiceDelegate(service);
+    admin_server.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
     admin_server.SetServiceAvailable(true);
 
     auto& metrics = MasterMetricManager::instance();
@@ -942,6 +949,22 @@ TEST_F(MasterMetricsTest, PutStartReplicaAllocationFailureMetric) {
     ASSERT_EQ(metrics.get_put_start_alloc_failures(),
               allocation_failures_before + 1);
     ASSERT_EQ(metrics.get_put_start_failures(), put_start_failures_before + 1);
+}
+
+TEST_F(MasterMetricsTest, AdminSummaryPreservesPeriodicRateWindow) {
+    auto& metrics = MasterMetricManager::instance();
+    metrics.get_summary_string_and_update_snapshot();
+    metrics.inc_put_start_requests(4);
+
+    const auto first = reporter_.BuildSummaryText();
+    const auto second = reporter_.BuildSummaryText();
+    const auto periodic = metrics.get_summary_string_and_update_snapshot();
+    for (const auto* summary : {&first, &second, &periodic}) {
+        EXPECT_NE(summary->find("PutStart="), std::string::npos);
+        EXPECT_EQ(summary->find("PutStart=0.00/0.00"), std::string::npos);
+    }
+    EXPECT_NE(reporter_.BuildSummaryText().find("PutStart=0.00/0.00"),
+              std::string::npos);
 }
 
 TEST_F(MasterMetricsTest, SummaryUsesWindowRatesAndCumulativeEviction) {
@@ -1364,8 +1387,8 @@ TEST_F(MasterMetricsTest, DuplicatePutResponsesCountItemsWithoutPerKeyLogs) {
             "# TYPE master_put_start_object_already_exists_total counter"),
         std::string::npos);
     const int port = getFreeTcpPort();
-    MasterAdminServer admin_server(static_cast<uint16_t>(port),
-                                   /*enable_metric_reporting=*/false);
+    MasterAdminServer admin_server(static_cast<uint16_t>(port), runtime_,
+                                   reporter_);
     ASSERT_TRUE(admin_server.Start());
     const auto response = FetchUrl(port, "/metrics");
     EXPECT_EQ(response.http_status, 200);

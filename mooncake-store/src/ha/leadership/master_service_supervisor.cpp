@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -23,6 +24,7 @@
 #include "ha/standby_controller.h"
 #include "k8s_lease_helper.h"
 #include "master_admin_service.h"
+#include "metrics_reporter.h"
 #include "rpc_service.h"
 #include "rpc_worker_pool.h"
 #include "shutdown_request.h"
@@ -365,17 +367,20 @@ void SetRuntimeState(MasterAdminServer& admin_server,
               << ", role=" << MasterRuntimeRoleToString(state);
 }
 
-void ActivateServingState(MasterAdminServer& admin_server,
-                          const std::shared_ptr<WrappedMasterService>& service,
-                          LeaderLabelReconciler& label_reconciler) {
-    admin_server.SetServiceDelegate(service);
-    admin_server.SetServiceAvailable(true);
-    SetRuntimeState(admin_server, MasterRuntimeState::kServing);
-    label_reconciler.SetLeader(true);
+std::future<void> ActivateServingState(
+    MasterAdminServer& admin_server,
+    const std::shared_ptr<WrappedMasterService>& service,
+    LeaderLabelReconciler& label_reconciler) {
     // RFC #4700 slice 1: the promotion restore already moved the service
     // Constructed -> Recovering -> Ready; this is the Ready -> Serving
     // edge, taken only after readiness is published.
     service->ActivateServing();
+    auto drained = admin_server.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
+    admin_server.SetServiceAvailable(true);
+    SetRuntimeState(admin_server, MasterRuntimeState::kServing);
+    label_reconciler.SetLeader(true);
+    return drained;
 }
 
 void DeactivateServingState(MasterAdminServer& admin_server,
@@ -457,6 +462,7 @@ void EnterStandbyMode(MasterAdminServer& admin_server,
 int RunSupervisorLoop(const HABackendSpec& spec,
                       const MasterServiceSupervisorConfig& config,
                       MasterAdminServer& admin_server,
+                      MetricsReporter& reporter,
                       StandbyController& standby_controller,
                       const std::function<bool()>& shutdown_requested) {
     auto label_reconciler = MakeLeaderLabelReconciler(config);
@@ -469,7 +475,9 @@ int RunSupervisorLoop(const HABackendSpec& spec,
     auto shutdown_exit = [&](std::string_view phase,
                              const ShutdownLease& lease) -> int {
         LOG(INFO) << "Shutdown requested, finishing from phase=" << phase;
+        reporter.RequestStop();
         admin_server.Stop();
+        reporter.Join();
         standby_controller.StopStandby();
         ExitAfterShutdown(FinishShutdown(lease));
     };
@@ -746,6 +754,9 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // Runs the term's handlers once they are registered. It drains before
         // the service goes, so release the service through release_service.
         std::unique_ptr<RpcWorkerPool> worker_pool;
+        // Only the supervisor thread waits. A terminal writer callback may
+        // deactivate the delegate while an admin request awaits that writer.
+        std::future<void> admin_drained;
         // Stops the term's resources that exist, in the serving-exit order,
         // and keeps the service, the index and the gate alive through the
         // exit. Each step is a no-op on a resource not yet created or
@@ -756,12 +767,15 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 // release the last service owner. A terminal writer callback
                 // captures wrapped_master_service by reference.
                 serving_state.RequestShutdown([] {});
+                reporter.RequestStop();
+                admin_server.SetServiceAvailable(false);
                 wrapped_master_service->RequestStopBatchOpLogPruningWorker();
                 worker_pool.reset();
                 StopLeadershipMonitor(monitor);
                 wrapped_master_service->StopBatchOpLogPruningWorker();
                 wrapped_master_service->StopBatchOpLogWriter();
                 DeactivateServingState(admin_server, label_reconciler);
+                if (admin_drained.valid()) admin_drained.wait();
                 // Local cleanup requests finish or time out before the lease
                 // release; a server that accepted a request whose reply was
                 // lost may still apply it afterwards.
@@ -959,6 +973,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         auto leadership_monitor_handle = std::move(leadership_monitor.value());
 
         ServingShutdownTrigger shutdown_trigger(shutdown_requested, [&]() {
+            reporter.RequestStop();
             serving_state.RequestShutdown([&]() {
                 admin_server.SetServiceAvailable(false);
                 label_reconciler.SetLeader(false);
@@ -1022,8 +1037,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     if (ShutdownObserved(shutdown_requested)) {
                         return;
                     }
-                    ActivateServingState(admin_server, wrapped_master_service,
-                                         label_reconciler);
+                    admin_drained = ActivateServingState(
+                        admin_server, wrapped_master_service, label_reconciler);
                     // Serving owns the restored index now; drop the handoff
                     // so the standby copy is not held for the whole term.
                     promotion_ctx->metadata_store.reset();
@@ -1074,6 +1089,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         wrapped_master_service->StopBatchOpLogPruningWorker();
         wrapped_master_service->StopBatchOpLogWriter();
         DeactivateServingState(admin_server, label_reconciler);
+        if (admin_drained.valid()) admin_drained.wait();
         wrapped_master_service->StopHttpMetadataCleanup();
         auto err = release_term("serving");
         LOG(INFO) << "Release leadership: " << toString(err);
@@ -1126,15 +1142,24 @@ int MasterServiceSupervisor::Start() {
     }
 
     const auto metrics = config_.metrics.Get();
+    AdminRuntime admin_runtime;
+    MetricsReporter reporter(admin_runtime);
     mooncake::MasterAdminServer admin_server(
-        static_cast<uint16_t>(metrics.port), metrics.enabled, metrics.host);
+        static_cast<uint16_t>(metrics.port), admin_runtime, reporter,
+        metrics.host);
     if (!admin_server.Start()) {
         LOG(ERROR) << "Failed to start master admin server, metrics_port="
                    << metrics.port;
         return -1;
     }
-    return RunSupervisorLoop(*spec, config_, admin_server, *standby_controller,
-                             shutdown_requested_);
+    if (metrics.enabled) reporter.Start();
+    const int result =
+        RunSupervisorLoop(*spec, config_, admin_server, reporter,
+                          *standby_controller, shutdown_requested_);
+    reporter.RequestStop();
+    admin_server.Stop();
+    reporter.Join();
+    return result;
 }
 
 }  // namespace ha
