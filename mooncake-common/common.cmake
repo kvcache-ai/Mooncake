@@ -38,6 +38,70 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror=thread-safety")
 endif()
 
+# Some libc++ toolchains (such as AppleClang in Xcode 16.x) gate C++20
+# std::jthread and std::stop_token behind -fexperimental-library. Probe once
+# and enable the flag only when the compiler needs and supports it.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  find_package(Threads REQUIRED)
+  set(_mooncake_jthread_probe
+      "
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <stop_token>
+#include <thread>
+int main() {
+  std::mutex mu;
+  std::condition_variable_any cv;
+  std::jthread t([&](std::stop_token stop) {
+    std::unique_lock<std::mutex> lock(mu);
+    cv.wait(lock, stop, [] { return false; });
+    cv.wait_until(lock, stop, std::chrono::steady_clock::now(),
+                  [] { return false; });
+  });
+  t.request_stop();
+  t.join();
+  return 0;
+}
+")
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_LIBRARIES Threads::Threads)
+  check_cxx_source_compiles("${_mooncake_jthread_probe}"
+                            MOONCAKE_HAVE_STD_JTHREAD)
+  if(NOT MOONCAKE_HAVE_STD_JTHREAD)
+    set(CMAKE_REQUIRED_FLAGS "-fexperimental-library")
+    check_cxx_source_compiles("${_mooncake_jthread_probe}"
+                              MOONCAKE_HAVE_STD_JTHREAD_EXPERIMENTAL)
+    if(NOT MOONCAKE_HAVE_STD_JTHREAD_EXPERIMENTAL)
+      unset(CMAKE_REQUIRED_FLAGS)
+      set(CMAKE_REQUIRED_DEFINITIONS "-fexperimental-library")
+      check_cxx_source_compiles(
+        "${_mooncake_jthread_probe}"
+        MOONCAKE_HAVE_STD_JTHREAD_EXPERIMENTAL_COMPILE_ONLY)
+    endif()
+  endif()
+  cmake_pop_check_state()
+  unset(_mooncake_jthread_probe)
+
+  if(NOT MOONCAKE_HAVE_STD_JTHREAD)
+    if(MOONCAKE_HAVE_STD_JTHREAD_EXPERIMENTAL)
+      message(
+        STATUS
+          "Enabling -fexperimental-library for C++20 std::jthread / std::stop_token"
+      )
+      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fexperimental-library")
+    elseif(MOONCAKE_HAVE_STD_JTHREAD_EXPERIMENTAL_COMPILE_ONLY)
+      message(
+        STATUS
+          "Enabling compile-only -fexperimental-library for C++20 std::jthread / std::stop_token"
+      )
+      add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fexperimental-library>)
+    endif()
+  endif()
+endif()
+
 option(ENABLE_ASAN "enable address sanitizer" OFF)
 
 if(ENABLE_ASAN)
