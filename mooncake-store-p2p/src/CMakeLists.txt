@@ -1,5 +1,6 @@
 option(USE_ASCEND_CACHE_TIER "Enable Ascend NPU cache tier support" OFF)
 option(USE_ASCEND_DRAM_TIER "Enable Ascend ACL host memory for the DRAM tier" OFF)
+option(WITH_STORE_P2P_KVCS "Enable the native P2P Peer KVCS SDK backend" OFF)
 
 # Foundations used by both native entry points.
 set(MOONCAKE_STORE_P2P_SHARED_SOURCES
@@ -53,6 +54,8 @@ set(MOONCAKE_STORE_P2P_CLIENT_SOURCES
     master/p2p_master_client.cpp
     client/p2p_client_config_builder.cpp
     client/p2p_client_service.cpp
+    client/p2p_kvcs_driver.cpp
+    client/p2p_kvcs_peer.cpp
     client/p2p_real_client.cpp
     client/p2p_real_client_runtime.cpp
     client/p2p_dummy_client.cpp
@@ -180,6 +183,15 @@ target_link_libraries(
           asio_shared
           yalantinglibs::yalantinglibs)
 
+if(WITH_STORE_P2P_KVCS)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(P2P_KVCS REQUIRED kvcs=1.0.2)
+  target_compile_definitions(mooncake_store_p2p_client_objects
+                             PRIVATE MOONCAKE_P2P_WITH_KVCS)
+  target_include_directories(mooncake_store_p2p_client_objects
+                             PRIVATE ${P2P_KVCS_INCLUDE_DIRS})
+endif()
+
 if(USE_TENT)
   target_compile_definitions(mooncake_store_p2p_client_objects PRIVATE USE_TENT)
   target_link_libraries(mooncake_store_p2p_client_objects PRIVATE tent)
@@ -212,6 +224,9 @@ target_link_libraries(
          transfer_engine yalantinglibs::yalantinglibs
   PRIVATE ${ETCD_WRAPPER_LIB} Mooncake::xxhash gflags::gflags
           $<$<PLATFORM_ID:Linux>:numa>)
+if(WITH_STORE_P2P_KVCS)
+  target_link_libraries(mooncake_store_p2p PRIVATE ${CMAKE_DL_LIBS})
+endif()
 
 if(STORE_USE_REDIS)
   # Discovery headers consumed by the Store and its callers expose hiredis.

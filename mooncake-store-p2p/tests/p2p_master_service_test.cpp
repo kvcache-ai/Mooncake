@@ -7,6 +7,7 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <list>
 #include <memory>
 #include <string>
 #include <thread>
@@ -97,6 +98,329 @@ class P2PMasterServiceTest : public ::testing::Test {
             << "Failed to add replica: " << res.error();
     }
 };
+
+TEST_F(P2PMasterServiceTest, KvcsMetadataIsDisabledByDefault) {
+    auto service = CreateService();
+    const auto client = generate_uuid();
+    const auto segment = MakeP2PSegment();
+    RegisterP2PClient(*service, client, {segment});
+    AddReplicaHelper(*service, "ordinary", 64, client, segment.id);
+
+    const auto registrations =
+        service->RegisterKvcsObjects({{"cold", {128, 32, {1, 2}}}});
+    ASSERT_EQ(registrations.size(), 1u);
+    ASSERT_FALSE(registrations[0]);
+    EXPECT_EQ(registrations[0].error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    const auto layouts = service->BatchGetKvcsLayout({"ordinary", "cold"});
+    ASSERT_EQ(layouts.size(), 2u);
+    for (const auto& layout : layouts) {
+        ASSERT_FALSE(layout);
+        EXPECT_EQ(layout.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    const auto exists = service->BatchQueryMetadata(
+        {{"ordinary", "cold"}, P2PMetadataQuery::EXISTS});
+    ASSERT_EQ(exists.size(), 2u);
+    ASSERT_TRUE(exists[0]);
+    ASSERT_TRUE(exists[1]);
+    EXPECT_EQ(*exists[0], 1u);
+    EXPECT_EQ(*exists[1], 0u);
+    const auto sizes = service->BatchQueryMetadata(
+        {{"ordinary", "cold"}, P2PMetadataQuery::OBJECT_SIZE});
+    ASSERT_EQ(sizes.size(), 2u);
+    ASSERT_TRUE(sizes[0]);
+    EXPECT_EQ(*sizes[0], 64u);
+    ASSERT_FALSE(sizes[1]);
+    EXPECT_EQ(sizes[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+}
+
+TEST_F(P2PMasterServiceTest, KvcsMetadataFillsOnlyOrdinaryMisses) {
+    P2PMasterConfig config;
+    config.kvcs_enabled = true;
+    config.kvcs_index_max_bytes = 1024;
+    P2PMasterService service(config);
+    const auto client = generate_uuid();
+    const auto unavailable_client = generate_uuid();
+    const auto segment = MakeP2PSegment();
+    const auto unavailable_segment = MakeP2PSegment("unavailable");
+    RegisterP2PClient(service, client, {segment});
+    RegisterP2PClient(service, unavailable_client, {unavailable_segment});
+    AddReplicaHelper(service, "ordinary", 64, client, segment.id);
+    AddReplicaHelper(service, "both", 96, client, segment.id);
+    AddReplicaHelper(service, "not-ready", 32, unavailable_client,
+                     unavailable_segment.id);
+    service.GetClientManager()
+        .GetClient(unavailable_client)
+        ->SetServiceState(P2PClientServiceState::DEGRADED);
+
+    const P2PKvcsLayout cold{128, 32, {1, 2}};
+    const auto registrations = service.RegisterKvcsObjects(
+        {{"cold", cold}, {"both", cold}, {"not-ready", cold}});
+    ASSERT_EQ(registrations.size(), 3u);
+    for (const auto& registration : registrations) {
+        ASSERT_TRUE(registration);
+    }
+
+    const std::vector<std::string_view> keys{
+        "cold", "ordinary", "missing", "both", "cold", "not-ready", "both"};
+    const auto exists =
+        service.BatchQueryMetadata({keys, P2PMetadataQuery::EXISTS});
+    ASSERT_EQ(exists.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_TRUE(exists[i]) << keys[i];
+        EXPECT_EQ(*exists[i], i == 2 ? 0u : 1u) << keys[i];
+    }
+    const auto sizes =
+        service.BatchQueryMetadata({keys, P2PMetadataQuery::OBJECT_SIZE});
+    ASSERT_EQ(sizes.size(), keys.size());
+    for (const auto i : {0, 1, 3, 4, 6}) {
+        ASSERT_TRUE(sizes[i]) << keys[i];
+    }
+    EXPECT_EQ(*sizes[0], 128u);
+    EXPECT_EQ(*sizes[1], 64u);
+    ASSERT_FALSE(sizes[2]);
+    EXPECT_EQ(sizes[2].error(), ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_EQ(*sizes[3], 96u);
+    EXPECT_EQ(*sizes[4], 128u);
+    ASSERT_FALSE(sizes[5]);
+    EXPECT_EQ(sizes[5].error(), ErrorCode::REPLICA_IS_NOT_READY);
+    EXPECT_EQ(*sizes[6], 96u);
+
+    const auto no_ordinary_route = service.GetReadRoute("cold");
+    ASSERT_FALSE(no_ordinary_route);
+    EXPECT_EQ(no_ordinary_route.error(), ErrorCode::OBJECT_NOT_FOUND);
+    ASSERT_TRUE(service.Remove("both"));
+    const auto layouts =
+        service.BatchGetKvcsLayout({"both", "ordinary", "both"});
+    ASSERT_EQ(layouts.size(), 3u);
+    ASSERT_TRUE(layouts[0]);
+    EXPECT_EQ(*layouts[0], cold);
+    ASSERT_FALSE(layouts[1]);
+    EXPECT_EQ(layouts[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+    ASSERT_TRUE(layouts[2]);
+    EXPECT_EQ(*layouts[2], cold);
+    const auto after_remove =
+        service.BatchQueryMetadata({{"both"}, P2PMetadataQuery::OBJECT_SIZE});
+    ASSERT_EQ(after_remove.size(), 1u);
+    ASSERT_TRUE(after_remove[0]);
+    EXPECT_EQ(*after_remove[0], cold.object_size);
+}
+
+TEST_F(P2PMasterServiceTest, KvcsRegistrationKeepsTheFirstLayoutAtCapacity) {
+    const std::string key = "first";
+    const P2PKvcsLayout original{128, 32, {1, 2}};
+    P2PMasterConfig config;
+    config.kvcs_enabled = true;
+    config.kvcs_index_max_bytes = key.size() + sizeof(original);
+    P2PMasterService service(config);
+
+    const auto results =
+        service.RegisterKvcsObjects({{key, {128, 0, {1, 2}}},
+                                     {key, {128, 129, {1, 2}}},
+                                     {key, {128, 32, {}}},
+                                     {key, original},
+                                     {"next", original},
+                                     {key, original},
+                                     {key, {128, 32, {1, 3}}},
+                                     {key, {128, 64, {1, 2}}}});
+    const std::array expected{
+        ErrorCode::INVALID_PARAMS,        ErrorCode::INVALID_PARAMS,
+        ErrorCode::INVALID_PARAMS,        ErrorCode::OK,
+        ErrorCode::BUFFER_OVERFLOW,       ErrorCode::OK,
+        ErrorCode::OBJECT_ALREADY_EXISTS, ErrorCode::OBJECT_ALREADY_EXISTS};
+    ASSERT_EQ(results.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(results[i] ? ErrorCode::OK : results[i].error(), expected[i]);
+    }
+    const auto layouts = service.BatchGetKvcsLayout({key, "next"});
+    ASSERT_EQ(layouts.size(), 2u);
+    ASSERT_TRUE(layouts[0]);
+    EXPECT_EQ(*layouts[0], original);
+    ASSERT_FALSE(layouts[1]);
+    EXPECT_EQ(layouts[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+}
+
+TEST_F(P2PMasterServiceTest, KvcsProbePullsAdvanceWithoutWaitingForReports) {
+    P2PMasterConfig config;
+    config.kvcs_enabled = true;
+    config.kvcs_index_max_bytes = 1024;
+    config.kvcs_probe_batch_size = 2;
+    P2PMasterService service(config);
+    auto empty = service.PullKvcsProbeBatch();
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->empty());
+
+    const P2PKvcsLayout layout{128, 32, {1, 2}};
+    const auto registered = service.RegisterKvcsObjects({{"z", layout},
+                                                         {"b", layout},
+                                                         {"x", layout},
+                                                         {"a", layout},
+                                                         {"y", layout}});
+    ASSERT_EQ(registered.size(), 5u);
+    for (const auto& item : registered) {
+        ASSERT_TRUE(item);
+    }
+
+    auto first = service.PullKvcsProbeBatch();
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->size(), 2u);
+    EXPECT_EQ((*first)[0].key, "z");
+    EXPECT_EQ((*first)[1].key, "b");
+    EXPECT_EQ((*first)[0].layout, layout);
+    auto next = service.PullKvcsProbeBatch();
+    ASSERT_TRUE(next);
+    ASSERT_EQ(next->size(), 2u);
+    EXPECT_EQ((*next)[0].key, "x");
+    EXPECT_EQ((*next)[1].key, "a");
+    auto tail = service.PullKvcsProbeBatch();
+    ASSERT_TRUE(tail);
+    ASSERT_EQ(tail->size(), 1u);
+    EXPECT_EQ(tail->front().key, "y");
+
+    auto round_two = service.PullKvcsProbeBatch();
+    ASSERT_TRUE(round_two);
+    ASSERT_EQ(round_two->size(), 2u);
+    EXPECT_EQ((*round_two)[0].key, "z");
+    EXPECT_EQ((*round_two)[1].key, "b");
+
+    // Trim both edges of the remaining range. A republished key already
+    // assigned in this round must wait for the next round.
+    auto removed = service.ReportKvcsProbeMissing({{"z", layout.generation},
+                                                   {"x", layout.generation},
+                                                   {"y", layout.generation}});
+    ASSERT_TRUE(removed);
+    EXPECT_EQ(*removed, 3u);
+    const P2PKvcsLayout replacement{128, 32, {1, 3}};
+    ASSERT_TRUE(service.RegisterKvcsObjects({{"z", replacement}})[0]);
+    auto after_remove = service.PullKvcsProbeBatch();
+    ASSERT_TRUE(after_remove);
+    ASSERT_EQ(after_remove->size(), 1u);
+    EXPECT_EQ(after_remove->front().key, "a");
+    auto round_three = service.PullKvcsProbeBatch();
+    ASSERT_TRUE(round_three);
+    ASSERT_EQ(round_three->size(), 2u);
+    EXPECT_EQ((*round_three)[0].key, "b");
+    EXPECT_EQ((*round_three)[1].key, "a");
+    auto republished = service.PullKvcsProbeBatch();
+    ASSERT_TRUE(republished);
+    ASSERT_EQ(republished->size(), 1u);
+    EXPECT_EQ(republished->front().key, "z");
+    EXPECT_EQ(republished->front().layout, replacement);
+}
+
+TEST_F(P2PMasterServiceTest, KvcsDisablePreservesIndexAndScanPosition) {
+    P2PMasterConfig config;
+    config.kvcs_index_max_bytes = 1024;
+    config.kvcs_probe_batch_size = 1;
+    P2PMasterService service(config);
+    const P2PKvcsLayout layout{128, 32, {1, 2}};
+    const auto off_at_start = service.RegisterKvcsObjects({{"cold", layout}});
+    ASSERT_EQ(off_at_start.size(), 1u);
+    ASSERT_FALSE(off_at_start[0]);
+    EXPECT_EQ(off_at_start[0].error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    ASSERT_TRUE(service.SetKvcsEnabled(true));
+
+    const auto client = generate_uuid();
+    const auto segment = MakeP2PSegment();
+    RegisterP2PClient(service, client, {segment});
+    AddReplicaHelper(service, "ordinary", 64, client, segment.id);
+    const auto registered =
+        service.RegisterKvcsObjects({{"cold", layout}, {"next", layout}});
+    ASSERT_EQ(registered.size(), 2u);
+    ASSERT_TRUE(registered[0]);
+    ASSERT_TRUE(registered[1]);
+    const auto first = service.PullKvcsProbeBatch();
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->size(), 1u);
+    EXPECT_EQ(first->front().key, "cold");
+
+    ASSERT_TRUE(service.SetKvcsEnabled(false));
+    const auto pull = service.PullKvcsProbeBatch();
+    ASSERT_FALSE(pull);
+    EXPECT_EQ(pull.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    const auto report =
+        service.ReportKvcsProbeMissing({{"cold", layout.generation}});
+    ASSERT_FALSE(report);
+    EXPECT_EQ(report.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    const auto disabled_layout = service.BatchGetKvcsLayout({"cold"});
+    ASSERT_EQ(disabled_layout.size(), 1u);
+    ASSERT_FALSE(disabled_layout[0]);
+    EXPECT_EQ(disabled_layout[0].error(),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    const auto rejected = service.RegisterKvcsObjects({{"late", layout}});
+    ASSERT_EQ(rejected.size(), 1u);
+    ASSERT_FALSE(rejected[0]);
+    EXPECT_EQ(rejected[0].error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+
+    const auto exists = service.BatchQueryMetadata(
+        {{"ordinary", "cold"}, P2PMetadataQuery::EXISTS});
+    ASSERT_EQ(exists.size(), 2u);
+    ASSERT_TRUE(exists[0]);
+    ASSERT_TRUE(exists[1]);
+    EXPECT_EQ(*exists[0], 1u);
+    EXPECT_EQ(*exists[1], 0u);
+    const auto sizes = service.BatchQueryMetadata(
+        {{"ordinary", "cold"}, P2PMetadataQuery::OBJECT_SIZE});
+    ASSERT_EQ(sizes.size(), 2u);
+    ASSERT_TRUE(sizes[0]);
+    EXPECT_EQ(*sizes[0], 64u);
+    ASSERT_FALSE(sizes[1]);
+    EXPECT_EQ(sizes[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+
+    ASSERT_TRUE(service.SetKvcsEnabled(true));
+    const auto next = service.PullKvcsProbeBatch();
+    ASSERT_TRUE(next);
+    ASSERT_EQ(next->size(), 1u);
+    EXPECT_EQ(next->front().key, "next");
+    const auto layouts = service.BatchGetKvcsLayout({"cold", "late"});
+    ASSERT_EQ(layouts.size(), 2u);
+    ASSERT_TRUE(layouts[0]);
+    EXPECT_EQ(*layouts[0], layout);
+    ASSERT_FALSE(layouts[1]);
+    EXPECT_EQ(layouts[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+}
+
+TEST_F(P2PMasterServiceTest, KvcsProbeRemovalReclaimsOnlyMatchingGeneration) {
+    const std::string key = "cold";
+    const P2PKvcsLayout original{128, 32, {1, 2}};
+    const P2PKvcsLayout replacement{128, 64, {1, 3}};
+    P2PMasterConfig config;
+    config.kvcs_enabled = true;
+    config.kvcs_index_max_bytes = key.size() + sizeof(original);
+    P2PMasterService service(config);
+    ASSERT_TRUE(service.RegisterKvcsObjects({{key, original}})[0]);
+
+    std::vector<P2PKvcsProbeMissing> oversized(
+        P2PMasterConfig::kMaxKvcsProbeBatchSize + 1,
+        {key, original.generation});
+    const auto rejected = service.ReportKvcsProbeMissing(oversized);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
+    const auto stale =
+        service.ReportKvcsProbeMissing({{key, replacement.generation}});
+    ASSERT_TRUE(stale);
+    EXPECT_EQ(*stale, 0u);
+    const auto full = service.RegisterKvcsObjects({{"next", replacement}});
+    ASSERT_FALSE(full[0]);
+    EXPECT_EQ(full[0].error(), ErrorCode::BUFFER_OVERFLOW);
+
+    const auto removed = service.ReportKvcsProbeMissing(
+        {{key, original.generation}, {key, original.generation}});
+    ASSERT_TRUE(removed);
+    EXPECT_EQ(*removed, 1u);
+    auto empty = service.PullKvcsProbeBatch();
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->empty());
+    ASSERT_TRUE(service.RegisterKvcsObjects({{key, replacement}})[0]);
+    const auto replay =
+        service.ReportKvcsProbeMissing({{key, original.generation}});
+    ASSERT_TRUE(replay);
+    EXPECT_EQ(*replay, 0u);
+    const auto batch = service.PullKvcsProbeBatch();
+    ASSERT_TRUE(batch);
+    ASSERT_EQ(batch->size(), 1u);
+    EXPECT_EQ(batch->front().key, key);
+    EXPECT_EQ(batch->front().layout, replacement);
+}
 
 // ============================================================
 // RegisterClient Tests

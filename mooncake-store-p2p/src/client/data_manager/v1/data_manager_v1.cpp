@@ -680,6 +680,8 @@ DataManagerV1::PutViaTe(std::string_view key, std::vector<Slice>& slices) {
         return tl::unexpected(validate_result.error());
     }
 
+    if (!key.empty()) NotifyWriteInput(key, slices);
+
     // Local Put: pin the local replica to DRAM (strict; evict+retry on a full
     // DRAM, never spill to a slower tier).
     auto prewrite_result = PreWriteInternal(okey.View(), total_size,
@@ -734,6 +736,7 @@ DataManagerV1::PutViaMemcpy(std::string_view key, std::vector<Slice>& slices) {
     // on an async memcpy worker, both of which outlive `key`.
     const OwnedKeyCtx okey = BuildOwnedKeyCtx(key);
     Slice slice = slices[0];
+    if (!key.empty()) NotifyWriteInput(key, slice.ptr, slice.size);
 
     // Same allocation policy as PutViaTe: DRAM-only local replica.
     auto prewrite_result = PreWriteInternal(okey.View(), slice.size,
@@ -1128,6 +1131,8 @@ DataManagerV1::WriteRemoteDataAsync(
 
     if (ctx.handle->loc.data.type != MemoryType::DRAM && ctx.temp_buffer) {
         auto& loc_data = ctx.handle->loc.data;
+        NotifyWriteInput(kctx.key, ctx.temp_buffer.get(),
+                         loc_data.buffer->size());
         auto copy_result = CopyFromDRAMBuffer(
             ctx.temp_buffer.get(),
             reinterpret_cast<void*>(loc_data.buffer->data()), loc_data.type,
@@ -1142,7 +1147,8 @@ DataManagerV1::WriteRemoteDataAsync(
         }
     }
 
-    auto commit_result = WriteCommitInternal(kctx, write_operation_id);
+    auto commit_result =
+        WriteCommitInternal(kctx, write_operation_id, !ctx.temp_buffer);
     if (!commit_result) {
         timer.LogResponse("error_code=", commit_result.error());
         co_return tl::make_unexpected(commit_result.error());
@@ -1267,11 +1273,12 @@ DataManagerV1::PreWriteInternal(const KeyCtx& ctx, size_t size_bytes,
 
 tl::expected<void, ErrorCode> DataManagerV1::WriteCommit(
     std::string_view key, const UUID& write_operation_id) {
-    return WriteCommitInternal(BuildKeyCtx(key), write_operation_id);
+    return WriteCommitInternal(BuildKeyCtx(key), write_operation_id, true);
 }
 
 tl::expected<void, ErrorCode> DataManagerV1::WriteCommitInternal(
-    const KeyCtx& ctx, const UUID& write_operation_id) {
+    const KeyCtx& ctx, const UUID& write_operation_id,
+    bool received_into_dram) {
     ScopedVLogTimer timer(1, "DataManagerV1::WriteCommit");
     timer.LogRequest("key=", ctx.key);
 
@@ -1308,6 +1315,11 @@ tl::expected<void, ErrorCode> DataManagerV1::WriteCommitInternal(
         return tl::make_unexpected(err);
     }
     AllocationHandle handle = std::move(handle_result.value());
+    const auto& data = handle->loc.data;
+    if (received_into_dram && data.type == MemoryType::DRAM && data.buffer) {
+        NotifyWriteInput(ctx.key, reinterpret_cast<void*>(data.buffer->data()),
+                         data.buffer->size());
+    }
 
     // PendingWriteRecord is erased only after Commit (see Erase below); while
     // it remains in existed_operation_key_map, another PreWrite on this key

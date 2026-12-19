@@ -393,7 +393,8 @@ class DataManagerV1 final : public DataManager, public DataManagerTestHook {
         const KeyCtx& ctx, size_t size_bytes, std::optional<UUID> tier_id,
         bool dram_only);
     tl::expected<void, ErrorCode> WriteCommitInternal(
-        const KeyCtx& ctx, const UUID& write_operation_id);
+        const KeyCtx& ctx, const UUID& write_operation_id,
+        bool received_into_dram = false);
     tl::expected<PinKeyResult, ErrorCode> PinKeyInternal(
         const KeyCtx& ctx, std::optional<UUID> tier_id);
     tl::expected<void, ErrorCode> UnPinKeyInternal(

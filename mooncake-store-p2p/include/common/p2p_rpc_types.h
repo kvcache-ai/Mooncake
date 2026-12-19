@@ -68,6 +68,43 @@ struct P2PBatchGetReadRouteResponse {
 };
 YLT_REFL(P2PBatchGetReadRouteResponse, responses, error_codes);
 
+struct P2PKvcsLayout {
+    uint64_t object_size = 0;
+    uint64_t chunk_size = 0;
+    UUID generation{};
+
+    bool operator==(const P2PKvcsLayout&) const = default;
+};
+YLT_REFL(P2PKvcsLayout, object_size, chunk_size, generation);
+static_assert(sizeof(P2PKvcsLayout) == 32);
+
+struct P2PKvcsRegistration {
+    std::string_view key;
+    P2PKvcsLayout layout;
+};
+YLT_REFL(P2PKvcsRegistration, key, layout);
+
+// Probe batches outlive the RPC buffers, so their keys must be owned.
+struct P2PKvcsProbeItem {
+    std::string key;
+    P2PKvcsLayout layout;
+};
+YLT_REFL(P2PKvcsProbeItem, key, layout);
+
+struct P2PKvcsProbeMissing {
+    std::string key;
+    UUID generation;
+};
+YLT_REFL(P2PKvcsProbeMissing, key, generation);
+
+enum class P2PMetadataQuery : uint8_t { EXISTS, OBJECT_SIZE };
+
+struct P2PBatchQueryMetadataRequest {
+    std::vector<std::string_view> keys;
+    P2PMetadataQuery query;
+};
+YLT_REFL(P2PBatchQueryMetadataRequest, keys, query);
+
 struct P2PGetWriteRouteRequest {
     std::string_view key;
     UUID client_id;

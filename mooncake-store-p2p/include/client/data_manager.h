@@ -21,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <regex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -217,6 +218,24 @@ class DataManager {
 
     /** Later calls replace earlier ones; an empty function disables rectify. */
     virtual void SetRectifyCallback(RectifyRouteCallback fn) = 0;
+
+    using WriteInputObserver = std::function<void(
+        std::string_view, std::span<const Slice>, bool known_host)>;
+
+    // Install before publishing this manager; the observer must consume the
+    // borrowed bytes synchronously.
+    void SetWriteInputObserver(WriteInputObserver observer) {
+        write_input_observer_ = std::move(observer);
+    }
+
+   protected:
+    void NotifyWriteInput(std::string_view key, std::span<const Slice> slices,
+                          bool known_host = false) const noexcept;
+    void NotifyWriteInput(std::string_view key, void* data,
+                          size_t size) const noexcept;
+
+   private:
+    WriteInputObserver write_input_observer_;
 };
 
 }  // namespace mooncake

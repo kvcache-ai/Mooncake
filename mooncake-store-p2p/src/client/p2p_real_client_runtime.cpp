@@ -777,8 +777,8 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
         new_allocator = std::move(*allocator);
     }
 
-    auto registration = (*service)->RegisterTransferBuffer(shm_buffer, shm_size,
-                                                           kWildcardLocation);
+    auto registration = (*service)->RegisterSharedHostBuffer(
+        shm_buffer, shm_size, requested_size, kWildcardLocation);
     if (!registration) {
         LOG(ERROR) << "Failed to register SHM: " << registration.error();
         if (munmap(shm_buffer, shm_size) != 0) {

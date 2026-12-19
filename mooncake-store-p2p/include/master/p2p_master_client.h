@@ -60,6 +60,23 @@ class P2PMasterClient final {
 
     [[nodiscard]] std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string_view>& object_keys);
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    RegisterKvcsObjects(const std::vector<P2PKvcsRegistration>& objects);
+    [[nodiscard]] std::vector<tl::expected<P2PKvcsLayout, ErrorCode>>
+    BatchGetKvcsLayout(const std::vector<std::string_view>& keys);
+    [[nodiscard]] std::vector<tl::expected<uint64_t, ErrorCode>>
+    BatchQueryMetadata(const P2PBatchQueryMetadataRequest& req);
+
+    // Advances the Master cursor on assignment, with no lease or retry queue.
+    // An empty successful result means the cold index is empty.
+    [[nodiscard]] tl::expected<std::vector<P2PKvcsProbeItem>, ErrorCode>
+    PullKvcsProbeBatch();
+    // Report only confirmed misses. The acknowledgment counts removals made
+    // by this call; absent keys, stale generations and replays are no-ops.
+    // At most 4096 items; both RPCs return UNAVAILABLE_IN_CURRENT_MODE when
+    // off.
+    [[nodiscard]] tl::expected<uint64_t, ErrorCode> ReportKvcsProbeMissing(
+        const std::vector<P2PKvcsProbeMissing>& missing);
 
     [[nodiscard]] tl::expected<
         std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>,

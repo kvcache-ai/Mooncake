@@ -254,3 +254,41 @@ which is enabled by default.
 - [DataManager interface](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/include/client/data_manager.h)
 - [V2 implementation](https://github.com/kvcache-ai/Mooncake/tree/P2P-Mooncake-Store/mooncake-store-p2p/src/client/data_manager/v2)
 - [V2 component tests](https://github.com/kvcache-ai/Mooncake/tree/P2P-Mooncake-Store/mooncake-store-p2p/tests/v2)
+
+### Optional KVCS cold tier (V1 and V2)
+
+Build with `-DWITH_STORE_P2P=ON -DWITH_STORE_P2P_KVCS=ON` and make
+`kvcs=1.0.2` visible to `pkg-config`. Only opted-in Real Peers need
+`libkvcs.so.1` from SDK 1.0.2 revision `69941ac9` on their loader path.
+The Master and Dummy-only processes do not load the SDK.
+
+- On the Master, `kvcs_enabled` defaults to `false`. Set a positive
+  `kvcs_index_max_bytes` to enable the separate in-memory index. Each entry
+  charges the key length plus 32 bytes. The index is not restored on restart or
+  failover. `kvcs_probe_batch_size` defaults to `4096` (range: `1..4096`).
+- On each Real Peer, set `kvcs_enabled` in its runtime configuration to opt in.
+  Peers must use the same backend and `MOONCAKE_KVCS_NAMESPACE` (default:
+  `default`, at most 64 bytes). `MOONCAKE_KVCS_EFC_SOCKET` defaults to
+  `/var/run/kvcs/efc-grpc.sock`; `MOONCAKE_KVCS_MOUNTPOINT_INDEX` defaults to
+  `1` and accepts a `uint32` index. The read SDK worker and application I/O
+  window defaults are `32` and `8`, controlled by `MOONCAKE_KVCS_GET_WORKERS`
+  and `MOONCAKE_KVCS_IO_WORKERS` (each `1..128`).
+- Use `POST /kvcs/config?enabled=true` (or `false`) on each process's
+  management HTTP endpoint to toggle admission without restarting. Disabling
+  the Master preserves its index and probe cursor; disabling a Peer drops
+  queued cold work and waits for submitted work to drain.
+
+Ordinary replicas take precedence. Only a definitive ordinary miss can use a
+cold layout; replica descriptions and ordinary removal do not include the cold
+tier. Cold writes are asynchronous and require CPU-accessible input; the Peer
+skips writes when it cannot establish that memory is host-accessible or when
+its queue is full. All parts must succeed before the cold layout is registered.
+
+Before enabling the cold tier, verify that the configured mountpoint can read
+and write the shared backend. SDK 1.0.2 can report some backend errors as missing,
+including a configured G3.5 mountpoint whose backend failed to initialize.
+On a ready mountpoint the cold tier uses the SDK's per-key miss status for
+reads and reconciliation. Reported errors and timeouts do not remove entries.
+An application deadline stops new submissions and discards late results; it does
+not cancel SDK calls. In-flight calls are drained before releasing buffers or
+completing a disable request.

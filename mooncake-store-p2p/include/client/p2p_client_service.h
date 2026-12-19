@@ -47,6 +47,7 @@
 namespace mooncake {
 
 class AutoPortBinder;
+class P2PKvcsPeer;
 struct ClientAutoPortConfig;
 
 class P2PClientService final {
@@ -93,6 +94,10 @@ class P2PClientService final {
 
     tl::expected<void, ErrorCode> unregisterLocalMemory(
         void* addr, bool update_metadata = true);
+
+    tl::expected<void, ErrorCode> RegisterSharedHostBuffer(
+        void* addr, size_t size, size_t usable_size,
+        const std::string& location);
 
     /**
      * @brief Proactively unregister from the master, pause heartbeats, and
@@ -163,6 +168,7 @@ class P2PClientService final {
 
     std::vector<tl::expected<bool, ErrorCode>> BatchIsExist(
         const std::vector<std::string>& keys);
+    tl::expected<uint64_t, ErrorCode> GetObjectSize(const std::string& key);
 
     tl::expected<std::shared_ptr<BufferHandle>, ErrorCode> Get(
         const std::string& key,
@@ -379,6 +385,7 @@ class P2PClientService final {
         return service_state_.load(std::memory_order_acquire);
     }
     bool IsLocalService() const;
+    bool IsHostMemory(std::span<const Slice> slices) const;
     void PublishServiceState(P2PClientServiceState state, const char* reason)
         REQUIRES(lifecycle_mutex_);
 
@@ -531,15 +538,17 @@ class P2PClientService final {
     // master fallback. Call Prime() to pre-load before accessing object_size().
     class RouteIterator {
        public:
-        using MasterFetch = std::function<
-            async_simple::coro::Lazy<std::vector<ResolvedRoute>>()>;
+        using RouteResult = tl::expected<std::vector<ResolvedRoute>, ErrorCode>;
+        using MasterFetch =
+            std::function<async_simple::coro::Lazy<RouteResult>()>;
 
         RouteIterator(std::string_view key, std::vector<ResolvedRoute> initial,
                       uint64_t object_size, RouteCache* route_cache,
                       MasterFetch master_fetch);
 
         uint64_t object_size() const { return object_size_; }
-        bool empty() const { return routes_.empty() && master_queried_; }
+        bool empty() const { return routes_.empty(); }
+        ErrorCode master_error() const { return master_error_; }
 
         void Prime();
         async_simple::coro::Lazy<std::optional<ResolvedRoute>> AsyncNext();
@@ -552,6 +561,7 @@ class P2PClientService final {
         std::vector<ResolvedRoute> routes_;
         size_t idx_ = 0;
         bool master_queried_ = false;
+        ErrorCode master_error_ = ErrorCode::OBJECT_NOT_FOUND;
         uint64_t object_size_ = 0;
         RouteCache* route_cache_ = nullptr;
         MasterFetch master_fetch_;
@@ -567,10 +577,11 @@ class P2PClientService final {
         std::vector<ResolvedRoute> pre_fetched);
 
    private:
-    template <typename ResultT, typename CreateHandlesFn, typename ExtractFn>
+    template <typename ResultT, typename CreateHandlesFn, typename ExtractFn,
+              typename PrepareColdFn>
     std::vector<tl::expected<ResultT, ErrorCode>> BatchGetImpl(
         const std::vector<std::string>& keys, CreateHandlesFn&& create_handles,
-        ExtractFn&& extract);
+        ExtractFn&& extract, PrepareColdFn&& prepare_cold);
 
     std::vector<tl::expected<ReadTaskHandle, ErrorCode>> BatchCreateGetHandles(
         const std::vector<std::string>& keys,
@@ -620,7 +631,7 @@ class P2PClientService final {
     async_simple::coro::Lazy<ErrorCode> RunForwardReadOnRoute(
         const ResolvedRoute& route, std::shared_ptr<RemoteReadRequest> req);
 
-    async_simple::coro::Lazy<std::vector<ResolvedRoute>>
+    async_simple::coro::Lazy<RouteIterator::RouteResult>
     AsyncResolveRoutesFromMaster(std::string_view key,
                                  const P2PReadRouteConfig& config);
 
@@ -722,6 +733,10 @@ class P2PClientService final {
     // Heartbeats since the last SYNC_CLIENT_METRIC task.
     int metric_sync_heartbeat_count_ = 0;
     P2PMasterClient master_client_;
+    std::unique_ptr<P2PKvcsPeer> kvcs_peer_;
+    bool host_only_transport_ = false;
+    mutable std::mutex host_buffers_mutex_;
+    std::map<uintptr_t, size_t> shared_host_buffers_;
     uint16_t client_rpc_port_ = 0;
 
     std::unique_ptr<coro_rpc::coro_rpc_server> client_rpc_server_;

@@ -302,20 +302,15 @@ tl::expected<int64_t, ErrorCode> RealClient::getSize_internal(
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
     }
-    auto result = (*service)->Query(key);
+    auto result = (*service)->GetObjectSize(key);
     if (!result) {
         if (result.error() != ErrorCode::OBJECT_NOT_FOUND) {
-            LOG(ERROR) << "Query failed, key=" << key
+            LOG(ERROR) << "GetObjectSize failed, key=" << key
                        << ", error=" << result.error();
         }
         return tl::unexpected(result.error());
     }
-    const auto& entries = *result;
-    if (entries.empty()) {
-        LOG(ERROR) << "Empty query result, key=" << key;
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return static_cast<int64_t>(entries.front().object_size);
+    return static_cast<int64_t>(*result);
 }
 
 }  // namespace mooncake

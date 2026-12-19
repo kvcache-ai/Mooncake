@@ -1471,6 +1471,8 @@ tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> DataManagerV2::Put(
     auto guard = lifecycle_->Acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
+    NotifyWriteInput(key, slices);
+
     // Claim the key before allocating anything: N concurrent writers of the
     // same key then produce exactly one allocation.
     const auto deadline = clock_->Now() + leases_->LeaseDuration();
@@ -2011,8 +2013,16 @@ tl::expected<void, ErrorCode> DataManagerV2::WriteCommit(
     if (std::holds_alternative<CompletedBlock>(detached->transaction)) {
         completed = std::move(std::get<CompletedBlock>(detached->transaction));
     } else {
-        auto finished = std::move(std::get<MutableBlock>(detached->transaction))
-                            .Complete(owned_key);
+        auto& block = std::get<MutableBlock>(detached->transaction);
+        auto* data = block.DataHandleForCopy();
+        if (data && data->DirectCpuAccess()) {
+            if (const auto address = block.GetTransferAddress(); address) {
+                NotifyWriteInput(owned_key,
+                                 reinterpret_cast<void*>(address->addr),
+                                 block.Size());
+            }
+        }
+        auto finished = std::move(block).Complete(owned_key);
         if (!finished) return tl::make_unexpected(finished.error());
         completed = std::move(finished.value());
     }

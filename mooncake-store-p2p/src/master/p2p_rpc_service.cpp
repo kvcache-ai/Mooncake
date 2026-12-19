@@ -151,6 +151,30 @@ void P2PMasterRpcService::RegisterHttpHandlers() {
                 status_type::ok, std::to_string(master_service_.GetKeyCount()));
         });
 
+    // Process-local control on the same trusted management surface as stepdown.
+    http_server_.set_http_handler<
+        POST>("/kvcs/config", [this](coro_http_request& req,
+                                     coro_http_response& resp) {
+        resp.add_header("Content-Type", "application/json; charset=utf-8");
+        const auto value = req.get_query_value("enabled");
+        if (value != "true" && value != "false") {
+            resp.set_status_and_content(
+                status_type::bad_request,
+                "{\"error\":\"enabled must be true or false\"}");
+            return;
+        }
+        const bool enabled = value == "true";
+        if (!master_service_.SetKvcsEnabled(enabled)) {
+            resp.set_status_and_content(
+                status_type::bad_request,
+                "{\"error\":\"enablement requires kvcs_index_max_bytes > 0\"}");
+            return;
+        }
+        resp.set_status_and_content(
+            status_type::ok,
+            enabled ? "{\"enabled\":true}" : "{\"enabled\":false}");
+    });
+
     http_server_.set_http_handler<
         POST>("/ha/stepdown", [this](coro_http_request& req,
                                      coro_http_response& resp) {
@@ -347,6 +371,34 @@ std::vector<tl::expected<bool, ErrorCode>> P2PMasterRpcService::BatchExistKey(
                       ", success=", result.size() - failure_count,
                       ", failures=", failure_count);
     return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+P2PMasterRpcService::RegisterKvcsObjects(
+    const std::vector<P2PKvcsRegistration>& objects) {
+    return master_service_.RegisterKvcsObjects(objects);
+}
+
+std::vector<tl::expected<P2PKvcsLayout, ErrorCode>>
+P2PMasterRpcService::BatchGetKvcsLayout(
+    const std::vector<std::string_view>& keys) {
+    return master_service_.BatchGetKvcsLayout(keys);
+}
+
+std::vector<tl::expected<uint64_t, ErrorCode>>
+P2PMasterRpcService::BatchQueryMetadata(
+    const P2PBatchQueryMetadataRequest& req) {
+    return master_service_.BatchQueryMetadata(req);
+}
+
+tl::expected<std::vector<P2PKvcsProbeItem>, ErrorCode>
+P2PMasterRpcService::PullKvcsProbeBatch() {
+    return master_service_.PullKvcsProbeBatch();
+}
+
+tl::expected<uint64_t, ErrorCode> P2PMasterRpcService::ReportKvcsProbeMissing(
+    const std::vector<P2PKvcsProbeMissing>& missing) {
+    return master_service_.ReportKvcsProbeMissing(missing);
 }
 
 tl::expected<
@@ -720,6 +772,16 @@ void RegisterP2PRpcService(
     server.register_handler<&P2PMasterRpcService::ExistKey>(
         &wrapped_master_service);
     server.register_handler<&P2PMasterRpcService::BatchExistKey>(
+        &wrapped_master_service);
+    server.register_handler<&P2PMasterRpcService::RegisterKvcsObjects>(
+        &wrapped_master_service);
+    server.register_handler<&P2PMasterRpcService::BatchGetKvcsLayout>(
+        &wrapped_master_service);
+    server.register_handler<&P2PMasterRpcService::BatchQueryMetadata>(
+        &wrapped_master_service);
+    server.register_handler<&P2PMasterRpcService::PullKvcsProbeBatch>(
+        &wrapped_master_service);
+    server.register_handler<&P2PMasterRpcService::ReportKvcsProbeMissing>(
         &wrapped_master_service);
     server.register_handler<&P2PMasterRpcService::BatchQueryIp>(
         &wrapped_master_service);

@@ -120,6 +120,25 @@ tl::expected<std::unique_ptr<DataManager>, ErrorCode> CreateDataManager(
     return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 }
 
+void DataManager::NotifyWriteInput(std::string_view key,
+                                   std::span<const Slice> slices,
+                                   bool known_host) const noexcept {
+    if (!write_input_observer_) return;
+    try {
+        write_input_observer_(key, slices, known_host);
+    } catch (...) {
+        LOG_EVERY_N(ERROR, 100)
+            << "Optional write observer failed for key=" << key;
+    }
+}
+
+void DataManager::NotifyWriteInput(std::string_view key, void* data,
+                                   size_t size) const noexcept {
+    if (data == nullptr || size == 0) return;
+    const Slice slice{data, size};
+    NotifyWriteInput(key, std::span<const Slice>(&slice, 1), true);
+}
+
 tl::expected<long, ErrorCode> DataManager::RemoveByRegex(
     const std::regex& pattern) {
     // Collect distinct keys before mutating the index.
