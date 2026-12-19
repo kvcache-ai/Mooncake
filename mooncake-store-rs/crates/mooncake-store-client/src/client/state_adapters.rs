@@ -3,19 +3,11 @@ struct LocalAuthorityAdapter {
     route_write_gate: SharedRouteWriteGate,
 }
 
-fn lifecycle_accepts_writes(lifecycle_state: &SharedLifecycleState, component: &str) -> Result<()> {
-    let state = decode_lifecycle_state(lifecycle_state.load(Ordering::SeqCst));
-    if state == ClientLifecycleState::Active {
-        return Ok(());
-    }
-    Err(StoreError::InvalidState(format!(
-        "{component} is {state:?}; refusing new writes"
-    )))
-}
+
 
 impl LocalAuthorityAdapter {
     fn ensure_accepting_writes(&self) -> Result<()> {
-        lifecycle_accepts_writes(&self.lifecycle_state, "route authority")
+        self.lifecycle_state.ensure_accepting_writes("route authority")
     }
 
     fn write_guard(&self) -> Result<RouteWritePermit<'_>> {
@@ -136,6 +128,21 @@ impl mooncake_store_route::RouteAuthorityService for LocalAuthorityAdapter {
         }
     }
 
+    fn batch_get_route_presence(
+        &self,
+        namespace: &str,
+        authority: &ClientStableId,
+        keys: &[ObjectKey],
+    ) -> Vec<Result<mooncake_store_route::RouteAuthorityPresence>> {
+        match crate::route_directory::authority_get_presence_many(namespace, authority, keys) {
+            Ok(presence) => presence.into_iter().map(Ok).collect(),
+            Err(error) => keys
+                .iter()
+                .map(|_| Err(StoreError::NotFound(error.to_string())))
+                .collect(),
+        }
+    }
+
     fn batch_contains_routes(
         &self,
         namespace: &str,
@@ -202,7 +209,7 @@ struct LocalAllocatorAdapter {
 
 impl LocalAllocatorAdapter {
     fn ensure_accepting_writes(&self) -> Result<()> {
-        lifecycle_accepts_writes(&self.lifecycle_state, "storage allocator")
+        self.lifecycle_state.ensure_accepting_writes("storage allocator")
     }
 
     fn pending_publish_deadline_ms(&self, length_bytes: u64) -> u64 {
@@ -241,6 +248,13 @@ impl LocalAllocatorAdapter {
                     last_error = Some(message);
                 }
                 Err(error) => return Err(error),
+            }
+            if !self
+                .allocator
+                .lock()
+                .can_fit_after_eviction(None, length_bytes)
+            {
+                break;
             }
             if self.storage_owner.has_local_cold_tier_work() {
                 cold_tier::ColdTierHandle::kick_offload_for_allocator_eviction(
@@ -291,6 +305,13 @@ impl LocalAllocatorAdapter {
                     last_error = Some(message);
                 }
                 Err(error) => return Err(error),
+            }
+            if !self
+                .allocator
+                .lock()
+                .can_fit_after_eviction(Some(segment_name), length_bytes)
+            {
+                break;
             }
             if self.storage_owner.has_local_cold_tier_work() {
                 cold_tier::ColdTierHandle::kick_offload_for_allocator_eviction(

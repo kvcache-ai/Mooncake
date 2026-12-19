@@ -23,17 +23,20 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
 #include <type_traits>
 
 #include "config.h"
+#include "cuda_alike.h"
 #include "multi_transport.h"
 #include "rdma_test_peers.h"
 #include "transfer_metadata.h"
 #include "transport/rdma_transport/endpoint_store.h"
 #include "transport/rdma_transport/rdma_context.h"
+#include "transport/rdma_transport/rdma_slice_pool.h"
 #include "transport/rdma_transport/rdma_transport.h"
 #include "transport/rdma_transport/worker_pool.h"
 
@@ -158,6 +161,62 @@ class SubmitTransferTaskTest : public ::testing::Test {
         return task.slice_list.front()->rdma.source_lkey;
     }
 
+    // The local segment doubles as the target: add GPU memory, GPU 0
+    // preferring mlx5_global and GPU 1 mlx5_local, while the source (cpu:0)
+    // prefers mlx5_local. The source is `source_mrs` adjacent MRs of
+    // `source_blocks` blocks each; the GPU memory is two blocks at kGpuAddr,
+    // one MR on GPU 0, or with `split_gpus` one block on GPU 0 followed by
+    // one on GPU 1.
+    static constexpr uint64_t kGpuAddr = 0x1000000;
+    void addGpuTarget(size_t source_mrs, size_t source_blocks = 1,
+                      bool split_gpus = false) {
+        const auto original = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
+        auto desc = std::make_shared<SegmentDesc>(*original);
+        ASSERT_EQ(desc->topology.parse(
+                      R"({"cpu:0": [["mlx5_local"], []],)"
+                      R"("cpu:1": [["mlx5_global"], []], ")" +
+                      GPU_PREFIX + R"(0": [["mlx5_global"], []], ")" +
+                      GPU_PREFIX + R"(1": [["mlx5_local"], []]})"),
+                  0);
+        ASSERT_EQ(desc->topology.getHcaList(), original->topology.getHcaList());
+        BufferDesc source = desc->buffers[0];
+        desc->buffers.clear();
+        source.length = source_blocks * block_size_;
+        for (size_t i = 0; i < source_mrs; ++i) {
+            source.addr = kBufferAddr + i * source.length;
+            desc->buffers.push_back(source);
+        }
+        source.name = GPU_PREFIX + "0";
+        source.addr = kGpuAddr;
+        source.length = (split_gpus ? 1 : 2) * block_size_;
+        desc->buffers.push_back(source);
+        if (split_gpus) {
+            source.name = GPU_PREFIX + "1";
+            source.addr = kGpuAddr + block_size_;
+            desc->buffers.push_back(source);
+        }
+        desc->rebuildBufferRangeIndex();
+        metadata_->addLocalSegment(LOCAL_SEGMENT_ID, desc->name,
+                                   std::move(desc));
+    }
+
+    // Submits the requests as one batch; the last must fail so that nothing
+    // is posted, leaving every selected slice on its task.
+    void submitFailingBatch(std::vector<Transport::TransferRequest> &requests,
+                            std::vector<Transport::TransferTask> &tasks) {
+        tasks.resize(requests.size());
+        std::vector<Transport::TransferTask *> task_list;
+        const auto batch_id = transport_->allocateBatchID(requests.size());
+        for (size_t i = 0; i < requests.size(); ++i) {
+            tasks[i].request = &requests[i];
+            tasks[i].batch_id = batch_id;
+            task_list.push_back(&tasks[i]);
+        }
+        EXPECT_TRUE(
+            transport_->submitTransferTask(task_list).IsAddressNotRegistered());
+        EXPECT_EQ(transport_->freeBatchID(batch_id), Status::OK());
+    }
+
     // Submits one WRITE from [source, source + length) and returns the status.
     Status submitSingle(uint64_t source, size_t length,
                         int advise_retry_cnt = 0) {
@@ -179,8 +238,9 @@ class SubmitTransferTaskTest : public ::testing::Test {
 
 TEST_F(SubmitTransferTaskTest, NicHintUsesExistingTailPadding) {
     // Mirror the current request layout without nic_hint. The upstream
-    // intent_type field grew the baseline from 64 to 72 bytes; nic_hint must
-    // fit in its existing tail padding rather than grow every request again.
+    // intent_type field grew the baseline from 64 to 72 bytes, and the TENT
+    // producer_event pointer grows it to 80; nic_hint must fit in its existing
+    // tail padding rather than grow every request again.
     struct RequestWithoutNicHint {
         Transport::TransferRequest::OpCode opcode;
         void *source;
@@ -189,6 +249,7 @@ TEST_F(SubmitTransferTaskTest, NicHintUsesExistingTailPadding) {
         size_t length;
         int advise_retry_cnt;
         int transport_hint;
+        void *producer_event;
         int intent_type;
         uint64_t task_group_id;
         int priority;
@@ -616,6 +677,265 @@ TEST_F(SubmitTransferTaskTest,
         }
     }
 #endif
+}
+
+// Defined last: NoDuplicateSlice expects the slice cache state the tests
+// above leave behind.
+struct PreferDestNicOn {
+    bool old = globalConfig().rdma_write_prefer_dest_nic;
+    PreferDestNicOn() { globalConfig().rdma_write_prefer_dest_nic = true; }
+    ~PreferDestNicOn() { globalConfig().rdma_write_prefer_dest_nic = old; }
+};
+
+Transport::TransferRequest makeRequest(Transport::TransferRequest::OpCode op,
+                                       uint64_t source, size_t length,
+                                       uint64_t target) {
+    Transport::TransferRequest request;
+    request.opcode = op;
+    request.source = reinterpret_cast<void *>(source);
+    request.length = length;
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = target;
+    return request;
+}
+
+TEST_F(SubmitTransferTaskTest, DestinationNicIsOffByDefault) {
+    addGpuTarget(1);
+    const auto WRITE = Transport::TransferRequest::WRITE;
+    std::vector<Transport::TransferRequest> requests = {
+        // Into GPU memory, but without the option: source-local HCA.
+        makeRequest(WRITE, kBufferAddr, block_size_, kGpuAddr),
+        // Runs past the source MR, so the batch fails before posting.
+        makeRequest(WRITE, kBufferAddr, 2 * block_size_, kBufferAddr),
+    };
+    std::vector<Transport::TransferTask> tasks;
+    submitFailingBatch(requests, tasks);
+    ASSERT_EQ(tasks[0].slice_list.size(), 1u);
+    EXPECT_EQ(tasks[0].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(local_device_id_));
+}
+
+TEST_F(SubmitTransferTaskTest, DestinationNicIsNotReusedByLaterRequests) {
+    PreferDestNicOn on;
+    addGpuTarget(1);
+    const auto WRITE = Transport::TransferRequest::WRITE;
+    const auto READ = Transport::TransferRequest::READ;
+    std::vector<Transport::TransferRequest> requests = {
+        // Into GPU memory: the target GPU's HCA.
+        makeRequest(WRITE, kBufferAddr, block_size_, kGpuAddr),
+        // Same source MR, unhinted, selected per request: source-local HCA.
+        makeRequest(READ, kBufferAddr, block_size_, kGpuAddr),
+        // Runs past the source MR, so the batch fails before posting.
+        makeRequest(WRITE, kBufferAddr, 2 * block_size_, kBufferAddr),
+    };
+    std::vector<Transport::TransferTask> tasks;
+    submitFailingBatch(requests, tasks);
+    ASSERT_EQ(tasks[0].slice_list.size(), 1u);
+    ASSERT_EQ(tasks[1].slice_list.size(), 1u);
+    EXPECT_EQ(tasks[0].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(global_device_id_));
+    EXPECT_EQ(tasks[1].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(local_device_id_));
+}
+
+TEST_F(SubmitTransferTaskTest, SliceLevelDestinationNicIsNotReused) {
+    PreferDestNicOn on;
+    addGpuTarget(2);
+    const auto WRITE = Transport::TransferRequest::WRITE;
+    std::vector<Transport::TransferRequest> requests = {
+        // Spans both source MRs, so each slice selects with the target hint.
+        makeRequest(WRITE, kBufferAddr, 2 * block_size_, kGpuAddr),
+        // Unhinted host WRITE from the second MR, selected per slice; its
+        // second slice runs past the MR and fails the batch.
+        makeRequest(WRITE, kBufferAddr + block_size_, 2 * block_size_,
+                    kBufferAddr),
+    };
+    std::vector<Transport::TransferTask> tasks;
+    submitFailingBatch(requests, tasks);
+    ASSERT_EQ(tasks[0].slice_list.size(), 2u);
+    ASSERT_FALSE(tasks[1].slice_list.empty());
+    for (auto *slice : tasks[0].slice_list)
+        EXPECT_EQ(slice->rdma.source_lkey, lkeyForDevice(global_device_id_));
+    EXPECT_EQ(tasks[1].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(local_device_id_));
+}
+
+TEST_F(SubmitTransferTaskTest, WriteAcrossPeerMrsSelectsEachSliceByItsGpu) {
+    PreferDestNicOn on;
+    addGpuTarget(1, 2, true);
+    const auto WRITE = Transport::TransferRequest::WRITE;
+    std::vector<Transport::TransferRequest> requests = {
+        // One source MR, but the destination crosses from GPU 0 into GPU 1.
+        makeRequest(WRITE, kBufferAddr, 2 * block_size_, kGpuAddr),
+        // Runs past the source MR, so the batch fails before posting.
+        makeRequest(WRITE, kBufferAddr, 3 * block_size_, kBufferAddr),
+    };
+    std::vector<Transport::TransferTask> tasks;
+    submitFailingBatch(requests, tasks);
+    ASSERT_EQ(tasks[0].slice_list.size(), 2u);
+    EXPECT_EQ(tasks[0].slice_list[0]->rdma.source_lkey,
+              lkeyForDevice(global_device_id_));
+    EXPECT_EQ(tasks[0].slice_list[1]->rdma.source_lkey,
+              lkeyForDevice(local_device_id_));
+}
+
+// With round-robin, the default, every equally ranked HCA carries the same
+// number of slices on both sides, however many flushes a submission takes.
+TEST_F(SubmitTransferTaskTest, RoundRobinSpreadsSlicesEvenlyOnBothSides) {
+    struct RestoreConfig {
+        size_t max_wr = globalConfig().max_wr;
+        size_t num_qp = globalConfig().num_qp_per_ep;
+        ~RestoreConfig() {
+            globalConfig().max_wr = max_wr;
+            globalConfig().num_qp_per_ep = num_qp;
+        }
+    } restore_config;
+    globalConfig().max_wr = 2;
+    globalConfig().num_qp_per_ep = 2;  // A flush every 4 slices.
+    constexpr size_t kMaxSlices = 10;
+
+    const auto original = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    auto local = std::make_shared<SegmentDesc>(*original);
+    ASSERT_EQ(local->topology.parse(
+                  R"({"cpu:0": [["mlx5_local", "mlx5_global"], []]})"),
+              0);
+    ASSERT_EQ(local->topology.getHcaList(), original->topology.getHcaList());
+    local->buffers[0].length = kMaxSlices * block_size_;
+    local->rebuildBufferRangeIndex();
+
+    constexpr SegmentID kPeerId = 4242;
+    constexpr uint64_t kPeerAddr = 0x4000000;
+    auto peer = std::make_shared<SegmentDesc>(*local);
+    peer->name = "peer:1";
+    for (const auto &hca : peer->topology.getHcaList()) {
+        peer->devices.emplace_back();
+        peer->devices.back().name = hca;
+    }
+    peer->buffers[0].addr = kPeerAddr;
+    peer->rebuildBufferRangeIndex();
+    metadata_->addLocalSegment(LOCAL_SEGMENT_ID, local->name, std::move(local));
+    metadata_->addLocalSegment(kPeerId, peer->name, std::move(peer));
+
+    std::vector<std::shared_ptr<WorkerPool>> pools;
+    for (auto &context : transport_->getContextList()) {
+        RdmaContextTestPeer::setTransferWorkerCount(*context, 1);
+        RdmaContextTestPeer::bindEndpointStore(
+            *context, std::make_shared<SIEVEEndpointStore>(8));
+        auto pool = std::make_shared<WorkerPool>(*context);
+        WorkerPoolTestPeer::stopWorkers(*pool);
+        RdmaContextTestPeer::bindWorkerPool(*context, pool);
+        pools.push_back(pool);
+    }
+
+    for (size_t flushes : {1, 2, 3}) {
+        SCOPED_TRACE(::testing::Message() << flushes << " flushes");
+        const size_t slices = 4 * flushes - 2;  // The last flush is smaller.
+        std::map<uint32_t, size_t> local_slices, peer_slices;
+        for (int submission = 0; submission < 4; ++submission) {
+            Transport::TransferRequest request;
+            request.opcode = Transport::TransferRequest::WRITE;
+            request.source = reinterpret_cast<void *>(kBufferAddr);
+            request.length = slices * block_size_;
+            request.target_id = kPeerId;
+            request.target_offset = kPeerAddr;
+            const auto batch_id = transport_->allocateBatchID(1);
+            ASSERT_EQ(transport_->submitTransfer(batch_id, {request}),
+                      Status::OK());
+            for (auto &pool : pools) {
+                for (auto *slice :
+                     WorkerPoolTestPeer::takeQueuedSlices(*pool)) {
+                    ++local_slices[slice->rdma.source_lkey];
+                    ++peer_slices[slice->rdma.dest_rkey];
+                    slice->markSuccess();
+                }
+            }
+            Transport::TransferStatus status;
+            EXPECT_EQ(transport_->getTransferStatus(batch_id, 0, status),
+                      Status::OK());
+            EXPECT_EQ(status.s, Transport::COMPLETED);
+            EXPECT_EQ(transport_->freeBatchID(batch_id), Status::OK());
+        }
+        const std::map<uint32_t, size_t> even{{lkeyForDevice(0), 2 * slices},
+                                              {lkeyForDevice(1), 2 * slices}};
+        EXPECT_EQ(local_slices, even);
+        EXPECT_EQ(peer_slices, even);
+    }
+}
+
+TEST(RdmaSlicePoolTest, GrowsFifoBeyondInitialCapacity) {
+    RdmaSlicePool cache;
+    // Advance tail_ > 0 first so growth exercises the ring wrap-around path.
+    constexpr size_t kPrime = 1000;
+    std::vector<Transport::Slice *> primed;
+    primed.reserve(kPrime);
+    for (size_t i = 0; i < kPrime; ++i) primed.push_back(cache.allocate());
+    for (auto *s : primed) cache.deallocate(s);
+    for (size_t i = 0; i < kPrime; ++i) {
+        auto *s = cache.allocate();
+        ASSERT_EQ(s, primed[i]);
+    }
+    for (auto *s : primed) cache.deallocate(s);
+
+    constexpr size_t kExtra = RdmaSlicePool::kInitialCapacity + 512;
+    std::vector<Transport::Slice *> extra;
+    extra.reserve(kExtra);
+    for (size_t i = 0; i < kExtra; ++i) extra.push_back(cache.allocate());
+    // Ring now has kPrime drained and kExtra allocated; deallocate all to grow.
+    for (auto *s : extra) cache.deallocate(s);
+
+    // Strict FIFO reuse across the wrapped growth boundary.
+    std::vector<Transport::Slice *> reused;
+    reused.reserve(kExtra);
+    for (size_t i = 0; i < kExtra; ++i) {
+        auto *s = cache.allocate();
+        EXPECT_TRUE(s->from_cache);
+        EXPECT_EQ(s, extra[i]);
+        reused.push_back(s);
+    }
+    for (auto *s : reused) cache.deallocate(s);
+
+    // Slice-list vector buffer recycling preserves backing storage for small
+    // capacities and drops oversized vectors instead of hoarding memory.
+    std::vector<Transport::Slice *> small_vec;
+    small_vec.push_back(nullptr);
+    auto *small_buf = small_vec.data();
+    cache.recycleSliceList(small_vec);
+    EXPECT_TRUE(small_vec.empty());
+    EXPECT_EQ(small_vec.capacity(), 0u);
+
+    std::vector<Transport::Slice *> reused_vec;
+    cache.acquireSliceList(reused_vec);
+    EXPECT_TRUE(reused_vec.empty());
+    EXPECT_GE(reused_vec.capacity(), 1u);
+    EXPECT_EQ(reused_vec.data(), small_buf);
+
+    std::vector<Transport::Slice *> big_vec;
+    big_vec.reserve(RdmaSlicePool::kMaxCachedVecCapacity + 8);
+    cache.recycleSliceList(big_vec);
+    std::vector<Transport::Slice *> probe_vec;
+    cache.acquireSliceList(probe_vec);
+    EXPECT_EQ(probe_vec.capacity(), 0u);
+}
+
+TEST_F(SubmitTransferTaskTest, ZeroLengthTaskSealsAndPublishesCompletion) {
+    Transport::BatchDesc batch{};
+    batch.id = reinterpret_cast<Transport::BatchID>(&batch);
+    batch.batch_size = 1;
+    batch.task_list.resize(1);
+    auto request = makeRequest(Transport::TransferRequest::WRITE, kBufferAddr,
+                               0, kBufferAddr);
+    auto &task = batch.task_list[0];
+    task.batch_id = batch.id;
+    task.request = &request;
+
+    auto status = transport_->submitTransferTask({&task});
+    ASSERT_TRUE(status.ok()) << status.message();
+    EXPECT_EQ(task.slice_count, 0u);
+    EXPECT_NE(__atomic_load_n(&task.completion_state, __ATOMIC_ACQUIRE) &
+                  Transport::Slice::kCompletionSealBit,
+              0u);
+    EXPECT_TRUE(__atomic_load_n(&task.completion_published, __ATOMIC_ACQUIRE));
+    EXPECT_EQ(batch.finished_task_count.load(std::memory_order_acquire), 1u);
 }
 
 }  // namespace

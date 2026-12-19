@@ -15,6 +15,8 @@
 #ifndef XFER_UTILS_H
 #define XFER_UTILS_H
 
+#include "split_output.h"
+
 #include <string>
 #include <unordered_map>
 #include <cmath>
@@ -22,6 +24,7 @@
 #include <iomanip>
 #include <glog/logging.h>
 #include <vector>
+#include <functional>
 #include <algorithm>
 #include <numeric>
 #include <stdexcept>
@@ -57,10 +60,23 @@
 
 namespace mooncake {
 namespace tent {
+// Selection logic behind XferBenchConfig::resolveDramNumaNodes(), with the
+// libnuma queries passed in so tests can model sparse or memory-less nodes.
+// `usable(n)` reports whether node n is allowed for this process and has
+// memory.
+bool selectDramNumaNodes(int local_numa_id, bool numa_ok, int max_node,
+                         const std::function<bool(int)>& usable,
+                         std::vector<int>& nodes, std::string& error);
+
 struct XferBenchConfig {
     static void loadFromFlags();
     static bool validateLocalNuma(std::string& error);
-    static bool resolveDramNumaRange(int& start_idx, int& num_buffers,
+    // NUMA nodes to place DRAM buffers on, in ascending order. With
+    // --local_numa_id=-1: every node this process may allocate from that has
+    // memory (Grace exposes memory-less GPU nodes, and node IDs can be
+    // sparse), or node 0 when libnuma is unavailable. Otherwise exactly
+    // --local_numa_id. Returns false and sets `error` when nothing qualifies.
+    static bool resolveDramNumaNodes(std::vector<int>& nodes,
                                      std::string& error);
 
     static std::string seg_name;
@@ -78,12 +94,14 @@ struct XferBenchConfig {
     static size_t start_batch_size;
     static size_t max_batch_size;
     static int duration;
+    static int warmup_ms;
     static int max_num_threads;
     static int start_num_threads;
     static size_t target_offset;
     static size_t target_range_size;
     static std::string target_access;
     static size_t target_window_size;
+    static std::string addr_layout;
     static std::string qos_classes;
     static std::string qos_classes_json;
     static std::string workload_classes_json;
@@ -132,13 +150,15 @@ struct XferMetricStats {
         return sum / samples.size();
     }
 
-    double p90() { return percentile(90.0); }
+    double p90() const { return percentile(90.0); }
 
-    double p95() { return percentile(95.0); }
+    double p95() const { return percentile(95.0); }
 
-    double p99() { return percentile(99.0); }
+    double p99() const { return percentile(99.0); }
 
-    double p999() { return percentile(99.9); }
+    double p999() const { return percentile(99.9); }
+
+    double percentile(double p) const;
 
     double fractionAtOrBelow(double threshold) const {
         if (samples.empty()) return 0.0;
@@ -148,21 +168,34 @@ struct XferMetricStats {
         return static_cast<double>(count) / samples.size();
     }
 
-    void add(double value) { samples.push_back(value); }
+    void add(double value) {
+        samples.push_back(value);
+        sorted_valid = false;
+    }
 
     void add(const std::vector<double>& values) {
         samples.insert(samples.end(), values.begin(), values.end());
+        sorted_valid = false;
     }
 
-    void clear() { samples.clear(); }
+    void clear() {
+        samples.clear();
+        sorted_samples.clear();
+        sorted_valid = false;
+    }
 
-    size_t count() { return samples.size(); }
+    size_t count() const { return samples.size(); }
 
    private:
-    double percentile(double p);
+    const std::vector<double>& sortedSamples() const;
 
    private:
     std::vector<double> samples;
+    // Sorted copy of samples, built on the first percentile() call and
+    // invalidated by every mutator. Not synchronized: stats are filled under
+    // the caller's mutex and only read from a single thread afterwards.
+    mutable std::vector<double> sorted_samples;
+    mutable bool sorted_valid = false;
 };
 
 struct XferBenchStats {
@@ -177,11 +210,15 @@ class XferBenchTimer {
 
     void reset() { start_ts_ = getCurrentTimeNs(); }
 
-    uint64_t lap_us(bool reset = true) {
+    uint64_t lap_ns(bool reset = true) {
         auto now_ts = getCurrentTimeNs();
         auto duration = now_ts - start_ts_;
         if (reset) start_ts_ = now_ts;
-        return duration / 1000;
+        return duration;
+    }
+
+    uint64_t lap_us(bool reset = true) {
+        return lap_ns(reset) / kNanosecondsPerMicrosecond;
     }
 
    private:
@@ -196,11 +233,11 @@ class XferBenchTimer {
 
 void printStatsHeader();
 
-void printStats(size_t block_size, size_t batch_size, XferBenchStats& stats,
-                int num_threads);
+void printStats(size_t block_size, size_t batch_size,
+                const XferBenchStats& stats, int num_threads);
 
 void printDeadlineGroupStats(const char* group, size_t block_size,
-                             size_t batch_size, XferBenchStats& stats,
+                             size_t batch_size, const XferBenchStats& stats,
                              int num_threads, uint64_t deadline_us);
 
 std::vector<std::string> splitCommaSeparated(const std::string& value);
@@ -380,7 +417,9 @@ static inline void verifyData(void* addr, size_t length, uint8_t seed) {
     if (isCudaMemory(addr)) {
         useCudaDeviceOf(addr);
         std::vector<uint8_t> act_data(length);
-        cudaMemcpy(act_data.data(), addr, length, cudaMemcpyDefault);
+        auto err = cudaMemcpy(act_data.data(), addr, length, cudaMemcpyDefault);
+        LOG_ASSERT(err == cudaSuccess)
+            << "cudaMemcpy failed: " << cudaGetErrorString(err);
         if (memcmp(act_data.data(), ref_data.data(), length)) {
             LOG(FATAL) << "Inconsistent data detected";
         }
@@ -402,7 +441,9 @@ static inline void verifyData(void* addr, size_t length, uint8_t seed) {
 #ifdef USE_HIP
     if (isHipMemory(addr)) {
         std::vector<uint8_t> act_data(length);
-        hipMemcpy(act_data.data(), addr, length, hipMemcpyDefault);
+        auto err = hipMemcpy(act_data.data(), addr, length, hipMemcpyDefault);
+        LOG_ASSERT(err == hipSuccess)
+            << "hipMemcpy failed: " << hipGetErrorString(err);
         if (memcmp(act_data.data(), ref_data.data(), length)) {
             LOG(FATAL) << "Inconsistent data detected";
         }

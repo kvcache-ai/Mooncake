@@ -4,6 +4,7 @@
 #include "config/hugepage_config.h"
 #include "ub_allocator.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <glog/logging.h>
 
@@ -137,8 +138,18 @@ void *allocate_buffer_allocator_memory(size_t total_size,
     }
     return *ret;
 #endif
-    // Allocate aligned memory
-    return aligned_alloc(alignment, total_size);
+    // posix_memalign does not require total_size to be a multiple of alignment
+    // (unlike C11/C++17 aligned_alloc, which triggers UB / ASan abort when e.g.
+    // total_size is 20 MiB and alignment is 16 MiB) and pairs with free().
+    const size_t effective_alignment = std::max(alignment, sizeof(void *));
+    if ((effective_alignment & (effective_alignment - 1)) != 0) {
+        return nullptr;
+    }
+    void *ptr = nullptr;
+    if (posix_memalign(&ptr, effective_alignment, total_size) != 0) {
+        return nullptr;
+    }
+    return ptr;
 }
 
 void free_memory(const std::string &protocol, void *ptr,

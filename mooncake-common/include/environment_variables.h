@@ -14,12 +14,19 @@ struct FileStorageEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_FILE_STORAGE_PATH);
     MC_DEFINE_ENV_VAR(int64_t, MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES);
+    // Opt-in HugeTLB backing of the staging buffer above (1/0, true/false,
+    // yes/no, on/off). Kept as a string so an invalid value can be warned
+    // about.
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE);
     MC_DEFINE_ENV_VAR(int64_t, MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES);
     MC_DEFINE_ENV_VAR(int64_t, MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT);
     MC_DEFINE_ENV_VAR(int64_t, MOONCAKE_SCANMETA_ITERATOR_KEYS_LIMIT);
     MC_DEFINE_ENV_VAR(int64_t, MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT);
     MC_DEFINE_ENV_VAR(int64_t, MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES);
     MC_DEFINE_ENV_VAR(uint32_t, MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS);
+    MC_DEFINE_ENV_VAR(uint32_t, MOONCAKE_OFFLOAD_BUSY_POLL_INTERVAL_MS);
+    MC_DEFINE_ENV_VAR(uint32_t, MOONCAKE_OFFLOAD_RECLAIM_INTERVAL_SECONDS);
+    MC_DEFINE_ENV_VAR(uint32_t, MOONCAKE_OFFLOAD_RECLAIM_CYCLE_SECONDS);
     MC_DEFINE_ENV_VAR(uint32_t,
                       MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_INTERVAL_SECONDS);
     MC_DEFINE_ENV_VAR(uint64_t, MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS);
@@ -35,7 +42,14 @@ struct FileStorageEnvironmentVariables {
                       MOONCAKE_OFFLOAD_DISK_EVICTION_LOW_WATERMARK_RATIO);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_DISK_EVICTION_LOW_WATERMARK_RATIO);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_USE_URING);
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_WRITE_WORKERS);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_USE_URING);
+};
+
+struct OffloadReadChunkEnvironmentVariables {
+    // Keep the raw strings so an invalid value can be warned about.
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_READ_CHUNK_BYTES);
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY);
 };
 
 struct FilePerKeyEnvironmentVariables {
@@ -109,6 +123,9 @@ struct HugepageEnvironmentVariables {
     // the existing byte-size parser, fallback, and logging behavior.
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_USE_HUGEPAGE);
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_HUGEPAGE_SIZE);
+    // Opt-in THP backing of the RDMA client buffer (1/0, true/false, yes/no,
+    // on/off). Kept as a string so an invalid value can be warned about.
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_MADV_HUGEPAGE);
 };
 
 struct ShmSpdkRegistrationEnvironmentVariables {
@@ -167,6 +184,7 @@ struct KvcsEnvironmentVariables {
     MC_DEFINE_ENV_VAR(int, MOONCAKE_KVCS_GET_WORKERS);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_KVCS_SET_WORKERS);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_KVCS_SIMPLE_WORKERS);
+    MC_DEFINE_ENV_VAR(int, MOONCAKE_KVCS_READ_WINDOW);
     MC_DEFINE_ENV_VAR(uint64_t, MOONCAKE_KVCS_OPERATION_TIMEOUT_MS);
 };
 
@@ -302,6 +320,14 @@ struct NvmeKvConnectorEnvironmentVariables {
 };
 
 struct RedisConnectionEnvironmentVariables {
+    MC_DEFINE_ENV_VAR(std::string, MC_REDIS_CLUSTER_ENABLED);
+    MC_DEFINE_ENV_VAR(std::string, MC_REDIS_CONNECT_TIMEOUT_MS);
+    MC_DEFINE_ENV_VAR(std::string, MC_REDIS_COMMAND_TIMEOUT_MS);
+    MC_DEFINE_ENV_VAR(std::string, MC_REDIS_TOPOLOGY_REFRESH_MS);
+    MC_DEFINE_ENV_VAR(std::string, MC_REDIS_MAX_REDIRECTS);
+    MC_DEFINE_ENV_VAR(std::string, MC_REDIS_DURABILITY_PROFILE);
+    MC_DEFINE_ENV_VAR(std::string, MC_REDIS_REPLICATION_ACK_TIMEOUT_MS);
+    MC_DEFINE_ENV_VAR(std::string, MC_REDIS_AOF_ACK_TIMEOUT_MS);
     // Keep the DB index as a string so an explicitly empty value remains
     // distinguishable from a nonempty malformed value.
     MC_DEFINE_ENV_VAR(std::string, MC_REDIS_DB_INDEX);
@@ -357,6 +383,18 @@ struct RpcClientIoEnvironmentVariables {
     MC_DEFINE_ENV_VAR(int, MC_RPC_CLIENT_IO_THREADS);
     MC_DEFINE_ENV_VAR(int, MC_STORE_RPC_CLIENT_IO_THREADS);
     MC_DEFINE_ENV_VAR(int, MC_TE_RPC_CLIENT_IO_THREADS);
+};
+
+struct GatherReadEnvironmentVariables {
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_READ_VIA_WRITE);
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_READ_VIA_WRITE_STRICT);
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_GATHER_READ);
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_PROTOCOL);
+    // Keep the timeout values as strings so invalid or overflowing values can
+    // be warned about before they reach steady_clock arithmetic.
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_FENCE_MS);
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_EXEC_MS);
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_QUEUE_MS);
 };
 
 #undef MC_DEFINE_ENV_VAR
