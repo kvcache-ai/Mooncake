@@ -30,6 +30,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -306,6 +307,9 @@ class TransferMetadata {
     int addLocalMemoryBuffer(const BufferDesc &buffer_desc,
                              bool update_metadata);
 
+    int addLocalMemoryBuffers(std::span<const BufferDesc> buffers,
+                              bool update_metadata);
+
     // Removes the local descriptor entry before optional metadata publication.
     // If publication fails, the local removal remains committed; a retry must
     // publish the updated descriptor rather than remove the entry again.
@@ -318,6 +322,18 @@ class TransferMetadata {
     int removeLocalMemoryBuffer(
         void *addr, const std::function<bool(const BufferDesc &)> &pred,
         bool update_metadata);
+
+    // Removes the first eligible entry per address, in request order. A
+    // missing entry does not prevent other removals, but takes precedence
+    // over a publish error in the return value. Empty batches are no-ops.
+    // pred tests eligibility for each candidate independently. When provided,
+    // results records 0 or ERR_ADDRESS_NOT_REGISTERED for each input address.
+    int removeLocalMemoryBuffers(std::span<void *const> addrs,
+                                 bool update_metadata);
+    int removeLocalMemoryBuffers(
+        std::span<void *const> addrs,
+        const std::function<bool(const BufferDesc &)> &pred,
+        bool update_metadata, std::vector<int> *results = nullptr);
 
     // Rebuilds interned NIC paths on `desc` before insert. The caller must
     // exclusively own `desc`; do not pass a live descriptor from the metadata
