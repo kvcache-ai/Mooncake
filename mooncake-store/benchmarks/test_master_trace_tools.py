@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 BENCH_DIR = Path(__file__).resolve().parent
 GATE_PATH = BENCH_DIR / "master_trace_gate.py"
@@ -186,6 +187,29 @@ class TestRunnerPlan(unittest.TestCase):
                 *extra,
             ]
         )
+
+    def test_failed_rerun_clears_previous_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gate = Path(td) / "gate.json"
+            gate.write_text('{"verdict": "pass"}', encoding="utf-8")
+            argv = [
+                str(RUNNER_PATH),
+                f"--base-master={sys.executable}",
+                f"--current-master={sys.executable}",
+                f"--bench={sys.executable}",
+                f"--result-dir={td}",
+            ]
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(RUNNER, "install_signal_handlers"),
+                patch.object(RUNNER, "port_free", return_value=True),
+                patch.object(
+                    RUNNER, "run_once", side_effect=RuntimeError("run failed")
+                ),
+                self.assertRaisesRegex(RuntimeError, "run failed"),
+            ):
+                RUNNER.main()
+            self.assertFalse(gate.exists())
 
     def test_defaults_reproduce_the_trace_run(self):
         args = self.parse()
