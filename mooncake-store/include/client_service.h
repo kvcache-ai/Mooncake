@@ -27,7 +27,6 @@
 #include "transfer_task.h"
 #include "types.h"
 #include "replica.h"
-#include "master_metric_manager.h"
 #include "count_min_sketch.h"
 #include "local_hot_cache.h"
 #include "pinned_buffer_pool.h"
@@ -895,8 +894,7 @@ class Client {
         return metrics_->summary_metrics();
     }
 
-    tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
-    CalcCacheStats() {
+    tl::expected<CacheHitStatDict, ErrorCode> CalcCacheStats() {
         return master_client_.CalcCacheStats();
     }
 

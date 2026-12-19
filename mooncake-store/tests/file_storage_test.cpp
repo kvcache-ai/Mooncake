@@ -33,6 +33,8 @@
 #include "client_metric.h"
 #include "common/network.h"
 #include "file_storage.h"
+#include "metrics/master_metrics_summary.h"
+#include "metrics/registry.h"
 #include "storage_backend.h"
 #include "tenant_id.h"
 #include "test_server_helpers.h"
@@ -42,8 +44,9 @@
 namespace mooncake {
 
 int64_t SerializedCounterValue(const std::string& name) {
+    EnsureMasterMetricsRegistered();
     std::istringstream metrics(
-        MasterMetricManager::instance().serialize_metrics());
+        store::metrics::Registry::Default().SerializePrometheusText());
     std::string line;
     while (std::getline(metrics, line)) {
         if (line.starts_with(name + " ")) {

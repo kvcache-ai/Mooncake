@@ -7,7 +7,7 @@
 #include <thread>
 #include <vector>
 
-#include "master_metric_manager.h"
+#include "metrics/weight_metrics.h"
 #include "weight_management.h"
 #include "weight_store_manager.h"
 
@@ -1127,12 +1127,10 @@ TEST_F(WeightReconciliationTest, MissingPayloadOrManifestBecomesDegraded) {
               manifest_loss_view->metadata.availability);
     EXPECT_EQ(WeightResidencyState::HOT,
               manifest_loss_view->metadata.residency);
-    EXPECT_EQ(2, MasterMetricManager::instance().get_weight_revision_count(
-                     "degraded"));
-    EXPECT_EQ(1, MasterMetricManager::instance().get_weight_residency_count(
-                     "absent"));
-    EXPECT_EQ(
-        1, MasterMetricManager::instance().get_weight_residency_count("hot"));
+    EXPECT_EQ(2, master_weight_revisions.TryRead({"degraded"}).value_or(0));
+    EXPECT_EQ(1,
+              master_weight_revision_residency.TryRead({"absent"}).value_or(0));
+    EXPECT_EQ(1, master_weight_revision_residency.TryRead({"hot"}).value_or(0));
 }
 
 TEST_F(WeightReconciliationTest, MemberBudgetBoundsDeletionAndResumes) {
@@ -1256,12 +1254,9 @@ TEST_F(WeightReconciliationTest, ProjectsLeaseAndOperationMetrics) {
     const auto now_ms = operation->started_at_ms + 100;
     MasterServiceTestPeer(service).RunWeightReconciliationForTesting(now_ms,
                                                                      32);
-    EXPECT_EQ(1, MasterMetricManager::instance().get_weight_active_leases());
-    EXPECT_EQ(1,
-              MasterMetricManager::instance().get_weight_pending_operations());
-    EXPECT_GE(
-        MasterMetricManager::instance().get_weight_oldest_operation_age_ms(),
-        100);
+    EXPECT_EQ(1, master_weight_active_leases.Value());
+    EXPECT_EQ(1, master_weight_pending_operations.Value());
+    EXPECT_GE(master_weight_oldest_operation_age_ms.Value(), 100);
 }
 
 }  // namespace

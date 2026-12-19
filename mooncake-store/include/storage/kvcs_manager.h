@@ -41,6 +41,8 @@ class KvcsManager final {
         eviction::Reclaimer& metadata_reclaimer, bool allow_eviction);
 
     void Start();
+    // Signal the worker without joining it. Call Stop() before restarting.
+    void RequestStop();
     void Stop();
 
     [[nodiscard]] bool IsEnabled() const noexcept { return enabled_; }

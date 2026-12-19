@@ -8,9 +8,16 @@
 
 #include <glog/logging.h>
 
-#include "master_metric_manager.h"
+#include "metrics/master_domain_metrics.h"
 
 namespace mooncake {
+
+MC_DEFINE_FAMILY(mooncake_tenant_quota_reject_total,
+                 ::mooncake::store::metrics::Counter,
+                 "mooncake_tenant_quota_reject_total",
+                 "Total number of tenant quota admission rejects", "tenant_id",
+                 "reason");
+
 namespace {
 
 // The tenant's account, hung on its namespace when the namespace was created.
@@ -196,8 +203,9 @@ tl::expected<void, ErrorCode> TenantQuotaPolicy::OnGrow(
     if (!charged) {
         const ErrorCode error = ToErrorCode(charged.error().error);
         if (error == ErrorCode::TENANT_QUOTA_EXCEEDED) {
-            MasterMetricManager::instance().inc_tenant_quota_reject(
-                ctx.tenant_id.value(), "quota_exceeded");
+            mooncake_tenant_quota_reject_total
+                .Add({ctx.tenant_id.value(), "quota_exceeded"})
+                .Increment(1);
         }
         return tl::make_unexpected(error);
     }

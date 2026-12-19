@@ -2,11 +2,23 @@
 
 #include <glog/logging.h>
 
-#include "ha_metric_manager.h"
 #include "metadata_store.h"
+#include "metrics/ha_metrics.h"
 #include "ha/oplog/oplog_types.h"
 
 namespace mooncake {
+
+MC_DEFINE_COUNTER(
+    ha_oplog_checksum_failures_total, "ha_oplog_checksum_failures_total",
+    "Total number of OpLog entries with checksum verification failures");
+MC_DEFINE_COUNTER(ha_oplog_applied_entries_total,
+                  "ha_oplog_applied_entries_total",
+                  "Total number of OpLog entries successfully applied");
+MC_DEFINE_HISTOGRAM(ha_oplog_apply_latency_us, "ha_oplog_apply_latency_us",
+                    "Latency of OpLog entry application in microseconds",
+                    store::metrics::Histogram::BucketLayout::Explicit(
+                        {10, 50, 100, 500, 1000, 5000, 10000, 50000, 100000}));
+
 namespace {
 
 bool SameImmutableWeightReference(const WeightRevisionMetadata& lhs,
@@ -64,7 +76,7 @@ bool OpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
             << "OpLogApplier: checksum mismatch, sequence_id="
             << entry.sequence_id << ", key=" << entry.object_key
             << ". Possible data corruption or tampering. Discarding entry.";
-        HAMetricManager::instance().inc_oplog_checksum_failures();
+        ha_oplog_checksum_failures_total.Increment(1);
         return false;
     }
 
@@ -142,9 +154,8 @@ bool OpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
     expected_sequence_id_.store(entry.sequence_id + 1);
 
     // Update metrics
-    HAMetricManager::instance().inc_oplog_applied_entries();
-    HAMetricManager::instance().set_oplog_applied_sequence_id(
-        static_cast<int64_t>(entry.sequence_id));
+    ha_oplog_applied_entries_total.Increment(1);
+    ha_oplog_applied_sequence_id.Set(static_cast<int64_t>(entry.sequence_id));
 
     return true;
 }

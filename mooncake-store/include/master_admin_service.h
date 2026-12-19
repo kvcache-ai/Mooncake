@@ -3,6 +3,7 @@
 #include <csignal>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -16,6 +17,10 @@
 #include "ha/ha_types.h"
 
 namespace mooncake {
+
+namespace store::metrics {
+class MetricCollector;
+}  // namespace store::metrics
 
 extern const uint64_t kMetricReportIntervalSeconds;
 
@@ -48,11 +53,12 @@ class MasterAdminServer {
 
     void SetServiceAvailable(bool available);
 
+    void WaitForActiveServiceRequests();
+
    private:
     struct RuntimeSnapshot {
         ha::MasterRuntimeState state = ha::MasterRuntimeState::kStarting;
         std::optional<ha::MasterView> leader_view;
-        std::shared_ptr<WrappedMasterService> service;
         bool service_available = false;
     };
 
@@ -60,11 +66,13 @@ class MasterAdminServer {
 
     std::string BuildMetricsText() const;
 
-    std::string BuildTenantQuotaMetricsText() const;
+    void CollectTenantQuotaMetrics(
+        store::metrics::MetricCollector& collector) const;
 
     std::string BuildMetricsSummaryText() const;
 
-    std::shared_ptr<WrappedMasterService> GetActiveService() const;
+    std::shared_ptr<WrappedMasterService> AcquireActiveService() const;
+    void ReleaseActiveServiceUser() const noexcept;
 
     template <typename Handler>
     void WithActiveService(coro_http::coro_http_response& resp,
@@ -145,6 +153,8 @@ class MasterAdminServer {
     // that sampled the old leader cannot publish after it becomes unavailable.
     mutable std::mutex storage_metrics_refresh_mutex_;
     mutable std::mutex state_mutex_;
+    mutable std::condition_variable active_service_cv_;
+    mutable size_t active_service_users_{0};
     ha::MasterRuntimeState state_{ha::MasterRuntimeState::kStarting};
     std::function<ha::MasterRuntimeState()> runtime_state_provider_;
     std::optional<ha::MasterView> leader_view_;

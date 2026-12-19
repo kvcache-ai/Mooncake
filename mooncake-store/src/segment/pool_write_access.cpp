@@ -4,7 +4,7 @@
 #include <utility>
 #include <vector>
 
-#include "master_metric_manager.h"
+#include "metrics/storage_metrics.h"
 #include "segment/pool.h"
 
 namespace mooncake {
@@ -165,20 +165,19 @@ ErrorCode SegmentPool::WriteAccess::EraseUnmountedRegion(
             segment_id);
     }
     if (capacity_accounted) {
-        auto& metrics = MasterMetricManager::instance();
         if (record.kind == RegionKind::NOF) {
-            metrics.dec_total_nof_capacity(record.segment.name,
-                                           record.segment.size);
+            DecTotalNofCapacity(record.segment.name,
+                                static_cast<int64_t>(record.segment.size));
             if (catalog_.FindPreferredByName(record.segment.name,
                                              RegionMedia::NOF) == nullptr) {
-                metrics.remove_nof_segment_metrics(record.segment.name);
+                RemoveNofSegmentMetrics(record.segment.name);
             }
         } else if (record.kind == RegionKind::HOST_MEMORY) {
-            metrics.dec_total_mem_capacity(record.segment.name,
-                                           record.segment.size);
+            DecTotalMemCapacity(record.segment.name,
+                                static_cast<int64_t>(record.segment.size));
             if (catalog_.FindPreferredByName(record.segment.name,
                                              RegionMedia::MEMORY) == nullptr) {
-                metrics.remove_segment_metrics(record.segment.name);
+                RemoveSegmentMetrics(record.segment.name);
             }
         }
     }

@@ -14,7 +14,8 @@
 #include <vector>
 
 #include "client_liveness.h"
-#include "master_metric_manager.h"
+#include "metrics/registry.h"
+#include "metrics/storage_metrics.h"
 #include "segment/pool_read_access.h"
 #include "segment/pool_write_access.h"
 #include "test_buffer_allocator.h"
@@ -559,8 +560,7 @@ TEST(SegmentPoolTest, RemovedCxlBindingInvalidatesBuffersWhileSiblingRemains) {
 }
 
 TEST(SegmentPoolTest, CxlBindingsShareUsageAndDriverCapacityLifetime) {
-    auto& metrics = MasterMetricManager::instance();
-    const auto before = metrics.get_total_mem_capacity();
+    const auto before = master_total_capacity_bytes.Value();
     {
         SegmentPool pool(Drivers(true));
         const UUID client = generate_uuid();
@@ -575,12 +575,14 @@ TEST(SegmentPoolTest, CxlBindingsShareUsageAndDriverCapacityLifetime) {
         }
         EXPECT_EQ(pool.GetMemoryUsageSnapshot().capacity_bytes, kRegionSize);
         EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, kRegionSize);
-        EXPECT_EQ(metrics.get_total_mem_capacity(), before + kRegionSize);
+        EXPECT_EQ(master_total_capacity_bytes.Value(),
+                  before + static_cast<int64_t>(kRegionSize));
         CommitUnmount(pool, first, client);
         CommitUnmount(pool, second, client);
-        EXPECT_EQ(metrics.get_total_mem_capacity(), before + kRegionSize);
+        EXPECT_EQ(master_total_capacity_bytes.Value(),
+                  before + static_cast<int64_t>(kRegionSize));
     }
-    EXPECT_EQ(metrics.get_total_mem_capacity(), before);
+    EXPECT_EQ(master_total_capacity_bytes.Value(), before);
 }
 
 TEST(RegionCatalogTest, RegistrationAndRemovalKeepRelatedIndexesConsistent) {
@@ -755,13 +757,12 @@ TEST(SegmentPoolTest,
 }
 
 TEST(SegmentPoolTest, DestroyedPoolAndRetainedAllocatorLabelsFollowProjection) {
-    auto& metrics = MasterMetricManager::instance();
     const std::string name = "retained-allocator-labels";
     const std::string label = "segment=\"" + name + "\"";
     for (bool retain_allocator : {false, true}) {
         SCOPED_TRACE(retain_allocator);
-        metrics.project_storage_usage({});
-        EXPECT_EQ(metrics.get_segment_allocated_mem_size(name), 0);
+        ProjectStorageUsage({});
+        EXPECT_EQ(GetSegmentAllocatedMemSize(name), 0);
         std::shared_ptr<BufferAllocatorBase> retained;
         std::unique_ptr<AllocatedBuffer> live;
         {
@@ -776,7 +777,7 @@ TEST(SegmentPoolTest, DestroyedPoolAndRetainedAllocatorLabelsFollowProjection) {
             ASSERT_NE(live, nullptr);
             // Allocation updates the allocator and its usage tracker, not the
             // process-lifetime gauge.
-            EXPECT_EQ(metrics.get_segment_allocated_mem_size(name), 0);
+            EXPECT_EQ(GetSegmentAllocatedMemSize(name), 0);
             if (retain_allocator) {
                 retained = std::move(allocator);
             }
@@ -790,20 +791,25 @@ TEST(SegmentPoolTest, DestroyedPoolAndRetainedAllocatorLabelsFollowProjection) {
 
             TieredStorageUsageSnapshot projected;
             projected.memory = usage;
-            metrics.project_storage_usage(projected);
-            EXPECT_EQ(metrics.get_segment_allocated_mem_size(name), 4096);
-            EXPECT_EQ(metrics.get_segment_total_mem_capacity(name),
+            ProjectStorageUsage(projected);
+            EXPECT_EQ(GetSegmentAllocatedMemSize(name), 4096);
+            EXPECT_EQ(GetSegmentTotalMemCapacity(name),
                       static_cast<int64_t>(kRegionSize));
-            EXPECT_NE(metrics.serialize_metrics().find(label),
+            EXPECT_NE(store::metrics::Registry::Default()
+                          .SerializePrometheusText()
+                          .find(label),
                       std::string::npos);
         }
 
         // The pool released its capacity synchronously, but the projected
         // usage keeps the label alive until the next projection because the
         // retained allocator still owns the bytes.
-        EXPECT_EQ(metrics.get_segment_total_mem_capacity(name), 0);
-        EXPECT_EQ(metrics.get_segment_allocated_mem_size(name), 4096);
-        EXPECT_NE(metrics.serialize_metrics().find(label), std::string::npos);
+        EXPECT_EQ(GetSegmentTotalMemCapacity(name), 0);
+        EXPECT_EQ(GetSegmentAllocatedMemSize(name), 4096);
+        EXPECT_NE(
+            store::metrics::Registry::Default().SerializePrometheusText().find(
+                label),
+            std::string::npos);
         if (retain_allocator) {
             EXPECT_EQ(retained->size(), 4096u);
         }
@@ -812,10 +818,13 @@ TEST(SegmentPoolTest, DestroyedPoolAndRetainedAllocatorLabelsFollowProjection) {
         live.reset();
         // Nothing owns the segment any more. Projecting the empty service
         // snapshot removes the per-segment labels.
-        metrics.project_storage_usage({});
-        EXPECT_EQ(metrics.get_segment_allocated_mem_size(name), 0);
-        EXPECT_EQ(metrics.get_segment_total_mem_capacity(name), 0);
-        EXPECT_EQ(metrics.serialize_metrics().find(label), std::string::npos);
+        ProjectStorageUsage({});
+        EXPECT_EQ(GetSegmentAllocatedMemSize(name), 0);
+        EXPECT_EQ(GetSegmentTotalMemCapacity(name), 0);
+        EXPECT_EQ(
+            store::metrics::Registry::Default().SerializePrometheusText().find(
+                label),
+            std::string::npos);
     }
 }
 

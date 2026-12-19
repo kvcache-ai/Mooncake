@@ -11,8 +11,8 @@
 #include "eviction/policy.h"
 #include "eviction/reclaimer.h"
 #include "eviction/report_observers.h"
-#include "master_metric_manager.h"
 #include "metadata/namespace_table.h"
+#include "metrics/master_domain_metrics.h"
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "storage/distributed/kvcs/kvcs_efc_target.h"
 
@@ -139,7 +139,7 @@ void KvcsManager::Start() {
         return;
     }
     std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (running_) {
+    if (refresh_thread_.joinable()) {
         return;
     }
     running_ = true;
@@ -147,15 +147,16 @@ void KvcsManager::Start() {
     VLOG(1) << "action=start_kvcs_capacity_refresh_thread";
 }
 
-void KvcsManager::Stop() {
+void KvcsManager::RequestStop() {
     {
         std::lock_guard<std::mutex> lock(thread_mutex_);
-        if (!running_ && !refresh_thread_.joinable()) {
-            return;
-        }
         running_ = false;
     }
     thread_cv_.notify_all();
+}
+
+void KvcsManager::Stop() {
+    RequestStop();
     if (refresh_thread_.joinable()) {
         refresh_thread_.join();
         VLOG(1) << "action=stop_kvcs_capacity_refresh_thread";
@@ -237,15 +238,14 @@ void KvcsManager::RunEviction(const DfsUsageSnapshot& usage) {
     }
 
     const size_t failed = eviction_->reclaimer.TakeFailures();
-    auto& metrics = MasterMetricManager::instance();
     if (report.MadeProgress()) {
-        metrics.inc_eviction_success(
+        RecordEvictionSuccess(
             static_cast<int64_t>(report.evicted_objects),
             static_cast<int64_t>(std::min<uint64_t>(
                 report.released_bytes,
                 static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))));
     } else if (report.filed > 0) {
-        metrics.inc_eviction_fail();
+        RecordEvictionFail();
     }
     LOG(INFO) << "action=kvcs_dfs_watermark_eviction"
               << ", used_bytes=" << usage.used_bytes

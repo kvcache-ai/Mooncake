@@ -4,10 +4,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <sstream>
 #include <thread>
 
 #include "ha/kv/ha_kv_backend_factory.h"
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
 #include "ha/oplog/oplog_applier.h"
 #include "ha/oplog/oplog_batch_standby_reader.h"
 #include "ha/oplog/oplog_test_failpoint.h"
@@ -16,6 +17,113 @@
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
 
 namespace mooncake {
+
+// OpLog sequence & standby gauges.
+MC_DEFINE_GAUGE(ha_oplog_last_sequence_id, "ha_oplog_last_sequence_id",
+                "Latest OpLog sequence ID written by Primary");
+MC_DEFINE_GAUGE(ha_oplog_applied_sequence_id, "ha_oplog_applied_sequence_id",
+                "Latest OpLog sequence ID applied by Standby");
+MC_DEFINE_GAUGE(ha_oplog_standby_lag, "ha_oplog_standby_lag",
+                "Number of OpLog entries Standby is behind Primary");
+MC_DEFINE_GAUGE(ha_oplog_pending_entries, "ha_oplog_pending_entries",
+                "Number of out-of-order entries waiting in OpLogApplier");
+MC_DEFINE_GAUGE(ha_pending_mutation_queue_size,
+                "ha_pending_mutation_queue_size",
+                "Number of mutations pending etcd write retry");
+MC_DEFINE_GAUGE(
+    ha_standby_state, "ha_standby_state",
+    "Current state of the Standby service (0=STOPPED, 1=CONNECTING, "
+    "2=SYNCING, 3=WATCHING, 4=RECOVERING, 5=RECONNECTING, "
+    "6=PROMOTING, 7=PROMOTED, 8=FAILED)");
+
+// OpLog & standby counters.
+MC_DEFINE_COUNTER(ha_oplog_skipped_entries_total,
+                  "ha_oplog_skipped_entries_total",
+                  "Total number of OpLog entries skipped due to timeout");
+MC_DEFINE_COUNTER(ha_oplog_gap_resolve_attempts_total,
+                  "ha_oplog_gap_resolve_attempts_total",
+                  "Total number of attempts to resolve missing OpLog entries");
+MC_DEFINE_COUNTER(
+    ha_oplog_gap_resolve_success_total, "ha_oplog_gap_resolve_success_total",
+    "Total number of successfully resolved missing OpLog entries");
+MC_DEFINE_COUNTER(ha_oplog_etcd_write_failures_total,
+                  "ha_oplog_etcd_write_failures_total",
+                  "Total number of failed etcd write operations");
+MC_DEFINE_COUNTER(ha_oplog_etcd_write_retries_total,
+                  "ha_oplog_etcd_write_retries_total",
+                  "Total number of etcd write retry attempts");
+MC_DEFINE_COUNTER(ha_oplog_watch_disconnections_total,
+                  "ha_oplog_watch_disconnections_total",
+                  "Total number of OpLog watch disconnections");
+MC_DEFINE_COUNTER(
+    ha_oplog_dropped_put_end_total, "ha_oplog_dropped_put_end_total",
+    "Total number of dropped PUT_END operations due to late arrival after "
+    "skip");
+MC_DEFINE_COUNTER(ha_oplog_batch_commits_total, "ha_oplog_batch_commits_total",
+                  "Total number of Group Commit batches flushed to etcd");
+MC_DEFINE_COUNTER(
+    ha_oplog_sync_batch_commits_total, "ha_oplog_sync_batch_commits_total",
+    "Total number of sync batches (triggered by DELETE/Sync ops)");
+MC_DEFINE_COUNTER(ha_state_transitions_total, "ha_state_transitions_total",
+                  "Total number of Standby state machine transitions");
+
+// OpLog write latency histogram.
+MC_DEFINE_HISTOGRAM(ha_oplog_etcd_write_latency_us,
+                    "ha_oplog_etcd_write_latency_us",
+                    "Latency of etcd write operations in microseconds",
+                    store::metrics::Histogram::BucketLayout::Explicit(
+                        {100, 500, 1000, 5000, 10000, 50000, 100000, 500000,
+                         1000000, 5000000}));
+
+void EnsureHaMetricsRegistered() {
+    // Reference one symbol from each HA metric-defining TU so static-archive
+    // linking pulls in every HA metric and Collectable.
+    (void)&ha_oplog_applied_entries_total;
+    (void)&ha_redis_replica_acks;
+    (void)GetWriterRuntime();
+    (void)GetBatchOpLogPrunerRuntime();
+    (void)GetSnapshotRuntime();
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+    (void)&ha_batch_record_durable_batches_total;
+    (void)&ha_batch_record_encode_latency_us;
+#endif
+}
+
+std::string FormatHaMetricsSummary() {
+    EnsureHaMetricsRegistered();
+    std::stringstream ss;
+    ss << "HA Metrics Summary: ";
+    ss << "last_seq=" << ha_oplog_last_sequence_id.Value();
+    ss << ", applied_seq=" << ha_oplog_applied_sequence_id.Value();
+    ss << ", lag=" << ha_oplog_standby_lag.Value();
+    ss << ", pending=" << ha_oplog_pending_entries.Value();
+    ss << ", mutation_queue=" << ha_pending_mutation_queue_size.Value();
+    ss << ", batch_commits=" << ha_oplog_batch_commits_total.Value();
+    ss << ", sync_commits=" << ha_oplog_sync_batch_commits_total.Value();
+    ss << ", skipped=" << ha_oplog_skipped_entries_total.Value();
+    ss << ", checksum_fail=" << ha_oplog_checksum_failures_total.Value();
+    ss << ", etcd_fail=" << ha_oplog_etcd_write_failures_total.Value();
+    ss << ", watch_disconn=" << ha_oplog_watch_disconnections_total.Value();
+    ss << ", state=" << ha_standby_state.Value();
+    const auto writer = GetWriterRuntime();
+    ss << ", writer_accepting=" << (writer.accepting ? "true" : "false")
+       << ", writer_retry_count=" << writer.retry_count
+       << ", writer_retry_delay_ms=" << writer.retry_delay_ms
+       << ", writer_waiting_slots=" << writer.waiting_slots
+       << ", writer_committed_queue=" << writer.committed_queue_depth
+       << ", writer_callback_queue=" << writer.callback_queue_depth
+       << ", writer_durable_batch=" << writer.durable_batch_id
+       << ", writer_durable_seq=" << writer.durable_sequence
+       << ", writer_last_error=" << writer.last_error;
+    if (!writer.terminal_reason.empty()) {
+        ss << ", writer_terminal_reason=" << writer.terminal_reason;
+    }
+    if (writer.stuck_range) {
+        ss << ", writer_stuck_range=" << writer.stuck_range->first << "-"
+           << writer.stuck_range->second;
+    }
+    return ss.str();
+}
 
 HotStandbyService::HotStandbyService(const HotStandbyConfig& config)
     : config_(config) {
@@ -33,14 +141,13 @@ HotStandbyService::HotStandbyService(const HotStandbyConfig& config)
                   << " (event: " << StandbyEventToString(event) << ")";
 
         // Update HA metrics
-        HAMetricManager::instance().set_standby_state(
-            static_cast<int64_t>(new_state));
-        HAMetricManager::instance().inc_state_transitions();
+        ha_standby_state.Set(static_cast<int64_t>(new_state));
+        ha_state_transitions_total.Increment(1);
 
         // Track watch disconnections
         if (event == StandbyEvent::WATCH_BROKEN ||
             event == StandbyEvent::DISCONNECTED) {
-            HAMetricManager::instance().inc_oplog_watch_disconnections();
+            ha_oplog_watch_disconnections_total.Increment(1);
         }
     });
 }
@@ -112,9 +219,8 @@ ErrorCode HotStandbyService::Start(const std::string& primary_address,
     }
 
     if (!preserve_baseline) {
-        HAMetricManager::instance().reset_snapshot_runtime(
-            config_.enable_snapshot_bootstrap &&
-            batch_oplog_snapshot_provider_ != nullptr);
+        ResetSnapshotRuntime(config_.enable_snapshot_bootstrap &&
+                             batch_oplog_snapshot_provider_ != nullptr);
     }
     config_.primary_address = primary_address;
     oplog_endpoints_ = oplog_endpoints;
@@ -208,7 +314,7 @@ ErrorCode HotStandbyService::PrepareBootstrapBaselineLocked(
             preserve_promotion_baseline_ = false;
             applied_seq_id_.store(preserved_seq, std::memory_order_release);
             primary_seq_id_.store(preserved_seq, std::memory_order_release);
-            HAMetricManager::instance().set_oplog_applied_sequence_id(
+            ha_oplog_applied_sequence_id.Set(
                 static_cast<int64_t>(preserved_seq));
             baseline_seq_id = preserved_seq;
             LOG(INFO) << "Standby restart resumes preserved promotion cursor, "
@@ -234,8 +340,7 @@ ErrorCode HotStandbyService::PrepareBootstrapBaselineLocked(
 
     applied_seq_id_.store(baseline_seq_id, std::memory_order_release);
     primary_seq_id_.store(baseline_seq_id, std::memory_order_release);
-    HAMetricManager::instance().set_oplog_applied_sequence_id(
-        static_cast<int64_t>(baseline_seq_id));
+    ha_oplog_applied_sequence_id.Set(static_cast<int64_t>(baseline_seq_id));
     return ErrorCode::OK;
 }
 
@@ -278,13 +383,12 @@ ErrorCode HotStandbyService::LoadBatchOpLogSnapshotBaselineLocked(
         DurablePrefix{.batch_id = restored->last_applied_batch_id,
                       .last_seq = restored->last_applied_seq};
     batch_snapshot_producer_view_version_ = restored->producer_view_version;
-    HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+    UpdateSnapshotRuntime([&](auto& metrics) {
         metrics.applied_batch = batch_snapshot_baseline_->batch_id;
     });
     applied_seq_id_.store(baseline_seq_id, std::memory_order_release);
     primary_seq_id_.store(baseline_seq_id, std::memory_order_release);
-    HAMetricManager::instance().set_oplog_applied_sequence_id(
-        static_cast<int64_t>(baseline_seq_id));
+    ha_oplog_applied_sequence_id.Set(static_cast<int64_t>(baseline_seq_id));
     return ErrorCode::OK;
 }
 
@@ -1019,8 +1123,7 @@ void HotStandbyService::SetBatchOpLogSnapshotProvider(
 }
 
 ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
-    HAMetricManager::SnapshotOperationTimer metric_timer(
-        HAMetricManager::SnapshotOperation::Rebootstrap);
+    SnapshotOperationTimer metric_timer(SnapshotOperation::Rebootstrap);
     recovering_.store(true, std::memory_order_release);
 
     // Stop/promotion can hold mutex_ while joining this worker. Never block
@@ -1119,7 +1222,7 @@ ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
     if (err != ErrorCode::OK && err != ErrorCode::ETCD_KEY_NOT_EXIST)
         return err;
     if (err == ErrorCode::OK) {
-        HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+        UpdateSnapshotRuntime([&](auto& metrics) {
             metrics.compaction_floor =
                 std::max(metrics.compaction_floor, current_floor);
         });
@@ -1139,13 +1242,12 @@ ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
     batch_standby_reader_.swap(reader);
     batch_snapshot_baseline_ = *cursor;
     batch_snapshot_producer_view_version_ = restored->producer_view_version;
-    HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+    UpdateSnapshotRuntime([&](auto& metrics) {
         metrics.applied_batch = batch_snapshot_baseline_->batch_id;
     });
     applied_seq_id_.store(cursor->last_seq);
     primary_seq_id_.store(cursor->last_seq);
-    HAMetricManager::instance().set_oplog_applied_sequence_id(
-        static_cast<int64_t>(cursor->last_seq));
+    ha_oplog_applied_sequence_id.Set(static_cast<int64_t>(cursor->last_seq));
     last_error_.store(ErrorCode::OK);
     recovering_.store(false, std::memory_order_release);
     return metric_timer.Success(ErrorCode::OK);
@@ -1213,7 +1315,7 @@ void HotStandbyService::ReplicationLoop() {
                     OpLogBatchStandbyPollDisposition::REBOOTSTRAP_REQUIRED) {
                 const auto applied =
                     batch_standby_reader_->GetLastAppliedDurablePrefix();
-                HAMetricManager::instance().update_snapshot_runtime(
+                UpdateSnapshotRuntime(
                     [&](auto& metrics) {
                         metrics.applied_batch = applied ? applied->batch_id : 0;
                         if (result.durable_prefix_present)

@@ -18,9 +18,135 @@
 #include <glog/logging.h>
 
 #include "ha/oplog/oplog_test_failpoint.h"
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
 
 namespace mooncake {
+
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+MC_DEFINE_COUNTER(ha_batch_record_durable_batches_total,
+                  "ha_batch_record_durable_batches_total",
+                  "Total durable batch-record OpLog batches");
+MC_DEFINE_COUNTER(ha_batch_record_durable_entries_total,
+                  "ha_batch_record_durable_entries_total",
+                  "Total durable entries in batch-record OpLog batches");
+MC_DEFINE_COUNTER(ha_batch_record_retry_total, "ha_batch_record_retry_total",
+                  "Total batch-record backend retries");
+MC_DEFINE_GAUGE(ha_batch_record_committed_queue_depth,
+                "ha_batch_record_committed_queue_depth",
+                "Committed batch-record entries waiting for durability");
+MC_DEFINE_GAUGE(ha_batch_record_callback_queue_depth,
+                "ha_batch_record_callback_queue_depth",
+                "Durable batch-record callbacks waiting to run");
+MC_DEFINE_GAUGE(ha_batch_record_last_batch_id, "ha_batch_record_last_batch_id",
+                "Latest durable batch-record batch ID");
+MC_DEFINE_GAUGE(ha_batch_record_durable_sequence,
+                "ha_batch_record_durable_sequence",
+                "Latest durable batch-record OpLog sequence");
+MC_DEFINE_HISTOGRAM(ha_batch_record_batch_entries,
+                    "ha_batch_record_batch_entries",
+                    "Entries per durable batch-record batch",
+                    store::metrics::Histogram::BucketLayout::Explicit(
+                        {1, 8, 32, 64, 128, 256, 512, 1024, 4096}));
+MC_DEFINE_HISTOGRAM(
+    ha_batch_record_txn_latency_us, "ha_batch_record_txn_latency_us",
+    "End-to-end WriteBatchAndAdvancePrefix latency in microseconds",
+    store::metrics::Histogram::BucketLayout::Explicit(
+        {100, 500, 1000, 5000, 10000, 50000, 100000, 500000, 1000000}));
+MC_DEFINE_HISTOGRAM(ha_batch_record_commit_to_durable_us,
+                    "ha_batch_record_commit_to_durable_us",
+                    "Batch-record commit-to-durable latency in microseconds",
+                    store::metrics::Histogram::BucketLayout::Explicit(
+                        {100, 500, 1000, 5000, 10000, 50000, 100000, 500000,
+                         1000000}));
+MC_DEFINE_HISTOGRAM(
+    ha_batch_record_callback_latency_us, "ha_batch_record_callback_latency_us",
+    "Batch-record durable-to-callback queue latency in microseconds",
+    store::metrics::Histogram::BucketLayout::Explicit(
+        {10, 50, 100, 500, 1000, 5000, 10000, 50000, 100000}));
+#endif
+
+namespace {
+
+// Protects writer runtime metrics snapshot across writer lifecycle transitions.
+std::mutex g_writer_runtime_mutex;
+WriterRuntimeSnapshot g_writer_runtime;
+uint64_t g_writer_runtime_owner = 0;
+uint64_t g_writer_retry_base = 0;
+
+void CollectWriterRuntime(store::metrics::MetricCollector& collector) {
+    const auto writer = GetWriterRuntime();
+    collector.EmitGauge("ha_writer_accepting",
+                        "Whether the batch OpLog writer accepts new entries",
+                        {}, writer.accepting ? 1 : 0);
+    collector.EmitCounter("ha_writer_retry_count", "Total writer retries", {},
+                          static_cast<int64_t>(writer.retry_count));
+    collector.EmitGauge("ha_writer_retry_delay_ms",
+                        "Current writer retry delay", {},
+                        static_cast<int64_t>(writer.retry_delay_ms));
+    collector.EmitGauge("ha_writer_waiting_slots",
+                        "Current reserved writer slots", {},
+                        static_cast<int64_t>(writer.waiting_slots));
+    collector.EmitGauge("ha_writer_committed_queue_depth",
+                        "Committed writer queue depth", {},
+                        static_cast<int64_t>(writer.committed_queue_depth));
+    collector.EmitGauge("ha_writer_callback_queue_depth",
+                        "Callback queue depth", {},
+                        static_cast<int64_t>(writer.callback_queue_depth));
+    collector.EmitGauge("ha_writer_last_error", "Last writer error code", {},
+                        writer.last_error);
+    collector.EmitGauge("ha_writer_durable_batch_id", "Last durable batch ID",
+                        {}, static_cast<int64_t>(writer.durable_batch_id));
+    collector.EmitGauge("ha_writer_durable_sequence", "Last durable sequence",
+                        {}, static_cast<int64_t>(writer.durable_sequence));
+    collector.EmitGauge(
+        "ha_writer_stuck_first_sequence",
+        "First sequence of the in-flight batch awaiting durability; 0 when "
+        "absent, not a timeout indicator",
+        {},
+        static_cast<int64_t>(writer.stuck_range ? writer.stuck_range->first
+                                                : 0));
+    collector.EmitGauge(
+        "ha_writer_stuck_last_sequence",
+        "Last sequence of the in-flight batch awaiting durability; 0 when "
+        "absent, not a timeout indicator",
+        {},
+        static_cast<int64_t>(writer.stuck_range ? writer.stuck_range->second
+                                                : 0));
+    if (!writer.terminal_reason.empty()) {
+        const store::metrics::LabelView labels[] = {
+            {"reason", writer.terminal_reason}};
+        collector.EmitGauge("ha_writer_terminal_reason",
+                            "Current terminal reason", labels, 1);
+    }
+}
+
+store::metrics::CallbackCollectable g_writer_runtime_collectable(
+    store::metrics::Registry::Default(), CollectWriterRuntime);
+
+}  // namespace
+
+uint64_t ActivateWriterRuntime(const WriterRuntimeSnapshot& snapshot) {
+    std::lock_guard<std::mutex> lock(g_writer_runtime_mutex);
+    g_writer_retry_base = g_writer_runtime.retry_count;
+    g_writer_runtime = snapshot;
+    g_writer_runtime.retry_count += g_writer_retry_base;
+    return ++g_writer_runtime_owner;
+}
+
+void UpdateWriterRuntime(uint64_t owner,
+                         const WriterRuntimeSnapshot& snapshot) {
+    std::lock_guard<std::mutex> lock(g_writer_runtime_mutex);
+    if (owner == 0 || owner != g_writer_runtime_owner) {
+        return;
+    }
+    g_writer_runtime = snapshot;
+    g_writer_runtime.retry_count += g_writer_retry_base;
+}
+
+WriterRuntimeSnapshot GetWriterRuntime() {
+    std::lock_guard<std::mutex> lock(g_writer_runtime_mutex);
+    return g_writer_runtime;
+}
 
 namespace {
 
@@ -167,7 +293,7 @@ struct OrderedOpLogWriter::Impl {
         {
             std::lock_guard<std::mutex> lock(mutex);
             timed_out = weak_waiter.lock();
-            if (!timed_out || !timed_out->pending) return;
+            if (stop_requested || !timed_out || !timed_out->pending) return;
             timed_out->pending = false;
             timed_out->timer.reset();
             timed_waiters.erase(timed_out->position);
@@ -179,7 +305,7 @@ struct OrderedOpLogWriter::Impl {
 
     void PublishRuntime(bool activate = false) {
         if (!activate && runtime_owner == 0) return;
-        HAMetricManager::WriterRuntimeSnapshot snapshot;
+        WriterRuntimeSnapshot snapshot;
         snapshot.accepting = accepting;
         snapshot.retry_count = retry_count;
         snapshot.retry_delay_ms = retry_delay_ms;
@@ -193,12 +319,22 @@ struct OrderedOpLogWriter::Impl {
         snapshot.terminal_reason = terminal_reason;
         snapshot.stuck_range = stuck_range;
         if (activate) {
-            runtime_owner =
-                HAMetricManager::instance().activate_writer_runtime(snapshot);
+            runtime_owner = ActivateWriterRuntime(snapshot);
         } else {
-            HAMetricManager::instance().update_writer_runtime(runtime_owner,
-                                                              snapshot);
+            UpdateWriterRuntime(runtime_owner, snapshot);
         }
+    }
+
+    // The stop signal owns all still-pending waits. A later backend success
+    // can advance the prefix and drain callbacks, but cannot win those waits.
+    // Called under mutex, as is TakeCoveredWaiters.
+    void RequestStopLocked() {
+        if (stop_requested) return;
+        accepting = false;
+        stop_requested = true;
+        stop_cv.notify_one();
+        retry_delay_ms = 0;
+        PublishRuntime();
     }
 
     void SealCommittedEntriesIfIdle() {
@@ -222,8 +358,8 @@ struct OrderedOpLogWriter::Impl {
             committed_entries.pop_front();
         }
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-        HAMetricManager::instance().set_batch_record_committed_queue_depth(
-            committed_entries.size() + ready_entries.size());
+        ha_batch_record_committed_queue_depth.Set(static_cast<int64_t>(
+            committed_entries.size() + ready_entries.size()));
 #endif
         open_waiting_slots -= count;
         batch_busy = true;
@@ -233,6 +369,7 @@ struct OrderedOpLogWriter::Impl {
     // advancing the prefix and leaves later waiters untouched.
     TakenWaiters TakeCoveredWaiters() {
         TakenWaiters covered;
+        if (stop_requested) return covered;
         auto untimed_end = untimed_waiters.upper_bound(durable_prefix.last_seq);
         for (auto it = untimed_waiters.begin(); it != untimed_end;) {
             covered.untimed.insert(untimed_waiters.extract(it++));
@@ -328,9 +465,12 @@ struct OrderedOpLogWriter::Impl {
     std::optional<OrderedOpLogWriterTerminalState> terminal_state;
     mutable std::mutex mutex;
     std::condition_variable cv;
+    std::condition_variable stop_cv;  // Same mutex, only signaled at shutdown.
     bool accepting{true};
     bool running{false};
     bool stop_requested{false};
+    bool graceful_drain{false};
+    bool in_retry{false};
     bool callback_stop_requested{false};
     bool joining{false};
     bool joined{false};
@@ -355,6 +495,7 @@ struct OrderedOpLogWriter::Impl {
     std::deque<PendingEntry> callback_entries;
     std::thread writer_thread;
     std::thread callback_thread;
+    std::thread cancellation_thread;
     // Lock order: timer_pool_init_mutex -> mutex. Serializes first-time lazy
     // creation of timer_pool without holding mutex across thread startup.
     std::mutex timer_pool_init_mutex;
@@ -506,8 +647,8 @@ OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
 #endif
     impl_->committed_entries.push_back(std::move(pending));
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-    HAMetricManager::instance().set_batch_record_committed_queue_depth(
-        impl_->committed_entries.size() + impl_->ready_entries.size());
+    ha_batch_record_committed_queue_depth.Set(static_cast<int64_t>(
+        impl_->committed_entries.size() + impl_->ready_entries.size()));
 #endif
     impl_->SealCommittedEntriesIfIdle();
     impl_->PublishRuntime();
@@ -569,8 +710,8 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
         impl_->committed_entries.push_back(std::move(pending));
     }
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-    HAMetricManager::instance().set_batch_record_committed_queue_depth(
-        impl_->committed_entries.size() + impl_->ready_entries.size());
+    ha_batch_record_committed_queue_depth.Set(static_cast<int64_t>(
+        impl_->committed_entries.size() + impl_->ready_entries.size()));
 #endif
     impl_->SealCommittedEntriesIfIdle();
     impl_->PublishRuntime();
@@ -669,6 +810,11 @@ async_simple::Future<ErrorCode> OrderedOpLogWriter::AwaitDurable(
     return future;
 }
 
+bool OrderedOpLogWriter::IsRunning() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->running && !impl_->stop_requested && !impl_->terminal_state;
+}
+
 bool OrderedOpLogWriter::IsAccepting() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->accepting;
@@ -700,12 +846,37 @@ void OrderedOpLogWriter::SetTerminalCallback(TerminalCallback callback) {
 }
 
 void OrderedOpLogWriter::Start() {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::unique_lock<std::mutex> lock(impl_->mutex);
     if (impl_->running || impl_->stop_requested) {
         return;
     }
     impl_->callback_stop_requested = false;
     impl_->running = true;
+    // No writes start until all workers have been launched successfully.
+    struct StartRollback {
+        Impl* impl;
+        std::unique_lock<std::mutex>* lock;
+        bool committed{false};
+        ~StartRollback() {
+            if (committed) {
+                return;
+            }
+            impl->callback_stop_requested = true;
+            impl->running = false;
+            std::thread callback_thread = std::move(impl->callback_thread);
+            std::thread cancellation_thread =
+                std::move(impl->cancellation_thread);
+            lock->unlock();
+            impl->cv.notify_all();
+            impl->stop_cv.notify_one();
+            if (callback_thread.joinable()) {
+                callback_thread.join();
+            }
+            if (cancellation_thread.joinable()) {
+                cancellation_thread.join();
+            }
+        }
+    } rollback{impl_.get(), &lock};
     impl_->callback_thread = std::thread([this] {
         current_writer_worker = impl_.get();
         while (true) {
@@ -723,9 +894,8 @@ void OrderedOpLogWriter::Start() {
                 callback_entry = std::move(impl_->callback_entries.front());
                 impl_->callback_entries.pop_front();
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                HAMetricManager::instance()
-                    .set_batch_record_callback_queue_depth(
-                        impl_->callback_entries.size());
+                ha_batch_record_callback_queue_depth.Set(
+                    static_cast<int64_t>(impl_->callback_entries.size()));
 #endif
                 impl_->PublishRuntime();
             }
@@ -736,12 +906,26 @@ void OrderedOpLogWriter::Start() {
                     std::chrono::duration_cast<std::chrono::microseconds>(
                         callback_started_at - callback_entry.durable_at)
                         .count();
-                HAMetricManager::instance()
-                    .observe_batch_record_callback_latency_us(latency_us);
+                ha_batch_record_callback_latency_us.Observe(latency_us);
 #endif
                 callback_entry.callback(callback_entry.entry);
             }
         }
+    });
+    // Both the backend and a prior durable callback may be blocked during
+    // RPC drain. Reserve a worker at Start so cancellation depends on neither
+    // and never runs continuations on the thread signaling step-down.
+    impl_->cancellation_thread = std::thread([this] {
+        WriterWorkerScope worker_scope(impl_.get());
+        std::unique_lock<std::mutex> lock(impl_->mutex);
+        impl_->stop_cv.wait(lock, [this] {
+            return impl_->stop_requested || impl_->callback_stop_requested;
+        });
+        if (!impl_->stop_requested) return;  // Startup rolled back.
+        auto waiters = impl_->TakeAllWaiters();
+        lock.unlock();
+        Impl::CompleteWaiters(std::move(waiters),
+                              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     });
     impl_->writer_thread = std::thread([this] {
         current_writer_worker = impl_.get();
@@ -760,9 +944,8 @@ void OrderedOpLogWriter::Start() {
                 entries = std::move(impl_->ready_entries);
                 impl_->ready_entries.clear();
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                HAMetricManager::instance()
-                    .set_batch_record_committed_queue_depth(
-                        impl_->committed_entries.size());
+                ha_batch_record_committed_queue_depth.Set(
+                    static_cast<int64_t>(impl_->committed_entries.size()));
 #endif
                 expected_prefix = impl_->durable_prefix;
                 impl_->stuck_range =
@@ -791,8 +974,14 @@ void OrderedOpLogWriter::Start() {
                 if (retry_attempt) {
                     std::optional<ErrorCode> timeout_error;
                     {
-                        std::lock_guard<std::mutex> lock(impl_->mutex);
+                        std::unique_lock<std::mutex> lock(impl_->mutex);
                         if (impl_->stop_requested) {
+                            return;
+                        }
+                        if (impl_->graceful_drain) {
+                            impl_->RequestStopLocked();
+                            lock.unlock();
+                            impl_->cv.notify_all();
                             return;
                         }
                         if (retry_deadline.has_value() &&
@@ -817,8 +1006,7 @@ void OrderedOpLogWriter::Start() {
                     std::chrono::duration_cast<std::chrono::microseconds>(
                         Impl::Clock::now() - txn_started_at)
                         .count();
-                HAMetricManager::instance().observe_batch_record_txn_latency_us(
-                    txn_latency_us);
+                ha_batch_record_txn_latency_us.Observe(txn_latency_us);
 #endif
                 if (err == ErrorCode::OK) {
                     Impl::TakenWaiters waiters;
@@ -826,12 +1014,11 @@ void OrderedOpLogWriter::Start() {
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
                     const auto durable_at = Impl::Clock::now();
                     for (const auto& entry : entries) {
-                        HAMetricManager::instance()
-                            .observe_batch_record_commit_to_durable_us(
-                                std::chrono::duration_cast<
-                                    std::chrono::microseconds>(
-                                    durable_at - entry.committed_at)
-                                    .count());
+                        ha_batch_record_commit_to_durable_us.Observe(
+                            std::chrono::duration_cast<
+                                std::chrono::microseconds>(durable_at -
+                                                           entry.committed_at)
+                                .count());
                     }
 #endif
                     {
@@ -840,6 +1027,7 @@ void OrderedOpLogWriter::Start() {
                                                  .last_seq = batch.last_seq};
                         waiters = impl_->TakeCoveredWaiters();
                         impl_->last_error = ErrorCode::OK;
+                        impl_->in_retry = false;
                         impl_->accepting = !impl_->stop_requested;
                         impl_->retry_delay_ms = 0;
                         impl_->stuck_range.reset();
@@ -852,17 +1040,18 @@ void OrderedOpLogWriter::Start() {
                                 std::move(entries[i]));
                         }
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                        auto& metrics = HAMetricManager::instance();
-                        metrics.inc_batch_record_durable_batches();
-                        metrics.inc_batch_record_durable_entries(
-                            batch.entries.size());
-                        metrics.observe_batch_record_batch_entries(
-                            batch.entries.size());
-                        metrics.set_batch_record_last_batch_id(batch.batch_id);
-                        metrics.set_batch_record_durable_sequence(
-                            batch.last_seq);
-                        metrics.set_batch_record_callback_queue_depth(
-                            impl_->callback_entries.size());
+                        ha_batch_record_durable_batches_total.Increment(1);
+                        ha_batch_record_durable_entries_total.Increment(
+                            static_cast<int64_t>(batch.entries.size()));
+                        ha_batch_record_batch_entries.Observe(
+                            static_cast<int64_t>(batch.entries.size()));
+                        ha_batch_record_last_batch_id.Set(
+                            static_cast<int64_t>(batch.batch_id));
+                        ha_batch_record_durable_sequence.Set(
+                            static_cast<int64_t>(batch.last_seq));
+                        ha_batch_record_callback_queue_depth.Set(
+                            static_cast<int64_t>(
+                                impl_->callback_entries.size()));
 #endif
                         impl_->batch_busy = false;
                         impl_->SealCommittedEntriesIfIdle();
@@ -887,10 +1076,17 @@ void OrderedOpLogWriter::Start() {
                     if (impl_->stop_requested) {
                         return;
                     }
+                    if (impl_->graceful_drain) {
+                        impl_->RequestStopLocked();
+                        lock.unlock();
+                        impl_->cv.notify_all();
+                        return;
+                    }
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                    HAMetricManager::instance().inc_batch_record_retries();
+                    ha_batch_record_retry_total.Increment(1);
 #endif
                     ++impl_->retry_count;
+                    impl_->in_retry = true;
                     impl_->last_error = err;
                     impl_->accepting = false;
                     impl_->retry_delay_ms = retry_delay.count();
@@ -900,10 +1096,16 @@ void OrderedOpLogWriter::Start() {
                         retry_deadline = std::chrono::steady_clock::now() +
                                          impl_->config.retry_timeout;
                     }
-                    if (impl_->stop_requested ||
+                    if (impl_->stop_requested || impl_->graceful_drain ||
                         impl_->cv.wait_for(lock, retry_delay, [this] {
-                            return impl_->stop_requested;
+                            return impl_->stop_requested ||
+                                   impl_->graceful_drain;
                         })) {
+                        if (!impl_->stop_requested) {
+                            impl_->RequestStopLocked();
+                            lock.unlock();
+                            impl_->cv.notify_all();
+                        }
                         return;
                     }
                 }
@@ -912,6 +1114,26 @@ void OrderedOpLogWriter::Start() {
             }
         }
     });
+    rollback.committed = true;
+}
+
+void OrderedOpLogWriter::RequestStop() {
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->RequestStopLocked();
+    }
+    impl_->cv.notify_all();
+}
+
+void OrderedOpLogWriter::RequestGracefulDrain() {
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->graceful_drain = true;
+        if (impl_->in_retry) {
+            impl_->RequestStopLocked();
+        }
+    }
+    impl_->cv.notify_all();
 }
 
 void OrderedOpLogWriter::Stop() {
@@ -922,10 +1144,7 @@ void OrderedOpLogWriter::Stop() {
     ErrorCode waiter_error;
     {
         std::unique_lock<std::mutex> lock(impl_->mutex);
-        impl_->accepting = false;
-        impl_->stop_requested = true;
-        impl_->retry_delay_ms = 0;
-        impl_->PublishRuntime();
+        impl_->RequestStopLocked();
         const auto caller = std::this_thread::get_id();
         // Worker callbacks can request shutdown, but cannot wait for a joiner
         // that may itself be joining this worker. The owner completes Stop.
@@ -950,6 +1169,9 @@ void OrderedOpLogWriter::Stop() {
     impl_->cv.notify_all();
     Impl::CompleteWaiters(std::move(waiters), waiter_error);
     if (worker) return;
+    if (impl_->cancellation_thread.joinable()) {
+        impl_->cancellation_thread.join();
+    }
     if (pool_to_stop) {
         pool_to_stop->Stop();
         pool_to_stop.reset();

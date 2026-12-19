@@ -38,7 +38,7 @@
 
 #include "common/heap_optional.h"
 #include "lease.h"
-#include "master_metric_manager.h"
+#include "metrics/object_metrics.h"
 #include "mutex.h"
 #include "object_part.h"
 #include "replica.h"
@@ -62,10 +62,10 @@ struct ObjectMetadata {
 
     // RAII-style metric management
     ~ObjectMetadata() {
-        MasterMetricManager::instance().dec_key_count(1);
-        MasterMetricManager::instance().dec_key_group(key_group, TotalLength());
+        master_key_count.Decrement(1);
+        DecKeyGroupFast(key_group, static_cast<int64_t>(TotalLength()));
         if (soft_pin_timeout) {
-            MasterMetricManager::instance().dec_soft_pin_key_count(1);
+            master_soft_pin_key_count.Decrement(1);
         }
         if (has_group_lease_) {
             std::destroy_at(&group_lease_);
@@ -99,19 +99,19 @@ struct ObjectMetadata {
           residency_affinity_id(std::move(residency_affinity_id_)),
           data_type(data_type_),
           kv_cache_kind(kv_cache_kind_),
-          key_group(
-              MasterMetricManager::instance().classify_key_group(key_.value)),
+          key_group(ClassifyKeyGroupFast(key_.value)),
           hard_pinned(enable_hard_pin),
           has_group_lease_(false),
           inline_lease_(),
           soft_pin_timeout(std::move(committed_soft_pin_timeout)) {
         parts_.emplace_back(value_length, std::move(reps));
-        MasterMetricManager::instance().inc_key_count(1);
-        MasterMetricManager::instance().inc_key_group(key_group, value_length);
+        master_key_count.Increment(1);
+        IncKeyGroupFast(key_group, static_cast<int64_t>(value_length));
         if (soft_pin_timeout) {
-            MasterMetricManager::instance().inc_soft_pin_key_count(1);
+            master_soft_pin_key_count.Increment(1);
         }
-        MasterMetricManager::instance().observe_value_size(value_length);
+        master_value_size_distribution.Observe(
+            static_cast<int64_t>(value_length));
     }
 
     // Standalone construction (e.g. unit tests outside a route).

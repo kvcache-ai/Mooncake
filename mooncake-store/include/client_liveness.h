@@ -8,30 +8,10 @@
 #include <string_view>
 #include <utility>
 
+#include "client_liveness_state.h"
 #include "types.h"
 
 namespace mooncake {
-
-enum class ClientLivenessState {
-    ACTIVE,
-    SUSPECTED,
-    OFFLINE,
-};
-
-// Readable spelling for log lines and diagnostics; operator-facing messages
-// should not print the numeric enum value.
-[[nodiscard]] constexpr std::string_view toString(
-    ClientLivenessState state) noexcept {
-    switch (state) {
-        case ClientLivenessState::ACTIVE:
-            return "ACTIVE";
-        case ClientLivenessState::SUSPECTED:
-            return "SUSPECTED";
-        case ClientLivenessState::OFFLINE:
-            return "OFFLINE";
-    }
-    return "UNKNOWN";
-}
 
 enum class ClientLivenessTransition {
     NONE,

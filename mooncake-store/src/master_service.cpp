@@ -31,7 +31,9 @@
 #include <boost/algorithm/string.hpp>
 
 #include "http_metadata_server.h"
-#include "master_metric_manager.h"
+#include "metrics/master_domain_metrics.h"
+#include "metrics/object_metrics.h"
+#include "metrics/storage_metrics.h"
 #include "piece_put_validation.h"
 #include "common.h"
 #include "common/network.h"
@@ -52,7 +54,6 @@
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "random.h"
 #include "kv_event/kv_event_config.h"
-#include "ha_metric_manager.h"
 #include "metadata_store.h"
 #include "eviction/evictor.h"
 #include "eviction/local_disk_unit_policy.h"
@@ -60,6 +61,230 @@
 #include "eviction/report_observers.h"
 
 namespace mooncake {
+
+// Store-observed cache reuse metrics.
+MC_DEFINE_COUNTER(
+    mem_cache_hit_nums, "mem_cache_hit_nums_",
+    "Total number of GetReplicaList results served from the memory pool");
+MC_DEFINE_COUNTER(
+    file_cache_hit_nums, "file_cache_hit_nums_",
+    "Total number of GetReplicaList results served from the SSD cache");
+MC_DEFINE_COUNTER(
+    mem_cache_hit_bytes_total, "mem_cache_hit_bytes_total",
+    "Total bytes of GetReplicaList results served from the memory pool");
+MC_DEFINE_COUNTER(
+    file_cache_hit_bytes_total, "file_cache_hit_bytes_total",
+    "Total bytes of GetReplicaList results served from the SSD cache");
+MC_DEFINE_GAUGE(mem_cache_nums, "mem_cache_nums_",
+                "Current number of cached values in the memory pool");
+MC_DEFINE_GAUGE(file_cache_nums, "file_cache_nums_",
+                "Current number of cached values in SSD cache");
+MC_DEFINE_COUNTER(
+    valid_get_nums, "valid_get_nums_",
+    "Total number of GetReplicaList operations that returned at least one "
+    "completed replica");
+MC_DEFINE_COUNTER(total_get_nums, "total_get_nums_",
+                  "Total number of GetReplicaList operations");
+
+// PutStart allocation & discard metrics.
+MC_DEFINE_COUNTER(
+    master_put_start_alloc_failures_total,
+    "master_put_start_alloc_failures_total",
+    "Total number of PutStart failures caused by replica allocation failure");
+MC_DEFINE_COUNTER(
+    master_put_start_partial_allocations_total,
+    "master_put_start_partial_allocations_total",
+    "Total number of PutStart requests that succeeded with fewer replicas "
+    "than requested (best-effort degradation)");
+MC_DEFINE_COUNTER(master_put_start_discard_cnt, "master_put_start_discard_cnt",
+                  "Total number of discarded PutStart operations");
+MC_DEFINE_COUNTER(master_put_start_release_cnt, "master_put_start_release_cnt",
+                  "Total number of released PutStart operations");
+MC_DEFINE_GAUGE(
+    master_put_start_discarded_staging_size,
+    "master_put_start_discarded_staging_size",
+    "Total size of memory replicas in discarded but not yet released "
+    "PutStart operations");
+
+// Promotion-on-hit metrics.
+MC_DEFINE_GAUGE(master_promotion_in_flight, "master_promotion_in_flight",
+                "Current number of in-flight L2->L1 promotion tasks");
+MC_DEFINE_COUNTER(master_promotion_admitted_total,
+                  "master_promotion_admitted_total",
+                  "Total promotion tasks admitted past all gates and enqueued");
+MC_DEFINE_COUNTER(master_promotion_completed_total,
+                  "master_promotion_completed_total",
+                  "Total promotion tasks committed via NotifyPromotionSuccess");
+MC_DEFINE_COUNTER(master_promotion_completed_bytes_total,
+                  "master_promotion_completed_bytes_total",
+                  "Total bytes promoted from LOCAL_DISK to MEMORY");
+MC_DEFINE_COUNTER(master_promotion_expired_total,
+                  "master_promotion_expired_total",
+                  "Total promotion tasks expired via the reaper "
+                  "(put_start_release_timeout_sec)");
+MC_DEFINE_COUNTER(
+    master_promotion_failed_total, "master_promotion_failed_total",
+    "Total promotion tasks aborted by holder via "
+    "NotifyPromotionFailure (holder reported a downstream failure)");
+MC_DEFINE_COUNTER(
+    master_promotion_execution_gave_up_total,
+    "master_promotion_execution_gave_up_total",
+    "Total promotion admission chains permanently abandoned after "
+    "kMaxPromotionExecutionFailures consecutive execution failures "
+    "(self-sustaining cycle stopped; reads can still re-admit)");
+MC_DEFINE_COUNTER(
+    master_promotion_cancelled_total, "master_promotion_cancelled_total",
+    "Total promotion tasks removed because the prerequisite went "
+    "away: object removal mid-flight (Remove / UpsertStart / etc.), "
+    "holder-client expiry (ClearInvalidHandles), or staged replica "
+    "lost (NotifyPromotionSuccess committed=false)");
+MC_DEFINE_COUNTER(
+    master_promotion_rejected_frequency_total,
+    "master_promotion_rejected_frequency_total",
+    "Promotion attempts rejected because CountMinSketch frequency "
+    "was below promotion_admission_threshold");
+MC_DEFINE_COUNTER(
+    master_promotion_rejected_watermark_total,
+    "master_promotion_rejected_watermark_total",
+    "Promotion attempts rejected because DRAM was at or above the "
+    "eviction high watermark");
+MC_DEFINE_COUNTER(
+    master_promotion_rejected_cap_total, "master_promotion_rejected_cap_total",
+    "Promotion attempts rejected because promotion_in_flight was at "
+    "promotion_queue_limit");
+
+// Standby restore validation metrics.
+MC_DEFINE_FAMILY(mooncake_ha_standby_restore_rejected_objects_total,
+                 ::mooncake::store::metrics::Counter,
+                 "mooncake_ha_standby_restore_rejected_objects_total",
+                 "Standby-restore objects skipped by validation reason",
+                 "reason");
+
+// SSD offload & async offload-on-evict metrics.
+MC_DEFINE_FAMILY(master_offload_enqueued_total,
+                 ::mooncake::store::metrics::Counter,
+                 "master_offload_enqueued_total",
+                 "SSD offload tasks successfully enqueued (per store worker)",
+                 "client_id");
+MC_DEFINE_FAMILY(master_offload_completed_total,
+                 ::mooncake::store::metrics::Counter,
+                 "master_offload_completed_total",
+                 "SSD offload tasks completed (worker reported OK)",
+                 "client_id");
+MC_DEFINE_FAMILY(master_offload_failed_total,
+                 ::mooncake::store::metrics::Counter,
+                 "master_offload_failed_total",
+                 "SSD offload tasks failed (worker reported NACK)",
+                 "client_id");
+MC_DEFINE_FAMILY(master_offload_cancelled_total,
+                 ::mooncake::store::metrics::Counter,
+                 "master_offload_cancelled_total",
+                 "SSD offload tasks cancelled (preempted before write)",
+                 "client_id");
+MC_DEFINE_FAMILY(master_offload_enqueue_rejected_total,
+                 ::mooncake::store::metrics::Counter,
+                 "master_offload_enqueue_rejected_total",
+                 "SSD offload tasks rejected at enqueue (queue full)",
+                 "client_id");
+
+MC_DEFINE_GAUGE(master_offload_evict_pending_bytes,
+                "master_offload_evict_pending_bytes",
+                "Memory queued for SSD offload by eviction whose copy has not "
+                "ended yet (--offload_on_evict_async)");
+MC_DEFINE_GAUGE(master_offload_evict_pending_objects,
+                "master_offload_evict_pending_objects",
+                "Objects queued for SSD offload by eviction whose copy has not "
+                "ended yet (--offload_on_evict_async)");
+MC_DEFINE_GAUGE(
+    master_offload_evict_stalled_bytes, "master_offload_evict_stalled_bytes",
+    "Of master_offload_evict_pending_bytes, the bytes queued to owners "
+    "that reported no copy for --offload_on_evict_stall_ms "
+    "(--offload_on_evict_async)");
+MC_DEFINE_COUNTER(
+    master_offload_evict_no_room_total, "master_offload_evict_no_room_total",
+    "Eviction offload pushes refused because an owner had "
+    "offloading_queue_limit x offload_cap_ratio offloads in flight, "
+    "had stalled, or had its queue full (--offload_on_evict_async)");
+MC_DEFINE_COUNTER(
+    master_offload_evict_freed_total, "master_offload_evict_freed_total",
+    "Objects whose memory was freed as their eviction offload landed "
+    "(--offload_on_evict_async)");
+MC_DEFINE_COUNTER(
+    master_offload_evict_freed_bytes_total,
+    "master_offload_evict_freed_bytes_total",
+    "Memory freed as eviction offloads landed (--offload_on_evict_async)");
+MC_DEFINE_FAMILY(master_offload_evict_kept_total,
+                 ::mooncake::store::metrics::Counter,
+                 "master_offload_evict_kept_total",
+                 "Landed eviction offloads whose memory stayed, by reason "
+                 "(--offload_on_evict_async)",
+                 "reason");
+MC_DEFINE_FAMILY(master_offload_evict_round_skipped_total,
+                 ::mooncake::store::metrics::Counter,
+                 "master_offload_evict_round_skipped_total",
+                 "Eviction ticks over the watermark that held a round back, by "
+                 "reason (--offload_on_evict_async)",
+                 "reason");
+MC_DEFINE_COUNTER(
+    master_offload_evict_stale_landings_total,
+    "master_offload_evict_stale_landings_total",
+    "Copy reports for a copy the master no longer waits for (removed, "
+    "replaced, failed or expired); never registered "
+    "(--offload_on_evict_async)");
+MC_DEFINE_COUNTER(
+    master_offload_evict_detached_total, "master_offload_evict_detached_total",
+    "Sources of copies a store had taken, held by those copies until "
+    "they end when their object was removed or cleared "
+    "(--offload_on_evict_async)");
+MC_DEFINE_COUNTER(
+    master_offload_evict_waited_for_frees_total,
+    "master_offload_evict_waited_for_frees_total",
+    "Eviction ticks that waited for the offloads in flight to land "
+    "instead of queueing another round (--offload_on_evict_async)");
+MC_DEFINE_HISTOGRAM(master_offload_evict_write_latency_ms,
+                    "master_offload_evict_write_latency_ms",
+                    "Eviction queued the offload -> SSD copy registered, ms "
+                    "(--offload_on_evict_async)",
+                    store::metrics::Histogram::BucketLayout::Explicit(
+                        {1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000,
+                         10000, 20000, 60000}));
+MC_DEFINE_HISTOGRAM(
+    master_offload_evict_free_latency_ms,
+    "master_offload_evict_free_latency_ms",
+    "Eviction queued the offload -> memory freed as the copy landed, "
+    "ms; copies whose memory stayed are not observed "
+    "(--offload_on_evict_async)",
+    store::metrics::Histogram::BucketLayout::Explicit({1, 5, 10, 25, 50, 100,
+                                                       250, 500, 1000, 2500,
+                                                       5000, 10000, 20000,
+                                                       60000}));
+MC_DEFINE_COUNTER(
+    master_offload_evict_lease_wait_total,
+    "master_offload_evict_lease_wait_total",
+    "Landed eviction offloads whose memory stayed because a read lease "
+    "was granted while the copy was written; eviction frees it later "
+    "(--offload_on_evict_async)");
+
+// NoF heartbeat probe metrics.
+MC_DEFINE_COUNTER(master_nof_heartbeat_success_total,
+                  "master_nof_heartbeat_success_total",
+                  "Total number of successful NoF heartbeat probes");
+MC_DEFINE_COUNTER(master_nof_heartbeat_failure_total,
+                  "master_nof_heartbeat_failure_total",
+                  "Total number of failed NoF heartbeat probes");
+MC_DEFINE_COUNTER(master_nof_heartbeat_timeout_total,
+                  "master_nof_heartbeat_timeout_total",
+                  "Total number of timed out NoF heartbeat probes");
+MC_DEFINE_COUNTER(
+    master_nof_segments_unmounted_by_heartbeat_total,
+    "master_nof_segments_unmounted_by_heartbeat_total",
+    "Total number of NoF segments unmounted due to heartbeat failures");
+MC_DEFINE_HISTOGRAM(
+    master_nof_heartbeat_probe_latency_ms,
+    "master_nof_heartbeat_probe_latency_ms",
+    "Latency distribution of NoF heartbeat probes in milliseconds",
+    store::metrics::Histogram::BucketLayout::Explicit({1, 2, 5, 10, 20, 50, 100,
+                                                       200, 500, 1000, 2000}));
 
 namespace {
 
@@ -538,11 +763,11 @@ struct MasterService::MemoryEviction {
     }
 
     static void PublishGauges(const InFlight& in_flight) {
-        auto& metrics = MasterMetricManager::instance();
-        metrics.set_offload_evict_pending(
-            static_cast<int64_t>(in_flight.bytes),
+        master_offload_evict_pending_bytes.Set(
+            static_cast<int64_t>(in_flight.bytes));
+        master_offload_evict_pending_objects.Set(
             static_cast<int64_t>(in_flight.objects));
-        metrics.set_offload_evict_stalled_bytes(
+        master_offload_evict_stalled_bytes.Set(
             static_cast<int64_t>(in_flight.bytes - in_flight.live_bytes));
     }
 
@@ -561,7 +786,6 @@ struct MasterService::MemoryEviction {
         if (usage.capacity_bytes == 0) {
             return {};
         }
-        auto& metrics = MasterMetricManager::instance();
         const InFlight in_flight = Survey();
         PublishGauges(in_flight);
         const double capacity = static_cast<double>(usage.capacity_bytes);
@@ -585,7 +809,8 @@ struct MasterService::MemoryEviction {
             return {};
         }
         if (!pressure && !in_flight.any_owner_has_room) {
-            metrics.inc_offload_evict_round_skipped("no_room");
+            master_offload_evict_round_skipped_total.Add({"no_room"})
+                .Increment(1);
             return {.tick = AsyncEvictionTick::kNoRoom};
         }
         // The copies landing right now free at least a round's worth once
@@ -614,8 +839,9 @@ struct MasterService::MemoryEviction {
         if (wait) {
             // The next failed allocation raises the flag again.
             service.need_mem_eviction_.store(false, std::memory_order_relaxed);
-            metrics.inc_offload_evict_round_skipped("wait_for_landings");
-            metrics.inc_offload_evict_waited_for_frees();
+            master_offload_evict_round_skipped_total.Add({"wait_for_landings"})
+                .Increment(1);
+            master_offload_evict_waited_for_frees_total.Increment(1);
             return {.tick = AsyncEvictionTick::kWaitForLandings,
                     .made_progress = result.made_progress};
         }
@@ -640,28 +866,28 @@ struct MasterService::MemoryEviction {
             !metadata.HasReplica(&Replica::fn_is_memory_replica)) {
             return {};
         }
-        auto& metrics = MasterMetricManager::instance();
         // Not const: ObjectMetadata::IsLeaseExpired takes it by reference.
         auto now = std::chrono::system_clock::now();
         // The lease ran out when eviction queued the object, and the store's
         // own read of the source takes none; a lease now means a reader came
         // back.
         if (metadata.IsHardPinned()) {
-            metrics.inc_offload_evict_kept("pinned");
+            master_offload_evict_kept_total.Add({"pinned"}).Increment(1);
             return {};
         }
         if (!metadata.IsLeaseExpired(now)) {
-            metrics.inc_offload_evict_kept("read_again");
-            metrics.inc_offload_evict_lease_wait();
+            master_offload_evict_kept_total.Add({"read_again"}).Increment(1);
+            master_offload_evict_lease_wait_total.Increment(1);
             return {};
         }
         auto plan = policy.Decide(
             eviction::Candidate{accessor.View(), now, /*fallback=*/false});
         if (!plan) {
-            metrics.inc_offload_evict_kept(
-                plan.error() == eviction::SkipReason::kNothingToRelease
-                    ? "busy"
-                    : "pinned");
+            master_offload_evict_kept_total
+                .Add({plan.error() == eviction::SkipReason::kNothingToRelease
+                          ? "busy"
+                          : "pinned"})
+                .Increment(1);
             return {};
         }
         auto effect = immediate.Apply(accessor.Ns(), accessor.Guard(), *plan,
@@ -669,10 +895,11 @@ struct MasterService::MemoryEviction {
         if (!effect) {
             return {};
         }
-        metrics.inc_offload_evict_freed(
+        master_offload_evict_freed_total.Increment(1);
+        master_offload_evict_freed_bytes_total.Increment(
             static_cast<int64_t>(effect->released_bytes));
-        metrics.observe_offload_evict_free_latency(
-            MicrosSince(evict_queued_at));
+        master_offload_evict_free_latency_ms.Observe(
+            MicrosSince(evict_queued_at) / 1000);
         return std::move(effect->detached);
     }
 
@@ -718,7 +945,8 @@ RegionDriverRegistry CreateMasterRegionDrivers(
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
 
 MasterService::MasterService(const MasterServiceConfig& config)
-    : weight_manager_(weight_backend_,
+    : kv_event_publisher_(BuildKvEventConfig(config)),
+      weight_manager_(weight_backend_,
                       config.weight_migration_max_members_per_round,
                       config.weight_migration_max_bytes_per_round),
       graceful_unmount_deadlines_(
@@ -749,7 +977,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
       view_version_(config.view_version),
       client_sessions_(std::chrono::seconds(config.client_active_ttl_sec),
                        std::chrono::seconds(config.client_suspicion_ttl_sec),
-                       [this] { return AdmitsBusinessWorkers(); }),
+                       [this] { return IsStarted(); }),
       nof_heartbeat_interval_sec_(
           std::chrono::seconds(config.nof_heartbeat_interval_sec)),
       nof_heartbeat_probe_timeout_ms_(
@@ -763,6 +991,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
                            config.dynamic_replication_max_memory_replicas),
       enable_oplog_(config.enable_ha && config.enable_oplog &&
                     ha::HaBackendSupportsOpLog(config.ha_backend_type)),
+      enable_oplog_snapshot_(enable_oplog_ && config.enable_oplog_snapshot),
+      oplog_prune_chunk_batch_count_(config.oplog_prune_chunk_batch_count),
+      oplog_prune_max_batches_per_second_(
+          config.oplog_prune_max_batches_per_second),
       weight_management_mutations_enabled_(
           !enable_oplog_ ||
           config.weight_management_oplog_capability_confirmed),
@@ -1025,101 +1257,56 @@ MasterService::MasterService(const MasterServiceConfig& config)
     }
 
     InitDfsAllocatorFromEnvironment(config);
-    kv_event_publisher_ =
-        std::make_unique<KvEventPublisher>(BuildKvEventConfig(config));
-    kv_events_enabled_ = kv_event_publisher_ && kv_event_publisher_->enabled();
-    kv_track_tenant_epochs_ = kv_events_enabled_;
 
-    if (ErrorCode err = ha_journal_.Initialize(); err != ErrorCode::OK) {
+    // Fence the producer during construction. Only a durable repair or
+    // explicit startup needs the journal threads.
+    if (ErrorCode err = ha_journal_.Prepare(); err != ErrorCode::OK) {
         throw std::runtime_error(
             fmt::format("failed to create HA batch-record OpLog writer: {}",
                         toString(err)));
     }
 
+    // Create timers disabled during construction (no threads spawned until
+    // Start()). TimerScheduler::RequestStop() cancels pending timers and blocks
+    // re-arming from in-flight callbacks without needing per-timer stop flags.
     replica_cleanup_timer_ = replica_cleanup_scheduler_.CreateTimer([this]() {
-        // RFC #4700 slice 1: no metadata sweep while a promotion restore
-        // is in flight; the restore itself owns the metadata transition.
-        if (AdmitsBusinessWorkers()) {
+        if (IsStarted()) {
             ClearInvalidHandles();
         }
     });
-    StartReplicaCleanupWorker();
-    // Start these owned lifecycles before any raw std::thread so a startup
-    // failure can unwind the constructor normally instead of encountering
-    // joinable thread destructors. Cleanup must be able to accept work before
-    // expiry can retire a session.
-    client_offboarding_worker_.Start();
-    client_sessions_.Start();
-    VLOG(1) << "action=start_client_session_plane";
-    kvcs_manager_.Start();
-    dfs_manager_.Start();
-
-    eviction_running_ = true;
-    eviction_thread_ = std::thread(&MasterService::EvictionThreadFunc, this);
-    VLOG(1) << "action=start_eviction_thread";
 
 #ifdef USE_NOF
     nof_heartbeat_timer_ = nof_heartbeat_scheduler_.CreateTimer(
         [this](TimerScheduler::Timer& self) {
             self.Enable(RunNofHeartbeatTick());
         });
-    nof_heartbeat_timer_->Enable();
-    nof_heartbeat_scheduler_.Start();
-    VLOG(1) << "action=start_nof_heartbeat_thread";
 #endif
 
-    // Start shared lightweight periodic timers (drain dispatch + task cleanup)
-    job_dispatch_active_.store(true, std::memory_order_release);
     job_dispatch_timer_ =
         periodic_scheduler_.CreateTimer([this](TimerScheduler::Timer& self) {
             RunJobDispatchTick();
             self.Enable(std::chrono::milliseconds(kJobDispatchThreadSleepMs));
         });
-    job_dispatch_timer_->Enable();
 
     task_cleanup_timer_ =
         periodic_scheduler_.CreateTimer([this](TimerScheduler::Timer& self) {
             RunTaskCleanupTick();
             self.Enable(std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
         });
-    task_cleanup_timer_->Enable(
-        std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
-    periodic_scheduler_.Start();
-    VLOG(1) << "action=start_task_cleanup_thread";
-    VLOG(1) << "action=start_job_dispatch_thread";
 
     weight_reconciliation_timer_ = weight_reconciliation_scheduler_.CreateTimer(
         [this](TimerScheduler::Timer& self) {
             RunWeightReconciliationTick();
             self.Enable(std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
         });
-    weight_reconciliation_timer_->Enable(
-        std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
-    weight_reconciliation_scheduler_.Start();
-
-    // NOTE: The async HTTP metadata cleanup worker is started lazily in
-    // setHttpMetadataRemoteUrl() once http_metadata_remote_url_ is set,
-    // since that happens after this constructor returns (in
-    // WrappedMasterService).
-
-    dynamic_replication_.Start([this](const TenantId& tenant_id,
-                                      const std::string& key) {
-        // RFC #4700 slice 1: dynamic replica proposals mutate business
-        // metadata, so they stay out of the restore window.
-        if (!AdmitsBusinessWorkers()) {
-            return;
-        }
-        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        TrySubmitDynamicReplicaProposal(ObjectIdentity{tenant_id, key});
-    });
 
     if (!root_fs_dir_.empty()) {
         use_disk_replica_ = true;
         if (config.global_file_segment_size ==
             std::numeric_limits<int64_t>::max()) {
-            MasterMetricManager::instance().set_dfs_capacity_unlimited(true);
+            SetDfsCapacityUnlimited(true);
         } else {
-            MasterMetricManager::instance().inc_total_file_capacity(
+            master_total_file_capacity_bytes.Increment(
                 config.global_file_segment_size);
         }
     }
@@ -1174,12 +1361,12 @@ StorageEvictionHost MasterService::MakeStorageEvictionHost() {
             [this](metadata::Namespace& ns, const route::WriteGuard& hold) {
                 EraseMetadata(ns, hold, EraseMode::kFull);
             },
-        .admits_workers = [this] { return AdmitsBusinessWorkers(); },
+        .admits_workers = [this] { return IsStarted(); },
         .with_state_read_lock =
             [this](const std::function<void()>& fn) {
                 std::shared_lock<std::shared_mutex> shared_lock(
                     master_state_mutex_);
-                if (!AdmitsBusinessWorkers()) {
+                if (!IsStarted()) {
                     return false;
                 }
                 fn();
@@ -1243,77 +1430,268 @@ void MasterService::InitDfsAllocatorFromEnvironment(
     (void)dfs_manager_.Init(dfs_config, MakeStorageEvictionHost());
 }
 
-MasterService::~MasterService() {
-    ha_journal_.RequestStop();
-    dfs_manager_.Stop();
-    kvcs_manager_.Stop();
-    // Stop and join the threads
+namespace {
+
+const char* LifecycleStateToString(MasterService::LifecycleState state) {
+    switch (state) {
+        case MasterService::LifecycleState::kInit:
+            return "Init";
+        case MasterService::LifecycleState::kRestoring:
+            return "Restoring";
+        case MasterService::LifecycleState::kRestoreFailed:
+            return "RestoreFailed";
+        case MasterService::LifecycleState::kRunning:
+            return "Running";
+        case MasterService::LifecycleState::kStopping:
+            return "Stopping";
+        case MasterService::LifecycleState::kStopped:
+            return "Stopped";
+    }
+    return "Unknown";
+}
+
+}  // namespace
+
+ErrorCode MasterService::Start(ErrorCode* kv_event_error) {
+    if (kv_event_error != nullptr) {
+        *kv_event_error = ErrorCode::OK;
+    }
+    std::lock_guard<std::mutex> lock(lifecycle_control_mutex_);
+    const LifecycleState current = state_.load(std::memory_order_acquire);
+    if (current == LifecycleState::kRunning) {
+        return ErrorCode::OK;
+    }
+    if (current != LifecycleState::kInit) {
+        LOG(ERROR) << "Start: refusing transition from "
+                   << LifecycleStateToString(current);
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+
+    struct StartRollback {
+        MasterService* service;
+        bool active{true};
+        void Dismiss() noexcept { active = false; }
+        ~StartRollback() {
+            if (active) {
+                service->StopWorkersAndPublisherLocked();
+            }
+        }
+    } rollback{this};
+
+    // Resolve KV publishing to active or disabled before launching workers
+    // that can mutate KV state. On bind/config failure, log and keep serving
+    // with publishing disabled, reporting the publisher error via
+    // kv_event_error.
+    const ErrorCode kv_err = kv_event_publisher_.Start();
+    if (kv_err != ErrorCode::OK) {
+        LOG(ERROR) << "Failed to start KV event publisher: " << toString(kv_err)
+                   << "; continuing with KV event publishing disabled";
+        if (kv_event_error != nullptr) {
+            *kv_event_error = kv_err;
+        }
+    }
+
+    try {
+        // A restore with conflict repairs may already have started the
+        // writer. Start is idempotent and runs before any other producer.
+        if (const ErrorCode err = ha_journal_.Start(); err != ErrorCode::OK) {
+            return err;
+        }
+        if (enable_oplog_snapshot_) {
+            if (const ErrorCode err = ha_journal_.StartPruning(
+                    oplog_prune_chunk_batch_count_,
+                    oplog_prune_max_batches_per_second_);
+                err != ErrorCode::OK) {
+                LOG(ERROR) << "Failed to start batch OpLog pruning worker: "
+                           << toString(err);
+                return err;
+            }
+            LOG(INFO) << "Batch OpLog pruning worker started, chunk_batches="
+                      << oplog_prune_chunk_batch_count_
+                      << ", max_batches_per_second="
+                      << oplog_prune_max_batches_per_second_;
+        }
+
+        // Start owned lifecycles before any raw std::thread so cleanup can
+        // accept work before expiry can retire a session.
+        client_offboarding_worker_.Start();
+        client_sessions_.Start();
+        VLOG(1) << "action=start_client_session_plane";
+        kvcs_manager_.Start();
+        dfs_manager_.Start();
+
+        eviction_running_ = true;
+        eviction_thread_ =
+            std::thread(&MasterService::EvictionThreadFunc, this);
+        VLOG(1) << "action=start_eviction_thread";
+
+#ifdef USE_NOF
+        nof_heartbeat_timer_->Enable();
+        nof_heartbeat_scheduler_.Start();
+        VLOG(1) << "action=start_nof_heartbeat_thread";
+#endif
+
+        // Start shared lightweight periodic timers (drain dispatch + task
+        // cleanup).
+        if (job_dispatch_timer_) {
+            job_dispatch_timer_->Enable();
+        }
+        task_cleanup_timer_->Enable(
+            std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
+        periodic_scheduler_.Start();
+        VLOG(1) << "action=start_task_cleanup_thread";
+        VLOG(1) << "action=start_job_dispatch_thread";
+
+        weight_reconciliation_timer_->Enable(
+            std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
+        weight_reconciliation_scheduler_.Start();
+
+        StartReplicaCleanupWorker();
+
+        if (!http_metadata_remote_url_.empty() &&
+            !http_metadata_cleanup_thread_.joinable()) {
+            http_metadata_cleanup_running_ = true;
+            http_metadata_cleanup_thread_ = std::thread(
+                &MasterService::HttpMetadataCleanupThreadFunc, this);
+            LOG(INFO) << "HTTP metadata cleanup worker thread started";
+        }
+
+        dynamic_replication_.Start(
+            [this](const TenantId& tenant_id, const std::string& key) {
+                if (!IsStarted()) {
+                    return;
+                }
+                std::shared_lock<std::shared_mutex> shared_lock(
+                    master_state_mutex_);
+                TrySubmitDynamicReplicaProposal(ObjectIdentity{tenant_id, key});
+            });
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "MasterService::Start failed launching workers: "
+                   << e.what();
+        return ErrorCode::INTERNAL_ERROR;
+    } catch (...) {
+        LOG(ERROR) << "MasterService::Start failed launching workers: unknown "
+                      "exception";
+        return ErrorCode::INTERNAL_ERROR;
+    }
+
+    // A concurrent RequestStop permanently closes admission. Never expose
+    // even a transient running state after that signal.
+    LifecycleState expected = LifecycleState::kInit;
+    if (!state_.compare_exchange_strong(expected, LifecycleState::kRunning,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+        LOG(WARNING) << "Start: stop requested concurrently during worker "
+                        "startup; rolling back";
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+
+    rollback.Dismiss();
+    if (memory_eviction_) {
+        memory_eviction_->coordinator.NotifyMemoryHighWatermark();
+    }
+    LOG(INFO) << "Master lifecycle -> Running";
+    return ErrorCode::OK;
+}
+
+void MasterService::RequestStop(StopMode mode) {
+    LifecycleState current = state_.load(std::memory_order_acquire);
+    while (current != LifecycleState::kStopping &&
+           current != LifecycleState::kStopped &&
+           !state_.compare_exchange_weak(current, LifecycleState::kStopping,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+    }
+
+    ha_journal_.RequestStop(/*graceful_drain=*/mode ==
+                            StopMode::kGracefulDrain);
+
+    periodic_scheduler_.RequestStop();
+    graceful_unmount_scheduler_.RequestStop();
+    replica_cleanup_scheduler_.RequestStop();
+    weight_reconciliation_scheduler_.RequestStop();
+#ifdef USE_NOF
+    nof_heartbeat_scheduler_.RequestStop();
+#endif
+
+    client_sessions_.RequestStop();
+    dynamic_replication_.RequestStop();
+    dfs_manager_.RequestStop();
+    kvcs_manager_.RequestStop();
     eviction_running_ = false;
     if (memory_eviction_) {
         memory_eviction_->coordinator.Stop();
     }
-    // Close publication after the final expiry pass. Offboarding can
-    // continue processing retirements while journal waiters are released.
-    client_sessions_.Stop();
+    {
+        std::lock_guard<std::mutex> lk(http_metadata_cleanup_mutex_);
+        http_metadata_cleanup_running_ = false;
+        http_metadata_cleanup_queue_.clear();
+    }
+    http_metadata_cleanup_cv_.notify_all();
+}
 
-    http_metadata_cleanup_running_ = false;
-    // Resolve durability waits while every callback target is still alive,
-    // before joining workers that may be waiting for an OpLog publication.
-    // This releases publication waiters; in-flight backend I/O still follows
-    // the writer's shutdown contract and is not cancelled by the worker flag.
+void MasterService::Stop() {
+    std::lock_guard<std::mutex> lock(lifecycle_control_mutex_);
+    if (state_.load(std::memory_order_acquire) == LifecycleState::kStopped) {
+        return;
+    }
+    StopWorkersAndPublisherLocked();
+}
+
+void MasterService::StopWorkersAndPublisherLocked() {
+    // Stage 1: Signal producers without joining them. The runtime closes
+    // ingress and issues the same signal before it drains in-flight RPCs.
+    RequestStop(StopMode::kImmediate);
+
+    // Stage 2: Stop the batch OpLog pruner and writer FIRST while namespaces
+    // and kv_event_publisher_ remain alive. Stopping the writer rejects new
+    // appends, wakes/fails any pending AwaitDurable waiters (unblocking weight
+    // reconciliation), and drains durable callbacks.
     ha_journal_.Stop();
-    job_dispatch_active_.store(false, std::memory_order_release);
+
+    // Stage 3: Close retirement publication after the last expiry pass.
+    // Keep the offboarding consumer alive until publication is closed.
+    client_sessions_.Stop();
+    dfs_manager_.Stop();
+    kvcs_manager_.Stop();
     periodic_scheduler_.Stop();
     graceful_unmount_scheduler_.Stop();
     StopReplicaCleanupWorker();
-
-    // Wake sleepers so join() doesn't block for long sleep intervals.
-    http_metadata_cleanup_cv_.notify_all();
 
     if (eviction_thread_.joinable()) {
         eviction_thread_.join();
     }
 #ifdef USE_NOF
     nof_heartbeat_scheduler_.Stop();
-    nof_heartbeat_timer_.reset();
 #endif
-    job_dispatch_timer_.reset();
-    task_cleanup_timer_.reset();
     weight_reconciliation_scheduler_.Stop();
-    weight_reconciliation_timer_.reset();
-    if (http_metadata_cleanup_thread_.joinable()) {
-        http_metadata_cleanup_thread_.join();
-    }
     dynamic_replication_.Stop();
 
     client_offboarding_worker_.Stop();
 
-    // Segments still mounted here never went through CommitUnmountSegment;
-    // release their capacity contribution so the process-lifetime
-    // MasterMetricManager stays consistent when the next leadership term
-    // constructs a fresh MasterService and the clients remount.
-    segment_pool_.ReleaseCapacityMetrics();
-
+    // Stage 4: Join async sinks after all producers have exited while
+    // namespaces remain alive.
+    StopHttpMetadataCleanupLocked();
+    kv_event_publisher_.Stop();
     client_sessions_.Reset();
+
+    state_.store(LifecycleState::kStopped, std::memory_order_release);
+}
+
+MasterService::~MasterService() {
+    Stop();
+
+    // Segments still mounted here never went through CommitUnmountSegment;
+    // release their capacity contribution so process-lifetime storage metrics
+    // stay consistent when the next leadership term constructs a fresh
+    // MasterService and the clients remount.
+    segment_pool_.ReleaseCapacityMetrics();
 }
 
 void MasterService::SetBatchOpLogTerminalCallback(
     OrderedOpLogWriter::TerminalCallback callback) {
     ha_journal_.SetTerminalCallback(std::move(callback));
 }
-
-ErrorCode MasterService::StartBatchOpLogPruningWorker(
-    uint64_t chunk_batch_count, uint64_t max_batches_per_second) {
-    return ha_journal_.StartPruning(chunk_batch_count, max_batches_per_second);
-}
-
-void MasterService::RequestStopBatchOpLogPruningWorker() {
-    ha_journal_.RequestStop();
-}
-
-void MasterService::StopBatchOpLogPruningWorker() { ha_journal_.Stop(); }
-
-void MasterService::StopBatchOpLogWriter() { ha_journal_.Stop(); }
 
 TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
     TieredStorageUsageSnapshot snapshot;
@@ -2075,30 +2453,30 @@ void MasterService::SyncCacheTotalAccounting(ObjectMetadata& metadata) {
     const bool has_disk_cache_replica = HasCompletedDiskCacheReplica(metadata);
 
     if (!metadata.memory_cache_total_accounted && has_memory_cache_replica) {
-        MasterMetricManager::instance().inc_mem_cache_nums();
+        mem_cache_nums.Increment(1);
         metadata.memory_cache_total_accounted = true;
     } else if (metadata.memory_cache_total_accounted &&
                !has_memory_cache_replica) {
-        MasterMetricManager::instance().dec_mem_cache_nums();
+        mem_cache_nums.Decrement(1);
         metadata.memory_cache_total_accounted = false;
     }
 
     if (!metadata.disk_cache_total_accounted && has_disk_cache_replica) {
-        MasterMetricManager::instance().inc_file_cache_nums();
+        file_cache_nums.Increment(1);
         metadata.disk_cache_total_accounted = true;
     } else if (metadata.disk_cache_total_accounted && !has_disk_cache_replica) {
-        MasterMetricManager::instance().dec_file_cache_nums();
+        file_cache_nums.Decrement(1);
         metadata.disk_cache_total_accounted = false;
     }
 }
 
 void MasterService::AccountCacheTotalRemoval(ObjectMetadata& metadata) {
     if (metadata.memory_cache_total_accounted) {
-        MasterMetricManager::instance().dec_mem_cache_nums();
+        mem_cache_nums.Decrement(1);
         metadata.memory_cache_total_accounted = false;
     }
     if (metadata.disk_cache_total_accounted) {
-        MasterMetricManager::instance().dec_file_cache_nums();
+        file_cache_nums.Decrement(1);
         metadata.disk_cache_total_accounted = false;
     }
 }
@@ -2679,9 +3057,9 @@ auto MasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
 
 void MasterService::ApplySoftPinMetricDelta(int metric_delta) {
     if (metric_delta > 0) {
-        MasterMetricManager::instance().inc_soft_pin_key_count(metric_delta);
+        master_soft_pin_key_count.Increment(metric_delta);
     } else if (metric_delta < 0) {
-        MasterMetricManager::instance().dec_soft_pin_key_count(-metric_delta);
+        master_soft_pin_key_count.Decrement(-metric_delta);
     }
 }
 
@@ -2730,7 +3108,7 @@ void MasterService::CleanupExpiredSoftPins(
         }
     }
     if (expired_count > 0) {
-        MasterMetricManager::instance().dec_soft_pin_key_count(expired_count);
+        master_soft_pin_key_count.Decrement(expired_count);
     }
 }
 
@@ -2743,7 +3121,12 @@ void MasterService::StopReplicaCleanupWorker() {
 }
 
 void MasterService::ScheduleReplicaCleanup() {
-    if (replica_cleanup_timer_) {
+    if (!replica_cleanup_timer_) {
+        return;
+    }
+    const LifecycleState state = state_.load(std::memory_order_acquire);
+    if (state != LifecycleState::kStopping &&
+        state != LifecycleState::kStopped) {
         replica_cleanup_timer_->Enable();
     }
 }
@@ -3001,7 +3384,7 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
         if (!job.local_ssd_unregistered) {
             if (auto result = UnregisterLocalSsdClient(job.client_id)) {
                 if (result->reported_capacity > 0) {
-                    MasterMetricManager::instance().dec_total_file_capacity(
+                    master_total_file_capacity_bytes.Decrement(
                         result->reported_capacity);
                     quota_recompute_needed = true;
                 }
@@ -3075,9 +3458,7 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
 }
 
 void MasterService::RunTaskCleanupTick() {
-    // RFC #4700 slice 1: task pruning, soft-pin expiry and dynamic
-    // replication cleanup all mutate business metadata.
-    if (!AdmitsBusinessWorkers()) {
+    if (!IsStarted()) {
         return;
     }
 
@@ -3092,7 +3473,7 @@ void MasterService::RunTaskCleanupTick() {
 }
 
 void MasterService::RunWeightReconciliationTick() {
-    if (!AdmitsBusinessWorkers()) {
+    if (!IsStarted()) {
         return;
     }
     const auto now_ms = static_cast<uint64_t>(
@@ -3245,7 +3626,11 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
         graceful_unmount_deadlines_.Schedule(
             {segment_id, client_id, *generation}, expire_time);
     }
-    graceful_unmount_scheduler_.Start();
+    const LifecycleState state = state_.load(std::memory_order_acquire);
+    if (state != LifecycleState::kStopping &&
+        state != LifecycleState::kStopped) {
+        graceful_unmount_scheduler_.Start();
+    }
     return {};
 }
 
@@ -3623,8 +4008,8 @@ void MasterService::NoteLegacyStandbyRejection(LegacyRestoreContext& ctx,
     ++ctx.rejected_count;
     LOG(WARNING) << "RestoreFromStandbySnapshot: skipping object, key="
                  << entry.key << ", reason=" << reason;
-    MasterMetricManager::instance().inc_standby_restore_rejected_objects(
-        reason);
+    mooncake_ha_standby_restore_rejected_objects_total.Add({reason}).Increment(
+        1);
 }
 
 tl::expected<void, ErrorCode> MasterService::ValidateLegacyStandbyEntries(
@@ -3950,9 +4335,7 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
         auto& metadata = accessor.Get();
         metadata.MutablePart(0).SetChecksum(standby_meta.object_checksum);
         metadata.session_id = standby_meta.session_id.value_or("");
-        const uint8_t live_media = KvMediaMasksForMetadata(metadata).live;
-        accessor.GetState().announced_kv_media = live_media;
-        accessor.GetState().live_kv_media = live_media;
+        KvEventPublisher::SeedRestoredObject(metadata, accessor.GetState());
         route::ObjectRef ref{object.user_key, generation};
         // Record each live memory replica on its orphaned segment while the
         // object is already held, avoiding a second pass over installed keys.
@@ -4037,29 +4420,6 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromBatchOpLogPromotion(
                                    chunk_object_count, max_replica_id, nullptr);
 }
 
-// Restore lifecycle (RFC #4700, slice 1). Defined next to the restore
-// implementation it guards.
-namespace {
-
-const char* RestoreLifecycleStateToString(
-    MasterService::RestoreLifecycleState state) {
-    switch (state) {
-        case MasterService::RestoreLifecycleState::kConstructed:
-            return "Constructed";
-        case MasterService::RestoreLifecycleState::kRecovering:
-            return "Recovering";
-        case MasterService::RestoreLifecycleState::kReady:
-            return "Ready";
-        case MasterService::RestoreLifecycleState::kServing:
-            return "Serving";
-        case MasterService::RestoreLifecycleState::kFailed:
-            return "Failed";
-    }
-    return "Unknown";
-}
-
-}  // namespace
-
 tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
     const std::vector<StandbyObjectEntry>* legacy_objects,
     const StandbyMetadataStore* metadata_store,
@@ -4067,101 +4427,47 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
     const std::vector<StandbySegmentInfo>& segments, size_t chunk_object_count,
     std::optional<ReplicaID> expected_max_replica_id,
     const WeightMetadataSnapshot* legacy_weight_metadata) {
-    // Lifecycle bookkeeping around the restore (RFC #4700, slice 1). The
-    // restore itself keeps its existing retry semantics: a replacement
-    // restore from Ready or Failed is still allowed and is exercised by
-    // the HA tests (allocator rebind, discard-repair retry). The one
-    // refused entry is Serving: the RFC's proposed no-cycles-out-of-
-    // Serving constraint. master_state_mutex_ stays in place, so this
-    // slice adds no locking behavior.
-    //
-    // Admission is single-flight: the state transition into Recovering is
-    // the admission token, so a second restore that overlaps an in-flight
-    // one is refused instead of running. Without that, two overlapping
-    // callers could each publish their own outcome and the first one to
-    // finish would return the lifecycle to Ready while the other is still
-    // rewriting metadata. Overlapping restores are not a supported way to
-    // retry -- a retry starts after the previous attempt returned.
-    RestoreLifecycleState expected =
-        lifecycle_state_.load(std::memory_order_acquire);
-    if (expected == RestoreLifecycleState::kServing) {
-        LOG(ERROR) << "RestoreFromStandbyState: refusing restore of a "
-                      "serving service (lifecycle state="
-                   << RestoreLifecycleStateToString(expected) << ")";
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    if (expected == RestoreLifecycleState::kRecovering) {
-        LOG(ERROR) << "RestoreFromStandbyState: refusing a second restore "
-                      "while one is already in flight";
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    if (!lifecycle_state_.compare_exchange_strong(
-            expected, RestoreLifecycleState::kRecovering,
-            std::memory_order_acq_rel)) {
-        LOG(ERROR) << "RestoreFromStandbyState: lost the admission race "
-                      "(lifecycle state="
-                   << RestoreLifecycleStateToString(expected) << ")";
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    // A private candidate can retry from kInit or kRestoreFailed until Start()
+    // or RequestStop() closes restore admission. kRestoring excludes a second
+    // restore while the first rewrites metadata outside
+    // lifecycle_control_mutex_.
+    {
+        std::lock_guard<std::mutex> lock(lifecycle_control_mutex_);
+        LifecycleState expected = state_.load(std::memory_order_acquire);
+        if (expected != LifecycleState::kInit &&
+            expected != LifecycleState::kRestoreFailed) {
+            LOG(ERROR) << "RestoreFromStandbyState: refusing restore in state="
+                       << LifecycleStateToString(expected);
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        if (!state_.compare_exchange_strong(
+                expected, LifecycleState::kRestoring, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            LOG(ERROR) << "RestoreFromStandbyState: refusing restore in state="
+                       << LifecycleStateToString(expected);
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
     }
 
     auto result = RestoreFromStandbyStateCore(
         legacy_objects, metadata_store, initial_oplog_sequence_id, segments,
         chunk_object_count, expected_max_replica_id, legacy_weight_metadata);
 
-    lifecycle_state_.store(result.has_value() ? RestoreLifecycleState::kReady
-                                              : RestoreLifecycleState::kFailed,
-                           std::memory_order_release);
-    LOG(INFO) << "Restore lifecycle -> "
-              << RestoreLifecycleStateToString(lifecycle_state_.load());
+    const LifecycleState next = result.has_value()
+                                    ? LifecycleState::kInit
+                                    : LifecycleState::kRestoreFailed;
+    LifecycleState expected = LifecycleState::kRestoring;
+    if (state_.compare_exchange_strong(expected, next,
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire)) {
+        LOG(INFO) << "Master lifecycle -> " << LifecycleStateToString(next);
+    } else {
+        LOG(INFO) << "Master lifecycle remained "
+                  << LifecycleStateToString(expected) << " after restore";
+    }
     return result;
-}
-
-MasterService::RestoreLifecycleState MasterService::GetRestoreLifecycleState()
-    const {
-    return lifecycle_state_.load(std::memory_order_acquire);
-}
-
-void MasterService::MarkReadyForServing() {
-    RestoreLifecycleState expected = RestoreLifecycleState::kConstructed;
-    if (!lifecycle_state_.compare_exchange_strong(
-            expected, RestoreLifecycleState::kReady)) {
-        LOG(ERROR) << "MarkReadyForServing: refusing transition from "
-                   << RestoreLifecycleStateToString(lifecycle_state_.load());
-        return;
-    }
-    LOG(INFO) << "Restore lifecycle -> Ready (non-HA initialization)";
-}
-
-void MasterService::ActivateServing() {
-    RestoreLifecycleState expected = RestoreLifecycleState::kReady;
-    if (!lifecycle_state_.compare_exchange_strong(
-            expected, RestoreLifecycleState::kServing)) {
-        LOG(ERROR) << "ActivateServing: refusing transition from "
-                   << RestoreLifecycleStateToString(lifecycle_state_.load());
-        return;
-    }
-    LOG(INFO) << "Restore lifecycle -> Serving";
-}
-
-bool MasterService::AdmitsBusinessWorkers() const {
-    // Admission is evaluated once per worker iteration, so it gates the
-    // start of business work, not work already in progress: a worker that
-    // passed this check before the restore window opened runs its current
-    // iteration to completion. In this slice that is safe because the
-    // restore core still holds master_state_mutex_ exclusively, which is
-    // what actually excludes in-flight business work. A slice that removes
-    // that lock from these paths must add an explicit quiesce step
-    // (drain or epoch) instead of relying on this predicate.
-    switch (lifecycle_state_.load(std::memory_order_acquire)) {
-        case RestoreLifecycleState::kRecovering:
-        case RestoreLifecycleState::kFailed:
-            return false;
-        case RestoreLifecycleState::kConstructed:
-        case RestoreLifecycleState::kReady:
-        case RestoreLifecycleState::kServing:
-            return true;
-    }
-    return false;
 }
 
 tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
@@ -4555,7 +4861,6 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         for (const auto& [tenant, ref] : installed) {
             MetadataAccessorRW accessor(this, tenant, ref);
             if (accessor.IsPublished()) {
-                accessor.GetState().announced_kv_media = 0;
                 accessor.Erase();
             }
         }
@@ -4605,6 +4910,13 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     }
     if ((!repair_remove_keys.empty() || !repair_canonical_keys.empty()) &&
         ha_journal_.IsActive()) {
+        // A private candidate may start the journal for durable repair,
+        // never the KV publisher or business workers.
+        if (auto err = ha_journal_.Start(); err != ErrorCode::OK) {
+            RequestStop();
+            rollback_restored_state();
+            return tl::make_unexpected(err);
+        }
         std::vector<OpLogEntry> repair_entries;
         repair_entries.reserve(repair_remove_keys.size() +
                                repair_canonical_keys.size());
@@ -5090,7 +5402,7 @@ auto MasterService::GetReplicaList(const std::string& key,
     auto resp = [&]() -> tl::expected<GetReplicaListResponse, ErrorCode> {
         MetadataAccessorRO accessor(this, object_id);
 
-        MasterMetricManager::instance().inc_total_get_nums();
+        total_get_nums.Increment(1);
 
         if (!accessor.Exists()) {
             VLOG(1) << "key=" << key << ", info=object_not_found";
@@ -5126,16 +5438,16 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
 
     // TODO: NoF SSD support (ranhaojia)
     if (replica_list[0].is_memory_replica()) {
-        MasterMetricManager::instance().inc_mem_cache_hit_nums();
-        MasterMetricManager::instance().inc_mem_cache_hit_bytes(
+        mem_cache_hit_nums.Increment(1);
+        mem_cache_hit_bytes_total.Increment(
             static_cast<int64_t>(metadata.TotalLength()));
     } else if (replica_list[0].is_local_disk_replica() ||
                replica_list[0].is_disk_replica()) {
-        MasterMetricManager::instance().inc_file_cache_hit_nums();
-        MasterMetricManager::instance().inc_file_cache_hit_bytes(
+        file_cache_hit_nums.Increment(1);
+        file_cache_hit_bytes_total.Increment(
             static_cast<int64_t>(metadata.TotalLength()));
     }
-    MasterMetricManager::instance().inc_valid_get_nums();
+    valid_get_nums.Increment(1);
     // Grant the lease while the key still protects the advertised replicas.
     metadata.GrantReadLease(std::chrono::milliseconds(default_kv_lease_ttl_));
 
@@ -5234,7 +5546,7 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
     ReadFollowUps follow_ups;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
-        MasterMetricManager::instance().inc_total_get_nums();
+        total_get_nums.Increment(1);
         MetadataAccessorRO accessor(this, normalized_tenant, keys[i]);
         if (!accessor.Exists()) {
             VLOG(1) << "key=" << keys[i] << ", info=object_not_found";
@@ -5378,7 +5690,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
             if (write_mode != ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
-                MasterMetricManager::instance().inc_put_start_alloc_failures();
+                master_put_start_alloc_failures_total.Increment(1);
                 if (should_request_memory_eviction) {
                     need_mem_eviction_ = true;
                     if (eviction_ratio_ > 0.0) {
@@ -5413,7 +5725,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
             if (write_mode != ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
-                MasterMetricManager::instance().inc_put_start_alloc_failures();
+                master_put_start_alloc_failures_total.Increment(1);
                 need_nof_eviction_ = true;
                 return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
             }
@@ -5437,7 +5749,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
              allocated_memory_replicas != config.replica_num) ||
             (config.nof_replica_num > 0 &&
              allocated_nof_replicas != config.nof_replica_num)) {
-            MasterMetricManager::instance().inc_put_start_alloc_failures();
+            master_put_start_alloc_failures_total.Increment(1);
             if (config.replica_num > 0 &&
                 allocated_memory_replicas != config.replica_num &&
                 should_request_memory_eviction) {
@@ -5465,7 +5777,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
     // redundancy instead of failing silently.
     if (allocated_memory_replicas < config.replica_num ||
         allocated_nof_replicas < config.nof_replica_num) {
-        MasterMetricManager::instance().inc_put_start_partial_allocations();
+        master_put_start_partial_allocations_total.Increment(1);
         LOG(WARNING) << "key=" << key << ", action=put_start_partial_allocation"
                      << ", requested_memory_replicas=" << config.replica_num
                      << ", allocated_memory_replicas="
@@ -7356,8 +7668,10 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         });
                     // Pending durable removals may still retain a tier, but
                     // no replica may advertise the contents being overwritten.
-                    accessor.GetState().kv_content_invalidated =
-                        !eligible_replica_ids.empty();
+                    if (!eligible_replica_ids.empty()) {
+                        KvEventPublisher::InvalidateContent(
+                            accessor.GetState());
+                    }
                     metadata.BeginSessionTag(config.SessionId(),
                                              eligible_replica_ids);
                     metadata.BeginSoftPinAction(
@@ -8864,15 +9178,14 @@ long MasterService::RemoveAll(bool force) {
     int64_t total_freed_size = 0;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     auto now = std::chrono::system_clock::now();
-    // Tracking which tenants ended up empty costs a hash insert per visited
-    // tenant, so it is skipped entirely when nobody is listening for `cleared`.
-    const bool track_cleared_tenants =
-        KvEventsEnabled() || kv_track_tenant_epochs_;
     // Baselines must be read before the scan starts, not at first sight of each
     // tenant: a commit can land in a tenant the walk already passed while that
     // tenant is still unseen, and a per-tenant read would then fold that commit
     // into its own baseline and wrongly conclude nothing raced.
-    const auto epoch_baseline = SnapshotKvTenantEpochs(track_cleared_tenants);
+    // Tracking which tenants ended up empty costs a hash insert per visited
+    // tenant, so it is skipped entirely when nobody is listening for `cleared`.
+    const auto epoch_baseline = kv_event_publisher_.SnapshotEpochs();
+    const bool track_cleared_tenants = epoch_baseline.has_value();
     std::unordered_set<std::string> tenants_seen;
     std::unordered_set<std::string> tenants_with_remaining_objects;
 
@@ -8906,9 +9219,9 @@ long MasterService::RemoveAll(bool force) {
     if (track_cleared_tenants) {
         for (const auto& tenant : tenants_seen) {
             if (!tenants_with_remaining_objects.contains(tenant)) {
-                PublishKvClearedIfEpochUnchanged(
-                    TenantId(tenant),
-                    epoch_baseline[KvTenantEpochSlot(tenant)]);
+                const TenantId tid(tenant);
+                kv_event_publisher_.PublishClearedIfEpochUnchanged(
+                    tid, *epoch_baseline);
             }
         }
     }
@@ -8925,7 +9238,7 @@ long MasterService::RemoveAll(const TenantId& tenant_id, bool force) {
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     // This overload knows its tenant up front, so the epoch can be read before
     // the scan starts rather than at first sight of an object.
-    const uint64_t entry_epoch = ReadKvTenantEpoch(normalized_tenant.value());
+    const auto entry_epoch = kv_event_publisher_.ReadEpoch(normalized_tenant);
 
     // A `cleared` event means "this tenant is now empty". Deciding that from
     // the tenant's remaining objects is wrong in both directions: a tenant
@@ -8938,8 +9251,10 @@ long MasterService::RemoveAll(const TenantId& tenant_id, bool force) {
         kv_remove_all_tenant_hook_(normalized_tenant);
     }
 
-    if (result.saw_object && !result.skipped_object) {
-        PublishKvClearedIfEpochUnchanged(normalized_tenant, entry_epoch);
+    if (entry_epoch.has_value() && result.saw_object &&
+        !result.skipped_object) {
+        kv_event_publisher_.PublishClearedIfEpochUnchanged(normalized_tenant,
+                                                           *entry_epoch);
     }
 
     VLOG(1) << "action=remove_all_objects"
@@ -9192,7 +9507,7 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
         return {};
     }
     if (unregistered->reported_capacity > 0) {
-        MasterMetricManager::instance().dec_total_file_capacity(
+        master_total_file_capacity_bytes.Decrement(
             unregistered->reported_capacity);
     }
     if (offload_async_ && !unregistered->ended_offloads.empty()) {
@@ -9291,11 +9606,10 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
     int64_t old_capacity = capacity->previous_bytes;
     if (ssd_total_capacity_bytes != old_capacity) {
         if (old_capacity > 0) {
-            MasterMetricManager::instance().dec_total_file_capacity(
-                old_capacity);
+            master_total_file_capacity_bytes.Decrement(old_capacity);
         }
         if (ssd_total_capacity_bytes > 0) {
-            MasterMetricManager::instance().inc_total_file_capacity(
+            master_total_file_capacity_bytes.Increment(
                 ssd_total_capacity_bytes);
         }
     }
@@ -9378,8 +9692,8 @@ auto MasterService::NotifyOffloadSuccess(
                             *offloading_task->weight_operation_id);
                     }
                     accessor.GetState().ClearOffloadingTask();
-                    MasterMetricManager::instance().inc_offload_failed(
-                        UuidToString(client_id));
+                    master_offload_failed_total.Add({UuidToString(client_id)})
+                        .Increment(1);
                     // Async: the next round would queue the key again at
                     // once, for the store that just failed it. The key keeps
                     // its rank, and a round that may drop ignores the wait.
@@ -9465,8 +9779,9 @@ auto MasterService::NotifyOffloadSuccess(
                         replicas.emplace_back(std::move(replica));
                         obj_metadata.AddReplicas(std::move(replicas));
                         SyncCacheTotalAccounting(obj_metadata);
-                        MasterMetricManager::instance().inc_offload_completed(
-                            UuidToString(client_id));
+                        master_offload_completed_total
+                            .Add({UuidToString(client_id)})
+                            .Increment(1);
                         added_new_local_disk_replica = true;
                     } else {
                         obj_metadata.VisitReplicas(
@@ -9495,9 +9810,8 @@ auto MasterService::NotifyOffloadSuccess(
                     // the KV delta reports the memory gone.
                     if (offload_async_ && evict_copy && task_ended &&
                         segment_mounted) {
-                        MasterMetricManager::instance()
-                            .observe_offload_evict_write_latency(
-                                MicrosSince(queued_at));
+                        master_offload_evict_write_latency_ms.Observe(
+                            MicrosSince(queued_at) / 1000);
                         freed_on_landing =
                             memory_eviction_->FreeLandedOffloadSource(
                                 accessor, queued_at);
@@ -9512,7 +9826,7 @@ auto MasterService::NotifyOffloadSuccess(
             // or replaced, or its task ended (failed, expired, unmounted).
             // Its source may have been freed and reused meanwhile, so its
             // bytes are never registered, nor do they create the key.
-            MasterMetricManager::instance().inc_offload_evict_stale_landing();
+            master_offload_evict_stale_landings_total.Increment(1);
             continue;
         }
         if (!handled_existing_object) {
@@ -9640,10 +9954,11 @@ tl::expected<uint64_t, ErrorCode> MasterService::PushOffloadingQueue(
         }
         if (err == ErrorCode::KEYS_ULTRA_LIMIT) {
             if (tracked != nullptr) {
-                MasterMetricManager::instance().inc_offload_evict_no_room();
+                master_offload_evict_no_room_total.Increment(1);
             } else {
-                MasterMetricManager::instance().inc_offload_enqueue_rejected(
-                    UuidToString(*client_id));
+                master_offload_enqueue_rejected_total
+                    .Add({UuidToString(*client_id)})
+                    .Increment(1);
             }
         }
         return tl::make_unexpected(err);
@@ -9651,8 +9966,7 @@ tl::expected<uint64_t, ErrorCode> MasterService::PushOffloadingQueue(
     if (mirror_clients) {
         mirror_clients->push_back(*client_id);
     }
-    MasterMetricManager::instance().inc_offload_enqueued(
-        UuidToString(*client_id));
+    master_offload_enqueued_total.Add({UuidToString(*client_id)}).Increment(1);
     return *queued;
 }
 
@@ -9681,8 +9995,8 @@ bool MasterService::CancelQueuedOffloadTask(route::ObjectState& state,
         return false;
     }
 
-    MasterMetricManager::instance().inc_offload_cancelled(
-        UuidToString(mirror_clients[0]));
+    master_offload_cancelled_total.Add({UuidToString(mirror_clients[0])})
+        .Increment(1);
     state.ClearOffloadingTask();
     return true;
 }
@@ -9806,11 +10120,10 @@ size_t MasterService::RunPromotionCandidateRetry() {
                 TryPushPromotionQueue(object_id, /*record_candidate=*/false);
             if (result == PromotionQueueResult::kQueued) {
                 queued++;
-                MasterMetricManager::instance()
-                    .inc_promotion_candidate_admitted();
+                master_promotion_candidate_admitted_total.Increment(1);
             } else if (PromotionCandidateTracker::IsTransient(result)) {
-                MasterMetricManager::instance()
-                    .inc_promotion_candidate_admission_rejected();
+                master_promotion_candidate_admission_rejected_total.Increment(
+                    1);
                 BackoffCandidate(object_id, result);
             } else {
                 EraseCandidate(object_id);
@@ -10015,7 +10328,7 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
     const uint8_t freq = force ? std::numeric_limits<uint8_t>::max()
                                : promotion_sketch_->increment(admission_key);
     if (!force && freq < promotion_admission_threshold_) {
-        MasterMetricManager::instance().inc_promotion_rejected_frequency();
+        master_promotion_rejected_frequency_total.Increment(1);
         return PromotionQueueResult::kFrequencyRejected;
     }
 
@@ -10024,7 +10337,7 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
     // sample and the actual allocation in PromotionAllocStart).
     const double used_ratio = segment_pool_.GetMemoryUsage().used_ratio();
     if (used_ratio >= eviction_high_watermark_ratio_) {
-        MasterMetricManager::instance().inc_promotion_rejected_watermark();
+        master_promotion_rejected_watermark_total.Increment(1);
         if (record_candidate && !force) {
             MetadataAccessorRW accessor(this, object_id);
             if (accessor.Exists()) {
@@ -10096,7 +10409,7 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
     // relaxed because the value is purely advisory.
     if (promotion_in_flight_.load(std::memory_order_relaxed) >=
         promotion_queue_limit_) {
-        MasterMetricManager::instance().inc_promotion_rejected_cap();
+        master_promotion_rejected_cap_total.Increment(1);
         if (record_candidate && !force) {
             promotion_candidates_.RecordLocked(
                 object_id.tenant_id, key, state, freq,
@@ -10155,8 +10468,8 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
         .source_pin = std::move(source_pin),
     });
     promotion_in_flight_.fetch_add(1, std::memory_order_relaxed);
-    MasterMetricManager::instance().inc_promotion_in_flight();
-    MasterMetricManager::instance().inc_promotion_admitted();
+    master_promotion_in_flight.Increment(1);
+    master_promotion_admitted_total.Increment(1);
     VLOG(1) << "promotion_queued key=" << key << " size=" << object_size;
     return PromotionQueueResult::kQueued;
 }
@@ -10244,7 +10557,7 @@ auto MasterService::RegisterPrefetchTask(const UUID& client_id,
         .source_pin = source->Pin(),
     });
     promotion_in_flight_.fetch_add(1, std::memory_order_relaxed);
-    MasterMetricManager::instance().inc_promotion_in_flight();
+    master_promotion_in_flight.Increment(1);
     VLOG(1) << "prefetch_task_registered key=" << object_id.user_key
             << " size=" << object_size;
     return {};
@@ -10485,14 +10798,14 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
     const uint64_t completed_bytes = promotion_task->object_size;
     accessor.GetState().ClearPromotionTask();
     promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
-    MasterMetricManager::instance().dec_promotion_in_flight();
+    master_promotion_in_flight.Decrement(1);
     if (committed) {
         SyncCacheTotalAccounting(metadata);
-        MasterMetricManager::instance().inc_promotion_completed();
-        MasterMetricManager::instance().inc_promotion_completed_bytes(
+        master_promotion_completed_total.Increment(1);
+        master_promotion_completed_bytes_total.Increment(
             static_cast<int64_t>(completed_bytes));
     } else {
-        MasterMetricManager::instance().inc_promotion_cancelled();
+        master_promotion_cancelled_total.Increment(1);
     }
 
     // Erase the per-client promotion mailbox entry (best-effort; the
@@ -10558,8 +10871,8 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     const bool from_prefetch = promotion_task->from_prefetch;
     accessor.GetState().ClearPromotionTask();
     promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
-    MasterMetricManager::instance().dec_promotion_in_flight();
-    MasterMetricManager::instance().inc_promotion_failed();
+    master_promotion_in_flight.Decrement(1);
+    master_promotion_failed_total.Increment(1);
 
     // A transient execution failure (DRAM pressure at AllocStart, a TE write
     // flake, SSD throttling) must not silently kill the promotion: re-record
@@ -10590,7 +10903,7 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
             LOG(WARNING) << "promotion_execution_gave_up key="
                          << object_id.user_key
                          << " failures=" << prior_failures;
-            MasterMetricManager::instance().inc_promotion_execution_gave_up();
+            master_promotion_execution_gave_up_total.Increment(1);
         } else {
             const auto admission_key =
                 object_id.tenant_id.MakeScopedKey(object_id.user_key);
@@ -10633,7 +10946,7 @@ void MasterService::EvictionThreadFunc() {
         // eviction, expired-processing discard and promotion retry all
         // mutate business metadata, so none of them runs while a promotion
         // restore is in flight.
-        if (!AdmitsBusinessWorkers()) {
+        if (!IsStarted()) {
             coordinator.WaitForNextCycle(/*keep_draining_memory=*/false);
             continue;
         }
@@ -10964,8 +11277,8 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         LOG(WARNING) << "Promotion task expired for key: " << key;
         accessor.GetState().ClearPromotionTask();
         promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
-        MasterMetricManager::instance().dec_promotion_in_flight();
-        MasterMetricManager::instance().inc_promotion_expired();
+        master_promotion_in_flight.Decrement(1);
+        master_promotion_expired_total.Increment(1);
     }
 
     if (!discarded_replicas.empty()) {
@@ -11091,8 +11404,9 @@ void MasterService::DetachOrCancelOffload(ObjectMetadata& metadata,
         local_ssd_task_dispatcher_.CancelOffloadsIfAllPending(
             task.mirror_clients, object_id.tenant_id, object_id.user_key)) {
         if (!task.mirror_clients.empty()) {
-            MasterMetricManager::instance().inc_offload_cancelled(
-                UuidToString(task.mirror_clients[0]));
+            master_offload_cancelled_total
+                .Add({UuidToString(task.mirror_clients[0])})
+                .Increment(1);
         }
         state.ClearOffloadingTask();
         return;
@@ -11127,7 +11441,7 @@ void MasterService::DetachOrCancelOffload(ObjectMetadata& metadata,
         clients, object_id.tenant_id, object_id.user_key, token,
         std::move(source), expires_at);
     if (detached.held_by > 0) {
-        MasterMetricManager::instance().inc_offload_evict_detached();
+        master_offload_evict_detached_total.Increment(1);
     }
 }
 
@@ -11227,15 +11541,14 @@ MasterService::BatchEvictResult MasterService::BatchEvict(
     // Counted here, not by the evictor's observers: releasing discarded
     // replicas is progress too, and only the round sees it. A round with
     // nothing filed and nothing released had nothing to succeed or fail at.
-    auto& metrics = MasterMetricManager::instance();
     if (made_progress) {
         const auto objects = static_cast<int64_t>(report.evicted_objects);
         const auto bytes = static_cast<int64_t>(report.released_bytes);
-        metrics.inc_eviction_success(objects, bytes);
-        metrics.inc_mem_eviction_success(objects, bytes);
+        RecordEvictionSuccess(objects, bytes);
+        RecordMemEvictionSuccess(objects, bytes);
     } else if (report.filed > 0) {
-        metrics.inc_eviction_fail();
-        metrics.inc_mem_eviction_fail();
+        RecordEvictionFail();
+        RecordMemEvictionFail();
     }
     return {.freed_memory = freed_memory, .made_progress = made_progress};
 }
@@ -11392,16 +11705,16 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
 
     if (evicted_count > 0) {
         need_nof_eviction_ = false;
-        MasterMetricManager::instance().inc_eviction_success(evicted_count,
-                                                             total_freed_size);
-        MasterMetricManager::instance().inc_nof_eviction_success(
-            evicted_count, total_freed_size);
+        RecordEvictionSuccess(evicted_count,
+                              static_cast<int64_t>(total_freed_size));
+        RecordNofEvictionSuccess(evicted_count,
+                                 static_cast<int64_t>(total_freed_size));
     } else {
         if (object_count == 0) {
             need_nof_eviction_ = false;
         }
-        MasterMetricManager::instance().inc_eviction_fail();
-        MasterMetricManager::instance().inc_nof_eviction_fail();
+        RecordEvictionFail();
+        RecordNofEvictionFail();
     }
 
     VLOG(1) << "action=evict_nof_replicas"
@@ -11483,8 +11796,7 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
         std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
         nof_heartbeat_states_.erase(snapshot.segment_id);
     }
-    MasterMetricManager::instance()
-        .inc_nof_segments_unmounted_by_heartbeat_total();
+    master_nof_segments_unmounted_by_heartbeat_total.Increment(1);
     LOG(INFO) << "segment_id=" << snapshot.segment_id
               << ", client_id=" << snapshot.client_id
               << ", segment_name=" << snapshot.segment.name
@@ -11497,7 +11809,7 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
 TimerScheduler::Duration MasterService::RunNofHeartbeatTick() {
     // RFC #4700 slice 1: heartbeat-driven NoF unmounts mutate segment
     // and replica state.
-    if (!AdmitsBusinessWorkers()) {
+    if (!IsStarted()) {
         return std::chrono::milliseconds(kNoFHeartbeatThreadSleepMs);
     }
 
@@ -11582,11 +11894,10 @@ TimerScheduler::Duration MasterService::RunNofHeartbeatTick() {
     auto latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now() - probe_start)
                           .count();
-    MasterMetricManager::instance().observe_nof_heartbeat_probe_latency_ms(
-        latency_ms);
+    master_nof_heartbeat_probe_latency_ms.Observe(latency_ms);
 
     if (probe_success) {
-        MasterMetricManager::instance().inc_nof_heartbeat_success_total();
+        master_nof_heartbeat_success_total.Increment(1);
         auto success_time = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
@@ -11606,9 +11917,9 @@ TimerScheduler::Duration MasterService::RunNofHeartbeatTick() {
         return TimerScheduler::Duration::zero();
     }
 
-    MasterMetricManager::instance().inc_nof_heartbeat_failure_total();
+    master_nof_heartbeat_failure_total.Increment(1);
     if (error_reason == "completion_timeout") {
-        MasterMetricManager::instance().inc_nof_heartbeat_timeout_total();
+        master_nof_heartbeat_timeout_total.Increment(1);
     }
 
     bool should_unmount = false;
@@ -12271,7 +12582,7 @@ bool MasterService::ApplyDrainJobTimeout(DrainJob& job) {
     // Never block the deadline scheduler on a long planning walk. The stop
     // flag makes that walk exit; retry until the job can be processed.
     bool retry = true;
-    if (AdmitsBusinessWorkers()) {
+    if (IsStarted()) {
         std::unique_lock<std::mutex> lock(job.mutex, std::try_to_lock);
         if (lock) {
             ProcessDrainJobStop(job);
@@ -12284,11 +12595,10 @@ bool MasterService::ApplyDrainJobTimeout(DrainJob& job) {
 void MasterService::HandleDrainJobTimeout(
     const std::weak_ptr<DrainJob>& weak_job) {
     auto job = weak_job.lock();
-    if (!job || !job_dispatch_active_.load(std::memory_order_acquire)) {
+    if (!job || !IsStarted()) {
         return;
     }
-    if (ApplyDrainJobTimeout(*job) &&
-        job_dispatch_active_.load(std::memory_order_acquire)) {
+    if (ApplyDrainJobTimeout(*job) && IsStarted()) {
         drain_job_deadlines_.Schedule(
             weak_job, std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(kJobDispatchThreadSleepMs));
@@ -12791,8 +13101,7 @@ void MasterService::ProcessDrainJobs() {
 }
 
 void MasterService::RunJobDispatchTick() {
-    // RFC #4700 slice 1: drain jobs mutate business metadata.
-    if (!AdmitsBusinessWorkers()) {
+    if (!IsStarted()) {
         return;
     }
 
@@ -12817,131 +13126,12 @@ KvEventConfig MasterService::BuildKvEventConfig(
     return kv_config;
 }
 
-// Every non-memory replica type, including DFS, is normalized to the "disk"
-// medium so subscribers see one logical tier per storage class.
-MasterService::KvMediaMasks MasterService::KvMediaMasksForMetadata(
-    const ObjectMetadata& metadata) {
-    KvMediaMasks masks;
-    for (const Replica& replica : metadata.GetAllReplicas()) {
-        const bool complete = replica.is_completed();
-        // HA removal marks replicas before the OpLog is durable. Retain their
-        // announced tiers until the finalizer erases them. An explicit content
-        // invalidation (in-place Upsert) overrides this retention on release.
-        if (!complete && replica.status() != ReplicaStatus::REMOVED) {
-            continue;
-        }
-        if (replica.is_memory_replica()) {
-            masks.retained |= KvEventPublisher::kMediumCpu;
-            if (complete && !replica.has_invalid_mem_handle()) {
-                masks.live |= KvEventPublisher::kMediumCpu;
-            }
-        } else if (replica.is_nof_replica()) {
-            masks.retained |= KvEventPublisher::kMediumDisk;
-            if (complete && !replica.has_invalid_nof_handle()) {
-                masks.live |= KvEventPublisher::kMediumDisk;
-            }
-        } else if (replica.is_local_disk_replica()) {
-            masks.retained |= KvEventPublisher::kMediumDisk;
-            if (complete && !replica.has_stale_local_disk_client()) {
-                masks.live |= KvEventPublisher::kMediumDisk;
-            }
-        } else if (replica.is_disk_replica() || replica.is_dfs_replica() ||
-                   replica.is_shared_kv_replica()) {
-            masks.retained |= KvEventPublisher::kMediumDisk;
-            if (complete) {
-                masks.live |= KvEventPublisher::kMediumDisk;
-            }
-        }
-    }
-    return masks;
+bool MasterService::KvEventsEnabled() const {
+    return kv_event_publisher_.enabled();
 }
-
-void MasterService::OnKvBeforeTearDown(const TenantId& tenant_id,
-                                       const route::WriteGuard& guard) {
-    route::ObjectState& state = guard.state();
-    const uint8_t announced = state.announced_kv_media;
-    state.announced_kv_media = 0;
-    if (!kv_events_enabled_ || announced == 0) {
-        return;
-    }
-    kv_event_publisher_->PublishTransition(guard.key(), tenant_id.value(),
-                                           guard.metadata().group_id,
-                                           std::string_view{}, announced, 0);
-}
-
-void MasterService::OnKvWriteRelease(const TenantId& tenant_id,
-                                     const route::WriteGuard& guard) {
-    if (!kv_events_enabled_ && !kv_track_tenant_epochs_) {
-        return;
-    }
-    if (!guard.has_object()) {
-        return;
-    }
-    route::ObjectState& state = guard.state();
-    const ObjectMetadata& metadata = guard.metadata();
-    const uint8_t old_mask = state.announced_kv_media;
-
-    const KvMediaMasks masks = KvMediaMasksForMetadata(metadata);
-    const uint8_t removed = std::exchange(state.kv_content_invalidated, false)
-                                ? old_mask
-                                : old_mask & ~masks.retained;
-    // A retained announcement is not proof that a tier stayed available: a
-    // tenant-wide clear may have followed its pending removal. Re-announce
-    // recovery even on the same tier, and order it against any racing clear.
-    const uint8_t stored = static_cast<uint8_t>(
-        masks.live & (~old_mask | ~state.live_kv_media | removed));
-    state.live_kv_media = masks.live;
-    state.announced_kv_media =
-        static_cast<uint8_t>((old_mask & ~removed) | stored);
-
-    if ((removed | stored) == 0) {
-        return;
-    }
-    // Both a new tier and a recovered tier can contradict `cleared`; pure
-    // retractions safely precede or follow it.
-    if (stored != 0) {
-        BumpKvTenantEpoch(tenant_id.value());
-    }
-    if (kv_events_enabled_) {
-        kv_event_publisher_->PublishTransition(
-            guard.key(), tenant_id.value(), metadata.group_id,
-            metadata.session_id, removed, stored);
-    }
-}
-
-void MasterService::PublishKvCleared(const TenantId& tenant_id) {
-    if (!kv_events_enabled_) {
-        return;
-    }
-    kv_event_publisher_->PublishCleared(tenant_id.value());
-}
-
-void MasterService::PublishKvClearedIfEpochUnchanged(const TenantId& tenant_id,
-                                                     uint64_t expected_epoch) {
-    if (!kv_track_tenant_epochs_) {
-        PublishKvCleared(tenant_id);
-        return;
-    }
-    const auto& epoch = kv_tenant_epochs_[KvTenantEpochSlot(tenant_id.value())];
-    const bool unchanged =
-        kv_event_publisher_
-            ? kv_event_publisher_->PublishClearedIfUnchanged(
-                  tenant_id.value(), epoch, expected_epoch)
-            : (epoch.load(std::memory_order_acquire) == expected_epoch);
-    if (!unchanged) {
-        kv_cleared_suppressed_by_epoch_.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    kv_cleared_published_.fetch_add(1, std::memory_order_relaxed);
-}
-
-bool MasterService::KvEventsEnabled() const { return kv_events_enabled_; }
 
 KvEventPublisher::Stats MasterService::GetKvEventStats() const {
-    if (!kv_event_publisher_) {
-        return {};
-    }
-    return kv_event_publisher_->GetStats();
+    return kv_event_publisher_.GetStats();
 }
 
 void MasterService::setHttpMetadataServer(HttpMetadataServer* server) {
@@ -12965,28 +13155,17 @@ void MasterService::setHttpMetadataRemoteUrl(
                         "on timeout disabled.";
         return;
     }
+    std::lock_guard<std::mutex> lock(lifecycle_control_mutex_);
     http_metadata_remote_url_ = metadata_connstring;
     LOG(INFO) << "HTTP metadata cleanup on client timeout: enabled "
                  "(remote metadata server "
               << metadata_connstring << ")";
-    // Start async cleanup worker now that http_metadata_remote_url_ is set.
-    http_metadata_cleanup_running_ = true;
-    http_metadata_cleanup_thread_ =
-        std::thread(&MasterService::HttpMetadataCleanupThreadFunc, this);
-    LOG(INFO) << "HTTP metadata cleanup worker thread started";
 }
 
-void MasterService::StopHttpMetadataCleanup() {
-    if (!http_metadata_cleanup_thread_.joinable()) {
-        return;
+void MasterService::StopHttpMetadataCleanupLocked() {
+    if (http_metadata_cleanup_thread_.joinable()) {
+        http_metadata_cleanup_thread_.join();
     }
-    {
-        std::lock_guard<std::mutex> lk(http_metadata_cleanup_mutex_);
-        http_metadata_cleanup_running_ = false;
-        http_metadata_cleanup_queue_.clear();
-    }
-    http_metadata_cleanup_cv_.notify_all();
-    http_metadata_cleanup_thread_.join();
 }
 
 void MasterService::cleanupHttpMetadata(const std::string& segment_name) {

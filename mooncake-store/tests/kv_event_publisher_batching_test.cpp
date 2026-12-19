@@ -120,6 +120,7 @@ KvEventConfig Config(std::optional<uint32_t> timeout_us = std::nullopt) {
 TEST(KvEventPublisherBatchingTest, PacedRemovalsFlushWhenFull) {
     auto config = Config(5000000);
     KvEventPublisher publisher(config);
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     Subscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(config.bind_endpoint));
     std::jthread producer([&] {
@@ -147,6 +148,7 @@ TEST(KvEventPublisherBatchingTest, PacedRemovalsFlushWhenFull) {
 TEST(KvEventPublisherBatchingTest, PartialRemovalBatchFlushesAtDeadline) {
     const auto config = Config();
     KvEventPublisher publisher(config);
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     Subscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(config.bind_endpoint));
     publisher.PublishTransition("a", "", "", "", KvEventPublisher::kMediumDisk,
@@ -161,6 +163,7 @@ TEST(KvEventPublisherBatchingTest, PartialRemovalBatchFlushesAtDeadline) {
 TEST(KvEventPublisherBatchingTest, ContinuousArrivalsDoNotResetDeadline) {
     const auto config = Config(20000);
     KvEventPublisher publisher(config);
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     Subscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(config.bind_endpoint));
     std::jthread producer([&] {
@@ -179,6 +182,7 @@ TEST(KvEventPublisherBatchingTest, ContinuousArrivalsDoNotResetDeadline) {
 TEST(KvEventPublisherBatchingTest, StoresAndClearsFlushAndKeepMutationOrder) {
     const auto config = Config(5000000);
     KvEventPublisher publisher(config);
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     Subscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(config.bind_endpoint));
     publisher.PublishTransition("a", "tenant-a", "", "",
@@ -219,6 +223,7 @@ TEST(KvEventPublisherBatchingTest, StoresAndClearsFlushAndKeepMutationOrder) {
 TEST(KvEventPublisherBatchingTest, StoreAloneDoesNotWaitForRemovalDeadline) {
     const auto config = Config(5000000);
     KvEventPublisher publisher(config);
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     Subscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(config.bind_endpoint));
     publisher.PublishTransition("a", "", "", "", 0,
@@ -232,6 +237,7 @@ TEST(KvEventPublisherBatchingTest, StoreAloneDoesNotWaitForRemovalDeadline) {
 TEST(KvEventPublisherBatchingTest, ZeroTimeoutKeepsImmediatePartialFlush) {
     const auto config = Config(0);
     KvEventPublisher publisher(config);
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     Subscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(config.bind_endpoint));
     publisher.PublishTransition("a", "", "", "", KvEventPublisher::kMediumCpu,
@@ -242,6 +248,7 @@ TEST(KvEventPublisherBatchingTest, ZeroTimeoutKeepsImmediatePartialFlush) {
 TEST(KvEventPublisherBatchingTest, ShutdownInterruptsRemovalDeadline) {
     const auto config = Config(5000000);
     auto publisher = std::make_unique<KvEventPublisher>(config);
+    ASSERT_EQ(ErrorCode::OK, publisher->Start());
     publisher->PublishTransition("a", "", "", "", KvEventPublisher::kMediumCpu,
                                  0);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));

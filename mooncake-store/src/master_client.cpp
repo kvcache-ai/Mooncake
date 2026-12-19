@@ -17,7 +17,6 @@
 #include "types.h"
 #include "common/prefix_matcher.h"
 #include "common/scoped_vlog_timer.h"
-#include "master_metric_manager.h"
 #include "version.h"
 
 namespace mooncake {
@@ -762,10 +761,8 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchProbeKey(
     return result;
 }
 
-tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
-MasterClient::CalcCacheStats() {
-    return invoke_rpc<&MasterRpcContract::CalcCacheStats,
-                      MasterMetricManager::CacheHitStatDict>();
+tl::expected<CacheHitStatDict, ErrorCode> MasterClient::CalcCacheStats() {
+    return invoke_rpc<&MasterRpcContract::CalcCacheStats, CacheHitStatDict>();
 }
 
 tl::expected<
