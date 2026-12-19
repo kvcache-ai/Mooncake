@@ -11,10 +11,9 @@ use crate::nof::NofBackingRouteFilter;
 use crate::route::{
     CasResult, ClientLease, ObjectKey, ObjectRoute, ReplicaRoute, RouteCasRequest, RoutePolicy,
     RoutePolicyDomain, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
-    SegmentReservation, TenantObjectAccounting, TenantPolicy, TenantPolicyScope,
-    TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest,
-    TenantQuotaReservation, TenantQuotaReservationOutcome, TenantQuotaReservationRequest,
-    TenantQuotaState,
+    TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
+    TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest, TenantQuotaReservation,
+    TenantQuotaReservationOutcome, TenantQuotaReservationRequest, TenantQuotaState,
 };
 use std::sync::Arc;
 
@@ -154,21 +153,6 @@ pub trait MetadataBackend: Send + Sync {
         next: SegmentLifecycleState,
     ) -> Result<()>;
 
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> Result<SegmentReservation>;
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> Result<()>;
-
     fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>>;
 
     /// Returns one route or miss per input key, in input order.
@@ -180,6 +164,9 @@ pub trait MetadataBackend: Send + Sync {
 
     /// Lists matching cold-backed routes in object-key order, after the exclusive
     /// continuation key and before applying the result limit.
+    ///
+    /// A device filter matches the primary cold_tier_id and every secondary replica.
+    /// State and owner filters still apply to the primary backing only.
     ///
     /// # Performance
     /// The default implementation filters the full route set in memory and is
@@ -206,7 +193,7 @@ pub trait MetadataBackend: Send + Sync {
             if filter
                 .device_id
                 .as_ref()
-                .is_some_and(|device_id| backing.cold_tier_id != *device_id)
+                .is_some_and(|device_id| !backing.contains_cold_tier_id(device_id))
             {
                 continue;
             }
@@ -778,23 +765,6 @@ mod tests {
             _owner: &ClientRuntimeId,
             _segment: &SegmentName,
             _next: SegmentLifecycleState,
-        ) -> Result<()> {
-            Ok(())
-        }
-        fn reserve_segment(
-            &self,
-            _owner: &ClientRuntimeId,
-            _segment: &SegmentName,
-            _length_bytes: u64,
-        ) -> Result<SegmentReservation> {
-            Err(crate::StoreError::Unsupported("test".to_string()))
-        }
-        fn release_segment(
-            &self,
-            _owner: &ClientRuntimeId,
-            _segment: &SegmentName,
-            _offset_bytes: u64,
-            _length_bytes: u64,
         ) -> Result<()> {
             Ok(())
         }

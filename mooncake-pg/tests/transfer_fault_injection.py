@@ -170,6 +170,9 @@ class TransferFault:
         self._get_count = self._library.mooncakePgTestGetFailureCount
         self._get_count.argtypes = []
         self._get_count.restype = ctypes.c_uint64
+        self._reject_writes = self._library.mooncakePgTestRejectWrites
+        self._reject_writes.argtypes = [ctypes.c_int] * 3
+        self._reject_writes.restype = None
         self._delay_flags = self._library.mooncakePgTestDelayFlagCompletion
         self._delay_flags.argtypes = [ctypes.c_int64]
         self._delay_flags.restype = None
@@ -253,6 +256,23 @@ class TransferFault:
         """Fail one directed global-rank link within this scope."""
         with self.failing_links(((source_rank, target_rank),)):
             yield
+
+    @contextmanager
+    def rejecting_writes(
+        self, *, period: int = 1, after_tasks: bool = False, min_writes: int = 1
+    ) -> Generator[None, None, None]:
+        """Make submitTransfer fail for every period-th batch of writes.
+
+        Only batches of at least min_writes writes count.
+
+        The engine creates no task for such a batch or, with after_tasks,
+        takes it and reports its requests as failed.
+        """
+        self._reject_writes(period, int(after_tasks), min_writes)
+        try:
+            yield
+        finally:
+            self._reject_writes(0, 0, 1)
 
     def delay_flag_completion(self, seconds: float) -> None:
         """Make this rank's sync flag writes report completion late."""

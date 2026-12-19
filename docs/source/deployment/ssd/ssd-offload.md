@@ -163,7 +163,7 @@ Requirements and fallback: the master needs `--enable_offload=true` and `--offlo
 | `--offload_force_evict` | master | `false` | See the table above. Not recommended with this mode (see the caveats) |
 | `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` | real clients | `10` | How often a store picks up its copies. Eviction hands work out in bursts, so a short interval (e.g. `1`) keeps the copies in flight, and the memory they pin, small |
 
-How the master keeps track: each store's offload queue on the master (`LocalSsdManager`) keeps every copy eviction queued to the store, with its token, from the moment it is queued until the store reports it (landed or failed), it expires, or the store's disk goes. That is where a store's room, its last report and the bytes it has in flight are read from; the eviction thread's pacing (the backoff, and waking up when a copy ends) is the eviction coordinator's. When an object goes while a store is copying it, its memory is detached from the object and held by that copy until it ends, so a later put does not reuse it. A managed weight member's move to cold storage is tracked the same way, but takes no eviction room.
+How the master keeps track: each store's offload queue on the master (`LocalSsdTaskDispatcher`) keeps every copy eviction queued to the store, with its token, from the moment it is queued until the store reports it (landed or failed), it expires, or the store's disk goes. That is where a store's room, its last report and the bytes it has in flight are read from; the eviction thread's pacing (the backoff, and waking up when a copy ends) is the eviction coordinator's. When an object goes while a store is copying it, its memory is detached from the object and held by that copy until it ends, so a later put does not reuse it. A managed weight member's move to cold storage is tracked the same way, but takes no eviction room.
 
 Example:
 
@@ -230,13 +230,16 @@ Caveats:
 | `MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT` | `20000` | Max keys processed per iteration when scanning existing SSD metadata on startup |
 | `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` | `2199023255552` (2 TB) | Maximum disk usage |
 | `MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT` | `10000000` | Maximum number of objects on disk |
-| `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` | `10` | Interval for offload heartbeat to master (seconds) |
+| `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` | `10` | Regular interval for offload maintenance and idle heartbeat polling (seconds) |
+| `MOONCAKE_OFFLOAD_BUSY_POLL_INTERVAL_MS` | `100` | Fast offload-only re-poll interval after productive work. Must be greater than `0`; invalid values use the default |
 | `MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_INTERVAL_SECONDS` | `1` | Interval in seconds for reclaiming expired offload buffers |
 | `MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS` | `5000` | Lease time for buffers returned by `batch_get_offload_object` before GC reclaims them |
 | `MOONCAKE_OFFLOAD_USE_URING` | `false` | Enable io_uring for async file I/O. If the process cannot create an io_uring (for example, a container seccomp profile blocks `io_uring_setup`), FileStorage logs an error and uses POSIX file I/O |
 | `MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION` | `true` | Enable proactive local-disk eviction from the FileStorage heartbeat |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_HIGH_WATERMARK_RATIO` | `0.90` | Trigger proactive disk eviction when backend usage exceeds this ratio of its quota |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_LOW_WATERMARK_RATIO` | `0.80` | Target backend usage ratio for proactive disk eviction |
+
+A heartbeat that stored offload work re-polls immediately, then uses the busy interval for one regular heartbeat interval after the last productive tick. A heartbeat that only deferred new work is not productive: during a busy burst the next busy poll flushes the carried tail, while an idle client keeps the regular interval. Successful managed-weight `OffloadStream` writes count as stored work. A failed heartbeat ends the busy window and returns to the regular maintenance deadline. Idle clients return to the regular interval. Promotion and disk-watermark maintenance run only on regular ticks, and shutdown or disk-fence notifications still wake the heartbeat immediately.
 
 The io_uring capability probe runs when each `FileStorage` is constructed; a
 failed probe is not cached across instances. Falling back to POSIX also allows

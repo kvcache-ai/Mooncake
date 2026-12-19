@@ -18,6 +18,7 @@
 #include <unordered_set>
 
 #include "client_metric.h"
+#include "timer_scheduler.h"
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
 #include "storage_backend.h"
@@ -344,6 +345,30 @@ class Client {
         std::unordered_map<std::string, std::vector<Slice>>& slices,
         bool group_by_target = false);
 
+    struct PutItem {
+        ObjectKey key;
+        SliceBuffer buffer;
+        PieceTarget target;
+    };
+
+    /**
+     * @brief Multi-producer PiecePut entry point writing contiguous
+     * PieceTarget slices into a shared MEMORY object.
+     *
+     * Callers must keep all slice buffers registered and alive until this call
+     * returns. Per-item validation failures (empty key, invalid slices, or
+     * out-of-bounds PieceTarget) fail only their own slot locally before RPC,
+     * while a replica-validation or transfer failure rolls back only that
+     * item's uncompleted span on the master (discarding the whole round only if
+     * no other spans remain). Unsupported client modes (`rpc_only`, `cxl`,
+     * TENT, TCP v1, KVCS, object checksum), unsupported/invalid config rules
+     * (`replica_num == 0`, `prefer_alloc_in_same_node`, NoF/DFS/SharedKV), and
+     * per-key hint mismatches fail locally before RPC (and are also enforced by
+     * MasterService).
+     */
+    std::vector<tl::expected<void, ErrorCode>> BatchPut(
+        std::span<const PutItem> items, const ReplicateConfig& config = {});
+
     /**
      * @brief Stores data with replication
      * @param key Object key
@@ -519,6 +544,13 @@ class Client {
     std::vector<tl::expected<void, ErrorCode>> BatchEvictDiskReplica(
         const std::vector<std::string>& keys, const std::string& tenant_id,
         ReplicaType replica_type);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchEvictLocalDiskBuckets(
+        const std::vector<std::string>& scoped_keys,
+        const std::vector<uint32_t>& bucket_ends) {
+        return master_client_.BatchEvictLocalDiskBuckets(scoped_keys,
+                                                         bucket_ends);
+    }
 
     /**
      * @brief Registers a memory segment to master for allocation
@@ -1237,6 +1269,9 @@ class Client {
     std::vector<tl::expected<void, ErrorCode>> CollectResults(
         const std::vector<PutOperation>& ops);
 
+    // Multi-producer PiecePut batch pipeline (defined in client_service.cpp).
+    struct PiecePutPipeline;
+
     std::vector<ErrorCode> WriteDfsReplicas(
         const std::vector<std::string>& keys,
         const std::vector<const std::vector<Slice>*>& slice_lists,
@@ -1246,9 +1281,13 @@ class Client {
     HcaAffinity MakeHcaAffinity() const;
     void AttachHcaAffinity(ReplicateConfig& config,
                            const std::vector<Slice>& slices) const;
-    ReplicateConfig AttachBatchHcaAffinity(
-        const ReplicateConfig& config, const std::vector<PutOperation>& ops,
-        const std::vector<size_t>& indices) const;
+    template <typename SlicesAt>
+    void AttachBatchHcaAffinity(ReplicateConfig& request, size_t count,
+                                SlicesAt&& slices_at) const;
+    template <typename SlicesAt>
+    std::optional<ReplicateConfig> PrepareBatchStartConfig(
+        const ReplicateConfig& base_config, size_t active_count,
+        std::span<const size_t> subset_indices, SlicesAt&& slices_at) const;
 
     // Shared NVMe KV IO helpers.
     tl::expected<void, ErrorCode> InitSharedNvmeKv();
@@ -1347,18 +1386,19 @@ class Client {
     std::string direct_master_address_;
     std::thread leader_monitor_thread_;
     std::atomic<bool> leader_monitor_running_{false};
-    std::thread storage_heartbeat_thread_;
-    std::atomic<bool> storage_heartbeat_running_{false};
-    std::thread task_poll_thread_;
-    std::atomic<bool> task_poll_running_{false};
+    struct StorageHeartbeatState;
+    std::once_flag storage_control_plane_once_;
+    std::unique_ptr<StorageHeartbeatState> storage_heartbeat_state_;
+    TimerScheduler control_plane_scheduler_{2};
+    TimerScheduler::TimerPtr storage_heartbeat_timer_;
+    TimerScheduler::TimerPtr task_poll_timer_;
     std::atomic<bool> last_ping_success_{false};
     std::atomic<bool> segment_desc_publish_pending_{false};
     std::atomic<bool> rpc_meta_publish_pending_{false};
     ErrorCode ConnectMasterEndpoint(const std::string& address);
     ErrorCode SwitchLeader(const ha::MasterView& target_view);
     void LeaderMonitorThreadMain();
-    void StorageHeartbeatThreadMain();
-    void TaskPollThreadMain();
+    TimerScheduler::Duration RunStorageHeartbeatTick();
     void EnsureStorageControlPlaneStarted();
     void PollAndDispatchTasks();
     void SubmitTask(const TaskAssignment& assignment);
