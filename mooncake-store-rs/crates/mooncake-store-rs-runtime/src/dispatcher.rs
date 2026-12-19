@@ -642,6 +642,11 @@ impl StoreDispatcher {
             .remove(&region_key(client_id, region_id))
     }
 
+    #[cfg(test)]
+    pub(crate) fn region_count_for_test(&self) -> usize {
+        self.regions.lock().len()
+    }
+
     pub(crate) fn hot_cache_fd(&self) -> Result<Option<(OwnedFd, usize)>, StoreError> {
         match self.hot_cache.as_ref() {
             Some(cache) => cache.duplicate_shm_fd(),

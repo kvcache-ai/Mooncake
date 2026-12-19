@@ -641,6 +641,92 @@ fn dummy_rpc_returns_timeout_instead_of_hanging() {
 }
 
 #[test]
+fn dummy_failed_unregister_keeps_region_for_retry() {
+    fn run(label: &str, stop_grpc: bool) -> (usize, usize, usize) {
+        let size = 4096;
+        let transport = Arc::new(TestTransport::new(&format!("{label}-segment")));
+        let dispatcher = Arc::new(
+            StoreDispatcher::spawn(
+                build_client_with_metadata_and_transport(
+                    label,
+                    Arc::new(InMemoryMetadataBackend::new()),
+                    transport.clone(),
+                    ClientLifecycleState::Active,
+                ),
+                label,
+            )
+            .expect("dispatcher should spawn"),
+        );
+        dispatcher
+            .register_local_memory()
+            .expect("local memory should register");
+        let mut server = start_dummy_store_server(dispatcher, &bind_addr(), label)
+            .expect("dummy server should start");
+        let session = DummySession::connect_with_rpc_timeout(
+            server.address(),
+            label,
+            Duration::from_millis(250),
+        )
+        .expect("dummy session should connect");
+        let base = transport.registered_memory_count();
+        let counts = |server: &DummyStoreServerHandle| {
+            (
+                session.registered_region_count_for_test(),
+                server.region_count_for_test(),
+                transport.registered_memory_count() - base,
+            )
+        };
+
+        let ptr = crate::allocate_shared_region(size).expect("shared region should allocate");
+        session
+            .register_buffer(ptr, size)
+            .expect("shared region should register");
+        assert_eq!(counts(&server), (1, 1, 1));
+
+        // Size mismatch must not drop the region from the client ledger.
+        let mismatch = session
+            .unregister_buffer(ptr, Some(size * 2))
+            .expect_err("size mismatch should return an error");
+        assert!(
+            matches!(mismatch, StoreError::Allocator(_)),
+            "unexpected mismatch error: {mismatch}"
+        );
+        assert_eq!(
+            counts(&server),
+            (1, 1, 1),
+            "size mismatch should keep region registered"
+        );
+
+        if stop_grpc {
+            server.stop_grpc_for_test();
+        }
+        let first = session.unregister_buffer(ptr, Some(size));
+        let after_unregister = counts(&server);
+        if stop_grpc {
+            assert!(
+                matches!(first, Err(StoreError::Transport(_))),
+                "expected transport error when gRPC listener is stopped, got {first:?}"
+            );
+            let retry = session.unregister_buffer(ptr, Some(size));
+            assert!(
+                matches!(retry, Err(StoreError::Transport(_))),
+                "retry after failed unregister should still attempt RPC, got {retry:?}"
+            );
+        } else {
+            assert_eq!(first.expect("control unregister should succeed"), 0);
+        }
+
+        session.close();
+        crate::free_shared_region(ptr).expect("client mapping should free");
+        server.shutdown().expect("dummy server should stop");
+        after_unregister
+    }
+
+    assert_eq!(run("control-grpc-up", false), (0, 0, 0));
+    assert_eq!(run("fault-grpc-down", true), (1, 1, 1));
+}
+
+#[test]
 fn dispatcher_async_bridge_wakes_foreign_runtime() {
     let dispatcher = Arc::new(
         StoreDispatcher::spawn(build_client("dispatcher-foreign-runtime"), "dispatcher")
