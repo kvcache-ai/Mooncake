@@ -332,9 +332,8 @@ struct FileStorageConfig {
     int64_t pinned_restore_arena_size = 0;
 
     // Limits for scanning and iteration operations
-    // Bucket backend only: one scan call visits buckets that list at most this
-    // many keys in total (the first bucket of a call is always visited), and
-    // returns only the keys those buckets own.
+    // Bucket backend only: one scan call inspects at most this many listed
+    // keys, owned or not, continuing inside a bucket when needed.
     int64_t scanmeta_iterator_keys_limit = 20000;
     // Global limits across all buckets
     int64_t total_keys_limit = 10'000'000;  // Maximum total number of keys
@@ -983,6 +982,11 @@ struct DiskState {
 
 class BucketStorageBackend : public StorageBackendInterface {
    public:
+    struct ScanCursor {
+        int64_t bucket_id;
+        size_t key_index;
+    };
+
     BucketStorageBackend(const FileStorageConfig& file_storage_config_,
                          const BucketBackendConfig& bucket_backend_config_);
 
@@ -1090,7 +1094,7 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     void ResetScanIterator() override {
         MutexLocker locker(&iterator_mutex_);
-        next_bucket_ = -1;
+        next_scan_ = {-1, 0};
     }
 
     void SetDiskErrorObserver(DiskErrorObserver observer) override {
@@ -1153,37 +1157,29 @@ class BucketStorageBackend : public StorageBackendInterface {
     size_t UngroupedOffloadingObjectsSize() const;
 
     /**
-     * @brief Iterate over the metadata of stored objects starting from a
-     * specified bucket. A bucket reports only the keys it owns (whose index
-     * entry points at it), never a duplicate it lists but does not serve.
-     * @param bucket_id The ID of the bucket to start scanning from.
-     * @param keys          Output vector to receive object keys
-     * @param metadatas     Output vector to receive object metadata
-     * @param buckets       Output vector to receive the IDs of the buckets the
-     *                      returned keys come from; a visited bucket that owns
-     *                      none of the keys it lists is not included
-     * @param limit         Maximum number of keys the buckets visited in this
-     *                      call may list, owned or not, so that a call stays
-     *                      bounded however few of those keys it returns. The
-     *                      first bucket is always visited, even if it lists
-     *                      more, so that the scan advances; the call fails
-     *                      with KEYS_EXCEED_BUCKET_LIMIT if that bucket owns
-     *                      more.
-     * @param pins          Optional output. When non-null, every bucket added
-     *                      to @p buckets is pinned (see BucketScanPin) for the
+     * @brief Iterate over stored object metadata from the given cursor,
+     * continuing inside a bucket when the batch limit is reached.
+     * @param cursor The bucket ID and key index to start scanning from.
+     * @param keys Output vector to receive object keys.
+     * @param metadatas Output vector to receive metadata corresponding to keys.
+     * @param buckets Output vector to receive IDs of buckets included in the
+     * batch.
+     * @param limit Maximum number of listed keys inspected, owned or not;
+     * must be positive. Only keys owned by the scanned bucket are returned.
+     * @param pins          Optional output. When non-null, every returned
+     *                      bucket is pinned (see BucketScanPin) for the
      *                      caller. The caller must keep the pins alive until
      *                      the batch's metadata has been registered with the
      *                      master; dropping them re-enables eviction.
-     * @param skipped_not_owned Optional output. When non-null, the number of
-     *                      listed keys left out because the scanned bucket
-     *                      does not own them is added to it.
-     * @return tl::expected<int64_t, ErrorCode>
-     * - On success: the bucket ID where the next iteration should start  (or 0
-     * if all data has been scanned).
-     * - On failure: returns an error code (e.g., BUCKET_NOT_FOUND, IO_ERROR).
+     * @param skipped_not_owned Optional output. The number of inspected keys
+     * not owned by the scanned bucket is added to it.
+     * @return tl::expected<ScanCursor, ErrorCode>
+     * - On success: the bucket ID and key index for the next batch, or
+     * bucket_id == 0 if all data has been scanned.
+     * - On failure: INVALID_PARAMS if limit is nonpositive.
      */
-    tl::expected<int64_t, ErrorCode> BucketScan(
-        int64_t bucket_id, std::vector<std::string>& keys,
+    tl::expected<ScanCursor, ErrorCode> BucketScan(
+        ScanCursor cursor, std::vector<std::string>& keys,
         std::vector<StorageObjectMetadata>& metadatas,
         std::vector<int64_t>& buckets, int64_t limit,
         std::vector<BucketScanPin>* pins = nullptr,
@@ -1629,7 +1625,7 @@ class BucketStorageBackend : public StorageBackendInterface {
     std::unordered_set<std::string> GUARDED_BY(mutex_) pending_write_keys_;
     std::map<int64_t, std::shared_ptr<BucketMetadata>> GUARDED_BY(
         mutex_) buckets_;
-    int64_t GUARDED_BY(mutex_) next_bucket_ = -1;
+    ScanCursor GUARDED_BY(iterator_mutex_) next_scan_{-1, 0};
     BucketBackendConfig bucket_backend_config_;
     BucketEvictionHandler bucket_eviction_handler_;  // Immutable after setup.
 
