@@ -17,10 +17,7 @@ use super::{
     with_disjoint_restore_caller_buffers,
 };
 use std::{
-    sync::{
-        atomic::{AtomicBool, AtomicUsize},
-        Arc,
-    },
+    sync::Arc,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -53,6 +50,20 @@ impl StoreClient {
         self.wait_for_restore_promotions();
         self.storage_owner.evict_all(&self.restore_promotions)
     }
+}
+
+/// Report a cold payload miss without letting a stale route outlive the observation.
+///
+/// Only a provider-addressed physical target reconciles here; local devices and logical-object
+/// NoF targets keep their existing miss handling.
+fn missing_cold_payload<T>(
+    storage_owner: &StorageOwnerState,
+    route: &ObjectRoute,
+    cold_backing: &mooncake_store_core::ColdBackingRoute,
+    message: String,
+) -> Result<T> {
+    storage_owner.reconcile_missing_physical_nof_backing(route, cold_backing)?;
+    Err(StoreError::NotFound(message))
 }
 
 pub(in super::super) fn enqueue_restore_promotion(
@@ -691,8 +702,8 @@ fn clone_restore_promotion_client(client: &StoreClient) -> StoreClient {
         request_timeout_override: client.request_timeout_override,
         lifecycle_state: client.lifecycle_state.clone(),
         route_write_gate: client.route_write_gate.clone(),
-        startup_activation_pending: AtomicBool::new(false),
-        heartbeat_repair_pending: AtomicUsize::new(0),
+        startup_activation: mooncake_store_lifecycle::StartupActivation::new(false),
+        heartbeat_recovery: Default::default(),
         tenant_quota_reservation_counter: client.tenant_quota_reservation_counter.clone(),
         namespace_quota: client.namespace_quota.clone(),
         execution_fairness: client.execution_fairness.clone(),
@@ -945,25 +956,29 @@ fn read_cold_backing_once(
     backend_tracker.finish(&backend_result, 0);
     let result = backend_result.and_then(|backend| {
         let read_tracker = OperationTracker::new("cold_restore_backend_read_into_caller");
-        let result = backend
-            .get_object_into(cold_backing, buffer)?
-            .ok_or_else(|| {
-                StoreError::NotFound(format!(
+        let result = match backend.get_object_into(cold_backing, buffer)? {
+            Some(length) => Ok(length),
+            None => missing_cold_payload(
+                client.storage_owner.as_ref(),
+                &resolved.route,
+                cold_backing,
+                format!(
                     "tenant={} key={} cold backing payload is unavailable",
                     resolved.tenant, resolved.key
+                ),
+            ),
+        }
+        .and_then(|length| {
+            (length <= buffer.len()).then_some(length).ok_or_else(|| {
+                StoreError::Allocator(format!(
+                    "buffer too small for tenant={} key={}: need {}, have {}",
+                    resolved.tenant,
+                    resolved.key,
+                    length,
+                    buffer.len()
                 ))
             })
-            .and_then(|length| {
-                (length <= buffer.len()).then_some(length).ok_or_else(|| {
-                    StoreError::Allocator(format!(
-                        "buffer too small for tenant={} key={}: need {}, have {}",
-                        resolved.tenant,
-                        resolved.key,
-                        length,
-                        buffer.len()
-                    ))
-                })
-            });
+        });
         read_tracker.finish(&result, result.as_ref().copied().unwrap_or_default() as u64);
         result
     });
@@ -1219,11 +1234,17 @@ fn restore_batch_leaders_from_same_cold_tier(
                             ))
                         })?
                     })
-                    .and_then(|result| {
-                        result.ok_or_else(|| StoreError::NotFound(format!(
-                            "tenant={} key={} cold backing payload is unavailable",
-                            resolved[index].tenant, resolved[index].key
-                        )))
+                    .and_then(|result| match result {
+                        Some(length) => Ok(length),
+                        None => missing_cold_payload(
+                            client.storage_owner.as_ref(),
+                            &resolved[index].route,
+                            &cold_backing,
+                            format!(
+                                "tenant={} key={} cold backing payload is unavailable",
+                                resolved[index].tenant, resolved[index].key
+                            ),
+                        ),
                     })
                     .and_then(|length| {
                         (length <= buffers[index].len()).then_some(length).ok_or_else(|| {
@@ -1487,12 +1508,17 @@ fn promote_materialized_cold_backing(
             "cold_restore_owner_direct_to_segment",
         )?;
         let read_result = backend.get_object_into(&cold_backing, dst)?;
-        let bytes_read = read_result.ok_or_else(|| {
-            StoreError::NotFound(format!(
-                "route {} cold backing payload is unavailable (direct read)",
-                route.key.0
-            ))
-        })?;
+        let Some(bytes_read) = read_result else {
+            return missing_cold_payload(
+                storage_owner,
+                route,
+                &cold_backing,
+                format!(
+                    "route {} cold backing payload is unavailable (direct read)",
+                    route.key.0
+                ),
+            );
+        };
         if bytes_read != cold_backing.length as usize {
             return Err(StoreError::InvalidState(format!(
                 "route {} cold backing length mismatch: expected {} actual {}",
@@ -2586,12 +2612,17 @@ pub(in super::super) fn execute_owner_cold_restore_ssd_phase_staging(
             })?;
         ssd_io_us = t_io.elapsed().as_micros() as u64;
 
-        let bytes_read = read_result.ok_or_else(|| {
-            StoreError::NotFound(format!(
-                "route {} cold backing payload is unavailable (staging_ssd)",
-                route.key.0
-            ))
-        })?;
+        let Some(bytes_read) = read_result else {
+            return missing_cold_payload(
+                storage_owner,
+                &route,
+                &cold_backing,
+                format!(
+                    "route {} cold backing payload is unavailable (staging_ssd)",
+                    route.key.0
+                ),
+            );
+        };
         if bytes_read != cold_backing.length as usize {
             return Err(StoreError::InvalidState(format!(
                 "route {} cold backing length mismatch: expected {} actual {}",

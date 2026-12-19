@@ -99,7 +99,7 @@ class PrefetchTaskMasterTest;
  *    the tenant quota policy's policy lock)
  * 3. master_state_mutex_
  * 4. local_ssd_mount_lock_ (per-client shared/exclusive mount lock)
- * 5. one key of a namespace (see metadata::Namespace)
+ * 5. one key of a namespace (additional bucket keys by try-lock only)
  * 6. the tenant quota policy's recompute lock
  * 7. the quota table's shard locks or SegmentPool::pool_mutex_ (and leaf
  *    Tier 5 locks such as LocalSsdManager / LocalSsdTaskDispatcher)
@@ -630,6 +630,12 @@ class MasterService {
     std::vector<tl::expected<void, ErrorCode>> BatchEvictDiskReplica(
         const UUID& client_id, const std::vector<std::string>& keys,
         const TenantId& tenant_id, ReplicaType replica_type);
+
+    // Quota eviction only. Each cumulative end delimits the keys still in
+    // one physical bucket. A leased last copy vetoes its entire bucket.
+    std::vector<tl::expected<void, ErrorCode>> BatchEvictLocalDiskBuckets(
+        const UUID& client_id, const std::vector<std::string>& scoped_keys,
+        const std::vector<uint32_t>& bucket_ends);
 
     /**
      * @brief Start a copy operation
@@ -1403,6 +1409,10 @@ class MasterService {
     std::vector<Replica> PopReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata);
     class MetadataAccessorRW;
+    tl::expected<void, ErrorCode> JournalLocalDiskBucketEviction(
+        std::deque<MetadataAccessorRW>& victims,
+        const std::function<bool(const Replica&)>& target,
+        std::vector<std::vector<ReplicaID>> removed_ids);
     size_t EraseReplicasWithCacheTotalAccounting(
         MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& pred_fn,
@@ -1954,6 +1964,10 @@ class MasterService {
               guard_(ns_ == nullptr ? std::optional<route::WriteGuard>()
                                     : ns_->objects.Write(ref)) {}
 
+        // Adopt the key already locked by the bucket's preflight.
+        MetadataAccessorRW(MasterService* service, metadata::Namespace& ns,
+                           route::WriteGuard&& guard)
+            : service_(service), ns_(&ns), guard_(std::move(guard)) {}
         MetadataAccessorRW(const MetadataAccessorRW&) = delete;
         MetadataAccessorRW& operator=(const MetadataAccessorRW&) = delete;
 

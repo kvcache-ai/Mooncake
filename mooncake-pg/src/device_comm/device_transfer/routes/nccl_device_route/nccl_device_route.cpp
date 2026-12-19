@@ -6,7 +6,7 @@
 #include <glog/logging.h>
 
 #ifdef USE_NCCL_DEVICE
-#include <cuda.h>
+#include "cuda_driver.h"
 #include <nccl.h>
 #include <transport/device/nccl_device_transport.h>
 #endif
@@ -137,11 +137,13 @@ PGResult<void> NcclDeviceRoute::registerRegion(DeviceRegionKind kind,
     PG_VALIDATE_ARG(addr && size != 0, "NCCL device region is empty");
     // Validate locally before any participant enters collective registration.
     CUmemGenericAllocationHandle allocation;
-    if (cuMemRetainAllocationHandle(&allocation, addr) != CUDA_SUCCESS)
+    if (MOONCAKE_CUDA_SYMBOL(cuMemRetainAllocationHandle)(&allocation, addr) !=
+        CUDA_SUCCESS)
         return makePGError(PGErrorCode::NotSupported,
                            "NCCL device route requires a VMM-backed region");
-    PG_VALIDATE_STATE(cuMemRelease(allocation) == CUDA_SUCCESS,
-                      "NCCL device allocation handle release failed");
+    PG_VALIDATE_STATE(
+        MOONCAKE_CUDA_SYMBOL(cuMemRelease)(allocation) == CUDA_SUCCESS,
+        "NCCL device allocation handle release failed");
     auto& region = kind == DeviceRegionKind::PeerAccessible
                        ? state_->peer_accessible_region
                        : state_->staging_region;

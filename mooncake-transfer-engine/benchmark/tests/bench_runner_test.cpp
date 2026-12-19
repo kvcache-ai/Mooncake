@@ -42,7 +42,8 @@ class FakeRunner : public BenchRunner {
         return 0;
     }
     double runSingleTransfer(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-                             OpCode, uint64_t, IntentType) override {
+                             OpCode, uint64_t, IntentType,
+                             const uint64_t* = nullptr) override {
         return running() ? 1.0 : -1.0;
     }
 
