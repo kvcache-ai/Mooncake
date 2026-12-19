@@ -497,8 +497,8 @@ class RealClient : public PyClient {
 
     std::shared_ptr<ShmContext> find_shm_context(const UUID& client_id);
 
-    tl::expected<void, ErrorCode> cleanup_shm(
-        const UUID& client_id, std::optional<uint64_t> base);
+    tl::expected<void, ErrorCode> cleanup_shm(const UUID& client_id,
+                                              std::optional<uint64_t> base);
     ErrorCode release_shm_context(ClientServiceImpl& service,
                                   ShmContext& context,
                                   std::optional<uint64_t> base);

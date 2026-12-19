@@ -1176,8 +1176,8 @@ struct TestMapping {
 
     void Map(RealClient& real, const SharedFile& file, bool pool = false) {
         constexpr size_t requested = 3073;
-        ASSERT_TRUE(RealClientTestHelper::MapShm(
-            real, dup(file.fd()), base, requested, pool, id));
+        ASSERT_TRUE(RealClientTestHelper::MapShm(real, dup(file.fd()), base,
+                                                 requested, pool, id));
         context = RealClientTestHelper::FindShmContext(real, id);
         ASSERT_NE(context, nullptr);
         SharedMutexLocker lock(&context->mutex_, shared_lock);
@@ -1191,7 +1191,8 @@ struct TestMapping {
     }
 };
 
-void* ShmAddress(const RealClientTestHelper::ShmContext& context, size_t index) {
+void* ShmAddress(const RealClientTestHelper::ShmContext& context,
+                 size_t index) {
     SharedMutexLocker lock(&context.mutex_, shared_lock);
     if (index >= context.mapped_shms_.size()) return nullptr;
     return context.mapped_shms_[index].shm_buffer_;
@@ -1313,8 +1314,8 @@ TEST_F(RealClientDeploymentTest, ShmDetachedOnErrorIsRetriedByRealOnly) {
     unsigned char resident;
     EXPECT_EQ(mincore(address, 1, &resident), 0);
     const auto base = reinterpret_cast<uint64_t>(host);
-    EXPECT_FALSE(real.batch_put_from_dummy_helper(
-        {"late"}, {base}, {1}, LocalWriteConfig(), id)[0]);
+    EXPECT_FALSE(real.batch_put_from_dummy_helper({"late"}, {base}, {1},
+                                                  LocalWriteConfig(), id)[0]);
     const std::string value = "other";
     EXPECT_TRUE(real.put_dummy_helper("other", value, LocalWriteConfig(), id));
 
@@ -1433,7 +1434,9 @@ TEST_F(RealClientDeploymentTest, DummyRemountsWhileOldPoolIsQuarantined) {
     ASSERT_NE(new_pool, nullptr);
     ASSERT_NE(new_pool, fault.address);
     const std::string value = "remounted";
-    auto write = [&] { return dummy.put("remount", value, LocalWriteConfig()); };
+    auto write = [&] {
+        return dummy.put("remount", value, LocalWriteConfig());
+    };
     std::future<int> result;
     {
         // Neither lookup nor a normal write may need the quarantine lock.
@@ -1499,7 +1502,8 @@ TEST_F(RealClientDeploymentTest, ShmCloseRetriesEarlierUnregisterFailure) {
     ASSERT_NE(pool.address, address);
     EXPECT_EQ(real.ping(pool.id).value().mapped_shm_count, 1u);
     ExpectRegistration(*config.transfer_engine, address, SharedFile::kSize);
-    ExpectRegistration(*config.transfer_engine, pool.address, SharedFile::kSize);
+    ExpectRegistration(*config.transfer_engine, pool.address,
+                       SharedFile::kSize);
 
     std::weak_ptr<ClientServiceImpl> lifetime = service;
     service.reset();

@@ -592,7 +592,8 @@ std::shared_ptr<RealClient::ShmContext> RealClient::find_shm_context(
     const UUID& client_id) {
     SharedMutexLocker lock(&dummy_client_mutex_, shared_lock);
     auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end() || it->second->state_ == ShmState::UNMAPPING) {
+    if (it == shm_contexts_.end() ||
+        it->second->state_ == ShmState::UNMAPPING) {
         return nullptr;
     }
     return it->second;
@@ -634,7 +635,8 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
         LOG(ERROR) << "SHM cleanup in progress, client_id=" << client_id
                    << ", base=" << dummy_base_addr;
         if (fd >= 0 && close(fd) != 0) {
-            LOG(ERROR) << "Failed to close rejected SHM fd: " << strerror(errno);
+            LOG(ERROR) << "Failed to close rejected SHM fd: "
+                       << strerror(errno);
         }
         return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
@@ -839,10 +841,9 @@ ErrorCode RealClient::release_shm_context(ClientServiceImpl& service,
         auto& active = context.mapped_shms_;
         auto& pool = context.client_buffer_allocator_;
         if (base) {
-            auto it = std::find_if(active.begin(), active.end(),
-                                   [&](const auto& shm) {
-                                       return shm.dummy_base_addr_ == *base;
-                                   });
+            auto it = std::find_if(
+                active.begin(), active.end(),
+                [&](const auto& shm) { return shm.dummy_base_addr_ == *base; });
             if (it == active.end()) return ErrorCode::OK;
             detached.push_back(std::move(*it));
             active.erase(it);
