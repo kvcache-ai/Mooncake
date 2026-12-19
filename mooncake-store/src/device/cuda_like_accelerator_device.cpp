@@ -35,8 +35,10 @@ cudaMemcpyKind ToKind(CopyDirection direction) {
 }
 
 #if defined(USE_CUDA)
-// Non-blocking copy stream of the calling thread for the current device;
-// nullptr if it cannot be created. Streams live until the thread exits.
+// Copy stream of the calling thread for the current device; nullptr if it
+// cannot be created. Streams live until the thread exits. The stream is a
+// blocking one, so a batched copy waits for work already queued on the legacy
+// default stream, as the synchronous cudaMemcpy in Copy() does.
 cudaStream_t ThreadCopyStream() {
     struct Streams {
         std::unordered_map<int, cudaStream_t> by_device;
@@ -54,10 +56,7 @@ cudaStream_t ThreadCopyStream() {
     auto it = streams.by_device.find(device);
     if (it != streams.by_device.end()) return it->second;
     cudaStream_t stream = nullptr;
-    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) !=
-        cudaSuccess) {
-        return nullptr;
-    }
+    if (cudaStreamCreate(&stream) != cudaSuccess) return nullptr;
     streams.by_device.emplace(device, stream);
     return stream;
 }
