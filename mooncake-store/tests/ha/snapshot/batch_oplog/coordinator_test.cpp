@@ -269,7 +269,6 @@ OpLogBatchRecord MakeBatch(uint64_t id) {
 
 TEST(BatchOpLogSnapshotCoordinatorTest, EmptyStandbySkipsWithoutLease) {
     StandbyMetadataStore store;
-    StandbySegmentRegistry segments;
     EmptyBackend backend;
     UnusedObjectStore object_store;
     size_t lease_factory_calls = 0;
@@ -284,7 +283,6 @@ TEST(BatchOpLogSnapshotCoordinatorTest, EmptyStandbySkipsWithoutLease) {
     const StandbySnapshotView empty_view{
         .applied_prefix = DurablePrefix{.batch_id = 0, .last_seq = 0},
         .metadata_store = store,
-        .segment_registry = segments,
     };
 
     EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce(empty_view));
@@ -316,7 +314,6 @@ TEST(BatchOpLogSnapshotCoordinatorTest,
      LeaseLossAndCatchUpAreNotPublicationSuccess) {
     RecordingBackend backend;
     StandbyMetadataStore store;
-    StandbySegmentRegistry segments;
     const auto add_batch = [&](uint64_t id) {
         backend.Put(BuildBatchRecordKey("cluster", id),
                     EncodeOpLogBatchRecord(MakeBatch(id)));
@@ -331,7 +328,6 @@ TEST(BatchOpLogSnapshotCoordinatorTest,
         return StandbySnapshotView{
             .applied_prefix = DurablePrefix{.batch_id = id, .last_seq = id},
             .metadata_store = store,
-            .segment_registry = segments,
         };
     };
 
@@ -395,7 +391,6 @@ class SnapshotMaintenanceTest : public ::testing::TestWithParam<int> {};
 TEST_P(SnapshotMaintenanceTest, PublishesFloorAndAdvancesDespiteGcFailure) {
     RecordingBackend backend;
     StandbyMetadataStore store;
-    StandbySegmentRegistry segments;
     ASSERT_EQ(ErrorCode::OK, backend.Put(BuildBatchRecordKey("cluster", 1),
                                          EncodeOpLogBatchRecord(MakeBatch(1))));
     ASSERT_EQ(ErrorCode::OK,
@@ -410,7 +405,6 @@ TEST_P(SnapshotMaintenanceTest, PublishesFloorAndAdvancesDespiteGcFailure) {
         return StandbySnapshotView{
             .applied_prefix = DurablePrefix{.batch_id = id, .last_seq = id},
             .metadata_store = store,
-            .segment_registry = segments,
         };
     };
 
@@ -482,7 +476,6 @@ TEST(BatchOpLogSnapshotCoordinatorTest,
      MaybeTakeSnapshotAsyncDoesNotRecordScheduleErrorsOrSpamSkips) {
     RecordingBackend backend;
     StandbyMetadataStore store;
-    StandbySegmentRegistry segments;
     ASSERT_EQ(ErrorCode::OK, backend.Put(BuildBatchRecordKey("cluster", 1),
                                          EncodeOpLogBatchRecord(MakeBatch(1))));
     ASSERT_EQ(ErrorCode::OK,
@@ -507,7 +500,6 @@ TEST(BatchOpLogSnapshotCoordinatorTest,
     const StandbySnapshotView view{
         .applied_prefix = DurablePrefix{.batch_id = 1, .last_seq = 1},
         .metadata_store = store,
-        .segment_registry = segments,
     };
 
     auto& metrics = HAMetricManager::instance();

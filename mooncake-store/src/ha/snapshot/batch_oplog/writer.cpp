@@ -136,10 +136,10 @@ BatchOpLogSnapshotWriter::Stage(const BatchOpLogSnapshotSource& source,
                     false);
     }
 
-    const WeightMetadataSnapshot weight_metadata =
-        source.metadata_store.SnapshotWeightMetadata();
-    const ObjectReplicaSnapshot object_storage =
-        source.metadata_store.SnapshotObjectReplicas();
+    auto reader = source.metadata_store.OpenSnapshotReader();
+    const WeightMetadataSnapshot weight_metadata = reader.WeightMetadata();
+    const ObjectReplicaSnapshot object_storage = reader.ObjectReplicas();
+    const std::vector<StandbySegmentInfo> source_segments = reader.Segments();
 
     ha::BatchOpLogSnapshotManifest manifest;
     const auto& weights = weight_metadata;
@@ -168,7 +168,7 @@ BatchOpLogSnapshotWriter::Stage(const BatchOpLogSnapshotSource& source,
 
     const std::string segments_key =
         ha::BuildBatchOpLogSnapshotSegmentsKey(snapshot_root, snapshot_id);
-    auto segments = EncodeBatchOpLogSnapshotSegments(source.segments);
+    auto segments = EncodeBatchOpLogSnapshotSegments(source_segments);
     manifest.segments = {
         .key = segments_key,
         .stored_size = segments.size(),
@@ -225,15 +225,13 @@ BatchOpLogSnapshotWriter::Stage(const BatchOpLogSnapshotSource& source,
         }
     }
 
-    auto cursor = source.metadata_store.BeginSnapshotTraversal();
     uint64_t chunk_index = 0;
-    while (!cursor.done()) {
+    while (!reader.done()) {
         if (is_cancelled()) {
             return fail("Batch OpLog snapshot stage was cancelled", true);
         }
         std::vector<StandbyObjectEntry> objects;
-        if (!source.metadata_store.CopyNextSnapshotChunk(chunk_object_count,
-                                                         cursor, objects)) {
+        if (!reader.NextChunk(chunk_object_count, objects)) {
             return fail("Batch OpLog snapshot traversal failed", false);
         }
         if (objects.empty()) {

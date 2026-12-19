@@ -11,7 +11,7 @@
 #include <gflags/gflags.h>
 
 #include "ha/kv/ha_kv_backend_factory.h"
-#include "ha/oplog/mock_metadata_store.h"
+#include "ha/standby_metadata_store.h"
 #include "ha/oplog/oplog_applier.h"
 #include "ha/oplog/oplog_batch_standby_reader.h"
 #include "ha/oplog/oplog_batch_storage.h"
@@ -120,7 +120,7 @@ class RedisOpLogRecoveryTest : public ::testing::Test {
         });
         ASSERT_TRUE(backend.has_value()) << toString(backend.error());
         backend_ = std::move(backend.value());
-        metadata_ = std::make_unique<MockMetadataStore>();
+        metadata_ = std::make_unique<StandbyMetadataStore>();
         applier_ = std::make_unique<OpLogApplier>(metadata_.get(), cluster_id_);
         reader_ = std::make_unique<OpLogBatchStandbyReader>(
             cluster_id_, *backend_, *applier_);
@@ -151,7 +151,7 @@ class RedisOpLogRecoveryTest : public ::testing::Test {
 
     std::string cluster_id_;
     std::shared_ptr<HaKvBackend> backend_;
-    std::unique_ptr<MockMetadataStore> metadata_;
+    std::unique_ptr<StandbyMetadataStore> metadata_;
     std::unique_ptr<OpLogApplier> applier_;
     std::unique_ptr<OpLogBatchStandbyReader> reader_;
 };
@@ -167,7 +167,7 @@ TEST_F(RedisOpLogRecoveryTest, StandbyAppliesPrimaryBatchesFromRedis) {
     const auto first = reader_->PollOnce();
     EXPECT_EQ(OpLogBatchStandbyPollDisposition::OK, first.disposition);
     EXPECT_EQ(1u, first.applied_entries);
-    auto stored = metadata_->GetMetadata("tenant", "alpha");
+    auto stored = metadata_->GetObject("tenant", "alpha");
     ASSERT_TRUE(stored.has_value());
     EXPECT_EQ(64u, stored->size);
 
@@ -176,7 +176,7 @@ TEST_F(RedisOpLogRecoveryTest, StandbyAppliesPrimaryBatchesFromRedis) {
     const auto second = reader_->PollOnce();
     EXPECT_EQ(OpLogBatchStandbyPollDisposition::OK, second.disposition);
     EXPECT_EQ(1u, second.applied_entries);
-    EXPECT_TRUE(metadata_->GetMetadata("tenant", "beta").has_value());
+    EXPECT_TRUE(metadata_->GetObject("tenant", "beta").has_value());
 }
 
 TEST_F(RedisOpLogRecoveryTest, PromotedLeaderContinuesTheSameOpLog) {
@@ -199,7 +199,7 @@ TEST_F(RedisOpLogRecoveryTest, PromotedLeaderContinuesTheSameOpLog) {
     const auto caught_up = reader_->PollOnce();
     EXPECT_EQ(OpLogBatchStandbyPollDisposition::OK, caught_up.disposition);
     EXPECT_EQ(1u, caught_up.applied_entries);
-    EXPECT_TRUE(metadata_->GetMetadata("tenant", "after").has_value());
+    EXPECT_TRUE(metadata_->GetObject("tenant", "after").has_value());
     DurablePrefix durable;
     ASSERT_EQ(ErrorCode::OK, primary.ReadDurablePrefix(durable));
     EXPECT_EQ(2u, durable.batch_id);

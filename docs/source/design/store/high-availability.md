@@ -20,7 +20,7 @@ HA replicates Store metadata, not KV payload bytes. The payload remains in the m
 | `LeaderCoordinator` | Acquires, renews, releases, and watches the backend leadership session. A session carries the advertised master address and a monotonically changing view version. |
 | `OrderedOpLogWriter` | Reserves bounded admission slots, assigns ordered sequence IDs, groups entries into batch records, retries retryable writes, and advances the local durable cursor after backend commit. |
 | `OpLogBatchStorage` | Stores immutable batch records and the durable prefix in the HA key-value backend. It also owns producer-view fencing and retention-floor checks. |
-| `HotStandbyService` and `OpLogApplier` | Read batches through the durable prefix, validate ordering and checksums, and apply mutations to a local `StandbyMetadataStore` and segment registry. |
+| `HotStandbyService` and `OpLogApplier` | Read batches through the durable prefix, validate ordering and checksums, and apply mutations atomically to a local `StandbyMetadataStore` (which embeds segment state alongside object metadata). |
 | Batch snapshot provider and writer | Capture standby state, publish verified snapshot artifacts, restore a baseline, and replay the OpLog suffix. |
 | `BatchOpLogPruningWorker` | Runs on the Primary, recovers its deletion cursor, and deletes batches through the published compaction floor in bounded, paced chunks. |
 | Admin server and serving gate | Expose role/readiness state and prevent a candidate from serving until recovery and backend readiness checks succeed. |
@@ -32,7 +32,7 @@ flowchart LR
     W -->|batch record + durable prefix| K[HA key-value backend]
     S[Standby master] -->|poll durable prefix and batches| K
     S --> A[OpLogApplier]
-    A --> M[Standby metadata and segment registry]
+    A --> M["StandbyMetadataStore (objects and segments)"]
     S -->|periodic snapshot| O[Snapshot object store]
     O --> S
     L[Leader coordinator] -->|lease and view| P
@@ -52,7 +52,7 @@ The standby reports its runtime state through the admin service. Snapshot and Op
 
 ### Primary acquisition and service gate
 
-After acquiring a leadership session, a candidate keeps renewing its lease while it recovers. With batch OpLog enabled, it claims the session's view version as the current producer view, stops standby polling, reads the latest durable prefix, and applies every committed batch through that prefix. It then exports a `PromotionContext` containing the metadata store, segment registry, applied cursor, and related identifiers.
+After acquiring a leadership session, a candidate keeps renewing its lease while it recovers. With batch OpLog enabled, it claims the session's view version as the current producer view, stops standby polling, reads the latest durable prefix, and applies every committed batch through that prefix. It then exports a `PromotionContext` that transfers `StandbyMetadataStore` (including embedded segment state), the applied cursor, and related identifiers.
 
 The candidate then warms up for one full leadership lease TTL while continuing to renew its lease. This wait follows final catch-up and precedes Master service restoration; electing a leader or finishing catch-up alone does not make it ready to serve.
 

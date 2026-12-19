@@ -114,25 +114,6 @@ AttemptResult ReadDescriptorObject(SnapshotObjectStore& object_store,
     return {AttemptDisposition::kSuccess, ErrorCode::OK, {}};
 }
 
-bool ValidateSegments(const std::vector<StandbySegmentInfo>& segments) {
-    std::unordered_set<std::string> endpoints;
-    for (const auto& segment : segments) {
-        if (segment.transport_endpoint.empty() ||
-            !endpoints.insert(segment.transport_endpoint).second) {
-            return false;
-        }
-    }
-    return true;
-}
-
-void CopyRegistry(const StandbySegmentRegistry& source,
-                  StandbySegmentRegistry& destination) {
-    destination.Clear();
-    for (const auto& segment : source.GetAllSegments()) {
-        destination.OnSegmentMount(segment);
-    }
-}
-
 bool WaitForCancellation(
     std::chrono::milliseconds delay, const std::function<bool()>& cancelled,
     const BatchOpLogSnapshotProvider::CancellationWait& wait_cancelled) {
@@ -171,17 +152,14 @@ AttemptResult ReplaySuffix(
         [](auto& metrics) { metrics.suffix_batches = 0; });
     // Partial progress and full pages do not resolve a pending suffix wait.
     // Preserve its age so strong revalidation can finish across pages.
-    std::optional<std::chrono::steady_clock::time_point> suffix_wait_since;
+    OpLogBatchSuffixWaitTracker suffix_wait;
     for (;;) {
         if (cancelled && cancelled()) {
             return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
         }
         const auto poll_started = std::chrono::steady_clock::now();
         const auto read_mode =
-            suffix_wait_since &&
-                    poll_started - *suffix_wait_since >= no_progress_timeout
-                ? OpLogBatchStandbyReadMode::LINEARIZABLE
-                : OpLogBatchStandbyReadMode::SERIALIZABLE;
+            suffix_wait.SelectReadMode(poll_started, no_progress_timeout);
         auto poll = reader.PollOnce(max_batches_per_poll, read_mode);
         if (cancelled && cancelled()) {
             return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
@@ -194,6 +172,8 @@ AttemptResult ReplaySuffix(
             metrics.compaction_floor =
                 std::max(metrics.compaction_floor, poll.compaction_floor);
         });
+        const auto poll_finished = std::chrono::steady_clock::now();
+        suffix_wait.Observe(poll, poll_finished);
         if (poll.error != ErrorCode::OK) {
             return IsRetryableBackendError(poll.error)
                        ? Infrastructure(poll.error)
@@ -218,13 +198,10 @@ AttemptResult ReplaySuffix(
         }
         if (poll.disposition ==
             OpLogBatchStandbyPollDisposition::WAITING_FOR_SUFFIX) {
-            if (!suffix_wait_since) {
-                suffix_wait_since = std::chrono::steady_clock::now();
-            }
             auto delay = poll_interval;
             if (no_progress_timeout > std::chrono::milliseconds::zero()) {
                 const auto elapsed =
-                    std::chrono::steady_clock::now() - *suffix_wait_since;
+                    poll_finished - *suffix_wait.WaitingSince();
                 const auto remaining =
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         no_progress_timeout - elapsed);
@@ -238,9 +215,6 @@ AttemptResult ReplaySuffix(
             }
             continue;
         }
-        if (poll.error == ErrorCode::OK && !poll.has_more_pages) {
-            suffix_wait_since.reset();
-        }
         if (poll.applied_entries == 0) {
             return Invalid(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
         }
@@ -251,8 +225,8 @@ AttemptResult RestorePointer(
     const std::string& cluster_id, HaKvBackend& backend,
     SnapshotObjectStore& object_store, const std::string& snapshot_root,
     std::string_view pointer_bytes, StandbyMetadataStore& metadata,
-    StandbySegmentRegistry& registry, OpLogApplier* supplied_applier,
-    size_t max_batches_per_poll, std::chrono::milliseconds poll_interval,
+    OpLogApplier* supplied_applier, size_t max_batches_per_poll,
+    std::chrono::milliseconds poll_interval,
     std::chrono::milliseconds no_progress_timeout,
     const std::function<bool()>& cancelled,
     const BatchOpLogSnapshotProvider::CancellationWait& wait_cancelled) {
@@ -313,7 +287,7 @@ AttemptResult RestorePointer(
     }
     auto decoded_segments = DecodeBatchOpLogSnapshotSegments(segments_bytes);
     std::vector<uint8_t>().swap(segments_bytes);
-    if (!decoded_segments || !ValidateSegments(*decoded_segments)) {
+    if (!decoded_segments || !metadata.Restore(*decoded_segments)) {
         return Invalid();
     }
 
@@ -330,7 +304,7 @@ AttemptResult RestorePointer(
         ObjectReplicaSnapshot restored;
         if (struct_pack::deserialize_to(restored, bytes) !=
                 struct_pack::errc::ok ||
-            !metadata.RestoreObjectReplicas(restored))
+            !metadata.Restore(restored))
             return Invalid(ErrorCode::DESERIALIZE_FAIL);
     }
     if (manifest.weight_metadata) {
@@ -348,8 +322,7 @@ AttemptResult RestorePointer(
         }
         auto decoded_weights =
             DecodeBatchOpLogSnapshotWeightMetadata(weight_bytes);
-        if (!decoded_weights ||
-            !metadata.RestoreWeightMetadata(*decoded_weights)) {
+        if (!decoded_weights || !metadata.Restore(*decoded_weights)) {
             return Invalid(ErrorCode::DESERIALIZE_FAIL);
         }
     }
@@ -360,7 +333,6 @@ AttemptResult RestorePointer(
         owned_applier = std::make_unique<OpLogApplier>(&metadata, cluster_id);
         applier = owned_applier.get();
     }
-    applier->LoadSegmentRegistry(*decoded_segments);
     const DurablePrefix baseline{.batch_id = descriptor.last_included_batch_id,
                                  .last_seq = descriptor.last_included_seq};
     applier->Recover(baseline.last_seq);
@@ -385,6 +357,7 @@ AttemptResult RestorePointer(
         }
         auto decoded_chunk = DecodeBatchOpLogSnapshotObjectChunk(
             chunk_bytes, i, chunk.object_count);
+        std::vector<uint8_t>().swap(chunk_bytes);
         if (!decoded_chunk) {
             return Invalid();
         }
@@ -401,10 +374,12 @@ AttemptResult RestorePointer(
                     return Invalid();
                 }
             }
-            if (!metadata.RestoreMetadata(entry.tenant_id, entry.key,
-                                          entry.metadata)) {
-                return Invalid();
-            }
+        }
+        if (cancelled && cancelled()) {
+            return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
+        }
+        if (!metadata.RestoreObjectChunk(std::move(decoded_chunk->objects))) {
+            return Invalid();
         }
     }
 
@@ -418,7 +393,6 @@ AttemptResult RestorePointer(
     if (!metadata.ValidateReplicaIds(live_max_replica_id)) {
         return Invalid(ErrorCode::DESERIALIZE_FAIL);
     }
-    CopyRegistry(applier->GetSegmentRegistry(), registry);
     uint64_t chunk_bytes = 0;
     for (const auto& chunk : manifest.object_chunks)
         chunk_bytes += chunk.stored_size;
@@ -445,9 +419,8 @@ AttemptResult RestorePointer(
 
 AttemptResult RestoreCompleteOpLog(
     const std::string& cluster_id, HaKvBackend& backend,
-    StandbyMetadataStore& metadata, StandbySegmentRegistry& registry,
-    OpLogApplier* supplied_applier, size_t max_batches_per_poll,
-    std::chrono::milliseconds poll_interval,
+    StandbyMetadataStore& metadata, OpLogApplier* supplied_applier,
+    size_t max_batches_per_poll, std::chrono::milliseconds poll_interval,
     std::chrono::milliseconds no_progress_timeout,
     const std::function<bool()>& cancelled,
     const BatchOpLogSnapshotProvider::CancellationWait& wait_cancelled) {
@@ -459,7 +432,6 @@ AttemptResult RestoreCompleteOpLog(
         applier = owned_applier.get();
     }
     applier->Recover(0);
-    applier->LoadSegmentRegistry({});
     OpLogBatchStorage storage(cluster_id, backend);
     DurablePrefix durable_prefix;
     const ErrorCode init_error = storage.InitDurablePrefix(durable_prefix);
@@ -477,7 +449,6 @@ AttemptResult RestoreCompleteOpLog(
     if (!metadata.ValidateReplicaIds(max_replica_id)) {
         return Invalid(ErrorCode::DESERIALIZE_FAIL);
     }
-    CopyRegistry(applier->GetSegmentRegistry(), registry);
     replay.value.max_replica_id = max_replica_id;
     replay.value.last_applied_seq = replay.value.last_included_seq;
     replay.value.last_applied_batch_id = replay.value.last_included_batch_id;
@@ -501,7 +472,6 @@ BatchOpLogSnapshotProvider::BatchOpLogSnapshotProvider(
 
 tl::expected<BatchOpLogSnapshotRestoreResult, ErrorCode>
 BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
-                                            StandbySegmentRegistry& registry,
                                             OpLogApplier* applier,
                                             uint64_t minimum_snapshot_batch,
                                             std::function<bool()> cancelled,
@@ -509,7 +479,6 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
     HAMetricManager::SnapshotOperationTimer metric_timer(
         HAMetricManager::SnapshotOperation::Bootstrap);
     metadata.Clear();
-    registry.Clear();
     if (!NormalizeAndValidateClusterId(cluster_id_) || cluster_id_.empty() ||
         snapshot_root_.empty()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -568,7 +537,7 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
         }
         auto attempt = RestorePointer(
             cluster_id_, backend_, object_store_, snapshot_root_, pointer_bytes,
-            metadata, registry, applier, max_batches_per_poll_, poll_interval_,
+            metadata, applier, max_batches_per_poll_, poll_interval_,
             no_progress_timeout_, cancelled, wait_cancelled);
         if (cancelled && cancelled()) {
             attempt = Invalid(ErrorCode::ETCD_CTX_CANCELLED);
@@ -577,10 +546,8 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
             return metric_timer.Success(attempt.value);
         }
         metadata.Clear();
-        registry.Clear();
         if (applier != nullptr) {
             applier->Recover(0);
-            applier->LoadSegmentRegistry({});
         }
         if (attempt.disposition == AttemptDisposition::kInfrastructure ||
             attempt.error == ErrorCode::ETCD_CTX_CANCELLED) {
@@ -591,16 +558,14 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
     if (minimum_snapshot_batch != 0) {
         return tl::make_unexpected(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
     }
-    auto full_replay =
-        RestoreCompleteOpLog(cluster_id_, backend_, metadata, registry, applier,
-                             max_batches_per_poll_, poll_interval_,
-                             no_progress_timeout_, cancelled, wait_cancelled);
+    auto full_replay = RestoreCompleteOpLog(
+        cluster_id_, backend_, metadata, applier, max_batches_per_poll_,
+        poll_interval_, no_progress_timeout_, cancelled, wait_cancelled);
     if (cancelled && cancelled()) {
         full_replay = Invalid(ErrorCode::ETCD_CTX_CANCELLED);
     }
     if (full_replay.disposition != AttemptDisposition::kSuccess) {
         metadata.Clear();
-        registry.Clear();
         return tl::make_unexpected(full_replay.error);
     }
     return metric_timer.Success(full_replay.value);
