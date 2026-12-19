@@ -1662,6 +1662,7 @@ int main(int argc, char* argv[]) {
     }
     mooncake::LogAllocatorStatus();
     mooncake::InstallAllocatorStatsCollector();
+    mooncake::InstallSlotArenas();
 
     LOG(INFO) << "Mooncake master version: "
               << mooncake::MOONCAKE_DISPLAY_VERSION;
