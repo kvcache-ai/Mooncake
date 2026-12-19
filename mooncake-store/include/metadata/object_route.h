@@ -93,6 +93,8 @@ struct ObjectRef {
 struct SlotEvictionState {
     bool filed{false};
     uint16_t shard{0};
+    // Buckets from the adjusted rank to the actual lease, under the shard lock.
+    uint32_t lease_delay{0};
     int64_t rank{0};
     uint64_t identity{0};
     uint64_t born_seq{0};
@@ -133,6 +135,9 @@ struct SlotEvictionState {
 struct SlotOwnerState {
     // Whether the owner's in-flight list holds the slot.
     bool in_flight_listed{false};
+    // Prefix age belongs to this publication, even while it is unfiled.
+    // Protected by the key lock and cleared before teardown.
+    uint32_t eviction_age_ms{0};
     // Where the owner's eviction index has filed the slot, if at all.
     SlotEvictionState eviction{};
     // Two words for the owner's namespace policy.

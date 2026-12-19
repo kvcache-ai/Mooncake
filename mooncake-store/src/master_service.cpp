@@ -746,6 +746,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
       nof_eviction_ratio_(config.nof_eviction_ratio),
       nof_eviction_high_watermark_ratio_(
           config.nof_eviction_high_watermark_ratio),
+      eviction_age_ms_per_prefix_token_(
+          config.eviction_age_ms_per_prefix_token),
       view_version_(config.view_version),
       client_sessions_(std::chrono::seconds(config.client_active_ttl_sec),
                        std::chrono::seconds(config.client_suspicion_ttl_sec),
@@ -844,6 +846,13 @@ MasterService::MasterService(const MasterServiceConfig& config)
                    << config.tenant_eviction_high_watermark_ratio;
         throw std::invalid_argument(
             "Invalid tenant eviction high watermark ratio");
+    }
+    if (!(eviction_age_ms_per_prefix_token_ >= 0.0) ||
+        !std::isfinite(eviction_age_ms_per_prefix_token_)) {
+        LOG(ERROR) << "Eviction age per prefix token must be finite and "
+                   << "non-negative, "
+                   << "current value: " << eviction_age_ms_per_prefix_token_;
+        throw std::invalid_argument("Invalid eviction age per prefix token");
     }
     if (config.eviction_worker_threads > MAX_EVICTION_WORKER_THREADS) {
         LOG(ERROR) << "Eviction worker threads must be between 0 and "
@@ -5575,6 +5584,7 @@ auto MasterService::InsertMetadata(
                      residency_affinity_id, config.KVCacheKindForKey(0));
     auto& metadata = accessor.Get();
     metadata.shared_kv_allocation_id = shared_allocation_id;
+    accessor.SetEvictionAgeMs(PrefixEvictionAgeMs(config));
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
     metadata.BeginSoftPinAction(soft_pin_request,
                                 std::move(eligible_replica_ids));
@@ -5708,7 +5718,8 @@ auto MasterService::PrepareWriteStart(
     VLOG(1) << "key=" << key << ", value_length=" << slice_length
             << ", config=" << config << ", action=" << action << "_begin";
 
-    if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1)) {
+    if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1) ||
+        (config.prefix_positions && config.prefix_positions->size() != 1)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto group_id = GetGroupIdForKey(config, 1, 0);
@@ -7358,6 +7369,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     // no replica may advertise the contents being overwritten.
                     accessor.GetState().kv_content_invalidated =
                         !eligible_replica_ids.empty();
+                    accessor.SetEvictionAgeMs(PrefixEvictionAgeMs(config));
                     metadata.BeginSessionTag(config.SessionId(),
                                              eligible_replica_ids);
                     metadata.BeginSoftPinAction(

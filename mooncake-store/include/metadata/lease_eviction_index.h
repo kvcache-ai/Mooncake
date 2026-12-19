@@ -14,11 +14,11 @@
 // group member whose memory is held leaves its group's entry, and the other
 // members stay; it joins again once let go.
 //
-// A key is filed at the bucket its lease runs out in. With
-// `Options::defer_until_soft_pin_expiry` (soft-pinned objects may not be
-// evicted), a key on its own whose soft pin outlasts its lease is filed at the
-// bucket the soft pin runs out in instead, so walks leave it out until then.
-// A group goes by its shared lease alone: its members' soft pins differ.
+// A standalone key ranks by its lease deadline minus its prefix age. Within
+// a rank, lists group keys by actual lease bucket. A wave counts due lists
+// without walking keys, and the cursor only copies keys from those lists.
+// With `Options::defer_until_soft_pin_expiry`, a later soft pin sets a lower
+// bound on the rank. A group always ranks by its shared lease alone.
 // Soft pins are set, changed and dropped under the key's write lock; one that
 // runs out is cleared lazily, under any lock, and leaves the key filed where
 // it is, which is due by then.
@@ -112,10 +112,13 @@ class LeaseEvictionIndex final : public EvictionIndex {
         const route::SlotEvictionState& state) const;
 
     static uint16_t ShardForGroupLease(const Lease* group_lease);
-    // The bucket `metadata` is due in: its lease's, or, with
-    // `defer_until_soft_pin_expiry`, its soft pin's if that is later and the
-    // key is on its own.
-    [[nodiscard]] Rank RankOf(const ObjectMetadata& metadata) const;
+    // Age only changes ordering. The original lease bucket decides when
+    // a standalone key can enter a scan.
+    struct Filing {
+        Rank rank;
+        uint32_t lease_delay;
+    };
+    [[nodiscard]] Filing FilingOf(const route::WriteGuard& guard) const;
     // Cursor::StillAt for either cursor.
     [[nodiscard]] bool StillFiledAt(const route::WriteGuard& guard,
                                     const Entry& entry) const;

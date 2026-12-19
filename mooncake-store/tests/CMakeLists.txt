@@ -588,6 +588,12 @@ add_test(
   COMMAND
     ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/kv_cache_kind_cli_test.py
     $<TARGET_FILE:mooncake_master>)
+add_test(
+  NAME prefix_eviction_cli_test
+  COMMAND
+    ${PYTHON_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/prefix_eviction_cli_test.py
+    $<TARGET_FILE:mooncake_master>)
 add_subdirectory(e2e)
 
 add_executable(high_availability_test ha/leadership/high_availability_test.cpp)

@@ -84,6 +84,15 @@ class LeaseEvictionIndexTest : public ::testing::Test {
             ResolvedSoftPinRequest{.action = action, .ttl = ttl}, t0_);
     }
 
+    // Under `key`'s write lock, as a put that reports the key's prefix
+    // position does: ranks it `age` older than its lease.
+    void SetEvictionAge(const std::string& key, milliseconds age) {
+        auto guard = ns_.objects.Write(key);
+        ASSERT_TRUE(guard.has_value());
+        guard->owner_state().eviction_age_ms =
+            static_cast<uint32_t>(age.count());
+    }
+
     // Under `key`'s write lock, as a task that copies the replica does: pins
     // the `index`-th replica (Replica::Pin), or drops the last pin taken on it.
     void Hold(const std::string& key, size_t index = 0) {
@@ -175,6 +184,136 @@ TEST_F(LeaseEvictionIndexTest, WalksKeysOldestLeaseFirstUpToNow) {
               (std::vector<std::string>{"early", "middle"}));
     EXPECT_EQ(DueKeys(t0_ + seconds(6)),
               (std::vector<std::string>{"early", "middle", "late"}));
+}
+
+TEST_F(LeaseEvictionIndexTest,
+       PrefixAgeOrdersExpiredKeysWithoutShorteningLeases) {
+    Publish("shallow", t0_ + seconds(10));
+    Publish("deep", t0_ + seconds(10));
+    SetEvictionAge("deep", milliseconds(seconds(8)));
+
+    EXPECT_TRUE(DueKeys(t0_ + seconds(3)).empty());
+    EXPECT_EQ(DueKeys(t0_ + seconds(11)),
+              (std::vector<std::string>{"deep", "shallow"}));
+}
+
+TEST_F(LeaseEvictionIndexTest, PrefixAgeDoesNotFillTheFirstWaveWithLiveKeys) {
+    Publish("live", t0_ + seconds(10));
+    SetEvictionAge("live", seconds(30));
+    Publish("expired", t0_);
+
+    EXPECT_EQ(DueKeys(t0_), std::vector<std::string>{"expired"});
+    auto cursor = ns_.eviction_index().ScanRanges(t0_, 1);
+    ASSERT_NE(cursor, nullptr);
+    std::vector<std::string> keys;
+    cursor->VisitRange(0, cursor->Limit(), [&](const auto& entry) {
+        keys.emplace_back(entry.keys.front());
+        return true;
+    });
+    EXPECT_EQ(keys, std::vector<std::string>{"expired"});
+    EXPECT_EQ(cursor->Examined(), 1u);
+    EXPECT_FALSE(cursor->Widen());
+}
+
+TEST_F(LeaseEvictionIndexTest, MixedLeaseBucketUsesTheActualLeaseOfEachKey) {
+    Publish("expired", t0_);
+    Publish("live", t0_ + seconds(10));
+    SetEvictionAge("live", seconds(10));
+    Publish("later", t0_ + seconds(1));
+
+    EXPECT_EQ(DueKeys(t0_ + seconds(2)),
+              (std::vector<std::string>{"expired", "later"}));
+    auto cursor = ns_.eviction_index().ScanRanges(t0_ + seconds(2), 2);
+    ASSERT_NE(cursor, nullptr);
+    std::vector<std::string> keys;
+    cursor->VisitRange(0, cursor->Limit(), [&](const auto& entry) {
+        keys.emplace_back(entry.keys.front());
+        return true;
+    });
+    EXPECT_EQ(keys, (std::vector<std::string>{"expired", "later"}));
+    EXPECT_EQ(DueKeys(t0_ + seconds(11)).size(), 3u);
+}
+
+TEST_F(LeaseEvictionIndexTest, ANewLeaseCanKeepTheSameAdjustedRank) {
+    Publish("k", t0_);
+    auto cursor = ns_.eviction_index().ScanRanges(t0_, 1);
+    ASSERT_NE(cursor, nullptr);
+    ASSERT_TRUE(cursor->Next());
+    {
+        auto guard = ns_.objects.Write("k");
+        ASSERT_TRUE(guard);
+        SetDeadline(guard->metadata(), t0_ + seconds(10));
+        guard->owner_state().eviction_age_ms = 10'000;
+    }
+    EXPECT_FALSE(cursor->Widen());
+    EXPECT_TRUE(DueKeys(t0_).empty());
+    EXPECT_EQ(DueKeys(t0_ + seconds(10)), std::vector<std::string>{"k"});
+}
+
+TEST_F(LeaseEvictionIndexTest, LiveRefileDoesNotRevisitAMixedBucket) {
+    Publish("due", t0_ + seconds(1));
+    SetEvictionAge("due", seconds(1));
+    Publish("renewed", t0_);
+    const auto cutoff = t0_ + seconds(1);
+    auto cursor = ns_.eviction_index().ScanRanges(cutoff, 2);
+    ASSERT_TRUE(cursor);
+    size_t visited = 0;
+    cursor->VisitRange(0, cursor->Limit(), [&](const auto& entry) {
+        visited += entry.keys.size();
+        return true;
+    });
+    ASSERT_EQ(visited, 2u);
+
+    // The adjusted rank is unchanged. The only refile is still leased, so
+    // the other key at that rank should not cause another wave.
+    {
+        auto guard = ns_.objects.Write("renewed");
+        ASSERT_TRUE(guard);
+        SetDeadline(guard->metadata(), t0_ + seconds(5));
+        guard->owner_state().eviction_age_ms = 5000;
+    }
+    EXPECT_FALSE(cursor->Widen());
+    EXPECT_EQ(DueKeys(cutoff), std::vector<std::string>{"due"});
+    EXPECT_EQ(DueKeys(t0_ + seconds(5)).size(), 2u);
+    Hold("due");
+    EXPECT_TRUE(DueKeys(cutoff).empty());
+    EXPECT_EQ(DueKeys(t0_ + seconds(5)), std::vector<std::string>{"renewed"});
+    LetGo("due");
+}
+
+TEST_F(LeaseEvictionIndexTest, PrefixAgeNeverSplitsAGroup) {
+    PublishInGroup("head", "g", t0_ + seconds(5));
+    PublishInGroup("tail", "g", t0_ + seconds(5));
+    SetEvictionAge("tail", seconds(10));
+    EXPECT_TRUE(DueKeys(t0_).empty());
+
+    auto cursor = ns_.eviction_index().Scan(t0_ + seconds(6));
+    const auto entry = cursor->Next();
+    ASSERT_TRUE(entry);
+    ASSERT_EQ(entry->keys.size(), 2u);
+    for (const auto key : entry->keys) {
+        auto guard = ns_.objects.Write(std::string(key));
+        ASSERT_TRUE(guard);
+        EXPECT_TRUE(cursor->StillAt(*guard, *entry)) << key;
+    }
+    EXPECT_FALSE(cursor->Next());
+}
+
+TEST_F(LeaseEvictionIndexTest, PrefixAgeBelongsToOnePublication) {
+    Publish("k", t0_);
+    SetEvictionAge("k", seconds(10));
+    Hold("k");
+    LetGo("k");
+    Publish("other", t0_ - seconds(5));
+    EXPECT_EQ(DueKeys(t0_), (std::vector<std::string>{"k", "other"}));
+    {
+        auto guard = ns_.objects.Write("k");
+        ASSERT_TRUE(guard);
+        guard->TearDown();
+        PublishIn(*guard, "k", "");
+        SetDeadline(guard->metadata(), t0_);
+    }
+    EXPECT_EQ(DueKeys(t0_), (std::vector<std::string>{"other", "k"}));
 }
 
 TEST_F(LeaseEvictionIndexTest, KeysInOneBucketShareARank) {
@@ -547,6 +686,17 @@ TEST_F(SoftPinDeferringIndexTest, ASoftPinnedKeyIsDueOnceItsSoftPinRunsOut) {
               (std::vector<std::string>{"plain", "pinned"}));
     EXPECT_EQ(DueKeys(t0_ + seconds(21)),
               (std::vector<std::string>{"plain", "pinned", "leased"}));
+}
+
+// An eviction age moves only the lease, so a soft pin still holds the key
+// until it runs out.
+TEST_F(SoftPinDeferringIndexTest, AnEvictionAgeDoesNotShortenASoftPin) {
+    Publish("deep", t0_);
+    SoftPin("deep", SoftPinAction::ENABLE, milliseconds(seconds(10)));
+    SetEvictionAge("deep", milliseconds(seconds(30)));
+
+    EXPECT_TRUE(DueKeys(t0_ + seconds(9)).empty());
+    EXPECT_EQ(DueKeys(t0_ + seconds(11)), std::vector<std::string>{"deep"});
 }
 
 // Enabling, changing and dropping a soft pin all happen under the key's write

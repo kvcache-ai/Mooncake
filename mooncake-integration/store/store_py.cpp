@@ -1353,11 +1353,12 @@ class MooncakeStorePyWrapper {
         const std::string &key, py::object tensor,
         const ReplicateConfig &config = ReplicateConfig{}, int tp_rank = 0,
         int tp_size = 1, int split_dim = 0) {
-        // Group and HCA hints are per shard. Session, residency affinity and
-        // KV cache kind describe the source tensor.
+        // Group and HCA hints are per shard. Session, prefix position,
+        // residency affinity and KV cache kind describe the source tensor.
         if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1) ||
             (config.residency_affinity_ids &&
-             config.residency_affinity_ids->size() != 1))
+             config.residency_affinity_ids->size() != 1) ||
+            (config.prefix_positions && config.prefix_positions->size() != 1))
             return to_py_ret(ErrorCode::INVALID_PARAMS);
         try {
             ReplicateConfig tp_config = config;
@@ -1368,6 +1369,10 @@ class MooncakeStorePyWrapper {
             if (config.residency_affinity_ids) {
                 tp_config.residency_affinity_ids = std::vector<std::string>(
                     tp_size, config.residency_affinity_ids->front());
+            }
+            if (config.prefix_positions) {
+                tp_config.prefix_positions =
+                    std::vector<uint64_t>(tp_size, config.PrefixPosition());
             }
             if (!tp_config.HasValidKeyHints(tp_size))
                 return to_py_ret(ErrorCode::INVALID_PARAMS);
@@ -3023,6 +3028,21 @@ NB_MODULE(_store, m) {
                         id);
                 }
                 config.session_ids = std::move(session_ids);
+            })
+        .def_prop_rw(
+            "prefix_positions",
+            [](const ReplicateConfig &config)
+                -> std::optional<std::vector<uint64_t>> {
+                if (!config.prefix_positions) return std::nullopt;
+                return *config.prefix_positions;
+            },
+            [](ReplicateConfig &config,
+               std::optional<std::vector<uint64_t>> positions) {
+                if (!positions) {
+                    config.prefix_positions.reset();
+                    return;
+                }
+                config.prefix_positions = std::move(*positions);
             })
         .def_prop_rw(
             "residency_affinity_ids",
