@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -672,6 +673,31 @@ class TransferSubmitter {
         std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr,
         NofMetric* nof_metric = nullptr);
 
+    using WriteReadFallback = std::function<std::optional<TransferFuture>()>;
+    struct WriteReadBatchTarget {
+        uint64_t source_offset = 0;
+        uint64_t length = 0;
+        void* destination = nullptr;
+        size_t capacity = 0;
+        bool direct = true;
+    };
+    using WriteReadSubmitter = std::function<std::optional<TransferFuture>(
+        const std::string& endpoint, uint64_t source_offset, uint64_t length,
+        void* destination, size_t capacity, const WriteReadFallback& fallback)>;
+    using WriteReadBatchSubmitter = std::function<std::optional<TransferFuture>(
+        const std::string& endpoint,
+        const std::vector<WriteReadBatchTarget>& targets,
+        const WriteReadFallback& fallback)>;
+
+    // Experimental Store-wide GET-via-WRITE hook. A nullopt result means the
+    // caller should use the ordinary READ path.
+    void setWriteReadSubmitter(WriteReadSubmitter submitter) {
+        write_read_submitter_ = std::move(submitter);
+    }
+    void setWriteReadBatchSubmitter(WriteReadBatchSubmitter submitter) {
+        write_read_batch_submitter_ = std::move(submitter);
+    }
+
     /**
      * @brief Submit an asynchronous transfer operation
      *
@@ -754,6 +780,8 @@ class TransferSubmitter {
     bool memcpy_enabled_;
     const std::string local_hostname_;
     TransferMetric* transfer_metric_;
+    WriteReadSubmitter write_read_submitter_;
+    WriteReadBatchSubmitter write_read_batch_submitter_;
 
     /**
      * @brief Select the optimal transfer strategy
@@ -806,6 +834,13 @@ class TransferSubmitter {
         const AllocatedBuffer::Descriptor& handle,
         const std::vector<Slice>& slices, uint64_t src_offset,
         TransferIntent intent = TransferIntent::kUnspecified);
+
+    // Convert an eligible memory READ into an owner-initiated RDMA WRITE.
+    std::optional<TransferFuture> trySubmitWriteRead(
+        const Replica::Descriptor& replica,
+        const AllocatedBuffer::Descriptor& handle,
+        const std::vector<Slice>& slices, uint64_t src_offset,
+        TransferIntent intent);
 
     std::optional<TransferFuture> submitMemoryWriteOperation(
         const AllocatedBuffer::Descriptor& handle,

@@ -18,6 +18,7 @@
 #include "config/fileread_worker_pool_config.h"
 #include "config/nof_worker_pool_config.h"
 #include "device/accelerator_registry.h"
+#include "gather_read.h"
 #include "transfer_engine.h"
 #include "transport/transport.h"
 #ifdef USE_TENT
@@ -1221,7 +1222,9 @@ std::optional<TransferFuture> TransferSubmitter::submit(
         }
 
         if (op_code == TransferRequest::READ) {
-            future = submitMemoryReadOperation(handle, slices, 0, intent);
+            future = trySubmitWriteRead(replica, handle, slices, 0, intent);
+            if (!future)
+                future = submitMemoryReadOperation(handle, slices, 0, intent);
         } else {
             TransferStrategy strategy = selectStrategy(handle, slices);
 
@@ -1287,6 +1290,56 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
         memcpy_operations.reserve(operation_count);
     else
         requests.reserve(operation_count);
+
+    if (op_code == TransferRequest::READ && !use_local_memcpy &&
+        store::ForceReadViaWriteNoFallback() && !write_read_batch_submitter_)
+        return store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
+
+    if (op_code == TransferRequest::READ && !use_local_memcpy &&
+        write_read_batch_submitter_ && !replicas.empty()) {
+        std::vector<WriteReadBatchTarget> write_targets;
+        std::string endpoint;
+        bool same_endpoint = true;
+        for (size_t i = 0; i < replicas.size(); ++i) {
+            const auto& handle =
+                replicas[i].get_memory_descriptor().buffer_descriptor;
+            if (i == 0)
+                endpoint = handle.transport_endpoint_;
+            else if (endpoint != handle.transport_endpoint_) {
+                same_endpoint = false;
+                break;
+            }
+            uint64_t offset = 0;
+            for (const auto& slice : all_slices[i]) {
+                if (offset > UINT64_MAX - slice.size ||
+                    handle.buffer_address_ >
+                        UINT64_MAX - (offset + slice.size)) {
+                    same_endpoint = false;
+                    break;
+                }
+                if (slice.ptr && slice.size)
+                    write_targets.push_back({handle.buffer_address_ + offset,
+                                             slice.size, slice.ptr, slice.size,
+                                             true});
+                offset += slice.size;
+            }
+            if (!same_endpoint) break;
+        }
+        if (same_endpoint && !write_targets.empty()) {
+            auto future =
+                write_read_batch_submitter_(endpoint, write_targets, {});
+            if (future) {
+                for (auto& slices : all_slices)
+                    updateTransferMetrics(slices, op_code);
+                return future;
+            }
+            if (store::ForceReadViaWriteNoFallback())
+                return store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
+        } else if (store::ForceReadViaWriteNoFallback()) {
+            return store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
+        }
+    }
+
     for (size_t i = 0; i < replicas.size(); ++i) {
         auto& slices = all_slices[i];
         const auto& handle =
@@ -1719,6 +1772,9 @@ TransferSubmitter::submit_batch_get_offload_object(
     const std::vector<std::string>& keys, const std::vector<uint64_t>& pointers,
     const std::unordered_map<std::string, std::vector<Slice>>& batched_slices,
     OffloadBufferAccess buffer_access, TransferIntent intent) {
+    if (store::ForceReadViaWriteNoFallback()) {
+        return store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
+    }
     if (keys.size() != pointers.size()) {
         LOG(ERROR) << "Mismatched offload transfer argument counts";
         return std::nullopt;
@@ -1971,6 +2027,45 @@ std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
     return submitTransfer(requests, intent);
 }
 
+std::optional<TransferFuture> TransferSubmitter::trySubmitWriteRead(
+    const Replica::Descriptor& /*replica*/,
+    const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
+    uint64_t src_offset, TransferIntent intent) {
+    const bool no_fallback = store::ForceReadViaWriteNoFallback();
+    const auto unavailable = [&]() -> std::optional<TransferFuture> {
+        return no_fallback
+                   ? store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL)
+                   : std::nullopt;
+    };
+    // Same-process replicas use memcpy; that is not a NIC read and needs no
+    // owner-push conversion.
+    if (slices.empty() || canUseLocalMemcpy(handle.transport_endpoint_))
+        return std::nullopt;
+    if (!write_read_submitter_ || !store::IsOwnerPushProtocol(handle.protocol_))
+        return unavailable();
+
+    // owner-push WRITE needs one contiguous destination run. Other layouts
+    // stay on the ordinary READ path.
+    uint64_t total = 0;
+    for (size_t i = 0; i < slices.size(); ++i) {
+        if (!slices[i].ptr || !slices[i].size) return unavailable();
+        if (i > 0 &&
+            static_cast<char*>(slices[i - 1].ptr) + slices[i - 1].size !=
+                static_cast<char*>(slices[i].ptr))
+            return unavailable();
+        total += slices[i].size;
+    }
+    if (src_offset > handle.size_ || total > handle.size_ - src_offset)
+        return unavailable();
+
+    auto fallback = [this, handle, slices, src_offset, intent]() {
+        return submitMemoryReadOperation(handle, slices, src_offset, intent);
+    };
+    return write_read_submitter_(
+        handle.transport_endpoint_, handle.buffer_address_ + src_offset, total,
+        slices.front().ptr, static_cast<size_t>(total), fallback);
+}
+
 std::optional<TransferFuture> TransferSubmitter::submitMemoryReadOperation(
     const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
     uint64_t src_offset, TransferIntent intent) {
@@ -2028,7 +2123,11 @@ std::optional<TransferFuture> TransferSubmitter::submitRangeRead(
             return std::nullopt;
         }
 
-        future = submitMemoryReadOperation(handle, slices, src_offset, intent);
+        future =
+            trySubmitWriteRead(replica, handle, slices, src_offset, intent);
+        if (!future)
+            future =
+                submitMemoryReadOperation(handle, slices, src_offset, intent);
     } else if (replica.is_nof_replica()) {
         LOG(ERROR) << "Range read not supported for NoF replicas";
         return std::nullopt;
