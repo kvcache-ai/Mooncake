@@ -1142,7 +1142,10 @@ def summarize_stats(stats: PhaseStats) -> dict:
         "lat_p99_ms": percentile(stats.request_latencies, 0.99) * 1000,
         "latency_samples": len(stats.request_latencies),
         "dataset_exhausted": stats.dataset_exhausted,
-        "error_counts": dict(stats.error_counts),
+        # Sorted JSON requires comparable keys for store codes and named errors.
+        "error_counts": {
+            str(code): count for code, count in stats.error_counts.items()
+        },
     }
 
 
