@@ -500,10 +500,19 @@ std::vector<int> DummyClient::batch_put_from(
     return results;
 }
 
-// TODO(v6 S2-15): Evaluate single-key writes from a Dummy SHM buffer.
 int DummyClient::put_from(const std::string& key, void* buffer, size_t size,
                           const std::optional<WriteConfig>& config) {
-    return -1;
+    if (size == 0) {
+        LOG(ERROR) << "Empty put_from buffer, key=" << key;
+        return toInt(ErrorCode::INVALID_PARAMS);
+    }
+
+    auto results = batch_put_from({key}, {buffer}, {size}, config);
+    if (results.size() != 1) {
+        LOG(ERROR) << "Unexpected put_from result count, key=" << key
+                   << ", count=" << results.size();
+    }
+    return results.empty() ? -1 : results[0];
 }
 
 // ATTENTION:

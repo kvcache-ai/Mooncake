@@ -263,6 +263,26 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         for key in keys:
             self.assertEqual(self.store.remove(key), 0)
 
+    def test_put_from_registered_shm(self):
+        import ctypes
+
+        key = f"dummy_put_from_{os.getpid()}"
+        value = b"dummy\x00payload"
+        size = 128
+        base = self.store.alloc_from_mem_pool(size)
+        self.assertNotEqual(base, 0)
+        self.assertEqual(self.store.register_buffer(base, size), 0)
+        source, target = base + 8, base + 64
+        ctypes.memmove(source, value, len(value))
+        self.assertEqual(self.store.put_from(key, source, 0), -600)
+        self.assertEqual(self.store.is_exist(key), 0)
+        self.assertEqual(self.store.put_from(key, source, len(value)), 0)
+        self.addCleanup(lambda: self.assertEqual(self.store.remove(key), 0))
+        self.assertEqual(self.store.get_into(key, target, 64), len(value))
+        self.assertEqual(ctypes.string_at(target, len(value)), value)
+        self.assertEqual(self.store.unregister_buffer(base), 0)
+        self.assertEqual(self.store.put_from(key, source, len(value)), -600)
+
     def test_batch_put_from_operations(self):
         """Test batch_put_from operations for multiple keys."""
         import ctypes

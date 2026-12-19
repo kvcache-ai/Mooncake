@@ -1286,11 +1286,6 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 }
                 // Put data directly from user-provided buffer
                 void* buffer = reinterpret_cast<void*>(buffer_ptr);
-                if (self.use_dummy_client_) {
-                    LOG(ERROR) << "put_from is not supported for dummy client "
-                                  "now";
-                    return -1;
-                }
                 auto client = self.store_;
                 py::gil_scoped_release release;
                 return client->put_from(key, buffer, size, config);
