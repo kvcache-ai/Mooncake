@@ -4489,16 +4489,16 @@ std::vector<ibv_wc> RdmaWorkersSharedQpTest::cq_completions;
 
 TEST_F(RdmaWorkersSharedQpTest, DisabledNotificationsCreateNoNotifyQp) {
     EndPointParams params = params_->endpoint;
-    const int qps_before = fake.next_qp;
+    const int qps_before_enabled = fake.next_qp;
     auto enabled = std::make_shared<RdmaEndPoint>();
     ASSERT_EQ(enabled->construct(context_.get(), &params, "peer:1"), 0);
-    EXPECT_EQ(fake.next_qp - qps_before, 2);
+    EXPECT_EQ(fake.next_qp - qps_before_enabled, 2);
 
     params.enable_notifications = false;
-    const int qps_enabled = fake.next_qp;
+    const int qps_before_disabled = fake.next_qp;
     auto disabled = std::make_shared<RdmaEndPoint>();
     ASSERT_EQ(disabled->construct(context_.get(), &params, "peer:2"), 0);
-    EXPECT_EQ(fake.next_qp - qps_enabled, 1);
+    EXPECT_EQ(fake.next_qp - qps_before_disabled, 1);
     EXPECT_EQ(disabled->notifyQpNum(), 0u);
     EXPECT_EQ(disabled->deconstruct(), 0);
     EXPECT_EQ(enabled->deconstruct(), 0);

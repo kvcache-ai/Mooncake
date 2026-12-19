@@ -253,6 +253,24 @@ TEST(TransferEngineTentCompatibilityTest,
 }
 
 TEST(TransferEngineTentCompatibilityTest,
+     RdmaNotifySettingIsForwardedToTentConfig) {
+    ScopedEnvVar use_tent("MC_USE_TENT", "1");
+    TransferEngine engine(/*auto_discover=*/true);
+    ASSERT_TRUE(engine.isUsingTent());
+    const char* key = "transports/rdma/endpoint/enable_notifications";
+
+    auto untouched = TransferEngineImplTestPeer::buildTentConfig(
+        engine, P2PHANDSHAKE, "local-segment");
+    EXPECT_EQ(untouched->get(key, std::string("unset")), "unset");
+
+    engine.setRdmaNotifyEnabled(false);
+    TransferEngine moved(std::move(engine));
+    auto config = TransferEngineImplTestPeer::buildTentConfig(
+        moved, P2PHANDSHAKE, "local-segment");
+    EXPECT_FALSE(config->get(key, true));
+}
+
+TEST(TransferEngineTentCompatibilityTest,
      DeviceFilterSurvivesMoveConstructionAndAssignment) {
     ScopedEnvVar use_tent("MC_USE_TENT", "1");
     const std::vector<std::string> filter{"mlx5_move"};

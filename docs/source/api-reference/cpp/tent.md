@@ -92,7 +92,7 @@ For users migrating from Transfer Engine, the following table shows how TE APIs 
 | `checkOverlap(addr, length)` | *Not available* | — |
 | `setAutoDiscover(auto_discover)` | *Not available* | Always enabled (ignored under `MC_USE_TENT`) |
 | `setWhitelistFilters(filters)` | *Not available* | Configure via `Config` |
-| `setRdmaNotifyEnabled(enabled)` | *Not available* | Ignored under `MC_USE_TENT`; set `transports/rdma/endpoint/enable_notifications` instead |
+| `setRdmaNotifyEnabled(enabled)` | *Not available* | Under `MC_USE_TENT`, call it before `init()`; it sets `transports/rdma/endpoint/enable_notifications` and takes precedence over `MC_TENT_CONF` |
 | `numContexts()` | *Not available* | — |
 | *Not available* | `available()` | TENT-only: check if engine initialized successfully |
 | *Not available* | `getSegmentName()` | TENT-only: get local segment name |

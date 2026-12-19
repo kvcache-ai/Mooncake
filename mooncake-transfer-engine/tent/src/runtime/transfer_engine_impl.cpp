@@ -110,6 +110,7 @@ struct PreservedTentConfigOverrides {
     std::optional<std::string> fabric_provider;
     std::optional<std::vector<std::string>> fabric_devices;
     std::optional<std::vector<std::string>> rdma_whitelist;
+    std::optional<bool> rdma_enable_notifications;
     // Classic TE shim writes these nested leaves before construct(). Keep
     // them on the existing identity whitelist instead of growing Config.
     std::optional<bool> ascend_agent_mode;
@@ -248,6 +249,8 @@ PreservedTentConfigOverrides captureExplicitTransferEngineConfig(
         captureExplicitConfigValue(config, "rpc_server_port", json());
     preserved.rdma_whitelist = captureExplicitConfigValue(
         config, "topology/rdma_whitelist", std::vector<std::string>());
+    preserved.rdma_enable_notifications = captureExplicitConfigValue(
+        config, "transports/rdma/endpoint/enable_notifications", true);
     preserved.ascend_agent_mode = captureExplicitConfigValue(
         config, "transports/ascend_direct/agent_mode", false);
     preserved.ascend_store_te_init = captureExplicitConfigValue(
@@ -296,6 +299,9 @@ void restoreExplicitTransferEngineConfig(
     }
     restoreExplicitConfigValue(config, "topology/rdma_whitelist",
                                preserved.rdma_whitelist);
+    restoreExplicitConfigValue(config,
+                               "transports/rdma/endpoint/enable_notifications",
+                               preserved.rdma_enable_notifications);
     restoreExplicitConfigValue(config, "transports/ascend_direct/agent_mode",
                                preserved.ascend_agent_mode);
     restoreExplicitConfigValue(config, "transports/ascend_direct/store_te_init",
