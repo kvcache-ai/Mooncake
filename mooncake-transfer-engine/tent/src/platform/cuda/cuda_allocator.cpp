@@ -67,8 +67,16 @@ Status CudaPlatform::allocate(void** pptr, size_t size,
         int cuda_dev = 0;
         CHECK_CUDA(cudaGetDevice(&cuda_dev));
         CHECK_CUDA(cudaSetDevice(location.index()));
-        CHECK_CUDA(cudaMalloc(pptr, size));
+        const cudaError_t alloc_err = cudaMalloc(pptr, size);
+        // Restore before returning, so a failed allocation does not leave the
+        // calling thread on the target device.
         cudaSetDevice(cuda_dev);
+        if (alloc_err != cudaSuccess) {
+            auto msg = std::string("cudaMalloc: ") +
+                       cudaGetErrorString(alloc_err) + LOC_MARK;
+            LOG(ERROR) << "CUDA error: " << msg;
+            return Status::InternalError(std::move(msg));
+        }
         return Status::OK();
     }
     int socket_id = 0;
