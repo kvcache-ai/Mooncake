@@ -15,6 +15,7 @@
 #include <glog/logging.h>
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cstddef>
 #include "config.h"
 #include "transport/kunpeng_transport/urma/urma_endpoint.h"
@@ -572,20 +573,18 @@ std::string UrmaContext::eid(urma_eid_t eid) {
 
 bool UrmaContext::transEidFromString(const std::string& eid_str,
                                      urma_eid_t& eid) {
-    std::stringstream ss(eid_str);
-    std::string byte_str;
-    size_t index = 0;
-
-    while (std::getline(ss, byte_str, ':') && index < URMA_EID_SIZE) {
-        try {
-            int byte_val = std::stoi(byte_str, nullptr, 16);
-            eid.raw[index++] = static_cast<uint8_t>(byte_val);
-        } catch (const std::exception&) {
+    if (eid_str.size() != 3 * URMA_EID_SIZE - 1) return false;
+    for (size_t index = 0; index < URMA_EID_SIZE; ++index) {
+        const char* byte_start = eid_str.data() + 3 * index;
+        const char* byte_end = byte_start + 2;
+        auto [parsed, error] =
+            std::from_chars(byte_start, byte_end, eid.raw[index], 16);
+        if (error != std::errc{} || parsed != byte_end ||
+            (index + 1 < URMA_EID_SIZE && *byte_end != ':')) {
             return false;
         }
     }
-
-    return index == URMA_EID_SIZE;
+    return true;
 }
 
 int UrmaContext::poll(int num_entries, Transport::Slice** failed_slices,
@@ -832,6 +831,9 @@ int UrmaEndpoint::setupConnectionsByActive() {
     local_desc.local_nic_path = context_->nicPath();
     local_desc.peer_nic_path = peer_nic_path_;
     local_desc.jetty_num = JettyNum();
+    if (context_->engine().meta()->usesP2pHandshake()) {
+        local_desc.payload = context_->eid();
+    }
 
     auto peer_server_name = getServerNameFromNicPath(peer_nic_path_);
     auto peer_nic_name = getNicNameFromNicPath(peer_nic_path_);
@@ -946,8 +948,16 @@ int UrmaEndpoint::setupConnectionsByPassive(const HandShakeDesc& peer_desc,
     local_desc.peer_nic_path = peer_nic_path_;
     local_desc.jetty_num = JettyNum();
 
-    auto segment_desc =
-        context_->engine().meta()->getSegmentDescByName(peer_server_name);
+    auto metadata = context_->engine().meta();
+    if (metadata->usesP2pHandshake() && !peer_desc.payload.empty()) {
+        // P2P metadata is served by the same listeners as handshakes.
+        // The initiator's EID lets this callback finish without a reverse RPC.
+        return doSetupConnection(peer_desc.payload, peer_desc.jetty_num,
+                                 &local_desc.reply_msg);
+    }
+    // Older initiators omit the EID. Use the existing metadata lookup for
+    // those peers and for deployments with a separate metadata service.
+    auto segment_desc = metadata->getSegmentDescByName(peer_server_name);
     if (segment_desc) {
         for (auto& nic : segment_desc->devices)
             if (nic.name == peer_nic_name)
@@ -1067,10 +1077,16 @@ int UrmaEndpoint::doSetupConnection(const std::string& peer_eid,
         return ERR_INVALID_ARGUMENT;
     }
 
+    urma_eid_t eid{};
+    if (!context_->transEidFromString(peer_eid, eid)) {
+        if (reply_msg) *reply_msg = "Invalid peer EID";
+        LOG(ERROR) << "[Handshake] Invalid peer EID";
+        return ERR_INVALID_ARGUMENT;
+    }
     for (int jetty_index = 0; jetty_index < (int)jetty_list_.size();
          ++jetty_index) {
         int ret = doSetupConnection(
-            jetty_index, peer_eid, peer_jetty_num_list[jetty_index], reply_msg);
+            jetty_index, eid, peer_jetty_num_list[jetty_index], reply_msg);
         if (ret) return ret;
     }
 
@@ -1078,22 +1094,15 @@ int UrmaEndpoint::doSetupConnection(const std::string& peer_eid,
     return 0;
 }
 
-int UrmaEndpoint::doSetupConnection(int jetty_index,
-                                    const std::string& peer_eid,
+int UrmaEndpoint::doSetupConnection(int jetty_index, const urma_eid_t& peer_eid,
                                     uint32_t peer_jetty_num,
                                     std::string* reply_msg) {
     if (jetty_index < 0 || jetty_index >= (int)jetty_list_.size())
         return ERR_INVALID_ARGUMENT;
     auto& jetty = jetty_list_[jetty_index];
-    urma_eid_t eid;
-    bool trans_ret = context_->transEidFromString(peer_eid, eid);
-    if (!trans_ret) {
-        PLOG(ERROR) << "Invalid peer eid: " << peer_eid;
-        return ERR_INVALID_ARGUMENT;
-    }
     urma_rjetty_t rjetty = {};
     rjetty.jetty_id.id = peer_jetty_num;
-    rjetty.jetty_id.eid = eid;
+    rjetty.jetty_id.eid = peer_eid;
     rjetty.trans_mode = context_->rmMode() ? URMA_TM_RM : URMA_TM_RC;
     rjetty.type = URMA_JETTY;
     rjetty.tp_type = URMA_CTP;
