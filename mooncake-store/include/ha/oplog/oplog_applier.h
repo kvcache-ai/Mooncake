@@ -54,6 +54,10 @@ class OpLogApplier {
      */
     void Recover(uint64_t last_applied_sequence_id);
 
+    // Only the installed standby may publish live progress. Enable this
+    // after candidate replay and before starting or resuming replication.
+    void EnableAppliedSequenceMetric() { publish_applied_sequence_ = true; }
+
     const StandbySegmentRegistry& GetSegmentRegistry() const;
     void ApplySegmentMount(const OpLogEntry& entry);
     void ApplySegmentUnmount(const OpLogEntry& entry);
@@ -96,6 +100,8 @@ class OpLogApplier {
     // Next expected global sequence_id. Read frequently from monitoring thread,
     // updated by watch/apply thread. Use atomic to avoid data races.
     std::atomic<uint64_t> expected_sequence_id_{1};
+
+    bool publish_applied_sequence_{false};
 
     // Standby segment registry
     StandbySegmentRegistry segment_registry_;
