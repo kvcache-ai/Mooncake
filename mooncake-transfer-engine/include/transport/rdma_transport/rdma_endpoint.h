@@ -25,6 +25,8 @@
 #include <vector>
 
 #include "rdma_context.h"
+#include "rdma_common/qp_share.h"
+#include "rdma_common/wr_chain.h"
 #include "rdma_posted_fifo.h"
 
 namespace mooncake {
@@ -275,6 +277,12 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
 
     mutable RWSpinlock lock_;
     std::vector<ibv_qp *> qp_list_;
+    struct SubmitLane {
+        std::mutex mutex;
+        rdma::WrChainScratch scratch;
+    };
+    // lock_ protects lifetime; each lane serializes one QP and its FIFO.
+    std::unique_ptr<SubmitLane[]> submit_lanes_;
     uint64_t qp_generation_;
     // Protected by its own mutex so send-slot waits never hold lock_.
     struct NotifyState {
@@ -309,6 +317,9 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
 
     std::atomic<int> *wr_depth_list_;
     int max_wr_depth_;
+    // Rotates the rounding point of the per-QP slice split so small batches
+    // do not always land on the lowest-indexed QP.
+    std::atomic<size_t> share_cursor_{0};
     size_t max_sge_per_wr_;
     size_t max_inline_bytes_;
 
