@@ -822,14 +822,14 @@ If a protocol fails to initialize:
 :maxdepth: 1
 :hidden:
 
-../design/transfer-engine/transport/efa_transport
-../design/transfer-engine/transport/ascend_direct_transport
-../design/transfer-engine/transport/ascend_transport
-../design/transfer-engine/transport/heterogeneous_ascend
-../design/transfer-engine/transport/kunpeng_ub_transport
-../design/transfer-engine/transport/sunrise_link_transport
-../design/transfer-engine/transport/flagcx_transport
-../design/transfer-engine/transport/mpcomm_transport
-../design/transfer-engine/transport/memfabric_transport
-../design/transfer-engine/transport/mnnvl_transport
+AWS EFA <../design/transfer-engine/transport/efa_transport>
+Ascend Direct <../design/transfer-engine/transport/ascend_direct_transport>
+Ascend <../design/transfer-engine/transport/ascend_transport>
+Heterogeneous Ascend <../design/transfer-engine/transport/heterogeneous_ascend>
+Kunpeng UB <../design/transfer-engine/transport/kunpeng_ub_transport>
+Sunrise Link <../design/transfer-engine/transport/sunrise_link_transport>
+FlagCX <../design/transfer-engine/transport/flagcx_transport>
+MPComm <../design/transfer-engine/transport/mpcomm_transport>
+MemFabric <../design/transfer-engine/transport/memfabric_transport>
+MNNVL <../design/transfer-engine/transport/mnnvl_transport>
 :::
