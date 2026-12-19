@@ -112,6 +112,7 @@ TEST(StandbyMetadataStoreTest, WeightMetadataSnapshotRoundTripsCompleteState) {
             .metadata_generation = 4,
             .created_at_ms = 100,
             .updated_at_ms = 200,
+            .last_accessed_at_ms = 150,
         }},
         .leases = {WeightRevisionLease{
             .lease_id = 5,
@@ -153,6 +154,64 @@ TEST(StandbyMetadataStoreTest,
     WeightMetadataSnapshot invalid;
     invalid.next_lease_id = 0;
     EXPECT_FALSE(store.RestoreWeightMetadata(invalid));
+    EXPECT_EQ(empty, store.SnapshotWeightMetadata());
+}
+
+TEST(StandbyMetadataStoreTest, LineageSnapshotReplacementAndClear) {
+    const WeightRevisionIdentity base{
+        .tenant_id = "default",
+        .name_space = "production",
+        .resource_id = "llama-70b",
+        .revision = "step-100",
+        .weight_generation = 7,
+    };
+    auto target = base;
+    target.weight_generation = 8;
+    WeightMetadataSnapshot snapshot;
+    snapshot.lineages = std::vector<WeightLineageMetadata>{{
+        .identity = ToWeightLineageIdentity(base),
+        .lineage_metadata_generation = 1,
+        .committed_weight_generation = 7,
+        .latest_claim =
+            WeightUpsertClaim{
+                .request_id = "request-1",
+                .base_identity = base,
+                .target_identity = target,
+                .mode = WeightUpsertMode::PUT_FIRST,
+                .phase = WeightUpsertPhase::PREPARING_TARGET,
+                .expected_base_metadata_generation = 2,
+                .import =
+                    WeightUpsertImportSummary{
+                        .payload_group_id = MakeWeightPayloadGroupId(target),
+                        .expected_payload_count = 1,
+                        .expected_logical_bytes = 1024,
+                        .policy =
+                            WeightStoragePolicy{
+                                .preferred_residency =
+                                    WeightResidencyState::HOT,
+                                .migration_mode = WeightMigrationMode::MANUAL},
+                        .affinity_summary =
+                            WeightAffinitySummary{
+                                .affinity_count = 1,
+                                .affinity_digest = std::string(64, 'c')}},
+                .created_at_ms = 100,
+                .updated_at_ms = 100},
+    }};
+    ASSERT_TRUE(ValidateWeightMetadataSnapshot(snapshot));
+    StandbyMetadataStore store;
+    ASSERT_TRUE(store.RestoreWeightMetadata(snapshot));
+    EXPECT_EQ(snapshot, store.SnapshotWeightMetadata());
+
+    auto invalid = snapshot;
+    invalid.lineages.value().front().lineage_metadata_generation = 0;
+    EXPECT_FALSE(store.RestoreWeightMetadata(invalid));
+    EXPECT_EQ(snapshot, store.SnapshotWeightMetadata());
+
+    const WeightMetadataSnapshot empty;
+    ASSERT_TRUE(store.RestoreWeightMetadata(empty));
+    EXPECT_EQ(empty, store.SnapshotWeightMetadata());
+    ASSERT_TRUE(store.RestoreWeightMetadata(snapshot));
+    store.Clear();
     EXPECT_EQ(empty, store.SnapshotWeightMetadata());
 }
 

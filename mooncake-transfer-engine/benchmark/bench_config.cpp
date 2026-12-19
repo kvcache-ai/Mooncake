@@ -17,9 +17,14 @@
 #include "common.h"
 #include "bench_config.h"
 
+#include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <limits>
+#include <numeric>
+#include <random>
 #include <sstream>
+#include <string_view>
 
 namespace mooncake {
 namespace tent {
@@ -27,8 +32,102 @@ namespace tent {
 namespace {
 
 bool fail(std::string* error, std::string message) {
-    *error = std::move(message);
+    if (error) *error = std::move(message);
     return false;
+}
+
+bool parseUint64(std::string_view text, uint64_t* value) {
+    const auto begin = text.find_first_not_of(" \t");
+    if (begin == std::string_view::npos) return false;
+    text = text.substr(begin, text.find_last_not_of(" \t") - begin + 1);
+    const char* end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, *value);
+    return ec == std::errc{} && ptr == end;
+}
+
+std::vector<std::string_view> split(std::string_view text, char delim) {
+    std::vector<std::string_view> parts;
+    size_t pos = 0;
+    while (true) {
+        const size_t next = text.find(delim, pos);
+        parts.push_back(text.substr(pos, next - pos));
+        if (next == std::string_view::npos) return parts;
+        pos = next + 1;
+    }
+}
+
+bool parseRunLengths(std::string_view spec, uint64_t batch_size,
+                     std::vector<uint64_t>* lengths, std::string* error) {
+    uint64_t sum = 0;
+    for (std::string_view token : split(spec, ',')) {
+        uint64_t len = 0;
+        if (!parseUint64(token, &len) || len == 0)
+            return fail(error, "invalid --addr_layout run length '" +
+                                   std::string(token) + "'");
+        if (len > batch_size - sum)
+            return fail(error, "--addr_layout run lengths exceed batch_size " +
+                                   std::to_string(batch_size));
+        sum += len;
+        lengths->push_back(len);
+    }
+    if (sum != batch_size)
+        return fail(error, "--addr_layout run lengths must sum to batch_size " +
+                               std::to_string(batch_size));
+    return true;
+}
+
+std::vector<uint64_t> randomRuns(uint64_t batch_size, uint64_t runs,
+                                 uint64_t seed) {
+    std::vector<uint64_t> cuts(batch_size - 1);
+    std::iota(cuts.begin(), cuts.end(), 1);
+    std::mt19937_64 rng(seed);
+    for (uint64_t i = 0; i + 1 < runs; ++i)
+        std::swap(cuts[i], cuts[i + rng() % (cuts.size() - i)]);
+    cuts.resize(runs - 1);
+    std::sort(cuts.begin(), cuts.end());
+    cuts.push_back(batch_size);
+    std::vector<uint64_t> lengths;
+    uint64_t prev = 0;
+    for (uint64_t cut : cuts) {
+        lengths.push_back(cut - prev);
+        prev = cut;
+    }
+    return lengths;
+}
+
+bool parseRuns(std::string_view spec, uint64_t batch_size,
+               std::vector<uint64_t>* lengths, std::string* error) {
+    if (spec.empty() || spec == "contiguous") {
+        lengths->assign(1, batch_size);
+        return true;
+    }
+    if (spec.find(',') != std::string_view::npos)
+        return parseRunLengths(spec, batch_size, lengths, error);
+    const auto parts = split(spec, ':');
+    uint64_t runs = 0;
+    uint64_t seed = 0;
+    const bool ok_arity =
+        (parts.size() == 2) || (parts.size() == 3 && parts[0] == "random" &&
+                                parseUint64(parts[2], &seed));
+    if (!ok_arity || !parseUint64(parts[1], &runs) || runs == 0 ||
+        runs > batch_size) {
+        return fail(error, "invalid --addr_layout '" + std::string(spec) +
+                               "' for batch_size " +
+                               std::to_string(batch_size));
+    }
+    if (parts[0] == "uniform") {
+        lengths->assign(runs, batch_size / runs);
+        for (uint64_t i = 0; i < batch_size % runs; ++i) ++(*lengths)[i];
+    } else if (parts[0] == "skewed") {
+        lengths->assign(runs, 1);
+        (*lengths)[0] = batch_size - (runs - 1);
+    } else if (parts[0] == "random") {
+        *lengths = randomRuns(batch_size, runs, seed);
+    } else {
+        return fail(error, "unknown --addr_layout shape '" +
+                               std::string(parts[0]) + "'");
+    }
+    return true;
 }
 
 template <typename T>
@@ -204,7 +303,70 @@ bool validateSweep(std::string* error) {
     return true;
 }
 
+bool validateLayouts(const BenchConfig& config, std::string* error) {
+    AddressLayout layout;
+    if (!config.workload_classes.empty()) {
+        for (const auto& workload : config.workload_classes) {
+            if (!buildAddressLayout(XferBenchConfig::addr_layout,
+                                    workload.block_size, workload.batch_size,
+                                    &layout, error)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for (size_t batch = XferBenchConfig::start_batch_size;
+         batch <= XferBenchConfig::max_batch_size; batch *= 2) {
+        if (!buildAddressLayout(XferBenchConfig::addr_layout,
+                                XferBenchConfig::max_block_size, batch, &layout,
+                                error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
+
+bool buildAddressLayout(const std::string& spec, uint64_t block_size,
+                        uint64_t batch_size, AddressLayout* layout,
+                        std::string* error) {
+    if (block_size == 0 || batch_size == 0)
+        return fail(error, "block_size and batch_size must be positive");
+    AddressLayout result;
+    if (!parseRuns(spec, batch_size, &result.run_lengths, error)) return false;
+    const uint64_t runs = result.run_lengths.size();
+    const uint64_t max = std::numeric_limits<uint64_t>::max();
+    if (runs - 1 > max - batch_size ||
+        batch_size + (runs - 1) > max / block_size)
+        return fail(error, "address span overflows");
+    result.span_bytes = (batch_size + (runs - 1)) * block_size;
+    if (runs > 1) {
+        result.offsets.reserve(batch_size);
+        uint64_t block = 0;
+        for (uint64_t run = 0; run < runs; ++run) {
+            for (uint64_t i = 0; i < result.run_lengths[run]; ++i, ++block)
+                result.offsets.push_back((block + run) * block_size);
+        }
+    }
+    *layout = std::move(result);
+    return true;
+}
+
+uint64_t sweepSpanBytes() {
+    uint64_t span =
+        XferBenchConfig::max_block_size * XferBenchConfig::max_batch_size;
+    AddressLayout layout;
+    for (size_t batch = XferBenchConfig::start_batch_size;
+         batch <= XferBenchConfig::max_batch_size; batch *= 2) {
+        if (buildAddressLayout(XferBenchConfig::addr_layout,
+                               XferBenchConfig::max_block_size, batch, &layout,
+                               nullptr)) {
+            span = std::max(span, layout.span_bytes);
+        }
+    }
+    return span;
+}
 
 bool parseOpMode(OpMode* mode, std::string* error) {
     *mode = OpMode{};
@@ -273,7 +435,7 @@ bool validateConfig(BenchConfig* config, std::string* error) {
     // The target ignores the operation and sweep flags.
     if (XferBenchConfig::target_seg_name.empty()) return true;
     if (!parseOpMode(&config->op_mode, error)) return false;
-    return validateSweep(error);
+    return validateSweep(error) && validateLayouts(*config, error);
 }
 
 }  // namespace tent

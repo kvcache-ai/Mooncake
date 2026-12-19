@@ -40,7 +40,8 @@ include(GoogleTest)
 gtest_discover_tests(pg_tree_host_test)
 
 if(NOT MOONCAKE_PG_HOST_TESTS_ONLY AND USE_CUDA)
-  add_executable(pg_tree_runtime_host_test tree_coordinator_test.cpp)
+  add_executable(pg_tree_runtime_host_test tree_coordinator_test.cpp
+                                           gpu_stream_capture_test.cpp)
   target_compile_features(pg_tree_runtime_host_test PRIVATE cxx_std_20)
   target_include_directories(
     pg_tree_runtime_host_test
@@ -49,6 +50,6 @@ if(NOT MOONCAKE_PG_HOST_TESTS_ONLY AND USE_CUDA)
   target_link_libraries(
     pg_tree_runtime_host_test
     PRIVATE mooncake_pg gtest_main asio_shared yalantinglibs::yalantinglibs
-            CUDA::cudart CUDA::cuda_driver)
+            CUDA::cudart ${CMAKE_DL_LIBS})
   gtest_discover_tests(pg_tree_runtime_host_test)
 endif()
