@@ -1003,6 +1003,29 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             py::arg("key"),
             "Remove a key from all tiers of the serving storage instance. "
             "This method takes no force argument.")
+        .def(
+            "batch_remove",
+            [](MooncakeStorePyWrapper& self,
+               const std::vector<std::string>& keys, bool force) {
+                if (keys.empty()) return std::vector<int>{};
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "batch_remove: client is not initialized";
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
+
+                auto client = self.store_;
+                py::gil_scoped_release release;
+                std::vector<int> results;
+                results.reserve(keys.size());
+                for (const auto& key : keys) {
+                    results.push_back(client->remove(key, force));
+                }
+                return results;
+            },
+            py::arg("keys"), py::arg("force") = false,
+            "Batch remove objects by keys. Returns a list of status codes "
+            "(0=success, negative=error code) for each key.")
         .def("is_exist",
              [](MooncakeStorePyWrapper& self, const std::string& key) {
                  if (!self.is_client_initialized()) {

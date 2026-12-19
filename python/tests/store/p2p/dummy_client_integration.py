@@ -85,6 +85,27 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         time.sleep(default_kv_lease_ttl / 1000)
         self.assertEqual(self.store.remove(key), 0)
 
+    def test_batch_remove_through_dummy_rpc(self):
+        prefix = f"dummy_batch_remove_{os.getpid()}"
+        first, last = f"{prefix}_first", f"{prefix}_last"
+        self.assertEqual(self.store.batch_remove([]), [])
+        self.assertEqual(self.store.put_batch([first, last], [b"one", b"two"]), 0)
+        self.assertEqual(self.store.batch_is_exist([first, last]), [1, 1])
+        self.assertEqual(
+            self.store.batch_remove([first, f"{prefix}_missing", "", last], True),
+            [0, -704, -600, 0],
+        )
+
+        # The serving Real client may publish route removals asynchronously.
+        deadline = time.monotonic() + 5
+        while True:
+            present = self.store.batch_is_exist([first, last])
+            self.assertNotIn(-1, present)
+            if present == [0, 0] or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        self.assertEqual(present, [0, 0])
+
     def test_batch_is_exist_operations(self):
         """Test batch is_exist operations through the Python interface."""
         batch_size = 20
