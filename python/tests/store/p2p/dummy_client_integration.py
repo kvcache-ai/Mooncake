@@ -47,6 +47,18 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         if result != 0:
             raise RuntimeError(f"Failed to close the P2P Dummy: {result}")
 
+    def test_safetensor_files_require_real_client(self):
+        from unittest.mock import Mock, patch
+
+        backend = Mock()
+        with patch.dict("sys.modules", {"safetensors.torch": backend}):
+            self.assertEqual(self.store.save_tensor_to_safetensor("weight"), -600)
+            self.assertIsNone(
+                self.store.load_tensor_from_safetensor("weight", "model.safetensors")
+            )
+        backend.save_file.assert_not_called()
+        backend.load_file.assert_not_called()
+
     def test_typed_buffer_through_dummy_rpc(self):
         key = "dummy_typed_buffer"
         batch_keys = [f"{key}_0", f"{key}_1"]

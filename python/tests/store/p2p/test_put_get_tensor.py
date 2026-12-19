@@ -2,8 +2,11 @@
 
 import ctypes
 import os
+import tempfile
 import time
 import unittest
+from importlib.util import find_spec
+from unittest.mock import patch
 
 from mooncake.store import MooncakeDistributedStore
 
@@ -293,6 +296,190 @@ class TestDistributedObjectStore(unittest.TestCase):
             for key in keys:
                 for rank in range(tp_size):
                     self.store.remove(f"{key}_tp_{rank}")
+
+
+requires_safetensors = unittest.skipUnless(
+    find_spec("safetensors") is not None, "safetensors is not installed"
+)
+
+
+class TestSafetensorFunctions(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+        self.file_name = os.path.join(self.directory, "model.safetensors")
+        self.store = MooncakeDistributedStore()
+        self.addCleanup(lambda: self.assertEqual(self.store.close(), 0))
+        self.config = {
+            "local_hostname": "127.0.0.1",
+            "metadata_server": "P2PHANDSHAKE",
+            "client_rpc_port": 0,
+            "start_local_only": True,
+            "enable_http_server": False,
+            "enable_metric_collection": False,
+            "tiered_backend_config": {
+                "tiers": [{"type": "DRAM", "capacity": 64 << 20, "priority": 100}]
+            },
+        }
+        self.assertEqual(self.store.setup(self.config), 0)
+
+    def _assert_tensor_equal(self, expected, actual):
+        import torch
+
+        self.assertIsNotNone(actual)
+        self.assertEqual(actual.dtype, expected.dtype)
+        self.assertEqual(actual.shape, expected.shape)
+        self.assertTrue(torch.equal(actual, expected))
+
+    @requires_safetensors
+    def test_save_and_load_different_tensor_types(self):
+        import torch
+        from safetensors.torch import load_file
+
+        tensors = [
+            torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32),
+            torch.tensor([1, 2, 3], dtype=torch.int32),
+            torch.tensor([True, False, True], dtype=torch.bool),
+            torch.arange(6, dtype=torch.float32).reshape(2, 3),
+            torch.arange(12, dtype=torch.int64).reshape(2, 2, 3),
+            torch.empty((2, 0, 3), dtype=torch.float32),
+        ]
+        for index, tensor in enumerate(tensors):
+            key = f"tensor_{index}"
+            with self.subTest(key=key):
+                path = os.path.join(self.directory, f"{key}.safetensors")
+                self.assertEqual(self.store.put_tensor(key, tensor), 0)
+                self.assertEqual(self.store.save_tensor_to_safetensor(key, path), 0)
+                saved = load_file(path)
+                self.assertEqual(list(saved), [key])
+                self._assert_tensor_equal(tensor, saved[key])
+
+                self.assertEqual(self.store.remove(key), 0)
+                loaded = self.store.load_tensor_from_safetensor(key, path)
+                self._assert_tensor_equal(tensor, loaded)
+                self._assert_tensor_equal(tensor, self.store.get_tensor(key))
+
+    @requires_safetensors
+    def test_save_tensor_with_default_filename(self):
+        import torch
+
+        key = os.path.splitext(self.file_name)[0]
+        tensor = torch.tensor([5.0, 6.0, 7.0])
+        self.assertEqual(self.store.put_tensor(key, tensor), 0)
+        self.assertEqual(self.store.save_tensor_to_safetensor(key), 0)
+        self.assertTrue(os.path.isfile(key))
+        self.assertEqual(self.store.remove(key), 0)
+        loaded = self.store.load_tensor_from_safetensor(file_name=key)
+        self._assert_tensor_equal(tensor, loaded)
+        self._assert_tensor_equal(tensor, self.store.get_tensor(key))
+
+    @requires_safetensors
+    def test_load_tensor_with_different_key(self):
+        import torch
+        from safetensors.torch import load_file, save_file
+
+        save_file({"weight": torch.arange(4), "bias": torch.ones(2)}, self.file_name)
+        entries = load_file(self.file_name)
+        first, second = entries
+        # Use the same dictionary for all selections regardless of file key order.
+        with patch("safetensors.torch.load_file", return_value=entries):
+            for key, selected in ((second, second), ("alias", first), (None, first)):
+                with self.subTest(key=key):
+                    loaded = self.store.load_tensor_from_safetensor(key, self.file_name)
+                    expected = entries[selected]
+                    self._assert_tensor_equal(expected, loaded)
+                    target = self.file_name if key is None else key
+                    self._assert_tensor_equal(expected, self.store.get_tensor(target))
+        self.assertEqual(self.store.is_exist(first), 0)
+
+    @requires_safetensors
+    def test_load_tensor_preserves_existing_local_value(self):
+        import torch
+        from safetensors.torch import save_file
+
+        original, incoming = torch.zeros(2), torch.ones(3)
+        self.assertEqual(self.store.put_tensor("weight", original), 0)
+        save_file({"weight": incoming}, self.file_name)
+        loaded = self.store.load_tensor_from_safetensor("weight", self.file_name)
+        self._assert_tensor_equal(incoming, loaded)
+        self._assert_tensor_equal(original, self.store.get_tensor("weight"))
+
+    @requires_safetensors
+    def test_load_rejects_missing_or_invalid_files_and_empty_results(self):
+        load = self.store.load_tensor_from_safetensor
+        self.assertIsNone(load("key", self.file_name))
+        with open(self.file_name, "wb") as stream:
+            stream.write(b"invalid")
+        self.assertIsNone(load("key", self.file_name))
+        with patch("safetensors.torch.load_file", return_value={}):
+            self.assertIsNone(load("key", self.file_name))
+        self.assertEqual(self.store.is_exist("key"), 0)
+
+    def test_save_tensor_key_not_found(self):
+        result = self.store.save_tensor_to_safetensor("missing", self.file_name)
+        self.assertEqual(result, -1100)
+        self.assertFalse(os.path.exists(self.file_name))
+
+    @requires_safetensors
+    def test_load_returns_none_when_store_rejects_empty_key(self):
+        import torch
+        from safetensors.torch import save_file
+
+        save_file({"weight": torch.ones(2)}, self.file_name)
+        self.assertIsNone(self.store.load_tensor_from_safetensor("", self.file_name))
+        self.assertEqual(self.store.is_exist("weight"), 0)
+
+    @requires_safetensors
+    def test_save_to_missing_directory(self):
+        import torch
+
+        self.assertEqual(self.store.put_tensor("weight", torch.ones(2)), 0)
+        path = os.path.join(self.directory, "missing", "weight.safetensors")
+        self.assertEqual(self.store.save_tensor_to_safetensor("weight", path), -600)
+        self.assertFalse(os.path.exists(path))
+
+    def test_missing_safetensors_dependency(self):
+        import torch
+
+        tensor = torch.arange(4)
+        self.assertEqual(self.store.put_tensor("source", tensor), 0)
+        with patch.dict("sys.modules", {"safetensors.torch": None}):
+            result = self.store.save_tensor_to_safetensor("source", self.file_name)
+            self.assertEqual(result, -600)
+            self.assertIsNone(
+                self.store.load_tensor_from_safetensor("target", self.file_name)
+            )
+        self.assertFalse(os.path.exists(self.file_name))
+        self.assertEqual(self.store.is_exist("target"), 0)
+        self._assert_tensor_equal(tensor, self.store.get_tensor("source"))
+
+    @requires_safetensors
+    def test_load_does_not_write_to_replacement_client(self):
+        import torch
+
+        statuses = []
+
+        def replace_store(_file_name):
+            statuses.append(self.store.close())
+            statuses.append(self.store.setup(self.config))
+            return {"weight": torch.ones(2)}
+
+        with patch("safetensors.torch.load_file", side_effect=replace_store) as load:
+            result = self.store.load_tensor_from_safetensor("weight", self.file_name)
+            load.assert_called_once_with(self.file_name)
+        self.assertEqual(statuses, [0, 0])
+        self.assertIsNone(result)
+        self.assertEqual(self.store.is_exist("weight"), 0)
+
+    def test_uninitialized_and_closed_clients(self):
+        self.assertEqual(self.store.close(), 0)
+        for store in (MooncakeDistributedStore(), self.store):
+            self.assertEqual(
+                store.save_tensor_to_safetensor("key", self.file_name), -600
+            )
+            self.assertIsNone(store.load_tensor_from_safetensor("key", self.file_name))
+        self.assertFalse(os.path.exists(self.file_name))
 
 
 if __name__ == "__main__":
