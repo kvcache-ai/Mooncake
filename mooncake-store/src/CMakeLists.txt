@@ -121,6 +121,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     common/mmap_buffer.cpp
     client_master_address.cpp
     gather_read.cpp
+    owner_push_budget.cpp
     shared_nvme_kv_backend.cpp
     client_metric.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
@@ -196,6 +197,10 @@ if(BUILD_UNIT_TESTS)
   target_link_libraries(store_gather_read_test PRIVATE mooncake_store gtest
                                                        gtest_main)
   add_test(NAME store_gather_read_test COMMAND store_gather_read_test)
+  add_executable(owner_push_budget_test ../tests/owner_push_budget_test.cpp)
+  target_link_libraries(owner_push_budget_test PRIVATE mooncake_store gtest
+                                                       gtest_main)
+  add_test(NAME owner_push_budget_test COMMAND owner_push_budget_test)
   # Intercept calls from the static Store archive for deterministic transport
   # failures. ELF wrappers do not intercept calls inside a shared Store.
   if(UNIX

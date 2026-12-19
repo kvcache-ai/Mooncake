@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gather_read.h"
 #include "gather_read_wire.h"
+#include "owner_push_budget.h"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -30,7 +31,25 @@
 #include "transfer_task.h"
 #include "types.h"
 namespace mooncake::store {
+// Owner-side limits reported to readers for reader-side admission control.
+// Kept internal to the RPC implementation so callers only use GatherReadClient.
+struct GatherServiceInfo {
+    uint64_t owner_window_bytes = 0;
+    uint32_t workers = 0;
+    uint32_t pipeline_depth = 0;
+    uint64_t chunk_bytes = 0;
+};
+
 namespace {
+
+void FinishBudgetLease(const std::shared_ptr<OwnerPushBudgetLease>& lease,
+                       bool drained) {
+    if (!lease) return;
+    if (drained)
+        lease->Release();
+    else
+        lease->Quarantine();
+}
 
 struct GatherReadRuntimeConfig {
     bool write = false;
@@ -811,6 +830,16 @@ class GatherReadService::Impl {
         GatherReadResult result = rejected("session has no operation");
         GatherReadBatchResult batch_result;
     };
+    GatherServiceInfo info() {
+        GatherServiceInfo result;
+        result.workers = static_cast<uint32_t>(options_.workers);
+        result.pipeline_depth = static_cast<uint32_t>(options_.pipeline_depth);
+        result.chunk_bytes = options_.chunk_bytes;
+        result.owner_window_bytes = static_cast<uint64_t>(options_.workers) *
+                                    options_.chunk_bytes *
+                                    options_.pipeline_depth;
+        return result;
+    }
     std::string open(const std::string& expected_owner) {
         if (auto* hook = session_open_hook.load(std::memory_order_acquire))
             hook();
@@ -956,8 +985,9 @@ void GatherReadService::start(const std::string& address, uint16_t port) {
         std::make_unique<RpcWorkerPool>(impl_->options_.workers);
     impl_->data_pool_->Register<&Impl::read>(*impl_->server_, *impl_);
     impl_->data_pool_->Register<&Impl::read_batch>(*impl_->server_, *impl_);
-    impl_->server_->register_handler<&Impl::open, &Impl::fence, &Impl::close,
-                                     &Impl::fence_batch>(impl_.get());
+    impl_->server_->register_handler<&Impl::open, &Impl::info, &Impl::fence,
+                                     &Impl::close, &Impl::fence_batch>(
+        impl_.get());
     impl_->server_->async_start();
     if (auto error = impl_->server_->get_errc()) {
         impl_->server_.reset();
@@ -969,6 +999,11 @@ uint16_t GatherReadService::port() const {
 }
 
 struct GatherReadOperation::State {
+    std::shared_ptr<OwnerPushBudgetLease> budget_lease;
+    void complete(GatherReadResult result) {
+        FinishBudgetLease(budget_lease, result.drained());
+        promise.set_value(std::move(result));
+    }
     std::promise<GatherReadResult> promise;
     std::shared_future<GatherReadResult> future = promise.get_future().share();
     std::shared_ptr<void> lifetime;
@@ -1068,6 +1103,11 @@ void GatherReadStagingPool::recycle(Buffer buffer) {
 }
 
 struct GatherReadBatchOperation::State {
+    std::shared_ptr<OwnerPushBudgetLease> budget_lease;
+    void complete(GatherReadBatchResult result) {
+        FinishBudgetLease(budget_lease, result.drained());
+        promise.set_value(std::move(result));
+    }
     std::promise<GatherReadBatchResult> promise;
     std::shared_future<GatherReadBatchResult> future =
         promise.get_future().share();
@@ -1158,6 +1198,17 @@ class GatherReadClient::Impl {
             throw std::runtime_error("cannot open gather session");
         session = std::move(*opened);
         this->endpoint = endpoint;
+        // Query the owner's app-level in-flight window once, before the
+        // connection is published. The data path then reads the cached value
+        // without issuing another RPC or holding a lock. Old owners do not
+        // register the info handler; they simply leave the window unknown.
+        auto info = async_simple::coro::syncAwait(
+            client->call<&GatherReadService::Impl::info>());
+        if (info.has_value() && info.value().owner_window_bytes > 0) {
+            owner_window_bytes_ = info.value().owner_window_bytes;
+        } else {
+            VLOG(1) << "Gather service info unavailable endpoint=" << endpoint;
+        }
     }
     ~Impl() {
         if (!poisoned && !session.empty()) {
@@ -1256,6 +1307,7 @@ class GatherReadClient::Impl {
         }
         if (callback) callback();
     }
+    std::optional<uint64_t> owner_window_bytes_;
     std::string endpoint, session;
     uint64_t sequence = 0;
     std::shared_ptr<TransferEngine> engine;
@@ -1289,17 +1341,24 @@ void GatherReadClient::setOnRelease(std::function<void()> on_release) {
     impl_->on_release = std::move(on_release);
 }
 
+std::optional<uint64_t> GatherReadClient::ownerWindowBytes() const {
+    return impl_->owner_window_bytes_;
+}
+
 GatherReadOperation GatherReadClient::submitGatherRead(
     const std::vector<GatherReadRange>& ranges, void* destination,
-    size_t capacity, std::shared_ptr<void> lifetime, bool direct) {
+    size_t capacity, std::shared_ptr<void> lifetime, bool direct,
+    std::shared_ptr<OwnerPushBudgetLease> budget_lease) {
     if (!tryReserve()) {
         auto state = std::make_shared<GatherReadOperation::State>();
+        state->budget_lease = std::move(budget_lease);
         GatherReadOperation operation(state);
-        state->promise.set_value(rejected("gather client busy"));
+        state->complete(rejected("gather client busy"));
         return operation;
     }
     return submitReservedGatherRead(ranges, destination, capacity,
-                                    std::move(lifetime), direct);
+                                    std::move(lifetime), direct,
+                                    std::move(budget_lease));
 }
 
 bool GatherReadClient::tryReserve() {
@@ -1315,11 +1374,13 @@ void GatherReadClient::release() { impl_->release(); }
 
 GatherReadOperation GatherReadClient::submitReservedGatherRead(
     const std::vector<GatherReadRange>& ranges, void* destination,
-    size_t capacity, std::shared_ptr<void> lifetime, bool direct) {
+    size_t capacity, std::shared_ptr<void> lifetime, bool direct,
+    std::shared_ptr<OwnerPushBudgetLease> budget_lease) {
     auto state = std::make_shared<GatherReadOperation::State>();
+    state->budget_lease = std::move(budget_lease);
     GatherReadOperation operation(state);
     const auto fail = [&](std::string error) {
-        state->promise.set_value(rejected(std::move(error)));
+        state->complete(rejected(std::move(error)));
         impl_->release();
         return operation;
     };
@@ -1335,7 +1396,7 @@ GatherReadOperation GatherReadClient::submitReservedGatherRead(
         (bytes && (!destination || !lifetime)))
         return fail("invalid gather destination or request size");
     if (!bytes) {
-        state->promise.set_value({GatherReadCompletion::Completed, {}, 0});
+        state->complete({GatherReadCompletion::Completed, {}, 0});
         impl_->release();
         return operation;
     }
@@ -1382,57 +1443,65 @@ GatherReadOperation GatherReadClient::submitReservedGatherRead(
                                 timeout, id, seq));
                     },
                     [state](GatherReadResult result) {
-                        state->promise.set_value(std::move(result));
+                        state->complete(std::move(result));
                     },
                     [state](std::string error) {
-                        state->promise.set_value({GatherReadCompletion::Unknown,
-                                                  std::move(error), 0});
+                        state->complete({GatherReadCompletion::Unknown,
+                                         std::move(error), 0});
                     });
                 return;
             }
             impl->release();
-            state->promise.set_value(std::move(result));
+            state->complete(std::move(result));
         });
     return operation;
 }
 
 GatherReadBatchOperation GatherReadClient::submitGatherReadBatch(
     const std::vector<GatherReadTarget>& targets,
-    std::shared_ptr<void> lifetime) {
+    std::shared_ptr<void> lifetime,
+    std::shared_ptr<OwnerPushBudgetLease> budget_lease) {
     if (!tryReserve()) {
         auto state = std::make_shared<GatherReadBatchOperation::State>();
+        state->budget_lease = std::move(budget_lease);
         GatherReadBatchOperation operation(state);
         GatherReadBatchResult result;
         result.completion = GatherReadCompletion::Rejected;
         result.error = "gather client busy";
-        state->promise.set_value(std::move(result));
+        state->complete(std::move(result));
         return operation;
     }
-    return submitReservedGatherReadBatch(targets, std::move(lifetime));
+    return submitReservedGatherReadBatch(targets, std::move(lifetime),
+                                         std::move(budget_lease));
 }
 
 GatherReadBatchOperation GatherReadClient::submitReservedGatherReadBatch(
     const std::vector<GatherReadTarget>& targets,
-    std::shared_ptr<void> lifetime) {
-    return submitBatch(targets, std::move(lifetime), nullptr);
+    std::shared_ptr<void> lifetime,
+    std::shared_ptr<OwnerPushBudgetLease> budget_lease) {
+    return submitBatch(targets, std::move(lifetime), nullptr,
+                       std::move(budget_lease));
 }
 
 GatherReadBatchOperation GatherReadClient::submitReservedStagedBatch(
     const std::vector<GatherReadTarget>& targets,
-    GatherReadStagingPool& staging) {
-    return submitBatch(targets, {}, &staging);
+    GatherReadStagingPool& staging,
+    std::shared_ptr<OwnerPushBudgetLease> budget_lease) {
+    return submitBatch(targets, {}, &staging, std::move(budget_lease));
 }
 
 GatherReadBatchOperation GatherReadClient::submitBatch(
     const std::vector<GatherReadTarget>& targets,
-    std::shared_ptr<void> lifetime, GatherReadStagingPool* staging) {
+    std::shared_ptr<void> lifetime, GatherReadStagingPool* staging,
+    std::shared_ptr<OwnerPushBudgetLease> budget_lease) {
     auto state = std::make_shared<GatherReadBatchOperation::State>();
+    state->budget_lease = std::move(budget_lease);
     GatherReadBatchOperation operation(state);
     const auto reject_batch = [&](std::string error) {
         GatherReadBatchResult result;
         result.completion = GatherReadCompletion::Rejected;
         result.error = std::move(error);
-        state->promise.set_value(std::move(result));
+        state->complete(std::move(result));
         impl_->release();
         return operation;
     };
@@ -1518,18 +1587,18 @@ GatherReadBatchOperation GatherReadClient::submitBatch(
                                 timeout, id, seq));
                     },
                     [state](GatherReadBatchResult result) {
-                        state->promise.set_value(std::move(result));
+                        state->complete(std::move(result));
                     },
                     [state](std::string error) {
                         GatherReadBatchResult pending;
                         pending.completion = GatherReadCompletion::Unknown;
                         pending.error = std::move(error);
-                        state->promise.set_value(std::move(pending));
+                        state->complete(std::move(pending));
                     });
                 return;
             }
             impl->release();
-            state->promise.set_value(std::move(result));
+            state->complete(std::move(result));
         });
     return operation;
 }

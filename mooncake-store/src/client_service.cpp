@@ -69,6 +69,7 @@
 #include "shared_nvme_kv_backend.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "piece_put_validation.h"
+#include "owner_push_budget.h"
 
 namespace mooncake {
 
@@ -576,7 +577,8 @@ Client::Client(const std::string& local_hostname,
           ClientObjectChecksumConfig::IsEnabledAtFirstUse()),
       pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()),
       write_thread_pool_(2),
-      task_thread_pool_(4) {
+      task_thread_pool_(4),
+      owner_push_budget_(store::OwnerPushBudget::FromEnvironment()) {
     LOG(INFO) << "client_id=" << client_id_;
     if (!host_id_.empty()) {
         LOG(INFO) << "client_id=" << client_id_ << ", host_id=" << host_id_;
@@ -7835,6 +7837,58 @@ std::shared_ptr<void> Client::RetainGatherOutputs(
     return std::make_shared<decltype(handles)>(std::move(handles));
 }
 
+namespace {
+
+std::optional<uint64_t> GatherBatchRequestBytes(
+    const std::vector<store::GatherReadTarget>& targets) {
+    uint64_t bytes = 0;
+    for (const auto& target : targets) {
+        for (const auto& range : target.ranges) {
+            if (range.length > std::numeric_limits<uint64_t>::max() - bytes)
+                return std::nullopt;
+            bytes += range.length;
+        }
+    }
+    return bytes;
+}
+
+struct OwnerPushAdmission {
+    bool admitted = true;
+    std::shared_ptr<store::OwnerPushBudgetLease> lease;
+};
+
+// Admits one gather request against the reader's owner-push byte budget. The
+// caller must not start the RPC when |admitted| is false.
+OwnerPushAdmission AdmitOwnerPush(store::OwnerPushBudget& budget,
+                                  const std::string& owner,
+                                  std::optional<uint64_t> owner_window,
+                                  uint64_t request_bytes) {
+    OwnerPushAdmission admission;
+    if (!request_bytes) return admission;
+    if (!owner_window || *owner_window == 0) {
+        // Owners from before the info RPC cannot tell us how much they may
+        // have in flight. Never guess a window: observe mode still admits the
+        // request, enforce mode fails closed.
+        if (budget.observeOnly()) {
+            LOG_FIRST_N(WARNING, 8)
+                << "Owner-push reader budget enabled but owner " << owner
+                << " does not report its in-flight window; admitting without "
+                   "a reservation in observe mode";
+            return admission;
+        }
+        LOG_FIRST_N(WARNING, 8)
+            << "Owner-push reader budget enabled but owner " << owner
+            << " does not report its in-flight window; rejecting request";
+        admission.admitted = false;
+        return admission;
+    }
+    admission.lease = budget.Acquire(owner, *owner_window, request_bytes);
+    admission.admitted = static_cast<bool>(admission.lease);
+    return admission;
+}
+
+}  // namespace
+
 std::optional<store::GatherReadBatchOperation> Client::SubmitGatherReadBatch(
     const std::string& endpoint,
     const std::vector<store::GatherReadTarget>& targets) {
@@ -7868,10 +7922,27 @@ std::optional<store::GatherReadBatchOperation> Client::SubmitGatherReadBatch(
     auto client = pool->Reserve(endpoint, transfer_engine_, master_client_,
                                 *gather_prewarm_);
     if (!client) return std::nullopt;
+    std::shared_ptr<store::OwnerPushBudgetLease> budget_lease;
+    if (owner_push_budget_) {
+        const auto request_bytes = GatherBatchRequestBytes(targets);
+        if (!request_bytes) {
+            client->release();
+            return std::nullopt;
+        }
+        auto admission =
+            AdmitOwnerPush(*owner_push_budget_, endpoint,
+                           client->ownerWindowBytes(), *request_bytes);
+        if (!admission.admitted) {
+            client->release();
+            return std::nullopt;
+        }
+        budget_lease = std::move(admission.lease);
+    }
     if (lifetime)
-        return client->submitReservedGatherReadBatch(targets,
-                                                     std::move(lifetime));
-    return client->submitReservedStagedBatch(targets, *staging);
+        return client->submitReservedGatherReadBatch(
+            targets, std::move(lifetime), std::move(budget_lease));
+    return client->submitReservedStagedBatch(targets, *staging,
+                                             std::move(budget_lease));
 }
 
 }  // namespace mooncake

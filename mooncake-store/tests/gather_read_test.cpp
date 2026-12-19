@@ -401,6 +401,12 @@ TEST_F(GatherReadTest, EmptyReadNeedsNoDestination) {
     EXPECT_TRUE(result.ok());
     EXPECT_EQ(result.bytes, 0);
 }
+TEST_F(GatherReadTest, ReportsOwnerInFlightWindow) {
+    // Base fixture: workers=2, chunk_bytes=4096, pipeline_depth=2.
+    const auto window = client->ownerWindowBytes();
+    ASSERT_TRUE(window.has_value());
+    EXPECT_EQ(*window, 2 * 4096 * 2);
+}
 TEST_F(GatherReadTest, MissingRdmaTransportRejectsBeforeWrite) {
     auto disconnected = std::make_shared<TransferEngine>(false);
     ASSERT_EQ(disconnected->init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
@@ -1346,6 +1352,39 @@ TEST(StoreGatherFailureTest, CompletedChunksKeepPerFragmentResults) {
 
 INSTANTIATE_TEST_SUITE_P(Transports, StoreGatherReadTest,
                          ::testing::Values("tcp", "rdma"));
+
+// The reader budget is enforced before an owner-push request is submitted. In
+// strict mode a rejected admission must surface as a failed read, never as a
+// reader-initiated READ fallback.
+TEST(StoreGatherBudgetTest, StrictRejectsWhenOwnerWindowExceedsBudget) {
+    const char* device = std::getenv("MC_GATHER_TEST_DEVICE");
+    if (!device) GTEST_SKIP() << "Set MC_GATHER_TEST_DEVICE for RDMA";
+    ScopedGatherEnv memcpy("MC_STORE_MEMCPY", "0");
+    ScopedGatherEnv write("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedGatherEnv strict("MC_STORE_READ_VIA_WRITE_STRICT", "1");
+    ScopedGatherEnv gather("MC_STORE_GATHER_READ", "1");
+    // The owner's default window is 8 * 512KiB * 2 = 8MiB, well above this
+    // budget, so enforce mode must reject every owner-push request.
+    ScopedGatherEnv budget("MC_STORE_OWNER_PUSH_READER_BUDGET_BYTES", "4096");
+    mooncake::testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    auto owner = RealClient::create(), reader = RealClient::create();
+    ASSERT_EQ(owner->setup_real("127.0.0.1:0", P2PHANDSHAKE, 16 << 20, 8 << 20,
+                                "rdma", device, master.master_address()),
+              0);
+    ASSERT_EQ(reader->setup_real("127.0.0.2:0", P2PHANDSHAKE, 0, 8 << 20,
+                                 "rdma", device, master.master_address()),
+              0);
+    std::vector<char> value(1 << 20), output(value.size(), 'z');
+    for (size_t i = 0; i < value.size(); ++i) value[i] = i % 251;
+    ASSERT_EQ(owner->put("budget-strict", value), 0);
+    EXPECT_LT(reader->get_into("budget-strict", output.data(), output.size()),
+              0);
+    EXPECT_EQ(output.front(), 'z');
+    reader->tearDownAll();
+    owner->tearDownAll();
+    master.Stop();
+}
 
 TEST(GatherReadDirectoryTest, MissingExpiryAndConditionalRemoval) {
     GatherReadDirectory directory;
