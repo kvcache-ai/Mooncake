@@ -1802,6 +1802,12 @@ class MasterService {
     bool CancelQueuedOffloadTask(route::ObjectState& state,
                                  const ObjectIdentity& object_id);
 
+    // Whether `client_id` is one of the clients the master enqueued `task`
+    // to. NotifyOffloadSuccess only lets such a client settle the task,
+    // either by completing it or by NACKing it (data_size < 0).
+    static bool IsOffloadTaskMirror(const OffloadingTask& task,
+                                    const UUID& client_id);
+
     auto UnmountSegmentImpl(
         const UUID& segment_id, const UUID& client_id,
         std::optional<uint64_t> expected_graceful_generation)
