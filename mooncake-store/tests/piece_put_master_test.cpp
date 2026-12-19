@@ -63,7 +63,9 @@ class PiecePutMasterTest : public MasterServiceTest {
                             std::chrono::seconds delta) {
         MutatePieceWrite(svc, key,
                          [delta](ObjectMetadata& meta, PieceWriteState& pw) {
-                             meta.put_start_time -= delta;
+                             if (auto* attempt = meta.MutableAttempt(0)) {
+                                 attempt->started -= delta;
+                             }
                              pw.last_progress -= delta;
                              for (auto& span : pw.spans) {
                                  span.start_time -= delta;
@@ -108,7 +110,8 @@ TEST_F(PiecePutMasterTest,
     ExpectProbe(service, "kv", false);
     if (auto hold = ReadObj(service, "kv"); true) {
         ASSERT_TRUE(hold);
-        EXPECT_TRUE(hold->state().piece_write() && hold->state().is_processing);
+        EXPECT_TRUE(hold->state().piece_write() &&
+                    hold->metadata().HasWriteInFlight());
     }
 
     ASSERT_TRUE(FinishOne(service, other, {last->token, true}));
@@ -508,7 +511,9 @@ TEST_F(PiecePutMasterTest,
     // Shift original put_start_time past 2s while keeping B's progress at 1s.
     ASSERT_NO_FATAL_FAILURE(MutatePieceWrite(
         service, "kv-prog", [](ObjectMetadata& meta, PieceWriteState& pw) {
-            meta.put_start_time -= std::chrono::seconds(2);
+            if (auto* attempt = meta.MutableAttempt(0)) {
+                attempt->started -= std::chrono::seconds(2);
+            }
             pw.last_progress -= std::chrono::seconds(1);
         }));
 

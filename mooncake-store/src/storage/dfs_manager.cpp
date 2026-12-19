@@ -346,7 +346,7 @@ void DfsManager::RunShardEviction() {
                                                      candidate.offset) &&
                                replica.is_processing();
                     });
-                if (candidate_is_processing || guard->state().is_processing ||
+                if (candidate_is_processing || metadata.HasWriteInFlight() ||
                     metadata.IsHardPinned() || !metadata.IsLeaseExpired(now)) {
                     accepted[i] = false;
                     continue;
@@ -460,7 +460,7 @@ bool DfsManager::RunBucketEvictionInternal(bool force_one) {
                             return MatchesCandidate(replica, candidate) &&
                                    replica.is_processing();
                         });
-                    if (processing || guard->state().is_processing ||
+                    if (processing || metadata.HasWriteInFlight() ||
                         metadata.IsHardPinned() ||
                         !metadata.IsLeaseExpired(now)) {
                         all_accepted = false;
