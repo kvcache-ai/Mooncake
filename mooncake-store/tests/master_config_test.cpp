@@ -124,6 +124,40 @@ TEST(HABackendConnstringTest, NormalizesLegacyEtcdEndpointsToo) {
                                     "etcd", "", "etcd://127.0.0.1:2379"));
 }
 
+TEST(OffloadConfigTest, AdmissionThresholdSurvivesAdapters) {
+    MasterConfig master{};
+    EXPECT_EQ(master.offload_admission_threshold, 1u);
+    EXPECT_EQ(MasterServiceConfig{}.offload_config.offload_admission_threshold,
+              1u);
+    master.offload_admission_threshold = 3;
+    const MasterServiceSupervisorConfig supervisor(master);
+    for (const auto& wrapped : {WrappedMasterServiceConfig(master, 1),
+                                WrappedMasterServiceConfig(supervisor, 1)}) {
+        EXPECT_EQ(MasterServiceConfig(wrapped)
+                      .offload_config.offload_admission_threshold,
+                  3u);
+    }
+    EXPECT_EQ(MasterServiceConfig::builder()
+                  .set_offload_admission_threshold(4)
+                  .build()
+                  .offload_config.offload_admission_threshold,
+              4u);
+    EXPECT_EQ(InProcMasterConfigBuilder()
+                  .set_offload_admission_threshold(5)
+                  .build()
+                  .offload_admission_threshold,
+              5u);
+    // Positional aggregate initialization of legacy fields continues to compile
+    // with offload_admission_threshold appended at the end.
+    const InProcMasterConfig legacy_agg{
+        std::nullopt, std::nullopt, std::nullopt, std::nullopt, true,
+        false,        false,        false,        false,        "/dev/dax0.0"};
+    EXPECT_EQ(legacy_agg.cxl_path, "/dev/dax0.0");
+    EXPECT_EQ(legacy_agg.offload_admission_threshold, 1u);
+    EXPECT_EQ(OffloadConfig::ClampAdmissionThreshold(0), 1u);
+    EXPECT_EQ(OffloadConfig::ClampAdmissionThreshold(256), 255u);
+}
+
 TEST(OffloadConfigTest, ConfigSurvivesAdaptersAndValidates) {
     MasterConfig master{};
     master.enable_offload = true;

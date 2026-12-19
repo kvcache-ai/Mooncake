@@ -86,6 +86,8 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         wms_cfg.enable_offload = config.enable_offload.has_value()
                                      ? config.enable_offload.value()
                                      : false;
+        wms_cfg.offload_admission_threshold =
+            config.offload_admission_threshold;
         if (config.offload_on_evict.has_value()) {
             wms_cfg.offload_on_evict = config.offload_on_evict.value();
         }

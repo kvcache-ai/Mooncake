@@ -115,7 +115,8 @@ These flags control when the master asks clients to persist objects to SSD, whet
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--enable_offload` | `false` | Enables the master-side SSD offload control plane. Set this on the master and on every real client that owns SSD storage |
-| `--offload_on_evict` | `false` | Defer SSD persistence until memory eviction selects an object. When `false`, successful `Put` completion queues eager SSD persistence |
+| `--offload_on_evict` | `false` | Defer SSD persistence until memory eviction selects an object. When `false`, the master queues eligible objects as soon as they reach the admission threshold |
+| `--offload_admission_threshold` | `1` | Minimum estimated access count for SSD offload, clamped to `[1, 255]`. The default admits the first write without tracking frequency |
 | `--offload_force_evict` | `false` | If offload-on-evict exceeds the per-cycle offload cap, force-evict excess objects instead of leaving them in DRAM |
 | `--offloading_queue_limit` | `50000` | Maximum pending offload objects per local disk segment. Must be greater than `0` and at most `100000000` |
 | `--offload_cap_ratio` | `0.5` | Per-eviction-cycle cap as a fraction of `offloading_queue_limit`; range `[0.0, 1.0]`. Default cap is `25000` objects per cycle |
@@ -131,6 +132,16 @@ These flags control when the master asks clients to persist objects to SSD, whet
 Start with `--enable_offload=true` for eager SSD persistence. Add `--offload_on_evict=true` when SSD writes should happen only under memory pressure. For SSD-heavy workloads where offload-on-evict is dropping too many objects, raise both `--offloading_queue_limit` and `--offload_cap_ratio`; for example, `--offloading_queue_limit=500000 --offload_cap_ratio=0.8` allows up to `400000` objects to be queued in one eviction cycle.
 
 > **Warning:** Do not combine `--offload_on_evict=true` with OpLog (`--enable_oplog=true`) if you rely on automatic `LOCAL_DISK` offload. `--offload_on_evict=true` disables `PutEnd` enqueueing, while OpLog takes precedence in memory eviction (`OpLogReclaimer` instead of `OffloadingReclaimer`), so neither normal offload enqueue path runs.
+
+### Filtering one-hit scans
+
+Set `--offload_admission_threshold=2` to skip SSD writes for objects written once and never read.
+The first completed DRAM write counts once. A client `GetReplicaList` or `BatchGetReplicaList` hit in DRAM counts once per key per request when there is no local SSD copy or offload in flight. Existence checks, probes and admin reads do not count.
+
+- With `--offload_on_evict=false`, the second access queues the SSD copy immediately.
+- With `--offload_on_evict=true`, the second access makes the object eligible for a copy at eviction. Eviction releases unadmitted DRAM replicas without queuing a copy or pinning memory, including in async mode. An object with no other replica is lost even when `--offload_force_evict=false`.
+
+The master estimates frequency per tenant and key with a Count-Min Sketch. Counts halve periodically every 10,000 memory-eviction cycles and can survive eviction, so rewriting a recently evicted key can also reach the threshold. Managed weights bypass this filter. The separate `--promotion_admission_threshold` controls the reverse path from SSD to DRAM.
 
 (ssd-offload-async-offload-on-evict)=
 
@@ -210,7 +221,7 @@ Caveats:
 - Without `--offload_force_evict`, a failed allocation waits for the landings once `--eviction_ratio` of DRAM is in flight, so under sustained put pressure puts go only as fast as the stores pick up and land the copies they are handed. A store that waits a full `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` after every tick, including one that wrote, lands about one batch per interval, and puts then go no faster than with plain offload-on-evict; a store that polls again right after a tick that wrote keeps up. Run the stores with such adaptive offload polling, and a short heartbeat interval.
 - `--offload_force_evict` is not recommended with this mode. Under pressure a cycle stops counting queued copies toward its target and keeps queueing until every store is full, so SSD writes come in bursts, which raises read latency and the time from eviction to free; and, combined with a stall window too short for the heartbeat interval, a store judged stalled refuses copies that pressure cycles then drop.
 - A failed copy (`NotifyOffloadSuccess` NACK) releases the object's slot at once, and eviction does not queue the object again for 10 seconds, except a cycle that may drop it. A copy that is never reported is released by the offload task timeout (`--put_start_release_timeout_sec`), queued or taken; unmounting a store's disk, or the store going away, ends the copies queued to it at once.
-- A tenant's quota eviction subtracts what the tenant already has in flight to stores that are not stalled from its target, counts what it queues, and never drops.
+- A tenant's quota eviction subtracts what the tenant already has in flight to stores that are not stalled from its target, counts what it queues, and never drops admitted objects (objects below `--offload_admission_threshold` are evicted without queuing an SSD copy).
 - The `[EVICT] No memory freed` warnings of a cycle that only queued copies are expected: the memory is freed as the copies land.
 - When the master declines to register a landed copy (stale token, removed object), the store keeps it on disk, unregistered. With `bucket_storage_backend` and reclaim on (the default), the next copy of that key to the same store drops it and writes the new value, and reclaim frees it once the object is removed (see {ref}`Reclaim of removed objects <ssd-offload-reclaim>`). With reclaim off (`MOONCAKE_OFFLOAD_RECLAIM_INTERVAL_SECONDS=0`), while the store re-registers its objects with the master, or with another backend, a later copy of that key is instead skipped by the store as a duplicate and reported as failed, so the key stays in DRAM (and is retried) until the store's disk eviction removes the old copy. This is the same as for any registration the master refuses.
 
@@ -386,7 +397,7 @@ Start the master with `--offload_ordered_buckets=true` (or
 clients need no setting:
 
 - The master hands each client its offload tasks in the order they were
-  queued: at `PutEnd`, or by eviction with `--offload_on_evict=true`. A task
+  queued: at admission in eager mode, or by eviction with `--offload_on_evict=true`. A task
   removed before the heartbeat is skipped; one queued again takes its new
   place.
 - The client packs buckets in that order. With
@@ -730,7 +741,7 @@ samples.
 
 - Confirm `--enable_offload=true` is passed to both `mooncake_client` and `mooncake_master`. Both binaries define the same gflags boolean; hyphenated aliases may work, but the underscored spelling matches the source.
 - Check that `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` points to an existing, writable directory. If the path is invalid, real client setup fails during `FileStorageConfig::Validate()`.
-- Check the offload trigger mode: with the default `--offload_on_evict=false`, eligible objects are queued at `PutEnd` without waiting for memory pressure; with `--offload_on_evict=true`, offload runs only when memory eviction selects objects, so a large `--global_segment_size` relative to written data may never trigger eviction.
+- Check the offload trigger mode: with the default `--offload_on_evict=false`, eligible objects are queued at admission (at `PutEnd` by default) without waiting for memory pressure; with `--offload_on_evict=true`, offload runs only when memory eviction selects objects, so a large `--global_segment_size` relative to written data may never trigger eviction.
 - If `--offload_on_evict=true` is set, verify OpLog (`--enable_oplog=true`) is not also enabled on the master — see the warning under [Master Offload Parameters](#master-offload-parameters).
 - In mixed deployments where only some clients enable SSD offload, confirm that objects place at least one DRAM replica on an offload-enabled client: the master queues offload work only to clients that own a source memory replica and does not route objects to a different SSD owner.
 

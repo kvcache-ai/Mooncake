@@ -34,6 +34,8 @@ enum class DropReason : uint8_t {
     kOffloadCap,
     // The offload could not be queued.
     kOffloadRejected,
+    // The object has too few accesses to justify an SSD copy.
+    kOffloadNotAdmitted,
 };
 
 // What reclaiming one object did. Move-only: it carries the replicas taken off
@@ -74,6 +76,7 @@ struct Report {
     // Objects dropped without the offload due for them, by DropReason.
     uint64_t offload_cap_drops = 0;
     uint64_t offload_rejected_drops = 0;
+    uint64_t offload_not_admitted_drops = 0;
     // An OpLog write failed and cut the run short.
     bool stopped = false;
     // The reclaimer could take nothing more (see Effect::exhausted) and the
@@ -103,6 +106,7 @@ struct Report {
         offload_bytes += other.offload_bytes;
         offload_cap_drops += other.offload_cap_drops;
         offload_rejected_drops += other.offload_rejected_drops;
+        offload_not_admitted_drops += other.offload_not_admitted_drops;
         stopped = stopped || other.stopped;
         exhausted = exhausted || other.exhausted;
         visited += other.visited;
@@ -130,6 +134,8 @@ struct Report {
             ++offload_cap_drops;
         } else if (effect.reason == DropReason::kOffloadRejected) {
             ++offload_rejected_drops;
+        } else if (effect.reason == DropReason::kOffloadNotAdmitted) {
+            ++offload_not_admitted_drops;
         }
     }
 };
