@@ -569,6 +569,58 @@ TEST(LocalMemoryLifecycle, StagePoolSelectsAllocatorFromLocalTransports) {
     }
 }
 
+TEST(LocalMemoryLifecycle, ShmRejectionFallsBackOnlyForTheRejectedBuffer) {
+    auto config = makeConfig();
+    config->set("transports/tcp/enable", true);
+    config->set("transports/shm/enable", true);
+    TransferEngineImpl engine(config);
+    ASSERT_TRUE(engine.available());
+
+    constexpr size_t kSize = 8192;
+    MemoryOptions options;
+    options.type = SHM;
+    void* whole = nullptr;
+    void* split = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&whole, kSize, options).ok());
+    const auto whole_path = options.shm_path;
+    ASSERT_TRUE(engine.allocateLocalMemory(&split, kSize, options).ok());
+    void* inside_split = static_cast<char*>(split) + kSize / 2;
+    const std::vector<void*> addrs{whole, inside_split};
+    const std::vector<size_t> sizes{kSize, kSize / 2};
+
+    EXPECT_TRUE(
+        engine.registerLocalMemory(addrs, sizes, options).IsInvalidArgument());
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+
+    options.type = UNSPEC;
+    ASSERT_TRUE(engine.registerLocalMemory(addrs, sizes, options).ok());
+    const auto buffers = TransferEngineImplTestPeer::localBuffers(engine);
+    auto registered = [&](void* addr) {
+        auto it = std::find_if(
+            buffers.begin(), buffers.end(), [&](const BufferDesc& buffer) {
+                return buffer.addr == reinterpret_cast<uint64_t>(addr);
+            });
+        EXPECT_NE(it, buffers.end());
+        return it == buffers.end() ? BufferDesc{} : *it;
+    };
+    auto uses = [](const BufferDesc& buffer, TransportType type) {
+        return std::find(buffer.transports.begin(), buffer.transports.end(),
+                         type) != buffer.transports.end();
+    };
+    const auto whole_buffer = registered(whole);
+    const auto inside_buffer = registered(inside_split);
+    EXPECT_TRUE(uses(whole_buffer, SHM));
+    EXPECT_TRUE(uses(whole_buffer, TCP));
+    EXPECT_EQ(whole_buffer.shm_path, whole_path);
+    EXPECT_FALSE(uses(inside_buffer, SHM));
+    EXPECT_TRUE(uses(inside_buffer, TCP));
+    EXPECT_TRUE(inside_buffer.shm_path.empty());
+
+    EXPECT_TRUE(engine.unregisterLocalMemory(addrs, sizes).ok());
+    EXPECT_TRUE(engine.freeLocalMemory(whole).ok());
+    EXPECT_TRUE(engine.freeLocalMemory(split).ok());
+}
+
 }  // namespace
 }  // namespace tent
 }  // namespace mooncake

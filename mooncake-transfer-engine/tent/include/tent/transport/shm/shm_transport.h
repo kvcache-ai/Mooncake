@@ -65,6 +65,9 @@ class ShmTransport : public Transport {
     virtual Status addMemoryBuffer(BufferDesc &desc,
                                    const MemoryOptions &options);
 
+    virtual Status addMemoryBuffer(std::vector<BufferDesc> &desc_list,
+                                   const MemoryOptions &options);
+
     virtual Status removeMemoryBuffer(BufferDesc &desc);
 
     virtual const char *getName() const { return "shm"; }
@@ -82,6 +85,8 @@ class ShmTransport : public Transport {
     void startTransfer(ShmTask *task, ShmSubBatch *batch);
 
     void *createSharedMemory(const std::string &path, size_t size);
+
+    Status findAllocationPath(const BufferDesc &desc, std::string &path);
 
     Status relocateSharedMemoryAddress(uint64_t &dest_addr, uint64_t length,
                                        uint64_t target_id);
@@ -109,8 +114,13 @@ class ShmTransport : public Transport {
 
     std::string machine_id_;
 
+    struct AllocatedShmEntry {
+        std::string path;
+        size_t length;
+    };
+
     std::mutex shm_path_mutex_;
-    std::unordered_map<void *, std::string> shm_path_map_;
+    std::unordered_map<void *, AllocatedShmEntry> shm_path_map_;
 
     std::string cxl_mount_path_;
 

@@ -160,20 +160,53 @@ Status ShmTransport::getTransferStatus(SubBatchRef batch, int task_id,
     return Status::OK();
 }
 
+Status ShmTransport::findAllocationPath(const BufferDesc &desc,
+                                        std::string &path) {
+    std::lock_guard<std::mutex> lock(shm_path_mutex_);
+    for (const auto &[base, allocation] : shm_path_map_) {
+        const auto start = reinterpret_cast<uint64_t>(base);
+        const bool before =
+            desc.addr < start && start - desc.addr >= desc.length;
+        const bool after =
+            desc.addr >= start && desc.addr - start >= allocation.length;
+        if (before || after) continue;
+        if (desc.addr != start || desc.length > allocation.length)
+            return Status::InvalidArgument(
+                "SHM registration must start at an address returned by "
+                "allocateLocalMemory and stay within that "
+                "allocation" LOC_MARK);
+        path = allocation.path;
+        return Status::OK();
+    }
+    return Status::OK();
+}
+
 Status ShmTransport::addMemoryBuffer(BufferDesc &desc,
                                      const MemoryOptions &options) {
-    desc.shm_path = options.shm_path;
-    if (desc.shm_path.empty()) {
-        // The basic allocation API cannot return MemoryOptions to the caller.
-        std::lock_guard<std::mutex> lock(shm_path_mutex_);
-        auto it = shm_path_map_.find(reinterpret_cast<void *>(desc.addr));
-        if (it == shm_path_map_.end()) return Status::OK();
-        desc.shm_path = it->second;
-    }
+    std::string shm_path;
+    CHECK_STATUS(findAllocationPath(desc, shm_path));
+    if (shm_path.empty()) shm_path = options.shm_path;
+    if (shm_path.empty()) return Status::OK();
+    if (options.shm_offset != 0)
+        return Status::InvalidArgument(
+            "SHM transport does not support a non-zero shm_offset" LOC_MARK);
+    desc.shm_path = shm_path;
     desc.transports.push_back(TransportType::SHM);
-    // desc.shm_offset = options.shm_offset;
     LOG(INFO) << "Registered shared memory: " << (void *)desc.addr << "--"
               << (void *)(desc.addr + desc.length);
+    return Status::OK();
+}
+
+Status ShmTransport::addMemoryBuffer(std::vector<BufferDesc> &desc_list,
+                                     const MemoryOptions &options) {
+    const bool shm_required = options.type != UNSPEC;
+    for (auto &desc : desc_list) {
+        auto status = addMemoryBuffer(desc, options);
+        if (status.ok()) continue;
+        if (shm_required) return status;
+        LOG(WARNING) << "Registering " << (void *)desc.addr
+                     << " without SHM: " << status.ToString();
+    }
     return Status::OK();
 }
 
@@ -227,9 +260,9 @@ Status ShmTransport::freeLocalMemory(void *addr, size_t size) {
     }
     munmap(addr, size);
     if (cxl_mount_path_.empty())
-        shm_unlink(shm_path_map_[addr].c_str());
+        shm_unlink(shm_path_map_[addr].path.c_str());
     else {
-        auto full_path = joinPath(cxl_mount_path_, shm_path_map_[addr]);
+        auto full_path = joinPath(cxl_mount_path_, shm_path_map_[addr].path);
         unlink(full_path.c_str());
     }
     shm_path_map_.erase(addr);
@@ -278,7 +311,7 @@ void *ShmTransport::createSharedMemory(const std::string &path, size_t size) {
 
     close(shm_fd);
     std::lock_guard<std::mutex> lock(shm_path_mutex_);
-    shm_path_map_[mapped_addr] = path;
+    shm_path_map_[mapped_addr] = AllocatedShmEntry{path, size};
     return mapped_addr;
 }
 
