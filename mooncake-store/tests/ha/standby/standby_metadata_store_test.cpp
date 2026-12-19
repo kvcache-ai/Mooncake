@@ -38,6 +38,25 @@ TEST(StandbyMetadataStoreTest, EmptySnapshotCompletesWithoutObjects) {
     EXPECT_TRUE(cursor.done());
 }
 
+TEST(StandbyMetadataStoreTest,
+     EmptyLineageRepresentationsExportCanonicalSnapshot) {
+    const WeightMetadataSnapshot expected{
+        .next_lease_id = 43,
+        .next_operation_id = 10,
+    };
+    for (const bool explicit_empty : {false, true}) {
+        auto snapshot = expected;
+        if (explicit_empty) {
+            snapshot.lineages = std::vector<WeightLineageMetadata>{};
+        }
+        StandbyMetadataStore store;
+        ASSERT_TRUE(store.RestoreWeightMetadata(snapshot));
+        const auto exported = store.SnapshotWeightMetadata();
+        EXPECT_FALSE(exported.lineages.has_value());
+        EXPECT_EQ(expected, exported);
+    }
+}
+
 TEST(StandbyMetadataStoreTest, CopiesMultipleTenantsAcrossBoundedChunks) {
     StandbyMetadataStore store;
     ASSERT_TRUE(store.PutMetadata("tenant-a", "a1", MakeMetadata(1)));

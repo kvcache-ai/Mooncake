@@ -51,7 +51,7 @@ class WeightStoreManager {
         uint64_t reservation) const {
         return weight_metadata_.GetColdReplica(group_id, key, reservation);
     }
-    // The caller holds the group lock and fences the old/new owner sessions.
+    // The caller holds lineage then group guards and fences owner sessions.
     WeightMetadataStore::Result<WeightRevisionMetadata> ReattachColdReplica(
         const WeightRevisionIdentity& identity, uint64_t reservation,
         const std::pair<uint64_t, uint64_t>& expected_current_owner,
@@ -92,6 +92,9 @@ class WeightStoreManager {
     bool AllowsGroupMemberMutation(const std::string& group) const {
         return weight_metadata_.AllowsGroupMemberMutation(group);
     }
+    // Acquire the lineage guard before a group guard.
+    std::unique_lock<std::mutex> LockLineage(
+        const WeightLineageIdentity& identity);
     std::unique_lock<std::mutex> LockGroup(const TenantId& tenant,
                                            const std::string& group) {
         const auto key = tenant.MakeScopedKey(group);
@@ -118,6 +121,14 @@ class WeightStoreManager {
 
     WeightMetadataStore::Result<WeightRevisionMetadata> UpdateWeightPolicy(
         const UpdateWeightPolicyRequest& request);
+    WeightMetadataStore::Result<WeightRevisionMetadata> BeginWeightUpsert(
+        const BeginWeightUpsertRequest& request);
+    WeightMetadataStore::Result<WeightLineageMetadata> CommitWeightUpsert(
+        const CommitWeightUpsertRequest& request);
+    WeightMetadataStore::Result<WeightLineageMetadata> AbortWeightUpsert(
+        const AbortWeightUpsertRequest& request);
+    WeightMetadataStore::Result<WeightLineageMetadata> GetWeightLineage(
+        const GetWeightLineageRequest& request) const;
     WeightMetadataStore::Result<WeightRevisionMetadata> BeginWeightImport(
         const BeginWeightImportRequest& request);
     WeightMetadataStore::Result<WeightRevisionMetadata> CommitWeightImport(
@@ -136,6 +147,18 @@ class WeightStoreManager {
     WeightMetadataStore::Result<void> RemoveWeightMembers(
         const WeightRevisionMetadata& revision, size_t* member_budget);
     void ForgetReconciliationCursor(const WeightRevisionIdentity& identity);
+    WeightMetadataStore::Result<WeightLineageMetadata>
+    PersistAndPublishWeightLineageMutation(
+        const WeightLineageMutation& mutation);
+    // Both internal entry points require the caller to hold the lineage lock.
+    WeightMetadataStore::Result<WeightRevisionMetadata>
+    DeleteWeightRevisionInternal(const DeleteWeightRevisionRequest& request,
+                                 bool allow_active_upsert,
+                                 size_t* deletion_member_budget = nullptr);
+    WeightMetadataStore::Result<WeightRevisionMetadata>
+    ReconcileWeightRevisionInternal(
+        const ReconcileWeightRevisionRequest& request,
+        size_t* member_budget = nullptr);
     WeightMetadataStore::Result<WeightResidencyOperation>
     PersistAndPublishWeightOperationMutation(
         const WeightOperationMutation& mutation);
@@ -165,9 +188,12 @@ class WeightStoreManager {
     WeightMetadataStore weight_metadata_;
     std::shared_mutex mutation_mutex_;
     std::array<std::mutex, 4096> group_locks_;
+    std::array<std::mutex, 4096> lineage_locks_;
     size_t weight_reconciliation_offset_{0};
     bool expire_leases_on_unit_budget_{true};
     std::mutex reconciliation_mutex_;
+    size_t lineage_reconciliation_offset_{0};
+    bool reconcile_lineages_first_{true};
     std::mutex member_cursor_mutex_;
     // Retry offsets are local scheduling hints, not durable progress tokens.
     std::unordered_map<std::string, size_t> member_cursors_;

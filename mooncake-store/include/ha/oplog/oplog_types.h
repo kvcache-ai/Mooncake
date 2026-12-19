@@ -24,8 +24,17 @@ enum class OpType : uint8_t {
     WEIGHT_LEASE_UPSERT = 10,
     WEIGHT_LEASE_DELETE = 11,
     OBJECT_STORAGE_MUTATION = 12,
+    WEIGHT_LINEAGE_UPSERT = 13,
     OP_TYPE_MAX,
 };
+
+struct WeightLineageUpsertOp {
+    WeightLineageMetadata lineage;
+
+    friend bool operator==(const WeightLineageUpsertOp&,
+                           const WeightLineageUpsertOp&) = default;
+};
+YLT_REFL(WeightLineageUpsertOp, lineage);
 
 struct WeightMetadataUpsertOp {
     WeightRevisionMetadata metadata;
@@ -44,6 +53,15 @@ struct WeightMetadataDeleteOp {
                            const WeightMetadataDeleteOp&) = default;
 };
 YLT_REFL(WeightMetadataDeleteOp, identity, metadata_generation);
+
+struct WeightLeaseUpsertOp {
+    WeightRevisionLease lease;
+    uint64_t last_accessed_at_ms{0};
+
+    friend bool operator==(const WeightLeaseUpsertOp&,
+                           const WeightLeaseUpsertOp&) = default;
+};
+YLT_REFL(WeightLeaseUpsertOp, lease, last_accessed_at_ms);
 
 struct WeightLeaseDeleteOp {
     uint64_t lease_id{0};

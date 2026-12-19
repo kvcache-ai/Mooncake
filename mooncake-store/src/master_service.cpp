@@ -766,6 +766,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
       weight_management_mutations_enabled_(
           !enable_oplog_ ||
           config.weight_management_oplog_capability_confirmed),
+      weight_lineage_mutations_enabled_(
+          !enable_oplog_ || config.weight_lineage_oplog_capability_confirmed),
       restore_repair_durable_timeout_ms_(
           config.restore_repair_durable_timeout_ms),
       cluster_id_(config.cluster_id),
@@ -6406,6 +6408,8 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
          recovery->availability != WeightAvailabilityState::DEGRADED))
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     const auto identity = recovery->identity;
+    auto lineage_lock =
+        weight_manager_.LockLineage(ToWeightLineageIdentity(identity));
     auto group_lock = weight_manager_.LockGroup(TenantId(identity.tenant_id),
                                                 request.group_id);
     recovery = weight_manager_.GetColdReplica(request.group_id, request.key,
