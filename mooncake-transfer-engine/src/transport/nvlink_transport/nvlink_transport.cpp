@@ -36,6 +36,7 @@
 
 #include "common.h"
 #include "cuda_memcpy_batch_compat.h"
+#include "transport/cuda_copy_completion.h"
 #include "common/serialization.h"
 #include "config.h"
 #include "transfer_engine.h"
@@ -488,10 +489,16 @@ static bool submitBatchMemcpyByDevice(
                 }
                 submitBatchMemcpy(group_slices, group_srcs, group_dsts,
                                   group_sizes, policy.get(), stream, device);
+#ifdef USE_CUDA
+                cuda_completion::record(group_slices, stream, device);
+#endif
                 return true;
             }
             submitBatchMemcpy(group_slices, group_srcs, group_dsts, group_sizes,
                               policy.get(), stream, device);
+#ifdef USE_CUDA
+            cuda_completion::record(group_slices, stream, device);
+#endif
             return true;
         };
 
@@ -743,10 +750,34 @@ void NvlinkTransport::unpinSliceMapping(Slice *slice) {
 
 void NvlinkTransport::attachMapping(Slice *slice, OpenedShmEntry *mapping) {
     slice->local.mapping = mapping;
+#ifdef USE_CUDA
+    slice->cleanup_callback = [](Slice *slice) {
+        auto *mapping = static_cast<OpenedShmEntry *>(__atomic_exchange_n(
+            &slice->local.mapping, nullptr, __ATOMIC_ACQ_REL));
+        if (!mapping) return cuda_completion::cleanup(slice);
+        if (auto *completion = cuda_completion::take(slice)) {
+            cuda_completion::DeviceGuard guard(completion->device);
+            if (!guard.ok() ||
+                cudaEventSynchronize(completion->event) != cudaSuccess) {
+                // Transfer the pin and event reference, never the dying slice.
+                auto *owner = mapping->owner;
+                std::lock_guard<std::mutex> lock(owner->drain_mutex_);
+                owner->pending_drains_.emplace_back(mapping, completion);
+                return;
+            }
+            cuda_completion::release(completion);
+        }
+        unpinMapping(mapping);
+    };
+#else
     if (mapping) slice->cleanup_callback = unpinSliceMapping;
+#endif
 }
 
 bool NvlinkTransport::unmapPeerBuffer(const OpenedShmEntry &entry) {
+#ifdef USE_CUDA
+    if (entry.pin_count.load(std::memory_order_acquire) != 0) return false;
+#endif
     if (!use_fabric_mem_) {
         cudaError_t err =
             policy_->closeIpcMemHandle(entry.shm_addr, entry.device_id);
@@ -774,7 +805,36 @@ bool NvlinkTransport::unmapPeerBuffer(const OpenedShmEntry &entry) {
     return true;
 }
 
+#ifdef USE_CUDA
+void NvlinkTransport::retryPendingDrains(bool shutdown) {
+    decltype(pending_drains_) pending;
+    {
+        std::lock_guard<std::mutex> lock(drain_mutex_);
+        pending.swap(pending_drains_);
+    }
+    // Never block normal reclaim on a copy or hold a lock across CUDA calls.
+    for (auto [mapping, completion] : pending) {
+        auto result = shutdown ? cudaEventSynchronize(completion->event)
+                               : cudaEventQuery(completion->event);
+        if (result == cudaSuccess) {
+            unpinMapping(mapping);
+        } else if (!shutdown) {
+            std::lock_guard<std::mutex> lock(drain_mutex_);
+            pending_drains_.emplace_back(mapping, completion);
+            continue;
+        } else {
+            LOG(ERROR)
+                << "NVLink drain failed at shutdown; keeping mapping pinned";
+        }
+        cuda_completion::release(completion);
+    }
+}
+#endif
+
 void NvlinkTransport::reclaimIdleMappings(uint64_t idle_ns) {
+#ifdef USE_CUDA
+    retryPendingDrains(false);
+#endif
     struct IdleMapping {
         RemapKey key;
         std::string shm_name;
@@ -895,6 +955,9 @@ NvlinkTransport::~NvlinkTransport() {
         reclaim_cv_.notify_all();
         reclaim_thread_.join();
     }
+#ifdef USE_CUDA
+    retryPendingDrains(true);
+#endif
     for (auto &[key, mapping] : remap_entries_) {
         for (auto &[device, entry] : mapping.by_device) unmapPeerBuffer(*entry);
     }
@@ -1032,6 +1095,9 @@ Status NvlinkTransport::submitTransfer(
         uint64_t dest_addr = resolved_targets[index];
         task.total_bytes = request.length;
         Slice *slice = getSliceCache().allocate();
+#ifdef USE_CUDA
+        cuda_completion::init(slice);
+#endif
         attachMapping(slice, mappings[index]);
         slice->source_addr = (char *)request.source;
         slice->local.dest_addr = (char *)dest_addr;
@@ -1077,6 +1143,12 @@ Status NvlinkTransport::getTransferStatus(BatchID batch_id, size_t task_id,
             std::to_string(batch_id));
     }
     auto &task = batch_desc.task_list[task_id];
+#ifdef USE_CUDA
+    for (auto *slice : task.slice_list) {
+        if (slice && slice->status == Slice::POSTED)
+            cuda_completion::poll(slice, unpinSliceMapping);
+    }
+#else
     // Poll POSTED slices for async completion via cudaStreamQuery.  MUSA's
     // destination-owned stream may differ from the caller's current device;
     // its policy switches context for the query while CUDA keeps the legacy
@@ -1114,6 +1186,7 @@ Status NvlinkTransport::getTransferStatus(BatchID batch_id, size_t task_id,
             }
         }
     }
+#endif
     uint64_t success_slice_count =
         __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
     uint64_t failed_slice_count =
@@ -1144,6 +1217,9 @@ Status NvlinkTransport::submitTransferTask(
         for (auto *task : task_list) {
             assert(task);
             Slice *slice = getSliceCache().allocate();
+#ifdef USE_CUDA
+            cuda_completion::init(slice);
+#endif
             slice->source_addr = nullptr;
             slice->length = 0;
             slice->task = task;
@@ -1209,6 +1285,9 @@ Status NvlinkTransport::submitTransferTask(
         uint64_t dest_addr = resolved_targets[index];
         task.total_bytes = request.length;
         Slice *slice = getSliceCache().allocate();
+#ifdef USE_CUDA
+        cuda_completion::init(slice);
+#endif
         attachMapping(slice, mappings[index]);
         slice->source_addr = (char *)request.source;
         slice->local.dest_addr = (char *)dest_addr;
@@ -1709,6 +1788,9 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                     return -1;
                 }
                 auto imported = std::make_unique<OpenedShmEntry>();
+#ifdef USE_CUDA
+                imported->owner = this;
+#endif
                 imported->shm_addr = shm_addr;
                 imported->length = entry.length;
                 imported->device_id = ipc_device;
