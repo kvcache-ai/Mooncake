@@ -11,35 +11,12 @@
 #include <vector>
 
 #include "config/distributed_storage_config.h"
-#include "metadata/namespace_table.h"
-#include "metadata/object_view.h"
 #include "storage/distributed/dfs_allocator_interface.h"
 #include "storage/distributed/immutable_bucket_allocator.h"
 #include "storage/distributed/shard_allocator.h"
 
 namespace mooncake {
 namespace {
-
-bool MatchesCandidate(
-    const Replica& replica,
-    const DfsAllocatorInterface::EvictionCandidate& candidate) {
-    if (!replica.is_dfs_replica()) {
-        return false;
-    }
-    const auto& descriptor = replica.get_dfs_descriptor();
-    return descriptor.shard_idx == candidate.descriptor.shard_idx &&
-           descriptor.offset == candidate.descriptor.offset &&
-           descriptor.object_size == candidate.descriptor.object_size &&
-           descriptor.aligned_size == candidate.descriptor.aligned_size &&
-           descriptor.file_path == candidate.descriptor.file_path;
-}
-
-bool MatchesShardCandidate(const Replica& replica, int shard_idx,
-                           uint64_t offset) {
-    return replica.is_dfs_replica() &&
-           replica.get_dfs_descriptor().shard_idx == shard_idx &&
-           replica.get_dfs_descriptor().offset == offset;
-}
 
 struct ScopedWaiter {
     std::atomic<size_t>& waiters;
@@ -67,8 +44,7 @@ void DfsManager::Reset() noexcept {
 tl::expected<void, ErrorCode> DfsManager::Init(
     const DistributedStorageConfig& config, StorageEvictionHost host) {
     Reset();
-    if (config.UsesKvcs() || !host.Valid() || !host.decide_dfs ||
-        !host.tear_down) {
+    if (config.UsesKvcs() || !host.HasDfsPolicy()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -258,8 +234,7 @@ tl::expected<int, ErrorCode> DfsManager::ExpandShards(int target_count) {
 }
 
 void DfsManager::RunEviction() {
-    if (!allocator_ || !host_.Valid() || !host_.decide_dfs ||
-        !host_.tear_down) {
+    if (!allocator_ || !host_.HasDfsPolicy()) {
         return;
     }
     if (bucket_allocator_ != nullptr) {
@@ -277,7 +252,6 @@ void DfsManager::RunShardEviction() {
         return;
     }
 
-    const TenantId tenant_id = TenantId::Default();
     using CandidateIdentity = std::tuple<std::string, int, uint64_t>;
     std::set<CandidateIdentity> attempted;
     bool fallback = false;
@@ -311,68 +285,14 @@ void DfsManager::RunShardEviction() {
 
         auto now = std::chrono::system_clock::now();
         // Allocator lock is already released before acquiring host read lock.
-        const bool admitted = host_.with_state_read_lock([&] {
-            metadata::Namespace* ns = host_.namespaces->Lookup(tenant_id);
-            if (!ns) {
-                for (const size_t i : candidate_indexes) {
-                    accepted[i] = true;
-                }
-                return;
-            }
-
-            for (const size_t i : candidate_indexes) {
+        const bool admitted = host_.WithStateReadLock([&] {
+            for (auto i : candidate_indexes) {
                 const auto& candidate = candidates[i];
-                auto guard = ns->objects.Write(candidate.key);
-                if (!guard) {
-                    accepted[i] = true;
-                    continue;
-                }
-
-                auto& metadata = guard->metadata();
-                const bool has_candidate =
-                    metadata.HasReplica([&](const Replica& replica) {
-                        return MatchesShardCandidate(
-                            replica, candidate.shard_idx, candidate.offset);
-                    });
-                if (!has_candidate) {
-                    accepted[i] = true;
-                    continue;
-                }
-
-                const bool candidate_is_processing =
-                    metadata.HasReplica([&](const Replica& replica) {
-                        return MatchesShardCandidate(replica,
-                                                     candidate.shard_idx,
-                                                     candidate.offset) &&
-                               replica.is_processing();
-                    });
-                if (candidate_is_processing || guard->state().is_processing ||
-                    metadata.IsHardPinned() || !metadata.IsLeaseExpired(now)) {
-                    accepted[i] = false;
-                    continue;
-                }
-
-                const auto decision =
-                    host_.decide_dfs(ns->View(*guard), now, fallback);
-                if (decision != DfsEvictionDecision::kAccept) {
-                    if (decision == DfsEvictionDecision::kDefer) {
-                        saw_deferred = true;
-                    }
-                    accepted[i] = false;
-                    continue;
-                }
-
-                accepted[i] = true;
-                const size_t erased =
-                    metadata.EraseReplicas([&](const Replica& replica) {
-                        return MatchesShardCandidate(replica,
-                                                     candidate.shard_idx,
-                                                     candidate.offset) &&
-                               !replica.is_processing();
-                    });
-                if (erased > 0 && !metadata.IsValid()) {
-                    host_.tear_down(*ns, *guard);
-                }
+                const auto verdict =
+                    host_.ReclaimShard(candidate.key, candidate.shard_idx,
+                                       candidate.offset, now, fallback);
+                accepted[i] = verdict == DfsEvictionDecision::kAccept;
+                saw_deferred |= verdict == DfsEvictionDecision::kDefer;
             }
         });
 
@@ -412,7 +332,6 @@ bool DfsManager::RunBucketEvictionInternal(bool force_one) {
         return evicted;
     }
 
-    const TenantId tenant_id = TenantId::Default();
     std::unordered_set<int64_t> excluded;
     std::vector<int64_t> deferred_buckets;
     bool fallback = false;
@@ -439,45 +358,16 @@ bool DfsManager::RunBucketEvictionInternal(bool force_one) {
 
         // Validate every member and commit logically under the host's state
         // read lock; physical unlink I/O runs strictly outside the lock below.
-        const bool admitted = host_.with_state_read_lock([&] {
-            metadata::Namespace* ns = host_.namespaces->Lookup(tenant_id);
-            auto now = std::chrono::system_clock::now();
-            if (ns != nullptr) {
-                for (const auto& candidate : candidates) {
-                    auto guard = ns->objects.Read(candidate.key);
-                    if (!guard) {
-                        continue;
-                    }
-                    const auto& metadata = guard->metadata();
-                    if (!metadata.HasReplica([&](const Replica& replica) {
-                            return MatchesCandidate(replica, candidate);
-                        })) {
-                        continue;
-                    }
-
-                    const bool processing =
-                        metadata.HasReplica([&](const Replica& replica) {
-                            return MatchesCandidate(replica, candidate) &&
-                                   replica.is_processing();
-                        });
-                    if (processing || guard->state().is_processing ||
-                        metadata.IsHardPinned() ||
-                        !metadata.IsLeaseExpired(now)) {
-                        all_accepted = false;
-                        break;
-                    }
-
-                    const auto decision =
-                        host_.decide_dfs(ns->View(*guard), now, fallback);
-                    if (decision == DfsEvictionDecision::kDefer) {
-                        deferred = true;
-                        continue;
-                    }
-                    if (decision == DfsEvictionDecision::kReject) {
-                        all_accepted = false;
-                        break;
-                    }
+        const bool admitted = host_.WithStateReadLock([&] {
+            const auto now = std::chrono::system_clock::now();
+            for (const auto& candidate : candidates) {
+                const auto decision = host_.CheckBucketMember(
+                    candidate.key, candidate.descriptor, now, fallback);
+                if (decision == DfsEvictionDecision::kReject) {
+                    all_accepted = false;
+                    break;
                 }
+                deferred |= decision == DfsEvictionDecision::kDefer;
             }
 
             if (all_accepted && !deferred) {
@@ -493,25 +383,11 @@ bool DfsManager::RunBucketEvictionInternal(bool force_one) {
                 }
             }
 
-            if (logical_committed && ns != nullptr) {
-                for (const auto& candidate : candidates) {
-                    auto guard = ns->objects.Write(candidate.key);
-                    if (!guard) {
-                        continue;
-                    }
-                    auto& metadata = guard->metadata();
-                    const auto lease_deadline = metadata.EvictionDeadline();
-                    const size_t erased =
-                        metadata.EraseReplicas([&](const Replica& replica) {
-                            return MatchesCandidate(replica, candidate);
-                        });
-                    if (erased > 0) {
-                        keep_until = std::max(keep_until, lease_deadline);
-                        if (!metadata.IsValid()) {
-                            host_.tear_down(*ns, *guard);
-                        }
-                    }
-                }
+            if (logical_committed) {
+                for (const auto& candidate : candidates)
+                    keep_until = std::max(
+                        keep_until, host_.DetachBucketMember(
+                                        candidate.key, candidate.descriptor));
             }
         });
 

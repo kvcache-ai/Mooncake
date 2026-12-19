@@ -39,6 +39,9 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     eviction/offloading_reclaimer.cpp
     eviction/report_observers.cpp
     metadata/lease_eviction_index.cpp
+    object/object_store_query.cpp
+    object/object_store_write.cpp
+    object/object_store_mutate.cpp
     promotion_candidate_tracker.cpp
     master_store_backend.cpp
     weight_store_manager.cpp

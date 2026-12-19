@@ -198,22 +198,23 @@ struct LocalKvcsHarness {
           mem_allocator(std::make_shared<TestBufferAllocator>(
               "test-seg", "127.0.0.1:12345", 1024 * 1024)) {}
 
-    StorageEvictionHost Host() {
+    StorageEvictionHost Host(bool with_policy = true) {
         return StorageEvictionHost{
-            .namespaces = &namespaces,
-            .policy = &policy,
-            .admits_workers =
-                [this] { return admitted.load(std::memory_order_acquire); },
-            .with_state_read_lock =
-                [this](const std::function<void()>& fn) {
-                    std::shared_lock<std::shared_mutex> lock(state_mutex);
-                    if (!admitted.load(std::memory_order_acquire)) {
-                        return false;
-                    }
-                    fn();
-                    return true;
-                },
-        };
+            namespaces,
+            {
+                .policy = with_policy ? &policy : nullptr,
+                .admits_workers =
+                    [this] { return admitted.load(std::memory_order_acquire); },
+                .with_state_read_lock =
+                    [this](const std::function<void()>& fn) {
+                        std::shared_lock<std::shared_mutex> lock(state_mutex);
+                        if (!admitted.load(std::memory_order_acquire)) {
+                            return false;
+                        }
+                        fn();
+                        return true;
+                    },
+            }};
     }
 
     void PublishKvcsObject(const std::string& key, uint64_t size) {
@@ -287,8 +288,7 @@ TEST(KvcsManagerTest, InitRejectsNonKvcsConfigOrMissingPolicy) {
 
     DistributedStorageConfig kvcs_cfg;
     kvcs_cfg.fs_adapter_type = "kvcs-lowlevel";
-    auto host_without_policy = harness.Host();
-    host_without_policy.policy = nullptr;
+    auto host_without_policy = harness.Host(false);
     EXPECT_EQ(
         manager.Init(kvcs_cfg, host_without_policy, harness.reclaimer, true)
             .error(),

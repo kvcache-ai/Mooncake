@@ -229,19 +229,22 @@ class MasterServiceTenantQuotaTest : public ::testing::Test {
                                           const TenantId& tenant_id,
                                           const std::string& key) {
         route::ObjectRef object;
+        std::chrono::system_clock::time_point deadline;
         {
             MasterServiceTestPeer::MetadataAccessorRW accessor(
                 &service,
                 MasterServiceTestPeer::ObjectIdentity{tenant_id, key});
             ASSERT_TRUE(accessor.IsPublished());
             object = accessor.GetRef();
+            deadline = MasterServiceTestPeer(service).ProcessingDeadline(
+                accessor.Get());
         }
         OpLogEntry entry;
         entry.tenant_id = tenant_id.value();
         entry.object_key = key;
         MasterServiceTestPeer(service)
-            .FinalizeExpiredProcessingReplicasAfterDurable(
-                object, entry, std::chrono::system_clock::now());
+            .FinalizeExpiredProcessingReplicasAfterDurable(object, entry,
+                                                           deadline);
     }
 
     void FinalizeRemovedMemoryReplicasForTest(MasterService& service,

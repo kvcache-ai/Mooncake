@@ -1097,43 +1097,33 @@ class MasterServiceHATest : public ::testing::Test {
         MasterService& service, const UUID& source_client,
         const TenantId& tenant_id, const std::string& key,
         CreateTask create_task) {
-        auto serving_guard = MasterServiceTestPeer::ClientSessions(service)
-                                 .TryAcquireServingSession(source_client);
-        if (!serving_guard) {
-            return false;
-        }
-
-        const metadata::Namespace* ns =
+        // Gate session admission itself. Discovery may release the key
+        // before it ever consults the segment pool.
+        StopClientSessionsForTesting(service);
+        auto& sessions = MasterServiceTestPeer::ClientSessions(service);
+        const auto slot =
+            ClientSessionRegistryTestPeer::FindSlot(sessions, source_client);
+        const auto* ns =
             MasterServiceTestPeer::Namespaces(service).Lookup(tenant_id);
-        if (ns == nullptr) {
-            return false;
-        }
-        const auto wait_for_metadata = [&](bool available, auto timeout) {
-            const auto deadline = std::chrono::steady_clock::now() + timeout;
-            while (std::chrono::steady_clock::now() < deadline) {
-                if (ObjectRouteTestPeer::KeyLockFree(ns->objects, key) ==
-                    available) {
-                    return true;
-                }
-                std::this_thread::yield();
-            }
-            return false;
-        };
+        if (!slot || !ns) return false;
+        auto registration = sessions.BeginRegistration(source_client);
+        if (!registration) return false;
 
-        std::future<decltype(create_task())> task;
-        bool reached_discovery = false;
-        {
-            auto segment_lock = MasterServiceTestPeer::GetSegmentPool(service)
-                                    .AcquireWriteAccess();
-            task = std::async(std::launch::async, std::move(create_task));
-            reached_discovery =
-                wait_for_metadata(false, std::chrono::seconds(5));
-        }
-        const bool metadata_released =
-            reached_discovery &&
-            wait_for_metadata(true, std::chrono::seconds(1));
-        serving_guard.reset();
-        return task.get().has_value() && reached_discovery && metadata_released;
+        // With expiry stopped only the task takes another slot reference.
+        // TryAcquireServingSession keeps it while registration blocks
+        // admission.
+        const auto owners = slot.use_count();
+        auto task = std::async(std::launch::async, std::move(create_task));
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (slot.use_count() == owners &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        const bool released =
+            slot.use_count() > owners &&
+            ObjectRouteTestPeer::KeyLockFree(ns->objects, key);
+        registration.reset();
+        return task.get().has_value() && released;
     }
 
     // PutStart is the only caller in this test that holds the snapshot
@@ -6464,6 +6454,49 @@ TEST_F(MasterServiceHATest, PutEndVisibleBeforeBatchRecordDurable) {
     ReadBatchEventually(storage, 2, batch);
 }
 
+TEST_F(MasterServiceHATest, RejectedReplicaPublicationCanRetry) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id("replica_publication_retry")
+                      .build();
+    MasterService service(config);
+    auto* journal = InstallRejectOnceWriter(
+        service, std::make_shared<FakeBatchHaKvBackend>());
+    ASSERT_NE(journal, nullptr);
+    const auto owner = PrepareSimpleSegment(service, "src").client_id;
+    PrepareSimpleSegment(service, "dst",
+                         kDefaultSegmentBase + kDefaultSegmentSize);
+    PutObjectOnSegment(service, owner, "copy", "src");
+    ASSERT_TRUE(
+        service.CopyStart(owner, "copy", kDefaultTenant, "src", {"dst"}));
+    journal->RejectNextCommit();
+    auto copy = service.CopyEnd(owner, "copy", kDefaultTenant);
+    EXPECT_FALSE(copy);
+    if (!copy) EXPECT_EQ(copy.error(), ErrorCode::PERSISTENT_FAIL);
+    auto before = service.GetReplicaList("copy", kDefaultTenant);
+    ASSERT_TRUE(before);
+    EXPECT_EQ(before->replicas.size(), 1u);
+    EXPECT_TRUE(service.CopyEnd(owner, "copy", kDefaultTenant));
+    auto after = service.GetReplicaList("copy", kDefaultTenant);
+    ASSERT_TRUE(after);
+    EXPECT_EQ(after->replicas.size(), 2u);
+
+    auto pending = service.PutStart(owner, "promote", kDefaultTenant, 1024, {});
+    ASSERT_TRUE(pending && pending->size() == 1);
+    SeedPromotionTaskForTesting(&service, kDefaultTenant, "promote", owner,
+                                pending->front().id, 1024);
+    journal->RejectNextCommit();
+    auto promote =
+        service.NotifyPromotionSuccess(owner, "promote", kDefaultTenant);
+    EXPECT_FALSE(promote);
+    if (!promote) EXPECT_EQ(promote.error(), ErrorCode::PERSISTENT_FAIL);
+    EXPECT_FALSE(service.GetReplicaList("promote", kDefaultTenant));
+    EXPECT_TRUE(
+        service.NotifyPromotionSuccess(owner, "promote", kDefaultTenant));
+    EXPECT_TRUE(service.GetReplicaList("promote", kDefaultTenant));
+}
+
 TEST_F(MasterServiceHATest, CopyEndVisibleBeforeBatchRecordDurable) {
     const std::string cluster_id = "test_batch_record_copy_end_visible";
     auto backend = std::make_shared<BlockingBatchHaKvBackend>();
@@ -7279,6 +7312,60 @@ TEST_F(MasterServiceHATest,
     ReadBatchEventually(storage, 2, batch);
 }
 
+TEST_F(MasterServiceHATest, BatchPutEndRejectLeavesProcessingUntilRetry) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id("batch_reject_retry")
+                      .build();
+    MasterService service(config);
+    auto* journal = InstallRejectOnceWriter(
+        service, std::make_shared<FakeBatchHaKvBackend>());
+    ASSERT_NE(journal, nullptr);
+    const auto owner = PrepareSimpleSegment(service).client_id;
+    ASSERT_TRUE(service.PutStart(owner, "rejected", kDefaultTenant, 1024, {}));
+    const std::vector<ObjectMeta> batch{{"rejected", 41}};
+    journal->RejectNextCommit();
+    auto rejected = service.BatchPutEnd(owner, batch, kDefaultTenant);
+    ASSERT_EQ(rejected.size(), 1u);
+    ASSERT_FALSE(rejected.front());
+    EXPECT_EQ(rejected[0].error(), ErrorCode::PERSISTENT_FAIL);
+    auto hidden = service.GetReplicaList("rejected", kDefaultTenant);
+    ASSERT_FALSE(hidden);
+    EXPECT_EQ(hidden.error(), ErrorCode::REPLICA_IS_NOT_READY);
+    auto retry = service.BatchPutEnd(owner, batch, kDefaultTenant);
+    ASSERT_TRUE(retry[0]);
+    auto loaded = service.GetReplicaList("rejected", kDefaultTenant);
+    ASSERT_TRUE(loaded);
+    EXPECT_EQ(loaded->object_checksum, 41);
+}
+
+TEST_F(MasterServiceHATest, RejectPutEndBeforeQueuingOffload) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_enable_offload(true)
+                      .set_cluster_id("offload_rejected_primary")
+                      .build();
+    MasterService service(config);
+    auto* journal = InstallRejectOnceWriter(
+        service, std::make_shared<FakeBatchHaKvBackend>());
+    ASSERT_NE(journal, nullptr);
+    const auto owner = PrepareSimpleSegment(service).client_id;
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true));
+    ASSERT_TRUE(
+        service.PutStart(owner, "offload-retry", kDefaultTenant, 1024, {}));
+    journal->RejectNextCommit();
+    auto rejected = service.PutEnd(owner, "offload-retry", kDefaultTenant,
+                                   ReplicaType::MEMORY);
+    EXPECT_FALSE(rejected);
+    if (!rejected) EXPECT_EQ(rejected.error(), ErrorCode::PERSISTENT_FAIL);
+    EXPECT_FALSE(service.GetReplicaList("offload-retry", kDefaultTenant));
+    ASSERT_TRUE(service.PutEnd(owner, "offload-retry", kDefaultTenant,
+                               ReplicaType::MEMORY));
+    EXPECT_TRUE(service.GetReplicaList("offload-retry", kDefaultTenant));
+}
+
 TEST_F(MasterServiceHATest, RemoveByPrefixesReportsPartialOpLogFailure) {
     auto config = MasterServiceConfig::builder()
                       .set_enable_ha(true)
@@ -7389,6 +7476,31 @@ TEST_F(MasterServiceHATest, RemoveHidesBeforeDurableAndReleasesAfterFinalize) {
         service.PutStart(mounted.client_id, "after_remove_finalize_key",
                          kDefaultTenant, 1024, config);
     EXPECT_TRUE(after_finalize.has_value()) << toString(after_finalize.error());
+}
+
+TEST_F(MasterServiceHATest, BatchRemovePreservesObjectWithoutOpLogWriter) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_default_kv_lease_ttl(0)
+                      .set_cluster_id("batch_remove_no_writer")
+                      .build();
+    MasterService service(config);
+    ASSERT_FALSE(HasOpLogWriter(service));
+    const auto owner = PrepareSimpleSegment(service).client_id;
+    const auto key = PutObject(service, owner, "batch_remove_key");
+
+    // Both APIs must reject a journaled removal before changing visibility.
+    auto single = service.Remove(key, kDefaultTenant, true);
+    ASSERT_FALSE(single);
+    ASSERT_EQ(single.error(), ErrorCode::INTERNAL_ERROR);
+    ASSERT_TRUE(service.GetReplicaListForAdmin(key, kDefaultTenant));
+
+    auto removed = service.BatchRemove({key}, kDefaultTenant, true);
+    ASSERT_EQ(removed.size(), 1u);
+    ASSERT_FALSE(removed.front());
+    EXPECT_EQ(removed.front().error(), single.error());
+    EXPECT_TRUE(service.GetReplicaListForAdmin(key, kDefaultTenant));
 }
 
 TEST_F(MasterServiceHATest, BatchRemoveWritesBatchRecordOpLog) {

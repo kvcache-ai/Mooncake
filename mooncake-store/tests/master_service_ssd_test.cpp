@@ -98,6 +98,29 @@ void PutAndOffload(MasterService& service, const UUID& client_id,
                     .has_value());
 }
 
+TEST_F(MasterServiceSSDTest, ReRegisterDiskLocationKeepsTheReplicaIdentity) {
+    auto config =
+        MasterServiceConfig::builder().set_enable_offload(true).build();
+    MasterService service(config);
+    const auto client = generate_uuid();
+    MountMemoryAndLocalDisk(service, client, "disk-owner", 0x30000000);
+    const auto tenant = TenantId::Default();
+    Replica first(client, 128, "old-endpoint", ReplicaStatus::COMPLETE);
+    const auto id = first.id();
+    auto added = service.AddReplica(client, "reregister", tenant, first);
+    ASSERT_TRUE(added && *added);
+    Replica second(client, 128, "new-endpoint", ReplicaStatus::COMPLETE);
+    auto refreshed = service.AddReplica(client, "reregister", tenant, second);
+    ASSERT_TRUE(refreshed && !*refreshed);
+    auto read = service.GetReplicaListForAdmin("reregister", tenant);
+    ASSERT_TRUE(read);
+    ASSERT_EQ(read->replicas.size(), 1u);
+    EXPECT_EQ(read->replicas.front().id, id);
+    EXPECT_EQ(
+        read->replicas.front().get_local_disk_descriptor().transport_endpoint,
+        "new-endpoint");
+}
+
 TEST_F(MasterServiceSSDTest, IdleRequestPathsLeaveTaskFieldsUnallocated) {
     MasterServiceConfig config;
     config.offload_config.enable_offload = true;

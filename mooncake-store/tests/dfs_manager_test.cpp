@@ -69,48 +69,51 @@ struct LocalEvictionHarness {
 
     StorageEvictionHost Host() {
         return StorageEvictionHost{
-            .namespaces = &namespaces,
-            .decide_dfs =
-                [this](const metadata::ObjectView& object,
-                       std::chrono::system_clock::time_point, bool fallback) {
-                    const std::string& key = object.key();
-                    if (external_evict.contains(key) ||
-                        kind_protected.contains(key)) {
-                        return DfsEvictionDecision::kReject;
-                    }
-                    if (deferred.contains(key) &&
-                        (ignore_fallback_defer || !fallback)) {
-                        return DfsEvictionDecision::kDefer;
-                    }
-                    return DfsEvictionDecision::kAccept;
-                },
-            .tear_down =
-                [this](metadata::Namespace& ns, const route::WriteGuard& hold) {
-                    (void)ns;
-                    {
-                        std::lock_guard<std::mutex> lock(teardown_mutex);
-                        torndown_keys.push_back(hold.key());
-                    }
-                    hold.TearDown();
-                },
-            .admits_workers =
-                [this] { return admitted.load(std::memory_order_acquire); },
-            .with_state_read_lock =
-                [this](const std::function<void()>& fn) {
-                    std::shared_lock<std::shared_mutex> lock(state_mutex);
-                    if (!admitted.load(std::memory_order_acquire)) {
-                        return false;
-                    }
-                    if (on_enter_read_lock) {
-                        on_enter_read_lock();
-                    }
-                    fn();
-                    if (on_exit_read_lock) {
-                        on_exit_read_lock();
-                    }
-                    return true;
-                },
-        };
+            namespaces,
+            {
+                .decide_dfs =
+                    [this](const metadata::ObjectView& object,
+                           std::chrono::system_clock::time_point,
+                           bool fallback) {
+                        const std::string& key = object.key();
+                        if (external_evict.contains(key) ||
+                            kind_protected.contains(key)) {
+                            return DfsEvictionDecision::kReject;
+                        }
+                        if (deferred.contains(key) &&
+                            (ignore_fallback_defer || !fallback)) {
+                            return DfsEvictionDecision::kDefer;
+                        }
+                        return DfsEvictionDecision::kAccept;
+                    },
+                .tear_down =
+                    [this](metadata::Namespace& ns,
+                           const route::WriteGuard& hold) {
+                        (void)ns;
+                        {
+                            std::lock_guard<std::mutex> lock(teardown_mutex);
+                            torndown_keys.push_back(hold.key());
+                        }
+                        hold.TearDown();
+                    },
+                .admits_workers =
+                    [this] { return admitted.load(std::memory_order_acquire); },
+                .with_state_read_lock =
+                    [this](const std::function<void()>& fn) {
+                        std::shared_lock<std::shared_mutex> lock(state_mutex);
+                        if (!admitted.load(std::memory_order_acquire)) {
+                            return false;
+                        }
+                        if (on_enter_read_lock) {
+                            on_enter_read_lock();
+                        }
+                        fn();
+                        if (on_exit_read_lock) {
+                            on_exit_read_lock();
+                        }
+                        return true;
+                    },
+            }};
     }
 
     metadata::Namespace& DefaultNs() {
