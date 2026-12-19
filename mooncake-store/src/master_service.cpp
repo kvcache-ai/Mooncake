@@ -2496,23 +2496,32 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
 }
 
 void MasterService::ReleaseLocalDiskUsage(std::span<const Replica> replicas) {
-    std::unordered_map<UUID, int64_t, boost::hash<UUID>> bytes_by_client;
     for (const auto& replica : replicas) {
-        if (!replica.is_local_disk_replica()) {
-            continue;
-        }
-        const auto descriptor =
-            replica.get_descriptor().get_local_disk_descriptor();
-        if (descriptor.object_size > 0) {
-            bytes_by_client[descriptor.client_id] += descriptor.object_size;
+        // A replica restored from OpLog without a live mount was never
+        // charged to that mount's usage.
+        if (const auto* registration = replica.getLocalDiskRegistration()) {
+            registration->used_bytes.fetch_sub(replica.get_descriptor()
+                                                   .get_local_disk_descriptor()
+                                                   .object_size,
+                                               std::memory_order_relaxed);
         }
     }
-    if (bytes_by_client.empty()) {
+}
+
+void MasterService::RemoveRetiredLocalDiskReplicas(
+    MetadataAccessorRW& accessor) {
+    if (enable_oplog_ || !accessor.IsPublished()) {
         return;
     }
-
-    for (const auto& [client_id, bytes] : bytes_by_client) {
-        local_ssd_manager_.AdjustUsedBytes(client_id, -bytes);
+    const auto retired = [](const Replica& replica) {
+        const auto* registration = replica.getLocalDiskRegistration();
+        return registration && replica.is_completed() &&
+               !registration->mounted.load(std::memory_order_acquire);
+    };
+    auto& metadata = accessor.Get();
+    if (metadata.HasReplica(retired) &&
+        CleanupStaleHandles(accessor, retired)) {
+        accessor.Erase();
     }
 }
 
@@ -5116,7 +5125,12 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
 
     if (replica_list.empty()) {
         if (metadata.AllReplicas([](const Replica& replica) {
-                return replica.status() == ReplicaStatus::REMOVED;
+                if (replica.status() == ReplicaStatus::REMOVED) {
+                    return true;
+                }
+                const auto* registration = replica.getLocalDiskRegistration();
+                return registration &&
+                       !registration->mounted.load(std::memory_order_acquire);
             })) {
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
@@ -6323,6 +6337,9 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                                       return entry->owner == client_id;
                                   });
             for (const ColdOwnerGuard* candidate : ordered) {
+                const auto registration =
+                    local_ssd_manager_.GetRegistration(candidate->owner);
+                if (!registration) continue;
                 auto endpoint = local_ssd_manager_.TryReserveColdWrite(
                     candidate->owner, slice_length);
                 if (!endpoint) {
@@ -6332,6 +6349,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                 replicas.emplace_back(
                     candidate->owner, slice_length, std::move(*endpoint),
                     ReplicaStatus::PROCESSING, candidate->session.Session());
+                replicas.back().bindLocalDiskRegistration(registration);
                 return InsertMetadata(
                     accessor, client_id, slice_length, config, plan->group_id,
                     plan->residency_affinity_id, now, plan->soft_pin_request,
@@ -6458,7 +6476,8 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
     std::shared_lock lock(master_state_mutex_);
     auto mount_lock = local_ssd_mount_lock_.LockShared(owner);
     const auto write_endpoint = local_ssd_manager_.GetWriteEndpoint(owner);
-    if (!write_endpoint)
+    const auto registration = local_ssd_manager_.GetRegistration(owner);
+    if (!write_endpoint || !registration)
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     auto current = weight_manager_.GetColdReplica(request.group_id, request.key,
                                                   request.reservation);
@@ -6488,6 +6507,7 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
         return {};
     Replica recovered(owner, token.size, *write_endpoint,
                       ReplicaStatus::COMPLETE, owner_guard->Session());
+    recovered.bindLocalDiskRegistration(registration);
     if (ha_journal_.IsActive()) {
         std::vector<Replica::Descriptor> post;
         for (const auto& replica : metadata.GetAllReplicas())
@@ -6732,15 +6752,14 @@ auto MasterService::AddReplica(const UUID& client_id, const std::string& key,
     if (!retaining_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    const auto owner_session = retaining_guard->Session();
-    replica.bindLocalDiskSession(owner_session);
-    return AddReplicaForRetainedClient(client_id, key, tenant_id, replica);
+    return AddReplicaForRetainedClient(client_id, key, tenant_id, replica,
+                                       retaining_guard->Session());
 }
 
-auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
-                                                const std::string& key,
-                                                const TenantId& tenant_id,
-                                                Replica& replica)
+auto MasterService::AddReplicaForRetainedClient(
+    const UUID& client_id, const std::string& key, const TenantId& tenant_id,
+    Replica& replica, const ClientSessionSharedPtr& session,
+    const LocalDiskRegistrationPtr* offload_mount)
     -> tl::expected<bool, ErrorCode> {
     assert(tenant_id.IsValid());
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
@@ -6764,9 +6783,21 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     if (offload_config_.enable_offload) {
         mount_lock = local_ssd_mount_lock_.LockShared(client_id);
     }
+    const auto registration =
+        offload_mount ? *offload_mount
+                      : local_ssd_manager_.GetRegistration(client_id);
     if (offload_config_.enable_offload &&
-        !HasMountedLocalDiskSegment(client_id)) {
+        (!registration ||
+         !registration->mounted.load(std::memory_order_acquire))) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+    }
+    if (!replica.is_local_disk_replica()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (registration) {
+        replica.bindLocalDiskRegistration(registration);
+    } else {
+        replica.bindLocalDiskSession(session);
     }
     const ObjectIdentity object_id{normalized_tenant, key};
     MetadataAccessorRW accessor(this, object_id,
@@ -6774,6 +6805,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     if (accessor.GetPieceWrite() != nullptr) {
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
+    RemoveRetiredLocalDiskReplicas(accessor);
     if (!accessor.IsPublished()) {
         accessor.Publish(
             client_id, std::chrono::system_clock::now(),
@@ -6782,12 +6814,6 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
             ObjectDataType::UNKNOWN, std::string{});
     }
     auto& metadata = accessor.Get();
-    if (replica.type() != ReplicaType::LOCAL_DISK) {
-        LOG(ERROR) << "Invalid replica type: " << replica.type()
-                   << ". Expected ReplicaType::LOCAL_DISK.";
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
     const bool replacing_existing =
         metadata.HasReplica(&Replica::fn_is_local_disk_replica);
 
@@ -6830,6 +6856,12 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     }
 
     if (!replacing_existing) {
+        if (offload_mount && registration) {
+            registration->used_bytes.fetch_add(replica.get_descriptor()
+                                                   .get_local_disk_descriptor()
+                                                   .object_size,
+                                               std::memory_order_relaxed);
+        }
         std::vector<Replica> replicas;
         replicas.emplace_back(std::move(replica));
         metadata.AddReplicas(std::move(replicas));
@@ -9115,11 +9147,11 @@ MasterService::GetStorageConfig() const {
     return GetStorageConfigResponse(fsdir, enable_disk_eviction_, quota_bytes_);
 }
 
-void MasterService::RegisterLocalSsdClient(const UUID& client_id,
-                                           bool enable_offloading,
-                                           const std::string& write_endpoint) {
+void MasterService::RegisterLocalSsdClient(
+    const UUID& client_id, bool enable_offloading,
+    const std::string& write_endpoint, const ClientSessionSharedPtr& session) {
     auto mount_lock = local_ssd_mount_lock_.LockExclusive(client_id);
-    local_ssd_manager_.RegisterClient(client_id, write_endpoint);
+    local_ssd_manager_.RegisterClient(client_id, write_endpoint, session);
     local_ssd_task_dispatcher_.RegisterClient(client_id, enable_offloading);
 }
 
@@ -9152,7 +9184,8 @@ auto MasterService::MountLocalDiskSegment(const UUID& client_id,
     }
     {
         std::shared_lock shared_lock(master_state_mutex_);
-        RegisterLocalSsdClient(client_id, enable_offloading, write_endpoint);
+        RegisterLocalSsdClient(client_id, enable_offloading, write_endpoint,
+                               registration->Session());
     }
     registration->Commit();
 
@@ -9166,21 +9199,8 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
         return tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD);
     }
 
-    // Drop the client's LOCAL_DISK registration first: from here on
-    // OffloadObjectHeartbeat answers SEGMENT_NOT_FOUND, so the master hands
-    // this client no further offload work. Then sweep the replicas it still
-    // owns, so no reader can be given a replica whose owner is about to stop
-    // serving. The sweep walks every namespace, so it must run without
-    // the registry lock or per-client mount lock held -- the same order as
-    // the client offboarding worker.
-    //
-    // The deregistration takes the per-client mount lock exclusively
-    // without blocking unrelated clients or taking master_state_mutex_
-    // exclusively. NotifyOffloadSuccess admits a disk-replica registration
-    // by checking this client's registration under the shared per-client
-    // mount lock spanning the KeySlot metadata write, so that section lands
-    // entirely before this deregistration (the sweep below erases it) or
-    // entirely after (the check refuses it).
+    // Retire this mount under the per-client exclusive lock. New lookups
+    // skip its replicas immediately, even if the same UUID mounts again.
     std::optional<LocalSsdUnregisterResult> unregistered;
     {
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
@@ -9200,10 +9220,11 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
         EndOffloads(unregistered->ended_offloads);
     }
 
-    // Explicit unmount removes this owner's disk replicas even while its
-    // session still retains resources; generic stale-session cleanup would
-    // deliberately preserve them.
-    ClearLocalDiskHandlesOwnedBy(client_id);
+    if (enable_oplog_) {
+        ClearLocalDiskHandlesOwnedBy(client_id);
+    } else {
+        ScheduleReplicaCleanup();
+    }
 
     LOG(INFO) << "client_id=" << client_id
               << ", action=unmount_local_disk_segment_by_request";
@@ -9315,6 +9336,7 @@ auto MasterService::NotifyOffloadSuccess(
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     const auto owner_session = retaining_guard->Session();
+    const auto offload_mount = local_ssd_manager_.GetRegistration(client_id);
     // Set when an entry's replica registration is refused because the client
     // no longer has a LOCAL_DISK segment entry (see the per-entry checks
     // below). NACK cleanups still run for the rest of the batch; the caller
@@ -9394,10 +9416,8 @@ auto MasterService::NotifyOffloadSuccess(
         }
 
         Replica replica(client_id, metadata.data_size,
-                        metadata.transport_endpoint, ReplicaStatus::COMPLETE,
-                        owner_session);
+                        metadata.transport_endpoint, ReplicaStatus::COMPLETE);
         bool handled_existing_object = false;
-        bool added_new_local_disk_replica = false;
         {
             std::shared_lock<std::shared_mutex> shared_lock(
                 master_state_mutex_);
@@ -9414,8 +9434,11 @@ auto MasterService::NotifyOffloadSuccess(
             if (offload_config_.enable_offload) {
                 mount_lock = local_ssd_mount_lock_.LockShared(client_id);
             }
-            const bool segment_mounted = !offload_config_.enable_offload ||
-                                         HasMountedLocalDiskSegment(client_id);
+            const auto& registration = offload_mount;
+            const bool segment_mounted =
+                !offload_config_.enable_offload ||
+                (registration &&
+                 registration->mounted.load(std::memory_order_acquire));
             MetadataAccessorRW accessor(this, request_object_id);
             if (accessor.Exists()) {
                 auto& obj_metadata = accessor.Get();
@@ -9455,20 +9478,32 @@ auto MasterService::NotifyOffloadSuccess(
                         accessor.GetState().ClearOffloadingTask();
                     }
 
+                    if (segment_mounted) {
+                        RemoveRetiredLocalDiskReplicas(accessor);
+                    }
+                    // A key containing only a retired replica is recreated
+                    // through the regular admission path.
+                    handled_existing_object =
+                        !segment_mounted || accessor.IsPublished();
                     if (!segment_mounted) {
-                        // The offload bookkeeping above still ran; only the
-                        // registration is refused.
                         refused_unmounted = true;
-                    } else if (!obj_metadata.HasReplica(
+                    } else if (handled_existing_object &&
+                               !obj_metadata.HasReplica(
                                    &Replica::fn_is_local_disk_replica)) {
+                        if (registration) {
+                            replica.bindLocalDiskRegistration(registration);
+                            registration->used_bytes.fetch_add(
+                                metadata.data_size, std::memory_order_relaxed);
+                        } else {
+                            replica.bindLocalDiskSession(owner_session);
+                        }
                         std::vector<Replica> replicas;
                         replicas.emplace_back(std::move(replica));
                         obj_metadata.AddReplicas(std::move(replicas));
                         SyncCacheTotalAccounting(obj_metadata);
                         MasterMetricManager::instance().inc_offload_completed(
                             UuidToString(client_id));
-                        added_new_local_disk_replica = true;
-                    } else {
+                    } else if (handled_existing_object) {
                         obj_metadata.VisitReplicas(
                             [client_id](const Replica& rep) {
                                 return rep.type() == ReplicaType::LOCAL_DISK &&
@@ -9494,7 +9529,7 @@ auto MasterService::NotifyOffloadSuccess(
                     // Under the key's lock, so the release that publishes
                     // the KV delta reports the memory gone.
                     if (offload_async_ && evict_copy && task_ended &&
-                        segment_mounted) {
+                        segment_mounted && handled_existing_object) {
                         MasterMetricManager::instance()
                             .observe_offload_evict_write_latency(
                                 MicrosSince(queued_at));
@@ -9502,7 +9537,6 @@ auto MasterService::NotifyOffloadSuccess(
                             memory_eviction_->FreeLandedOffloadSource(
                                 accessor, queued_at);
                     }
-                    handled_existing_object = true;
                 }
             }
         }
@@ -9527,7 +9561,8 @@ auto MasterService::NotifyOffloadSuccess(
                 request_object_id.user_key};
 
             auto res = AddReplicaForRetainedClient(
-                client_id, object_id.user_key, object_id.tenant_id, replica);
+                client_id, object_id.user_key, object_id.tenant_id, replica,
+                owner_session, &offload_mount);
             if (!res) {
                 if (res.error() == ErrorCode::OBJECT_NOT_FOUND) {
                     continue;
@@ -9546,10 +9581,6 @@ auto MasterService::NotifyOffloadSuccess(
                 batch_error = res.error();
                 break;
             }
-            added_new_local_disk_replica = res.value();
-        }
-        if (metadata.data_size > 0 && added_new_local_disk_replica) {
-            local_ssd_manager_.AdjustUsedBytes(client_id, metadata.data_size);
         }
     }
     if (tracked_ended) {
