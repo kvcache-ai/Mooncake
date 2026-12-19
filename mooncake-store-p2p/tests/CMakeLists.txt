@@ -207,4 +207,8 @@ endif()
 add_p2p_store_test(review_regression_test data_manager/review_regression_test.cpp)
 set_tests_properties(review_regression_test PROPERTIES TIMEOUT 60)
 
+if(COMMAND mooncake_set_heavy_compile_target)
+    mooncake_set_heavy_compile_target(p2p_master_service_test ha_integration_test)
+endif()
+
 add_subdirectory(e2e)
