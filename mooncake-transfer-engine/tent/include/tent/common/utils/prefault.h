@@ -28,6 +28,7 @@
 #include <errno.h>
 #include <numa.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <glog/logging.h>
 
@@ -320,21 +321,36 @@ inline bool prefaultBeforeProbe(void** pages, int n, uintptr_t aligned_start,
     return true;
 }
 
-inline bool pagesResident(uintptr_t aligned_start, size_t length) {
-    std::vector<unsigned char> residency((length + 4095) / 4096);
-    if (mincore(reinterpret_cast<void*>(aligned_start), length,
-                residency.data()) != 0)
+constexpr size_t kNumaProbePageSize = 4096;
+
+inline size_t systemPageSize() {
+    static const size_t page_size = [] {
+        const long size = sysconf(_SC_PAGESIZE);
+        return size > 0 ? static_cast<size_t>(size) : size_t{4096};
+    }();
+    return page_size;
+}
+
+inline bool pagesResident(uintptr_t addr, size_t length) {
+    const size_t page_size = systemPageSize();
+    const uintptr_t start = addr & ~(page_size - 1);
+    const size_t span = addr + length - start;
+    std::vector<unsigned char> residency((span + page_size - 1) / page_size);
+    if (mincore(reinterpret_cast<void*>(start), span, residency.data()) != 0)
         return false;
     return std::all_of(residency.begin(), residency.end(),
                        [](unsigned char page) { return page & 1; });
 }
 
-inline void populateOnePagePerHugePage(uintptr_t aligned_start, size_t length) {
+inline void warmHugePagesForRegistration(uintptr_t addr, size_t length) {
 #ifdef MADV_POPULATE_WRITE
-    constexpr size_t kHugePageSize = 2ull << 20;
-    for (size_t offset = 0; offset < length; offset += kHugePageSize) {
-        if (madvise(reinterpret_cast<void*>(aligned_start + offset), 4096,
-                    MADV_POPULATE_WRITE) != 0) {
+    constexpr uintptr_t kHugePageSize = 2ull << 20;
+    const size_t page_size = systemPageSize();
+    const uintptr_t end = addr + length;
+    for (uintptr_t touch = addr; touch < end;
+         touch = (touch & ~(kHugePageSize - 1)) + kHugePageSize) {
+        if (madvise(reinterpret_cast<void*>(touch & ~(page_size - 1)),
+                    page_size, MADV_POPULATE_WRITE) != 0) {
             VLOG(1) << "MADV_POPULATE_WRITE failed with errno=" << errno;
             return;
         }
@@ -344,11 +360,12 @@ inline void populateOnePagePerHugePage(uintptr_t aligned_start, size_t length) {
 
 inline int probePageNodes(void** pages, int n, uintptr_t aligned_start,
                           int* status, bool skip_prefault, const char* tag) {
-    const size_t length = static_cast<size_t>(n) * 4096;
+    if (!pages || n <= 0) return 0;
+    const size_t length = static_cast<size_t>(n) * kNumaProbePageSize;
     bool prefaulted = skip_prefault;
     if (!prefaulted) {
         if (pagesResident(aligned_start, length)) {
-            populateOnePagePerHugePage(aligned_start, length);
+            warmHugePagesForRegistration(aligned_start, length);
         } else {
             prefaultBeforeProbe(pages, n, aligned_start, tag);
             prefaulted = true;

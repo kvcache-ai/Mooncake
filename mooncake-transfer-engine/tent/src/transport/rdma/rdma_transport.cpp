@@ -776,10 +776,7 @@ bool RdmaTransport::warmupMemory(void* addr, size_t length) {
     if (memory_type == MTYPE_XPU || memory_type == MTYPE_MLU ||
         memory_type == MTYPE_CUDA)
         return false;
-    const uintptr_t start = reinterpret_cast<uintptr_t>(addr);
-    const uintptr_t aligned_start = start & ~uintptr_t{4095};
-    if (pagesResident(aligned_start, start + length - aligned_start))
-        return false;
+    if (pagesResident(reinterpret_cast<uintptr_t>(addr), length)) return false;
     unsigned hwc = std::thread::hardware_concurrency();
     if (hwc < 4) return false;
     RdmaContext* warmup_ctx = nullptr;

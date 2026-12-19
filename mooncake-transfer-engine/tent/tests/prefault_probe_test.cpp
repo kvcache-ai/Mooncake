@@ -31,8 +31,10 @@ std::vector<std::pair<uintptr_t, size_t>> g_populates;
 
 extern "C" int __real_madvise(void* addr, size_t length, int advice);
 extern "C" int __wrap_madvise(void* addr, size_t length, int advice) {
+#ifdef MADV_POPULATE_WRITE
     if (advice == MADV_POPULATE_WRITE)
         g_populates.emplace_back(reinterpret_cast<uintptr_t>(addr), length);
+#endif
     return __real_madvise(addr, length, advice);
 }
 
@@ -63,23 +65,46 @@ class PrefaultProbeTest : public ::testing::Test {
 
 constexpr size_t kPage = 4096;
 constexpr int kPages = 64;
+constexpr uintptr_t kHugePage = 2ull << 20;
+
+class HugeAlignedMapping {
+   public:
+    explicit HugeAlignedMapping(size_t length)
+        : raw_length_(length + kHugePage) {
+        raw_ = mmap(nullptr, raw_length_, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        start_ = (reinterpret_cast<uintptr_t>(raw_) + kHugePage - 1) &
+                 ~(kHugePage - 1);
+    }
+    ~HugeAlignedMapping() {
+        if (raw_ != MAP_FAILED) munmap(raw_, raw_length_);
+    }
+    uintptr_t start() const { return start_; }
+    bool ok() const { return raw_ != MAP_FAILED; }
+
+   private:
+    size_t raw_length_;
+    void* raw_;
+    uintptr_t start_;
+};
 
 class MappedBuffer {
    public:
-    MappedBuffer() {
-        addr_ = mmap(nullptr, kPage * kPages, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    }
-    ~MappedBuffer() {
-        if (addr_ != MAP_FAILED) munmap(addr_, kPage * kPages);
-    }
-    uintptr_t start() const { return reinterpret_cast<uintptr_t>(addr_); }
-    char* data() const { return static_cast<char*>(addr_); }
-    bool ok() const { return addr_ != MAP_FAILED; }
+    MappedBuffer() : mapping_(kPage * kPages) {}
+    uintptr_t start() const { return mapping_.start(); }
+    char* data() const { return reinterpret_cast<char*>(mapping_.start()); }
+    bool ok() const { return mapping_.ok(); }
 
    private:
-    void* addr_;
+    HugeAlignedMapping mapping_;
 };
+
+#ifdef MADV_POPULATE_WRITE
+bool populateWriteSupported() {
+    HugeAlignedMapping probe(kPage);
+    return probe.ok() && __real_madvise(reinterpret_cast<void*>(probe.start()),
+                                        kPage, MADV_POPULATE_WRITE) == 0;
+}
 
 std::vector<size_t> populatesInside(const MappedBuffer& buffer) {
     std::vector<size_t> lengths;
@@ -88,6 +113,7 @@ std::vector<size_t> populatesInside(const MappedBuffer& buffer) {
             lengths.push_back(length);
     return lengths;
 }
+#endif
 
 std::vector<void*> pageList(const MappedBuffer& buffer) {
     std::vector<void*> pages(kPages);
@@ -126,7 +152,9 @@ TEST_F(PrefaultProbeTest, MissingPagesArePrefaultedBeforeOneProbe) {
     for (int node : status) EXPECT_EQ(node, 0);
 }
 
+#ifdef MADV_POPULATE_WRITE
 TEST_F(PrefaultProbeTest, ResidentPagesSkipTheFullPrefault) {
+    if (!populateWriteSupported()) GTEST_SKIP() << "MADV_POPULATE_WRITE";
     MappedBuffer buffer;
     ASSERT_TRUE(buffer.ok());
     memset(buffer.data(), 1, kPage * kPages);
@@ -136,26 +164,38 @@ TEST_F(PrefaultProbeTest, ResidentPagesSkipTheFullPrefault) {
                              status.data(), false, "PrefaultProbeTest"),
               0);
     EXPECT_EQ(g_probe_calls, 1);
-    EXPECT_EQ(populatesInside(buffer), std::vector<size_t>{kPage});
+    EXPECT_EQ(populatesInside(buffer), std::vector<size_t>{systemPageSize()});
     for (int node : status) EXPECT_EQ(node, 0);
 }
 
-TEST_F(PrefaultProbeTest, OnePagePerHugePageIsPopulated) {
-    constexpr size_t kHugePage = 2ull << 20;
+TEST_F(PrefaultProbeTest, EachHugePageIsWarmedOnce) {
+    if (!populateWriteSupported()) GTEST_SKIP() << "MADV_POPULATE_WRITE";
     const size_t length = 3 * kHugePage + kPage;
-    void* addr = mmap(nullptr, length, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    ASSERT_NE(addr, MAP_FAILED);
-    const auto start = reinterpret_cast<uintptr_t>(addr);
-    populateOnePagePerHugePage(start, length);
+    HugeAlignedMapping mapping(length);
+    ASSERT_TRUE(mapping.ok());
+    const uintptr_t start = mapping.start();
+    warmHugePagesForRegistration(start, length);
+    const size_t page = systemPageSize();
     std::vector<std::pair<uintptr_t, size_t>> expected = {
-        {start, kPage},
-        {start + kHugePage, kPage},
-        {start + 2 * kHugePage, kPage},
-        {start + 3 * kHugePage, kPage}};
+        {start, page},
+        {start + kHugePage, page},
+        {start + 2 * kHugePage, page},
+        {start + 3 * kHugePage, page}};
     EXPECT_EQ(g_populates, expected);
-    munmap(addr, length);
 }
+
+TEST_F(PrefaultProbeTest, UnalignedRangeWarmsEveryHugePageItSpans) {
+    if (!populateWriteSupported()) GTEST_SKIP() << "MADV_POPULATE_WRITE";
+    HugeAlignedMapping mapping(2 * kHugePage);
+    ASSERT_TRUE(mapping.ok());
+    const size_t page = systemPageSize();
+    const uintptr_t start = mapping.start() + kHugePage - page;
+    warmHugePagesForRegistration(start, kHugePage);
+    std::vector<std::pair<uintptr_t, size_t>> expected = {
+        {start, page}, {mapping.start() + kHugePage, page}};
+    EXPECT_EQ(g_populates, expected);
+}
+#endif
 
 TEST_F(PrefaultProbeTest, UnplacedResidentPagesArePrefaultedAndProbedAgain) {
     MappedBuffer buffer;
