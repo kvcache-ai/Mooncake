@@ -5361,6 +5361,55 @@ TEST_F(StorageBackendTest, BucketWriteAndWatermarkSkipBackpressuredFifoHead) {
     EXPECT_TRUE(ReadsBack(backend, 0));
 }
 
+TEST_F(StorageBackendTest, BucketWriteAndWatermarkSkipOversizedLruBuckets) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    auto opts = EvictReadBucketConfig();
+    opts.eviction_policy = BucketEvictionPolicy::LRU;
+    opts.bucket_size_limit = 16 * 1024;
+    opts.max_total_size = 39 * 1024;
+    BucketStorageBackend backend(config, opts);
+    std::vector<std::string> attempts;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        EXPECT_EQ(ends,
+                  (std::vector<uint32_t>{static_cast<uint32_t>(keys.size())}));
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        if (!keys.empty() && !results.empty()) {
+            attempts.push_back(*std::min_element(keys.begin(), keys.end()));
+            if (keys.size() > 1) {
+                results.front() =
+                    tl::make_unexpected(ErrorCode::KEYS_EXCEED_BUCKET_LIMIT);
+            }
+        }
+        return results;
+    });
+    ASSERT_TRUE(backend.Init());
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {0, 1}, nullptr));
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {2, 3}, nullptr));
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 4, nullptr));
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 5, nullptr));
+
+    // Six 6 KiB values fit. Both paths need exactly one bucket.
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 6, nullptr));
+    EXPECT_EQ(attempts,
+              (std::vector<std::string>{EvictReadKey(0), EvictReadKey(2),
+                                        EvictReadKey(4)}));
+    EXPECT_EQ(LoadError(backend, 4), ErrorCode::INVALID_KEY);
+
+    // Neither rejection should have made a legacy bucket hot.
+    attempts.clear();
+    auto evicted = backend.EvictAboveDiskWatermark(0.85, 0.80);
+    ASSERT_TRUE(evicted);
+    EXPECT_EQ(attempts,
+              (std::vector<std::string>{EvictReadKey(0), EvictReadKey(2),
+                                        EvictReadKey(5)}));
+    EXPECT_EQ(*evicted, (std::vector<std::string>{EvictReadKey(5)}));
+    EXPECT_TRUE(ReadsBack(backend, 6));
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_TRUE(ReadsBack(backend, i));
+    }
+}
+
 TEST_F(StorageBackendTest, BucketWriteRetriesThrottledTailAfterProgress) {
     FileStorageConfig config;
     config.storage_filepath = data_path;
