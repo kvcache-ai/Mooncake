@@ -10,7 +10,7 @@
 
 #include <ylt/metric/histogram.hpp>
 
-namespace mooncake::p2p::metric_util {
+namespace mooncake::metric_util {
 
 // Latency bucket boundaries are in microseconds.
 const std::vector<double>& LatencyBuckets();
@@ -107,4 +107,4 @@ void SerializeBucketHistogram(std::string& str, const std::string& name,
                               const std::vector<double>& boundaries,
                               const std::vector<int64_t>& bucket_counts);
 
-}  // namespace mooncake::p2p::metric_util
+}  // namespace mooncake::metric_util

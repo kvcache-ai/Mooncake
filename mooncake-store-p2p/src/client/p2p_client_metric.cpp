@@ -17,8 +17,8 @@ namespace mooncake {
 
 namespace {
 
-using p2p::metric_util::FormatLatencySummary;
-using p2p::metric_util::FormatLatencySummaryFromBuckets;
+using metric_util::FormatLatencySummary;
+using metric_util::FormatLatencySummaryFromBuckets;
 
 DataMetricSnapshot SnapshotDataMetric(DataMetric& m) {
     DataMetricSnapshot s;
@@ -42,16 +42,16 @@ P2PTransferMetric::P2PTransferMetric(std::map<std::string, std::string> labels)
                         labels),
       batch_put_latency_us("mooncake_transfer_batch_put_latency",
                            "Batch Put transfer latency (us)",
-                           p2p::metric_util::LatencyBuckets(), labels),
+                           metric_util::LatencyBuckets(), labels),
       batch_get_latency_us("mooncake_transfer_batch_get_latency",
                            "Batch Get transfer latency (us)",
-                           p2p::metric_util::LatencyBuckets(), labels),
+                           metric_util::LatencyBuckets(), labels),
       get_latency_us("mooncake_transfer_get_latency",
-                     "Get transfer latency (us)",
-                     p2p::metric_util::LatencyBuckets(), labels),
+                     "Get transfer latency (us)", metric_util::LatencyBuckets(),
+                     labels),
       put_latency_us("mooncake_transfer_put_latency",
-                     "Put transfer latency (us)",
-                     p2p::metric_util::LatencyBuckets(), labels) {}
+                     "Put transfer latency (us)", metric_util::LatencyBuckets(),
+                     labels) {}
 
 void P2PTransferMetric::serialize(std::string& str) {
     total_read_bytes.serialize(str);
@@ -69,7 +69,7 @@ P2PMasterClientMetric::P2PMasterClientMetric(
                 rpc_names),
       rpc_latency("mooncake_client_rpc_latency",
                   "Latency of RPC calls made by the client (in us)",
-                  p2p::metric_util::LatencyBuckets(), labels, rpc_names) {}
+                  metric_util::LatencyBuckets(), labels, rpc_names) {}
 
 void P2PMasterClientMetric::serialize(std::string& str) {
     rpc_count.serialize(str);
@@ -136,10 +136,10 @@ DataMetric::DataMetric(const std::string& prefix,
       get_bytes(prefix + "_get_bytes_total", "Total bytes read by Get", labels),
       get_latency_success(prefix + "_get_latency_success_us",
                           "Get latency for successful requests (us)",
-                          p2p::metric_util::LatencyBuckets(), labels),
+                          metric_util::LatencyBuckets(), labels),
       get_latency_failure(prefix + "_get_latency_failure_us",
                           "Get latency for failed requests (us)",
-                          p2p::metric_util::LatencyBuckets(), labels),
+                          metric_util::LatencyBuckets(), labels),
       put_requests(prefix + "_put_requests_total",
                    "Total number of Put requests", labels),
       put_failures(prefix + "_put_failures_total",
@@ -148,10 +148,10 @@ DataMetric::DataMetric(const std::string& prefix,
                 labels),
       put_latency_success(prefix + "_put_latency_success_us",
                           "Put latency for successful requests (us)",
-                          p2p::metric_util::LatencyBuckets(), labels),
+                          metric_util::LatencyBuckets(), labels),
       put_latency_failure(prefix + "_put_latency_failure_us",
                           "Put latency for failed requests (us)",
-                          p2p::metric_util::LatencyBuckets(), labels) {}
+                          metric_util::LatencyBuckets(), labels) {}
 
 void DataMetric::serialize(std::string& str) {
     get_requests.serialize(str);
@@ -277,11 +277,11 @@ RollbackMetric::RollbackMetric(const std::string& prefix,
       write_revoke_latency_success(
           prefix + "_write_revoke_latency_success_us",
           "WriteRevoke rollback RPC latency for successful requests (us)",
-          p2p::metric_util::LatencyBuckets(), labels),
+          metric_util::LatencyBuckets(), labels),
       write_revoke_latency_failure(
           prefix + "_write_revoke_latency_failure_us",
           "WriteRevoke rollback RPC latency for failed requests (us)",
-          p2p::metric_util::LatencyBuckets(), labels),
+          metric_util::LatencyBuckets(), labels),
       unpin_key_requests(prefix + "_unpin_key_requests_total",
                          "Total outgoing UnPinKey rollback RPCs", labels),
       unpin_key_failures(prefix + "_unpin_key_failures_total",
@@ -289,11 +289,11 @@ RollbackMetric::RollbackMetric(const std::string& prefix,
       unpin_key_latency_success(prefix + "_unpin_key_latency_success_us",
                                 "UnPinKey rollback RPC latency for successful "
                                 "requests (us)",
-                                p2p::metric_util::LatencyBuckets(), labels),
+                                metric_util::LatencyBuckets(), labels),
       unpin_key_latency_failure(prefix + "_unpin_key_latency_failure_us",
                                 "UnPinKey rollback RPC latency for failed "
                                 "requests (us)",
-                                p2p::metric_util::LatencyBuckets(), labels) {}
+                                metric_util::LatencyBuckets(), labels) {}
 
 void RollbackMetric::serialize(std::string& str) {
     write_revoke_requests.serialize(str);
@@ -328,10 +328,10 @@ RpcHandlerMetric::RpcHandlerMetric(
                "Total failed " + rpc_name + " RPC requests", labels),
       latency_success(metric_prefix + "_" + rpc_name + "_latency_success_us",
                       rpc_name + " RPC latency for successful requests (us)",
-                      p2p::metric_util::LatencyBuckets(), labels),
+                      metric_util::LatencyBuckets(), labels),
       latency_failure(metric_prefix + "_" + rpc_name + "_latency_failure_us",
                       rpc_name + " RPC latency for failed requests (us)",
-                      p2p::metric_util::LatencyBuckets(), labels) {}
+                      metric_util::LatencyBuckets(), labels) {}
 
 void RpcHandlerMetric::serialize(std::string& str) {
     requests.serialize(str);
@@ -602,7 +602,7 @@ KeyRetentionMetric::KeyRetentionMetric(
       removed_age(prefix + "_removed_age_seconds",
                   "Lifetime distribution of removed keys on this "
                   "client (seconds; deleted, evicted or cleared)",
-                  p2p::metric_util::LifetimeBuckets(), labels),
+                  metric_util::LifetimeBuckets(), labels),
       cohort_bounds_(BuildCohortBounds()),
       cohorts_(cohort_bounds_.size()) {
     for (auto& cohort : cohorts_) {
@@ -673,22 +673,22 @@ void KeyRetentionMetric::serialize(std::string& str) {
     live_keys.serialize(str);
     removed_keys.serialize(str);
     removed_age.serialize(str);
-    p2p::metric_util::SerializeBucketHistogram(
+    metric_util::SerializeBucketHistogram(
         str, prefix_ + "_live_age_seconds",
         "Current age distribution of live keys on this client (seconds); "
         "approximate (birth cohorts); sum estimated from bucket midpoints",
-        labels_, p2p::metric_util::LifetimeBuckets(), live_age_buckets);
+        labels_, metric_util::LifetimeBuckets(), live_age_buckets);
     std::vector<int64_t> all_buckets(live_age_buckets.size(), 0);
     for (size_t i = 0; i < all_buckets.size() && i < removed_buckets.size();
          ++i) {
         all_buckets[i] = live_age_buckets[i] + removed_buckets[i];
     }
-    p2p::metric_util::SerializeBucketHistogram(
+    metric_util::SerializeBucketHistogram(
         str, prefix_ + "_all_lifetime_seconds",
         "Lifetime distribution of all keys seen by this client (seconds): "
         "live keys censored at current age + removed keys' exact lifetime; "
         "sum estimated from bucket midpoints",
-        labels_, p2p::metric_util::LifetimeBuckets(), all_buckets);
+        labels_, metric_util::LifetimeBuckets(), all_buckets);
 }
 
 std::string KeyRetentionMetric::summary_metrics() {
@@ -701,15 +701,14 @@ std::string KeyRetentionMetric::summary_metrics() {
         all_buckets[i] = live_age_buckets[i] + removed_buckets[i];
     }
 
-    const std::vector<double>& boundaries = p2p::metric_util::LifetimeBuckets();
+    const std::vector<double>& boundaries = metric_util::LifetimeBuckets();
     static const std::vector<double> kQuantiles = {0.30, 0.50, 0.80, 0.95};
-    const std::vector<int64_t> live_q = p2p::metric_util::InterpolateQuantiles(
+    const std::vector<int64_t> live_q = metric_util::InterpolateQuantiles(
         boundaries, live_age_buckets, kQuantiles);
-    const std::vector<int64_t> removed_q =
-        p2p::metric_util::InterpolateQuantiles(boundaries, removed_buckets,
-                                               kQuantiles);
-    const std::vector<int64_t> all_q = p2p::metric_util::InterpolateQuantiles(
-        boundaries, all_buckets, kQuantiles);
+    const std::vector<int64_t> removed_q = metric_util::InterpolateQuantiles(
+        boundaries, removed_buckets, kQuantiles);
+    const std::vector<int64_t> all_q =
+        metric_util::InterpolateQuantiles(boundaries, all_buckets, kQuantiles);
 
     std::stringstream ss;
     ss << "live=" << live_keys.value() << ", removed=" << removed_keys.value()
@@ -736,7 +735,7 @@ void KeyRetentionMetric::CollectBuckets(std::vector<int64_t>& live_age_buckets,
 }
 
 std::vector<int64_t> KeyRetentionMetric::BuildLiveAgeBuckets(int64_t t) const {
-    const std::vector<double>& boundaries = p2p::metric_util::LifetimeBuckets();
+    const std::vector<double>& boundaries = metric_util::LifetimeBuckets();
     std::vector<int64_t> buckets(boundaries.size() + 1, 0);
     for (size_t i = 0; i < cohorts_.size(); ++i) {
         const int64_t count = cohorts_[i].load(std::memory_order_relaxed);

@@ -6,7 +6,7 @@
 
 #include <glog/logging.h>
 
-namespace mooncake::p2p::metric_util {
+namespace mooncake::metric_util {
 namespace {
 
 // Renders a histogram bucket boundary for the `le` label without
@@ -172,4 +172,4 @@ void SerializeBucketHistogram(std::string& str, const std::string& name,
     str.append(std::to_string(total)).append("\n");
 }
 
-}  // namespace mooncake::p2p::metric_util
+}  // namespace mooncake::metric_util

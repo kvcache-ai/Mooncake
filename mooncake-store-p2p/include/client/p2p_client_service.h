@@ -649,6 +649,8 @@ class P2PClientService final {
                                        bool use_hugepage = false);
     ErrorCode ReleaseLocalBuffer();
 
+    bool TransferBufferNeedsRemoteAccess() const;
+
     tl::expected<ViewVersionId, ErrorCode> RegisterClient()
         EXCLUDES(lifecycle_mutex_);
 

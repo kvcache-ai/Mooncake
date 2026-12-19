@@ -82,10 +82,9 @@ ClientMetricsAggregator::ClientMetricsAggregator()
     // Mark retention gauges changed once so zero values are serialized.
     key_live_count_.inc(0);
     key_removed_count_.inc(0);
-    key_live_age_buckets_.assign(p2p::metric_util::LifetimeBuckets().size() + 1,
-                                 0);
-    key_removed_age_buckets_.assign(
-        p2p::metric_util::LifetimeBuckets().size() + 1, 0);
+    key_live_age_buckets_.assign(metric_util::LifetimeBuckets().size() + 1, 0);
+    key_removed_age_buckets_.assign(metric_util::LifetimeBuckets().size() + 1,
+                                    0);
 }
 
 void ClientMetricsAggregator::Update(const UUID& client_id,
@@ -154,7 +153,7 @@ void ClientMetricsAggregator::UpdateRetention(
     const auto& previous = it != client_snapshots_.end()
                                ? it->second.key_retention
                                : kZeroSnapshot.key_retention;
-    const size_t num_buckets = p2p::metric_util::LifetimeBuckets().size() + 1;
+    const size_t num_buckets = metric_util::LifetimeBuckets().size() + 1;
 
     ApplyDelta(current.live_count - previous.live_count, key_live_count_);
     ApplyDelta(current.removed_total - previous.removed_total,
@@ -247,28 +246,28 @@ void ClientMetricsAggregator::Serialize(std::string& out) {
     serialize_metric(key_removed_count_);
     // Merged retention distributions, rendered as scrape-time histograms
     // (quantiles via histogram_quantile() at query time).
-    p2p::metric_util::SerializeBucketHistogram(
+    metric_util::SerializeBucketHistogram(
         out, "master_cluster_key_retention_live_age_seconds",
         "Cluster-wide current age distribution of live keys on clients "
         "(seconds; approximate, merged from per-client birth cohorts; sum "
         "estimated from bucket midpoints)",
-        {}, p2p::metric_util::LifetimeBuckets(), key_live_age_buckets_);
-    p2p::metric_util::SerializeBucketHistogram(
+        {}, metric_util::LifetimeBuckets(), key_live_age_buckets_);
+    metric_util::SerializeBucketHistogram(
         out, "master_cluster_key_retention_removed_age_seconds",
         "Cluster-wide lifetime distribution of removed keys on clients "
         "(seconds; sum estimated from bucket midpoints)",
-        {}, p2p::metric_util::LifetimeBuckets(), key_removed_age_buckets_);
+        {}, metric_util::LifetimeBuckets(), key_removed_age_buckets_);
     std::vector<int64_t> all_buckets(key_live_age_buckets_.size(), 0);
     for (size_t i = 0;
          i < all_buckets.size() && i < key_removed_age_buckets_.size(); ++i) {
         all_buckets[i] = key_live_age_buckets_[i] + key_removed_age_buckets_[i];
     }
-    p2p::metric_util::SerializeBucketHistogram(
+    metric_util::SerializeBucketHistogram(
         out, "master_cluster_key_retention_all_lifetime_seconds",
         "Cluster-wide lifetime distribution of all keys seen by clients "
         "(seconds): live keys censored at current age + removed keys' "
         "exact lifetime; sum estimated from bucket midpoints)",
-        {}, p2p::metric_util::LifetimeBuckets(), all_buckets);
+        {}, metric_util::LifetimeBuckets(), all_buckets);
 }
 
 std::string ClientMetricsAggregator::Summary() {
@@ -314,18 +313,17 @@ std::string ClientMetricsAggregator::Summary() {
 
     const std::vector<double> kQuantiles = {0.30, 0.50, 0.80, 0.95};
     const std::vector<double>& lifetime_buckets =
-        p2p::metric_util::LifetimeBuckets();
+        metric_util::LifetimeBuckets();
     std::vector<int64_t> all_buckets(key_live_age_buckets_.size(), 0);
     for (size_t i = 0;
          i < all_buckets.size() && i < key_removed_age_buckets_.size(); ++i) {
         all_buckets[i] = key_live_age_buckets_[i] + key_removed_age_buckets_[i];
     }
-    const std::vector<int64_t> live_q = p2p::metric_util::InterpolateQuantiles(
+    const std::vector<int64_t> live_q = metric_util::InterpolateQuantiles(
         lifetime_buckets, key_live_age_buckets_, kQuantiles);
-    const std::vector<int64_t> removed_q =
-        p2p::metric_util::InterpolateQuantiles(
-            lifetime_buckets, key_removed_age_buckets_, kQuantiles);
-    const std::vector<int64_t> all_q = p2p::metric_util::InterpolateQuantiles(
+    const std::vector<int64_t> removed_q = metric_util::InterpolateQuantiles(
+        lifetime_buckets, key_removed_age_buckets_, kQuantiles);
+    const std::vector<int64_t> all_q = metric_util::InterpolateQuantiles(
         lifetime_buckets, all_buckets, kQuantiles);
     ss << " | Retention: live=" << key_live_count_.value()
        << ", removed=" << key_removed_count_.value()
