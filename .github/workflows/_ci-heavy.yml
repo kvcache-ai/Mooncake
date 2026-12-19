@@ -755,7 +755,6 @@ jobs:
     timeout-minutes: 165
     env:
       SCCACHE_GHA_ENABLED: "true"
-      CMAKE_BUILD_PARALLEL_LEVEL: "2"
       MC_FORCE_TCP: "true"
     steps:
     - uses: actions/checkout@v4
@@ -790,8 +789,10 @@ jobs:
           -DSTORE_USE_REDIS=ON -DBUILD_SHARED_LIBS=ON -DBUILD_UNIT_TESTS=ON \
           -DBUILD_BENCHMARK=OFF -DBUILD_EXAMPLES=OFF \
           -DCMAKE_PROJECT_INCLUDE="$GITHUB_WORKSPACE/scripts/ci/cmake_lld.cmake" \
+          -DMOONCAKE_RELEASE_OPT_LEVEL=2 \
           -DENABLE_DEBUG_SYMBOLS=OFF -DENABLE_SCCACHE=ON -DCMAKE_BUILD_TYPE=Release
-        cmake --build build/store-p2p-native --target mooncake-store-p2p/all engine _fast_copy
+        cmake --build build/store-p2p-native --parallel "$(nproc)" \
+          --target mooncake-store-p2p/all engine _fast_copy
 
     - name: Run the registered P2P CTest suite with Redis
       shell: bash
