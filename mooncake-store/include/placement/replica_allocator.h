@@ -45,6 +45,8 @@ struct PlacementConstraints final {
     std::span<const std::string> preferred_hca_names;
     std::string_view fabric_domain;
     std::optional<PhysicalPlacement> requester;
+    // If present, only these logical names may receive replicas.
+    std::optional<std::span<const std::string>> allowed_segment_names;
 };
 
 struct HostAffinity final {

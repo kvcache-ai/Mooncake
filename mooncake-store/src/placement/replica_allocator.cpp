@@ -38,6 +38,9 @@ class EntryList final {
 
     bool empty() const noexcept { return entries_.empty(); }
     const PlacementIndex::Entry* front() const { return entries_.front(); }
+    std::span<const PlacementIndex::Entry* const> Entries() const {
+        return entries_;
+    }
     auto begin() const noexcept { return entries_.begin(); }
     auto end() const noexcept { return entries_.end(); }
 
@@ -533,8 +536,8 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateWithRanker(
 }
 
 void UpdateDiagnostics(
-    const PlacementIndex& index, const ReplicaAllocationRequest& request,
-    AllocationCandidateKind target_kind,
+    std::span<const PlacementIndex::Entry* const> entries,
+    const ReplicaAllocationRequest& request,
     const tl::expected<std::vector<Replica>, ErrorCode>& result,
     PlacementDiagnostics* diagnostics) {
     if (!diagnostics) {
@@ -553,7 +556,7 @@ void UpdateDiagnostics(
 
     size_t serving_entries = 0;
     bool has_capacity = false;
-    for (const auto* entry : index.active_entries(target_kind)) {
+    for (const auto* entry : entries) {
         if (!IsFabricEligible(entry->fabric, request.placement.fabric_domain)) {
             continue;
         }
@@ -579,6 +582,37 @@ void UpdateDiagnostics(
     diagnostics->has_serving_capacity_for_size = has_capacity;
 }
 
+// Resolve only the named entries under the placement read lock. Do not
+// enter the single-entry, locality, ranking or fallback paths for strict puts.
+tl::expected<std::vector<Replica>, ErrorCode> AllocateAllowedEntries(
+    const PlacementIndex& index, const ReplicaAllocationRequest& request,
+    AllocationCandidateKind kind, PlacementDiagnostics* diagnostics) {
+    const auto& names = *request.placement.allowed_segment_names;
+    if (names.empty() || !request.replicas.size || !request.replicas.count) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto& scratch = GetPlacementScratch();
+    for (const auto& name : names) {
+        if (name.empty()) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        const auto excluded = request.placement.excluded_segment_names;
+        if (std::find(excluded.begin(), excluded.end(), name) ==
+            excluded.end()) {
+            scratch.preferred.Add(index.Find(name, kind));
+        }
+    }
+    tl::expected<std::vector<Replica>, ErrorCode> result(tl::in_place);
+    AllocatePreferredEntries(request.replicas, request.placement, scratch,
+                             *result);
+    if (result->empty()) {
+        result = tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+    UpdateDiagnostics(scratch.preferred.Entries(), request, result,
+                      diagnostics);
+    return result;
+}
+
 template <typename Ranker>
 tl::expected<std::vector<Replica>, ErrorCode> AllocateUsingRanker(
     ScopedPlacementReadAccess& placement,
@@ -590,7 +624,8 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateUsingRanker(
     ResolveEntries(index, request.placement, target_kind, scratch);
     auto result =
         AllocateWithRanker(placement, request, target_kind, scratch, ranker);
-    UpdateDiagnostics(index, request, target_kind, result, diagnostics);
+    UpdateDiagnostics(index.active_entries(target_kind), request, result,
+                      diagnostics);
     return result;
 }
 
@@ -602,7 +637,8 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateUsingPreferences(
     auto& scratch = GetPlacementScratch();
     ResolveEntries(index, request.placement, required_kind, scratch);
     auto result = AllocatePreferredOnly(index, request, required_kind, scratch);
-    UpdateDiagnostics(index, request, required_kind, result, diagnostics);
+    UpdateDiagnostics(index.active_entries(required_kind), request, result,
+                      diagnostics);
     return result;
 }
 
@@ -684,6 +720,14 @@ tl::expected<std::vector<Replica>, ErrorCode>
 ReplicaAllocator<Policy>::Allocate(ScopedPlacementReadAccess& placement,
                                    const ReplicaAllocationRequest& request,
                                    PlacementDiagnostics* diagnostics) const {
+    if (request.placement.allowed_segment_names) {
+        auto kind = request.replicas.candidate_kind;
+        if constexpr (std::same_as<Policy, PreferredOnlyPlacementPolicy>) {
+            kind = policy_.required_kind;
+        }
+        return AllocateAllowedEntries(placement.GetView(), request, kind,
+                                      diagnostics);
+    }
     if constexpr (std::same_as<Policy, PreferredOnlyPlacementPolicy>) {
         return AllocateUsingPreferences(placement, request, diagnostics,
                                         policy_.required_kind);

@@ -547,6 +547,7 @@ def test_structured_object_expands_store_replicate_config() -> None:
     config.replica_num = 2
     config.group_ids = ["rollout-group"]
     config.kv_cache_kinds = [mooncake_store.KVCacheKind.MAMBA]
+    config.allowed_memory_segments = ["home-a", "home-b"]
     payload = structured_payload(
         {"kind": "replicated"}, values=_multi_buffer_payload(range(8))
     )
@@ -578,6 +579,7 @@ def test_structured_object_expands_store_replicate_config() -> None:
     assert list(expanded.kv_cache_kinds) == [mooncake_store.KVCacheKind.MAMBA] * 2
     assert config.kv_cache_kinds == [mooncake_store.KVCacheKind.MAMBA]
     assert expanded.replica_num == 2
+    assert expanded.allowed_memory_segments == ["home-a", "home-b"]
     assert config.group_ids == ["rollout-group"]
 
 
