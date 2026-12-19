@@ -76,11 +76,26 @@ A prefix entry records owners per storage tier:
 | Tier | Owner | Fed by |
 |---|---|---|
 | `device` | engine `(source, instance_id, dp_rank)` | vLLM `gpu` medium; SGLang `gpu`  medium |
-| `cpu_local` | engine | SGLang `cpu` / `cpu_pinned` medium |
+| `cpu_local` | engine | vLLM `cpu` medium; SGLang `cpu` / `cpu_pinned` medium |
 | `cpu_share` | shared store object | Mooncake `cpu` / `cpu_pinned` medium |
-| `disk` | engine or shared store object | Mooncake `disk` |
+| `disk` | engine or shared store object | SGLang `disk` medium; Mooncake `disk` |
 
 Mooncake events with a medium other than `cpu`, `cpu_pinned`, or `disk` are ignored.
+
+vLLM events with a medium other than `gpu` or `cpu` are ignored, including
+`STORAGE` from vLLM's filesystem and object offload tiers, so KV that a vLLM
+engine holds only in those tiers is not reported. In a context with a declared
+KV layout, vLLM `cpu` events are ignored as well, and Mooncake Store events
+supply CPU residency. With vLLM's `OffloadingConnector` and `blocks_per_chunk`
+greater than 1, Conductor counts `cpu` blocks one at a time while vLLM reuses
+offloaded KV in whole chunks, so `cpu_local` and the tiers after it can report
+more tokens than vLLM loads
+([#5148](https://github.com/kvcache-ai/Mooncake/issues/5148)). When Conductor
+starts reading the `source` field that
+[vllm-project/vllm#65814](https://github.com/vllm-project/vllm/pull/65814)
+proposes for vLLM KV events, events without it (older vLLM, or source
+attribution off) keep this matching, for compatibility with existing
+deployments.
 
 ## Hash profiles
 
@@ -137,10 +152,9 @@ empty.
      `model_name`, `lora_name`, `block_size`), which must match a context
      already registered with the same hash profile. The object key is parsed
      with the vLLM or SGLang key convention selected by the profile.
-5. Clears are scoped to their owner: vLLM `AllBlocksCleared` clears that
-   engine's `device` tier, SGLang `AllBlocksCleared` clears all of that engine's
-   tiers, and Mooncake `cleared` drops every object bound to that
-   `backend_id + tenant_id`.
+5. Clears are scoped to their owner: vLLM and SGLang `AllBlocksCleared` clear
+   all of that engine's tiers, and Mooncake `cleared` drops every object bound
+   to that `backend_id + tenant_id`.
 
 ## Sequence gaps and replay
 
