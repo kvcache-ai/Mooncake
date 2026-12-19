@@ -294,6 +294,9 @@ class TransferMetadata {
     }
 
     int syncSegmentCache(const std::string &segment_name);
+    // Cached-only: never fetch metadata while holding an endpoint lifecycle
+    // gate.
+    std::unordered_set<std::string> cachedNicPaths();
 
     // Strict refresh of one cached remote segment; unchanged metadata succeeds.
     int refreshCachedSegment(const std::string &segment_name);

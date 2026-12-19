@@ -1274,7 +1274,32 @@ bool RdmaContext::isConnectPaused(const std::string &peer_nic_path) {
 
 void RdmaContext::pruneConnectPause() { connect_pause_.prune(); }
 
-void RdmaContext::reclaimEndpoints() { endpoint_store_->reclaimEndpoint(); }
+void RdmaContext::reclaimEndpoints(WorkerPool *worker_pool) {
+    auto paths = engine_.meta()->cachedNicPaths();
+    std::vector<std::pair<std::string, std::shared_ptr<RdmaEndPoint>>>
+        candidates;
+    for (auto &[path, endpoint] : endpoint_store_->activeEndpoints()) {
+        if (paths.count(path)) {
+            endpoint->metadata_observed_.store(true, std::memory_order_relaxed);
+        } else if (endpoint->metadata_observed_.load(
+                       std::memory_order_relaxed)) {
+            candidates.emplace_back(path, std::move(endpoint));
+        }
+    }
+    if (!candidates.empty()) paths = engine_.meta()->cachedNicPaths();
+    for (const auto &[path, endpoint] : candidates) {
+        if (paths.count(path)) continue;
+        auto lifecycle_lock = lockEndpointLifecycle(path);
+        // A reacceptance after this snapshot can still cause a benign
+        // reconnect. Retire the congestion binding first so flushed WRs from
+        // this endpoint are not treated as current route feedback.
+        if (worker_pool) worker_pool->retireEndpointRoute(path, endpoint.get());
+        // Path plus pointer identity fences a replacement in O(1). Existing
+        // two-phase retirement keeps posted WRs alive until CQ drain.
+        endpoint_store_->deleteEndpointAtPathByPtr(path, endpoint.get());
+    }
+    endpoint_store_->reclaimEndpoint();
+}
 
 size_t RdmaContext::waitingListSize() const {
     return endpoint_store_->waitingListSize();

@@ -100,6 +100,16 @@ class WorkerPool {
 
     ~WorkerPool();
 
+    void retireEndpointRoute(const std::string &peer_nic_path,
+                             RdmaEndPoint *endpoint) {
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+        adaptive_congestion_control_.retireEndpoint(peer_nic_path, endpoint);
+#else
+        (void)peer_nic_path;
+        (void)endpoint;
+#endif
+    }
+
     // Add slices to queue, called by Transport
     int submitPostSend(const std::vector<Transport::Slice *> &slice_list,
                        LastPeerDevice *last_peer = nullptr);
