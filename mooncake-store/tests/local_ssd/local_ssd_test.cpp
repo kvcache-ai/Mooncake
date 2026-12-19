@@ -408,7 +408,15 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityUsageAndWriteEndpoints) {
 
     EXPECT_EQ(manager.GetWriteEndpointClients(), std::vector<UUID>{client});
     ASSERT_TRUE(manager.ReportCapacity(no_endpoint_client, 1024));
-    EXPECT_FALSE(manager.TryReserveColdWrite(no_endpoint_client, 1));
+    EXPECT_FALSE(manager.CanAdmit(no_endpoint_client, 1,
+                                  LocalDiskCapacityPolicy::kAllowEviction));
+    EXPECT_FALSE(
+        manager.CanAdmit(client, 1, LocalDiskCapacityPolicy::kAllowEviction));
+    EXPECT_FALSE(manager
+                     .Reserve(no_endpoint_client, 1,
+                              LocalDiskCapacityPolicy::kStrictFree,
+                              LocalDiskOwnerScope::kWriterOnly)
+                     .has_value());
     const auto unchanged = manager.GetUsage(no_endpoint_client);
     ASSERT_TRUE(unchanged.has_value());
     EXPECT_EQ(unchanged->used_bytes, 0);
@@ -417,8 +425,20 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityUsageAndWriteEndpoints) {
     ASSERT_TRUE(change.has_value());
     EXPECT_EQ(change->previous_bytes, 0);
     EXPECT_EQ(change->current_bytes, 1024);
-    EXPECT_EQ(manager.TryReserveColdWrite(client, 600), "ep-1:9000");
-    EXPECT_FALSE(manager.TryReserveColdWrite(client, 500));
+    EXPECT_TRUE(manager.CanAdmit(client, 1024,
+                                 LocalDiskCapacityPolicy::kAllowEviction));
+    EXPECT_FALSE(manager.CanAdmit(client, 1025,
+                                  LocalDiskCapacityPolicy::kAllowEviction));
+    auto res =
+        manager.Reserve(client, 600, LocalDiskCapacityPolicy::kStrictFree,
+                        LocalDiskOwnerScope::kWriterOnly);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->write_endpoint(), "ep-1:9000");
+    auto held_mount = res->TakeMount();
+    EXPECT_FALSE(manager
+                     .Reserve(client, 500, LocalDiskCapacityPolicy::kStrictFree,
+                              LocalDiskOwnerScope::kWriterOnly)
+                     .has_value());
     EXPECT_TRUE(manager.AdjustUsedBytes(client, -300));
     auto usage = manager.GetUsage(client);
     ASSERT_TRUE(usage.has_value());
@@ -428,12 +448,80 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityUsageAndWriteEndpoints) {
     auto reported_capacity = manager.UnregisterClient(client);
     ASSERT_TRUE(reported_capacity.has_value());
     EXPECT_EQ(*reported_capacity, 1024);
+    EXPECT_FALSE(held_mount->valid.load(std::memory_order_acquire));
     EXPECT_FALSE(manager.HasClient(client));
+    EXPECT_FALSE(
+        manager.CanAdmit(client, 1, LocalDiskCapacityPolicy::kAllowEviction));
     EXPECT_FALSE(manager.GetUsage(client).has_value());
     EXPECT_FALSE(manager.GetWriteEndpoint(client).has_value());
     EXPECT_FALSE(manager.AdjustUsedBytes(client, 1));
-    EXPECT_FALSE(manager.TryReserveColdWrite(client, 1));
+    EXPECT_FALSE(manager
+                     .Reserve(client, 1, LocalDiskCapacityPolicy::kStrictFree,
+                              LocalDiskOwnerScope::kWriterOnly)
+                     .has_value());
     EXPECT_TRUE(manager.GetWriteEndpointClients().empty());
+}
+
+TEST(LocalSsdManagerTest, ReservePoliciesAndMountIncarnationIsolation) {
+    LocalSsdManager manager;
+    UUID writer{10, 1};
+    UUID peer{10, 2};
+    ASSERT_TRUE(manager.RegisterClient(writer, "ep-w:9000") == ErrorCode::OK);
+    ASSERT_TRUE(manager.RegisterClient(peer, "ep-p:9000") == ErrorCode::OK);
+    ASSERT_TRUE(manager.ReportCapacity(writer, 1024).has_value());
+    ASSERT_TRUE(manager.ReportCapacity(peer, 4096).has_value());
+
+    // Discarded LocalDiskReservation automatically releases used_bytes via
+    // RAII.
+    {
+        auto transient =
+            manager.Reserve(writer, 800, LocalDiskCapacityPolicy::kStrictFree,
+                            LocalDiskOwnerScope::kWriterOnly);
+        ASSERT_TRUE(transient.has_value());
+        EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 800);
+    }
+    EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 0);
+
+    // kStrictFree + kWriterOnly refuses when free space is insufficient even
+    // though peer has ample free space; kAnyEligible falls back to peer.
+    auto hold1 =
+        manager.Reserve(writer, 800, LocalDiskCapacityPolicy::kStrictFree,
+                        LocalDiskOwnerScope::kWriterOnly);
+    ASSERT_TRUE(hold1.has_value());
+    EXPECT_FALSE(manager
+                     .Reserve(writer, 500, LocalDiskCapacityPolicy::kStrictFree,
+                              LocalDiskOwnerScope::kWriterOnly)
+                     .has_value());
+    auto peer_fallback =
+        manager.Reserve(writer, 500, LocalDiskCapacityPolicy::kStrictFree,
+                        LocalDiskOwnerScope::kAnyEligible);
+    ASSERT_TRUE(peer_fallback.has_value());
+    EXPECT_EQ(peer_fallback->owner(), peer);
+
+    // kAllowEviction admits objects <= total capacity even when used + bytes >
+    // cap, while still rejecting objects larger than total capacity.
+    auto overcommit =
+        manager.Reserve(writer, 600, LocalDiskCapacityPolicy::kAllowEviction,
+                        LocalDiskOwnerScope::kWriterOnly);
+    ASSERT_TRUE(overcommit.has_value());
+    EXPECT_EQ(overcommit->owner(), writer);
+    EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 1400);
+    EXPECT_FALSE(manager
+                     .Reserve(writer, 1025,
+                              LocalDiskCapacityPolicy::kAllowEviction,
+                              LocalDiskOwnerScope::kWriterOnly)
+                     .has_value());
+
+    // Unmount invalidates old mount; quick remount starts a fresh mount at 0
+    // bytes so late teardown of old reservations never underflows the new
+    // mount.
+    ASSERT_TRUE(manager.UnregisterClient(writer).has_value());
+    ASSERT_TRUE(manager.RegisterClient(writer, "ep-w:9001") == ErrorCode::OK);
+    ASSERT_TRUE(manager.ReportCapacity(writer, 1024).has_value());
+    EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 0);
+    hold1 = tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    overcommit = tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 0);
 }
 
 TEST(LocalSsdManagerTest, UnregisterSerializesWithConcurrentOperations) {

@@ -984,6 +984,19 @@ MasterService::MasterService(const MasterServiceConfig& config)
                         .force_evict = offload_config_.offload_force_evict,
                         .async = offload_async_},
             .async = async_offload});
+    direct_ssd_mode_ = offload_config_.enable_offload && !enable_oplog_ &&
+                       config.direct_ssd_mode;
+    if (config.direct_ssd_mode && !offload_config_.enable_offload) {
+        LOG(WARNING) << "direct_ssd_mode=true ignored because "
+                        "enable_offload=false";
+    } else if (config.direct_ssd_mode && enable_oplog_) {
+        LOG(WARNING) << "direct_ssd_mode=true ignored because "
+                        "enable_oplog=true is not yet supported";
+    }
+    if (direct_ssd_mode_) {
+        LOG(INFO) << "Direct-SSD mode enabled: qualifying single-replica "
+                     "KV puts route directly to writer LOCAL_DISK";
+    }
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY. Only meaningful when offload is enabled
     // (otherwise no LOCAL_DISK replicas exist in the first place).
@@ -2293,6 +2306,9 @@ MasterService::StaleHandleCleanupPlan
 MasterService::BuildStaleHandleCleanupPlan(
     const ObjectMetadata& metadata) const {
     return BuildStaleHandleCleanupPlan(metadata, [](const Replica& replica) {
+        if (replica.has_unmounted_local_disk_mount()) {
+            return true;
+        }
         return (replica.has_invalid_mem_handle() ||
                 replica.has_invalid_nof_handle() ||
                 replica.has_stale_local_disk_client()) &&
@@ -2496,23 +2512,8 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
 }
 
 void MasterService::ReleaseLocalDiskUsage(std::span<const Replica> replicas) {
-    std::unordered_map<UUID, int64_t, boost::hash<UUID>> bytes_by_client;
     for (const auto& replica : replicas) {
-        if (!replica.is_local_disk_replica()) {
-            continue;
-        }
-        const auto descriptor =
-            replica.get_descriptor().get_local_disk_descriptor();
-        if (descriptor.object_size > 0) {
-            bytes_by_client[descriptor.client_id] += descriptor.object_size;
-        }
-    }
-    if (bytes_by_client.empty()) {
-        return;
-    }
-
-    for (const auto& [client_id, bytes] : bytes_by_client) {
-        local_ssd_manager_.AdjustUsedBytes(client_id, -bytes);
+        replica.release_local_disk_usage();
     }
 }
 
@@ -2755,6 +2756,9 @@ void MasterService::ClearInvalidHandles() {
 
 void MasterService::ClearInvalidHandlesLocked() {
     (void)ClearStaleHandles([](const Replica& replica) {
+        if (replica.has_unmounted_local_disk_mount()) {
+            return true;
+        }
         return (replica.has_invalid_mem_handle() ||
                 replica.has_invalid_nof_handle() ||
                 replica.has_stale_local_disk_client()) &&
@@ -2765,8 +2769,14 @@ void MasterService::ClearInvalidHandlesLocked() {
 void MasterService::ClearLocalDiskHandlesOwnedBy(const UUID& owner) {
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     (void)ClearStaleHandles([&owner](const Replica& replica) {
-        return replica.is_local_disk_replica() && replica.is_completed() &&
-               replica.get_local_disk_client_id() == owner;
+        if (!replica.is_local_disk_replica() ||
+            replica.get_local_disk_client_id() != owner) {
+            return false;
+        }
+        if (replica.has_unmounted_local_disk_mount()) {
+            return true;
+        }
+        return !replica.has_local_disk_mount() && replica.is_completed();
     });
 }
 
@@ -5326,26 +5336,172 @@ MasterService::AllocateNoFReplicas(
 }
 #endif
 
+namespace {
+
+uint64_t CountMediaBytes(std::span<const ReplicaAllocSpec> specs,
+                         ReplicaType media, uint64_t value_length) {
+    size_t count = 0;
+    for (const auto& spec : specs) {
+        if (spec.media == media) {
+            count += spec.count;
+        }
+    }
+    return SaturatingMultiply(value_length, count);
+}
+
+}  // namespace
+
+bool MasterService::IsDirectSsdPutEligible(
+    const ReplicateConfig& config, const WriteStartPlan& plan) const noexcept {
+    return direct_ssd_mode_ && config.replica_num == 1 &&
+           config.nof_replica_num == 0 && config.dfs_replica_num == 0 &&
+           config.shared_nvme_kv_replica_num == 0 &&
+           (config.data_type == ObjectDataType::KVCACHE ||
+            config.data_type == ObjectDataType::UNKNOWN) &&
+           plan.group_id.empty() && plan.residency_affinity_id.empty() &&
+           !config.with_hard_pin &&
+           config.soft_pin_action == SoftPinAction::PRESERVE &&
+           !config.soft_pin_ttl_ms.has_value();
+}
+
+tl::expected<void, ErrorCode> MasterService::PopulateWriteSpecs(
+    const UUID& client_id, uint64_t value_length, const ReplicateConfig& config,
+    WeightResidencyState member_tier, WriteStartPlan& plan) const {
+    if (member_tier == WeightResidencyState::COLD) {
+        if (config.replica_num != 1 || config.nof_replica_num != 0 ||
+            config.dfs_replica_num != 0 ||
+            config.shared_nvme_kv_replica_num != 0) {
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        }
+        plan.AddSpec(ReplicaAllocSpec{ReplicaType::LOCAL_DISK, 1,
+                                      LocalDiskCapacityPolicy::kStrictFree,
+                                      LocalDiskOwnerScope::kAnyEligible});
+        plan.reject_unready_duplicate = true;
+        return {};
+    }
+    if (IsDirectSsdPutEligible(config, plan) &&
+        local_ssd_manager_.CanAdmit(client_id, value_length,
+                                    LocalDiskCapacityPolicy::kAllowEviction)) {
+        plan.AddSpec(ReplicaAllocSpec{ReplicaType::LOCAL_DISK, 1,
+                                      LocalDiskCapacityPolicy::kAllowEviction,
+                                      LocalDiskOwnerScope::kWriterOnly});
+        return {};
+    }
+    if (config.replica_num > 0) {
+        plan.AddSpec(ReplicaAllocSpec{ReplicaType::MEMORY, config.replica_num});
+    }
+    if (config.nof_replica_num > 0) {
+        plan.AddSpec(
+            ReplicaAllocSpec{ReplicaType::NOF_SSD, config.nof_replica_num});
+    }
+    if (config.dfs_replica_num > 0) {
+        plan.AddSpec(
+            ReplicaAllocSpec{ReplicaType::DFS, config.dfs_replica_num});
+    }
+    if (config.shared_nvme_kv_replica_num > 0) {
+        plan.AddSpec(ReplicaAllocSpec{ReplicaType::SHARED_NVME_KV,
+                                      config.shared_nvme_kv_replica_num});
+    }
+    return {};
+}
+
 auto MasterService::AllocateReplicas(const std::string& key,
                                      uint64_t value_length,
                                      const ReplicateConfig& config,
                                      const std::string& writer_host_id,
-                                     bool require_exact_memory_replicas)
+                                     bool require_exact_memory_replicas,
+                                     std::span<const ReplicaAllocSpec> specs,
+                                     const UUID& client_id)
     -> tl::expected<std::vector<Replica>, AllocationError> {
+    std::array<ReplicaAllocSpec, 4> default_specs{};
+    size_t default_count = 0;
+    if (specs.empty()) {
+        if (config.replica_num > 0) {
+            default_specs[default_count++] =
+                ReplicaAllocSpec{ReplicaType::MEMORY, config.replica_num};
+        }
+        if (config.nof_replica_num > 0) {
+            default_specs[default_count++] =
+                ReplicaAllocSpec{ReplicaType::NOF_SSD, config.nof_replica_num};
+        }
+        if (config.dfs_replica_num > 0) {
+            default_specs[default_count++] =
+                ReplicaAllocSpec{ReplicaType::DFS, config.dfs_replica_num};
+        }
+        if (config.shared_nvme_kv_replica_num > 0) {
+            default_specs[default_count++] = ReplicaAllocSpec{
+                ReplicaType::SHARED_NVME_KV, config.shared_nvme_kv_replica_num};
+        }
+        specs = std::span<const ReplicaAllocSpec>(default_specs.data(),
+                                                  default_count);
+    }
+
+    size_t requested_memory = 0;
+    size_t requested_nof = 0;
+    size_t requested_dfs = 0;
+    size_t requested_shared_kv = 0;
+    std::optional<ReplicaAllocSpec> local_disk_spec;
+    for (const auto& spec : specs) {
+        switch (spec.media) {
+            case ReplicaType::MEMORY:
+                requested_memory += spec.count;
+                break;
+            case ReplicaType::NOF_SSD:
+                requested_nof += spec.count;
+                break;
+            case ReplicaType::DFS:
+                requested_dfs += spec.count;
+                break;
+            case ReplicaType::SHARED_NVME_KV:
+                requested_shared_kv += spec.count;
+                break;
+            case ReplicaType::LOCAL_DISK:
+                local_disk_spec = spec;
+                break;
+            default:
+                break;
+        }
+    }
+
     std::vector<Replica> replicas;
-    const auto write_mode = DetermineReplicaWriteMode(config);
+    if (local_disk_spec.has_value()) {
+        auto reserved = local_ssd_manager_.Reserve(
+            client_id, value_length, local_disk_spec->capacity_policy,
+            local_disk_spec->owner_scope);
+        if (!reserved) {
+            return tl::make_unexpected(reserved.error());
+        }
+        replicas.push_back(Replica::LocalDisk(
+            reserved->owner(), value_length, reserved->TakeWriteEndpoint(),
+            ReplicaStatus::PROCESSING, reserved->TakeMount(),
+            /*usage_accounted=*/true));
+    }
+
+    const bool has_tier_lanes = requested_memory > 0 || requested_nof > 0 ||
+                                requested_dfs > 0 || requested_shared_kv > 0;
+    if (!has_tier_lanes) {
+        return replicas;
+    }
+
+    ReplicateConfig effective_config = config;
+    effective_config.replica_num = requested_memory;
+    effective_config.nof_replica_num = requested_nof;
+    effective_config.dfs_replica_num = requested_dfs;
+    effective_config.shared_nvme_kv_replica_num = requested_shared_kv;
+
+    const auto write_mode = DetermineReplicaWriteMode(effective_config);
     size_t allocated_memory_replicas = 0;
     size_t allocated_nof_replicas = 0;
     bool should_request_memory_eviction = false;
 
-    if (config.replica_num > 0) {
-        auto resolved = ResolvePlacementRequest(config);
+    if (requested_memory > 0) {
+        auto resolved = ResolvePlacementRequest(effective_config);
         if (!resolved) {
             return tl::make_unexpected(resolved.error());
         }
         ReplicaAllocationRequest request;
         request.replicas.size = value_length;
-        request.replicas.count = config.replica_num;
+        request.replicas.count = requested_memory;
         request.replicas.type = ReplicaType::MEMORY;
         request.replicas.candidate_kind = AllocationCandidateKind::NATIVE;
         if (!config.preferred_segment.empty()) {
@@ -5390,15 +5546,17 @@ auto MasterService::AllocateReplicas(const std::string& key,
             }
         } else {
             allocated_memory_replicas = allocation_result->size();
-            replicas = std::move(allocation_result.value());
+            for (auto& replica : allocation_result.value()) {
+                replicas.push_back(std::move(replica));
+            }
         }
     }
 
 #ifdef USE_NOF
-    if (config.nof_replica_num > 0 && segment_pool_.HasNoFRegions()) {
+    if (requested_nof > 0 && segment_pool_.HasNoFRegions()) {
         ReplicaAllocationRequest nof_request;
         nof_request.replicas.size = value_length;
-        nof_request.replicas.count = config.nof_replica_num;
+        nof_request.replicas.count = requested_nof;
         nof_request.replicas.type = ReplicaType::NOF_SSD;
         nof_request.replicas.candidate_kind = AllocationCandidateKind::NOF;
         nof_request.placement.preferred_segment_names =
@@ -5428,33 +5586,32 @@ auto MasterService::AllocateReplicas(const std::string& key,
 
     const bool satisfied =
         require_exact_memory_replicas
-            ? (allocated_memory_replicas == config.replica_num &&
-               allocated_nof_replicas == config.nof_replica_num)
-            : HasExpectedReplicaAllocation(config, allocated_memory_replicas,
+            ? (allocated_memory_replicas == requested_memory &&
+               allocated_nof_replicas == requested_nof)
+            : HasExpectedReplicaAllocation(effective_config,
+                                           allocated_memory_replicas,
                                            allocated_nof_replicas);
     if (!satisfied) {
-        if ((config.replica_num > 0 &&
-             allocated_memory_replicas != config.replica_num) ||
-            (config.nof_replica_num > 0 &&
-             allocated_nof_replicas != config.nof_replica_num)) {
+        if ((requested_memory > 0 &&
+             allocated_memory_replicas != requested_memory) ||
+            (requested_nof > 0 && allocated_nof_replicas != requested_nof)) {
             MasterMetricManager::instance().inc_put_start_alloc_failures();
-            if (config.replica_num > 0 &&
-                allocated_memory_replicas != config.replica_num &&
+            if (requested_memory > 0 &&
+                allocated_memory_replicas != requested_memory &&
                 should_request_memory_eviction) {
                 need_mem_eviction_ = true;
                 if (eviction_ratio_ > 0.0) {
                     memory_eviction_->coordinator.NotifyMemoryAllocFailure();
                 }
             }
-            if (config.nof_replica_num > 0 &&
-                allocated_nof_replicas != config.nof_replica_num) {
+            if (requested_nof > 0 && allocated_nof_replicas != requested_nof) {
                 need_nof_eviction_ = true;
             }
         }
         VLOG(1) << "Failed to satisfy replica allocation requirement for key="
-                << key << ", requested_memory_replicas=" << config.replica_num
+                << key << ", requested_memory_replicas=" << requested_memory
                 << ", allocated_memory_replicas=" << allocated_memory_replicas
-                << ", requested_nof_replicas=" << config.nof_replica_num
+                << ", requested_nof_replicas=" << requested_nof
                 << ", allocated_nof_replicas=" << allocated_nof_replicas;
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
@@ -5463,14 +5620,14 @@ auto MasterService::AllocateReplicas(const std::string& key,
     // replicas than requested (see HasExpectedReplicaAllocation). Surface
     // the degradation so callers and operators can detect the reduced
     // redundancy instead of failing silently.
-    if (allocated_memory_replicas < config.replica_num ||
-        allocated_nof_replicas < config.nof_replica_num) {
+    if (allocated_memory_replicas < requested_memory ||
+        allocated_nof_replicas < requested_nof) {
         MasterMetricManager::instance().inc_put_start_partial_allocations();
         LOG(WARNING) << "key=" << key << ", action=put_start_partial_allocation"
-                     << ", requested_memory_replicas=" << config.replica_num
+                     << ", requested_memory_replicas=" << requested_memory
                      << ", allocated_memory_replicas="
                      << allocated_memory_replicas
-                     << ", requested_nof_replicas=" << config.nof_replica_num
+                     << ", requested_nof_replicas=" << requested_nof
                      << ", allocated_nof_replicas=" << allocated_nof_replicas;
     }
 
@@ -5481,7 +5638,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
                               ReplicaStatus::PROCESSING);
     }
 
-    if (config.dfs_replica_num > 0) {
+    if (requested_dfs > 0) {
         if (kvcs_manager_.IsEnabled()) {
             replicas.emplace_back(kvcs_manager_.MakeDescriptor(value_length),
                                   ReplicaStatus::PROCESSING);
@@ -5495,7 +5652,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
     }
 
     // Publish only after the client confirms the complete physical Store.
-    if (config.shared_nvme_kv_replica_num > 0) {
+    if (requested_shared_kv > 0) {
         auto allocation_id = shared_kv_id_allocator_.Allocate();
         if (!allocation_id) {
             dfs_manager_.FreeReplicas(key, replicas);
@@ -5594,19 +5751,24 @@ auto MasterService::AllocateAndInsertMetadata(
     const std::chrono::system_clock::time_point& now,
     const ResolvedSoftPinRequest& soft_pin_request,
     std::optional<std::chrono::system_clock::time_point>
-        committed_soft_pin_timeout)
+        committed_soft_pin_timeout,
+    std::span<const ReplicaAllocSpec> specs)
     -> tl::expected<std::vector<Replica::Descriptor>, AllocationError> {
     assert(!accessor.IsPublished());
     const std::string& key = accessor.GetKey();
 
-    auto grown =
-        accessor.Grow(SaturatingMultiply(value_length, config.replica_num));
+    const uint64_t memory_bytes =
+        specs.empty()
+            ? SaturatingMultiply(value_length, config.replica_num)
+            : CountMediaBytes(specs, ReplicaType::MEMORY, value_length);
+    auto grown = accessor.Grow(memory_bytes);
     if (!grown) {
         return tl::make_unexpected(grown.error());
     }
 
-    auto allocation_result =
-        AllocateReplicas(key, value_length, config, writer_host_id);
+    auto allocation_result = AllocateReplicas(
+        key, value_length, config, writer_host_id,
+        /*require_exact_memory_replicas=*/false, specs, client_id);
     if (!allocation_result) {
         return tl::make_unexpected(allocation_result.error());
     }
@@ -6230,45 +6392,16 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         object_id.tenant_id, plan->group_id, key, slice_length,
         plan->residency_affinity_id, config.data_type);
     if (!member_tier) return tl::make_unexpected(member_tier.error());
-    if (*member_tier == WeightResidencyState::COLD &&
-        (config.replica_num != 1 || config.nof_replica_num != 0 ||
-         config.dfs_replica_num != 0 ||
-         config.shared_nvme_kv_replica_num != 0)) {
-        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-    }
-
-    struct ColdOwnerGuard {
-        UUID owner;
-        ClientSessionRegistry::SessionGuard session;
-    };
-    std::vector<ColdOwnerGuard> cold_owner_guards;
-    if (*member_tier == WeightResidencyState::COLD) {
-        // Discovery precedes session acquisition. A client can remount
-        // before we lock it, so resolve its endpoint only at reservation.
-        auto owners = local_ssd_manager_.GetWriteEndpointClients();
-        std::sort(owners.begin(), owners.end());
-        cold_owner_guards.reserve(owners.size());
-        for (const auto& owner : owners) {
-            auto guard = client_sessions_.TryAcquireRetainingSession(owner);
-            if (guard) {
-                cold_owner_guards.push_back(
-                    ColdOwnerGuard{owner, std::move(*guard)});
-            }
-        }
+    if (auto populated = PopulateWriteSpecs(client_id, slice_length, config,
+                                            *member_tier, *plan);
+        !populated) {
+        return tl::make_unexpected(populated.error());
     }
 
     auto admit = [&]()
         -> tl::expected<std::vector<Replica::Descriptor>, AllocationError> {
         auto now = std::chrono::system_clock::now();
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        std::vector<LocalSsdMountLock::SharedGuard> cold_mount_locks;
-        if (*member_tier == WeightResidencyState::COLD) {
-            cold_mount_locks.reserve(cold_owner_guards.size());
-            for (const auto& candidate : cold_owner_guards) {
-                cold_mount_locks.push_back(
-                    local_ssd_mount_lock_.LockShared(candidate.owner));
-            }
-        }
         // The accessor holds the key across the stale cleanup and the
         // create, so no other writer of the key lands in between.
         MetadataAccessorRW accessor(this, object_id,
@@ -6297,7 +6430,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                     metadata.GrantReadLease(
                         std::chrono::milliseconds(default_kv_lease_ttl_));
                 }
-                if (*member_tier == WeightResidencyState::COLD &&
+                if (plan->reject_unready_duplicate &&
                     !HasReadableReplica(metadata))
                     return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
@@ -6312,37 +6445,10 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
             DiscardExpiredProcessingObjectLocked(accessor);
         }
 
-        if (*member_tier == WeightResidencyState::COLD) {
-            std::vector<const ColdOwnerGuard*> ordered;
-            ordered.reserve(cold_owner_guards.size());
-            for (const auto& entry : cold_owner_guards) {
-                ordered.push_back(&entry);
-            }
-            std::stable_partition(ordered.begin(), ordered.end(),
-                                  [&](const ColdOwnerGuard* entry) {
-                                      return entry->owner == client_id;
-                                  });
-            for (const ColdOwnerGuard* candidate : ordered) {
-                auto endpoint = local_ssd_manager_.TryReserveColdWrite(
-                    candidate->owner, slice_length);
-                if (!endpoint) {
-                    continue;
-                }
-                std::vector<Replica> replicas;
-                replicas.emplace_back(
-                    candidate->owner, slice_length, std::move(*endpoint),
-                    ReplicaStatus::PROCESSING, candidate->session.Session());
-                return InsertMetadata(
-                    accessor, client_id, slice_length, config, plan->group_id,
-                    plan->residency_affinity_id, now, plan->soft_pin_request,
-                    std::move(replicas), std::nullopt);
-            }
-            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-        }
         return AllocateAndInsertMetadata(
             accessor, client_id, slice_length, config, plan->writer_host_id,
             plan->group_id, plan->residency_affinity_id, now,
-            plan->soft_pin_request, std::nullopt);
+            plan->soft_pin_request, std::nullopt, plan->Specs());
     };
 
     // Tenant over-quota remains a background-eviction concern. Bucket-count
@@ -6502,11 +6608,16 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
     auto removed = PopReplicasWithCacheTotalAccounting(
         metadata, &Replica::fn_is_local_disk_replica);
     ReleaseLocalDiskUsage(removed);
+    if (auto mount = local_ssd_manager_.GetMountState(owner)) {
+        recovered.bindLocalDiskMount(std::move(mount));
+        recovered.account_local_disk_usage();
+    } else {
+        local_ssd_manager_.AdjustUsedBytes(owner, token.size);
+    }
     std::vector<Replica> replicas;
     replicas.emplace_back(std::move(recovered));
     metadata.AddReplicas(std::move(replicas));
     SyncCacheTotalAccounting(metadata);
-    local_ssd_manager_.AdjustUsedBytes(owner, token.size);
     return {};
 }
 
@@ -6553,12 +6664,18 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
             return replica.id() == *cold_reservation &&
                    replica.is_local_disk_replica() &&
                    (replica.is_processing() || replica.is_completed()) &&
-                   HasMountedLocalDiskSegment(
-                       replica.get_local_disk_client_id().value());
-        }))
+                   !replica.has_invalid_local_disk_handle();
+        })) {
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
 
-    auto is_target_replica = [replica_type](const Replica& replica) {
+    auto is_target_replica = [replica_type,
+                              cold_reservation](const Replica& replica) {
+        if (cold_reservation) {
+            return replica.is_local_disk_replica() &&
+                   replica.id() == *cold_reservation &&
+                   !replica.has_invalid_local_disk_handle();
+        }
         if (replica_type == ReplicaType::ALL) {
             return (replica.is_memory_replica() &&
                     !replica.has_invalid_mem_handle()) ||
@@ -6737,11 +6854,9 @@ auto MasterService::AddReplica(const UUID& client_id, const std::string& key,
     return AddReplicaForRetainedClient(client_id, key, tenant_id, replica);
 }
 
-auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
-                                                const std::string& key,
-                                                const TenantId& tenant_id,
-                                                Replica& replica)
-    -> tl::expected<bool, ErrorCode> {
+auto MasterService::AddReplicaForRetainedClient(
+    const UUID& client_id, const std::string& key, const TenantId& tenant_id,
+    Replica& replica, bool account_usage) -> tl::expected<bool, ErrorCode> {
     assert(tenant_id.IsValid());
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     // Held for the whole request, so the policy's control plane cannot revoke
@@ -6830,6 +6945,12 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     }
 
     if (!replacing_existing) {
+        if (auto mount = local_ssd_manager_.GetMountState(client_id)) {
+            replica.bindLocalDiskMount(std::move(mount));
+            if (account_usage) {
+                replica.account_local_disk_usage();
+            }
+        }
         std::vector<Replica> replicas;
         replicas.emplace_back(std::move(replica));
         metadata.AddReplicas(std::move(replicas));
@@ -6837,22 +6958,16 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         return true;
     }
 
+    const auto& new_desc = replica.get_descriptor().get_local_disk_descriptor();
     metadata.VisitReplicas(
         [client_id](const Replica& rep) {
             return rep.type() == ReplicaType::LOCAL_DISK &&
                    rep.get_descriptor().get_local_disk_descriptor().client_id ==
                        client_id;
         },
-        [&replica](Replica& rep) {
-            rep.get_descriptor()
-                .get_local_disk_descriptor()
-                .transport_endpoint = replica.get_descriptor()
-                                          .get_local_disk_descriptor()
-                                          .transport_endpoint;
-            rep.get_descriptor().get_local_disk_descriptor().object_size =
-                replica.get_descriptor()
-                    .get_local_disk_descriptor()
-                    .object_size;
+        [&new_desc](Replica& rep) {
+            rep.update_local_disk_metadata(new_desc.transport_endpoint,
+                                           new_desc.object_size);
         });
     return false;
 }
@@ -6860,7 +6975,8 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
 auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
                               const TenantId& tenant_id,
                               ReplicaType replica_type,
-                              uint64_t expected_shared_allocation_id)
+                              uint64_t expected_shared_allocation_id,
+                              std::optional<ReplicaID> cold_reservation)
     -> tl::expected<void, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
@@ -6887,31 +7003,45 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         metadata.shared_kv_allocation_id != expected_shared_allocation_id) {
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
+    if (cold_reservation && !metadata.HasReplica([&](const Replica& replica) {
+            return replica.id() == *cold_reservation &&
+                   replica.is_local_disk_replica() && replica.is_processing();
+        })) {
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
 
     if (!accessor.InProcessing()) {
         LOG(ERROR) << "key=" << key << ", error=no_primary_write_in_progress";
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
 
-    auto processing_rep =
-        metadata.GetFirstReplica([replica_type](const Replica& replica) {
-            if (replica_type == ReplicaType::ALL) {
-                return (replica.is_memory_replica() ||
-                        replica.is_nof_replica() || replica.is_dfs_replica() ||
-                        replica.is_shared_kv_replica()) &&
+    if (!cold_reservation) {
+        auto processing_rep =
+            metadata.GetFirstReplica([replica_type](const Replica& replica) {
+                if (replica_type == ReplicaType::ALL) {
+                    return (replica.is_memory_replica() ||
+                            replica.is_nof_replica() ||
+                            replica.is_dfs_replica() ||
+                            replica.is_shared_kv_replica()) &&
+                           !replica.is_processing();
+                }
+                return replica.type() == replica_type &&
                        !replica.is_processing();
-            }
-            return replica.type() == replica_type && !replica.is_processing();
-        });
-    if (processing_rep != nullptr) {
-        LOG(ERROR) << "key=" << key << ", status=" << processing_rep->status()
-                   << ", error=invalid_replica_status";
-        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+            });
+        if (processing_rep != nullptr) {
+            LOG(ERROR) << "key=" << key
+                       << ", status=" << processing_rep->status()
+                       << ", error=invalid_replica_status";
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        }
     }
 
-    auto target_pred = [replica_type](const Replica& r) {
+    auto target_pred = [replica_type, cold_reservation](const Replica& r) {
         if (!r.is_processing()) {
             return false;
+        }
+        if (cold_reservation) {
+            return r.is_local_disk_replica() && r.id() == *cold_reservation;
         }
         if (replica_type == ReplicaType::ALL) {
             return r.is_memory_replica() || r.is_nof_replica() ||
@@ -7008,6 +7138,27 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutRevoke(
     for (const auto& key : keys) {
         results.emplace_back(
             PutRevoke(client_id, key, tenant_id, replica_type));
+    }
+    return results;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterService::BatchFinishLocalDiskPut(
+    const UUID& client_id, const std::vector<LocalDiskObjectRef>& objects,
+    bool commit, const TenantId& tenant_id) {
+    assert(tenant_id.IsValid());
+    std::vector<tl::expected<void, ErrorCode>> results;
+    results.reserve(objects.size());
+    for (const auto& obj : objects) {
+        if (commit) {
+            results.emplace_back(
+                PutEnd(client_id, ObjectMeta{obj.key, obj.checksum}, tenant_id,
+                       ReplicaType::LOCAL_DISK, obj.reservation));
+        } else {
+            results.emplace_back(PutRevoke(client_id, obj.key, tenant_id,
+                                           ReplicaType::LOCAL_DISK, 0,
+                                           obj.reservation));
+        }
     }
     return results;
 }
@@ -9115,11 +9266,12 @@ MasterService::GetStorageConfig() const {
     return GetStorageConfigResponse(fsdir, enable_disk_eviction_, quota_bytes_);
 }
 
-void MasterService::RegisterLocalSsdClient(const UUID& client_id,
-                                           bool enable_offloading,
-                                           const std::string& write_endpoint) {
+void MasterService::RegisterLocalSsdClient(
+    const UUID& client_id, bool enable_offloading,
+    const std::string& write_endpoint, ClientSessionSharedPtr owner_session) {
     auto mount_lock = local_ssd_mount_lock_.LockExclusive(client_id);
-    local_ssd_manager_.RegisterClient(client_id, write_endpoint);
+    local_ssd_manager_.RegisterClient(client_id, write_endpoint,
+                                      std::move(owner_session));
     local_ssd_task_dispatcher_.RegisterClient(client_id, enable_offloading);
 }
 
@@ -9152,7 +9304,8 @@ auto MasterService::MountLocalDiskSegment(const UUID& client_id,
     }
     {
         std::shared_lock shared_lock(master_state_mutex_);
-        RegisterLocalSsdClient(client_id, enable_offloading, write_endpoint);
+        RegisterLocalSsdClient(client_id, enable_offloading, write_endpoint,
+                               registration->Session());
     }
     registration->Commit();
 
@@ -9461,6 +9614,11 @@ auto MasterService::NotifyOffloadSuccess(
                         refused_unmounted = true;
                     } else if (!obj_metadata.HasReplica(
                                    &Replica::fn_is_local_disk_replica)) {
+                        if (auto mount =
+                                local_ssd_manager_.GetMountState(client_id)) {
+                            replica.bindLocalDiskMount(std::move(mount));
+                            replica.account_local_disk_usage();
+                        }
                         std::vector<Replica> replicas;
                         replicas.emplace_back(std::move(replica));
                         obj_metadata.AddReplicas(std::move(replicas));
@@ -9469,6 +9627,8 @@ auto MasterService::NotifyOffloadSuccess(
                             UuidToString(client_id));
                         added_new_local_disk_replica = true;
                     } else {
+                        const auto& new_desc = replica.get_descriptor()
+                                                   .get_local_disk_descriptor();
                         obj_metadata.VisitReplicas(
                             [client_id](const Replica& rep) {
                                 return rep.type() == ReplicaType::LOCAL_DISK &&
@@ -9476,19 +9636,10 @@ auto MasterService::NotifyOffloadSuccess(
                                                .get_local_disk_descriptor()
                                                .client_id == client_id;
                             },
-                            [&replica](Replica& rep) {
-                                rep.get_descriptor()
-                                    .get_local_disk_descriptor()
-                                    .transport_endpoint =
-                                    replica.get_descriptor()
-                                        .get_local_disk_descriptor()
-                                        .transport_endpoint;
-                                rep.get_descriptor()
-                                    .get_local_disk_descriptor()
-                                    .object_size =
-                                    replica.get_descriptor()
-                                        .get_local_disk_descriptor()
-                                        .object_size;
+                            [&new_desc](Replica& rep) {
+                                rep.update_local_disk_metadata(
+                                    new_desc.transport_endpoint,
+                                    new_desc.object_size);
                             });
                     }
                     // Under the key's lock, so the release that publishes
@@ -9527,7 +9678,8 @@ auto MasterService::NotifyOffloadSuccess(
                 request_object_id.user_key};
 
             auto res = AddReplicaForRetainedClient(
-                client_id, object_id.user_key, object_id.tenant_id, replica);
+                client_id, object_id.user_key, object_id.tenant_id, replica,
+                /*account_usage=*/true);
             if (!res) {
                 if (res.error() == ErrorCode::OBJECT_NOT_FOUND) {
                     continue;
@@ -9548,9 +9700,7 @@ auto MasterService::NotifyOffloadSuccess(
             }
             added_new_local_disk_replica = res.value();
         }
-        if (metadata.data_size > 0 && added_new_local_disk_replica) {
-            local_ssd_manager_.AdjustUsedBytes(client_id, metadata.data_size);
-        }
+        (void)added_new_local_disk_replica;
     }
     if (tracked_ended) {
         memory_eviction_->coordinator.NotifyAsyncProgress();

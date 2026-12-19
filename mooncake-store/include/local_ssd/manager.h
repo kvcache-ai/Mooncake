@@ -1,7 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <boost/functional/hash.hpp>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -9,13 +11,13 @@
 #include <vector>
 #include <ylt/util/tl/expected.hpp>
 
-#include "mutex.h"
+#include "local_ssd/mount_state.h"
 #include "types.h"
 
 namespace mooncake {
 
-// Registry of LocalSSD clients, their reported capacity/used bytes, and
-// optional cold-write endpoints.
+// Registry of LocalSSD clients, their reported capacity/used bytes, per-mount
+// lifecycle state, and optional cold-write endpoints.
 //
 // Split across three separate components by responsibility and lock order:
 // - LocalSsdMountLock: per-client shared/exclusive lock ordered above
@@ -38,21 +40,40 @@ class LocalSsdManager {
     };
 
     // Re-registering returns SEGMENT_ALREADY_EXISTS and replaces the write
-    // endpoint only if the supplied endpoint is nonempty.
+    // endpoint only if the supplied endpoint is nonempty. Supplying a new
+    // owner_session invalidates the previous mount incarnation and allocates
+    // a fresh LocalDiskMountState.
     ErrorCode RegisterClient(const UUID& client_id,
-                             std::string write_endpoint = {});
-    // Returns reported capacity if the client was registered.
+                             std::string write_endpoint = {},
+                             ClientSessionSharedPtr owner_session = nullptr);
+    // Atomically marks the client's current mount invalid and returns reported
+    // capacity if the client was registered.
     std::optional<int64_t> UnregisterClient(const UUID& client_id);
 
     bool HasClient(const UUID& client_id) const;
+    // Fast mount + write-endpoint + liveness + capacity precheck mirroring
+    // Reserve() without copying the endpoint string.
+    bool CanAdmit(const UUID& client_id, uint64_t bytes,
+                  LocalDiskCapacityPolicy policy =
+                      LocalDiskCapacityPolicy::kStrictFree) const;
+
+    std::shared_ptr<LocalDiskMountState> GetMountState(
+        const UUID& client_id) const;
 
     tl::expected<CapacityChange, ErrorCode> ReportCapacity(
         const UUID& client_id, int64_t bytes);
 
     std::optional<Usage> GetUsage(const UUID& client_id) const;
-    // Reserve only on a writable mount and return its current endpoint.
-    std::optional<std::string> TryReserveColdWrite(const UUID& client_id,
-                                                   uint64_t bytes);
+
+    // Reserve bytes on an eligible writable mount according to capacity and
+    // owner scope policies. Returns an RAII reservation holding the mount
+    // incarnation whose used_bytes was debited.
+    tl::expected<LocalDiskReservation, ErrorCode> Reserve(
+        const UUID& writer_id, uint64_t bytes,
+        LocalDiskCapacityPolicy capacity_policy =
+            LocalDiskCapacityPolicy::kStrictFree,
+        LocalDiskOwnerScope owner_scope = LocalDiskOwnerScope::kAnyEligible);
+
     bool AdjustUsedBytes(const UUID& client_id, int64_t delta);
 
     std::optional<std::string> GetWriteEndpoint(const UUID& client_id) const;
@@ -60,12 +81,9 @@ class LocalSsdManager {
 
    private:
     struct ClientRecord {
-        // Registration and the endpoint are protected by mutex_. Operations
-        // on different clients can update their stats independently.
         std::string write_endpoint;
-        mutable Mutex stats_mutex;
-        int64_t total_capacity_bytes GUARDED_BY(stats_mutex){0};
-        int64_t used_bytes GUARDED_BY(stats_mutex){0};
+        std::atomic<int64_t> total_capacity_bytes{0};
+        std::shared_ptr<LocalDiskMountState> mount;
     };
 
     mutable std::shared_mutex mutex_;

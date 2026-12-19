@@ -440,6 +440,11 @@ struct RpcNameTraits<&MasterRpcContract::BatchRevokeSharedKv> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::BatchFinishLocalDiskPut> {
+    static constexpr const char* value = "BatchFinishLocalDiskPut";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::InvalidateSharedKv> {
     static constexpr const char* value = "InvalidateSharedKv";
 };
@@ -1041,6 +1046,19 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
 
     auto result = invoke_batch_rpc<&MasterRpcContract::BatchPutRevoke, void>(
         keys.size(), client_id_, keys, replica_type, tenant_id_.value());
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterClient::BatchFinishLocalDiskPut(
+    const std::vector<LocalDiskObjectRef>& objects, bool commit) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchFinishLocalDiskPut");
+    timer.LogRequest("keys_count=", objects.size(), ", commit=", commit);
+
+    auto result =
+        invoke_batch_rpc<&MasterRpcContract::BatchFinishLocalDiskPut, void>(
+            objects.size(), client_id_, objects, commit, tenant_id_.value());
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
