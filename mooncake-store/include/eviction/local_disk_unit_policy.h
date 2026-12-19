@@ -50,7 +50,8 @@ class LocalDiskUnitPolicy final : public EvictionPolicy {
         if (plan.release.empty()) {
             return tl::make_unexpected(SkipReason::kNothingToRelease);
         }
-        if (meta.IsGrouped() && checks_.managed_group(meta.group_id)) {
+        if (meta.IsGrouped() &&
+            checks_.managed_group(std::string(meta.group_id()))) {
             return tl::make_unexpected(SkipReason::kExternalEvict);
         }
         if (!removes_readable || keeps_readable) return plan;

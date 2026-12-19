@@ -129,9 +129,10 @@ struct ObjectRouteTestPeer {
             if (!slot->record_.has_value()) {
                 continue;
             }
-            const std::string& group_id = slot->record_->metadata.group_id;
-            if (!group_id.empty()) {
-                (void)route.groups_.RemoveMember(group_id, slot->key());
+            if (slot->record_->metadata.IsGrouped()) {
+                (void)route.groups_.RemoveMember(
+                    std::string(slot->record_->metadata.group_id()),
+                    slot->key());
             }
         }
     }

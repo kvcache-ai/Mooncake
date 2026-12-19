@@ -109,12 +109,13 @@ MasterStoreBackend::SnapshotWeightGroup(
             return tl::make_unexpected(WeightManagementError::NOT_FOUND);
         }
         const auto& metadata = accessor.Get();
-        if (metadata.group_id != payload_group_id) {
+        if (metadata.group_id() != payload_group_id) {
             return tl::make_unexpected(WeightManagementError::CONFLICT);
         }
         members.push_back(WeightGroupMemberSnapshot{
             .key = key,
-            .residency_affinity_id = metadata.residency_affinity_id,
+            .residency_affinity_id =
+                std::string(metadata.residency_affinity_id()),
             .size = metadata.TotalLength(),
             .data_type = metadata.data_type,
             .readable = master_.HasReadableReplica(metadata),
@@ -139,8 +140,8 @@ MasterStoreBackend::SnapshotWeightGroup(
                 .writer = metadata.client_id,
                 .original_owner = owner,
                 .reservation = replica.id(),
-                .checksum = metadata.GetPart(0).checksum(),
-                .affinity_id = metadata.residency_affinity_id,
+                .checksum = metadata.object_checksum(),
+                .affinity_id = std::string(metadata.residency_affinity_id()),
                 .current_owner = owner,
             });
         }

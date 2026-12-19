@@ -3,14 +3,12 @@
 // ObjectPart: one byte range of an object's content, written independently.
 // An object's content is an ordered sequence of parts; a part's position is its
 // index in the owner's container, and the part owns the replicas of that range.
-// Each part carries its own length and checksum. Every object has one part
-// today.
+// Every object has one part today; optional cold metadata (such as object
+// checksum) lives on ObjectMetadata::ColdMetadata to keep the hot path compact.
 
 #include <algorithm>
 #include <cstddef>
-#include <cstdint>
 #include <iterator>
-#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -36,12 +34,6 @@ class ObjectPart {
                     std::move_iterator(replicas.end())) {}
 
     size_t length() const { return length_; }
-
-    std::optional<uint64_t> checksum() const { return checksum_; }
-
-    void SetChecksum(std::optional<uint64_t> checksum) {
-        checksum_ = std::move(checksum);
-    }
 
     // Elements may be modified; adding or removing goes through the calls
     // below. The first replica sits in the part itself, so the common one
@@ -89,8 +81,10 @@ class ObjectPart {
 
    private:
     const size_t length_;
-    std::optional<uint64_t> checksum_;
     boost::container::small_vector<Replica, 1> replicas_;
 };
+
+static_assert(sizeof(ObjectPart) <= 72,
+              "ObjectPart grew past 72 B; keep cold fields out of ObjectPart");
 
 }  // namespace mooncake

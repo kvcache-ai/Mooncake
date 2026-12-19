@@ -3,29 +3,39 @@
 // ObjectMetadata: the per-object metadata envelope.
 //
 // Moved out of MasterService so the service and the per-object metadata
-// module share one definition. The envelope owns the object's content, the
-// authoritative read lease and the soft-pin state; its tenant and key are
-// owned by the Namespace and route::KeySlot that hold it.
-// The object's content and the replicas holding it live in the envelope's
-// single ObjectPart.
+// module share one definition. The envelope owns the object's content
+// (inlined as a single ObjectPart), the authoritative read lease, and rare
+// cold metadata (group/affinity/session identifiers, shared-KV allocation ID,
+// group lease handle, soft-pin deadline, checksum, pending write tags, and
+// dynamic replication state) allocated lazily on demand in ColdMetadata.
+// Its tenant and key are owned by the Namespace and route::KeySlot that hold
+// it.
 //
-// It has no ownership lock: whoever owns the envelope decides how the
-// envelope as a whole is guarded. The `lock` member below is internal and
-// narrower — it protects `soft_pin_timeout`, so a holder of the envelope can
-// read or lazily expire it under a shared route lock without tearing. The
-// lease union (`inline_lease_` / `group_lease_`) is only re-tagged via
-// non-`const` `SetGroupLease()` under the key's exclusive route lock, and
-// `Lease` itself is lock-free atomic, so all lease accessors are lock-free.
+// Concurrency and lifetime invariants (guarded by the owner's KeySlot lock):
+// - `cold_` is allocated or freed ONLY under the key's exclusive lock (or in
+//   construction/destruction). `const` / shared-lock methods MUST NEVER free
+//   `cold_` (`ReleaseColdIfIdle()` is non-`const` to enforce this at compile
+//   time).
+// - `soft_pin_deadline` inside `ColdMetadata` is lock-free atomic so readers
+//   under a shared route lock can read or lazily expire it via CAS without
+//   taking a spinlock. When `cold_ == nullptr`, readers return immediately.
+// - `has_group_lease_` is mutated ONLY under the key's exclusive route lock
+//   via `SetGroupLease()`: attaching populates `cold_->group_lease` before
+//   setting the tag; detaching clears the tag before releasing `group_lease`.
+//   `ActiveLease()` is lock-free under shared or exclusive lock.
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -34,12 +44,9 @@
 #include <utility>
 #include <vector>
 
-#include <boost/container/small_vector.hpp>
-
 #include "common/heap_optional.h"
 #include "lease.h"
 #include "master_metric_manager.h"
-#include "mutex.h"
 #include "object_part.h"
 #include "replica.h"
 #include "types.h"
@@ -60,19 +67,18 @@ struct ObjectMetadata {
         std::unordered_set<ReplicaID> eligible_replica_ids;
     };
 
-    // RAII-style metric management
-    ~ObjectMetadata() {
-        MasterMetricManager::instance().dec_key_count(1);
-        MasterMetricManager::instance().dec_key_group(key_group, TotalLength());
-        if (soft_pin_timeout) {
-            MasterMetricManager::instance().dec_soft_pin_key_count(1);
-        }
-        if (has_group_lease_) {
-            std::destroy_at(&group_lease_);
-        } else {
-            std::destroy_at(&inline_lease_);
-        }
-    }
+    struct PendingSessionTag {
+        std::string session_id;
+        std::unordered_set<ReplicaID> eligible_replica_ids;
+    };
+
+    struct DynamicReplicaRecord {
+        std::chrono::system_clock::time_point created_at;
+        std::string source_segment;
+        std::string target_segment;
+        std::string target_domain;
+        bool complete{false};
+    };
 
     // Non-owning key view passed by ObjectRoute::PublishLocked so key-group
     // classification and RAII metric accounting stay in ObjectMetadata without
@@ -80,6 +86,15 @@ struct ObjectMetadata {
     struct KeyView {
         std::string_view value;
     };
+
+    // RAII-style metric management
+    ~ObjectMetadata() {
+        MasterMetricManager::instance().dec_key_count(1);
+        MasterMetricManager::instance().dec_key_group(key_group, TotalLength());
+        if (HasSoftPinRaw()) {
+            MasterMetricManager::instance().dec_soft_pin_key_count(1);
+        }
+    }
 
     ObjectMetadata() = delete;
 
@@ -95,22 +110,28 @@ struct ObjectMetadata {
                    KVCacheKind kv_cache_kind_ = KVCacheKind::UNSPECIFIED)
         : client_id(client_id_),
           put_start_time(put_start_time_),
-          group_id(std::move(group_id_)),
-          residency_affinity_id(std::move(residency_affinity_id_)),
           data_type(data_type_),
           kv_cache_kind(kv_cache_kind_),
           key_group(
               MasterMetricManager::instance().classify_key_group(key_.value)),
           hard_pinned(enable_hard_pin),
-          has_group_lease_(false),
-          inline_lease_(),
-          soft_pin_timeout(std::move(committed_soft_pin_timeout)) {
-        parts_.emplace_back(value_length, std::move(reps));
-        MasterMetricManager::instance().inc_key_count(1);
-        MasterMetricManager::instance().inc_key_group(key_group, value_length);
-        if (soft_pin_timeout) {
+          primary_part_(value_length, std::move(reps)) {
+        if (!group_id_.empty()) {
+            EnsureCold().group_id =
+                std::make_unique<std::string>(std::move(group_id_));
+        }
+        if (!residency_affinity_id_.empty()) {
+            EnsureCold().residency_affinity_id = std::make_unique<std::string>(
+                std::move(residency_affinity_id_));
+        }
+        if (committed_soft_pin_timeout) {
+            EnsureCold().soft_pin_deadline.store(
+                EncodeSoftPin(*committed_soft_pin_timeout),
+                std::memory_order_relaxed);
             MasterMetricManager::instance().inc_soft_pin_key_count(1);
         }
+        MasterMetricManager::instance().inc_key_count(1);
+        MasterMetricManager::instance().inc_key_group(key_group, value_length);
         MasterMetricManager::instance().observe_value_size(value_length);
     }
 
@@ -135,52 +156,20 @@ struct ObjectMetadata {
     ObjectMetadata(ObjectMetadata&&) = delete;
     ObjectMetadata& operator=(ObjectMetadata&&) = delete;
 
+    // --- Hot fields (keep ObjectMetadata <= 120 B) -------------------------
+
     // Updated by UpsertStart (Case B) to reflect the new writer.
     UUID client_id;
     // Updated by UpsertStart (Case B) to reset the discard timeout.
     std::chrono::system_clock::time_point put_start_time;
-    // Fence completion/revocation even after the shared replica is removed.
-    uint64_t shared_kv_allocation_id = 0;
-    const std::string group_id;
-    const std::string residency_affinity_id;
 
-    // Committed attribution only; protected by the key's lock.
-    std::string session_id;
-    struct PendingSessionTag {
-        std::string session_id;
-        std::unordered_set<ReplicaID> eligible_replica_ids;
-    };
-    HeapOptional<PendingSessionTag> pending_session_tag;
+   private:
+    // Inline authoritative lease for ungrouped objects (and for grouped objects
+    // before PublishLocked / RebuildGroupState attaches a shared lease).
+    // Grouped objects with an attached shared lease store it in ColdMetadata.
+    mutable Lease inline_lease_;
 
-    void BeginSessionTag(std::string id,
-                         const std::unordered_set<ReplicaID>& replicas) {
-        pending_session_tag.reset();
-        if (!id.empty()) {
-            pending_session_tag = PendingSessionTag{std::move(id), replicas};
-        }
-    }
-
-    void CommitSessionTag(ReplicaID replica_id) {
-        if (pending_session_tag &&
-            pending_session_tag->eligible_replica_ids.contains(replica_id)) {
-            session_id = std::move(pending_session_tag->session_id);
-            pending_session_tag.reset();
-        }
-    }
-
-    void ClearSessionTagIfNoViableReplica() {
-        if (pending_session_tag && !HasReplica([this](const Replica& replica) {
-                return pending_session_tag->eligible_replica_ids.contains(
-                           replica.id()) &&
-                       replica.is_processing() &&
-                       !replica.has_invalid_mem_handle() &&
-                       !replica.has_invalid_nof_handle();
-            })) {
-            pending_session_tag.reset();
-        }
-    }
-
-    mutable SpinLock lock;
+   public:
     // Same-size upsert may reclassify a KV cache object.
     ObjectDataType data_type{ObjectDataType::UNKNOWN};
     // Meaningful for KVCACHE objects. UNSPECIFIED keeps legacy eviction.
@@ -189,35 +178,147 @@ struct ObjectMetadata {
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
-    // Occupies the existing 1-byte padding slot immediately before the 16-byte
-    // lease union so the tag and `inline_lease_` share one cache line with zero
-    // sizeof(ObjectMetadata) growth relative to a standalone shared_ptr<Lease>.
-    // Mutated only under the key's exclusive route lock via `SetGroupLease()`.
-    bool has_group_lease_{false};
-    // Authoritative lease: `inline_lease_` is active for ungrouped objects (and
-    // for grouped objects before PublishLocked / RebuildGroupState attaches a
-    // shared lease); `group_lease_` is active only once attached via
-    // `SetGroupLease()`. ObjectMetadata is non-movable, so `inline_lease_` has
-    // a stable address for the envelope's lifetime.
-    union {
-        mutable Lease inline_lease_;
-        std::shared_ptr<Lease> group_lease_;
-    };
-    mutable std::optional<std::chrono::system_clock::time_point>
-        soft_pin_timeout GUARDED_BY(lock);  // committed object soft-pin
-                                            // deadline
-    // Replica IDs scope this action to the current write. PutEnd does not
-    // carry a generation token, so a stale End from the same client cannot
-    // otherwise be distinguished from the current write.
-    HeapOptional<PendingSoftPinAction> pending_soft_pin_action;
 
-    struct DynamicReplicaRecord {
-        std::chrono::system_clock::time_point created_at;
-        std::string source_segment;
-        std::string target_segment;
-        std::string target_domain;
-        bool complete{false};
-    };
+   private:
+    // Mutated only under the key's exclusive route lock via `SetGroupLease()`.
+    // True implies `cold_ != nullptr && cold_->group_lease != nullptr`.
+    bool has_group_lease_{false};
+
+   public:
+    // --- Cold metadata accessors -------------------------------------------
+
+    [[nodiscard]] bool HasColdMetadata() const noexcept {
+        return cold_ != nullptr;
+    }
+
+    // Immutable after construction. View remains valid while the key lock is
+    // held.
+    [[nodiscard]] std::string_view group_id() const noexcept {
+        return (cold_ && cold_->group_id) ? std::string_view(*cold_->group_id)
+                                          : std::string_view{};
+    }
+
+    [[nodiscard]] bool IsGrouped() const noexcept {
+        return cold_ && cold_->group_id && !cold_->group_id->empty();
+    }
+
+    // Immutable after construction. View remains valid while the key lock is
+    // held.
+    [[nodiscard]] std::string_view residency_affinity_id() const noexcept {
+        return (cold_ && cold_->residency_affinity_id)
+                   ? std::string_view(*cold_->residency_affinity_id)
+                   : std::string_view{};
+    }
+
+    // Committed attribution only; protected by the key's lock. Do not retain
+    // the returned view across `SetSessionId()` or `CommitSessionTag()`.
+    [[nodiscard]] std::string_view session_id() const noexcept {
+        return (cold_ && cold_->session_id)
+                   ? std::string_view(*cold_->session_id)
+                   : std::string_view{};
+    }
+
+    void SetSessionId(std::string id) {
+        if (id.empty()) {
+            if (cold_ && cold_->session_id) {
+                cold_->session_id.reset();
+                ReleaseColdIfIdle();
+            }
+            return;
+        }
+        auto& cold = EnsureCold();
+        if (cold.session_id) {
+            *cold.session_id = std::move(id);
+        } else {
+            cold.session_id = std::make_unique<std::string>(std::move(id));
+        }
+    }
+
+    // Fence completion/revocation even after the shared replica is removed.
+    [[nodiscard]] uint64_t shared_kv_allocation_id() const noexcept {
+        return cold_ ? cold_->shared_kv_allocation_id : 0;
+    }
+
+    void SetSharedKvAllocationId(uint64_t id) {
+        if (id == 0) {
+            if (cold_ && cold_->shared_kv_allocation_id != 0) {
+                cold_->shared_kv_allocation_id = 0;
+                ReleaseColdIfIdle();
+            }
+            return;
+        }
+        EnsureCold().shared_kv_allocation_id = id;
+    }
+
+    [[nodiscard]] std::optional<uint64_t> object_checksum() const noexcept {
+        return cold_ ? cold_->object_checksum : std::nullopt;
+    }
+
+    void SetObjectChecksum(std::optional<uint64_t> checksum) {
+        if (!checksum.has_value()) {
+            if (cold_ && cold_->object_checksum.has_value()) {
+                cold_->object_checksum.reset();
+                ReleaseColdIfIdle();
+            }
+            return;
+        }
+        EnsureCold().object_checksum = checksum;
+    }
+
+    void BeginSessionTag(std::string id,
+                         const std::unordered_set<ReplicaID>& replicas) {
+        if (cold_) {
+            cold_->pending_session_tag.reset();
+        }
+        if (id.empty()) {
+            ReleaseColdIfIdle();
+            return;
+        }
+        EnsureCold().pending_session_tag =
+            PendingSessionTag{std::move(id), replicas};
+    }
+
+    void ClearPendingSessionTag() noexcept {
+        if (cold_ && cold_->pending_session_tag) {
+            cold_->pending_session_tag.reset();
+            ReleaseColdIfIdle();
+        }
+    }
+
+    void CommitSessionTag(ReplicaID replica_id) {
+        if (!cold_ || !cold_->pending_session_tag ||
+            !cold_->pending_session_tag->eligible_replica_ids.contains(
+                replica_id)) {
+            return;
+        }
+        auto committed = std::move(cold_->pending_session_tag->session_id);
+        cold_->pending_session_tag.reset();
+        if (committed.empty()) {
+            cold_->session_id.reset();
+        } else if (cold_->session_id) {
+            *cold_->session_id = std::move(committed);
+        } else {
+            cold_->session_id =
+                std::make_unique<std::string>(std::move(committed));
+        }
+        ReleaseColdIfIdle();
+    }
+
+    void ClearSessionTagIfNoViableReplica() {
+        if (!cold_ || !cold_->pending_session_tag) {
+            return;
+        }
+        if (!HasReplica([this](const Replica& replica) {
+                return cold_->pending_session_tag->eligible_replica_ids
+                           .contains(replica.id()) &&
+                       replica.is_processing() &&
+                       !replica.has_invalid_mem_handle() &&
+                       !replica.has_invalid_nof_handle();
+            })) {
+            cold_->pending_session_tag.reset();
+            ReleaseColdIfIdle();
+        }
+    }
 
     // Invalidated by a later Mark, Forget, Set, or Reclaim on this object:
     // those calls may free the state. Use it only under the object lock,
@@ -225,14 +326,15 @@ struct ObjectMetadata {
     const std::unordered_map<ReplicaID, DynamicReplicaRecord>& DynamicReplicas()
         const {
         static const std::unordered_map<ReplicaID, DynamicReplicaRecord> kEmpty;
-        return dynamic_replica_state_ ? dynamic_replica_state_->replicas
-                                      : kEmpty;
+        return (cold_ && cold_->dynamic_replica_state)
+                   ? cold_->dynamic_replica_state->replicas
+                   : kEmpty;
     }
 
     // True while a replica record or a still-active recreate deadline is
     // stored on the heap.
-    bool HasDynamicReplicaState() const {
-        return static_cast<bool>(dynamic_replica_state_);
+    bool HasDynamicReplicaState() const noexcept {
+        return cold_ && static_cast<bool>(cold_->dynamic_replica_state);
     }
 
     void MarkDynamicReplica(ReplicaID replica_id, DynamicReplicaRecord record) {
@@ -241,10 +343,10 @@ struct ObjectMetadata {
 
     void MarkDynamicReplicasComplete(
         const std::vector<ReplicaID>& replica_ids) {
-        if (!dynamic_replica_state_) {
+        if (!cold_ || !cold_->dynamic_replica_state) {
             return;
         }
-        auto& replicas = dynamic_replica_state_->replicas;
+        auto& replicas = cold_->dynamic_replica_state->replicas;
         for (const auto& replica_id : replica_ids) {
             auto it = replicas.find(replica_id);
             if (it != replicas.end()) {
@@ -254,10 +356,10 @@ struct ObjectMetadata {
     }
 
     size_t ForgetDynamicReplicas(const std::vector<ReplicaID>& replica_ids) {
-        if (!dynamic_replica_state_) {
+        if (!cold_ || !cold_->dynamic_replica_state) {
             return 0;
         }
-        auto& replicas = dynamic_replica_state_->replicas;
+        auto& replicas = cold_->dynamic_replica_state->replicas;
         size_t forgotten = 0;
         for (const auto& replica_id : replica_ids) {
             forgotten += replicas.erase(replica_id);
@@ -269,28 +371,30 @@ struct ObjectMetadata {
         return forgotten;
     }
 
-    size_t DynamicReplicaCount() const {
-        return dynamic_replica_state_ ? dynamic_replica_state_->replicas.size()
-                                      : 0;
+    size_t DynamicReplicaCount() const noexcept {
+        return (cold_ && cold_->dynamic_replica_state)
+                   ? cold_->dynamic_replica_state->replicas.size()
+                   : 0;
     }
 
     bool DynamicReplicationRecreateBlocked(
-        std::chrono::steady_clock::time_point now) const {
+        std::chrono::steady_clock::time_point now) const noexcept {
         const auto recreate_after =
-            dynamic_replica_state_ ? dynamic_replica_state_->recreate_after
-                                   : std::chrono::steady_clock::time_point{};
+            (cold_ && cold_->dynamic_replica_state)
+                ? cold_->dynamic_replica_state->recreate_after
+                : std::chrono::steady_clock::time_point{};
         return now < recreate_after;
     }
 
     void SetDynamicReplicationRecreateAfter(
         std::chrono::steady_clock::time_point deadline) {
-        if (!dynamic_replica_state_) {
+        if (!cold_ || !cold_->dynamic_replica_state) {
             if (deadline == std::chrono::steady_clock::time_point{}) {
                 return;
             }
-            dynamic_replica_state_.emplace();
+            EnsureCold().dynamic_replica_state.emplace();
         }
-        auto& recreate_after = dynamic_replica_state_->recreate_after;
+        auto& recreate_after = cold_->dynamic_replica_state->recreate_after;
         recreate_after = std::max(recreate_after, deadline);
         ReleaseDynamicReplicaStateIfIdle(std::chrono::steady_clock::now(),
                                          /*discard_buckets=*/false);
@@ -305,34 +409,38 @@ struct ObjectMetadata {
 
     // Read under the owner's shared lock, change under its exclusive lock. A
     // replica pointer taken from a part is invalidated by any add or pop on it.
-    const ObjectPart& GetPart(size_t index) const { return parts_.at(index); }
-
-    ObjectPart& MutablePart(size_t index) { return parts_.at(index); }
-
-    size_t TotalLength() const {
-        size_t total = 0;
-        for (const auto& part : parts_) {
-            total += part.length();
+    const ObjectPart& GetPart(size_t index) const {
+        if (index != 0) {
+            throw std::out_of_range("ObjectMetadata holds a single part");
         }
-        return total;
+        return primary_part_;
     }
+
+    ObjectPart& MutablePart(size_t index) {
+        if (index != 0) {
+            throw std::out_of_range("ObjectMetadata holds a single part");
+        }
+        return primary_part_;
+    }
+
+    size_t TotalLength() const noexcept { return primary_part_.length(); }
 
     // Temporary: these operate on part 0. The multi-part work replaces them
     // with `parts()` and a flattened `replicas()` view, so each call site says
     // which it means.
     void AddReplicas(std::vector<Replica>&& replicas) {
-        MutablePart(0).AddReplicas(std::move(replicas));
+        primary_part_.AddReplicas(std::move(replicas));
     }
 
     std::vector<Replica> PopReplicas(
         const std::function<bool(const Replica&)>& pred_fn) {
-        return MutablePart(0).PopReplicas(pred_fn);
+        return primary_part_.PopReplicas(pred_fn);
     }
 
-    std::vector<Replica> PopReplicas() { return MutablePart(0).PopReplicas(); }
+    std::vector<Replica> PopReplicas() { return primary_part_.PopReplicas(); }
 
     size_t EraseReplicas(const std::function<bool(const Replica&)>& pred_fn) {
-        return MutablePart(0).PopReplicas(pred_fn).size();
+        return primary_part_.PopReplicas(pred_fn).size();
     }
 
     // visit_fn may modify the replica but must not add or pop replicas.
@@ -340,7 +448,7 @@ struct ObjectMetadata {
                          const std::function<void(Replica&)>& visit_fn) {
         size_t num_visited = 0;
 
-        for (auto& replica : MutablePart(0).replicas()) {
+        for (auto& replica : primary_part_.replicas()) {
             if (pred_fn(replica)) {
                 visit_fn(replica);
                 num_visited++;
@@ -355,7 +463,7 @@ struct ObjectMetadata {
         const std::function<void(const Replica&)>& visit_fn) const {
         size_t num_visited = 0;
 
-        for (const auto& replica : GetPart(0).replicas()) {
+        for (const auto& replica : primary_part_.replicas()) {
             if (pred_fn(replica)) {
                 visit_fn(replica);
                 num_visited++;
@@ -367,29 +475,29 @@ struct ObjectMetadata {
 
     template <typename Pred>
     bool HasReplica(Pred&& pred_fn) const {
-        return std::ranges::any_of(GetPart(0).replicas(),
+        return std::ranges::any_of(primary_part_.replicas(),
                                    std::forward<Pred>(pred_fn));
     }
 
     bool AllReplicas(const std::function<bool(const Replica&)>& pred_fn) const {
-        return std::ranges::all_of(GetPart(0).replicas(), pred_fn);
+        return std::ranges::all_of(primary_part_.replicas(), pred_fn);
     }
 
     size_t CountReplicas(
         const std::function<bool(const Replica&)>& pred_fn) const {
         return static_cast<size_t>(
-            std::ranges::count_if(GetPart(0).replicas(), pred_fn));
+            std::ranges::count_if(primary_part_.replicas(), pred_fn));
     }
 
-    size_t CountReplicas() const { return GetPart(0).replicas().size(); }
+    size_t CountReplicas() const { return primary_part_.replicas().size(); }
 
     std::span<const Replica> GetAllReplicas() const {
-        return GetPart(0).replicas();
+        return primary_part_.replicas();
     }
 
     Replica* GetFirstReplica(
         const std::function<bool(const Replica&)>& pred_fn) {
-        auto replicas = MutablePart(0).replicas();
+        auto replicas = primary_part_.replicas();
         const auto it = std::ranges::find_if(replicas, pred_fn);
         return it != replicas.end() ? &(*it) : nullptr;
     }
@@ -411,22 +519,23 @@ struct ObjectMetadata {
 
     // Assign or detach the shared group lease under the key's exclusive route
     // lock (non-`const` enforces exclusive access at compile time). Passing
-    // nullptr reverts a grouped object back to a fresh `inline_lease_` (e.g.
-    // when simulating snapshot restore before RebuildGroupState runs).
-    void SetGroupLease(std::shared_ptr<Lease> lease) noexcept {
+    // nullptr reverts a grouped object back to `inline_lease_` (e.g. when
+    // simulating snapshot restore before RebuildGroupState runs).
+    void SetGroupLease(std::shared_ptr<Lease> lease) {
         assert(IsGrouped());
         if (lease) {
-            if (has_group_lease_) {
-                group_lease_ = std::move(lease);
-            } else {
-                std::destroy_at(&inline_lease_);
-                std::construct_at(&group_lease_, std::move(lease));
-                has_group_lease_ = true;
-            }
+            EnsureCold().group_lease = std::move(lease);
+            has_group_lease_ = true;
         } else if (has_group_lease_) {
-            std::destroy_at(&group_lease_);
-            std::construct_at(&inline_lease_);
+            // Reset inline_lease_ to match prior placement-new semantics and
+            // clear the tag before releasing group_lease so the invariant
+            // `has_group_lease_ => cold_ && cold_->group_lease` holds.
+            inline_lease_.SetDeadline(std::chrono::system_clock::time_point{});
             has_group_lease_ = false;
+            if (cold_) {
+                cold_->group_lease.reset();
+                ReleaseColdIfIdle();
+            }
         }
     }
 
@@ -434,7 +543,7 @@ struct ObjectMetadata {
     // before RebuildGroupState attaches one). Caller holds the key's route lock
     // (shared or exclusive).
     [[nodiscard]] const Lease* GroupLeaseRaw() const noexcept {
-        return has_group_lease_ ? group_lease_.get() : nullptr;
+        return has_group_lease_ ? cold_->group_lease.get() : nullptr;
     }
 
     // Owning handle to the shared group lease, or nullptr when ungrouped (or
@@ -443,7 +552,7 @@ struct ObjectMetadata {
     // thread-safe.
     [[nodiscard]] std::shared_ptr<const Lease> GroupLeaseShared()
         const noexcept {
-        return has_group_lease_ ? group_lease_ : nullptr;
+        return has_group_lease_ ? cold_->group_lease : nullptr;
     }
 
     // Grant a read lease at now() + ttl on the authoritative lease. Caller
@@ -483,33 +592,42 @@ struct ObjectMetadata {
         return ActiveLease().ExpiresAt();
     }
 
+    // Safe under a shared route lock: never allocates or frees `cold_`.
     SoftPinEvaluation EvaluateSoftPin(
-        const std::chrono::system_clock::time_point& now) const {
-        SpinLocker locker(&lock);
-        if (soft_pin_timeout && now >= *soft_pin_timeout) {
-            const auto removed_deadline = *soft_pin_timeout;
-            soft_pin_timeout.reset();
+        const std::chrono::system_clock::time_point& now) const noexcept {
+        if (!cold_) {
             return {.active = false,
-                    .metric_delta = -1,
-                    .removed_deadline = removed_deadline,
+                    .metric_delta = 0,
+                    .removed_deadline = std::nullopt,
                     .deadline_to_index = std::nullopt};
         }
-        return {.active = soft_pin_timeout.has_value(),
+        const int64_t now_raw = EncodeSoftPin(now);
+        int64_t raw = cold_->soft_pin_deadline.load(std::memory_order_relaxed);
+        while (raw != kNoSoftPin && now_raw >= raw) {
+            if (cold_->soft_pin_deadline.compare_exchange_weak(
+                    raw, kNoSoftPin, std::memory_order_relaxed)) {
+                return {.active = false,
+                        .metric_delta = -1,
+                        .removed_deadline = DecodeSoftPin(raw),
+                        .deadline_to_index = std::nullopt};
+            }
+        }
+        return {.active = raw != kNoSoftPin,
                 .metric_delta = 0,
                 .removed_deadline = std::nullopt,
                 .deadline_to_index = std::nullopt};
     }
 
+    // Safe under a shared route lock: never allocates or frees `cold_`.
     bool ExpireSoftPinIfDeadlineMatches(
         const std::chrono::system_clock::time_point& expected_deadline,
-        const std::chrono::system_clock::time_point& now) const {
-        SpinLocker locker(&lock);
-        if (!soft_pin_timeout || *soft_pin_timeout != expected_deadline ||
-            now < expected_deadline) {
+        const std::chrono::system_clock::time_point& now) const noexcept {
+        if (!cold_ || now < expected_deadline) {
             return false;
         }
-        soft_pin_timeout.reset();
-        return true;
+        int64_t expected = EncodeSoftPin(expected_deadline);
+        return cold_->soft_pin_deadline.compare_exchange_strong(
+            expected, kNoSoftPin, std::memory_order_relaxed);
     }
 
     // Saturates at the clock's maximum rather than overflowing when the TTL
@@ -560,37 +678,72 @@ struct ObjectMetadata {
     }
 
     std::optional<std::chrono::system_clock::time_point>
-    GetCommittedSoftPinTimeout() const {
-        SpinLocker locker(&lock);
-        return soft_pin_timeout;
+    GetCommittedSoftPinTimeout() const noexcept {
+        if (!cold_) {
+            return std::nullopt;
+        }
+        const int64_t raw =
+            cold_->soft_pin_deadline.load(std::memory_order_relaxed);
+        if (raw == kNoSoftPin) {
+            return std::nullopt;
+        }
+        return DecodeSoftPin(raw);
+    }
+
+    // Overwrites the committed soft-pin deadline directly without touching
+    // metrics (mirrors prior direct writes in test fixtures/DSL). Caller holds
+    // the key's exclusive lock.
+    void SetSoftPinTimeoutForTest(
+        std::optional<std::chrono::system_clock::time_point> deadline) {
+        if (!deadline) {
+            if (cold_) {
+                cold_->soft_pin_deadline.store(kNoSoftPin,
+                                               std::memory_order_relaxed);
+                ReleaseColdIfIdle();
+            }
+            return;
+        }
+        EnsureCold().soft_pin_deadline.store(EncodeSoftPin(*deadline),
+                                             std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] bool HasPendingSoftPinAction() const noexcept {
+        return cold_ && static_cast<bool>(cold_->pending_soft_pin_action);
     }
 
     void BeginSoftPinAction(
         const ResolvedSoftPinRequest& request,
         std::unordered_set<ReplicaID> eligible_replica_ids) {
-        pending_soft_pin_action = PendingSoftPinAction{
+        EnsureCold().pending_soft_pin_action = PendingSoftPinAction{
             request.action, request.ttl, std::move(eligible_replica_ids)};
     }
 
     bool PendingSoftPinOwnsReplica(ReplicaID replica_id) const {
-        if (!pending_soft_pin_action) {
+        if (!cold_ || !cold_->pending_soft_pin_action) {
             return false;
         }
-        return pending_soft_pin_action->eligible_replica_ids.contains(
+        return cold_->pending_soft_pin_action->eligible_replica_ids.contains(
             replica_id);
     }
 
-    void ClearPendingSoftPinAction() { pending_soft_pin_action.reset(); }
+    void ClearPendingSoftPinAction() noexcept {
+        if (cold_ && cold_->pending_soft_pin_action) {
+            cold_->pending_soft_pin_action.reset();
+            ReleaseColdIfIdle();
+        }
+    }
 
     SoftPinEvaluation CommitPendingSoftPin(
         const std::chrono::system_clock::time_point& now) {
-        if (!pending_soft_pin_action) {
-            return EvaluateSoftPin(now);
+        if (!cold_ || !cold_->pending_soft_pin_action) {
+            const auto result = EvaluateSoftPin(now);
+            ReleaseColdIfIdle();
+            return result;
         }
 
         const PendingSoftPinAction pending =
-            std::move(*pending_soft_pin_action);
-        pending_soft_pin_action.reset();
+            std::move(*cold_->pending_soft_pin_action);
+        cold_->pending_soft_pin_action.reset();
 
         return ApplySoftPin({pending.action, pending.ttl}, now);
     }
@@ -600,13 +753,23 @@ struct ObjectMetadata {
     SoftPinEvaluation ApplySoftPin(
         const ResolvedSoftPinRequest& request,
         const std::chrono::system_clock::time_point& now) {
-        SpinLocker locker(&lock);
+        if (!cold_ && (request.action != SoftPinAction::ENABLE ||
+                       request.ttl == std::chrono::milliseconds::zero())) {
+            return {.active = false,
+                    .metric_delta = 0,
+                    .removed_deadline = std::nullopt,
+                    .deadline_to_index = std::nullopt};
+        }
+
+        auto& cold = EnsureCold();
+        int64_t raw = cold.soft_pin_deadline.load(std::memory_order_relaxed);
         int metric_delta = 0;
         std::optional<std::chrono::system_clock::time_point> removed_deadline;
         std::optional<std::chrono::system_clock::time_point> deadline_to_index;
-        if (soft_pin_timeout && now >= *soft_pin_timeout) {
-            removed_deadline = *soft_pin_timeout;
-            soft_pin_timeout.reset();
+        const int64_t now_raw = EncodeSoftPin(now);
+        if (raw != kNoSoftPin && now_raw >= raw) {
+            removed_deadline = DecodeSoftPin(raw);
+            raw = kNoSoftPin;
             --metric_delta;
         }
 
@@ -615,41 +778,46 @@ struct ObjectMetadata {
                 break;
             case SoftPinAction::ENABLE:
                 if (request.ttl == std::chrono::milliseconds::zero()) {
-                    if (soft_pin_timeout) {
-                        removed_deadline = *soft_pin_timeout;
-                        soft_pin_timeout.reset();
+                    if (raw != kNoSoftPin) {
+                        removed_deadline = DecodeSoftPin(raw);
+                        raw = kNoSoftPin;
                         --metric_delta;
                     }
                 } else {
-                    if (!soft_pin_timeout) {
+                    if (raw == kNoSoftPin) {
                         ++metric_delta;
                     }
-                    soft_pin_timeout = ComputeSoftPinDeadline(now, request.ttl);
-                    deadline_to_index = soft_pin_timeout;
+                    const auto deadline =
+                        ComputeSoftPinDeadline(now, request.ttl);
+                    raw = EncodeSoftPin(deadline);
+                    deadline_to_index = deadline;
                     // Upserting the latest registration supersedes any
                     // expired or previously active deadline.
                     removed_deadline.reset();
                 }
                 break;
             case SoftPinAction::DISABLE:
-                if (soft_pin_timeout) {
-                    removed_deadline = *soft_pin_timeout;
-                    soft_pin_timeout.reset();
+                if (raw != kNoSoftPin) {
+                    removed_deadline = DecodeSoftPin(raw);
+                    raw = kNoSoftPin;
                     --metric_delta;
                 }
                 break;
         }
-        return {.active = soft_pin_timeout.has_value(),
+        cold.soft_pin_deadline.store(raw, std::memory_order_relaxed);
+        ReleaseColdIfIdle();
+        return {.active = raw != kNoSoftPin,
                 .metric_delta = metric_delta,
                 .removed_deadline = removed_deadline,
                 .deadline_to_index = deadline_to_index};
     }
 
     void ClearPendingSoftPinIfNoViableReplica() {
-        if (!pending_soft_pin_action) {
+        if (!cold_ || !cold_->pending_soft_pin_action) {
             return;
         }
-        const auto& eligible = pending_soft_pin_action->eligible_replica_ids;
+        const auto& eligible =
+            cold_->pending_soft_pin_action->eligible_replica_ids;
         const bool has_viable_replica =
             HasReplica([&eligible](const Replica& replica) {
                 const bool belongs_to_write = eligible.contains(replica.id());
@@ -659,19 +827,18 @@ struct ObjectMetadata {
                        valid_handle;
             });
         if (!has_viable_replica) {
-            pending_soft_pin_action.reset();
+            cold_->pending_soft_pin_action.reset();
+            ReleaseColdIfIdle();
         }
     }
 
-    bool IsHardPinned() const { return hard_pinned; }
-
-    bool IsGrouped() const noexcept { return !group_id.empty(); }
+    bool IsHardPinned() const noexcept { return hard_pinned; }
 
     // Check if the metadata is valid
     // Valid means it has at least one valid replica and size is greater
     // than 0
     bool IsValid() const {
-        return GetPart(0).length() > 0 &&
+        return primary_part_.length() > 0 &&
                HasReplica([](const Replica& replica) {
                    return !replica.is_memory_replica() ||
                           !replica.has_invalid_mem_handle();
@@ -680,7 +847,7 @@ struct ObjectMetadata {
 
     std::vector<std::string> GetReplicaSegmentNames() const {
         std::vector<std::string> segment_names;
-        for (const auto& replica : GetPart(0).replicas()) {
+        for (const auto& replica : primary_part_.replicas()) {
             const auto& segment_name_options = replica.get_segment_names();
             for (const auto& segment_name_opt : segment_name_options) {
                 if (segment_name_opt.has_value()) {
@@ -692,19 +859,89 @@ struct ObjectMetadata {
     }
 
    private:
+    static constexpr int64_t kNoSoftPin = std::numeric_limits<int64_t>::min();
+
+    static int64_t EncodeSoftPin(
+        std::chrono::system_clock::time_point tp) noexcept {
+        const int64_t raw = static_cast<int64_t>(tp.time_since_epoch().count());
+        return raw == kNoSoftPin ? kNoSoftPin + 1 : raw;
+    }
+
+    static std::chrono::system_clock::time_point DecodeSoftPin(
+        int64_t raw) noexcept {
+        return std::chrono::system_clock::time_point(
+            std::chrono::system_clock::duration(raw));
+    }
+
     // Heap node for dynamic replication. Empty while the key has no replica
     // record and no recreate deadline that is still in the future.
     struct DynamicReplicaState {
         std::unordered_map<ReplicaID, DynamicReplicaRecord> replicas;
         std::chrono::steady_clock::time_point recreate_after{};
     };
-    HeapOptional<DynamicReplicaState> dynamic_replica_state_;
+
+    // Cold per-object metadata allocated lazily only when at least one cold
+    // feature is used. Strings are heap-indirected so a single-feature cold key
+    // (checksum, soft-pin, shared-KV, or one short ID) stays in the 96 B bin
+    // instead of paying 192 B for three inline std::strings.
+    struct ColdMetadata {
+        std::unique_ptr<std::string> group_id;
+        std::unique_ptr<std::string> residency_affinity_id;
+        std::unique_ptr<std::string> session_id;
+        uint64_t shared_kv_allocation_id{0};
+        std::shared_ptr<Lease> group_lease;
+        mutable std::atomic<int64_t> soft_pin_deadline{kNoSoftPin};
+        std::optional<uint64_t> object_checksum;
+        HeapOptional<PendingSessionTag> pending_session_tag;
+        HeapOptional<PendingSoftPinAction> pending_soft_pin_action;
+        HeapOptional<DynamicReplicaState> dynamic_replica_state;
+    };
+    static_assert(sizeof(ColdMetadata) <= 96,
+                  "ColdMetadata grew past 96 B jemalloc bin");
+    static_assert(std::is_same_v<std::chrono::system_clock::rep, int64_t> ||
+                      sizeof(std::chrono::system_clock::rep) <= sizeof(int64_t),
+                  "system_clock::rep must fit losslessly in int64_t");
+
+    std::unique_ptr<ColdMetadata> cold_;
+    // The single part lives inline; eliminates the 24 B small_vector header.
+    ObjectPart primary_part_;
+
+    ColdMetadata& EnsureCold() {
+        if (!cold_) {
+            cold_ = std::make_unique<ColdMetadata>();
+        }
+        return *cold_;
+    }
+
+    // Frees `cold_` once all cold fields are empty. Non-`const` so shared-lock
+    // (`const`) methods cannot call it and cause concurrent-reader UAF.
+    void ReleaseColdIfIdle() noexcept {
+        if (!cold_) {
+            return;
+        }
+        if (has_group_lease_ || cold_->group_id ||
+            cold_->residency_affinity_id || cold_->session_id ||
+            cold_->shared_kv_allocation_id != 0 || cold_->group_lease ||
+            cold_->soft_pin_deadline.load(std::memory_order_relaxed) !=
+                kNoSoftPin ||
+            cold_->object_checksum.has_value() || cold_->pending_session_tag ||
+            cold_->pending_soft_pin_action || cold_->dynamic_replica_state) {
+            return;
+        }
+        cold_.reset();
+    }
+
+    bool HasSoftPinRaw() const noexcept {
+        return cold_ && cold_->soft_pin_deadline.load(
+                            std::memory_order_relaxed) != kNoSoftPin;
+    }
 
     DynamicReplicaState& EnsureDynamicReplicaState() {
-        if (!dynamic_replica_state_) {
-            dynamic_replica_state_.emplace();
+        auto& cold = EnsureCold();
+        if (!cold.dynamic_replica_state) {
+            cold.dynamic_replica_state.emplace();
         }
-        return *dynamic_replica_state_;
+        return *cold.dynamic_replica_state;
     }
 
     // Map must be empty. An expired or unset deadline frees the node. A
@@ -712,39 +949,35 @@ struct ObjectMetadata {
     // so buckets left by erase() are freed.
     void ReleaseDynamicReplicaStateIfIdle(
         std::chrono::steady_clock::time_point now, bool discard_buckets) {
-        if (!dynamic_replica_state_ ||
-            !dynamic_replica_state_->replicas.empty()) {
+        if (!cold_ || !cold_->dynamic_replica_state ||
+            !cold_->dynamic_replica_state->replicas.empty()) {
             return;
         }
-        const auto deadline = dynamic_replica_state_->recreate_after;
+        const auto deadline = cold_->dynamic_replica_state->recreate_after;
         if (now < deadline) {
             if (!discard_buckets) {
                 return;
             }
-            dynamic_replica_state_.reset();
-            dynamic_replica_state_.emplace();
-            dynamic_replica_state_->recreate_after = deadline;
+            cold_->dynamic_replica_state.reset();
+            cold_->dynamic_replica_state.emplace();
+            cold_->dynamic_replica_state->recreate_after = deadline;
             return;
         }
-        dynamic_replica_state_.reset();
+        cold_->dynamic_replica_state.reset();
+        ReleaseColdIfIdle();
     }
 
     [[nodiscard]] Lease& ActiveLease() const noexcept {
         if (!has_group_lease_) [[likely]] {
             return inline_lease_;
         }
-        return *group_lease_;
+        return *cold_->group_lease;
     }
-
-    // The first part sits in the object itself: every object has one today.
-    boost::container::small_vector<ObjectPart, 1> parts_;
 };
 
-static_assert(std::is_trivially_destructible_v<Lease> &&
-                  std::is_nothrow_default_constructible_v<Lease>,
-              "Lease must be trivially destructible and nothrow default "
-              "constructible for union lifetime and SetGroupLease noexcept "
-              "safety");
+static_assert(sizeof(ObjectMetadata) <= 120,
+              "ObjectMetadata grew past 120 B; keep cold state in "
+              "ColdMetadata");
 static_assert(!std::is_move_constructible_v<ObjectMetadata> &&
                   !std::is_copy_constructible_v<ObjectMetadata>,
               "ObjectMetadata must stay non-movable so inline_lease_ has a "
