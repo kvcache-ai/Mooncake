@@ -107,7 +107,17 @@ class EvictionCoordinator {
 
     void NotifyMemoryPressureSlow();
 
-    const Options options_;
+    void SetIdleSleepForTesting(std::chrono::milliseconds idle_sleep) {
+        {
+            std::lock_guard lock(mutex_);
+            options_.idle_sleep = idle_sleep;
+            mem_state_.store(MemState::kWakePending, std::memory_order_release);
+        }
+        wake_cv_.notify_all();
+    }
+
+    // Guarded by mutex_.
+    Options options_;
 
     alignas(64) std::atomic<MemState> mem_state_{MemState::kIdle};
 

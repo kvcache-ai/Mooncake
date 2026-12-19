@@ -8,6 +8,21 @@ if(USE_TENT)
 endif()
 add_test(NAME batch_submit_test COMMAND batch_submit_test)
 
+# Barex request planning is header-only and free of the accl_barex SDK, so it
+# is built even when USE_BAREX is off.
+add_executable(barex_planning_test ${WORKSPACE}/barex_planning_test.cpp)
+target_include_directories(barex_planning_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(barex_planning_test PRIVATE gtest gtest_main pthread)
+add_test(NAME barex_planning_test COMMAND barex_planning_test)
+
+# Submit-failure completion accounting is header-only too, but it drives the
+# real Slice / TransferTask / BatchDesc state machine from transfer_engine.
+add_executable(barex_completion_test ${WORKSPACE}/barex_completion_test.cpp)
+target_link_libraries(barex_completion_test PRIVATE transfer_engine gtest
+                                                    gtest_main pthread)
+add_test(NAME barex_completion_test COMMAND barex_completion_test)
+
 if(MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL)
   add_executable(task_congestion_observation_test
                  ${WORKSPACE}/task_congestion_observation_test.cpp)
@@ -174,6 +189,13 @@ target_link_libraries(rdma_posted_fifo_test PUBLIC transfer_engine gtest
                                                    gtest_main)
 add_test(NAME rdma_posted_fifo_test COMMAND rdma_posted_fifo_test)
 
+add_executable(rdma_dc_test ${WORKSPACE}/rdma_dc_test.cpp)
+target_link_libraries(rdma_dc_test PUBLIC transfer_engine gtest gtest_main)
+if(USE_MLX5DV)
+  target_compile_definitions(rdma_dc_test PRIVATE USE_MLX5DV)
+endif()
+add_test(NAME rdma_dc_test COMMAND rdma_dc_test)
+
 # Hardware-free regression tests for peer-rail pausing and the local-WC context
 # breaker. Both are plain per-worker-pool state, so this runs on every CI runner
 # without an RDMA device.
@@ -196,6 +218,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     "-Wl,--wrap=_ZNK8mooncake11RdmaContext14queryPortStateEP14ibv_port_state")
 endif()
 add_test(NAME worker_pool_rail_state_test COMMAND worker_pool_rail_state_test)
+
+add_executable(batch_cancel_test ${WORKSPACE}/batch_cancel_test.cpp)
+target_link_libraries(batch_cancel_test PUBLIC transfer_engine gtest gtest_main)
+add_test(NAME batch_cancel_test COMMAND batch_cancel_test)
 
 # Integration test for the monitorWorker reclaim tick (issue #1845). Self-skips
 # when no RDMA device is present, so safe to register with ctest.
@@ -256,6 +282,10 @@ add_test(NAME sender_credit_test COMMAND sender_credit_test)
 add_executable(rdma_native_notify_test ${WORKSPACE}/rdma_native_notify_test.cpp)
 target_link_libraries(rdma_native_notify_test PUBLIC transfer_engine gtest
                                                      gtest_main)
+if(UNIX AND NOT APPLE)
+  target_link_options(rdma_native_notify_test PRIVATE
+                      "-Wl,--wrap=ibv_create_comp_channel")
+endif()
 add_test(NAME rdma_native_notify_test COMMAND rdma_native_notify_test)
 set_tests_properties(rdma_native_notify_test PROPERTIES LABELS "rdma" TIMEOUT
                                                         120)
@@ -305,6 +335,21 @@ if(UNIX AND NOT APPLE)
     rdma_async_event_drain_test PRIVATE "-Wl,--wrap=ibv_get_async_event"
     "-Wl,--wrap=ibv_ack_async_event")
   add_test(NAME rdma_async_event_drain_test COMMAND rdma_async_event_drain_test)
+endif()
+
+# The sleep of the idle notification workers of rdma and rdma_twosided, on fake
+# CQs: completion-channel events and poll() are scripted through --wrap, which
+# only rewrites calls linked into the executable, so no RDMA device is needed.
+if(UNIX
+   AND NOT APPLE
+   AND NOT BUILD_SHARED_LIBS)
+  add_executable(rdma_notify_wait_test ${WORKSPACE}/rdma_notify_wait_test.cpp)
+  target_link_libraries(rdma_notify_wait_test PUBLIC transfer_engine gtest
+                                                     gtest_main)
+  target_link_options(
+    rdma_notify_wait_test PRIVATE "-Wl,--wrap=ibv_get_cq_event"
+    "-Wl,--wrap=ibv_ack_cq_events" "-Wl,--wrap=poll" "-Wl,--wrap=__poll_chk")
+  add_test(NAME rdma_notify_wait_test COMMAND rdma_notify_wait_test)
 endif()
 
 if(USE_CXL)
@@ -411,14 +456,30 @@ endif()
 if(USE_CUDA
    AND USE_INTRA_NVLINK
    AND NOT USE_HIP)
+  add_library(intranode_nvlink_fake_cuda SHARED
+              ${WORKSPACE}/intranode_nvlink_fake_cuda.cpp)
+  target_include_directories(intranode_nvlink_fake_cuda
+                             PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  set_target_properties(
+    intranode_nvlink_fake_cuda
+    PROPERTIES OUTPUT_NAME cuda
+               SOVERSION 1
+               LIBRARY_OUTPUT_DIRECTORY
+               "${CMAKE_CURRENT_BINARY_DIR}/intranode_nvlink_fake_cuda")
   add_executable(intranode_nvlink_local_registration_test
                  ${WORKSPACE}/intranode_nvlink_local_registration_test.cpp)
   target_compile_options(intranode_nvlink_local_registration_test
                          PRIVATE -UNDEBUG)
-  target_link_libraries(intranode_nvlink_local_registration_test
-                        PRIVATE transfer_engine CUDA::cuda_driver CUDA::cudart)
-  add_test(NAME intranode_nvlink_local_registration_test
-           COMMAND intranode_nvlink_local_registration_test)
+  target_link_libraries(
+    intranode_nvlink_local_registration_test
+    PRIVATE transfer_engine intranode_nvlink_fake_cuda CUDA::cudart)
+  add_test(
+    NAME intranode_nvlink_local_registration_test
+    COMMAND
+      bash -c
+      "export LD_LIBRARY_PATH=\"$1\${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"; exec \"$2\""
+      -- $<TARGET_FILE_DIR:intranode_nvlink_fake_cuda>
+      $<TARGET_FILE:intranode_nvlink_local_registration_test>)
 endif()
 
 if(USE_MNNVL)
@@ -950,4 +1011,8 @@ if(USE_CUDA OR USE_HIP)
                                                        gtest_main)
   add_test(NAME rdma_local_nic_gpu_test COMMAND rdma_local_nic_gpu_test)
   set_tests_properties(rdma_local_nic_gpu_test PROPERTIES LABELS "rdma;gpu")
+endif()
+
+if(COMMAND mooncake_set_heavy_compile_target)
+  mooncake_set_heavy_compile_target(tcp_write_visibility_test)
 endif()

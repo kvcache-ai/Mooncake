@@ -57,12 +57,11 @@ class MasterServiceTest : public ::testing::Test {
     static constexpr uint64_t kStrictTenantQuotaBytes = 4 * 1024 * 1024;
 
     void PauseReplicaCleanup(MasterService& service) {
-        MasterServiceTestPeer::ReplicaCleanupWorker(service).Stop();
+        MasterServiceTestPeer::PauseReplicaCleanup(service);
     }
 
     void ResumeReplicaCleanup(MasterService& service) {
-        MasterServiceTestPeer::ReplicaCleanupWorker(service).Start();
-        MasterServiceTestPeer::ReplicaCleanupWorker(service).Schedule();
+        MasterServiceTestPeer::ResumeReplicaCleanup(service);
     }
 
     std::shared_ptr<ClientLivenessRecord> FindClientLivenessForTest(
@@ -571,7 +570,7 @@ class MasterServiceTest : public ::testing::Test {
         return members;
     }
 
-    std::shared_ptr<Lease> GetGroupLeaseForTest(
+    std::shared_ptr<const Lease> GetGroupLeaseForTest(
         MasterService& service, const std::string& group_id,
         const std::string& tenant_id = "default") {
         const TenantId normalized_tenant =
@@ -586,7 +585,7 @@ class MasterServiceTest : public ::testing::Test {
         }
         for (const auto& member_key : ns->objects.GroupMembers(group_id)) {
             if (auto hold = ns->objects.Read(member_key)) {
-                return hold->metadata().lease_;
+                return hold->metadata().GroupLeaseShared();
             }
         }
         return nullptr;
