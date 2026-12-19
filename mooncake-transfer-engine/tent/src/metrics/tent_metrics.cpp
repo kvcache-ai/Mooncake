@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "tent/metrics/tent_metrics.h"
+#include "http_body_limit.h"
 
 #include <glog/logging.h>
 #include <tent/thirdparty/nlohmann/json.h>
@@ -211,6 +212,8 @@ Status TentMetrics::initHttpServer() {
     // auto-scanned, so a rank's metrics port stays predictable.
     http_server_ = std::make_unique<coro_http_server>(
         config_.http_server_threads, config_.http_port);
+    // Copied onto each connection at accept time.
+    http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
 
     registerHttpHandlers();
 

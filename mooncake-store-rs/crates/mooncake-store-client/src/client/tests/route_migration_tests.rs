@@ -134,6 +134,7 @@ fn explicit_copy_route_delta_preserves_existing_replicas_and_appends_targets() {
     let target_c_owner = ClientRuntimeId::new("store-c", ClientEpoch(1));
     let target_d_owner = ClientRuntimeId::new("store-d", ClientEpoch(1));
     let current = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("tenant-a::copy-key"),
         namespace: Some(NamespaceScope::with_defaults(Some("tenant-a"), None, None)),
         logical_key: Some("copy-key".to_string()),
@@ -228,6 +229,7 @@ fn explicit_move_route_delta_replaces_source_replica_with_target() {
     let replica_b_owner = ClientRuntimeId::new("store-b", ClientEpoch(1));
     let target_c_owner = ClientRuntimeId::new("store-c", ClientEpoch(1));
     let current = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("tenant-a::move-key"),
         namespace: Some(NamespaceScope::with_defaults(Some("tenant-a"), None, None)),
         logical_key: Some("move-key".to_string()),
@@ -306,6 +308,7 @@ fn explicit_move_route_delta_replaces_source_replica_with_target() {
 fn explicit_route_delta_rejects_missing_source_or_duplicate_targets() {
     let source_owner = ClientRuntimeId::new("store-a", ClientEpoch(1));
     let current = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("tenant-a::invalid-key"),
         namespace: Some(NamespaceScope::with_defaults(Some("tenant-a"), None, None)),
         logical_key: Some("invalid-key".to_string()),
@@ -2368,6 +2371,7 @@ fn explicit_source_selector_resolves_route_replica_by_segment_and_owner() {
     let source_owner = ClientRuntimeId::new("store-a", ClientEpoch(1));
     let replica_b_owner = ClientRuntimeId::new("store-b", ClientEpoch(1));
     let current = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("tenant-a::selector-key"),
         namespace: Some(NamespaceScope::with_defaults(Some("tenant-a"), None, None)),
         logical_key: Some("selector-key".to_string()),
@@ -2432,6 +2436,7 @@ fn explicit_source_selector_resolves_route_replica_by_segment_and_owner() {
 fn explicit_source_selector_rejects_missing_or_owner_mismatched_replicas() {
     let source_owner = ClientRuntimeId::new("store-a", ClientEpoch(1));
     let current = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("tenant-a::selector-invalid"),
         namespace: Some(NamespaceScope::with_defaults(Some("tenant-a"), None, None)),
         logical_key: Some("selector-invalid".to_string()),

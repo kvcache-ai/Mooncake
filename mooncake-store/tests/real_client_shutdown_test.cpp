@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <async_simple/coro/SyncAwait.h>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <filesystem>
@@ -49,6 +50,9 @@ class FileStorageShutdownTestPeer {
 };
 class RealClientShutdownTestPeer {
    public:
+    static bool AcceptsMounts(RealClient& c) {
+        return RpcDrainGuard::ScopedCall(c.mount_drain_).ok();
+    }
     static std::unique_ptr<RpcDrainGuard::ScopedCall> Enter(RealClient& c) {
         return std::make_unique<RpcDrainGuard::ScopedCall>(
             c.offload_rpc_drain_);
@@ -203,11 +207,24 @@ TEST_F(RealClientShutdownTest, CloseDrainsOffloadCallsBeforeStoppingExecutor) {
 }
 
 TEST_F(RealClientShutdownTest, GracePeriodKeepsAcceptingOffloadCalls) {
+    constexpr size_t size = 2 * facebook::cachelib::Slab::kSize;
+    std::unique_ptr<void, decltype(&std::free)> buffer(
+        std::aligned_alloc(facebook::cachelib::Slab::kSize, size), &std::free);
+    ASSERT_NE(buffer, nullptr);
     client->set_shutdown_grace_period(1);
     auto closed =
         std::async(std::launch::async, [&] { return client->tearDownAll(); });
-    std::this_thread::sleep_for(300ms);
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (RealClientShutdownTestPeer::AcceptsMounts(*client) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_FALSE(RealClientShutdownTestPeer::AcceptsMounts(*client));
     EXPECT_TRUE(RealClientShutdownTestPeer::Enter(*client)->ok());
+    // Caller-owned buffers must also be excluded from the closing snapshot.
+    std::vector<std::string> ids;
+    EXPECT_NE(client->mountSegment(buffer.get(), size, "tcp", "", ids), 0);
+    EXPECT_TRUE(ids.empty());
     EXPECT_EQ(closed.get(), 0);
 }
 

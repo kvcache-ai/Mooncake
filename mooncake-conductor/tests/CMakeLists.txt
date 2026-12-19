@@ -21,6 +21,7 @@ add_executable(
   zmq_client_test.cpp
   zmq_transport_test.cpp
   event_manager_test.cpp
+  engine_version_test.cpp
   conductor_service_test.cpp
   wire_types_test.cpp
   client_server_e2e_test.cpp
@@ -30,10 +31,11 @@ add_executable(
 target_link_libraries(conductor_test PRIVATE conductor_cpp_core
                                              ${CONDUCTOR_GTEST_LIBS})
 
-# Tests load golden vectors relative to this directory.
+# Paths for fixtures and configuration examples used by the tests.
 target_compile_definitions(
   conductor_test
-  PRIVATE CONDUCTOR_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+  PRIVATE CONDUCTOR_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+          CONDUCTOR_EXAMPLE_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../conf")
 
 add_test(NAME conductor_test COMMAND conductor_test)
 

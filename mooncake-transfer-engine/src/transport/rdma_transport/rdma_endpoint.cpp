@@ -14,6 +14,10 @@
 
 #include "transport/rdma_transport/rdma_endpoint.h"
 
+#ifdef WITH_METRICS
+#include "rail_metrics.h"
+#endif
+
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -377,6 +381,13 @@ void RdmaEndPoint::setPeerNicPath(const std::string &peer_nic_path) {
         return;
     }
     peer_nic_path_ = peer_nic_path;
+#ifdef WITH_METRICS
+    if (auto *registry = RailMetricsRegistry::instanceIfEnabled()) {
+        rail_counters_.store(
+            registry->getOrAdd(context_.deviceName(), peer_nic_path_),
+            std::memory_order_relaxed);
+    }
+#endif
 }
 
 std::string RdmaEndPoint::peerNicPath() const {
@@ -1395,6 +1406,15 @@ int RdmaEndPoint::submitPostSend(
         int wr_count = std::min(assigned_count, qp_avail);
         wr_count = std::min(wr_count, cq_remaining);
         if (wr_count <= 0) continue;
+
+        // A cancellation can arrive between QPs. Leave the entire chain
+        // untouched so the worker can fail just its cancelled entries after
+        // releasing the endpoint locks.
+        auto first = slice_list.begin() + start;
+        if (Transport::BatchDesc::cancelled_batches.load(
+                std::memory_order_relaxed) &&
+            std::any_of(first, first + wr_count, Transport::isSliceCancelled))
+            break;
 
         // All WRs of this chain go out in one ibv_post_send below, so stamp
         // them with one clock read rather than one per WR under lock_.
