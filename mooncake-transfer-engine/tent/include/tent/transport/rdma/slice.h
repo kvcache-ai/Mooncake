@@ -203,6 +203,9 @@ struct RdmaSlice {
     std::atomic<int> posted_dev{-1};
     uint64_t enqueue_ts = 0;
     uint64_t submit_ts = 0;
+    // A slice put back because its peer's descriptor or endpoint is still
+    // being set up in the background is not retried before this time.
+    uint64_t not_before_ts = 0;
     // Non-owning pointer to the per-worker RailMonitor for this slice's
     // target machine, resolved once in generatePostPath. Lets asyncPollCq
     // and disableEndpoint call markRecovered / markFailed without a
