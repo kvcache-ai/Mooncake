@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -64,6 +65,11 @@ struct NcclTransportConfig {
     // synchronization remains the caller's responsibility.
     int lsa_barrier_count = 0;
     bool require_lsa_multimem = false;
+
+    int gin_counter_count = 0;
+    bool nonblocking_init = false;
+    int init_deadline_ms = 0;
+    std::shared_ptr<std::atomic<bool>> init_cancel_flag;
 };
 
 struct NcclTransportProperties {

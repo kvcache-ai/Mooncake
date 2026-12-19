@@ -34,7 +34,7 @@ static std::string elastic_combine_jit_source(const char *ops_name,
            << "true, " << num_sms << ", " << num_warps << ", "
            << num_scaleup_ranks << ", " << hidden << ", "
            << num_max_tokens_per_rank << ", " << num_experts << ", " << num_topk
-           << ", Ops::kNumQPs, NUM_TIMEOUT_CYCLES>(p);\n"
+           << ", Ops::kNumQPs, -1>(p);\n"
            << "}\n";
     return source.str();
 }

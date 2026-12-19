@@ -36,8 +36,7 @@ static std::string elastic_dispatch_jit_source(
            << num_notify_warps << ", " << num_dispatch_warps << ", "
            << num_scaleup_ranks << ", " << num_hidden_bytes << ", "
            << num_sf_packs << ", " << num_max_tokens_per_rank << ", "
-           << num_experts << ", " << num_topk
-           << ", 1, Ops::kNumQPs, NUM_TIMEOUT_CYCLES>(p);\n"
+           << num_experts << ", " << num_topk << ", 1, Ops::kNumQPs, -1>(p);\n"
            << "}\n";
     return source.str();
 }

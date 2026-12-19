@@ -6,7 +6,9 @@
 #include <type_traits>
 
 #include <elastic/mooncake_ep_elastic_compiled.cuh>
+#include <elastic/mooncake_ep_elastic_launch.cuh>
 #include <elastic/mooncake_ep_elastic_ptx.cuh>
+#include <elastic/mooncake_ep_elastic_transport.cuh>
 #include <elastic/mooncake_ep_elastic_layout.cuh>
 
 #include <elastic/mooncake_ep_elastic_combine_utils.cuh>
@@ -21,6 +23,7 @@ struct CombineReduceEpilogueKernelArgs {
     void* bias_0;
     void* bias_1;
     int num_combined_tokens;
+    ElasticKernelFault fault;
 };
 
 static_assert(
@@ -97,6 +100,7 @@ __device__ __forceinline__ void combine_reduce_epilogue_kernel_impl(
     (__CUDA_ARCH__ >= 900)
     cudaGridDependencySynchronize();
 #endif
+    if (fault_detail::aborted(args.fault)) return;
 
     // Read from buffers and do reduction
     for (int token_idx = global_warp_idx; token_idx < num_combined_tokens;
@@ -107,6 +111,16 @@ __device__ __forceinline__ void combine_reduce_epilogue_kernel_impl(
         if (lane_idx < kNumTopk) {
             stored_dst_expert_idx = static_cast<int>(
                 combined_topk_idx[token_idx * kNumTopk + lane_idx]);
+            if (stored_dst_expert_idx >= 0 && args.fault.state) {
+                const int rank = stored_dst_expert_idx / kNumExpertsPerRank;
+                const int scaleout = rank / kNumScaleupRanks;
+                const int scaleup = rank % kNumScaleupRanks;
+                if (!(resolve_active_scaleout_mask(args.fault) &
+                      (uint64_t{1} << scaleout)) ||
+                    !(resolve_active_scaleup_mask(args.fault) &
+                      (uint64_t{1} << scaleup)))
+                    stored_dst_expert_idx = -1;
+            }
             stored_dst_rank_idx =
                 stored_dst_expert_idx >= 0
                     ? stored_dst_expert_idx / (kNumScaleoutRanks == 1
@@ -159,8 +173,13 @@ __device__ __forceinline__ void combine_reduce_epilogue_kernel_impl(
             static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
             /* Get source base */
             [=](const int& slot_idx) {
+#ifdef MOONCAKE_EP_USE_MUSA
+                const int safe_slot_idx = slot_idx;
+#else
+                const int safe_slot_idx = slot_idx < 0 ? 0 : slot_idx;
+#endif
                 return static_cast<combine_vec_t*>(
-                    comm_buffer.get_rank_buffer(slot_idx)
+                    comm_buffer.get_rank_buffer(safe_slot_idx)
                         .get_token_buffer(token_idx)
                         .get_base_ptr());
             },

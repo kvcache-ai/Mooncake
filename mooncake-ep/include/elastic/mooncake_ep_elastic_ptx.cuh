@@ -615,6 +615,16 @@ __forceinline__ __device__ void st_release_sys(void* ptr, dtype_t value) {
 #endif
 }
 
+__forceinline__ __device__ void st_release_gpu(int* ptr, int value) {
+#ifdef MOONCAKE_EP_USE_MUSA
+    __threadfence();
+    *static_cast<volatile int*>(ptr) = value;
+#else
+    asm volatile("st.release.gpu.global.s32 [%0], %1;" ::"l"(ptr), "r"(value)
+                 : "memory");
+#endif
+}
+
 // Adjust registers
 template <int kNumRegs>
 __device__ __forceinline__ void warpgroup_reg_alloc() {

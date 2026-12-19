@@ -166,7 +166,15 @@ PYBIND11_MODULE(_ep, m) {
 #endif
 
 #ifdef MOONCAKE_EP_HAS_ELASTIC
-    py::class_<MooncakeElasticBuffer>(m, "ElasticBuffer")
+    py::class_<NcclInitCancelToken, std::shared_ptr<NcclInitCancelToken>>(
+        m, "NcclInitCancelToken")
+        .def(py::init<>())
+        .def("cancel", &NcclInitCancelToken::cancel)
+        .def("is_cancelled", &NcclInitCancelToken::is_cancelled);
+
+    auto elastic_buffer = py::class_<MooncakeElasticBuffer>(m, "ElasticBuffer");
+    elastic_buffer.attr("_combine_checks_fault") = true;
+    elastic_buffer
         .def(py::init<int, int, int64_t, int64_t, int64_t, int64_t, bool, bool,
                       bool, bool, bool, int, int, int, int, std::string,
                       std::vector<int32_t>>(),
@@ -183,7 +191,8 @@ PYBIND11_MODULE(_ep, m) {
         .def(py::init<int, int, int, int, int64_t, int64_t, int64_t, int64_t,
                       bool, bool, bool, bool, bool, int, int, int, int,
                       std::string, std::vector<int32_t>, std::vector<int32_t>,
-                      std::function<bool(bool)>>(),
+                      std::function<bool(bool)>, int,
+                      std::shared_ptr<NcclInitCancelToken>>(),
              py::arg("transport_rank"), py::arg("capacity_ranks"),
              py::arg("logical_rank"), py::arg("logical_num_ranks"),
              py::arg("num_buffer_bytes"), py::arg("num_max_tokens_per_rank"),
@@ -195,9 +204,25 @@ PYBIND11_MODULE(_ep, m) {
              py::arg("num_gpu_timeout_secs"), py::arg("transport"),
              py::arg("nccl_unique_id"), py::arg("logical_to_transport_slots"),
              py::arg("init_status_callback") = std::function<bool(bool)>{},
+             py::arg("init_deadline_ms") = 0,
+             py::arg("init_cancel_token") =
+                 std::shared_ptr<NcclInitCancelToken>{},
              py::call_guard<py::gil_scoped_release>())
         .def("destroy", &MooncakeElasticBuffer::destroy,
              py::call_guard<py::gil_scoped_release>())
+        .def("abort", &MooncakeElasticBuffer::abort,
+             py::call_guard<py::gil_scoped_release>())
+        .def("query_fault_status", &MooncakeElasticBuffer::query_fault_status)
+        .def("run_recovery_fence", &MooncakeElasticBuffer::run_recovery_fence,
+             py::arg("alive_scaleout_mask"), py::arg("stream_ptr") = 0,
+             py::call_guard<py::gil_scoped_release>())
+        .def("cleanup_and_apply_masks",
+             &MooncakeElasticBuffer::cleanup_and_apply_masks,
+             py::arg("active_scaleout_mask"), py::arg("active_scaleup_mask"),
+             py::arg("stream_ptr") = 0,
+             py::call_guard<py::gil_scoped_release>())
+        .def("get_active_masks", &MooncakeElasticBuffer::get_active_masks)
+        .def("get_recovery_epoch", &MooncakeElasticBuffer::get_recovery_epoch)
         .def("using_nccl", &MooncakeElasticBuffer::using_nccl)
         .def_static("calculate_buffer_size",
                     &MooncakeElasticBuffer::calculate_buffer_size)
