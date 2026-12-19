@@ -1425,6 +1425,92 @@ TEST_F(RealClientTest, PosixDfsHostReadsSkipStagingBuffer) {
     EXPECT_EQ(scattered, source);
 }
 
+TEST_F(RealClientTest, BufferedDiskHostReadsSkipStagingBuffer) {
+    ScopedEnvVar use_uring("MOONCAKE_OFFLOAD_USE_URING", "false");
+    char path[] = "/tmp/mooncake_disk_direct_XXXXXX";
+    ASSERT_NE(mkdtemp(path), nullptr);
+    ssd_path_ = path;
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                  .set_root_fs_dir(ssd_path_)
+                                  .set_default_kv_lease_ttl(1000)
+                                  .build()));
+    master_address_ = master_.master_address();
+    constexpr char kClientAddress[] = "localhost:17826";
+    ASSERT_EQ(
+        py_client_->setup_real(kClientAddress, "P2PHANDSHAKE", 16 * 1024 * 1024,
+                               16 * 1024 * 1024, "tcp", "", master_address_),
+        0);
+
+    constexpr size_t kObjectSize = 64 * 1024;
+    const std::vector<std::string> keys = {"disk_direct_a", "disk_direct_b"};
+    const std::vector<std::string> values = {std::string(kObjectSize, 'A'),
+                                             std::string(kObjectSize, 'B')};
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_EQ(py_client_->put(keys[i], values[i]), 0);
+    }
+
+    // Disk publication is asynchronous. Wait for both replicas, then remove
+    // the memory copies so the reads must select DISK.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    std::vector<Replica::Descriptor> disks(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        bool ready = false;
+        while (std::chrono::steady_clock::now() < deadline && !ready) {
+            for (const auto& replica : py_client_->get_replica_desc(keys[i])) {
+                if (replica.is_disk_replica()) {
+                    disks[i] = replica;
+                    ready = true;
+                    break;
+                }
+            }
+            if (!ready)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ASSERT_TRUE(ready) << keys[i] << " did not acquire a DISK replica";
+    }
+    for (const auto& key : keys) {
+        bool cleared = false;
+        while (std::chrono::steady_clock::now() < deadline && !cleared) {
+            cleared = py_client_->batch_replica_clear({key}, kClientAddress) ==
+                      std::vector<std::string>{key};
+            if (!cleared) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        ASSERT_TRUE(cleared) << key << " still has a leased memory replica";
+    }
+    for (const auto& key : keys) {
+        const auto replicas = py_client_->get_replica_desc(key);
+        ASSERT_EQ(replicas.size(), 1);
+        ASSERT_TRUE(replicas.front().is_disk_replica());
+    }
+
+    // A staging arena smaller than one object makes successful reads depend
+    // on writing directly into the caller's ordinary host buffers.
+    auto original_arena = std::move(py_client_->client_buffer_allocator_);
+    py_client_->client_buffer_allocator_ = ClientBufferAllocator::create(4096);
+    std::string first(kObjectSize, '\0');
+    std::string second(kObjectSize, '\0');
+    EXPECT_EQ(py_client_->get_into(keys[0], first.data(), first.size()),
+              static_cast<int64_t>(kObjectSize));
+    EXPECT_EQ(first, values[0]);
+    const auto results = py_client_->batch_get_into(
+        keys, {first.data(), second.data()}, {first.size(), second.size()});
+    EXPECT_EQ(results, (std::vector<int64_t>{kObjectSize, kObjectSize}));
+    EXPECT_EQ(first, values[0]);
+    EXPECT_EQ(second, values[1]);
+
+    // A short read must report failure; bytes already written to the caller
+    // buffer are invalid after that result.
+    std::filesystem::resize_file(disks[0].get_disk_descriptor().file_path,
+                                 kObjectSize / 2);
+    first.assign(kObjectSize, '\x7f');
+    EXPECT_LT(py_client_->get_into(keys[0], first.data(), first.size()), 0);
+    EXPECT_NE(first, std::string(kObjectSize, '\x7f'));
+    py_client_->client_buffer_allocator_ = std::move(original_arena);
+}
+
 #ifdef MOONCAKE_TEST_CUDA_H2D
 TEST_F(RealClientTest, LastHitOnlyGpuCheckpointRoundTrip) {
     int device_count = 0;

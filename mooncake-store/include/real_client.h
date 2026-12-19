@@ -1677,6 +1677,11 @@ class RealClient : public PyClient {
     bool can_use_direct_dfs_read(const Replica::Descriptor &replica,
                                  const std::vector<void *> &buffers) const;
 
+    // Buffered DISK reads can target host memory directly. Device buffers
+    // and O_DIRECT file reads keep the aligned staging-buffer path.
+    bool can_use_direct_disk_read(const Replica::Descriptor &replica,
+                                  void *buffer) const;
+
     std::unordered_map<std::string, MountedSegmentRecord>
         mounted_segment_records_;
     std::mutex mounted_segment_records_mutex_;

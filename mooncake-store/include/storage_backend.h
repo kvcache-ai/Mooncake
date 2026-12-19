@@ -649,6 +649,12 @@ class StorageBackend {
 
     void UpdateFileRecordKey(const std::string& path, const std::string& key);
 
+    // Buffered POSIX reads accept arbitrary host destinations. io_uring
+    // reads use O_DIRECT and require aligned buffers/lengths/offsets.
+    bool SupportsArbitraryHostReadBuffers() const noexcept {
+        return !use_uring_;
+    }
+
     /**
      * @brief Loads an object into slices
      * @param path path for the object
