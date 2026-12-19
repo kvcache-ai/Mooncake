@@ -260,7 +260,8 @@ int RdmaEndPoint::deconstructUnlocked() {
         // Destroy notification QP
         if (notify_qp_) {
             // Unregister from transport before destroying
-            context_->transport_.unregisterNotifyQp(notify_qp_->qp_num);
+            context_->transport_.unregisterNotifyQp(context_,
+                                                    notify_qp_->qp_num, this);
             if (context_->verbs_.ibv_destroy_qp(notify_qp_)) {
                 PLOG(ERROR) << "Failed to destroy notification QP";
                 result = -1;
@@ -618,8 +619,8 @@ Status RdmaEndPoint::connect(const std::string& peer_server_name,
                 // sends the moment its own handshake returns must find this
                 // endpoint, and a completion cannot arrive before the RECVs
                 // are there anyway.
-                context_->transport_.registerNotifyQp(notify_qp_->qp_num,
-                                                      shared_from_this());
+                context_->transport_.registerNotifyQp(
+                    context_, notify_qp_->qp_num, shared_from_this());
                 notify_connected_ = true;
                 repostAllNotifyRecvs();
             }
@@ -716,7 +717,7 @@ Status RdmaEndPoint::accept(const BootstrapDesc& peer_desc,
         if (rc) {
             notify_connected_ = false;
         } else {
-            context_->transport_.registerNotifyQp(notify_qp_->qp_num,
+            context_->transport_.registerNotifyQp(context_, notify_qp_->qp_num,
                                                   shared_from_this());
             notify_connected_ = true;
             repostAllNotifyRecvs();
