@@ -286,6 +286,9 @@ tl::expected<void, ErrorCode> RealClient::Destroy() {
 tl::expected<void, ErrorCode> RealClient::DestroyLocked(
     std::shared_ptr<ClientServiceImpl> service) {
     if (state_.load(std::memory_order_acquire) == State::CLOSED) {
+        if (shm_shutdown_failed_) {
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        }
         return {};
     }
 
@@ -314,33 +317,34 @@ tl::expected<void, ErrorCode> RealClient::DestroyLocked(
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
-    service.reset();
-    protocol_ = "";
-    // Detach the map, then tear down each context under its own lock.
-    std::unordered_map<UUID, std::shared_ptr<ShmContext>, boost::hash<UUID>>
-        contexts;
+    decltype(shm_contexts_) contexts;
     {
         SharedMutexLocker lock(&dummy_client_mutex_);
         contexts.swap(shm_contexts_);
     }
-    for (auto& entry : contexts) {
-        ShmContext& context = *entry.second;
-        SharedMutexLocker lock(&context.mutex_);
-        context.client_buffer_allocator_.reset();
-
-        for (auto& seg : context.mapped_shms_) {
-            if (seg.shm_buffer_) {
-                // Memory mapped from memfd needs munmap
-                if (munmap(seg.shm_buffer_, seg.shm_size_) != 0) {
-                    LOG(ERROR) << "Failed to unmap shm: " << seg.shm_name_
-                               << ", error: " << strerror(errno);
-                }
-                seg.shm_buffer_ = nullptr;
+    if (service) {
+        shm_shutdown_failed_ =
+            retry_quarantined_shms(*service) != ErrorCode::OK;
+        for (auto& [id, context] : contexts) {
+            if (release_shm_context(*service, *context, std::nullopt) !=
+                ErrorCode::OK) {
+                LOG(ERROR) << "Failed to release SHM at shutdown, client_id="
+                           << id;
+                shm_shutdown_failed_ = true;
             }
         }
-        context.mapped_shms_.clear();
+    } else {
+        MutexLocker lock(&quarantine_mutex_);
+        shm_shutdown_failed_ = !contexts.empty() || !quarantine_shms_.empty();
     }
+    service.reset();
+    protocol_ = "";
     state_.store(State::CLOSED, std::memory_order_release);
+    if (shm_shutdown_failed_) {
+        LOG(ERROR) << "SHM cleanup failed at shutdown, retaining mappings "
+                      "until process exit";
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
     return {};
 }
 
@@ -420,7 +424,11 @@ void RealClient::dummy_client_monitor_func() {
 
         // Unmap expired clients
         for (auto& client_id : expired_clients) {
-            unmap_shm_internal(client_id);
+            auto result = unmap_shm_internal(client_id);
+            if (!result) {
+                LOG(ERROR) << "Expired SHM cleanup failed, client_id="
+                           << client_id << ", error=" << result.error();
+            }
         }
 
         std::this_thread::sleep_for(
@@ -584,7 +592,10 @@ std::shared_ptr<RealClient::ShmContext> RealClient::find_shm_context(
     const UUID& client_id) {
     SharedMutexLocker lock(&dummy_client_mutex_, shared_lock);
     auto it = shm_contexts_.find(client_id);
-    return it == shm_contexts_.end() ? nullptr : it->second;
+    if (it == shm_contexts_.end() || it->second->state_ == ShmState::UNMAPPING) {
+        return nullptr;
+    }
+    return it->second;
 }
 
 tl::expected<void, ErrorCode> RealClient::map_shm_internal(
@@ -609,7 +620,25 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
     // Only the registration path installs a new pool. Keep the check valid
     // until publication without holding the global context lock across TE.
     MutexLocker registration_lock(&shm_registration_mutex_);
-    if (auto context_ptr = find_shm_context(client_id)) {
+    std::shared_ptr<ShmContext> context_ptr;
+    bool cleaning = false;
+    {
+        SharedMutexLocker lock(&dummy_client_mutex_, shared_lock);
+        auto it = shm_contexts_.find(client_id);
+        if (it != shm_contexts_.end()) {
+            context_ptr = it->second;
+            cleaning = context_ptr->state_ != ShmState::ACTIVE;
+        }
+    }
+    if (cleaning) {
+        LOG(ERROR) << "SHM cleanup in progress, client_id=" << client_id
+                   << ", base=" << dummy_base_addr;
+        if (fd >= 0 && close(fd) != 0) {
+            LOG(ERROR) << "Failed to close rejected SHM fd: " << strerror(errno);
+        }
+        return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    if (context_ptr) {
         auto& context = *context_ptr;
         SharedMutexLocker lock(&context.mutex_, shared_lock);
         for (const auto& shm : context.mapped_shms_) {
@@ -738,139 +767,159 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
 
 tl::expected<void, ErrorCode> RealClient::unregister_shm_buffer_internal(
     uint64_t dummy_base_addr, const UUID& client_id) {
-    auto service = GetService();
-    if (!service) {
-        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
-        return tl::unexpected(service.error());
-    }
-    auto context_ptr = find_shm_context(client_id);
-    if (!context_ptr) {
-        LOG(INFO) << "client_id=" << client_id << ", shm already unmapped";
-        return {};
-    }
-    ShmContext& context = *context_ptr;
-    SharedMutexLocker lock(
-        &context.mutex_);  // exclusive: modifies mapped_shms_
-
-    // Find the shm corresponding to this dummy address
-    auto shm_it = context.mapped_shms_.end();
-    for (auto sit = context.mapped_shms_.begin();
-         sit != context.mapped_shms_.end(); ++sit) {
-        if (dummy_base_addr == sit->dummy_base_addr_) {
-            shm_it = sit;
-            break;
-        }
-    }
-
-    if (shm_it == context.mapped_shms_.end()) {
-        std::stringstream addr_stream;
-        addr_stream << "0x" << std::hex << dummy_base_addr;
-        LOG(ERROR) << "Share memory not found for dummy address: "
-                   << addr_stream.str() << " (client_id: " << client_id << ")";
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    if (context.client_buffer_allocator_ &&
-        context.client_buffer_allocator_->getBase() == shm_it->shm_buffer_) {
-        context.client_buffer_allocator_.reset();
-    }
-    // Unmap and clean up the shm
-    tl::expected<void, ErrorCode> cleanup_result;
-    if (shm_it->shm_buffer_) {
-        // Unregister from transfer engine if it was registered
-        if (shm_it->shm_size_ > 0) {
-            // Matching the usage in unmap_shm_internal
-            auto res =
-                (*service)->unregisterLocalMemory(shm_it->shm_buffer_, true);
-            if (!res) {
-                LOG(WARNING)
-                    << "Failed to unregister local memory for shared memory: "
-                    << shm_it->shm_name_
-                    << ", error: " << toString(res.error());
-                cleanup_result = res;
-            }
-        }
-
-        if (munmap(shm_it->shm_buffer_, shm_it->shm_size_) != 0) {
-            LOG(ERROR) << "Failed to munmap shared memory: "
-                       << shm_it->shm_name_ << ", error: " << strerror(errno);
-            cleanup_result = tl::unexpected(ErrorCode::INTERNAL_ERROR);
-        } else {
-            LOG(INFO) << "Unmapped and cleaned up shared memory: "
-                      << shm_it->shm_name_ << ", client_id=" << client_id
-                      << ", dummy_base_addr=0x" << std::hex
-                      << shm_it->dummy_base_addr_ << std::dec
-                      << ", shm_buffer=" << shm_it->shm_buffer_
-                      << ", shm_size=" << shm_it->shm_size_;
-        }
-    }
-
-    // Remove shm from list
-    context.mapped_shms_.erase(shm_it);
-
-    return cleanup_result;
+    return cleanup_shm(client_id, dummy_base_addr);
 }
 
-// TODO(v6 S2-04): Keep mappings alive while RPC handlers hold them and retain
-// them for retry if transfer-engine unregistration fails.
 tl::expected<void, ErrorCode> RealClient::unmap_shm_internal(
     const UUID& client_id) {
+    return cleanup_shm(client_id, std::nullopt);
+}
+
+tl::expected<void, ErrorCode> RealClient::cleanup_shm(
+    const UUID& client_id, std::optional<uint64_t> base) {
     auto service = GetService();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        // INTERNAL_ERROR on the single-buffer RPC acknowledges detachment.
+        if (base && service.error() == ErrorCode::INTERNAL_ERROR) {
+            return tl::unexpected(ErrorCode::RPC_FAIL);
+        }
         return tl::unexpected(service.error());
     }
-    std::shared_ptr<ShmContext> context_ptr;
+
+    std::shared_ptr<ShmContext> context;
     {
+        // Claim this context before retrying unrelated mappings. A delayed
+        // cleanup must never look up a replacement context by the same UUID.
+        MutexLocker registration_lock(&shm_registration_mutex_);
         SharedMutexLocker lock(&dummy_client_mutex_);
         auto it = shm_contexts_.find(client_id);
-        if (it == shm_contexts_.end()) {
-            LOG(INFO) << "client_id=" << client_id << ", shm already unmapped";
-            return {};
+        if (it != shm_contexts_.end()) {
+            context = it->second;
+            if (context->state_ != ShmState::ACTIVE) {
+                LOG(ERROR) << "Concurrent SHM cleanup, client_id=" << client_id;
+                return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+            context->state_ =
+                base ? ShmState::UNREGISTERING : ShmState::UNMAPPING;
         }
-        context_ptr = it->second;
-        shm_contexts_.erase(it);
     }
 
-    ShmContext& context = *context_ptr;
-    SharedMutexLocker lock(&context.mutex_);
-    context.client_buffer_allocator_.reset();
-
-    bool had_error = false;
-    for (auto& shm : context.mapped_shms_) {
-        if (!shm.shm_buffer_) {
-            continue;
-        }
-        if (shm.shm_size_ > 0) {
-            auto rc = (*service)->unregisterLocalMemory(shm.shm_buffer_, true);
-            if (!rc) {
-                LOG(WARNING) << "Failed to unregister memory for "
-                             << shm.shm_name_ << ", client_id=" << client_id
-                             << ", error=" << toString(rc.error())
-                             << ", proceeding with cleanup";
-                had_error = true;
+    // A retry cannot change the result of the current request. A missing
+    // group or segment is a successful replay of an earlier removal.
+    (void)retry_quarantined_shms(**service);
+    if (!context) return {};
+    const auto result = release_shm_context(**service, *context, base);
+    {
+        SharedMutexLocker lock(&dummy_client_mutex_);
+        context->state_ = ShmState::ACTIVE;
+        // Once detached, a failed release belongs only to the quarantine.
+        // A returning Dummy can install a new mapping of the same memfd.
+        if (!base && result != ErrorCode::RPC_FAIL) {
+            auto it = shm_contexts_.find(client_id);
+            if (it != shm_contexts_.end() && it->second == context) {
+                shm_contexts_.erase(it);
             }
         }
-        if (munmap(shm.shm_buffer_, shm.shm_size_) != 0) {
-            LOG(WARNING) << "munmap failed for " << shm.shm_name_
-                         << ", client_id=" << client_id << ": "
-                         << strerror(errno);
-            had_error = true;
-        } else {
-            LOG(INFO) << "Unmapped shared memory: " << shm.shm_name_
-                      << ", client_id=" << client_id << ", dummy_base_addr=0x"
-                      << std::hex << shm.dummy_base_addr_ << std::dec
-                      << ", shm_buffer=" << shm.shm_buffer_
-                      << ", shm_size=" << shm.shm_size_;
-        }
     }
-    context.mapped_shms_.clear();
-    if (had_error) {
-        LOG(ERROR) << "Failed to unmap shared memory for client_id="
-                   << client_id;
-        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    if (result != ErrorCode::OK) {
+        return tl::unexpected(base ? result : ErrorCode::INTERNAL_ERROR);
     }
     return {};
+}
+
+ErrorCode RealClient::release_shm_context(ClientServiceImpl& service,
+                                          ShmContext& context,
+                                          std::optional<uint64_t> base) {
+    std::list<MappedShm> detached;
+    try {
+        // Wait for this Dummy's synchronous readers only. Allocate the list
+        // nodes before detaching so retaining a failure needs no allocation.
+        SharedMutexLocker lock(&context.mutex_);
+        auto& active = context.mapped_shms_;
+        auto& pool = context.client_buffer_allocator_;
+        if (base) {
+            auto it = std::find_if(active.begin(), active.end(),
+                                   [&](const auto& shm) {
+                                       return shm.dummy_base_addr_ == *base;
+                                   });
+            if (it == active.end()) return ErrorCode::OK;
+            detached.push_back(std::move(*it));
+            active.erase(it);
+            if (pool && pool->getBase() == detached.front().shm_buffer_) {
+                pool.reset();
+            }
+        } else {
+            detached.resize(active.size());
+            std::move(active.begin(), active.end(), detached.begin());
+            active.clear();
+            pool.reset();
+        }
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Failed to prepare SHM cleanup: " << e.what();
+        // No detachment was confirmed. Keep the registration retryable.
+        return ErrorCode::RPC_FAIL;
+    }
+    return release_shms(service, detached);
+}
+
+ErrorCode RealClient::retry_quarantined_shms(ClientServiceImpl& service) {
+    std::list<MappedShm> retry;
+    {
+        MutexLocker lock(&quarantine_mutex_);
+        retry.swap(quarantine_shms_);
+    }
+    return release_shms(service, retry);
+}
+
+ErrorCode RealClient::release_shms(ClientServiceImpl& service,
+                                   std::list<MappedShm>& mappings) {
+    // Each batch has a single owner. Retry by the original Real address,
+    // never by a Dummy address that may now refer to a new mapping.
+    for (auto it = mappings.begin(); it != mappings.end();) {
+        if (it->release(service) == ErrorCode::OK) {
+            it = mappings.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (mappings.empty()) return ErrorCode::OK;
+    MutexLocker lock(&quarantine_mutex_);
+    quarantine_shms_.splice(quarantine_shms_.end(), mappings);
+    return ErrorCode::INTERNAL_ERROR;
+}
+
+ErrorCode RealClient::MappedShm::release(ClientServiceImpl& service) {
+    if (!shm_buffer_) return ErrorCode::OK;
+    if (te_registered_) {
+        try {
+            auto result = service.unregisterLocalMemory(shm_buffer_, true);
+            if (!result) {
+                LOG(ERROR) << "SHM unregistration failed: " << shm_name_
+                           << ", real_addr=" << shm_buffer_
+                           << ", error=" << result.error();
+                return result.error();
+            }
+            te_registered_ = false;
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "SHM unregistration threw for " << shm_name_
+                       << ", real_addr=" << shm_buffer_ << ": " << e.what();
+            return ErrorCode::INTERNAL_ERROR;
+        } catch (...) {
+            LOG(ERROR) << "Unknown SHM unregistration failure for " << shm_name_
+                       << ", real_addr=" << shm_buffer_;
+            return ErrorCode::INTERNAL_ERROR;
+        }
+    }
+    if (munmap(shm_buffer_, shm_size_) != 0) {
+        const int error = errno;
+        LOG(ERROR) << "Failed to unmap " << shm_name_
+                   << ", real_addr=" << shm_buffer_ << ", size=" << shm_size_
+                   << ": " << strerror(error);
+        return ErrorCode::INTERNAL_ERROR;
+    }
+    shm_buffer_ = nullptr;
+    return ErrorCode::OK;
 }
 
 tl::expected<std::vector<void*>, ErrorCode> RealClient::translate_dummy_buffers(
