@@ -20,28 +20,484 @@
 
 #include <gtest/gtest.h>
 #include <rdma/fabric.h>
+#include <rdma/fi_endpoint.h>
+#include <rdma/fi_eq.h>
+#include <rdma/fi_errno.h>
+#include <rdma/fi_rma.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "tent/common/config.h"
 #include "tent/common/types.h"
+#include "tent/common/utils/os.h"
 #include "tent/transfer_engine.h"
+#include "tent/transport/fabric/fabric_transport.h"
 
 namespace mooncake {
 namespace tent {
+
+// Keep the real registration, planner, posting and completion accounting.
+// Only provider handles and worker scheduling are test-owned.
+class FabricContextTestPeer {
+   public:
+    static void configure(FabricContext& context, fid_domain* domain,
+                          fid_ep* ep, fid_av* av, fid_cq* cq) {
+        context.domain_ = domain;
+        context.ep_ = ep;
+        context.av_ = av;
+        context.cq_ = cq;
+        context.credits_ = 8;
+        context.name_ = "fake-fabric-nic";
+    }
+
+    static void progress(FabricContext& context) {
+        {
+            std::lock_guard<std::mutex> guard(context.queue_mutex_);
+            context.pending_.insert(context.pending_.end(),
+                                    context.queue_.begin(),
+                                    context.queue_.end());
+            context.queue_.clear();
+            context.queue_nonempty_.store(false, std::memory_order_release);
+        }
+        context.postPending(getCurrentTimeInNano());
+        context.pollCompletions();
+    }
+};
+
+class FabricTransportTestPeer {
+   public:
+    static std::shared_ptr<FabricLocalBuffer> buffer(FabricTransport& transport,
+                                                     uint64_t addr) {
+        std::shared_lock<std::shared_mutex> guard(transport.buffers_mutex_);
+        auto it = transport.buffers_.find(addr);
+        return it == transport.buffers_.end() ? nullptr : it->second;
+    }
+
+    static void configure(FabricTransport& transport,
+                          std::shared_ptr<ControlService> metadata,
+                          std::unique_ptr<FabricContext> context) {
+        transport.metadata_ = std::move(metadata);
+        transport.contexts_.push_back(std::move(context));
+        transport.profile_ = findFabricProfile("tcp");
+        transport.slice_size_ = 4096;
+        // Report active reservations immediately; no timing-based test gate.
+        transport.params_.quiesce_timeout_ms = 0;
+        transport.installed_ = true;
+    }
+
+    static void close(FabricTransport& transport) {
+        transport.closeContexts();
+        transport.installed_ = false;
+        transport.metadata_.reset();
+    }
+};
+
 namespace {
+
+// A READ is accepted at post time, but DMA and its CQ entry are withheld until
+// the test explicitly enables completion. No transport method is mocked.
+class FakeFabricProvider {
+   public:
+    static constexpr size_t kLength = 4096;
+    std::vector<uint8_t> local = std::vector<uint8_t>(kLength, 0);
+    std::vector<uint8_t> remote = std::vector<uint8_t>(kLength, 0x5a);
+    std::function<bool()> on_insert;
+    std::function<bool()> on_register;
+    bool completions_enabled = false;
+    bool removal_succeeded = false;
+    size_t posts_after_remove_ok = 0;
+
+    FakeFabricProvider() {
+        fid_ops_.size = sizeof(fid_ops_);
+        fid_ops_.close = [](fid*) { return 0; };
+        mr_ops_.size = sizeof(mr_ops_);
+        mr_ops_.reg = registerMemory;
+        av_ops_.size = sizeof(av_ops_);
+        av_ops_.insert = insertAddress;
+        rma_ops_.size = sizeof(rma_ops_);
+        rma_ops_.read = postRead;
+        cq_ops_.size = sizeof(cq_ops_);
+        cq_ops_.read = readCompletion;
+        domain_.fid.fclass = FI_CLASS_DOMAIN;
+        domain_.fid.context = this;
+        domain_.fid.ops = &fid_ops_;
+        domain_.mr = &mr_ops_;
+        ep_.fid.fclass = FI_CLASS_EP;
+        ep_.fid.context = this;
+        ep_.fid.ops = &fid_ops_;
+        ep_.rma = &rma_ops_;
+        av_.fid.fclass = FI_CLASS_AV;
+        av_.fid.context = this;
+        av_.fid.ops = &fid_ops_;
+        av_.ops = &av_ops_;
+        cq_.fid.fclass = FI_CLASS_CQ;
+        cq_.fid.context = this;
+        cq_.fid.ops = &fid_ops_;
+        cq_.ops = &cq_ops_;
+        for (size_t i = 0; i < mrs_.size(); ++i) {
+            auto& mr = mrs_[i];
+            mr.fid.fclass = FI_CLASS_MR;
+            mr.fid.context = this;
+            mr.fid.ops = &fid_ops_;
+            mr.mem_desc = &mr;
+            mr.key = 17 + i;
+        }
+    }
+
+    std::unique_ptr<FabricContext> makeContext() {
+        auto context = std::make_unique<FabricContext>();
+        FabricContextTestPeer::configure(*context, &domain_, &ep_, &av_, &cq_);
+        return context;
+    }
+
+   private:
+    struct PendingRead {
+        void* local;
+        size_t length;
+        void* context;
+    };
+
+    static int registerMemory(fid* domain, const void* buffer, size_t length,
+                              uint64_t access, uint64_t offset, uint64_t,
+                              uint64_t flags, fid_mr** mr, void*) {
+        auto& self = *static_cast<FakeFabricProvider*>(domain->context);
+        const uint64_t required =
+            FI_READ | FI_WRITE | FI_REMOTE_READ | FI_REMOTE_WRITE;
+        if (buffer != self.local.data() || length != kLength ||
+            access != required || offset != 0 || flags != 0)
+            return -FI_EINVAL;
+        const size_t index = self.next_mr_.fetch_add(1);
+        if (index >= self.mrs_.size()) return -FI_ENOSPC;
+        if (self.on_register && !self.on_register()) return -FI_ECANCELED;
+        *mr = &self.mrs_[index];
+        return 0;
+    }
+
+    static int insertAddress(fid_av* av, const void*, size_t count,
+                             fi_addr_t* address, uint64_t flags, void*) {
+        auto& self = *static_cast<FakeFabricProvider*>(av->fid.context);
+        if (count != 1 || flags != 0) return -FI_EINVAL;
+        if (self.on_insert && !self.on_insert()) return -FI_ECANCELED;
+        *address = 1;
+        return 1;
+    }
+
+    static ssize_t postRead(fid_ep* ep, void* buffer, size_t length, void* desc,
+                            fi_addr_t peer, uint64_t address, uint64_t key,
+                            void* context) {
+        auto& self = *static_cast<FakeFabricProvider*>(ep->fid.context);
+        const bool known_desc = std::any_of(
+            self.mrs_.begin(), self.mrs_.end(),
+            [desc](const fid_mr& mr) { return desc == mr.mem_desc; });
+        if (buffer != self.local.data() || length != kLength || !known_desc ||
+            peer != 1 ||
+            address != reinterpret_cast<uint64_t>(self.remote.data()) ||
+            key != 41)
+            return -FI_EINVAL;
+        if (self.removal_succeeded) ++self.posts_after_remove_ok;
+        self.reads_.push_back({buffer, length, context});
+        return 0;
+    }
+
+    static ssize_t readCompletion(fid_cq* cq, void* buffer, size_t count) {
+        auto& self = *static_cast<FakeFabricProvider*>(cq->fid.context);
+        if (!self.completions_enabled || self.reads_.empty()) return -FI_EAGAIN;
+        if (!count) return -FI_EINVAL;
+        const auto read = self.reads_.front();
+        self.reads_.erase(self.reads_.begin());
+        std::memcpy(read.local, self.remote.data(), read.length);
+        static_cast<fi_cq_entry*>(buffer)->op_context = read.context;
+        return 1;
+    }
+
+    fi_ops fid_ops_{};
+    fi_ops_mr mr_ops_{};
+    fi_ops_av av_ops_{};
+    fi_ops_rma rma_ops_{};
+    fi_ops_cq cq_ops_{};
+    fid_domain domain_{};
+    fid_ep ep_{};
+    fid_av av_{};
+    fid_cq cq_{};
+    std::array<fid_mr, 3> mrs_{};
+    std::atomic<size_t> next_mr_{0};
+    std::vector<PendingRead> reads_;
+};
+
+class FabricBufferLifetimeTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        metadata_ =
+            std::make_shared<ControlService>("p2p", "P2PHANDSHAKE", nullptr);
+        auto context = provider_.makeContext();
+        context_ = context.get();
+        FabricTransportTestPeer::configure(transport_, metadata_,
+                                           std::move(context));
+        source_.addr = reinterpret_cast<uint64_t>(provider_.local.data());
+        source_.length = FakeFabricProvider::kLength;
+        source_.location = "cpu:0";
+        ASSERT_TRUE(transport_.addMemoryBuffer(source_, MemoryOptions{}).ok());
+        ASSERT_TRUE(transport_.tracksLocalBuffer(source_));
+
+        FabricPeerAttr peer;
+        peer.provider = "tcp";
+        peer.virt_addr = true;
+        peer.nics.push_back({"fake-fabric-nic", "fake-peer-address", -1});
+        FabricBufferAttr buffer;
+        buffer.chunks.push_back(
+            {0, FakeFabricProvider::kLength, {0}, {41}, {}});
+        ASSERT_TRUE(metadata_->segmentManager()
+                        .updateLocal([&](SegmentDesc& desc) -> Status {
+                            desc.type = SegmentType::Memory;
+                            auto& memory =
+                                std::get<MemorySegmentDesc>(desc.detail);
+                            memory.transport_attrs[static_cast<int>(FABRIC)] =
+                                encodeFabricPeerAttr(peer);
+                            BufferDesc target;
+                            target.addr = reinterpret_cast<uint64_t>(
+                                provider_.remote.data());
+                            target.length = FakeFabricProvider::kLength;
+                            target.location = "cpu:0";
+                            target.transports.push_back(FABRIC);
+                            target.transport_attrs[FABRIC] =
+                                encodeFabricBufferAttr(buffer);
+                            memory.buffers = {target};
+                            return Status::OK();
+                        })
+                        .ok());
+        ASSERT_TRUE(transport_.allocateSubBatch(batch_, 1).ok());
+    }
+
+    void TearDown() override {
+        FabricTransportTestPeer::close(transport_);
+        if (batch_) {
+            EXPECT_TRUE(transport_.freeSubBatch(batch_).ok());
+        }
+    }
+
+    Request readRequest() {
+        Request request{};
+        request.opcode = Request::READ;
+        request.source = provider_.local.data();
+        request.target_id = LOCAL_SEGMENT_ID;
+        request.target_offset =
+            reinterpret_cast<uint64_t>(provider_.remote.data());
+        request.length = FakeFabricProvider::kLength;
+        return request;
+    }
+
+    void completeRead() {
+        provider_.completions_enabled = true;
+        FabricContextTestPeer::progress(*context_);
+        TransferStatus status;
+        ASSERT_TRUE(transport_.getTransferStatus(batch_, 0, status).ok());
+        EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(status.transferred_bytes, FakeFabricProvider::kLength);
+        EXPECT_EQ(provider_.local, provider_.remote);
+    }
+
+    void checkRegistrationRace(bool retire_before_commit);
+
+    FakeFabricProvider provider_;
+    FabricTransport transport_;
+    std::shared_ptr<ControlService> metadata_;
+    FabricContext* context_ = nullptr;
+    BufferDesc source_;
+    Transport::SubBatchRef batch_ = nullptr;
+};
+
+TEST_F(FabricBufferLifetimeTest, PlanningCannotPostAfterSuccessfulRemove) {
+    std::promise<void> entered;
+    auto entered_future = entered.get_future();
+    std::promise<void> resume;
+    auto resume_future = resume.get_future().share();
+    provider_.on_insert = [&] {
+        // fi_av_insert is after buffer lookup but before task commit/post.
+        entered.set_value();
+        const auto resumed = resume_future.wait_for(std::chrono::seconds(5));
+        EXPECT_EQ(resumed, std::future_status::ready);
+        return resumed == std::future_status::ready;
+    };
+    auto submit = std::async(std::launch::async, [&] {
+        return transport_.submitTransferTasks(batch_, {readRequest()});
+    });
+    const auto reached = entered_future.wait_for(std::chrono::seconds(5));
+    if (reached != std::future_status::ready) {
+        resume.set_value();
+        const auto status = submit.get();
+        FAIL() << "planner did not reach the AV gate: " << status.ToString();
+    }
+    const auto removed = transport_.removeMemoryBuffer(source_);
+    provider_.removal_succeeded = removed.ok();
+    resume.set_value();
+    const auto submitted = submit.get();
+    provider_.on_insert = {};
+    if (removed.ok()) {
+        EXPECT_FALSE(submitted.ok())
+            << "remove returned OK while a planner could still accept a READ";
+        EXPECT_EQ(batch_->size(), 0u);
+    }
+    FabricContextTestPeer::progress(*context_);
+    EXPECT_EQ(provider_.posts_after_remove_ok, 0u)
+        << "provider DMA posted after local memory was reported reusable";
+    if (submitted.ok()) completeRead();
+    EXPECT_TRUE(transport_.removeMemoryBuffer(source_).ok());
+}
+
+TEST_F(FabricBufferLifetimeTest, RetiringBufferRejectsNewRegistration) {
+    ASSERT_TRUE(transport_.submitTransferTasks(batch_, {readRequest()}).ok());
+    FabricContextTestPeer::progress(*context_);
+    EXPECT_FALSE(transport_.removeMemoryBuffer(source_).ok());
+
+    Transport::SubBatchRef next = nullptr;
+    ASSERT_TRUE(transport_.allocateSubBatch(next, 1).ok());
+    EXPECT_FALSE(transport_.submitTransferTasks(next, {readRequest()}).ok());
+    EXPECT_EQ(next->size(), 0u);
+    EXPECT_TRUE(transport_.freeSubBatch(next).ok());
+    provider_.on_register = [] {
+        ADD_FAILURE() << "a retiring address must not reach MR registration";
+        return true;
+    };
+    EXPECT_FALSE(transport_.addMemoryBuffer(source_, MemoryOptions{}).ok())
+        << "registration must not bypass a retiring active generation";
+    provider_.on_register = {};
+
+    completeRead();
+    EXPECT_TRUE(transport_.removeMemoryBuffer(source_).ok());
+    EXPECT_TRUE(transport_.addMemoryBuffer(source_, MemoryOptions{}).ok());
+}
+
+TEST_F(FabricBufferLifetimeTest, CompletionReleasesReservationOnlyOnce) {
+    const auto buffer =
+        FabricTransportTestPeer::buffer(transport_, source_.addr);
+    ASSERT_NE(buffer, nullptr);
+    ASSERT_TRUE(transport_.submitTransferTasks(batch_, {readRequest()}).ok());
+    completeRead();
+    EXPECT_EQ(buffer->active.load(), 0u)
+        << "completion must release the reservation before the batch is freed";
+    ASSERT_TRUE(transport_.freeSubBatch(batch_).ok());
+    EXPECT_EQ(buffer->active.load(), 0u)
+        << "destroying a completed task must not decrement active again";
+    EXPECT_TRUE(transport_.removeMemoryBuffer(source_).ok());
+}
+
+TEST_F(FabricBufferLifetimeTest, BatchRollbackReleasesAllReservations) {
+    ASSERT_TRUE(transport_.freeSubBatch(batch_).ok());
+    ASSERT_TRUE(transport_.allocateSubBatch(batch_, 2).ok());
+    const auto buffer =
+        FabricTransportTestPeer::buffer(transport_, source_.addr);
+    ASSERT_NE(buffer, nullptr);
+    size_t resolved_peers = 0;
+    provider_.on_insert = [&] {
+        ++resolved_peers;
+        EXPECT_EQ(buffer->active.load(), 1u);
+        return true;
+    };
+    auto invalid = readRequest();
+    invalid.target_offset += 2 * FakeFabricProvider::kLength;
+    const auto submitted =
+        transport_.submitTransferTasks(batch_, {readRequest(), invalid});
+    provider_.on_insert = {};
+    EXPECT_TRUE(submitted.IsNeedsRefreshCache()) << submitted.ToString();
+    EXPECT_EQ(resolved_peers, 1u);
+    EXPECT_EQ(buffer->active.load(), 0u);
+    EXPECT_EQ(batch_->size(), 0u);
+    EXPECT_EQ(context_->inflight(), 0u);
+    provider_.completions_enabled = true;
+    FabricContextTestPeer::progress(*context_);
+    EXPECT_EQ(provider_.local,
+              std::vector<uint8_t>(FakeFabricProvider::kLength, 0));
+    EXPECT_TRUE(transport_.removeMemoryBuffer(source_).ok());
+}
+
+void FabricBufferLifetimeTest::checkRegistrationRace(
+    bool retire_before_commit) {
+    ASSERT_TRUE(transport_.removeMemoryBuffer(source_).ok());
+    std::promise<void> entered;
+    auto entered_future = entered.get_future();
+    std::promise<void> resume;
+    auto resume_future = resume.get_future().share();
+    std::atomic<int> registrations{0};
+    provider_.on_register = [&] {
+        if (registrations.fetch_add(1) != 0) return true;
+        entered.set_value();
+        const auto resumed = resume_future.wait_for(std::chrono::seconds(5));
+        EXPECT_EQ(resumed, std::future_status::ready);
+        return resumed == std::future_status::ready;
+    };
+    auto first_desc = source_;
+    auto first = std::async(std::launch::async, [&] {
+        return transport_.addMemoryBuffer(first_desc, MemoryOptions{});
+    });
+    const auto reached = entered_future.wait_for(std::chrono::seconds(5));
+    if (reached != std::future_status::ready) {
+        resume.set_value();
+        const auto status = first.get();
+        FAIL() << "registration did not reach MR gate: " << status.ToString();
+    }
+    EXPECT_TRUE(transport_.addMemoryBuffer(source_, MemoryOptions{}).ok());
+    const auto admitted =
+        FabricTransportTestPeer::buffer(transport_, source_.addr);
+    EXPECT_TRUE(transport_.submitTransferTasks(batch_, {readRequest()}).ok());
+    if (retire_before_commit) {
+        EXPECT_FALSE(transport_.removeMemoryBuffer(source_).ok());
+    }
+    resume.set_value();
+    const auto committed = first.get();
+    provider_.on_register = {};
+    if (retire_before_commit) {
+        EXPECT_FALSE(committed.ok());
+        EXPECT_EQ(FabricTransportTestPeer::buffer(transport_, source_.addr),
+                  nullptr)
+            << "late registration must not reopen a retiring address";
+    } else {
+        EXPECT_TRUE(committed.ok());
+        EXPECT_EQ(FabricTransportTestPeer::buffer(transport_, source_.addr),
+                  admitted)
+            << "late registration must reuse the admitted generation";
+        for (const auto* desc : {&source_, &first_desc}) {
+            const auto encoded = desc->transport_attrs.find(FABRIC);
+            ASSERT_NE(encoded, desc->transport_attrs.end());
+            FabricBufferAttr attr;
+            ASSERT_TRUE(
+                decodeFabricBufferAttr(encoded->second, desc->length, attr)
+                    .ok());
+            ASSERT_EQ(attr.chunks.size(), 1u);
+            // Setup consumes key 17; the paused registration gets 18.
+            EXPECT_EQ(attr.chunks.front().keys, std::vector<uint64_t>{19})
+                << "both registrations must advertise the winning MR";
+        }
+        EXPECT_FALSE(transport_.removeMemoryBuffer(source_).ok())
+            << "late registration must not replace the active generation";
+    }
+    completeRead();
+    EXPECT_TRUE(transport_.removeMemoryBuffer(source_).ok());
+}
+
+TEST_F(FabricBufferLifetimeTest, ConcurrentRegistrationKeepsActiveGeneration) {
+    checkRegistrationRace(false);
+}
+
+TEST_F(FabricBufferLifetimeTest, LateRegistrationCannotReopenRetiringAddress) {
+    checkRegistrationRace(true);
+}
 
 constexpr size_t kBufferLength = 64 * 1024 * 1024;
 
