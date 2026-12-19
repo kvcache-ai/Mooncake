@@ -437,7 +437,12 @@ void Workers::submitFromTick(WorkerContext& worker, RdmaSlice* slice) {
 
 Status Workers::cancel(RdmaTask* task) {
     if (!task) return Status::InvalidArgument("Invalid RDMA task" LOC_MARK);
-    if (task->cancel_requested.exchange(true, std::memory_order_acq_rel)) {
+    const bool already_cancelled =
+        task->cancel_requested.exchange(true, std::memory_order_acq_rel);
+    // Advance even on duplicate cancel so a caller cannot return while the
+    // first cancel() is still preempted before publishing the epoch bump.
+    noteUnpostableEvent();
+    if (already_cancelled) {
         return Status::OK();
     }
     if (!running_.load(std::memory_order_acquire) || !worker_context_ ||
@@ -528,9 +533,21 @@ bool Workers::dropUnpostableSlice(WorkerContext& worker, RdmaSlice* slice) {
     // back where they came from, each idempotently, since whichever path
     // resolved the slice may already have run them -- and updateSliceStatus
     // is a no-op once the slice is terminal.
+    // Roll back any probe/trial admission before updateSliceStatus() publishes
+    // terminal status and allows the caller to free the batch and slice.
+    cancelSliceProbe(slice);
     retireSweptSlice(worker, slice, getCurrentTimeInNano(), nullptr);
     updateSliceStatus(slice, CANCELED);
     return true;
+}
+
+void Workers::pruneUnpostableSlices(WorkerContext& worker,
+                                    std::vector<RdmaSlice*>& slices) {
+    slices.erase(std::remove_if(slices.begin(), slices.end(),
+                                [&](RdmaSlice* slice) {
+                                    return dropUnpostableSlice(worker, slice);
+                                }),
+                 slices.end());
 }
 
 void Workers::releaseSliceQuota(RdmaSlice* slice, uint64_t now_ns,
@@ -764,8 +781,9 @@ void Workers::asyncPostSend() {
         if (slice_list.num_slices == 0) continue;
         auto slice = slice_list.first;
         for (int id = 0; id < slice_list.num_slices; ++id) {
+            auto* next_slice = slice->next;
             if (dropUnpostableSlice(worker, slice)) {
-                slice = slice->next;
+                slice = next_slice;
                 continue;
             }
             auto status = generatePostPath(slice);
@@ -788,10 +806,7 @@ void Workers::asyncPostSend() {
                                              ? CANCELED
                                              : FAILED);
             } else if (dropUnpostableSlice(worker, slice)) {
-                // Path generated OK (admit may have armed a probe), then the
-                // slice was canceled before posting: roll back the admission.
-                cancelSliceProbe(slice);
-                slice = slice->next;
+                slice = next_slice;
                 continue;
             } else {
                 PostPath path{
@@ -803,37 +818,40 @@ void Workers::asyncPostSend() {
                     last_path_vec = &worker.requests[path];
                     has_last_path = true;
                 }
+                if (slice->retry_count > 0) worker.has_retried_requests = true;
                 last_path_vec->push_back(slice);
             }
-            slice = slice->next;
+            slice = next_slice;
         }
+    }
+
+    const uint64_t pre_unpostable_epoch = unpostableEpoch();
+    if (worker.clean_unpostable_epoch != pre_unpostable_epoch) {
+        for (auto& entry : worker.requests) {
+            if (!entry.second.empty())
+                pruneUnpostableSlices(worker, entry.second);
+        }
+        worker.clean_unpostable_epoch = pre_unpostable_epoch;
     }
 
     for (auto& entry : worker.requests) {
         auto& path = entry.first;
         auto& slices = entry.second;
         if (slices.empty()) continue;
-        slices.erase(std::remove_if(slices.begin(), slices.end(),
-                                    [&](RdmaSlice* slice) {
-                                        if (!dropUnpostableSlice(worker, slice))
-                                            return false;
-                                        // Canceled after admit() armed a
-                                        // probe/trial but before the endpoint
-                                        // was obtained: roll back the
-                                        // admission.
-                                        cancelSliceProbe(slice);
-                                        return true;
-                                    }),
-                     slices.end());
-        if (slices.empty()) continue;
+        // Re-check before posting when a retried slice is queued (another
+        // lane's timeout sweep could resolve it before incrementing the epoch)
+        // or when a cancel/timeout arrived while posting an earlier path.
+        if (worker.has_retried_requests ||
+            unpostableEpoch() != worker.clean_unpostable_epoch) {
+            pruneUnpostableSlices(worker, slices);
+            if (slices.empty()) continue;
+        }
         auto endpoint = getEndpoint(path);
         if (!endpoint) {
             std::vector<RdmaSlice*> clone;
             slices.swap(clone);
             for (auto slice : clone) {
                 if (dropUnpostableSlice(worker, slice)) {
-                    // Canceled after admit() armed a probe/trial: roll back.
-                    cancelSliceProbe(slice);
                     continue;
                 }
                 slice->retry_count++;
@@ -941,6 +959,16 @@ void Workers::asyncPostSend() {
             slices.erase(slices.begin(), slices.begin() + num_submitted);
         }
     }
+    if (worker.has_retried_requests) {
+        bool any_remaining = false;
+        for (const auto& entry : worker.requests) {
+            if (!entry.second.empty()) {
+                any_remaining = true;
+                break;
+            }
+        }
+        if (!any_remaining) worker.has_retried_requests = false;
+    }
 }
 
 void Workers::promoteTimedOutRequests(WorkerContext& worker) {
@@ -1047,6 +1075,7 @@ void Workers::expireTimedOutSlices(WorkerContext& worker, uint64_t now_ns) {
                 cancelSliceProbe(slice);
                 retire(slice);
                 updateSliceStatus(slice, TIMEOUT);
+                noteUnpostableEvent();
                 continue;
             }
             auto num_slices = ep->markPrefix(slice, TIMEOUT, retire);
@@ -1073,6 +1102,7 @@ void Workers::expireTimedOutSlices(WorkerContext& worker, uint64_t now_ns) {
                     slice_to_remove.push_back(slice);
                 updateSliceStatus(slice, TIMEOUT);
             }
+            noteUnpostableEvent();
         }
     }
     for (auto& slice : slice_to_remove) worker.inflight_slice_set.erase(slice);
