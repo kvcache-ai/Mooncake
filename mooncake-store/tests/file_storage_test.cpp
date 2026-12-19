@@ -2146,8 +2146,10 @@ class FileStorageTest : public ::testing::Test {
         // buffers than the first.
         std::vector<FileStorage::LocalBatchResult> alive;
         for (int pass = 0; pass < 2; ++pass) {
-            auto result = fileStorage.BatchGetLocal(keys, sizes);
+            auto result = fileStorage.BatchGetLocal(
+                keys, sizes, /*prefer_pinned=*/pass == 0);
             ASSERT_TRUE(result) << result.error();
+            EXPECT_FALSE(result->from_pinned_arena);
             ASSERT_EQ(result->pointers.size(), keys.size());
             for (size_t i = 0; i < keys.size(); ++i) {
                 EXPECT_TRUE(in_staging(result->pointers[i], values[i].size()))
@@ -2167,9 +2169,10 @@ class FileStorageTest : public ::testing::Test {
             offsets.push_back(size / 3);
             lengths.push_back(std::min<int64_t>(size - size / 3, 5000));
         }
-        auto ranges =
-            fileStorage.BatchGetLocalRanges(keys, offsets, lengths, sizes);
+        auto ranges = fileStorage.BatchGetLocalRanges(
+            keys, offsets, lengths, sizes, /*prefer_pinned=*/false);
         ASSERT_TRUE(ranges) << ranges.error();
+        EXPECT_FALSE(ranges->from_pinned_arena);
         ASSERT_EQ(ranges->pointers.size(), keys.size());
         for (size_t i = 0; i < keys.size(); ++i) {
             EXPECT_TRUE(in_staging(ranges->pointers[i],
@@ -3218,6 +3221,7 @@ TEST_F(FileStorageTest, BatchGetUsesPinnedArenaAndFallsBackWhenFull) {
 
     auto pinned_result = fileStorage.BatchGetLocal(keys, sizes);
     ASSERT_TRUE(pinned_result);
+    EXPECT_TRUE(pinned_result->from_pinned_arena);
     ASSERT_EQ(pinned_result->pointers.size(), keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
         EXPECT_GE(pinned_result->pointers[i], arena_begin);
@@ -3230,6 +3234,7 @@ TEST_F(FileStorageTest, BatchGetUsesPinnedArenaAndFallsBackWhenFull) {
 
     auto fallback_result = fileStorage.BatchGetLocal(keys, sizes);
     ASSERT_TRUE(fallback_result);
+    EXPECT_FALSE(fallback_result->from_pinned_arena);
     ASSERT_EQ(fallback_result->pointers.size(), keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
         EXPECT_TRUE(fallback_result->pointers[i] < arena_begin ||
@@ -3238,6 +3243,18 @@ TEST_F(FileStorageTest, BatchGetUsesPinnedArenaAndFallsBackWhenFull) {
             std::string(reinterpret_cast<char*>(fallback_result->pointers[i]),
                         sizes[i]),
             batch_data.at(keys[i]));
+    }
+
+    // Releasing pinned_result frees the pinned arena, but prefer_pinned=false
+    // must still allocate from client_buffer_allocator_.
+    *pinned_result = {};
+    auto unpinned_result =
+        fileStorage.BatchGetLocal(keys, sizes, /*prefer_pinned=*/false);
+    ASSERT_TRUE(unpinned_result);
+    EXPECT_FALSE(unpinned_result->from_pinned_arena);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        EXPECT_TRUE(unpinned_result->pointers[i] < arena_begin ||
+                    unpinned_result->pointers[i] >= arena_begin + arena_size);
     }
 }
 
