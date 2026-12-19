@@ -253,6 +253,18 @@ struct MemoryOptions {
     // Participants choose a common layout and map each published region at
     // its owner's address. Zero lets the backend choose the local VA.
     uint64_t global_address = 0;
+    // The range must stay remotely addressable: allocation/registration
+    // fails unless the transport publishes a fabric export instead of
+    // silently degrading to a local-only buffer. Only MNNVL can export;
+    // a local-only permission contradicts this option. Off by default.
+    bool require_remote_export = false;
+    // Extent of the VMM mapping that contains this range, as recorded by the
+    // allocator that created it (zero = discover it through the driver).
+    // A HOST_NUMA mapping made with cuMemCreate/cuMemMap is not recoverable
+    // through cuMemGetAddressRange on every driver, and an exporter needs the
+    // true base/length to publish the right offset.
+    uint64_t allocation_base = 0;
+    size_t allocation_length = 0;
 };
 
 const std::string kLocalFileSegmentPrefix = "file://";
