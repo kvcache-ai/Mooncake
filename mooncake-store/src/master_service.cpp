@@ -12659,8 +12659,7 @@ bool MasterService::MaybeCompleteDrainJob(DrainJob& job) {
     }
     if (!job.plan) {
         job.status = JobStatus::PLANNING;
-        job.plan.emplace();
-        job.plan->sources.resize(job.request.segments.size());
+        job.plan.emplace(job.request.segments.size());
     }
 
     auto& plan = *job.plan;
