@@ -338,11 +338,8 @@ const std::vector<RangeLocation> SunrisePlatform::getLocation(
         pages[i] = reinterpret_cast<void*>(aligned_start + i * kPageSize);
     }
 
-    if (!skip_prefault) {
-        prefaultBeforeProbe(pages.data(), n, aligned_start, "SunrisePlatform");
-    }
-
-    int rc = numa_move_pages(0, n, pages.data(), nullptr, status.data(), 0);
+    int rc = probePageNodes(pages.data(), n, aligned_start, status.data(),
+                            skip_prefault, "SunrisePlatform");
     if (rc != 0) {
         entries.push_back({(uint64_t)start, len, kWildcardLocation});
         return entries;

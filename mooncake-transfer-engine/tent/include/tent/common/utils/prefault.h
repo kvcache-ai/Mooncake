@@ -26,6 +26,7 @@
 #include <vector>
 
 #include <errno.h>
+#include <numa.h>
 #include <sys/mman.h>
 
 #include <glog/logging.h>
@@ -317,6 +318,49 @@ inline bool prefaultBeforeProbe(void** pages, int n, uintptr_t aligned_start,
             << " threads=" << result.threads
             << " chunk_bytes=" << result.chunk_bytes;
     return true;
+}
+
+inline bool pagesResident(uintptr_t aligned_start, size_t length) {
+    std::vector<unsigned char> residency((length + 4095) / 4096);
+    if (mincore(reinterpret_cast<void*>(aligned_start), length,
+                residency.data()) != 0)
+        return false;
+    return std::all_of(residency.begin(), residency.end(),
+                       [](unsigned char page) { return page & 1; });
+}
+
+inline void populateOnePagePerHugePage(uintptr_t aligned_start, size_t length) {
+#ifdef MADV_POPULATE_WRITE
+    constexpr size_t kHugePageSize = 2ull << 20;
+    for (size_t offset = 0; offset < length; offset += kHugePageSize) {
+        if (madvise(reinterpret_cast<void*>(aligned_start + offset), 4096,
+                    MADV_POPULATE_WRITE) != 0) {
+            VLOG(1) << "MADV_POPULATE_WRITE failed with errno=" << errno;
+            return;
+        }
+    }
+#endif
+}
+
+inline int probePageNodes(void** pages, int n, uintptr_t aligned_start,
+                          int* status, bool skip_prefault, const char* tag) {
+    const size_t length = static_cast<size_t>(n) * 4096;
+    bool prefaulted = skip_prefault;
+    if (!prefaulted) {
+        if (pagesResident(aligned_start, length)) {
+            populateOnePagePerHugePage(aligned_start, length);
+        } else {
+            prefaultBeforeProbe(pages, n, aligned_start, tag);
+            prefaulted = true;
+        }
+    }
+    int rc = numa_move_pages(0, n, pages, nullptr, status, 0);
+    if (rc == 0 && !prefaulted &&
+        std::any_of(status, status + n, [](int node) { return node < 0; })) {
+        prefaultBeforeProbe(pages, n, aligned_start, tag);
+        rc = numa_move_pages(0, n, pages, nullptr, status, 0);
+    }
+    return rc;
 }
 
 }  // namespace tent

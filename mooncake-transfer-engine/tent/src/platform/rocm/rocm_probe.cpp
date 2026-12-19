@@ -323,11 +323,8 @@ const std::vector<RangeLocation> RocmPlatform::getLocation(void* start,
         pages[i] = (void*)((char*)aligned_start + i * kPageSize);
     }
 
-    if (!skip_prefault) {
-        prefaultBeforeProbe(pages, n, aligned_start, "RocmPlatform");
-    }
-
-    int rc = numa_move_pages(0, n, pages, nullptr, status, 0);
+    int rc = probePageNodes(pages, n, aligned_start, status, skip_prefault,
+                            "RocmPlatform");
     if (rc != 0) {
         entries.push_back({(uint64_t)start, len, kWildcardLocation});
         ::free(pages);

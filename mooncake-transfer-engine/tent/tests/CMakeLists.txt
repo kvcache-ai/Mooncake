@@ -182,6 +182,15 @@ target_include_directories(tent_coalesce_regions_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME tent_coalesce_regions_test COMMAND tent_coalesce_regions_test)
 
+add_executable(tent_prefault_probe_test prefault_probe_test.cpp)
+target_link_libraries(tent_prefault_probe_test PRIVATE tent_common gtest
+                                                       gtest_main)
+target_include_directories(tent_prefault_probe_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_options(tent_prefault_probe_test PRIVATE
+                    "-Wl,--wrap=numa_move_pages" "-Wl,--wrap=madvise")
+add_test(NAME tent_prefault_probe_test COMMAND tent_prefault_probe_test)
+
 add_executable(segment_manager_test segment_manager_test.cpp)
 target_link_libraries(segment_manager_test PRIVATE gtest gtest_main
                                                    tent_link_group)
