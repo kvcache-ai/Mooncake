@@ -262,6 +262,7 @@ int DummyClient::tearDownAll() {
 }
 
 int64_t DummyClient::unregister_shm() {
+    std::lock_guard lock(shm_mutex_);
     auto result = invoke_rpc<&RealClient::unmap_shm_internal, void>(client_id_);
     if (!result) {
         LOG(ERROR) << "Failed to unmap DummyClient SHM: " << result.error();
@@ -271,6 +272,7 @@ int64_t DummyClient::unregister_shm() {
 
 // Dummy only register buffer within the shared memory region
 int DummyClient::register_buffer(void* buffer, size_t size) {
+    std::lock_guard lock(shm_mutex_);
     if (!is_initialized() || buffer == nullptr) {
         LOG(ERROR) << "DummyClient is uninitialized or buffer is null";
         return -1;
@@ -305,6 +307,7 @@ int DummyClient::register_buffer(void* buffer, size_t size) {
 }
 
 int DummyClient::unregister_buffer(void* buffer) {
+    std::lock_guard lock(shm_mutex_);
     if (!is_initialized() || buffer == nullptr) {
         LOG(ERROR) << "DummyClient is uninitialized or buffer is null";
         return -1;
@@ -325,8 +328,15 @@ int DummyClient::unregister_buffer(void* buffer) {
     }
     auto ret = invoke_rpc<&RealClient::unregister_shm_buffer_internal, void>(
         reinterpret_cast<uint64_t>(buffer), client_id_);
-    if (ret.has_value()) {
+    // Real owns cleanup after detachment (INTERNAL_ERROR) or has no such
+    // mapping (INVALID_PARAMS). An unconfirmed RPC must remain retryable.
+    if (ret || ret.error() == ErrorCode::INTERNAL_ERROR ||
+        ret.error() == ErrorCode::INVALID_PARAMS) {
         shm_helper_->set_registered(shm, false);
+    }
+    if (!ret) {
+        LOG(ERROR) << "Failed to unregister SHM, addr=" << buffer
+                   << ", error=" << ret.error();
     }
     return to_py_ret(ret);
 }
@@ -597,6 +607,7 @@ std::vector<ObjectDescriptor> DummyClient::get_replica_desc(
 }
 
 bool DummyClient::reregister_all_shms() {
+    std::lock_guard lock(shm_mutex_);
     bool all_registered = true;
     for (const auto& shm_ptr : shm_helper_->get_registered_snapshot()) {
         if (register_shm_via_ipc(shm_ptr.get(), shm_ptr->is_local) != 0) {

@@ -31,6 +31,14 @@ struct RealClientTestHelper {
         return client.shm_contexts_;
     }
 
+    static auto& QuarantineMutex(RealClient& client) {
+        return client.quarantine_mutex_;
+    }
+
+    static auto& QuarantinedShms(RealClient& client) {
+        return client.quarantine_shms_;
+    }
+
     static bool IpcThreadJoinable(const RealClient& client) {
         return client.ipc_acceptor_.Joinable();
     }

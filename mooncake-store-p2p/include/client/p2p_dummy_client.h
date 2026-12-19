@@ -200,7 +200,9 @@ class DummyClient : public PyClient {
 
     DeploymentMode deployment_mode_ = DeploymentMode::UNKNOWN;
 
-    // For shared memory management
+    // Serialize registration and unregistration with replay so an older
+    // snapshot cannot re-register a segment after its removal.
+    std::mutex shm_mutex_;
     ShmHelper* shm_helper_ = nullptr;
     std::string ipc_socket_path_;
 
