@@ -377,8 +377,9 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointInvokesCallback) {
         });
     ASSERT_TRUE(service.init().has_value());
 
-    const auto url = "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
-                     "/ha/stepdown";
+    const auto url =
+        "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
+        "/ha/stepdown";
     ExpectOversizedPostRejected(url);
     ASSERT_EQ(accepted.wait_for(std::chrono::seconds(0)),
               std::future_status::timeout);
@@ -1465,7 +1466,8 @@ TEST_F(P2PMasterHttpEndpointsTest, StatusServerServesStandbyDiagnostics) {
     status.Configure(/*ha_enabled=*/true, "test_cluster", "");
     status.SetRoleState("standby", "WATCHING");
 
-    // The standby only registers GET routes. YLT checks POST length before routing.
+    // The standby only registers GET routes. YLT checks POST length before
+    // routing.
     ExpectOversizedPostRejected(status_base_url + "/ha/status");
 
     auto health = HttpGet(status_base_url + "/health");

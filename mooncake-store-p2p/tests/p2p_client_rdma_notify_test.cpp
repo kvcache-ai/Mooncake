@@ -118,9 +118,9 @@ class ClientRdmaNotifyTest : public ::testing::Test {
         ASSERT_NE(client.transfer_engine_, nullptr);
         ASSERT_FALSE(client.transfer_engine_->isUsingTent());
         ASSERT_NE(client.transfer_engine_->getTransport("rdma"), nullptr);
-        EXPECT_EQ(sender.sendNotifyByName(client.te_endpoint_,
-                                          {"probe", "message"}),
-                  ERR_NOT_IMPLEMENTED);
+        EXPECT_EQ(
+            sender.sendNotifyByName(client.te_endpoint_, {"probe", "message"}),
+            ERR_NOT_IMPLEMENTED);
     }
 
     GlobalConfig original_config_ = globalConfig();

@@ -170,8 +170,8 @@ TEST_F(P2PClientHttpEndpointsTest, HttpPutThenGet) {
 TEST_F(P2PClientHttpEndpointsTest, HttpBodyLimitAppliesWithLargerBufferPool) {
     // Leave room in both pools for a write larger than the HTTP limit.
     auto config = P2PClientConfigBuilder::build_p2p_real_client(
-        "localhost:" + std::to_string(getFreeTcpPort()), "P2PHANDSHAKE",
-        "tcp", std::nullopt, master_address_,
+        "localhost:" + std::to_string(getFreeTcpPort()), "P2PHANDSHAKE", "tcp",
+        std::nullopt, master_address_,
         R"({"tiers": [{"type": "DRAM", "capacity": 134217728, "priority": 100}]})",
         /*local_buffer_size=*/2 * kMaxHttpBodyBytes);
     ASSERT_TRUE(config.has_value());
