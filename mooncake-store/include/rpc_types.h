@@ -52,6 +52,12 @@ struct PieceTarget {
 };
 YLT_REFL(PieceTarget, offset, total_size, write_id);
 
+struct PutItem {
+    ObjectKey key;
+    SliceBuffer buffer;
+    PieceTarget target;
+};
+
 // Write token minted by BatchPiecePutStart and returned verbatim to
 // BatchPiecePutFinish. Monotonic `replica_ids` and `view_version` scope
 // commit/abort to this exact allocation incarnation and master view epoch.

@@ -31,16 +31,6 @@ struct LocalHotCacheConfig {
 };
 
 /**
- * @brief Token captured before querying replicas for a cacheable read.
- * Invalidated when RemoveHotKey, BumpKeyGeneration, or Clear bumps
- * generation/epoch.
- */
-struct HotCachePutToken {
-    uint64_t cache_epoch = 0;
-    uint64_t key_generation = 0;
-};
-
-/**
  * @brief Memory block metadata for hot cache.
  */
 struct HotMemBlock {
