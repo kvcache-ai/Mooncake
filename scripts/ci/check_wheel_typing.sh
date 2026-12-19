@@ -53,7 +53,23 @@ assert callable(engine.create_rpc_client)
 assert callable(engine.create_rpc_server)
 assert callable(engine.SharedSegment.create)
 assert isinstance(engine.SharedSegment.supported(), bool)
+available = engine.is_nccl_host_runtime_available()
+error = engine.get_nccl_host_runtime_error()
+assert isinstance(available, bool)
+assert isinstance(error, str)
+assert (not error) if available else bool(error)
+for probe in (engine.is_nccl_host_runtime_available, engine.get_nccl_host_runtime_error):
+    try:
+        probe(1)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("NCCL runtime probe accepted an unexpected argument")
 PYTHON
+
+if "$python_bin" -I -c 'from mooncake import engine; raise SystemExit(not engine.SUPPORT_NCCL_HOST)'; then
+    "$python_bin" -I "$typing_dir/check_nccl_runtime.py"
+fi
 
 "$python_bin" -m mypy.stubtest mooncake.engine \
     --allowlist "$typing_dir/engine_stubtest_allowlist.txt" \
