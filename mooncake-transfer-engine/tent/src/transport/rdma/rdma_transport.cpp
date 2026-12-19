@@ -34,6 +34,7 @@
 
 #include "tent/common/status.h"
 #include "tent/common/utils/ip.h"
+#include "tent/common/utils/prefault.h"
 #include "tent/transport/rdma/buffers.h"
 #include "tent/transport/rdma/endpoint_store.h"
 #include "tent/transport/rdma/workers.h"
@@ -769,12 +770,17 @@ Status RdmaTransport::getNicLoadStats(std::vector<NicLoadStats>& stats) const {
 }
 
 bool RdmaTransport::warmupMemory(void* addr, size_t length) {
-    if (length < kMrWarmupMinBytes) return false;
     // Warm-up is a plain ibv_reg_mr; device memory has no host pages.
     const auto memory_type = Platform::getLoader().getMemoryType(addr);
     if (memory_type == MTYPE_XPU || memory_type == MTYPE_MLU ||
         memory_type == MTYPE_CUDA)
         return false;
+    const auto start = reinterpret_cast<uintptr_t>(addr);
+    if (pagesResident(start, length)) {
+        warmHugePagesForRegistration(start, length);
+        return false;
+    }
+    if (length < kMrWarmupMinBytes) return false;
     unsigned hwc = std::thread::hardware_concurrency();
     if (hwc < 4) return false;
     RdmaContext* warmup_ctx = nullptr;

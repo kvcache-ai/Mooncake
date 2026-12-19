@@ -223,11 +223,8 @@ const std::vector<RangeLocation> getCpuLocation(void* start, size_t len,
         pages[i] = (void*)((char*)aligned_start + i * kPageSize);
     }
 
-    if (!skip_prefault) {
-        prefaultBeforeProbe(pages, n, aligned_start, "MemoryProber");
-    }
-
-    int rc = numa_move_pages(0, n, pages, nullptr, status, 0);
+    int rc = probePageNodes(pages, n, aligned_start, status, skip_prefault,
+                            "MemoryProber");
     if (rc != 0) {
         entries.push_back({(uint64_t)start, len, kWildcardLocation});
         ::free(pages);

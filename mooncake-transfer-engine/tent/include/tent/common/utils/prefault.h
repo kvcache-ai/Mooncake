@@ -26,7 +26,9 @@
 #include <vector>
 
 #include <errno.h>
+#include <numa.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <glog/logging.h>
 
@@ -317,6 +319,61 @@ inline bool prefaultBeforeProbe(void** pages, int n, uintptr_t aligned_start,
             << " threads=" << result.threads
             << " chunk_bytes=" << result.chunk_bytes;
     return true;
+}
+
+constexpr size_t kNumaProbePageSize = 4096;
+
+inline size_t systemPageSize() {
+    static const size_t page_size = [] {
+        const long size = sysconf(_SC_PAGESIZE);
+        return size > 0 ? static_cast<size_t>(size) : size_t{4096};
+    }();
+    return page_size;
+}
+
+inline bool pagesResident(uintptr_t addr, size_t length) {
+    const size_t page_size = systemPageSize();
+    const uintptr_t start = addr & ~(page_size - 1);
+    const size_t span = addr + length - start;
+    std::vector<unsigned char> residency((span + page_size - 1) / page_size);
+    if (mincore(reinterpret_cast<void*>(start), span, residency.data()) != 0)
+        return false;
+    return std::all_of(residency.begin(), residency.end(),
+                       [](unsigned char page) { return page & 1; });
+}
+
+inline void warmHugePagesForRegistration(uintptr_t addr, size_t length) {
+#ifdef MADV_POPULATE_WRITE
+    constexpr uintptr_t kHugePageSize = 2ull << 20;
+    const size_t page_size = systemPageSize();
+    const uintptr_t end = addr + length;
+    for (uintptr_t touch = addr; touch < end;
+         touch = (touch & ~(kHugePageSize - 1)) + kHugePageSize) {
+        if (madvise(reinterpret_cast<void*>(touch & ~(page_size - 1)),
+                    page_size, MADV_POPULATE_WRITE) != 0) {
+            VLOG(1) << "MADV_POPULATE_WRITE failed with errno=" << errno;
+            return;
+        }
+    }
+#endif
+}
+
+inline int probePageNodes(void** pages, int n, uintptr_t aligned_start,
+                          int* status, bool skip_prefault, const char* tag) {
+    if (!pages || n <= 0) return 0;
+    const size_t length = static_cast<size_t>(n) * kNumaProbePageSize;
+    bool did_prefault = false;
+    if (!skip_prefault && !pagesResident(aligned_start, length)) {
+        prefaultBeforeProbe(pages, n, aligned_start, tag);
+        did_prefault = true;
+    }
+    int rc = numa_move_pages(0, n, pages, nullptr, status, 0);
+    if (rc == 0 && !skip_prefault && !did_prefault &&
+        std::any_of(status, status + n, [](int node) { return node < 0; })) {
+        prefaultBeforeProbe(pages, n, aligned_start, tag);
+        rc = numa_move_pages(0, n, pages, nullptr, status, 0);
+    }
+    return rc;
 }
 
 }  // namespace tent
