@@ -310,6 +310,13 @@ bool validateTcpAddress(const std::shared_ptr<TransferMetadata>& metadata,
 
     auto desc = metadata->getSegmentDescByID(LOCAL_SEGMENT_ID);
     if (!desc) return false;
+    if (!desc->buffer_range_index.overlaps() &&
+        desc->buffer_range_index.size() == desc->buffers.size()) {
+        const int idx = desc->buffer_range_index.findCovering(addr, size);
+        if (idx < 0) return false;
+        const auto& buffer = desc->buffers[idx];
+        return buffer.addr + buffer.length >= buffer.addr;
+    }
     for (const auto& buffer : desc->buffers) {
         if (buffer.addr + buffer.length < buffer.addr) continue;
         if (buffer.addr <= addr && addr + size <= buffer.addr + buffer.length)

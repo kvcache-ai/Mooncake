@@ -46,6 +46,7 @@
 #include <cstring>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -4819,4 +4820,198 @@ TEST(TcpWriteVisibilityTest, InstallFailsWhenEveryPortIsBusyOverIPv6) {
     ASSERT_TRUE(range.ok());
     if (!range.holdOverIPv6Only()) GTEST_SKIP() << "cannot bind IPv6 sockets";
     EXPECT_EQ(engine->installTransport("tcp", nullptr), nullptr);
+}
+
+TEST(TcpWriteVisibilityTest, V2ZeroByteAndCoalescedFramingRoundTrip) {
+    ScopedEnvVar lanes("MC_TCP_LANES_PER_PEER", "1");
+    EngineHandle h;
+    h.init(P2PHANDSHAKE, "127.0.0.1:0", 2ull << 20);
+    ASSERT_TRUE(h.ok);
+
+    char* base = static_cast<char*>(h.pool);
+    char* src = base + (512ull << 10);
+    char* dst = base + (1024ull << 10);
+
+    // 0-byte WRITE and 0-byte READ on v2 complete cleanly.
+    EXPECT_EQ(runOne(h.engine.get(), makeWriteRequest(h, 0, h.remote_base)),
+              TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(runOne(h.engine.get(), makeReadRequest(h, dst, 0, h.remote_base)),
+              TransferStatusEnum::COMPLETED);
+
+    // Coalesced single-chunk (4 KiB, 64 KiB) and multi-chunk (192 KiB)
+    // WRITE/READ round-trips on the same pooled connection are bit-exact.
+    for (const size_t len : {size_t(4096), size_t(65536), size_t(196608)}) {
+        for (size_t i = 0; i < len; ++i)
+            src[i] = static_cast<char>((i * 31 + len) & 0xFF);
+        memset(dst, 0xCC, len);
+
+        TransferRequest w = makeWriteRequest(h, len, h.remote_base);
+        w.source = src;
+        ASSERT_EQ(runOne(h.engine.get(), w), TransferStatusEnum::COMPLETED)
+            << "len=" << len;
+        ASSERT_EQ(memcmp(base, src, len), 0) << "WRITE mismatch len=" << len;
+
+        TransferRequest r = makeReadRequest(h, dst, len, h.remote_base);
+        ASSERT_EQ(runOne(h.engine.get(), r), TransferStatusEnum::COMPLETED)
+            << "len=" << len;
+        EXPECT_EQ(memcmp(dst, src, len), 0) << "READ mismatch len=" << len;
+    }
+
+    // Early bad-address rejection on coalesced small & multi-chunk WRITE/READ
+    // fails cleanly and leaves the transport healthy for subsequent transfers.
+    const uint64_t bad_addr = h.remote_base + (2ull << 20) + 4096;
+    for (const size_t len : {size_t(4096), size_t(196608)}) {
+        TransferRequest bad_w = makeWriteRequest(h, len, bad_addr);
+        bad_w.source = src;
+        EXPECT_EQ(runOne(h.engine.get(), bad_w), TransferStatusEnum::FAILED);
+        EXPECT_EQ(
+            runOne(h.engine.get(), makeReadRequest(h, dst, len, bad_addr)),
+            TransferStatusEnum::FAILED);
+    }
+
+    memset(dst, 0, 4096);
+    TransferRequest follow_w = makeWriteRequest(h, 4096, h.remote_base);
+    follow_w.source = src;
+    EXPECT_EQ(runOne(h.engine.get(), follow_w), TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(
+        runOne(h.engine.get(), makeReadRequest(h, dst, 4096, h.remote_base)),
+        TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(memcmp(dst, src, 4096), 0);
+}
+
+TEST(TcpWriteVisibilityTest, ValidateTcpAddressIndexedAndOverlappingFallback) {
+    constexpr size_t kSlabSize = 64 * 1024;
+    constexpr size_t kSlabStride = 128 * 1024;  // 64 KiB slab + 64 KiB gap
+    constexpr size_t kExtraSlabs = 15;
+    std::unique_ptr<char, decltype(&free)> arena(
+        static_cast<char*>(calloc(kExtraSlabs, kSlabStride)), &free);
+    ASSERT_NE(arena, nullptr);
+
+    EngineHandle h;
+    h.init(P2PHANDSHAKE, "127.0.0.1:0", kSlabSize);
+    ASSERT_TRUE(h.ok);
+
+    std::vector<void*> extra_addrs;
+    extra_addrs.reserve(kExtraSlabs);
+    for (size_t i = 0; i < kExtraSlabs; ++i) {
+        void* slab = arena.get() + i * kSlabStride;
+        ASSERT_EQ(h.engine->registerLocalMemory(slab, kSlabSize, "cpu:0", true,
+                                                /*update_metadata=*/false),
+                  0);
+        extra_addrs.push_back(slab);
+    }
+
+    auto local_desc =
+        h.engine->getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_NE(local_desc, nullptr);
+    ASSERT_FALSE(local_desc->buffer_range_index.overlaps());
+    ASSERT_EQ(local_desc->buffer_range_index.size(),
+              local_desc->buffers.size());
+
+    char* src = static_cast<char*>(h.pool);
+    char* dst = static_cast<char*>(h.pool) + 32768;
+    for (size_t i = 0; i < 4096; ++i)
+        src[i] = static_cast<char>((i * 53 + 7) & 0xFF);
+
+    // Indexed O(log B) fast path: start, middle, and exact end boundary.
+    // Run valid round-trips before consecutive bad-address rejections so
+    // pooled-lane reconnect cooldown does not reject subsequent valid requests.
+    for (const size_t idx :
+         {size_t(0), size_t(kExtraSlabs / 2), size_t(kExtraSlabs - 1)}) {
+        const uint64_t slab_base = reinterpret_cast<uint64_t>(extra_addrs[idx]);
+        const uint64_t end_aligned = slab_base + kSlabSize - 4096;
+        memset(dst, 0, 4096);
+        TransferRequest w = makeWriteRequest(h, 4096, end_aligned);
+        w.source = src;
+        ASSERT_EQ(runOne(h.engine.get(), w), TransferStatusEnum::COMPLETED);
+        ASSERT_EQ(
+            runOne(h.engine.get(), makeReadRequest(h, dst, 4096, end_aligned)),
+            TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(memcmp(dst, src, 4096), 0);
+    }
+
+    // Wire-level rejection through ServerSession::readHeader ->
+    // validateTcpAddress (1 byte past slab end, inter-slab gap, and uint64
+    // wrap-around). Only 3 rejections run before the overlapping-fallback
+    // round-trips, keeping a healthy pooled lane available without tripping
+    // full-group cooldown.
+    const uint64_t slab0_base = reinterpret_cast<uint64_t>(extra_addrs[0]);
+    EXPECT_EQ(
+        runOne(h.engine.get(),
+               makeReadRequest(h, dst, 4096, slab0_base + kSlabSize - 4095)),
+        TransferStatusEnum::FAILED);
+    EXPECT_EQ(runOne(h.engine.get(),
+                     makeReadRequest(h, dst, 4096, slab0_base + kSlabSize)),
+              TransferStatusEnum::FAILED);
+    EXPECT_EQ(
+        runOne(h.engine.get(),
+               makeReadRequest(h, dst, 64,
+                               std::numeric_limits<uint64_t>::max() - 16)),
+        TransferStatusEnum::FAILED);
+
+    // Raw wire size==0 v2 READ must still be rejected with kStatusAddrRejected
+    // (not accepted via BufferRangeIndex::findCovering point-containment).
+    {
+        const int fd = socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_GE(fd, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(local_desc->tcp_data_port));
+        ASSERT_EQ(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr), 1);
+        ASSERT_EQ(connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+                  0);
+        TestSessionHeader hdr{};
+        hdr.size = htole64(0);
+        hdr.addr = htole64(reinterpret_cast<uint64_t>(extra_addrs[0]));
+        hdr.opcode = static_cast<uint8_t>(TransferRequest::READ) | 0x80;
+        ASSERT_EQ(send(fd, &hdr, sizeof(hdr), MSG_NOSIGNAL),
+                  static_cast<ssize_t>(sizeof(hdr)));
+        uint64_t raw_status = 0;
+        ASSERT_EQ(recv(fd, &raw_status, sizeof(raw_status), MSG_WAITALL),
+                  static_cast<ssize_t>(sizeof(raw_status)));
+        close(fd);
+        constexpr uint64_t kExpectedAddrRejected = (0x4D435456ull << 32) | 1ull;
+        EXPECT_EQ(le64toh(raw_status), kExpectedAddrRejected);
+    }
+
+    // Overlapping registration fallback: register a buffer overlapping slab 0
+    // and extending 32 KiB into its trailing gap, forcing overlaps() == true.
+    TransferMetadata::BufferDesc overlap_desc;
+    overlap_desc.name = local_desc->name;
+    overlap_desc.addr =
+        reinterpret_cast<uint64_t>(extra_addrs[0]) + kSlabSize / 2;
+    overlap_desc.length = kSlabSize;
+#ifdef ENABLE_MULTI_PROTOCOL
+    overlap_desc.protocol = "tcp";
+#endif
+    ASSERT_EQ(
+        h.engine->getMetadata()->addLocalMemoryBuffer(overlap_desc, false), 0);
+    local_desc = h.engine->getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_NE(local_desc, nullptr);
+    ASSERT_TRUE(local_desc->buffer_range_index.overlaps());
+
+    for (const uint64_t target :
+         {overlap_desc.addr + 4096,
+          reinterpret_cast<uint64_t>(extra_addrs[0]) + kSlabSize + 4096}) {
+        memset(dst, 0, 4096);
+        TransferRequest w = makeWriteRequest(h, 4096, target);
+        w.source = src;
+        ASSERT_EQ(runOne(h.engine.get(), w), TransferStatusEnum::COMPLETED);
+        ASSERT_EQ(runOne(h.engine.get(), makeReadRequest(h, dst, 4096, target)),
+                  TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(memcmp(dst, src, 4096), 0);
+    }
+    EXPECT_EQ(runOne(h.engine.get(),
+                     makeReadRequest(h, dst, 4096,
+                                     overlap_desc.addr + overlap_desc.length)),
+              TransferStatusEnum::FAILED);
+    EXPECT_EQ(
+        runOne(h.engine.get(),
+               makeReadRequest(h, dst, 64,
+                               std::numeric_limits<uint64_t>::max() - 16)),
+        TransferStatusEnum::FAILED);
+
+    for (void* slab : extra_addrs) {
+        (void)h.engine->unregisterLocalMemory(slab, false);
+    }
 }
