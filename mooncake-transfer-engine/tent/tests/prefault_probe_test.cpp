@@ -153,8 +153,7 @@ TEST_F(PrefaultProbeTest, MissingPagesArePrefaultedBeforeOneProbe) {
 }
 
 #ifdef MADV_POPULATE_WRITE
-TEST_F(PrefaultProbeTest, ResidentPagesSkipTheFullPrefault) {
-    if (!populateWriteSupported()) GTEST_SKIP() << "MADV_POPULATE_WRITE";
+TEST_F(PrefaultProbeTest, ResidentPagesAreProbedWithoutPrefault) {
     MappedBuffer buffer;
     ASSERT_TRUE(buffer.ok());
     memset(buffer.data(), 1, kPage * kPages);
@@ -164,7 +163,7 @@ TEST_F(PrefaultProbeTest, ResidentPagesSkipTheFullPrefault) {
                              status.data(), false, "PrefaultProbeTest"),
               0);
     EXPECT_EQ(g_probe_calls, 1);
-    EXPECT_EQ(populatesInside(buffer), std::vector<size_t>{systemPageSize()});
+    EXPECT_TRUE(populatesInside(buffer).empty());
     for (int node : status) EXPECT_EQ(node, 0);
 }
 
@@ -209,6 +208,26 @@ TEST_F(PrefaultProbeTest, UnplacedResidentPagesArePrefaultedAndProbedAgain) {
               0);
     EXPECT_EQ(g_probe_calls, 2);
     for (int node : status) EXPECT_EQ(node, 0);
+}
+
+TEST_F(PrefaultProbeTest, PrefaultedPagesAreProbedOnce) {
+    MappedBuffer buffer;
+    ASSERT_TRUE(buffer.ok());
+    g_unplaced_answers = 1;
+    auto pages = pageList(buffer);
+    std::vector<int> status(kPages, -1);
+    probePageNodes(pages.data(), kPages, buffer.start(), status.data(), false,
+                   "PrefaultProbeTest");
+    EXPECT_TRUE(pagesResident(buffer.start(), kPage * kPages));
+    EXPECT_EQ(g_probe_calls, 1);
+}
+
+TEST_F(PrefaultProbeTest, EmptyPageListIsNotProbed) {
+    std::vector<int> status(1, -1);
+    EXPECT_EQ(probePageNodes(nullptr, 0, 0, status.data(), false,
+                             "PrefaultProbeTest"),
+              0);
+    EXPECT_EQ(g_probe_calls, 0);
 }
 
 TEST_F(PrefaultProbeTest, SkippedPrefaultLeavesPagesAlone) {

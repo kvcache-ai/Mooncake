@@ -362,17 +362,13 @@ inline int probePageNodes(void** pages, int n, uintptr_t aligned_start,
                           int* status, bool skip_prefault, const char* tag) {
     if (!pages || n <= 0) return 0;
     const size_t length = static_cast<size_t>(n) * kNumaProbePageSize;
-    bool prefaulted = skip_prefault;
-    if (!prefaulted) {
-        if (pagesResident(aligned_start, length)) {
-            warmHugePagesForRegistration(aligned_start, length);
-        } else {
-            prefaultBeforeProbe(pages, n, aligned_start, tag);
-            prefaulted = true;
-        }
+    bool did_prefault = false;
+    if (!skip_prefault && !pagesResident(aligned_start, length)) {
+        prefaultBeforeProbe(pages, n, aligned_start, tag);
+        did_prefault = true;
     }
     int rc = numa_move_pages(0, n, pages, nullptr, status, 0);
-    if (rc == 0 && !prefaulted &&
+    if (rc == 0 && !skip_prefault && !did_prefault &&
         std::any_of(status, status + n, [](int node) { return node < 0; })) {
         prefaultBeforeProbe(pages, n, aligned_start, tag);
         rc = numa_move_pages(0, n, pages, nullptr, status, 0);
