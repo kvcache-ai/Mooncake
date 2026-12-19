@@ -30,7 +30,6 @@ namespace testing {
 
 struct ClientInfo {
     std::shared_ptr<ClientTestWrapper> client;
-    std::unordered_map<std::string, void*> segments;
     std::string hostname;
 };
 
@@ -51,8 +50,6 @@ class ClientCtl {
                 HandleGet(iss);
             } else if (cmd == "expect_get") {
                 HandleExpectGet(iss);
-            } else if (cmd == "mount") {
-                HandleMount(iss);
             } else if (cmd == "remove") {
                 HandleRemove(iss);
             } else if (cmd == "sleep") {
@@ -96,7 +93,7 @@ class ClientCtl {
             return;
         }
 
-        clients_[name] = ClientInfo{client_opt.value(), {}, hostname};
+        clients_[name] = ClientInfo{client_opt.value(), hostname};
         std::cout << "Successfully created client: " << name << std::endl;
     }
 
@@ -182,46 +179,6 @@ class ClientCtl {
             return;
         }
         std::cout << "Successfully expected value for key: " << key
-                  << std::endl;
-    }
-
-    void HandleMount(std::istringstream& iss) {
-        std::string client_name;
-        std::string segment_name;
-        size_t size;
-        iss >> client_name >> segment_name >> size;
-
-        if (segment_name.empty() || client_name.empty() || size == 0) {
-            std::cout << "Invalid mount command format. Expected: mount "
-                         "[client_name] [segment_name] [size]"
-                      << std::endl;
-            return;
-        }
-
-        auto it = clients_.find(client_name);
-        if (it == clients_.end()) {
-            std::cout << "Client not found: " << client_name << std::endl;
-            return;
-        }
-
-        if (it->second.segments.find(segment_name) !=
-            it->second.segments.end()) {
-            std::cout << "Segment " << segment_name << " already mounted"
-                      << std::endl;
-            return;
-        }
-
-        void* base;
-        ErrorCode error_code = it->second.client->Mount(size, base);
-        if (error_code != ErrorCode::OK) {
-            std::cout << "Failed to mount segment: " << toString(error_code)
-                      << std::endl;
-            return;
-        }
-
-        it->second.segments[segment_name] = base;
-
-        std::cout << "Successfully mounted segment on client " << client_name
                   << std::endl;
     }
 

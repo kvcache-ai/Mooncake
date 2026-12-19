@@ -6,7 +6,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include <glog/logging.h>
@@ -19,11 +18,6 @@ namespace mooncake {
 class P2PClientService;
 
 namespace testing {
-
-struct SegmentInfo {
-    void* base;
-    size_t size;
-};
 
 /*
  * @brief A wrapper for the client.
@@ -77,12 +71,6 @@ class ClientTestWrapper {
                         const std::string& redis_username = "",
                         const std::string& redis_password = "");
 
-    // Mount a segment. The buffer will be used to unmount the segment.
-    ErrorCode Mount(const size_t size, void*& buffer);
-
-    // Unmount a segment. The buffer is the one returned by Mount.
-    ErrorCode Unmount(const void* buffer);
-
     ErrorCode Get(const std::string& key, std::string& value);
     ErrorCode Put(const std::string& key, const std::string& value);
     ErrorCode Delete(const std::string& key);
@@ -131,8 +119,6 @@ class ClientTestWrapper {
     };
 
     std::shared_ptr<P2PClientService> client_;
-    // The segments that are mounted by the client.
-    std::unordered_map<uintptr_t, SegmentInfo> segments_;
     // Manage the memory allocation for get and put operations.
     std::shared_ptr<SimpleAllocator> allocator_;
 };
