@@ -73,13 +73,11 @@ struct CopyEndpoint {
     CopyDomain domain = CopyDomain::kOpaque;
     /** The calling CPU may dereference this endpoint directly. */
     bool direct_cpu_access = false;
-    /** The pool this endpoint belongs to was registered with an engine. */
+    /** TE registration guaranteed by the block pool or the GET caller. */
     bool te_addressable = false;
     /**
-     * The block's own address, when it has one. For DRAM this is the host
-     * pointer whether or not the arena was registered with a TransferEngine;
-     * `te_addressable` is the separate question of whether an engine may use
-     * it.
+     * The block address or the caller's GET destination. A DRAM block can
+     * expose its host address even when its arena is unregistered.
      */
     std::optional<TransferAddress> address;
     /** IO size this endpoint prefers. 0 or 1 means "no preference". */
