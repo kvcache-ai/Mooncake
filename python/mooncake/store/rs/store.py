@@ -13,6 +13,13 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 import warnings
 
+from .tensor_metadata import (
+    TENSOR_METADATA_WIRE_SIZE,
+    dtype_name,
+    element_size,
+    parse_tensor_payload,
+)
+
 if TYPE_CHECKING:
     pass
 
@@ -1074,74 +1081,38 @@ def _replication_kwargs_simple(config) -> dict:
     return {"replica_count": replica_count}
 
 
-# Size of the TensorMetadata wire-format struct (must match Rust TensorMetadata::WIRE_SIZE).
-TENSOR_METADATA_WIRE_SIZE = 304
-
-_DTYPE_MAP = {
-    0: "float32",
-    1: "float64",
-    2: "int8",
-    3: "uint8",
-    4: "int16",
-    5: "uint16",
-    6: "int32",
-    7: "uint32",
-    8: "int64",
-    9: "uint64",
-    10: "bool",
-    11: "float16",
-    12: "bfloat16",
-    13: "float8_e4m3fn",
-    14: "float8_e5m2",
-}
-
-
 def _tensor_from_read_result(result):
     """Convert a TensorReadResult into a torch.Tensor view."""
     import torch
     import ctypes as _ctypes
 
-    dtype_str = _DTYPE_MAP.get(result.dtype)
+    dtype_str = dtype_name(result.dtype)
     if dtype_str is None:
         raise ValueError(f"unsupported dtype code: {result.dtype}")
-    torch_dtype = getattr(torch, dtype_str)
+    shape = [int(dim) for dim in result.shape]
+    if any(dim < 0 for dim in shape):
+        raise ValueError("tensor metadata has a negative dimension")
     numel = 1
-    for d in result.shape:
-        numel *= d
+    for dim in shape:
+        numel *= dim
+    width = element_size(result.dtype)
+    if width is None or result.data_bytes != numel * width:
+        raise ValueError("tensor data length does not match shape and dtype")
+    torch_dtype = getattr(torch, dtype_str)
     # Create tensor from data pointer
     tensor = torch.frombuffer(
         (_ctypes.c_char * result.data_bytes).from_address(result.data_ptr),
         dtype=torch_dtype,
-    ).reshape(result.shape)
+    ).reshape(shape)
     return tensor
 
 
 def _tensor_from_raw_bytes(raw: bytes):
     """Parse TensorMetadata from raw bytes and return a torch.Tensor."""
     import torch
-    import struct
 
-    if len(raw) < TENSOR_METADATA_WIRE_SIZE:
-        raise ValueError("raw data too short for tensor metadata")
-    magic, version, header_size, dtype_i32, ndim = struct.unpack_from("<IHHII", raw, 0)
-    if magic != 0x4D4F4F4E:
-        raise ValueError(f"bad tensor magic: {magic:#x}")
-    layout_kind, _reserved_flags, data_offset, data_bytes = struct.unpack_from(
-        "<IIqq", raw, 16
-    )
-    # Read local shape from layout (after header, offset 40 + 64 for global shape)
-    local_shape_offset = 40 + 64  # after header(40) + global_shape(64)
-    shape = []
-    for i in range(ndim):
-        dim = struct.unpack_from("<q", raw, local_shape_offset + i * 8)[0]
-        shape.append(dim)
-
-    dtype_str = _DTYPE_MAP.get(dtype_i32)
-    if dtype_str is None:
-        raise ValueError(f"unsupported dtype code: {dtype_i32}")
+    data, shape, dtype_str = parse_tensor_payload(raw)
     torch_dtype = getattr(torch, dtype_str)
-    # Single copy via bytearray from memoryview slice (avoids double-copy).
-    data = bytearray(memoryview(raw)[data_offset : data_offset + data_bytes])
     tensor = torch.frombuffer(data, dtype=torch_dtype).reshape(shape)
     return tensor
 
