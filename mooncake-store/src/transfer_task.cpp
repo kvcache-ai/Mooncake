@@ -1207,6 +1207,16 @@ TransferSubmitter::TransferSubmitter(
             << memcpy_enabled_;
 }
 
+// A NoF request the client rejects before it reaches the target. Returned as
+// a future that already failed with INVALID_PARAMS rather than as nullopt, so
+// callers can tell it apart from a target that could not be opened, which is
+// the only submit failure that says anything about reachability.
+static TransferFuture RejectedNofOperation() {
+    auto state = std::make_shared<NofOperationState>();
+    state->set_completed(ErrorCode::INVALID_PARAMS);
+    return TransferFuture(state);
+}
+
 std::optional<TransferFuture> TransferSubmitter::submit(
     const Replica::Descriptor& replica, std::vector<Slice>& slices,
     TransferRequest::OpCode op_code, TransferIntent intent) {
@@ -2135,7 +2145,7 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
         LOG(ERROR) << "Invalid NoF request endpoint="
                    << handle.transport_endpoint_
                    << ", slices=" << slices.size();
-        return std::nullopt;
+        return RejectedNofOperation();
     }
 
     // Callers keep their slice boundaries verbatim, and a sub-block slice of a
@@ -2146,13 +2156,13 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
     if (!coalesced.has_value()) {
         LOG(ERROR) << "NoF request endpoint=" << handle.transport_endpoint_
                    << " has unusable slices, slices=" << slices.size();
-        return std::nullopt;
+        return RejectedNofOperation();
     }
     const std::vector<Slice>& runs = *coalesced;
     if (runs.empty()) {
         LOG(ERROR) << "NoF request endpoint=" << handle.transport_endpoint_
                    << " has no non-empty slices";
-        return std::nullopt;
+        return RejectedNofOperation();
     }
 
     NofSegmentHandle* seg_handle =
@@ -2173,12 +2183,12 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
     if (block_size == kInvalidBlockSize) {
         LOG(ERROR) << "NoF segment reports an invalid block size, endpoint="
                    << handle.transport_endpoint_;
-        return std::nullopt;
+        return RejectedNofOperation();
     }
     if (handle.buffer_address_ % block_size != 0) {
         LOG(ERROR) << "NoF request offset=" << handle.buffer_address_
                    << " is not aligned to block size " << block_size;
-        return std::nullopt;
+        return RejectedNofOperation();
     }
 
     // Validate every run before submitting any of them: rejecting halfway
@@ -2193,11 +2203,11 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
                        << " ptr=" << run.ptr << ", size=" << run.size
                        << " is not aligned to block size " << block_size
                        << " (ptr_alignment=" << ptr_alignment << ")";
-            return std::nullopt;
+            return RejectedNofOperation();
         }
         if (run.size > std::numeric_limits<uint64_t>::max() - total_size) {
             LOG(ERROR) << "NoF run sizes overflow, slices=" << slices.size();
-            return std::nullopt;
+            return RejectedNofOperation();
         }
         total_size += run.size;
     }
@@ -2206,7 +2216,7 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
                    << handle.transport_endpoint_
                    << ", buffer_size=" << handle.size_
                    << ", request_size=" << total_size;
-        return std::nullopt;
+        return RejectedNofOperation();
     }
 
     const NofIOOp op =
