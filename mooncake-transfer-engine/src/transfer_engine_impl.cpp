@@ -20,6 +20,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <netdb.h>
 #include <set>
 #include <string>
 #include <sys/resource.h>
@@ -32,6 +33,7 @@
 
 #include "transfer_metadata_plugin.h"
 #include "common.h"
+#include "error.h"
 #include "transport/transport.h"
 #include "transport/rdma_twosided/rdma_twosided_transport.h"
 #include "transport/shm_transport/shm_transport.h"
@@ -126,6 +128,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                              const std::string& local_server_name,
                              const std::string& ip_or_host_name,
                              uint64_t rpc_port) {
+    rpc_meta_entry_conflict_ = false;
     TransferMetadata::RpcMetaDesc desc;
     RpcSocketGuard rpc_socket_guard{desc.sockfd};
     std::string rpc_binding_method;
@@ -169,6 +172,66 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         metadata_conn_string == P2PHANDSHAKE) {
         rpc_binding_method = "legacy/P2P";
         desc.ip_or_host_name = host_name;
+        // Record a resolvable IP rather than the local hostname: peers cannot
+        // look up a name like a K8s pod id, and BarexTransport's TCP connector
+        // only accepts numeric addresses. Only barex needs this, so every other
+        // transport keeps publishing the name the caller supplied.
+        if (use_barex_) {
+            struct in_addr tmp_addr;
+            struct in6_addr tmp_addr6;
+            bool is_ip =
+                inet_pton(AF_INET, host_name.c_str(), &tmp_addr) == 1 ||
+                inet_pton(AF_INET6, host_name.c_str(), &tmp_addr6) == 1;
+            if (!is_ip) {
+                struct addrinfo hints, *res = nullptr;
+                memset(&hints, 0, sizeof(hints));
+                hints.ai_family = AF_UNSPEC;
+                hints.ai_socktype = SOCK_STREAM;
+                bool resolved = false;
+                if (getaddrinfo(host_name.c_str(), nullptr, &hints, &res) ==
+                        0 &&
+                    res) {
+                    // Prefer IPv4, then fall back to IPv6.
+                    const struct addrinfo* pick = nullptr;
+                    for (auto* p = res; p && !pick; p = p->ai_next)
+                        if (p->ai_family == AF_INET) pick = p;
+                    for (auto* p = res; p && !pick; p = p->ai_next)
+                        if (p->ai_family == AF_INET6) pick = p;
+                    char ipstr[INET6_ADDRSTRLEN];
+                    if (pick) {
+                        const void* src =
+                            pick->ai_family == AF_INET
+                                ? (const void*)&(
+                                      (struct sockaddr_in*)pick->ai_addr)
+                                      ->sin_addr
+                                : (const void*)&(
+                                      (struct sockaddr_in6*)pick->ai_addr)
+                                      ->sin6_addr;
+                        if (inet_ntop(pick->ai_family, src, ipstr,
+                                      sizeof(ipstr))) {
+                            desc.ip_or_host_name = ipstr;
+                            resolved = true;
+                        }
+                    }
+                    freeaddrinfo(res);
+                }
+                if (resolved) {
+                    LOG(INFO) << "Resolved hostname " << host_name << " to IP "
+                              << desc.ip_or_host_name;
+                } else {
+                    auto ip_list = findLocalIpAddresses();
+                    if (!ip_list.empty()) {
+                        desc.ip_or_host_name = ip_list[0];
+                        LOG(INFO)
+                            << "Cannot resolve hostname " << host_name
+                            << ", using local IP " << desc.ip_or_host_name;
+                    } else {
+                        LOG(WARNING) << "Cannot resolve hostname " << host_name
+                                     << " and no local IP found";
+                    }
+                }
+            }
+        }
         desc.rpc_port = port;
         desc.sockfd = -1;
         if (metadata_conn_string == P2PHANDSHAKE) {
@@ -212,15 +275,16 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         // Allocate Barex listener port across both legacy/P2P and default
         // new RPC mapping paths. Running after desc.rpc_port reservation
         // avoids colliding with desc.rpc_port whenever desc.sockfd is held.
-        int tmp_fd = -1;
-        desc.barex_port = findAvailableTcpPort(tmp_fd, true);
+        // The probe socket stays bound so the port cannot be taken while the
+        // RDMA resources are being set up: BarexTransport releases it just
+        // before XListener binds that port, and TmpFdGuard below releases it
+        // on every failure exit from init().
+        desc.tmp_sockfd = -1;
+        desc.barex_port = findAvailableTcpPort(desc.tmp_sockfd, true);
         if (desc.barex_port == 0) {
-            if (tmp_fd >= 0) close(tmp_fd);
             LOG(ERROR) << "Barex: No valid port found for local barex service.";
             return -1;
         }
-        if (tmp_fd >= 0) close(tmp_fd);
-        tmp_fd = -1;
     }
 #endif
 
@@ -235,11 +299,22 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
               << "";
 
     metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
+    // init() has many failure exits, and barex may never start at all, so
+    // release the reserved port on every path out of here. When barex does
+    // start, startHandshakeDaemon() has already closed the fd before binding
+    // it, and closeTmpFd() is idempotent, so this is then a no-op.
+    struct TmpFdGuard {
+        std::shared_ptr<TransferMetadata> metadata;
+        ~TmpFdGuard() { metadata->closeTmpFd(); }
+    } tmp_fd_guard{metadata_};
     multi_transports_ =
         std::make_unique<MultiTransport>(metadata_, local_server_name_);
     multi_transports_->setRdmaNotifyEnabled(rdma_notify_enabled_);
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
-    if (ret) return ret;
+    if (ret) {
+        rpc_meta_entry_conflict_ = ret == ERR_RPC_META_CONFLICT;
+        return ret;
+    }
 
     // Universal TCP force mechanism: if MC_FORCE_TCP is set, skip all other
     // transport installation logic and use TCP transport only. This allows
@@ -577,8 +652,15 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 
 int TransferEngineImpl::freeEngine() {
     if (metadata_) {
-        metadata_->removeRpcMetaEntry(local_server_name_);
+        if (rpc_meta_entry_conflict_) {
+            LOG(WARNING) << "Preserving existing RPC metadata entry after a "
+                            "duplicate-key conflict for "
+                         << local_server_name_;
+        } else {
+            metadata_->removeRpcMetaEntry(local_server_name_);
+        }
     }
+    rpc_meta_entry_conflict_ = false;
     multi_transports_.reset();
     metadata_.reset();
     return 0;
@@ -1417,8 +1499,6 @@ void TransferEngineImpl::StartMetricsReportingThread() {
         return;
     }
 
-    should_stop_metrics_thread_ = false;
-
     // Initialize previous bucket counts
     {
         std::lock_guard<std::mutex> lock(metrics_snapshot_mutex_);
@@ -1426,23 +1506,14 @@ void TransferEngineImpl::StartMetricsReportingThread() {
         prev_bucket_counts_.resize(bucket_counts.size(), 0);
     }
 
-    metrics_reporting_thread_ = std::thread([this]() {
-        LOG(INFO) << "Metrics reporting thread started (interval: "
-                  << metrics_interval_seconds_ << "s)";
-        constexpr double kBytesPerMegabyte = 1024.0 * 1024.0;
-
-        while (!should_stop_metrics_thread_) {
-            // Sleep for the interval, checking periodically for stop signal
-            for (uint64_t i = 0;
-                 i < metrics_interval_seconds_ && !should_stop_metrics_thread_;
-                 ++i) {
-                std::this_thread::sleep_for(std::chrono::seconds(1));
-            }
-
-            if (should_stop_metrics_thread_) {
-                break;  // Exit if stopped during sleep
-            }
-
+    LOG(INFO) << "Metrics reporting thread started (interval: "
+              << metrics_interval_seconds_ << "s)";
+    const auto interval =
+        TimerScheduler::ClampSeconds(metrics_interval_seconds_);
+    metrics_reporting_scheduler_.Stop();
+    metrics_reporting_timer_ = metrics_reporting_scheduler_.CreateTimer(
+        [this, interval](TimerScheduler::Timer& self) {
+            constexpr double kBytesPerMegabyte = 1024.0 * 1024.0;
             auto bytes_transferred_in_interval =
                 transferred_bytes_counter_.value();
             transferred_bytes_counter_
@@ -1480,7 +1551,8 @@ void TransferEngineImpl::StartMetricsReportingThread() {
 
             // Skip if no data to report
             if (!has_throughput && !has_latency) {
-                continue;
+                self.Enable(interval);
+                return;
             }
 
             // Build metrics log message
@@ -1495,7 +1567,8 @@ void TransferEngineImpl::StartMetricsReportingThread() {
 
             if (!has_latency) {
                 LOG(INFO) << log_msg.str();
-                continue;
+                self.Enable(interval);
+                return;
             }
 
             // Append latency distribution
@@ -1537,16 +1610,17 @@ void TransferEngineImpl::StartMetricsReportingThread() {
             }
 
             LOG(INFO) << log_msg.str();
-        }
-        LOG(INFO) << "Metrics reporting thread stopped";
-    });
+            self.Enable(interval);
+        });
+    metrics_reporting_timer_->Enable(interval);
+    metrics_reporting_scheduler_.Start();
 }
 
 void TransferEngineImpl::StopMetricsReportingThread() {
-    should_stop_metrics_thread_ = true;  // Signal the thread to stop
-    if (metrics_reporting_thread_.joinable()) {
+    if (metrics_reporting_scheduler_.IsRunning()) {
         LOG(INFO) << "Waiting for metrics reporting thread to join...";
-        metrics_reporting_thread_.join();  // Wait for the thread to finish
+        metrics_reporting_scheduler_.Stop();
+        metrics_reporting_timer_.reset();
         LOG(INFO) << "Metrics reporting thread joined";
     }
 }

@@ -992,6 +992,7 @@ def _partial_regrow_worker(
         dist.all_reduce(initial)
         assert initial.cpu().item() == 10
         ctx.synchronize()
+        dist.barrier()
         if rank == 0:
             response = pg.deactivate_ranks(backend, [2, 3])
             assert response.status == pg.ProposalStatus.Applied, response.reject_reason
@@ -1002,6 +1003,7 @@ def _partial_regrow_worker(
             dist.destroy_process_group()
             ctx.record_result({"role": "retired"})
             return
+        expected_active = [1] * target_size + [0] * (6 - target_size)
         if rank == 0:
             targets = list(range(2, target_size))
             wait_until(
@@ -1014,6 +1016,11 @@ def _partial_regrow_worker(
             admitted.set()
         elif not admitted.wait(60):
             raise TimeoutError("rank 2 was not admitted")
+        wait_until(
+            lambda: pg.get_active_ranks(backend).cpu().tolist() == expected_active,
+            timeout_s=60.0,
+            description=f"rank {rank} waiting for regrown active view {expected_active}",
+        )
 
     final = torch.tensor([rank + 1], dtype=torch.int32, device=device)
     dist.all_reduce(final)
@@ -1257,6 +1264,50 @@ def _inplace_rejoin_worker(
     # 4. Verify the same communicator can use the same data path again.
     _run_rejoin_operation(ctx, device, operation, verify=True)
     ctx.record_result({"operation": operation})
+
+
+def _transient_rejection_worker(
+    ctx: MooncakePGWorkerContext,
+    fault_library: str,
+) -> None:
+    """The engine rejects every other batch of writes of every rank."""
+    device = ctx.init_group()
+    fault = TransferFault(fault_library, local_rank=ctx.rank)
+    expected = ctx.world_size * (ctx.world_size + 1) // 2
+    for after_tasks in (False, True):
+        with fault.rejecting_writes(period=2, after_tasks=after_tasks):
+            for _ in range(4):
+                tensor = torch.tensor([ctx.rank + 1], device=device)
+                dist.all_reduce(tensor)
+                assert tensor.item() == expected, f"got {tensor.item()}"
+        # Keeps every rank up until the others have sent their last flags.
+        dist.barrier()
+    ctx.record_result({"rejected": fault.injected_count})
+
+
+def _permanent_rejection_worker(
+    ctx: MooncakePGWorkerContext,
+    fault_library: str,
+    min_writes: int,
+) -> None:
+    """The engine rejects every batch of min_writes writes or more."""
+    pg.set_collective_timeout_us(2_000_000)
+    # Without the sync, the collective ends when the worker has given up.
+    device = ctx.init_group(
+        auto_deactivate_on_failure=False, auto_sync_on_failure=False
+    )
+    fault = TransferFault(fault_library, local_rank=ctx.rank)
+    with fault.rejecting_writes(min_writes=min_writes):
+        tensor = torch.tensor([ctx.rank + 1], device=device)
+        work = dist.all_reduce(tensor, async_op=True)
+        work.wait()
+        # Keeps the fault on to the end: on a GPU this blocks, wait() does not.
+        assert not pg.get_local_success(work), "rejected collective succeeded"
+    if min_writes > 1:
+        # No write to this rank alone was rejected: it is not marked failed.
+        hint = pg.get_failed_ranks_hint(work).cpu().tolist()
+        assert not hint[ctx.rank], f"failed ranks {hint}"
+    ctx.record_result({})
 
 
 def _manual_deactivate_recovery_worker(
@@ -1557,18 +1608,46 @@ class _ElasticMixin:
             )
             self.assert_all_ok(rows)
 
-    def test_inplace_rejoin_collective(self) -> None:
-        """Collectives recover when the same live process rejoins."""
+    def _require_legacy_collectives(self) -> None:
         if (
             self.device_type == "cuda"
             and os.environ.get("MOONCAKE_PG_PREFERRED_GPU_COLLECTIVE_BACKEND") == "new"
         ):
             self.skipTest("fault injection does not support the new path")
+
+    def test_inplace_rejoin_collective(self) -> None:
+        """Collectives recover when the same live process rejoins."""
+        self._require_legacy_collectives()
         self._run_inplace_rejoin("collective")
 
     def test_inplace_rejoin_p2p(self) -> None:
         """P2P recovers when the same live process rejoins."""
         self._run_inplace_rejoin("p2p")
+
+    def test_rejected_submission_is_sent_again(self) -> None:
+        """Collectives succeed while the engine rejects some submissions."""
+        self._require_legacy_collectives()
+        with preload_transfer_fault() as fault_library:
+            rows = self.spawn_backend_and_collect(
+                _transient_rejection_worker, str(fault_library), timeout_s=75.0
+            )
+        self.assert_all_ok(rows)
+        for row in rows:
+            self.assertGreater(row["rejected"], 0)
+
+    def test_rejected_submission_times_out(self) -> None:
+        """A submission that stays rejected fails the collective, not hangs."""
+        self._require_legacy_collectives()
+        # Every batch, then only the batches that have a remote target.
+        for min_writes in (1, 2):
+            with preload_transfer_fault() as fault_library:
+                rows = self.spawn_backend_and_collect(
+                    _permanent_rejection_worker,
+                    str(fault_library),
+                    min_writes,
+                    timeout_s=75.0,
+                )
+            self.assert_all_ok(rows)
 
     def test_extension(self) -> None:
         """Test extension mode allows new ranks to join existing group."""

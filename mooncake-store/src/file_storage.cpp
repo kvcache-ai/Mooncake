@@ -1,5 +1,7 @@
 #include "file_storage.h"
 
+#include <future>
+
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -8,6 +10,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -171,6 +174,32 @@ std::shared_ptr<AlignedClientBufferAllocator> CreateStagingBufferAllocator(
 
 }  // namespace
 
+bool FileStorageHeartbeatSchedule::ShouldRunMaintenance(
+    Clock::time_point now) const {
+    return now >= next_maintenance_;
+}
+
+void FileStorageHeartbeatSchedule::RecordMaintenance(
+    Clock::time_point now, Clock::duration regular_interval) {
+    next_maintenance_ = now + regular_interval;
+}
+
+void FileStorageHeartbeatSchedule::RecordFailure() { busy_until_ = {}; }
+
+FileStorageHeartbeatSchedule::Clock::time_point
+FileStorageHeartbeatSchedule::NextPoll(Clock::time_point now, bool productive,
+                                       Clock::duration regular_interval,
+                                       Clock::duration busy_interval) {
+    if (productive) {
+        busy_until_ = now + regular_interval;
+        return now;
+    }
+    if (now < busy_until_) {
+        return std::min(now + busy_interval, next_maintenance_);
+    }
+    return next_maintenance_;
+}
+
 FileStorage::DiskErrorAction FileStorage::ClassifyDiskErrno(int err) {
     switch (err) {
         case ENODEV:
@@ -255,6 +284,14 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     }
 
     storage_backend_ = create_storage_backend_result.value();
+    if (auto buckets =
+            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
+        buckets && client_) {
+        buckets->SetBucketEvictionHandler(
+            [this](const auto& keys, const auto& ends) {
+                return client_->BatchEvictLocalDiskBuckets(keys, ends);
+            });
+    }
     if (auto distributed_backend =
             std::dynamic_pointer_cast<DistributedStorageBackend>(
                 storage_backend_)) {
@@ -319,15 +356,15 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
     std::lock_guard lock(shutdown_mutex_);
     LOG(INFO) << "Shutdown FileStorage...";
     draining_.store(true);
-    heartbeat_running_ = false;
-    WakeHeartbeat();
-    client_buffer_gc_running_ = false;
-    worker_wait_cv_.notify_all();
-    if (heartbeat_thread_.joinable()) {
-        heartbeat_thread_.join();
+    if (background_scheduler_) {
+        // Stop() drains in-flight callbacks and makes subsequent Enable()
+        // calls no-ops; keep timer handles intact until ~FileStorage() so
+        // concurrent I/O threads calling WakeHeartbeat() cannot race with
+        // reset().
+        background_scheduler_->Stop();
     }
-    if (client_buffer_gc_thread_.joinable()) {
-        client_buffer_gc_thread_.join();
+    if (storage_backend_) {
+        storage_backend_->StopOffloadWorkers();
     }
     // A metadata rescan can still be reading through the storage backend.
     if (rescan_future_.valid()) rescan_future_.wait();
@@ -338,8 +375,14 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
             shutdown_error_ = result.error();
             LOG(ERROR) << "Retaining FileStorage staging arena after "
                           "unregister failure";
-            (void)new std::shared_ptr<ClientBufferAllocator>(
-                std::move(client_buffer_allocator_));
+            // Keep the intentionally retained arena reachable from a static
+            // root so LeakSanitizer does not report it as an unintentional
+            // leak, while never destroying the vector at process exit.
+            static std::mutex retained_arenas_mutex;
+            static auto* retained_arenas =
+                new std::vector<std::shared_ptr<ClientBufferAllocator>>();
+            std::lock_guard arena_lock(retained_arenas_mutex);
+            retained_arenas->push_back(std::move(client_buffer_allocator_));
         }
         staging_registered_ = false;
     }
@@ -365,9 +408,15 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         return init_storage_backend_result;
     }
     if (config_.enable_dfs) {
-        client_buffer_gc_running_.store(true);
-        client_buffer_gc_thread_ =
-            std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
+        background_scheduler_.emplace(1);
+        client_buffer_gc_timer_ = background_scheduler_->CreateTimer(
+            [this](TimerScheduler::Timer& self) {
+                RunClientBufferGC();
+                self.Enable(std::chrono::seconds(
+                    config_.client_buffer_gc_interval_seconds));
+            });
+        client_buffer_gc_timer_->Enable();
+        background_scheduler_->Start();
         return {};
     }
     auto enable_offloading_result = IsEnableOffloading();
@@ -465,25 +514,50 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         }
     }
 
-    heartbeat_running_.store(true);
-    heartbeat_thread_ = std::thread([this]() {
-        LOG(INFO) << "Starting periodic task with interval: "
-                  << config_.heartbeat_interval_seconds
-                  << "s, running is: " << heartbeat_running_.load();
-        while (heartbeat_running_.load()) {
-            Heartbeat();
-            // Wake early for a fence the heartbeat has not applied yet.
-            std::unique_lock<std::mutex> lock(heartbeat_wake_mutex_);
-            heartbeat_wake_cv_.wait_for(
-                lock, std::chrono::seconds(config_.heartbeat_interval_seconds),
-                [this] {
-                    return !heartbeat_running_ || (disk_fenced_ && !draining_);
-                });
-        }
-    });
-    client_buffer_gc_running_.store(true);
-    client_buffer_gc_thread_ =
-        std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
+    LOG(INFO) << "Starting periodic task with regular interval: "
+              << config_.heartbeat_interval_seconds << "s, busy poll interval: "
+              << config_.heartbeat_busy_poll_interval_ms << "ms";
+    background_scheduler_.emplace(2);
+    {
+        std::lock_guard<std::mutex> lock(heartbeat_wake_mutex_);
+        heartbeat_timer_ = background_scheduler_->CreateTimer(
+            [this](TimerScheduler::Timer& self) {
+                using Clock = FileStorageHeartbeatSchedule::Clock;
+                const auto regular_interval =
+                    std::chrono::seconds(config_.heartbeat_interval_seconds);
+                const auto busy_interval = std::chrono::milliseconds(
+                    config_.heartbeat_busy_poll_interval_ms);
+                const bool run_maintenance =
+                    heartbeat_schedule_.ShouldRunMaintenance(Clock::now());
+                bool productive = false;
+                auto heartbeat_result = Heartbeat(run_maintenance, &productive);
+                const auto finished = Clock::now();
+                if (run_maintenance) {
+                    heartbeat_schedule_.RecordMaintenance(finished,
+                                                          regular_interval);
+                }
+                if (!heartbeat_result) {
+                    heartbeat_schedule_.RecordFailure();
+                }
+                auto next_poll = heartbeat_schedule_.NextPoll(
+                    finished, heartbeat_result.has_value() && productive,
+                    regular_interval, busy_interval);
+                if (disk_fenced_.load() && !draining_.load()) {
+                    next_poll = finished;
+                }
+                std::lock_guard<std::mutex> wake_lock(heartbeat_wake_mutex_);
+                self.EnableAt(next_poll);
+            });
+        heartbeat_timer_->Enable();
+    }
+    client_buffer_gc_timer_ =
+        background_scheduler_->CreateTimer([this](TimerScheduler::Timer& self) {
+            RunClientBufferGC();
+            self.Enable(std::chrono::seconds(
+                config_.client_buffer_gc_interval_seconds));
+        });
+    client_buffer_gc_timer_->Enable();
+    background_scheduler_->Start();
     return {};
 }
 
@@ -816,10 +890,20 @@ bool FileStorage::IsPerBucketSoftOffloadError(ErrorCode error) {
 }
 
 tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
-    const std::vector<OffloadTaskItem>& offloading_objects) {
+    const std::vector<OffloadTaskItem>& offloading_objects, bool* productive) {
+    if (productive) *productive = false;
+    std::lock_guard<std::mutex> cycle_lock(offload_cycle_mutex_);
     if (offloading_objects.empty() && deferred_task_by_storage_key_.empty()) {
         return {};
     }
+    if (draining_.load()) {
+        NotifyFailedOffloads(offloading_objects);
+        if (disk_fenced_.load()) {
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
+        return {};
+    }
+    bool stored_any = false;
     for (const auto& task : offloading_objects) {
         if (!task.managed_weight) continue;
         std::unordered_map<std::string, std::vector<Slice>> sources;
@@ -848,6 +932,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                     return notified ? ErrorCode::OK : notified.error();
                 });
             success = result.has_value();
+            if (success) stored_any = true;
         }
         if (!success) {
             StorageObjectMetadata metadata;
@@ -967,192 +1052,252 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     // left waiting on the TTL reaper.
     std::optional<ErrorCode> abort_error;
 
-    for (const auto& keys : buckets_keys) {
+    struct BucketOutcome {
+        std::unordered_set<std::string> unreported_keys;
+        std::optional<ErrorCode> error;
+        bool capacity_blocked = false;
+    };
+    std::vector<BucketOutcome> outcomes(buckets_keys.size());
+    for (size_t i = 0; i < buckets_keys.size(); ++i) {
+        const auto& keys = buckets_keys[i];
+        all_bucket_keys.insert(keys.begin(), keys.end());
+        outcomes[i].unreported_keys.insert(keys.begin(), keys.end());
+    }
+    auto process_bucket = [&](size_t index) -> bool {
+        auto& outcome = outcomes[index];
+        const bool retrying = outcome.capacity_blocked;
+        outcome.capacity_blocked = false;
+        const auto& keys = buckets_keys[index];
         if (disk_fenced_.load()) {
-            // Not yet in all_bucket_keys, so the sweep below NACKs the rest,
-            // except carried keys (this cycle's deferrals and the pool's
-            // carryover in the first bucket): those stay carried, and
-            // ApplyDiskFence NACKs every carried task on the next tick.
-            abort_error = ErrorCode::FILE_WRITE_FAIL;
-            break;
+            outcome.error = ErrorCode::FILE_WRITE_FAIL;
+            return false;
         }
         if (draining_.load()) {
-            // A drain is waiting for this pass to end before it deregisters
-            // the disk tier. The sweep below NACKs the rest, as above; the
-            // master ends the carried ones with the deregistration.
-            break;
+            // Drain waits for active workers before deregistering the disk
+            // tier. Unreported keys are NACKed below.
+            return false;
         }
-        for (const auto& k : keys) all_bucket_keys.insert(k);
-        std::unordered_map<std::string, std::vector<Slice>> batch_object;
-        std::unordered_map<std::string, std::vector<std::string>>
-            storage_keys_by_tenant;
-        for (const auto& storage_key : keys) {
-            const auto it = task_by_storage_key.find(storage_key);
-            if (it != task_by_storage_key.end()) {
-                storage_keys_by_tenant[it->second.tenant_id].push_back(
-                    storage_key);
-            }
-        }
-        for (const auto& [tenant_id, storage_keys] : storage_keys_by_tenant) {
-            std::vector<std::string> user_keys;
-            user_keys.reserve(storage_keys.size());
-            for (const auto& storage_key : storage_keys) {
-                user_keys.push_back(task_by_storage_key.at(storage_key).key);
-            }
-            std::unordered_map<std::string, std::vector<Slice>>
-                user_batch_object;
-            [[maybe_unused]] auto query_result = BatchQuerySegmentSlices(
-                user_keys, tenant_id, user_batch_object);
-            // BatchQuerySegmentSlices is now best-effort: it always returns
-            // OK. Keys present in user_batch_object go to batch_object; the
-            // rest are reported as failed.
-            for (const auto& storage_key : storage_keys) {
-                const auto& task = task_by_storage_key.at(storage_key);
-                auto it = user_batch_object.find(task.key);
-                if (it != user_batch_object.end()) {
-                    batch_object.emplace(storage_key, std::move(it->second));
-                } else {
-                    failed_tasks.push_back(task);
+        try {
+            std::unordered_map<std::string, std::vector<Slice>> batch_object;
+            std::unordered_map<std::string, std::vector<std::string>>
+                storage_keys_by_tenant;
+            for (const auto& storage_key : keys) {
+                const auto it = task_by_storage_key.find(storage_key);
+                if (it != task_by_storage_key.end()) {
+                    storage_keys_by_tenant[it->second.tenant_id].push_back(
+                        storage_key);
                 }
             }
-        }
-        if (batch_object.empty()) {
-            continue;
-        }
-
-        // D2H staging: replace device slices with host memory slices
-        // so that storage_backend (ConcatSlicesToString / BuildBucket /
-        // WriteBucket) always receives host pointers.
-        std::unordered_map<std::string, std::vector<Slice>> host_batch_object;
-        std::vector<PinnedBufferPool::Buffer> staging_bufs;
-        auto runtime_accelerator =
-            device::GetAcceleratorRegistry().RuntimeAccelerators();
-
-        for (auto& [obj_key, slices] : batch_object) {
-            std::vector<Slice> host_slices;
-            bool obj_success = true;
-            for (const auto& slice : slices) {
-                device::PointerInfo info{};
-                auto* device =
-                    runtime_accelerator.FindDeviceForPointer(slice.ptr, &info);
-                if (device) {
-                    device->SetContext(info.device_id);
-                    auto buf = pinned_buffer_pool_->Acquire(slice.size);
-                    if (!device->Copy(buf.data, slice.ptr, slice.size,
-                                      device::CopyDirection::kDeviceToHost)) {
-                        LOG(ERROR) << "D2H staging failed for key: " << obj_key;
-                        pinned_buffer_pool_->Release(std::move(buf));
-                        obj_success = false;
-                        failed_tasks.push_back(task_by_storage_key.at(obj_key));
-                        break;
+            for (const auto& [tenant_id, storage_keys] :
+                 storage_keys_by_tenant) {
+                std::vector<std::string> user_keys;
+                user_keys.reserve(storage_keys.size());
+                for (const auto& storage_key : storage_keys) {
+                    user_keys.push_back(
+                        task_by_storage_key.at(storage_key).key);
+                }
+                std::unordered_map<std::string, std::vector<Slice>>
+                    user_batch_object;
+                [[maybe_unused]] auto query_result = BatchQuerySegmentSlices(
+                    user_keys, tenant_id, user_batch_object);
+                // BatchQuerySegmentSlices is now best-effort: it always returns
+                // OK. Keys present in user_batch_object go to batch_object; the
+                // rest are reported as failed.
+                for (const auto& storage_key : storage_keys) {
+                    const auto& task = task_by_storage_key.at(storage_key);
+                    auto it = user_batch_object.find(task.key);
+                    if (it != user_batch_object.end()) {
+                        batch_object.emplace(storage_key,
+                                             std::move(it->second));
                     }
-                    host_slices.emplace_back(Slice{buf.data, slice.size});
-                    staging_bufs.push_back(std::move(buf));
-                } else {
-                    host_slices.push_back(slice);
                 }
             }
-            if (obj_success) {
-                host_batch_object[obj_key] = std::move(host_slices);
-            }
-        }
+            if (batch_object.empty()) return true;
 
-        // If every object in this bucket failed D2H staging, host_batch_object
-        // is empty (those keys are already in failed_tasks). Skip BatchOffload,
-        // which rejects an empty map as INVALID_KEY and would otherwise trip
-        // the whole-cycle abort below for a bucket that has nothing left to
-        // persist. staging_bufs can still be non-empty here (an object whose
-        // first slices copied fine but a later one failed), so hand those
-        // buffers back before continuing: the release loop after BatchOffload
-        // is unreachable on this path.
-        if (host_batch_object.empty()) {
+            if (retrying && bucket_backend) {
+                // A copy failure can leave a smaller batch eligible to write.
+                // Use a lower bound on the smallest object.
+                size_t min_payload = std::numeric_limits<size_t>::max();
+                for (const auto& [_, slices] : batch_object) {
+                    min_payload = std::min(
+                        min_payload, slices.empty() ? 0 : slices.front().size);
+                }
+                if (bucket_backend->IsOffloadRetryBlocked(min_payload)) {
+                    return true;
+                }
+            }
+
+            // D2H staging: replace device slices with host memory slices
+            // so that storage_backend (ConcatSlicesToString / BuildBucket /
+            // WriteBucket) always receives host pointers.
+            std::unordered_map<std::string, std::vector<Slice>>
+                host_batch_object;
+            std::vector<PinnedBufferPool::Buffer> staging_bufs;
+            auto runtime_accelerator =
+                device::GetAcceleratorRegistry().RuntimeAccelerators();
+
+            for (auto& [obj_key, slices] : batch_object) {
+                std::vector<Slice> host_slices;
+                bool obj_success = true;
+                for (const auto& slice : slices) {
+                    device::PointerInfo info{};
+                    auto* device = runtime_accelerator.FindDeviceForPointer(
+                        slice.ptr, &info);
+                    if (device) {
+                        device->SetContext(info.device_id);
+                        auto buf = pinned_buffer_pool_->Acquire(slice.size);
+                        if (!device->Copy(
+                                buf.data, slice.ptr, slice.size,
+                                device::CopyDirection::kDeviceToHost)) {
+                            LOG(ERROR)
+                                << "D2H staging failed for key: " << obj_key;
+                            pinned_buffer_pool_->Release(std::move(buf));
+                            obj_success = false;
+                            break;
+                        }
+                        host_slices.emplace_back(Slice{buf.data, slice.size});
+                        staging_bufs.push_back(std::move(buf));
+                    } else {
+                        host_slices.push_back(slice);
+                    }
+                }
+                if (obj_success) {
+                    host_batch_object[obj_key] = std::move(host_slices);
+                }
+            }
+
+            // Skip empty writes. The coordinator NACKs unreported keys
+            // after every worker has finished using its source slices.
+            if (host_batch_object.empty()) {
+                for (auto& buf : staging_bufs) {
+                    pinned_buffer_pool_->Release(std::move(buf));
+                }
+                return true;
+            }
+
+            auto offload_start = std::chrono::steady_clock::now();
+            auto bucket_complete_handler =
+                [this, offload_start, complete_handler, &outcome](
+                    const std::vector<std::string>& keys,
+                    std::vector<StorageObjectMetadata>& metadatas)
+                -> ErrorCode {
+                auto res = complete_handler(keys, metadatas);
+                if (res == ErrorCode::OK) {
+                    for (const auto& key : keys)
+                        outcome.unreported_keys.erase(key);
+                }
+                if (res == ErrorCode::OK && ssd_metric_) {
+                    try {
+                        auto elapsed_us = std::chrono::duration_cast<
+                                              std::chrono::microseconds>(
+                                              std::chrono::steady_clock::now() -
+                                              offload_start)
+                                              .count();
+                        int64_t total_bytes = 0;
+                        for (const auto& metadata : metadatas) {
+                            total_bytes += metadata.data_size;
+                        }
+                        ssd_metric_->ssd_write_ops.inc(keys.size());
+                        ssd_metric_->ssd_write_bytes.inc(total_bytes);
+                        ssd_metric_->ssd_write_latency_us.observe(elapsed_us);
+                        ssd_metric_->ssd_write_latency_summary.observe(
+                            elapsed_us);
+                        ssd_metric_->ssd_total_ops.inc(keys.size());
+                        ssd_metric_->ssd_total_bytes.inc(total_bytes);
+                        ssd_metric_->ssd_total_latency_us.observe(elapsed_us);
+                        ssd_metric_->ssd_total_latency_summary.observe(
+                            elapsed_us);
+                    } catch (const std::exception& error) {
+                        LOG(WARNING)
+                            << "Offload metric update failed after success: "
+                            << error.what();
+                    } catch (...) {
+                        LOG(WARNING)
+                            << "Offload metric update failed after success";
+                    }
+                }
+                return res;
+            };
+            auto offload_res = [&] {
+                std::shared_lock disk_write_lock(disk_write_mutex_);
+                ColdReadInvalidation invalidate(*this);
+                return storage_backend_->BatchOffload(
+                    host_batch_object, bucket_complete_handler,
+                    [this](const std::vector<std::string>& evicted_keys) {
+                        return NotifyEvictedDiskReplicas(evicted_keys);
+                    });
+            }();
+
+            // Release staging buffers back to pool.
             for (auto& buf : staging_bufs) {
                 pinned_buffer_pool_->Release(std::move(buf));
             }
-            continue;
-        }
 
-        auto offload_start = std::chrono::steady_clock::now();
-        std::unordered_set<std::string> reported_keys;
-        reported_keys.reserve(host_batch_object.size());
-        auto bucket_complete_handler =
-            [this, offload_start, complete_handler, &reported_keys](
-                const std::vector<std::string>& keys,
-                std::vector<StorageObjectMetadata>& metadatas) -> ErrorCode {
-            auto res = complete_handler(keys, metadatas);
-            if (res == ErrorCode::OK) {
-                reported_keys.insert(keys.begin(), keys.end());
-            }
-            if (res == ErrorCode::OK && ssd_metric_) {
-                auto elapsed_us =
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - offload_start)
-                        .count();
-                int64_t total_bytes = 0;
-                for (const auto& metadata : metadatas) {
-                    total_bytes += metadata.data_size;
+            if (!offload_res) {
+                if (offload_res.error() == ErrorCode::NO_AVAILABLE_DISK) {
+                    outcome.capacity_blocked = true;
+                    return true;
                 }
-                ssd_metric_->ssd_write_ops.inc(keys.size());
-                ssd_metric_->ssd_write_bytes.inc(total_bytes);
-                ssd_metric_->ssd_write_latency_us.observe(elapsed_us);
-                ssd_metric_->ssd_write_latency_summary.observe(elapsed_us);
-                ssd_metric_->ssd_total_ops.inc(keys.size());
-                ssd_metric_->ssd_total_bytes.inc(total_bytes);
-                ssd_metric_->ssd_total_latency_us.observe(elapsed_us);
-                ssd_metric_->ssd_total_latency_summary.observe(elapsed_us);
+                LOG(ERROR) << "Failed to store objects with error: "
+                           << offload_res.error();
+                // The coordinator reports this bucket's unreported keys
+                // after joining the in-flight workers.
+                if (offload_res.error() == ErrorCode::KEYS_ULTRA_LIMIT) {
+                    // Pause admission until a heartbeat observes capacity.
+                    MutexLocker locker(&offloading_mutex_);
+                    enable_offloading_ = false;
+                }
+                if (!IsPerBucketSoftOffloadError(offload_res.error())) {
+                    // Whole-cycle error (KEYS_ULTRA_LIMIT or any hard failure):
+                    // stop processing further buckets, but fall through to the
+                    // NACK flush below after the coordinator joins every
+                    // worker.
+                    outcome.error = offload_res.error();
+                    return false;
+                }
+                // Soft per-bucket error: keep processing the remaining buckets.
             }
-            return res;
-        };
-        std::unique_lock disk_write_lock(disk_write_mutex_);
-        auto offload_res = [&] {
-            ColdReadInvalidation invalidate(*this);
-            return storage_backend_->BatchOffload(
-                host_batch_object, bucket_complete_handler,
-                [this](const std::vector<std::string>& evicted_keys) {
-                    return NotifyEvictedDiskReplicas(evicted_keys);
-                });
-        }();
 
-        // Release staging buffers back to pool.
-        for (auto& buf : staging_bufs) {
-            pinned_buffer_pool_->Release(std::move(buf));
+            return true;
+        } catch (const std::exception& error) {
+            LOG(ERROR) << "Offload bucket worker failed: " << error.what();
+        } catch (...) {
+            LOG(ERROR) << "Offload bucket worker threw an unknown exception";
         }
-        if (offload_res) {
-            // A successful batch may skip duplicates or individual writes.
-            // Only the completion callback's keys were reported to Master;
-            // NACK the rest to release their tasks and source replica refs.
-            for (const auto& [key, _] : host_batch_object) {
-                if (reported_keys.find(key) == reported_keys.end()) {
-                    failed_tasks.push_back(task_by_storage_key.at(key));
-                }
-            }
+        outcome.error = ErrorCode::INTERNAL_ERROR;
+        return false;
+    };
+    try {
+        storage_backend_->ExecuteOffloadBatches(buckets_keys.size(),
+                                                process_bucket);
+    } catch (const std::exception& error) {
+        LOG(ERROR) << "Offload worker dispatch failed: " << error.what();
+        abort_error = ErrorCode::INTERNAL_ERROR;
+    } catch (...) {
+        LOG(ERROR) << "Offload worker dispatch threw an unknown exception";
+        abort_error = ErrorCode::INTERNAL_ERROR;
+    }
+    // Joining lets this cycle's reservations and notification pins drain.
+    // Retry admission once, without waiting under a backend lock. A bucket
+    // that still cannot fit is NACKed below; real failures retain their
+    // semantics.
+    if (!abort_error &&
+        std::none_of(outcomes.begin(), outcomes.end(), [](const auto& outcome) {
+            return outcome.error.has_value();
+        })) {
+        for (size_t i = 0; i < outcomes.size(); ++i) {
+            if (outcomes[i].capacity_blocked && !process_bucket(i)) break;
         }
-        if (!offload_res) {
-            LOG(ERROR) << "Failed to store objects with error: "
-                       << offload_res.error();
-            // This bucket did not persist, so report its keys back to the
-            // master as failed regardless of whether we continue or abort.
-            // Doing it here (rather than only on the soft path) keeps their
-            // offloading tasks and source-replica refcounts from leaking until
-            // the put_start_release_timeout_sec_ TTL reaper fires.
-            for (const auto& [key, _] : host_batch_object) {
-                failed_tasks.push_back(task_by_storage_key.at(key));
-            }
-            if (offload_res.error() == ErrorCode::KEYS_ULTRA_LIMIT) {
-                // Disk is over the key-count limit: stop offloading entirely.
-                MutexLocker locker(&offloading_mutex_);
-                enable_offloading_ = false;
-            }
-            if (!IsPerBucketSoftOffloadError(offload_res.error())) {
-                // Whole-cycle error (KEYS_ULTRA_LIMIT or any hard failure):
-                // stop processing further buckets, but fall through to the NACK
-                // flush below so every drained key is released. Unvisited
-                // buckets are not yet in all_bucket_keys, so the sweep NACKs
-                // them too; this bucket's keys were just pushed above.
-                abort_error = offload_res.error();
-                break;
-            }
-            // Soft per-bucket error: keep processing the remaining buckets.
+    }
+    for (const auto& outcome : outcomes) {
+        if (outcome.error &&
+            (!abort_error || *outcome.error == ErrorCode::KEYS_ULTRA_LIMIT)) {
+            abort_error = outcome.error;
+        }
+        for (const auto& key : outcome.unreported_keys) {
+            auto task = task_by_storage_key.find(key);
+            if (task != task_by_storage_key.end())
+                failed_tasks.push_back(task->second);
         }
     }
 
@@ -1185,21 +1330,19 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                 << " deferred offload task(s) to the next cycle";
     }
     deferred_task_by_storage_key_ = std::move(carried_tasks);
-
-    if (!failed_tasks.empty()) {
-        std::vector<StorageObjectMetadata> failed_metadatas;
-        failed_metadatas.reserve(failed_tasks.size());
-        for (size_t i = 0; i < failed_tasks.size(); ++i) {
-            failed_metadatas.push_back(StorageObjectMetadata{-1, 0, 0, -1, ""});
-        }
-        auto result =
-            client_->NotifyOffloadSuccess(failed_tasks, failed_metadatas);
-        if (!result) {
-            LOG(WARNING) << "[OFFLOAD] NotifyOffloadSuccess for failed tasks "
-                            "returned error: "
-                         << result.error() << " count: " << failed_tasks.size();
+    if (productive) {
+        *productive = stored_any;
+        // Derived after the workers join: a bucket's unreported set shrank
+        // only when complete_handler acknowledged stored keys.
+        for (size_t i = 0; i < outcomes.size(); ++i) {
+            if (outcomes[i].unreported_keys.size() < buckets_keys[i].size()) {
+                *productive = true;
+                break;
+            }
         }
     }
+
+    NotifyFailedOffloads(failed_tasks);
 
     if (abort_error) {
         return tl::make_unexpected(*abort_error);
@@ -1443,7 +1586,9 @@ tl::expected<bool, ErrorCode> FileStorage::IsEnableOffloading() {
     return enable_offloading;
 }
 
-tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
+tl::expected<void, ErrorCode> FileStorage::Heartbeat(bool run_maintenance,
+                                                     bool* productive) {
+    if (productive) *productive = false;
     if (client_ == nullptr) {
         LOG(ERROR) << "client is nullptr";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -1484,6 +1629,12 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         // drain just deregistered.
         if (draining_.load()) {
             return {};
+        }
+        // A quota stop can outlive a failed registration or a later removal.
+        if (!enable_offloading_) {
+            auto available = IsEnableOffloading();
+            if (!available) return tl::make_unexpected(available.error());
+            enable_offloading_ = *available;
         }
         auto fetch_offload_tasks = [&]() -> tl::expected<void, ErrorCode> {
             return client_->OffloadObjectHeartbeat(enable_offloading_,
@@ -1558,9 +1709,11 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         }
     }
 
-    // Retry a failed rescan, or one owed to a later segment loss; only after
-    // a successful heartbeat, as an unmounted segment registers nothing.
-    if ((metadata_resync_pending_.load() ||
+    // Retry a failed rescan, or one owed to a later segment loss, on regular
+    // maintenance ticks; only after a successful heartbeat, as an unmounted
+    // segment registers nothing.
+    if (run_maintenance &&
+        (metadata_resync_pending_.load() ||
          rescanned_epoch_.load() != segment_lost_epoch_.load()) &&
         !rescan_future_.valid()) {
         LOG(INFO) << "Retrying background metadata rescan";
@@ -1580,37 +1733,72 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     // Generic removal reclaims files through metadata-checked eviction, not a
     // backend-wide wipe that could remove managed objects or another tenant.
     // === STEP 2: Persist offloaded objects (trigger actual data migration) ===
-    if (!offloading_objects.empty() || !deferred_task_by_storage_key_.empty()) {
-        auto offload_result = OffloadObjects(offloading_objects);
-        if (!offload_result) {
-            LOG(ERROR) << "Failed to persist objects with error: "
-                       << offload_result.error();
-            // A full disk is a reason to reclaim, not to skip it.
-            ReclaimRemovedObjects();
-            return offload_result;
-        }
+    bool offload_productive = false;
+    auto offload_result =
+        OffloadObjects(offloading_objects, &offload_productive);
+    if (!offload_result) {
+        LOG(ERROR) << "Failed to persist objects with error: "
+                   << offload_result.error();
+        // A full disk is a reason to reclaim, not to skip it.
+        ReclaimRemovedObjects();
+        return offload_result;
     }
+    if (productive) *productive = offload_productive;
 
     VLOG(1) << "Completed heartbeat with offloaded objects count: "
             << offloading_objects.size();
     offload_pass.unlock();
 
-    ReclaimRemovedObjects();
+    if (run_maintenance) {
+        // Reclaim, promotion, and watermark maintenance retain the regular
+        // cadence even while offload-only ticks are polling for more work.
+        ReclaimRemovedObjects();
 
-    // Drive any pending L2->L1 promotion work for this client. Failures
-    // inside ProcessPromotionTasks are logged per-key and do not propagate;
-    // promotion is best-effort and must never break offload.
-    (void)ProcessPromotionTasks();
+        // Drive any pending L2->L1 promotion work for this client. Failures
+        // inside ProcessPromotionTasks are logged per-key and do not propagate;
+        // promotion is best-effort and must never break offload.
+        (void)ProcessPromotionTasks();
 
-    // Proactive disk watermarks keep LOCAL_DISK usage below the configured
-    // low watermark even when no new write arrives to trigger reactive
-    // eviction.
-    auto disk_eviction_result = RunDiskWatermarkEviction();
-    if (!disk_eviction_result) {
-        LOG(WARNING) << "Disk watermark eviction failed: "
-                     << disk_eviction_result.error();
+        // Proactive disk watermarks keep LOCAL_DISK usage below the configured
+        // low watermark even when no new write arrives to trigger reactive
+        // eviction.
+        auto disk_eviction_result = RunDiskWatermarkEviction();
+        if (!disk_eviction_result) {
+            LOG(WARNING) << "Disk watermark eviction failed: "
+                         << disk_eviction_result.error();
+        }
     }
     return {};
+}
+
+void FileStorage::NotifyFailedOffloads(
+    const std::vector<OffloadTaskItem>& tasks) {
+    if (tasks.empty()) return;
+    if (!client_) {
+        LOG(ERROR) << "[OFFLOAD] cannot NACK tasks without client, count="
+                   << tasks.size();
+        return;
+    }
+    std::vector<StorageObjectMetadata> metadata(
+        tasks.size(), StorageObjectMetadata{-1, 0, 0, -1, ""});
+    const auto result = client_->NotifyOffloadSuccess(tasks, metadata);
+    if (!result) {
+        LOG(WARNING) << "[OFFLOAD] failed-task NACK error=" << result.error()
+                     << " count=" << tasks.size();
+    }
+}
+
+void FileStorage::CancelDeferredOffloads() {
+    std::vector<OffloadTaskItem> tasks;
+    tasks.reserve(deferred_task_by_storage_key_.size());
+    for (const auto& [_, task] : deferred_task_by_storage_key_)
+        tasks.push_back(task);
+    deferred_task_by_storage_key_.clear();
+    if (auto backend =
+            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_)) {
+        backend->ClearUngroupedOffloadingObjects();
+    }
+    NotifyFailedOffloads(tasks);
 }
 
 ColdWriteBuffer::~ColdWriteBuffer() {
@@ -1735,7 +1923,9 @@ tl::expected<int64_t, ErrorCode> FileStorage::OffloadStream(
 }
 
 void FileStorage::RemoveAll() {
+    std::lock_guard<std::mutex> cycle_lock(offload_cycle_mutex_);
     std::unique_lock disk_write_lock(disk_write_mutex_);
+    CancelDeferredOffloads();
     // Explicit physical reset: this bypasses per-object metadata protection
     // and clears every tenant sharing the backend. Generic Client::RemoveAll
     // must not request it; callers must ensure no live object depends on the
@@ -1761,6 +1951,7 @@ tl::expected<void, ErrorCode> FileStorage::DrainLocalDiskSegment(
     // for the pass to end before deregistering.
     draining_.store(true);
     MutexLocker offload_pass(&offload_pass_mutex_);
+    std::unique_lock<std::mutex> cycle_lock(offload_cycle_mutex_);
 
     // Latch and deregister under offloading_mutex_, the lock Heartbeat holds
     // across its master RPCs and the SEGMENT_NOT_FOUND re-mount. The latch
@@ -1773,21 +1964,25 @@ tl::expected<void, ErrorCode> FileStorage::DrainLocalDiskSegment(
     // is deregistered again right here, and the master refuses registrations
     // that arrive after this call returns -- see
     // MasterService::NotifyOffloadSuccess).
+    tl::expected<void, ErrorCode> result;
     {
         MutexLocker locker(&offloading_mutex_);
         draining_.store(true);
 
         // On failure the latch stays and the heartbeat retries the unmount.
-        auto result = client_->UnmountLocalDiskSegment();
-        if (!result) {
-            LOG(ERROR) << "action=drain_local_disk_segment, error="
-                       << result.error();
-            return result;
+        result = client_->UnmountLocalDiskSegment();
+        if (result) {
+            local_disk_unmounted_ = true;
         }
-        local_disk_unmounted_ = true;
     }
+    CancelDeferredOffloads();
+    cycle_lock.unlock();
     offload_pass.unlock();
-
+    if (!result) {
+        LOG(ERROR) << "action=drain_local_disk_segment, error="
+                   << result.error();
+        return result;
+    }
     LOG(INFO) << "action=drain_local_disk_segment, grace_period_ms="
               << grace_period_ms;
     if (grace_period_ms > 0) {
@@ -1797,12 +1992,10 @@ tl::expected<void, ErrorCode> FileStorage::DrainLocalDiskSegment(
 }
 
 void FileStorage::WakeHeartbeat() {
-    // Locking orders the state change before the waiter's predicate check,
-    // so the wakeup cannot be lost.
-    {
-        std::lock_guard<std::mutex> lock(heartbeat_wake_mutex_);
+    std::lock_guard<std::mutex> lock(heartbeat_wake_mutex_);
+    if (heartbeat_timer_) {
+        heartbeat_timer_->Enable();
     }
-    heartbeat_wake_cv_.notify_all();
 }
 
 int FileStorage::CheckFilesystem(bool sync_first) const {
@@ -1893,10 +2086,12 @@ void FileStorage::OnDiskError(int err, const char* op) {
 
 void FileStorage::ApplyDiskFence() {
     if (!disk_fenced_.load() || draining_.load()) return;
+    std::lock_guard<std::mutex> cycle_lock(offload_cycle_mutex_);
     MutexLocker locker(&offloading_mutex_);
+    if (draining_.load()) return;
     enable_offloading_ = false;
     draining_.store(true);
-    NackCarriedOffloadTasks();
+    CancelDeferredOffloads();
     if (local_disk_unmounted_) return;  // a drain already deregistered
     // Unmounting drops the master's queue of offload tasks for this store but
     // not the source-replica references those tasks hold, which would pin the
@@ -1906,29 +2101,6 @@ void FileStorage::ApplyDiskFence() {
     auto result = client_->OffloadObjectHeartbeat(false, discarded);
     LOG(INFO) << "action=release_offload_queue, result="
               << (result ? ErrorCode::OK : result.error());
-}
-
-void FileStorage::NackCarriedOffloadTasks() {
-    // No OffloadObjects call follows a fence, so nothing would re-emit the
-    // pool's keys; their carried tasks would pin the source replicas until
-    // the master's TTL reaper. A NACK is handled whether or not the segment
-    // is still mounted.
-    if (auto bucket_backend =
-            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_)) {
-        bucket_backend->ClearUngroupedOffloadingObjects();
-    }
-    if (deferred_task_by_storage_key_.empty()) return;
-    std::vector<OffloadTaskItem> tasks;
-    tasks.reserve(deferred_task_by_storage_key_.size());
-    for (const auto& [_, task] : deferred_task_by_storage_key_) {
-        tasks.push_back(task);
-    }
-    deferred_task_by_storage_key_.clear();
-    std::vector<StorageObjectMetadata> nacks(
-        tasks.size(), StorageObjectMetadata{-1, 0, 0, -1, ""});
-    auto result = client_->NotifyOffloadSuccess(tasks, nacks);
-    LOG(INFO) << "action=nack_carried_offload_tasks, count=" << tasks.size()
-              << ", result=" << (result ? ErrorCode::OK : result.error());
 }
 
 void FileStorage::UnmountLocalDiskIfPending() {
@@ -2009,12 +2181,18 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
         // reaper TTL (~10 min default), turning transient DRAM
         // pressure into a sustained outage of promotion_queue_limit_.
         // Notify is idempotent and handles alloc_id == 0 correctly.
-        VLOG(1) << "PromotionAllocStart failed for key=" << key
+        if (alloc_result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
+            if (dram_pressure != nullptr) {
+                *dram_pressure = true;
+            }
+            VLOG(1) << "PromotionAllocStart hit DRAM pressure for key=" << key
+                    << ", error=" << alloc_result.error()
+                    << "; releasing master slot";
+        } else {
+            LOG_EVERY_N(WARNING, 100)
+                << "PromotionAllocStart failed for key=" << key
                 << ", error=" << alloc_result.error()
-                << " (likely no free DRAM); releasing master slot";
-        if (dram_pressure != nullptr &&
-            alloc_result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
-            *dram_pressure = true;
+                << "; releasing master slot";
         }
         auto release = client_->NotifyPromotionFailure(key, tenant_id);
         if (!release) {
@@ -2138,6 +2316,13 @@ tl::expected<void, ErrorCode> FileStorage::PrefetchKeys(
         }
     }
     return {};
+}
+
+void FileStorage::RecordPrefetchFailure() {
+    if (ssd_metric_ != nullptr) {
+        ssd_metric_->prefetch_fail_total.fetch_add(1,
+                                                   std::memory_order_relaxed);
+    }
 }
 
 std::optional<int64_t> FileStorage::LookupLocalObjectSize(
@@ -2387,32 +2572,20 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
     return result;
 }
 
-void FileStorage::ClientBufferGCThreadFunc() {
-    LOG(INFO) << "action=client_buffer_gc_thread_started";
-    while (client_buffer_gc_running_) {
-        {
-            auto now = std::chrono::steady_clock::now();
-            for (auto& shard : client_buffer_shards_) {
-                MutexLocker locker(&shard.mutex);
-                for (auto it = shard.batches.begin();
-                     it != shard.batches.end();) {
-                    if (now >= it->second.lease_timeout) {
-                        VLOG(1) << "GC releasing batch_id: " << it->first
-                                << " (lease expired)";
-                        it = shard.batches.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
+void FileStorage::RunClientBufferGC() {
+    auto now = std::chrono::steady_clock::now();
+    for (auto& shard : client_buffer_shards_) {
+        MutexLocker locker(&shard.mutex);
+        for (auto it = shard.batches.begin(); it != shard.batches.end();) {
+            if (now >= it->second.lease_timeout) {
+                VLOG(1) << "GC releasing batch_id: " << it->first
+                        << " (lease expired)";
+                it = shard.batches.erase(it);
+            } else {
+                ++it;
             }
         }
-        std::unique_lock wait_lock(worker_wait_mutex_);
-        worker_wait_cv_.wait_for(
-            wait_lock,
-            std::chrono::seconds(config_.client_buffer_gc_interval_seconds),
-            [this] { return !client_buffer_gc_running_.load(); });
     }
-    LOG(INFO) << "action=client_buffer_gc_thread_stopped";
 }
 
 tl::expected<bool, ErrorCode> FileStorage::Exists(const std::string& key) {
