@@ -347,6 +347,10 @@ DEFINE_bool(offload_ordered_buckets, false,
             "Hand each client its offload tasks in enqueue order instead of "
             "hash order; clients pack buckets in the order they get them, so "
             "objects queued together share a bucket");
+DEFINE_bool(
+    direct_ssd_mode, false,
+    "Route qualifying single-replica KV puts directly to writer local SSD "
+    "(requires --enable_offload=true; incompatible with --enable_oplog=true)");
 DEFINE_bool(promotion_on_hit, false,
             "Promote LOCAL_DISK-only keys to MEMORY on read access (mirror of "
             "offload_on_evict)");
@@ -803,6 +807,8 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
                             FLAGS_etcd_max_send_message_bytes);
     default_config.GetString("cluster_id", &master_config.cluster_id,
                              FLAGS_cluster_id);
+    default_config.GetBool("direct_ssd_mode", &master_config.direct_ssd_mode,
+                           FLAGS_direct_ssd_mode);
     default_config.GetBool("enable_oplog", &master_config.enable_oplog,
                            FLAGS_enable_oplog);
     default_config.GetBool(
@@ -1350,6 +1356,11 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.cluster_id = FLAGS_cluster_id;
     }
+    if ((google::GetCommandLineFlagInfo("direct_ssd_mode", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.direct_ssd_mode = FLAGS_direct_ssd_mode;
+    }
     if ((google::GetCommandLineFlagInfo("enable_oplog", &info) &&
          !info.is_default) ||
         !conf_set) {
@@ -1736,6 +1747,14 @@ int main(int argc, char* argv[]) {
         LOG(FATAL) << "enable_oplog requires ha_backend_type=etcd or redis";
         return 1;
     }
+    if (master_config.direct_ssd_mode && !master_config.enable_offload) {
+        LOG(WARNING) << "direct_ssd_mode is set but enable_offload is false; "
+                        "direct_ssd_mode will stay disabled";
+    }
+    if (master_config.direct_ssd_mode && master_config.enable_oplog) {
+        LOG(FATAL) << "direct_ssd_mode is incompatible with enable_oplog=true";
+        return 1;
+    }
     if (auto error = ValidateBatchOpLogSnapshotConfig(master_config)) {
         LOG(FATAL) << *error;
         return 1;
@@ -1861,6 +1880,7 @@ int main(int argc, char* argv[]) {
         << ", oplog_prune_max_batches_per_second="
         << master_config.oplog_prune_max_batches_per_second
         << ", enable_offload=" << master_config.enable_offload
+        << ", direct_ssd_mode=" << master_config.direct_ssd_mode
         << ", enable_kv_events=" << master_config.enable_kv_events
         << ", kv_events_bind_endpoint=" << master_config.kv_events_bind_endpoint
         << ", kv_events_backend_id=" << master_config.kv_events_backend_id

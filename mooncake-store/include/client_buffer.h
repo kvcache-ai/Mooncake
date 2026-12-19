@@ -140,7 +140,9 @@ std::vector<Slice> split_into_slices(BufferHandle& handle);
  * @param length The length of the buffer to split
  * @return Vector of slices covering the entire buffer
  */
-std::vector<Slice> split_into_slices(void* buffer, size_t length);
+std::vector<Slice> split_into_slices(
+    void* buffer, size_t length,
+    Slice::BufferKind kind = Slice::BufferKind::kUnknown);
 
 /**
  * @brief Calculate the total size of a replica descriptor

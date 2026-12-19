@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cold_write.h"
+#include "local_disk_write_lease.h"
 
 #include <atomic>
 #include <boost/functional/hash.hpp>
@@ -124,11 +125,30 @@ class Client {
     ErrorCode ReadColdStagingChunk(const std::string& endpoint,
                                    uint64_t address, void* destination,
                                    size_t size);
-    using ColdWriteHandler = std::function<tl::expected<void, ErrorCode>(
-        const std::string&, const Replica::Descriptor&,
-        const std::vector<Slice>&, std::optional<uint64_t>)>;
-    void SetColdWriteHandler(ColdWriteHandler handler) {
-        cold_write_handler_ = std::move(handler);
+    struct LocalDiskWriteRequest {
+        std::string key;
+        Replica::Descriptor replica;
+        std::vector<Slice> slices;
+        std::optional<uint64_t> checksum;
+        bool is_cold_weight{false};
+    };
+    struct LocalDiskWriteOutcome {
+        std::vector<tl::expected<void, ErrorCode>> results;
+        // True for writer-local direct-SSD items whose Master commit/revoke is
+        // owned by Client::FinalizeBatchPut via `lease`. False for cold-weight
+        // writes already settled inside WriteColdObject.
+        std::vector<bool> needs_master_finalize;
+        LocalDiskWriteLease lease;
+    };
+    using LocalDiskWriteHandler = std::function<LocalDiskWriteOutcome(
+        const std::vector<LocalDiskWriteRequest>&)>;
+    void SetLocalDiskWriteHandler(LocalDiskWriteHandler handler) {
+        local_disk_write_handler_ = std::move(handler);
+    }
+
+    std::vector<tl::expected<void, ErrorCode>> BatchFinishLocalDiskPut(
+        const std::vector<LocalDiskObjectRef>& objects, bool commit = true) {
+        return master_client_.BatchFinishLocalDiskPut(objects, commit);
     }
     tl::expected<std::string, ErrorCode> ValidateColdWrite(
         const ColdWriteRequest& request) {
@@ -1262,7 +1282,8 @@ class Client {
     void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
     void WaitForTransfers(std::vector<PutOperation>& ops);
     void SubmitDfsWrites(std::vector<PutOperation>& ops);
-    void FinalizeBatchPut(std::vector<PutOperation>& ops);
+    void FinalizeBatchPut(std::vector<PutOperation>& ops,
+                          LocalDiskWriteLease* disk_lease = nullptr);
     void StartBatchUpsert(std::vector<PutOperation>& ops,
                           const ReplicateConfig& config);
     void FinalizeBatchUpsert(std::vector<PutOperation>& ops);
@@ -1294,6 +1315,19 @@ class Client {
 
     void SubmitSharedKvWrites(std::vector<PutOperation>& ops);
 
+    struct LocalDiskSettlementItem {
+        std::string key;
+        ReplicaID reservation{0};
+        std::optional<uint64_t> checksum;
+        tl::expected<void, ErrorCode> write_result;
+    };
+
+    LocalDiskWriteLease SubmitLocalDiskWrites(std::vector<PutOperation>& ops,
+                                              const ReplicateConfig& config);
+    std::vector<tl::expected<void, ErrorCode>> SettleLocalDiskWrites(
+        std::span<const LocalDiskSettlementItem> items,
+        LocalDiskWriteLease* disk_lease);
+
     std::vector<tl::expected<void, ErrorCode>> ReadSharedKvReplicas(
         const std::vector<SharedKvIORequest>& requests);
 
@@ -1322,7 +1356,7 @@ class Client {
     std::unordered_map<std::string, std::shared_ptr<GatherPeer>>
         gather_clients_;
     MasterClient master_client_;
-    ColdWriteHandler cold_write_handler_;
+    LocalDiskWriteHandler local_disk_write_handler_;
     std::unique_ptr<TransferSubmitter> transfer_submitter_;
     // NoF initiator injected by RealClient; nullptr when NoF is unavailable.
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;
