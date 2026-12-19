@@ -1834,6 +1834,108 @@ TEST_F(RealClientDeploymentTest, DummyRpcStopWaitsAfterNativeReturn) {
     CheckDummyRpcDrain(DeploymentConfig(), LocalWriteConfig(), true);
 }
 
+TEST_F(RealClientDeploymentTest, DummyGetIntoRespectsCapacityAndShmBounds) {
+    DummyDeployment deployment;
+    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    auto& dummy = deployment.dummy;
+    const std::string key = "dummy_get_into";
+    const std::string value(512, 'v');
+    ASSERT_EQ(dummy.put(key, value, LocalWriteConfig()), 0);
+
+    auto* buffer =
+        reinterpret_cast<char*>(dummy.alloc_from_mem_pool(SharedFile::kSize));
+    ASSERT_NE(buffer, nullptr);
+    auto shm = ShmHelper::getInstance()->get_shm(buffer);
+    ASSERT_NE(shm, nullptr);
+    // Model page padding even on hosts without HugeTLB pages.
+    constexpr size_t requested = 3073;
+    shm->requested_size = requested;
+    const std::string sentinel(SharedFile::kSize, 0x5a);
+    std::memcpy(buffer, sentinel.data(), sentinel.size());
+    const int invalid = toInt(ErrorCode::INVALID_PARAMS);
+    ASSERT_EQ(dummy.get_into(key, buffer, value.size()), invalid);
+    ASSERT_EQ(dummy.register_buffer(buffer, shm->size), 0);
+
+    constexpr size_t offset = 256;
+    auto* destination = buffer + offset;
+    ASSERT_EQ(dummy.get_into(key, destination, 1024), value.size());
+    auto expected = sentinel;
+    expected.replace(offset, value.size(), value);
+    EXPECT_EQ(std::string(buffer, sentinel.size()), expected);
+
+    std::memcpy(buffer, sentinel.data(), sentinel.size());
+    ASSERT_EQ(dummy.get_into(key, destination, 511), invalid);
+    ASSERT_EQ(dummy.get_into(key, destination, 0), invalid);
+    ASSERT_EQ(dummy.get_into("missing", destination, 1024),
+              toInt(ErrorCode::OBJECT_NOT_FOUND));
+    ASSERT_EQ(dummy.get_into("missing", destination, 0),
+              toInt(ErrorCode::OBJECT_NOT_FOUND));
+    ASSERT_EQ(dummy.get_into(key, nullptr, value.size()), invalid);
+    ASSERT_EQ(dummy.get_into(key, destination, SIZE_MAX), invalid);
+    ASSERT_EQ(dummy.get_into(key, buffer + requested, value.size()), invalid);
+    auto* last = buffer + requested - value.size();
+    ASSERT_EQ(dummy.get_into(key, last, value.size() + 1), invalid);
+    EXPECT_EQ(std::string(buffer, sentinel.size()), sentinel);
+
+    ASSERT_EQ(dummy.get_into(key, last, value.size()), value.size());
+    EXPECT_EQ(std::string(last, value.size()), value);
+    ASSERT_EQ(dummy.unregister_buffer(buffer), 0);
+    EXPECT_EQ(dummy.get_into(key, buffer, value.size()), invalid);
+}
+
+TEST_F(RealClientDeploymentTest, DummyGetIntoForwardsReadConfig) {
+    auto config = DeploymentConfig();
+    ClientOwner peer;
+    ASSERT_EQ(peer.client->setup(config), 0);
+    DummyDeployment deployment;
+    config.runtime_config_json["read"]["p2p_config"]["priority_limit"] = 101;
+    ASSERT_NO_FATAL_FAILURE(deployment.Init(config));
+    auto service = RealClientTestHelper::NativeClient(*deployment.real.client);
+    auto remote = RealClientTestHelper::NativeClient(*peer.client);
+    ASSERT_NE(service, nullptr);
+    ASSERT_NE(remote, nullptr);
+    ASSERT_TRUE(WaitForRoutableClient(service->GetMasterClient(),
+                                      remote->GetClientID()));
+
+    // Seed only the priority-100 peer so a local hit cannot bypass filtering.
+    const std::string key = "dummy_remote_get_into";
+    const std::string value = "remote";
+    ASSERT_EQ(peer.client->put(key, value, LocalWriteConfig()), 0);
+    auto& dummy = deployment.dummy;
+    auto* target = deployment.host_buffer;
+    ASSERT_EQ(dummy.get_into(key, target, 64),
+              toInt(ErrorCode::REPLICA_IS_NOT_READY));
+    ASSERT_EQ(dummy.get_into(key, target, value.size() - 1, ReadConfig{}),
+              toInt(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(std::string(target, 64), std::string(64, 0x5a));
+    ASSERT_EQ(dummy.get_into(key, target, 64, ReadConfig{}), value.size());
+    EXPECT_EQ(std::string(target, 64),
+              value + std::string(64 - value.size(), 0x5a));
+}
+
+TEST(DummyGetIntoTest, RejectsMalformedBatchReplies) {
+    struct StubDummy : DummyClient {
+        std::vector<int64_t> reply;
+        std::vector<int64_t> batch_get_into(
+            const std::vector<std::string>&, const std::vector<void*>&,
+            const std::vector<size_t>&,
+            const std::optional<ReadConfig>&) override {
+            return reply;
+        }
+    } dummy;
+
+    char target = 0;
+    const int failure = toInt(ErrorCode::RPC_FAIL);
+    EXPECT_EQ(dummy.get_into("key", &target, 1), failure);
+    dummy.reply = {1, 1};
+    EXPECT_EQ(dummy.get_into("key", &target, 1), failure);
+    dummy.reply = {2};
+    EXPECT_EQ(dummy.get_into("key", &target, 1), failure);
+    dummy.reply = {toInt(ErrorCode::SHUTTING_DOWN)};
+    EXPECT_EQ(dummy.get_into("key", &target, 1),
+              toInt(ErrorCode::SHUTTING_DOWN));
+}
+
 TEST_F(RealClientDeploymentTest, DummyBatchIoUsesCurrentRealClientConfig) {
     const auto config = DeploymentConfig();
     ClientOwner peer;

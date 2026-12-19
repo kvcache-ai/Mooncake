@@ -140,6 +140,33 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         self.assertEqual(self.store.get_batch([]), [])
         self.assertEqual(self.store.get_batch([first, second, first]), [b"", b"", b""])
 
+    def test_get_into_registered_shm(self):
+        import ctypes
+
+        key = f"dummy_get_into_{os.getpid()}"
+        value = b"dummy\x00payload"
+        self.assertEqual(self.store.put(key, value), 0)
+        self.addCleanup(lambda: self.assertEqual(self.store.remove(key), 0))
+
+        offset, capacity = 8, 64
+        size = offset + capacity
+        base = self.store.alloc_from_mem_pool(size)
+        self.assertNotEqual(base, 0)
+        self.assertEqual(self.store.register_buffer(base, size), 0)
+        ctypes.memset(base, 0x5A, size)
+        target = base + offset
+        self.assertEqual(self.store.get_into(key, target, capacity), len(value))
+        expected = b"Z" * offset + value + b"Z" * (capacity - len(value))
+        self.assertEqual(ctypes.string_at(base, size), expected)
+
+        ctypes.memset(base, 0x5A, size)
+        self.assertEqual(self.store.get_into(key, target, len(value) - 1), -600)
+        missing = key + "_missing"
+        self.assertEqual(self.store.get_into(missing, target, capacity), -704)
+        self.assertEqual(ctypes.string_at(base, size), b"Z" * size)
+        self.assertEqual(self.store.unregister_buffer(base), 0)
+        self.assertEqual(self.store.get_into(key, target, capacity), -600)
+
     def test_batch_get_into_operations(self):
         """Test batch_get_into operations for multiple keys."""
         import ctypes

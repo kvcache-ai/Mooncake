@@ -1242,11 +1242,6 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 }
                 // Get data directly into user-provided buffer
                 void* buffer = reinterpret_cast<void*>(buffer_ptr);
-                if (self.use_dummy_client_) {
-                    LOG(ERROR) << "get_into is not supported for dummy client "
-                                  "now";
-                    return (int64_t)-1;
-                }
                 auto client = self.store_;
                 py::gil_scoped_release release;
                 return client->get_into(key, buffer, size, config);
