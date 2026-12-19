@@ -75,7 +75,7 @@ case "$profile" in
     build_targets=(mooncake-transfer-engine/all transfer_task_test standalone_client_test)
     ;;
   cuda-off-metrics-on)
-    extra_flags=(-DUSE_CUDA=OFF -DWITH_STORE=OFF -DWITH_STORE_RUST=OFF -DTENT_METRICS_ENABLED=ON)
+    extra_flags=(-DUSE_CUDA=OFF -DWITH_STORE=OFF -DWITH_STORE_RUST=OFF -DTENT_METRICS_ENABLED=ON -DWITH_RUST_EXAMPLE=ON)
     ;;
   ub-mock)
     extra_flags=(-DUSE_CUDA=OFF -DUSE_UB=ON -DUSE_UB_MOCK=ON -DCMAKE_BUILD_TYPE=Debug -DWITH_STORE_RUST=OFF)
@@ -95,6 +95,13 @@ esac
 
 rm -rf "$build_dir" "$install_dir"
 cmake -S "$GITHUB_WORKSPACE" -B "$build_dir" "${common_flags[@]}" "${extra_flags[@]}"
+
+# Link the Rust example before the TENT unit tests build libtent.a. A full
+# build can mask missing shared-library dependencies with leftover archives.
+if [[ "$profile" == "cuda-off-metrics-on" ]]; then
+  cmake --build "$build_dir" --parallel "$(nproc)" --target build_transfer_engine_rust_example
+fi
+
 
 if [[ ${#build_targets[@]} -gt 0 ]]; then
   cmake --build "$build_dir" --parallel "$(nproc)" --target "${build_targets[@]}"

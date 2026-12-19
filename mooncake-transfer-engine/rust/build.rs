@@ -125,7 +125,7 @@ fn compiler_print_file_name(file_name: &str) -> Option<PathBuf> {
             continue;
         };
         let path = PathBuf::from(path.trim());
-        if path.as_os_str().is_empty() || path == PathBuf::from(file_name) || !path.exists() {
+        if path.as_os_str().is_empty() || path == Path::new(file_name) || !path.exists() {
             continue;
         }
         return Some(path);
@@ -160,66 +160,72 @@ fn main() {
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let mut search_dirs = Vec::new();
-    let mut tent_libs: Vec<(PathBuf, String)> = Vec::new();
 
     if let Ok(dir) = env::var("MOONCAKE_TE_LIB_DIR") {
         push_dir(&mut search_dirs, PathBuf::from(dir));
     }
 
-    if let Ok(build_dir) = env::var("MOONCAKE_BUILD_DIR") {
-        let build_dir = PathBuf::from(build_dir);
-        for dir in [
-            build_dir.join("mooncake-transfer-engine/src"),
-            build_dir.join("mooncake-transfer-engine/src/common/base"),
-            build_dir.join("mooncake-asio"),
-            build_dir.join("mooncake-common"),
-            build_dir.join("mooncake-common/src"),
-            build_dir.join("mooncake-common/etcd"),
-            build_dir.join("mooncake-transfer-engine/tent/src"),
-            // libtent_metrics.so is a SHARED lib built under tent/src/metrics.
-            // collect_tent_archives skips it (only .a), and has_library's
-            // /usr/local/lib fallback only gates the -l emit, not the -L search
-            // path — so the linker still needs this directory explicitly.
-            build_dir.join("mooncake-transfer-engine/tent/src/metrics"),
-            build_dir.join("src"),
-            build_dir.join("src/common/base"),
+    // Keep an explicit build tree isolated from stale libraries in ./build.
+    let explicit_build = env::var_os("MOONCAKE_BUILD_DIR");
+    let build_dirs = match &explicit_build {
+        Some(dir) => vec![PathBuf::from(dir)],
+        None => vec![
+            manifest_dir.join("../build"),
+            manifest_dir.join("../../build"),
+        ],
+    };
+    let mut tent_roots = Vec::new();
+    for build_dir in &build_dirs {
+        // A top-level build nests the engine under mooncake-transfer-engine.
+        // A standalone Transfer Engine build puts it at the build root.
+        for engine in [
+            build_dir.join("mooncake-transfer-engine"),
+            build_dir.clone(),
         ] {
-            push_dir(&mut search_dirs, dir);
+            push_dir(&mut search_dirs, engine.join("src"));
+            push_dir(&mut search_dirs, engine.join("src/common/base"));
+            push_dir(&mut tent_roots, engine.join("tent"));
         }
-        collect_tent_archives(
-            &build_dir.join("mooncake-transfer-engine/tent"),
-            &mut tent_libs,
-        );
-        collect_tent_archives(&build_dir.join("tent"), &mut tent_libs);
+        for subdir in [
+            "mooncake-asio",
+            "mooncake-common",
+            "mooncake-common/src",
+            "mooncake-common/etcd",
+            "mooncake-common-src",
+        ] {
+            push_dir(&mut search_dirs, build_dir.join(subdir));
+        }
+    }
+    if explicit_build.is_none() {
+        push_dir(&mut tent_roots, manifest_dir.join("../tent/build"));
+    }
+    for root in &tent_roots {
+        push_dir(&mut search_dirs, root.join("src"));
+        push_dir(&mut search_dirs, root.join("src/metrics"));
     }
 
-    // Standalone cargo from mooncake-transfer-engine/rust, after a top-level
-    // or in-tree CMake build.
-    for dir in [
-        manifest_dir.join("../build/src"),
-        manifest_dir.join("../build/src/common/base"),
-        manifest_dir.join("../build/mooncake-asio"),
-        manifest_dir.join("../../build/mooncake-transfer-engine/src"),
-        manifest_dir.join("../../build/mooncake-transfer-engine/src/common/base"),
-        manifest_dir.join("../../build/mooncake-asio"),
-        manifest_dir.join("../../build/mooncake-common"),
-        manifest_dir.join("../../build/mooncake-common/etcd"),
-        manifest_dir.join("../../build/mooncake-transfer-engine/tent/src"),
-        manifest_dir.join("../../build/mooncake-transfer-engine/tent/src/metrics"),
-        manifest_dir.join("../tent/build/src"),
-    ] {
-        push_dir(&mut search_dirs, dir);
-    }
-
-    collect_tent_archives(
-        &manifest_dir.join("../../build/mooncake-transfer-engine/tent"),
-        &mut tent_libs,
-    );
-    collect_tent_archives(&manifest_dir.join("../build"), &mut tent_libs);
-
-    tent_libs.sort_by(tent_archive_sort);
-    for (dir, _) in &tent_libs {
-        push_dir(&mut search_dirs, dir.clone());
+    // CMake passes the target behind tent_backend. Standalone Cargo prefers
+    // the shared runtime even when tests also built the static archives.
+    let tent = env::var("MOONCAKE_WITH_TENT").unwrap_or_default();
+    let force_tent = flag_on("MOONCAKE_WITH_TENT");
+    let shared_tent = match tent.as_str() {
+        "tent_shared" => true,
+        "tent_link_group" | "0" => false,
+        _ if force_tent => has_library(&search_dirs, "tent_shared"),
+        // A system installation alone doesn't imply USE_TENT in this build.
+        _ => search_dirs
+            .iter()
+            .any(|dir| dir.join("libtent_shared.so").is_file()),
+    };
+    let mut tent_libs = Vec::new();
+    if !shared_tent && tent != "0" {
+        for root in &tent_roots {
+            collect_tent_archives(root, &mut tent_libs);
+        }
+        tent_libs.sort_by(tent_archive_sort);
+        for (dir, _) in &tent_libs {
+            push_dir(&mut search_dirs, dir.clone());
+        }
     }
 
     if Path::new("/opt/amazon/efa/lib").exists() {
@@ -254,9 +260,11 @@ fn main() {
     }
 
     let has_mooncake_common = has_library(&search_dirs, "mooncake_common");
-    let link_tent =
-        flag_on("MOONCAKE_WITH_TENT") || tent_libs.iter().any(|(_, name)| name == "tent");
-    if link_tent {
+    let static_tent = !shared_tent
+        && (tent == "tent_link_group"
+            || force_tent
+            || tent_libs.iter().any(|(_, name)| name == "tent"));
+    if static_tent {
         // USE_TENT compiles mooncake::tent::* refs into libtransfer_engine.a.
         // Keep transfer_engine inside the same GNU ld rescan group as CMake's
         // tent_link_group so archive order cannot drop those symbols.
@@ -281,10 +289,16 @@ fn main() {
             println!("cargo:rustc-link-lib=uring");
         }
     } else {
-        println!("cargo:rustc-link-lib=static=transfer_engine");
+        // Classic builds bundle their static libraries in the rlib. With
+        // shared TENT, transfer_engine and mooncake_common may be .a or .so.
+        let kind = if shared_tent { "" } else { "static=" };
+        println!("cargo:rustc-link-lib={kind}transfer_engine");
         println!("cargo:rustc-link-lib=static=base");
+        if shared_tent {
+            println!("cargo:rustc-link-lib=dylib=tent_shared");
+        }
         if has_mooncake_common {
-            println!("cargo:rustc-link-lib=static=mooncake_common");
+            println!("cargo:rustc-link-lib={kind}mooncake_common");
         }
     }
 
@@ -360,7 +374,7 @@ fn main() {
     // instrumented archives on the link line. Non-coverage builds have no
     // __gcov_* references, so the static archive contributes no objects.
     if emit_compiler_runtime_search("libgcov.a") || has_static_library(&search_dirs, "gcov") {
-        if link_tent {
+        if static_tent {
             println!("cargo:rustc-link-arg=-lgcov");
         } else {
             println!("cargo:rustc-link-lib=gcov");
