@@ -644,11 +644,9 @@ impl StoreClient {
             let mut cas = match cas_result {
                 Ok(cas) => cas,
                 Err(error) => {
-                    self.release_only_legacy_reservations_after_unknown_route_publish(
+                    self.handle_route_publish_error(
+                        &error,
                         &reservations,
-                        "put_stage_route_compare_and_swap_outcome_unknown",
-                    );
-                    let _ = self.abort_tenant_quota_reservation(
                         quota_reservation.as_ref(),
                         "put_stage_route_compare_and_swap_outcome_unknown",
                     );
@@ -682,11 +680,9 @@ impl StoreClient {
                     cas = match retry_result {
                         Ok(cas) => cas,
                         Err(error) => {
-                            self.release_only_legacy_reservations_after_unknown_route_publish(
+                            self.handle_route_publish_error(
+                                &error,
                                 &reservations,
-                                "put_stage_route_floor_retry_outcome_unknown",
-                            );
-                            let _ = self.abort_tenant_quota_reservation(
                                 quota_reservation.as_ref(),
                                 "put_stage_route_floor_retry_outcome_unknown",
                             );
@@ -1263,8 +1259,10 @@ impl StoreClient {
             {
                 Ok(cas) => cas,
                 Err(error) => {
-                    self.release_only_legacy_reservations_after_unknown_route_publish(
+                    self.handle_route_publish_error(
+                        &error,
                         &reservations,
+                        None,
                         "explicit_migration_route_cas_outcome_unknown",
                     );
                     return Err(error);

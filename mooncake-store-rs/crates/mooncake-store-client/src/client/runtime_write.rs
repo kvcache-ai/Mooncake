@@ -694,19 +694,6 @@ impl StoreClient {
                     self.abort_tenant_quota_reservation(entry.quota_reservation.as_ref(), context);
             }
         };
-        let retain_prepared_after_unknown_route_publish =
-            |entries: &[PreparedObjectWrite<'_>], context: &str| {
-                for entry in entries {
-                    self.release_only_legacy_reservations_after_unknown_route_publish(
-                        &entry.reservations,
-                        context,
-                    );
-                    let _ = self.abort_tenant_quota_reservation(
-                        entry.quota_reservation.as_ref(),
-                        context,
-                    );
-                }
-            };
         let (routes, prepared) = loop {
             write_attempt = write_attempt.saturating_add(1);
             self.flush_due_reclaims_best_effort();
@@ -1711,10 +1698,14 @@ impl StoreClient {
         let mut cas_results = match cas_results_result {
             Ok(results) => results,
             Err(error) => {
-                retain_prepared_after_unknown_route_publish(
-                    &prepared,
-                    "batch_put_route_compare_and_swap_outcome_unknown",
-                );
+                for entry in &prepared {
+                    self.handle_route_publish_error(
+                        &error,
+                        &entry.reservations,
+                        entry.quota_reservation.as_ref(),
+                        "batch_put_route_compare_and_swap_outcome_unknown",
+                    );
+                }
                 return Ok(vec![Err(error); requests.len()]);
             }
         };
@@ -1991,11 +1982,9 @@ impl StoreClient {
                     }
                 }
                 Err(error) => {
-                    self.release_only_legacy_reservations_after_unknown_route_publish(
+                    self.handle_route_publish_error(
+                        &error,
                         &prepared[index].reservations,
-                        "batch_put_route_compare_and_swap_outcome_unknown",
-                    );
-                    let _ = self.abort_tenant_quota_reservation(
                         prepared[index].quota_reservation.as_ref(),
                         "batch_put_route_compare_and_swap_outcome_unknown",
                     );
