@@ -94,6 +94,12 @@ class RdmaTransport : public Transport {
                             const std::string &location, bool remote_accessible,
                             bool update_metadata) override;
 
+    int registerLocalMemoryPrePopulated(void *addr, size_t length,
+                                        const std::string &location,
+                                        bool remote_accessible,
+                                        bool update_metadata,
+                                        bool pre_populated) override;
+
     int unregisterLocalMemory(void *addr, bool update_metadata = true) override;
 
     int registerLocalMemoryBatch(const std::vector<BufferEntry> &buffer_list,
@@ -107,8 +113,8 @@ class RdmaTransport : public Transport {
     int registerLocalMemoryInternal(void *addr, size_t length,
                                     const std::string &location,
                                     bool remote_accessible,
-                                    bool update_metadata,
-                                    bool force_sequential);
+                                    bool update_metadata, bool force_sequential,
+                                    bool pre_populated = false);
 
     // defer_publish_to_caller: used by unregisterLocalMemoryBatch, whose
     // members must not each publish the local segment desc. A member that has
@@ -253,6 +259,16 @@ class RdmaTransport : public Transport {
     const std::vector<std::shared_ptr<RdmaContext>> &getContextList() const {
         return context_list_;
     }
+
+    struct LocalMemoryRegPlan {
+        bool do_pre_touch = false;
+        bool use_parallel_reg = false;
+    };
+
+    static LocalMemoryRegPlan planLocalMemoryRegistration(
+        size_t length, size_t context_count, size_t registration_nic_count,
+        unsigned int hwc, int parallel_reg_mr_config, bool force_sequential,
+        bool is_dmabuf, bool pre_populated);
 
     // After publishing cancellation, wait out workers already posting to a QP.
     void synchronizePosts() const;

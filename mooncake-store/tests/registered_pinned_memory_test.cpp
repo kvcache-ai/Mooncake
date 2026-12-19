@@ -196,5 +196,26 @@ TEST_F(RegisteredPinnedMemoryManagerTest, UnregisterFailureRetainsReservation) {
     ExpectCalls(1, 1);
 }
 
+TEST_F(RegisteredPinnedMemoryManagerTest, WillAttemptPinTracksQuota) {
+    Manager disabled({0}, {FakeRegister, FakeUnregister});
+    EXPECT_FALSE(disabled.will_attempt_pin(32));
+
+    Manager no_ops({64}, {nullptr, nullptr});
+    EXPECT_FALSE(no_ops.will_attempt_pin(32));
+
+    auto manager = MakeManager(64);
+    EXPECT_FALSE(manager.will_attempt_pin(0));
+    EXPECT_TRUE(manager.will_attempt_pin(64));
+    EXPECT_FALSE(manager.will_attempt_pin(65));
+
+    auto first = Pin(manager, 0, 48);
+    ASSERT_NE(first, nullptr);
+    EXPECT_TRUE(manager.will_attempt_pin(16));
+    EXPECT_FALSE(manager.will_attempt_pin(17));
+
+    first.reset();
+    EXPECT_TRUE(manager.will_attempt_pin(64));
+}
+
 }  // namespace
 }  // namespace mooncake

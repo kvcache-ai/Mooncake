@@ -8,11 +8,16 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <numa.h>
 #include <numaif.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include <string>
 #include <sys/mman.h>
 #include <thread>
@@ -187,6 +192,43 @@ void touch_numa_mmap_pages(void *ptr, size_t map_size, size_t page_size,
     }
 }
 
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+
+enum class PrefaultMethod { kMadvise, kWriteFallback, kUnavailable };
+
+PrefaultMethod probe_madvise_populate_write(size_t page_size) {
+    void *probe = mmap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (probe == MAP_FAILED) return PrefaultMethod::kUnavailable;
+    const int rc = madvise(probe, page_size, MADV_POPULATE_WRITE);
+    const int err = (rc == 0) ? 0 : errno;
+    munmap(probe, page_size);
+    if (rc == 0) return PrefaultMethod::kMadvise;
+    if (err == EINVAL || err == ENOSYS || err == EPERM) {
+        LOG_FIRST_N(INFO, 1) << "MADV_POPULATE_WRITE unavailable ("
+                             << strerror(err) << "); using write fallback";
+        return PrefaultMethod::kWriteFallback;
+    }
+    LOG_FIRST_N(WARNING, 3) << "MADV_POPULATE_WRITE probe failed ("
+                            << strerror(err) << "); skipping host prefault";
+    return PrefaultMethod::kUnavailable;
+}
+
+size_t resolve_prefault_thread_count() {
+    size_t avail = 0;
+#if defined(__linux__)
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        avail = static_cast<size_t>(CPU_COUNT(&mask));
+    }
+#endif
+    if (avail == 0) avail = std::thread::hardware_concurrency();
+    return avail > 0 ? std::min<size_t>(avail, 8) : 1;
+}
+
 }  // namespace
 
 void populate_hugetlb_mapping(void *ptr, size_t total_size) {
@@ -208,6 +250,88 @@ void populate_hugetlb_numa_mapping(void *ptr, size_t total_size,
     }
 
     touch_numa_mmap_pages(ptr, total_size, hugepage_size, numa_nodes);
+}
+
+bool populate_host_memory_parallel(void *ptr, size_t total_size) noexcept {
+    if (!ptr || total_size == 0) return false;
+    const size_t page_size = static_cast<size_t>(getpagesize());
+    const size_t offset =
+        (page_size - reinterpret_cast<uintptr_t>(ptr) % page_size) % page_size;
+    if (total_size <= offset) return false;
+    const size_t aligned_len = (total_size - offset) / page_size * page_size;
+    if (aligned_len == 0) return false;
+    char *base = static_cast<char *>(ptr) + offset;
+
+    const PrefaultMethod method = probe_madvise_populate_write(page_size);
+    if (method == PrefaultMethod::kUnavailable) return false;
+    const bool use_madvise = (method == PrefaultMethod::kMadvise);
+    const size_t num_threads =
+        std::min(resolve_prefault_thread_count(),
+                 std::max<size_t>(1, aligned_len / SZ_2MB));
+
+    constexpr size_t kChunkBytes = 64ULL * 1024 * 1024;
+    std::atomic<bool> failed{false};
+    std::atomic<int> first_errno{0};
+
+    auto populate_range = [&](char *start, size_t len) {
+        for (size_t off = 0;
+             off < len && !failed.load(std::memory_order_relaxed);) {
+            const size_t n = std::min(kChunkBytes, len - off);
+            if (use_madvise) {
+                if (madvise(start + off, n, MADV_POPULATE_WRITE) != 0) {
+                    int expected = 0;
+                    first_errno.compare_exchange_strong(
+                        expected, errno, std::memory_order_relaxed);
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            } else {
+                for (size_t p = 0; p < n; p += page_size) {
+                    __atomic_fetch_or(
+                        reinterpret_cast<uint8_t *>(start + off + p),
+                        uint8_t{0}, __ATOMIC_RELAXED);
+                }
+            }
+            off += n;
+        }
+    };
+
+    if (num_threads <= 1) {
+        populate_range(base, aligned_len);
+    } else {
+        const size_t stride =
+            align_up((aligned_len + num_threads - 1) / num_threads, SZ_2MB);
+        std::vector<std::jthread> workers;
+        size_t dispatched_off = 0;
+        try {
+            workers.reserve(num_threads);
+            for (size_t i = 0; i < num_threads && dispatched_off < aligned_len;
+                 ++i) {
+                const size_t len =
+                    std::min(stride, aligned_len - dispatched_off);
+                workers.emplace_back(populate_range, base + dispatched_off,
+                                     len);
+                dispatched_off += len;
+            }
+        } catch (const std::exception &e) {
+            LOG_FIRST_N(WARNING, 3)
+                << "Failed to spawn prefault worker (" << e.what()
+                << "); completing remaining range on calling thread";
+        }
+        if (dispatched_off < aligned_len) {
+            populate_range(base + dispatched_off, aligned_len - dispatched_off);
+        }
+        workers.clear();
+    }
+
+    if (failed.load(std::memory_order_relaxed)) {
+        LOG_FIRST_N(WARNING, 3)
+            << "Parallel host memory prefault failed: "
+            << strerror(first_errno.load(std::memory_order_relaxed))
+            << "; continuing without prefault";
+        return false;
+    }
+    return true;
 }
 
 void *allocate_buffer_mmap_memory(size_t total_size, size_t alignment) {

@@ -4404,7 +4404,16 @@ std::vector<int> Client::GetNicNumaNodes() const {
 tl::expected<void, ErrorCode> Client::MountSegment(
     const void* buffer, size_t size, const std::string& protocol,
     const std::string& location) {
-    auto result = MountSegmentAndGetId(buffer, size, protocol, location);
+    return MountSegment(buffer, size, protocol, location, false);
+}
+
+tl::expected<void, ErrorCode> Client::MountSegment(const void* buffer,
+                                                   size_t size,
+                                                   const std::string& protocol,
+                                                   const std::string& location,
+                                                   bool pre_populated) {
+    auto result =
+        MountSegmentAndGetId(buffer, size, protocol, location, pre_populated);
     if (!result) {
         return tl::unexpected(result.error());
     }
@@ -4464,6 +4473,12 @@ tl::expected<void, ErrorCode> Client::UnmountSegment(const void* buffer,
 tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
     const void* buffer, size_t size, const std::string& protocol,
     const std::string& location) {
+    return MountSegmentAndGetId(buffer, size, protocol, location, false);
+}
+
+tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
+    const void* buffer, size_t size, const std::string& protocol,
+    const std::string& location, bool pre_populated) {
     auto check_result = CheckRegisterMemoryParams(buffer, size, protocol);
     if (!check_result) {
         return tl::unexpected(check_result.error());
@@ -4498,8 +4513,8 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
             }
         }
 
-        int rc = transfer_engine_->registerLocalMemory((void*)buffer, size,
-                                                       location, true, true);
+        int rc = transfer_engine_->registerLocalMemory(
+            (void*)buffer, size, location, true, true, pre_populated);
         if (rc != 0) {
             LOG(ERROR) << "register_local_memory_failed base=" << buffer
                        << " size=" << size << ", error=" << rc;
