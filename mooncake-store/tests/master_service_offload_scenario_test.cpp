@@ -224,6 +224,29 @@ TEST(MasterServiceOffloadScenarioTest, UpsertIsRejectedWhileOffloadInFlight) {
 }
 
 TEST(MasterServiceOffloadScenarioTest,
+     UpsertCancelsTheAcceptedMirrorWhenAnotherClientRejects) {
+    MasterScenario(
+        "only the client that accepted the offload needs cancellation",
+        OffloadConfig())
+        .Given(MemoryNode("node-a"))
+        .Given(MemoryNode("node-b"))
+        .When(MountLocalDisk("node-a"))
+        .When(MountLocalDisk("node-b").OffloadingDisabled())
+        .When(PutStart("key", 1_KB)
+                  .By("node-a")
+                  .Replicas(2)
+                  .OnNodes({"node-a", "node-b"})
+                  .ExpectReplicas(2))
+        .When(PutEnd("key").By("node-a"))
+        .When(
+            UpsertStart("key", 1_KB).By("node-a").Replicas(2).ExpectReplicas(2))
+        .When(OffloadHeartbeat("node-a").ExpectNoTasks())
+        .When(PutEnd("key").By("node-a"))
+        .When(OffloadHeartbeat("node-a").ExpectTasks({"key"}, 1024))
+        .When(OffloadHeartbeat("node-b").ExpectNoTasks());
+}
+
+TEST(MasterServiceOffloadScenarioTest,
      RejectedUpsertLeavesTheOtherMirrorInPlace) {
     // A key replicated onto two clients gets a mirror on each of their
     // LocalDisk segments, both covered by the object's single offloading task.

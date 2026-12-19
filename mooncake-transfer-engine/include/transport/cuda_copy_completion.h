@@ -166,10 +166,12 @@ inline void poll(Transport::Slice* slice,
     auto result = completion->result.load(std::memory_order_acquire);
     if (result == cudaErrorNotReady) {
         DeviceGuard guard(completion->device);
-        result = guard.ok() ? cudaEventQuery(completion->event)
-                            : cudaErrorInvalidDevice;
-        if (result != cudaErrorNotReady)
-            completion->result.store(result, std::memory_order_release);
+        // A failed device switch tells us nothing about the pending copy.
+        if (guard.ok()) {
+            result = cudaEventQuery(completion->event);
+            if (result != cudaErrorNotReady)
+                completion->result.store(result, std::memory_order_release);
+        }
     }
     if (result == cudaErrorNotReady) {
         __atomic_store_n(&slice->local.cuda_event, completion,

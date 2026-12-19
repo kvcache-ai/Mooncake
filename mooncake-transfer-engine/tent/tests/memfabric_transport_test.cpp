@@ -1234,6 +1234,24 @@ TEST_F(MemFabricTransportTest, InstallFormatsIpv6RpcEndpoint) {
     EXPECT_EQ(PublishedEndpoint(), "[2001:db8::10]:12345");
 }
 
+TEST_F(MemFabricTransportTest, HostRdmaPassesConfiguredNicUrl) {
+    ASSERT_TRUE(SetRpcAddress("192.0.2.10:9000").ok());
+    ASSERT_EQ(setenv("MF_PROTOCOL", "host_rdma", 1), 0);
+    auto config = std::make_shared<Config>();
+    ASSERT_TRUE(config
+                    ->load(R"({
+        "transports": {
+            "memfabric": {"nic_url": "tcp://198.51.100.20:18888"}
+        }
+    })")
+                    .ok());
+
+    ASSERT_TRUE(transport_->install(name_, metadata_, nullptr, config).ok());
+    ASSERT_TRUE(Initialize(*transport_).ok());
+
+    EXPECT_EQ(state_->create_nic, "tcp://198.51.100.20:18888");
+}
+
 TEST_F(MemFabricTransportTest, InstallRejectsInvalidRpcAddress) {
     for (const auto& address :
          {"", ":9000", "127.0.0.1:bad", "127.0.0.1:0", "0.0.0.0:9000",

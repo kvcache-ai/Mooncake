@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "transport/cuda_copy_completion.h"
 #include "transport/intranode_nvlink_transport/intranode_nvlink_transport.h"
 #include "transport/nvlink_transport/nvlink_transport.h"
 
@@ -124,6 +125,38 @@ class NvlinkCompletionTest : public ::testing::TestWithParam<bool> {
     std::unique_ptr<Transport> transport_;
     std::vector<Transport::BatchID> batches_;
 };
+
+TEST_P(NvlinkCompletionTest, DeviceGuardFailureRetriesSharedCompletion) {
+    auto batch = allocate(2);
+    Transport::TransferRequest first{};
+    first.opcode = Transport::TransferRequest::WRITE;
+    first.source = src_;
+    first.target_id = LOCAL_SEGMENT_ID;
+    first.target_offset = reinterpret_cast<uint64_t>(dst_);
+    first.length = 4096;
+    auto second = first;
+    second.target_offset += first.length;
+    ASSERT_TRUE(transport_->submitTransfer(batch, {first, second}).ok());
+
+    auto& tasks = Transport::toBatchDesc(batch).task_list;
+    auto* slice = tasks[0].slice_list.front();
+    auto* completion = static_cast<cuda_completion::Completion*>(
+        slice->local.cuda_event);
+    ASSERT_NE(completion, nullptr);
+    ASSERT_EQ(tasks[1].slice_list.front()->local.cuda_event, completion);
+    // The second slice keeps the shared completion alive during this poll.
+    const int device = completion->device;
+    completion->device = -1;
+    EXPECT_EQ(status(batch, 0), Transport::WAITING);
+    completion->device = device;
+    EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
+    EXPECT_EQ(slice->local.cuda_event, completion);
+    EXPECT_EQ(completion->result.load(), cudaErrorNotReady);
+
+    ASSERT_EQ(cudaStreamSynchronize(stream(batch)), cudaSuccess);
+    EXPECT_EQ(status(batch, 1), Transport::COMPLETED);
+    EXPECT_EQ(status(batch, 0), Transport::COMPLETED);
+}
 
 TEST_P(NvlinkCompletionTest, LaterSubmissionDoesNotDelayCompletedBatch) {
     auto first = allocate();

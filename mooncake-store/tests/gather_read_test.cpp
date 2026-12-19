@@ -2,18 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gather_read.h"
 #include "gather_read_directory.h"
+#include "gather_read_wire.h"
 #include "real_client.h"
 #include "http_metadata_server.h"
 #include "test_server_helpers.h"
 #include <gtest/gtest.h>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <atomic>
 #include <thread>
-#include <poll.h>
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #ifdef MOONCAKE_GATHER_TEST_WRAPPED_SUBMIT
 namespace {
@@ -105,10 +103,29 @@ class GatherReadTest : public ::testing::Test {
         if (posix_memalign(&p, 4096, size)) throw std::bad_alloc();
         return std::shared_ptr<void>(p, std::free);
     }
+    virtual GatherReadOptions Configure() {
+        GatherReadOptions options;
+        options.chunk_bytes = 4096;
+        options.workers = 2;
+        return options;
+    }
     void SetUp() override {
         owner = makeEngine();
         reader = makeEngine();
         source = allocate();
+        // Direct owner-push writes go out from the source region itself, so the
+        // owner must hold a local MR over it (MountSegment does this in
+        // production) rather than relying on the staging buffer.
+        void* raw_source = source.get();
+        ASSERT_EQ(owner->registerLocalMemory(raw_source, size), 0);
+        // Keep the original allocation alive inside the deleter: assigning the
+        // wrapper releases the previous shared_ptr, which must not free the
+        // buffer before unregistering it.
+        auto allocation = source;
+        source = std::shared_ptr<void>(
+            raw_source, [engine = owner, allocation](void*) {
+                EXPECT_EQ(engine->unregisterLocalMemory(allocation.get()), 0);
+            });
         for (size_t i = 0; i < size; ++i)
             static_cast<uint8_t*>(source.get())[i] = (i * 17 + i / 251) % 253;
         auto memory = allocate();
@@ -118,9 +135,7 @@ class GatherReadTest : public ::testing::Test {
                 EXPECT_EQ(engine->unregisterLocalMemory(p), 0);
             });
         std::memset(destination.get(), 0xa5, size);
-        GatherReadOptions options;
-        options.chunk_bytes = 4096;
-        options.workers = 2;
+        GatherReadOptions options = Configure();
         service = std::make_unique<GatherReadService>(owner, options);
         service->addSource(source.get(), size);
         service->start("127.0.0.1");
@@ -136,10 +151,11 @@ class GatherReadTest : public ::testing::Test {
         owner.reset();
     }
     GatherReadOperation submit(const std::vector<GatherReadRange>& ranges,
-                               size_t capacity = size - 64) {
+                               size_t capacity = size - 64,
+                               bool direct = false) {
         return client->submitGatherRead(
             addresses(ranges), static_cast<char*>(destination.get()) + 32,
-            capacity, destination);
+            capacity, destination, direct);
     }
     std::vector<GatherReadRange> addresses(
         std::vector<GatherReadRange> ranges) {
@@ -182,6 +198,16 @@ TEST_F(GatherReadRdmaTest, ConcatenatesUnalignedDuplicateAndCrossChunkRanges) {
     EXPECT_TRUE(result.drained());
     verify(ranges);
 }
+
+TEST_F(GatherReadRdmaTest, DirectModeSkipsZeroLengthRanges) {
+    std::vector<GatherReadRange> ranges{
+        {0, 0}, {123, 64}, {size, 0}, {500, 32}};
+    auto result = submit(ranges, size - 64, /*direct=*/true).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_TRUE(result.drained());
+    verify(ranges);
+}
+
 TEST_F(GatherReadRdmaTest, ReusesConnectionWithChangingRanges) {
     for (size_t i = 0; i < 20; ++i) {
         std::vector<GatherReadRange> ranges{{i * 997, 264}, {size - 513, 513}};
@@ -190,6 +216,124 @@ TEST_F(GatherReadRdmaTest, ReusesConnectionWithChangingRanges) {
         // The destination after this fixed-size output remains untouched.
         verify(ranges);
     }
+}
+
+TEST_F(GatherReadRdmaTest, OpensWithOwnerNameNotGatherAddress) {
+    // Regression: the production client used to pass the resolved gather RPC
+    // address as expected_owner. That address has a different port than the
+    // owner's store endpoint, so open() always returned an empty session and
+    // every read degraded to the READ fallback after the queue timeout.
+    auto local = owner->getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_TRUE(local);
+    auto named = std::make_unique<GatherReadClient>(
+        reader, "127.0.0.1:" + std::to_string(service->port()),
+        std::chrono::seconds(5), local->name);
+    memset(destination.get(), 0xa5, size);
+    auto result = named
+                      ->submitGatherRead(addresses({{0, 64}}),
+                                         destination.get(), size, destination)
+                      .wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_EQ(memcmp(destination.get(), source.get(), 64), 0);
+    EXPECT_EQ(static_cast<uint8_t*>(destination.get())[64], 0xa5);
+}
+
+TEST_F(GatherReadRdmaTest, DirectWriteLargeContiguousRange) {
+    std::vector<GatherReadRange> ranges{{0, size - 64}};
+    auto result = submit(ranges, size - 64, /*direct=*/true).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_TRUE(result.drained());
+    verify(ranges);
+}
+
+TEST_F(GatherReadRdmaTest, BatchWritesMultipleTargetsInOneRpc) {
+    std::vector<GatherReadTarget> targets{
+        {reinterpret_cast<uint64_t>(static_cast<char*>(destination.get()) + 32),
+         size - 64, addresses({{0, 4096}}), 1},
+        {reinterpret_cast<uint64_t>(static_cast<char*>(destination.get()) +
+                                    100000),
+         size - 100000, addresses({{5000, 8192}}), 1}};
+    auto result = client->submitGatherReadBatch(targets, destination).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    ASSERT_EQ(result.targets.size(), 2);
+    EXPECT_TRUE(result.targets[0].ok());
+    EXPECT_TRUE(result.targets[1].ok());
+    EXPECT_EQ(memcmp(static_cast<char*>(destination.get()) + 32,
+                     static_cast<char*>(source.get()) + 0, 4096),
+              0);
+    EXPECT_EQ(memcmp(static_cast<char*>(destination.get()) + 100000,
+                     static_cast<char*>(source.get()) + 5000, 8192),
+              0);
+}
+
+TEST_F(GatherReadRdmaTest, DirectWriteMultipleRangesAcrossChunks) {
+    std::vector<GatherReadRange> ranges{
+        {91, 3}, {100000, 20000}, {size - 123, 123}};
+    auto result = submit(ranges, size - 64, /*direct=*/true).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_TRUE(result.drained());
+    verify(ranges);
+}
+
+// Direct writes with an odd chunk size do not divide the payload and run with
+// a deeper pipeline than the default, which exercises slot recycling and the
+// chunk index bookkeeping that maps completions back to destinations.
+class GatherReadDirectOddChunkTest : public GatherReadRdmaTest {
+   protected:
+    GatherReadOptions Configure() override {
+        GatherReadOptions options;
+        options.chunk_bytes = 3000;
+        options.pipeline_depth = 4;
+        options.workers = 3;
+        return options;
+    }
+};
+
+TEST_F(GatherReadDirectOddChunkTest, DirectWriteWholePayload) {
+    std::vector<GatherReadRange> ranges{{0, size - 64}};
+    auto result = submit(ranges, size - 64, /*direct=*/true).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_TRUE(result.drained());
+    verify(ranges);
+}
+
+TEST_F(GatherReadDirectOddChunkTest, DirectWriteManyRunsAcrossOddChunks) {
+    std::vector<GatherReadRange> ranges{
+        {91, 3}, {100000, 20000}, {size - 123, 123}, {17, 99991}};
+    auto result = submit(ranges, size - 64, /*direct=*/true).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_TRUE(result.drained());
+    verify(ranges);
+}
+
+TEST_F(GatherReadDirectOddChunkTest, DirectWriteRepeatedPoisonedDestinations) {
+    for (size_t i = 0; i < 5; ++i) {
+        std::memset(destination.get(), 0xa5, size);
+        std::vector<GatherReadRange> ranges{{i * 7919, size / 2 - 64}};
+        auto result = submit(ranges, size / 2 - 64, /*direct=*/true).wait();
+        ASSERT_TRUE(result.ok()) << result.error;
+        verify(ranges);
+    }
+}
+
+// A chunk larger than the payload must turn into a single direct write.
+class GatherReadDirectLargeChunkTest : public GatherReadRdmaTest {
+   protected:
+    GatherReadOptions Configure() override {
+        GatherReadOptions options;
+        options.chunk_bytes = 8 << 20;
+        options.pipeline_depth = 2;
+        options.workers = 2;
+        return options;
+    }
+};
+
+TEST_F(GatherReadDirectLargeChunkTest, SingleWriteWhenChunkExceedsPayload) {
+    std::vector<GatherReadRange> ranges{{0, size - 64}};
+    auto result = submit(ranges, size - 64, /*direct=*/true).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_TRUE(result.drained());
+    verify(ranges);
 }
 #ifdef MOONCAKE_GATHER_TEST_WRAPPED_SUBMIT
 TEST_F(GatherReadRdmaTest, LaterSubmissionFailurePreservesCompletedPrefix) {
@@ -304,6 +448,23 @@ TEST_F(GatherReadRdmaTest, OperationRetainsClientAndDestinationRegistration) {
     EXPECT_TRUE(operation.wait().ok());
     EXPECT_FALSE(weak.expired());
 }
+TEST_F(GatherReadRdmaTest, DestroyedClientDoesNotAbortFencing) {
+    // A gather client handle may be dropped (the pool clears it when the
+    // owner endpoint moves) while its operation is still in flight. Recovery
+    // must still fence and report the drained result instead of quarantining
+    // a destination the owner already settled.
+    client = std::make_unique<GatherReadClient>(
+        reader, "127.0.0.1:" + std::to_string(service->port()),
+        std::chrono::milliseconds(1));
+    std::vector<GatherReadRange> ranges{{0, 3 << 20}};
+    auto operation = submit(ranges);
+    client.reset();
+    auto result = operation.waitFor(std::chrono::seconds(10));
+    ASSERT_NE(result.completion, GatherReadCompletion::Pending)
+        << "recovery fence did not finish";
+    ASSERT_TRUE(result.drained()) << result.error;
+    if (result.ok()) verify(ranges);
+}
 TEST_F(GatherReadRdmaTest, IndependentClientsRunConcurrently) {
     GatherReadClient other(reader,
                            "127.0.0.1:" + std::to_string(service->port()));
@@ -333,7 +494,12 @@ TEST_F(GatherReadRdmaTest, ControlTimeoutFencesBeforeReturning) {
         reader, "127.0.0.1:" + std::to_string(service->port()),
         std::chrono::milliseconds(1));
     std::vector<GatherReadRange> ranges{{0, 3 << 20}};
-    auto result = submit(ranges).wait();
+    auto operation = submit(ranges);
+    // Bound the wait: a data timeout shorter than one control round trip used
+    // to retry fencing forever.
+    auto result = operation.waitFor(std::chrono::seconds(10));
+    ASSERT_NE(result.completion, GatherReadCompletion::Pending)
+        << "recovery fence did not finish";
     ASSERT_TRUE(result.drained());
     if (result.ok()) verify(ranges);
 }
@@ -351,9 +517,21 @@ TEST_F(GatherReadTest, TcpIsRejectedBeforeWriting) {
     auto result = submit({{0, 64}}).wait();
     EXPECT_EQ(result.completion, GatherReadCompletion::Rejected);
     EXPECT_EQ(result.error,
-              "gather requires an RDMA destination and transport");
+              "gather requires an owner-push destination and transport");
     for (size_t i = 0; i < size; ++i)
         EXPECT_EQ(static_cast<uint8_t*>(destination.get())[i], 0xa5);
+}
+
+TEST_F(GatherReadTest, BatchRejectsBeforeWritingAnyTarget) {
+    std::vector<GatherReadTarget> targets{
+        {reinterpret_cast<uint64_t>(static_cast<char*>(destination.get()) + 32),
+         size - 64, addresses({{0, 64}}), 0}};
+    auto result = client->submitGatherReadBatch(targets, destination).wait();
+    EXPECT_EQ(result.completion, GatherReadCompletion::Rejected);
+    ASSERT_EQ(result.targets.size(), 1);
+    EXPECT_EQ(result.targets[0].error,
+              "gather requires an owner-push destination and transport");
+    EXPECT_EQ(static_cast<uint8_t*>(destination.get())[32], 0xa5);
 }
 #ifdef USE_HTTP
 TEST_F(GatherReadTest, NonP2PUsesRegisteredSegmentName) {
@@ -377,7 +555,7 @@ TEST_F(GatherReadTest, NonP2PUsesRegisteredSegmentName) {
             .wait();
     // Reaching the transport gate proves the registered destination was found.
     EXPECT_EQ(result.error,
-              "gather requires an RDMA destination and transport");
+              "gather requires an owner-push destination and transport");
     EXPECT_TRUE(result.rejected());
     EXPECT_EQ(http_reader->unregisterLocalMemory(output.get()), 0);
 }
@@ -405,6 +583,119 @@ struct LegacyGatherReadResult {
     std::string error;
     uint64_t bytes;
 };
+namespace {
+class ScopedGatherEnv {
+   public:
+    ScopedGatherEnv(const char* name, const char* value) : name_(name) {
+        if (const char* old = std::getenv(name_)) {
+            had_ = true;
+            old_ = old;
+        }
+        if (value)
+            setenv(name_, value, 1);
+        else
+            unsetenv(name_);
+        ResetGatherReadConfigForTest();
+    }
+    ~ScopedGatherEnv() {
+        if (had_)
+            setenv(name_, old_.c_str(), 1);
+        else
+            unsetenv(name_);
+        ResetGatherReadConfigForTest();
+    }
+    ScopedGatherEnv(const ScopedGatherEnv&) = delete;
+    ScopedGatherEnv& operator=(const ScopedGatherEnv&) = delete;
+
+   private:
+    const char* name_;
+    bool had_ = false;
+    std::string old_;
+};
+}  // namespace
+
+// No-fallback (strict) semantics require BOTH switches: otherwise a rejected
+// owner-push request would still be allowed to use the reader-initiated READ.
+TEST(GatherReadPolicyTest, NoFallbackRequiresBothSwitches) {
+    ScopedGatherEnv write("MC_STORE_READ_VIA_WRITE", nullptr);
+    ScopedGatherEnv strict("MC_STORE_READ_VIA_WRITE_STRICT", nullptr);
+    EXPECT_FALSE(ForceReadViaWriteNoFallback());
+    setenv("MC_STORE_READ_VIA_WRITE", "1", 1);
+    ResetGatherReadConfigForTest();
+    EXPECT_TRUE(ForceReadViaWrite());
+    EXPECT_FALSE(ForceReadViaWriteNoFallback());
+    setenv("MC_STORE_READ_VIA_WRITE_STRICT", "1", 1);
+    ResetGatherReadConfigForTest();
+    EXPECT_TRUE(ForceReadViaWriteNoFallback());
+    setenv("MC_STORE_READ_VIA_WRITE", "0", 1);
+    ResetGatherReadConfigForTest();
+    EXPECT_FALSE(ForceReadViaWriteNoFallback());
+}
+
+TEST(GatherReadPolicyTest, InvalidTimeoutUsesDefault) {
+    ScopedGatherEnv exec("MC_STORE_OWNER_PUSH_EXEC_MS", "999999999999999999");
+    EXPECT_EQ(OwnerPushExecTimeout(), std::chrono::milliseconds(30000));
+}
+
+// A failed owner-push submission must surface as a terminal error future, not
+// as an empty optional that callers could mistake for "nothing to do".
+TEST(GatherReadPolicyTest, FailedFutureCarriesError) {
+    auto future = MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
+    ASSERT_TRUE(future.has_value());
+    EXPECT_EQ(future->get(), ErrorCode::TRANSFER_FAIL);
+}
+
+namespace {
+class ControlledOperationState : public mooncake::OperationState {
+   public:
+    bool is_completed() override { return completed_.load(); }
+    void wait_for_completion() override {
+        while (!completed_.load()) std::this_thread::yield();
+    }
+    mooncake::TransferStrategy get_strategy() const override {
+        return mooncake::TransferStrategy::TRANSFER_ENGINE;
+    }
+    void Complete(mooncake::ErrorCode code) {
+        {
+            std::lock_guard lock(mutex_);
+            result_ = code;
+        }
+        completed_.store(true);
+    }
+
+   private:
+    std::atomic<bool> completed_{false};
+};
+}  // namespace
+
+TEST_F(GatherReadTest, SharedFallbackRunsOnlyOnce) {
+    auto operation = client->submitGatherRead(
+        addresses({{0, 64}}), destination.get(), 1, destination);
+    ASSERT_EQ(operation.wait().completion, GatherReadCompletion::Rejected);
+
+    auto fallback_state = std::make_shared<ControlledOperationState>();
+    std::atomic<int> fallback_calls{0};
+    auto future = MakeWriteReadFuture(std::move(operation),
+                                      [&]() -> std::optional<TransferFuture> {
+                                          ++fallback_calls;
+                                          return TransferFuture(fallback_state);
+                                      });
+    ASSERT_TRUE(future.has_value());
+    auto shared = future->share();
+
+    // Neither waiter may block inside isReady(), and only one may submit the
+    // fallback READ for a shared future.
+    std::thread first([&] { EXPECT_FALSE(future->isReady()); });
+    std::thread second([&] { EXPECT_FALSE(shared.isReady()); });
+    first.join();
+    second.join();
+    EXPECT_EQ(fallback_calls.load(), 1);
+
+    fallback_state->Complete(ErrorCode::OK);
+    EXPECT_TRUE(future->isReady());
+    EXPECT_EQ(future->get(), ErrorCode::OK);
+}
+
 TEST(GatherReadResultTest,
      PartialCompletionIsWireCompatibleAndRequiresWholeSpan) {
     LegacyGatherReadResult legacy{GatherReadCompletion::FailedDrained, "failed",
@@ -430,6 +721,46 @@ TEST(GatherReadResultTest,
     ASSERT_TRUE(downgraded.has_value());
     EXPECT_EQ(downgraded->completion, GatherReadCompletion::FailedDrained);
     EXPECT_EQ(downgraded->bytes, 8192);
+}
+
+namespace {
+struct LegacyGatherRequest {
+    std::string session;
+    uint64_t sequence;
+    std::string destination_segment;
+    uint64_t destination;
+    uint64_t capacity;
+    std::vector<GatherReadRange> ranges;
+};
+
+}  // namespace
+
+// The upgraded side must be the real request type: a mirror struct in the
+// test would drift from gather_read_wire.h without failing.
+TEST(GatherReadWireTest, StrategyFieldIsRollingUpgradeCompatible) {
+    LegacyGatherRequest legacy{"session", 7,    "destination",
+                               0x1000,    4096, {{0, 64}}};
+    auto upgraded =
+        struct_pack::deserialize<GatherRequest>(struct_pack::serialize(legacy));
+    ASSERT_TRUE(upgraded.has_value());
+    EXPECT_EQ(upgraded->session, "session");
+    EXPECT_EQ(upgraded->sequence, 7u);
+    EXPECT_EQ(upgraded->destination, 0x1000u);
+    EXPECT_EQ(upgraded->capacity, 4096u);
+    ASSERT_EQ(upgraded->ranges.size(), 1u);
+    EXPECT_EQ(upgraded->ranges[0].length, 64u);
+    EXPECT_FALSE(upgraded->strategy.has_value());
+    EXPECT_EQ(upgraded->strategy.value_or(0), 0);
+
+    GatherRequest current{"session", 8,    "destination",
+                          0x2000,    8192, {{0, 128}}};
+    current.strategy = 1;
+    auto downgraded = struct_pack::deserialize<LegacyGatherRequest>(
+        struct_pack::serialize(current));
+    ASSERT_TRUE(downgraded.has_value());
+    EXPECT_EQ(downgraded->sequence, 8u);
+    ASSERT_EQ(downgraded->ranges.size(), 1u);
+    EXPECT_EQ(downgraded->ranges[0].length, 128u);
 }
 
 struct OwnedRanges {
@@ -535,8 +866,12 @@ TEST_P(StoreGatherReadTest, InterleavedKeysSnapshotAndScatterFallback) {
         GTEST_SKIP()
             << "Set MC_GATHER_TEST_DEVICE to run the RDMA Store integration";
     setenv("MC_STORE_MEMCPY", "0", 1);
+    // Pin a comfortable lease TTL: CI sets DEFAULT_KV_LEASE_TTL=500ms globally,
+    // and get_into_ranges_from_snapshot deliberately never renews the snapshot
+    // lease across the four 512-fragment transfer passes below.
     mooncake::testing::InProcMaster master;
-    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    ASSERT_TRUE(master.Start(
+        InProcMasterConfigBuilder().set_default_kv_lease_ttl(5000).build()));
     auto owner = RealClient::create(), reader = RealClient::create();
     ASSERT_EQ(owner->setup_real("127.0.0.1:0", P2PHANDSHAKE, 16 << 20, 8 << 20,
                                 protocol, device ? device : "",
@@ -580,6 +915,7 @@ TEST_P(StoreGatherReadTest, InterleavedKeysSnapshotAndScatterFallback) {
         }
     for (const char* mode : {"1", "0"}) {
         setenv("MC_STORE_GATHER_READ", mode, 1);
+        ResetGatherReadConfigForTest();
         for (bool cached : {false, true}) {
             std::fill(output.begin(), output.end(), 'z');
             auto results =
@@ -604,6 +940,7 @@ TEST_P(StoreGatherReadTest, InterleavedKeysSnapshotAndScatterFallback) {
         }
     }
     setenv("MC_STORE_GATHER_READ", "1", 1);
+    ResetGatherReadConfigForTest();
     // One invalid fragment must retain the existing per-fragment error API.
     src[0][0][7] = a.size();
     auto results = reader->get_into_ranges(
@@ -616,57 +953,31 @@ TEST_P(StoreGatherReadTest, InterleavedKeysSnapshotAndScatterFallback) {
     master.Stop();
 }
 
-// Accept the open request, hold the connection beyond the Store lease TTL,
-// then abandon the reply. No data write is ever accepted on this endpoint.
-class DelayedGatherEndpoint {
-   public:
-    DelayedGatherEndpoint() {
-        listener_ = socket(AF_INET, SOCK_STREAM, 0);
-        if (listener_ < 0) throw std::runtime_error("test socket");
-        sockaddr_in address{};
-        address.sin_family = AF_INET;
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        if (bind(listener_, reinterpret_cast<sockaddr*>(&address),
-                 sizeof(address)) ||
-            listen(listener_, 1))
-            throw std::runtime_error("test listen");
-        socklen_t length = sizeof(address);
-        if (getsockname(listener_, reinterpret_cast<sockaddr*>(&address),
-                        &length))
-            throw std::runtime_error("test port");
-        endpoint = "127.0.0.1:" + std::to_string(ntohs(address.sin_port));
-        worker_ = std::jthread([this](std::stop_token stop) {
-            pollfd pending{listener_, POLLIN, 0};
-            while (!stop.stop_requested()) {
-                if (poll(&pending, 1, 20) <= 0) continue;
-                const int peer = accept(listener_, nullptr, nullptr);
-                if (peer < 0) return;
-                pollfd request{peer, POLLIN, 0};
-                while (!stop.stop_requested()) {
-                    if (poll(&request, 1, 20) <= 0) continue;
-                    char buffer[4096];
-                    received = recv(peer, buffer, sizeof(buffer), 0) > 0;
-                    if (received)
-                        std::this_thread::sleep_for(
-                            std::chrono::milliseconds(500));
-                    break;
-                }
-                close(peer);
-                return;
-            }
-        });
+// Hold the first session open that this read has already admitted. The
+// stall lasts one full lease TTL, so a successful read cannot be explained by
+// the lease granted before submission. The owner's heartbeat keeps publishing
+// the real endpoint; the stall does not depend on replacing it.
+struct SessionOpenStall {
+    static inline SessionOpenStall* active = nullptr;
+    std::atomic<bool> arm{true};
+    std::atomic<bool> stalled{false};
+    std::chrono::milliseconds delay;
+    static void Hook() {
+        auto* self = active;
+        if (!self || !self->arm.exchange(false)) return;
+        self->stalled.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(self->delay);
     }
-    ~DelayedGatherEndpoint() {
-        worker_.request_stop();
-        worker_.join();
-        close(listener_);
+    explicit SessionOpenStall(std::chrono::milliseconds delay) : delay(delay) {
+        active = this;
+        SetGatherSessionOpenHookForTest(&SessionOpenStall::Hook);
     }
-    std::string endpoint;
-    std::atomic<bool> received{false};
-
-   private:
-    int listener_;
-    std::jthread worker_;
+    ~SessionOpenStall() {
+        SetGatherSessionOpenHookForTest(nullptr);
+        active = nullptr;
+    }
+    SessionOpenStall(const SessionOpenStall&) = delete;
+    SessionOpenStall& operator=(const SessionOpenStall&) = delete;
 };
 
 TEST(StoreGatherLeaseTest, RenewsAllOwnersDuringDelayedSessionOpen) {
@@ -674,9 +985,14 @@ TEST(StoreGatherLeaseTest, RenewsAllOwnersDuringDelayedSessionOpen) {
     if (!device) GTEST_SKIP() << "Set MC_GATHER_TEST_DEVICE for RDMA";
     setenv("MC_STORE_MEMCPY", "0", 1);
     setenv("MC_STORE_GATHER_READ", "1", 1);
+    ResetGatherReadConfigForTest();
+    // Long enough that one missed scheduler slice does not expire the lease,
+    // and short enough that the stall is the thing the renewal has to cover.
+    constexpr uint64_t lease_ttl_ms = 1000;
     mooncake::testing::InProcMaster master;
-    ASSERT_TRUE(master.Start(
-        InProcMasterConfigBuilder().set_default_kv_lease_ttl(100).build()));
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                 .set_default_kv_lease_ttl(lease_ttl_ms)
+                                 .build()));
     auto a = RealClient::create(), b = RealClient::create(),
          reader = RealClient::create();
     std::vector<char> value(1 << 20);
@@ -703,13 +1019,6 @@ TEST(StoreGatherLeaseTest, RenewsAllOwnersDuringDelayedSessionOpen) {
     ASSERT_EQ(reader->setup_real("127.0.0.3:0", P2PHANDSHAKE, 0, 8 << 20,
                                  "rdma", device, master.master_address()),
               0);
-    MasterClient discovery(generate_uuid());
-    ASSERT_EQ(discovery.Connect(master.master_address()), ErrorCode::OK);
-    DelayedGatherEndpoint delayed;
-    // Plans are ordered by owner: stall the second after the first is
-    // submitted.
-    ASSERT_TRUE(discovery.PublishGatherEndpoint(
-        std::max(first_owner, second_owner), delayed.endpoint, false));
     std::vector<char> out_a(256 * 264), out_b(out_a.size());
     ASSERT_EQ(reader->register_buffer(out_a.data(), out_a.size()), 0);
     ASSERT_EQ(reader->register_buffer(out_b.data(), out_b.size()), 0);
@@ -721,10 +1030,14 @@ TEST(StoreGatherLeaseTest, RenewsAllOwnersDuringDelayedSessionOpen) {
             src[owner][0].push_back(i * 997);
             sizes[owner][0].push_back(264);
         }
-    auto results =
-        reader->get_into_ranges({out_a.data(), out_b.data()},
-                                {{"lease-a"}, {"lease-b"}}, dst, src, sizes);
-    ASSERT_TRUE(delayed.received);
+    std::vector<std::vector<std::vector<int64_t>>> results;
+    {
+        SessionOpenStall stall{std::chrono::milliseconds(lease_ttl_ms)};
+        results = reader->get_into_ranges({out_a.data(), out_b.data()},
+                                          {{"lease-a"}, {"lease-b"}}, dst, src,
+                                          sizes);
+        ASSERT_TRUE(stall.stalled.load(std::memory_order_acquire));
+    }
     for (size_t owner = 0; owner < 2; ++owner)
         for (size_t i = 0; i < 256; ++i) {
             EXPECT_EQ(results[owner][0][i], 264) << owner << ":" << i;
@@ -745,8 +1058,10 @@ TEST(StoreGatherFailureTest, CompletedChunksKeepPerFragmentResults) {
     if (!device) GTEST_SKIP() << "Set MC_GATHER_TEST_DEVICE for RDMA";
     setenv("MC_STORE_MEMCPY", "0", 1);
     setenv("MC_STORE_GATHER_READ", "1", 1);
+    ResetGatherReadConfigForTest();
     mooncake::testing::InProcMaster master;
-    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    ASSERT_TRUE(master.Start(
+        InProcMasterConfigBuilder().set_default_kv_lease_ttl(5000).build()));
     auto owner = RealClient::create(), reader = RealClient::create();
     ASSERT_EQ(owner->setup_real("127.0.0.1:0", P2PHANDSHAKE, 16 << 20, 8 << 20,
                                 "rdma", device, master.master_address()),

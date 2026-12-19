@@ -746,14 +746,21 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
         return -1;
     }
 
+    if (!remote_accessible) {
+        // TransferEngine owns local ranges; only exported IPC buffers belong
+        // in segment metadata, whose addresses cover entire CUDA allocations.
+        local_only_addrs_.insert((uint64_t)addr);
+        return 0;
+    }
+
     // Resolve the true cudaMalloc base address. Framework caching allocators
     // (PyTorch, etc.) sub-allocate tensors within larger cudaMalloc segments.
     // cudaIpcGetMemHandle always returns a handle for the entire segment, so
     // we must register at segment granularity for correct IPC relocation.
     CUdeviceptr base_ptr = 0;
     size_t alloc_size = 0;
-    CUresult cu_err =
-        cuMemGetAddressRange(&base_ptr, &alloc_size, (CUdeviceptr)addr);
+    CUresult cu_err = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange)(
+        &base_ptr, &alloc_size, (CUdeviceptr)addr);
     if (cu_err != CUDA_SUCCESS) {
         LOG(ERROR) << "IntraNodeNvlinkTransport: cuMemGetAddressRange failed "
                    << "for addr " << addr << " (error " << cu_err << ")";
@@ -774,9 +781,9 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
         // cuMemRetainAllocationHandle only succeeds for those, so use it to
         // tell the user why registration failed.
         CUmemGenericAllocationHandle vmm_handle;
-        if (cuMemRetainAllocationHandle(&vmm_handle, (void *)base_ptr) ==
-            CUDA_SUCCESS) {
-            cuMemRelease(vmm_handle);
+        if (MOONCAKE_CUDA_SYMBOL(cuMemRetainAllocationHandle)(
+                &vmm_handle, (void *)base_ptr) == CUDA_SUCCESS) {
+            MOONCAKE_CUDA_SYMBOL(cuMemRelease)(vmm_handle);
             LOG(ERROR)
                 << "IntraNodeNvlinkTransport: buffer " << addr
                 << " is a virtual-memory (cuMemCreate) allocation, which has "
@@ -788,7 +795,6 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
         return -1;
     }
 
-    (void)remote_accessible;
     BufferDesc desc;
     desc.addr = (uint64_t)base_ptr;
     desc.length = alloc_size;
@@ -803,10 +809,15 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
 
 int IntraNodeNvlinkTransport::unregisterLocalMemory(void *addr,
                                                     bool update_metadata) {
+    std::lock_guard<std::mutex> lock(register_mutex_);
+    if (local_only_addrs_.count((uint64_t)addr)) {
+        local_only_addrs_.erase((uint64_t)addr);
+        return 0;
+    }
     CUdeviceptr base_ptr = 0;
     size_t alloc_size = 0;
-    CUresult cu_err =
-        cuMemGetAddressRange(&base_ptr, &alloc_size, (CUdeviceptr)addr);
+    CUresult cu_err = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange)(
+        &base_ptr, &alloc_size, (CUdeviceptr)addr);
 
     void *key_ptr = addr;
     if (cu_err == CUDA_SUCCESS) {
@@ -818,10 +829,7 @@ int IntraNodeNvlinkTransport::unregisterLocalMemory(void *addr,
             << "). Memory may already be freed, using provided address.";
     }
 
-    {
-        std::lock_guard<std::mutex> lock(register_mutex_);
-        registered_base_addrs_.erase((uint64_t)key_ptr);
-    }
+    registered_base_addrs_.erase((uint64_t)key_ptr);
     return metadata_->removeLocalMemoryBuffer(key_ptr, update_metadata);
 }
 

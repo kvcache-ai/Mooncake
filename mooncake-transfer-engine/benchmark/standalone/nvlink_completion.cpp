@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstring>
 #include <cmath>
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -164,8 +165,9 @@ int main(int argc, char** argv) {
                 "client register");
         auto peer = engine.openSegment(endpoint);
         require(peer != INVALID_BATCH_ID, "open peer");
-        std::vector<size_t> free;
-        for (size_t i = 0; i < window; ++i) free.push_back(window - i - 1);
+        // Rotate through every slot during warmup even at low request rates.
+        std::deque<size_t> free;
+        for (size_t i = 0; i < window; ++i) free.push_back(i);
         std::vector<Pending> pending;
         auto run = [&](size_t requests, bool output) {
             size_t submitted = 0, completed = 0, total_bytes = 0;
@@ -181,8 +183,8 @@ int main(int argc, char** argv) {
                                           submitted / offered_rps))
                             : Clock::now();
                     if (offered_rps > 0 && Clock::now() < due) break;
-                    auto slot = free.back();
-                    free.pop_back();
+                    auto slot = free.front();
+                    free.pop_front();
                     size_t n = mix == "small"   ? 65536
                                : mix == "large" ? stride
                                : mix == "uniform"

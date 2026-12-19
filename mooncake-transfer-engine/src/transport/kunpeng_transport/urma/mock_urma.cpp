@@ -1,4 +1,6 @@
 #include "urma_api.h"
+#include <sys/eventfd.h>
+#include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -190,8 +192,12 @@ urma_context_t *urma_create_context(urma_device_t *device, uint32_t eid_index) {
     if (!device) {
         return nullptr;
     }
+    // A private fd that never becomes readable. Using fd 0 made epoll
+    // registration fail whenever stdin was a file or /dev/null.
+    int async_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (async_fd < 0) return nullptr;
     urma_context_t *ctx = new urma_context_t;
-    ctx->async_fd = 0;
+    ctx->async_fd = async_fd;
     ctx->dev = device;
     context_map[ctx] = 1;
     return ctx;
@@ -203,6 +209,7 @@ urma_status_t urma_delete_context(urma_context_t *ctx) {
         return URMA_EINVAL;
     }
     context_map.erase(ctx);
+    close(ctx->async_fd);
     delete ctx;
     return URMA_SUCCESS;
 }
