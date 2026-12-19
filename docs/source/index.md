@@ -172,68 +172,52 @@ Learn how Mooncake shares one endpoint per network adapter and how to enable EFA
 
 ::::
 
-% How to start using Mooncake?
-
 :::{toctree}
 :caption: Getting Started
 :maxdepth: 1
 :hidden:
 
 getting_started/quick-start
-getting_started/build
-
+Build from Source <getting_started/build>
 :::
 
-% Deployment docs
-
 :::{toctree}
-:caption: Deployment
+:caption: Deployment & Operations
 :maxdepth: 1
 :hidden:
 
-deployment/mooncake-store-deployment-guide
-deployment/store-rs/index
-deployment/kubernetes-deployment-guide/index
-deployment/integrations/sglang/index
-deployment/integrations/vllm/index
-deployment/mooncake-ep-jit
-Mooncake x LMCache Integration<deployment/integrations/lmcache/index>
-Mooncake x LMDeploy Integration<deployment/integrations/lmdeploy>
+Deployment Guides <deployment/index>
+Store Observability <getting_started/observability>
+troubleshooting/index
+performance/index
 :::
 
-
-% Making the most out of Mooncake
-
 :::{toctree}
-:caption: Performance
-:maxdepth: 1
-:hidden:
-performance/mooncake/index
-performance/sglang/index
-performance/vllm/index
-:::
-
-% Explanation of Mooncake internals
-
-:::{toctree}
-:caption: Design Documents
+:caption: Integrations
 :maxdepth: 1
 :hidden:
 
-design/architecture
+SGLang <deployment/integrations/sglang/index>
+vLLM <deployment/integrations/vllm/index>
+LMCache <deployment/integrations/lmcache/index>
+LMDeploy <deployment/integrations/lmdeploy>
+:::
+
+:::{toctree}
+:caption: Architecture & Design
+:maxdepth: 1
+:hidden:
+
+Overview <design/architecture>
 design/transfer-engine/index
-design/tent/overview
 design/store/mooncake-store
-design/store/store-rs/index
-design/mooncake-backend-pg
-design/mooncake-ep
+Mooncake PG <design/mooncake-backend-pg>
+Mooncake EP <design/mooncake-ep>
 design/conductor/index
 design/mooncake-reshard/index
 design/p2p-store
-design/hicache-design
+SGLang HiCache <design/hicache-design>
 :::
-
-% API Documentation
 
 :::{toctree}
 :caption: API Reference
@@ -241,26 +225,10 @@ design/hicache-design
 :hidden:
 
 api-reference/python/index
-api-reference/cpp/index
+C++ <api-reference/cpp/index>
 api-reference/http/index
 api-reference/rust/index
 :::
-
-% Q&A for Mooncake
-
-:::{toctree}
-:caption: Troubleshooting
-:maxdepth: 1
-:hidden:
-
-troubleshooting/error-code
-troubleshooting/troubleshooting
-troubleshooting/pg-ep-troubleshooting
-troubleshooting/store-rs-key-access
-:::
-
-
-% Community
 
 :::{toctree}
 :caption: Community
@@ -268,6 +236,6 @@ troubleshooting/store-rs-key-access
 :hidden:
 
 community/governance
-community/ecosystem-prs
-community/pypi-downloads
+Ecosystem PRs <community/ecosystem-prs>
+PyPI Downloads <community/pypi-downloads>
 :::

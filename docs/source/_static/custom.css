@@ -7,6 +7,57 @@
     }
 }
 
+/* Primary navigation */
+nav.bd-docs-nav {
+    margin-right: -.5rem;
+}
+
+nav.bd-docs-nav p.caption {
+    margin: 1rem 0 .25rem;
+    font-size: .78rem;
+    letter-spacing: .055em;
+    text-transform: uppercase;
+}
+
+nav.bd-docs-nav li > a {
+    border-radius: .35rem;
+    line-height: 1.45;
+    padding: .3rem .55rem;
+}
+
+nav.bd-docs-nav details > ul {
+    margin-left: .55rem;
+    padding-left: .5rem;
+    border-left: 1px solid var(--pst-color-border);
+    font-size: .875rem;
+}
+
+nav.bd-docs-nav li.current > a:not(.current, :focus-visible) {
+    box-shadow: none;
+    color: var(--pst-color-text-base);
+}
+
+nav.bd-docs-nav li > a.current,
+nav.bd-docs-nav li > a:hover,
+nav.bd-docs-nav .toctree-toggle:hover {
+    background-color: color-mix(in srgb, var(--pst-color-primary) 9%, transparent);
+    color: var(--pst-color-primary);
+    text-decoration: none;
+}
+
+nav.bd-docs-nav .toctree-toggle {
+    border-radius: .35rem;
+    color: var(--pst-color-text-muted);
+}
+
+nav.bd-docs-nav li.has-children > details:not([open]) > summary .fa-chevron-down {
+    transform: rotate(-90deg);
+}
+
+nav.bd-docs-nav li.has-children > details[open] > summary .fa-chevron-down {
+    transform: none;
+}
+
 /* The landing page has no secondary sidebar. */
 .bd-main .bd-content .bd-article-container:has(#mooncake-documentation) {
     max-width: 68rem;
