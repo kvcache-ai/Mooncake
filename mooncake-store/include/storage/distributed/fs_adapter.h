@@ -151,6 +151,17 @@ class FileSystemAdapter {
     // must leave this false unless they satisfy them internally.
     virtual bool SupportsArbitraryHostReadBuffers() const { return false; }
 
+    // Whether ReadAt/BatchReadAt also accept iovecs pointing at accelerator
+    // device memory and read file data into it without a host staging
+    // buffer. Host and device iovecs may be mixed in one request; host iovecs
+    // keep the SupportsArbitraryHostReadBuffers() contract.
+    virtual bool SupportsDeviceReadBuffers() const { return false; }
+
+    // Whether ReadAt treats `ptr` as device memory. Callers use it to keep
+    // host-only processing such as memcpy away from device destinations. Only
+    // meaningful when SupportsDeviceReadBuffers() is true.
+    virtual bool IsDeviceReadBuffer(const void* /*ptr*/) const { return false; }
+
     // Batched positional I/O. Adapters may override these to keep several
     // requests in flight; the defaults issue one WriteAt/ReadAt per request,
     // in order. Return exactly one result per request, in the same order,

@@ -14,6 +14,10 @@
 namespace mooncake {
 namespace {
 
+constexpr int kMaxCufileIoThreads = 1024;
+constexpr uint64_t kMaxCufileGatherBytes = 1ULL << 30;
+constexpr uint64_t kCufileGatherAlignment = 4096;
+
 bool ValidateEvictionSettings(const DistributedStorageConfig& config) {
     if (config.eviction_low_watermark < 0.0 ||
         config.eviction_low_watermark > 1.0 ||
@@ -86,13 +90,29 @@ bool DistributedStorageConfig::Validate() const {
         return false;
     }
     if (fs_adapter_type != "hf3fs" && fs_adapter_type != "posix" &&
-        !UsesObjectStorage()) {
+        fs_adapter_type != "cufile" && !UsesObjectStorage()) {
         LOG(ERROR) << "DistributedStorageConfig: unsupported fs_adapter_type: "
                    << fs_adapter_type;
         return false;
     }
     if (UsesObjectStorage()) {
         return true;
+    }
+    if (fs_adapter_type == "cufile" &&
+        (cufile_io_threads < 0 || cufile_io_threads > kMaxCufileIoThreads)) {
+        LOG(ERROR) << "DistributedStorageConfig: cufile_io_threads must be in "
+                   << "[0, " << kMaxCufileIoThreads
+                   << "], got: " << cufile_io_threads;
+        return false;
+    }
+    if (fs_adapter_type == "cufile" && cufile_gather_bytes != 0 &&
+        (cufile_gather_bytes > kMaxCufileGatherBytes ||
+         cufile_gather_bytes % kCufileGatherAlignment != 0)) {
+        LOG(ERROR) << "DistributedStorageConfig: cufile_gather_bytes must be "
+                   << "0 or a multiple of " << kCufileGatherAlignment
+                   << " up to " << kMaxCufileGatherBytes
+                   << ", got: " << cufile_gather_bytes;
+        return false;
     }
     const auto parsed_allocator = ParseDfsAllocatorType(allocator_type);
     if (!parsed_allocator) {
@@ -201,6 +221,11 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
     config.eviction_check_interval = std::chrono::seconds(Environ::ReadOr(
         Variables::MOONCAKE_DFS_EVICTION_CHECK_INTERVAL,
         static_cast<int>(config.eviction_check_interval.count())));
+    config.cufile_io_threads = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_CUFILE_IO_THREADS, config.cufile_io_threads);
+    config.cufile_gather_bytes =
+        Environ::ReadOr(Variables::MOONCAKE_DFS_CUFILE_GATHER_BYTES,
+                        config.cufile_gather_bytes);
     return config;
 }
 
@@ -220,7 +245,9 @@ std::string DistributedStorageConfig::FormatStr() const {
         << ", deferred_free_seconds=" << deferred_free_duration.count()
         << ", eviction_check_interval_seconds="
         << eviction_check_interval.count()
-        << ", object_storage_config_path=" << object_storage_config_path;
+        << ", object_storage_config_path=" << object_storage_config_path
+        << ", cufile_io_threads=" << cufile_io_threads
+        << ", cufile_gather_bytes=" << cufile_gather_bytes;
     return oss.str();
 }
 
