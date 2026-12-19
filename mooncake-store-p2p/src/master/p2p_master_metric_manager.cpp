@@ -43,9 +43,10 @@ P2PMasterMetricManager::P2PMasterMetricManager()
           "Total memory capacity of the mounted segment", {"segment"}),
       file_allocated_size_(
           "master_allocated_file_size_bytes",
-          "Total bytes currently allocated for file storage in 3fs/nfs"),
-      file_total_capacity_("master_total_file_capacity_bytes",
-                           "Total capacity for file storage in 3fs/nfs"),
+          "Last reported usage in bytes across mounted SSD (NVMe) segments"),
+      file_total_capacity_(
+          "master_total_file_capacity_bytes",
+          "Total capacity in bytes of mounted SSD (NVMe) segments"),
       key_count_("master_key_count",
                  "Total number of keys managed by the master"),
       // Initialize Histogram (4KB, 64KB, 256KB, 1MB, 4MB, 16MB, 64MB)

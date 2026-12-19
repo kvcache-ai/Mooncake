@@ -1433,6 +1433,19 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 return client->put_batch(keys, spans, config);
             },
             py::arg("keys"), py::arg("values"), py::arg("config") = py::none())
+        .def(
+            "get_service_state",
+            [](MooncakeStorePyWrapper& self) {
+                if (!self.is_client_initialized() || self.use_dummy_client_) {
+                    LOG(ERROR) << "get_service_state requires an initialized "
+                                  "Real client";
+                    return std::string{};
+                }
+                auto client = std::static_pointer_cast<RealClient>(self.store_);
+                return client->get_service_state();
+            },
+            "Return the local Real client's service state, or an empty string "
+            "if unavailable. Works with HTTP disabled.")
         .def("get_hostname",
              [](MooncakeStorePyWrapper& self) {
                  if (!self.is_client_initialized()) {

@@ -232,6 +232,9 @@ class RealClient : public PyClient {
         const std::vector<std::span<const char>>& values,
         const std::optional<WriteConfig>& config = std::nullopt) override;
 
+    // Snapshot of the local service state, or an empty string if unavailable.
+    [[nodiscard]] std::string get_service_state() const;
+
     [[nodiscard]] std::string get_hostname() const override;
 
     /**

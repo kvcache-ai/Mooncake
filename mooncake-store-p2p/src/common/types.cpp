@@ -12,6 +12,7 @@ const std::string& toString(ErrorCode errorCode) noexcept {
     static const std::unordered_map<ErrorCode, std::string> errorCodeMap = {
         {ErrorCode::OK, "OK"},
         {ErrorCode::INTERNAL_ERROR, "INTERNAL_ERROR"},
+        {ErrorCode::NOT_IMPLEMENTED, "NOT_IMPLEMENTED"},
         {ErrorCode::BUFFER_OVERFLOW, "BUFFER_OVERFLOW"},
         {ErrorCode::SHARD_INDEX_OUT_OF_RANGE, "SHARD_INDEX_OUT_OF_RANGE"},
         {ErrorCode::SEGMENT_NOT_FOUND, "SEGMENT_NOT_FOUND"},
@@ -20,6 +21,7 @@ const std::string& toString(ErrorCode errorCode) noexcept {
         {ErrorCode::NO_AVAILABLE_CANDIDATE, "NO_AVAILABLE_CANDIDATE"},
         {ErrorCode::NO_AVAILABLE_HANDLE, "NO_AVAILABLE_HANDLE"},
         {ErrorCode::INVALID_VERSION, "INVALID_VERSION"},
+        {ErrorCode::CAS_FAILED, "CAS_FAILED"},
         {ErrorCode::INVALID_KEY, "INVALID_KEY"},
         {ErrorCode::WRITE_FAIL, "WRITE_FAIL"},
         {ErrorCode::INVALID_PARAMS, "INVALID_PARAMS"},
@@ -67,6 +69,9 @@ const std::string& toString(ErrorCode errorCode) noexcept {
         {ErrorCode::KEYS_ULTRA_LIMIT, "KEYS_ULTRA_LIMIT"},
         {ErrorCode::UNABLE_OFFLOAD, "UNABLE_OFFLOAD"},
         {ErrorCode::UNABLE_OFFLOADING, "UNABLE_OFFLOADING"},
+        {ErrorCode::EMPTY_REPLICAS, "EMPTY_REPLICAS"},
+        {ErrorCode::TIER_NOT_FOUND, "TIER_NOT_FOUND"},
+        {ErrorCode::DATA_COPY_FAILED, "DATA_COPY_FAILED"},
         {ErrorCode::SHUTTING_DOWN, "SHUTTING_DOWN"},
         {ErrorCode::ASYNC_ENQUEUE_FAILED, "ASYNC_ENQUEUE_FAILED"},
     };

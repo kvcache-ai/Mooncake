@@ -1790,6 +1790,7 @@ TEST_F(HAIntegrationTest, RealPutDrainsWhileWaitingForPoolAllocation) {
         EXPECT_EQ(tracker.inflight(), 1);
         // Release the allocator even if a regression blocks late requests.
         auto late = std::async(std::launch::async, [&] {
+            EXPECT_EQ(real->get_service_state(), "");
             return real->put("late", value, LocalWriteConfig());
         });
         EXPECT_EQ(late.wait_for(std::chrono::seconds(5)),
@@ -1908,11 +1909,13 @@ TEST_F(HAIntegrationTest, DiscoveryFailureStartsDegradedWithoutRpcPool) {
     config.master_server_entry = "redis://127.0.0.1:0";
     // Fail discovery before any network connection, with or without Redis.
     config.redis_db_index = -1;
-    auto created = P2PClientService::Create(config);
-    ASSERT_TRUE(created.has_value());
-    auto client = *created;
+    auto real = RealClient::create();
+    ASSERT_EQ(real->setup(config), 0);
+    auto client = RealClientTestHelper::NativeClient(*real);
+    ASSERT_NE(client, nullptr);
     StopHeartbeatForManualEvents(client);
     EXPECT_EQ(client->GetServiceState(), P2PClientServiceState::DEGRADED);
+    EXPECT_EQ(real->get_service_state(), "DEGRADED");
     EXPECT_NE(client->GetServiceState(), P2PClientServiceState::ONLINE);
     EXPECT_TRUE(client->client_rpc_service_->IsReady());
     EXPECT_EQ(client->master_client_.client_accessor_.GetClientPool(), nullptr);

@@ -284,6 +284,9 @@ TEST_F(ClientMetricsAggregatorTest, SerializeFormat) {
     Update(client, first);
 
     const std::string text = Serialize();
+    EXPECT_NE(text.find("# HELP master_cluster_total_get_requests "
+                        "Cluster-wide get requests at per-key granularity"),
+              std::string::npos);
     EXPECT_NE(text.find("# TYPE master_cluster_total_get_requests gauge"),
               std::string::npos);
     EXPECT_NE(text.find("master_cluster_total_get_requests 1\n"),

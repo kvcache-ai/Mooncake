@@ -27,6 +27,7 @@ class TestP2PUninitializedStore(unittest.TestCase):
         self.assertEqual(store.put("one", b"value"), invalid_params)
         self.assertEqual(store.remove("one"), invalid_params)
         self.assertEqual(store.get_hostname(), "")
+        self.assertEqual(store.get_service_state(), "")
         self.assertEqual(store.alloc_from_mem_pool(1), 0)
         self.assertIsNone(store.get_buffer("one"))
         self.assertEqual(store.batch_get_buffer(keys), [None, None])
@@ -75,6 +76,7 @@ class TestP2PStoreLifecycle(unittest.TestCase):
     def test_buffer_handle_survives_close(self):
         store = self.store
         self.assertEqual(store.setup(self.config), 0)
+        self.assertEqual(store.get_service_state(), "LOCAL_ONLY")
         self.assertEqual(store.put("live", b"data"), 0)
         handle = store.get_buffer("live")
         self.assertIsNotNone(handle)
@@ -199,6 +201,7 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
         self.assertEqual(owner.unregister_memory(address), 0)
 
     def test_close_and_setup_again(self):
+        self.assertEqual(self.store.get_service_state(), "ONLINE")
         before = self.key("before_close")
         self.assertEqual(self.store.put(before, b"before"), 0)
         self.assertEqual(self.store.get(before), b"before")
@@ -207,6 +210,7 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
             logging.error("Store close failed: return code %s", result)
         self.assertEqual(result, 0)
 
+        self.assertEqual(self.store.get_service_state(), "")
         self.assertLess(self.store.get_size(before), 0)
         self.assertEqual(self.store.get_replica_desc(before), [])
 
@@ -217,6 +221,7 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
         if result != 0:
             logging.error("P2P Store setup failed: return code %s", result)
             raise RuntimeError(f"P2P Store setup failed: return code {result}")
+        self.assertEqual(self.store.get_service_state(), "ONLINE")
         after = self.key("after_setup")
         self.assertEqual(self.store.put(after, b"after"), 0)
         self.assertEqual(self.store.get(after), b"after")

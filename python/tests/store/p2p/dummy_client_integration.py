@@ -66,6 +66,7 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
 
     def test_basic_put_get_exist_operations(self):
         """Test basic Put/Get/Exist operations through the Python interface."""
+        self.assertEqual(self.store.get_service_state(), "")
         test_data = b"Hello, World!"
         key = "test_basic_key"
 

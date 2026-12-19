@@ -530,6 +530,15 @@ DeploymentMode RealClient::deployment_mode() const {
     return DeploymentMode::P2P;
 }
 
+std::string RealClient::get_service_state() const {
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return "";
+    }
+    return (*service)->GetHealthStatus();
+}
+
 std::string RealClient::get_hostname() const {
     auto service = GetService();
     if (!service) {

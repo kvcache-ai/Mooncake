@@ -13,18 +13,17 @@ namespace mooncake {
 
 namespace {
 
-const char* kBatchGranularityHelp =
-    "at request (batch) granularity: one BatchGet/BatchPut counts as one "
-    "request";
+const char* kTotalGranularityHelp =
+    "at per-key granularity, including individual BatchGet/BatchPut results";
 
 const char* kLocalGranularityHelp =
     "at per-operation granularity: each individual local op contributes its "
-    "own sample; local + remote op counts may exceed batch-level request "
+    "own sample; local + remote op counts may exceed per-key request "
     "counts due to multi-replica reads or retries";
 
 const char* kRemoteGranularityHelp =
     "at per-operation granularity: each individual remote op contributes its "
-    "own sample; local + remote op counts may exceed batch-level request "
+    "own sample; local + remote op counts may exceed per-key request "
     "counts due to multi-replica reads or retries";
 
 const ClientMetricSnapshot kZeroSnapshot{};
@@ -62,7 +61,7 @@ ClientMetricsAggregator::CounterGroup::CounterGroup(
 }
 
 ClientMetricsAggregator::ClientMetricsAggregator()
-    : total_("master_cluster_total", kBatchGranularityHelp),
+    : total_("master_cluster_total", kTotalGranularityHelp),
       local_("master_cluster_local", kLocalGranularityHelp),
       remote_("master_cluster_remote", kRemoteGranularityHelp),
       remote_read_retries_(
