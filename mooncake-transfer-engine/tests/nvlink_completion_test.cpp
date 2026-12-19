@@ -140,8 +140,8 @@ TEST_P(NvlinkCompletionTest, DeviceGuardFailureRetriesSharedCompletion) {
 
     auto& tasks = Transport::toBatchDesc(batch).task_list;
     auto* slice = tasks[0].slice_list.front();
-    auto* completion = static_cast<cuda_completion::Completion*>(
-        slice->local.cuda_event);
+    auto* completion =
+        static_cast<cuda_completion::Completion*>(slice->local.cuda_event);
     ASSERT_NE(completion, nullptr);
     ASSERT_EQ(tasks[1].slice_list.front()->local.cuda_event, completion);
     // The second slice keeps the shared completion alive during this poll.
