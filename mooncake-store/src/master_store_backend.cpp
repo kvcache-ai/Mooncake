@@ -1,6 +1,7 @@
 #include "weight_store_backend.h"
 
 #include <algorithm>
+#include <shared_mutex>
 
 #include "master_service.h"
 
@@ -12,6 +13,8 @@ bool MasterStoreBackend::CanPublishWeightMutations() const {
 
 PromotionQueueResult MasterStoreBackend::PromoteWeightObject(
     const TenantId& tenant_id, const std::string& key) {
+    std::shared_lock<std::shared_mutex> shared_lock(
+        master_.master_state_mutex_);
     // An explicit HOT operation bypasses promotion-on-hit and frequency gates.
     // Watermark, replica, and in-flight checks still apply.
     return master_.TryPushPromotionQueue(
@@ -41,7 +44,7 @@ void MasterStoreBackend::EvictManagedWeightMembersToCold(
 }
 
 bool MasterStoreBackend::IsOpLogEnabled() const {
-    return master_.enable_oplog_;
+    return master_.ha_journal_.IsEnabled();
 }
 
 bool MasterStoreBackend::IsTenantSupported(const std::string& tenant_id) const {
@@ -55,21 +58,27 @@ MasterStoreBackend::AppendOpLogWithDurableFinalize(OpType type,
                                                    const std::string& key,
                                                    const std::string& payload,
                                                    DurableFinalize finalize) {
-    auto appended = master_.AppendOpLogWithDurableFinalize(
+    auto seq = master_.AppendOpLogWithDurableFinalize(
         type, tenant_id, key, payload,
         [finalize](const OpLogEntry& entry) { finalize(entry); });
-    if (appended) {
-        // Durability success precedes callback completion; only failures may
-        // complete this operation through the durability waiter.
-        [[maybe_unused]] auto failure_notification =
-            master_.ordered_oplog_writer_->AwaitDurable(appended->sequence_id)
-                .thenValue([finalize = std::move(finalize)](ErrorCode error) {
-                    if (error != ErrorCode::OK) {
-                        finalize(tl::make_unexpected(error));
-                    }
-                });
+    if (!seq) {
+        return tl::unexpected(seq.error());
     }
-    return appended;
+    // Durability success precedes callback completion; only failures may
+    // complete this operation through the durability waiter.
+    [[maybe_unused]] auto failure_notification =
+        master_.ha_journal_.AwaitDurable(seq.value())
+            .thenValue([finalize = std::move(finalize)](ErrorCode error) {
+                if (error != ErrorCode::OK) {
+                    finalize(tl::make_unexpected(error));
+                }
+            });
+    OpLogEntry entry;
+    entry.sequence_id = seq.value();
+    entry.op_type = type;
+    entry.tenant_id = tenant_id;
+    entry.object_key = key;
+    return entry;
 }
 
 WeightMetadataStore::Result<std::vector<WeightGroupMemberSnapshot>>
@@ -77,7 +86,15 @@ MasterStoreBackend::SnapshotWeightGroup(
     const WeightRevisionIdentity& identity,
     const std::string& payload_group_id) const {
     const TenantId tenant_id(identity.tenant_id);
-    auto member_keys = master_.GetGroupMemberKeys(tenant_id, payload_group_id);
+    std::shared_lock<std::shared_mutex> shared_lock(
+        master_.master_state_mutex_);
+    // Read namespaces directly instead of MasterService::GetGroupMemberKeys to
+    // avoid re-entering non-reentrant std::shared_mutex.
+    const metadata::Namespace* ns = master_.namespaces_.Lookup(tenant_id);
+    if (ns == nullptr) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    auto member_keys = ns->objects.GroupMembers(payload_group_id);
     if (member_keys.empty()) {
         return tl::make_unexpected(WeightManagementError::NOT_FOUND);
     }
@@ -109,7 +126,24 @@ MasterStoreBackend::SnapshotWeightGroup(
                 return !replica.is_memory_replica() &&
                        master_.IsReplicaReadable(replica);
             }),
+            .cold_replicas = {},
         });
+        for (const auto& replica : metadata.GetAllReplicas()) {
+            if (metadata.data_type != ObjectDataType::WEIGHT ||
+                !replica.is_local_disk_replica() || !replica.is_completed())
+                continue;
+            const auto owner = replica.get_local_disk_client_id().value();
+            members.back().cold_replicas.push_back(WeightColdReplicaToken{
+                .key = key,
+                .size = metadata.TotalLength(),
+                .writer = metadata.client_id,
+                .original_owner = owner,
+                .reservation = replica.id(),
+                .checksum = metadata.GetPart(0).checksum(),
+                .affinity_id = metadata.residency_affinity_id,
+                .current_owner = owner,
+            });
+        }
     }
     return members;
 }

@@ -10,16 +10,22 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import is_dataclass, replace
 from typing import Any
 
-from ..geometry import box_intersection
-
 DEFAULT_BUCKET_BYTES = 256 * 1024 * 1024
 
 
-def partition_source_views(shard: Any, axis: int, partitions: int) -> tuple[Any, ...]:
-    """Intersect a source shard with equal global-axis partitions without copying.
+def partition_source_views(
+    shard: Any,
+    axis: int,
+    partitions: int | None = None,
+    *,
+    boundaries: Sequence[int] | None = None,
+) -> tuple[Any, ...]:
+    """Intersect source storage with global-axis partitions without copying.
 
     Bounds use ``extent * index // partitions``, allowing uneven partitions.
-    Empty intersections are omitted; adapter-specific dataclass fields survive.
+    Alternatively, explicit boundaries must strictly increase from zero to extent.
+    Choose exactly one partition mode. Empty intersections are omitted;
+    adapter-specific dataclass fields survive.
     """
     if not is_dataclass(shard) or isinstance(shard, type):
         raise TypeError("source shard must be a dataclass instance")
@@ -36,29 +42,37 @@ def partition_source_views(shard: Any, axis: int, partitions: int) -> tuple[Any,
     ):
         raise ValueError("source shard exceeds global geometry")
     extent = global_shape[axis]
-    if type(partitions) is not int or not 0 < partitions <= extent:
-        raise ValueError("partition count must fit positive global axis extent")
-    if partitions == 1:
+    if (partitions is None) == (boundaries is None):
+        raise ValueError("choose exactly one partition count or explicit boundaries")
+    if boundaries is None:
+        if type(partitions) is not int or not 0 < partitions <= extent:
+            raise ValueError("partition count must fit positive global axis extent")
+        edges = tuple(extent * index // partitions for index in range(partitions + 1))
+    else:
+        edges = tuple(boundaries)
+        if (
+            len(edges) < 2
+            or any(type(edge) is not int for edge in edges)
+            or edges[0] != 0
+            or edges[-1] != extent
+            or any(lower >= upper for lower, upper in zip(edges, edges[1:]))
+        ):
+            raise ValueError("boundaries must strictly increase from zero to extent")
+    if len(edges) == 2:
         return (shard,)
     result = []
-    for index in range(partitions):
-        lower, upper = extent * index // partitions, extent * (index + 1) // partitions
-        partition_offset = [0] * len(shape)
-        partition_shape = list(global_shape)
-        partition_offset[axis], partition_shape[axis] = lower, upper - lower
-        overlap = box_intersection(
-            offset, shape, tuple(partition_offset), tuple(partition_shape)
-        )
-        if overlap is None:
+    for lower, upper in zip(edges, edges[1:]):
+        lower = max(offset[axis], lower)
+        upper = min(offset[axis] + shape[axis], upper)
+        if lower >= upper:
             continue
-        begin, end = overlap
+        begin = list(offset)
+        begin[axis] = lower
         result.append(
             replace(
                 shard,
-                tensor=shard.tensor.narrow(
-                    axis, begin[axis] - offset[axis], end[axis] - begin[axis]
-                ),
-                global_offset=begin,
+                tensor=shard.tensor.narrow(axis, lower - offset[axis], upper - lower),
+                global_offset=tuple(begin),
             )
         )
     return tuple(result)
