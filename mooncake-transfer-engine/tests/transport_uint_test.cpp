@@ -120,8 +120,17 @@ class TransferEngineImplTestPeer {
         return engine.autoDiscoverUsesEfa();
     }
 
+    static bool autoDiscoverUsesUb(const TransferEngineImpl& engine) {
+        return engine.autoDiscoverUsesUb();
+    }
+
     static void setUseBarex(TransferEngineImpl& engine, bool use_barex) {
         engine.use_barex_ = use_barex;
+    }
+
+    static void applyProtocolHint(TransferEngineImpl& engine,
+                                  const std::string& protocol) {
+        engine.applyProtocolHint(protocol);
     }
 
     static size_t pendingNotifyCount(TransferEngineImpl& engine) {
@@ -365,6 +374,91 @@ TEST(TransferEngineAutoDiscoverTest, OtherProtocolsExcludeEfaNics) {
         EXPECT_FALSE(TransferEngineImplTestPeer::autoDiscoverUsesEfa(engine))
             << "protocol=" << protocol;
     }
+}
+
+// UB (URMA) devices are not on the ibverbs device list, so auto-discovery must
+// resolve protocol=ub to the "ub" transport instead of falling through to
+// "rdma" and trying to open each udmac* device as an RNIC.
+TEST(TransferEngineAutoDiscoverTest, SelectsUbForUbProtocol) {
+    TransferEngineImpl engine(false);
+    engine.setAutoDiscover({.enabled = true, .protocol = "ub"});
+#ifdef USE_UB
+    EXPECT_EQ(TransferEngineImplTestPeer::autoDiscoverTransport(engine), "ub");
+#else
+    // Without USE_UB the branch does not exist, so selection stays "rdma".
+    EXPECT_EQ(TransferEngineImplTestPeer::autoDiscoverTransport(engine),
+              "rdma");
+#endif
+}
+
+TEST(TransferEngineAutoDiscoverTest, UbProtocolUsesUbOnlyInUbBuilds) {
+    TransferEngineImpl engine(false);
+    engine.setAutoDiscover({.enabled = true, .protocol = "ub"});
+#ifdef USE_UB
+    EXPECT_TRUE(TransferEngineImplTestPeer::autoDiscoverUsesUb(engine));
+#else
+    EXPECT_FALSE(TransferEngineImplTestPeer::autoDiscoverUsesUb(engine));
+#endif
+
+    // A barex override wins over the protocol, same as for EFA.
+    TransferEngineImplTestPeer::setUseBarex(engine, true);
+    EXPECT_FALSE(TransferEngineImplTestPeer::autoDiscoverUsesUb(engine));
+}
+
+// A USE_UB build keeps installing UB for an unconfigured protocol during
+// auto-discovery, so builds that relied on that before the protocol hint
+// existed are unaffected. Only an explicit hint to another transport opts out.
+#ifdef USE_UB
+// A USE_UB build keeps installing UB for an unconfigured protocol during
+// auto-discovery, so builds that relied on that before the protocol hint
+// existed are unaffected. Only an explicit hint to another transport opts out.
+// This goes end to end through init() -- the transport really is installed (or
+// not) -- instead of reading back the selection helper the branch consults.
+TEST(TransferEngineAutoDiscoverTest, UbInstallCoversEmptyProtocolInUbBuilds) {
+    {
+        // No protocol hint: the pre-hint behaviour, UB is installed.
+        TransferEngine engine(/*auto_discover=*/true);
+        (void)engine.init(P2PHANDSHAKE, "127.0.0.1:18471", "", 0);
+        EXPECT_NE(engine.getTransport("ub"), nullptr);
+    }
+    {
+        // An explicit hint to another transport opts out.
+        TransferEngine engine(/*auto_discover=*/true);
+        const std::string hint = "rdma";
+        (void)engine.init(P2PHANDSHAKE, "127.0.0.1:18472", "", 0, hint);
+        EXPECT_EQ(engine.getTransport("ub"), nullptr);
+    }
+}
+#endif
+
+TEST(TransferEngineAutoDiscoverTest, OtherProtocolsDoNotSelectUb) {
+    for (const char* protocol : {"", "rdma", "tcp", "efa"}) {
+        TransferEngineImpl engine(false);
+        engine.setAutoDiscover({.enabled = true, .protocol = protocol});
+        EXPECT_FALSE(TransferEngineImplTestPeer::autoDiscoverUsesUb(engine))
+            << "protocol=" << protocol;
+    }
+}
+
+// An empty hint keeps whatever setAutoDiscover() was given, which is what
+// Store passes before init() installs the transports itself. Only a
+// non-empty hint may override that selection.
+TEST(TransferEngineAutoDiscoverTest, EmptyProtocolHintKeepsSelection) {
+    TransferEngineImpl engine(false);
+    engine.setAutoDiscover({.enabled = true, .protocol = "ub"});
+    TransferEngineImplTestPeer::applyProtocolHint(engine, "");
+#ifdef USE_UB
+    EXPECT_EQ(TransferEngineImplTestPeer::autoDiscoverConfig(engine).protocol,
+              "ub");
+    EXPECT_TRUE(TransferEngineImplTestPeer::autoDiscoverUsesUb(engine));
+#else
+    EXPECT_FALSE(TransferEngineImplTestPeer::autoDiscoverUsesUb(engine));
+#endif
+
+    TransferEngineImplTestPeer::applyProtocolHint(engine, "rdma");
+    EXPECT_EQ(TransferEngineImplTestPeer::autoDiscoverConfig(engine).protocol,
+              "rdma");
+    EXPECT_FALSE(TransferEngineImplTestPeer::autoDiscoverUsesUb(engine));
 }
 
 TEST(TransferEngineAutoDiscoverTest, BarexOverrideTakesPrecedence) {
