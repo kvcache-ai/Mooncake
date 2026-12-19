@@ -7,7 +7,6 @@
 #include <boost/algorithm/string.hpp>
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
