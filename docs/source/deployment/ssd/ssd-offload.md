@@ -238,6 +238,7 @@ Caveats:
 | `MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION` | `true` | Enable proactive local-disk eviction from the FileStorage heartbeat |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_HIGH_WATERMARK_RATIO` | `0.90` | Trigger proactive disk eviction when backend usage exceeds this ratio of its quota |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_LOW_WATERMARK_RATIO` | `0.80` | Target backend usage ratio for proactive disk eviction |
+| `MOONCAKE_OFFLOAD_READ_IO_THREADS` | `clamp(hardware_concurrency, 8, 32)` | Per-client worker thread count (`1–128`) for serving offload read RPCs (`batch_get_offload_object`, `batch_get_offload_object_ranges`). Initialized lazily and drained/joined during client teardown (`verify_disk_replica` uses a separate 2-thread pool so slow Master RPCs cannot starve SSD reads) |
 
 A heartbeat that stored offload work re-polls immediately, then uses the busy interval for one regular heartbeat interval after the last productive tick. A heartbeat that only deferred new work is not productive: during a busy burst the next busy poll flushes the carried tail, while an idle client keeps the regular interval. Successful managed-weight `OffloadStream` writes count as stored work. A failed heartbeat ends the busy window and returns to the regular maintenance deadline. Idle clients return to the regular interval. Promotion and disk-watermark maintenance run only on regular ticks, and shutdown or disk-fence notifications still wake the heartbeat immediately.
 
