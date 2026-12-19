@@ -291,6 +291,12 @@ if(BUILD_UNIT_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}/../tent/include")
   add_test(NAME tebench_bench_config_test COMMAND tebench_bench_config_test)
 
+  add_executable(tebench_cold_path_test tests/cold_path_test.cpp)
+  target_link_libraries(tebench_cold_path_test PRIVATE gtest gtest_main)
+  target_include_directories(tebench_cold_path_test
+                             PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  add_test(NAME tebench_cold_path_test COMMAND tebench_cold_path_test)
+
   add_test(
     NAME tebench_multinode_script_test
     COMMAND

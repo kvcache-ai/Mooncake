@@ -277,6 +277,24 @@ bool validateDeadlineAndIntent(const BenchConfig& config, std::string* error) {
     return true;
 }
 
+bool validateColdPath(const BenchConfig& config, std::string* error) {
+    if (!XferBenchConfig::cold_path) return true;
+    const std::string& op_type = XferBenchConfig::op_type;
+    if ((op_type != "read" && op_type != "write") ||
+        XferBenchConfig::check_consistency ||
+        XferBenchConfig::target_access != "fixed") {
+        return fail(error,
+                    "--cold_path requires --op_type=read or write and "
+                    "--target_access=fixed without --check_consistency");
+    }
+    if (!config.qos_classes.empty()) {
+        return fail(error,
+                    "--cold_path cannot be combined with QoS or workload "
+                    "classes");
+    }
+    return true;
+}
+
 bool validateSweep(std::string* error) {
     if (!validateSweepBounds("num_threads", XferBenchConfig::start_num_threads,
                              XferBenchConfig::max_num_threads, error) ||
@@ -432,6 +450,7 @@ bool validateConfig(BenchConfig* config, std::string* error) {
     if (XferBenchConfig::use_hugepage && !validateHugepage(error)) return false;
     if (!parseClasses(config, error)) return false;
     if (!validateDeadlineAndIntent(*config, error)) return false;
+    if (!validateColdPath(*config, error)) return false;
     // The target ignores the operation and sweep flags.
     if (XferBenchConfig::target_seg_name.empty()) return true;
     if (!parseOpMode(&config->op_mode, error)) return false;

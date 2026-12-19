@@ -17,6 +17,7 @@
 #include <limits>
 
 #include "te_backend.h"
+#include "cold_path.h"
 #include "batch_submit.h"
 #include "utils.h"
 #include "split_output.h"
@@ -458,9 +459,11 @@ int TEBenchRunner::allocateBuffers() {
             dram_backing_ = DramBacking::kNuma;
 #endif
         }
+        uint64_t alloc_ns = 0, register_ns = 0;
         for (int i = 0; i < num_buffers; ++i) {
             const int node = mem_nodes[i];
             std::string location = "cpu:" + std::to_string(node);
+            XferBenchTimer timer;
             if (dram_backing_ == DramBacking::kSharedMemory) {
                 mooncake::SharedMemoryOptions opt;
                 // Populate after pinning; MAP_POPULATE here would first-touch
@@ -505,12 +508,19 @@ int TEBenchRunner::allocateBuffers() {
                            << i;
                 return -1;
             }
+            if (XferBenchConfig::cold_path) {
+                memset(pinned_buffer_list_[i], 0, total_buffer_size);
+            }
+            alloc_ns += timer.lap_ns();
             if (engine_->registerLocalMemory(pinned_buffer_list_[i],
                                              total_buffer_size, location)) {
                 LOG(ERROR) << "Failed to register DRAM buffer " << i;
                 return -1;
             }
+            register_ns += timer.lap_ns();
         }
+        coldPhases().addNs("alloc_us", alloc_ns);
+        coldPhases().addNs("register_us", register_ns);
         if (use_shm) {
             LOG(INFO) << "tebench: DRAM buffers allocated from "
                       << (XferBenchConfig::use_hugepage ? "hugetlbfs"
@@ -546,19 +556,25 @@ int TEBenchRunner::allocateBuffers() {
                 << gpu_count << ")";
         }
         pinned_buffer_list_.resize(num_buffers, nullptr);
+        uint64_t alloc_ns = 0, register_ns = 0;
         for (int i = 0; i < num_buffers; ++i) {
             int gpu_id = start_gpu + i;
             auto location = std::string(GPU_PREFIX) + std::to_string(gpu_id);
+            XferBenchTimer timer;
             pinned_buffer_list_[i] =
                 allocateMemoryPool(total_buffer_size, gpu_id, true);
             if (!pinned_buffer_list_[i]) return -1;
+            alloc_ns += timer.lap_ns();
             if (engine_->registerLocalMemory(pinned_buffer_list_[i],
                                              total_buffer_size, location)) {
                 LOG(ERROR) << "Failed to register VRAM buffer on GPU "
                            << gpu_id;
                 return -1;
             }
+            register_ns += timer.lap_ns();
         }
+        coldPhases().addNs("alloc_us", alloc_ns);
+        coldPhases().addNs("register_us", register_ns);
 #endif
     } else {
         LOG(ERROR) << "--seg_type=" << XferBenchConfig::seg_type
@@ -583,12 +599,15 @@ int TEBenchRunner::freeBuffers() {
         return 0;
     }
     auto total_buffer_size = XferBenchConfig::total_buffer_size;
+    uint64_t unregister_ns = 0, free_ns = 0;
     for (size_t i = 0; i < pinned_buffer_list_.size(); ++i) {
         if (!pinned_buffer_list_[i]) continue;
+        XferBenchTimer timer;
         if (dram_backing_ == DramBacking::kSharedMemory) {
             engine_->freeSharedMemory(pinned_buffer_list_[i]);
         } else {
             engine_->unregisterLocalMemory(pinned_buffer_list_[i]);
+            unregister_ns += timer.lap_ns();
             if (dram_backing_ == DramBacking::kIsolatedMmap) {
 #ifdef __linux__
                 IsolatedLayout layout;
@@ -611,7 +630,10 @@ int TEBenchRunner::freeBuffers() {
                 freeMemoryPool(pinned_buffer_list_[i], total_buffer_size);
             }
         }
+        free_ns += timer.lap_ns();
     }
+    coldPhases().addNs("unregister_us", unregister_ns);
+    coldPhases().addNs("free_us", free_ns);
     pinned_buffer_list_.clear();
     dram_backing_ = DramBacking::kNone;
     mmap_guard_ = 0;
@@ -622,6 +644,7 @@ int TEBenchRunner::freeBuffers() {
 TEBenchRunner::TEBenchRunner() {
     // Disable auto-discovery when an explicit non-RDMA xport is requested
     // (e.g. flagcx, shm) so we can installTransport() ourselves below.
+    XferBenchTimer init_timer;
     bool auto_disc = XferBenchConfig::xport_type != "flagcx" &&
                      XferBenchConfig::xport_type != "shm" &&
                      XferBenchConfig::xport_type != "efa";
@@ -667,6 +690,7 @@ TEBenchRunner::TEBenchRunner() {
         LOG_ASSERT(xp) << "installTransport(efa) failed";
         LOG(INFO) << "tebench: EFA transport installed";
     }
+    coldPhases().addNs("engine_init_us", init_timer.lap_ns());
     init_ok_ = (allocateBuffers() == 0);
     if (!init_ok_) {
         LOG(ERROR) << "TEBenchRunner initialization failed";
@@ -697,6 +721,7 @@ int TEBenchRunner::startInitiator(int num_threads) {
     }
     target_handles_.clear();
     target_infos_.clear();
+    XferBenchTimer open_timer;
     for (const auto& name : names) {
         SegmentID handle = engine_->openSegment(name);
         auto info = engine_->getMetadata()->getSegmentDescByID(handle);
@@ -713,6 +738,7 @@ int TEBenchRunner::startInitiator(int num_threads) {
         target_handles_.push_back(handle);
         target_infos_.push_back(std::move(info));
     }
+    coldPhases().addNs("open_segment_us", open_timer.lap_ns());
     startWorkers(num_threads);
     return 0;
 }

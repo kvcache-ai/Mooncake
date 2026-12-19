@@ -350,6 +350,39 @@ poll interval.
   --split_output_jsonl=submit-wait.jsonl
 ```
 
+### 4.5 Cold Path
+
+The table reports steady state only. `--cold_path` instead measures the
+one-off costs of a process once and prints them as a single `[cold]` line:
+
+```text
+[cold] role=initiator engine_init_us=... alloc_us=... register_us=... open_segment_us=... first_us=... second_us=... steady_batches=... steady_p50_us=... first_minus_steady_us=... unregister_us=... free_us=...
+```
+
+| Field | Meaning |
+| ----- | ------- |
+| `engine_init_us` | Creating and initializing the transfer engine |
+| `alloc_us`, `register_us` | Allocating the buffers and registering them, summed over buffers. DRAM is prefaulted during allocation, so registration does not include page faults |
+| `open_segment_us` | Opening the target segments and reading their buffer lists |
+| `first_us`, `second_us` | The first and second transfer to the target |
+| `steady_batches`, `steady_p50_us` | Transfers and their median after `--warmup_ms`, over `--duration` seconds |
+| `first_minus_steady_us` | `first_us` minus `steady_p50_us`, the one-off cost of the first transfer |
+| `unregister_us`, `free_us` | Unregistering and freeing the buffers when the process exits |
+
+The initiator uses one thread and `--start_block_size` and
+`--start_batch_size`, and requires `--op_type=read` or `write`. The target
+prints its setup phases as `role=target_setup` when it starts and its teardown
+phases as `role=target` when it exits. Start a new target for every run to
+measure the first transfer to a new peer. Combine with
+`--split_output_jsonl` to split each transfer, including the first, into
+submit and wait.
+
+```bash
+./tebench --backend=tent --total_buffer_size=1073741824 --cold_path
+./tebench --target_seg_name=<SEG> --backend=tent --op_type=write \
+  --total_buffer_size=1073741824 --cold_path
+```
+
 ## 5. Runtime Configuration
 
 This section summarizes the key runtime options that control workload behavior,
