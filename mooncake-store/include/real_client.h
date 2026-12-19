@@ -1351,6 +1351,23 @@ class RealClient : public PyClient {
     };
     mutable std::shared_mutex dummy_client_mutex_;
     std::unordered_map<UUID, ShmContext, boost::hash<UUID>> shm_contexts_;
+    // Segments the TTL monitor unmapped while their dummy client still had them
+    // registered. Ping reports NEED_REMOUNT until each one is mapped again or
+    // unregistered, so a dummy expired while the real client stayed healthy
+    // re-registers instead of failing every request with shm_not_mapped.
+    struct RemountRecord {
+        std::unordered_set<uint64_t> dummy_base_addrs;
+        uint64_t expiry_seq = 0;
+    };
+    // Dead dummies never clear their record, so past this many the record that
+    // expired first is dropped.
+    static constexpr size_t kMaxRemountRecords = 1024;
+    std::unordered_map<UUID, RemountRecord, boost::hash<UUID>>
+        remount_required_;
+    uint64_t remount_expiry_seq_ = 0;
+    void RecordRemountLocked(const UUID &client_id, const ShmContext &context);
+    void ClearRemountSegmentLocked(const UUID &client_id,
+                                   uint64_t dummy_base_addr);
 
     mutable std::shared_mutex registered_buffer_mutex_;
     // Reserve each address while TE and NoF registration run without the lock.
@@ -1512,7 +1529,8 @@ class RealClient : public PyClient {
         UUID client_id_;
     };
     // Call with dummy_client_mutex_ held exclusively.
-    tl::expected<void, ErrorCode> unmap_shm_locked(const UUID &client_id);
+    tl::expected<void, ErrorCode> unmap_shm_locked(const UUID &client_id,
+                                                   bool require_remount);
     tl::expected<void, ErrorCode> ascend_unmap_shm_locked(
         const UUID &client_id);
     bool try_expire_dummy_client(const UUID &client_id);
