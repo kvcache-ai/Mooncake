@@ -81,6 +81,7 @@ class InMemoryStore:
         self.put_configs: list[object] = []
         self.pub_tensor_configs: list[object] = []
         self.batch_put_from_configs: list[object] = []
+        self.removed_keys: list[str] = []
         self.events: list[tuple[str, str]] = []
 
     def _enter_put(self) -> None:
@@ -129,6 +130,7 @@ class InMemoryStore:
 
     def remove(self, key: str, force: bool = False) -> int:
         with self.lock:
+            self.removed_keys.append(key)
             self.objects.pop(key, None)
             self.tensor_objects.pop(key, None)
         return 0
@@ -276,22 +278,25 @@ class FakeLease:
         return memoryview(self._buffer)
 
     def release(self) -> None:
-        if not self.released:
-            self.pool.release_count += 1
-            self.released = True
+        with self.pool._lock:
+            if not self.released:
+                self.pool.release_count += 1
+                self.released = True
 
 
 class FakeBufferPool:
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self.acquire_count = 0
         self.release_count = 0
         self.acquire_sizes: list[int] = []
         self.acquire_blocks: list[object] = []
 
     def acquire(self, size: int, block: object = None) -> FakeLease:
-        self.acquire_count += 1
-        self.acquire_sizes.append(size)
-        self.acquire_blocks.append(block)
+        with self._lock:
+            self.acquire_count += 1
+            self.acquire_sizes.append(size)
+            self.acquire_blocks.append(block)
         return FakeLease(self, size)
 
 
@@ -1864,6 +1869,513 @@ def test_structured_object_multi_buffer_put_cleans_all_chunk_keys_on_failure() -
 
     assert store.objects == {}
     assert pool.release_count == 2
+
+
+def test_structured_object_single_buffer_falls_back_to_direct_put_without_batch_put_from() -> (
+    None
+):
+    pool = FakeBufferPool()
+    store = MinimalStore()
+    transfer = MooncakeBundleTransfer(store, key_prefix="test", buffer_pool=pool)
+    values = np.arange(16, dtype=np.int32)
+
+    ref = transfer.put_structured_object(
+        structured_payload({"kind": "fallback"}, values=values),
+        chunk_bytes=16,
+    )
+    assert pool.acquire_count == 0
+    result = transfer.materialize(transfer.read_spec(ref))
+
+    assert np.array_equal(result.objects["values"], values)
+    MooncakeBundleTransfer.release_result(result.objects)
+    assert pool.acquire_count == pool.release_count
+
+
+class _RendezvousBatchPutStore(InMemoryStore):
+    """Deterministically verifies two concurrent batch_put_from workers overlap."""
+
+    def __init__(self, *, timeout: float = 2.0) -> None:
+        super().__init__()
+        self._timeout = timeout
+        self._cond = threading.Condition()
+        self._in_flight_rendezvous = 0
+        self._rendezvous_closed = False
+        self.concurrent_puts_observed = False
+
+    def batch_put_from(
+        self,
+        keys: list[str],
+        buffer_ptrs: list[int],
+        sizes: list[int],
+        config=None,
+    ) -> list[int]:
+        with self._cond:
+            if not self._rendezvous_closed:
+                self._in_flight_rendezvous += 1
+                if self._in_flight_rendezvous >= 2:
+                    self.concurrent_puts_observed = True
+                    self._rendezvous_closed = True
+                    self._cond.notify_all()
+                else:
+                    self._cond.wait_for(
+                        lambda: self._rendezvous_closed,
+                        timeout=self._timeout,
+                    )
+                    self._rendezvous_closed = True
+                self._in_flight_rendezvous -= 1
+        return super().batch_put_from(keys, buffer_ptrs, sizes, config=config)
+
+
+def test_structured_object_single_buffer_honors_parallel_put_policy() -> None:
+    pool = FakeBufferPool()
+    store = _RendezvousBatchPutStore()
+    transfer = MooncakeBundleTransfer(store, key_prefix="test", buffer_pool=pool)
+    config = GroupConfig(["rollout-group"])
+    values = np.arange(32, dtype=np.int32)
+
+    ref = transfer.put_structured_object(
+        structured_payload({"kind": "parallel-single"}, values=values),
+        chunk_bytes=16,
+        policy=BundleTransferPolicy(max_inflight_put=4, put_mode="parallel"),
+        config=config,
+    )
+    assert pool.acquire_count == pool.release_count == 8
+    assert store.concurrent_puts_observed
+    assert len(store.batch_put_from_configs) == 8
+    assert all(
+        seen_config is not None and list(seen_config.group_ids) == ["rollout-group"]
+        for seen_config in store.batch_put_from_configs
+    )
+    assert config.group_ids == ["rollout-group"]
+    result = transfer.materialize(transfer.read_spec(ref))
+
+    assert np.array_equal(result.objects["values"], values)
+    MooncakeBundleTransfer.release_result(result.objects)
+    assert pool.acquire_count == pool.release_count
+
+
+def test_structured_object_single_buffer_auto_parallel_put(monkeypatch) -> None:
+    monkeypatch.setattr(sos, "AUTO_PARALLEL_MIN_BYTES", 64)
+    pool = FakeBufferPool()
+    store = _RendezvousBatchPutStore()
+    transfer = MooncakeBundleTransfer(store, key_prefix="test", buffer_pool=pool)
+    values = np.arange(32, dtype=np.int32)
+
+    ref = transfer.put_structured_object(
+        structured_payload({"kind": "auto-parallel-single"}, values=values),
+        chunk_bytes=16,
+        policy=BundleTransferPolicy(max_inflight_put=4, put_mode="auto"),
+    )
+    assert pool.acquire_count == pool.release_count == 8
+    assert store.concurrent_puts_observed
+    result = transfer.materialize(transfer.read_spec(ref))
+
+    assert np.array_equal(result.objects["values"], values)
+    MooncakeBundleTransfer.release_result(result.objects)
+    assert pool.acquire_count == pool.release_count
+
+
+def test_structured_object_chunked_put_cleans_written_chunks_on_pool_acquire_failure() -> (
+    None
+):
+    class FailingAcquireBufferPool(FakeBufferPool):
+        def __init__(self, *, fail_on_call: int) -> None:
+            super().__init__()
+            self.fail_on_call = fail_on_call
+
+        def acquire(self, size: int, block: object = None) -> FakeLease:
+            if self.acquire_count + 1 == self.fail_on_call:
+                raise RuntimeError("buffer pool exhausted")
+            return super().acquire(size, block=block)
+
+    pool = FailingAcquireBufferPool(fail_on_call=4)
+    store, transfer = make_transfer(buffer_pool=pool)
+    payload = structured_payload(
+        {"kind": "acquire-failure"},
+        prefix=b"ok",
+        values=np.arange(16, dtype=np.int32),
+    )
+
+    with pytest.raises(RuntimeError, match="buffer pool exhausted"):
+        transfer.put_structured_object(
+            payload,
+            chunk_bytes=16,
+            policy=BundleTransferPolicy(put_mode="batch"),
+        )
+
+    assert store.objects == {}
+    assert pool.acquire_count == pool.release_count == 3
+    removed_value_keys = [key for key in store.removed_keys if "/values/" in key]
+    assert len(removed_value_keys) == 2
+    assert [key.rsplit("/", 2)[-2:] for key in removed_value_keys] == [
+        ["chunk", "0"],
+        ["chunk", "1"],
+    ]
+
+
+def test_structured_object_parallel_put_cleans_only_attempted_chunks_on_pool_acquire_failure() -> (
+    None
+):
+    first_values_put_done = threading.Event()
+
+    class _TrackingStore(InMemoryStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempted_batch_put_keys: list[str] = []
+
+        def batch_put_from(
+            self,
+            keys: list[str],
+            buffer_ptrs: list[int],
+            sizes: list[int],
+            config=None,
+        ) -> list[int]:
+            with self.lock:
+                self.attempted_batch_put_keys.extend(keys)
+            results = super().batch_put_from(keys, buffer_ptrs, sizes, config=config)
+            if any("/values/" in key for key in keys):
+                first_values_put_done.set()
+            return results
+
+    class _ParallelFailingAcquireBufferPool(FakeBufferPool):
+        def __init__(self) -> None:
+            super().__init__()
+            self._values_acquire_attempts = 0
+
+        def acquire(self, size: int, block: object = None) -> FakeLease:
+            if size == 16:
+                with self._lock:
+                    self._values_acquire_attempts += 1
+                    attempt = self._values_acquire_attempts
+                if attempt >= 2:
+                    first_values_put_done.wait(timeout=2.0)
+                    raise RuntimeError("buffer pool exhausted")
+            return super().acquire(size, block=block)
+
+    pool = _ParallelFailingAcquireBufferPool()
+    store = _TrackingStore()
+    transfer = MooncakeBundleTransfer(store, key_prefix="test", buffer_pool=pool)
+    payload = structured_payload(
+        {"kind": "parallel-acquire-failure"},
+        prefix=b"ok",
+        values=np.arange(32, dtype=np.int32),
+    )
+
+    with pytest.raises(RuntimeError, match="buffer pool exhausted"):
+        transfer.put_structured_object(
+            payload,
+            chunk_bytes=16,
+            policy=BundleTransferPolicy(max_inflight_put=2, put_mode="parallel"),
+        )
+
+    assert first_values_put_done.is_set()
+    assert store.objects == {}
+    assert pool.acquire_count == pool.release_count == 2
+    attempted_value_keys = [
+        key for key in store.attempted_batch_put_keys if "/values/" in key
+    ]
+    removed_value_keys = [key for key in store.removed_keys if "/values/" in key]
+    assert len(attempted_value_keys) == 1
+    assert removed_value_keys == attempted_value_keys
+    attempted_put_keys = {key for event, key in store.events if event == "put"} | set(
+        store.attempted_batch_put_keys
+    )
+    assert len(store.removed_keys) == len(set(store.removed_keys))
+    assert set(store.removed_keys) == attempted_put_keys
+
+
+def test_structured_object_parallel_put_cleans_only_attempted_chunks_on_batch_put_failure() -> (
+    None
+):
+    group0_done = threading.Event()
+
+    class _FailChunk2Store(InMemoryStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempted_batch_put_keys: list[str] = []
+
+        def batch_put_from(
+            self,
+            keys: list[str],
+            buffer_ptrs: list[int],
+            sizes: list[int],
+            config=None,
+        ) -> list[int]:
+            with self.lock:
+                self.attempted_batch_put_keys.extend(keys)
+            if any(key.endswith("/values/chunk/2") for key in keys):
+                group0_done.wait(timeout=2.0)
+                return [-1 for _key in keys]
+            results = super().batch_put_from(keys, buffer_ptrs, sizes, config=config)
+            if any(key.endswith("/values/chunk/1") for key in keys):
+                group0_done.set()
+            return results
+
+    pool = FakeBufferPool()
+    store = _FailChunk2Store()
+    transfer = MooncakeBundleTransfer(store, key_prefix="test", buffer_pool=pool)
+    payload = structured_payload(
+        {"kind": "parallel-put-failure"},
+        values=np.arange(16, dtype=np.int32),
+    )
+
+    with pytest.raises(RuntimeError, match="batch_put_from failed"):
+        transfer.put_structured_object(
+            payload,
+            chunk_bytes=16,
+            policy=BundleTransferPolicy(max_inflight_put=2, put_mode="parallel"),
+        )
+
+    assert group0_done.is_set()
+    assert store.objects == {}
+    assert pool.acquire_count == pool.release_count == 3
+    removed_value_keys = [key for key in store.removed_keys if "/values/" in key]
+    assert [key.rsplit("/", 2)[-2:] for key in removed_value_keys] == [
+        ["chunk", "0"],
+        ["chunk", "1"],
+        ["chunk", "2"],
+    ]
+    attempted_put_keys = {key for event, key in store.events if event == "put"} | set(
+        store.attempted_batch_put_keys
+    )
+    assert len(store.removed_keys) == len(set(store.removed_keys))
+    assert set(store.removed_keys) == attempted_put_keys
+    assert any("/meta" in key for key in store.removed_keys)
+    assert not any(key.endswith("/values/chunk/3") for key in store.removed_keys)
+
+
+def test_structured_object_parallel_put_cleans_attempted_chunks_on_mixed_worker_interrupt() -> (
+    None
+):
+    c0_written = threading.Event()
+    c2_entered = threading.Event()
+    c1_failed = threading.Event()
+
+    class _MixedInterruptStore(InMemoryStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempted_batch_put_keys: list[str] = []
+
+        def batch_put_from(
+            self,
+            keys: list[str],
+            buffer_ptrs: list[int],
+            sizes: list[int],
+            config=None,
+        ) -> list[int]:
+            with self.lock:
+                self.attempted_batch_put_keys.extend(keys)
+            if keys == ["c1"]:
+                c2_entered.wait(timeout=2.0)
+                c1_failed.set()
+                return [-1]
+            if keys == ["c2"]:
+                c2_entered.set()
+                c1_failed.wait(timeout=2.0)
+                raise KeyboardInterrupt("worker interrupted")
+            results = super().batch_put_from(keys, buffer_ptrs, sizes, config=config)
+            if keys == ["c0"]:
+                c0_written.set()
+            return results
+
+    pool = FakeBufferPool()
+    store = _MixedInterruptStore()
+    transfer = MooncakeBundleTransfer(store, key_prefix="test", buffer_pool=pool)
+    chunk_keys = ["c0", "c1", "c2", "c3"]
+    raw_chunks = [bytes([i]) * 16 for i in range(4)]
+    chunk_groups = [[memoryview(chunk)] for chunk in raw_chunks]
+
+    with pytest.raises((RuntimeError, KeyboardInterrupt)):
+        transfer._transport.put_multi_buffer_payload_chunks(
+            chunk_keys,
+            chunk_groups,
+            BundleTransferPolicy(max_inflight_put=2, put_mode="parallel"),
+        )
+
+    assert c0_written.is_set()
+    assert c2_entered.is_set()
+    assert c1_failed.is_set()
+    assert store.objects == {}
+    assert pool.acquire_count == pool.release_count == 3
+    assert store.removed_keys == ["c0", "c1", "c2"]
+    assert "c3" not in store.removed_keys
+
+
+def test_structured_object_parallel_put_cleans_attempted_chunks_on_coordinator_interrupt(
+    monkeypatch,
+) -> None:
+    group0_done = threading.Event()
+    c2_entered = threading.Event()
+    release_c2 = threading.Event()
+
+    class _CoordinatorInterruptStore(InMemoryStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempted_batch_put_keys: list[str] = []
+
+        def batch_put_from(
+            self,
+            keys: list[str],
+            buffer_ptrs: list[int],
+            sizes: list[int],
+            config=None,
+        ) -> list[int]:
+            with self.lock:
+                self.attempted_batch_put_keys.extend(keys)
+            if keys == ["c2"]:
+                c2_entered.set()
+                release_c2.wait(timeout=2.0)
+            results = super().batch_put_from(keys, buffer_ptrs, sizes, config=config)
+            if keys == ["c1"]:
+                group0_done.set()
+            return results
+
+    def _interrupting_as_completed(_futures):
+        group0_done.wait(timeout=2.0)
+        c2_entered.wait(timeout=2.0)
+        release_c2.set()
+        raise KeyboardInterrupt("coordinator interrupted")
+
+    monkeypatch.setattr(sos, "as_completed", _interrupting_as_completed)
+
+    pool = FakeBufferPool()
+    store = _CoordinatorInterruptStore()
+    transfer = MooncakeBundleTransfer(store, key_prefix="test", buffer_pool=pool)
+    chunk_keys = ["c0", "c1", "c2", "c3"]
+    raw_chunks = [bytes([i]) * 16 for i in range(4)]
+    chunk_groups = [[memoryview(chunk)] for chunk in raw_chunks]
+
+    with pytest.raises(KeyboardInterrupt, match="coordinator interrupted"):
+        transfer._transport.put_multi_buffer_payload_chunks(
+            chunk_keys,
+            chunk_groups,
+            BundleTransferPolicy(max_inflight_put=2, put_mode="parallel"),
+        )
+
+    assert group0_done.is_set()
+    assert c2_entered.is_set()
+    assert release_c2.is_set()
+    assert store.objects == {}
+    assert pool.acquire_count == pool.release_count
+    assert len(store.removed_keys) == len(set(store.removed_keys))
+    assert store.removed_keys == sorted(store.attempted_batch_put_keys)
+    assert {"c0", "c1", "c2"}.issubset(store.removed_keys)
+
+
+def test_batch_put_buffer_groups_from_cleans_attempted_chunks_on_keyboard_interrupt() -> (
+    None
+):
+    class _InterruptAcquireBufferPool(FakeBufferPool):
+        def acquire(self, size: int, block: object = None) -> FakeLease:
+            if self.acquire_count == 1:
+                raise KeyboardInterrupt("acquire interrupted")
+            return super().acquire(size, block=block)
+
+    pool = _InterruptAcquireBufferPool()
+    store = InMemoryStore()
+    transfer = MooncakeBundleTransfer(store, key_prefix="test", buffer_pool=pool)
+    chunk_keys = ["c0", "c1", "c2"]
+    raw_chunks = [bytes([i]) * 16 for i in range(3)]
+    chunk_groups = [[memoryview(chunk)] for chunk in raw_chunks]
+
+    with pytest.raises(KeyboardInterrupt, match="acquire interrupted"):
+        transfer._transport.batch_put_buffer_groups_from(chunk_keys, chunk_groups)
+
+    assert store.objects == {}
+    assert pool.acquire_count == pool.release_count == 1
+    assert store.removed_keys == ["c0"]
+
+
+def test_structured_object_parallel_put_waits_for_workers_when_shutdown_interrupted(
+    monkeypatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor as RealThreadPoolExecutor
+
+    b0_entered = threading.Event()
+    release_b0 = threading.Event()
+    b0_written = threading.Event()
+    created_executors: list[RealThreadPoolExecutor] = []
+
+    class _ShutdownInterruptStore(InMemoryStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.remove_observed_b0_written: list[bool] = []
+
+        def batch_put_from(
+            self,
+            keys: list[str],
+            buffer_ptrs: list[int],
+            sizes: list[int],
+            config=None,
+        ) -> list[int]:
+            if keys == ["a0"]:
+                b0_entered.wait(timeout=2.0)
+                return [-1]
+            if keys == ["b0"]:
+                b0_entered.set()
+                release_b0.wait(timeout=2.0)
+                results = super().batch_put_from(
+                    keys, buffer_ptrs, sizes, config=config
+                )
+                b0_written.set()
+                return results
+            return super().batch_put_from(keys, buffer_ptrs, sizes, config=config)
+
+        def remove(self, key: str, force: bool = False) -> int:
+            if key == "b0":
+                self.remove_observed_b0_written.append(b0_written.is_set())
+            return super().remove(key, force=force)
+
+    class _InterruptingShutdownExecutor(RealThreadPoolExecutor):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self._interrupted_once = False
+            created_executors.append(self)
+
+        def submit(self, fn, *args, **kwargs):
+            future = super().submit(fn, *args, **kwargs)
+            orig_exception = future.exception
+
+            def _releasing_exception(timeout=None):
+                release_b0.set()
+                return orig_exception(timeout=timeout)
+
+            future.exception = _releasing_exception  # type: ignore[method-assign]
+            return future
+
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            if wait and not self._interrupted_once:
+                self._interrupted_once = True
+                raise KeyboardInterrupt("shutdown interrupted")
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    monkeypatch.setattr(sos, "ThreadPoolExecutor", _InterruptingShutdownExecutor)
+
+    pool = FakeBufferPool()
+    store = _ShutdownInterruptStore()
+    transfer = MooncakeBundleTransfer(store, key_prefix="test", buffer_pool=pool)
+    chunk_keys = ["a0", "a1", "b0", "b1"]
+    raw_chunks = [bytes([i]) * 16 for i in range(4)]
+    chunk_groups = [[memoryview(chunk)] for chunk in raw_chunks]
+
+    try:
+        with pytest.raises(KeyboardInterrupt, match="shutdown interrupted"):
+            transfer._transport.put_multi_buffer_payload_chunks(
+                chunk_keys,
+                chunk_groups,
+                BundleTransferPolicy(max_inflight_put=2, put_mode="parallel"),
+            )
+    finally:
+        release_b0.set()
+        for executor in created_executors:
+            executor.shutdown(wait=True)
+
+    assert b0_entered.is_set()
+    assert b0_written.is_set()
+    assert store.remove_observed_b0_written == [True]
+    assert store.objects == {}
+    assert pool.acquire_count == pool.release_count == 2
+    assert store.removed_keys == ["a0", "b0"]
 
 
 def test_structured_object_multi_buffer_zero_copy_requires_batch_put_support() -> None:

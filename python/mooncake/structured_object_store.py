@@ -6,10 +6,11 @@ import importlib
 import io
 import json
 import sys
+import threading
 import uuid
 from bisect import bisect_right
 from collections.abc import MutableMapping
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import (
@@ -4809,19 +4810,19 @@ class _MooncakePayloadTransport:
         config: Any = None,
     ) -> list[str]:
         def fallback_to_direct_put() -> list[str]:
-            chunks = [memoryview(b"".join(group)) for group in chunk_groups]
+            chunks = [
+                group[0] if len(group) == 1 else memoryview(b"".join(group))
+                for group in chunk_groups
+            ]
             return self._put_chunks_direct(chunk_keys, chunks, config)
 
         if transfer_policy.copy_mode == "zero_copy":
             raise RuntimeError("zero-copy put requires tensor-object buffers")
-        if transfer_policy.copy_mode == "copy" or self._ensure_buffer_pool() is None:
-            return fallback_to_direct_put()
-        if all(len(group) == 1 for group in chunk_groups):
-            self.batch_put_buffer_groups_from(
-                chunk_keys, [[group[0]] for group in chunk_groups], config
-            )
-            return list(chunk_keys)
-        if not callable(self._batch_put_from):
+        if (
+            transfer_policy.copy_mode == "copy"
+            or not callable(self._batch_put_from)
+            or self._ensure_buffer_pool() is None
+        ):
             return fallback_to_direct_put()
         put_mode = self._resolve_buffer_group_put_mode(chunk_groups, transfer_policy)
         if put_mode == "batch":
@@ -5150,28 +5151,60 @@ class _MooncakePayloadTransport:
         chunk_groups: Sequence[Sequence[memoryview]],
         config: Any = None,
     ) -> None:
+        written_keys: list[str] = []
+        try:
+            self._put_buffer_groups_from_pool(
+                chunk_keys,
+                chunk_groups,
+                config=config,
+                on_chunk_attempt=written_keys.append,
+            )
+        except BaseException:
+            _cleanup_keys(self._store, written_keys, strict=False)
+            raise
+
+    def _put_buffer_groups_from_pool(
+        self,
+        chunk_keys: Sequence[str],
+        chunk_groups: Sequence[Sequence[memoryview]],
+        config: Any = None,
+        *,
+        on_chunk_attempt: Callable[[str], None] | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
         batch_put_from = self._batch_put_from
         if not callable(batch_put_from):
             raise RuntimeError("batch_put_from is unavailable")
         if not chunk_keys:
             return
+        pool = self._ensure_buffer_pool()
+        if pool is None:
+            raise RuntimeError("BufferPool is unavailable")
         sizes = [_buffer_group_nbytes(group) for group in chunk_groups]
-        pool = self._buffer_pool
         # Stream one chunk at a time: acquire -> memcpy -> put -> release.
         # This keeps pool pressure minimal and allows RDMA transfers to pipeline.
         for chunk_key, group, size in zip(chunk_keys, chunk_groups, sizes):
+            if stop_event is not None and stop_event.is_set():
+                return
             # Each pool lease maps to one physical key, so a single logical group id
             # stays length-1 for each batch_put_from call in this path.
             lease = pool.acquire(size)
+            if lease is None:
+                raise RuntimeError(
+                    f"BufferPool failed to acquire {size} bytes for {chunk_key}"
+                )
             try:
+                if stop_event is not None and stop_event.is_set():
+                    return
                 _copy_memoryviews_to_lease(group, lease)
+                if stop_event is not None and stop_event.is_set():
+                    return
+                if on_chunk_attempt is not None:
+                    on_chunk_attempt(chunk_key)
                 results = _batch_put_from_with_optional_config(
                     batch_put_from, [chunk_key], [lease.ptr], [size], config
                 )
                 self._check_batch_put_results(results, [chunk_key], "batch_put_from")
-            except Exception:
-                _cleanup_keys(self._store, chunk_keys, strict=False)
-                raise
             finally:
                 lease.release()
 
@@ -5216,32 +5249,76 @@ class _MooncakePayloadTransport:
         groups = self._group_buffer_group_ranges(
             chunk_keys, chunk_groups, max_inflight_put
         )
+        if not groups:
+            return []
         futures: list[Future[None]] = []
+        stop_event = threading.Event()
+        cleanup_started = threading.Event()
+        attempted_keys: set[str] = set()
+        attempted_lock = threading.Lock()
+
+        def run_group(
+            group_keys: list[str],
+            group_chunks: list[Sequence[memoryview]],
+        ) -> None:
+            local_attempted: list[str] = []
+
+            def record_attempted_key(chunk_key: str) -> None:
+                local_attempted.append(chunk_key)
+                with attempted_lock:
+                    attempted_keys.add(chunk_key)
+
+            try:
+                self._put_buffer_groups_from_pool(
+                    group_keys,
+                    group_chunks,
+                    config,
+                    on_chunk_attempt=record_attempted_key,
+                    stop_event=stop_event,
+                )
+            except BaseException:
+                stop_event.set()
+                raise
+            finally:
+                if cleanup_started.is_set() and local_attempted:
+                    _cleanup_keys(self._store, local_attempted, strict=False)
+
         try:
             with ThreadPoolExecutor(
                 max_workers=min(max_inflight_put, len(groups))
             ) as executor:
-                futures = [
-                    executor.submit(
-                        self.batch_put_buffer_groups_from,
-                        group_keys,
-                        group_chunks,
-                        config,
-                    )
-                    for group_keys, group_chunks in groups
-                ]
-                for future in as_completed(futures):
-                    future.result()
-        except Exception:
+                try:
+                    for group_keys, group_chunks in groups:
+                        futures.append(
+                            executor.submit(run_group, group_keys, group_chunks)
+                        )
+                    for future in as_completed(futures):
+                        future.result()
+                except BaseException:
+                    stop_event.set()
+                    for future in futures:
+                        future.cancel()
+                    raise
+        except BaseException:
+            stop_event.set()
             for future in futures:
                 future.cancel()
-            for future in futures:
-                if future.done() and not future.cancelled():
-                    try:
-                        future.result()
-                    except Exception:
-                        pass
-            _cleanup_keys(self._store, chunk_keys, strict=False)
+            try:
+                for future in futures:
+                    if not future.cancelled():
+                        try:
+                            future.exception()
+                        except CancelledError:
+                            pass
+            finally:
+                cleanup_started.set()
+                with attempted_lock:
+                    keys_to_cleanup = [
+                        chunk_key
+                        for chunk_key in chunk_keys
+                        if chunk_key in attempted_keys
+                    ]
+                _cleanup_keys(self._store, keys_to_cleanup, strict=False)
             raise
         return chunk_keys
 
