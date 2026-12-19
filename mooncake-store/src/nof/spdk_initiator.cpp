@@ -4,7 +4,6 @@
 
 #include <glog/logging.h>
 
-#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -22,7 +21,6 @@
 #include <spdk/nvme.h>
 
 #include "config/spdk_controller_config.h"
-#include "nof/page_registry.h"
 #include "nof/probe_context_pool.h"
 
 namespace mooncake {
@@ -217,40 +215,6 @@ class SpdkEnvGuard {
 };
 
 // ---------------------------------------------------------------------------
-// Process-global page registry singleton (#3131).
-//
-// SPDK's translation table is process-global, so the bookkeeping must be
-// too: per-instance refcounts would let one initiator instance unmap pages
-// another still uses. Each SpdkInitiator::Impl registers under its own
-// `this` as the owner token.
-//
-// The bundle also pins the SPDK env from first use until process exit, so an
-// UnregisterMemory can never run after spdk_env_fini.
-// ---------------------------------------------------------------------------
-
-#ifdef HAVE_SPDK_MEM_REGISTER
-struct NofRegistryBundle {
-    std::shared_ptr<SpdkEnvGuard> env;
-    NofPageRegistry registry;
-
-    NofRegistryBundle()
-        : env(SpdkEnvGuard::Acquire()),
-          registry(&spdk_mem_register, &spdk_mem_unregister) {}
-};
-
-NofRegistryBundle& GetNofRegistryBundle() {
-    // Deliberately leaked (like RegistryMutex and the ShmHelper singleton):
-    // avoids static-destruction-order issues with probe initiators' backstop
-    // UnregisterAll. A probe-only process first constructs the bundle inside
-    // that backstop during static destruction, so its constructor's Acquire()
-    // runs late too — safe because Registry()/ProcessPin() are likewise
-    // leaked and never destroyed.
-    static NofRegistryBundle* bundle = new NofRegistryBundle();
-    return *bundle;
-}
-#endif  // HAVE_SPDK_MEM_REGISTER
-
-// ---------------------------------------------------------------------------
 // Opaque handle definition — visible only inside this file.
 // ---------------------------------------------------------------------------
 
@@ -273,11 +237,6 @@ struct ctrlr_info {
     std::map<uint32_t, std::unique_ptr<NofSegmentHandle>> ns_seg;
     std::mutex ns_mutex;
 };
-
-// Process-unique owner tokens for the page registry: unlike an Impl's heap
-// address, a monotonically increasing id is never recycled (a new Impl could
-// otherwise inherit a dead one's leftover registration records).
-std::atomic<uint64_t> g_nof_owner_token{1};
 
 }  // namespace
 
@@ -325,20 +284,27 @@ class SpdkInitiator::Impl {
             probe_buffers_.clear();
         }
 #ifdef HAVE_SPDK_MEM_REGISTER
-        // Backstop, after all I/O teardown above: release every page
-        // registration this instance still holds, in case the real-client
-        // teardown path missed any.
-        if (GetNofRegistryBundle().registry.UnregisterAll(owner_token_) !=
-            ErrorCode::OK) {
-            LOG(ERROR) << "NoF initiator teardown could not release all page "
-                          "registrations; they stay registered until process "
-                          "exit";
+        // Backstop, after all I/O teardown above: release every direct
+        // whole-range registration this instance still holds, in case the
+        // real-client teardown path missed any.
+        {
+            std::lock_guard<std::mutex> lock(mem_regs_mutex_);
+            for (auto& [ptr, size] : mem_regs_) {
+                int rc = spdk_mem_unregister(ptr, size);
+                if (rc != 0) {
+                    LOG(WARNING) << "NoF initiator teardown: spdk_mem_unregister "
+                                 << "failed (addr=" << ptr << ", size=" << size
+                                 << "): " << strerror(-rc)
+                                 << "; stays registered until process exit";
+                }
+            }
+            mem_regs_.clear();
         }
 #endif
         // env_guard_ is released after all qpair/ctrlr teardown above. That
-        // only drops this instance's reference: in HAVE_SPDK_MEM_REGISTER
-        // builds the leaked NofRegistryBundle keeps the env pinned for the
-        // whole process, so spdk_env_fini (in ~SpdkEnvGuard) never runs here.
+        // only drops this instance's reference: the leaked SpdkEnvGuard
+        // ProcessPin keeps the env pinned for the whole process, so
+        // spdk_env_fini (in ~SpdkEnvGuard) never runs here.
     }
 
     NofSegmentHandle* OpenSegment(const std::string& tr_str) {
@@ -475,18 +441,25 @@ class SpdkInitiator::Impl {
             return ErrorCode::INTERNAL_ERROR;
         }
 #ifdef HAVE_SPDK_MEM_REGISTER
-        // A non-aligned ptr is floored to its 2MB page, which assumes the
-        // whole containing page is mapped and hugepage-backed — warn loudly
-        // rather than fail silently later inside SPDK.
-        if (reinterpret_cast<uintptr_t>(ptr) & ((2ULL << 20) - 1)) {
-            LOG(WARNING) << "RegisterMemory: ptr " << ptr
-                         << " is not 2MB-aligned; registering the whole "
-                            "containing 2MB pages, which must be mapped "
-                            "and hugepage-backed";
+        // Direct whole-range registration (matching the baseline SpdkWrapper
+        // contract): one spdk_mem_register(addr, size) call for the entire
+        // buffer, instead of the per-2MB-page registration the
+        // NofPageRegistry does. The caller (ShmHelper::allocate /
+        // RealClient::map_shm) already aligns addr and size to 2MB before
+        // calling, so spdk_mem_register accepts the range.
+        int rc = spdk_mem_register(ptr, size);
+        if (rc != 0) {
+            LOG(ERROR) << "spdk_mem_register failed (addr=" << ptr
+                       << ", size=" << size << "): " << strerror(-rc);
+            return ErrorCode::INTERNAL_ERROR;
         }
-        // Registrations are charged per initiator instance via owner_token_.
-        return GetNofRegistryBundle().registry.Register(owner_token_, ptr,
-                                                        size);
+        // Remember the size so UnregisterMemory (which only receives ptr)
+        // can call spdk_mem_unregister with the matching length.
+        {
+            std::lock_guard<std::mutex> lock(mem_regs_mutex_);
+            mem_regs_[ptr] = size;
+        }
+        return ErrorCode::OK;
 #else
         LOG(WARNING) << "SPDK build lacks spdk_mem_register; NoF over RDMA "
                         "will fail for unregistered user buffers (#3131)";
@@ -496,7 +469,31 @@ class SpdkInitiator::Impl {
 
     ErrorCode UnregisterMemory(void* ptr) {
 #ifdef HAVE_SPDK_MEM_REGISTER
-        return GetNofRegistryBundle().registry.Unregister(owner_token_, ptr);
+        if (!ptr) {
+            return ErrorCode::INVALID_PARAMS;
+        }
+        size_t size = 0;
+        {
+            std::lock_guard<std::mutex> lock(mem_regs_mutex_);
+            auto it = mem_regs_.find(ptr);
+            if (it == mem_regs_.end()) {
+                // Not registered by this instance: no-op (matches the
+                // NofPageRegistry::Unregister behavior).
+                return ErrorCode::OK;
+            }
+            size = it->second;
+        }
+        int rc = spdk_mem_unregister(ptr, size);
+        if (rc != 0) {
+            LOG(ERROR) << "spdk_mem_unregister failed (addr=" << ptr
+                       << ", size=" << size << "): " << strerror(-rc);
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mem_regs_mutex_);
+            mem_regs_.erase(ptr);
+        }
+        return ErrorCode::OK;
 #else
         (void)ptr;
         return ErrorCode::OK;
@@ -786,6 +783,12 @@ class SpdkInitiator::Impl {
     std::map<std::string, std::unique_ptr<ProbeBuffer>> probe_buffers_;
     std::mutex probe_buffers_mutex_;
     NofProbeContextPool probe_pool_;
+    // Direct whole-range registrations (ptr -> size) for
+    // spdk_mem_register/spdk_mem_unregister. Replaces the per-2MB-page
+    // NofPageRegistry bookkeeping with a simple 1:1 mapping, matching
+    // the baseline SpdkWrapper.
+    std::map<void*, size_t> mem_regs_;
+    std::mutex mem_regs_mutex_;
 };
 
 // ---------------------------------------------------------------------------
