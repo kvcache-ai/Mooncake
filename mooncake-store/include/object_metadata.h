@@ -527,8 +527,10 @@ struct ObjectMetadata {
             EnsureCold().group_lease = std::move(lease);
             has_group_lease_ = true;
         } else if (has_group_lease_) {
-            // Clear the tag before releasing the shared_ptr so the invariant
+            // Reset inline_lease_ to match prior placement-new semantics and
+            // clear the tag before releasing group_lease so the invariant
             // `has_group_lease_ => cold_ && cold_->group_lease` holds.
+            inline_lease_.SetDeadline(std::chrono::system_clock::time_point{});
             has_group_lease_ = false;
             if (cold_) {
                 cold_->group_lease.reset();

@@ -342,11 +342,15 @@ TEST(EnvelopePartTest, ColdMetadataAllocatesLazilyAndReclaimsWhenIdle) {
     EXPECT_FALSE(bare->HasPendingSoftPinAction());
     EXPECT_FALSE(bare->HasColdMetadata());
 
-    // Group lease attach/detach updates ActiveLease and preserves group_id.
+    // Group lease attach/detach updates ActiveLease, resets inline_lease_ on
+    // detach (matching prior placement-new semantics), and keeps group_id.
     auto grouped = MakeEnvelope(kObjectLength, {});
     EXPECT_TRUE(grouped->IsGrouped());
     EXPECT_TRUE(grouped->HasColdMetadata());
     EXPECT_EQ(grouped->GroupLeaseRaw(), nullptr);
+    const auto pre_attach_deadline = now + std::chrono::seconds(30);
+    grouped->SetLeaseDeadline(pre_attach_deadline);
+    EXPECT_EQ(grouped->EvictionDeadline(), pre_attach_deadline);
     auto lease = std::make_shared<Lease>();
     const auto deadline = now + std::chrono::seconds(120);
     lease->SetDeadline(deadline);
@@ -356,6 +360,8 @@ TEST(EnvelopePartTest, ColdMetadataAllocatesLazilyAndReclaimsWhenIdle) {
     EXPECT_EQ(grouped->EvictionDeadline(), deadline);
     grouped->SetGroupLease(nullptr);
     EXPECT_EQ(grouped->GroupLeaseRaw(), nullptr);
+    EXPECT_EQ(grouped->EvictionDeadline(),
+              std::chrono::system_clock::time_point{});
     EXPECT_TRUE(grouped->IsGrouped());
     EXPECT_TRUE(grouped->HasColdMetadata());
 }
