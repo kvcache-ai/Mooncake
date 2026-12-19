@@ -30,6 +30,7 @@
 #include "client/p2p_client_service.h"
 #undef private
 
+#include "http_body_limit_test_helper.h"
 #include "test_p2p_server_helpers.h"
 #include "common/types.h"
 
@@ -164,6 +165,41 @@ TEST_F(P2PClientHttpEndpointsTest, HttpPutThenGet) {
     ASSERT_EQ(get_resp.status, 200) << "GET failed: status=" << get_resp.status
                                     << " body=" << get_resp.resp_body;
     EXPECT_EQ(get_resp.resp_body, body);
+}
+
+TEST_F(P2PClientHttpEndpointsTest, HttpBodyLimitAppliesWithLargerBufferPool) {
+    // Leave room in both pools for a write larger than the HTTP limit.
+    auto config = P2PClientConfigBuilder::build_p2p_real_client(
+        "localhost:" + std::to_string(getFreeTcpPort()), "P2PHANDSHAKE", "tcp",
+        std::nullopt, master_address_,
+        R"({"tiers": [{"type": "DRAM", "capacity": 134217728, "priority": 100}]})",
+        /*local_buffer_size=*/2 * kMaxHttpBodyBytes);
+    ASSERT_TRUE(config.has_value());
+    config->start_local_only = true;
+    config->client_rpc_port = 0;
+    config->http_port = 0;
+    config->local_transfer_mode = LocalTransferMode::MEMCPY;
+    auto created = P2PClientService::Create(*config);
+    ASSERT_TRUE(created.has_value());
+    const auto port = (*created)->GetHttpPort();
+    ASSERT_NE(port, 0);
+    const auto base = "http://127.0.0.1:" + std::to_string(port);
+    const auto put = base + "/put?key=http_body_limit";
+    const auto get = base + "/get?key=http_body_limit";
+
+    ExpectOversizedPostRejected(put);
+    EXPECT_EQ(HttpGet(base + "/get_key_count").resp_body, "0");
+    const auto original = HttpGet(base + "/config/write");
+    ASSERT_EQ(original.status, 200);
+    ExpectOversizedPostRejected(base + "/config/update_write");
+    EXPECT_EQ(HttpGet(base + "/config/write").resp_body, original.resp_body);
+
+    const auto result = HttpPost(put, std::string(kMaxHttpBodyBytes, 'x'));
+    ASSERT_EQ(result.status, 200) << result.resp_body;
+    const auto read = HttpGet(get);
+    ASSERT_EQ(read.status, 200);
+    ASSERT_EQ(read.resp_body.size(), static_cast<size_t>(kMaxHttpBodyBytes));
+    EXPECT_EQ(read.resp_body.find_first_not_of('x'), std::string::npos);
 }
 
 TEST_F(P2PClientHttpEndpointsTest, HttpPutUsesCurrentWriteConfig) {

@@ -37,6 +37,7 @@
 #include "config/hugepage_config.h"
 #include "environ.h"
 #include "environment_variables.h"
+#include "http_body_limit.h"
 #include "transfer_engine.h"
 #include "util/transfer_engine_utils.h"
 
@@ -77,6 +78,8 @@ P2PClientService::P2PClientService(
         try {
             http_server_ =
                 std::make_unique<coro_http::coro_http_server>(1, http_port_);
+            // Copied onto each connection at accept time.
+            http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
             LOG(INFO) << "Client HTTP server created on port " << http_port_;
         } catch (const std::exception& e) {
             LOG(ERROR) << "Failed to create client HTTP server: " << e.what();
@@ -718,6 +721,9 @@ std::shared_ptr<TransferEngine> P2PClientService::CreateTransferEngine(
     std::unique_ptr<AutoPortBinder>& reservation, ErrorCode& error) const {
     error = ErrorCode::OK;
     auto engine = std::make_shared<TransferEngine>();
+    // The Store never sends or reads TE notifications. Ordinary RDMA would
+    // register 32 MiB per endpoint for the unused notification channel.
+    engine->setRdmaNotifyEnabled(false);
     const auto& protocol = config.protocol;
     const bool use_tent = engine->isUsingTent();
 
