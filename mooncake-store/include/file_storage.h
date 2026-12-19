@@ -432,7 +432,8 @@ class FileStorage {
     bool FindDeadKeys(
         const std::vector<std::pair<int64_t, std::string>>& bucket_keys,
         bool offload_targets,
-        std::unordered_map<int64_t, std::vector<std::string>>& dead_keys);
+        std::unordered_map<int64_t, std::vector<std::string>>& dead_keys,
+        const std::unordered_set<int64_t>& recovering = {});
 
     // Unmaps stale local copies of offload targets, so a removed key that
     // was put again is offloaded afresh instead of skipped (#4487).
