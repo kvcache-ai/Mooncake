@@ -6411,6 +6411,93 @@ TEST_F(MasterServiceHATest, PutEndWritesBatchRecordOpLog) {
     EXPECT_EQ(2u, prefix.last_seq);
 }
 
+TEST_F(MasterServiceHATest, PutEndRejectedByOpLogAdmissionDoesNotPublish) {
+    const std::string cluster = "put_end_admission";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService service(MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(50)
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster)
+                              .set_oplog_batch_max_entries(1)
+                              .build());
+    auto* writer = InstallRejectingWriter(service, backend);
+    ASSERT_NE(nullptr, writer);
+
+    auto mounted = PrepareSimpleSegment(service, "put_end_admission_segment");
+    OpLogBatchStorage storage(cluster, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+
+    const std::string key = "not_yet_published";
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.preferred_segments = {"put_end_admission_segment"};
+    config.session_ids = std::vector<std::string>{"put-end-session"};
+    ASSERT_TRUE(
+        service.PutStart(mounted.client_id, key, kDefaultTenant, 1024, config)
+            .has_value());
+    auto finish = [&] {
+        return service.BatchPutEnd(mounted.client_id, {ObjectMeta{key, 123}},
+                                   kDefaultTenant, ReplicaType::MEMORY);
+    };
+    const auto expect_still_processing = [&] {
+        EXPECT_FALSE(service.GetReplicaList(key, kDefaultTenant));
+        const auto descriptors =
+            ReplicaDescriptorsForTesting(service, kDefaultTenant, key);
+        ASSERT_EQ(1u, descriptors.size());
+        EXPECT_EQ(ReplicaStatus::PROCESSING, descriptors.front().status);
+        auto exists = service.ProbeKey(key, kDefaultTenant);
+        ASSERT_TRUE(exists.has_value());
+        EXPECT_FALSE(*exists);
+    };
+    {
+        auto held = ReserveBatchSlotForTesting(service);
+        ASSERT_TRUE(held.has_value()) << toString(held.error());
+        auto results = finish();
+        ASSERT_EQ(1u, results.size());
+        ASSERT_FALSE(results.front());
+        EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED,
+                  results.front().error());
+        expect_still_processing();
+    }
+    writer->RejectCommitsWith(ErrorCode::PERSISTENT_FAIL);
+    auto rejected = finish();
+    ASSERT_EQ(1u, rejected.size());
+    ASSERT_FALSE(rejected.front());
+    EXPECT_EQ(ErrorCode::PERSISTENT_FAIL, rejected.front().error());
+    expect_still_processing();
+    writer->RejectCommitsWith(ErrorCode::OK);
+    auto committed = finish();
+    ASSERT_EQ(1u, committed.size());
+    ASSERT_TRUE(committed.front()) << toString(committed.front().error());
+    ReadBatchEventually(storage, 2, batch);
+    ASSERT_EQ(1u, batch.entries.size());
+    EXPECT_EQ(OpType::PUT_END, batch.entries[0].op_type);
+    EXPECT_EQ(kDefaultTenant.value(), batch.entries[0].tenant_id);
+    EXPECT_EQ(key, batch.entries[0].object_key);
+    MetadataPayload payload;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(payload, batch.entries[0].payload));
+    ASSERT_EQ(1u, payload.replicas.size());
+    EXPECT_EQ(ReplicaStatus::COMPLETE, payload.replicas.front().status);
+    EXPECT_EQ(mounted.client_id, payload.client_id);
+    EXPECT_EQ(1024u, payload.size);
+    EXPECT_EQ(123u, payload.object_checksum.value_or(0));
+    EXPECT_EQ("put-end-session", payload.session_id.value_or(""));
+    EXPECT_TRUE(service.GetReplicaList(key, kDefaultTenant));
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(prefix));
+    EXPECT_EQ(2u, prefix.batch_id);
+    EXPECT_EQ(2u, prefix.last_seq);
+
+    writer->RejectCommitsWith(ErrorCode::PERSISTENT_FAIL);
+    auto retried = finish();
+    ASSERT_EQ(1u, retried.size());
+    EXPECT_TRUE(retried.front());
+    EXPECT_EQ(1u, writer->rejected_commits());
+}
+
 TEST_F(MasterServiceHATest, PutEndVisibleBeforeBatchRecordDurable) {
     const std::string cluster_id = "test_batch_record_put_end_visible";
     auto backend = std::make_shared<BlockingBatchHaKvBackend>();

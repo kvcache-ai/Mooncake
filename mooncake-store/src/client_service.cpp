@@ -2329,6 +2329,20 @@ tl::expected<void, ErrorCode> Client::Put(
     if (!start_result) {
         ErrorCode err = start_result.error();
         if (err == ErrorCode::OBJECT_ALREADY_EXISTS) {
+            // A key left in PROCESSING after a failed PutEnd is still
+            // reported as OBJECT_ALREADY_EXISTS by PutStart. Treat it as
+            // success only if a readable replica actually exists.
+            auto readable = master_client_.ProbeKey(key);
+            if (!readable) {
+                LOG(ERROR) << "Failed to probe existing object key=" << key
+                           << ": " << toString(readable.error());
+                return tl::unexpected(readable.error());
+            }
+            if (!*readable) {
+                LOG(ERROR) << "object_already_exists but no replica is "
+                           << "readable key=" << key;
+                return tl::unexpected(ErrorCode::REPLICA_IS_NOT_READY);
+            }
             VLOG(1) << "object_already_exists key=" << key;
             return {};
         }
@@ -3112,7 +3126,35 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
                                      slice_lengths, config);
     for (size_t i : already_exists) {
         auto& op = ops[active_indices[i]];
-        if (!op.IsResolved() && op.replicas.empty()) {
+        if (op.IsResolved() || !op.replicas.empty()) {
+            continue;
+        }
+        bool duplicate_in_batch = false;
+        for (size_t j = 0; j < i; ++j) {
+            if (keys[j] == op.key && start_responses[j].has_value()) {
+                duplicate_in_batch = true;
+                break;
+            }
+        }
+        if (duplicate_in_batch) {
+            op.SetTerminalError(ErrorCode::OBJECT_ALREADY_EXISTS,
+                                PutOperationState::MASTER_FAILED,
+                                "Master failed to start put operation");
+            continue;
+        }
+        // PutStart reports OBJECT_ALREADY_EXISTS for an unreadable
+        // PROCESSING replica as well (for example after a failed PutEnd).
+        // Do not acknowledge such a duplicate as a successful write.
+        auto readable = master_client_.ProbeKey(op.key);
+        if (!readable) {
+            op.SetTerminalError(readable.error(),
+                                PutOperationState::MASTER_FAILED,
+                                "Master failed to probe existing object");
+        } else if (!*readable) {
+            op.SetTerminalError(ErrorCode::REPLICA_IS_NOT_READY,
+                                PutOperationState::MASTER_FAILED,
+                                "Existing object has no readable replica");
+        } else {
             op.SetTerminalError(ErrorCode::OBJECT_ALREADY_EXISTS,
                                 PutOperationState::MASTER_FAILED,
                                 "Master failed to start put operation");

@@ -23,6 +23,7 @@
 
 #include "allocator.h"
 #include "client_service.h"
+#include "master_client.h"
 #include "topology.h"
 #include "real_client.h"
 #include "types.h"
@@ -786,6 +787,34 @@ TEST_F(ClientIntegrationTest, BasicPutGetOperations) {
     auto remove_result = test_client_->Remove(key);
     ASSERT_TRUE(remove_result.has_value())
         << "Remove operation failed: " << toString(remove_result.error());
+    client_buffer_allocator_->deallocate(buffer, test_data.size());
+}
+
+// A PROCESSING object left by a failed PutEnd is reported as
+// OBJECT_ALREADY_EXISTS by PutStart, but it is not readable. Client::Put must
+// not acknowledge the retry as success until a readable replica exists.
+TEST_F(ClientIntegrationTest, PutExistingUnreadableKeyRejects) {
+    const std::string key = "put_existing_unreadable_key";
+    MasterClient writer(generate_uuid());
+    ASSERT_EQ(writer.Connect(master_address_), ErrorCode::OK);
+    ReplicateConfig config;
+    config.replica_num = 1;
+    ASSERT_TRUE(writer.PutStart(key, {4}, config).has_value());
+
+    const std::string test_data = "data";
+    void* buffer = client_buffer_allocator_->allocate(test_data.size());
+    memcpy(buffer, test_data.data(), test_data.size());
+    std::vector<Slice> slices{Slice{buffer, test_data.size()}};
+
+    auto put_result = test_client_->Put(key, slices, config);
+    ASSERT_FALSE(put_result.has_value());
+    EXPECT_EQ(put_result.error(), ErrorCode::REPLICA_IS_NOT_READY);
+
+    auto revoke = writer.PutRevoke(key, ReplicaType::ALL);
+    ASSERT_TRUE(revoke.has_value()) << toString(revoke.error());
+    auto retry_result = test_client_->Put(key, slices, config);
+    ASSERT_TRUE(retry_result.has_value())
+        << toString(retry_result.error());
     client_buffer_allocator_->deallocate(buffer, test_data.size());
 }
 
