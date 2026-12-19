@@ -184,59 +184,68 @@ def probe():
         5000,
     )
 
-    # Exercise the dedicated keepalive connection and its independence from reset.
-    lease = I64()
-    wrapper.call("EtcdStoreGrantLeaseWrapper", [I64, C.POINTER(I64)], 3, C.byref(lease))
-    keepalive_result = []
-    thread = threading.Thread(
-        target=lambda: keepalive_result.append(
-            wrapper.call("EtcdStoreKeepAliveWrapper", [I64], lease.value, expect=None)
-        ),
-        daemon=True,
-    )
-    thread.start()
-    wrapper.call("EtcdStoreWaitKeepAliveReadyWrapper", [I64, INT], lease.value, 5000)
-    lease_key, revision = b"/tls/lease", I64()
-    wrapper.call(
-        "EtcdStoreCreateWithLeaseWrapper",
-        [STR, INT, STR, INT, I64, C.POINTER(I64)],
-        lease_key,
-        len(lease_key),
-        value,
-        len(value),
-        lease.value,
-        C.byref(revision),
-    )
-    if settings.get("rotate_client_cert"):
-        root = Path(settings["env"][TLS_ENV[1]]).parent
-        os.environ[TLS_ENV[1]] = str(root / "expired-client.pem")
-        os.environ[TLS_ENV[2]] = str(root / "expired-client.key")
-        # Reset validates certificate files eagerly, but the TLS handshake is
-        # lazy. An expired, parseable certificate must fail the first operation.
-        wrapper.call("EtcdStoreResetClientWrapper", [STR], endpoint)
-        rotation_key = b"/tls/rotation"
-        assert (
-            wrapper.call(
-                "EtcdStorePutWrapper",
-                [STR, INT, STR, INT],
-                rotation_key,
-                len(rotation_key),
-                value,
-                len(value),
-                expect=None,
-            )
-            < 0
+    if settings.get("check_lease_renewal"):
+        # Exercise the dedicated keepalive connection and its independence from reset.
+        lease = I64()
+        wrapper.call(
+            "EtcdStoreGrantLeaseWrapper", [I64, C.POINTER(I64)], 2, C.byref(lease)
         )
-        os.environ[TLS_ENV[1]] = str(root / "rotated-client.pem")
-        os.environ[TLS_ENV[2]] = str(root / "rotated-client.key")
-    wrapper.call("EtcdStoreResetClientWrapper", [STR], endpoint)
-    time.sleep(5)  # Longer than the original lease TTL: requires successful renewal.
-    assert wrapper.read("EtcdStoreGetWrapper", lease_key, True) == value
-    wrapper.call("EtcdStoreCancelKeepAliveWrapper", [I64], lease.value)
-    thread.join(5)
-    assert not thread.is_alive() and keepalive_result == [-2], keepalive_result
-    wrapper.call("EtcdStoreRevokeLeaseWrapper", [I64], lease.value)
-    wrapper.call("SnapshotStoreDeleteWrapper", [STR, INT, INT], b"/tls/", 5, 1)
+        keepalive_result = []
+        thread = threading.Thread(
+            target=lambda: keepalive_result.append(
+                wrapper.call(
+                    "EtcdStoreKeepAliveWrapper", [I64], lease.value, expect=None
+                )
+            ),
+            daemon=True,
+        )
+        thread.start()
+        wrapper.call(
+            "EtcdStoreWaitKeepAliveReadyWrapper", [I64, INT], lease.value, 5000
+        )
+        lease_key, revision = b"/tls/lease", I64()
+        wrapper.call(
+            "EtcdStoreCreateWithLeaseWrapper",
+            [STR, INT, STR, INT, I64, C.POINTER(I64)],
+            lease_key,
+            len(lease_key),
+            value,
+            len(value),
+            lease.value,
+            C.byref(revision),
+        )
+        if settings.get("rotate_client_cert"):
+            root = Path(settings["env"][TLS_ENV[1]]).parent
+            os.environ[TLS_ENV[1]] = str(root / "expired-client.pem")
+            os.environ[TLS_ENV[2]] = str(root / "expired-client.key")
+            # Reset validates certificate files eagerly, but the TLS handshake is
+            # lazy. An expired, parseable certificate must fail the first operation.
+            wrapper.call("EtcdStoreResetClientWrapper", [STR], endpoint)
+            rotation_key = b"/tls/rotation"
+            assert (
+                wrapper.call(
+                    "EtcdStorePutWrapper",
+                    [STR, INT, STR, INT],
+                    rotation_key,
+                    len(rotation_key),
+                    value,
+                    len(value),
+                    expect=None,
+                )
+                < 0
+            )
+            os.environ[TLS_ENV[1]] = str(root / "rotated-client.pem")
+            os.environ[TLS_ENV[2]] = str(root / "rotated-client.key")
+        wrapper.call("EtcdStoreResetClientWrapper", [STR], endpoint)
+        time.sleep(
+            3.5
+        )  # Longer than the original lease TTL: requires successful renewal.
+        assert wrapper.read("EtcdStoreGetWrapper", lease_key, True) == value
+        wrapper.call("EtcdStoreCancelKeepAliveWrapper", [I64], lease.value)
+        thread.join(5)
+        assert not thread.is_alive() and keepalive_result == [-2], keepalive_result
+        wrapper.call("EtcdStoreRevokeLeaseWrapper", [I64], lease.value)
+        wrapper.call("SnapshotStoreDeleteWrapper", [STR, INT, INT], b"/tls/", 5, 1)
     wrapper.lib.EtcdCloseWrapper()
 
 
@@ -269,7 +278,9 @@ class EtcdTLSIntegrationTest(unittest.TestCase):
                 "req",
                 "-x509",
                 "-newkey",
-                "rsa:2048",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
                 "-nodes",
                 "-days",
                 "1",
@@ -291,7 +302,9 @@ class EtcdTLSIntegrationTest(unittest.TestCase):
                 "req",
                 "-new",
                 "-newkey",
-                "rsa:2048",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
                 "-nodes",
                 "-subj",
                 f"/CN={name}",
@@ -436,10 +449,10 @@ class EtcdTLSIntegrationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_plaintext_baseline(self):
-        self.run_probe("plaintext")
+        self.run_probe("plaintext", options={"check_lease_renewal": True})
 
     def test_server_tls_ca_only(self):
-        self.run_probe("tls")
+        self.run_probe("tls", options={"check_lease_renewal": True})
 
     def test_mtls_after_library_load(self):
         self.run_probe("mtls")
@@ -485,7 +498,10 @@ class EtcdTLSIntegrationTest(unittest.TestCase):
         self.run_probe("mtls", options={"recover_handshake": True})
 
     def test_reset_reloads_client_certificate_without_stopping_keepalive(self):
-        self.run_probe("mtls", options={"rotate_client_cert": True})
+        self.run_probe(
+            "mtls",
+            options={"rotate_client_cert": True, "check_lease_renewal": True},
+        )
 
     def test_http_cannot_disable_configured_tls(self):
         self.run_probe(
