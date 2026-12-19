@@ -6,6 +6,7 @@ list(REMOVE_ITEM ENGINE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/config.cpp"
      "${CMAKE_CURRENT_SOURCE_DIR}/transfer_metadata_plugin.cpp")
 set(TRANSFER_ENGINE_METRICS_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/metrics_exporter.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/rail_metrics.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/transfer_engine_metrics.cpp")
 if(NOT WITH_METRICS)
   list(REMOVE_ITEM ENGINE_SOURCES ${TRANSFER_ENGINE_METRICS_SOURCES})
@@ -117,10 +118,10 @@ if(USE_CUDA)
   target_include_directories(transfer_engine
                              PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
   if(USE_CXI)
-    target_link_libraries(transfer_engine PUBLIC CUDA::cuda_driver CUDA::cudart
+    target_link_libraries(transfer_engine PUBLIC ${CMAKE_DL_LIBS} CUDA::cudart
                                                  rt)
   else()
-    target_link_libraries(transfer_engine PUBLIC CUDA::cuda_driver CUDA::cudart
+    target_link_libraries(transfer_engine PUBLIC ${CMAKE_DL_LIBS} CUDA::cudart
                                                  rt mlx5)
   endif()
   if(USE_NVMEOF)

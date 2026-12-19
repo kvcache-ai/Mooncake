@@ -22,7 +22,7 @@
 #include <unistd.h>
 
 #ifdef USE_CUDA
-#include <cuda.h>
+#include "cuda_driver.h"
 #include <cuda_runtime.h>
 #endif
 
@@ -72,6 +72,17 @@ constexpr int kGdrFailureThreshold = 2;
 // Friend accessor for driving initializeContexts() without a full install().
 class RdmaTransportTestPeer {
    public:
+    static void setDestDeviceAffinity(Workers& workers, bool enabled) {
+        workers.dest_device_affinity_ = enabled;
+    }
+
+    // The transport config is private; rail settings reach a RailMonitor only
+    // through load(conf), so tests must edit it before the first path.
+    static void setTransportConf(RdmaTransport& transport, const char* key,
+                                 int value) {
+        transport.conf_->set(key, value);
+    }
+
     static Status generatePostPath(Workers& workers, RdmaSlice* slice) {
         const int previous = tl_wid;
         tl_wid = 0;
@@ -299,6 +310,19 @@ class RdmaTransportTestPeer {
         return workers.worker_context_[i];
     }
 
+    // Rail monitor a worker lane created for a peer. Null until the first
+    // path is generated, because getOrCreateRail() runs on demand.
+    static std::shared_ptr<RailMonitor> findRail(
+        Workers& workers, size_t worker_id, const std::string& machine_id) {
+        auto& rails = workers.worker_context_[worker_id].rails;
+        auto it = rails.find(machine_id);
+        return it == rails.end() ? nullptr : it->second;
+    }
+
+    static bool affinityMissWarned(Workers& workers) {
+        return workers.affinity_miss_warned_.load();
+    }
+
     static void stopAcceptingSubmits(Workers& workers) {
         workers.accepting_submits_.store(false, std::memory_order_release);
     }
@@ -349,6 +373,10 @@ class RdmaTransportTestPeer {
 class RdmaContextTestPeer {
    public:
     static IbvSymbols& verbs(RdmaContext& context) { return context.verbs_; }
+
+    static void initForkCompatibility(const IbvSymbols& verbs) {
+        RdmaContext::initForkCompatibility(verbs);
+    }
 
     // Memory regions the context currently holds, as registerMemReg() and
     // unregisterMemReg() account for them.
@@ -439,6 +467,7 @@ class TicketLockTestPeer {
 
 class RdmaEndPointTestPeer {
    public:
+    using BoundedSliceQueue = RdmaEndPoint::BoundedSliceQueue;
     static RdmaAddressSnapshot localAddress(const RdmaEndPoint& endpoint) {
         return endpoint.local_address_;
     }
@@ -733,6 +762,168 @@ TEST_F(RdmaMluSliceMetadataLifetimeTest,
     ASSERT_TRUE(RdmaTransportTestPeer::generatePostPath(*workers_, &next).ok());
     EXPECT_EQ(next.target_dev_id, 1);
     RdmaTransportTestPeer::releaseSliceQuota(*workers_, &next, 0, 0);
+}
+
+TEST_F(RdmaSliceMetadataLifetimeTest, AffinityRetryRechargesPinnedNic) {
+    RdmaTransportTestPeer::setDestDeviceAffinity(*workers_, true);
+    workers_->getDeviceSelector()->setSmartSelection(true);
+
+    RdmaTask task;
+    task.request = request_;
+    RdmaSlice slice;
+    slice.task = &task;
+    slice.source_addr = request_.source;
+    slice.target_addr = request_.target_offset;
+    slice.length = request_.length;
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &slice).ok());
+    const int pinned = slice.source_dev_id;
+    ASSERT_GE(pinned, 0);
+    EXPECT_EQ(slice.target_dev_id, pinned);
+    EXPECT_EQ(slice.charged_dev.load(), pinned);
+    EXPECT_EQ(workers_->getDeviceSelector()->getInflightBytes(pinned),
+              slice.length);
+
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &slice, 0, 0);
+    EXPECT_EQ(slice.charged_dev.load(), -1);
+    EXPECT_EQ(workers_->getDeviceSelector()->getInflightBytes(pinned), 0u);
+
+    slice.retry_count = 1;
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &slice).ok());
+    EXPECT_EQ(slice.source_dev_id, pinned);
+    EXPECT_EQ(slice.target_dev_id, pinned);
+    EXPECT_EQ(slice.charged_dev.load(), pinned);
+    EXPECT_EQ(workers_->getDeviceSelector()->getInflightBytes(pinned),
+              slice.length);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &slice, 0, 0);
+}
+
+// The switch cannot pin a rail when the peer has no NIC of the same name. That
+// must stay a warning plus the normal selection path, not a failure, and the
+// warning must not repeat for every slice.
+TEST_F(RdmaSliceMetadataLifetimeTest, AffinityWithoutSameNameWarnsOnce) {
+    RdmaTransportTestPeer::setDestDeviceAffinity(*workers_, true);
+    ASSERT_TRUE(
+        peer_->segmentManager()
+            .updateLocal([&](SegmentDesc& segment) {
+                segment = *metadata_->segmentManager().getLocal();
+                segment.name = peer_name_;
+                segment.rpc_server_addr = peer_name_;
+                segment.machine_id = "different-machine";
+                auto& topo =
+                    std::get<MemorySegmentDesc>(segment.detail).topology;
+                topo.nic_list_[0].name = "rn_0";
+                topo.nic_list_[1].name = "rn_1";
+                return Status::OK();
+            })
+            .ok());
+    metadata_->segmentManager().invalidateRemote(request_.target_id);
+    EXPECT_FALSE(RdmaTransportTestPeer::affinityMissWarned(*workers_));
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        RdmaTask task;
+        task.request = request_;
+        RdmaSlice slice;
+        slice.task = &task;
+        slice.source_addr = request_.source;
+        slice.target_addr = request_.target_offset;
+        slice.length = request_.length;
+        ASSERT_TRUE(
+            RdmaTransportTestPeer::generatePostPath(*workers_, &slice).ok());
+        // No same-name peer, so the memory-tier path still picks a device.
+        EXPECT_GE(slice.source_dev_id, 0);
+        EXPECT_GE(slice.target_dev_id, 0);
+        RdmaTransportTestPeer::releaseSliceQuota(*workers_, &slice, 0, 0);
+    }
+    // The flag latches on the first miss, so later slices stay quiet.
+    EXPECT_TRUE(RdmaTransportTestPeer::affinityMissWarned(*workers_));
+}
+
+TEST_F(RdmaSliceMetadataLifetimeTest, AffinityWithoutSameNameStillRotates) {
+    RdmaTransportTestPeer::setDestDeviceAffinity(*workers_, true);
+    ASSERT_TRUE(
+        peer_->segmentManager()
+            .updateLocal([&](SegmentDesc& segment) {
+                segment = *metadata_->segmentManager().getLocal();
+                segment.name = peer_name_;
+                segment.rpc_server_addr = peer_name_;
+                segment.machine_id = "different-machine";
+                auto& topo =
+                    std::get<MemorySegmentDesc>(segment.detail).topology;
+                topo.nic_list_[0].name = "rn_0";
+                topo.nic_list_[1].name = "rn_1";
+                return Status::OK();
+            })
+            .ok());
+    metadata_->segmentManager().invalidateRemote(request_.target_id);
+
+    RdmaTask task;
+    task.request = request_;
+    RdmaSlice slice;
+    slice.task = &task;
+    slice.source_addr = request_.source;
+    slice.target_addr = request_.target_offset;
+    slice.length = request_.length;
+    slice.source_dev_id = 0;
+    slice.target_dev_id = 0;
+    slice.retry_count = 1;
+    slice.charged_dev = -1;
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &slice).ok());
+    // Fallback records the pair it picked. The optimal path does not.
+    EXPECT_GE(slice.last_fallback_idx, 0);
+    EXPECT_EQ(slice.charged_dev.load(), slice.source_dev_id);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &slice, 0, 0);
+}
+
+// Pinned rail rejected by admit(): the slice must fail on that rail instead of
+// rotating to another remote NIC, and the chosen pair must not change.
+TEST_F(RdmaSliceMetadataLifetimeTest, AffinityPinnedRailRejectedFailsSlice) {
+    // Keep the paused rail from arming an exploratory probe mid-test: with the
+    // default one-second interval a slow machine could admit the retry instead
+    // of rejecting it.
+    RdmaTransportTestPeer::setTransportConf(
+        transport_, RailMonitor::kCfgProbeIntervalSecs, 3600);
+    RdmaTransportTestPeer::setDestDeviceAffinity(*workers_, true);
+
+    RdmaTask task;
+    task.request = request_;
+    RdmaSlice slice;
+    slice.task = &task;
+    slice.source_addr = request_.source;
+    slice.target_addr = request_.target_offset;
+    slice.length = request_.length;
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &slice).ok());
+    const int pinned = slice.source_dev_id;
+    ASSERT_GE(pinned, 0);
+    ASSERT_EQ(slice.target_dev_id, pinned);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &slice, 0, 0);
+
+    // Pause the same-name rail so admit() rejects the retry. The default
+    // threshold is 3 and the test topology is unchanged, so three failures
+    // within the error window arm the cooldown.
+    auto rail =
+        RdmaTransportTestPeer::findRail(*workers_, 0, "different-machine");
+    ASSERT_NE(rail, nullptr);
+    for (int i = 0; i < 3; ++i) rail->markFailed(pinned, pinned, 0);
+    ASSERT_FALSE(rail->isAvailable(pinned, pinned));
+
+    slice.retry_count = 1;
+    auto status = RdmaTransportTestPeer::generatePostPath(*workers_, &slice);
+    EXPECT_FALSE(status.ok());
+    const std::string message(status.message());
+    EXPECT_NE(message.find("Same-name remote NIC is not available"),
+              std::string::npos)
+        << message;
+    // Fail closed: neither side moves to another NIC.
+    EXPECT_EQ(slice.source_dev_id, pinned);
+    EXPECT_EQ(slice.target_dev_id, pinned);
+    // A rejected attempt charges nothing, so the retry cannot leak quota.
+    EXPECT_EQ(slice.charged_dev.load(), -1);
+    EXPECT_EQ(workers_->getDeviceSelector()->getInflightBytes(pinned), 0u);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &slice, 0, 0);
 }
 
 TEST_F(RdmaSliceMetadataLifetimeTest,
@@ -1143,6 +1334,21 @@ TEST(RdmaParamsTest, DefaultsKeepLaneCountsAligned) {
     EXPECT_EQ(params.endpoint.qp_mul_factor, params.num_lanes);
     EXPECT_EQ(params.workers.num_workers, params.num_lanes);
     EXPECT_EQ(params.endpoint.path_mtu, IBV_MTU_4096);
+}
+
+// Slice timeouts subtract two of these timestamps. A wall-clock step between
+// them must not change the result, so they come from the monotonic clock.
+TEST(RdmaSliceClockTest, TimestampsComeFromTheMonotonicClock) {
+    auto monotonic_ns = [] {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return int64_t{ts.tv_sec} * 1000000000 + ts.tv_nsec;
+    };
+    const int64_t before = monotonic_ns();
+    const int64_t now = getCurrentTimeInNano();
+    const int64_t after = monotonic_ns();
+    EXPECT_GE(now, before);
+    EXPECT_LE(now, after);
 }
 
 TEST(RdmaSubBatchTest, ReportsTaskCount) {
@@ -1946,6 +2152,18 @@ TEST(RdmaContextPortSpeedTest, EffectiveSpeedVerbIsOptional) {
     // Mandatory symbols resolve regardless of the optional one.
     EXPECT_NE(sym.ibv_query_port_default, nullptr);
     EXPECT_NE(sym.ibv_open_device, nullptr);
+}
+
+// ibv_fork_init() fails with EINVAL once memory is registered, even where
+// the kernel makes fork protection unnecessary. The context must report that
+// and go on rather than abort the process.
+int forkInitFailsWithEinval() { return EINVAL; }
+
+TEST(RdmaContextForkInitTest, FailureIsLoggedNotFatal) {
+    IbvSymbols verbs = IbvLoader::Instance().sym();
+    verbs.ibv_fork_init = &forkInitFailsWithEinval;
+    RdmaContextTestPeer::initForkCompatibility(verbs);
+    SUCCEED();
 }
 
 // Verbs stand-ins wired through RdmaContextTestPeer::verbs(). Plain function
@@ -3606,6 +3824,126 @@ TEST(RdmaWorkersOwnershipTest, SweepByAnotherLaneIsRoutedToTheOwner) {
     task->deref();
 }
 
+TEST(TentUpdateSliceStatusTest, SingleSliceDoesNotOverwriteCanceledTask) {
+    auto* task = RdmaTaskStorage::Get().allocate();
+    task->num_slices = 1;
+    task->status_word = CANCELED;
+    task->ref_count.store(2, std::memory_order_relaxed);
+
+    auto* slice = RdmaSliceStorage::Get().allocate();
+    slice->task = task;
+    slice->length = 4096;
+    slice->word = PENDING;
+
+    EXPECT_TRUE(updateSliceStatus(slice, COMPLETED));
+    EXPECT_EQ(task->status_word, CANCELED);
+    EXPECT_EQ(task->ref_count.load(std::memory_order_acquire), 1);
+
+    RdmaSliceStorage::Get().deallocate(slice);
+    task->deref();
+}
+
+TEST(TentSlabAllocatorTest, ExitingThreadReturnsCachedBlocksToGlobalPool) {
+    struct EphemeralObj {
+        uint64_t magic = 0xabcdef0123456789ULL;
+    };
+    auto& slab = Slab<EphemeralObj>::Get();
+    // Stay strictly below kMaxFreeListSizeInThread so nothing overflows to
+    // the global free list before the thread exits.
+    constexpr size_t kCount = SlabBase::kMaxFreeListSizeInThread / 2;
+    std::unordered_set<EphemeralObj*> thread_blocks;
+    thread_blocks.reserve(kCount);
+    std::thread short_lived([&]() {
+        std::vector<EphemeralObj*> ptrs;
+        ptrs.reserve(kCount);
+        for (size_t i = 0; i < kCount; ++i) {
+            auto* p = slab.allocate();
+            ASSERT_NE(p, nullptr);
+            ptrs.push_back(p);
+            thread_blocks.insert(p);
+        }
+        for (auto* p : ptrs) slab.deallocate(p);
+    });
+    short_lived.join();
+
+    // A fresh thread must reuse the exited thread's returned blocks from the
+    // global pool instead of leaking them for the process lifetime.
+    std::thread consumer([&]() {
+        std::vector<EphemeralObj*> reused;
+        reused.reserve(kCount);
+        size_t hits = 0;
+        for (size_t i = 0; i < kCount; ++i) {
+            auto* p = slab.allocate();
+            ASSERT_NE(p, nullptr);
+            if (thread_blocks.count(p)) ++hits;
+            reused.push_back(p);
+        }
+        EXPECT_EQ(hits, kCount);
+        for (auto* p : reused) slab.deallocate(p);
+    });
+    consumer.join();
+}
+
+TEST(TentSlabAllocatorTest, ThreadExitAfterSlabDestroyedIsSafe) {
+    std::atomic<bool> cached{false};
+    std::atomic<bool> slab_destroyed{false};
+    std::thread worker;
+    {
+        SlabBase local_slab(64);
+        worker = std::thread([&]() {
+            void* p = local_slab.allocate();
+            EXPECT_NE(p, nullptr);
+            if (p) local_slab.deallocate(p);
+            cached.store(true, std::memory_order_release);
+            while (!slab_destroyed.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        });
+        while (!cached.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    }
+    slab_destroyed.store(true, std::memory_order_release);
+    worker.join();
+}
+
+TEST(TentSlabAllocatorTest, CrossThreadGlobalFreeListTransfer) {
+    struct CrossThreadObj {
+        uint64_t val = 42;
+    };
+    auto& slab = Slab<CrossThreadObj>::Get();
+    constexpr size_t kCount = SlabBase::kMaxFreeListSizeInThread + 1024;
+    std::vector<CrossThreadObj*> produced;
+    produced.reserve(kCount);
+    std::thread producer([&]() {
+        for (size_t i = 0; i < kCount; ++i) {
+            auto* p = slab.allocate();
+            ASSERT_NE(p, nullptr);
+            p->val = i + 1;
+            produced.push_back(p);
+        }
+    });
+    producer.join();
+
+    // Consumer deallocates on a different thread, overflowing its local ring
+    // into the global vector free list.
+    std::thread consumer([&]() {
+        for (auto* p : produced) slab.deallocate(p);
+    });
+    consumer.join();
+
+    // Another thread refills from the global vector free list.
+    std::vector<CrossThreadObj*> reallocated;
+    reallocated.reserve(kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        auto* p = slab.allocate();
+        ASSERT_NE(p, nullptr);
+        EXPECT_EQ(p->val, 42u);
+        reallocated.push_back(p);
+    }
+    for (auto* p : reallocated) slab.deallocate(p);
+}
+
 // What the completion path owes the NIC's accounting, driven with a
 // synthesized work completion: a successful one hands back the slice's
 // charge and its place in the backlog, then feeds the meter the bytes it
@@ -4438,6 +4776,36 @@ TEST_F(RdmaWorkersSharedQpTest,
         EXPECT_EQ(slice->word, PENDING);
         EXPECT_EQ(slice->completions_owed.fetch_sub(1), 1);
     }
+}
+
+TEST_F(RdmaWorkersSharedQpTest, AcknowledgeBatchReportsOnlyActualTransitions) {
+    auto* s_ok = makeSlice();
+    auto* s_canceled = makeSlice();
+    auto* s_missing = makeSlice();
+    RdmaEndPointTestPeer::pretendPosted(endpoint_, 0, s_ok);
+    RdmaEndPointTestPeer::pretendPosted(endpoint_, 0, s_canceled);
+    // Simulate a concurrent cancel/timeout resolving s_canceled before poll.
+    ASSERT_TRUE(updateSliceStatus(s_canceled, CANCELED));
+
+    RdmaSlice* batch[3] = {s_ok, s_canceled, s_missing};
+    uint8_t transitioned[3] = {0xff, 0xff, 0xff};
+    const size_t popped =
+        endpoint_->acknowledgeBatch(0, batch, 3, COMPLETED, {}, transitioned);
+
+    EXPECT_EQ(popped, 2u);
+    EXPECT_EQ(transitioned[0], 1u);
+    EXPECT_EQ(transitioned[1], 0u);
+    EXPECT_EQ(transitioned[2], 0u);
+    EXPECT_EQ(s_ok->word, COMPLETED);
+    EXPECT_EQ(s_canceled->word, CANCELED);
+    EXPECT_EQ(s_missing->word, PENDING);
+    EXPECT_TRUE(RdmaEndPointTestPeer::queueEmpty(endpoint_, 0));
+    EXPECT_EQ(RdmaEndPointTestPeer::wrDepth(endpoint_, 0), 0);
+    EXPECT_EQ(cq_.getQuota(), 0);
+    // Caller pays completions_owed after post-ack handling.
+    EXPECT_EQ(s_ok->completions_owed.fetch_sub(1), 1);
+    EXPECT_EQ(s_canceled->completions_owed.fetch_sub(1), 1);
+    EXPECT_TRUE(updateSliceStatus(s_missing, CANCELED));
 }
 
 TEST_F(RdmaWorkersSharedQpTest, TimeoutSweepGivesTheOtherLaneItsSliceBack) {
@@ -5936,15 +6304,16 @@ TEST(RdmaQuiesceTest, SynchronizeDevicesDoesNotCreateIdlePrimaryContexts) {
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
         GTEST_SKIP() << "need at least 2 CUDA devices";
     }
-    ASSERT_EQ(cuInit(0), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuInit)(0), CUDA_SUCCESS);
 
     auto primary_active = [](int device) {
         CUdevice cu_dev = 0;
-        if (cuDeviceGet(&cu_dev, device) != CUDA_SUCCESS) return false;
+        if (MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&cu_dev, device) != CUDA_SUCCESS)
+            return false;
         unsigned int flags = 0;
         int active = 0;
-        return cuDevicePrimaryCtxGetState(cu_dev, &flags, &active) ==
-                   CUDA_SUCCESS &&
+        return MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxGetState)(
+                   cu_dev, &flags, &active) == CUDA_SUCCESS &&
                active != 0;
     };
 
@@ -6404,6 +6773,132 @@ TEST(RdmaBufferRegistrationGapTest, ANicWithoutAContextIsNotAFailure) {
         ASSERT_EQ(RdmaContextTestPeer::unbindResources(*context), 0);
         RdmaContextTestPeer::unbindDevice(*context);
     }
+}
+
+TEST(TentSlabAllocatorTest, LargeBatchReuseAcrossGlobalFreeList) {
+    struct TestObj {
+        uint64_t magic = 0x123456789abcdef0ULL;
+        uint64_t tag = 0;
+    };
+    auto& slab = Slab<TestObj>::Get();
+    constexpr size_t kCount = SlabBase::kMaxFreeListSizeInThread + 2048;
+    std::vector<TestObj*> objs;
+    objs.reserve(kCount);
+    std::unordered_set<TestObj*> unique;
+    unique.reserve(kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        auto* p = slab.allocate();
+        ASSERT_NE(p, nullptr);
+        EXPECT_EQ(p->magic, 0x123456789abcdef0ULL);
+        p->tag = i;
+        objs.push_back(p);
+        EXPECT_TRUE(unique.insert(p).second);
+    }
+    for (auto* p : objs) slab.deallocate(p);
+
+    std::vector<TestObj*> reused;
+    reused.reserve(kCount);
+    unique.clear();
+    for (size_t i = 0; i < kCount; ++i) {
+        auto* p = slab.allocate();
+        ASSERT_NE(p, nullptr);
+        EXPECT_EQ(p->tag, 0u);
+        reused.push_back(p);
+        EXPECT_TRUE(unique.insert(p).second);
+    }
+    for (auto* p : reused) slab.deallocate(p);
+}
+
+TEST(TentInflightSliceSetTest, InsertEraseRehashAndBackwardShift) {
+    RdmaTransportTestPeer::WorkerContext ctx;
+    constexpr size_t kCount = 3000;
+    std::vector<RdmaSlice*> ptrs;
+    ptrs.reserve(kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        ptrs.push_back(reinterpret_cast<RdmaSlice*>((i + 1) * 64));
+    }
+
+    EXPECT_TRUE(ctx.inflight_slice_set.empty());
+    for (auto* p : ptrs) ctx.inflight_slice_set.insert(p);
+    ctx.inflight_slice_set.insert(ptrs[0]);
+    EXPECT_EQ(ctx.inflight_slice_set.size(), kCount);
+    for (auto* p : ptrs) EXPECT_EQ(ctx.inflight_slice_set.count(p), 1u);
+
+    for (size_t i = 0; i < kCount; i += 2) {
+        EXPECT_EQ(ctx.inflight_slice_set.erase(ptrs[i]), 1u);
+        EXPECT_EQ(ctx.inflight_slice_set.erase(ptrs[i]), 0u);
+    }
+    EXPECT_EQ(ctx.inflight_slice_set.size(), kCount / 2);
+
+    size_t iterated = 0;
+    for (auto* p : ctx.inflight_slice_set) {
+        EXPECT_EQ(ctx.inflight_slice_set.count(p), 1u);
+        ++iterated;
+    }
+    EXPECT_EQ(iterated, kCount / 2);
+
+    for (size_t i = 1; i < kCount; i += 2) {
+        EXPECT_EQ(ctx.inflight_slice_set.count(ptrs[i]), 1u);
+        EXPECT_EQ(ctx.inflight_slice_set.erase(ptrs[i]), 1u);
+    }
+    EXPECT_TRUE(ctx.inflight_slice_set.empty());
+}
+
+TEST(TentBoundedSliceQueueTest, FlatSetMembershipAndMultiQueueRetries) {
+    RdmaSlice s0{}, s1{}, s2{};
+    RdmaEndPointTestPeer::BoundedSliceQueue q0(4);
+    RdmaEndPointTestPeer::BoundedSliceQueue q1(4);
+    EXPECT_TRUE(q0.empty());
+    EXPECT_FALSE(q0.contains(&s0));
+
+    q0.push(&s0);
+    q0.push(&s1);
+    q0.push(&s2);
+    // Simulate a slice retried onto a second QP while still tracked in q0.
+    q1.push(&s1);
+    EXPECT_TRUE(q0.contains(&s0));
+    EXPECT_TRUE(q0.contains(&s1));
+    EXPECT_TRUE(q0.contains(&s2));
+    EXPECT_TRUE(q1.contains(&s1));
+
+    EXPECT_EQ(q0.pop(), &s0);
+    EXPECT_FALSE(q0.contains(&s0));
+    EXPECT_EQ(q0.pop(), &s1);
+    EXPECT_FALSE(q0.contains(&s1));
+    // Popping from q0 must not disturb q1 membership.
+    EXPECT_TRUE(q1.contains(&s1));
+    EXPECT_EQ(q1.pop(), &s1);
+    EXPECT_FALSE(q1.contains(&s1));
+    EXPECT_EQ(q0.pop(), &s2);
+    EXPECT_TRUE(q0.empty());
+}
+
+TEST(TentUpdateSliceStatusTest, SingleSliceCompletedFastPath) {
+    auto* task = RdmaTaskStorage::Get().allocate();
+    task->num_slices = 1;
+    task->status_word = PENDING;
+    task->transferred_bytes = 0;
+    task->ref_count.store(2, std::memory_order_relaxed);
+
+    auto* slice = RdmaSliceStorage::Get().allocate();
+    slice->task = task;
+    slice->length = 4096;
+    slice->word = PENDING;
+
+    EXPECT_TRUE(updateSliceStatus(slice, COMPLETED));
+    EXPECT_EQ(slice->word, COMPLETED);
+    EXPECT_EQ(task->status_word, COMPLETED);
+    EXPECT_EQ(task->transferred_bytes, 4096u);
+    EXPECT_EQ(task->success_slices.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(task->resolved_slices.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(task->ref_count.load(std::memory_order_acquire), 1);
+
+    EXPECT_FALSE(updateSliceStatus(slice, COMPLETED));
+    EXPECT_EQ(task->ref_count.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(task->transferred_bytes, 4096u);
+
+    RdmaSliceStorage::Get().deallocate(slice);
+    task->deref();
 }
 
 }  // namespace

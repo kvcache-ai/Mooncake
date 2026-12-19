@@ -129,6 +129,14 @@ static bool peerMemoryModuleLoaded() {
 }
 
 void loadGlobalConfig(GlobalConfig& config) {
+    if (const char* value = std::getenv("MC_ASCEND_STANDALONE_PAIRWISE");
+        value != nullptr && value[0] != '\0') {
+        parseBoolConfigEnv(value, "MC_ASCEND_STANDALONE_PAIRWISE",
+                           config.ascend_standalone_pairwise);
+    } else if (const char* legacy = std::getenv("ASCEND_STANDALONE_PAIRWISE")) {
+        parseBoolConfigEnv(legacy, "ASCEND_STANDALONE_PAIRWISE",
+                           config.ascend_standalone_pairwise);
+    }
     // Without a peer-memory module, ibv_reg_mr() fails with EFAULT at the
     // first GPU buffer, so the dma_buf export is the default there;
     // WITH_NVIDIA_PEERMEM below still decides when set.
@@ -255,6 +263,36 @@ void loadGlobalConfig(GlobalConfig& config) {
         }
     }
 
+    const char* max_recv_wr_env = std::getenv("MC_MAX_RECV_WR");
+    if (max_recv_wr_env) {
+        int val = atoi(max_recv_wr_env);
+        if (val > 0 && val <= UINT16_MAX)
+            config.max_recv_wr = val;
+        else
+            LOG(WARNING)
+                << "Ignore value from environment variable MC_MAX_RECV_WR";
+    }
+
+    const char* max_rd_atomic_env = std::getenv("MC_MAX_RD_ATOMIC");
+    if (max_rd_atomic_env) {
+        int val = atoi(max_rd_atomic_env);
+        if (val > 0 && val <= UINT8_MAX)
+            config.max_rd_atomic = val;
+        else
+            LOG(WARNING)
+                << "Ignore value from environment variable MC_MAX_RD_ATOMIC";
+    }
+
+    const char* max_dest_rd_atomic_env = std::getenv("MC_MAX_DEST_RD_ATOMIC");
+    if (max_dest_rd_atomic_env) {
+        int val = atoi(max_dest_rd_atomic_env);
+        if (val > 0 && val <= UINT8_MAX)
+            config.max_dest_rd_atomic = val;
+        else
+            LOG(WARNING) << "Ignore value from environment variable "
+                            "MC_MAX_DEST_RD_ATOMIC";
+    }
+
     const char* signal_interval_env = std::getenv("MC_RDMA_SIGNAL_INTERVAL");
     if (signal_interval_env) {
         int val = atoi(signal_interval_env);
@@ -344,6 +382,17 @@ void loadGlobalConfig(GlobalConfig& config) {
         }
     }
 
+    if (const char* max_seg_size_env = std::getenv("MC_MAX_SEG_SIZE")) {
+        const auto parsed = TryParseInteger<uint64_t>(
+            max_seg_size_env, {.trim_ascii_whitespace = true});
+        if (parsed.has_value() && *parsed > 0) {
+            config.max_seg_size = *parsed;
+        } else {
+            LOG(WARNING)
+                << "Ignore value from environment variable MC_MAX_SEG_SIZE";
+        }
+    }
+
     const char* retry_cnt_env = std::getenv("MC_RETRY_CNT");
     if (retry_cnt_env) {
         size_t val = atoi(retry_cnt_env);
@@ -419,6 +468,22 @@ void loadGlobalConfig(GlobalConfig& config) {
         else
             LOG(WARNING) << "Ignore value from environment variable "
                             "MC_HANDSHAKE_CONNECT_TIMEOUT";
+    }
+
+    const char* handshake_recv_timeout =
+        std::getenv("MC_HANDSHAKE_RECV_TIMEOUT");
+    if (handshake_recv_timeout) {
+        uint16_t seconds = 0;
+        const char* end =
+            handshake_recv_timeout + strlen(handshake_recv_timeout);
+        auto [ptr, ec] = std::from_chars(handshake_recv_timeout, end, seconds);
+        if (ec == std::errc() && ptr == end && seconds > 0 && seconds < 3600) {
+            config.handshake_recv_timeout = seconds;
+        } else {
+            LOG(WARNING) << "Ignoring MC_HANDSHAKE_RECV_TIMEOUT="
+                         << handshake_recv_timeout
+                         << ". Expected an integer from 1 to 3599 seconds";
+        }
     }
 
     const char* rdma_rail_pause_seconds =
@@ -601,6 +666,29 @@ void loadGlobalConfig(GlobalConfig& config) {
     parseNicPeerAffinity(std::getenv("MC_NIC_PEER_AFFINITY"),
                          config.nic_peer_affinity);
 
+    // Resolved before the clash below, so that next to
+    // MC_ENABLE_HCA_PEER_AFFINITY the option is ignored whatever
+    // MC_ENABLE_DEST_DEVICE_AFFINITY says, and that clash then applies as is.
+    if (const char* value = std::getenv("MC_RDMA_WRITE_PREFER_DEST_NIC")) {
+        parseBoolConfigEnv(value, "MC_RDMA_WRITE_PREFER_DEST_NIC",
+                           config.rdma_write_prefer_dest_nic);
+    }
+    if (config.rdma_write_prefer_dest_nic) {
+        if (config.enable_hca_peer_affinity) {
+            LOG(ERROR) << "MC_RDMA_WRITE_PREFER_DEST_NIC and "
+                          "MC_ENABLE_HCA_PEER_AFFINITY cannot be enabled at "
+                          "the same time; ignoring "
+                          "MC_RDMA_WRITE_PREFER_DEST_NIC.";
+            config.rdma_write_prefer_dest_nic = false;
+        } else {
+            // The sender's NIC then follows the destination, and the peer
+            // must answer on the NIC of the same name. A worker reuses its
+            // last peer pick across slices, so the pairing covers every
+            // operation rather than WRITEs alone.
+            config.enable_dest_device_affinity = true;
+        }
+    }
+
     if (config.enable_hca_peer_affinity && config.enable_dest_device_affinity) {
         LOG(ERROR) << "MC_ENABLE_HCA_PEER_AFFINITY and "
                       "MC_ENABLE_DEST_DEVICE_AFFINITY cannot be enabled at "
@@ -702,6 +790,12 @@ void loadGlobalConfig(GlobalConfig& config) {
         else
             LOG(WARNING) << "Ignore value from environment variable "
                             "MC_RDMA_NOTIFY_CONNECT_TIMEOUT_MS";
+    }
+
+    const char* maca_host_transport_env = std::getenv("MC_MACA_HOST_TRANSPORT");
+    if (maca_host_transport_env) {
+        parseBoolConfigEnv(maca_host_transport_env, "MC_MACA_HOST_TRANSPORT",
+                           config.maca_host_transport);
     }
 
     const char* enable_parallel_reg_mr =
@@ -830,6 +924,18 @@ void loadGlobalConfig(GlobalConfig& config) {
         }
     }
 
+    if (const char* value = std::getenv("MC_IB_TIMEOUT")) {
+        const auto parsed = TryParseInteger<int>(
+            value, {.trim_ascii_whitespace = true, .allow_leading_plus = true});
+        if (parsed && *parsed >= 1 && *parsed <= 31) {
+            config.ib_timeout = *parsed;
+        } else {
+            LOG(WARNING) << "Invalid MC_IB_TIMEOUT: " << value
+                         << "; expected an integer in [1, 31], keeping "
+                         << config.ib_timeout;
+        }
+    }
+
     const char* ib_relaxed_ordering_env =
         std::getenv("MC_IB_PCI_RELAXED_ORDERING");
     if (ib_relaxed_ordering_env) {
@@ -896,6 +1002,82 @@ void loadGlobalConfig(GlobalConfig& config) {
                              << val;
         }
     }
+    auto trim_dc_token = [](const char* raw) -> std::string {
+        if (!raw) return "";
+        std::string s(raw);
+        size_t first = 0;
+        while (first < s.size() &&
+               (s[first] == ' ' || s[first] == '\t' || s[first] == '\n' ||
+                s[first] == '\r' || s[first] == '\v' || s[first] == '\f')) {
+            ++first;
+        }
+        size_t last = s.size();
+        while (last > first && (s[last - 1] == ' ' || s[last - 1] == '\t' ||
+                                s[last - 1] == '\n' || s[last - 1] == '\r' ||
+                                s[last - 1] == '\v' || s[last - 1] == '\f')) {
+            --last;
+        }
+        return s.substr(first, last - first);
+    };
+    auto to_lower_ascii = [](std::string s) -> std::string {
+        for (char& ch : s) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+        return s;
+    };
+    if (const char* val = std::getenv("MC_USE_RDMA_DC")) {
+        std::string lower = to_lower_ascii(trim_dc_token(val));
+        if (lower == "1" || lower == "true" || lower == "yes" ||
+            lower == "on") {
+            config.use_rdma_dc = true;
+        } else if (lower == "0" || lower == "false" || lower == "no" ||
+                   lower == "off") {
+            config.use_rdma_dc = false;
+        } else {
+            LOG(WARNING) << "Ignore MC_USE_RDMA_DC: expected 0/1/true/false, "
+                            "got: "
+                         << val;
+        }
+    }
+    if (const char* val = std::getenv("MC_RDMA_DC_NUM_DCI")) {
+        std::string token = trim_dc_token(val);
+        bool valid = !token.empty() && token[0] != '-';
+        size_t idx = (valid && token[0] == '+') ? 1 : 0;
+        if (idx >= token.size()) valid = false;
+        uint64_t parsed = 0;
+        for (; valid && idx < token.size(); ++idx) {
+            if (token[idx] < '0' || token[idx] > '9') {
+                valid = false;
+                break;
+            }
+            parsed = parsed * 10 + static_cast<uint64_t>(token[idx] - '0');
+            if (parsed > 64) {
+                valid = false;
+                break;
+            }
+        }
+        if (valid && parsed >= 1 && parsed <= 64) {
+            config.rdma_dc_num_dci = static_cast<size_t>(parsed);
+        } else {
+            LOG(WARNING) << "Ignore MC_RDMA_DC_NUM_DCI: expected integer in "
+                            "[1, 64], got: "
+                         << val;
+        }
+    }
+    if (const char* val = std::getenv("MC_RDMA_DC_DCI_SELECTION")) {
+        std::string lower = to_lower_ascii(trim_dc_token(val));
+        if (lower == "peer_hash") {
+            config.rdma_dc_dci_selection = RdmaDcDciSelection::PEER_HASH;
+        } else if (lower == "round_robin") {
+            config.rdma_dc_dci_selection = RdmaDcDciSelection::ROUND_ROBIN;
+        } else {
+            LOG(WARNING) << "Ignore MC_RDMA_DC_DCI_SELECTION: expected "
+                            "peer_hash or round_robin, got: "
+                         << val;
+        }
+    }
 }
 
 std::string mtuLengthToString(ibv_mtu mtu) {
@@ -920,6 +1102,8 @@ void updateGlobalConfig(ibv_device_attr& device_attr) {
         config.num_cq_per_ctx = device_attr.max_cq;
     if (config.max_wr > (size_t)device_attr.max_qp_wr)
         config.max_wr = device_attr.max_qp_wr;
+    if (config.max_recv_wr > (size_t)device_attr.max_qp_wr)
+        config.max_recv_wr = device_attr.max_qp_wr;
     if (config.max_sge > (size_t)device_attr.max_sge)
         config.max_sge = device_attr.max_sge;
     if (config.max_cqe > (size_t)device_attr.max_cqe)
@@ -938,11 +1122,23 @@ void dumpGlobalConfig() {
     LOG(INFO) << "gid_index = " << config.gid_index;
     LOG(INFO) << "pkey_index = " << config.pkey_index;
     LOG(INFO) << "max_mr_size = " << config.max_mr_size;
+    LOG(INFO) << "max_seg_size = " << config.max_seg_size;
     LOG(INFO) << "max_cqe = " << config.max_cqe;
     LOG(INFO) << "max_ep_per_ctx = " << config.max_ep_per_ctx;
     LOG(INFO) << "num_qp_per_ep = " << config.num_qp_per_ep;
     LOG(INFO) << "max_sge = " << config.max_sge;
     LOG(INFO) << "max_wr = " << config.max_wr;
+    LOG(INFO) << "max_recv_wr = "
+              << (config.max_recv_wr ? std::to_string(config.max_recv_wr)
+                                     : std::string("<unset, = max_wr>"));
+    LOG(INFO) << "max_rd_atomic = "
+              << (config.max_rd_atomic
+                      ? std::to_string(config.max_rd_atomic)
+                      : std::string("<unset, device default>"));
+    LOG(INFO) << "max_dest_rd_atomic = "
+              << (config.max_dest_rd_atomic
+                      ? std::to_string(config.max_dest_rd_atomic)
+                      : std::string("<unset, device default>"));
     LOG(INFO) << "rdma_signal_interval = " << config.rdma_signal_interval;
     LOG(INFO) << "max_inline = " << config.max_inline;
     LOG(INFO) << "mtu_length = " << mtuLengthToString(config.mtu_length);
@@ -958,6 +1154,7 @@ void dumpGlobalConfig() {
                                                                    : "all");
     LOG(INFO) << "ib_traffic_class = " << config.ib_traffic_class;
     LOG(INFO) << "ib_service_level = " << config.ib_service_level;
+    LOG(INFO) << "ib_timeout = " << config.ib_timeout;
     LOG(INFO) << "te_metadata_refresh_interval_seconds = "
               << config.te_metadata_refresh_interval_seconds;
     LOG(INFO) << "rdma_rail_pause_seconds = " << config.rdma_rail_pause_seconds;
@@ -975,6 +1172,8 @@ void dumpGlobalConfig() {
     }
     LOG(INFO) << "mlx5_qp_lag_port_balance = "
               << (config.mlx5_qp_lag_port_balance ? "true" : "false");
+    LOG(INFO) << "rdma_write_prefer_dest_nic = "
+              << (config.rdma_write_prefer_dest_nic ? "true" : "false");
     LOG(INFO) << "log_rdma_slice_affinity = "
               << (config.log_rdma_slice_affinity ? "true" : "false");
     LOG(INFO) << "track_rdma_posted_slices = "
@@ -989,6 +1188,13 @@ void dumpGlobalConfig() {
               << config.rdma_notify_max_pending_sends;
     LOG(INFO) << "rdma_notify_oob_fallback = "
               << (config.rdma_notify_oob_fallback ? "true" : "false");
+    LOG(INFO) << "use_rdma_dc = " << (config.use_rdma_dc ? "true" : "false");
+    LOG(INFO) << "rdma_dc_num_dci = " << config.rdma_dc_num_dci;
+    LOG(INFO) << "rdma_dc_dci_selection = "
+              << (config.rdma_dc_dci_selection ==
+                          RdmaDcDciSelection::ROUND_ROBIN
+                      ? "round_robin"
+                      : "peer_hash");
 }
 
 GlobalConfig& globalConfig() {

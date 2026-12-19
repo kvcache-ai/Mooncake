@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/result.h"
+#include "timer_scheduler.h"
 
 #include <atomic>
 #include <csignal>
@@ -115,6 +116,10 @@ class DummyClient : public PyClient {
         const std::vector<std::vector<size_t>> &all_sizes,
         const ReplicateConfig &config = ReplicateConfig{});
 
+    std::vector<int> batch_put(
+        std::span<const Client::PutItem> items,
+        const ReplicateConfig &config = ReplicateConfig{}) override;
+
     std::vector<int> batch_put_from_cuda_ipc(
         const std::vector<CudaIpcWriteRequest> &requests,
         const ReplicateConfig &config = ReplicateConfig{});
@@ -181,9 +186,8 @@ class DummyClient : public PyClient {
 
     int isExist(const std::string &key);
 
-    // ExistOptions variants: prefetch runs on the real client holding the
-    // SSD tier; the dummy shim only forwards existence checks, so the
-    // options are accepted but ignored (with a log) here.
+    // Forward prefetch options to the real client using additive RPCs;
+    // older servers fall back to the legacy existence checks.
     int isExist(const std::string &key, const ExistOptions &options) override;
     std::vector<int> batchIsExist(const std::vector<std::string> &keys,
                                   const ExistOptions &options) override;
@@ -218,11 +222,32 @@ class DummyClient : public PyClient {
                                                    const std::string &source,
                                                    const std::string &target);
 
+    tl::expected<UUID, ErrorCode> create_drain_job(
+        const CreateDrainJobRequest &request) override;
+
+    tl::expected<UUID, ErrorCode> create_timed_drain_job(
+        const CreateDrainJobRequest &request, uint64_t timeout_ms) override;
+
+    tl::expected<QueryJobResponse, ErrorCode> query_drain_job(
+        const UUID &job_id) override;
+
+    tl::expected<void, ErrorCode> cancel_drain_job(const UUID &job_id) override;
+
+    tl::expected<ListDrainJobsResponse, ErrorCode> list_drain_jobs(
+        const DrainJobListRequest &request) override;
+
+    tl::expected<ListTasksResponse, ErrorCode> list_tasks(
+        const TaskListRequest &request) override;
+
+    tl::expected<void, ErrorCode> cancel_task(const UUID &task_id) override;
+
     tl::expected<QueryTaskResponse, ErrorCode> query_task(const UUID &task_id);
 
     std::optional<BufferHandle> allocate_client_buffer(size_t size) override;
 
    private:
+    friend class DummyClientTeardownTestPeer;
+
     struct PreparedBuffer {
         void *original = nullptr;
         void *dummy = nullptr;
@@ -357,10 +382,12 @@ class DummyClient : public PyClient {
     int request_hot_cache_fd();
 
     // For high availability
-    std::thread ping_thread_;
-    std::atomic<bool> ping_running_{false};
+    TimerScheduler ping_scheduler_{1};
+    TimerScheduler::TimerPtr ping_timer_;
+    int ping_fail_count_{0};
+    bool ping_reconnecting_{false};
     std::atomic<bool> last_ping_healthy_{false};
-    void ping_thread_main();
+    TimerScheduler::Duration run_ping_tick();
     std::atomic<bool> connected_{false};
 
 #if defined(USE_ASCEND_DIRECT)

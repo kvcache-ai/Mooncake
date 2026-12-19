@@ -18,14 +18,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mooncake_store_core::{
-    CasResult, ClientLease, ClientLifecycleState, CompatibilityDescriptor, MetadataBackend,
-    ObjectKey, ObjectRoute, RouteDirectory, RouteState, RouteVersion, StoreError,
+    CasResult, ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
+    CompatibilityDescriptor, MetadataBackend, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier,
+    RouteCasRequest, RouteDirectory, RouteState, RouteVersion, SegmentName, StoreError,
 };
+use mooncake_store_route::LocalRouteAuthority;
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 use mooncake_store_test_utils::transport::{FaultyTransport, TestTransport};
 
 use crate::{
-    MooncakeCompatibilityFacade, ObjectRef, PutRequest, ReplicationPolicy, StoreClientBuilder,
+    metrics_test_lock, snapshot_metrics, MooncakeCompatibilityFacade, ObjectRef, PutRequest,
+    ReplicationPolicy, StoreClientBuilder,
 };
 
 use super::{
@@ -86,6 +89,127 @@ fn put_get_remove_lifecycle() {
     // get after remove — NotFound
     let err = client.get("hello").expect_err("get after remove must fail");
     assert!(matches!(err, StoreError::NotFound(_)));
+}
+
+#[test]
+fn route_gauges_follow_authority_updates() {
+    const TENANT: &str = "route-gauges-fixture";
+    const OWNER: &str = "route-gauges-fixture-owner";
+
+    let _guard = metrics_test_lock().lock();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let namespace = metadata.for_tenant("default").unwrap().route_namespace();
+    let _client = StoreClientBuilder::new(metadata, "route-gauges-fixture")
+        .state(ClientLifecycleState::Active)
+        .build(test_future_expiry_ms())
+        .unwrap();
+    let authority =
+        LocalRouteAuthority::new(namespace, ClientStableId::new("route-gauges-fixture"));
+    let key = ObjectKey::new(format!("{TENANT}::object"));
+    let old_runtime = ClientRuntimeId::new(OWNER, ClientEpoch(1));
+    let new_runtime = ClientRuntimeId::new(OWNER, ClientEpoch(2));
+    let replica = ReplicaRoute {
+        owner: old_runtime.clone(),
+        segment_name: SegmentName::new("old-segment"),
+        allocation_id: None,
+        segment_offset: 0,
+        length: 16,
+        checksum: None,
+        offset: Some(0),
+        tier: ReplicaTier::Dram,
+        priority: 0,
+    };
+    let old = ObjectRoute {
+        storage_policy: None,
+        key: key.clone(),
+        namespace: None,
+        logical_key: None,
+        canonical_key: None,
+        sharing_scope: None,
+        qos_tier: None,
+        version: RouteVersion(1),
+        state: RouteState::Active,
+        compatibility: Default::default(),
+        replicas: vec![
+            replica.clone(),
+            ReplicaRoute {
+                segment_name: SegmentName::new("other-segment"),
+                ..replica.clone()
+            },
+        ],
+        cold_backing: None,
+        nof_backing: None,
+    };
+    let next = ObjectRoute {
+        version: RouteVersion(2),
+        replicas: vec![ReplicaRoute {
+            owner: new_runtime.clone(),
+            tier: ReplicaTier::Nvme,
+            ..replica
+        }],
+        ..old.clone()
+    };
+    let stale_delete = RouteCasRequest {
+        key: key.clone(),
+        expected: Some(old.version),
+        next: None,
+    };
+    let assert_gauges = |objects: Option<f64>, replicas: &[(&str, &str, f64)]| {
+        let snapshot = snapshot_metrics();
+        let actual_objects = snapshot
+            .object_routes
+            .iter()
+            .filter(|sample| sample.key.tenant == TENANT)
+            .map(|sample| sample.value)
+            .collect::<Vec<_>>();
+        let actual_replicas = snapshot
+            .replica_distribution
+            .iter()
+            .filter(|sample| sample.key.runtime.starts_with(OWNER))
+            .map(|sample| (sample.key.runtime.as_str(), sample.key.tier, sample.value))
+            .collect::<Vec<_>>();
+        assert_eq!(actual_objects, objects.into_iter().collect::<Vec<_>>());
+        assert_eq!(actual_replicas, replicas);
+    };
+
+    assert!(
+        authority
+            .compare_and_swap_route(&key, None, Some(&old))
+            .unwrap()
+            .applied
+    );
+    assert_gauges(Some(1.0), &[(&old_runtime.to_string(), "dram", 2.0)]);
+
+    assert!(
+        authority
+            .compare_and_swap_route(&key, Some(old.version), Some(&next))
+            .unwrap()
+            .applied
+    );
+    assert_gauges(Some(1.0), &[(&new_runtime.to_string(), "nvme", 1.0)]);
+
+    authority.replace_route(&key, Some(&old)).unwrap();
+    authority
+        .replace_routes(std::slice::from_ref(&stale_delete))
+        .unwrap();
+    assert_eq!(
+        authority.get_route(&key).unwrap().unwrap().version,
+        next.version
+    );
+    assert_gauges(Some(1.0), &[(&new_runtime.to_string(), "nvme", 1.0)]);
+
+    let tombstone = ObjectRoute {
+        version: RouteVersion(3),
+        state: RouteState::Tombstone,
+        replicas: Vec::new(),
+        ..next
+    };
+    authority.replace_route(&key, Some(&tombstone)).unwrap();
+    assert_gauges(None, &[]);
+    authority.replace_route(&key, Some(&old)).unwrap();
+    authority.replace_routes(&[stale_delete]).unwrap();
+    assert!(authority.get_route(&key).unwrap().is_none());
+    assert_gauges(None, &[]);
 }
 
 #[test]
@@ -238,6 +362,7 @@ struct RecordingRouteDirectory {
 impl RecordingRouteDirectory {
     fn route_for(key: &ObjectKey) -> Option<ObjectRoute> {
         (!key.0.contains("absent")).then(|| ObjectRoute {
+            storage_policy: None,
             key: key.clone(),
             namespace: None,
             logical_key: None,
@@ -1351,4 +1476,100 @@ fn stress_concurrent_multi_tenant_writes() {
             );
         }
     }
+}
+
+fn snapshot_policy() -> ReplicationPolicy {
+    ReplicationPolicy::new().storage_policy(mooncake_store_core::ObjectStoragePolicy {
+        with_hard_pin: true,
+        group_ids: vec!["weights/revision".to_string()],
+        data_type: "weight".to_string(),
+    })
+}
+
+#[test]
+fn snapshot_policy_survives_public_put_and_requires_force_cleanup() {
+    let meta = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("snapshot-policy"));
+    let client = make_writer(&meta, &transport);
+    client.register_local_memory().unwrap();
+
+    client
+        .put_with_policy("snapshot", b"original", &snapshot_policy())
+        .unwrap();
+    client
+        .put_with_policy("snapshot", b"retried!", &snapshot_policy())
+        .unwrap();
+    assert!(client
+        .put_with_policy("snapshot", b"wrong-size", &snapshot_policy())
+        .is_err());
+    let route = client.query_route("snapshot").unwrap().unwrap();
+    assert_eq!(
+        route.storage_policy.as_deref(),
+        Some(&snapshot_policy().storage_policy)
+    );
+    assert!(matches!(
+        client.remove("snapshot", false),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(client.put("snapshot", b"replacement").is_err());
+    assert!(client
+        .batch_put(&[PutRequest::new("snapshot", b"replacement")])
+        .is_err());
+    assert_eq!(client.get("snapshot").unwrap(), b"original");
+    client.remove("snapshot", true).unwrap();
+    assert!(!client.is_exist("snapshot").unwrap());
+}
+
+#[test]
+fn snapshot_policy_survives_public_batch_put() {
+    let meta = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("snapshot-batch-policy"));
+    let client = make_writer(&meta, &transport);
+    client.register_local_memory().unwrap();
+    client
+        .batch_put(&[PutRequest::new("snapshot-batch", b"payload").replication(snapshot_policy())])
+        .unwrap();
+    client
+        .batch_put(&[
+            PutRequest::new("snapshot-batch", b"changed").replication(snapshot_policy()),
+            PutRequest::new("snapshot-new", b"newdata").replication(snapshot_policy()),
+        ])
+        .unwrap();
+    assert_eq!(client.get("snapshot-batch").unwrap(), b"payload");
+    assert_eq!(client.get("snapshot-new").unwrap(), b"newdata");
+    let route = client.query_route("snapshot-batch").unwrap().unwrap();
+    assert!(route.is_hard_pinned());
+    assert_eq!(
+        route.storage_policy.unwrap().group_ids,
+        vec!["weights/revision"]
+    );
+    client.remove("snapshot-batch", true).unwrap();
+    client.remove("snapshot-new", true).unwrap();
+}
+
+#[test]
+fn snapshot_hard_pin_survives_public_allocation_pressure() {
+    let meta = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("snapshot-pressure"));
+    let client = StoreClientBuilder::new(meta, "snapshot-pressure")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .route_control(crate::RouteControlMode::MetadataOnly)
+        .transport(transport)
+        .local_memory(storage_config_with_bytes(32))
+        .build(test_future_expiry_ms())
+        .unwrap();
+    client.register_local_memory().unwrap();
+    client
+        .put_with_policy("snapshot", &[7; 32], &snapshot_policy())
+        .unwrap();
+    client
+        .put_with_policy("snapshot", &[8; 32], &snapshot_policy())
+        .unwrap();
+    client
+        .batch_put(&[PutRequest::new("snapshot", &[8; 32]).replication(snapshot_policy())])
+        .unwrap();
+    assert!(client.put("pressure", &[9; 32]).is_err());
+    assert_eq!(client.get("snapshot").unwrap(), vec![7; 32]);
+    client.remove("snapshot", true).unwrap();
 }

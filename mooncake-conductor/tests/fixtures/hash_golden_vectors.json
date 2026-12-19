@@ -18,6 +18,11 @@
       "python_hash_seed": "00",
       "canonical_cbor_hex": "623030",
       "root_digest": "8d912e4e62b3cc377b1d1c7a14ef61dffbdaa0990237035c05401c29414c4172"
+    },
+    {
+      "python_hash_seed": "vllm-none-hash",
+      "canonical_cbor_hex": "6e766c6c6d2d6e6f6e652d68617368",
+      "root_digest": "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0"
     }
   ],
   "cases": [
@@ -76,6 +81,18 @@
           "digest": "22dea68f80ff7f40243dfb906a33db02571905c78a3b42153a56de5ad08c661a",
           "projected_hex": "3a56de5ad08c661a",
           "projected_decimal": "4203791783824221722"
+        }
+      ],
+      "expected_tagged": [
+        {
+          "digest": "2e2dee9655300660440c02201084092a426d33f1dc6561143eb5e516687b60f0",
+          "projected_hex": "3eb5e516687b60f0",
+          "projected_decimal": "4518769685541118192"
+        },
+        {
+          "digest": "a2d75d77792b132713c4b9c19aa440984e41d8e5e6c2bd08d57004c0ffa0aaa1",
+          "projected_hex": "d57004c0ffa0aaa1",
+          "projected_decimal": "15379797954439195297"
         }
       ]
     },
