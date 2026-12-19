@@ -751,15 +751,9 @@ void TEBenchRunner::pinThread(int thread_id) {
     }
 }
 
-// How long a stopped run keeps waiting for a batch already handed to the
-// transports before abandoning it. A second SIGINT still exits immediately.
-static constexpr uint64_t kStopDrainTimeoutUs = 5ull * 1000 * 1000;
-
 mooncake::Status TEBenchRunner::waitForBatch(BatchID batch_id,
                                              mooncake::TransferStatus& status,
                                              uint64_t& polls) {
-    bool stop_seen = false;
-    XferBenchTimer since_stop;
     while (true) {
         auto polled = engine_->getBatchTransferStatus(batch_id, status);
         ++polls;
@@ -773,10 +767,7 @@ mooncake::Status TEBenchRunner::waitForBatch(BatchID batch_id,
             return mooncake::Status::OK();
         }
         if (running()) continue;
-        if (!stop_seen) {
-            stop_seen = true;
-            since_stop.reset();
-        } else if (since_stop.lap_us(false) > kStopDrainTimeoutUs) {
+        if (stopDrainExpired(getCurrentTimeInNano())) {
             abandoned_batches_.fetch_add(1);
             status.s = TransferStatusEnum::PENDING;
             return mooncake::Status::OK();

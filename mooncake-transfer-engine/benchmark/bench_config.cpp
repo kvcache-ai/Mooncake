@@ -307,14 +307,17 @@ bool validateInflight(const BenchConfig& config, std::string* error) {
     const uint64_t depth = XferBenchConfig::inflight_batches;
     if (depth == 0) return fail(error, "--inflight_batches must be positive");
     if (depth == 1) return true;
-    if (config.op_mode.write_seed || config.op_mode.read_verify ||
-        config.op_mode.random_access || !config.workload_classes.empty()) {
-        return fail(error,
-                    "--inflight_batches > 1 cannot be combined with "
-                    "write_seed, read_verify, --target_access=random or "
-                    "--workload_classes_json");
-    }
-    return true;
+    const OpMode& mode = config.op_mode;
+    const char* conflict = mode.write_seed      ? "--op_type=write_seed"
+                           : mode.read_verify   ? "--op_type=read_verify"
+                           : mode.random_access ? "--target_access=random"
+                           : !config.workload_classes.empty()
+                               ? "--workload_classes_json"
+                               : nullptr;
+    if (conflict == nullptr) return true;
+    return fail(error,
+                std::string("--inflight_batches > 1 cannot be combined with ") +
+                    conflict);
 }
 
 bool validateLayouts(const BenchConfig& config, std::string* error) {

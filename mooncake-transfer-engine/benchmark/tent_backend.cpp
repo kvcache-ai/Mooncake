@@ -487,13 +487,8 @@ void TENTBenchRunner::pinThread(int thread_id) {
     }
 }
 
-// How long a stopped run keeps waiting for a batch already handed to the
-// transports before abandoning it. A second SIGINT still exits immediately.
-static constexpr uint64_t kStopDrainTimeoutNs = 5ull * 1000 * 1000 * 1000;
-
 Status TENTBenchRunner::waitForBatch(BatchID batch_id, TransferStatus& status,
                                      uint64_t& polls) {
-    uint64_t stop_seen_ns = 0;
     while (true) {
         auto polled = engine_->getTransferStatus(batch_id, status);
         ++polls;
@@ -507,10 +502,7 @@ Status TENTBenchRunner::waitForBatch(BatchID batch_id, TransferStatus& status,
             return Status::OK();
         }
         if (running()) continue;
-        const uint64_t now_ns = getCurrentTimeInNano();
-        if (stop_seen_ns == 0) {
-            stop_seen_ns = now_ns;
-        } else if (now_ns - stop_seen_ns > kStopDrainTimeoutNs) {
+        if (stopDrainExpired(getCurrentTimeInNano())) {
             abandoned_batches_.fetch_add(1);
             status.s = TransferStatusEnum::PENDING;
             return Status::OK();

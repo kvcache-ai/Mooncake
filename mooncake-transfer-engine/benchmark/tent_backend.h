@@ -157,9 +157,9 @@ class TENTBenchRunner : public BenchRunner {
         uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
         uint64_t block_size, uint64_t batch_size, OpCode opcode,
         uint64_t deadline_ns, IntentType intent_type,
-        const uint64_t* block_offsets = nullptr);
+        const uint64_t* block_offsets = nullptr) override;
 
-    double finishTransfer(PendingTransfer& pending);
+    double finishTransfer(PendingTransfer& pending) override;
 
    private:
     // Tests register their own buffers on an engine with a fake transport.

@@ -61,6 +61,7 @@ class FakeRunner : public BenchRunner {
 
     void failTransfer() { noteTransferFailed(); }
     bool isRunning() const { return running(); }
+    bool drainExpired(uint64_t now_ns) { return stopDrainExpired(now_ns); }
 
     // The slot helpers are protected; expose them for the layout tests.
     static std::optional<uint64_t> slot(uint64_t base, uint64_t length,
@@ -240,6 +241,16 @@ PendingTransfer transferWithId(uint64_t batch_id) {
     PendingTransfer transfer;
     transfer.batch_id = batch_id;
     return transfer;
+}
+
+TEST(BenchRunnerTest, EveryWaitAfterAStopSharesOneDrainDeadline) {
+    FakeRunner runner;
+    const uint64_t stopped_ns = 1000;
+    EXPECT_FALSE(runner.drainExpired(stopped_ns));
+    EXPECT_FALSE(runner.drainExpired(stopped_ns + kStopDrainTimeoutNs));
+    EXPECT_TRUE(runner.drainExpired(stopped_ns + kStopDrainTimeoutNs + 1));
+    EXPECT_TRUE(runner.drainExpired(stopped_ns + 2 * kStopDrainTimeoutNs));
+    EXPECT_FALSE(runner.drainExpired(stopped_ns - 1));
 }
 
 TEST(InflightWindowTest, FillsToDepthAndReleasesOldestFirst) {

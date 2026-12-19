@@ -56,7 +56,9 @@ class InflightWindow {
         PendingTransfer transfer;
     };
 
-    explicit InflightWindow(size_t depth) : depth_(depth) {}
+    explicit InflightWindow(size_t depth) : depth_(depth) {
+        LOG_ASSERT(depth > 0);
+    }
 
     bool full() const { return entries_.size() >= depth_; }
     bool empty() const { return entries_.empty(); }
@@ -80,6 +82,10 @@ class InflightWindow {
     uint64_t issued_ = 0;
     std::deque<Entry> entries_;
 };
+
+// How long a stopped run keeps waiting for batches already handed to the
+// transports before abandoning them. A second SIGINT still exits immediately.
+inline constexpr uint64_t kStopDrainTimeoutNs = 5ull * 1000 * 1000 * 1000;
 
 // Backend-independent parts of a benchmark runner: the initiator worker pool,
 // stop/abort state, and the thread-to-target layout. Backends open targets,
@@ -163,6 +169,14 @@ class BenchRunner {
         aborted_.store(true, std::memory_order_relaxed);
     }
 
+    bool stopDrainExpired(uint64_t now_ns) noexcept {
+        uint64_t stopped_ns = 0;
+        if (stop_seen_ns_.compare_exchange_strong(stopped_ns, now_ns)) {
+            return false;
+        }
+        return now_ns > stopped_ns && now_ns - stopped_ns > kStopDrainTimeoutNs;
+    }
+
     void startWorkers(int num_threads);
 
     // Index of this worker among the workers that share its target, shifted
@@ -196,6 +210,7 @@ class BenchRunner {
     bool shutdown_ = false;
     bool task_failed_ = false;
     std::atomic<bool> aborted_{false};
+    std::atomic<uint64_t> stop_seen_ns_{0};
 };
 
 }  // namespace tent

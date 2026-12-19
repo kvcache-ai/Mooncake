@@ -206,8 +206,9 @@ submits a new batch until `K` are outstanding, then waits for and releases the
 oldest one. Each in-flight batch uses its own slot of the thread's region on
 both sides, so the region per thread is `K` operation spans. `Avg Tx`, `P99 Tx`
 and `P999 Tx` then time each batch from submit until its completion is
-observed, which includes the time it waited behind older batches, and `BW`
-counts every completed batch. `K > 1` always uses the asynchronous
+observed, which includes the time it waited behind older batches, and so
+do `Avg Inst GB/s` and the `wait_us` of `--split_output_jsonl`; `BW` counts
+every completed batch. `K > 1` always uses the asynchronous
 submit/poll path and cannot be combined with `write_seed`, `read_verify`,
 `--target_access=random`, or `--workload_classes_json`. With
 `--check_consistency`, each slot alternates a WRITE of a new pattern and a READ
