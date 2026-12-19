@@ -521,6 +521,38 @@ TEST_F(ShmAllocationTest, PeerWriteLandsAtRegisteredOffset) {
     EXPECT_EQ(bytes_[0], 0x00);
 }
 
+TEST_F(ShmAllocationTest, MixedBatchRejectsOnlyTheInvalidBuffer) {
+    MemoryOptions split_options;
+    split_options.location = "cpu:0";
+    void* split = nullptr;
+    ASSERT_TRUE(
+        transport_.allocateLocalMemory(&split, 2 * page_size_, split_options)
+            .ok());
+    BufferDesc inside_split;
+    inside_split.addr = reinterpret_cast<uint64_t>(split) + page_size_;
+    inside_split.length = page_size_;
+    inside_split.location = "cpu:0";
+    const std::vector<BufferDesc> batch{makeDesc(0, 2 * page_size_),
+                                        inside_split};
+    Transport& transport = transport_;
+
+    auto unspecified_batch = batch;
+    ASSERT_TRUE(
+        transport.addMemoryBuffer(unspecified_batch, split_options).ok());
+    EXPECT_EQ(unspecified_batch[0].shm_path, options_.shm_path);
+    EXPECT_EQ(unspecified_batch[0].transports, std::vector<TransportType>{SHM});
+    EXPECT_TRUE(unspecified_batch[1].shm_path.empty());
+    EXPECT_TRUE(unspecified_batch[1].transports.empty());
+
+    auto shm_options = split_options;
+    shm_options.type = SHM;
+    auto shm_batch = batch;
+    EXPECT_TRUE(
+        transport.addMemoryBuffer(shm_batch, shm_options).IsInvalidArgument());
+
+    ASSERT_TRUE(transport_.freeLocalMemory(split, 2 * page_size_).ok());
+}
+
 }  // namespace
 }  // namespace tent
 }  // namespace mooncake
