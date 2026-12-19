@@ -266,14 +266,6 @@ tl::expected<std::vector<Slice>, ErrorCode> StageWriteSlices(
     return staged_slices;
 }
 
-// prefer_alloc_in_same_node on the multi-buffer APIs selects group-by-target.
-// Ascend protocols group by default when the caller leaves that flag false.
-bool GroupMultiBufferTransfers(const std::string &protocol,
-                               bool prefer_alloc_in_same_node) {
-    return prefer_alloc_in_same_node || protocol == "ascend" ||
-           protocol == "ascend_direct";
-}
-
 using BatchWriteMethod = std::vector<tl::expected<void, ErrorCode>> (Client::*)(
     const std::vector<ObjectKey> &, std::vector<std::vector<Slice>> &,
     const ReplicateConfig &, const Client::WriteBufferStager &, bool);
@@ -305,7 +297,7 @@ std::vector<tl::expected<void, ErrorCode>> BatchWriteFromMultiBuffers(
             return StageWriteSlices(allocator, slices, staging_handles);
         };
     }
-    const bool group_by_target = GroupMultiBufferTransfers(
+    const bool group_by_target = detail::GroupMultiBufferTransfers(
         client->GetProtocol(), config.prefer_alloc_in_same_node);
     return ((*client).*write)(keys, batched_slices.value(), config, stager,
                               group_by_target);
@@ -9327,7 +9319,7 @@ RealClient::batch_get_into_multi_buffers_internal(
         return std::vector<tl::expected<int64_t, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    const bool group_by_target = GroupMultiBufferTransfers(
+    const bool group_by_target = detail::GroupMultiBufferTransfers(
         client_->GetProtocol(), prefer_alloc_in_same_node);
 
     if (keys.size() != all_buffers.size() || keys.size() != all_sizes.size()) {
