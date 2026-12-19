@@ -17,7 +17,6 @@
 #include <limits>
 
 #include "te_backend.h"
-#include "cold_path.h"
 #include "batch_submit.h"
 #include "utils.h"
 #include "split_output.h"
@@ -519,8 +518,8 @@ int TEBenchRunner::allocateBuffers() {
             }
             register_ns += timer.lap_ns();
         }
-        coldPhases().addNs("alloc_us", alloc_ns);
-        coldPhases().addNs("register_us", register_ns);
+        recordColdPhaseNs("alloc_us", alloc_ns);
+        recordColdPhaseNs("register_us", register_ns);
         if (use_shm) {
             LOG(INFO) << "tebench: DRAM buffers allocated from "
                       << (XferBenchConfig::use_hugepage ? "hugetlbfs"
@@ -573,8 +572,8 @@ int TEBenchRunner::allocateBuffers() {
             }
             register_ns += timer.lap_ns();
         }
-        coldPhases().addNs("alloc_us", alloc_ns);
-        coldPhases().addNs("register_us", register_ns);
+        recordColdPhaseNs("alloc_us", alloc_ns);
+        recordColdPhaseNs("register_us", register_ns);
 #endif
     } else {
         LOG(ERROR) << "--seg_type=" << XferBenchConfig::seg_type
@@ -632,8 +631,8 @@ int TEBenchRunner::freeBuffers() {
         }
         free_ns += timer.lap_ns();
     }
-    coldPhases().addNs("unregister_us", unregister_ns);
-    coldPhases().addNs("free_us", free_ns);
+    recordColdPhaseNs("unregister_us", unregister_ns);
+    recordColdPhaseNs("free_us", free_ns);
     pinned_buffer_list_.clear();
     dram_backing_ = DramBacking::kNone;
     mmap_guard_ = 0;
@@ -690,7 +689,7 @@ TEBenchRunner::TEBenchRunner() {
         LOG_ASSERT(xp) << "installTransport(efa) failed";
         LOG(INFO) << "tebench: EFA transport installed";
     }
-    coldPhases().addNs("engine_init_us", init_timer.lap_ns());
+    recordColdPhaseNs("engine_init_us", init_timer.lap_ns());
     init_ok_ = (allocateBuffers() == 0);
     if (!init_ok_) {
         LOG(ERROR) << "TEBenchRunner initialization failed";
@@ -738,7 +737,7 @@ int TEBenchRunner::startInitiator(int num_threads) {
         target_handles_.push_back(handle);
         target_infos_.push_back(std::move(info));
     }
-    coldPhases().addNs("open_segment_us", open_timer.lap_ns());
+    recordColdPhaseNs("open_segment_us", open_timer.lap_ns());
     startWorkers(num_threads);
     return 0;
 }

@@ -17,6 +17,7 @@
 #include <gflags/gflags.h>
 #include <numa.h>
 #include <cctype>
+#include <cstdio>
 #include <charconv>
 #include <iostream>
 #include <optional>
@@ -425,6 +426,33 @@ double XferMetricStats::percentile(double p) const {
     } else {
         return sorted[idx];
     }
+}
+
+static std::vector<std::pair<std::string, std::string>>& coldPhases() {
+    static std::vector<std::pair<std::string, std::string>> phases;
+    return phases;
+}
+
+void recordColdPhase(const std::string& name, double us) {
+    char value[64];
+    std::snprintf(value, sizeof(value), "%.1f", us);
+    coldPhases().emplace_back(name, value);
+}
+
+void recordColdPhaseNs(const std::string& name, uint64_t ns) {
+    recordColdPhase(name, static_cast<double>(ns) / kNanosecondsPerMicrosecond);
+}
+
+void recordColdCount(const std::string& name, uint64_t count) {
+    coldPhases().emplace_back(name, std::to_string(count));
+}
+
+std::string coldPhaseLine(const std::string& role) {
+    std::string out = "[cold] role=" + role;
+    for (const auto& [name, value] : coldPhases()) {
+        out += " " + name + "=" + value;
+    }
+    return out;
 }
 
 void printStatsHeader() {

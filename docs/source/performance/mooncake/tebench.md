@@ -367,12 +367,15 @@ one-off costs of a process once and prints them as a single `[cold]` line:
 | `first_us`, `second_us` | The first and second transfer to the target |
 | `steady_batches`, `steady_p50_us` | Transfers and their median after `--warmup_ms`, over `--duration` seconds |
 | `first_minus_steady_us` | `first_us` minus `steady_p50_us`, the one-off cost of the first transfer |
-| `unregister_us`, `free_us` | Unregistering and freeing the buffers when the process exits |
+| `unregister_us`, `free_us` | Unregistering and freeing the buffers when the process exits. With Classic TE shared-memory buffers, `freeSharedMemory` does both, so `unregister_us` is 0 and `free_us` includes unregistration |
 
 The initiator uses one thread and `--start_block_size` and
-`--start_batch_size`, and requires `--op_type=read` or `write`. The target
-prints its setup phases as `role=target_setup` when it starts and its teardown
-phases as `role=target` when it exits. Start a new target for every run to
+`--start_batch_size`, and requires `--op_type=read` or `write` and a positive
+`--duration`. It rejects `--check_consistency`, `--target_access=random`, QoS
+and workload classes, `--deadline_us`, `--request_interval_us` and
+`--tent_intent_type`. The target
+prints its setup and teardown phases as one `role=target` line when it exits.
+A run that fails prints no `[cold]` line. Start a new target for every run to
 measure the first transfer to a new peer. Combine with
 `--split_output_jsonl` to split each transfer, including the first, into
 submit and wait.

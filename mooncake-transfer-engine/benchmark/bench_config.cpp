@@ -292,6 +292,13 @@ bool validateColdPath(const BenchConfig& config, std::string* error) {
                     "--cold_path cannot be combined with QoS or workload "
                     "classes");
     }
+    if (XferBenchConfig::deadline_us != 0 ||
+        XferBenchConfig::request_interval_us != 0 ||
+        XferBenchConfig::tent_intent_type != "unspec") {
+        return fail(error,
+                    "--cold_path cannot be combined with --deadline_us, "
+                    "--request_interval_us or --tent_intent_type");
+    }
     return true;
 }
 
@@ -450,9 +457,9 @@ bool validateConfig(BenchConfig* config, std::string* error) {
     if (XferBenchConfig::use_hugepage && !validateHugepage(error)) return false;
     if (!parseClasses(config, error)) return false;
     if (!validateDeadlineAndIntent(*config, error)) return false;
-    if (!validateColdPath(*config, error)) return false;
     // The target ignores the operation and sweep flags.
     if (XferBenchConfig::target_seg_name.empty()) return true;
+    if (!validateColdPath(*config, error)) return false;
     if (!parseOpMode(&config->op_mode, error)) return false;
     return validateSweep(error) && validateLayouts(*config, error);
 }

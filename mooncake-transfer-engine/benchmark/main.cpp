@@ -16,7 +16,6 @@
 #include "split_output.h"
 #include "common.h"
 #include "bench_config.h"
-#include "cold_path.h"
 
 #include "bench_runner.h"
 #include "qos_metrics_adapter.h"
@@ -416,12 +415,11 @@ int runColdInitiator(BenchRunner& runner, const OpMode& op_mode) {
             steady.add(us);
         }
         const double steady_p50 = steady.percentile(50.0);
-        auto& phases = coldPhases();
-        phases.add("first_us", first_us);
-        phases.add("second_us", second_us);
-        phases.add("steady_batches", steady.count());
-        phases.add("steady_p50_us", steady_p50);
-        phases.add("first_minus_steady_us", first_us - steady_p50);
+        recordColdPhase("first_us", first_us);
+        recordColdPhase("second_us", second_us);
+        recordColdCount("steady_batches", steady.count());
+        recordColdPhase("steady_p50_us", steady_p50);
+        recordColdPhase("first_minus_steady_us", first_us - steady_p50);
         return 0;
     });
     runner.stopInitiator();
@@ -475,18 +473,17 @@ int main(int argc, char* argv[]) {
                   << " --backend=" << XferBenchConfig::backend << std::endl
                   << "Press Ctrl-C to terminate\033[0m" << std::endl;
         if (!XferBenchConfig::cold_path) return runner->runTarget();
-        std::cout << coldPhases().line("target_setup") << std::endl;
-        coldPhases().clear();
         const int rc = runner->runTarget();
         runner.reset();
-        std::cout << coldPhases().line("target") << std::endl;
+        if (rc == 0) std::cout << coldPhaseLine("target") << std::endl;
         return rc;
     }
     if (XferBenchConfig::cold_path) {
         const int rc = runColdInitiator(*runner, config.op_mode);
         runner.reset();
-        std::cout << coldPhases().line("initiator") << std::endl;
-        return rc == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+        if (rc != 0) return EXIT_FAILURE;
+        std::cout << coldPhaseLine("initiator") << std::endl;
+        return EXIT_SUCCESS;
     }
     if (!workload_classes.empty()) {
         const int num_threads = XferBenchConfig::start_num_threads;

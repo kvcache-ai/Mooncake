@@ -232,6 +232,11 @@ class XferBenchTimer {
     uint64_t start_ts_;
 };
 
+void recordColdPhase(const std::string& name, double us);
+void recordColdPhaseNs(const std::string& name, uint64_t ns);
+void recordColdCount(const std::string& name, uint64_t count);
+std::string coldPhaseLine(const std::string& role);
+
 void printStatsHeader();
 
 void printStats(size_t block_size, size_t batch_size,

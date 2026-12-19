@@ -177,6 +177,16 @@ TEST(PrintStatsTest, NonEmptyRunKeepsFormula) {
     EXPECT_NE(out.find("20.0"), std::string::npos) << out;
 }
 
+TEST(ColdPhaseTest, FormatsPhasesInRecordedOrder) {
+    EXPECT_EQ(coldPhaseLine("target"), "[cold] role=target");
+    recordColdPhase("register_us", 1234.56);
+    recordColdPhaseNs("open_segment_us", 7000);
+    recordColdCount("steady_batches", 42);
+    EXPECT_EQ(coldPhaseLine("initiator"),
+              "[cold] role=initiator register_us=1234.6 open_segment_us=7.0 "
+              "steady_batches=42");
+}
+
 }  // namespace
 }  // namespace tent
 }  // namespace mooncake

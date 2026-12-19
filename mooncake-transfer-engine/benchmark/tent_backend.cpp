@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include "tent_backend.h"
-#include "cold_path.h"
 #include "batch_submit.h"
 #include "utils.h"
 #include "split_output.h"
@@ -331,8 +330,8 @@ int TENTBenchRunner::allocateBuffers() {
         }
     }
 
-    coldPhases().addNs("alloc_us", alloc_ns);
-    coldPhases().addNs("register_us", reg_ns);
+    recordColdPhaseNs("alloc_us", alloc_ns);
+    recordColdPhaseNs("register_us", reg_ns);
     LOG(INFO) << "Allocated " << total_bytes << " bytes across "
               << pinned_buffer_list_.size() << " buffers (" << seg_types.size()
               << " seg_types) in " << alloc_ns / 1e6 << " ms, registered in "
@@ -364,8 +363,8 @@ int TENTBenchRunner::freeBuffers() {
         unregister_ns += t1 - t0;
         free_ns += getCurrentTimeInNano() - t1;
     }
-    coldPhases().addNs("unregister_us", unregister_ns);
-    coldPhases().addNs("free_us", free_ns);
+    recordColdPhaseNs("unregister_us", unregister_ns);
+    recordColdPhaseNs("free_us", free_ns);
     pinned_buffer_list_.clear();
     return 0;
 }
@@ -373,8 +372,7 @@ int TENTBenchRunner::freeBuffers() {
 TENTBenchRunner::TENTBenchRunner() {
     const uint64_t init_start_ns = getCurrentTimeInNano();
     engine_ = std::make_unique<TransferEngine>(loadConfig());
-    coldPhases().addNs("engine_init_us",
-                       getCurrentTimeInNano() - init_start_ns);
+    recordColdPhaseNs("engine_init_us", getCurrentTimeInNano() - init_start_ns);
     transport_hint_ = parseTransportType(XferBenchConfig::tent_transport_hint);
     intent_type_ = getIntentType(XferBenchConfig::tent_intent_type);
     LOG_ASSERT(allocateBuffers() == 0)
@@ -420,8 +418,8 @@ int TENTBenchRunner::startInitiator(int num_threads) {
         target_handles_.push_back(handle);
         target_infos_.push_back(std::move(info));
     }
-    coldPhases().addNs("open_segment_us",
-                       getCurrentTimeInNano() - open_start_ns);
+    recordColdPhaseNs("open_segment_us",
+                      getCurrentTimeInNano() - open_start_ns);
     LOG(INFO) << "Opened " << target_handles_.size() << " target segments";
     startWorkers(num_threads);
     return 0;
