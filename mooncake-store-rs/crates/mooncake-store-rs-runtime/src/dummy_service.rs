@@ -36,6 +36,8 @@ pub struct DummyStoreServerHandle {
     grpc_thread: Option<JoinHandle<()>>,
     shm_threads: Vec<JoinHandle<()>>,
     hot_cache_threads: Vec<JoinHandle<()>>,
+    #[cfg(test)]
+    test_dispatcher: Arc<StoreDispatcher>,
 }
 
 impl DummyStoreServerHandle {
@@ -45,6 +47,21 @@ impl DummyStoreServerHandle {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_paths[0]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_grpc_for_test(&mut self) {
+        if let Some(tx) = self.grpc_shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(thread) = self.grpc_thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn region_count_for_test(&self) -> usize {
+        self.test_dispatcher.region_count_for_test()
     }
 
     pub fn shutdown(mut self) -> Result<(), StoreError> {
@@ -388,6 +405,8 @@ pub fn start_dummy_store_server(
         grpc_thread: Some(grpc_thread),
         shm_threads,
         hot_cache_threads,
+        #[cfg(test)]
+        test_dispatcher: context.client.clone(),
     })
 }
 

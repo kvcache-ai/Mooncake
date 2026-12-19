@@ -274,7 +274,8 @@ impl DummySession {
         let region = self
             .registered_regions
             .lock()
-            .remove(&buffer_ptr)
+            .get(&buffer_ptr)
+            .copied()
             .ok_or_else(|| {
                 StoreError::NotFound(format!("buffer {buffer_ptr:#x} is not registered"))
             })?;
@@ -291,10 +292,20 @@ impl DummySession {
             client_id_lo: self.client_id.low,
             region_id: region.region_id,
         };
-        Ok(self
+        let status = self
             .rpc(|mut client| async move { client.unregister_region(request).await })?
             .into_inner()
-            .status)
+            .status;
+        // Remove the entry only after the server has answered and only if it still
+        // refers to the unregistered region, so failed RPCs remain retryable.
+        let mut regions = self.registered_regions.lock();
+        if regions
+            .get(&buffer_ptr)
+            .is_some_and(|current| current.region_id == region.region_id)
+        {
+            regions.remove(&buffer_ptr);
+        }
+        Ok(status)
     }
 
     pub fn batch_put_from(
@@ -653,6 +664,11 @@ impl DummySession {
     #[cfg(test)]
     pub(crate) fn has_hot_cache_mapping(&self) -> bool {
         self.hot_cache_region.lock().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_region_count_for_test(&self) -> usize {
+        self.registered_regions.lock().len()
     }
 
     fn try_map_hot_cache(&self) {
