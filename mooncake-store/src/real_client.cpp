@@ -968,6 +968,19 @@ RealClient::RealClient() : prefetcher_(std::make_unique<SsdPrefetcher>()) {
     // Initialize logging severity (leave as before)
     mooncake::init_ylt_log_level();
     use_hugepage_ = HugepageConfig::IsEnabledFromEnvironment();
+    const uint64_t generation_seed = generate_uuid().first;
+    next_dummy_buffer_generation_.store(
+        generation_seed == 0 ? 1 : generation_seed, std::memory_order_relaxed);
+}
+
+uint64_t RealClient::allocate_dummy_buffer_generation() {
+    uint64_t generation =
+        next_dummy_buffer_generation_.fetch_add(1, std::memory_order_relaxed);
+    if (generation == 0) {
+        generation = next_dummy_buffer_generation_.fetch_add(
+            1, std::memory_order_relaxed);
+    }
+    return generation;
 }
 
 RealClient::~RealClient() {
@@ -4405,7 +4418,7 @@ tl::expected<void, ErrorCode> RealClient::release_hot_cache(
     return {};
 }
 
-tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>
+tl::expected<std::tuple<uint64_t, size_t, uint64_t>, ErrorCode>
 RealClient::acquire_buffer_dummy(const std::string &key,
                                  const UUID &client_id) {
     // Pin mappings through I/O and publication without serializing readers.
@@ -4437,9 +4450,11 @@ RealClient::acquire_buffer_dummy(const std::string &key,
         uint64_t shm_end = shm_start + shm.shm_size;
         if (real_addr >= shm_start && real_addr < shm_end) {
             uint64_t dummy_addr = real_addr - shm.shm_addr_offset;
+            const uint64_t generation = allocate_dummy_buffer_generation();
             std::lock_guard handles_lock(context.handles_mutex);
-            context.active_handles[dummy_addr] = std::move(buffer_handle);
-            return std::make_tuple(dummy_addr, buf_size);
+            context.active_handles[dummy_addr] = ShmContext::ActiveDummyHandle{
+                std::move(buffer_handle), generation};
+            return std::make_tuple(dummy_addr, buf_size, generation);
         }
     }
 
@@ -4447,18 +4462,31 @@ RealClient::acquire_buffer_dummy(const std::string &key,
 }
 
 tl::expected<void, ErrorCode> RealClient::release_buffer_dummy(
-    uint64_t dummy_addr, const UUID &client_id) {
+    uint64_t dummy_addr, const UUID &client_id, uint64_t generation) {
     std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    it->second.active_handles.erase(dummy_addr);
+    auto &active_handles = it->second.active_handles;
+    auto handle_it = active_handles.find(dummy_addr);
+    if (handle_it == active_handles.end()) {
+        return {};
+    }
+    if (handle_it->second.generation != generation) {
+        LOG(WARNING) << "Ignoring stale dummy buffer release: client_id="
+                     << client_id << ", dummy_addr=" << dummy_addr
+                     << ", requested_generation=" << generation
+                     << ", active_generation=" << handle_it->second.generation;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    active_handles.erase(handle_it);
     return {};
 }
 
-tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>
+tl::expected<std::tuple<uint64_t, size_t, uint64_t>, ErrorCode>
 RealClient::allocate_buffer_dummy(size_t size, const UUID &client_id) {
     std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
@@ -4484,8 +4512,10 @@ RealClient::allocate_buffer_dummy(size_t size, const UUID &client_id) {
         const uint64_t shm_end = shm_start + shm.shm_size;
         if (real_addr >= shm_start && allocated_size <= shm_end - real_addr) {
             const uint64_t dummy_addr = real_addr - shm.shm_addr_offset;
-            context.active_handles[dummy_addr] = std::move(handle);
-            return std::make_tuple(dummy_addr, allocated_size);
+            const uint64_t generation = allocate_dummy_buffer_generation();
+            context.active_handles[dummy_addr] =
+                ShmContext::ActiveDummyHandle{std::move(handle), generation};
+            return std::make_tuple(dummy_addr, allocated_size, generation);
         }
     }
 
@@ -4535,11 +4565,11 @@ tl::expected<void, ErrorCode> RealClient::batch_release_hot_cache(
     return {};
 }
 
-std::vector<tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>>
+std::vector<tl::expected<std::tuple<uint64_t, size_t, uint64_t>, ErrorCode>>
 RealClient::batch_acquire_buffer_dummy(const std::vector<std::string> &keys,
                                        const UUID &client_id) {
-    std::vector<tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>> results(
-        keys.size(), tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+    std::vector<tl::expected<std::tuple<uint64_t, size_t, uint64_t>, ErrorCode>>
+        results(keys.size(), tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
 
     // The shared pin also keeps the allocator and mapped destinations alive.
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
@@ -4579,8 +4609,10 @@ RealClient::batch_acquire_buffer_dummy(const std::vector<std::string> &keys,
             uint64_t start = reinterpret_cast<uint64_t>(shm.shm_buffer);
             if (real_addr >= start && real_addr < start + shm.shm_size) {
                 uint64_t dummy_addr = real_addr - shm.shm_addr_offset;
-                ctx.active_handles[dummy_addr] = std::move(handles[i]);
-                results[i] = std::make_tuple(dummy_addr, buf_size);
+                const uint64_t generation = allocate_dummy_buffer_generation();
+                ctx.active_handles[dummy_addr] = ShmContext::ActiveDummyHandle{
+                    std::move(handles[i]), generation};
+                results[i] = std::make_tuple(dummy_addr, buf_size, generation);
                 found = true;
                 break;
             }

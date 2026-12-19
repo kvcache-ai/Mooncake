@@ -549,22 +549,27 @@ class RealClient : public PyClient {
         const std::vector<std::string> &keys);
 
     // Allocator-backed buffer acquire: allocates + fills, keeps handle alive.
-    // Returns (dummy_addr, size).
-    tl::expected<std::tuple<uint64_t, size_t>, ErrorCode> acquire_buffer_dummy(
-        const std::string &key, const UUID &client_id);
+    // Returns (dummy_addr, size, generation).
+    tl::expected<std::tuple<uint64_t, size_t, uint64_t>, ErrorCode>
+    acquire_buffer_dummy(const std::string &key, const UUID &client_id);
 
-    // Allocator-backed buffer release: frees the handle held by acquire.
+    // Allocator-backed buffer release: frees the handle held by
+    // acquire/allocate only when its generation matches the active owner for
+    // dummy_addr.
     tl::expected<void, ErrorCode> release_buffer_dummy(uint64_t dummy_addr,
-                                                       const UUID &client_id);
+                                                       const UUID &client_id,
+                                                       uint64_t generation);
 
     // Batch allocator-backed buffer acquire.
-    // Returns vector of (dummy_addr, size) per key.
-    std::vector<tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>>
+    // Returns vector of (dummy_addr, size, generation) per key.
+    std::vector<tl::expected<std::tuple<uint64_t, size_t, uint64_t>, ErrorCode>>
     batch_acquire_buffer_dummy(const std::vector<std::string> &keys,
                                const UUID &client_id);
 
-    tl::expected<std::tuple<uint64_t, size_t>, ErrorCode> allocate_buffer_dummy(
-        size_t size, const UUID &client_id);
+    // Allocator-backed buffer allocate.
+    // Returns (dummy_addr, size, generation).
+    tl::expected<std::tuple<uint64_t, size_t, uint64_t>, ErrorCode>
+    allocate_buffer_dummy(size_t size, const UUID &client_id);
 
     tl::expected<void, ErrorCode> put_dummy_helper(
         const std::string &key, std::span<const char> value,
@@ -1345,10 +1350,15 @@ class RealClient : public PyClient {
         // Acquires pin mappings with dummy_client_mutex_ shared during I/O.
         // Serialize their inserts here; other accesses hold
         // dummy_client_mutex_ exclusively.
+        struct ActiveDummyHandle {
+            std::shared_ptr<BufferHandle> handle;
+            uint64_t generation = 0;
+        };
         std::mutex handles_mutex;
-        std::unordered_map<uint64_t, std::shared_ptr<BufferHandle>>
-            active_handles;
+        std::unordered_map<uint64_t, ActiveDummyHandle> active_handles;
     };
+    uint64_t allocate_dummy_buffer_generation();
+    std::atomic<uint64_t> next_dummy_buffer_generation_{1};
     mutable std::shared_mutex dummy_client_mutex_;
     std::unordered_map<UUID, ShmContext, boost::hash<UUID>> shm_contexts_;
 
