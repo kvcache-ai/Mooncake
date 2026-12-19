@@ -156,13 +156,20 @@ class BlockedReadBackend : public BucketStorageBackend {
           release_(std::move(release)) {}
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>&) override {
-        entered.set_value();
-        release_.wait();
-        return tl::unexpected(ErrorCode::FILE_READ_FAIL);
+        return Wait();
+    }
+    tl::expected<void, ErrorCode> BatchLoadSpans(
+        std::unordered_map<std::string, StorageValueSpan>&) override {
+        return Wait();
     }
     std::promise<void> entered;
 
    private:
+    tl::expected<void, ErrorCode> Wait() {
+        entered.set_value();
+        release_.wait();
+        return tl::unexpected(ErrorCode::FILE_READ_FAIL);
+    }
     std::shared_future<void> release_;
 };
 
@@ -207,6 +214,63 @@ TEST_F(RealClientShutdownTest, ReinitializationAcceptsOffloadCalls) {
     auto inflight = RealClientShutdownTestPeer::Enter(*client);
     EXPECT_TRUE(inflight->ok());
 }
+
+class ExternalRpcShutdownTest : public RealClientShutdownTest,
+                                public ::testing::WithParamInterface<bool> {};
+
+TEST_P(ExternalRpcShutdownTest, StopWaitsForPostedReadAndResponse) {
+    std::promise<void> release;
+    auto backend = std::make_shared<BlockedReadBackend>(
+        client->file_storage_->config_, release.get_future().share());
+    FileStorageShutdownTestPeer::SetBackend(*client->file_storage_, backend);
+    // Exercise the standalone server, not RealClient's internal server or a
+    // direct syncAwait call: only a real RPC runs YLT's completion callback.
+    coro_rpc::coro_rpc_server server(1, 0, "127.0.0.1");
+    server.register_handler<&RealClient::batch_get_offload_object>(
+        client.get());
+    server.register_handler<&RealClient::batch_get_offload_object_ranges>(
+        client.get());
+    auto started = server.async_start();
+    ASSERT_FALSE(started.hasResult());
+    coro_rpc::coro_rpc_client reader;
+    ASSERT_FALSE(async_simple::coro::syncAwait(
+        reader.connect("127.0.0.1", std::to_string(server.port()))));
+    auto read = std::async(std::launch::async, [&] {
+        const std::vector<std::string> keys{"blocked"};
+        const std::vector<int64_t> sizes{64};
+        if (GetParam()) {
+            return async_simple::coro::syncAwait(
+                reader.call<&RealClient::batch_get_offload_object_ranges>(
+                    keys, std::vector<int64_t>{0}, sizes, sizes));
+        }
+        return async_simple::coro::syncAwait(
+            reader.call<&RealClient::batch_get_offload_object>(keys, sizes));
+    });
+    if (backend->entered.get_future().wait_for(5s) !=
+        std::future_status::ready) {
+        release.set_value();
+        server.stop();
+        read.wait();
+        FAIL() << "RPC did not reach the backend gate";
+    }
+    auto stopped = std::async(std::launch::async, [&] { server.stop(); });
+    // Observing the closed connection proves stop() has started, avoiding a
+    // false pass caused only by the shutdown thread being scheduled late.
+    const auto connection_closed = read.wait_for(5s);
+    const auto while_blocked = stopped.wait_for(100ms);
+    // Always unblock before an assertion can return from the test.
+    release.set_value();
+    stopped.get();
+    read.get();  // The connection is closed by stop; no response is required.
+    EXPECT_EQ(connection_closed, std::future_status::ready);
+    EXPECT_EQ(while_blocked, std::future_status::timeout);
+    // The RPC executor and router remain alive through explicit client
+    // teardown, just as they do on both standalone main exit paths.
+    client.reset();
+}
+
+INSTANTIATE_TEST_SUITE_P(OffloadReads, ExternalRpcShutdownTest,
+                         ::testing::Bool());
 
 TEST(FileStorageShutdownTest, UnregistersStagingWithAnExternalTransferEngine) {
     testing::InProcMaster master;
