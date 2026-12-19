@@ -143,6 +143,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     config/offload_read_chunk_config.cpp
     config/nof_worker_pool_config.cpp
     posix_file.cpp
+    dax_file.cpp
     client_buffer.cpp
     aligned_client_buffer.cpp
     config/registered_pinned_memory_config.cpp
