@@ -38,7 +38,7 @@ class P2PClientConfigBuilder {
     }
 
     static constexpr const char* kDefaultTieredBackendConfigPath =
-        "conf/tiered_backend.json";
+        "conf/data_manager.json";
 
     static tl::expected<P2PClientConfig, ErrorCode> build_p2p_real_client(
         const std::string& local_hostname,
@@ -52,7 +52,7 @@ class P2PClientConfigBuilder {
         const std::shared_ptr<TransferEngine>& transfer_engine = nullptr,
         const std::string& ipc_socket_path = "",
         uint16_t client_rpc_port = 12345, uint32_t rpc_thread_num = 2,
-        size_t lock_shard_count = 1024, size_t route_cache_max_memory_bytes = 0,
+        size_t route_cache_max_memory_bytes = 0,
         uint64_t route_cache_ttl_ms = 60 * 1000,
         const std::string& local_transfer_mode = "te",
         size_t local_io_worker_num = 32, uint16_t http_port = 9003,
@@ -111,7 +111,6 @@ class P2PClientConfigBuilder {
                                     redis_username);
         config.client_rpc_port = client_rpc_port;
         config.rpc_thread_num = rpc_thread_num;
-        config.lock_shard_count = lock_shard_count;
         config.route_cache_max_memory_bytes = route_cache_max_memory_bytes;
         config.route_cache_ttl_ms = route_cache_ttl_ms;
         auto parsed_local_mode =
@@ -131,18 +130,13 @@ class P2PClientConfigBuilder {
 
         Json::Value tiered_config = LoadJsonConfig(tiered_backend_config_json);
 
-        if (!tiered_config.isObject() || !tiered_config.isMember("tiers") ||
+        if (!tiered_config.isObject() || !tiered_config["tiers"].isArray() ||
             tiered_config["tiers"].empty()) {
-            LOG(ERROR) << "P2P tiered backend configuration requires tiers";
+            LOG(ERROR)
+                << "P2P tier configuration requires a non-empty tiers array";
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
         config.tiered_backend_config = tiered_config;
-
-        if (tiered_config.isMember("data_manager_version") &&
-            tiered_config["data_manager_version"].isString()) {
-            config.data_manager_version =
-                tiered_config["data_manager_version"].asString();
-        }
 
         if (p2p_key_lease_duration_ms > 0) {
             config.p2p_key_lease_duration_ms = p2p_key_lease_duration_ms;
@@ -193,8 +187,6 @@ class P2PClientConfigBuilder {
             config, DictP2P::kClientRpcPort, DictP2P::kDefaultClientRpcPort);
         auto rpc_thread_num = get_config_integer<uint32_t>(
             config, DictP2P::kRpcThreadNum, DictP2P::kDefaultRpcThreadNum);
-        auto lock_shard_count = get_config_integer<size_t>(
-            config, DictP2P::kLockShardCount, DictP2P::kDefaultLockShardCount);
         auto route_cache_max_memory =
             get_config_size(config, DictP2P::kRouteCacheMaxMemoryBytes,
                             DictP2P::kDefaultRouteCacheMaxMemoryBytes);
@@ -248,14 +240,13 @@ class P2PClientConfigBuilder {
             get_config_str(config, "p2p_transfer_direction_mode", "reverse");
 
         if (!local_buffer_size || !client_rpc_port || !rpc_thread_num ||
-            !lock_shard_count || !route_cache_max_memory ||
-            !route_cache_ttl_ms || !local_io_worker_num ||
-            !te_async_poll_worker_num || !business_coro_worker_num ||
-            !async_sender_thread_count || !async_max_batch_size ||
-            !async_route_queue_size || !metric_report_interval_seconds ||
-            !heartbeat_rpc_port || !heartbeat_rpc_timeout_ms || !http_port ||
-            !key_lease_duration_ms || !key_lease_scan_interval_ms ||
-            !redis_config) {
+            !route_cache_max_memory || !route_cache_ttl_ms ||
+            !local_io_worker_num || !te_async_poll_worker_num ||
+            !business_coro_worker_num || !async_sender_thread_count ||
+            !async_max_batch_size || !async_route_queue_size ||
+            !metric_report_interval_seconds || !heartbeat_rpc_port ||
+            !heartbeat_rpc_timeout_ms || !http_port || !key_lease_duration_ms ||
+            !key_lease_scan_interval_ms || !redis_config) {
             LOG(ERROR) << "Failed to parse P2P numeric configuration";
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
@@ -264,12 +255,12 @@ class P2PClientConfigBuilder {
             local_hostname, metadata_server, protocol, rdma_devices,
             master_server_addr, tiered_backend_config, *local_buffer_size,
             nullptr, ipc_socket_path, *client_rpc_port, *rpc_thread_num,
-            *lock_shard_count, *route_cache_max_memory, *route_cache_ttl_ms,
-            local_transfer_mode, *local_io_worker_num, *http_port,
-            enable_http_server, {}, *async_sender_thread_count,
-            *async_max_batch_size, *async_route_queue_size,
-            *key_lease_duration_ms, *key_lease_scan_interval_ms,
-            transfer_direction_mode, runtime_config, enable_metric_collection,
+            *route_cache_max_memory, *route_cache_ttl_ms, local_transfer_mode,
+            *local_io_worker_num, *http_port, enable_http_server, {},
+            *async_sender_thread_count, *async_max_batch_size,
+            *async_route_queue_size, *key_lease_duration_ms,
+            *key_lease_scan_interval_ms, transfer_direction_mode,
+            runtime_config, enable_metric_collection,
             *metric_report_interval_seconds, redis_config->cluster_id,
             redis_config->password, redis_config->db_index,
             redis_config->master_view_ttl_sec,
@@ -311,7 +302,6 @@ class P2PClientConfigBuilder {
             "tiered_backend_config";
         static constexpr const char* kClientRpcPort = "client_rpc_port";
         static constexpr const char* kRpcThreadNum = "rpc_thread_num";
-        static constexpr const char* kLockShardCount = "lock_shard_count";
         static constexpr const char* kRouteCacheMaxMemoryBytes =
             "route_cache_max_memory_bytes";
         static constexpr const char* kRouteCacheTtlMs = "route_cache_ttl_ms";
@@ -334,7 +324,6 @@ class P2PClientConfigBuilder {
             "127.0.0.1:50051";
         static constexpr uint16_t kDefaultClientRpcPort = 12345;
         static constexpr uint32_t kDefaultRpcThreadNum = 2;
-        static constexpr size_t kDefaultLockShardCount = 1024;
         static constexpr size_t kDefaultRouteCacheMaxMemoryBytes = 0;
         static constexpr uint64_t kDefaultRouteCacheTtlMs = 1ULL * 60 * 1000;
         static constexpr const char* kDefaultLocalTransferMode = "te";

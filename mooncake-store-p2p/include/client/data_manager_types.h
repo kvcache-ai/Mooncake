@@ -1,13 +1,8 @@
 #pragma once
 
-// Types shared by the DataManager interface and its implementations. This
-// header exists so that neither the interface nor a caller has to include
-// `tiered_cache/**`: everything needed at the interface boundary lives here,
-// and the tiered-cache tree includes this header instead of owning these
-// definitions.
+// Types shared by the DataManager and its callers.
 //
-// Invariant: this header must compile standalone and must never include
-// `tiered_backend.h` or anything under `tiered_cache/`.
+// Keep this header independent of the storage implementation.
 
 #include <chrono>
 #include <cstddef>
@@ -49,7 +44,7 @@ struct ReadTaskHandle {
 };
 
 // ---------------------------------------------------------------------------
-// Configuration shared by both implementations
+// Transfer and lease configuration
 // ---------------------------------------------------------------------------
 
 /**
@@ -62,7 +57,7 @@ struct LocalTransferConfig {
     // When mode == TE, the following parameters are used:
     std::string te_endpoint;
 
-    // Local I/O workers: both modes in V2, MEMCPY only in V1.
+    // Local I/O workers for both TE and MEMCPY.
     // 0 defers local I/O until the caller waits on the task.
     size_t local_io_worker_num = 32;
 
@@ -153,7 +148,7 @@ using RectifyRouteCallback =
 /**
  * @struct MetadataCallbacks
  * @brief The complete set of hooks a DataManager uses to keep Master metadata
- *        in sync. Passed to the factory; both implementations use the same set.
+ *        in sync. Passed to DataManager::Create.
  */
 struct MetadataCallbacks {
     AddReplicaCallback add_replica;

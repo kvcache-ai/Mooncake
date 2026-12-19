@@ -1,0 +1,9 @@
+{
+    "tiers": [
+        {
+            "type": "DRAM",
+            "capacity": "100GB",
+            "priority": 10
+        }
+    ]
+}

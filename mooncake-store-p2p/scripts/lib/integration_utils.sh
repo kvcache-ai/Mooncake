@@ -127,7 +127,7 @@ p2p_start_test_services() {
     export MASTER_SERVER=127.0.0.1:50051
     export MOONCAKE_TIERED_BACKEND_CONFIG="$LOG_DIR/tiered-backend.json"
     cat >"$MOONCAKE_TIERED_BACKEND_CONFIG" <<'JSON'
-{"tiers": [{"type": "DRAM", "capacity": 536870912, "priority": 100, "allocator_type": "OFFSET"}]}
+{"tiers": [{"type": "DRAM", "capacity": 536870912, "priority": 100}]}
 JSON
     ci_start_service master "$LOG_DIR/master.log" \
         mooncake_p2p_master --config_path="${MOONCAKE_TEST_P2P_MASTER_CONFIG:-}" \

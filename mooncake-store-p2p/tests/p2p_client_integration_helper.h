@@ -21,6 +21,7 @@
 #include "client/p2p_client_service.h"
 #undef private
 
+#include "client/data_manager.h"
 #include "test_p2p_server_helpers.h"
 
 namespace mooncake::testing {

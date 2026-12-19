@@ -38,7 +38,7 @@ Arguments:
 --matrix:            Enable matrix sweep mode (Cartesian product over all list-valued arguments)
 
 --p2p_local_transfer_mode:      Local transfer mode: te|memcpy, supports lists like "te,memcpy" (default: te)
---local_io_worker_num:  Local I/O workers, supports lists like "4,16,32" (default: 32; this V1 benchmark uses it in memcpy mode)
+--local_io_worker_num:  Local I/O workers, supports lists like "4,16,32" (default: 32)
 """
 
 import subprocess
@@ -215,9 +215,8 @@ def run_benchmark_config(
                 f" --p2p_local_transfer_mode={p2p_local_transfer_mode}"
                 f" --route_cache_max_memory_mb={route_cache_max_memory_mb}"
                 f" --route_cache_ttl_ms={route_cache_ttl_ms}"
+                f" --local_io_worker_num={local_io_worker_num}"
             )
-            if p2p_local_transfer_mode == "memcpy":
-                test_cmd += f" --local_io_worker_num={local_io_worker_num}"
 
             output = run_command(test_cmd)
             metrics, is_bad = parse_metrics(output)
@@ -316,7 +315,7 @@ def main():
         "--local_io_worker_num",
         type=str,
         default="32",
-        help="Local I/O workers (V1 memcpy mode, list: 4,16,32)",
+        help="Local I/O workers (list: 4,16,32)",
     )
     parser.add_argument(
         "--route_cache_max_memory_mb",
@@ -357,35 +356,22 @@ def main():
         "batch": parse_list_arg(args.batch),
     }
 
-    # This benchmark uses V1, whose local I/O pool only serves memcpy mode.
     transfer_modes = parse_list_arg(args.p2p_local_transfer_mode, type_fn=str)
     worker_nums = parse_list_arg(args.local_io_worker_num)
     route_cache_mems = parse_list_arg(args.route_cache_max_memory_mb)
     route_cache_ttls = parse_list_arg(args.route_cache_ttl_ms)
 
-    p2p_combinations = []
-    for transfer_mode, rc_mem, rc_ttl in itertools.product(
-        transfer_modes, route_cache_mems, route_cache_ttls
-    ):
-        if transfer_mode == "te":
-            p2p_combinations.append(
-                {
-                    "p2p_local_transfer_mode": transfer_mode,
-                    "local_io_worker_num": None,
-                    "route_cache_max_memory_mb": rc_mem,
-                    "route_cache_ttl_ms": rc_ttl,
-                }
-            )
-        else:
-            for wk in worker_nums:
-                p2p_combinations.append(
-                    {
-                        "p2p_local_transfer_mode": transfer_mode,
-                        "local_io_worker_num": wk,
-                        "route_cache_max_memory_mb": rc_mem,
-                        "route_cache_ttl_ms": rc_ttl,
-                    }
-                )
+    p2p_combinations = [
+        {
+            "p2p_local_transfer_mode": transfer_mode,
+            "local_io_worker_num": wk,
+            "route_cache_max_memory_mb": rc_mem,
+            "route_cache_ttl_ms": rc_ttl,
+        }
+        for transfer_mode, rc_mem, rc_ttl, wk in itertools.product(
+            transfer_modes, route_cache_mems, route_cache_ttls, worker_nums
+        )
+    ]
 
     results = []
 
@@ -414,8 +400,7 @@ def main():
                 f"    threads={th}, batch={batch}, val={v_size/1024/1024:.1f}MB, rpc_threads={r_th}, ops={ops}, ram={r_buf_gb}GB"
             )
             extra = f"p2p_local_transfer_mode={transfer_mode}, route_cache={rc_mem}MB/{rc_ttl}ms"
-            if transfer_mode == "memcpy":
-                extra += f", local_io_worker_num={wk}"
+            extra += f", local_io_worker_num={wk}"
             print(f"    {extra}")
 
             avg = run_benchmark_config(

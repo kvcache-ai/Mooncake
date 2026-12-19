@@ -1,6 +1,5 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
-#include <json/json.h>
 #include <algorithm>
 #include <chrono>
 #include <csignal>
@@ -20,28 +19,14 @@
 #include "client/client_rpc_service.h"
 #include "client/client_rpc_types.h"
 #include "client/data_manager.h"
-#include "client/data_manager/v1/data_manager_v1.h"
 #include "client/peer_client.h"
-#include "client/tiered_cache/tiered_backend.h"
+#include "data_manager/data_manager_test_helper.h"
 #include "transfer_engine.h"
 #include "common/types.h"
 #include "common/client_buffer_allocation.h"
 #include "common/utils.h"
 
 namespace mooncake {
-
-static bool parseJsonString(const std::string& json_str, Json::Value& value,
-                            std::string* error_msg = nullptr) {
-    Json::CharReaderBuilder builder;
-    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
-    std::string errs;
-    bool success = reader->parse(
-        json_str.data(), json_str.data() + json_str.size(), &value, &errs);
-    if (!success && error_msg) {
-        *error_msg = errs;
-    }
-    return success;
-}
 
 // Compare sync/async RPC overhead on failure paths; TE is uninitialized.
 class PeerClientPerfTest : public ::testing::Test {
@@ -53,32 +38,9 @@ class PeerClientPerfTest : public ::testing::Test {
 
         transfer_engine_ = std::make_shared<TransferEngine>(false);
 
-        std::string json_config_str = R"({
-            "tiers": [
-                {
-                    "type": "DRAM",
-                    "capacity": 1073741824,
-                    "priority": 10,
-                    "tags": ["fast", "local"],
-                    "allocator_type": "OFFSET"
-                }
-            ]
-        })";
-        Json::Value config;
-        ASSERT_TRUE(parseJsonString(json_config_str, config));
-
-        tiered_backend_ = std::make_unique<TieredBackend>();
-        auto init_result =
-            tiered_backend_->Init(config, nullptr, nullptr, nullptr, nullptr);
-        ASSERT_TRUE(init_result.has_value())
-            << "Failed to initialize TieredBackend: " << init_result.error();
-
-        LocalTransferConfig local_transfer_config;
-        local_transfer_config.mode = LocalTransferMode::MEMCPY;
-        local_transfer_config.local_io_worker_num = 32;
-        data_manager_ = std::make_unique<DataManagerV1>(
-            std::move(tiered_backend_), transfer_engine_, 1024,
-            local_transfer_config);
+        auto manager = CreateDramDataManager(transfer_engine_, 1ULL << 30);
+        ASSERT_TRUE(manager) << manager.error();
+        data_manager_ = std::move(*manager);
 
         rpc_service_ =
             std::make_unique<ClientRpcService>(*data_manager_, generate_uuid());
@@ -110,7 +72,6 @@ class PeerClientPerfTest : public ::testing::Test {
         server_.reset();
         rpc_service_.reset();
         data_manager_.reset();
-        tiered_backend_.reset();
         transfer_engine_.reset();
         google::ShutdownGoogleLogging();
     }
@@ -270,7 +231,6 @@ class PeerClientPerfTest : public ::testing::Test {
     }
 
     std::unique_ptr<DataManager> data_manager_;
-    std::unique_ptr<TieredBackend> tiered_backend_;
     std::shared_ptr<TransferEngine> transfer_engine_;
     std::unique_ptr<ClientRpcService> rpc_service_;
     std::unique_ptr<coro_rpc::coro_rpc_server> server_;
@@ -513,32 +473,10 @@ class PeerClientRdmaPerfTest : public ::testing::Test {
             FAIL() << "Failed to register RDMA memory: " << reg_rc;
         }
 
-        // Create TieredBackend with TransferEngine so DRAM is RDMA-registered
-        std::string json_config_str = R"({
-            "tiers": [
-                {
-                    "type": "DRAM",
-                    "capacity": 1073741824,
-                    "priority": 10,
-                    "allocator_type": "OFFSET"
-                }
-            ]
-        })";
-        Json::Value config;
-        ASSERT_TRUE(parseJsonString(json_config_str, config));
-
-        tiered_backend_ = std::make_unique<TieredBackend>();
-        auto backend_rc = tiered_backend_->Init(config, transfer_engine_.get(),
-                                                nullptr, nullptr, nullptr);
-        ASSERT_TRUE(backend_rc.has_value())
-            << "Failed to initialize TieredBackend";
-
-        LocalTransferConfig local_transfer_config;
-        local_transfer_config.mode = LocalTransferMode::MEMCPY;
-        local_transfer_config.local_io_worker_num = 32;
-        data_manager_ = std::make_unique<DataManagerV1>(
-            std::move(tiered_backend_), transfer_engine_, 1024,
-            local_transfer_config);
+        auto manager = CreateDramDataManager(transfer_engine_, 1ULL << 30,
+                                             /*register_memory=*/true);
+        ASSERT_TRUE(manager) << manager.error();
+        data_manager_ = std::move(*manager);
 
         rpc_service_ =
             std::make_unique<ClientRpcService>(*data_manager_, generate_uuid());
@@ -569,7 +507,6 @@ class PeerClientRdmaPerfTest : public ::testing::Test {
         server_.reset();
         rpc_service_.reset();
         data_manager_.reset();
-        tiered_backend_.reset();
 
         if (rdma_buffer_ && transfer_engine_) {
             transfer_engine_->unregisterLocalMemory(rdma_buffer_);
@@ -766,7 +703,6 @@ class PeerClientRdmaPerfTest : public ::testing::Test {
     std::string local_hostname_;
     void* rdma_buffer_ = nullptr;
     std::unique_ptr<DataManager> data_manager_;
-    std::unique_ptr<TieredBackend> tiered_backend_;
     std::shared_ptr<TransferEngine> transfer_engine_;
     std::unique_ptr<ClientRpcService> rpc_service_;
     std::unique_ptr<coro_rpc::coro_rpc_server> server_;

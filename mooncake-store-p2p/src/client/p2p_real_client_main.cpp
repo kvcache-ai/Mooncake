@@ -77,15 +77,12 @@ DEFINE_validator(heartbeat_rpc_timeout_ms, [](const char* name, int32_t value) {
 DEFINE_string(local_buffer_size, "0", "Size of local buffer (e.g., 16MB, 1GB)");
 DEFINE_validator(local_buffer_size, ValidateByteSize);
 DEFINE_int32(threads, 1, "Number of rpc threads for dummy client");
-DEFINE_string(tiered_backend_config, "conf/tiered_backend.json",
-              "Tiered backend config: accepts a JSON string or a path to a "
-              "JSON config file.");
+DEFINE_string(tiered_backend_config,
+              P2PClientConfigBuilder::kDefaultTieredBackendConfigPath,
+              "DataManager configuration as inline JSON or a JSON file path.");
 DEFINE_uint32(client_rpc_port, 12345, "Client RPC service port (P2P mode)");
 DEFINE_validator(client_rpc_port, ValidatePort<uint32_t>);
 DEFINE_uint32(rpc_thread_num, 16, "Number of threads for P2P RPC service");
-DEFINE_uint64(lock_shard_count, 1024,
-              "Number of metadata shards in TieredBackend (and matching "
-              "pending-write/pinned-key lease shards in DataManager)");
 DEFINE_string(route_cache_max_memory, "0",
               "Max memory for RouteCache (0 disables it; default: disabled)");
 DEFINE_validator(route_cache_max_memory, ValidateByteSize);
@@ -107,7 +104,7 @@ DEFINE_string(p2p_local_transfer_mode, "te",
 DEFINE_string(p2p_transfer_direction_mode, "reverse",
               "Cross-node transfer direction for P2P: reverse|forward");
 DEFINE_uint64(local_io_worker_num, 32,
-              "Local I/O worker count (V2: both modes; V1: memcpy only), "
+              "Local I/O worker count for both TE and memcpy, "
               "0 defers work until Wait");
 DEFINE_uint64(te_async_poll_worker_num, 32,
               "Worker number for async TE batch polling in DataManager (P2P), "
@@ -162,7 +159,7 @@ int main(int argc, char* argv[]) {
         try_string_to_byte_size(FLAGS_local_buffer_size).value(), nullptr,
         "@mooncake_client_" + std::to_string(dummy_rpc_port) + ".sock",
         static_cast<uint16_t>(FLAGS_client_rpc_port),
-        static_cast<uint32_t>(FLAGS_rpc_thread_num), FLAGS_lock_shard_count,
+        static_cast<uint32_t>(FLAGS_rpc_thread_num),
         try_string_to_byte_size(FLAGS_route_cache_max_memory).value(),
         FLAGS_route_cache_ttl_ms, FLAGS_p2p_local_transfer_mode,
         static_cast<size_t>(FLAGS_local_io_worker_num),

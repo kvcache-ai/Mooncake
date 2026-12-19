@@ -5,7 +5,6 @@
  */
 #include <glog/logging.h>
 #include <gtest/gtest.h>
-#include <json/json.h>
 
 #include <atomic>
 #include <chrono>
@@ -19,26 +18,17 @@
 #define private public
 #define protected public
 #include "ha/metadata_recovery_worker.h"
-#include "client/data_manager/v1/data_manager_v1.h"
 #undef protected
 #undef private
 
 #include "client/async_metadata_notifier.h"
 #include "master/p2p_master_client.h"
-#include "client/tiered_cache/tiered_backend.h"
+#include "data_manager/data_manager_test_helper.h"
 #include "test_p2p_server_helpers.h"
 #include "common/types.h"
 
 namespace mooncake {
 namespace test {
-
-static bool ParseJsonString(const std::string& json_str, Json::Value& value) {
-    Json::CharReaderBuilder builder;
-    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
-    std::string errs;
-    return reader->parse(json_str.data(), json_str.data() + json_str.size(),
-                         &value, &errs);
-}
 
 // ============================================================================
 // Test fixture
@@ -83,12 +73,10 @@ class MetadataRecoveryWorkerTest : public ::testing::Test {
         auto ec = master_client_->Connect(master_addr_);
         ASSERT_EQ(ec, ErrorCode::OK) << "Connect failed";
 
-        // Initialise with an empty TieredBackend (no tiers, no keys) and a
-        // default TransferEngine (not init()'d — only RDMA ops need it, and
-        // the recovery pipeline only iterates metadata which is empty here).
-        data_manager_ =
-            std::make_unique<DataManagerV1>(std::make_unique<TieredBackend>(),
-                                            std::make_shared<TransferEngine>());
+        auto manager = CreateDramDataManager(
+            std::make_shared<TransferEngine>(false), 1U << 20);
+        ASSERT_TRUE(manager) << manager.error();
+        data_manager_ = std::move(*manager);
         notifier_.reset();
     }
 
@@ -130,40 +118,14 @@ class MetadataRecoveryWorkerTest : public ::testing::Test {
 
     std::optional<UUID> InitLocalDataManagerAndPut(const std::string& key,
                                                    const std::string& value) {
-        std::string json_config_str = R"({
-            "tiers": [
-                {
-                    "type": "DRAM",
-                    "capacity": 67108864,
-                    "priority": 10,
-                    "tags": ["fast", "local"],
-                    "allocator_type": "OFFSET"
-                }
-            ]
-        })";
-        Json::Value config;
-        if (!ParseJsonString(json_config_str, config)) {
-            ADD_FAILURE() << "Failed to parse test tier config";
+        auto manager = CreateDramDataManager(
+            std::make_shared<TransferEngine>(false), 64U << 20);
+        if (!manager) {
+            ADD_FAILURE() << "Failed to initialize DataManager: "
+                          << manager.error();
             return std::nullopt;
         }
-
-        auto tiered_backend = std::make_unique<TieredBackend>();
-        auto init_result =
-            tiered_backend->Init(config, nullptr, nullptr, nullptr, nullptr);
-        if (!init_result.has_value()) {
-            ADD_FAILURE() << "TieredBackend::Init failed: "
-                          << init_result.error();
-            return std::nullopt;
-        }
-
-        auto transfer_engine = std::make_shared<TransferEngine>(false);
-        LocalTransferConfig transfer_config;
-        transfer_config.mode = LocalTransferMode::MEMCPY;
-
-        data_manager_.reset();
-        data_manager_ = std::make_unique<DataManagerV1>(
-            std::move(tiered_backend), transfer_engine,
-            /*metadata_shard_count=*/1024, transfer_config);
+        data_manager_ = std::move(*manager);
 
         std::vector<char> buffer(value.begin(), value.end());
         std::vector<Slice> slices = {

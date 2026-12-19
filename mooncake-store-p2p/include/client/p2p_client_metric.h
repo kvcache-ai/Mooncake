@@ -47,8 +47,6 @@ struct P2PMasterClientMetric {
     std::string summary_metrics();
 };
 
-class CacheTier;  // Defined in tiered_cache/tiers/cache_tier.h
-
 // Read/write data metrics (per single-op dimension)
 struct DataMetric {
     // Get
@@ -189,10 +187,10 @@ struct TierMetric {
         "Currently used bytes of each tier",
         {"tier"}};
 
-    // Scheduler-driven key-movement counters
+    // Eviction and migration counters
     ylt::metric::dynamic_counter_1t evicted_keys{
         "mooncake_p2p_tier_evicted_keys_total",
-        "Keys whose replica on each tier was evicted by the scheduler",
+        "Keys whose replica on each tier was evicted",
         {"tier"}};
     ylt::metric::dynamic_counter_1t offloaded_keys{
         "mooncake_p2p_tier_offloaded_keys_total",
@@ -206,10 +204,6 @@ struct TierMetric {
     /**
      * @brief Live usage of a registered tier, polled only when metrics are
      *        serialized.
-     *
-     * A callback rather than a CacheTier: the V2 data plane has no CacheTier
-     * and must not depend on that tree, and the metric only ever needed one
-     * number from it.
      */
     using TierUsageFn = std::function<size_t()>;
 
@@ -326,7 +320,7 @@ struct P2PClientMetric {
     RemoteRequestMetric remote_request;
     RollbackMetric rollback;
     PeerRequestMetrics peer_request_metrics;
-    // Per-tier storage metrics; initially empty. Shared with TieredBackend.
+    // Per-tier storage metrics; initially empty. Shared with the DataManager.
     std::shared_ptr<TierMetric> tier_metric;
     std::shared_ptr<KeyRetentionMetric> key_retention;
 

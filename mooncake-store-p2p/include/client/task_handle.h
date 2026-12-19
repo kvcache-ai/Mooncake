@@ -146,43 +146,4 @@ class FutureHandle : public TaskHandle<V> {
     async_simple::Future<tl::expected<V, ErrorCode>> future_;
 };
 
-// Future plus a continuation after it completes. Wait() uses Future::get();
-// WaitAsync() resumes off the completing thread via AwaitExpectedFuture.
-template <typename V, typename Then>
-class FutureThenHandle final : public TaskHandle<V> {
-   public:
-    FutureThenHandle(async_simple::Future<tl::expected<V, ErrorCode>> future,
-                     Then then)
-        : future_(std::move(future)), then_(std::move(then)) {}
-
-    tl::expected<V, ErrorCode> Wait() override { return then_(GetFuture()); }
-
-    async_simple::coro::Lazy<tl::expected<V, ErrorCode>> WaitAsync() override {
-        co_return then_(co_await AwaitExpectedFuture(std::move(future_)));
-    }
-
-   private:
-    tl::expected<V, ErrorCode> GetFuture() {
-        try {
-            return std::move(future_).get();
-        } catch (const std::exception& e) {
-            LOG(ERROR) << "FutureThenHandle::Wait exception: " << e.what();
-            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-        } catch (...) {
-            LOG(ERROR) << "FutureThenHandle::Wait unknown exception";
-            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-        }
-    }
-
-    async_simple::Future<tl::expected<V, ErrorCode>> future_;
-    Then then_;
-};
-
-template <typename V, typename Then>
-std::unique_ptr<FutureThenHandle<V, std::decay_t<Then>>> MakeFutureThenHandle(
-    async_simple::Future<tl::expected<V, ErrorCode>> future, Then&& then) {
-    return std::make_unique<FutureThenHandle<V, std::decay_t<Then>>>(
-        std::move(future), std::forward<Then>(then));
-}
-
 }  // namespace mooncake

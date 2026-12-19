@@ -1,7 +1,6 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <async_simple/coro/SyncAwait.h>
-#include <json/json.h>
 #include <chrono>
 #include <cstring>
 #include <future>
@@ -13,29 +12,12 @@
 #include "client/client_rpc_service.h"
 #include "client/client_rpc_types.h"
 #include "client/data_manager.h"
-#include "client/data_manager/v1/data_manager_v1.h"
-#include "client/tiered_cache/tiered_backend.h"
+#include "data_manager/data_manager_test_helper.h"
 #include "transfer_engine.h"
 #include "common/types.h"
 
 namespace mooncake {
 
-// Helper function to parse JSON string
-static bool parseJsonString(const std::string& json_str, Json::Value& value,
-                            std::string* error_msg = nullptr) {
-    Json::CharReaderBuilder builder;
-    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
-    std::string errs;
-
-    bool success = reader->parse(
-        json_str.data(), json_str.data() + json_str.size(), &value, &errs);
-    if (!success && error_msg) {
-        *error_msg = errs;
-    }
-    return success;
-}
-
-// Test fixture for ClientRpcService tests
 class ClientRpcServiceTest : public ::testing::Test {
    protected:
     void SetUp() override {
@@ -45,41 +27,13 @@ class ClientRpcServiceTest : public ::testing::Test {
         // Create a minimal TransferEngine
         transfer_engine_ = std::make_shared<TransferEngine>(false);
 
-        // Create TieredBackend with DRAM tier configuration
-        std::string json_config_str = R"({
-            "tiers": [
-                {
-                    "type": "DRAM",
-                    "capacity": 1073741824,
-                    "priority": 10,
-                    "tags": ["fast", "local"],
-                    "allocator_type": "OFFSET"
-                }
-            ]
-        })";
-        Json::Value config;
-        ASSERT_TRUE(parseJsonString(json_config_str, config));
+        auto manager = CreateDramDataManager(transfer_engine_, 1ULL << 30);
+        ASSERT_TRUE(manager) << manager.error();
+        data_manager_ = std::move(*manager);
 
-        tiered_backend_ = std::make_unique<TieredBackend>();
-        auto init_result =
-            tiered_backend_->Init(config, nullptr, nullptr, nullptr, nullptr);
-        ASSERT_TRUE(init_result.has_value())
-            << "Failed to initialize TieredBackend: " << init_result.error();
-
-        // Verify tier was created successfully
-        auto tier_views = tiered_backend_->GetTierViews();
-        ASSERT_EQ(tier_views.size(), 1)
-            << "Expected 1 tier, got " << tier_views.size();
+        auto tier_views = data_manager_->GetTierViews();
+        ASSERT_EQ(tier_views.size(), 1u);
         saved_tier_id_ = tier_views[0].id;
-
-        // Create DataManager (MEMCPY mode: no TE endpoint available in unit
-        // tests)
-        LocalTransferConfig transfer_config;
-        transfer_config.mode = LocalTransferMode::MEMCPY;
-        transfer_config.local_io_worker_num = 32;
-        data_manager_ = std::make_unique<DataManagerV1>(
-            std::move(tiered_backend_), transfer_engine_,
-            /*lock_shard_count=*/1024, transfer_config);
 
         // Create ClientRpcService
         rpc_service_ =
@@ -90,7 +44,6 @@ class ClientRpcServiceTest : public ::testing::Test {
     void TearDown() override {
         rpc_service_.reset();
         data_manager_.reset();
-        tiered_backend_.reset();
         transfer_engine_.reset();
         google::ShutdownGoogleLogging();
     }
@@ -122,7 +75,6 @@ class ClientRpcServiceTest : public ::testing::Test {
 
     const UUID client_id_ = generate_uuid();
     std::unique_ptr<DataManager> data_manager_;
-    std::unique_ptr<TieredBackend> tiered_backend_;
     std::shared_ptr<TransferEngine> transfer_engine_;
     std::unique_ptr<ClientRpcService> rpc_service_;
     std::optional<UUID> saved_tier_id_;

@@ -7,7 +7,6 @@
 #include <async_simple/coro/Lazy.h>
 #include <ylt/util/tl/expected.hpp>
 #include "client/client_rpc_types.h"
-#include "client/data_manager.h"
 #include "common/inflight_tracker.h"
 #include "client/p2p_client_metric.h"
 #include "common/types.h"
@@ -15,14 +14,16 @@
 
 namespace mooncake {
 
+class DataManager;
+
 /**
  * @class ClientRpcService
  * @brief RPC service for handling remote data read/write requests from peer
  * clients
  *
  * This service receives RPC requests from other clients (e.g., Client A) to
- * read/write data stored locally (on Client B). It uses DataManager to access
- * TieredBackend and TransferEngine to perform zero-copy RDMA transfers.
+ * read/write data stored locally (on Client B). DataManager coordinates local
+ * access and peer transfers through TransferEngine.
  */
 class ClientRpcService {
    public:
@@ -59,7 +60,7 @@ class ClientRpcService {
      *
      * Flow:
      * 1. DataManager.ReadRemoteDataAsync (TE wait may yield via te_poll)
-     * 2. TieredBackend.Get(key) → handle
+     * 2. Look up the local replica and retain its block
      * 3. TransferEngine.submitTransfer(WRITE) to transfer data from B to A
      */
     async_simple::coro::Lazy<tl::expected<void, ErrorCode>> ReadRemoteData(
