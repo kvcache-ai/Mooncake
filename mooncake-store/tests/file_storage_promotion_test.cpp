@@ -198,6 +198,21 @@ class FileStoragePromotionTest : public ::testing::Test {
         return file_storage->ProcessPromotionTasks();
     }
 
+    void SetClientBufferAllocWaitMs(int wait_ms) {
+        file_storage->config_.client_buffer_alloc_wait_ms = wait_ms;
+    }
+
+    std::shared_ptr<void> ExhaustStagingArena() {
+        std::vector<std::string> keys{"__staging_holder"};
+        std::vector<int64_t> sizes{file_storage->config_.local_buffer_size};
+        auto result = file_storage->AllocateBatch(
+            keys, sizes, *file_storage->client_buffer_allocator_, 0);
+        if (!result) {
+            return nullptr;
+        }
+        return std::static_pointer_cast<void>(result.value());
+    }
+
     // Drain a multi-key queue across multiple ticks. ProcessPromotionTasks
     // caps work at 1 task/tick (heartbeat-safety) and the FakeClient's
     // PromotionObjectHeartbeat mirrors production by clearing the queue on
@@ -282,6 +297,28 @@ TEST_F(FileStoragePromotionTest, AllocStartFailureSkipsKey) {
     // BatchLoad because the SSD file doesn't exist).
     EXPECT_LE(fake->write_calls.load(), 1);
     EXPECT_LE(fake->notify_calls.load(), 1);
+}
+
+// Full staging arena: promotion must fail immediately instead of parking the
+// offload heartbeat thread on the read-side wait budget.
+TEST_F(FileStoragePromotionTest, FullStagingArenaDoesNotBlockPromotion) {
+    SetClientBufferAllocWaitMs(5000);
+    auto holder = ExhaustStagingArena();
+    ASSERT_NE(holder, nullptr);
+    fake->heartbeat_queue = {
+        {.tenant_id = "default", .key = "k_full", .size = 1024 * 1024}};
+
+    auto start = std::chrono::steady_clock::now();
+    auto res = CallProcessPromotionTasks();
+    auto elapsed = std::chrono::steady_clock::now() - start;
+
+    EXPECT_TRUE(res.has_value());
+    EXPECT_LT(elapsed, std::chrono::milliseconds(500))
+        << "promotion must pass a zero wait budget to AllocateBatch";
+    EXPECT_EQ(fake->alloc_calls.load(), 1);
+    EXPECT_EQ(fake->notify_failure_calls.load(), 1);
+    EXPECT_EQ(fake->notify_calls.load(), 0);
+    EXPECT_EQ(fake->write_calls.load(), 0);
 }
 
 // BatchLoad failure (SSD file missing): no PromotionWrite, no Notify.

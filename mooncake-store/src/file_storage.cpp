@@ -254,6 +254,15 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     }
 #endif
 
+    // One shared signal backs the staging-arena wait/notify protocol. The
+    // default allocator and every handle it hands out hold it, so a release
+    // wakes waiters whether it comes from ReleaseBuffer, the lease GC, a
+    // rolled-back partial batch, or a handle going out of scope, with no
+    // back-reference to this FileStorage from the allocator.
+    client_buffer_release_signal_ =
+        std::make_shared<ClientBufferReleaseSignal>();
+    client_buffer_allocator_->SetReleaseSignal(client_buffer_release_signal_);
+
     if (config.pinned_restore_arena_size > 0) {
         if (config_.use_uring) {
             LOG(WARNING) << "Pinned SSD restore is disabled with io_uring";
@@ -567,11 +576,13 @@ FileStorage::LoadBatch(const std::vector<std::string>& keys,
     const bool use_pinned = prefer_pinned && pinned_restore_arena_allocator_;
     auto& allocator = use_pinned ? *pinned_restore_arena_allocator_
                                  : *client_buffer_allocator_;
-    auto allocate_res = AllocateBatch(keys, sizes, allocator);
+    auto allocate_res = AllocateBatch(keys, sizes, allocator,
+                                      config_.client_buffer_alloc_wait_ms);
     if (!allocate_res && use_pinned &&
         allocate_res.error() == ErrorCode::BUFFER_OVERFLOW) {
         VLOG(1) << "Pinned SSD restore arena exhausted; using default arena";
-        allocate_res = AllocateBatch(keys, sizes, *client_buffer_allocator_);
+        allocate_res = AllocateBatch(keys, sizes, *client_buffer_allocator_,
+                                     config_.client_buffer_alloc_wait_ms);
     }
     if (!allocate_res) {
         LOG(ERROR) << "Failed to allocate batch objects";
@@ -621,11 +632,13 @@ FileStorage::LoadRanges(const std::vector<std::string>& keys,
     const bool use_pinned = prefer_pinned && pinned_restore_arena_allocator_;
     auto& allocator = use_pinned ? *pinned_restore_arena_allocator_
                                  : *client_buffer_allocator_;
-    auto allocate_res = AllocateBatch(keys, lengths, allocator);
+    auto allocate_res = AllocateBatch(keys, lengths, allocator,
+                                      config_.client_buffer_alloc_wait_ms);
     if (!allocate_res && use_pinned &&
         allocate_res.error() == ErrorCode::BUFFER_OVERFLOW) {
         VLOG(1) << "Pinned SSD restore arena exhausted; using default arena";
-        allocate_res = AllocateBatch(keys, lengths, *client_buffer_allocator_);
+        allocate_res = AllocateBatch(keys, lengths, *client_buffer_allocator_,
+                                     config_.client_buffer_alloc_wait_ms);
     }
     if (!allocate_res) {
         LOG(ERROR) << "Failed to allocate ranged batch objects";
@@ -662,14 +675,17 @@ FileStorage::LoadRanges(const std::vector<std::string>& keys,
 tl::expected<FileStorage::BatchGetResult, ErrorCode> FileStorage::BatchGetOnce(
     const std::vector<std::string>& keys, const std::vector<int64_t>& sizes) {
     auto start_time = std::chrono::steady_clock::now();
-    auto lease_timeout =
-        start_time + std::chrono::milliseconds(config_.client_buffer_gc_ttl_ms);
     auto load_result = LoadBatch(keys, sizes, false);
     if (!load_result) return tl::make_unexpected(load_result.error());
 
+    // Arena waits and disk I/O must not consume the consumer's lease.
+    const auto grant_time = std::chrono::steady_clock::now();
+    auto lease_timeout =
+        grant_time + std::chrono::milliseconds(config_.client_buffer_gc_ttl_ms);
     auto allocated_batch = std::move(load_result.value());
     uint64_t batch_id = allocated_batch->batch_id;
-    BatchGetResult batch_result{batch_id, allocated_batch->pointers};
+    BatchGetResult batch_result{batch_id, allocated_batch->pointers,
+                                grant_time};
 
     auto& shard = ShardFor(batch_id);
     MutexLocker locker(&shard.mutex);
@@ -811,9 +827,9 @@ FileStorage::BatchGetResult FileStorage::ShareStagingBuffer(
     const std::shared_ptr<AllocatedBatch>& staging,
     std::vector<uint64_t> pointers) {
     uint64_t alias_id = next_batch_id_.fetch_add(1, std::memory_order_relaxed);
+    const auto grant_time = std::chrono::steady_clock::now();
     auto lease_timeout =
-        std::chrono::steady_clock::now() +
-        std::chrono::milliseconds(config_.client_buffer_gc_ttl_ms);
+        grant_time + std::chrono::milliseconds(config_.client_buffer_gc_ttl_ms);
     auto& shard = ShardFor(alias_id);
     MutexLocker locker(&shard.mutex);
     // The alias lease belongs to this table entry, not the shared staging
@@ -825,7 +841,7 @@ FileStorage::BatchGetResult FileStorage::ShareStagingBuffer(
     shard.batches.emplace(alias_id, ClientBufferEntry{staging, lease_timeout});
     VLOG(1) << "Sharing staging buffer of batch_id " << staging->batch_id
             << " as batch_id " << alias_id;
-    return BatchGetResult{alias_id, std::move(pointers)};
+    return BatchGetResult{alias_id, std::move(pointers), grant_time};
 }
 
 tl::expected<FileStorage::LocalBatchResult, ErrorCode>
@@ -853,15 +869,17 @@ FileStorage::BatchGetRanges(const std::vector<std::string>& keys,
                             const std::vector<int64_t>& offsets,
                             const std::vector<int64_t>& lengths,
                             const std::vector<int64_t>& object_sizes) {
-    const auto lease_timeout =
-        std::chrono::steady_clock::now() +
-        std::chrono::milliseconds(config_.client_buffer_gc_ttl_ms);
     auto load_result = LoadRanges(keys, offsets, lengths, object_sizes, false);
     if (!load_result) return tl::make_unexpected(load_result.error());
 
+    // Ranged loads share the same lease-after-load contract as BatchGetOnce.
+    const auto grant_time = std::chrono::steady_clock::now();
+    auto lease_timeout =
+        grant_time + std::chrono::milliseconds(config_.client_buffer_gc_ttl_ms);
     auto allocated_batch = std::move(load_result.value());
     uint64_t batch_id = allocated_batch->batch_id;
-    BatchGetResult batch_result{batch_id, allocated_batch->pointers};
+    BatchGetResult batch_result{batch_id, allocated_batch->pointers,
+                                grant_time};
     auto& shard = ShardFor(batch_id);
     MutexLocker locker(&shard.mutex);
     shard.batches.emplace(
@@ -2217,8 +2235,10 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
     // staging space when the local goes out of scope.
     std::vector<std::string> single_key{storage_key};
     std::vector<int64_t> single_size{size};
-    auto allocate_res =
-        AllocateBatch(single_key, single_size, *client_buffer_allocator_);
+    // Promotion runs on the offload heartbeat thread and is best-effort, so
+    // it must not block that thread waiting for shared staging capacity.
+    auto allocate_res = AllocateBatch(single_key, single_size,
+                                      *client_buffer_allocator_, /*wait_ms=*/0);
     if (!allocate_res) {
         LOG(WARNING) << "Promotion: AllocateBatch failed for key=" << key
                      << ", error=" << allocate_res.error();
@@ -2501,25 +2521,27 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
 tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
 FileStorage::AllocateBatch(const std::vector<std::string>& keys,
                            const std::vector<int64_t>& sizes,
-                           ClientBufferAllocator& allocator) {
+                           ClientBufferAllocator& allocator, int wait_ms) {
     if (keys.size() != sizes.size()) {
         LOG(ERROR) << "Mismatched keys and sizes count: keys=" << keys.size()
                    << ", sizes=" << sizes.size();
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto result = std::make_shared<AllocatedBatch>();
-    result->batch_id = next_batch_id_.fetch_add(1, std::memory_order_relaxed);
     static constexpr size_t kDirectIOAlignment = 4096;
 
-    u_int64_t total_size = 0;
-    bool gc_triggered = false;
+    // Compute each slice's allocation footprint so the whole batch can be
+    // admitted or rejected before any of it is held. Concurrent readers share
+    // this arena; a batch whose footprint cannot fit even an empty arena would
+    // otherwise wait out its deadline and then fail, so reject it up front.
+    std::vector<size_t> alloc_sizes;
+    alloc_sizes.reserve(sizes.size());
+    u_int64_t total_alloc_size = 0;
     for (size_t i = 0; i < keys.size(); ++i) {
         if (sizes[i] < 0 || sizes[i] > config_.local_buffer_size) {
             LOG(ERROR) << "Invalid size for key " << keys[i] << ": " << sizes[i]
                        << " (limit: " << config_.local_buffer_size << ")";
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
-
         size_t data_size = static_cast<size_t>(sizes[i]);
         size_t alloc_size = std::max<size_t>(data_size, 1);
         if (config_.use_uring) {
@@ -2528,64 +2550,209 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
             alloc_size = align_up(data_size, kDirectIOAlignment) +
                          2 * kDirectIOAlignment;
         }
+        alloc_sizes.push_back(alloc_size);
+        total_alloc_size += alloc_size;
+    }
 
-        auto alloc_result = allocator.allocate(alloc_size);
-        if (!alloc_result && !gc_triggered &&
-            &allocator == client_buffer_allocator_.get()) {
-            gc_triggered = true;
-            {
-                auto gc_now = std::chrono::steady_clock::now();
-                for (auto& shard : client_buffer_shards_) {
-                    MutexLocker locker(&shard.mutex);
-                    for (auto it = shard.batches.begin();
-                         it != shard.batches.end();) {
-                        if (gc_now >= it->second.lease_timeout) {
-                            it = shard.batches.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
+    if (total_alloc_size > allocator.size()) {
+        LOG(ERROR) << "Batch allocation footprint " << total_alloc_size
+                   << " exceeds staging arena size " << allocator.size()
+                   << "; rejecting without waiting";
+        return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
+    }
+
+    const uint64_t batch_id =
+        next_batch_id_.fetch_add(1, std::memory_order_relaxed);
+    const bool waits_on_default =
+        (&allocator == client_buffer_allocator_.get());
+    // Only the default staging allocator is waited against; a pinned/one-off
+    // allocator has no shared signal and no release traffic to wait on.
+    std::shared_ptr<ClientBufferReleaseSignal> signal =
+        waits_on_default ? client_buffer_release_signal_ : nullptr;
+    const int effective_wait_ms = std::max(wait_ms, 0);
+    // One monotonic deadline bounds the entire admission, not each slice.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(effective_wait_ms);
+    // Snapshot before the first attempt: a release racing handles.clear() or
+    // the wait must remain visible to the wait below.
+    uint64_t observed_generation = signal ? signal->Snapshot() : 0;
+    bool retried_after_rollback = false;
+    bool final_deadline_attempt = false;
+    bool waited_for_capacity = false;
+
+    auto run_inline_gc = [&]() {
+        auto gc_now = std::chrono::steady_clock::now();
+        std::vector<std::shared_ptr<AllocatedBatch>> expired_batches;
+        for (auto& shard : client_buffer_shards_) {
+            MutexLocker locker(&shard.mutex);
+            for (auto it = shard.batches.begin(); it != shard.batches.end();) {
+                if (gc_now >= it->second.lease_timeout) {
+                    expired_batches.push_back(std::move(it->second.batch));
+                    it = shard.batches.erase(it);
+                } else {
+                    ++it;
                 }
             }
-            alloc_result = allocator.allocate(alloc_size);
         }
-        if (!alloc_result) {
+        expired_batches.clear();
+        if (signal) {
+            observed_generation = signal->Snapshot();
+        }
+    };
+
+    while (true) {
+        bool gc_triggered = false;
+        std::vector<BufferHandle> handles;
+        std::unordered_map<std::string, Slice> slices;
+        std::vector<uint64_t> pointers;
+        handles.reserve(keys.size());
+        pointers.reserve(keys.size());
+        u_int64_t total_size = 0;
+        bool complete = false;
+        bool attempted = false;
+        {
+            std::lock_guard<std::mutex> alloc_lock(client_buffer_alloc_mutex_);
+            // Check total free space before touching the arena. If it cannot
+            // cover the whole batch, skip straight to waiting: taking a partial
+            // slice only to roll it back would wake other waiters without
+            // returning net capacity.
+            bool attempt_slices =
+                !waits_on_default ||
+                allocator.totalFreeSpace() >= total_alloc_size;
+            if (!attempt_slices) {
+                run_inline_gc();
+                gc_triggered = true;
+                attempt_slices = allocator.totalFreeSpace() >= total_alloc_size;
+            }
+            if (attempt_slices) {
+                attempted = true;
+                complete = true;
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    size_t alloc_size = alloc_sizes[i];
+                    auto alloc_result = allocator.allocate(alloc_size);
+                    if (!alloc_result && waits_on_default && !gc_triggered) {
+                        // Reap batches whose lease already expired before
+                        // parking on live holders. This is the only GC on the
+                        // alloc fast path.
+                        gc_triggered = true;
+                        run_inline_gc();
+                        alloc_result = allocator.allocate(alloc_size);
+                    }
+                    if (!alloc_result) {
+                        complete = false;
+                        break;
+                    }
+
+                    void* data_ptr = alloc_result->ptr();
+                    if (config_.use_uring) {
+                        data_ptr = reinterpret_cast<void*>(
+                            (reinterpret_cast<uintptr_t>(data_ptr) +
+                             kDirectIOAlignment - 1) &
+                            ~(kDirectIOAlignment - 1));
+                    }
+
+                    size_t data_size = static_cast<size_t>(sizes[i]);
+                    total_size += data_size;
+                    slices.emplace(keys[i], Slice{data_ptr, data_size});
+                    // pointers will be adjusted after BatchLoad
+                    // (offset_in_buffer correction)
+                    pointers.emplace_back(reinterpret_cast<uint64_t>(data_ptr));
+                    handles.emplace_back(std::move(alloc_result.value()));
+                    handles.back().DisableReleaseNotify();
+                }
+            }
+        }
+
+        if (complete) {
+            auto result = std::make_shared<AllocatedBatch>();
+            result->batch_id = batch_id;
+            result->total_size = total_size;
+            result->slices = std::move(slices);
+            result->pointers = std::move(pointers);
+            result->release_signal = signal;
+            result->handles = std::move(handles);
+            if (waited_for_capacity) {
+                LOG(INFO) << "Staging arena admitted batch after waiting for "
+                             "capacity: "
+                          << total_alloc_size << " bytes";
+            }
+            return result;
+        }
+
+        // Roll back any partial batch. The handles have per-handle wakes
+        // suppressed, and rolling back returns no net arena capacity, so do
+        // not bump the release generation or wake other waiters here.
+        const bool rolled_back = attempted && !handles.empty();
+        handles.clear();
+        slices.clear();
+        pointers.clear();
+
+        if (!waits_on_default || !signal || effective_wait_ms <= 0) {
             return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
         }
 
-        void* data_ptr = alloc_result->ptr();
-        if (config_.use_uring) {
-            data_ptr =
-                reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(data_ptr) +
-                                         kDirectIOAlignment - 1) &
-                                        ~(kDirectIOAlignment - 1));
+        if (final_deadline_attempt) {
+            LOG(WARNING) << "Staging allocation still pending after "
+                         << effective_wait_ms << "ms; giving up";
+            return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
         }
 
-        total_size += data_size;
-        result->slices.emplace(keys[i], Slice{data_ptr, data_size});
-        // pointers will be adjusted after BatchLoad (offset_in_buffer
-        // correction)
-        result->pointers.emplace_back(reinterpret_cast<uintptr_t>(data_ptr));
-        result->handles.emplace_back(std::move(alloc_result.value()));
+        if (std::chrono::steady_clock::now() >= deadline) {
+            final_deadline_attempt = true;
+            retried_after_rollback = false;
+            continue;
+        }
+
+        if (rolled_back && !retried_after_rollback) {
+            retried_after_rollback = true;
+            continue;
+        }
+
+        waited_for_capacity = true;
+        LOG_EVERY_N(WARNING, 100)
+            << "Staging arena exhausted (" << config_.local_buffer_size
+            << " bytes); waiting up to " << effective_wait_ms
+            << "ms for in-flight read batches to release";
+        bool generation_changed = false;
+        {
+            std::unique_lock<std::mutex> lk(signal->mu);
+            const uint64_t expected = observed_generation;
+            VLOG(1) << "Waiting for staging arena release";
+            generation_changed = signal->cv.wait_until(
+                lk, deadline, [&] { return signal->generation != expected; });
+            if (generation_changed) {
+                observed_generation = signal->generation;
+            }
+        }
+        retried_after_rollback = false;
+        if (!generation_changed) {
+            // Try one final allocation at the deadline before overflowing.
+            final_deadline_attempt = true;
+            continue;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            final_deadline_attempt = true;
+        }
     }
-    result->total_size = total_size;
-    return result;
 }
 
 void FileStorage::RunClientBufferGC() {
     auto now = std::chrono::steady_clock::now();
+    std::vector<std::shared_ptr<AllocatedBatch>> expired_batches;
     for (auto& shard : client_buffer_shards_) {
         MutexLocker locker(&shard.mutex);
         for (auto it = shard.batches.begin(); it != shard.batches.end();) {
             if (now >= it->second.lease_timeout) {
                 VLOG(1) << "GC releasing batch_id: " << it->first
                         << " (lease expired)";
+                expired_batches.push_back(std::move(it->second.batch));
                 it = shard.batches.erase(it);
             } else {
                 ++it;
             }
         }
     }
+    expired_batches.clear();
 }
 
 tl::expected<bool, ErrorCode> FileStorage::Exists(const std::string& key) {
@@ -2597,16 +2764,25 @@ tl::expected<bool, ErrorCode> FileStorage::Exists(const std::string& key) {
 }
 
 bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
-    auto& shard = ShardFor(batch_id);
-    MutexLocker locker(&shard.mutex);
-    auto it = shard.batches.find(batch_id);
-    if (it != shard.batches.end()) {
-        // A singleflight waiter's id aliases its leader's batch, so several
-        // ids can map to one staging buffer; erasing this id drops one
-        // reference and the last one returns the memory to the pool.
-        VLOG(1) << "Releasing buffer for batch_id: " << batch_id
-                << " (transfer completed)";
-        shard.batches.erase(it);
+    std::shared_ptr<AllocatedBatch> released_batch;
+    {
+        auto& shard = ShardFor(batch_id);
+        MutexLocker locker(&shard.mutex);
+        auto it = shard.batches.find(batch_id);
+        if (it != shard.batches.end()) {
+            // A singleflight waiter's id aliases its leader's batch, so several
+            // ids can map to one staging buffer; erasing this id drops one
+            // reference and the last one returns the memory to the pool.
+            VLOG(1) << "Releasing buffer for batch_id: " << batch_id
+                    << " (transfer completed)";
+            released_batch = std::move(it->second.batch);
+            shard.batches.erase(it);
+        }
+    }
+    if (released_batch) {
+        // The last owner releases its slices and notifies once outside
+        // shard.mutex.
+        released_batch.reset();
         return true;
     }
     VLOG(1) << "batch_id " << batch_id
