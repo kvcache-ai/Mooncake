@@ -304,10 +304,32 @@ struct KeyRetentionMetric {
     std::vector<std::atomic<int64_t>> cohorts_;
 };
 
+// Only the initiating client knows the final result across all replicas.
+// Keep these totals internal to avoid exporting a second set of delete metrics.
+class RemoveRequestMetric {
+   public:
+    void Record(bool success) {
+        auto& counter = success ? successes_ : failures_;
+        counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    RemoveCounts Snapshot() const {
+        // Count each outcome once, even if a deletion finishes during the read.
+        const auto failures = failures_.load(std::memory_order_relaxed);
+        const auto successes = successes_.load(std::memory_order_relaxed);
+        return {successes + failures, failures};
+    }
+
+   private:
+    std::atomic<int64_t> successes_{0};
+    std::atomic<int64_t> failures_{0};
+};
+
 struct P2PClientMetric {
    public:
     P2PTransferMetric transfer_metric;
     P2PMasterClientMetric master_client_metric;
+    ylt::metric::counter_t heartbeat_send_failures;
 
     // total_request is recorded at request (Batch) granularity:
     // BatchPut/BatchGet counts as one request, and every key in the batch
@@ -323,6 +345,9 @@ struct P2PClientMetric {
     // Per-tier storage metrics; initially empty. Shared with the DataManager.
     std::shared_ptr<TierMetric> tier_metric;
     std::shared_ptr<KeyRetentionMetric> key_retention;
+    RemoveRequestMetric remove;
+    RemoveRequestMetric remove_all;
+    RemoveRequestMetric remove_by_regex;
 
    public:
     static std::unique_ptr<P2PClientMetric> Create(

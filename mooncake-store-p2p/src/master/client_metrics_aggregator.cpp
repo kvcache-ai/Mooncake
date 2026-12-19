@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <sstream>
 
+#include "master/p2p_master_metric_manager.h"
 #include "util/metric_util.h"
 #include "common/utils.h"
 
@@ -108,7 +109,10 @@ void ClientMetricsAggregator::Update(const UUID& client_id,
                remote_write_retries_);
     // Replace the stored baseline only after subtracting its contribution.
     UpdateRetention(client_id, snapshot.key_retention);
-    client_snapshots_[client_id] = snapshot;
+    const auto old_removals = previous.removals;
+    auto& stored = client_snapshots_[client_id];
+    stored = snapshot;
+    ApplyRemoveMetricDelta(client_id, old_removals, stored.removals);
 }
 
 void ClientMetricsAggregator::ApplyDataMetricDelta(
@@ -125,6 +129,37 @@ void ClientMetricsAggregator::ApplyDataMetricDelta(
     ApplyDelta(new_v.put_bytes - old_v.put_bytes, group.put_bytes);
 }
 
+void ClientMetricsAggregator::ApplyRemoveMetricDelta(
+    const UUID& client_id, const ClientRemovalMetrics& old_v,
+    ClientRemovalMetrics& new_v) {
+    // A late or inconsistent report must not lower the counter baseline.
+    const auto valid = [](const RemoveCounts& prev, const RemoveCounts& next) {
+        return next.requests >= prev.requests &&
+               next.failures >= prev.failures &&
+               next.failures - prev.failures <= next.requests - prev.requests;
+    };
+    if (!valid(old_v.remove, new_v.remove) ||
+        !valid(old_v.remove_all, new_v.remove_all) ||
+        !valid(old_v.remove_by_regex, new_v.remove_by_regex)) {
+        LOG(ERROR) << "Ignoring stale or invalid removal metrics, client_id="
+                   << client_id;
+        new_v = old_v;
+        return;
+    }
+
+    auto& metrics = P2PMasterMetricManager::instance();
+    metrics.inc_remove_requests(new_v.remove.requests - old_v.remove.requests);
+    metrics.inc_remove_failures(new_v.remove.failures - old_v.remove.failures);
+    metrics.inc_remove_all_requests(new_v.remove_all.requests -
+                                    old_v.remove_all.requests);
+    metrics.inc_remove_all_failures(new_v.remove_all.failures -
+                                    old_v.remove_all.failures);
+    metrics.inc_remove_by_regex_requests(new_v.remove_by_regex.requests -
+                                         old_v.remove_by_regex.requests);
+    metrics.inc_remove_by_regex_failures(new_v.remove_by_regex.failures -
+                                         old_v.remove_by_regex.failures);
+}
+
 void ClientMetricsAggregator::OnClientRemoved(const UUID& client_id) {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -133,7 +168,7 @@ void ClientMetricsAggregator::OnClientRemoved(const UUID& client_id) {
         return;
     }
 
-    // Subtract the client's last reported values.
+    // Remove only live gauges. Completed removal counts stay on the master.
     const ClientMetricSnapshot& snap = it->second;
     ApplyDataMetricDelta(snap.total_request, kZeroSnapshot.total_request,
                          total_);

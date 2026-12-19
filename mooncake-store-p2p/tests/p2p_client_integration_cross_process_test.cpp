@@ -473,7 +473,16 @@ TEST_F(P2PClientCrossProcessTest, RemoveAllReplicasOfOneKey) {
     auto owners = client_->GetMasterClient().GetKeyClients(key);
     ASSERT_TRUE(owners.has_value());
     ASSERT_EQ(owners->size(), 2u);
+    ASSERT_NE(client_->GetMetrics(), nullptr);
+    ASSERT_NE(client2_->GetMetrics(), nullptr);
+    const auto before = client_->GetMetrics()->remove.Snapshot();
+    const auto peer_before = client2_->GetMetrics()->remove.Snapshot();
     ASSERT_TRUE(client_->Remove(key).has_value());
+    const auto after = client_->GetMetrics()->remove.Snapshot();
+    EXPECT_EQ(after.requests, before.requests + 1);
+    EXPECT_EQ(after.failures, before.failures);
+    EXPECT_EQ(client2_->GetMetrics()->remove.Snapshot().requests,
+              peer_before.requests);
     for (const auto& client : {client_, client2_}) {
         auto missing = client->Get(key);
         ASSERT_FALSE(missing.has_value());
@@ -482,6 +491,10 @@ TEST_F(P2PClientCrossProcessTest, RemoveAllReplicasOfOneKey) {
 }
 
 TEST_F(P2PClientCrossProcessTest, RegexDeleteCountsEachOwnerAndSkipsOtherKeys) {
+    ASSERT_NE(client_->GetMetrics(), nullptr);
+    ASSERT_NE(client2_->GetMetrics(), nullptr);
+    const auto& metric = client_->GetMetrics()->remove_by_regex;
+    const auto& peer_metric = client2_->GetMetrics()->remove_by_regex;
     const std::string shared = "p2p_regex_drop_1";
     const std::string remote = "p2p_regex_drop_2";
     const std::string keep = "p2p_regex_keep";
@@ -490,6 +503,8 @@ TEST_F(P2PClientCrossProcessTest, RegexDeleteCountsEachOwnerAndSkipsOtherKeys) {
     local.remote_weight = 0.0;
     auto& master = client_->GetMasterClient();
     for (bool force : {false, true}) {
+        const auto before = metric.Snapshot();
+        const auto peer_before = peer_metric.Snapshot();
         for (const auto& owner : {client_, client2_}) {
             auto data = MakeBuffer(owner, "regex payload");
             std::vector<Slice> slices{{data.data(), data.size()}};
@@ -513,6 +528,9 @@ TEST_F(P2PClientCrossProcessTest, RegexDeleteCountsEachOwnerAndSkipsOtherKeys) {
         auto invalid = client_->RemoveByRegex("[", force);
         ASSERT_FALSE(invalid.has_value());
         EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
+        const auto rejected = metric.Snapshot();
+        EXPECT_EQ(rejected.requests, before.requests + 1);
+        EXPECT_EQ(rejected.failures, before.failures + 1);
         ASSERT_TRUE(client_->data_manager_->Exist(shared));
         ASSERT_TRUE(client2_->data_manager_->Exist(shared));
         ASSERT_TRUE(client2_->data_manager_->Exist(remote));
@@ -520,6 +538,9 @@ TEST_F(P2PClientCrossProcessTest, RegexDeleteCountsEachOwnerAndSkipsOtherKeys) {
         auto removed = client_->RemoveByRegex(pattern, force);
         ASSERT_TRUE(removed.has_value()) << removed.error();
         EXPECT_EQ(*removed, 3);
+        const auto completed = metric.Snapshot();
+        EXPECT_EQ(completed.requests, rejected.requests + 1);
+        EXPECT_EQ(completed.failures, rejected.failures);
         EXPECT_FALSE(client_->data_manager_->Exist(shared));
         EXPECT_FALSE(client2_->data_manager_->Exist(shared));
         EXPECT_FALSE(client2_->data_manager_->Exist(remote));
@@ -530,10 +551,17 @@ TEST_F(P2PClientCrossProcessTest, RegexDeleteCountsEachOwnerAndSkipsOtherKeys) {
         ASSERT_TRUE(retry.has_value());
         EXPECT_EQ(*retry, 0);
         ASSERT_TRUE(client2_->RemoveLocal(keep).has_value());
+
+        const auto after = metric.Snapshot();
+        EXPECT_EQ(after.requests, completed.requests + 1);
+        EXPECT_EQ(after.failures, completed.failures);
+        EXPECT_EQ(peer_metric.Snapshot().requests, peer_before.requests);
     }
 }
 
 TEST_F(P2PClientCrossProcessTest, RegexDeleteReportsStalePeer) {
+    ASSERT_NE(client_->GetMetrics(), nullptr);
+    const auto& metric = client_->GetMetrics()->remove_by_regex;
     const std::string key = "p2p_regex_partial";
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
@@ -549,19 +577,30 @@ TEST_F(P2PClientCrossProcessTest, RegexDeleteReportsStalePeer) {
     stale.ip_address = client2_->local_ip_;
     stale.rpc_port = client2_->GetRpcPort();
     ASSERT_TRUE(master.RegisterClient(stale).has_value());
+    const auto before = metric.Snapshot();
     auto result = client_->RemoveByRegex(key);
     ASSERT_TRUE(master.UnregisterClient(stale.client_id).has_value());
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::CLIENT_NOT_FOUND);
     EXPECT_FALSE(client_->data_manager_->Exist(key));
     EXPECT_FALSE(client2_->data_manager_->Exist(key));
+    const auto partial = metric.Snapshot();
+    EXPECT_EQ(partial.requests, before.requests + 1);
+    EXPECT_EQ(partial.failures, before.failures + 1);
     auto retry = client_->RemoveByRegex(key);
     ASSERT_TRUE(retry.has_value());
     EXPECT_EQ(*retry, 0);
+    const auto after = metric.Snapshot();
+    EXPECT_EQ(after.requests, before.requests + 2);
+    EXPECT_EQ(after.failures, partial.failures);
 }
 
 TEST_F(P2PClientCrossProcessTest, RemoveAllCountsKeysOnBothClients) {
     // The existing fixture shares clients between cases.
+    ASSERT_NE(client_->GetMetrics(), nullptr);
+    ASSERT_NE(client2_->GetMetrics(), nullptr);
+    const auto before = client_->GetMetrics()->remove_all.Snapshot();
+    const auto peer_before = client2_->GetMetrics()->remove_all.Snapshot();
     ASSERT_TRUE(client_->RemoveAllLocal().has_value());
     ASSERT_TRUE(client2_->RemoveAllLocal().has_value());
     const std::string shared_key = "p2p_remove_all_shared";
@@ -601,6 +640,39 @@ TEST_F(P2PClientCrossProcessTest, RemoveAllCountsKeysOnBothClients) {
         ASSERT_TRUE(empty.has_value());
         EXPECT_EQ(*empty, 0);
     }
+    // Both empty calls count. Explicit local cleanup and peer work do not.
+    const auto after = client_->GetMetrics()->remove_all.Snapshot();
+    EXPECT_EQ(after.requests, before.requests + 4);
+    EXPECT_EQ(after.failures, before.failures);
+    EXPECT_EQ(client2_->GetMetrics()->remove_all.Snapshot().requests,
+              peer_before.requests);
+}
+
+TEST_F(P2PClientCrossProcessTest, RemoveAllCountsPartialFailureOnce) {
+    ASSERT_NE(client_->GetMetrics(), nullptr);
+    const std::string key = "remove_all_partial";
+    auto data = MakeBuffer(client_, "partial");
+    std::vector<Slice> slices{{data.data(), data.size()}};
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    ASSERT_TRUE(client_->Put(key, slices, local).has_value());
+
+    auto& master = client_->GetMasterClient();
+    P2PRegisterClientRequest stale;
+    stale.client_id = generate_uuid();
+    stale.ip_address = client2_->local_ip_;
+    stale.rpc_port = client2_->GetRpcPort();
+    ASSERT_TRUE(master.RegisterClient(stale).has_value());
+    const auto before = client_->GetMetrics()->remove_all.Snapshot();
+    const auto result = client_->RemoveAll();
+    ASSERT_TRUE(master.UnregisterClient(stale.client_id).has_value());
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::CLIENT_NOT_FOUND);
+    EXPECT_FALSE(client_->data_manager_->Exist(key));
+    ASSERT_TRUE(client_->RemoveAll().has_value());
+    const auto after = client_->GetMetrics()->remove_all.Snapshot();
+    EXPECT_EQ(after.requests, before.requests + 2);
+    EXPECT_EQ(after.failures, before.failures + 1);
 }
 
 TEST_F(P2PClientCrossProcessTest, ForwardRemotePutAndGet) {
@@ -969,6 +1041,12 @@ TEST_F(P2PClientCrossProcessTest, UnregisterSwitchesToLocalOnly) {
     auto empty = c->RemoveAll();
     ASSERT_TRUE(empty.has_value());
     EXPECT_EQ(*empty, 0);
+    ASSERT_NE(c->GetMetrics(), nullptr);
+    const auto counts = c->GetMetrics()->BuildSyncSnapshot().removals;
+    EXPECT_EQ(counts.remove.requests, 2);
+    EXPECT_EQ(counts.remove.failures, 1);
+    EXPECT_EQ(counts.remove_all.requests, 2);
+    EXPECT_EQ(counts.remove_all.failures, 0);
 
     // (Re-registration back to FULL is driven via the public HTTP /register
     // endpoint and is covered by
