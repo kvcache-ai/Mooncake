@@ -77,6 +77,10 @@ Status SegmentManager::updateLocal(
     // reading local_desc_ without local_desc_lock_ is safe here.
     auto next = std::make_shared<SegmentDesc>(*local_desc_);
     CHECK_STATUS(mutator(*next));
+    if (next->type == SegmentType::Memory) {
+        auto &memory = std::get<MemorySegmentDesc>(next->detail);
+        memory.buffer_index.rebuild(memory.buffers);
+    }
     // MLU installs this transport attribute once. Carry a publication number
     // even when an update removes the last MLU buffer, so importers can retire
     // its mapping. local_update_mu_ serializes the counter and the snapshot.
