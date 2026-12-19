@@ -62,6 +62,61 @@ bool SameManifest(const WeightRevisionMetadata& metadata,
     return metadata.manifest == manifest;
 }
 
+bool SameUpsertRequest(const WeightUpsertClaim& claim,
+                       const BeginWeightUpsertRequest& request) {
+    const auto& import = request.import;
+    return claim.request_id == request.request_id &&
+           claim.base_identity == request.base_identity &&
+           claim.target_identity == request.target_identity &&
+           claim.mode == request.mode &&
+           claim.expected_base_metadata_generation ==
+               request.expected_base_metadata_generation &&
+           claim.import.payload_group_id == import.payload_group_id &&
+           claim.import.expected_payload_count ==
+               import.expected_payload_count &&
+           claim.import.expected_logical_bytes ==
+               import.expected_logical_bytes &&
+           claim.import.policy == import.policy &&
+           claim.import.affinity_summary == import.affinity_summary &&
+           claim.import.payload_layout == import.payload_layout;
+}
+
+bool IsValidUpsertPhaseTransition(WeightUpsertPhase from, WeightUpsertPhase to,
+                                  WeightUpsertMode mode) {
+    if (from == to) {
+        return true;
+    }
+    if (to == WeightUpsertPhase::ABORTED &&
+        !IsTerminalWeightUpsertPhase(from)) {
+        return true;
+    }
+    if (mode == WeightUpsertMode::PUT_FIRST) {
+        return (from == WeightUpsertPhase::PREPARING_TARGET &&
+                to == WeightUpsertPhase::RETIRING_BASE) ||
+               (from == WeightUpsertPhase::RETIRING_BASE &&
+                to == WeightUpsertPhase::COMPLETED);
+    }
+    return (from == WeightUpsertPhase::DELETING_BASE &&
+            to == WeightUpsertPhase::TARGET_IMPORTING) ||
+           (from == WeightUpsertPhase::TARGET_IMPORTING &&
+            to == WeightUpsertPhase::COMPLETED);
+}
+
+bool IsBaseLeaseFenced(const WeightLineageMetadata& lineage,
+                       const WeightRevisionIdentity& identity) {
+    if (!lineage.latest_claim.has_value() ||
+        lineage.latest_claim->base_identity != identity) {
+        return false;
+    }
+    const auto phase = lineage.latest_claim->phase;
+    if (lineage.latest_claim->mode == WeightUpsertMode::DELETE_FIRST) {
+        return !IsTerminalWeightUpsertPhase(phase) ||
+               phase == WeightUpsertPhase::COMPLETED;
+    }
+    return phase == WeightUpsertPhase::RETIRING_BASE ||
+           phase == WeightUpsertPhase::COMPLETED;
+}
+
 std::string Sha256Hex(const std::vector<std::string_view>& chunks) {
     using Context = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
     Context context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
@@ -114,6 +169,21 @@ std::string ComputeWeightIdentitySha256(
     AppendLengthPrefixed(&lengths, &chunks, identity.revision);
     const auto generation = std::to_string(identity.weight_generation);
     AppendLengthPrefixed(&lengths, &chunks, generation);
+    return Sha256Hex(chunks);
+}
+
+std::string ComputeWeightLineageSha256(const WeightLineageIdentity& identity) {
+    if (!ValidateWeightLineageIdentity(identity).ok()) {
+        return {};
+    }
+    std::vector<std::string> lengths;
+    lengths.reserve(4);
+    std::vector<std::string_view> chunks;
+    chunks.reserve(16);
+    AppendLengthPrefixed(&lengths, &chunks, identity.tenant_id);
+    AppendLengthPrefixed(&lengths, &chunks, identity.name_space);
+    AppendLengthPrefixed(&lengths, &chunks, identity.resource_id);
+    AppendLengthPrefixed(&lengths, &chunks, identity.revision);
     return Sha256Hex(chunks);
 }
 
@@ -170,6 +240,12 @@ std::string MakeWeightRevisionMetadataKey(
     return digest.empty() ? std::string() : "weight-revision:" + digest;
 }
 
+std::string MakeWeightLineageMetadataKey(
+    const WeightLineageIdentity& identity) {
+    const auto digest = ComputeWeightLineageSha256(identity);
+    return digest.empty() ? std::string() : "weight-lineage:" + digest;
+}
+
 std::string MakeWeightLeaseMetadataKey(uint64_t lease_id) {
     return lease_id == 0 ? std::string()
                          : "weight-lease:" + std::to_string(lease_id);
@@ -177,7 +253,8 @@ std::string MakeWeightLeaseMetadataKey(uint64_t lease_id) {
 
 WeightMetadataStore::Result<WeightMetadataMutation>
 WeightMetadataStore::PrepareBeginImport(const BeginWeightImportRequest& request,
-                                        uint64_t now_ms) const {
+                                        uint64_t now_ms,
+                                        bool allow_deleted_restart) const {
     if (!ValidateWeightRevisionIdentity(request.identity).ok() ||
         !IsValidWeightComponent(request.payload_group_id) ||
         request.payload_group_id !=
@@ -194,26 +271,11 @@ WeightMetadataStore::PrepareBeginImport(const BeginWeightImportRequest& request,
         request.affinity_summary.affinity_count < 2) {
         return tl::make_unexpected(WeightManagementError::POLICY_UNSATISFIABLE);
     }
-    if (!request.payload_layout.empty()) {
-        uint64_t bytes = 0;
-        std::unordered_set<std::string> affinities;
-        for (const auto& entry : request.payload_layout) {
-            if (entry.size > std::numeric_limits<uint64_t>::max() - bytes) {
-                return tl::make_unexpected(
-                    WeightManagementError::INVALID_ARGUMENT);
-            }
-            bytes += entry.size;
-            affinities.insert(entry.affinity_id);
-        }
-        if (request.payload_layout.size() != request.expected_payload_count ||
-            bytes != request.expected_logical_bytes ||
-            affinities.size() != request.affinity_summary.affinity_count ||
-            ComputeWeightAffinityMappingSha256(request.payload_layout) !=
-                request.affinity_summary.affinity_digest) {
-            return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
-        }
+    if (!IsValidWeightPayloadLayout(
+            request.payload_layout, request.expected_payload_count,
+            request.expected_logical_bytes, request.affinity_summary)) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
     }
-
     std::lock_guard lock(mutex_);
     const auto group = group_index_.find(request.payload_group_id);
     if (group != group_index_.end() && group->second != request.identity) {
@@ -221,6 +283,8 @@ WeightMetadataStore::PrepareBeginImport(const BeginWeightImportRequest& request,
     }
 
     const auto current = revisions_.find(request.identity);
+    std::optional<WeightRevisionMetadata> previous;
+    uint64_t metadata_generation = 1;
     if (current != revisions_.end()) {
         if ((current->second.availability ==
                  WeightAvailabilityState::IMPORTING ||
@@ -233,7 +297,17 @@ WeightMetadataStore::PrepareBeginImport(const BeginWeightImportRequest& request,
                 .no_op = true,
             };
         }
-        return tl::make_unexpected(WeightManagementError::CONFLICT);
+        if (!allow_deleted_restart ||
+            current->second.availability != WeightAvailabilityState::DELETED) {
+            return tl::make_unexpected(WeightManagementError::CONFLICT);
+        }
+        if (!CanAdvanceWeightMetadataGeneration(
+                current->second.metadata_generation)) {
+            return tl::make_unexpected(
+                WeightManagementError::GENERATION_EXHAUSTED);
+        }
+        previous = current->second;
+        metadata_generation = current->second.metadata_generation + 1;
     }
 
     WeightRevisionMetadata metadata{
@@ -254,15 +328,17 @@ WeightMetadataStore::PrepareBeginImport(const BeginWeightImportRequest& request,
         .affinity_count = request.affinity_summary.affinity_count,
         .affinity_digest = request.affinity_summary.affinity_digest,
         .observed_hot_ratio = 0.0,
-        .metadata_generation = 1,
+        .metadata_generation = metadata_generation,
         .created_at_ms = now_ms,
         .updated_at_ms = now_ms,
+        .last_accessed_at_ms = now_ms,
         .import_layout = request.payload_layout,
+        .committed_cold_replicas = {},
     };
     return WeightMetadataMutation{
         .kind = WeightMetadataMutationKind::UPSERT,
         .identity = request.identity,
-        .previous = std::nullopt,
+        .previous = std::move(previous),
         .next = std::move(metadata),
         .no_op = false,
     };
@@ -346,6 +422,7 @@ WeightMetadataStore::PrepareCommitImport(
     next.observed_hot_ratio = observation ? observation->hot_ratio : 1.0;
     ++next.metadata_generation;
     next.updated_at_ms = std::max(next.updated_at_ms, now_ms);
+    next.last_accessed_at_ms = std::max(next.last_accessed_at_ms, now_ms);
     std::optional<WeightResidencyOperation> operation;
     const bool needs_convergence =
         observation
@@ -499,6 +576,98 @@ WeightMetadataStore::Publish(const WeightMetadataMutation& mutation) {
     return next;
 }
 
+WeightMetadataStore::Result<WeightColdReplicaRecovery>
+WeightMetadataStore::GetColdReplica(const std::string& group_id,
+                                    const std::string& key,
+                                    uint64_t reservation) const {
+    std::lock_guard lock(mutex_);
+    const auto group = group_index_.find(group_id);
+    if (group == group_index_.end()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    const auto revision = revisions_.find(group->second);
+    if (revision == revisions_.end()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    const auto& metadata = revision->second;
+    const auto lineage =
+        lineages_.find(ToWeightLineageIdentity(metadata.identity));
+    if (lineage != lineages_.end() &&
+        (metadata.identity.weight_generation <
+             lineage->second.committed_weight_generation ||
+         IsBaseLeaseFenced(lineage->second, metadata.identity))) {
+        return tl::make_unexpected(WeightManagementError::CONFLICT);
+    }
+    const auto token = std::find_if(
+        metadata.committed_cold_replicas.begin(),
+        metadata.committed_cold_replicas.end(), [&](const auto& entry) {
+            return entry.key == key && entry.reservation == reservation;
+        });
+    if (token == metadata.committed_cold_replicas.end()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    return WeightColdReplicaRecovery{
+        .identity = metadata.identity,
+        .availability = metadata.availability,
+        .has_operation = metadata.operation_id.has_value(),
+        .token = *token,
+    };
+}
+
+WeightMetadataStore::Result<WeightMetadataMutation>
+WeightMetadataStore::PrepareReattachColdReplica(
+    const WeightRevisionIdentity& identity, uint64_t reservation,
+    const std::pair<uint64_t, uint64_t>& expected_current_owner,
+    const std::pair<uint64_t, uint64_t>& new_owner, uint64_t now_ms) const {
+    if (reservation == 0 || new_owner == std::pair<uint64_t, uint64_t>{}) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+    std::lock_guard lock(mutex_);
+    const auto revision = revisions_.find(identity);
+    if (revision == revisions_.end()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    const auto& current = revision->second;
+    const auto lineage = lineages_.find(ToWeightLineageIdentity(identity));
+    if (lineage != lineages_.end() &&
+        (identity.weight_generation <
+             lineage->second.committed_weight_generation ||
+         IsBaseLeaseFenced(lineage->second, identity))) {
+        return tl::make_unexpected(WeightManagementError::CONFLICT);
+    }
+    if ((current.availability != WeightAvailabilityState::READY &&
+         current.availability != WeightAvailabilityState::DEGRADED) ||
+        current.operation_id.has_value()) {
+        return tl::make_unexpected(WeightManagementError::CONFLICT);
+    }
+    auto next = current;
+    auto token = std::find_if(next.committed_cold_replicas.begin(),
+                              next.committed_cold_replicas.end(),
+                              [reservation](const auto& entry) {
+                                  return entry.reservation == reservation;
+                              });
+    if (token == next.committed_cold_replicas.end()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    if (token->current_owner != expected_current_owner) {
+        return tl::make_unexpected(WeightManagementError::CONFLICT);
+    }
+    if (token->current_owner == new_owner) {
+        return WeightMetadataMutation{.identity = identity,
+                                      .previous = current,
+                                      .next = current,
+                                      .no_op = true};
+    }
+    if (!CanAdvanceWeightMetadataGeneration(current.metadata_generation)) {
+        return tl::make_unexpected(WeightManagementError::GENERATION_EXHAUSTED);
+    }
+    token->current_owner = new_owner;
+    ++next.metadata_generation;
+    next.updated_at_ms = std::max(next.updated_at_ms, now_ms);
+    return WeightMetadataMutation{
+        .identity = identity, .previous = current, .next = std::move(next)};
+}
+
 WeightMetadataStore::Result<WeightMetadataMutation>
 WeightMetadataStore::PrepareUpdatePolicy(
     const UpdateWeightPolicyRequest& request, uint64_t now_ms) {
@@ -512,8 +681,29 @@ WeightMetadataStore::PrepareUpdatePolicy(
     if (revision == revisions_.end()) {
         return tl::make_unexpected(WeightManagementError::NOT_FOUND);
     }
-    if (revision->second.operation_id.has_value()) {
+    const auto lineage =
+        lineages_.find(ToWeightLineageIdentity(request.identity));
+    if (lineage != lineages_.end() &&
+        IsBaseLeaseFenced(lineage->second, request.identity)) {
         return tl::make_unexpected(WeightManagementError::BUSY);
+    }
+    if (revision->second.operation_id.has_value()) {
+        const auto operation = operations_.find(*revision->second.operation_id);
+        const auto target_hot_ratio =
+            request.policy.preferred_residency == WeightResidencyState::MIXED
+                ? std::optional<double>(request.policy.mixed_hot_ratio)
+                : std::nullopt;
+        if (revision->second.policy != request.policy ||
+            request.policy.migration_mode != WeightMigrationMode::PINNED ||
+            operation == operations_.end() ||
+            operation->second.kind != WeightOperationKind::MIGRATING ||
+            operation->second.fenced_metadata_generation !=
+                revision->second.metadata_generation ||
+            operation->second.target_residency !=
+                request.policy.preferred_residency ||
+            operation->second.target_hot_ratio != target_hot_ratio) {
+            return tl::make_unexpected(WeightManagementError::BUSY);
+        }
     }
     if (revision->second.policy == request.policy) {
         if (!MatchesIdempotentRetryGeneration(
@@ -547,7 +737,7 @@ WeightMetadataStore::PrepareUpdatePolicy(
     auto next = revision->second;
     next.policy = request.policy;
     ++next.metadata_generation;
-    next.updated_at_ms = now_ms;
+    next.updated_at_ms = std::max(next.updated_at_ms, now_ms);
     std::optional<WeightResidencyOperation> operation;
     if (next.policy.migration_mode == WeightMigrationMode::PINNED &&
         (next.availability != WeightAvailabilityState::READY ||
@@ -570,8 +760,8 @@ WeightMetadataStore::PrepareUpdatePolicy(
                     ? std::optional<double>(next.policy.mixed_hot_ratio)
                     : std::nullopt,
             .fenced_metadata_generation = next.metadata_generation,
-            .started_at_ms = now_ms,
-            .updated_at_ms = now_ms,
+            .started_at_ms = next.updated_at_ms,
+            .updated_at_ms = next.updated_at_ms,
             .processed_units = 0,
             .total_units = next.affinity_count,
             .processed_bytes = 0,
@@ -584,6 +774,346 @@ WeightMetadataStore::PrepareUpdatePolicy(
         .next = std::move(next),
         .operation = std::move(operation),
     };
+}
+
+WeightMetadataStore::Result<void> WeightMetadataStore::ValidateUpsertBaseLocked(
+    const WeightRevisionIdentity& identity,
+    uint64_t expected_metadata_generation) const {
+    const auto base = revisions_.find(identity);
+    if (base == revisions_.end()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    if (base->second.metadata_generation != expected_metadata_generation) {
+        return tl::make_unexpected(WeightManagementError::STALE_GENERATION);
+    }
+    if (base->second.availability != WeightAvailabilityState::READY) {
+        return tl::make_unexpected(WeightManagementError::NOT_READY);
+    }
+    return {};
+}
+
+WeightMetadataStore::Result<WeightLineageMutation>
+WeightMetadataStore::PrepareBeginUpsert(const BeginWeightUpsertRequest& request,
+                                        uint64_t now_ms) const {
+    const auto lineage = ToWeightLineageIdentity(request.base_identity);
+    if (!IsValidWeightComponent(request.request_id) ||
+        (request.mode != WeightUpsertMode::PUT_FIRST &&
+         request.mode != WeightUpsertMode::DELETE_FIRST) ||
+        !ValidateWeightRevisionIdentity(request.base_identity).ok() ||
+        !ValidateWeightRevisionIdentity(request.target_identity).ok() ||
+        lineage != ToWeightLineageIdentity(request.target_identity) ||
+        request.target_identity.weight_generation <=
+            request.base_identity.weight_generation ||
+        request.expected_base_metadata_generation == 0 ||
+        request.import.identity != request.target_identity ||
+        !IsValidWeightComponent(request.import.payload_group_id) ||
+        request.import.expected_payload_count == 0 ||
+        request.import.expected_logical_bytes == 0 ||
+        (request.import.policy.has_value() &&
+         !ValidateWeightStoragePolicy(*request.import.policy).ok()) ||
+        !ValidateWeightAffinitySummary(request.import.affinity_summary).ok() ||
+        !IsValidWeightPayloadLayout(request.import.payload_layout,
+                                    request.import.expected_payload_count,
+                                    request.import.expected_logical_bytes,
+                                    request.import.affinity_summary) ||
+        (request.import.policy.value_or(WeightStoragePolicy{})
+                 .preferred_residency == WeightResidencyState::MIXED &&
+         request.import.affinity_summary.affinity_count < 2)) {
+        return tl::make_unexpected(
+            request.target_identity.weight_generation <=
+                    request.base_identity.weight_generation
+                ? WeightManagementError::STALE_GENERATION
+                : WeightManagementError::INVALID_ARGUMENT);
+    }
+
+    std::lock_guard lock(mutex_);
+    const auto current = lineages_.find(lineage);
+    if (current != lineages_.end() &&
+        current->second.latest_claim.has_value()) {
+        if (SameUpsertRequest(*current->second.latest_claim, request)) {
+            return WeightLineageMutation{
+                .identity = lineage,
+                .previous = current->second,
+                .next = current->second,
+                .no_op = true,
+            };
+        }
+        if (!IsTerminalWeightUpsertPhase(current->second.latest_claim->phase)) {
+            return tl::make_unexpected(WeightManagementError::BUSY);
+        }
+    }
+    const uint64_t watermark =
+        current == lineages_.end()
+            ? request.base_identity.weight_generation
+            : current->second.committed_weight_generation;
+    if (request.target_identity.weight_generation <= watermark) {
+        return tl::make_unexpected(WeightManagementError::STALE_GENERATION);
+    }
+    if (current != lineages_.end() &&
+        request.base_identity.weight_generation != watermark) {
+        return tl::make_unexpected(WeightManagementError::STALE_GENERATION);
+    }
+    const auto base = ValidateUpsertBaseLocked(
+        request.base_identity, request.expected_base_metadata_generation);
+    if (!base) {
+        return tl::make_unexpected(base.error());
+    }
+    if (current != lineages_.end() &&
+        !CanAdvanceWeightMetadataGeneration(
+            current->second.lineage_metadata_generation)) {
+        return tl::make_unexpected(WeightManagementError::GENERATION_EXHAUSTED);
+    }
+    WeightLineageMetadata next{
+        .identity = lineage,
+        .lineage_metadata_generation =
+            current == lineages_.end()
+                ? 1
+                : current->second.lineage_metadata_generation + 1,
+        .committed_weight_generation = watermark,
+        .latest_claim =
+            WeightUpsertClaim{
+                .request_id = request.request_id,
+                .base_identity = request.base_identity,
+                .target_identity = request.target_identity,
+                .mode = request.mode,
+                .phase = request.mode == WeightUpsertMode::PUT_FIRST
+                             ? WeightUpsertPhase::PREPARING_TARGET
+                             : WeightUpsertPhase::DELETING_BASE,
+                .expected_base_metadata_generation =
+                    request.expected_base_metadata_generation,
+                .import =
+                    WeightUpsertImportSummary{
+                        .payload_group_id = request.import.payload_group_id,
+                        .expected_payload_count =
+                            request.import.expected_payload_count,
+                        .expected_logical_bytes =
+                            request.import.expected_logical_bytes,
+                        .policy = request.import.policy,
+                        .affinity_summary = request.import.affinity_summary,
+                        .payload_layout = request.import.payload_layout,
+                    },
+                .created_at_ms = now_ms,
+                .updated_at_ms = now_ms,
+                .error = {},
+            },
+    };
+    return WeightLineageMutation{
+        .identity = lineage,
+        .previous = current == lineages_.end()
+                        ? std::nullopt
+                        : std::optional<WeightLineageMetadata>(current->second),
+        .next = std::move(next),
+    };
+}
+
+WeightMetadataStore::Result<WeightLineageMutation>
+WeightMetadataStore::PrepareCommitUpsert(
+    const CommitWeightUpsertRequest& request, uint64_t now_ms) const {
+    const auto lineage = ToWeightLineageIdentity(request.base_identity);
+    if (!IsValidWeightComponent(request.request_id) ||
+        lineage != ToWeightLineageIdentity(request.target_identity)) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+    std::lock_guard lock(mutex_);
+    const auto current = lineages_.find(lineage);
+    if (current == lineages_.end() ||
+        !current->second.latest_claim.has_value()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    const auto& claim = *current->second.latest_claim;
+    if (claim.request_id != request.request_id ||
+        claim.base_identity != request.base_identity ||
+        claim.target_identity != request.target_identity) {
+        return tl::make_unexpected(WeightManagementError::CONFLICT);
+    }
+    if (claim.phase == WeightUpsertPhase::COMPLETED ||
+        (claim.mode == WeightUpsertMode::PUT_FIRST &&
+         claim.phase == WeightUpsertPhase::RETIRING_BASE)) {
+        return WeightLineageMutation{
+            .identity = lineage,
+            .previous = current->second,
+            .next = current->second,
+            .no_op = true,
+        };
+    }
+    const auto target = revisions_.find(claim.target_identity);
+    if (target == revisions_.end() ||
+        target->second.availability != WeightAvailabilityState::READY) {
+        return tl::make_unexpected(WeightManagementError::NOT_READY);
+    }
+    const auto next_phase = claim.mode == WeightUpsertMode::PUT_FIRST
+                                ? WeightUpsertPhase::RETIRING_BASE
+                                : WeightUpsertPhase::COMPLETED;
+    if (!IsValidUpsertPhaseTransition(claim.phase, next_phase, claim.mode) ||
+        !CanAdvanceWeightMetadataGeneration(
+            current->second.lineage_metadata_generation)) {
+        return tl::make_unexpected(WeightManagementError::CONFLICT);
+    }
+    auto next = current->second;
+    ++next.lineage_metadata_generation;
+    next.committed_weight_generation = claim.target_identity.weight_generation;
+    next.latest_claim->phase = next_phase;
+    next.latest_claim->updated_at_ms = now_ms;
+    next.latest_claim->error.clear();
+    return WeightLineageMutation{
+        .identity = lineage,
+        .previous = current->second,
+        .next = std::move(next),
+    };
+}
+
+WeightMetadataStore::Result<WeightLineageMutation>
+WeightMetadataStore::PrepareAbortUpsert(const AbortWeightUpsertRequest& request,
+                                        uint64_t now_ms) const {
+    const auto lineage = ToWeightLineageIdentity(request.base_identity);
+    std::lock_guard lock(mutex_);
+    const auto current = lineages_.find(lineage);
+    if (current == lineages_.end() ||
+        !current->second.latest_claim.has_value()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    const auto& claim = *current->second.latest_claim;
+    if (claim.request_id != request.request_id ||
+        claim.base_identity != request.base_identity ||
+        claim.target_identity != request.target_identity) {
+        return tl::make_unexpected(WeightManagementError::CONFLICT);
+    }
+    if (claim.phase == WeightUpsertPhase::ABORTED) {
+        return WeightLineageMutation{
+            .identity = lineage,
+            .previous = current->second,
+            .next = current->second,
+            .no_op = true,
+        };
+    }
+    if (claim.phase == WeightUpsertPhase::COMPLETED ||
+        claim.phase == WeightUpsertPhase::RETIRING_BASE) {
+        return tl::make_unexpected(WeightManagementError::CONFLICT);
+    }
+    if (!CanAdvanceWeightMetadataGeneration(
+            current->second.lineage_metadata_generation)) {
+        return tl::make_unexpected(WeightManagementError::GENERATION_EXHAUSTED);
+    }
+    const auto target = revisions_.find(claim.target_identity);
+    if (target != revisions_.end() &&
+        target->second.availability == WeightAvailabilityState::READY) {
+        return tl::make_unexpected(WeightManagementError::CONFLICT);
+    }
+    auto next = current->second;
+    ++next.lineage_metadata_generation;
+    if (claim.mode == WeightUpsertMode::DELETE_FIRST &&
+        claim.phase == WeightUpsertPhase::TARGET_IMPORTING) {
+        next.latest_claim->phase = WeightUpsertPhase::TARGET_IMPORTING;
+        next.latest_claim->error = "target import interrupted";
+    } else {
+        next.latest_claim->phase = WeightUpsertPhase::ABORTED;
+    }
+    next.latest_claim->updated_at_ms = now_ms;
+    return WeightLineageMutation{
+        .identity = lineage,
+        .previous = current->second,
+        .next = std::move(next),
+    };
+}
+
+WeightMetadataStore::Result<WeightLineageMutation>
+WeightMetadataStore::PrepareAdvanceUpsert(const WeightLineageIdentity& identity,
+                                          std::string_view request_id,
+                                          WeightUpsertPhase phase,
+                                          uint64_t now_ms,
+                                          std::string error) const {
+    std::lock_guard lock(mutex_);
+    const auto current = lineages_.find(identity);
+    if (current == lineages_.end() ||
+        !current->second.latest_claim.has_value()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    const auto& claim = *current->second.latest_claim;
+    if (claim.request_id != request_id) {
+        return tl::make_unexpected(WeightManagementError::CONFLICT);
+    }
+    if (claim.phase == phase && claim.error == error) {
+        return WeightLineageMutation{
+            .identity = identity,
+            .previous = current->second,
+            .next = current->second,
+            .no_op = true,
+        };
+    }
+    if (!IsValidUpsertPhaseTransition(claim.phase, phase, claim.mode) ||
+        !CanAdvanceWeightMetadataGeneration(
+            current->second.lineage_metadata_generation)) {
+        return tl::make_unexpected(WeightManagementError::CONFLICT);
+    }
+    auto next = current->second;
+    ++next.lineage_metadata_generation;
+    next.latest_claim->phase = phase;
+    next.latest_claim->updated_at_ms = now_ms;
+    next.latest_claim->error = std::move(error);
+    return WeightLineageMutation{
+        .identity = identity,
+        .previous = current->second,
+        .next = std::move(next),
+    };
+}
+
+WeightMetadataStore::Result<WeightLineageMetadata> WeightMetadataStore::Publish(
+    const WeightLineageMutation& mutation) {
+    std::lock_guard lock(mutex_);
+    const auto current = lineages_.find(mutation.identity);
+    if (mutation.previous.has_value()) {
+        if (current == lineages_.end() ||
+            current->second != *mutation.previous) {
+            return tl::make_unexpected(WeightManagementError::STALE_GENERATION);
+        }
+    } else if (current != lineages_.end()) {
+        return tl::make_unexpected(WeightManagementError::STALE_GENERATION);
+    }
+    if (mutation.no_op) {
+        return current->second;
+    }
+    if (mutation.next.identity != mutation.identity ||
+        !ValidateWeightLineageMetadata(mutation.next).ok()) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+    const auto& claim = mutation.next.latest_claim;
+    const auto* previous_claim =
+        mutation.previous.has_value() &&
+                mutation.previous->latest_claim.has_value()
+            ? &*mutation.previous->latest_claim
+            : nullptr;
+    const bool new_claim =
+        claim.has_value() &&
+        (previous_claim == nullptr ||
+         claim->request_id != previous_claim->request_id ||
+         claim->base_identity != previous_claim->base_identity ||
+         claim->target_identity != previous_claim->target_identity ||
+         claim->mode != previous_claim->mode ||
+         claim->expected_base_metadata_generation !=
+             previous_claim->expected_base_metadata_generation ||
+         claim->import != previous_claim->import);
+    if (new_claim) {
+        const auto base = ValidateUpsertBaseLocked(
+            claim->base_identity, claim->expected_base_metadata_generation);
+        if (!base) {
+            return tl::make_unexpected(base.error());
+        }
+    }
+    lineages_[mutation.identity] = mutation.next;
+    return mutation.next;
+}
+
+WeightMetadataStore::Result<WeightLineageMetadata>
+WeightMetadataStore::GetLineage(const WeightLineageIdentity& identity) const {
+    if (!ValidateWeightLineageIdentity(identity).ok()) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+    std::lock_guard lock(mutex_);
+    const auto current = lineages_.find(identity);
+    if (current == lineages_.end()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    return current->second;
 }
 
 WeightMetadataStore::Result<WeightRevisionView> WeightMetadataStore::Get(
@@ -676,6 +1206,12 @@ WeightMetadataStore::PrepareAcquireLease(
     if (current->second.availability != WeightAvailabilityState::READY) {
         return tl::make_unexpected(WeightManagementError::NOT_READY);
     }
+    const auto lineage =
+        lineages_.find(ToWeightLineageIdentity(request.identity));
+    if (lineage != lineages_.end() &&
+        IsBaseLeaseFenced(lineage->second, request.identity)) {
+        return tl::make_unexpected(WeightManagementError::BUSY);
+    }
     if (current->second.operation_id.has_value()) {
         const auto operation = operations_.find(*current->second.operation_id);
         if (operation == operations_.end() ||
@@ -715,6 +1251,7 @@ WeightMetadataStore::PrepareAcquireLease(
                 .fenced_metadata_generation =
                     request.expected_metadata_generation,
             },
+        .last_accessed_at_ms = now_ms,
         .no_op = false,
     };
 }
@@ -738,6 +1275,12 @@ WeightMetadataStore::PrepareRenewLease(
     if (current->second.expires_at_ms <= now_ms) {
         return tl::make_unexpected(WeightManagementError::LEASE_EXPIRED);
     }
+    const auto lineage =
+        lineages_.find(ToWeightLineageIdentity(current->second.identity));
+    if (lineage != lineages_.end() &&
+        IsBaseLeaseFenced(lineage->second, current->second.identity)) {
+        return tl::make_unexpected(WeightManagementError::BUSY);
+    }
     auto next = current->second;
     // Lease upserts must remain monotonic for standby replay.
     next.expires_at_ms =
@@ -746,6 +1289,7 @@ WeightMetadataStore::PrepareRenewLease(
         .lease_id = request.lease_id,
         .previous = current->second,
         .next = std::move(next),
+        .last_accessed_at_ms = now_ms,
     };
 }
 
@@ -777,6 +1321,19 @@ WeightMetadataStore::PrepareReleaseLease(
         .next = std::nullopt,
         .no_op = false,
     };
+}
+
+WeightMetadataStore::Result<WeightRevisionLease> WeightMetadataStore::GetLease(
+    uint64_t lease_id) const {
+    if (lease_id == 0) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+    std::lock_guard lock(mutex_);
+    const auto lease = leases_.find(lease_id);
+    if (lease == leases_.end()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    return lease->second;
 }
 
 std::vector<WeightLeaseMutation> WeightMetadataStore::PrepareExpireLeases(
@@ -829,9 +1386,15 @@ WeightMetadataStore::Result<WeightRevisionLease> WeightMetadataStore::Publish(
 
     if (mutation.kind == WeightMetadataMutationKind::ERASE ||
         !mutation.next.has_value()) {
+        if (mutation.last_accessed_at_ms.has_value()) {
+            return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+        }
         auto removed = current->second;
         leases_.erase(current);
         return removed;
+    }
+    if (!mutation.last_accessed_at_ms.has_value()) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
     }
 
     const auto& next = *mutation.next;
@@ -845,6 +1408,9 @@ WeightMetadataStore::Result<WeightRevisionLease> WeightMetadataStore::Publish(
     }
     if (revision->second.availability != WeightAvailabilityState::READY) {
         return tl::make_unexpected(WeightManagementError::NOT_READY);
+    }
+    if (*mutation.last_accessed_at_ms < revision->second.created_at_ms) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
     }
     if (revision->second.operation_id.has_value()) {
         const auto operation = operations_.find(*revision->second.operation_id);
@@ -861,6 +1427,8 @@ WeightMetadataStore::Result<WeightRevisionLease> WeightMetadataStore::Publish(
     if (!mutation.previous.has_value()) {
         next_lease_id_ = std::max(next_lease_id_, next.lease_id + 1);
     }
+    revision->second.last_accessed_at_ms = std::max(
+        revision->second.last_accessed_at_ms, *mutation.last_accessed_at_ms);
     return next;
 }
 
@@ -898,6 +1466,12 @@ WeightMetadataStore::PrepareStartOperation(
     const auto current = revisions_.find(request.identity);
     if (current == revisions_.end()) {
         return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    const auto lineage =
+        lineages_.find(ToWeightLineageIdentity(request.identity));
+    if (lineage != lineages_.end() &&
+        IsBaseLeaseFenced(lineage->second, request.identity)) {
+        return tl::make_unexpected(WeightManagementError::BUSY);
     }
     if (current->second.operation_id.has_value()) {
         const auto operation = operations_.find(*current->second.operation_id);
@@ -1253,16 +1827,19 @@ WeightMetadataStore::QueryOperation(uint64_t operation_id) const {
 
 WeightMetadataStore::Result<WeightMetadataMutation>
 WeightMetadataStore::PrepareDelete(const DeleteWeightRevisionRequest& request,
-                                   uint64_t now_ms) const {
+                                   uint64_t now_ms,
+                                   bool allow_active_upsert) const {
     std::lock_guard lock(mutex_);
-    return PrepareDeleteLocked(request, now_ms, false);
+    return PrepareDeleteLocked(request, now_ms, false, allow_active_upsert);
 }
 
 WeightMetadataStore::Result<WeightOperationMutation>
 WeightMetadataStore::PrepareCancelOperationForDelete(
-    const DeleteWeightRevisionRequest& request, uint64_t now_ms) const {
+    const DeleteWeightRevisionRequest& request, uint64_t now_ms,
+    bool allow_active_upsert) const {
     std::lock_guard lock(mutex_);
-    auto metadata = PrepareDeleteLocked(request, now_ms, true);
+    auto metadata =
+        PrepareDeleteLocked(request, now_ms, true, allow_active_upsert);
     if (!metadata) {
         return tl::make_unexpected(metadata.error());
     }
@@ -1287,7 +1864,7 @@ WeightMetadataStore::PrepareCancelOperationForDelete(
 WeightMetadataStore::Result<WeightMetadataMutation>
 WeightMetadataStore::PrepareDeleteLocked(
     const DeleteWeightRevisionRequest& request, uint64_t now_ms,
-    bool cancel_operation) const {
+    bool cancel_operation, bool allow_active_upsert) const {
     if (!ValidateWeightRevisionIdentity(request.identity).ok() ||
         request.expected_metadata_generation == 0) {
         return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
@@ -1295,6 +1872,15 @@ WeightMetadataStore::PrepareDeleteLocked(
     const auto revision = revisions_.find(request.identity);
     if (revision == revisions_.end()) {
         return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    const auto lineage =
+        lineages_.find(ToWeightLineageIdentity(request.identity));
+    if (!allow_active_upsert && lineage != lineages_.end() &&
+        lineage->second.latest_claim.has_value() &&
+        !IsTerminalWeightUpsertPhase(lineage->second.latest_claim->phase) &&
+        (lineage->second.latest_claim->base_identity == request.identity ||
+         lineage->second.latest_claim->target_identity == request.identity)) {
+        return tl::make_unexpected(WeightManagementError::BUSY);
     }
     if (revision->second.availability == WeightAvailabilityState::DELETED) {
         if (!MatchesIdempotentRetryGeneration(
@@ -1386,6 +1972,7 @@ WeightMetadataStore::PrepareFinishDelete(const WeightRevisionIdentity& identity,
     }
     auto next = revision->second;
     next.availability = WeightAvailabilityState::DELETED;
+    next.committed_cold_replicas.clear();
     next.residency = WeightResidencyState::ABSENT;
     next.observed_hot_ratio = 0.0;
     next.operation_id.reset();
@@ -1478,6 +2065,25 @@ bool WeightMetadataStore::AllowsGroupMemberMutation(
            revision->second.availability == WeightAvailabilityState::IMPORTING;
 }
 
+bool WeightMetadataStore::HasActiveUpsertClaim(
+    const WeightRevisionIdentity& identity) const {
+    std::lock_guard lock(mutex_);
+    const auto lineage = lineages_.find(ToWeightLineageIdentity(identity));
+    return lineage != lineages_.end() &&
+           lineage->second.latest_claim.has_value() &&
+           !IsTerminalWeightUpsertPhase(lineage->second.latest_claim->phase) &&
+           (lineage->second.latest_claim->base_identity == identity ||
+            lineage->second.latest_claim->target_identity == identity);
+}
+
+bool WeightMetadataStore::IsWeightRevisionMutationFenced(
+    const WeightRevisionIdentity& identity) const {
+    std::lock_guard lock(mutex_);
+    const auto lineage = lineages_.find(ToWeightLineageIdentity(identity));
+    return lineage != lineages_.end() &&
+           IsBaseLeaseFenced(lineage->second, identity);
+}
+
 WeightMetadataSnapshot WeightMetadataStore::ExportSnapshot() const {
     std::lock_guard lock(mutex_);
     WeightMetadataSnapshot snapshot{
@@ -1511,6 +2117,14 @@ WeightMetadataSnapshot WeightMetadataStore::ExportSnapshot() const {
               [](const auto& lhs, const auto& rhs) {
                   return lhs.operation_id < rhs.operation_id;
               });
+    if (!lineages_.empty()) {
+        snapshot.lineages = std::vector<WeightLineageMetadata>{};
+        snapshot.lineages.value().reserve(lineages_.size());
+        for (const auto& [identity, lineage] : lineages_) {
+            static_cast<void>(identity);
+            snapshot.lineages.value().push_back(lineage);
+        }
+    }
     return snapshot;
 }
 
@@ -1613,6 +2227,16 @@ tl::expected<void, WeightManagementError> ValidateWeightMetadataSnapshot(
         }
     }
 
+    std::set<WeightLineageIdentity> lineages;
+    if (snapshot.schema_version >= 3 && snapshot.lineages.has_value()) {
+        for (const auto& lineage : snapshot.lineages.value()) {
+            if (!ValidateWeightLineageMetadata(lineage).ok() ||
+                !lineages.emplace(lineage.identity).second) {
+                return tl::make_unexpected(
+                    WeightManagementError::INVALID_ARGUMENT);
+            }
+        }
+    }
     return {};
 }
 
@@ -1637,12 +2261,19 @@ WeightMetadataStore::Result<void> WeightMetadataStore::RestoreSnapshot(
     for (const auto& operation : snapshot.operations) {
         operations.emplace(operation.operation_id, operation);
     }
+    std::map<WeightLineageIdentity, WeightLineageMetadata> lineages;
+    if (snapshot.schema_version >= 3 && snapshot.lineages.has_value()) {
+        for (const auto& lineage : snapshot.lineages.value()) {
+            lineages.emplace(lineage.identity, lineage);
+        }
+    }
 
     std::lock_guard lock(mutex_);
     revisions_ = std::move(revisions);
     group_index_ = std::move(group_index);
     leases_ = std::move(leases);
     operations_ = std::move(operations);
+    lineages_ = std::move(lineages);
     next_lease_id_ = snapshot.next_lease_id;
     next_operation_id_ = snapshot.next_operation_id;
     return {};
@@ -1654,6 +2285,7 @@ void WeightMetadataStore::Clear() {
     group_index_.clear();
     leases_.clear();
     operations_.clear();
+    lineages_.clear();
     next_lease_id_ = 1;
     next_operation_id_ = 1;
 }
