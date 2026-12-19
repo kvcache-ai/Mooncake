@@ -882,6 +882,91 @@ TEST_F(RealClientTest, LocalDiskBatchLargerThanOwnerStagingIsReadInChunks) {
     EXPECT_EQ(reader->tearDownAll(), 0);
 }
 
+TEST_F(RealClientTest, MultiBufferReadPreservesHealthyDiskSiblings) {
+    ScopedEnvVar heartbeat("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1");
+    ScopedEnvVar backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                         "bucket_storage_backend");
+    ScopedEnvVar bucket_keys("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "1");
+    ScopedEnvVar uring("MOONCAKE_OFFLOAD_USE_URING", "false");
+    char path[] = "/tmp/mooncake_ssd_multi_sibling_XXXXXX";
+    ASSERT_NE(mkdtemp(path), nullptr);
+    ssd_path_ = path;
+    constexpr int kLeaseMs = 1000;
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                  .set_enable_offload(true)
+                                  .set_default_kv_lease_ttl(kLeaseMs)
+                                  .build()));
+    const std::string owner = "localhost:17842";
+    ASSERT_EQ(py_client_->setup_real(owner, "P2PHANDSHAKE", 64 * 1024 * 1024,
+                                     16 * 1024 * 1024, "tcp", "",
+                                     master_.master_address(), nullptr, "",
+                                     true, ssd_path_),
+              0);
+
+    // Identify the first bucket before writing the other keys.
+    const auto a = MakeValue(0, 8192);
+    const auto b = MakeValue(1, 12288);
+    const auto c = MakeValue(2, 12288);
+    ASSERT_TRUE(PutDiskOnly(*py_client_, owner, {"b"}, {b}, kLeaseMs));
+    std::filesystem::path missing;
+    for (const auto& entry : std::filesystem::directory_iterator(ssd_path_)) {
+        if (entry.path().extension() == ".bucket") missing = entry.path();
+    }
+    ASSERT_FALSE(missing.empty());
+    ASSERT_TRUE(PutDiskOnly(*py_client_, owner, {"c"}, {c}, kLeaseMs));
+    std::filesystem::path truncated;
+    for (const auto& entry : std::filesystem::directory_iterator(ssd_path_)) {
+        if (entry.path().extension() == ".bucket" && entry.path() != missing)
+            truncated = entry.path();
+    }
+    ASSERT_FALSE(truncated.empty());
+    ASSERT_TRUE(PutDiskOnly(*py_client_, owner, {"a"}, {a}, kLeaseMs));
+
+    // A and B each have a duplicate with its own pair of destinations.
+    BatchDestinations dst({a, b, c, a, b});
+    ASSERT_EQ(py_client_->register_buffer(dst.bytes.data(), dst.bytes.size()),
+              0);
+    auto read = [&] {
+        return py_client_->batch_get_into_multi_buffers(
+            {"a", "b", "c", "a", "b"}, dst.split_buffers, dst.split_sizes,
+            false);
+    };
+    py_client_->offload_read_chunk_config_ = {};
+    const auto initial = py_client_->get_offload_rpc_read_count();
+    EXPECT_EQ(read(), std::vector<int>(dst.sizes.begin(), dst.sizes.end()));
+    EXPECT_EQ(py_client_->get_offload_rpc_read_count(), initial + 1);
+    ASSERT_TRUE(std::filesystem::remove(missing));
+    // Unsplit, then {a, b} and {c}. Never reread a successful chunk.
+    for (size_t cap : {0, 20 * 1024}) {
+        py_client_->offload_read_chunk_config_.chunk_bytes = cap;
+        dst.Reset();
+        const auto before = py_client_->get_offload_rpc_read_count();
+        const auto result = read();
+        ASSERT_EQ(result.size(), 5u);
+        EXPECT_EQ(result[1], toInt(ErrorCode::FILE_OPEN_FAIL));
+        EXPECT_EQ(result[4], result[1]);
+        for (size_t i : {0, 2, 3}) {
+            EXPECT_EQ(result[i], static_cast<int>(dst.sizes[i]));
+            EXPECT_TRUE(dst.Of(i) == (i == 2 ? c : a)) << i;
+        }
+        EXPECT_EQ(py_client_->get_offload_rpc_read_count(),
+                  before + (cap ? 3 : 2));
+    }
+    // With {a,b} missing b and {c} short, regrouping {a,c} would lose a.
+    std::filesystem::resize_file(truncated, 16);
+    dst.Reset();
+    const auto before = py_client_->get_offload_rpc_read_count();
+    const auto result = read();
+    EXPECT_EQ(result,
+              (std::vector<int>{
+                  static_cast<int>(a.size()), toInt(ErrorCode::FILE_OPEN_FAIL),
+                  toInt(ErrorCode::FILE_READ_FAIL), static_cast<int>(a.size()),
+                  toInt(ErrorCode::FILE_OPEN_FAIL)}));
+    EXPECT_TRUE(dst.Of(0) == a && dst.Of(3) == a);
+    EXPECT_EQ(py_client_->get_offload_rpc_read_count(), before + 3);
+    EXPECT_EQ(py_client_->unregister_buffer(dst.bytes.data()), 0);
+}
+
 // A chunk the owner cannot stage, through every batch path with a real
 // owner: the chunk before it keeps its data, the chunk after it is not sent,
 // and batch_get_buffer heals the failed and unsent keys by rereading them one
