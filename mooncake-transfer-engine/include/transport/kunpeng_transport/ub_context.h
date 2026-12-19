@@ -90,6 +90,7 @@ class UbEndpointStore {
     virtual void evictEndpoint() = 0;
     virtual void reclaimEndpoint() = 0;
     virtual size_t getSize() = 0;
+    virtual size_t waitingListSize() const = 0;
 
     virtual int destroy() = 0;
     virtual int disconnect() = 0;
@@ -110,6 +111,10 @@ class UbSIEVEEndpointStore : public UbEndpointStore {
     void evictEndpoint() override;
     void reclaimEndpoint() override;
     size_t getSize() override;
+    size_t waitingListSize() const override {
+        return static_cast<size_t>(
+            waiting_list_len_.load(std::memory_order_relaxed));
+    }
 
     int destroy() override;
     int disconnect() override;
@@ -146,11 +151,8 @@ class UbContext {
 
     int doConstruct(GlobalConfig& config) {
         show_work_request_flushed_error_ = globalConfig().trace;
-        if (construct(config)) {
-            LOG(INFO) << "failed construct context " << toString();
-            return 1;
-        }
-        LOG(INFO) << "finish construct context " << toString();
+        // Initialize endpoint_store_ before construct() spawns worker_pool_,
+        // because monitorWorker() calls reclaimEndpoints() periodically.
         endpoint_store_ =
             std::make_shared<UbSIEVEEndpointStore>(max_endpoints_);
         if (endpoint_store_ == nullptr) {
@@ -158,6 +160,11 @@ class UbContext {
             return 1;
         }
         LOG(INFO) << "finish create endpoint store.";
+        if (construct(config)) {
+            LOG(INFO) << "failed construct context " << toString();
+            return 1;
+        }
+        LOG(INFO) << "finish construct context " << toString();
         return 0;
     }
 
@@ -250,6 +257,14 @@ class UbContext {
     }
 
     int disconnectAllEndpoints() { return endpoint_store_->disconnect(); }
+
+    void reclaimEndpoints() {
+        if (endpoint_store_) endpoint_store_->reclaimEndpoint();
+    }
+
+    size_t waitingListSize() const {
+        return endpoint_store_ ? endpoint_store_->waitingListSize() : 0;
+    }
 
     // Device name in ubcore, such as `udmac0d1e2`
     std::string deviceName() const { return device_name_; }
