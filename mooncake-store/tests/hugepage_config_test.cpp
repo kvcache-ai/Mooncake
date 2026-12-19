@@ -93,8 +93,9 @@ TEST_F(HugepageConfigTest, AcceptsLegacyByteSizeSyntaxForSupportedSizes) {
         size_t expected;
     };
     const Case cases[] = {
-        {"2MB", 2ULL * 1024 * 1024},     {"512MB", 512ULL * 1024 * 1024},
-        {"1GB", 1024ULL * 1024 * 1024},  {" 2 mb ", 2ULL * 1024 * 1024},
+        {"2MB", 2ULL * 1024 * 1024},     {"2MiB", 2ULL * 1024 * 1024},
+        {"512MB", 512ULL * 1024 * 1024}, {"1GB", 1024ULL * 1024 * 1024},
+        {"1GiB", 1024ULL * 1024 * 1024}, {" 2 mb ", 2ULL * 1024 * 1024},
         {"+512M", 512ULL * 1024 * 1024}, {"0.5GB", 512ULL * 1024 * 1024},
         {"2048K", 2ULL * 1024 * 1024},
     };
@@ -114,7 +115,7 @@ TEST_F(HugepageConfigTest, AcceptsLegacyByteSizeSyntaxForSupportedSizes) {
 TEST_F(HugepageConfigTest, InvalidSizesWarnAndFallBackTo2Mb) {
     use_hugepage.Set("1");
     for (const char* value :
-         {"", " ", "2MiB", "2MBjunk", "1e999", "infinite", "256MB", "1.5GB"}) {
+         {"", " ", "2MBjunk", "1e999", "infinite", "256MB", "1.5GB"}) {
         SCOPED_TRACE(value);
         hugepage_size.Set(value);
         ::testing::internal::CaptureStderr();
