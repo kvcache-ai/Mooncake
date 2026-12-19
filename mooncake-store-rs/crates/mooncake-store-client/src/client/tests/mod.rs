@@ -2901,38 +2901,6 @@ impl MetadataBackend for BlockingCasMetadataBackend {
         self.inner.get_handoff(stable_id)
     }
 
-    fn put_cold_tier_device_if_absent(
-        &self,
-        device: &mooncake_store_core::ColdTierDeviceRecord,
-    ) -> mooncake_store_core::Result<mooncake_store_core::ColdTierPutDeviceResult> {
-        self.inner.put_cold_tier_device_if_absent(device)
-    }
-
-    fn get_cold_tier_device(
-        &self,
-        device_id: &str,
-    ) -> mooncake_store_core::Result<Option<mooncake_store_core::ColdTierDeviceRecord>> {
-        self.inner.get_cold_tier_device(device_id)
-    }
-
-    fn update_cold_tier_device(
-        &self,
-        device_id: &str,
-        update: mooncake_store_core::ColdTierDeviceUpdate,
-    ) -> mooncake_store_core::Result<mooncake_store_core::ColdTierDeviceRecord> {
-        self.inner.update_cold_tier_device(device_id, update)
-    }
-
-    fn apply_cold_tier_usage_delta(
-        &self,
-        device_id: &str,
-        delta: mooncake_store_core::ColdTierUsageDelta,
-        updated_at_ms: u64,
-    ) -> mooncake_store_core::Result<mooncake_store_core::ColdTierDeviceRecord> {
-        self.inner
-            .apply_cold_tier_usage_delta(device_id, delta, updated_at_ms)
-    }
-
     fn list_cold_tier_devices(
         &self,
         filter: &mooncake_store_core::ColdTierDeviceFilter,
