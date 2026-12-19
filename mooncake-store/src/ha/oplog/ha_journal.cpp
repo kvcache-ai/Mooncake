@@ -168,6 +168,7 @@ ErrorCode HaJournal::Initialize(std::shared_ptr<HaKvBackend> backend) {
 
     OrderedOpLogWriterConfig writer_config;
     writer_config.max_entries_per_batch = config_.max_entries_per_batch;
+    writer_config.max_batch_record_bytes = config_.max_batch_record_bytes;
     writer_config.initial_durable_prefix = durable_prefix;
     OpLogBatchStorage* storage_ptr = storage.get();
     const ViewVersionId producer_view_version = config_.view_version;
@@ -270,16 +271,20 @@ tl::expected<std::string, ErrorCode> HaJournal::ResolveTenant(
 }
 
 tl::expected<HaJournal::Reservation, ErrorCode> HaJournal::Reserve(
-    size_t count) {
+    size_t count, bool allow_oversize) {
     if (!config_.enabled || count == 0) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (!ordered_oplog_writer_) {
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
-    auto inner = count == 1 ? ordered_oplog_writer_->Reserve()
-                            : ordered_oplog_writer_->ReserveBatch(count);
-    if (!inner && inner.error() == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED &&
+    auto inner =
+        allow_oversize
+            ? ordered_oplog_writer_->ReserveBatch(count, true)
+            : (count == 1 ? ordered_oplog_writer_->Reserve()
+                          : ordered_oplog_writer_->ReserveBatch(count));
+    if (!inner && !allow_oversize &&
+        inner.error() == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED &&
         count > config_.max_entries_per_batch) {
         LOG_EVERY_N(WARNING, 100) << "HA journal group of " << count
                                   << " entries exceeds oplog_batch_max_entries="

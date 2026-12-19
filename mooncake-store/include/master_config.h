@@ -151,6 +151,8 @@ struct MasterConfig {
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_repair_max_batch_record_bytes =
+        DEFAULT_OPLOG_REPAIR_MAX_BATCH_RECORD_BYTES;
     uint32_t oplog_standby_max_batches_per_poll =
         kDefaultOpLogStandbyMaxBatchesPerPoll;
     uint32_t batch_oplog_retry_timeout_sec = 180;
@@ -314,6 +316,8 @@ class MasterServiceSupervisorConfig {
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_repair_max_batch_record_bytes =
+        DEFAULT_OPLOG_REPAIR_MAX_BATCH_RECORD_BYTES;
     uint32_t oplog_standby_max_batches_per_poll =
         kDefaultOpLogStandbyMaxBatchesPerPoll;
     uint32_t batch_oplog_retry_timeout_sec = 180;
@@ -475,6 +479,8 @@ class MasterServiceSupervisorConfig {
             config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_repair_max_batch_record_bytes =
+            config.oplog_repair_max_batch_record_bytes;
         oplog_standby_max_batches_per_poll =
             config.oplog_standby_max_batches_per_poll;
         batch_oplog_retry_timeout_sec = config.batch_oplog_retry_timeout_sec;
@@ -685,6 +691,8 @@ class WrappedMasterServiceConfig {
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_repair_max_batch_record_bytes =
+        DEFAULT_OPLOG_REPAIR_MAX_BATCH_RECORD_BYTES;
     uint32_t oplog_standby_max_batches_per_poll =
         kDefaultOpLogStandbyMaxBatchesPerPoll;
     std::string cluster_id = DEFAULT_CLUSTER_ID;
@@ -800,6 +808,8 @@ class WrappedMasterServiceConfig {
             config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_repair_max_batch_record_bytes =
+            config.oplog_repair_max_batch_record_bytes;
         oplog_standby_max_batches_per_poll =
             config.oplog_standby_max_batches_per_poll;
         cluster_id = config.cluster_id;
@@ -943,6 +953,8 @@ class WrappedMasterServiceConfig {
             config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_repair_max_batch_record_bytes =
+            config.oplog_repair_max_batch_record_bytes;
         oplog_standby_max_batches_per_poll =
             config.oplog_standby_max_batches_per_poll;
         cluster_id = config.cluster_id;
@@ -1022,6 +1034,8 @@ class MasterServiceConfigBuilder {
     uint64_t oplog_prune_max_batches_per_second_ = 50;
     int oplog_poll_interval_ms_ = 1000;
     uint32_t oplog_batch_max_entries_ = 1024;
+    uint32_t oplog_repair_max_batch_record_bytes_ =
+        DEFAULT_OPLOG_REPAIR_MAX_BATCH_RECORD_BYTES;
     uint32_t oplog_standby_max_batches_per_poll_ =
         kDefaultOpLogStandbyMaxBatchesPerPoll;
     uint64_t restore_repair_durable_timeout_ms_ =
@@ -1244,6 +1258,12 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_oplog_repair_max_batch_record_bytes(
+        uint32_t bytes) {
+        oplog_repair_max_batch_record_bytes_ = bytes;
+        return *this;
+    }
+
     MasterServiceConfigBuilder& set_oplog_standby_max_batches_per_poll(
         uint32_t batches) {
         oplog_standby_max_batches_per_poll_ = batches;
@@ -1456,6 +1476,8 @@ class MasterServiceConfig {
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_repair_max_batch_record_bytes =
+        DEFAULT_OPLOG_REPAIR_MAX_BATCH_RECORD_BYTES;
     uint32_t oplog_standby_max_batches_per_poll =
         kDefaultOpLogStandbyMaxBatchesPerPoll;
     uint64_t restore_repair_durable_timeout_ms =
@@ -1569,6 +1591,8 @@ class MasterServiceConfig {
             config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_repair_max_batch_record_bytes =
+            config.oplog_repair_max_batch_record_bytes;
         oplog_standby_max_batches_per_poll =
             config.oplog_standby_max_batches_per_poll;
         cluster_id = config.cluster_id;
@@ -1660,6 +1684,8 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
         oplog_prune_max_batches_per_second_;
     config.oplog_poll_interval_ms = oplog_poll_interval_ms_;
     config.oplog_batch_max_entries = oplog_batch_max_entries_;
+    config.oplog_repair_max_batch_record_bytes =
+        oplog_repair_max_batch_record_bytes_;
     config.oplog_standby_max_batches_per_poll =
         oplog_standby_max_batches_per_poll_;
     config.restore_repair_durable_timeout_ms =
