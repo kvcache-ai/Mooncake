@@ -14,7 +14,27 @@ class DirectGpuReadTest : public ::testing::Test {
     }
 
     void RegisterRange(void *buffer, size_t size) {
+        std::unique_lock lock(client_.registered_buffer_mutex_);
         client_.registered_buffer_sizes_[buffer] = {size};
+        client_.rebuild_writable_buffer_snapshot_locked();
+    }
+
+    void MarkCleanupPending(void *buffer) {
+        std::unique_lock lock(client_.registered_buffer_mutex_);
+        client_.registered_buffer_sizes_.at(buffer).cleanup =
+            std::make_shared<RealClient::BufferCleanup>();
+        client_.rebuild_writable_buffer_snapshot_locked();
+    }
+
+    void SetLocalBufferRegion(void *base, size_t size) {
+        std::unique_lock lock(client_.registered_buffer_mutex_);
+        client_.local_buffer_region_ =
+            RealClient::WritableBufferRegion{.base = base, .size = size};
+        client_.rebuild_writable_buffer_snapshot_locked();
+    }
+
+    auto GetWritableSnapshot() const {
+        return client_.get_writable_buffer_snapshot();
     }
 
     static Replica::Descriptor MemoryReplica(const std::string &protocol) {
@@ -131,6 +151,59 @@ TEST_F(DirectGpuReadTest, DummyMappingPinDelaysUnmapUntilReadersFinish) {
     EXPECT_EQ(status, std::future_status::timeout);
     EXPECT_TRUE(unmap.get());
     EXPECT_FALSE(HasDummyContext(client_id));
+}
+
+TEST_F(DirectGpuReadTest,
+       WritableBufferSnapshotResolvesDisjointOverlappingAndCleanupRegions) {
+    alignas(64) char arena[256] = {};
+    char *outer = arena + 16;   // [16, 80)
+    char *inner = arena + 24;   // [24, 32) nested inside outer
+    char *second = arena + 96;  // [96, 128) disjoint
+    char *stale = arena + 144;  // [144, 176) cleanup pending
+    char *local = arena + 192;  // [192, 224) local_buffer_region_
+
+    RegisterRange(second, 32);
+    RegisterRange(outer, 64);
+    RegisterRange(inner, 8);
+    RegisterRange(stale, 32);
+    MarkCleanupPending(stale);
+    SetLocalBufferRegion(local, 32);
+
+    auto snap1 = GetWritableSnapshot();
+    auto snap2 = GetWritableSnapshot();
+    EXPECT_EQ(snap1.get(), snap2.get());
+    ASSERT_EQ(snap1->registered_regions.size(), 3u);
+
+    auto r_inner = client_.resolve_writable_buffer_region(inner + 2);
+    ASSERT_TRUE(r_inner.has_value());
+    EXPECT_EQ(r_inner->base, inner);
+    EXPECT_EQ(r_inner->offset, 2u);
+
+    auto r_outer_tail = client_.resolve_writable_buffer_region(outer + 40);
+    ASSERT_TRUE(r_outer_tail.has_value());
+    EXPECT_EQ(r_outer_tail->base, outer);
+    EXPECT_EQ(r_outer_tail->size, 64u);
+    EXPECT_EQ(r_outer_tail->offset, 40u);
+
+    auto r_second = client_.resolve_writable_buffer_region(second + 4);
+    ASSERT_TRUE(r_second.has_value());
+    EXPECT_EQ(r_second->base, second);
+    EXPECT_EQ(r_second->offset, 4u);
+
+    EXPECT_FALSE(client_.resolve_writable_buffer_region(arena + 80));
+    EXPECT_FALSE(client_.resolve_writable_buffer_region(stale + 4));
+
+    auto r_local = client_.resolve_writable_buffer_region(local + 8);
+    ASSERT_TRUE(r_local.has_value());
+    EXPECT_EQ(r_local->base, local);
+    EXPECT_EQ(r_local->offset, 8u);
+    EXPECT_FALSE(client_.resolve_writable_buffer_region(local + 32));
+
+    // Mutating the registration table publishes a fresh immutable snapshot.
+    RegisterRange(arena + 224, 16);
+    auto snap3 = GetWritableSnapshot();
+    EXPECT_NE(snap3.get(), snap1.get());
+    EXPECT_EQ(snap3->registered_regions.size(), 4u);
 }
 
 }  // namespace mooncake
