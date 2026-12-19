@@ -22,9 +22,6 @@
 #include <fstream>
 
 #include "cuda_alike.h"
-#ifdef USE_CUDA
-#include <cuda.h>
-#endif
 
 namespace mooncake {
 
@@ -38,8 +35,8 @@ size_t detectBufferPageSize(void *addr) {
     CUpointer_attribute attributes[] = {CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
                                         CU_POINTER_ATTRIBUTE_IS_MANAGED};
     void *values[] = {&memory_type, &managed};
-    if (cuPointerGetAttributes(2, attributes, values,
-                               reinterpret_cast<CUdeviceptr>(addr)) ==
+    if (MOONCAKE_CUDA_SYMBOL(cuPointerGetAttributes)(
+            2, attributes, values, reinterpret_cast<CUdeviceptr>(addr)) ==
             CUDA_SUCCESS &&
         memory_type == CU_MEMORYTYPE_DEVICE && managed == 0) {
         return fallback;

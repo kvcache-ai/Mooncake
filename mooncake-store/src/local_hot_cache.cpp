@@ -1,3 +1,4 @@
+#include "common/prefix_matcher.h"
 #include "local_hot_cache.h"
 
 #include <algorithm>
@@ -11,6 +12,13 @@
 namespace mooncake {
 namespace {
 constexpr size_t DEFAULT_BLOCK_SIZE = 16 * 1024 * 1024;  // 16MB default block
+
+// A QueryResult can outlive its client or be passed to another client.
+// Reserve zero for queries without a cache and give each cache distinct epochs.
+uint64_t NextCacheEpoch() {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
 }
 
 // ---------------------------------------------------------------------------
@@ -22,7 +30,8 @@ LocalHotCache::LocalHotCache(size_t total_size_bytes, size_t block_size_bytes,
     : block_size_((block_size_bytes > 0) ? block_size_bytes
                                          : DEFAULT_BLOCK_SIZE),
       bulk_memory_standard_(nullptr),
-      use_shm_(use_shm) {
+      use_shm_(use_shm),
+      cache_epoch_(NextCacheEpoch()) {
     size_t block_num = 0;
     if (total_size_bytes > 0) {
         block_num = total_size_bytes / block_size_;
@@ -239,6 +248,21 @@ size_t LocalHotCache::RemoveHotKeys(const std::vector<std::string>& keys) {
     return removed;
 }
 
+size_t LocalHotCache::RemoveHotKeysByPrefixes(const PrefixMatcher& matcher) {
+    if (matcher.Empty()) return 0;
+    std::unique_lock<std::shared_mutex> lk(lru_mutex_);
+    BumpCacheEpoch();
+    size_t removed = 0;
+    for (auto it = key_to_lru_it_.begin(); it != key_to_lru_it_.end();) {
+        const auto current = it++;
+        if (matcher.Matches(current->first)) {
+            removeHotKeyLocked(current->first);
+            ++removed;
+        }
+    }
+    return removed;
+}
+
 size_t LocalHotCache::RemoveHotKeysByRegex(const std::string& regex_pattern) {
     std::regex pattern;
     try {
@@ -279,7 +303,7 @@ size_t LocalHotCache::RemoveHotKeysByRegex(const std::string& regex_pattern) {
 
 size_t LocalHotCache::RemoveAllHotKeys() {
     std::unique_lock<std::shared_mutex> lk(lru_mutex_);
-    cache_epoch_.fetch_add(1, std::memory_order_relaxed);
+    BumpCacheEpoch();
 
     std::vector<std::string> keys;
     keys.reserve(key_to_lru_it_.size());
@@ -314,12 +338,12 @@ void LocalHotCache::BumpKeyGenerations(const std::vector<std::string>& keys) {
 }
 
 void LocalHotCache::BumpCacheEpoch() {
-    cache_epoch_.fetch_add(1, std::memory_order_relaxed);
+    cache_epoch_.store(NextCacheEpoch(), std::memory_order_relaxed);
 }
 
 void LocalHotCache::Clear() {
     std::unique_lock<std::shared_mutex> lk(lru_mutex_);
-    cache_epoch_.fetch_add(1, std::memory_order_relaxed);
+    BumpCacheEpoch();
 
     std::vector<std::string> keys;
     keys.reserve(key_to_lru_it_.size());
@@ -335,6 +359,20 @@ void LocalHotCache::Clear() {
 
 HotCachePutToken LocalHotCache::AcquirePutToken(const std::string& key) {
     std::shared_lock<std::shared_mutex> lk(lru_mutex_);
+    return getPutTokenLocked(key);
+}
+
+std::vector<HotCachePutToken> LocalHotCache::AcquirePutTokens(
+    const std::vector<std::string>& keys) {
+    std::vector<HotCachePutToken> tokens;
+    tokens.reserve(keys.size());
+    std::shared_lock<std::shared_mutex> lk(lru_mutex_);
+    for (const auto& key : keys) tokens.push_back(getPutTokenLocked(key));
+    return tokens;
+}
+
+HotCachePutToken LocalHotCache::getPutTokenLocked(
+    const std::string& key) const {
     HotCachePutToken token;
     token.cache_epoch = cache_epoch_.load(std::memory_order_relaxed);
     auto it = key_generation_.find(key);
@@ -490,7 +528,8 @@ LocalHotCacheHandler::~LocalHotCacheHandler() {
 }
 
 bool LocalHotCacheHandler::SubmitPutTask(const std::string& key,
-                                         const Slice& slice) {
+                                         const Slice& slice,
+                                         HotCachePutToken token) {
     if (!hot_cache_) {
         return false;
     }
@@ -516,7 +555,6 @@ bool LocalHotCacheHandler::SubmitPutTask(const std::string& key,
     }
 
     // Try to get a free block (may evict from LRU tail)
-    HotCachePutToken token = hot_cache_->AcquirePutToken(key);
     HotMemBlock* block = hot_cache_->GetFreeBlock();
     if (!block) {
         LOG(ERROR) << "Hot cache is fully in-use, fail to get a free block: "
@@ -550,6 +588,7 @@ bool LocalHotCacheHandler::SubmitPutTask(const std::string& key,
         std::lock_guard<std::mutex> lock(queue_mutex_);
         if (shutdown_) {
             // Must return block to avoid leak
+            block->key_.clear();
             hot_cache_->PutHotKey(block);
             LOG(WARNING)
                 << "Attempting to submit task to shutdown LocalHotCacheHandler";

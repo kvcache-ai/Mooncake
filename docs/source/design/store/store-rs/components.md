@@ -8,7 +8,10 @@ This document explains the repository by module and by runtime role.
 |------|-------------|----------------|
 | Store model | `mooncake-store-core` | Shared types, traits, lifecycle, and route model |
 | Metadata | `mooncake-store-rs-metadata` | Persistent leases, segments, route policy, handoff, and `MetadataOnly` route state |
-| Runtime | `mooncake-store-client` | User-facing API and all runtime decisions |
+| Node lifecycle | `mooncake-store-lifecycle` | Node state, lease updates and membership |
+| Mesh and peer RPC | `mooncake-store-route`, `mooncake-store-peer-rpc` | Authority selection, route operations and peer protocol transport |
+| Route authority | `mooncake-store-authority` | Local versioned route table and reverse indexes |
+| Runtime | `mooncake-store-client` | User-facing API, storage operations and component assembly |
 | Python compatibility runtime | `mooncake-store-rs-runtime` | Python-facing setup, dispatcher, dummy service, and shm compatibility path |
 | Admin | `mooncake-store-rs-admin` | Admin service and standalone `mooncake-store-rs-admin` command |
 | CLI | `mooncake-store-rs-cli` | Standalone `mooncake-store-rs-client` and `mooncake-store-rs-bench` commands |
@@ -66,7 +69,7 @@ Main responsibilities:
 
 This is the main crate that applications use.
 
-It contains the public builder, the request API, the allocator logic, the route directory, the control plane, and the transport helpers.
+It contains the public builder, request API, allocator logic, route directory wiring, peer service adapters, and transport helpers.
 
 #### Public entry points
 
@@ -83,7 +86,7 @@ It contains the public builder, the request API, the allocator logic, the route 
 | Client assembly | `src/client/mod.rs`, `src/client/builder.rs` | public builder, client composition, startup defaults |
 | Client runtime | `src/client/runtime_core.rs`, `src/client/runtime_io.rs`, `src/client/runtime_write.rs`, `src/client/runtime_alloc.rs`, `src/client/facade.rs` | request-path logic, lifecycle, batching, reclaim, compatibility surface |
 | Membership sync | `src/client/membership_sync.rs`, `src/client/state_core.rs` | prewarmed live-client snapshot and background refresh |
-| Control plane | `src/control_plane/mod.rs`, `src/control_plane/client.rs`, `src/control_plane/server.rs` | route RPC and allocator RPC between clients |
+| Control plane | `mooncake-store-peer-rpc/src/{lib,client,server}.rs` | route RPC and allocator RPC between clients |
 | Route control | `src/route_directory.rs` | embedded weighted rendezvous and metadata route mode |
 | Memory tracking | `src/memory.rs` | local storage segments, scratch, registered buffers |
 | Placement planning | `src/placement.rs` | storage-node filtering and selection helpers |
@@ -92,8 +95,7 @@ It contains the public builder, the request API, the allocator logic, the route 
 
 #### Explicit route migration runtime
 
-The explicit route-migration runtime is implemented in the same
-`mooncake-store-client` crate and is split across three pieces:
+The client implements migration execution and the peer RPC crate carries its requests:
 
 - `src/client/runtime_io.rs`
   - source-replica selection
@@ -103,7 +105,7 @@ The explicit route-migration runtime is implemented in the same
   - executor-side task adapter
   - background worker that turns a control-plane request into one runtime
     migration execution
-- `src/control_plane/*`
+- `mooncake-store-peer-rpc/src/`
   - `SubmitMigrationTask` and `GetMigrationExecutionStatus`
   - migration request validation and client/server wiring
 
