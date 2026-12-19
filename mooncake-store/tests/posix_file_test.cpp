@@ -647,6 +647,95 @@ TEST_F(PosixFileTest, UringBatchReadReportsPerRequestResultsAcrossQueueDepth) {
     }
 }
 
+// Sliding-window batch read across files: reads from two files are
+// interleaved and outnumber the 32-entry ring; every desc must get its data.
+TEST_F(PosixFileTest, UringBatchReadMultiAcrossFiles) {
+    constexpr size_t kBlock = 64;
+    constexpr int kPerFile = 100;  // 200 reads in total, well above 32
+    const std::string other = "test_file_b.txt";
+    int fd_b = open(other.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+    ASSERT_GE(fd_b, 0);
+    for (int i = 0; i < kPerFile; ++i) {
+        std::array<char, kBlock> a, b;
+        a.fill(static_cast<char>('A' + i % 26));
+        b.fill(static_cast<char>('a' + i % 26));
+        ASSERT_EQ(pwrite(test_fd, a.data(), kBlock, i * kBlock),
+                  static_cast<ssize_t>(kBlock));
+        ASSERT_EQ(pwrite(fd_b, b.data(), kBlock, i * kBlock),
+                  static_cast<ssize_t>(kBlock));
+    }
+
+    UringFile file_a(test_filename, dup(test_fd), 32, false);
+    UringFile file_b(other, dup(fd_b), 32, false);
+    std::vector<std::array<char, kBlock>> out(2 * kPerFile);
+    std::vector<UringFile::ReadDesc> descs(2 * kPerFile);
+    std::vector<UringFile::BatchReadItem> items(2 * kPerFile);
+    for (int i = 0; i < 2 * kPerFile; ++i) {
+        descs[i] = UringFile::ReadDesc{out[i].data(), kBlock,
+                                       static_cast<off_t>((i / 2) * kBlock)};
+        items[i] =
+            UringFile::BatchReadItem{i % 2 ? &file_b : &file_a, &descs[i]};
+    }
+    auto result = UringFile::batch_read_multi(items.data(),
+                                              static_cast<int>(items.size()));
+    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    for (int i = 0; i < 2 * kPerFile; ++i) {
+        char expect = static_cast<char>((i % 2 ? 'a' : 'A') + (i / 2) % 26);
+        EXPECT_TRUE(descs[i].completed);
+        EXPECT_EQ(descs[i].bytes_read, kBlock);
+        EXPECT_EQ(out[i][0], expect) << "desc " << i;
+        EXPECT_EQ(out[i][kBlock - 1], expect) << "desc " << i;
+    }
+    close(fd_b);
+    remove(other.c_str());
+}
+
+// After the first failed read the window is not refilled. The caller discards
+// the whole batch, so the reads that have not been submitted yet must stay
+// untouched instead of being issued to the device.
+TEST_F(PosixFileTest, UringBatchReadMultiStopsAfterFirstError) {
+    constexpr size_t kBlock = 64;
+    constexpr int kReads = 400;  // far more than the 32-entry window
+    for (int i = 0; i < kReads; ++i) {
+        std::array<char, kBlock> block;
+        block.fill(static_cast<char>('A' + i % 26));
+        ASSERT_EQ(pwrite(test_fd, block.data(), kBlock, i * kBlock),
+                  static_cast<ssize_t>(kBlock));
+    }
+
+    // Reads on a write-only descriptor fail with EBADF.
+    int write_only_fd = open(test_filename.c_str(), O_WRONLY);
+    ASSERT_GE(write_only_fd, 0);
+    int valid_fd = dup(test_fd);
+    ASSERT_GE(valid_fd, 0);
+    UringFile write_only(test_filename, write_only_fd, 32, false);
+    UringFile valid(test_filename, valid_fd, 32, false);
+
+    std::vector<std::array<char, kBlock>> out(kReads);
+    std::vector<UringFile::ReadDesc> descs(kReads);
+    std::vector<UringFile::BatchReadItem> items(kReads);
+    for (int i = 0; i < kReads; ++i) {
+        descs[i] = UringFile::ReadDesc{out[i].data(), kBlock,
+                                       static_cast<off_t>(i * kBlock)};
+        items[i] =
+            UringFile::BatchReadItem{i == 0 ? &write_only : &valid, &descs[i]};
+    }
+
+    auto result = UringFile::batch_read_multi(items.data(),
+                                              static_cast<int>(items.size()));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::FILE_READ_FAIL);
+    EXPECT_EQ(descs[0].error, ErrorCode::FILE_READ_FAIL);
+    // Only the file of the failed read keeps the errno.
+    EXPECT_EQ(write_only.sys_errno(), EBADF);
+    EXPECT_EQ(valid.sys_errno(), 0);
+
+    int completed = 0;
+    for (const auto& desc : descs) completed += desc.completed ? 1 : 0;
+    EXPECT_LT(completed, kReads);
+    EXPECT_FALSE(descs.back().completed);
+}
+
 // Whether this liburing and kernel can clone a registered buffer table onto
 // another ring, which is how UringFile shares its fixed buffer. Without it
 // (liburing < 2.9 or kernel < 6.13) UringFile uses unfixed I/O by design.
