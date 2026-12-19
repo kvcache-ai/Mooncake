@@ -12,6 +12,7 @@ See the [Rust client API](../../api-reference/rust/conductor.md).
 :maxdepth: 1
 
 conductor-architecture-design
+cost-based-routing
 publisher-design
 subscriber-guide
 :::
