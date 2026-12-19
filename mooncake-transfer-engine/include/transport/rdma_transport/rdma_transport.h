@@ -34,6 +34,7 @@
 
 #include "topology.h"
 #include "transfer_metadata.h"
+#include "transport/rdma_transport/rdma_registration_leases.h"
 #include "transport/transport.h"
 
 namespace mooncake {
@@ -130,6 +131,23 @@ class RdmaTransport : public Transport {
     void markPendingDereg(uint64_t addr);
     void markPendingRepublish(uint64_t addr, std::vector<uint64_t> keys);
     void clearPending(uint64_t addr);
+
+    // Slice cleanup_callback: drop the registration lease once the WR finishes
+    // or the slice is discarded on error.
+    static void releaseSliceRegistrationLease(Slice *slice);
+
+    // Attach a lease after source_lkey is resolved. Returns false when the MR
+    // is draining (unregister in progress). *needs_revalidate (optional) is
+    // set when no registration entry covered the slice: the resolved buffer
+    // then came from a snapshot that a completed unregister may already have
+    // invalidated, so the caller must re-validate it.
+    bool acquireSliceRegistrationLease(Slice *slice,
+                                       bool *needs_revalidate = nullptr);
+
+    // Re-read the published local segment descriptor and confirm the buffer
+    // that submit resolved still exists with the same lkey on this device.
+    // Only called on the untracked lease path, so it stays off the hot path.
+    bool localBufferStillRegistered(const Slice *slice, int device_id);
 
     // amdgpu before 6.19.14 charges a NIC's dma-buf pin of KFD-allocated VRAM
     // against the KFD free pool a second time; only pins taken through its
@@ -351,6 +369,16 @@ class RdmaTransport : public Transport {
     std::mutex pending_cleanup_mutex_;
     std::unordered_set<uint64_t> pending_dereg_;
     std::unordered_map<uint64_t, std::vector<uint64_t>> pending_republish_;
+
+    // Per-registration inflight leases. submitTransferTask acquires; Slice
+    // completion releases; unregisterLocalMemory drains before ibv_dereg_mr.
+    RdmaRegistrationLeases registration_leases_;
+    // Bounded wait for in-flight slices before ibv_dereg_mr. Matches the
+    // context breaker TTL (context_pause_ttl_ms), so a stuck transfer surfaces
+    // as ERR_BATCH_BUSY instead of a sticky Device-not-active. A batch or mp
+    // unregister calls unregisterLocalMemoryInternal once per address, so a
+    // busy region costs up to this timeout each.
+    static constexpr int64_t kUnregisterDrainTimeoutMs = 5000;
 
     struct KfdPinAnchor {
         ibv_mr *mr = nullptr;
