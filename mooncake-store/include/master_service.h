@@ -211,6 +211,16 @@ class MasterService {
         -> tl::expected<void, ErrorCode>;
 
     /**
+     * @brief Renew a client session's liveness from serving traffic, exactly
+     * as a Ping observation does (a SUSPECTED session recovers to ACTIVE; an
+     * OFFLINE or unknown one is left alone). A client that is being served
+     * write admissions is alive, so it must not lose its segments just
+     * because it sent no Ping within client_active_ttl_sec. Takes only the
+     * session registry's shared lock, never a session's operation lock.
+     */
+    void RefreshClientLiveness(const UUID& client_id);
+
+    /**
      * @brief Re-mount segments, invoked when the client is the first time to
      * connect to the master or the client Ping TTL is expired and need
      * to remount. This function is idempotent. Client should retry if the
