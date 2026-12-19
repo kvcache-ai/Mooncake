@@ -752,9 +752,22 @@ void NvlinkTransport::attachMapping(Slice *slice, OpenedShmEntry *mapping) {
     slice->local.mapping = mapping;
 #ifdef USE_CUDA
     slice->cleanup_callback = [](Slice *slice) {
-        // Drain the copy before releasing the mapping it may still reference.
-        cuda_completion::cleanup(slice);
-        unpinSliceMapping(slice);
+        auto *mapping = static_cast<OpenedShmEntry *>(__atomic_exchange_n(
+            &slice->local.mapping, nullptr, __ATOMIC_ACQ_REL));
+        if (!mapping) return cuda_completion::cleanup(slice);
+        if (auto *completion = cuda_completion::take(slice)) {
+            cuda_completion::DeviceGuard guard(completion->device);
+            if (!guard.ok() ||
+                cudaEventSynchronize(completion->event) != cudaSuccess) {
+                // Transfer the pin and event reference, never the dying slice.
+                auto *owner = mapping->owner;
+                std::lock_guard<std::mutex> lock(owner->drain_mutex_);
+                owner->pending_drains_.emplace_back(mapping, completion);
+                return;
+            }
+            cuda_completion::release(completion);
+        }
+        unpinMapping(mapping);
     };
 #else
     if (mapping) slice->cleanup_callback = unpinSliceMapping;
@@ -762,6 +775,9 @@ void NvlinkTransport::attachMapping(Slice *slice, OpenedShmEntry *mapping) {
 }
 
 bool NvlinkTransport::unmapPeerBuffer(const OpenedShmEntry &entry) {
+#ifdef USE_CUDA
+    if (entry.pin_count.load(std::memory_order_acquire) != 0) return false;
+#endif
     if (!use_fabric_mem_) {
         cudaError_t err =
             policy_->closeIpcMemHandle(entry.shm_addr, entry.device_id);
@@ -789,7 +805,36 @@ bool NvlinkTransport::unmapPeerBuffer(const OpenedShmEntry &entry) {
     return true;
 }
 
+#ifdef USE_CUDA
+void NvlinkTransport::retryPendingDrains(bool shutdown) {
+    decltype(pending_drains_) pending;
+    {
+        std::lock_guard<std::mutex> lock(drain_mutex_);
+        pending.swap(pending_drains_);
+    }
+    // Never block normal reclaim on a copy or hold a lock across CUDA calls.
+    for (auto [mapping, completion] : pending) {
+        auto result = shutdown ? cudaEventSynchronize(completion->event)
+                               : cudaEventQuery(completion->event);
+        if (result == cudaSuccess) {
+            unpinMapping(mapping);
+        } else if (!shutdown) {
+            std::lock_guard<std::mutex> lock(drain_mutex_);
+            pending_drains_.emplace_back(mapping, completion);
+            continue;
+        } else {
+            LOG(ERROR)
+                << "NVLink drain failed at shutdown; keeping mapping pinned";
+        }
+        cuda_completion::release(completion);
+    }
+}
+#endif
+
 void NvlinkTransport::reclaimIdleMappings(uint64_t idle_ns) {
+#ifdef USE_CUDA
+    retryPendingDrains(false);
+#endif
     struct IdleMapping {
         RemapKey key;
         std::string shm_name;
@@ -910,6 +955,9 @@ NvlinkTransport::~NvlinkTransport() {
         reclaim_cv_.notify_all();
         reclaim_thread_.join();
     }
+#ifdef USE_CUDA
+    retryPendingDrains(true);
+#endif
     for (auto &[key, mapping] : remap_entries_) {
         for (auto &[device, entry] : mapping.by_device) unmapPeerBuffer(*entry);
     }
@@ -1740,6 +1788,9 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                     return -1;
                 }
                 auto imported = std::make_unique<OpenedShmEntry>();
+#ifdef USE_CUDA
+                imported->owner = this;
+#endif
                 imported->shm_addr = shm_addr;
                 imported->length = entry.length;
                 imported->device_id = ipc_device;

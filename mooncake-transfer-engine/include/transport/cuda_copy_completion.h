@@ -27,17 +27,32 @@
 
 namespace mooncake::cuda_completion {
 
+class DeviceGuard {
+   public:
+    explicit DeviceGuard(int device)
+        : ok_(cudaGetDevice(&previous_) == cudaSuccess &&
+              (previous_ == device || cudaSetDevice(device) == cudaSuccess)),
+          changed_(previous_ != device) {}
+    ~DeviceGuard() {
+        if (ok_ && changed_) cudaSetDevice(previous_);
+    }
+    bool ok() const { return ok_; }
+
+   private:
+    int previous_ = 0;
+    bool ok_;
+    bool changed_;
+};
+
 // Each submitting thread has a bounded pool per device. Completion references
 // keep the pool alive if polling and retirement outlive the submitting thread.
 class EventPool {
    public:
     explicit EventPool(int device) : device_(device) {}
     ~EventPool() {
-        int previous;
-        if (cudaGetDevice(&previous) != cudaSuccess) return;
-        if (cudaSetDevice(device_) != cudaSuccess) return;
+        if (idle_.empty()) return;
+        DeviceGuard guard(device_);
         for (auto event : idle_) cudaEventDestroy(event);
-        cudaSetDevice(previous);
     }
 
     cudaEvent_t take() {
@@ -58,8 +73,10 @@ class EventPool {
         std::lock_guard<std::mutex> lock(mutex_);
         if (idle_.size() < kMaxIdleEvents)
             idle_.push_back(event);
-        else
+        else {
+            DeviceGuard guard(device_);
             cudaEventDestroy(event);
+        }
     }
 
    private:
@@ -67,23 +84,6 @@ class EventPool {
     int device_;
     std::mutex mutex_;
     std::vector<cudaEvent_t> idle_;
-};
-
-class DeviceGuard {
-   public:
-    explicit DeviceGuard(int device)
-        : ok_(cudaGetDevice(&previous_) == cudaSuccess &&
-              (previous_ == device || cudaSetDevice(device) == cudaSuccess)),
-          changed_(previous_ != device) {}
-    ~DeviceGuard() {
-        if (ok_ && changed_) cudaSetDevice(previous_);
-    }
-    bool ok() const { return ok_; }
-
-   private:
-    int previous_ = 0;
-    bool ok_;
-    bool changed_;
 };
 
 struct Completion {
@@ -96,13 +96,13 @@ struct Completion {
 
 inline void release(Completion* completion) {
     if (completion->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        DeviceGuard guard(completion->device);
-        if (guard.ok()) {
-            if (completion->result.load(std::memory_order_acquire) ==
-                cudaSuccess)
-                completion->pool->put(completion->event);
-            else
-                cudaEventDestroy(completion->event);
+        if (completion->result.load(std::memory_order_acquire) == cudaSuccess) {
+            completion->pool->put(completion->event);
+        } else {
+            // Destruction is asynchronous, not evidence that a copy drained.
+            // Still attempt it if selecting the original device fails.
+            DeviceGuard guard(completion->device);
+            cudaEventDestroy(completion->event);
         }
         delete completion;
     }
@@ -117,8 +117,8 @@ inline void cleanup(Transport::Slice* slice) {
     if (auto* completion = take(slice)) {
         // Defensive teardown: do not recycle an event or its referenced
         // buffers while accepted copies can still be executing.
-        DeviceGuard guard(completion->device);
-        if (guard.ok()) cudaEventSynchronize(completion->event);
+        // CUDA permits synchronizing an event from another current device.
+        cudaEventSynchronize(completion->event);
         release(completion);
     }
 }
