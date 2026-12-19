@@ -262,6 +262,9 @@ struct GlobalConfig {
     // Control whether to use HCAs on the MACA platform
     // MC_MACA_HOST_TRANSPORT (0|false: maca_transport, 1|true: rdma_transport)
     bool maca_host_transport = true;
+    // Control whether a HIP build installs hip_transport next to the host one
+    // MC_HIP_HOST_TRANSPORT (0|false: install it, 1|true: host transport only)
+    bool hip_host_transport = false;
     // ib_pci_relaxed_ordering_mode: 0: off, 1: on if supported, 2: auto
     int ib_pci_relaxed_ordering_mode = 1;
     bool ascend_use_fabric_mem = false;
