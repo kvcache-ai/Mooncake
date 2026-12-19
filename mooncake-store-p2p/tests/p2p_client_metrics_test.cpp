@@ -219,33 +219,21 @@ TEST_F(P2PClientMetricsTest, P2PReportingCanRestartAndStop) {
     EXPECT_EQ(reporting_metrics.GetReportingInterval(), 1u);
 }
 
-// Verify the metric exports all supported series.
 TEST_F(P2PClientMetricsTest, P2PClientMetricStandaloneContractTest) {
     auto p2p_metrics = P2PClientMetric::Create({});
     ASSERT_NE(p2p_metrics, nullptr);
 
-    // Add data to retained transfer metrics and P2P request metrics
-    p2p_metrics->transfer_metric.total_read_bytes.inc(1024 * 1024);  // 1 MB
-    p2p_metrics->transfer_metric.total_write_bytes.inc(2 * 1024 *
-                                                       1024);  // 2 MB
     p2p_metrics->total_request.get_requests.inc(100);
     p2p_metrics->total_request.put_requests.inc(50);
 
-    // Test serialize includes both retained transfer and P2P request metrics
     std::string serialized;
     p2p_metrics->serialize(serialized);
-    EXPECT_TRUE(serialized.find("mooncake_transfer_read_bytes") !=
-                std::string::npos);  // Retained transfer metric
-    EXPECT_TRUE(serialized.find("mooncake_transfer_write_bytes") !=
-                std::string::npos);  // Retained transfer metric
-    EXPECT_TRUE(serialized.find("mooncake_p2p_total_get_requests_total") !=
-                std::string::npos);  // P2P-specific metric
-    EXPECT_TRUE(serialized.find("mooncake_p2p_total_put_requests_total") !=
-                std::string::npos);  // P2P-specific metric
+    EXPECT_NE(serialized.find("mooncake_p2p_total_get_requests_total 100"),
+              std::string::npos);
+    EXPECT_NE(serialized.find("mooncake_p2p_total_put_requests_total 50"),
+              std::string::npos);
 
     // Test summary_metrics includes RPC and P2P request metrics.
-    // Note: transfer metrics are not recorded in P2P mode, so the P2P
-    // summary intentionally skips the transfer section.
     std::string summary = p2p_metrics->summary_metrics();
     EXPECT_TRUE(summary.find("RPC Metrics Summary") !=
                 std::string::npos);  // RPC summary
@@ -253,7 +241,6 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricStandaloneContractTest) {
                 std::string::npos);  // P2P-specific summary
     EXPECT_TRUE(summary.find("Get: 100 requests") != std::string::npos);
     EXPECT_TRUE(summary.find("Put: 50 requests") != std::string::npos);
-    EXPECT_EQ(summary.find("Transfer Metrics Summary"), std::string::npos);
 }
 
 // Test P2PClientMetric peer_request_metrics (per-RPC peer metrics)

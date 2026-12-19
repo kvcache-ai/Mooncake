@@ -21,19 +21,6 @@
 
 namespace mooncake {
 
-struct P2PTransferMetric {
-    P2PTransferMetric(std::map<std::string, std::string> labels = {});
-
-    ylt::metric::counter_t total_read_bytes;
-    ylt::metric::counter_t total_write_bytes;
-    ylt::metric::histogram_t batch_put_latency_us;
-    ylt::metric::histogram_t batch_get_latency_us;
-    ylt::metric::histogram_t get_latency_us;
-    ylt::metric::histogram_t put_latency_us;
-
-    void serialize(std::string& str);
-};
-
 struct P2PMasterClientMetric {
     std::array<std::string, 1> rpc_names = {"rpc_name"};
 
@@ -327,7 +314,6 @@ class RemoveRequestMetric {
 
 struct P2PClientMetric {
    public:
-    P2PTransferMetric transfer_metric;
     P2PMasterClientMetric master_client_metric;
     ylt::metric::counter_t heartbeat_send_failures;
 

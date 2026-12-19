@@ -410,8 +410,6 @@ TEST_F(P2PClientHttpEndpointsTest, MetricsUseConcreteClientOutput) {
     ASSERT_EQ(summary.status, 200);
     EXPECT_NE(summary.resp_body.find("P2P Total (per-request)"),
               std::string::npos);
-    EXPECT_EQ(summary.resp_body.find("Transfer Metrics Summary"),
-              std::string::npos);
 }
 
 TEST_F(P2PClientHttpEndpointsTest, DisabledMetricsPreserveErrors) {
