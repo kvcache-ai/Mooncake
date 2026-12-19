@@ -82,6 +82,9 @@ add_p2p_store_test(p2p_client_integration_test
 add_p2p_store_test(p2p_client_cross_process_test CUSTOM_MAIN
                    p2p_client_integration_cross_process_test.cpp)
 add_p2p_store_test(p2p_client_http_endpoints_test p2p_client_http_endpoints_test.cpp)
+add_p2p_store_test(p2p_client_rdma_notify_test p2p_client_rdma_notify_test.cpp)
+set_tests_properties(p2p_client_rdma_notify_test PROPERTIES
+    LABELS "p2p;client;hardware" TIMEOUT 180)
 add_p2p_store_test(p2p_register_concurrency_test CUSTOM_MAIN p2p_register_concurrency_test.cpp)
 add_p2p_store_test(peer_client_test CUSTOM_MAIN peer_client_test.cpp)
 set_tests_properties(p2p_client_integration_test p2p_client_cross_process_test

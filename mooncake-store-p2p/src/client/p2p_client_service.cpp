@@ -721,6 +721,9 @@ std::shared_ptr<TransferEngine> P2PClientService::CreateTransferEngine(
     std::unique_ptr<AutoPortBinder>& reservation, ErrorCode& error) const {
     error = ErrorCode::OK;
     auto engine = std::make_shared<TransferEngine>();
+    // The Store never sends or reads TE notifications. Ordinary RDMA would
+    // register 32 MiB per endpoint for the unused notification channel.
+    engine->setRdmaNotifyEnabled(false);
     const auto& protocol = config.protocol;
     const bool use_tent = engine->isUsingTent();
 
