@@ -49,6 +49,8 @@ class MasterServiceTestPeer {
         MasterService::kMaxPromotionExecutionFailures;
     static constexpr auto kPromotionCandidateMaxRetries =
         PromotionCandidateTracker::kMaxRetries;
+    static constexpr auto kDrainRetryDelay =
+        std::chrono::milliseconds(MasterService::kJobDispatchThreadSleepMs);
 
     ErrorCode SetBatchOpLogBackendForTesting(
         std::shared_ptr<HaKvBackend> backend);
