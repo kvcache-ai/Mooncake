@@ -448,12 +448,17 @@ failure, `2` = invalid flags or profile.
   - `0` pass: every gated metric is inside its tolerance.
   - `1` regression: at least one gated metric moved beyond its tolerance **and**
     beyond the run-to-run spread of that metric.
-  - `2` invalid: malformed input or an A/B pair produced by different workloads.
+  - `2` invalid: malformed input or different workloads within or across sides.
   - `3` inconclusive: the measured delta is no wider than the run-to-run spread,
     or the eviction exposure of the two sides differs by more than
     `--max-read-evicted-pct`. The run cannot tell a change from noise, so it
     must not be reported as either a pass or a regression.
-- **Workload identity**: the gate rejects any mismatch across `model`,
+- **Workload identity**: after the individual runs pass their checks, the
+  runner compares each run with the first on its side before aggregation.
+  A missing or different plan field stops the runner with exit code `2`,
+  naming the side, zero-based run index and field. The runner removes stale
+  summaries and verdicts in this case, keeping the raw reports and logs.
+  The gate rejects the two summaries if they differ in `model`,
   `profile_hash`, `seed`, `amplify`, `object_bytes`, `key_bytes`,
   `keys_per_clone`, `read_hit_ratio`, `speed`, `clone_spread_us`,
   `segment_bytes`, or `allow_eviction`.
