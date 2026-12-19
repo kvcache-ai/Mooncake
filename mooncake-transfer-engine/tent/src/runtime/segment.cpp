@@ -14,6 +14,7 @@
 
 #include "tent/runtime/segment_registry.h"
 
+#include <algorithm>
 #include <cassert>
 #include <set>
 
@@ -25,14 +26,28 @@ namespace mooncake {
 namespace tent {
 BufferDesc *SegmentDesc::findBuffer(uint64_t base, uint64_t length) {
     if (type != SegmentType::Memory) return nullptr;
+    // Check for integer overflow in base + length
+    const uint64_t query_end = base + length;
+    if (query_end < base) return nullptr;
     auto &cast = std::get<MemorySegmentDesc>(detail);
+    if (query_end > 0 && cast.hasValidBufferIndex()) {
+        const auto &max_ends = cast.buffer_prefix_max_end;
+        auto it = std::lower_bound(max_ends.begin(), max_ends.end(), query_end);
+        if (it == max_ends.end()) return nullptr;
+        const auto idx = static_cast<size_t>(it - max_ends.begin());
+        auto &candidate = cast.buffers[idx];
+        const uint64_t cand_end = candidate.addr + candidate.length;
+        if (cand_end >= candidate.addr && candidate.addr <= base &&
+            query_end <= cand_end) {
+            return &candidate;
+        }
+        return nullptr;
+    }
     for (auto &entry : cast.buffers) {
-        // Check for integer overflow in base + length
-        if (base + length < base) return nullptr;
-        if (entry.addr + entry.length < entry.addr) continue;
+        const uint64_t buf_end = entry.addr + entry.length;
+        if (buf_end < entry.addr) continue;
 
-        if (entry.addr <= base && base + length <= entry.addr + entry.length)
-            return &entry;
+        if (entry.addr <= base && query_end <= buf_end) return &entry;
     }
     return nullptr;
 }

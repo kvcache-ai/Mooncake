@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -100,6 +101,8 @@ struct FileBufferDesc {
 };
 
 struct MemorySegmentDesc {
+    static constexpr size_t kLinearSearchThreshold = 4;
+
     Topology topology;
     std::unordered_map<std::string, std::string> device_attrs;
     std::vector<BufferDesc> buffers;
@@ -109,7 +112,60 @@ struct MemorySegmentDesc {
     // int maps to TransportType enum
     std::unordered_map<int, std::string> transport_attrs;
 
+    // Runtime-only prefix-max-end index over `buffers` (excluded from JSON).
+    // Valid only when buffers.size() > kLinearSearchThreshold, addresses are
+    // non-decreasing, and no entry overflows uint64_t addition. Direct
+    // mutations to `buffers` must call clearBufferIndex() or
+    // rebuildBufferIndex() before indexed lookups.
+    std::vector<uint64_t> buffer_prefix_max_end;
+    uint64_t indexed_front_addr{0};
+    uint64_t indexed_back_addr{0};
+    uint64_t indexed_back_length{0};
+
    public:
+    void clearBufferIndex() noexcept {
+        buffer_prefix_max_end.clear();
+        indexed_front_addr = 0;
+        indexed_back_addr = 0;
+        indexed_back_length = 0;
+    }
+
+    void rebuildBufferIndex() {
+        clearBufferIndex();
+        if (buffers.size() <= kLinearSearchThreshold) {
+            return;
+        }
+        std::vector<uint64_t> prefix_max;
+        prefix_max.reserve(buffers.size());
+        uint64_t prev_addr = 0;
+        uint64_t running_max = 0;
+        for (size_t i = 0; i < buffers.size(); ++i) {
+            const auto& entry = buffers[i];
+            if (i > 0 && entry.addr < prev_addr) {
+                return;
+            }
+            const uint64_t end = entry.addr + entry.length;
+            if (end < entry.addr) {
+                return;
+            }
+            prev_addr = entry.addr;
+            running_max = std::max(running_max, end);
+            prefix_max.push_back(running_max);
+        }
+        buffer_prefix_max_end = std::move(prefix_max);
+        indexed_front_addr = buffers.front().addr;
+        indexed_back_addr = buffers.back().addr;
+        indexed_back_length = buffers.back().length;
+    }
+
+    bool hasValidBufferIndex() const noexcept {
+        return !buffer_prefix_max_end.empty() &&
+               buffer_prefix_max_end.size() == buffers.size() &&
+               buffers.front().addr == indexed_front_addr &&
+               buffers.back().addr == indexed_back_addr &&
+               buffers.back().length == indexed_back_length;
+    }
+
     // Get transport attributes for a specific transport type
     std::string& getTransportAttrs(int transport_type) {
         return transport_attrs[transport_type];
@@ -136,6 +192,7 @@ inline void to_json(json& j, const MemorySegmentDesc& m) {
 inline void from_json(const json& j, MemorySegmentDesc& m) {
     j.at("device_attrs").get_to(m.device_attrs);
     j.at("buffers").get_to(m.buffers);
+    m.rebuildBufferIndex();
     j.at("devices").get_to(m.devices);
     if (j.contains("topology")) {
         auto s = j.at("topology").get<std::string>();

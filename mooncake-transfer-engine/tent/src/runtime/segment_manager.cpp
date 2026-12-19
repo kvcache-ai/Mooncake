@@ -76,12 +76,17 @@ Status SegmentManager::updateLocal(
     // No concurrent writer exists (serialized by local_update_mu_), so
     // reading local_desc_ without local_desc_lock_ is safe here.
     auto next = std::make_shared<SegmentDesc>(*local_desc_);
+    if (auto *memory = std::get_if<MemorySegmentDesc>(&next->detail)) {
+        memory->clearBufferIndex();
+    }
     CHECK_STATUS(mutator(*next));
     // MLU installs this transport attribute once. Carry a publication number
     // even when an update removes the last MLU buffer, so importers can retire
     // its mapping. local_update_mu_ serializes the counter and the snapshot.
     if (next->type == SegmentType::Memory) {
-        auto &attrs = std::get<MemorySegmentDesc>(next->detail).transport_attrs;
+        auto &memory = std::get<MemorySegmentDesc>(next->detail);
+        memory.rebuildBufferIndex();
+        auto &attrs = memory.transport_attrs;
         auto it = attrs.find(MLU);
         if (it != attrs.end())
             it->second = std::to_string(
