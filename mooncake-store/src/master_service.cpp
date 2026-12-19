@@ -7643,6 +7643,44 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         return false;
     }
 
+    if (expected_replica_id == nullptr &&
+        replica_type == ReplicaType::LOCAL_DISK) {
+        const eviction::LocalDiskUnitPolicy policy(
+            client_id,
+            {.managed_group =
+                 [this](const std::string& group) {
+                     return weight_manager_.IsManagedGroup(group);
+                 },
+             .readable =
+                 [this](const Replica& r) { return IsReplicaReadable(r); },
+             .kind_control =
+                 [this](const ObjectMetadata& meta) {
+                     return KindEvictControl(meta);
+                 },
+             .soft_pin_active =
+                 [this](const eviction::Candidate& c) {
+                     return IsSoftPinActive(c.object, c.now);
+                 },
+             .allow_soft_pinned = allow_evict_soft_pinned_objects_});
+        auto plan = policy.Decide(
+            {accessor.View(), eviction::Clock::now(), /*fallback=*/false});
+        if (!plan && plan.error() != eviction::SkipReason::kNothingToRelease) {
+            VLOG(1) << "key=" << key
+                    << ", tenant_id=" << object_id.tenant_id.value()
+                    << ", info=skip_protected_last_local_disk_replica";
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+    } else if (expected_replica_id == nullptr && !metadata.IsLeaseExpired() &&
+               !metadata.HasReplica([&](const Replica& r) {
+                   return !target_pred(r) && IsReplicaReadable(r);
+               })) {
+        VLOG(1) << "key=" << key
+                << ", tenant_id=" << object_id.tenant_id.value()
+                << ", info=skip_evict_leased_last_disk_replica";
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+
     if (ha_journal_.IsActive()) {
         auto remaining =
             BuildRemainingReplicaDescriptors(metadata, target_pred);

@@ -7932,8 +7932,10 @@ TEST_F(MasterServiceHATest, RemovedReplicaDoesNotVetoBucketBeforeCleanup) {
     ASSERT_EQ(1u, hits.size());
     ASSERT_TRUE(hits.front().value_or(false));
 
-    // The old API hides the leased copy before its durable callback erases it.
+    // The old API hides the copy before its durable callback erases it.
     writer->HoldCallbacks();
+    SetLeaseDeadlineForTesting(service, kDefaultTenant, "hot",
+                               std::chrono::system_clock::time_point{});
     auto removed = service.EvictDiskReplica(owner, "hot", kDefaultTenant,
                                             ReplicaType::LOCAL_DISK);
     auto hidden = service.GetReplicaList("hot", kDefaultTenant);

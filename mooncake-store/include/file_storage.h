@@ -381,8 +381,8 @@ class FileStorage {
 
     tl::expected<void, ErrorCode> RunDiskWatermarkEviction();
 
-    tl::expected<void, ErrorCode> NotifyEvictedDiskReplicas(
-        const std::vector<std::string>& evicted_keys);
+    tl::expected<StorageBackendInterface::EvictionResults, ErrorCode>
+    NotifyEvictedDiskReplicas(const std::vector<std::string>& evicted_keys);
 
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>& batch_object);
