@@ -13,6 +13,9 @@ namespace {
 
 constexpr const char* kChunkBytes = "MOONCAKE_OFFLOAD_READ_CHUNK_BYTES";
 constexpr const char* kConcurrency = "MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY";
+constexpr const char* kPool = "MOONCAKE_OFFLOAD_READ_POOL";
+constexpr const char* kOverlapDram = "MOONCAKE_OFFLOAD_READ_OVERLAP_DRAM";
+constexpr const char* kRetries = "MOONCAKE_OFFLOAD_READ_CHUNK_RETRIES";
 
 class OffloadReadChunkConfigTest : public ::testing::Test {
    protected:
@@ -37,8 +40,12 @@ class OffloadReadChunkConfigTest : public ::testing::Test {
     }
 
    private:
-    std::pair<const char*, std::optional<std::string>> originals_[2] = {
-        {kChunkBytes, std::nullopt}, {kConcurrency, std::nullopt}};
+    std::pair<const char*, std::optional<std::string>> originals_[5] = {
+        {kChunkBytes, std::nullopt},
+        {kConcurrency, std::nullopt},
+        {kPool, std::nullopt},
+        {kOverlapDram, std::nullopt},
+        {kRetries, std::nullopt}};
 };
 
 // Chunking is off by default: each owner's keys go in one RPC, as before.
@@ -120,6 +127,105 @@ TEST_F(OffloadReadChunkConfigTest, InvalidValuesWarnAndFallBack) {
                       std::string("Invalid value for "
                                   "MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY: ") +
                       value),
+                  std::string::npos);
+    }
+}
+
+// The pool is off by default. Its settings default to overlapping the DRAM
+// BatchGet and one chunk re-read per call; they apply only with the pool.
+TEST_F(OffloadReadChunkConfigTest, PoolDefaultsSilentlyForUnsetAndEmpty) {
+    testing::internal::CaptureStderr();
+    auto config = OffloadReadChunkConfig::FromEnvironment();
+    EXPECT_FALSE(config.pool);
+    EXPECT_TRUE(config.overlap_dram);
+    EXPECT_EQ(config.chunk_retries, 1u);
+    EXPECT_TRUE(testing::internal::GetCapturedStderr().empty());
+
+    for (const char* name : {kPool, kOverlapDram, kRetries}) {
+        ASSERT_EQ(setenv(name, "", 1), 0);
+    }
+    testing::internal::CaptureStderr();
+    config = OffloadReadChunkConfig::FromEnvironment();
+    EXPECT_FALSE(config.pool);
+    EXPECT_TRUE(config.overlap_dram);
+    EXPECT_EQ(config.chunk_retries, 1u);
+    EXPECT_TRUE(testing::internal::GetCapturedStderr().empty());
+}
+
+TEST_F(OffloadReadChunkConfigTest, ParsesPoolValues) {
+    for (const auto& [value, expected] :
+         {std::pair<const char*, bool>{"1", true},
+          std::pair<const char*, bool>{"true", true},
+          std::pair<const char*, bool>{" on ", true},
+          std::pair<const char*, bool>{"yes", true},
+          std::pair<const char*, bool>{"0", false},
+          std::pair<const char*, bool>{"FALSE", false},
+          std::pair<const char*, bool>{"off", false}}) {
+        SCOPED_TRACE(value);
+        ASSERT_EQ(setenv(kPool, value, 1), 0);
+        ASSERT_EQ(setenv(kOverlapDram, value, 1), 0);
+        testing::internal::CaptureStderr();
+        const auto config = OffloadReadChunkConfig::FromEnvironment();
+        EXPECT_EQ(config.pool, expected);
+        EXPECT_EQ(config.overlap_dram, expected);
+        EXPECT_TRUE(testing::internal::GetCapturedStderr().empty());
+    }
+    for (const auto& [value, expected] :
+         {std::pair<const char*, size_t>{"0", 0},
+          std::pair<const char*, size_t>{" 2 ", 2},
+          std::pair<const char*, size_t>{"3", 3}}) {
+        SCOPED_TRACE(value);
+        ASSERT_EQ(setenv(kRetries, value, 1), 0);
+        testing::internal::CaptureStderr();
+        EXPECT_EQ(OffloadReadChunkConfig::FromEnvironment().chunk_retries,
+                  expected);
+        EXPECT_TRUE(testing::internal::GetCapturedStderr().empty());
+    }
+}
+
+TEST_F(OffloadReadChunkConfigTest, RetriesAboveTheMaximumWarnAndClamp) {
+    for (const char* value : {"4", "100"}) {
+        SCOPED_TRACE(value);
+        ASSERT_EQ(setenv(kRetries, value, 1), 0);
+        testing::internal::CaptureStderr();
+        EXPECT_EQ(OffloadReadChunkConfig::FromEnvironment().chunk_retries, 3u);
+        EXPECT_NE(testing::internal::GetCapturedStderr().find(
+                      std::string("MOONCAKE_OFFLOAD_READ_CHUNK_RETRIES=") +
+                      value + " is outside 0..3, using 3"),
+                  std::string::npos);
+    }
+}
+
+TEST_F(OffloadReadChunkConfigTest, InvalidPoolValuesWarnAndFallBack) {
+    for (const char* value : {"maybe", "2", "enabled!"}) {
+        SCOPED_TRACE(value);
+        ASSERT_EQ(setenv(kPool, value, 1), 0);
+        ASSERT_EQ(setenv(kOverlapDram, value, 1), 0);
+        testing::internal::CaptureStderr();
+        const auto config = OffloadReadChunkConfig::FromEnvironment();
+        EXPECT_FALSE(config.pool);
+        EXPECT_TRUE(config.overlap_dram);
+        const std::string log = testing::internal::GetCapturedStderr();
+        EXPECT_NE(log.find(std::string("Invalid value for "
+                                       "MOONCAKE_OFFLOAD_READ_POOL: ") +
+                           value + ", using default 0"),
+                  std::string::npos)
+            << log;
+        EXPECT_NE(log.find(std::string("Invalid value for "
+                                       "MOONCAKE_OFFLOAD_READ_OVERLAP_DRAM: ") +
+                           value + ", using default 1"),
+                  std::string::npos)
+            << log;
+    }
+    for (const char* value : {"-1", "x", "1.5"}) {
+        SCOPED_TRACE(value);
+        ASSERT_EQ(setenv(kRetries, value, 1), 0);
+        testing::internal::CaptureStderr();
+        EXPECT_EQ(OffloadReadChunkConfig::FromEnvironment().chunk_retries, 1u);
+        EXPECT_NE(testing::internal::GetCapturedStderr().find(
+                      std::string("Invalid value for "
+                                  "MOONCAKE_OFFLOAD_READ_CHUNK_RETRIES: ") +
+                      value + ", using default 1"),
                   std::string::npos);
     }
 }
