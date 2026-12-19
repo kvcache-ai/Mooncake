@@ -495,6 +495,37 @@ Submits a batch asynchronous transfer operation with specified opcode and return
 **Returns:**
 - `int`: Batch ID for tracking the operation, or 0 on failure
 
+#### Reusable prepared batches
+
+`prepare_batch(target_hostname, buffers, peer_buffer_addresses, lengths, opcode,
+transport_hint="", nic_hint="")` returns an opaque `PreparedTransferBatch`, or
+`None` for invalid arguments or an unsupported backend. This API supports classic
+Transfer Engine with an empty `transport_hint` and a single peer per batch. It
+validates the range arguments and prepares a request plan once. Each submission
+owns its own native batch descriptor and working copy of the requests.
+
+- `submit_prepared_batch(batch)` returns `0` when submitted, `-1` for a
+  rejected or drained failure, and `-2` if a failed submission still needs
+  polling to confirm that in-flight operations have drained.
+- `check_prepared_batch_status(batch)` returns `0` while pending, `1` on
+  success, `-1` on drained failure (or for an invalid handle), and `-2`
+  while completion is unknown after an error or timeout. Continue polling
+  after `-2`. Once drained, a failed submission reports `-1`.
+- `free_prepared_batch(batch)` returns `0` when released and `-1` if a
+  submission is still in flight or the handle is invalid.
+
+Keep both buffer owners and their registrations alive until the final
+submission has drained and the handle has been released. Use the engine that
+prepared the handle, and submit at most once at a time. When the peer or buffer
+registrations change, prepare a new handle.
+
+`initialize()` and `initialize_ext()` return `-1` while a handle is being
+prepared, a prepared handle remains unreleased, or a dropped handle's
+submission is still draining. Poll the handle and release it explicitly
+before reinitializing.
+If routing selects Ascend heterogeneous RDMA, the prepared submission returns
+`-1` before posting any work.
+
 #### get_batch_transfer_status()
 
 ```python

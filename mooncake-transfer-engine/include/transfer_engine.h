@@ -329,6 +329,10 @@ class TransferEngine {
     // cleanup means in-flight transport work may still own transfer buffers.
     Status freeBatchID(BatchID batch_id);
 
+    // Classic engine only. A busy batch stays owned by the caller and
+    // remains pollable. Only OK releases the batch ID.
+    Status tryFreeBatchID(BatchID batch_id);
+
     // Best-effort cancellation of a live batch. Classic TE returns OK and
     // closes the batch to new submissions. Only RDMA observes the flag:
     // unposted slices finish as FAILED and posted WRs can still complete.
