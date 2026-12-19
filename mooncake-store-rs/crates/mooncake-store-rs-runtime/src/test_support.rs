@@ -26,10 +26,9 @@ use mooncake_store_core::{
     CasResult, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
     CompatibilityDescriptor, HandoffPlan, MetadataBackend, ObjectKey, ObjectRoute, RoutePolicy,
     RoutePolicyDomain, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
-    SegmentReservation, StoreError, TenantObjectAccounting, TenantPolicy, TenantPolicyScope,
-    TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest,
-    TenantQuotaReservation, TenantQuotaReservationOutcome, TenantQuotaReservationRequest,
-    TenantQuotaState,
+    StoreError, TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
+    TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest, TenantQuotaReservation,
+    TenantQuotaReservationOutcome, TenantQuotaReservationRequest, TenantQuotaState,
 };
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 use mooncake_store_rs_transport::{
@@ -46,6 +45,67 @@ pub fn bind_addr() -> String {
         .to_string();
     drop(listener);
     address
+}
+
+// The SHM registry and the debug HTTP callback are process-wide. In particular,
+// registering a mapping can change how another test resolves a freed address.
+#[cfg(test)]
+pub(crate) fn in_hot_cache_test_process() -> bool {
+    const CHILD: &str = "MC_TEST_HOT_CACHE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let current = std::thread::current();
+    let name = current.name().expect("named test thread");
+    assert!(name.contains("::hot_cache_"));
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn with_shm_hot_cache(
+    test: impl FnOnce(&Arc<crate::StoreDispatcher>, &crate::DummySession, usize),
+) {
+    use crate::{CompatNamespaceScope, CompatTimeoutConfig, DummySession, StoreDispatcher};
+
+    if !in_hot_cache_test_process() {
+        return;
+    }
+    let _guard = env_test_lock().lock();
+    let _cache_size = EnvVarGuard::set("MC_STORE_LOCAL_HOT_CACHE_SIZE", "3072");
+    let _block_size = EnvVarGuard::set("MC_STORE_LOCAL_HOT_BLOCK_SIZE", "1024");
+    let _use_shm = EnvVarGuard::set("MC_STORE_LOCAL_HOT_CACHE_USE_SHM", "1");
+    let dispatcher = Arc::new(
+        StoreDispatcher::spawn_with_timeout_config_and_namespace_scope(
+            build_client("hot-cache"),
+            "hot-cache",
+            CompatTimeoutConfig::from_env(),
+            "worker",
+            CompatNamespaceScope::new("tenant", Some("domain"), Some("set")),
+        )
+        .unwrap(),
+    );
+    dispatcher.register_local_memory().unwrap();
+    let server =
+        crate::start_dummy_store_server(dispatcher.clone(), &bind_addr(), "worker").unwrap();
+    let dummy = DummySession::connect(server.address(), "worker").unwrap();
+    assert!(dummy.has_hot_cache_mapping());
+    let ptr = crate::allocate_shared_region(64).unwrap();
+    dummy.register_buffer(ptr, 64).unwrap();
+    test(&dispatcher, &dummy, ptr);
+    dummy.close();
+    crate::free_shared_region(ptr).unwrap();
+    server.shutdown().unwrap();
 }
 
 pub struct EnvVarGuard {
@@ -432,6 +492,7 @@ pub struct BlockingHealthMetadata {
     block_state_update: Arc<AtomicBool>,
     block_route_cas: Arc<AtomicBool>,
     block_route_lookup: Arc<AtomicBool>,
+    fail_route_lookup: Arc<AtomicBool>,
     block_publish_segment: Arc<AtomicBool>,
     release: Arc<AtomicBool>,
     entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -441,6 +502,7 @@ pub struct BlockingHealthMetadata {
 pub(crate) struct RecoveryCountingMetadata {
     inner: InMemoryMetadataBackend,
     lease_failures_remaining: Mutex<usize>,
+    route_read_budget: Mutex<Option<usize>>,
     publish_segment_calls: AtomicUsize,
 }
 
@@ -478,10 +540,16 @@ impl BlockingHealthMetadata {
             block_state_update,
             block_route_cas,
             block_route_lookup,
+            fail_route_lookup: Arc::new(AtomicBool::new(false)),
             block_publish_segment,
             release,
             entered: std::sync::Mutex::new(Some(entered)),
         }
+    }
+
+    pub fn with_fail_route_lookup(mut self, fail_route_lookup: Arc<AtomicBool>) -> Self {
+        self.fail_route_lookup = fail_route_lookup;
+        self
     }
 
     #[cfg(test)]
@@ -519,8 +587,13 @@ impl RecoveryCountingMetadata {
         Self {
             inner: InMemoryMetadataBackend::new(),
             lease_failures_remaining: Mutex::new(0),
+            route_read_budget: Mutex::new(None),
             publish_segment_calls: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn fail_route_reads_after(&self, count: usize) {
+        *self.route_read_budget.lock() = Some(count);
     }
 
     pub(crate) fn fail_next_lease_upserts(&self, count: usize) {
@@ -613,31 +686,16 @@ impl MetadataBackend for BlockingHealthMetadata {
         self.inner.update_segment_state(owner, segment, next)
     }
 
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<SegmentReservation> {
-        self.inner.reserve_segment(owner, segment, length_bytes)
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<()> {
-        self.inner
-            .release_segment(owner, segment, offset_bytes, length_bytes)
-    }
-
     fn get_object_route(
         &self,
         key: &ObjectKey,
     ) -> mooncake_store_core::Result<Option<ObjectRoute>> {
         self.maybe_block(&self.block_route_lookup);
+        if self.fail_route_lookup.load(Ordering::SeqCst) {
+            return Err(StoreError::Metadata(
+                "injected route lookup failure".to_string(),
+            ));
+        }
         self.inner.get_object_route(key)
     }
 
@@ -881,30 +939,16 @@ impl MetadataBackend for RecoveryCountingMetadata {
         self.inner.update_segment_state(owner, segment, next)
     }
 
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<SegmentReservation> {
-        self.inner.reserve_segment(owner, segment, length_bytes)
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<()> {
-        self.inner
-            .release_segment(owner, segment, offset_bytes, length_bytes)
-    }
-
     fn get_object_route(
         &self,
         key: &ObjectKey,
     ) -> mooncake_store_core::Result<Option<ObjectRoute>> {
+        if let Some(remaining) = self.route_read_budget.lock().as_mut() {
+            if *remaining == 0 {
+                return Err(StoreError::Metadata("simulated route outage".to_string()));
+            }
+            *remaining -= 1;
+        }
         self.inner.get_object_route(key)
     }
 

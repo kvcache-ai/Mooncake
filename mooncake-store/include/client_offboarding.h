@@ -3,19 +3,21 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
-#include <deque>
 #include <functional>
-#include <memory>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "client_liveness.h"
+#include "segment/pool_write_access.h"
 #include "types.h"
 
 namespace mooncake {
+
+class ClientSessionRegistry;
 
 namespace test {
 class MasterServiceTest;
@@ -26,7 +28,7 @@ struct PreparedSegmentOffboarding {
     UUID segment_id;
     std::string segment_name;
     std::string transport_endpoint;
-    size_t metrics_dec_capacity{0};
+    std::optional<RegionUnmountTxn> unmount_txn;
 };
 
 // Process-local residual work for one terminal Client incarnation. The job is
@@ -58,23 +60,22 @@ class ClientOffboardingWorker {
     // owner must outlive Stop.
     using Processor = std::function<bool(ClientOffboardingJob&)>;
 
-    explicit ClientOffboardingWorker(Processor process)
-        : process_(std::move(process)) {}
+    ClientOffboardingWorker(ClientSessionRegistry& sessions, Processor process)
+        : sessions_(sessions), process_(std::move(process)) {}
     ~ClientOffboardingWorker();
 
     ClientOffboardingWorker(const ClientOffboardingWorker&) = delete;
     ClientOffboardingWorker& operator=(const ClientOffboardingWorker&) = delete;
 
-    // Stop drops the jobs that are still queued or backing off.
+    // Lifecycle calls must be serialized. Stop drops pending work after
+    // the registry has stopped publishing retirements.
     void Start();
     void Stop();
-    // Requires a started worker.
-    void Schedule(ClientOffboardingJob job);
 
    private:
     friend class test::MasterServiceTest;
 
-    void ThreadFunc();
+    void ThreadFunc(std::stop_token stop);
     void CompleteJob(const ClientOffboardingJob& job);
     void DropJob(const ClientOffboardingJob& job, const char* reason);
     static std::chrono::seconds RetryDelay(uint64_t retry_count);
@@ -84,12 +85,11 @@ class ClientOffboardingWorker {
 
     static constexpr uint64_t kAlertRetryThreshold = 10;
 
+    ClientSessionRegistry& sessions_;
     const Processor process_;
-    std::thread thread_;
-    bool running_{false};
-    std::deque<ClientOffboardingJob> jobs_;
-    mutable std::mutex mutex_;
-    std::condition_variable cv_;
+    std::mutex stop_mutex_;
+    std::condition_variable_any stop_cv_;
+    std::jthread thread_;
 };
 
 }  // namespace mooncake

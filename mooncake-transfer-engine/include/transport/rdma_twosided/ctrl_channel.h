@@ -30,12 +30,15 @@
 
 namespace mooncake {
 
+class CtrlChannelTestPeer;
 class RdmaContext;
 class RdmaTwoSidedTransport;
 
 // Per-peer RDMA control channel: one RC QP dedicated to two-sided SEND/RECV
 // typed CtrlFrames. Owned by RdmaTwoSidedTransport; not part of EndpointStore.
 class CtrlChannel {
+    friend class CtrlChannelTestPeer;
+
    public:
     using NotifyDesc = TransferMetadata::NotifyDesc;
     using HandShakeDesc = TransferMetadata::HandShakeDesc;
@@ -84,6 +87,9 @@ class CtrlChannel {
     // Poll notify CQ; dispatch inbound frames via transport callbacks.
     // Returns number of WC processed.
     int pollCompletions(int max_entries = 16);
+
+    // Requests one completion-channel event for the next completion.
+    bool armCq();
 
     void disconnect();
 
