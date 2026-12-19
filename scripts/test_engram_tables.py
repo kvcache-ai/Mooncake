@@ -450,3 +450,140 @@ def test_cuda_streams_and_graph_replay(tmp_path, head_major, dtype_name, persist
     del graph
     gc.collect()
     store.close()
+
+
+def test_cuda_vectorized_gather_edge_cases(tmp_path):
+    torch = pytest.importorskip("torch")
+    _engram_cuda = pytest.importorskip("mooncake._engram_cuda")
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+
+    stream = torch.cuda.current_stream().cuda_stream
+    cases = [
+        (1, 1, False, torch.int32),
+        (17, 3, True, torch.int64),
+        (64, 8, False, torch.int32),
+        (72, 3, True, torch.int32),
+        (264, 8, True, torch.int64),
+        (8192, 1, False, torch.int64),
+        (8193, 3, True, torch.int32),
+    ]
+    for idx, (width, heads, head_major, dtype) in enumerate(cases):
+        names = [f"t{h}" for h in range(heads)]
+        specs = {n: {"num_rows": 9, "row_bytes": width} for n in names}
+        base = np.arange(9 * width, dtype=np.uint8).reshape(9, width)
+        with EngramStore(
+            tables=specs,
+            namespace=f"vec-{idx}",
+            local_dir=tmp_path,
+            persistent=False,
+        ) as store:
+            table_data = [base ^ ((h * 37 + 13) & 0xFF) for h in range(heads)]
+            for n, arr in zip(names, table_data):
+                store.populate(n, arr)
+            offsets = [h * 10 for h in range(heads)]
+            ids_np = np.array(
+                [
+                    [
+                        -1 if (t + h) % 3 == 0 else offsets[h] + ((t * 5 + h) % 9)
+                        for h in range(heads)
+                    ]
+                    for t in range(7)
+                ],
+                dtype=np.int64 if dtype == torch.int64 else np.int32,
+            )
+            ids_cuda = torch.from_numpy(ids_np).cuda()
+            out = torch.full(
+                (heads, 7, width) if head_major else (7, heads, width),
+                173,
+                dtype=torch.uint8,
+                device="cuda",
+            )
+            if head_major:
+                out = out.permute(1, 0, 2)
+            store.lookup(names, ids_cuda, out, stream=stream, offsets=offsets)
+            store.lookup(names, ids_cuda[:0], out[:0], stream=stream, offsets=offsets)
+            actual = out.cpu().numpy()
+            expected = np.full((7, heads, width), 173, dtype=np.uint8)
+            for t in range(7):
+                for h in range(heads):
+                    if ids_np[t, h] != -1:
+                        expected[t, h] = table_data[h][ids_np[t, h] - offsets[h]]
+            np.testing.assert_array_equal(actual, expected)
+
+    # Large token count (> 65535) grid-stride loop + non-power-of-2 heads + CUDAGraph replay.
+    large_tokens, large_heads, large_width = 70003, 3, 64
+    large_names = [f"g{h}" for h in range(large_heads)]
+    large_base = np.arange(11 * large_width, dtype=np.uint8).reshape(11, large_width)
+    with EngramStore(
+        tables={n: {"num_rows": 11, "row_bytes": large_width} for n in large_names},
+        namespace="vec-large",
+        local_dir=tmp_path,
+        persistent=False,
+    ) as store:
+        large_tables = [large_base ^ ((h * 53 + 7) & 0xFF) for h in range(large_heads)]
+        for n, arr in zip(large_names, large_tables):
+            store.populate(n, arr)
+        ids_large = torch.zeros(
+            (large_tokens, large_heads), dtype=torch.int32, device="cuda"
+        )
+        out_large = torch.full(
+            (large_tokens, large_heads, large_width),
+            99,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        prefetch = torch.cuda.Stream()
+        current = torch.cuda.current_stream()
+        prefetch.wait_stream(current)
+        store.lookup(large_names, ids_large, out_large, stream=prefetch.cuda_stream)
+        current.wait_stream(prefetch)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=prefetch):
+            store.lookup(large_names, ids_large, out_large, stream=prefetch.cuda_stream)
+        ids_host = np.stack(
+            [
+                (np.arange(large_tokens, dtype=np.int32) * 3 + h) % 11
+                for h in range(large_heads)
+            ],
+            axis=1,
+        )
+        ids_host[0, :] = -1
+        ids_host[65535, 1] = -1
+        ids_host[-1, 2] = -1
+        ids_large.copy_(torch.from_numpy(ids_host))
+        out_large.fill_(99)
+        prefetch.wait_stream(current)
+        graph.replay()
+        current.wait_stream(prefetch)
+        res = out_large.cpu().numpy()
+        expected_large = np.stack(
+            [
+                large_tables[h][np.maximum(ids_host[:, h], 0)]
+                for h in range(large_heads)
+            ],
+            axis=1,
+        )
+        expected_large[ids_host == -1] = 99
+        np.testing.assert_array_equal(res, expected_large)
+        torch.cuda.synchronize()
+        del graph
+        gc.collect()
+
+    # Unaligned host LocalTable view triggers device-side alignment fallback safely.
+    backing = np.arange(1 + 7 * 64, dtype=np.uint8)
+    misalign = 1 if (backing.ctypes.data % 16 == 0) else 0
+    unaligned = backing[misalign : misalign + 7 * 64].reshape(7, 64)
+    assert unaligned.ctypes.data % 16 != 0
+    local_table = _engram_cuda.LocalTable(unaligned)
+    lookup = _engram_cuda.Lookup([local_table], [0])
+    ids_u = torch.tensor([[0], [-1], [6]], dtype=torch.int64, device="cuda")
+    out_u = torch.full((3, 1, 64), 211, dtype=torch.uint8, device="cuda")
+    lookup.run(ids_u, out_u, stream)
+    lookup.synchronize()
+    actual_u = out_u.cpu().numpy()
+    np.testing.assert_array_equal(actual_u[0, 0], unaligned[0])
+    assert np.all(actual_u[1, 0] == 211)
+    np.testing.assert_array_equal(actual_u[2, 0], unaligned[6])
+    del lookup, local_table
