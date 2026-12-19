@@ -475,7 +475,9 @@ def get_into(self, key: str, buffer_ptr: int, size: int) -> int
 - `buffer_ptr`: Memory address of pre-allocated buffer
 - `size`: Size of the buffer (must be >= object size)
 
-**Returns:** Number of bytes read, or negative on error
+**Returns:** Number of bytes read, or negative on error. If the read fails,
+the destination buffer may have been partially modified; do not use its
+contents for that result.
 
 #### get_into_ranges()
 Retrieve multiple byte ranges from multiple objects into registered buffers (zero-copy).
@@ -3205,6 +3207,9 @@ def batch_get_into(self, keys: List[str], buffer_ptrs: List[int], sizes: List[in
 
 **Returns:**
 - `List[int]`: List of bytes read for each operation (positive = success, negative = error)
+
+Only use a destination buffer when its corresponding result reports success.
+A failed read may have partially modified that buffer.
 
 ⚠️ **Store-managed Buffer Required**: All buffers must resolve to Store-managed registered memory before batch zero-copy operations.
 
