@@ -452,10 +452,22 @@ std::vector<std::shared_ptr<BufferHandle>> DummyClient::batch_get_buffer(
     return std::vector<std::shared_ptr<BufferHandle>>();
 }
 
-// TODO(v6 S2-14): Evaluate whole-object reads into a Dummy SHM buffer.
 int64_t DummyClient::get_into(const std::string& key, void* buffer, size_t size,
                               const std::optional<ReadConfig>& config) {
-    return -1;
+    auto results = batch_get_into({key}, {buffer}, {size}, config);
+    if (results.size() != 1) {
+        LOG(ERROR) << "Unexpected get_into result count, key=" << key
+                   << ", count=" << results.size();
+        return toInt(ErrorCode::RPC_FAIL);
+    }
+
+    const int64_t bytes_read = results.front();
+    if (std::cmp_greater(bytes_read, size)) {
+        LOG(ERROR) << "get_into result exceeds capacity, key=" << key
+                   << ", bytes_read=" << bytes_read << ", capacity=" << size;
+        return toInt(ErrorCode::RPC_FAIL);
+    }
+    return bytes_read;
 }
 
 std::string DummyClient::get_hostname() const {
@@ -488,10 +500,19 @@ std::vector<int> DummyClient::batch_put_from(
     return results;
 }
 
-// TODO(v6 S2-15): Evaluate single-key writes from a Dummy SHM buffer.
 int DummyClient::put_from(const std::string& key, void* buffer, size_t size,
                           const std::optional<WriteConfig>& config) {
-    return -1;
+    if (size == 0) {
+        LOG(ERROR) << "Empty put_from buffer, key=" << key;
+        return toInt(ErrorCode::INVALID_PARAMS);
+    }
+
+    auto results = batch_put_from({key}, {buffer}, {size}, config);
+    if (results.size() != 1) {
+        LOG(ERROR) << "Unexpected put_from result count, key=" << key
+                   << ", count=" << results.size();
+    }
+    return results.empty() ? -1 : results[0];
 }
 
 // ATTENTION:

@@ -47,6 +47,18 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         if result != 0:
             raise RuntimeError(f"Failed to close the P2P Dummy: {result}")
 
+    def test_safetensor_files_require_real_client(self):
+        from unittest.mock import Mock, patch
+
+        backend = Mock()
+        with patch.dict("sys.modules", {"safetensors.torch": backend}):
+            self.assertEqual(self.store.save_tensor_to_safetensor("weight"), -600)
+            self.assertIsNone(
+                self.store.load_tensor_from_safetensor("weight", "model.safetensors")
+            )
+        backend.save_file.assert_not_called()
+        backend.load_file.assert_not_called()
+
     def test_typed_buffer_through_dummy_rpc(self):
         key = "dummy_typed_buffer"
         batch_keys = [f"{key}_0", f"{key}_1"]
@@ -84,6 +96,27 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         # Remove the key
         time.sleep(default_kv_lease_ttl / 1000)
         self.assertEqual(self.store.remove(key), 0)
+
+    def test_batch_remove_through_dummy_rpc(self):
+        prefix = f"dummy_batch_remove_{os.getpid()}"
+        first, last = f"{prefix}_first", f"{prefix}_last"
+        self.assertEqual(self.store.batch_remove([]), [])
+        self.assertEqual(self.store.put_batch([first, last], [b"one", b"two"]), 0)
+        self.assertEqual(self.store.batch_is_exist([first, last]), [1, 1])
+        self.assertEqual(
+            self.store.batch_remove([first, f"{prefix}_missing", "", last], True),
+            [0, -704, -600, 0],
+        )
+
+        # The serving Real client may publish route removals asynchronously.
+        deadline = time.monotonic() + 5
+        while True:
+            present = self.store.batch_is_exist([first, last])
+            self.assertNotIn(-1, present)
+            if present == [0, 0] or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        self.assertEqual(present, [0, 0])
 
     def test_batch_is_exist_operations(self):
         """Test batch is_exist operations through the Python interface."""
@@ -139,6 +172,33 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         first, second = "dummy_batch_missing_first", "dummy_batch_missing_second"
         self.assertEqual(self.store.get_batch([]), [])
         self.assertEqual(self.store.get_batch([first, second, first]), [b"", b"", b""])
+
+    def test_get_into_registered_shm(self):
+        import ctypes
+
+        key = f"dummy_get_into_{os.getpid()}"
+        value = b"dummy\x00payload"
+        self.assertEqual(self.store.put(key, value), 0)
+        self.addCleanup(lambda: self.assertEqual(self.store.remove(key), 0))
+
+        offset, capacity = 8, 64
+        size = offset + capacity
+        base = self.store.alloc_from_mem_pool(size)
+        self.assertNotEqual(base, 0)
+        self.assertEqual(self.store.register_buffer(base, size), 0)
+        ctypes.memset(base, 0x5A, size)
+        target = base + offset
+        self.assertEqual(self.store.get_into(key, target, capacity), len(value))
+        expected = b"Z" * offset + value + b"Z" * (capacity - len(value))
+        self.assertEqual(ctypes.string_at(base, size), expected)
+
+        ctypes.memset(base, 0x5A, size)
+        self.assertEqual(self.store.get_into(key, target, len(value) - 1), -600)
+        missing = key + "_missing"
+        self.assertEqual(self.store.get_into(missing, target, capacity), -704)
+        self.assertEqual(ctypes.string_at(base, size), b"Z" * size)
+        self.assertEqual(self.store.unregister_buffer(base), 0)
+        self.assertEqual(self.store.get_into(key, target, capacity), -600)
 
     def test_batch_get_into_operations(self):
         """Test batch_get_into operations for multiple keys."""
@@ -235,6 +295,26 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         )
         for key in keys:
             self.assertEqual(self.store.remove(key), 0)
+
+    def test_put_from_registered_shm(self):
+        import ctypes
+
+        key = f"dummy_put_from_{os.getpid()}"
+        value = b"dummy\x00payload"
+        size = 128
+        base = self.store.alloc_from_mem_pool(size)
+        self.assertNotEqual(base, 0)
+        self.assertEqual(self.store.register_buffer(base, size), 0)
+        source, target = base + 8, base + 64
+        ctypes.memmove(source, value, len(value))
+        self.assertEqual(self.store.put_from(key, source, 0), -600)
+        self.assertEqual(self.store.is_exist(key), 0)
+        self.assertEqual(self.store.put_from(key, source, len(value)), 0)
+        self.addCleanup(lambda: self.assertEqual(self.store.remove(key), 0))
+        self.assertEqual(self.store.get_into(key, target, 64), len(value))
+        self.assertEqual(ctypes.string_at(target, len(value)), value)
+        self.assertEqual(self.store.unregister_buffer(base), 0)
+        self.assertEqual(self.store.put_from(key, source, len(value)), -600)
 
     def test_batch_put_from_operations(self):
         """Test batch_put_from operations for multiple keys."""

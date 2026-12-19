@@ -761,6 +761,95 @@ class MooncakeStorePyWrapper {
 
         return final_results;
     }
+
+    int save_tensor_to_safetensor(const std::string& key,
+                                  py::object file_name_obj = py::none()) {
+        if (!is_client_initialized() || use_dummy_client_) {
+            LOG(ERROR) << __func__ << " requires an initialized Real client";
+            return to_py_ret(ErrorCode::INVALID_PARAMS);
+        }
+
+        py::object tensor = get_tensor(key);
+        if (tensor.is_none()) {
+            LOG(ERROR) << "Failed to fetch tensor for key: " << key;
+            return to_py_ret(ErrorCode::FILE_NOT_FOUND);
+        }
+
+        try {
+            std::string resolved_file_name =
+                file_name_obj.is_none() ? key
+                                        : py::cast<std::string>(file_name_obj);
+            auto safetensors_torch = py::module_::import_("safetensors.torch");
+            py::dict payload;
+            payload[py::str(key.data(), key.size())] = tensor;
+            safetensors_torch.attr("save_file")(payload, resolved_file_name);
+            return 0;
+        } catch (const py::python_error& e) {
+            LOG(ERROR) << "Failed to save tensor to safetensor file: "
+                       << e.what();
+            return to_py_ret(ErrorCode::INVALID_PARAMS);
+        }
+    }
+
+    py::object load_tensor_from_safetensor(py::object key_obj,
+                                           const std::string& file_name) {
+        if (!is_client_initialized() || use_dummy_client_) {
+            LOG(ERROR) << __func__ << " requires an initialized Real client";
+            return py::none();
+        }
+
+        auto client = store_;
+        try {
+            auto safetensors_torch = py::module_::import_("safetensors.torch");
+            auto loaded = py::cast<py::dict>(
+                safetensors_torch.attr("load_file")(file_name));
+            if (py::len(loaded) == 0) {
+                LOG(ERROR) << "No tensors found in safetensor file: "
+                           << file_name;
+                return py::none();
+            }
+
+            std::string target_store_key =
+                key_obj.is_none() ? file_name : py::cast<std::string>(key_obj);
+
+            py::object selected_dict_key;
+            if (!key_obj.is_none()) {
+                py::str desired_key(target_store_key.data(),
+                                    target_store_key.size());
+                if (py::cast<bool>(loaded.attr("__contains__")(desired_key))) {
+                    selected_dict_key = desired_key;
+                } else {
+                    py::list dict_keys(loaded.attr("keys")());
+                    selected_dict_key = dict_keys[0];
+                    LOG(WARNING)
+                        << "Key " << target_store_key
+                        << " not found in safetensor file; using first entry";
+                }
+            } else {
+                py::list dict_keys(loaded.attr("keys")());
+                selected_dict_key = dict_keys[0];
+            }
+
+            py::object tensor = loaded[selected_dict_key];
+            if (store_ != client) {
+                LOG(ERROR) << "Client changed while loading safetensor file: "
+                           << file_name;
+                return py::none();
+            }
+            int rc = put_tensor(target_store_key, tensor);
+            if (rc != 0) {
+                LOG(ERROR) << "Failed to store tensor for key "
+                           << target_store_key << ", rc=" << rc;
+                return py::none();
+            }
+
+            return tensor;
+        } catch (const py::python_error& e) {
+            LOG(ERROR) << "Failed to load tensor from safetensor file: "
+                       << e.what();
+            return py::none();
+        }
+    }
 };
 
 class MooncakeHostMemAllocatorPyWrapper {
@@ -1003,6 +1092,29 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             py::arg("key"),
             "Remove a key from all tiers of the serving storage instance. "
             "This method takes no force argument.")
+        .def(
+            "batch_remove",
+            [](MooncakeStorePyWrapper& self,
+               const std::vector<std::string>& keys, bool force) {
+                if (keys.empty()) return std::vector<int>{};
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "batch_remove: client is not initialized";
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
+
+                auto client = self.store_;
+                py::gil_scoped_release release;
+                std::vector<int> results;
+                results.reserve(keys.size());
+                for (const auto& key : keys) {
+                    results.push_back(client->remove(key, force));
+                }
+                return results;
+            },
+            py::arg("keys"), py::arg("force") = false,
+            "Batch remove objects by keys. Returns a list of status codes "
+            "(0=success, negative=error code) for each key.")
         .def("is_exist",
              [](MooncakeStorePyWrapper& self, const std::string& key) {
                  if (!self.is_client_initialized()) {
@@ -1120,6 +1232,22 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             },
             py::arg("keys"), py::arg("tensors_list"),
             "Put a batch of PyTorch tensors into the store")
+        .def("save_tensor_to_safetensor",
+             &MooncakeStorePyWrapper::save_tensor_to_safetensor, py::arg("key"),
+             py::arg("file_name").none() = py::none(),
+             "Export a tensor stored under the given key into a safetensors "
+             "file. "
+             "If file_name is not provided, the key will be used as the "
+             "filename.")
+        .def("load_tensor_from_safetensor",
+             &MooncakeStorePyWrapper::load_tensor_from_safetensor,
+             py::arg("key").none() = py::none(), py::arg("file_name"),
+             "Load a tensor from a safetensors file and store it back in "
+             "Mooncake.\n"
+             "If the 'key' parameter is not provided, the file_name is used as "
+             "the store key.\n"
+             "If the provided key is not found in the safetensor file, the "
+             "first tensor in the file is used and a warning is logged.")
         .def("pub_tensor", &MooncakeStorePyWrapper::put_tensor, py::arg("key"),
              py::arg("tensor"), py::arg("config") = py::none(),
              "Publish a PyTorch tensor with configurable replication settings")
@@ -1242,11 +1370,6 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 }
                 // Get data directly into user-provided buffer
                 void* buffer = reinterpret_cast<void*>(buffer_ptr);
-                if (self.use_dummy_client_) {
-                    LOG(ERROR) << "get_into is not supported for dummy client "
-                                  "now";
-                    return (int64_t)-1;
-                }
                 auto client = self.store_;
                 py::gil_scoped_release release;
                 return client->get_into(key, buffer, size, config);
@@ -1291,11 +1414,6 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 }
                 // Put data directly from user-provided buffer
                 void* buffer = reinterpret_cast<void*>(buffer_ptr);
-                if (self.use_dummy_client_) {
-                    LOG(ERROR) << "put_from is not supported for dummy client "
-                                  "now";
-                    return -1;
-                }
                 auto client = self.store_;
                 py::gil_scoped_release release;
                 return client->put_from(key, buffer, size, config);
