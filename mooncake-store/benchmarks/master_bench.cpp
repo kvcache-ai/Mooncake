@@ -17,6 +17,7 @@
 #include <iomanip>
 #include <iostream>
 #include <latch>
+#include <optional>
 #include <random>
 #include <thread>
 #include <vector>
@@ -72,10 +73,29 @@ class SegmentClient {
         segment_.base = segment_base;
         segment_.size = segment_size;
         segment_.te_endpoint = name;
-        auto mount_ec = master_client_.MountSegment(segment_);
-        if (!mount_ec.has_value()) {
-            throw std::runtime_error("Failed to mount segment " + name +
-                                     ", ec=" + toString(mount_ec.error()));
+        // Transient failures (e.g. TASK_PENDING_LIMIT_EXCEEDED while the
+        // master drains a burst from a previous run) must not abort the
+        // whole benchmark; retry before giving up.
+        constexpr int kMaxMountAttempts = 10;
+        bool mounted = false;
+        std::optional<mooncake::ErrorCode> mount_ec;
+        for (int attempt = 1; attempt <= kMaxMountAttempts; ++attempt) {
+            auto ec = master_client_.MountSegment(segment_);
+            if (ec.has_value()) {
+                mounted = true;
+                break;
+            }
+            mount_ec = ec.error();
+            LOG(WARNING) << "MountSegment attempt " << attempt << "/"
+                         << kMaxMountAttempts << " for " << name
+                         << " failed: " << mooncake::toString(*mount_ec);
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        if (!mounted) {
+            throw std::runtime_error(
+                "Failed to mount segment " + name + ", ec=" +
+                toString(mount_ec ? *mount_ec
+                                  : mooncake::ErrorCode::INTERNAL_ERROR));
         }
     }
 
@@ -94,23 +114,46 @@ class SegmentClient {
         if (remount_future_.valid() &&
             remount_future_.wait_for(std::chrono::seconds(0)) ==
                 std::future_status::ready) {
-            remount_future_.get();
+            // Surface the remount failure without escaping the ping thread:
+            // a throw here propagates out of the ping thread lambda and
+            // terminates the whole benchmark.
+            try {
+                remount_future_.get();
+            } catch (const std::exception& e) {
+                LOG(WARNING) << "Segment remount failed: " << e.what()
+                             << "; will retry on next NEED_REMOUNT";
+            }
             remount_future_ = std::future<void>();
         }
 
         auto ping_result = master_client_.Ping();
         if (!ping_result.has_value()) {
-            throw std::runtime_error("Failed to ping master server");
+            LOG(WARNING) << "Failed to ping master server: "
+                         << toString(ping_result.error());
+            return;
         }
 
         if (ping_result.value().client_status ==
                 mooncake::ClientStatus::NEED_REMOUNT &&
             !remount_future_.valid()) {
             remount_future_ = std::async(std::launch::async, [&]() {
-                auto remount_ec = master_client_.ReMountSegment({segment_});
-                if (!remount_ec.has_value()) {
-                    throw std::runtime_error("Failed to remount segment");
+                // A remount can transiently fail while the master races a
+                // client-offboarding cleanup; retry a few times before
+                // reporting instead of aborting the benchmark.
+                constexpr int kMaxRemountAttempts = 5;
+                for (int attempt = 1; attempt <= kMaxRemountAttempts;
+                     ++attempt) {
+                    auto remount_ec = master_client_.ReMountSegment({segment_});
+                    if (remount_ec.has_value()) {
+                        return;
+                    }
+                    LOG(WARNING) << "ReMountSegment attempt " << attempt << "/"
+                                 << kMaxRemountAttempts
+                                 << " failed: " << toString(remount_ec.error());
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 }
+                throw std::runtime_error(
+                    "Failed to remount segment after retries");
             });
         }
     }
