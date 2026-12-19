@@ -669,7 +669,7 @@ fn physical_nof_watermark_uses_provider_capacity_and_existing_gc() {
             mooncake_store_core::ColdBackingState::Materialized
         );
     }
-    assert!(client.storage_owner.hot_replicas.eviction_budget() > 0);
+    assert!(client.storage_owner.hot_replicas.candidate_budget() > 0);
     let health = client
         .storage_owner
         .cold_tier_devices
