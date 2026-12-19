@@ -751,15 +751,9 @@ void TEBenchRunner::pinThread(int thread_id) {
     }
 }
 
-// How long a stopped run keeps waiting for a batch already handed to the
-// transports before abandoning it. A second SIGINT still exits immediately.
-static constexpr uint64_t kStopDrainTimeoutUs = 5ull * 1000 * 1000;
-
 mooncake::Status TEBenchRunner::waitForBatch(BatchID batch_id,
                                              mooncake::TransferStatus& status,
                                              uint64_t& polls) {
-    bool stop_seen = false;
-    XferBenchTimer since_stop;
     while (true) {
         auto polled = engine_->getBatchTransferStatus(batch_id, status);
         ++polls;
@@ -773,15 +767,33 @@ mooncake::Status TEBenchRunner::waitForBatch(BatchID batch_id,
             return mooncake::Status::OK();
         }
         if (running()) continue;
-        if (!stop_seen) {
-            stop_seen = true;
-            since_stop.reset();
-        } else if (since_stop.lap_us(false) > kStopDrainTimeoutUs) {
+        if (stopDrainExpired(getCurrentTimeInNano())) {
             abandoned_batches_.fetch_add(1);
             status.s = TransferStatusEnum::PENDING;
             return mooncake::Status::OK();
         }
     }
+}
+
+std::vector<TransferRequest> TEBenchRunner::buildRequests(
+    uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
+    uint64_t block_size, OpCode opcode, const uint64_t* block_offsets,
+    size_t begin, size_t end) {
+    std::vector<TransferRequest> requests;
+    requests.reserve(end - begin);
+    for (uint64_t i = begin; i < end; ++i) {
+        const uint64_t offset =
+            block_offsets ? block_offsets[i] : block_size * i;
+        TransferRequest entry;
+        entry.opcode =
+            opcode == READ ? TransferRequest::READ : TransferRequest::WRITE;
+        entry.length = block_size;
+        entry.source = (void*)(local_addr + offset);
+        entry.target_id = target_id;
+        entry.target_offset = target_addr + offset;
+        requests.emplace_back(entry);
+    }
+    return requests;
 }
 
 double TEBenchRunner::runSingleTransfer(uint64_t local_addr, uint64_t target_id,
@@ -791,26 +803,11 @@ double TEBenchRunner::runSingleTransfer(uint64_t local_addr, uint64_t target_id,
                                         uint64_t deadline_ns,
                                         IntentType intent_type,
                                         const uint64_t* block_offsets) {
-    (void)deadline_ns;
-    (void)intent_type;
     if (!running()) return -1.0;
     XferBenchTimer parent_timer;
     auto build = [&](size_t begin, size_t end) {
-        std::vector<TransferRequest> requests;
-        requests.reserve(end - begin);
-        for (uint64_t i = begin; i < end; ++i) {
-            const uint64_t offset =
-                block_offsets ? block_offsets[i] : block_size * i;
-            TransferRequest entry;
-            entry.opcode =
-                opcode == READ ? TransferRequest::READ : TransferRequest::WRITE;
-            entry.length = block_size;
-            entry.source = (void*)(local_addr + offset);
-            entry.target_id = target_id;
-            entry.target_offset = target_addr + offset;
-            requests.emplace_back(entry);
-        }
-        return requests;
+        return buildRequests(local_addr, target_id, target_addr, block_size,
+                             opcode, block_offsets, begin, end);
     };
     std::vector<uint8_t> states(batch_size);
     mooncake::BatchTransferInfo info;
@@ -833,44 +830,73 @@ double TEBenchRunner::runSingleTransfer(uint64_t local_addr, uint64_t target_id,
         return static_cast<double>(parent_timer.lap_ns(false)) /
                kNanosecondsPerMicrosecond;
     }
+    auto pending = startTransfer(local_addr, target_id, target_addr, block_size,
+                                 batch_size, opcode, deadline_ns, intent_type,
+                                 block_offsets);
+    if (!pending) return -1.0;
+    return finishTransfer(*pending);
+}
+
+void TEBenchRunner::releaseUnfinishedBatch(BatchID batch_id) {
+    // A deferred free means transport work may still own the buffers (see
+    // TransferEngine::freeBatchID), e.g. a TIMEOUT task whose slices are
+    // still waiting. Keep freeBuffers() from releasing them at exit.
+    if (engine_->freeBatchID(batch_id).IsBatchCleanupDeferred()) {
+        abandoned_batches_.fetch_add(1);
+    }
+}
+
+std::optional<PendingTransfer> TEBenchRunner::startTransfer(
+    uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
+    uint64_t block_size, uint64_t batch_size, OpCode opcode,
+    uint64_t deadline_ns, IntentType intent_type,
+    const uint64_t* block_offsets) {
+    (void)deadline_ns;
+    (void)intent_type;
+    if (!running()) return std::nullopt;
+    PendingTransfer pending;
+    pending.block_size = block_size;
+    pending.batch_size = batch_size;
     auto batch_id = engine_->allocateBatchID(batch_size);
     if (batch_id == mooncake::INVALID_BATCH_ID) {
         LOG(ERROR) << "Failed to allocate transfer batch";
         noteTransferFailed();
-        return -1.0;
+        return std::nullopt;
     }
-    auto requests = build(0, batch_size);
-    // A deferred free means transport work may still own the buffers (see
-    // TransferEngine::freeBatchID), e.g. a TIMEOUT task whose slices are
-    // still waiting. Keep freeBuffers() from releasing them at exit.
-    auto releaseUnfinishedBatch = [&] {
-        if (engine_->freeBatchID(batch_id).IsBatchCleanupDeferred()) {
-            abandoned_batches_.fetch_add(1);
-        }
-    };
+    pending.batch_id = batch_id;
+    auto requests =
+        buildRequests(local_addr, target_id, target_addr, block_size, opcode,
+                      block_offsets, 0, batch_size);
+    pending.timer.reset();
+    auto submitted = engine_->submitTransfer(batch_id, requests);
+    if (!submitted.ok()) {
+        releaseUnfinishedBatch(batch_id);
+        LOG(ERROR) << "Failed to submit transfer: " << submitted.ToString();
+        noteTransferFailed();
+        return std::nullopt;
+    }
+    if (splitOutputEnabled()) pending.submit_ns = pending.timer.lap_ns(false);
+    return pending;
+}
+
+double TEBenchRunner::finishTransfer(PendingTransfer& pending) {
+    const BatchID batch_id = pending.batch_id;
     auto fail = [&](const char* what, const mooncake::Status& status) {
         LOG(ERROR) << what << ": " << status.ToString();
         noteTransferFailed();
         return -1.0;
     };
-
-    XferBenchTimer timer;
-    auto submitted = engine_->submitTransfer(batch_id, requests);
-    if (!submitted.ok()) {
-        releaseUnfinishedBatch();
-        return fail("Failed to submit transfer", submitted);
-    }
-    const uint64_t submit_ns = splitOutputEnabled() ? timer.lap_ns(false) : 0;
     uint64_t polls = 0;
     mooncake::TransferStatus overall_status;
     auto polled = waitForBatch(batch_id, overall_status, polls);
     if (!polled.ok()) return fail("Failed to poll transfer", polled);
     if (overall_status.s == TransferStatusEnum::COMPLETED) {
         // End the transfer sample before split logging and batch cleanup.
-        const uint64_t total_ns = timer.lap_ns(false);
+        const uint64_t total_ns = pending.timer.lap_ns(false);
         if (splitOutputEnabled()) {
-            logSplitXfer({block_size, batch_size, splitWarmup(), submit_ns,
-                          total_ns - submit_ns, polls});
+            logSplitXfer({pending.block_size, pending.batch_size, splitWarmup(),
+                          pending.submit_ns, total_ns - pending.submit_ns,
+                          polls});
         }
         auto released = releaseFinishedBatch(*engine_, batch_id);
         if (!released.ok()) return fail("Failed to free batch", released);
@@ -881,7 +907,7 @@ double TEBenchRunner::runSingleTransfer(uint64_t local_addr, uint64_t target_id,
         (void)engine_->freeBatchID(batch_id);
         return -1.0;
     }
-    releaseUnfinishedBatch();
+    releaseUnfinishedBatch(batch_id);
     LOG(ERROR) << "Failed transfer detected";
     noteTransferFailed();
     return -1.0;

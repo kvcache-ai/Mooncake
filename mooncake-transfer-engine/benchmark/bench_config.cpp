@@ -303,6 +303,23 @@ bool validateSweep(std::string* error) {
     return true;
 }
 
+bool validateInflight(const BenchConfig& config, std::string* error) {
+    const uint64_t depth = XferBenchConfig::inflight_batches;
+    if (depth == 0) return fail(error, "--inflight_batches must be positive");
+    if (depth == 1) return true;
+    const OpMode& mode = config.op_mode;
+    const char* conflict = mode.write_seed      ? "--op_type=write_seed"
+                           : mode.read_verify   ? "--op_type=read_verify"
+                           : mode.random_access ? "--target_access=random"
+                           : !config.workload_classes.empty()
+                               ? "--workload_classes_json"
+                               : nullptr;
+    if (conflict == nullptr) return true;
+    return fail(error,
+                std::string("--inflight_batches > 1 cannot be combined with ") +
+                    conflict);
+}
+
 bool validateLayouts(const BenchConfig& config, std::string* error) {
     AddressLayout layout;
     if (!config.workload_classes.empty()) {
@@ -435,6 +452,7 @@ bool validateConfig(BenchConfig* config, std::string* error) {
     // The target ignores the operation and sweep flags.
     if (XferBenchConfig::target_seg_name.empty()) return true;
     if (!parseOpMode(&config->op_mode, error)) return false;
+    if (!validateInflight(*config, error)) return false;
     return validateSweep(error) && validateLayouts(*config, error);
 }
 

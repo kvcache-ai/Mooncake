@@ -487,13 +487,8 @@ void TENTBenchRunner::pinThread(int thread_id) {
     }
 }
 
-// How long a stopped run keeps waiting for a batch already handed to the
-// transports before abandoning it. A second SIGINT still exits immediately.
-static constexpr uint64_t kStopDrainTimeoutNs = 5ull * 1000 * 1000 * 1000;
-
 Status TENTBenchRunner::waitForBatch(BatchID batch_id, TransferStatus& status,
                                      uint64_t& polls) {
-    uint64_t stop_seen_ns = 0;
     while (true) {
         auto polled = engine_->getTransferStatus(batch_id, status);
         ++polls;
@@ -507,15 +502,38 @@ Status TENTBenchRunner::waitForBatch(BatchID batch_id, TransferStatus& status,
             return Status::OK();
         }
         if (running()) continue;
-        const uint64_t now_ns = getCurrentTimeInNano();
-        if (stop_seen_ns == 0) {
-            stop_seen_ns = now_ns;
-        } else if (now_ns - stop_seen_ns > kStopDrainTimeoutNs) {
+        if (stopDrainExpired(getCurrentTimeInNano())) {
             abandoned_batches_.fetch_add(1);
             status.s = TransferStatusEnum::PENDING;
             return Status::OK();
         }
     }
+}
+
+std::vector<Request> TENTBenchRunner::buildRequests(
+    uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
+    uint64_t block_size, OpCode opcode, uint64_t deadline_ns,
+    IntentType intent_type, const uint64_t* block_offsets, size_t begin,
+    size_t end) {
+    std::vector<Request> requests;
+    requests.reserve(end - begin);
+    for (uint64_t i = begin; i < end; ++i) {
+        const uint64_t offset =
+            block_offsets ? block_offsets[i] : block_size * i;
+        Request entry;
+        entry.opcode = opcode == READ ? Request::READ : Request::WRITE;
+        entry.length = block_size;
+        entry.source = (void*)(local_addr + offset);
+        entry.target_id = target_id;
+        entry.target_offset = target_addr + offset;
+        entry.transport_hint = transport_hint_;
+        entry.deadline_ns = deadline_ns;
+        entry.intent_type = intent_type == IntentType::INTENT_UNSPEC
+                                ? intent_type_
+                                : intent_type;
+        requests.emplace_back(entry);
+    }
+    return requests;
 }
 
 double TENTBenchRunner::runSingleTransfer(
@@ -533,25 +551,9 @@ double TENTBenchRunner::runSingleTransfer(
 
     XferBenchTimer parent_timer;
     auto build = [&](size_t begin, size_t end) {
-        std::vector<Request> requests;
-        requests.reserve(end - begin);
-        for (uint64_t i = begin; i < end; ++i) {
-            const uint64_t offset =
-                block_offsets ? block_offsets[i] : block_size * i;
-            Request entry;
-            entry.opcode = opcode == READ ? Request::READ : Request::WRITE;
-            entry.length = block_size;
-            entry.source = (void*)(local_addr + offset);
-            entry.target_id = target_id;
-            entry.target_offset = target_addr + offset;
-            entry.transport_hint = transport_hint_;
-            entry.deadline_ns = deadline_ns;
-            entry.intent_type = intent_type == IntentType::INTENT_UNSPEC
-                                    ? intent_type_
-                                    : intent_type;
-            requests.emplace_back(entry);
-        }
-        return requests;
+        return buildRequests(local_addr, target_id, target_addr, block_size,
+                             opcode, deadline_ns, intent_type, block_offsets,
+                             begin, end);
     };
     if (!XferBenchConfig::notifi) {
         std::vector<uint8_t> states(batch_size);
@@ -574,16 +576,33 @@ double TENTBenchRunner::runSingleTransfer(
                    kNanosecondsPerMicrosecond;
         }
     }
+    auto pending = startTransfer(local_addr, target_id, target_addr, block_size,
+                                 batch_size, opcode, deadline_ns, intent_type,
+                                 block_offsets);
+    if (!pending) return -1.0;
+    return finishTransfer(*pending);
+}
+
+std::optional<PendingTransfer> TENTBenchRunner::startTransfer(
+    uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
+    uint64_t block_size, uint64_t batch_size, OpCode opcode,
+    uint64_t deadline_ns, IntentType intent_type,
+    const uint64_t* block_offsets) {
+    if (!running()) return std::nullopt;
+    PendingTransfer pending;
+    pending.block_size = block_size;
+    pending.batch_size = batch_size;
     auto batch_id = engine_->allocateBatch(batch_size);
-    if (!batch_id) return abortTransfer("Failed to allocate transfer batch");
-
-    auto finish = [&](double duration) {
-        (void)engine_->freeBatch(batch_id);
-        return duration;
-    };
-
-    auto requests = build(0, batch_size);
-    XferBenchTimer timer;
+    if (!batch_id) {
+        LOG(ERROR) << "Failed to allocate transfer batch";
+        noteTransferFailed();
+        return std::nullopt;
+    }
+    pending.batch_id = batch_id;
+    auto requests =
+        buildRequests(local_addr, target_id, target_addr, block_size, opcode,
+                      deadline_ns, intent_type, block_offsets, 0, batch_size);
+    pending.timer.reset();
     Status submitted;
     if (XferBenchConfig::notifi) {
         Notification notifi{"benchmark", std::to_string(target_addr)};
@@ -594,9 +613,19 @@ double TENTBenchRunner::runSingleTransfer(
     if (!submitted.ok()) {
         LOG(ERROR) << "Failed to submit transfer: " << submitted.ToString();
         noteTransferFailed();
-        return finish(-1.0);
+        (void)engine_->freeBatch(batch_id);
+        return std::nullopt;
     }
-    const uint64_t submit_ns = splitOutputEnabled() ? timer.lap_ns(false) : 0;
+    if (splitOutputEnabled()) pending.submit_ns = pending.timer.lap_ns(false);
+    return pending;
+}
+
+double TENTBenchRunner::finishTransfer(PendingTransfer& pending) {
+    const BatchID batch_id = pending.batch_id;
+    auto finish = [&](double duration) {
+        (void)engine_->freeBatch(batch_id);
+        return duration;
+    };
     uint64_t polls = 0;
     TransferStatus overall_status;
     auto polled = waitForBatch(batch_id, overall_status, polls);
@@ -607,10 +636,11 @@ double TENTBenchRunner::runSingleTransfer(
     }
     if (overall_status.s == TransferStatusEnum::COMPLETED) {
         // End the transfer sample before split logging and batch cleanup.
-        const uint64_t total_ns = timer.lap_ns(false);
+        const uint64_t total_ns = pending.timer.lap_ns(false);
         if (splitOutputEnabled()) {
-            logSplitXfer({block_size, batch_size, splitWarmup(), submit_ns,
-                          total_ns - submit_ns, polls});
+            logSplitXfer({pending.block_size, pending.batch_size, splitWarmup(),
+                          pending.submit_ns, total_ns - pending.submit_ns,
+                          polls});
         }
         return finish(static_cast<double>(total_ns) /
                       kNanosecondsPerMicrosecond);

@@ -200,6 +200,26 @@ measurements begin. Use `--warmup_ms=0` to measure without warmup, including
 the cost of the first transfer. All worker threads still synchronize before
 starting the measured workload.
 
+By default each thread waits for one batch before it submits the next. With
+`--inflight_batches=K`, each thread keeps up to `K` batches in flight: it
+submits a new batch until `K` are outstanding, then waits for and releases the
+oldest one. Each in-flight batch uses its own slot of the thread's region on
+both sides, so the region per thread is `K` operation spans. `Avg Tx`, `P99 Tx`
+and `P999 Tx` then time each batch from submit until its completion is
+observed, which includes the time it waited behind older batches, and so
+do `Avg Inst GB/s` and the `wait_us` of `--split_output_jsonl`; `BW` counts
+every completed batch. `K > 1` always uses the asynchronous
+submit/poll path and cannot be combined with `write_seed`, `read_verify`,
+`--target_access=random`, or `--workload_classes_json`. With
+`--check_consistency`, each slot alternates a WRITE of a new pattern and a READ
+that is verified when it completes.
+
+```bash
+./tebench --target_seg_name=<SEG> --backend=tent --op_type=write \
+  --start_block_size=4096 --max_block_size=4096 \
+  --start_batch_size=64 --max_batch_size=64 --inflight_batches=8
+```
+
 ### 4.1 QoS Metrics Baseline
 
 Use `--qos_classes` to partition a fixed number of worker threads into QoS
