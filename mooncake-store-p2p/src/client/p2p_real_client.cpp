@@ -1223,31 +1223,25 @@ int RealClient::put_from_with_metadata(
         return -1;
     }
 
-    if (size == 0) {
+    if (size == 0 && metadata_size == 0) {
         LOG(WARNING) << "Attempting to put empty data for key: " << key;
         return 0;
     }
-
-    // Create slices directly from the user buffer
-    std::vector<mooncake::Slice> slices;
-    // Add metadata slice
-    uint64_t metadata_offset = 0;
-    while (metadata_offset < metadata_size) {
-        auto metadata_chunk_size =
-            std::min(metadata_size - metadata_offset, kMaxSliceSize);
-        void* metadata_chunk_ptr =
-            static_cast<char*>(metadata_buffer) + metadata_offset;
-        slices.emplace_back(Slice{metadata_chunk_ptr, metadata_chunk_size});
-        metadata_offset += metadata_chunk_size;
+    if (size != 0 && buffer == nullptr) {
+        LOG(ERROR) << __func__ << ": null data buffer, key=" << key
+                   << ", size=" << size;
+        return -1;
+    }
+    if (metadata_size != 0 && metadata_buffer == nullptr) {
+        LOG(ERROR) << __func__ << ": null metadata buffer, key=" << key
+                   << ", metadata_size=" << metadata_size;
+        return -1;
     }
 
-    uint64_t offset = 0;
-    while (offset < size) {
-        auto chunk_size = std::min(size - offset, kMaxSliceSize);
-        void* chunk_ptr = static_cast<char*>(buffer) + offset;
-        slices.emplace_back(Slice{chunk_ptr, chunk_size});
-        offset += chunk_size;
-    }
+    std::vector<mooncake::Slice> slices =
+        split_into_slices(metadata_buffer, metadata_size);
+    auto data_slices = split_into_slices(buffer, size);
+    slices.insert(slices.end(), data_slices.begin(), data_slices.end());
     auto put_result = (*service)->Put(key, slices, config);
     if (!put_result) {
         LOG(ERROR) << "Put operation failed with error: "
