@@ -93,12 +93,13 @@ class MasterServiceTestPeer {
     using AsyncEvictionTick = MasterService::AsyncEvictionTick;
     bool OffloadAsync() const { return service_.offload_async_; }
     size_t OffloadOwnerRoom() const { return service_.offload_owner_room(); }
-    // Eviction's copies in flight (pending or taken), as LocalSsdManager
-    // counts them.
+    // Eviction's copies in flight (pending or taken), as
+    // LocalSsdTaskDispatcher counts them.
     class OffloadsInFlightView {
        public:
-        explicit OffloadsInFlightView(const mooncake::LocalSsdManager& manager)
-            : manager_(manager) {}
+        explicit OffloadsInFlightView(
+            const mooncake::LocalSsdTaskDispatcher& task_dispatcher)
+            : task_dispatcher_(task_dispatcher) {}
         uint64_t objects() const { return Sum(nullptr, nullptr, false); }
         uint64_t objects(const UUID& owner) const {
             return Sum(&owner, nullptr, false);
@@ -111,7 +112,7 @@ class MasterServiceTestPeer {
         // copying them.
         size_t detached_sources() const {
             size_t count = 0;
-            for (const auto& owner : manager_.GetOffloadStates()) {
+            for (const auto& owner : task_dispatcher_.GetOffloadStates()) {
                 count += owner.detached_sources;
             }
             return count;
@@ -121,17 +122,18 @@ class MasterServiceTestPeer {
         uint64_t Sum(const UUID* owner, const TenantId* tenant_id,
                      bool bytes) const {
             uint64_t sum = 0;
-            for (const auto& state : manager_.GetOffloadStates(tenant_id)) {
+            for (const auto& state :
+                 task_dispatcher_.GetOffloadStates(tenant_id)) {
                 if (owner == nullptr || state.client_id == *owner) {
                     sum += bytes ? state.bytes() : state.objects();
                 }
             }
             return sum;
         }
-        const mooncake::LocalSsdManager& manager_;
+        const mooncake::LocalSsdTaskDispatcher& task_dispatcher_;
     };
     OffloadsInFlightView OffloadsInFlight() const {
-        return OffloadsInFlightView(service_.local_ssd_manager_);
+        return OffloadsInFlightView(service_.local_ssd_task_dispatcher_);
     }
     // Sets the offload_evict gauges (pending, stalled bytes) now.
     void PublishOffloadGaugesForTesting() {
@@ -155,6 +157,10 @@ class MasterServiceTestPeer {
     bool IsEvictionWaitingForNextCycleForTesting() const {
         return service_.memory_coordinator().waiting_.load(
             std::memory_order_acquire);
+    }
+    void SetMemoryEvictionIdleSleepForTesting(
+        std::chrono::milliseconds idle_sleep) {
+        service_.memory_coordinator().SetIdleSleepForTesting(idle_sleep);
     }
     // Waits out the coordinator's backoff as the eviction thread does (or
     // until a copy ends), for a test that stopped the thread. False if it
@@ -395,6 +401,14 @@ class MasterServiceTestPeer {
     static const auto& LocalSsdManager(const MasterService& service) {
         return service.local_ssd_manager_;
     }
+    static const auto& LocalSsdMountLock(const MasterService& service) {
+        return service.local_ssd_mount_lock_;
+    }
+
+    void UnregisterLocalSsdClient(const UUID& client_id) {
+        std::shared_lock lock(service_.master_state_mutex_);
+        (void)service_.UnregisterLocalSsdClient(client_id);
+    }
 
     // One namespace per tenant id written to, owning that tenant's object
     // route and its group index.
@@ -465,11 +479,12 @@ class MasterServiceTestPeer {
         return service.promotion_in_flight_;
     }
 
-    static auto& ReplicaCleanupWorker(MasterService& service) {
-        return service.replica_cleanup_worker_;
+    static void PauseReplicaCleanup(MasterService& service) {
+        service.StopReplicaCleanupWorker();
     }
-    static const auto& ReplicaCleanupWorker(const MasterService& service) {
-        return service.replica_cleanup_worker_;
+    static void ResumeReplicaCleanup(MasterService& service) {
+        service.StartReplicaCleanupWorker();
+        service.ScheduleReplicaCleanup();
     }
 
     static auto& RootFsDir(MasterService& service) {
@@ -518,8 +533,8 @@ class MasterServiceTestPeer {
     }
 
     static void StopDrainDispatchForTesting(MasterService& service) {
-        service.job_dispatch_running_ = false;
-        service.job_dispatch_thread_.join();
+        service.job_dispatch_active_.store(false, std::memory_order_release);
+        service.job_dispatch_timer_.reset();
     }
 
     static void RunDrainRoundForTesting(MasterService& service) {

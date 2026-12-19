@@ -168,11 +168,10 @@ TEST(DfsManagerTest, DisabledDefaults) {
     EXPECT_FALSE(manager.UsesImmutableBuckets());
     EXPECT_EQ(manager.BucketRecoveryWaitersForTesting(), 0U);
 
-    std::optional<uint64_t> epoch = 42;
-    auto alloc = manager.Allocate("k", 4096, &epoch);
+    auto alloc = manager.Allocate("k", 4096);
     ASSERT_FALSE(alloc.has_value());
-    EXPECT_EQ(alloc.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
-    EXPECT_EQ(epoch, std::optional<uint64_t>(42));
+    EXPECT_EQ(alloc.error().code, ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    EXPECT_FALSE(alloc.error().exhaustion_epoch.has_value());
 
     const auto usage = manager.Usage();
     EXPECT_FALSE(usage.enabled);
@@ -401,11 +400,11 @@ TEST(DfsManagerTest,
     harness.deferred.insert("k1");
     harness.ignore_fallback_defer = true;
 
-    std::optional<uint64_t> exhaustion_epoch;
-    auto overflow = manager.Allocate("overflow", 4096, &exhaustion_epoch);
+    auto overflow = manager.Allocate("overflow", 4096);
     ASSERT_FALSE(overflow.has_value());
-    EXPECT_EQ(overflow.error(), ErrorCode::NO_AVAILABLE_HANDLE);
-    ASSERT_TRUE(exhaustion_epoch.has_value());
+    EXPECT_EQ(overflow.error().code, ErrorCode::NO_AVAILABLE_HANDLE);
+    ASSERT_TRUE(overflow.error().exhaustion_epoch.has_value());
+    const uint64_t exhaustion_epoch = *overflow.error().exhaustion_epoch;
 
     // Simulate background eviction reclaiming a bucket after writer saw epoch.
     manager.RunEvictionForTesting();
@@ -416,7 +415,7 @@ TEST(DfsManagerTest,
 
     // Because background eviction incremented reclaim_epoch_, TryReclaim on the
     // stale epoch must return true without force-evicting a second bucket.
-    EXPECT_TRUE(manager.TryReclaimOnExhaustion(*exhaustion_epoch));
+    EXPECT_TRUE(manager.TryReclaimOnExhaustion(exhaustion_epoch));
     EXPECT_EQ(manager.Usage().file_count, 2U);
     EXPECT_TRUE(harness.Exists("k1"));
     EXPECT_TRUE(harness.Exists("k3"));
@@ -446,11 +445,11 @@ TEST(DfsManagerTest, BucketExhaustionEpochSingleflightsReclaimAcrossWriters) {
         harness.PublishDfsObject(k, d);
     }
 
-    std::optional<uint64_t> exhaustion_epoch;
-    auto overflow = manager.Allocate("overflow", 4096, &exhaustion_epoch);
+    auto overflow = manager.Allocate("overflow", 4096);
     ASSERT_FALSE(overflow.has_value());
-    EXPECT_EQ(overflow.error(), ErrorCode::NO_AVAILABLE_HANDLE);
-    ASSERT_TRUE(exhaustion_epoch.has_value());
+    EXPECT_EQ(overflow.error().code, ErrorCode::NO_AVAILABLE_HANDLE);
+    ASSERT_TRUE(overflow.error().exhaustion_epoch.has_value());
+    const uint64_t exhaustion_epoch = *overflow.error().exhaustion_epoch;
 
     // Gate eviction inside the first writer's with_state_read_lock so all 4
     // concurrent writers enter TryReclaimOnExhaustion with the same epoch.
@@ -475,7 +474,7 @@ TEST(DfsManagerTest, BucketExhaustionEpochSingleflightsReclaimAcrossWriters) {
     for (size_t i = 0; i < kWriters; ++i) {
         writers.emplace_back([&, i] {
             barrier.arrive_and_wait();
-            outcomes[i] = manager.TryReclaimOnExhaustion(*exhaustion_epoch);
+            outcomes[i] = manager.TryReclaimOnExhaustion(exhaustion_epoch);
         });
     }
 
