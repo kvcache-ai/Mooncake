@@ -765,6 +765,36 @@ TEST_F(DummyClientGetBufferTest, Perf_BatchHotVsCold) {
         << "Batch hot cache path should be faster than fallback";
 }
 
+// A malformed override must fall back to the default rather than shorten the
+// TTL, because a too-short TTL unmaps the segments of live dummy clients.
+TEST_F(DummyClientGetBufferTest, DummyClientLiveTtlSecHonoursEnvOverride) {
+    const char *saved = std::getenv("MC_DUMMY_CLIENT_TTL_SEC");
+    const bool had_saved = (saved != nullptr);
+    const std::string saved_value = had_saved ? std::string(saved) : "";
+
+    unsetenv("MC_DUMMY_CLIENT_TTL_SEC");
+    EXPECT_EQ(ResolveDummyClientLiveTtlSec(), DEFAULT_CLIENT_LIVE_TTL_SEC);
+
+    setenv("MC_DUMMY_CLIENT_TTL_SEC", "90", 1);
+    EXPECT_EQ(ResolveDummyClientLiveTtlSec(), 90);
+
+    setenv("MC_DUMMY_CLIENT_TTL_SEC", " 120 ", 1);
+    EXPECT_EQ(ResolveDummyClientLiveTtlSec(), 120)
+        << "surrounding ASCII whitespace should be trimmed";
+
+    for (const char *invalid : {"", "0", "-5", "abc", "12abc", "1.5"}) {
+        setenv("MC_DUMMY_CLIENT_TTL_SEC", invalid, 1);
+        EXPECT_EQ(ResolveDummyClientLiveTtlSec(), DEFAULT_CLIENT_LIVE_TTL_SEC)
+            << "value='" << invalid << "'";
+    }
+
+    if (had_saved) {
+        setenv("MC_DUMMY_CLIENT_TTL_SEC", saved_value.c_str(), 1);
+    } else {
+        unsetenv("MC_DUMMY_CLIENT_TTL_SEC");
+    }
+}
+
 }  // namespace testing
 }  // namespace mooncake
 
