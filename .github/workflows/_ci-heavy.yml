@@ -282,6 +282,9 @@ jobs:
         test -f "$dest/include/rdma/fabric.h"
       shell: bash
 
+    - name: Fetch KVCS header and SDK mocks
+      run: bash scripts/ci/fetch_kvcs.sh "$RUNNER_TEMP/kvcs" --mock
+
     - name: Configure project with unit tests
       run: |
         cmake -S . -B build -G Ninja \
@@ -294,6 +297,7 @@ jobs:
           -DUSE_MNNVL=ON \
           -DUSE_EFA=ON \
           -DLIBFABRIC_INCLUDE_DIR="$RUNNER_TEMP/libfabric-headers/include" \
+          -DKVCS_INCLUDE_DIR="$RUNNER_TEMP/kvcs" \
           -DWITH_P2P_STORE=ON \
           -DWITH_CONDUCTOR=ON \
           -DSTORE_USE_ETCD=ON \
@@ -312,6 +316,16 @@ jobs:
         cmake --build build --parallel "$(nproc)"
         sudo -E cmake --install build
       shell: bash
+
+    - name: Test KVCS SDK selection and fallback
+      env:
+        MOONCAKE_KVCS_EFC_SOCKET: /mock/large-pool.sock
+      run: |
+        for mode in v1 fallback; do
+          LD_LIBRARY_PATH="$RUNNER_TEMP/kvcs/$mode:/usr/local/lib:${LD_LIBRARY_PATH:-}" \
+            MOONCAKE_KVCS_TEST_MOCK="$mode" build/mooncake-store/tests/kvcs_object_storage_adapter_test \
+            --gtest_filter=KvcsObjectStorageAdapterTest.OfficialMockSingleValueRoundTrip
+        done
 
     - name: Run sccache stat for check
       if: ${{ env.SCCACHE_PATH != '' }}

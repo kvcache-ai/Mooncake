@@ -536,10 +536,12 @@ add_store_test(object_storage_adapter_test object_storage_adapter_test.cpp)
 add_store_test(object_storage_backend_test object_storage_backend_test.cpp)
 add_store_test(kvcs_object_storage_adapter_test
                kvcs_object_storage_adapter_test.cpp)
-if(NOT MOONCAKE_KVCS_SDK_FOUND)
+if(NOT TARGET mooncake_kvcs_sdk)
   target_compile_definitions(kvcs_object_storage_adapter_test
                              PRIVATE MOONCAKE_KVCS_TEST_NO_SDK=1)
 else()
+  target_link_libraries(kvcs_object_storage_adapter_test
+                        PRIVATE mooncake_kvcs_sdk)
   target_compile_definitions(kvcs_object_storage_adapter_test
                              PRIVATE MOONCAKE_KVCS_TEST_SDK=1)
 endif()
