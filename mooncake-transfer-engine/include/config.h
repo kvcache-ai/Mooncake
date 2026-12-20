@@ -49,6 +49,11 @@ enum class HipKfdPinFix {
     FORCE = 2,  // hold anchors without probing
 };
 
+enum class RdmaDcDciSelection {
+    PEER_HASH = 0,
+    ROUND_ROBIN = 1,
+};
+
 struct GlobalConfig {
     size_t num_cq_per_ctx = 1;
     size_t num_comp_channels_per_ctx = 1;
@@ -109,6 +114,9 @@ struct GlobalConfig {
     // via MC_RDMA_WORKER_IDLE_SPIN_US.
     uint64_t rdma_worker_idle_spin_us = 100000;
     bool metacache = true;
+    // MC_HANDSHAKE_RECV_TIMEOUT, seconds per receive (1..3599).
+    // Use existing padding before the refresh interval to keep field offsets.
+    uint16_t handshake_recv_timeout = 60;
     // Periodically refresh Transfer Engine metadata-derived local caches. 0
     // disables the background poller and preserves the manual
     // syncSegmentCache() behavior. Currently refreshes cached remote segment
@@ -258,8 +266,9 @@ struct GlobalConfig {
     int ib_pci_relaxed_ordering_mode = 1;
     bool ascend_use_fabric_mem = false;
     bool ascend_agent_mode = false;
-    // Share each standalone Store allocation across all local NPU engines.
-    bool ascend_standalone_single_segment = false;
+    // Register each standalone Store segment onto all local NPU engines for
+    // pairwise remote connections.
+    bool ascend_standalone_pairwise = false;
     bool sunrise_use_device_mem = false;
     // Transient flag scoped to a single TE init: set true by the Store entry
     // (Client::InitTransferEngine) before installing the ascend transport, and
@@ -275,6 +284,11 @@ struct GlobalConfig {
     uint64_t max_seg_size = 0x10000000000;
     size_t max_jfc_e = 4096;  // urma is temporarily using this default value.
     size_t num_jetty_per_ep = 1;
+
+    // Experimental RDMA Dynamically Connected (DC) prototype parameters
+    bool use_rdma_dc = false;
+    size_t rdma_dc_num_dci = 4;  // valid range [1, 64]
+    RdmaDcDciSelection rdma_dc_dci_selection = RdmaDcDciSelection::PEER_HASH;
 };
 
 struct RpcCommunicatorConfig {

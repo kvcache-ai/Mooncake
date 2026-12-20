@@ -45,8 +45,9 @@ jobs:
       BUILD_DIR: build-xpu-ci
       OUTPUT_DIR: dist-xpu-ci
       DEBIAN_FRONTEND: noninteractive
-      SCCACHE_GHA_ENABLED: ${{ inputs.checkout_ref == '' && (github.event_name == 'push' || github.event_name == 'schedule') }}
-      ENABLE_SCCACHE: ${{ inputs.checkout_ref == '' && (github.event_name == 'push' || github.event_name == 'schedule') && 'ON' || 'OFF' }}
+      SCCACHE_GHA_ENABLED: "true"
+      # Only push/schedule builds write: PR-scoped entries are invisible to
+      # other PRs and would evict the main entries every PR reads.
       SCCACHE_GHA_RW_MODE: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       # As in ROCm CI, git must exist before checkout to avoid a source tarball.
@@ -87,9 +88,15 @@ jobs:
           echo "$RUNNER_TEMP/xpu-build-env/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/xpu-build-env/bin/python" -m pip install numpy==2.5.4
 
-      - name: Set up compiler cache
-        if: inputs.checkout_ref == '' && (github.event_name == 'push' || github.event_name == 'schedule')
-        uses: ./.github/actions/setup-sccache
+      - name: Run sccache-cache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Configure sccache
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
 
       - name: Configure and build project
         run: |
@@ -108,13 +115,13 @@ jobs:
           cmake -G Ninja -S . -B "$BUILD_DIR" \
             -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
             -DPython3_EXECUTABLE="$(command -v python)" \
-            -DCMAKE_BUILD_TYPE=Release -DENABLE_DEBUG_SYMBOLS=OFF -DENABLE_SCCACHE="$ENABLE_SCCACHE" \
+            -DCMAKE_BUILD_TYPE=Release -DENABLE_DEBUG_SYMBOLS=OFF -DENABLE_SCCACHE=ON \
             -DUSE_XPU=ON -DUSE_TENT=ON -DUSE_CUDA=OFF -DUSE_XPU_GDS=OFF \
             -DWITH_EP=ON -DMOONCAKE_EP_XPU_AOT_DEVICES=bmg \
             -DWITH_STORE=ON -DWITH_STORE_RUST=OFF -DWITH_STORE_RS=OFF \
             -DWITH_CONDUCTOR=ON \
             -DWITH_P2P_STORE=OFF -DUSE_HTTP=ON -DBUILD_UNIT_TESTS=ON
-          # Ninja's memory-aware pools still cap compilation and linking at three jobs each.
+          # Ninja's memory-aware pools cap heavy compilation at two jobs and linking at one.
           cmake --build "$BUILD_DIR" --parallel 4 --target \
             engine store _ep mooncake_master mooncake_client transfer_engine_bench \
             _conductor mooncake_conductor \

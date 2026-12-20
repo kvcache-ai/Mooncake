@@ -286,6 +286,42 @@ TEST_F(PrefetchTaskMasterTest, NotifyPromotionSuccessGrantsLeaseForPrefetch) {
     service->RemoveAll();
 }
 
+TEST_F(PrefetchTaskMasterTest, PrefetchPinDefersEntireLocalDiskBucket) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    MasterService service(config);
+    const auto holder = PrepareHolderClient(service, "prefetch_bucket");
+    const auto tenant = TenantId::Default();
+    const std::vector<std::string> keys{"cold", "source"};
+    for (const auto& key : keys) {
+        ASSERT_TRUE(InjectLocalDiskOnlyKey(service, holder, key, 1024,
+                                           "prefetch_bucket"));
+    }
+
+    ASSERT_TRUE(service.RegisterPrefetchTask(holder, "source", tenant));
+    ASSERT_FALSE(IsLeaseAliveForTesting(&service, tenant, "source"));
+    const auto expect_deferred = [&] {
+        auto result = service.BatchEvictLocalDiskBuckets(holder, keys, {2});
+        ASSERT_EQ(result.size(), 1u);
+        ASSERT_FALSE(result[0]);
+        EXPECT_EQ(result[0].error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    };
+    expect_deferred();
+    // The PROCESSING allocation cannot replace the pinned SSD source.
+    ASSERT_TRUE(
+        service.PromotionAllocStart(holder, "source", tenant, 1024, {}));
+    expect_deferred();
+
+    ASSERT_TRUE(service.NotifyPromotionFailure(holder, "source", tenant));
+    for (const auto& key : keys) {
+        EXPECT_TRUE(service.ProbeKey(key, tenant).value_or(false)) << key;
+    }
+    ASSERT_TRUE(service.BatchEvictLocalDiskBuckets(holder, keys, {2})[0]);
+    for (const auto& key : keys) {
+        EXPECT_FALSE(service.ProbeKey(key, tenant).value_or(true)) << key;
+    }
+}
+
 TEST_F(PrefetchTaskMasterTest, PrefetchFailureDoesNotRecordCandidate) {
     MasterServiceConfig config;
     config.offload_config.enable_offload = true;
