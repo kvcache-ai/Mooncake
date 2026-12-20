@@ -385,7 +385,7 @@ class TransferEngine:
     def warmup_efa_segment(self, segment_name: str) -> int: ...
     def get_notifies(self) -> list[TransferNotify]: ...
     def refresh_session(self, peer_server_name: str) -> int:
-        """Refresh one cached peer descriptor on the classic backend.
+        """Refresh one cached peer descriptor on the classic or TENT backend.
 
         Returns 0 if metadata is accepted, including unchanged data;
         non-zero on failure. Does not prove data-plane health.

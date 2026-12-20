@@ -1297,5 +1297,415 @@ TEST(SegmentManagerTest, OlderFetchDoesNotReplaceNewerSharedEntry) {
     EXPECT_EQ(registry->calls.load(), 2);
 }
 
+namespace {
+
+class FakeSegmentRegistry : public SegmentRegistry {
+   public:
+    void setDesc(const std::string& name, SegmentDescRef desc) {
+        std::lock_guard<std::mutex> guard(mu_);
+        descs_[name] = std::move(desc);
+    }
+
+    void setFailNext(bool fail) {
+        std::lock_guard<std::mutex> guard(mu_);
+        fail_next_ = fail;
+    }
+
+    int getCount() const {
+        std::lock_guard<std::mutex> guard(mu_);
+        return get_count_;
+    }
+
+    Status getSegmentDesc(SegmentDescRef& desc,
+                          const std::string& segment_name) override {
+        std::lock_guard<std::mutex> guard(mu_);
+        ++get_count_;
+        if (fail_next_) {
+            fail_next_ = false;
+            return Status::RpcServiceError("injected registry error");
+        }
+        auto it = descs_.find(segment_name);
+        if (it == descs_.end()) {
+            return Status::InvalidArgument("unknown segment");
+        }
+        desc = it->second;
+        return Status::OK();
+    }
+
+    Status putSegmentDesc(SegmentDescRef&) override { return Status::OK(); }
+
+    Status deleteSegmentDesc(const std::string&) override {
+        return Status::OK();
+    }
+
+   private:
+    mutable std::mutex mu_;
+    std::unordered_map<std::string, SegmentDescRef> descs_;
+    bool fail_next_ = false;
+    int get_count_ = 0;
+};
+
+SegmentDescRef makeRemoteDesc(const std::string& name, uint64_t addr,
+                              uint64_t length) {
+    auto desc = std::make_shared<SegmentDesc>();
+    desc->name = name;
+    desc->type = SegmentType::Memory;
+    desc->machine_id = "remote_machine";
+    MemorySegmentDesc detail;
+    detail.buffers.push_back(makeBuffer(addr, length));
+    desc->detail = std::move(detail);
+    return desc;
+}
+
+}  // namespace
+
+TEST(SegmentManagerTest, RefreshRemoteRejectsEmptyAndUncached) {
+    auto registry = std::make_unique<FakeSegmentRegistry>();
+    auto* registry_ptr = registry.get();
+    SegmentManager manager(std::move(registry));
+
+    EXPECT_FALSE(manager.refreshRemote("").ok());
+    EXPECT_FALSE(manager.refreshRemote("127.0.0.1:19999").ok());
+    EXPECT_EQ(registry_ptr->getCount(), 0);
+}
+
+TEST(SegmentManagerTest, RefreshRemoteInvalidatesCachedDescAcrossThreads) {
+    auto registry = std::make_unique<FakeSegmentRegistry>();
+    auto* registry_ptr = registry.get();
+    const std::string peer = "127.0.0.1:20001";
+    registry_ptr->setDesc(peer, makeRemoteDesc(peer, 0x10000, 0x1000));
+
+    SegmentManager manager(std::move(registry));
+    SegmentID handle = 0;
+    ASSERT_TRUE(manager.openRemote(handle, peer).ok());
+
+    SegmentDescRef initial_main;
+    ASSERT_TRUE(manager.getRemoteCached(initial_main, handle).ok());
+    ASSERT_EQ(buffersOf(initial_main).size(), 1u);
+    EXPECT_EQ(buffersOf(initial_main)[0].addr, 0x10000u);
+
+    std::atomic<bool> worker_primed{false};
+    std::atomic<bool> start_recheck{false};
+    bool worker_timed_out = false;
+    uint64_t worker_before = 0;
+    uint64_t worker_after = 0;
+    std::thread worker([&] {
+        SegmentDescRef ref;
+        const bool initial_ok = manager.getRemoteCached(ref, handle).ok();
+        EXPECT_TRUE(initial_ok);
+        if (initial_ok && !buffersOf(ref).empty()) {
+            worker_before = buffersOf(ref)[0].addr;
+        }
+        worker_primed.store(true, std::memory_order_release);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!start_recheck.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                worker_timed_out = true;
+                return;
+            }
+            std::this_thread::yield();
+        }
+        SegmentDescRef refreshed;
+        const bool refreshed_ok =
+            manager.getRemoteCached(refreshed, handle).ok();
+        EXPECT_TRUE(refreshed_ok);
+        if (refreshed_ok && !buffersOf(refreshed).empty()) {
+            worker_after = buffersOf(refreshed)[0].addr;
+        }
+    });
+    struct WorkerJoinGuard {
+        std::atomic<bool>& release;
+        std::thread& thread;
+        ~WorkerJoinGuard() {
+            release.store(true, std::memory_order_release);
+            if (thread.joinable()) thread.join();
+        }
+    } join_guard{start_recheck, worker};
+
+    const auto prime_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!worker_primed.load(std::memory_order_acquire)) {
+        ASSERT_LT(std::chrono::steady_clock::now(), prime_deadline);
+        std::this_thread::yield();
+    }
+
+    registry_ptr->setDesc(peer, makeRemoteDesc(peer, 0x20000, 0x2000));
+    ASSERT_TRUE(manager.refreshRemote(peer).ok());
+
+    SegmentID handle_after = 0;
+    ASSERT_TRUE(manager.openRemote(handle_after, peer).ok());
+    EXPECT_EQ(handle_after, handle);
+    SegmentDescRef refreshed_main;
+    ASSERT_TRUE(manager.getRemoteCached(refreshed_main, handle).ok());
+    EXPECT_EQ(buffersOf(refreshed_main)[0].addr, 0x20000u);
+
+    start_recheck.store(true, std::memory_order_release);
+    worker.join();
+    EXPECT_FALSE(worker_timed_out);
+    EXPECT_EQ(worker_before, 0x10000u);
+    EXPECT_EQ(worker_after, 0x20000u);
+
+    const int calls_before_failed_refresh = registry_ptr->getCount();
+    registry_ptr->setFailNext(true);
+    EXPECT_FALSE(manager.refreshRemote(peer).ok());
+    EXPECT_EQ(registry_ptr->getCount(), calls_before_failed_refresh + 1);
+    SegmentDescRef still_cached;
+    ASSERT_TRUE(manager.getRemoteCached(still_cached, handle).ok());
+    EXPECT_EQ(buffersOf(still_cached)[0].addr, 0x20000u);
+    EXPECT_EQ(registry_ptr->getCount(), calls_before_failed_refresh + 1);
+}
+
+TEST(SegmentManagerTest, RefreshRemoteClearsFailedBackgroundFetchHold) {
+    auto owned = std::make_unique<GatedRegistry>();
+    auto* registry = owned.get();
+    registry->fail = true;
+    registry->open();
+    SegmentManager manager(std::move(owned));
+    SegmentID id = 0;
+    ASSERT_TRUE(manager.openRemote(id, "peer").ok());
+
+    std::string name;
+    auto status = waitNoWait(manager, id, name);
+    EXPECT_TRUE(status.IsRpcServiceError()) << status.ToString();
+
+    // Recovery followed by explicit refreshRemote() should clear the held
+    // background fetch failure immediately instead of waiting
+    // kFailedFetchHoldNs.
+    registry->fail = false;
+    ASSERT_TRUE(manager.refreshRemote("peer").ok());
+    status = waitNoWait(manager, id, name);
+    EXPECT_TRUE(status.ok()) << status.ToString();
+    EXPECT_EQ(name, "peer");
+}
+
+TEST(SegmentManagerTest, RefreshRemoteIgnoresStaleInflightBackgroundFetch) {
+    class StagedFetchRegistry : public SegmentRegistry {
+       public:
+        struct CallSpec {
+            bool gated = false;
+            bool fail = false;
+            std::string name;
+        };
+
+        void addCall(CallSpec spec) {
+            std::lock_guard<std::mutex> lock(mu_);
+            specs_.push_back(std::move(spec));
+        }
+
+        void releaseCall(int index) {
+            std::lock_guard<std::mutex> lock(mu_);
+            released_.insert(index);
+            cv_.notify_all();
+        }
+
+        void releaseAll() {
+            std::lock_guard<std::mutex> lock(mu_);
+            release_all_ = true;
+            cv_.notify_all();
+        }
+
+        bool waitEntered(int index) {
+            std::unique_lock<std::mutex> lock(mu_);
+            return cv_.wait_for(lock, std::chrono::seconds(5), [this, index] {
+                return entered_.count(index) > 0;
+            });
+        }
+
+        bool waitExited(int index) {
+            std::unique_lock<std::mutex> lock(mu_);
+            return cv_.wait_for(lock, std::chrono::seconds(5), [this, index] {
+                return exited_.count(index) > 0;
+            });
+        }
+
+        Status getSegmentDesc(SegmentDescRef& desc,
+                              const std::string& segment_name) override {
+            int idx = 0;
+            CallSpec spec;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                idx = next_call_++;
+                if (idx < static_cast<int>(specs_.size())) {
+                    spec = specs_[idx];
+                } else {
+                    spec.name = segment_name;
+                }
+                entered_.insert(idx);
+                cv_.notify_all();
+                if (spec.gated) {
+                    cv_.wait(lock, [this, idx] {
+                        return release_all_ || released_.count(idx) > 0;
+                    });
+                }
+            }
+            struct ExitNotifier {
+                std::mutex& mu;
+                std::condition_variable& cv;
+                std::unordered_set<int>& exited;
+                int index;
+                ~ExitNotifier() {
+                    std::lock_guard<std::mutex> lock(mu);
+                    exited.insert(index);
+                    cv.notify_all();
+                }
+            } notifier{mu_, cv_, exited_, idx};
+            if (spec.fail) {
+                return Status::RpcServiceError("stale fetch failure");
+            }
+            auto result = std::make_shared<SegmentDesc>();
+            result->name = spec.name.empty() ? segment_name : spec.name;
+            result->type = SegmentType::Memory;
+            result->detail = MemorySegmentDesc{};
+            desc = result;
+            return Status::OK();
+        }
+
+        Status putSegmentDesc(SegmentDescRef&) override { return Status::OK(); }
+        Status deleteSegmentDesc(const std::string&) override {
+            return Status::OK();
+        }
+
+        int callCount() const {
+            std::lock_guard<std::mutex> lock(mu_);
+            return next_call_;
+        }
+
+       private:
+        mutable std::mutex mu_;
+        std::condition_variable cv_;
+        std::vector<CallSpec> specs_;
+        std::unordered_set<int> entered_;
+        std::unordered_set<int> released_;
+        std::unordered_set<int> exited_;
+        bool release_all_ = false;
+        int next_call_ = 0;
+    };
+
+    struct ReleaseAllGuard {
+        StagedFetchRegistry* registry;
+        ~ReleaseAllGuard() { registry->releaseAll(); }
+    };
+
+    // Case 1: stale in-flight background fetch fails after refreshRemote() and
+    // a new background fetch B is already in flight. A's late failure must not
+    // overwrite B or install a failure hold.
+    {
+        auto owned = std::make_unique<StagedFetchRegistry>();
+        auto* registry = owned.get();
+        registry->addCall({true, true, "stale_fail"});
+        registry->addCall({false, false, "refreshed"});
+        registry->addCall({true, false, "fresh_b"});
+        SegmentManager manager(std::move(owned));
+        ReleaseAllGuard release_guard{registry};
+        SegmentID id = 0;
+        ASSERT_TRUE(manager.openRemote(id, "peer").ok());
+
+        SegmentDescRef desc;
+        bool pending = false;
+        EXPECT_FALSE(manager.tryGetRemoteCached(desc, id, pending).ok());
+        EXPECT_TRUE(pending);
+        ASSERT_TRUE(registry->waitEntered(0));
+
+        ASSERT_TRUE(manager.refreshRemote("peer").ok());
+
+        pending = false;
+        EXPECT_FALSE(manager.tryGetRemoteCached(desc, id, pending).ok());
+        EXPECT_TRUE(pending);
+        ASSERT_TRUE(registry->waitEntered(2));
+
+        registry->releaseCall(0);
+        ASSERT_TRUE(registry->waitExited(0));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+        // B is still in flight; stale A's error must not have replaced it.
+        pending = false;
+        EXPECT_FALSE(manager.tryGetRemoteCached(desc, id, pending).ok());
+        EXPECT_TRUE(pending);
+        EXPECT_EQ(registry->callCount(), 3);
+
+        registry->releaseCall(2);
+        std::string name;
+        ASSERT_TRUE(waitNoWait(manager, id, name).ok());
+        EXPECT_EQ(name, "fresh_b");
+    }
+
+    // Case 2: stale in-flight background fetch succeeds late after
+    // refreshRemote() and B is in flight. A's late success must neither
+    // publish the stale descriptor nor erase B's inflight state.
+    {
+        auto owned = std::make_unique<StagedFetchRegistry>();
+        auto* registry = owned.get();
+        registry->addCall({true, false, "stale_ok"});
+        registry->addCall({false, false, "refreshed"});
+        registry->addCall({true, false, "fresh_b"});
+        SegmentManager manager(std::move(owned));
+        ReleaseAllGuard release_guard{registry};
+        SegmentID id = 0;
+        ASSERT_TRUE(manager.openRemote(id, "peer").ok());
+
+        SegmentDescRef desc;
+        bool pending = false;
+        EXPECT_FALSE(manager.tryGetRemoteCached(desc, id, pending).ok());
+        EXPECT_TRUE(pending);
+        ASSERT_TRUE(registry->waitEntered(0));
+
+        ASSERT_TRUE(manager.refreshRemote("peer").ok());
+
+        pending = false;
+        EXPECT_FALSE(manager.tryGetRemoteCached(desc, id, pending).ok());
+        EXPECT_TRUE(pending);
+        ASSERT_TRUE(registry->waitEntered(2));
+
+        registry->releaseCall(0);
+        ASSERT_TRUE(registry->waitExited(0));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+        // Must stay pending on B without launching a duplicate 4th fetch.
+        pending = false;
+        EXPECT_FALSE(manager.tryGetRemoteCached(desc, id, pending).ok());
+        EXPECT_TRUE(pending);
+        EXPECT_EQ(registry->callCount(), 3);
+
+        registry->releaseCall(2);
+        std::string name;
+        ASSERT_TRUE(waitNoWait(manager, id, name).ok());
+        EXPECT_EQ(name, "fresh_b");
+    }
+}
+
+TEST(SegmentManagerTest, RefreshRemoteFailsIfSegmentClosedConcurrently) {
+    auto owned = std::make_unique<GatedRegistry>();
+    auto* registry = owned.get();
+    SegmentManager manager(std::move(owned));
+    SegmentID id = 0;
+    ASSERT_TRUE(manager.openRemote(id, "peer").ok());
+
+    Status refresh_status = Status::OK();
+    std::thread refresher(
+        [&] { refresh_status = manager.refreshRemote("peer"); });
+    struct RefresherGuard {
+        GatedRegistry* registry;
+        std::thread& thread;
+        ~RefresherGuard() {
+            registry->open();
+            if (thread.joinable()) thread.join();
+        }
+    } refresher_guard{registry, refresher};
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (registry->calls.load() == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(registry->calls.load(), 1);
+
+    ASSERT_TRUE(manager.closeRemote(id).ok());
+    registry->open();
+    refresher.join();
+    EXPECT_FALSE(refresh_status.ok());
+}
+
 }  // namespace tent
 }  // namespace mooncake
