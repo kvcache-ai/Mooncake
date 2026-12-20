@@ -10,6 +10,7 @@
 
 #include <unistd.h>
 
+#include "client_rpc_service.h"
 #include "real_client.h"
 #include "file_storage.h"
 #include "test_server_helpers.h"
@@ -290,6 +291,44 @@ TEST_F(WeightColdWriteTest, FailedRangedChunksReleaseAdmissionWithoutCancel) {
         EXPECT_EQ(written.error(), ErrorCode::FILE_WRITE_FAIL);
         EXPECT_EQ(failed_cold_pwrite_calls.load(), index + 1);
     }
+}
+
+TEST_F(WeightColdWriteTest, SharedMainListenerServesColdWriteRpcHandlers) {
+    auto ports = getFreeTcpPorts(2);
+    ASSERT_EQ(ports.size(), 2u);
+    const auto main_dir = directory_ / "main-rpc";
+    std::filesystem::create_directories(main_dir);
+    RealClient main_owner;
+    ASSERT_TRUE(main_owner.setup_internal(
+        "127.0.0.1", server_.metadata_url(), 0, 1024 * 1024, "tcp", "",
+        server_.master_address(), nullptr, "", ports[1],
+        /*enable_ssd_offload=*/true, /*start_offload_rpc_server=*/false,
+        main_dir.string(), "default", false, DEFAULT_CLIENT_HTTP_PORT,
+        /*enable_embedded_master=*/false));
+    coro_rpc::coro_rpc_server main_server(1, ports[1], "127.0.0.1");
+    RegisterClientRpcService(main_server, main_owner);
+    main_server.async_start();
+    ASSERT_FALSE(main_server.get_errc());
+
+    const std::string main_endpoint = "127.0.0.1:" + std::to_string(ports[1]);
+    const ColdWriteRequest invalid{generate_uuid(), generate_uuid(), 1,
+                                   "default",       "missing",       4096,
+                                   NowMs() + 30000, std::nullopt};
+    ClientRequester requester;
+    const auto begun = requester.cold_write_begin(main_endpoint, invalid);
+    ASSERT_FALSE(begun);
+    EXPECT_EQ(begun.error(), ErrorCode::INVALID_WRITE);
+    const ColdWriteChunk chunk{invalid, "127.0.0.1:1", 0, 0, 4096};
+    const auto chunked = requester.cold_write_chunk(main_endpoint, chunk);
+    ASSERT_FALSE(chunked);
+    EXPECT_EQ(chunked.error(), ErrorCode::INVALID_WRITE);
+    EXPECT_TRUE(requester.cold_write_cancel(main_endpoint, invalid));
+    const auto finished = requester.cold_write_finish(main_endpoint, invalid);
+    ASSERT_FALSE(finished);
+    EXPECT_EQ(finished.error(), ErrorCode::INVALID_WRITE);
+
+    main_server.stop();
+    EXPECT_EQ(main_owner.tearDownAll(), 0);
 }
 
 }  // namespace

@@ -178,6 +178,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     device/sunrise_accelerator_device.cpp
     device/xpu_accelerator_device.cpp
     local_hot_cache.cpp
+    client_rpc_service.cpp
     store_c.cpp
     # The native ABI is also used by external Rust builds without WITH_STORE_RUST.
     ../rust/native/master_rpc.cpp
