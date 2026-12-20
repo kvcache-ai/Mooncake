@@ -1,7 +1,7 @@
 import os
 import socket
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
@@ -398,6 +398,7 @@ class EPHandle:
         self.channel_linked_list = channel_linked_list
         self.native_handle = native_handle
         self._generation = generation
+        self._layout_key: Optional[object] = None
 
         # Same convention as DeepEP: without a CPU sync this is an inferred upper
         # bound; after CPU sync it tracks the actual received-token count.
@@ -416,6 +417,36 @@ class _PreparedMembership:
     old_collectives: TCPStoreCollectives
     candidate: Optional[Any]
     consumed: bool = False
+
+
+@dataclass(frozen=True)
+class ExpertLayout:
+    """One layer's contiguous, evenly sharded experts for a single membership."""
+
+    buffer: "ElasticBuffer"
+    num_experts: int
+    num_ranks: int
+    generation: Optional[Tuple[int, ...]]
+    _key: object = field(default_factory=object, init=False, repr=False)
+
+    def _validate(self, handle: Optional[EPHandle]) -> None:
+        buf = self.buffer
+        if self.generation != buf._generation or self.num_ranks != buf.num_ranks:
+            raise RuntimeError("Expert layout is stale; rebind after scaling")
+        if handle is not None and handle._layout_key is not self._key:
+            raise ValueError("EPHandle belongs to another expert layout")
+
+    def dispatch(self, x, topk_idx=None, topk_weights=None, *, handle=None, **kwargs):
+        self._validate(handle)
+        result = self.buffer.dispatch(
+            x, topk_idx, topk_weights, self.num_experts, handle=handle, **kwargs
+        )
+        result[3]._layout_key = self._key
+        return result
+
+    def combine(self, x, handle, *args, **kwargs):
+        self._validate(handle)
+        return self.buffer.combine(x, handle, *args, **kwargs)
 
 
 class ElasticBuffer:
@@ -2318,6 +2349,10 @@ class ElasticBuffer:
             return max(1, min(24, sm_count // 4))
         return max(1, min(40, sm_count // 2, num_experts * max(1, num_topk)))
 
+    def bind_layout(self, num_experts: int) -> ExpertLayout:
+        """Bind once per MoE layer. Rebind after scaling or redistributing experts."""
+        return ExpertLayout(self, num_experts, self.num_ranks, self._generation)
+
     def dispatch(
         self,
         x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
@@ -2338,6 +2373,7 @@ class ElasticBuffer:
         EPHandle,
         EventOverlap,
     ]:
+        """Pass the global num_experts for fresh routes or reuse a cached handle."""
         if not self._active:
             raise RuntimeError("rank is outside the active ElasticBuffer membership")
         if self.runtime is None:
@@ -2362,7 +2398,9 @@ class ElasticBuffer:
             num_max_tokens_per_rank = (
                 num_max_tokens_per_rank or handle.num_max_tokens_per_rank
             )
-            num_experts = num_experts or handle.num_experts
+            if num_experts is not None and num_experts != handle.num_experts:
+                raise ValueError("num_experts conflicts with cached EPHandle")
+            num_experts = handle.num_experts
             expert_alignment = (
                 handle.expert_alignment
                 if expert_alignment is None
@@ -2375,6 +2413,8 @@ class ElasticBuffer:
                 raise AssertionError(
                     "topk_idx must be provided when cached handle is not provided"
                 )
+            if num_experts is None:
+                raise ValueError("num_experts is required for fresh dispatch")
             expert_alignment = 1 if expert_alignment is None else expert_alignment
             do_cpu_sync = True if do_cpu_sync is None else do_cpu_sync
         if do_expand:
@@ -2390,8 +2430,6 @@ class ElasticBuffer:
         assert x_data.dim() == 2 and x_data.is_contiguous()
         # The kernels copy scale factors as 4-byte packs.
         assert sf is None or (sf.dim() == 2 and sf.element_size() == 4)
-        if num_experts is None:
-            num_experts = int(torch.max(topk_idx).item()) + 1
         if num_max_tokens_per_rank is None:
             num_max_tokens_per_rank = self.num_max_tokens_per_rank or x_data.shape[0]
         if num_sms is None:
@@ -2761,4 +2799,4 @@ class ElasticBuffer:
         )
 
 
-__all__ = ["ElasticBuffer", "EPHandle", "EventOverlap"]
+__all__ = ["ElasticBuffer", "EPHandle", "EventOverlap", "ExpertLayout"]
