@@ -1,17 +1,18 @@
 use super::super::{
     cold_tier_device_id, current_time_ms, nof_backing_clock_segment, now_ms, registry,
-    ClockEntryId, ColdTierCleanupResult, ColdTierCompactionResult, ColdTierDeviceState,
-    ColdTierDeviceUpdate, ColdTierMaintenanceStats, ObjectRoute, OperationTracker,
-    PendingDeleteGcResult, PendingOffloadEntry, PendingOffloadMaterialization,
+    ClockEntryId, ColdReclaimDisposition, ColdTierCleanupResult, ColdTierCompactionResult,
+    ColdTierDeviceState, ColdTierDeviceUpdate, ColdTierMaintenanceStats, ObjectRoute,
+    OperationTracker, PendingDeleteGcResult, PendingOffloadEntry, PendingOffloadMaterialization,
     PendingOffloadPrepareOutcome, Result, RouteState, StorageOwnerState, StoreError,
     DEFAULT_COLD_TIER_CLEANUP_DEVICE_BATCH, DEFAULT_COLD_TIER_CLEANUP_VICTIM_BATCH,
     DEFAULT_OFFLOAD_MATERIALIZE_BATCH, DEFAULT_PENDING_DELETE_GC_BATCH,
 };
 use super::{
     backend_remove_cold_payload, backend_remove_pending_source, persistent_backing_contains_target,
+    same_cold_payload,
 };
 use mooncake_store_core::{ClientRuntimeId, ColdTierDeviceRecord};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 use tracing::{info, warn};
 
@@ -82,6 +83,125 @@ impl StorageOwnerState {
         }
         stats
     }
+    /// Reclaims extent store payload that no route references any more.
+    ///
+    /// Runs at most once per interval. The live locator index is rebuilt from
+    /// the route index for each device before a pass; a failed listing skips
+    /// that device because a partial view would make live payload look
+    /// orphaned.
+    pub(crate) fn sweep_extent_store_orphans(&self) -> Result<()> {
+        let now = current_time_ms();
+        let last = self
+            .extent_orphan_sweep_at_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        if now.saturating_sub(last) < extent_orphan_sweep_interval_ms() {
+            return Ok(());
+        }
+        if self
+            .extent_orphan_sweep_at_ms
+            .compare_exchange(
+                last,
+                now,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Ok(());
+        }
+        let Some(devices) = self.cold_tier_devices.devices.lock().snapshot() else {
+            return Ok(());
+        };
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_millis(
+                extent_orphan_sweep_grace_ms(),
+            ))
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let max_segments = extent_orphan_sweep_max_segments();
+        for device in devices {
+            let backing = mooncake_store_core::ColdBackingRoute {
+                owner: self.runtime.clone(),
+                cold_tier_id: device.device_id.clone(),
+                object_locator: String::new(),
+                length: 0,
+                checksum: None,
+                state: mooncake_store_core::ColdBackingState::Materialized,
+                replicas: Vec::new(),
+            };
+            let Ok(backend) = self.cold_tier_devices.backend_for(&backing) else {
+                continue;
+            };
+            if !backend.wants_orphan_sweep() {
+                continue;
+            }
+            // The route snapshot must not overlap a materialization that has
+            // written payload but has not published or rolled it back yet.
+            #[cfg(test)]
+            self.pending_offloads.note_orphan_sweep_wait();
+            let _publication_guard = self.pending_offloads.publication_gate.write();
+            #[cfg(test)]
+            self.pending_offloads.note_orphan_sweep_acquired();
+            let live = match self.extent_store_live_index(&device.device_id) {
+                Ok(live) => live,
+                Err(error) => {
+                    warn!(
+                        cold_tier_id = %device.device_id,
+                        %error,
+                        "extent store orphan sweep skipped: route index unavailable"
+                    );
+                    continue;
+                }
+            };
+            match backend.orphan_sweep(&live, max_segments, cutoff) {
+                Ok(Some(stats)) if stats.scanned_segments > 0 => {
+                    info!(
+                        cold_tier_id = %device.device_id,
+                        scanned_segments = stats.scanned_segments,
+                        reclaimed_records = stats.reclaimed_records,
+                        reclaimed_bytes = stats.reclaimed_bytes,
+                        unlinked_segments = stats.unlinked_segments,
+                        skipped_segments = stats.skipped_segments,
+                        deferred_records = stats.deferred_records,
+                        "extent store orphan sweep finished"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(
+                        cold_tier_id = %device.device_id,
+                        %error,
+                        "extent store orphan sweep failed"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds the set of payload blocks that live routes still reference on
+    /// one device. Primary and secondary copies on that device are both pinned.
+    /// Any listing error fails the whole pass for that device.
+    fn extent_store_live_index(
+        &self,
+        device_id: &str,
+    ) -> Result<super::super::extent_store_format::ExtentStoreLiveIndex> {
+        let routes = self.metadata.as_ref().list_object_routes_by_cold_backing(
+            &mooncake_store_core::ColdBackingRouteFilter {
+                device_id: Some(device_id.to_string()),
+                ..mooncake_store_core::ColdBackingRouteFilter::default()
+            },
+        )?;
+        let mut live = super::super::extent_store_format::ExtentStoreLiveIndex::default();
+        for route in routes {
+            let Some(cold_backing) = route.cold_backing.as_ref() else {
+                continue;
+            };
+            for locator in cold_backing.locators_on_cold_tier(device_id) {
+                live.insert_locator(locator);
+            }
+        }
+        Ok(live)
+    }
 
     pub(in super::super) fn garbage_collect_pending_delete_backings_bounded_for_device(
         &self,
@@ -91,138 +211,61 @@ impl StorageOwnerState {
         let tracker = OperationTracker::new("storage_owner_pending_delete_gc");
         let result = (|| {
             let limit = max_backings.max(1);
+            // Serialize scan progress, including calls made by device cleanup.
+            // Global and device-specific sweeps each retain their own position.
+            let mut cursors = self.pending_delete_gc_cursors.lock();
+            let scope = device_id.map(str::to_string);
             let routes = self.metadata.as_ref().list_object_routes_by_cold_backing(
                 &mooncake_store_core::ColdBackingRouteFilter {
-                    device_id: device_id.map(str::to_string),
-                    state: Some(mooncake_store_core::ColdBackingState::PendingDelete),
+                    device_id: scope.clone(),
+                    after_key: cursors.get(&scope).cloned(),
                     limit: Some(limit),
                     ..mooncake_store_core::ColdBackingRouteFilter::default()
                 },
             )?;
+            let exhausted = routes.len() < limit;
             let mut result = PendingDeleteGcResult::default();
-            for route in routes {
+            let mut live_foreign_owners = BTreeSet::new();
+            for listed_route in routes {
                 if result.scanned_routes >= limit {
                     break;
                 }
                 result.scanned_routes = result.scanned_routes.saturating_add(1);
-                let Some(cold_backing) = route.cold_backing.as_ref() else {
+                // Advance even when this entry is deferred or its reclaim fails.
+                // Update per entry so an error cannot skip the rest of the page.
+                cursors.insert(scope.clone(), listed_route.key.clone());
+                let Some(listed_backing) = listed_route.cold_backing.as_ref() else {
                     continue;
                 };
-                if cold_backing.state != mooncake_store_core::ColdBackingState::PendingDelete {
+                // Device-scoped GC reclaims the primary record. Replica copies are
+                // removed with that primary, not by a sweep of the replica device.
+                if scope
+                    .as_deref()
+                    .is_some_and(|device_id| listed_backing.cold_tier_id != device_id)
+                {
                     continue;
                 }
-
-                let backend = match self.cold_tier_devices.backend_for(cold_backing) {
-                    Ok(backend) => backend,
-                    Err(error) => {
-                        result.backend_errors = result.backend_errors.saturating_add(1);
-                        self.record_cold_tier_cleanup_error(
-                            cold_tier_device_id(cold_backing),
-                            &error,
-                        );
-                        continue;
-                    }
-                };
-                let removed_cold_payload =
-                    match backend_remove_cold_payload(backend.as_ref(), cold_backing) {
-                        Ok(removed) => removed,
-                        Err(error) => {
-                            result.backend_errors = result.backend_errors.saturating_add(1);
-                            self.record_cold_tier_cleanup_error(
-                                cold_tier_device_id(cold_backing),
-                                &error,
-                            );
-                            continue;
-                        }
-                    };
-                let removed_pending_source =
-                    match backend_remove_pending_source(backend.as_ref(), cold_backing) {
-                        Ok(removed) => removed,
-                        Err(error) => {
-                            result.backend_errors = result.backend_errors.saturating_add(1);
-                            self.record_cold_tier_cleanup_error(
-                                cold_tier_device_id(cold_backing),
-                                &error,
-                            );
-                            false
-                        }
-                    };
-
-                // Remove replicas (best-effort).
-                for replica in &cold_backing.replicas {
-                    let replica_backing = mooncake_store_core::ColdBackingRoute {
-                        owner: replica.owner.clone(),
-                        cold_tier_id: replica.cold_tier_id.clone(),
-                        object_locator: replica.object_locator.clone(),
-                        ..cold_backing.clone()
-                    };
-                    if let Ok(replica_backend) =
-                        self.cold_tier_devices.backend_for(&replica_backing)
-                    {
-                        let _ =
-                            backend_remove_cold_payload(replica_backend.as_ref(), &replica_backing);
-                        let _ = backend_remove_pending_source(
-                            replica_backend.as_ref(),
-                            &replica_backing,
-                        );
-                    }
+                if listed_backing.state != mooncake_store_core::ColdBackingState::PendingDelete
+                    && !(listed_route.state == RouteState::Deleting
+                        && listed_backing.state
+                            == mooncake_store_core::ColdBackingState::Materialized)
+                {
+                    continue;
                 }
-
-                let next = if route.replicas.is_empty() {
-                    None
-                } else {
-                    let mut next = route.clone();
-                    next.version = next.version.next();
-                    next.cold_backing = None;
-                    Some(next)
-                };
-                let cas = self.route_ops.compare_and_swap_route(
-                    &route.key,
-                    Some(route.version),
-                    next.as_ref(),
-                )?;
-                if cas.applied {
-                    info!(
-                        runtime = %self.runtime,
-                        key = %route.key.0,
-                        cold_tier_id = %cold_tier_device_id(cold_backing),
-                        object_locator = %cold_backing.object_locator,
-                        length = cold_backing.length,
-                        removed_cold_payload,
-                        removed_pending_source,
-                        route_deleted = next.is_none(),
-                        "cold_tier_gc_backing_removed"
-                    );
-                    result.cas_removed_routes = result.cas_removed_routes.saturating_add(1);
-                    if removed_cold_payload {
-                        result.backend_deleted = result.backend_deleted.saturating_add(1);
-                    } else {
-                        result.backend_missing = result.backend_missing.saturating_add(1);
-                    }
-                    if removed_pending_source {
-                        result.pending_source_deleted =
-                            result.pending_source_deleted.saturating_add(1);
-                    }
-                    self.apply_cold_tier_usage_delta(
-                        cold_tier_device_id(cold_backing),
-                        -(cold_backing.length as i64),
-                        0,
-                    )?;
-                    result.used_bytes_released = result
-                        .used_bytes_released
-                        .saturating_add(cold_backing.length);
-                    if let Some(next) = next.as_ref() {
-                        self.sync_route(next);
-                    } else {
-                        self.hot_replicas.remove_key(&route.key);
-                    }
-                } else if let Some(current) = cas.current.as_ref() {
-                    result.cas_conflicts = result.cas_conflicts.saturating_add(1);
-                    self.sync_route(current);
-                } else {
-                    result.cas_conflicts = result.cas_conflicts.saturating_add(1);
-                    self.hot_replicas.remove_key(&route.key);
+                // Only the backing owner can see its in-flight offload. Keep the
+                // index fallback for expired owners, whose local queue is gone.
+                let owner = &listed_backing.owner;
+                if *owner != self.runtime
+                    && (live_foreign_owners.contains(owner)
+                        || self.metadata.get_client_lease(owner)?.is_some())
+                {
+                    live_foreign_owners.insert(owner.clone());
+                    continue;
                 }
+                self.reclaim_pending_delete_cold_route(&listed_route, listed_backing, &mut result)?;
+            }
+            if exhausted {
+                cursors.remove(&scope);
             }
             Ok(result)
         })();
@@ -234,6 +277,333 @@ impl StorageOwnerState {
                 .unwrap_or_default(),
         );
         result
+    }
+
+    /// Reclaim one pending-delete cold backing that has already been listed by
+    /// the Redis index GC or queued by the owner-local cold reclaim queue. The
+    /// route is re-claimed under CAS via claim_cold_backing_for_gc, so the
+    /// confirmation stays fail-closed; the payload delete and unconditional
+    /// used_bytes release are shared by both callers.
+    fn reclaim_pending_delete_cold_route(
+        &self,
+        listed_route: &ObjectRoute,
+        listed_backing: &mooncake_store_core::ColdBackingRoute,
+        result: &mut PendingDeleteGcResult,
+    ) -> Result<ColdReclaimDisposition> {
+        let Some(route) = self.claim_cold_backing_for_gc(listed_route, listed_backing)? else {
+            return Ok(ColdReclaimDisposition::NotEligible);
+        };
+        let cold_backing = route
+            .cold_backing
+            .as_ref()
+            .expect("GC claim retains cold backing")
+            .clone();
+
+        let backend = match self.cold_tier_devices.backend_for(&cold_backing) {
+            Ok(backend) => backend,
+            Err(error) => {
+                result.backend_errors = result.backend_errors.saturating_add(1);
+                self.record_cold_tier_cleanup_error(cold_tier_device_id(&cold_backing), &error);
+                return Ok(ColdReclaimDisposition::NotEligible);
+            }
+        };
+        let removed_cold_payload =
+            match backend_remove_cold_payload(backend.as_ref(), &cold_backing) {
+                Ok(removed) => removed,
+                Err(error) => {
+                    result.backend_errors = result.backend_errors.saturating_add(1);
+                    self.record_cold_tier_cleanup_error(cold_tier_device_id(&cold_backing), &error);
+                    return Ok(ColdReclaimDisposition::NotEligible);
+                }
+            };
+        let removed_pending_source =
+            match backend_remove_pending_source(backend.as_ref(), &cold_backing) {
+                Ok(removed) => removed,
+                Err(error) => {
+                    result.backend_errors = result.backend_errors.saturating_add(1);
+                    self.record_cold_tier_cleanup_error(cold_tier_device_id(&cold_backing), &error);
+                    return Ok(ColdReclaimDisposition::NotEligible);
+                }
+            };
+
+        // Remove replicas (best-effort).
+        for replica in &cold_backing.replicas {
+            let replica_backing = mooncake_store_core::ColdBackingRoute {
+                owner: replica.owner.clone(),
+                cold_tier_id: replica.cold_tier_id.clone(),
+                object_locator: replica.object_locator.clone(),
+                ..cold_backing.clone()
+            };
+            if let Ok(replica_backend) = self.cold_tier_devices.backend_for(&replica_backing) {
+                let _ = backend_remove_cold_payload(replica_backend.as_ref(), &replica_backing);
+                let _ = backend_remove_pending_source(replica_backend.as_ref(), &replica_backing);
+            }
+        }
+
+        let next = if route.state == RouteState::Deleting || route.replicas.is_empty() {
+            None
+        } else {
+            let mut next = route.clone();
+            next.version = next.version.next();
+            next.cold_backing = None;
+            Some(next)
+        };
+        let cas = self.route_ops.compare_and_swap_route(
+            &route.key,
+            Some(route.version),
+            next.as_ref(),
+        )?;
+        if cas.applied {
+            info!(
+                runtime = %self.runtime,
+                key = %route.key.0,
+                cold_tier_id = %cold_tier_device_id(&cold_backing),
+                object_locator = %cold_backing.object_locator,
+                length = cold_backing.length,
+                removed_cold_payload,
+                removed_pending_source,
+                route_deleted = next.is_none(),
+                "cold_tier_gc_backing_removed"
+            );
+            result.cas_removed_routes = result.cas_removed_routes.saturating_add(1);
+            if removed_cold_payload {
+                result.backend_deleted = result.backend_deleted.saturating_add(1);
+            } else {
+                result.backend_missing = result.backend_missing.saturating_add(1);
+            }
+            if removed_pending_source {
+                result.pending_source_deleted = result.pending_source_deleted.saturating_add(1);
+            }
+            // A provider-addressed physical target accounts its own bytes; the route only holds
+            // placement, so there is no local device usage to release.
+            if !self
+                .cold_tier_devices
+                .nof_targets
+                .is_physical_target(cold_tier_device_id(&cold_backing))
+            {
+                self.apply_cold_tier_usage_delta(
+                    cold_tier_device_id(&cold_backing),
+                    -(cold_backing.length as i64),
+                    0,
+                )?;
+            }
+            result.used_bytes_released = result
+                .used_bytes_released
+                .saturating_add(cold_backing.length);
+            if let Some(next) = next.as_ref() {
+                self.sync_route(next);
+            } else {
+                self.enqueue_local_hot_reclaims(&route);
+                self.hot_replicas.remove_key(&route.key);
+            }
+            Ok(ColdReclaimDisposition::Reclaimed)
+        } else if let Some(current) = cas.current.as_ref() {
+            result.cas_conflicts = result.cas_conflicts.saturating_add(1);
+            self.sync_route(current);
+            Ok(ColdReclaimDisposition::Conflict)
+        } else {
+            result.cas_conflicts = result.cas_conflicts.saturating_add(1);
+            self.hot_replicas.remove_key(&route.key);
+            Ok(ColdReclaimDisposition::Gone)
+        }
+    }
+
+    /// Owner-local drain step for one queued cold delete token. Returns Ok(true)
+    /// when the token can be completed (payload reclaimed, or the route/backing
+    /// is already gone or replaced by a newer generation) and Ok(false) when the
+    /// reclaim must be retried later. Confirmation is a point lookup by route
+    /// key; no metadata scan is performed on this path.
+    pub(in super::super) fn reclaim_queued_cold_delete(
+        &self,
+        route_key: &mooncake_store_core::ObjectKey,
+        identity: &crate::control_plane::ColdDeleteTarget,
+    ) -> Result<bool> {
+        let Some(route) = self.route_ops.load_route(route_key)? else {
+            return Ok(true);
+        };
+        let Some(backing) = route.cold_backing.as_ref() else {
+            return Ok(true);
+        };
+        if backing.owner != identity.owner
+            || backing.cold_tier_id != identity.cold_tier_id
+            || backing.object_locator != identity.object_locator
+        {
+            // The route now carries a different cold generation; token is stale.
+            return Ok(true);
+        }
+        let mut result = PendingDeleteGcResult::default();
+        match self.reclaim_pending_delete_cold_route(&route, backing, &mut result)? {
+            ColdReclaimDisposition::Reclaimed | ColdReclaimDisposition::Gone => Ok(true),
+            ColdReclaimDisposition::NotEligible | ColdReclaimDisposition::Conflict => Ok(false),
+        }
+    }
+
+    fn claim_cold_backing_for_gc(
+        &self,
+        listed_route: &ObjectRoute,
+        listed_backing: &mooncake_store_core::ColdBackingRoute,
+    ) -> Result<Option<ObjectRoute>> {
+        let Some(current) = self.route_ops.load_route(&listed_route.key)? else {
+            self.hot_replicas.remove_key(&listed_route.key);
+            return Ok(None);
+        };
+        let Some(current_backing) = current.cold_backing.as_ref() else {
+            self.sync_route(&current);
+            return Ok(None);
+        };
+        if !same_cold_payload(current_backing, listed_backing) {
+            self.sync_route(&current);
+            return Ok(None);
+        }
+        let eligible = match current.state {
+            RouteState::Active => {
+                current_backing.state == mooncake_store_core::ColdBackingState::PendingDelete
+            }
+            RouteState::Deleting => matches!(
+                current_backing.state,
+                mooncake_store_core::ColdBackingState::Materialized
+                    | mooncake_store_core::ColdBackingState::PendingDelete
+            ),
+            _ => false,
+        };
+        if !eligible {
+            self.sync_route(&current);
+            return Ok(None);
+        }
+        // Materialized becomes visible before the offload settles device usage.
+        if self.pending_offloads.is_settling(current_backing) {
+            return Ok(None);
+        }
+        let mut claimed = current.clone();
+        claimed.version = claimed.version.next();
+        if let Some(backing) = claimed.cold_backing.as_mut() {
+            backing.state = mooncake_store_core::ColdBackingState::PendingDelete;
+        }
+        let cas = self.route_ops.compare_and_swap_route(
+            &current.key,
+            Some(current.version),
+            Some(&claimed),
+        )?;
+        if cas.applied {
+            self.sync_route(&claimed);
+            Ok(Some(claimed))
+        } else {
+            if let Some(current) = cas.current.as_ref() {
+                self.sync_route(current);
+            }
+            Ok(None)
+        }
+    }
+
+    /// CAS a Materialized backing into PendingDelete, keeping the payload described by
+    /// `expected_backing`.
+    fn mark_materialized_cold_backing_pending_delete(
+        &self,
+        route: &ObjectRoute,
+        expected_backing: &mooncake_store_core::ColdBackingRoute,
+        require_hot_replica: bool,
+    ) -> Result<Option<ObjectRoute>> {
+        let Some(current_backing) = route.cold_backing.as_ref() else {
+            self.sync_route(route);
+            return Ok(None);
+        };
+        if route.state != RouteState::Active
+            || current_backing.state != mooncake_store_core::ColdBackingState::Materialized
+            || !same_cold_payload(current_backing, expected_backing)
+            || (require_hot_replica && route.replicas.is_empty())
+        {
+            self.sync_route(route);
+            return Ok(None);
+        }
+        let mut pending = route.clone();
+        pending.version = pending.version.next();
+        pending
+            .cold_backing
+            .as_mut()
+            .expect("materialized cold backing was checked")
+            .state = mooncake_store_core::ColdBackingState::PendingDelete;
+        let cas = self.route_ops.compare_and_swap_route(
+            &route.key,
+            Some(route.version),
+            Some(&pending),
+        )?;
+        if cas.applied {
+            self.sync_route(&pending);
+            return Ok(Some(pending));
+        }
+        if let Some(current) = cas.current.as_ref() {
+            self.sync_route(current);
+        } else {
+            self.hot_replicas.remove_key(&route.key);
+        }
+        Ok(None)
+    }
+
+    /// Reconcile an explicit provider miss: drop only the replica the caller observed, and only
+    /// while the route still has the version that observed it.
+    pub(in super::super) fn reconcile_missing_physical_nof_backing(
+        &self,
+        listed_route: &ObjectRoute,
+        listed_backing: &mooncake_store_core::ColdBackingRoute,
+    ) -> Result<bool> {
+        if !self
+            .cold_tier_devices
+            .nof_targets
+            .is_physical_target(cold_tier_device_id(listed_backing))
+        {
+            return Ok(false);
+        }
+        let Some(current) = self.route_ops.load_route(&listed_route.key)? else {
+            self.hot_replicas.remove_key(&listed_route.key);
+            return Ok(true);
+        };
+        if current.version != listed_route.version {
+            self.sync_route(&current);
+            return Ok(false);
+        }
+        let Some(pending) =
+            self.mark_materialized_cold_backing_pending_delete(&current, listed_backing, false)?
+        else {
+            return Ok(false);
+        };
+        let backing = pending
+            .cold_backing
+            .as_ref()
+            .expect("pending route retains its cold backing")
+            .clone();
+        let mut result = PendingDeleteGcResult::default();
+        Ok(matches!(
+            self.reclaim_pending_delete_cold_route(&pending, &backing, &mut result)?,
+            ColdReclaimDisposition::Reclaimed | ColdReclaimDisposition::Gone
+        ))
+    }
+
+    fn enqueue_local_hot_reclaims(&self, route: &ObjectRoute) {
+        let entries = route
+            .replicas
+            .iter()
+            .filter(|replica| replica.owner == self.runtime)
+            .filter_map(|replica| {
+                let allocation_id = replica.allocation_id.filter(|id| *id != 0)?;
+                Some(crate::control_plane::DeletePendingEntry {
+                    route_key: route.key.clone(),
+                    identity: Some(mooncake_store_core::AllocationRouteIdentity {
+                        owner: replica.owner.clone(),
+                        segment_name: replica.segment_name.clone(),
+                        offset_bytes: replica.segment_offset,
+                        length_bytes: replica.length,
+                        allocation_id,
+                    }),
+                    cold_backing: None,
+                    reclaim_grace_ms: 0,
+                    prepare_only: false,
+                    expected_route_version: Some(route.version),
+                })
+            })
+            .collect::<Vec<_>>();
+        if !entries.is_empty() {
+            let _ = self.enqueue_delete_pending(&entries);
+        }
     }
 
     pub(in super::super) fn free_cold_tier_until_low_watermark(&self) -> Result<usize> {
@@ -324,6 +694,13 @@ impl StorageOwnerState {
             max_victims_per_device,
         )?;
         Self::merge_cleanup_result(&mut nof_downline, nof_watermark);
+        let physical_nof_watermark = self.free_physical_nof_targets_until_low_watermark(
+            high_bytes,
+            low_bytes,
+            max_devices,
+            max_victims_per_device,
+        )?;
+        Self::merge_cleanup_result(&mut nof_downline, physical_nof_watermark);
         let nof_result = nof_downline;
         let devices = self
             .metadata
@@ -391,6 +768,59 @@ impl StorageOwnerState {
                 low_bytes,
                 max_victims_per_target,
             )
+        })
+    }
+
+    fn free_physical_nof_targets_until_low_watermark(
+        &self,
+        high_bytes: u64,
+        low_bytes: u64,
+        max_targets: usize,
+        max_victims_per_target: usize,
+    ) -> Result<ColdTierCleanupResult> {
+        let targets = self
+            .cold_tier_devices
+            .nof_targets
+            .physical_target_ids()
+            .into_iter()
+            .filter_map(|target_id| {
+                if !self
+                    .cold_tier_devices
+                    .nof_targets
+                    .controls_physical_target(&target_id)
+                {
+                    return None;
+                }
+                match self.physical_nof_used_bytes(&target_id) {
+                    Ok(Some(used_bytes)) if used_bytes >= high_bytes => {
+                        Some(Ok((target_id, used_bytes)))
+                    }
+                    Ok(_) => None,
+                    Err(error) => Some(Err(error)),
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.free_targets_until_low_watermark(targets, low_bytes, max_targets, |target_id| {
+            Self::free_backings_until_low_watermark(
+                low_bytes,
+                max_victims_per_target,
+                || self.physical_nof_used_bytes(target_id),
+                || self.free_one_cold_tier_backing_lru(target_id, true),
+            )
+        })
+    }
+
+    fn physical_nof_used_bytes(&self, target_id: &str) -> Result<Option<u64>> {
+        let Some(health) = self
+            .cold_tier_devices
+            .nof_targets
+            .refresh_physical_target_health(target_id)?
+        else {
+            return Ok(None);
+        };
+        Ok(match (health.capacity_bytes, health.available_bytes) {
+            (Some(capacity), Some(available)) => Some(capacity.saturating_sub(available)),
+            _ => None,
         })
     }
 
@@ -492,7 +922,7 @@ impl StorageOwnerState {
                     .get_cold_tier_device(device_id)?
                     .map(|device| device.used_bytes.saturating_add(device.reserved_bytes)))
             },
-            || self.free_one_cold_tier_backing_lru(device_id),
+            || self.free_one_cold_tier_backing_lru(device_id, false),
         )
     }
 
@@ -579,7 +1009,7 @@ impl StorageOwnerState {
             // Step 1: Mark Materialized cold backings as PendingDelete.
             let mut marked = 0usize;
             for _ in 0..MAX_INLINE_GC_VICTIMS {
-                if self.free_one_cold_tier_backing_lru(&device.device_id)? {
+                if self.free_one_cold_tier_backing_lru(&device.device_id, false)? {
                     marked += 1;
                 } else {
                     break;
@@ -637,6 +1067,11 @@ impl StorageOwnerState {
                 skipped_still_referenced: true,
                 ..crate::control_plane::ColdReclaimResult::default()
             });
+        }
+        if self.pending_offloads.is_settling(cold_backing) {
+            return Err(StoreError::Backpressure(
+                "cold backing usage settlement is still in flight".to_string(),
+            ));
         }
         let backend = self.cold_tier_devices.backend_for(cold_backing)?;
         let removed_cold_payload = backend_remove_cold_payload(backend.as_ref(), cold_backing)?;
@@ -805,9 +1240,13 @@ impl StorageOwnerState {
         Ok(restored)
     }
 
-    fn free_one_cold_tier_backing_lru(&self, device_id: &str) -> Result<bool> {
+    fn free_one_cold_tier_backing_lru(
+        &self,
+        device_id: &str,
+        reclaim_immediately: bool,
+    ) -> Result<bool> {
         Self::free_one_clock_backing(
-            || self.hot_replicas.eviction_budget(),
+            || self.hot_replicas.candidate_budget(),
             || {
                 self.hot_replicas.pick_victim(
                     None,
@@ -815,7 +1254,27 @@ impl StorageOwnerState {
                     self.offload_priority.eviction_scan_limit,
                 )
             },
-            |victim| self.free_cold_tier_candidate(victim, device_id),
+            |victim| {
+                if !self.free_cold_tier_candidate(victim, device_id)? {
+                    return Ok(false);
+                }
+                if !reclaim_immediately {
+                    return Ok(true);
+                }
+                // The provider reports capacity, not per-route usage, so a watermark pass must
+                // delete the value in the same pass that marks it.
+                let Some(route) = self.route_ops.load_route(&victim.route_key)? else {
+                    return Ok(true);
+                };
+                let Some(backing) = route.cold_backing.clone() else {
+                    return Ok(true);
+                };
+                let mut result = PendingDeleteGcResult::default();
+                Ok(matches!(
+                    self.reclaim_pending_delete_cold_route(&route, &backing, &mut result)?,
+                    ColdReclaimDisposition::Reclaimed | ColdReclaimDisposition::Gone
+                ))
+            },
             || self.rebuild_clock(),
         )
     }
@@ -825,6 +1284,9 @@ impl StorageOwnerState {
             self.hot_replicas.remove_id(victim);
             return Ok(false);
         };
+        if route.is_hard_pinned() {
+            return Ok(false);
+        }
         if route.state != RouteState::Active {
             self.hot_replicas.remove_id(victim);
             return Ok(false);
@@ -833,22 +1295,14 @@ impl StorageOwnerState {
             self.sync_route(&route);
             return Ok(false);
         };
-        if cold_backing.cold_tier_id != device_id
-            || cold_backing.state != mooncake_store_core::ColdBackingState::Materialized
-            || route.replicas.is_empty()
-        {
+        if cold_backing.cold_tier_id != device_id {
             self.sync_route(&route);
             return Ok(false);
         }
-        let mut next = route.clone();
-        next.version = next.version.next();
-        if let Some(next_backing) = next.cold_backing.as_mut() {
-            next_backing.state = mooncake_store_core::ColdBackingState::PendingDelete;
-        }
-        let cas =
-            self.route_ops
-                .compare_and_swap_route(&route.key, Some(route.version), Some(&next))?;
-        if cas.applied {
+        if self
+            .mark_materialized_cold_backing_pending_delete(&route, cold_backing, true)?
+            .is_some()
+        {
             info!(
                 runtime = %self.runtime,
                 key = %route.key.0,
@@ -856,12 +1310,7 @@ impl StorageOwnerState {
                 cold_backing_length = cold_backing.length,
                 "cold_tier_backing_marked_pending_delete"
             );
-            self.sync_route(&next);
             return Ok(true);
-        }
-        match cas.current.as_ref() {
-            Some(current) => self.sync_route(current),
-            None => self.hot_replicas.remove_id(victim),
         }
         Ok(false)
     }
@@ -869,7 +1318,7 @@ impl StorageOwnerState {
     fn free_one_managed_nof_backing(&self, target_id: &str) -> Result<bool> {
         let preferred = nof_backing_clock_segment(target_id);
         Self::free_one_clock_backing(
-            || self.nof_backings.eviction_budget(),
+            || self.nof_backings.candidate_budget(),
             || {
                 self.nof_backings.pick_victim(
                     Some(&preferred),
@@ -890,13 +1339,13 @@ impl StorageOwnerState {
     }
 
     fn free_one_clock_backing(
-        eviction_budget: impl Fn() -> usize,
+        candidate_budget: impl Fn() -> usize,
         mut pick_victim: impl FnMut() -> Option<ClockEntryId>,
         mut free_candidate: impl FnMut(&ClockEntryId) -> Result<bool>,
         mut rebuild: impl FnMut() -> Result<()>,
     ) -> Result<bool> {
         for pass in 0..=1usize {
-            for _ in 0..eviction_budget().max(1) {
+            for _ in 0..candidate_budget().max(1) {
                 let Some(victim) = pick_victim() else {
                     break;
                 };
@@ -916,6 +1365,9 @@ impl StorageOwnerState {
             self.nof_backings.remove_id(victim);
             return Ok(false);
         };
+        if route.is_hard_pinned() {
+            return Ok(false);
+        }
         let Some(backing) = route.nof_backing.as_ref() else {
             self.nof_backings.remove_id(victim);
             return Ok(false);
@@ -1254,4 +1706,41 @@ impl StorageOwnerState {
         self.cold_tier_devices
             .release_nof_ownership_on_shutdown(control_client);
     }
+}
+
+const DEFAULT_EXTENT_ORPHAN_SWEEP_INTERVAL_MS: u64 = 300_000;
+const DEFAULT_EXTENT_ORPHAN_SWEEP_GRACE_MS: u64 = 300_000;
+const DEFAULT_EXTENT_ORPHAN_SWEEP_SEGMENTS: usize = 8;
+
+fn extent_orphan_sweep_env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn extent_orphan_sweep_interval_ms() -> u64 {
+    extent_orphan_sweep_env_u64(
+        "MC_STORE_RS_EXTENT_ORPHAN_SWEEP_INTERVAL_MS",
+        DEFAULT_EXTENT_ORPHAN_SWEEP_INTERVAL_MS,
+    )
+    .max(1_000)
+}
+
+/// Payload written this recently may still be waiting for its route CAS, so a
+/// sweep never treats it as an orphan.
+fn extent_orphan_sweep_grace_ms() -> u64 {
+    extent_orphan_sweep_env_u64(
+        "MC_STORE_RS_EXTENT_ORPHAN_SWEEP_GRACE_MS",
+        DEFAULT_EXTENT_ORPHAN_SWEEP_GRACE_MS,
+    )
+}
+
+fn extent_orphan_sweep_max_segments() -> usize {
+    usize::try_from(extent_orphan_sweep_env_u64(
+        "MC_STORE_RS_EXTENT_ORPHAN_SWEEP_SEGMENTS",
+        DEFAULT_EXTENT_ORPHAN_SWEEP_SEGMENTS as u64,
+    ))
+    .unwrap_or(DEFAULT_EXTENT_ORPHAN_SWEEP_SEGMENTS)
+    .max(1)
 }

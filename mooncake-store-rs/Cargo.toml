@@ -3,7 +3,10 @@ members = [
     "crates/mooncake-store-rs-transport-sys",
     "crates/mooncake-store-rs-transport",
     "crates/mooncake-store-core",
+    "crates/mooncake-store-lifecycle",
+    "crates/mooncake-store-authority",
     "crates/mooncake-store-route",
+    "crates/mooncake-store-peer-rpc",
     "crates/mooncake-store-transport-core",
     "crates/mooncake-store-rs-metadata",
     "crates/mooncake-store-client",
@@ -29,6 +32,7 @@ warnings = "deny"
 clap = { version = "4", features = ["derive", "env"] }
 ctrlc = { version = "3", features = ["termination"] }
 dashmap = "6"
+hashlink = "0.12"
 parking_lot = "0.12"
 pyo3 = { version = "0.24", features = ["multiple-pymethods"] }
 serde = { version = "1", features = ["derive"] }

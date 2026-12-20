@@ -21,6 +21,7 @@ jobs:
     with:
       architecture: ${{ matrix.architecture }}
       artifact-prefix: ${{ matrix.artifact-prefix }}
+      use-tent: true
 
   publish-release:
     needs: build
@@ -32,3 +33,148 @@ jobs:
       artifact-pattern: 'mooncake-wheel*'
     secrets:
       pypi-token: ${{ secrets.PYPI_API_TOKEN }}
+
+  # Side channel for public release announcements. Runs only on
+  # kvcache-ai/Mooncake for stable tags (vX.Y.Z / vX.Y.Z.postN) after every
+  # upstream job succeeds (no always()), so pre-release tags, failures, and
+  # cancellations never post. Empty webhook exits 0 and continue-on-error keeps
+  # a Slack outage from failing a completed release. No environment: does not
+  # wait on protection rules.
+  notify-slack:
+    name: Notify Slack
+    needs: [build, publish-release]
+    if: >-
+      ${{ github.repository == 'kvcache-ai/Mooncake' &&
+          needs.build.result == 'success' &&
+          needs.publish-release.result == 'success' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions: {}
+    steps:
+      - name: Post release announcement
+        env:
+          SLACK_RELEASE_WEBHOOK_URL: ${{ secrets.SLACK_RELEASE_WEBHOOK_URL }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REPOSITORY:-}" != "kvcache-ai/Mooncake" ]; then
+            echo "Skipping Slack notification outside kvcache-ai/Mooncake."
+            exit 0
+          fi
+          release_tag="${RELEASE_TAG:-}"
+          stable_tag_pattern='^v[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$'
+          if [[ ! "$release_tag" =~ $stable_tag_pattern ]]; then
+            echo "Skipping Slack notification for non-stable tag: ${release_tag:-<empty>}."
+            exit 0
+          fi
+          webhook="${SLACK_RELEASE_WEBHOOK_URL:-}"
+          if [ -z "${webhook//[[:space:]]/}" ]; then
+            echo "SLACK_RELEASE_WEBHOOK_URL is unset; skipping Slack notification."
+            exit 0
+          fi
+
+          payload_file="$(mktemp)"
+          response_file="$(mktemp)"
+          trap 'rm -f "$payload_file" "$response_file"' EXIT
+          python3 - <<'PY' >"$payload_file"
+          import json
+          import os
+          from urllib.parse import quote
+
+
+          def escape_mrkdwn(value):
+              return (
+                  value.replace("&", "&amp;")
+                  .replace("<", "&lt;")
+                  .replace(">", "&gt;")
+              )
+
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          version = tag[1:] if tag.startswith("v") else tag
+          short_sha = os.environ["COMMIT_SHA"][:7]
+          actor = os.environ["ACTOR"]
+          server_url = os.environ["SERVER_URL"].rstrip("/")
+          repository = os.environ["GITHUB_REPOSITORY"]
+          run_url = os.environ["RUN_URL"]
+
+          safe_tag = escape_mrkdwn(tag)
+          safe_version = escape_mrkdwn(version)
+          safe_actor = escape_mrkdwn(actor)
+
+          gh_release_url = (
+              f"{server_url}/{repository}/releases/tag/"
+              f"{quote(tag, safe='.-+_')}"
+          )
+          pypi_url = (
+              "https://pypi.org/project/mooncake-transfer-engine/"
+              f"{quote(version, safe='.-+_')}/"
+          )
+
+          context = (
+              f"*Version:* `{safe_version}` (`{safe_tag}`)\n"
+              f"*Commit:* `{short_sha}` · *Actor:* `{safe_actor}`"
+          )
+          links = "\n".join(
+              [
+                  f"• *GitHub Release:* <{gh_release_url}|{safe_tag}>",
+                  f"• *PyPI:* <{pypi_url}|mooncake-transfer-engine=={safe_version}>",
+                  f"• *Workflow:* <{run_url}|view run>",
+              ]
+          )
+
+          payload = {
+              "text": f"Mooncake {tag} released — {gh_release_url}",
+              "attachments": [
+                  {
+                      "color": "good",
+                      "blocks": [
+                          {
+                              "type": "header",
+                              "text": {
+                                  "type": "plain_text",
+                                  "text": f"Mooncake Release: {tag}"[:150],
+                                  "emoji": True,
+                              },
+                          },
+                          {
+                              "type": "section",
+                              "text": {"type": "mrkdwn", "text": context},
+                          },
+                          {
+                              "type": "section",
+                              "text": {
+                                  "type": "mrkdwn",
+                                  "text": "*Links*\n" + links,
+                              },
+                          },
+                      ],
+                  }
+              ],
+          }
+          print(json.dumps(payload, ensure_ascii=False))
+          PY
+
+          # stderr is discarded: curl includes the request URL in some errors.
+          http_code="$(
+            curl --silent \
+              --output "$response_file" \
+              --write-out "%{http_code}" \
+              --request POST \
+              --header "Content-Type: application/json; charset=utf-8" \
+              --data-binary @"$payload_file" \
+              --max-time 20 \
+              --url "$webhook" \
+              2>/dev/null
+          )" || true
+          if [ "$http_code" != "200" ]; then
+            echo "Slack notification failed with HTTP ${http_code:-000}."
+            exit 1
+          fi
+          echo "Posted release announcement to Slack."

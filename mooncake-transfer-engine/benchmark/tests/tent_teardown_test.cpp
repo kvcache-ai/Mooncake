@@ -14,14 +14,20 @@
 
 #include "tent_backend.h"
 #include "split_output.h"
+#include "tent/thirdparty/nlohmann/json.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/runtime/transport.h"
+#include "batch_submit.h"
 
 #include <gtest/gtest.h>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <functional>
 #include <optional>
+#include <thread>
 #include <unistd.h>
 
 namespace mooncake {
@@ -30,17 +36,22 @@ class TransferEngineImplTestPeer {
    public:
     static void install(tent::TransferEngine& engine,
                         std::shared_ptr<tent::Transport> transport) {
+        // Keep ordinary batches independent of MC_BATCH_SUBMIT_* settings.
+        engine.batch_submit_executor_ = std::make_shared<BatchSubmitExecutor>(
+            BatchSubmitExecutor::Config{});
         engine.impl_->swapTransportForTest(tent::RDMA, std::move(transport));
     }
     static std::weak_ptr<tent::ControlService> metadata(
         const tent::TransferEngine& engine) {
         return engine.impl_->metadata_;
     }
+    static void enableParallelBatchSubmit(tent::TransferEngine& engine) {
+        engine.batch_submit_executor_ = std::make_shared<BatchSubmitExecutor>(
+            BatchSubmitExecutor::Config{1, 1, 4});
+    }
 };
 
 namespace tent {
-
-extern std::atomic<bool> g_tent_running;
 
 class TENTBenchRunnerTestPeer {
    public:
@@ -54,6 +65,11 @@ class TENTBenchRunnerTestPeer {
     }
     static uint64_t abandoned(const TENTBenchRunner& runner) {
         return runner.abandoned_batches_.load();
+    }
+    // What a failed worker or a stop signal does to a running transfer.
+    static void stop(TENTBenchRunner& runner) { runner.noteTransferFailed(); }
+    static bool running(const TENTBenchRunner& runner) {
+        return runner.running();
     }
 };
 
@@ -73,12 +89,15 @@ class NoQuiesceTransport : public Transport {
     Mode mode = Mode::Completed;
     int polls = 0, freed_batches = 0, removed_buffers = 0, freed_buffers = 0;
     Batch* pending = nullptr;
+    std::function<void()> on_stop;
+    std::function<void()> on_free;
 
     Status allocateSubBatch(SubBatchRef& batch, size_t) override {
         batch = new Batch;
         return Status::OK();
     }
     Status freeSubBatch(SubBatchRef& batch) override {
+        if (on_free) on_free();
         ++freed_batches;
         if (pending == batch) pending = nullptr;
         delete batch;
@@ -109,7 +128,7 @@ class NoQuiesceTransport : public Transport {
             status = {TransferStatusEnum::COMPLETED,
                       static_cast<Batch*>(batch)->requests.at(task).length};
         } else {
-            g_tent_running.store(false);
+            if (on_stop) on_stop();
             status = {TransferStatusEnum::PENDING, 0};
         }
         return Status::OK();
@@ -132,6 +151,7 @@ class NoQuiesceTransport : public Transport {
         ++removed_buffers;
         return Status::OK();
     }
+    bool supportsParallelBatchSubmit() const override { return true; }
 };
 
 class TENTTeardownTest : public testing::TestWithParam<bool> {
@@ -146,8 +166,13 @@ class TENTTeardownTest : public testing::TestWithParam<bool> {
         config->set("rpc_server_hostname", "127.0.0.1");
         config->set("rpc_server_port", 0);
         config->set("log_level", "warning");
-        for (const auto* name : {"rdma", "tcp", "hp_tcp", "shm", "io_uring"})
-            config->set(std::string("transports/") + name + "/enable", false);
+        // Only the injected transport participates in admission and teardown.
+        for (int type = 1; type < kSupportedTransportTypes; ++type)
+            config->set("transports/" +
+                            std::string(transportTypeName(
+                                static_cast<TransportType>(type))) +
+                            "/enable",
+                        false);
         auto engine = std::make_unique<TransferEngine>(config);
         ASSERT_TRUE(engine->available());
         engine_ = engine.get();
@@ -167,7 +192,9 @@ class TENTTeardownTest : public testing::TestWithParam<bool> {
             std::string error;
             ASSERT_TRUE(openSplitOutput(path_, &error)) << error;
         }
-        g_tent_running.store(true);
+        transport_->on_stop = [this] {
+            if (runner_) TENTBenchRunnerTestPeer::stop(*runner_);
+        };
     }
     void TearDown() override {
         runner_.reset();
@@ -190,7 +217,6 @@ class TENTTeardownTest : public testing::TestWithParam<bool> {
             setenv("MC_TENT_CONF", saved_env_->c_str(), 1);
         else
             unsetenv("MC_TENT_CONF");
-        g_tent_running.store(true);
     }
     double transfer() {
         return runner_->runSingleTransfer(
@@ -227,6 +253,15 @@ TEST_P(TENTTeardownTest, PollErrorRetainsEngineAndBuffer) {
     expectRetained();
 }
 
+TEST_P(TENTTeardownTest, ParallelBatchPollErrorRetainsEngineAndBuffer) {
+    TransferEngineImplTestPeer::enableParallelBatchSubmit(*engine_);
+    ASSERT_TRUE(engine_->isBatchSubmitEligible(1));
+    ASSERT_TRUE(engine_->supportsParallelBatchSubmit(LOCAL_SEGMENT_ID));
+    transport_->mode = NoQuiesceTransport::Mode::PollError;
+    EXPECT_LT(transfer(), 0);
+    expectRetained();
+}
+
 TEST_P(TENTTeardownTest, DrainTimeoutRetainsEngineAndBuffer) {
     transport_->mode = NoQuiesceTransport::Mode::Pending;
     EXPECT_LT(transfer(), 0);
@@ -234,7 +269,20 @@ TEST_P(TENTTeardownTest, DrainTimeoutRetainsEngineAndBuffer) {
 }
 
 TEST_P(TENTTeardownTest, CompletedBatchReleasesEngineAndBuffer) {
-    EXPECT_GE(transfer(), 0);
+    const double elapsed_us = transfer();
+    EXPECT_GE(elapsed_us, 0);
+    if (GetParam()) {
+        closeSplitOutput();
+        std::ifstream input(path_);
+        ASSERT_TRUE(input);
+        std::string line;
+        ASSERT_TRUE(std::getline(input, line));
+        const auto sample = nlohmann::json::parse(line);
+        EXPECT_DOUBLE_EQ(elapsed_us, sample.at("submit_us").get<double>() +
+                                         sample.at("wait_us").get<double>());
+        EXPECT_FALSE(std::getline(input, line));
+        EXPECT_TRUE(input.eof());
+    }
     EXPECT_EQ(TENTBenchRunnerTestPeer::abandoned(*runner_), 0u);
     runner_.reset();
     EXPECT_TRUE(metadata_.expired());
@@ -243,10 +291,36 @@ TEST_P(TENTTeardownTest, CompletedBatchReleasesEngineAndBuffer) {
     EXPECT_EQ(transport_->freed_buffers, 1);
 }
 
+TEST_P(TENTTeardownTest, CompletedTransferSampleExcludesBatchCleanup) {
+    using Clock = std::chrono::steady_clock;
+    std::optional<Clock::duration> before_cleanup;
+    const auto started = Clock::now();
+    transport_->on_free = [&] {
+        const auto cleanup_start = Clock::now();
+        before_cleanup = cleanup_start - started;
+        // Make cleanup alone longer than the preceding work, but bound the
+        // wait if the process was suspended. The assertion uses only the
+        // observed time up to entry into the cleanup callback.
+        const auto timeout = cleanup_start + std::chrono::seconds(5);
+        while (Clock::now() - cleanup_start <= *before_cleanup &&
+               Clock::now() < timeout) {
+            std::this_thread::yield();
+        }
+    };
+    const double elapsed_us = transfer();
+    transport_->on_free = {};
+    ASSERT_TRUE(before_cleanup.has_value());
+    ASSERT_GE(elapsed_us, 0);
+    const std::chrono::duration<double, std::micro> upper_bound =
+        *before_cleanup;
+    EXPECT_LE(elapsed_us, upper_bound.count());
+    EXPECT_EQ(transport_->freed_batches, 1);
+}
+
 TEST_P(TENTTeardownTest, BatchDrainedAfterStopReleasesEngineAndBuffer) {
     transport_->mode = NoQuiesceTransport::Mode::CompleteAfterStop;
     EXPECT_GE(transfer(), 0);
-    EXPECT_FALSE(g_tent_running.load());
+    EXPECT_FALSE(TENTBenchRunnerTestPeer::running(*runner_));
     EXPECT_EQ(TENTBenchRunnerTestPeer::abandoned(*runner_), 0u);
     runner_.reset();
     EXPECT_TRUE(metadata_.expired());

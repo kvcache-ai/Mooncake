@@ -26,6 +26,10 @@ void ascend_allocator_set_config_provider(AscendConfigBoolFn agent_mode,
 // Calling this again replaces both values.
 void ascend_allocator_set_runtime_flags(bool agent_mode, bool use_fabric_mem);
 
+// 0 keeps one store allocation when fewer than two devices are visible to
+// ContextManager. Otherwise the standalone split is total/device_count.
+size_t ascend_agent_mode_store_chunk_cap(size_t total_size);
+
 void* ascend_allocate_memory(size_t total_size, const std::string& protocol);
 
 // Matches store allocate_buffer_mmap_memory(size, alignment, defer_populate).

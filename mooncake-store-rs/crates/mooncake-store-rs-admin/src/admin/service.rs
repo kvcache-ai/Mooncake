@@ -2400,26 +2400,6 @@ mod tests {
             self.inner.update_segment_state(owner, segment, next)
         }
 
-        fn reserve_segment(
-            &self,
-            owner: &ClientRuntimeId,
-            segment: &mooncake_store_core::SegmentName,
-            length_bytes: u64,
-        ) -> mooncake_store_core::Result<mooncake_store_core::SegmentReservation> {
-            self.inner.reserve_segment(owner, segment, length_bytes)
-        }
-
-        fn release_segment(
-            &self,
-            owner: &ClientRuntimeId,
-            segment: &mooncake_store_core::SegmentName,
-            offset_bytes: u64,
-            length_bytes: u64,
-        ) -> mooncake_store_core::Result<()> {
-            self.inner
-                .release_segment(owner, segment, offset_bytes, length_bytes)
-        }
-
         fn get_object_route(
             &self,
             key: &ObjectKey,
@@ -3307,6 +3287,7 @@ mod tests {
             replicas.push(ReplicaRoute {
                 owner: ClientRuntimeId::new("storage-a", ClientEpoch(1)),
                 segment_name: SegmentName::new(source_segment),
+                allocation_id: None,
                 offset: Some(0),
                 segment_offset: 0,
                 length: 12,
@@ -3319,6 +3300,7 @@ mod tests {
             replicas.push(ReplicaRoute {
                 owner: ClientRuntimeId::new("storage-b", ClientEpoch(1)),
                 segment_name: SegmentName::new(*segment),
+                allocation_id: None,
                 offset: Some(64 * (index as u64 + 1)),
                 segment_offset: 64 * (index as u64 + 1),
                 length: 12,
@@ -3328,6 +3310,7 @@ mod tests {
             });
         }
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(format!("tenant-a::{key}")),
             namespace: Some(NamespaceScope::with_defaults(
                 Some("tenant-a"),
@@ -3501,6 +3484,7 @@ mod tests {
     fn admin_service_lists_debug_routes_from_root_backend_with_tenant_filter() {
         let shared = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
         let route = ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("tenant-a/default/default/object-a"),
             namespace: Some(NamespaceScope::with_defaults(
                 Some("tenant-a"),
@@ -3517,6 +3501,7 @@ mod tests {
             replicas: vec![ReplicaRoute {
                 owner: ClientRuntimeId::new("store-a", ClientEpoch(7)),
                 segment_name: SegmentName::new("segment-a"),
+                allocation_id: None,
                 offset: None,
                 segment_offset: 12,
                 length: 34,
@@ -3571,6 +3556,7 @@ mod tests {
     fn admin_service_lists_debug_routes_when_tenant_is_only_encoded_in_key() {
         let shared = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
         let route = ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("default::ns/default/default/object-a"),
             namespace: None,
             logical_key: Some("object-a".to_string()),
@@ -3583,6 +3569,7 @@ mod tests {
             replicas: vec![ReplicaRoute {
                 owner: ClientRuntimeId::new("store-a", ClientEpoch(7)),
                 segment_name: SegmentName::new("segment-a"),
+                allocation_id: None,
                 offset: None,
                 segment_offset: 12,
                 length: 34,
@@ -3763,6 +3750,7 @@ mod tests {
                 &ObjectKey::new("tenant-a::object-visible"),
                 None,
                 Some(&ObjectRoute {
+                    storage_policy: None,
                     key: ObjectKey::new("tenant-a::object-visible"),
                     namespace: Some(NamespaceScope::with_defaults(
                         Some("tenant-a"),
@@ -3779,6 +3767,7 @@ mod tests {
                     replicas: vec![ReplicaRoute {
                         owner: ClientRuntimeId::new("storage-a", ClientEpoch(1)),
                         segment_name: SegmentName::new("segment-a"),
+                        allocation_id: None,
                         offset: Some(0),
                         segment_offset: 0,
                         length: 12,

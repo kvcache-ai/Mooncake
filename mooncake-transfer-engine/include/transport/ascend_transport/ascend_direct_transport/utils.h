@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -28,6 +29,7 @@
 
 #include <acl/acl.h>
 #include "ascend_affinity.h"
+#include "ascend_device_index.h"
 
 namespace mooncake {
 
@@ -82,11 +84,11 @@ class ScopeGuard {
 // helpers. The NUMA affinity plan/thread pool come from ascend_affinity.h.
 std::string GenAdxlEngineName(const std::string& ip, const uint64_t port);
 
-uint16_t FindAdxlListenPort(int32_t base_port, int32_t device_id);
+uint16_t FindAdxlListenPort(int32_t base_port, int32_t device_id,
+                            const std::vector<uint16_t>& excluded_ports = {});
 
-// True only when HCCL_INTRA_ROCE_ENABLE=1. The standalone holder's
-// RoceDummyRealSliceDispatcher is selected from this flag. roce:device and
-// roce:host in ASCEND_GLOBAL_RESOURCE_CONFIG do not set it.
+// True only when HCCL_INTRA_ROCE_ENABLE=1. roce:device and roce:host in
+// ASCEND_GLOBAL_RESOURCE_CONFIG do not set it.
 bool IsHcclIntraRoceEnabled();
 
 // True when HCCL_INTRA_ROCE_ENABLE=1 or ASCEND_GLOBAL_RESOURCE_CONFIG sets
@@ -137,6 +139,17 @@ std::string ResolveAscendGlobalResourceConfig(const char* config_str);
 // A non-empty but unparsable input is returned unchanged (HIXL rejects it).
 std::string InjectNicTopoPathFromCustomTopoEnvTe(
     const std::string& resolved_config);
+
+// Computes a deterministic RoCE listen_port derived from the HIXL engine port
+// (port + 10000 when <= 55535, else port - 10000), matching TENT's
+// HixlRoceListenPort so Classic and TENT RoCE engines avoid colliding on HCCL's
+// default port 16666.
+uint16_t AdxlRoceListenPort(uint16_t hixl_port);
+
+// Injects comm_resource_config.listen_port into resolved_config when not
+// already configured (flat or nested), mirroring TENT's WithHixlListenPort.
+std::string InjectRoceListenPortIfMissing(const std::string& resolved_config,
+                                          uint16_t listen_port);
 
 }  // namespace mooncake
 #endif  // ASCEND_DIRECT_UTIL_H

@@ -194,6 +194,10 @@ class SegmentManager {
 
     Status synchronizeLocal();
 
+    // Suppresses further local publications once engine teardown starts, so
+    // transport cleanup cannot overwrite a replacement engine's metadata.
+    void retireLocal();
+
     Status deleteLocal();
 
     // Registers a peer's RPC address to receive proactive cache invalidation
@@ -233,6 +237,7 @@ class SegmentManager {
     // Serializes {snapshot, putSegmentDesc} pairs in synchronizeLocal() so a
     // stale in-flight put cannot overwrite a newer snapshot in the registry.
     std::mutex local_sync_mu_;
+    std::atomic<bool> local_retired_{false};
     // Publication counter; invalidates the per-thread snapshot caches in
     // getLocal() and tags local_json_cache_ so that a slow JSON dump of an
     // old snapshot can never overwrite the cache entry of a newer one.

@@ -64,6 +64,16 @@ typedef struct tent_status tent_status_t;
 
 typedef void* tent_engine_t;
 
+/* Integer-returning operations return 0 on success or the negative native
+ * mooncake::tent::Status::Code on failure (not errno). For example, -2 is
+ * TooManyRequests and -134 is RpcConnectionError. Invalid arguments remain
+ * -1; wrapper allocation failures return -199 (InternalError).
+ * tent_available is a boolean query. Pointer/handle/void return values are
+ * unchanged. Transfer state in tent_status_t is separate from the return code
+ * of a status query: a successful query can report STATUS_FAILED.
+ * An error code alone is not proof of physical quiescence or permission to
+ * replay a batch: earlier accepted tasks may have taken effect. */
+
 struct tent_buffer_info {
     uint64_t base, length;
     char location[64];
@@ -238,6 +248,10 @@ int tent_get_nic_load_stats(tent_engine_t engine, tent_nic_load_stat_t* stats,
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <chrono>
+#include <span>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -249,6 +263,8 @@ int tent_get_nic_load_stats(tent_engine_t engine, tent_nic_load_stat_t* stats,
 namespace mooncake {
 class TransferEngine;
 class TransferEngineImplTestPeer;
+class BatchSubmitExecutor;
+struct BatchTransferInfo;
 namespace tent {
 class TransferEngineImpl;
 class Config;
@@ -304,6 +320,21 @@ class TransferEngine {
 
     Status freeLocalMemory(void* addr);
 
+    // Map the published GVA region starting at gva on the
+    // caller's current device, at the same numeric address as its owner.
+    // Both map and unmap take the published region base.
+    // Success is idempotent and makes the region ready for direct kernel
+    // access. NVLINK and MNNVL support CUDA VMM regions; POSIX FD import
+    // uses pidfd_getfd and requires permission to access the exporting process.
+    Status mapRemoteMemory(SegmentID peer, void* gva, size_t size,
+                           TransportType type = UNSPEC);
+
+    // gva must be the published region base. The application synchronizes
+    // kernels and transfers using the region before unmapping it. The owner
+    // unregisters/frees only after all peers have finished using it.
+    Status unmapRemoteMemory(SegmentID peer, void* gva,
+                             TransportType type = UNSPEC);
+
     Status registerLocalMemory(void* addr, size_t size,
                                Permission permission = kGlobalReadWrite);
 
@@ -316,6 +347,9 @@ class TransferEngine {
     Status unregisterLocalMemory(std::vector<void*> addr_list,
                                  std::vector<size_t> size_list = {});
 
+    // GVA allocations require synchronization and local unregistration before
+    // freeLocalMemory. Explicit transport uninstall requires them to be freed;
+    // final engine destruction ends their lifetime.
     // advanced buffer allocate function
     Status allocateLocalMemory(void** addr, size_t size,
                                MemoryOptions& options);
@@ -334,6 +368,44 @@ class TransferEngine {
 
     Status submitTransfer(BatchID batch_id,
                           const std::vector<Request>& request_list);
+
+    using SubBatchRequestBuilder =
+        std::function<std::vector<Request>(size_t begin, size_t end)>;
+    // Opt-in synchronous path for independent ranges to one peer.
+    // nullopt means disabled, below threshold, or unsupported before publish.
+    // The builder runs once per sub-batch and must return the requested range
+    // as valid READ/WRITE requests to peer, preserving every request field.
+    // The caller must ensure that all requests can execute independently;
+    // these preconditions are not checked by scanning the built requests.
+    // Only nullopt permits fallback. For both synchronous entries below,
+    // Status::OK() alone does not imply that every transfer succeeded.
+    // states[i] reports descriptor i in input order. For whole-batch success
+    // pass &info and check status.ok() && info.allCompleted(states, COMPLETED).
+    // Consult info.retryable before retrying. If !info.all_drained the
+    // transport may still access the buffers, so do not reuse them.
+    std::optional<Status> tryParallelBatchTransfer(
+        SegmentID peer, size_t count, const SubBatchRequestBuilder& builder,
+        std::chrono::steady_clock::time_point deadline,
+        std::span<uint8_t> states, BatchTransferInfo* out_info = nullptr);
+
+    // Same Status, states and BatchTransferInfo contract, one caller-thread
+    // range without parallel admission or a nullopt return.
+    Status transferSyncBatch(SegmentID peer, size_t count,
+                             const SubBatchRequestBuilder& builder,
+                             std::chrono::steady_clock::time_point deadline,
+                             std::span<uint8_t> states,
+                             BatchTransferInfo* out_info = nullptr);
+
+    // Independent arrays use the same batch-submit executor. One timeout
+    // covers preparation, admission and completion; zero is unbounded.
+    // On OK inspect every state, including FAILED, CANCELED or INVALID.
+    // A settled submit error maps to all INVALID. No whole-batch retry.
+    // Transfers still in flight return an error warning against payload reuse.
+    Status transferSyncArrays(std::span<const uint64_t> sources,
+                              std::span<const uint64_t> destinations,
+                              std::span<const uint64_t> lengths, SegmentID peer,
+                              Request::OpCode opcode, std::span<uint8_t> states,
+                              uint64_t timeout_ms = 0);
 
     Status submitTransfer(BatchID batch_id,
                           const std::vector<Request>& request_list,
@@ -358,6 +430,17 @@ class TransferEngine {
 
     Status getTransferStatus(BatchID batch_id, TransferStatus& overall_status);
 
+    // Blocks until every task in the batch terminates. status_list gets one
+    // entry per request; with a null status_list, a task that did not complete
+    // fails the call. On timeout the queued tasks are canceled and in-flight
+    // tasks are asked to stop; without status_list the call returns TimedOut,
+    // so the caller must confirm the tasks stopped before reusing the buffers.
+    // A PENDING entry means the engine may still touch that request's memory
+    // (0 waits forever). The batch stays owned by the caller.
+    Status waitTransfer(BatchID batch_id,
+                        std::vector<TransferStatus>* status_list = nullptr,
+                        uint64_t timeout_ms = 0);
+
     // Drive one progress step on a batch and return its aggregated status.
     // Unlike getTransferStatus, this always allows internal failover/resubmit
     // regardless of enable_auto_failover_on_poll. The call is non-blocking and
@@ -368,11 +451,21 @@ class TransferEngine {
 
     Status getNicLoadStats(std::vector<NicLoadStats>& stats) const;
 
+    bool supportsParallelBatchSubmit(SegmentID peer) const;
+
+    bool isBatchSubmitEligible(size_t count) const;
+
    private:
+    struct TentSubBatchAdapter;
+    Status runParentBatch(size_t count, const SubBatchRequestBuilder& builder,
+                          std::chrono::steady_clock::time_point deadline,
+                          std::span<uint8_t> states, BatchTransferInfo& info,
+                          BatchSubmitExecutor* executor);
     Status submitTransferRequiringPostSubmitCancellation(
         BatchID batch_id, const std::vector<Request>& request_list);
 
     std::unique_ptr<TransferEngineImpl> impl_;
+    std::shared_ptr<BatchSubmitExecutor> batch_submit_executor_;
     friend class ::mooncake::TransferEngine;
     friend class ::mooncake::TransferEngineImplTestPeer;
 };
