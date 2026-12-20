@@ -8880,9 +8880,9 @@ std::vector<int> RealClient::batch_put_session_start_impl(
             continue;
         }
         auto replicas = std::move(start_responses[j].value());
-        const bool has_memory_replica = std::any_of(
-            replicas.begin(), replicas.end(),
-            [](const auto &r) { return r.is_memory_replica(); });
+        const bool has_memory_replica =
+            std::any_of(replicas.begin(), replicas.end(),
+                        [](const auto &r) { return r.is_memory_replica(); });
         std::optional<ColdWriteRequest> cold_request;
         if (!has_memory_replica) {
             if (replicas.size() == 1 &&
@@ -8893,15 +8893,10 @@ std::vector<int> RealClient::batch_put_session_start_impl(
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::system_clock::now().time_since_epoch())
                         .count();
-                cold_request = ColdWriteRequest{client_->getClientId(),
-                                                disk.client_id,
-                                                replica.id,
-                                                client_->tenant_id(),
-                                                keys[i],
-                                                disk.object_size,
-                                                now + 300000,
-                                                std::nullopt,
-                                                true};
+                cold_request = ColdWriteRequest{
+                    client_->getClientId(), disk.client_id, replica.id,
+                    client_->tenant_id(),   keys[i],        disk.object_size,
+                    now + 300000,           std::nullopt,   true};
                 auto begin = client_requester_->cold_write_begin(
                     disk.transport_endpoint, *cold_request);
                 if (!begin) {
