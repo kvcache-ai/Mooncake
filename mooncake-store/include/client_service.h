@@ -1121,6 +1121,7 @@ class Client {
 
    private:
     friend class RealClient;
+    friend class FileStorage;
     friend class RealClientShutdownTestPeer;
 
     struct CreateFailure {
@@ -1371,8 +1372,11 @@ class Client {
     tl::expected<void, ErrorCode> UnmountSegmentImpl(
         std::unordered_map<UUID, Segment, boost::hash<UUID>>::iterator it);
 
-    // CopyStart and MoveStart may return a source pointer after an unmount
-    // starts. Track calls from before the RPC through their last use of it.
+    // Copy, move and SSD offload can receive a local pointer during unmount.
+    // Track each call from before the metadata RPC through its last use.
+    // This cannot fence inbound TCP writes or late TE completions after a
+    // timeout: TransferWrite and TransferWriteRange report TRANSFER_FAIL
+    // for both timeouts and completed failures.
     class ReplicaTransferGuard {
        public:
         explicit ReplicaTransferGuard(Client& client);

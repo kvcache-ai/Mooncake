@@ -36,6 +36,9 @@ class FileStorageShutdownTestPeer {
     static auto Allocator(FileStorage& s) {
         return std::weak_ptr<ClientBufferAllocator>(s.client_buffer_allocator_);
     }
+    static auto Offload(FileStorage& s, const OffloadTaskItem& task) {
+        return s.OffloadObjects({task});
+    }
     static auto Register(FileStorage& s) { return s.RegisterLocalMemory(); }
     static void* Staging(FileStorage& s) {
         return s.client_buffer_allocator_->getBase();
@@ -52,6 +55,43 @@ class RealClientShutdownTestPeer {
    public:
     static void ForgetInitialLease(Client& client) {
         client.initial_read_lease_ms_.reset();
+    }
+    static bool CleanupOnExit(RealClient& client) {
+        return ResourceTracker::cleanupInstance(client);
+    }
+    static bool HasMounts(Client& client) {
+        std::lock_guard lock(client.mounted_segments_mutex_);
+        return !client.mounted_segments_.empty();
+    }
+    static bool HasTransfer(Client& client) {
+        std::lock_guard lock(client.mounted_segments_mutex_);
+        return !client.active_replica_transfers_.empty();
+    }
+    static void CloseDuringMount(RealClient& real) {
+        auto& client = *real.client_;
+        std::future<int> closing;
+        {
+            RpcDrainGuard::ScopedCall mounting(real.mount_drain_);
+            ASSERT_TRUE(mounting.ok());
+            // Publish the setup mount only after preflight saw an empty map.
+            decltype(client.mounted_segments_) pending;
+            {
+                std::lock_guard lock(client.mounted_segments_mutex_);
+                pending.swap(client.mounted_segments_);
+            }
+            closing = std::async(std::launch::async,
+                                 [&] { return real.tearDownAll(); });
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (AcceptsMounts(real) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::yield();
+            }
+            EXPECT_FALSE(AcceptsMounts(real));
+            std::lock_guard lock(client.mounted_segments_mutex_);
+            pending.swap(client.mounted_segments_);
+        }
+        EXPECT_NE(closing.get(), 0);
     }
     static auto HoldTransfer(Client& client) {
         return std::make_unique<Client::ReplicaTransferGuard>(client);
@@ -297,6 +337,88 @@ TEST_F(RealClientShutdownTest, MissingLeaseDoesNotLatchRejectedGrace) {
     EXPECT_EQ(client->tearDownAll(), 0);
     EXPECT_FALSE(client->HasPendingGracefulClose());
     EXPECT_FALSE(client->client_);
+}
+
+TEST_F(RealClientShutdownTest, RejectedRetryAfterRacingMountAllowsCloseZero) {
+    RealClientShutdownTestPeer::ForgetInitialLease(*client->client_);
+    client->set_shutdown_grace_period(30);
+    RealClientShutdownTestPeer::CloseDuringMount(*client);
+    ASSERT_TRUE(client->HasPendingGracefulClose());
+    client->set_shutdown_grace_period(30);
+    EXPECT_NE(client->tearDownAll(), 0);
+    EXPECT_EQ(client->tearDownAll(), 0);
+    EXPECT_FALSE(client->client_);
+}
+
+TEST_F(RealClientShutdownTest, ProcessExitFinishesAfterRejectedPreflight) {
+    auto backend = client->client_;
+    RealClientShutdownTestPeer::ForgetInitialLease(*backend);
+    ASSERT_TRUE(RealClientShutdownTestPeer::HasMounts(*backend));
+    auto server =
+        std::make_unique<coro_rpc::coro_rpc_server>(1, 0, "127.0.0.1");
+    BlockingMainHandler handler;
+    server->register_handler<&BlockingMainHandler::Read>(&handler);
+    auto serving = std::async(std::launch::async, [&] {
+        return client->RunStandaloneRpcServer(std::move(server));
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!RealClientShutdownTestPeer::MainPort(*client) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_NE(RealClientShutdownTestPeer::MainPort(*client), 0);
+    client->set_shutdown_grace_period(30);
+    EXPECT_FALSE(RealClientShutdownTestPeer::CleanupOnExit(*client));
+    EXPECT_FALSE(client->file_storage_);
+    EXPECT_FALSE(client->offload_rpc_server_);
+    EXPECT_FALSE(client->client_);
+    EXPECT_FALSE(RealClientShutdownTestPeer::HasMounts(*backend));
+    EXPECT_EQ(RealClientShutdownTestPeer::MainPort(*client), 0);
+    EXPECT_FALSE(RealClientShutdownTestPeer::CleanupOnExit(*client));
+    // Unblock the server future even on a regression.
+    if (client->client_) client->tearDownAll();
+    EXPECT_EQ(serving.get(), 0);
+}
+
+class InspectOffloadBackend : public StorageBackendAdaptor {
+   public:
+    using StorageBackendAdaptor::StorageBackendAdaptor;
+    std::function<void()> inspect;
+
+    tl::expected<int64_t, ErrorCode> BatchOffload(
+        const std::unordered_map<std::string, std::vector<Slice>>&,
+        CompleteHandler, EvictionHandler) override {
+        inspect();
+        return 1;
+    }
+    tl::expected<int64_t, ErrorCode> OffloadStream(const std::string&, uint64_t,
+                                                   const StreamWriter&,
+                                                   CompleteHandler,
+                                                   EvictionHandler) override {
+        inspect();
+        return 1;
+    }
+};
+
+TEST_F(RealClientShutdownTest, LocalOffloadHoldsTransferUntilWriteReturns) {
+    auto& storage = *client->file_storage_;
+    auto backend = std::make_shared<InspectOffloadBackend>(storage.config_,
+                                                           FilePerKeyConfig{});
+    FileStorageShutdownTestPeer::SetBackend(storage, backend);
+    int writes = 0;
+    backend->inspect = [&] {
+        ++writes;
+        EXPECT_TRUE(RealClientShutdownTestPeer::HasTransfer(*client->client_));
+    };
+    const std::string data(1024, 'x');
+    ASSERT_EQ(client->put("local", data), 0);
+    OffloadTaskItem task{"default", "local", 1024};
+    for (bool managed : {false, true}) {
+        task.managed_weight = managed;
+        EXPECT_TRUE(FileStorageShutdownTestPeer::Offload(storage, task));
+        EXPECT_FALSE(RealClientShutdownTestPeer::HasTransfer(*client->client_));
+    }
+    EXPECT_EQ(writes, 2);
 }
 
 TEST(GracefulReleaseTest, WaitsOnlyForTransfersStartedBeforeRemoval) {

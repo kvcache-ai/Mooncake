@@ -863,7 +863,17 @@ void ResourceTracker::registerInstance(
     instances_.push_back(instance);
 }
 
+bool ResourceTracker::cleanupInstance(PyClient &client) {
+    // Process exit has no caller to retry a failed graceful close.
+    if (auto *real = dynamic_cast<RealClient *>(&client)) {
+        return real->TearDownResources(/*final_release=*/true).has_value();
+    }
+    return client.tearDownAll() == 0;
+}
+
 void ResourceTracker::cleanupAllResources() {
+    // A concurrent signal must wait for atexit cleanup before re-raising.
+    MutexLocker locker(&mutex_);
     // Ensure this runs only once
     bool expected = false;
     if (!cleaned_.compare_exchange_strong(expected, true,
@@ -871,12 +881,10 @@ void ResourceTracker::cleanupAllResources() {
         return;
     }
 
-    MutexLocker locker(&mutex_);
-
     for (auto &wp : instances_) {
         if (auto sp = wp.lock()) {
             LOG(INFO) << "Cleaning up DistributedObjectStore instance";
-            if (sp->tearDownAll() != 0) {
+            if (!cleanupInstance(*sp)) {
                 LOG(ERROR) << "Store shutdown failed during process exit";
             }
         }
@@ -1071,11 +1079,17 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     bool enable_client_http_server, int client_http_port,
     bool enable_embedded_master, bool enable_ssd_prefetch,
     int64_t ssd_prefetch_cooldown_sec, int64_t ssd_prefetch_dedup_ttl_sec) {
-    // Re-entry guard (mirrors initAll_internal): a second setup would
-    // overwrite client_ and skip the first instance's ordered cleanup.
-    if (client_) {
-        LOG(ERROR) << "Client is already initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    // A second setup must not overwrite a live client or reuse records
+    // quarantined by terminal process cleanup.
+    {
+        std::shared_lock lock(teardown_mutex_);
+        if (segment_memory_quarantined_) {
+            return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        if (client_) {
+            LOG(ERROR) << "Client is already initialized";
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
     }
     constexpr int64_t max_prefetch_seconds =
         std::numeric_limits<int64_t>::max() / 1000;
@@ -2041,6 +2055,11 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
 tl::expected<void, ErrorCode> RealClient::TearDownResources(
     bool final_release) {
     std::lock_guard teardown_lock(teardown_mutex_);
+    if (segment_memory_quarantined_) {
+        // The tracker and destructor can both run. An empty client_ after
+        // terminal teardown is no confirmation that the segments are safe.
+        return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
     const uint64_t grace_period_ms = shutdown_grace_period_ms_.exchange(0);
     const bool retrying = closed_.load(std::memory_order_acquire);
     tl::expected<std::chrono::milliseconds, ErrorCode> hold =
@@ -2069,11 +2088,21 @@ tl::expected<void, ErrorCode> RealClient::TearDownResources(
                          : client_->WaitForGracefulUnmounts());
     graceful_close_pending_ = !release_safe && !final_release;
     if (graceful_close_pending_) {
-        // A mount may have finished during preflight. Preserve grace only
-        // if an unmount request could already have reached the master.
-        if (hold || retrying) shutdown_grace_period_ms_.store(grace_period_ms);
+        // A racing mount can finish after a rejected preflight. Even on
+        // retry, preserve grace only once a request may have reached master.
+        if (grace_period_ms) {
+            std::lock_guard lock(client_->mounted_segments_mutex_);
+            graceful_unmount_submitted_ |=
+                hold.has_value() ||
+                !client_->gracefully_unmounting_segments_.empty();
+            if (graceful_unmount_submitted_) {
+                shutdown_grace_period_ms_.store(grace_period_ms);
+            }
+        }
         return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+
+    graceful_unmount_submitted_ = false;
 
     // Stop new offload work before draining any pool it can submit to.
     while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
@@ -2211,6 +2240,7 @@ tl::expected<void, ErrorCode> RealClient::TearDownResources(
         // Last owner destroyed after an unconfirmed removal or failed
         // deregistration. Quarantine the backing until process exit.
         LOG(ERROR) << "Retaining segment memory after failed graceful close";
+        segment_memory_quarantined_ = true;
         setup_segment_memory_must_leak_ = true;
         for (auto &ptr : ascend_segment_ptrs_) ptr.release();
         for (auto &ptr : ub_segment_ptrs_) ptr.release();

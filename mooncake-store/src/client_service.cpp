@@ -4688,6 +4688,7 @@ bool Client::WaitForGracefulUnmounts() {
         if (release.stalled) {
             auto& check = *release.stalled;
             check.give_up_at = now + kGracefulUnmountGiveUpDelay;
+            release.deadline = check.give_up_at + kGracefulUnmountWaitSlack;
             graceful_unmount_deadlines_.Schedule(check, now);
             release.stalled.reset();
         }

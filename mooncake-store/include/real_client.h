@@ -73,6 +73,8 @@ class ResourceTracker {
 
     // Cleanup all registered resources
     void cleanupAllResources();
+    static bool cleanupInstance(PyClient &client);
+    friend class RealClientShutdownTestPeer;
 
     // Signal handler function
     static void signalHandler(int signal);
@@ -1561,6 +1563,7 @@ class RealClient : public PyClient {
     tl::expected<std::string, ErrorCode> StartEmbeddedMaster(
         bool enable_ssd_offload);
 
+    friend class ResourceTracker;
     tl::expected<void, ErrorCode> TearDownResources(bool final_release);
 
     // Register and unregister share this lock while using the backends.
@@ -1569,6 +1572,10 @@ class RealClient : public PyClient {
     // A rejected preflight must preserve the Python handle without closing
     // mount admission or forcing the next close to request grace.
     bool graceful_close_pending_{false};
+    // Under teardown_mutex_. Closing mount admission alone sends no RPC.
+    bool graceful_unmount_submitted_{false};
+    // Under teardown_mutex_. A second exit hook must retain quarantined maps.
+    bool segment_memory_quarantined_{false};
     // Owned by the standalone process, published under teardown_mutex_.
     std::unique_ptr<coro_rpc::coro_rpc_server> main_rpc_server_;
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
