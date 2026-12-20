@@ -50,6 +50,16 @@ class FileStorageShutdownTestPeer {
 };
 class RealClientShutdownTestPeer {
    public:
+    static void ForgetInitialLease(Client& client) {
+        client.initial_read_lease_ms_.reset();
+    }
+    static auto HoldTransfer(Client& client) {
+        return std::make_unique<Client::ReplicaTransferGuard>(client);
+    }
+    static uint16_t MainPort(RealClient& c) {
+        std::shared_lock lock(c.teardown_mutex_);
+        return c.main_rpc_server_ ? c.main_rpc_server_->port() : 0;
+    }
     static bool AcceptsMounts(RealClient& c) {
         return RpcDrainGuard::ScopedCall(c.mount_drain_).ok();
     }
@@ -206,6 +216,55 @@ TEST_F(RealClientShutdownTest, CloseDrainsOffloadCallsBeforeStoppingExecutor) {
     EXPECT_TRUE(response.has_value());
 }
 
+struct BlockingMainHandler {
+    std::promise<void> entered;
+    std::promise<void> release;
+
+    int Read() {
+        entered.set_value();
+        release.get_future().wait();
+        return 0;
+    }
+};
+
+TEST_F(RealClientShutdownTest, MainListenerDrainsBeforeClientReset) {
+    BlockingMainHandler handler;
+    std::weak_ptr<Client> backend = client->client_;
+    auto server =
+        std::make_unique<coro_rpc::coro_rpc_server>(1, 0, "127.0.0.1");
+    server->register_handler<&BlockingMainHandler::Read>(&handler);
+    auto serving = std::async(std::launch::async, [&] {
+        return client->RunStandaloneRpcServer(std::move(server));
+    });
+    uint16_t port = 0;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!(port = RealClientShutdownTestPeer::MainPort(*client)) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    auto call = std::async(std::launch::async, [port] {
+        coro_rpc::coro_rpc_client rpc;
+        if (!async_simple::coro::syncAwait(
+                rpc.connect("127.0.0.1", std::to_string(port)))) {
+            (void)async_simple::coro::syncAwait(
+                rpc.call<&BlockingMainHandler::Read>());
+        }
+    });
+    auto entered = handler.entered.get_future().wait_for(5s);
+    auto closed =
+        std::async(std::launch::async, [&] { return client->tearDownAll(); });
+    const auto status = closed.wait_for(100ms);
+    const bool still_alive = !backend.expired();
+    handler.release.set_value();
+    call.wait();
+    EXPECT_EQ(entered, std::future_status::ready);
+    EXPECT_EQ(status, std::future_status::timeout);
+    EXPECT_TRUE(still_alive);
+    EXPECT_EQ(closed.get(), 0);
+    EXPECT_EQ(serving.get(), 0);
+    EXPECT_TRUE(backend.expired());
+}
+
 TEST_F(RealClientShutdownTest, GracePeriodKeepsAcceptingOffloadCalls) {
     constexpr size_t size = 2 * facebook::cachelib::Slab::kSize;
     std::unique_ptr<void, decltype(&std::free)> buffer(
@@ -226,6 +285,44 @@ TEST_F(RealClientShutdownTest, GracePeriodKeepsAcceptingOffloadCalls) {
     EXPECT_NE(client->mountSegment(buffer.get(), size, "tcp", "", ids), 0);
     EXPECT_TRUE(ids.empty());
     EXPECT_EQ(closed.get(), 0);
+}
+
+TEST_F(RealClientShutdownTest, MissingLeaseDoesNotLatchRejectedGrace) {
+    RealClientShutdownTestPeer::ForgetInitialLease(*client->client_);
+    client->set_shutdown_grace_period(30);
+    EXPECT_NE(client->tearDownAll(), 0);
+    EXPECT_TRUE(client->HasPendingGracefulClose());
+    EXPECT_TRUE(RealClientShutdownTestPeer::AcceptsMounts(*client));
+    EXPECT_TRUE(client->client_);
+    EXPECT_EQ(client->tearDownAll(), 0);
+    EXPECT_FALSE(client->HasPendingGracefulClose());
+    EXPECT_FALSE(client->client_);
+}
+
+TEST(GracefulReleaseTest, WaitsOnlyForTransfersStartedBeforeRemoval) {
+    testing::InProcMaster master;
+    auto config = InProcMasterConfigBuilder().build();
+    config.default_kv_lease_ttl = 0;
+    ASSERT_TRUE(master.Start(config));
+    const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    constexpr size_t size = 2 * facebook::cachelib::Slab::kSize;
+    std::unique_ptr<void, decltype(&std::free)> buffer(
+        std::aligned_alloc(facebook::cachelib::Slab::kSize, size), &std::free);
+    ASSERT_NE(buffer, nullptr);
+    auto created = Client::Create(endpoint, "P2PHANDSHAKE", "tcp", std::nullopt,
+                                  master.master_address());
+    ASSERT_TRUE(created);
+    auto client = *created;
+    ASSERT_TRUE(client->MountSegment(buffer.get(), size));
+    auto before = RealClientShutdownTestPeer::HoldTransfer(*client);
+    auto released = std::make_shared<std::atomic<bool>>(false);
+    EXPECT_FALSE(client->GracefulUnmountAllAndWait(
+        1, [released](const UUID&) { released->store(true); }));
+    EXPECT_FALSE(released->load());
+    auto after = RealClientShutdownTestPeer::HoldTransfer(*client);
+    before.reset();
+    EXPECT_TRUE(client->GracefulUnmountAllAndWait(1));
+    EXPECT_TRUE(released->load());
 }
 
 TEST_F(RealClientShutdownTest, ReinitializationAcceptsOffloadCalls) {

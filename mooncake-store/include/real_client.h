@@ -389,11 +389,14 @@ class RealClient : public PyClient {
 
     int tearDownAll();
 
-    // Makes the next teardown first gracefully unmount every segment for
-    // `seconds`, and keep serving reads and tasks until the master removes
-    // them and the default read lease has passed. 0 (the default) tears down
-    // right away.
+    // Zero skips new requests. Earlier graceful unmounts still have to finish.
+    // A rejected preflight leaves the client usable. After submission,
+    // retries keep the original grace and wait for all outstanding releases.
     void set_shutdown_grace_period(uint64_t seconds);
+    // Blocks until teardown stops the standalone listener and drains its
+    // handlers.
+    int RunStandaloneRpcServer(
+        std::unique_ptr<coro_rpc::coro_rpc_server> server);
 
     // Test-only seam: when set, setup_internal() builds the NoF runtime from
     // this factory instead of CreateNofRuntime(). Not thread-safe; set before
@@ -916,6 +919,7 @@ class RealClient : public PyClient {
         const std::vector<std::string> &keys, bool force = false);
 
     tl::expected<void, ErrorCode> tearDownAll_internal();
+    bool HasPendingGracefulClose();
 
     // Idempotently releases this client's NoF registrations for all recorded
     // user buffers; failures keep their records and latch
@@ -1557,9 +1561,16 @@ class RealClient : public PyClient {
     tl::expected<std::string, ErrorCode> StartEmbeddedMaster(
         bool enable_ssd_offload);
 
+    tl::expected<void, ErrorCode> TearDownResources(bool final_release);
+
     // Register and unregister share this lock while using the backends.
     // Teardown takes it exclusively before destroying the client.
     std::shared_mutex teardown_mutex_;
+    // A rejected preflight must preserve the Python handle without closing
+    // mount admission or forcing the next close to request grace.
+    bool graceful_close_pending_{false};
+    // Owned by the standalone process, published under teardown_mutex_.
+    std::unique_ptr<coro_rpc::coro_rpc_server> main_rpc_server_;
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
     RpcDrainGuard offload_rpc_drain_;
     // Close admission and finish in-flight mounts and explicit unmounts

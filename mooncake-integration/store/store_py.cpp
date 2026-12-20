@@ -683,6 +683,9 @@ class MooncakeStorePyWrapper {
 
     // Helper to initialize real client and register it
     std::shared_ptr<RealClient> init_real_client() {
+        if (real_client_ && real_client_->HasPendingGracefulClose()) {
+            return nullptr;
+        }
         auto &resource_tracker = ResourceTracker::getInstance();
         auto real_client = RealClient::create();
         use_dummy_client_ = false;
@@ -3356,6 +3359,9 @@ NB_MODULE(_store, m) {
                int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
                bool enable_embedded_master = false) {
                 auto real_client = self.init_real_client();
+                if (!real_client)
+                    return static_cast<int>(
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
                 std::shared_ptr<mooncake::TransferEngine> transfer_engine =
                     nullptr;
                 if (!engine.is_none()) {
@@ -3391,6 +3397,9 @@ NB_MODULE(_store, m) {
             "setup",
             [](MooncakeStorePyWrapper &self, const py::dict &config_dict) {
                 auto real_client = self.init_real_client();
+                if (!real_client)
+                    return static_cast<int>(
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 
                 // Convert py::dict to ConfigDict (all values as strings)
                 ConfigDict config;
@@ -3448,6 +3457,11 @@ NB_MODULE(_store, m) {
             "setup_dummy",
             [](MooncakeStorePyWrapper &self, size_t mem_pool_size,
                size_t local_buffer_size, const std::string &server_address) {
+                if (self.real_client_ &&
+                    self.real_client_->HasPendingGracefulClose()) {
+                    return static_cast<int>(
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                }
                 auto &resource_tracker = ResourceTracker::getInstance();
                 self.use_dummy_client_ = true;
                 self.store_ = std::make_shared<DummyClient>();
@@ -3656,7 +3670,8 @@ NB_MODULE(_store, m) {
                 // Python thread may close or reinitialize the wrapper.
                 const auto store = self.store_;
                 if (!store) return 0;
-                if (self.real_client_) {
+                // A retry keeps the grace only if shutdown has already started.
+                if (self.real_client_ && grace_period_seconds > 0) {
                     self.real_client_->set_shutdown_grace_period(
                         grace_period_seconds);
                 } else if (grace_period_seconds > 0) {
@@ -3666,10 +3681,14 @@ NB_MODULE(_store, m) {
                 int rc;
                 {
                     std::optional<py::gil_scoped_release> release;
-                    if (grace_period_seconds > 0) release.emplace();
+                    if (self.real_client_) release.emplace();
                     rc = store->tearDownAll();
                 }
-                if (self.store_ == store) {
+                // A graceful wait can fail while the client still owns live
+                // registrations. Keep it available for a subsequent close.
+                if (self.store_ == store &&
+                    !(rc && self.real_client_ &&
+                      self.real_client_->HasPendingGracefulClose())) {
                     self.store_.reset();
                     self.real_client_.reset();
                     self.use_dummy_client_ = false;
@@ -3677,11 +3696,11 @@ NB_MODULE(_store, m) {
                 return rc;
             },
             py::arg("grace_period_seconds") = 0,
-            "Close the store and clear the native client, including on "
-            "cleanup failure. A nonzero result is terminal, not retryable. "
-            "With grace_period_seconds > 0, a real client first gracefully "
-            "unmounts its segments and waits until the master removes them "
-            "and the default read lease has passed.")
+            "Close the store. A rejected lease check leaves the client usable "
+            "and allows close(0). Once unmounts start, close waits for "
+            "removal, "
+            "read leases and local transfers. A failed wait retains buffers "
+            "for retry.")
         .def("health_check", &MooncakeStorePyWrapper::health_check,
              "Health check for store connectivity. "
              "Returns 0 if healthy, 1 if not initialized/closed, "

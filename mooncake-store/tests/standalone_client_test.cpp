@@ -81,10 +81,14 @@ TEST_F(StandaloneClientTest, PutGetWithoutExternalMaster) {
 }
 
 TEST_F(StandaloneClientTest, TearDownWaitsOutShutdownGracePeriod) {
+    constexpr auto lease_hold = std::chrono::milliseconds(750);
+    InProcMasterConfig config;
+    config.default_kv_lease_ttl = lease_hold.count();
+    external_master_ = std::make_unique<EmbeddedMaster>();
+    ASSERT_TRUE(external_master_->Start(config));
     auto setup = client_->setup_internal(
         "localhost", "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
-        FLAGS_protocol, rdma_devices(),
-        /*master_server_addr=*/"",
+        FLAGS_protocol, rdma_devices(), external_master_->master_address(),
         /*transfer_engine=*/nullptr,
         /*ipc_socket_path=*/"",
         /*local_rpc_port=*/50052,
@@ -94,13 +98,11 @@ TEST_F(StandaloneClientTest, TearDownWaitsOutShutdownGracePeriod) {
         /*tenant_id=*/"default",
         /*enable_client_http_server=*/false,
         /*client_http_port=*/DEFAULT_CLIENT_HTTP_PORT,
-        /*enable_embedded_master=*/true);
+        /*enable_embedded_master=*/false);
     ASSERT_TRUE(setup.has_value());
 
     // Grace, then one lease hold after the master removes the segment.
     client_->set_shutdown_grace_period(1);
-    const auto lease_hold =
-        std::chrono::milliseconds(DEFAULT_DEFAULT_KV_LEASE_TTL);
     const auto start = std::chrono::steady_clock::now();
     EXPECT_EQ(client_->tearDownAll(), 0);
     const auto elapsed = std::chrono::steady_clock::now() - start;

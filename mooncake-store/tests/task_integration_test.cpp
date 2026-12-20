@@ -478,11 +478,12 @@ TEST_F(TaskExecutorIntegrationTest, ReplicaMoveCompleteFlow) {
 }
 
 TEST_F(TaskExecutorIntegrationTest, GracefulUnmountsLeaveTaskWorkersFree) {
-    // A timer that held a worker for grace + 10 s would outlast the 5 s wait
-    // for the move below.
     constexpr uint64_t kGracePeriodMs = 2000;
-    constexpr auto kLeaseHold =
-        std::chrono::milliseconds(DEFAULT_DEFAULT_KV_LEASE_TTL);
+    const auto storage = master_client_->GetStorageConfig();
+    ASSERT_TRUE(storage);
+    ASSERT_TRUE(storage->read_lease_ttl_ms);
+    const auto lease_hold =
+        std::chrono::milliseconds(*storage->read_lease_ttl_ms);
     constexpr size_t kExtraSegmentSize = 16 * 1024 * 1024;
     std::vector<void*> extra_segments;
     auto released = std::make_shared<std::atomic<int>>(0);
@@ -518,18 +519,38 @@ TEST_F(TaskExecutorIntegrationTest, GracefulUnmountsLeaveTaskWorkersFree) {
     // tests on this suite-wide master.
     const auto deadline = unmount_start +
                           std::chrono::milliseconds(kGracePeriodMs) +
-                          kLeaseHold + std::chrono::seconds(5);
+                          lease_hold + std::chrono::seconds(5);
     while (*released < 4 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     EXPECT_EQ(released->load(), 4);
     EXPECT_GE(std::chrono::steady_clock::now() - unmount_start,
-              std::chrono::milliseconds(kGracePeriodMs) + kLeaseHold);
+              std::chrono::milliseconds(kGracePeriodMs) + lease_hold);
 
     client1_.reset();
     for (void* ptr : extra_segments) free(ptr);
     free(client1_segment_ptr_);
     client1_segment_ptr_ = nullptr;
+}
+
+TEST_F(TaskExecutorIntegrationTest, CloseRespectsEarlierLongerUnmount) {
+    constexpr size_t kSegmentSize = 256 * 1024 * 1024;
+    ASSERT_TRUE(client1_->UnmountSegment(client1_segment_ptr_, kSegmentSize));
+    auto id =
+        client1_->MountSegmentAndGetId(client1_segment_ptr_, kSegmentSize);
+    ASSERT_TRUE(id);
+    const auto storage = master_client_->GetStorageConfig();
+    ASSERT_TRUE(storage);
+    ASSERT_TRUE(storage->read_lease_ttl_ms);
+    auto released = std::make_shared<std::atomic<bool>>(false);
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_TRUE(client1_->UnmountSegmentById(
+        *id, 5000, [released](const UUID&) { *released = true; }));
+    EXPECT_TRUE(client1_->GracefulUnmountAllAndWait(1));
+    EXPECT_TRUE(released->load());
+    EXPECT_GE(std::chrono::steady_clock::now() - start,
+              std::chrono::seconds(5) +
+                  std::chrono::milliseconds(*storage->read_lease_ttl_ms));
 }
 
 TEST_F(TaskExecutorIntegrationTest,
@@ -580,8 +601,11 @@ TEST_F(TaskExecutorIntegrationTest,
     EXPECT_TRUE(released.get());
     EXPECT_TRUE(callback_done->load());
     const auto elapsed = std::chrono::steady_clock::now() - start;
+    const auto storage = master_client_->GetStorageConfig();
+    ASSERT_TRUE(storage);
+    ASSERT_TRUE(storage->read_lease_ttl_ms);
     const auto lease_hold =
-        std::chrono::milliseconds(DEFAULT_DEFAULT_KV_LEASE_TTL);
+        std::chrono::milliseconds(*storage->read_lease_ttl_ms);
     EXPECT_GE(elapsed, std::chrono::milliseconds(kGracePeriodMs) + lease_hold);
     EXPECT_LT(elapsed, std::chrono::milliseconds(kGracePeriodMs) + lease_hold +
                            std::chrono::seconds(5));

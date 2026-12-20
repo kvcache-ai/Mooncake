@@ -2105,7 +2105,8 @@ def unmount_segment(
   behavior. During a positive grace period, the segment remains readable but no
   longer accepts new allocations. Segments mounted from a caller-owned buffer
   reject a positive grace period, because the caller would free the buffer
-  while it can still be read.
+  while it can still be read. A positive grace period requires a master that
+  reports its configured read lease. The grace period is capped at 365 days.
 
 **Returns:**
 - `int`: Status code (0 = success, non-zero = error code)
@@ -2181,7 +2182,9 @@ def unmount_and_free_segment(
   fully unmounted and its local allocated memory is released. Defaults to `0`,
   which keeps the existing immediate unmount-and-free behavior. During a
   positive grace period, the segment remains readable but no longer accepts new
-  allocations.
+  allocations. The master must report its read lease so the client can wait
+  for outstanding readers before freeing the segment. The grace period is
+  capped at 365 days.
 
 **Returns:**
 - `int`: Status code (0 = success, non-zero = error code)
@@ -2463,10 +2466,16 @@ calls concurrently. Close stops local services. For an EGM Provider, close
 also stops `FileStorage` workers before unmounting EGM segments and
 releasing their backing memory.
 
-Close is terminal: both real-client and dummy-client handles are cleared from
-the Python object even when cleanup fails. Further `close()` calls are
-idempotent, not cleanup retries. Repeated `setup()` calls are not a recovery
-mechanism.
+If the client cannot verify the read lease before sending any shutdown
+request, `close()` returns an error and the client remains usable. Retry
+with a positive grace period or call `close(0)` to request immediate
+shutdown. An earlier unmount still keeps its own deadline.
+
+Once shutdown requests have started, a failed unmount or wait retains the
+client and its buffers for a retry of `close()`. Keep caller-owned buffers
+alive and avoid other operations until close succeeds. Once teardown proceeds
+past this wait it clears the Python handle, even on a later cleanup error.
+Calling `close()` again on a cleared handle returns zero.
 
 If EGM setup fails, Mooncake attempts cleanup even for failed or uncertain
 mounts. When unmount cannot be confirmed, it logs the error and retains the
@@ -2478,14 +2487,18 @@ synchronous remote cleanup, and there is no background cleanup reaper.
 
 With a positive `grace_period_seconds`, a real client stops accepting mounts
 and explicit unmounts, then asks the master to gracefully unmount its segments.
-The client continues to serve reads and run moves. When the master confirms
-removal, the client holds the memory registration for the default read lease
-(10 seconds). After submitting the requests, it waits up to
-`grace_period_seconds + 13` seconds before continuing teardown. This does not
-bound the time spent on RPCs or the rest of teardown.
+The client continues to serve reads and run moves. After the master confirms
+removal, the client holds each registration for the configured read lease
+and waits for local copies and moves that started before confirmation.
+RPCs, polling, the lease hold and local cleanup add time beyond the
+requested grace period. The wait releases the GIL.
 
-Stop other threads using the store before calling `close()`. The wait releases
-the Python GIL. Keep any caller-owned buffers alive until `close()` returns.
+Positive grace periods for close and individual unmounts require a master
+that reports `default_kv_lease_ttl` in its storage configuration. Upgrade the
+master before enabling this feature. If removal or deregistration still cannot
+be confirmed at destruction, the client retains the affected backing memory
+until process exit.
+
 A dummy client ignores the grace period and logs a warning.
 
 ```python
@@ -2494,11 +2507,11 @@ def close(self, grace_period_seconds: int = 0) -> int
 
 **Parameters:**
 - `grace_period_seconds` (int, optional): Grace period for unmounting the
-  segments before teardown. `0` (default) tears down right away. Values above
+  segments before teardown. `0` (default) starts no new grace period. Values above
   31,536,000 seconds are capped at 365 days.
 
 **Returns:**
-- `int`: Status code (0 = success, non-zero = terminal cleanup failure).
+- `int`: Status code (0 = success, non-zero = unmount or cleanup failure).
 
 **Example:**
 ```python

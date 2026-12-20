@@ -89,6 +89,12 @@ void write(std::string &out, const T &value) {
     } else if constexpr (std::is_same_v<T, std::string>) {
         write(out, uint64_t(value.size()));
         out.append(value);
+    } else if constexpr (std::is_same_v<T, GetStorageConfigResponse>) {
+        // Keep the three-field Rust bridge stable. The extra wire field is
+        // used only by the native client's graceful unmount.
+        write(out, value.fsdir);
+        write(out, value.enable_disk_eviction);
+        write(out, value.quota_bytes);
     } else if constexpr (std::is_same_v<T, QueryResult>) {
         // BatchQueryReadOnly grants no lease. Never serialize the local clock.
         write(out, value.replicas);

@@ -4851,6 +4851,34 @@ TEST_F(MasterServiceTest, LegacyTaskPayloadDefaultsTenant) {
     EXPECT_EQ(move_payload.target, "segment_1");
 }
 
+TEST_F(MasterServiceTest, StorageConfigCarriesLeaseWithoutBreakingOlderPeers) {
+    struct LegacyStorageConfig {
+        std::string fsdir;
+        bool enable_disk_eviction;
+        uint64_t quota_bytes;
+    };
+    const LegacyStorageConfig legacy{"", false, 123};
+    auto decoded = struct_pack::deserialize<GetStorageConfigResponse>(
+        struct_pack::serialize(legacy));
+    ASSERT_TRUE(decoded);
+    EXPECT_FALSE(decoded->read_lease_ttl_ms);
+    EXPECT_EQ(decoded->quota_bytes, 123u);
+
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 30000;
+    MasterService service(config);
+    auto storage = service.GetStorageConfig();
+    ASSERT_TRUE(storage);
+    ASSERT_TRUE(storage->read_lease_ttl_ms);
+    EXPECT_EQ(*storage->read_lease_ttl_ms, 30000u);
+    auto old_reader = struct_pack::deserialize<LegacyStorageConfig>(
+        struct_pack::serialize(*storage));
+    ASSERT_TRUE(old_reader);
+    EXPECT_EQ(old_reader->fsdir, storage->fsdir);
+    EXPECT_EQ(old_reader->enable_disk_eviction, storage->enable_disk_eviction);
+    EXPECT_EQ(old_reader->quota_bytes, storage->quota_bytes);
+}
+
 TEST_F(MasterServiceTest, DrainCapacityRetryFieldsAreWireCompatible) {
     struct LegacyAssignment {
         UUID id;
