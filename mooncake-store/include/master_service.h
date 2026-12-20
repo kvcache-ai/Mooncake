@@ -2457,11 +2457,24 @@ class MasterService {
         uint64_t blocked_units{0};
     };
 
-    enum class DrainStopReason { NONE, USER, TIMEOUT };
+    enum class DrainStopReason { NONE, USER, TIMEOUT, SUPERSEDED };
+
+    // MoveStart identifies a transfer by client, key and endpoints, without
+    // a task ID. Keep the original replica identity until the job observes it.
+    struct ExitMoveSource {
+        UUID job_id;
+        UUID client_id;
+        std::string source;
+        std::string target;
+        ReplicaID replica_id;
+        route::Generation generation;
+    };
 
     struct ExitEvacuationRequest {
         GracefulUnmountRecord record;
         TimerScheduler::Clock::time_point deadline;
+        // A client UUID can be reused after terminal offboarding.
+        ClientSessionSharedPtr owner;
     };
 
     struct DrainJob {
@@ -2507,18 +2520,24 @@ class MasterService {
     tl::expected<void, ErrorCode> ValidateDrainRequestLocked(
         const SegmentPool::WriteAccess& segment_access,
         const CreateDrainJobRequest& request);
-    bool HasUnfinishedDrainJobLocked(const std::string& segment_name)
-        REQUIRES(job_mutex_);
+    bool HasOverlappingDrainLocked(
+        const std::string& name,
+        const std::vector<ExitEvacuationRequest>& group) REQUIRES(job_mutex_);
+    void RetireExitTasks(const ClientSessionSharedPtr& session);
+    void ForgetExitMove(const DrainJob& job, const DrainCandidate& candidate);
+    void PruneFinishedDrainJobsLocked() REQUIRES(job_mutex_);
     UUID AddDrainJobLocked(
         const CreateDrainJobRequest& request,
         std::optional<std::chrono::steady_clock::time_point> deadline,
         std::vector<ExitEvacuationRequest> exit_segments) REQUIRES(job_mutex_);
     void StartExitEvacuations();
-    bool ExitEvacuationSuperseded(const DrainJob& job);
+    bool ExitEvacuationSuperseded(const DrainJob& job,
+                                  const SegmentPool::ReadAccess& pool,
+                                  const ClientSessionSharedPtr& source = {});
     tl::expected<UUID, ErrorCode> CreateMoveTaskInternal(
         const std::string& key, const TenantId& tenant_id,
         const std::string& source, const std::string& target,
-        bool retained_by_drain);
+        const DrainJob* drain_job);
     void ProcessDrainJobs();
     void ProcessDrainJobStop(DrainJob& job);
     bool ApplyDrainJobTimeout(DrainJob& job);
@@ -2546,9 +2565,17 @@ class MasterService {
     std::mutex job_mutex_;
     std::map<UUID, std::shared_ptr<DrainJob>> drain_jobs_
         GUARDED_BY(job_mutex_);
+    // Finished operator drains keep their existing query lifetime. Only
+    // automatic jobs participate in the bounded exit history.
+    std::map<UUID, std::shared_ptr<DrainJob>> active_drain_jobs_
+        GUARDED_BY(job_mutex_);
+    std::deque<UUID> finished_exit_jobs_ GUARDED_BY(job_mutex_);
+    const size_t max_finished_exit_jobs_;
     // GracefulUnmountSegment holds the state lock exclusively, so it only
     // queues the request and the job dispatcher starts the evacuation.
     std::mutex exit_evacuation_mutex_;
+    std::unordered_multimap<std::string, ExitMoveSource> exit_move_sources_
+        GUARDED_BY(exit_evacuation_mutex_);
     std::vector<ExitEvacuationRequest> pending_exit_evacuations_
         GUARDED_BY(exit_evacuation_mutex_);
     DeadlineQueue<std::weak_ptr<DrainJob>> drain_job_deadlines_;

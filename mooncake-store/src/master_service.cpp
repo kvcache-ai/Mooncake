@@ -794,6 +794,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
       put_start_discard_timeout_sec_(config.put_start_discard_timeout_sec),
       put_start_release_timeout_sec_(config.put_start_release_timeout_sec),
       task_manager_(config.task_manager_config),
+      max_finished_exit_jobs_(
+          config.task_manager_config.max_total_finished_tasks),
       drain_job_deadlines_(periodic_scheduler_,
                            [this](const std::weak_ptr<DrainJob>& job) {
                                HandleDrainJobTimeout(job);
@@ -3080,6 +3082,12 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
         return false;
     }
 
+    // OFFLINE excludes new work. Only after releasing the old resources
+    // can we settle a move whose owner will never acknowledge cancellation.
+    if (evacuate_on_graceful_unmount_ && job.retired_session &&
+        !job.retired_session->ShouldRetainResources()) {
+        RetireExitTasks(job.retired_session);
+    }
     client_sessions_.Remove(job.client_id, job.retired_session);
     return true;
 }
@@ -3233,6 +3241,7 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
         const bool start_evacuation =
             evacuate_on_graceful_unmount_ && grace_period_ms > 0 && region &&
             region->status != SegmentStatus::GRACEFULLY_UNMOUNTING;
+        const auto owner = start_evacuation ? region->owner_session : nullptr;
         auto generation = segment_access.BeginGracefulUnmount(
             segment_id, client_id, RegionMedia::MEMORY);
         if (!generation) {
@@ -3258,9 +3267,9 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
                                  std::chrono::milliseconds(grace_period_ms);
         const GracefulUnmountRecord record{segment_id, client_id, *generation};
         graceful_unmount_deadlines_.Schedule(record, expire_time);
-        if (start_evacuation) {
+        if (owner) {
             std::lock_guard lock(exit_evacuation_mutex_);
-            pending_exit_evacuations_.push_back({record, expire_time});
+            pending_exit_evacuations_.push_back({record, expire_time, owner});
         }
     }
     graceful_unmount_scheduler_.Start();
@@ -8357,6 +8366,21 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
                    << ", replica not found or not completed";
         return tl::make_unexpected(ErrorCode::REPLICA_NOT_FOUND);
     }
+    if (evacuate_on_graceful_unmount_) {
+        std::lock_guard lock(exit_evacuation_mutex_);
+        const auto [first, last] = exit_move_sources_.equal_range(
+            object_id.tenant_id.MakeScopedKey(key));
+        for (auto it = first; it != last; ++it) {
+            const auto& expected = it->second;
+            if (expected.client_id == client_id &&
+                expected.source == src_segment &&
+                expected.target == tgt_segment &&
+                (expected.generation != accessor.GetRef().generation ||
+                 expected.replica_id != source->id())) {
+                return tl::make_unexpected(ErrorCode::REPLICA_NOT_FOUND);
+            }
+        }
+    }
     if (accessor.InProcessing() || accessor.GetState().offloading_task() ||
         source->is_busy()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -11807,13 +11831,14 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
 tl::expected<UUID, ErrorCode> MasterService::CreateMoveTask(
     const std::string& key, const TenantId& tenant_id,
     const std::string& source, const std::string& target) {
-    return CreateMoveTaskInternal(key, tenant_id, source, target, false);
+    return CreateMoveTaskInternal(key, tenant_id, source, target, nullptr);
 }
 
 tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
     const std::string& key, const TenantId& tenant_id,
     const std::string& source, const std::string& target,
-    bool retained_by_drain) {
+    const DrainJob* drain_job) {
+    const bool retained_by_drain = drain_job != nullptr;
     auto normalized_tenant_result = ResolveTenantIdForWrite(tenant_id);
     if (!normalized_tenant_result) {
         return tl::make_unexpected(normalized_tenant_result.error());
@@ -11918,15 +11943,22 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
     }
     const auto& metadata = submission_metadata.Get();
     auto submission_access = segment_pool_.AcquireReadAccess();
+    // Keep the catalog read lock through task publication. The earlier
+    // sweep check cannot exclude mounts racing with the metadata walk.
+    if (drain_job && ExitEvacuationSuperseded(*drain_job, submission_access,
+                                              source_session)) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
     std::optional<UUID> current_source_client;
     if (!retained_by_drain) {
         current_source_client = submission_access.Catalog().FindOwnerClientId(
             source, RegionMedia::MEMORY);
     }
+    ReplicaID source_id{};
     if ((!retained_by_drain &&
          (!current_source_client || *current_source_client != select_client)) ||
         !submission_access.IsMemorySegmentAllocatable(target) ||
-        !metadata.HasReplica([this, &source, &source_session,
+        !metadata.HasReplica([this, &source, &source_session, &source_id,
                               retained_by_drain](const Replica& replica) {
             if (!IsReplicaReadable(replica) ||
                 (retained_by_drain &&
@@ -11934,12 +11966,22 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
                 return false;
             }
             const auto names = replica.get_segment_names();
-            return std::any_of(names.begin(), names.end(),
-                               [&source](const auto& name) {
-                                   return name && *name == source;
-                               });
+            if (std::find(names.begin(), names.end(), source) == names.end()) {
+                return false;
+            }
+            source_id = replica.id();
+            return true;
         })) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    if (drain_job && !drain_job->exit_segments.empty()) {
+        // One exit job covers one source name and visits each key once at
+        // a time. Bind before publication while the route is still locked.
+        std::lock_guard lock(exit_evacuation_mutex_);
+        exit_move_sources_.emplace(
+            object_id.tenant_id.MakeScopedKey(object_id.user_key),
+            ExitMoveSource{drain_job->id, select_client, source, target,
+                           source_id, submission_metadata.Generation()});
     }
 
     return task_manager_.get_write_access()
@@ -12127,20 +12169,86 @@ tl::expected<UUID, ErrorCode> MasterService::CreateTimedDrainJob(
     return AddDrainJobLocked(request, deadline, {});
 }
 
-bool MasterService::HasUnfinishedDrainJobLocked(
-    const std::string& segment_name) {
-    for (const auto& [_, existing] : drain_jobs_) {
+bool MasterService::HasOverlappingDrainLocked(
+    const std::string& name, const std::vector<ExitEvacuationRequest>& group) {
+    for (const auto& [_, existing] : active_drain_jobs_) {
         const auto& sources = existing->request.segments;
-        if (std::find(sources.begin(), sources.end(), segment_name) ==
-            sources.end()) {
+        if (std::find(sources.begin(), sources.end(), name) == sources.end()) {
             continue;
         }
-        std::lock_guard<std::mutex> job_lock(existing->mutex);
-        if (!IsDrainJobTerminal(existing->status)) {
+        std::lock_guard lock(existing->mutex);
+        if (IsDrainJobTerminal(existing->status)) {
+            continue;
+        }
+        if (existing->exit_segments.empty()) {
             return true;
+        }
+        for (const auto& old : existing->exit_segments) {
+            for (const auto& current : group) {
+                if (old.owner == current.owner &&
+                    old.record.segment_id == current.record.segment_id &&
+                    old.record.generation == current.record.generation) {
+                    return true;
+                }
+            }
         }
     }
     return false;
+}
+
+void MasterService::ForgetExitMove(const DrainJob& job,
+                                   const DrainCandidate& candidate) {
+    if (job.exit_segments.empty()) return;
+    std::lock_guard lock(exit_evacuation_mutex_);
+    const auto [first, last] = exit_move_sources_.equal_range(
+        candidate.tenant_id.MakeScopedKey(candidate.object.key));
+    for (auto it = first; it != last; ++it) {
+        if (it->second.job_id == job.id) {
+            exit_move_sources_.erase(it);
+            break;
+        }
+    }
+}
+
+void MasterService::RetireExitTasks(const ClientSessionSharedPtr& session) {
+    std::vector<std::shared_ptr<DrainJob>> jobs;
+    {
+        std::lock_guard lock(job_mutex_);
+        for (const auto& [_, job] : active_drain_jobs_) {
+            jobs.push_back(job);
+        }
+    }
+    for (const auto& job : jobs) {
+        std::lock_guard lock(job->mutex);
+        if (IsDrainJobTerminal(job->status) ||
+            std::none_of(job->exit_segments.begin(), job->exit_segments.end(),
+                         [&](const auto& segment) {
+                             return segment.owner == session;
+                         })) {
+            continue;
+        }
+        auto expected = DrainStopReason::NONE;
+        job->stop_reason.compare_exchange_strong(
+            expected, DrainStopReason::USER, std::memory_order_relaxed);
+        for (const auto& [id, _] : job->active_tasks) {
+            const auto task =
+                task_manager_.get_read_access().find_task_by_id(id);
+            if (!task || task->assigned_client != session->ClientId() ||
+                task->status != TaskStatus::PROCESSING) {
+                continue;
+            }
+            const auto err = task_manager_.get_write_access().complete_task(
+                session->ClientId(), id, TaskStatus::CANCELED,
+                "Source session retired");
+            if (err != ErrorCode::OK) {
+                LOG(WARNING) << "action=retire_exit_task, task_id=" << id
+                             << ", error=" << toString(err);
+            }
+        }
+        // Cancellation of pending work and other live owners still follows
+        // the normal acknowledgment and replica-cleanup protocol.
+        ProcessDrainJobStop(*job);
+    }
 }
 
 UUID MasterService::AddDrainJobLocked(
@@ -12160,6 +12268,7 @@ UUID MasterService::AddDrainJobLocked(
         exit_segments.empty() ? "Drain job created" : "Exit evacuation created";
     job->exit_segments = std::move(exit_segments);
     drain_jobs_.emplace(job->id, job);
+    active_drain_jobs_.emplace(job->id, job);
     if (deadline) {
         drain_job_deadlines_.Schedule(job, *deadline);
     }
@@ -12189,6 +12298,7 @@ void MasterService::StartExitEvacuations() {
             const auto* mounted = catalog.Find(record.segment_id);
             if (request.deadline <= now || !mounted ||
                 mounted->client_id != record.client_id ||
+                mounted->owner_session != request.owner ||
                 mounted->generation != record.generation ||
                 mounted->status != SegmentStatus::GRACEFULLY_UNMOUNTING) {
                 continue;
@@ -12223,7 +12333,7 @@ void MasterService::StartExitEvacuations() {
             deadline = std::max(deadline, segment.deadline);
         }
         std::lock_guard lock(job_mutex_);
-        if (HasUnfinishedDrainJobLocked(name)) {
+        if (HasOverlappingDrainLocked(name, group)) {
             waiting.insert(waiting.end(), group.begin(), group.end());
             continue;
         }
@@ -12240,15 +12350,17 @@ void MasterService::StartExitEvacuations() {
     }
 }
 
-bool MasterService::ExitEvacuationSuperseded(const DrainJob& job) {
+bool MasterService::ExitEvacuationSuperseded(
+    const DrainJob& job, const SegmentPool::ReadAccess& pool,
+    const ClientSessionSharedPtr& source) {
     if (job.exit_segments.empty()) {
         return false;
     }
-    auto pool = segment_pool_.AcquireReadAccess();
     const auto& name = job.request.segments.front();
     if (pool.IsDrainSourceFenced(name)) {
         return true;
     }
+    bool source_present = !source;
     // An earlier deadline may already have removed part of this group.
     // Never follow a replacement mount, even if it reused the same UUID.
     for (const auto& region : pool.Catalog().RegionsByName(name)) {
@@ -12259,14 +12371,17 @@ bool MasterService::ExitEvacuationSuperseded(const DrainJob& job) {
             const auto& record = request.record;
             return region.segment.id == record.segment_id &&
                    region.client_id == record.client_id &&
+                   region.owner_session == request.owner &&
+                   region.status == SegmentStatus::GRACEFULLY_UNMOUNTING &&
                    region.generation == record.generation;
         };
         if (std::none_of(job.exit_segments.begin(), job.exit_segments.end(),
                          matches)) {
             return true;
         }
+        source_present |= region.owner_session == source;
     }
-    return false;
+    return !source_present;
 }
 
 tl::expected<QueryJobResponse, ErrorCode> MasterService::QueryDrainJob(
@@ -12371,8 +12486,13 @@ tl::expected<void, ErrorCode> MasterService::CancelDrainJob(
             expected, DrainStopReason::TIMEOUT, std::memory_order_relaxed);
     }
     expected = DrainStopReason::NONE;
-    job->stop_reason.compare_exchange_strong(expected, DrainStopReason::USER,
-                                             std::memory_order_relaxed);
+    if (!job->stop_reason.compare_exchange_strong(
+            expected, DrainStopReason::USER, std::memory_order_relaxed) &&
+        expected == DrainStopReason::SUPERSEDED) {
+        // A user cancel while the old moves settle also opts out of regrouping.
+        job->stop_reason.compare_exchange_strong(
+            expected, DrainStopReason::USER, std::memory_order_relaxed);
+    }
     std::lock_guard<std::mutex> job_lock(job->mutex);
     if (job->status == JobStatus::SUCCEEDED ||
         job->status == JobStatus::FAILED ||
@@ -12473,6 +12593,15 @@ void MasterService::FinishDrainJobCancellation(DrainJob& job) {
             segments.ReleaseDrainSourceFence(name);
         }
     }
+    if (job.stop_reason.load(std::memory_order_relaxed) ==
+        DrainStopReason::SUPERSEDED) {
+        // A new mount split the group. Revalidate the original generations
+        // and deadlines alongside later requests after old tasks settle.
+        std::lock_guard lock(exit_evacuation_mutex_);
+        pending_exit_evacuations_.insert(pending_exit_evacuations_.end(),
+                                         job.exit_segments.begin(),
+                                         job.exit_segments.end());
+    }
     job.status = timed_out ? JobStatus::TIMED_OUT : JobStatus::CANCELED;
     job.last_updated_at = std::chrono::system_clock::now();
     job.message = timed_out ? "Drain job timed out" : "Drain job canceled";
@@ -12570,6 +12699,7 @@ void MasterService::RefreshDrainJobTasks(DrainJob& job) {
             }
         }
 
+        ForgetExitMove(job, candidate);
         finished_task_ids.push_back(task_id);
         if (status == TaskStatus::SUCCESS) {
             job.succeeded_units++;
@@ -12722,7 +12852,7 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
         --slots;
         auto task_id =
             CreateMoveTaskInternal(candidate.object.key, candidate.tenant_id,
-                                   source_segment, move->target, true);
+                                   source_segment, move->target, &job);
         if (task_id) {
             job.active_tasks.emplace(
                 *task_id, ActiveDrainTask{std::move(candidate), move->bytes,
@@ -12730,6 +12860,7 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
             continue;
         }
 
+        ForgetExitMove(job, candidate);
         const auto error = task_id.error();
         if (error == ErrorCode::OBJECT_NOT_FOUND) {
             // The key changed after planning. Revalidate it on the ready queue.
@@ -12908,6 +13039,35 @@ bool MasterService::MaybeCompleteDrainJob(DrainJob& job) {
     return true;
 }
 
+void MasterService::PruneFinishedDrainJobsLocked() {
+    bool prune_deadlines = false;
+    for (auto it = active_drain_jobs_.begin();
+         it != active_drain_jobs_.end();) {
+        auto job = it->second;
+        std::unique_lock job_lock(job->mutex, std::try_to_lock);
+        if (!job_lock || !IsDrainJobTerminal(job->status)) {
+            ++it;
+            continue;
+        }
+        if (!job->exit_segments.empty()) {
+            std::vector<ExitEvacuationRequest>().swap(job->exit_segments);
+            finished_exit_jobs_.push_back(job->id);
+            if (finished_exit_jobs_.size() > max_finished_exit_jobs_) {
+                drain_jobs_.erase(finished_exit_jobs_.front());
+                finished_exit_jobs_.pop_front();
+            }
+        }
+        prune_deadlines |= job->deadline.has_value();
+        it = active_drain_jobs_.erase(it);
+    }
+    if (prune_deadlines) {
+        drain_job_deadlines_.RemoveIf([this](const auto& weak) {
+            auto job = weak.lock();
+            return !job || !active_drain_jobs_.contains(job->id);
+        });
+    }
+}
+
 void MasterService::ProcessDrainJobs() {
     if (evacuate_on_graceful_unmount_) {
         StartExitEvacuations();
@@ -12916,8 +13076,9 @@ void MasterService::ProcessDrainJobs() {
     std::vector<std::shared_ptr<DrainJob>> jobs;
     {
         std::lock_guard<std::mutex> lock(job_mutex_);
-        jobs.reserve(drain_jobs_.size());
-        for (const auto& [_, job] : drain_jobs_) {
+        PruneFinishedDrainJobsLocked();
+        jobs.reserve(active_drain_jobs_.size());
+        for (const auto& [_, job] : active_drain_jobs_) {
             jobs.push_back(job);
         }
     }
@@ -12935,10 +13096,12 @@ void MasterService::ProcessDrainJobs() {
             ReleaseExpiredDiscardedReplicas(std::chrono::system_clock::now());
             swept_discarded_replicas = true;
         }
-        if (ExitEvacuationSuperseded(*job)) {
+        if (!job->exit_segments.empty() &&
+            ExitEvacuationSuperseded(*job, segment_pool_.AcquireReadAccess())) {
             auto expected = DrainStopReason::NONE;
             job->stop_reason.compare_exchange_strong(
-                expected, DrainStopReason::USER, std::memory_order_relaxed);
+                expected, DrainStopReason::SUPERSEDED,
+                std::memory_order_relaxed);
         }
         if (DrainJobStopRequested(*job)) {
             ProcessDrainJobStop(*job);

@@ -951,7 +951,7 @@ mooncake_master \
 | `--eviction_ratio` | `0.05` | Fraction evicted at high watermark |
 | `--eviction_high_watermark_ratio` | `0.90` | Usage ratio triggering eviction |
 | `--eviction_worker_threads` | `0` | Threads per memory eviction pass; `0` picks one per 16M keys (1–64), `1`–`64` sets the count. No effect with `--offload_on_evict` (async or not) or `--enable_oplog`: those passes stay serial |
-| `--evacuate_on_graceful_unmount` | `false` | During a nonzero grace period, move objects to peer segments once all memory regions with the same name are leaving. Unmount early after the last buffer is released. Objects still on the segment at the deadline are dropped. |
+| `--evacuate_on_graceful_unmount` | `false` | During a nonzero grace period, move objects to peer segments once all memory regions with the same name are leaving. Unmount early after the last buffer is released. Objects still on the segment at the deadline are dropped. The master keeps up to `max_total_finished_tasks` finished automatic evacuations for queries. |
 | `--client_ttl` | `10` s | Seconds before a silent client is considered disconnected |
 
 ### Tenant Quota

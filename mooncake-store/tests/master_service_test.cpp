@@ -5816,6 +5816,170 @@ TEST_F(MasterServiceTest, EvacuationIgnoresRequestFromPreviousMount) {
     });
 }
 
+TEST_F(MasterServiceTest, RetiredSourceReleasesExitTaskBeforeNameReuse) {
+    auto config = MasterServiceConfig::builder()
+                      .set_default_kv_lease_ttl(0)
+                      .set_evacuate_on_graceful_unmount(true)
+                      .set_max_total_finished_tasks(1)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    const auto source = PrepareSimpleSegment(service, "leaving", 0x300000000);
+    PrepareSimpleSegment(service, "target", 0x400000000);
+    PutObjectOnSegment(service, source.client_id, "leaving");
+    ASSERT_TRUE(service.GracefulUnmountSegment(source.segment_id,
+                                               source.client_id, 60000));
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    auto tasks = service.FetchTasks(source.client_id, 1);
+    ASSERT_TRUE(tasks);
+    ASSERT_EQ(tasks->size(), 1u);
+    DrainJobListRequest filter;
+    filter.segment = "leaving";
+    auto jobs = service.ListDrainJobs(filter);
+    ASSERT_TRUE(jobs);
+    ASSERT_EQ(jobs->jobs.size(), 1u);
+    const auto id = jobs->jobs.front().id;
+    const auto record = FindClientLivenessForTest(service, source.client_id);
+    ASSERT_TRUE(record);
+    const auto now = ClientLivenessRecord::Clock::now();
+    const auto zero = std::chrono::seconds::zero();
+    ASSERT_EQ(record->Evaluate(now, zero, zero),
+              ClientLivenessTransition::BECAME_SUSPECTED);
+    ASSERT_TRUE(service.CancelDrainJob(id));
+    EXPECT_EQ(service.QueryDrainJob(id)->status, JobStatus::CANCELING);
+    EXPECT_EQ(service.QueryTask(tasks->front().id)->status,
+              TaskStatus::PROCESSING);
+
+    ASSERT_EQ(record->Evaluate(now, zero, zero),
+              ClientLivenessTransition::BECAME_OFFLINE);
+    ClientOffboardingJob retired;
+    retired.client_id = source.client_id;
+    retired.retired_session = record;
+    ASSERT_TRUE(ProcessClientOffboardingForTest(service, retired));
+    EXPECT_EQ(service.QueryTask(tasks->front().id)->status,
+              TaskStatus::CANCELED);
+    EXPECT_EQ(service.QueryDrainJob(id)->status, JobStatus::CANCELED);
+
+    const auto replacement =
+        PrepareSimpleSegment(service, "leaving", 0x500000000);
+    ASSERT_TRUE(service.GracefulUnmountSegment(replacement.segment_id,
+                                               replacement.client_id, 60000));
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    jobs = service.ListDrainJobs(filter);
+    ASSERT_TRUE(jobs);
+    ASSERT_EQ(jobs->jobs.size(), 1u);
+    EXPECT_NE(jobs->jobs.front().id, id);
+    EXPECT_EQ(jobs->jobs.front().status, JobStatus::SUCCEEDED);
+    EXPECT_FALSE(service.QueryDrainJob(id));
+}
+
+TEST_F(MasterServiceTest, ExitMoveRechecksMountsAtSubmission) {
+    auto config = MasterServiceConfig::builder()
+                      .set_default_kv_lease_ttl(0)
+                      .set_evacuate_on_graceful_unmount(true)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    const auto old = PrepareSimpleSegment(service, "leaving", 0x300000000);
+    PrepareSimpleSegment(service, "target", 0x400000000);
+    PutObjectOnSegment(service, old.client_id, "leaving");
+    ASSERT_TRUE(
+        service.GracefulUnmountSegment(old.segment_id, old.client_id, 60000));
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    DrainJobListRequest filter;
+    filter.segment = "leaving";
+    const auto jobs = service.ListDrainJobs(filter);
+    ASSERT_TRUE(jobs);
+    ASSERT_EQ(jobs->jobs.size(), 1u);
+
+    // Submit directly, before the next round can notice the remount.
+    const auto next = PrepareSimpleSegment(service, "leaving", 0x500000000);
+    const auto key = PutObjectOnSegment(service, next.client_id, "leaving");
+    const auto result = MasterServiceTestPeer::SubmitDrainMoveForTesting(
+        service, jobs->jobs.front().id, key, "target");
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    const auto tasks = service.FetchTasks(next.client_id, 1);
+    ASSERT_TRUE(tasks);
+    EXPECT_TRUE(tasks->empty());
+}
+
+TEST_F(MasterServiceTest, FetchedExitMoveCannotFollowARecreatedKey) {
+    auto config = MasterServiceConfig::builder()
+                      .set_default_kv_lease_ttl(0)
+                      .set_evacuate_on_graceful_unmount(true)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    const auto source = PrepareSimpleSegment(service, "leaving", 0x300000000);
+    PrepareSimpleSegment(service, "target", 0x400000000);
+    const auto key = PutObjectOnSegment(service, source.client_id, "leaving");
+    ASSERT_TRUE(service.GracefulUnmountSegment(source.segment_id,
+                                               source.client_id, 60000));
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    const auto tasks = service.FetchTasks(source.client_id, 1);
+    ASSERT_TRUE(tasks);
+    ASSERT_EQ(tasks->size(), 1u);
+
+    const auto tenant = TenantId::Default();
+    ASSERT_TRUE(service.Remove(key, tenant, /*force=*/true));
+    ASSERT_TRUE(service.MountSegment(MakeSegment("leaving", 0x500000000),
+                                     source.client_id));
+    ReplicateConfig placement;
+    placement.preferred_segment = "leaving";
+    PutCompletedObject(service, source.client_id, key, placement);
+    const auto move =
+        service.MoveStart(source.client_id, key, tenant, "leaving", "target");
+    ASSERT_FALSE(move);
+    EXPECT_EQ(move.error(), ErrorCode::REPLICA_NOT_FOUND);
+
+    TaskCompleteRequest done;
+    done.id = tasks->front().id;
+    done.status = TaskStatus::FAILED;
+    ASSERT_TRUE(service.MarkTaskToComplete(source.client_id, done));
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    ASSERT_TRUE(
+        service.MoveStart(source.client_id, key, tenant, "leaving", "target"));
+    EXPECT_TRUE(service.MoveRevoke(source.client_id, key, tenant));
+}
+
+TEST_F(MasterServiceTest, SupersededExitRegroupsWhenTheNewMountLeaves) {
+    auto config = MasterServiceConfig::builder()
+                      .set_default_kv_lease_ttl(0)
+                      .set_evacuate_on_graceful_unmount(true)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    const auto first = PrepareSimpleSegment(service, "leaving", 0x300000000);
+    PrepareSimpleSegment(service, "target", 0x400000000);
+    PutObjectOnSegment(service, first.client_id, "leaving");
+    ASSERT_TRUE(service.GracefulUnmountSegment(first.segment_id,
+                                               first.client_id, 60000));
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+
+    const auto next = PrepareSimpleSegment(service, "leaving", 0x500000000);
+    PutObjectOnSegment(service, next.client_id, "leaving");
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    ASSERT_TRUE(
+        service.GracefulUnmountSegment(next.segment_id, next.client_id, 5000));
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    ASSERT_TRUE(ExecutePendingMoveTasks(service, next.client_id));
+    ASSERT_TRUE(ExecutePendingMoveTasks(service, first.client_id));
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    DrainJobListRequest filter;
+    filter.segment = "leaving";
+    const auto jobs = service.ListDrainJobs(filter);
+    ASSERT_TRUE(jobs);
+    ASSERT_EQ(jobs->jobs.size(), 2u);
+    EXPECT_EQ(std::count_if(jobs->jobs.begin(), jobs->jobs.end(),
+                            [](const auto& job) {
+                                return job.status == JobStatus::SUCCEEDED &&
+                                       job.succeeded_units == 2;
+                            }),
+              1);
+}
+
 TEST_F(MasterServiceTest, EvacuationStopsWhenTheNameIsMountedAgain) {
     auto config = MasterServiceConfig::builder()
                       .set_default_kv_lease_ttl(0)
