@@ -197,7 +197,6 @@ std::vector<Task> ScopedTaskWriteAccess::pop_tasks(const UUID& client_id,
     }
 
     auto& queue = pit->second;
-    auto& processing_set = manager_->processing_tasks_[client_id];
 
     while (!queue.empty() && result.size() < batch_size) {
         if (manager_->total_processing_tasks_ >=
@@ -226,7 +225,8 @@ std::vector<Task> ScopedTaskWriteAccess::pop_tasks(const UUID& client_id,
         }
         task.mark_processing();
 
-        const auto [_, inserted] = processing_set.insert(task_id);
+        const auto [_, inserted] =
+            manager_->processing_tasks_[client_id].insert(task_id);
         if (!inserted) {
             LOG(WARNING) << "Task " << task_id
                          << " is already in processing set for client "
@@ -236,6 +236,9 @@ std::vector<Task> ScopedTaskWriteAccess::pop_tasks(const UUID& client_id,
         }
 
         result.push_back(task);
+    }
+    if (queue.empty()) {
+        manager_->pending_tasks_.erase(pit);
     }
 
     return result;
@@ -272,9 +275,20 @@ ErrorCode ScopedTaskWriteAccess::complete_task(const UUID& client_id,
         return ErrorCode::OK;
     }
 
-    if (task.status == TaskStatus::PENDING &&
-        manager_->total_pending_tasks_ > 0) {
-        manager_->total_pending_tasks_--;
+    if (task.status == TaskStatus::PENDING) {
+        auto queue = manager_->pending_tasks_.find(client_id);
+        if (queue != manager_->pending_tasks_.end()) {
+            std::erase(queue->second, task_id);
+            if (queue->second.empty()) {
+                manager_->pending_tasks_.erase(queue);
+            }
+        }
+        if (manager_->total_pending_tasks_ > 0) {
+            manager_->total_pending_tasks_--;
+        }
+    }
+    if (status == TaskStatus::CANCELED) {
+        task.cancellation_requested = true;
     }
     task.target_allocation_failed =
         task.retained_by_drain && task.status == TaskStatus::PROCESSING &&
@@ -287,6 +301,9 @@ ErrorCode ScopedTaskWriteAccess::complete_task(const UUID& client_id,
         const size_t erased = processing_set.erase(task_id);
         if (erased == 1 && manager_->total_processing_tasks_ > 0) {
             manager_->total_processing_tasks_--;
+        }
+        if (processing_set.empty()) {
+            manager_->processing_tasks_.erase(ps_it);
         }
     }
 
@@ -357,6 +374,8 @@ void ScopedTaskWriteAccess::prune_expired_tasks(
             }
             task_queue = std::move(keep_queue);
         }
+        std::erase_if(manager_->pending_tasks_,
+                      [](const auto& entry) { return entry.second.empty(); });
     }
 
     // Processing timeout: based on last_updated_at
@@ -409,6 +428,8 @@ void ScopedTaskWriteAccess::prune_expired_tasks(
                 processing_task_set.erase(task_id);
             }
         }
+        std::erase_if(manager_->processing_tasks_,
+                      [](const auto& entry) { return entry.second.empty(); });
     }
 }
 
@@ -423,10 +444,6 @@ ErrorCode ScopedTaskWriteAccess::cancel_task(const UUID& task_id,
     Task& task = it->second;
     switch (task.status) {
         case TaskStatus::PENDING: {
-            auto queue = manager_->pending_tasks_.find(task.assigned_client);
-            if (queue != manager_->pending_tasks_.end()) {
-                std::erase(queue->second, task_id);
-            }
             return complete_task(task.assigned_client, task_id,
                                  TaskStatus::CANCELED, "Task canceled");
         }
@@ -459,12 +476,8 @@ ErrorCode ScopedTaskWriteAccess::fail_task_if_pending(
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
 
-    task.mark_complete(TaskStatus::FAILED, message);
-    if (manager_->total_pending_tasks_ > 0) {
-        manager_->total_pending_tasks_--;
-    }
-    manager_->finished_task_history_.push_back(task_id);
-    return ErrorCode::OK;
+    return complete_task(task.assigned_client, task_id, TaskStatus::FAILED,
+                         message);
 }
 
 }  // namespace mooncake

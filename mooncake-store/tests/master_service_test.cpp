@@ -5874,6 +5874,62 @@ TEST_F(MasterServiceTest, RetiredSourceReleasesExitTaskBeforeNameReuse) {
     EXPECT_FALSE(service.QueryDrainJob(id));
 }
 
+TEST_F(MasterServiceTest, OfflineExitOwnerDoesNotStrandSharedName) {
+    MasterService service(MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(0)
+                              .set_evacuate_on_graceful_unmount(true)
+                              .build());
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    const auto dead = PrepareSimpleSegment(service, "shared", 0x300000000);
+    PutObjectOnSegment(service, dead.client_id, "shared");
+    ASSERT_TRUE(
+        service.GracefulUnmountSegment(dead.segment_id, dead.client_id, 60000));
+    const auto live = PrepareSimpleSegment(service, "shared", 0x400000000);
+    const auto key = PutObjectOnSegment(service, live.client_id, "shared");
+    ASSERT_TRUE(
+        service.GracefulUnmountSegment(live.segment_id, live.client_id, 60000));
+    PrepareSimpleSegment(service, "target", 0x500000000);
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    auto tasks = service.FetchTasks(dead.client_id, 1);
+    ASSERT_TRUE(tasks);
+    ASSERT_EQ(tasks->size(), 1u);
+
+    const auto record = FindClientLivenessForTest(service, dead.client_id);
+    ASSERT_TRUE(record);
+    const auto now = ClientLivenessRecord::Clock::now();
+    const auto zero = std::chrono::seconds::zero();
+    ASSERT_EQ(record->Evaluate(now, zero, zero),
+              ClientLivenessTransition::BECAME_SUSPECTED);
+    ASSERT_EQ(record->Evaluate(now, zero, zero),
+              ClientLivenessTransition::BECAME_OFFLINE);
+    ClientOffboardingJob retired;
+    retired.client_id = dead.client_id;
+    retired.retired_session = record;
+    ASSERT_TRUE(ProcessClientOffboardingForTest(service, retired));
+    EXPECT_EQ(service.QueryTask(tasks->front().id)->status,
+              TaskStatus::CANCELED);
+    EXPECT_TRUE(
+        service.IsTaskCancellationRequested(dead.client_id, tasks->front().id)
+            .value());
+    EXPECT_FALSE(service.QuerySegmentStatusById(dead.segment_id));
+    ASSERT_TRUE(service.QuerySegmentStatusById(live.segment_id));
+
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    ASSERT_TRUE(ExecutePendingMoveTasks(service, live.client_id));
+    WaitUntil([&] {
+        MasterServiceTestPeer::RunDrainRoundForTesting(service);
+        return !service.QuerySegmentStatusById(live.segment_id);
+    });
+    EXPECT_FALSE(service.QuerySegmentStatusById(live.segment_id));
+    const auto replicas = service.GetReplicaList(key, TenantId::Default());
+    ASSERT_TRUE(replicas);
+    ASSERT_EQ(replicas->replicas.size(), 1u);
+    EXPECT_EQ(replicas->replicas.front()
+                  .get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              "target");
+}
+
 TEST_F(MasterServiceTest, ExitMoveRechecksMountsAtSubmission) {
     auto config = MasterServiceConfig::builder()
                       .set_default_kv_lease_ttl(0)

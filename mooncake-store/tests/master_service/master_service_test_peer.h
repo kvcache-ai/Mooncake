@@ -50,6 +50,13 @@ class MasterServiceTestPeer {
     static constexpr auto kPromotionCandidateMaxRetries =
         PromotionCandidateTracker::kMaxRetries;
 
+    auto CompleteGracefulUnmountForTesting(const UUID& segment_id,
+                                           const UUID& client_id,
+                                           uint64_t generation) {
+        return service_.CompleteGracefulUnmount(
+            {segment_id, client_id, generation});
+    }
+
     ErrorCode SetBatchOpLogBackendForTesting(
         std::shared_ptr<HaKvBackend> backend);
 

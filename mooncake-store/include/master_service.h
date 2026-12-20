@@ -1806,9 +1806,6 @@ class MasterService {
         const UUID& segment_id, const UUID& client_id,
         std::optional<uint64_t> expected_graceful_generation)
         -> tl::expected<void, ErrorCode>;
-    auto CompleteGracefulUnmount(const UUID& segment_id, const UUID& client_id,
-                                 uint64_t generation)
-        -> tl::expected<void, ErrorCode>;
 
     struct GracefulUnmountRecord {
         UUID segment_id;
@@ -1816,6 +1813,8 @@ class MasterService {
         uint64_t generation{0};
         bool early = false;
     };
+    auto CompleteGracefulUnmount(const GracefulUnmountRecord& record)
+        -> tl::expected<void, ErrorCode>;
 
     void StartReplicaCleanupWorker();
     void StopReplicaCleanupWorker();

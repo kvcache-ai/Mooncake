@@ -7081,6 +7081,47 @@ TEST_F(MasterServiceHATest, InvalidRemountLogEntryRejectsTheWholeGroup) {
     EXPECT_EQ(second.name, batch.entries[1].object_key);
 }
 
+TEST_F(MasterServiceHATest, GracefulUnmountRetriesAfterJournalBackpressure) {
+    const std::string cluster_id = "graceful_unmount_backpressure";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .set_oplog_batch_max_entries(1)
+                              .build());
+    MasterServiceTestPeer peer(service);
+    ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(backend));
+    const auto source = PrepareSimpleSegment(service, "leaving");
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+    ASSERT_TRUE(service.GracefulUnmountSegment(source.segment_id,
+                                               source.client_id, 60000));
+    uint64_t generation;
+    {
+        auto access =
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireReadAccess();
+        generation = access.Catalog().Find(source.segment_id)->generation;
+    }
+    {
+        // Drive the first expiry with the only slot held. The original
+        // deadline is too far away to rescue a lost retry.
+        auto held = ReserveBatchSlotForTesting(service);
+        ASSERT_TRUE(held);
+        EXPECT_TRUE(peer.CompleteGracefulUnmountForTesting(
+            source.segment_id, source.client_id, generation + 1));
+        auto result = peer.CompleteGracefulUnmountForTesting(
+            source.segment_id, source.client_id, generation);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+    }
+    ASSERT_NO_FATAL_FAILURE(ReadBatchEventually(storage, 2, batch));
+    ASSERT_EQ(batch.entries.size(), 1u);
+    EXPECT_EQ(batch.entries.front().op_type, OpType::SEGMENT_UNMOUNT);
+    EXPECT_FALSE(service.QuerySegmentStatusById(source.segment_id));
+}
+
 TEST_F(MasterServiceHATest, InvalidUnmountLogEntryKeepsTheAllocatorLive) {
     auto backend = std::make_shared<FakeBatchHaKvBackend>();
     MasterService service(MasterServiceConfig::builder()

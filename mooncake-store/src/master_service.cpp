@@ -724,10 +724,9 @@ MasterService::MasterService(const MasterServiceConfig& config)
       graceful_unmount_deadlines_(
           graceful_unmount_scheduler_,
           [this](const GracefulUnmountRecord& record) {
-              auto result = this->CompleteGracefulUnmount(
-                  record.segment_id, record.client_id, record.generation);
+              auto result = this->CompleteGracefulUnmount(record);
               if (!result.has_value()) {
-                  LOG(WARNING)
+                  LOG_EVERY_N(WARNING, 100)
                       << "Failed to complete graceful unmount, segment_id="
                       << record.segment_id << ", client_id=" << record.client_id
                       << ", generation=" << record.generation
@@ -3129,11 +3128,30 @@ auto MasterService::UnmountSegment(const UUID& segment_id,
     return UnmountSegmentImpl(segment_id, client_id, std::nullopt);
 }
 
-auto MasterService::CompleteGracefulUnmount(const UUID& segment_id,
-                                            const UUID& client_id,
-                                            uint64_t generation)
+auto MasterService::CompleteGracefulUnmount(const GracefulUnmountRecord& record)
     -> tl::expected<void, ErrorCode> {
-    return UnmountSegmentImpl(segment_id, client_id, generation);
+    // A stale timer must also retire when the journal has no free slot.
+    // UnmountSegmentImpl rechecks under the write lock after reservation.
+    if (ha_journal_.IsActive()) {
+        auto access = segment_pool_.AcquireReadAccess();
+        const auto* mounted = access.Catalog().Find(record.segment_id);
+        if (!mounted || mounted->client_id != record.client_id ||
+            mounted->status != SegmentStatus::GRACEFULLY_UNMOUNTING ||
+            mounted->generation != record.generation) {
+            return {};
+        }
+    }
+    auto result = UnmountSegmentImpl(record.segment_id, record.client_id,
+                                     record.generation);
+    if (!result &&
+        (result.error() == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED ||
+         result.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
+         result.error() == ErrorCode::INTERNAL_ERROR)) {
+        graceful_unmount_deadlines_.Schedule(
+            record,
+            TimerScheduler::Clock::now() + std::chrono::milliseconds(500));
+    }
+    return result;
 }
 
 auto MasterService::UnmountSegmentImpl(
@@ -12176,7 +12194,10 @@ bool MasterService::HasOverlappingDrainLocked(
         if (std::find(sources.begin(), sources.end(), name) == sources.end()) {
             continue;
         }
-        std::lock_guard lock(existing->mutex);
+        std::unique_lock lock(existing->mutex, std::try_to_lock);
+        if (!lock) {
+            return true;  // Recheck next sweep without blocking deadlines.
+        }
         if (IsDrainJobTerminal(existing->status)) {
             continue;
         }
@@ -12227,9 +12248,11 @@ void MasterService::RetireExitTasks(const ClientSessionSharedPtr& session) {
                          })) {
             continue;
         }
+        // The retired owner is already unmounted. Regroup still-live
+        // generations once the other workers acknowledge cancellation.
         auto expected = DrainStopReason::NONE;
         job->stop_reason.compare_exchange_strong(
-            expected, DrainStopReason::USER, std::memory_order_relaxed);
+            expected, DrainStopReason::SUPERSEDED, std::memory_order_relaxed);
         for (const auto& [id, _] : job->active_tasks) {
             const auto task =
                 task_manager_.get_read_access().find_task_by_id(id);
@@ -12595,7 +12618,7 @@ void MasterService::FinishDrainJobCancellation(DrainJob& job) {
     }
     if (job.stop_reason.load(std::memory_order_relaxed) ==
         DrainStopReason::SUPERSEDED) {
-        // A new mount split the group. Revalidate the original generations
+        // The owner group changed. Revalidate the original generations
         // and deadlines alongside later requests after old tasks settle.
         std::lock_guard lock(exit_evacuation_mutex_);
         pending_exit_evacuations_.insert(pending_exit_evacuations_.end(),
@@ -13084,7 +13107,6 @@ void MasterService::ProcessDrainJobs() {
     }
 
     bool swept_discarded_replicas = false;
-    std::vector<GracefulUnmountRecord> evacuated;
     for (const auto& job : jobs) {
         std::lock_guard<std::mutex> job_lock(job->mutex);
         if (IsDrainJobTerminal(job->status)) {
@@ -13111,19 +13133,17 @@ void MasterService::ProcessDrainJobs() {
         if (MaybeCompleteDrainJob(*job)) {
             if (job->status == JobStatus::SUCCEEDED) {
                 for (const auto& segment : job->exit_segments) {
-                    evacuated.push_back(segment.record);
+                    // Only enqueue here. HA durability runs on the separate
+                    // unmount scheduler, outside the job and queue locks.
+                    auto record = segment.record;
+                    record.early = true;
+                    graceful_unmount_deadlines_.Schedule(
+                        record, TimerScheduler::Clock::now());
                 }
             }
             continue;
         }
         ScheduleDrainJobTasks(*job);
-    }
-    // HA retirement may block on durability. Keep that work on the unmount
-    // scheduler, separate from drain dispatch and task cleanup.
-    for (auto& record : evacuated) {
-        record.early = true;
-        graceful_unmount_deadlines_.Schedule(record,
-                                             TimerScheduler::Clock::now());
     }
 }
 
