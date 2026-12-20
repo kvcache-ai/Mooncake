@@ -12296,8 +12296,6 @@ bool MasterService::ApplyDrainJobTimeout(DrainJob& job) {
         if (lock) {
             ProcessDrainJobStop(job);
             retry = !IsDrainJobTerminal(job.status);
-        } else {
-            NotifyJobDispatch(job.id);
         }
     }
     return retry;
@@ -12796,7 +12794,13 @@ void MasterService::ProcessDrainJobBatch(
     const std::vector<std::shared_ptr<DrainJob>>& jobs, bool full_sweep) {
     bool swept_discarded_replicas = false;
     for (const auto& job : jobs) {
-        std::lock_guard<std::mutex> job_lock(job->mutex);
+        // Both sweeps and completion wakes share the deadline thread.
+        // The tick rearms queued jobs after the completion cooldown.
+        std::unique_lock<std::mutex> job_lock(job->mutex, std::try_to_lock);
+        if (!job_lock) {
+            NotifyJobDispatch(job->id);
+            continue;
+        }
         if (IsDrainJobTerminal(job->status)) {
             continue;
         }

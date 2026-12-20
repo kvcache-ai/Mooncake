@@ -5917,6 +5917,52 @@ TEST_F(MasterServiceTest, DrainJobDeadlineDoesNotWaitForAnotherJobLock) {
     EXPECT_EQ(service_->QueryDrainJob(*first)->status, JobStatus::TIMED_OUT);
 }
 
+TEST_F(MasterServiceTest, LockedCompletionWakeDoesNotBlockAnotherDeadline) {
+    MasterService service(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build());
+    const auto source = PrepareSimpleSegment(service, "busy", 0x300000000);
+    PrepareSimpleSegment(service, "other", 0x400000000);
+    PrepareSimpleSegment(service, "target", 0x500000000);
+    PutObjectOnSegment(service, source.client_id, "busy");
+    ReplicateConfig pinned;
+    pinned.replica_num = 1;
+    pinned.with_hard_pin = true;
+    pinned.preferred_segments = {"other"};
+    PutCompletedObject(service, generate_uuid(), "pinned", pinned);
+
+    CreateDrainJobRequest request;
+    request.segments = {"busy"};
+    request.target_segments = {"target"};
+    auto busy = service.CreateTimedDrainJob(request, 60000);
+    ASSERT_TRUE(busy);
+    WaitUntil([&] { return service.QueryDrainJob(*busy)->active_units == 1; });
+    request.segments = {"other"};
+    auto other = service.CreateTimedDrainJob(request, 60000);
+    ASSERT_TRUE(other);
+
+    auto held = MasterServiceTestPeer::LockDrainJobForTesting(service, *busy);
+    ASSERT_TRUE(held.owns_lock());
+    ASSERT_TRUE(ExecutePendingMoveTasks(service, source.client_id));
+    // Keep the lock across a full sweep as well as the completion wake.
+    const auto now = std::chrono::steady_clock::now();
+    MasterServiceTestPeer::RescheduleDrainJobDeadlineForTesting(service, *busy,
+                                                                now);
+    MasterServiceTestPeer::RescheduleDrainJobDeadlineForTesting(
+        service, *other, now + std::chrono::milliseconds(750));
+    WaitUntil(
+        [&] {
+            return service.QueryDrainJob(*other)->status ==
+                   JobStatus::TIMED_OUT;
+        },
+        std::chrono::seconds(5));
+    EXPECT_EQ(service.QueryDrainJob(*other)->status, JobStatus::TIMED_OUT);
+    held.unlock();
+    WaitUntil([&] {
+        return service.QueryDrainJob(*busy)->status == JobStatus::TIMED_OUT;
+    });
+    EXPECT_EQ(service.QueryDrainJob(*busy)->status, JobStatus::TIMED_OUT);
+}
+
 TEST_F(MasterServiceTest, DrainJobDeadlineDoesNotOverwriteSuccess) {
     auto service_ = std::make_unique<MasterService>();
     MasterServiceTestPeer::StopDrainDispatchForTesting(*service_);
@@ -6703,7 +6749,7 @@ TEST_F(MasterServiceTest, DrainJobSweepIsNotDelayedBySlowCompletionRound) {
             MasterServiceTestPeer::LockDrainJobForTesting(*service_, *job_id);
         ASSERT_TRUE(job_lock.owns_lock());
         ASSERT_TRUE(ExecutePendingMoveTasks(*service_, source.client_id));
-        // The completion round waits on the job until just before the sweep.
+        // Completion rounds must retry without postponing the next sweep.
         std::this_thread::sleep_until(swept_at +
                                       std::chrono::milliseconds(450));
     }
