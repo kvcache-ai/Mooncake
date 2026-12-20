@@ -1412,12 +1412,13 @@ int TransferEnginePy::getBatchTransferStatus(
             } else if (status.s != TransferStatusEnum::WAITING &&
                        status.s != TransferStatusEnum::PENDING) {
                 failed_or_timeout = true;
-            }
-            auto current_ts = getCurrentTimeInNano();
-            if (current_ts - start_timestamp > entry.second) {
-                LOG(INFO) << "Sync batch data transfer timeout after "
-                          << current_ts - start_timestamp << "ns";
-                failed_or_timeout = true;
+            } else {
+                auto current_ts = getCurrentTimeInNano();
+                if (current_ts - start_timestamp > entry.second) {
+                    LOG(INFO) << "Sync batch data transfer timeout after "
+                              << current_ts - start_timestamp << "ns";
+                    failed_or_timeout = true;
+                }
             }
         }
 
