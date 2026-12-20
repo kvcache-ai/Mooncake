@@ -398,7 +398,6 @@ class EPHandle:
         self.channel_linked_list = channel_linked_list
         self.native_handle = native_handle
         self._generation = generation
-        self._layout_key: Optional[object] = None
 
         # Same convention as DeepEP: without a CPU sync this is an inferred upper
         # bound; after CPU sync it tracks the actual received-token count.
@@ -419,7 +418,7 @@ class _PreparedMembership:
     consumed: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ExpertLayout:
     """One layer's contiguous, evenly sharded experts for a single membership."""
 
@@ -429,24 +428,24 @@ class ExpertLayout:
     generation: Optional[Tuple[int, ...]]
     _key: object = field(default_factory=object, init=False, repr=False)
 
-    def _validate(self, handle: Optional[EPHandle]) -> None:
+    def _checked_buffer(self, handle: Optional[EPHandle]) -> "ElasticBuffer":
         buf = self.buffer
         if self.generation != buf._generation or self.num_ranks != buf.num_ranks:
             raise RuntimeError("Expert layout is stale; rebind after scaling")
-        if handle is not None and handle._layout_key is not self._key:
+        if handle is not None and getattr(handle, "_layout_key", None) is not self._key:
             raise ValueError("EPHandle belongs to another expert layout")
+        return buf
 
     def dispatch(self, x, topk_idx=None, topk_weights=None, *, handle=None, **kwargs):
-        self._validate(handle)
-        result = self.buffer.dispatch(
-            x, topk_idx, topk_weights, self.num_experts, handle=handle, **kwargs
-        )
+        buf = self._checked_buffer(handle)
+        if handle is not None:
+            return buf.dispatch(x, topk_idx, topk_weights, handle=handle, **kwargs)
+        result = buf.dispatch(x, topk_idx, topk_weights, self.num_experts, **kwargs)
         result[3]._layout_key = self._key
         return result
 
     def combine(self, x, handle, *args, **kwargs):
-        self._validate(handle)
-        return self.buffer.combine(x, handle, *args, **kwargs)
+        return self._checked_buffer(handle).combine(x, handle, *args, **kwargs)
 
 
 class ElasticBuffer:
