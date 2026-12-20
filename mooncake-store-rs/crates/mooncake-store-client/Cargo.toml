@@ -14,8 +14,10 @@ nof-spdk = []
 [dependencies]
 libc = "0.2"
 io-uring = "0.7"
+mooncake-store-lifecycle      = { path = "../mooncake-store-lifecycle" }
 mooncake-store-core           = { path = "../mooncake-store-core" }
 mooncake-store-route          = { path = "../mooncake-store-route" }
+mooncake-store-peer-rpc = { path = "../mooncake-store-peer-rpc" }
 mooncake-store-transport-core = { path = "../mooncake-store-transport-core" }
 mooncake-store-rs-transport            = { path = "../mooncake-store-rs-transport" }
 opentelemetry.workspace = true
@@ -25,20 +27,14 @@ parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
-prost = "0.13"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
-tokio-stream = { version = "0.1", features = ["net", "sync"] }
-tonic = { version = "0.12", features = ["transport"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 is-terminal = "0.4.17"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
-[build-dependencies]
-protoc-bin-vendored = "3"
-tonic-build = "0.12"
-
 [dev-dependencies]
+mooncake-store-peer-rpc = { path = "../mooncake-store-peer-rpc", features = ["test-support"] }
 mooncake-store-rs-metadata         = { path = "../mooncake-store-rs-metadata" }
 mooncake-store-test-utils = { path = "../mooncake-store-test-utils" }
 proptest                  = "1"

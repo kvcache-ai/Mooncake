@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "tent/metrics/tent_metrics.h"
+#include "http_body_limit.h"
 
 #include <glog/logging.h>
 #include <tent/thirdparty/nlohmann/json.h>
@@ -46,6 +47,14 @@ TentMetrics::~TentMetrics() { shutdown(); }
 namespace {
 constexpr std::array<std::string_view, 2> kSerializationFormatNames{
     "prometheus", "json"};
+
+bool equivalentMetricsConfig(const MetricsConfig& lhs,
+                             const MetricsConfig& rhs) {
+    return lhs.enabled == rhs.enabled && lhs.http_host == rhs.http_host &&
+           lhs.http_port == rhs.http_port &&
+           lhs.http_server_threads == rhs.http_server_threads &&
+           lhs.report_interval_seconds == rhs.report_interval_seconds;
+}
 
 uint64_t unixTimestampSeconds() {
     return static_cast<uint64_t>(
@@ -113,8 +122,7 @@ Status TentMetrics::initialize(const MetricsConfig& config) {
     // Validate configuration before touching initialized_. An invalid config
     // (e.g. port 0, zero HTTP threads) would otherwise cause confusing
     // failures inside initHttpServer(); fail fast with a clear error instead.
-    // Validating before the compare_exchange avoids a window where
-    // initialized_ is set to true and then rolled back on failure.
+    // Validate before taking the lifecycle lock to keep invalid calls cheap.
     std::string error_msg;
     if (!MetricsConfigLoader::validateConfig(config, &error_msg)) {
         LOG(ERROR) << "Invalid TENT metrics config: " << error_msg
@@ -123,10 +131,15 @@ Status TentMetrics::initialize(const MetricsConfig& config) {
             "Invalid TENT metrics config: " + error_msg + LOC_MARK);
     }
 
-    // Use compare_exchange to prevent race condition during initialization
-    bool expected = false;
-    if (!initialized_.compare_exchange_strong(expected, true)) {
-        return Status::OK();  // Already initialized by another thread
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (initialized_.load(std::memory_order_acquire)) {
+        if (equivalentMetricsConfig(config_, config)) return Status::OK();
+
+        LOG(WARNING) << "TENT metrics already initialized with a different "
+                        "configuration";
+        return Status::InvalidArgument(
+            "TENT metrics already initialized with a different "
+            "configuration" LOC_MARK);
     }
 
     config_ = config;
@@ -134,8 +147,10 @@ Status TentMetrics::initialize(const MetricsConfig& config) {
     // Set runtime enabled state from config
     runtime_enabled_.store(config_.enabled, std::memory_order_relaxed);
 
-    // Register all metrics to vectors for unified serialization
-    registerMetrics();
+    // The metric objects and pointer registries live for the process lifetime.
+    // Build them once so a late serializer from the previous lifecycle cannot
+    // race with vector reassignment during re-initialization.
+    if (counters_.empty()) registerMetrics();
 
     // Initialize and start HTTP server on the configured port. If the port is
     // busy (e.g. another rank was given the same port), degrade to log-only
@@ -149,6 +164,12 @@ Status TentMetrics::initialize(const MetricsConfig& config) {
                      << http_status.ToString()
                      << "); continuing with log-only metrics";
     }
+
+    // Publish initialized only after config, runtime state, metric registries,
+    // and HTTP state are ready. Accounting starts are released last so every
+    // successful start can safely reach its matching finish path.
+    initialized_.store(true, std::memory_order_release);
+    accounting_ready_.store(true, std::memory_order_release);
 
     // Start periodic metric reporting thread if interval > 0
     if (config_.report_interval_seconds > 0) {
@@ -191,6 +212,8 @@ Status TentMetrics::initHttpServer() {
     // auto-scanned, so a rank's metrics port stays predictable.
     http_server_ = std::make_unique<coro_http_server>(
         config_.http_server_threads, config_.http_port);
+    // Copied onto each connection at accept time.
+    http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
 
     registerHttpHandlers();
 
@@ -263,6 +286,7 @@ void TentMetrics::registerHttpHandlers() {
 }
 
 void TentMetrics::shutdown() {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     if (!initialized_) return;
 
     // Reject new accounting starts before teardown. Already-started pairs can
@@ -282,10 +306,10 @@ void TentMetrics::shutdown() {
         http_server_.reset();
     }
 
-    // Clear metric vectors
-    counters_.clear();
-    histograms_.clear();
-    gauges_.clear();
+    // Keep the process-lifetime metric pointer registries intact. Public
+    // serializers that observed initialized_ before shutdown may still be
+    // finishing, and the metric objects themselves remain valid. A later
+    // initialize() reuses these immutable registries.
 
     // Reset bound port so httpPort() returns 0 after shutdown, not a stale
     // port from a previous initialization. Without this, a re-initialize
@@ -318,6 +342,7 @@ void TentMetrics::registerMetrics() {
         &task_failures_total_,
         &deadline_infeasible_total_,
         &quarantined_batches_total_,
+        &mnnvl_events_total_,
     };
 
     gauges_ = {
@@ -336,7 +361,6 @@ void TentMetrics::registerMetrics() {
     };
 
     preResolveAccountingMetrics();
-    accounting_ready_.store(true, std::memory_order_release);
 }
 
 size_t TentMetrics::outcomeIndex(TransferStatusEnum status) noexcept {
@@ -510,6 +534,18 @@ void TentMetrics::recordInflightAttemptFinished(TransportType tp) {
     inflight_attempts_.incResolved(transportSlot(tp), -1);
 }
 
+void TentMetrics::recordMnnvlEvent(MnnvlEvent event) {
+    if (!initialized_ || !runtime_enabled_.load(std::memory_order_relaxed))
+        return;
+    static constexpr const char* names[] = {"fabric_fallback", "strict_failure",
+                                            "pool_hit", "pool_miss",
+                                            "completion_query"};
+    const size_t slot = static_cast<size_t>(event);
+    if (slot >= 5) return;
+    mnnvl_events_total_.incCached(
+        slot, [slot] { return std::array<std::string, 1>{names[slot]}; });
+}
+
 void TentMetrics::recordRegisteredBufferBytes(TransportType tp, int64_t delta) {
     if (!initialized_) return;
     registered_buffer_bytes_.incCached(
@@ -650,18 +686,6 @@ bool TentMetrics::tryGetPrometheusMetrics(std::string& result) {
                 output += tmp;
             }
 
-            // Histograms: do NOT use ylt's
-            // basic_dynamic_histogram::serialize(). It silently drops the
-            // entire metric (including the # HELP / # TYPE header it already
-            // wrote) whenever every label combo has sum_==0 — via `if (value ==
-            // 0) continue; ... if (value_str.empty()) str.clear();`. That
-            // condition is reachable in production: e.g. stage_queue_wait_us
-            // with sub-microsecond latencies that truncate to 0 under int64_t
-            // observation. The JSON endpoint's custom serializer walks
-            // get_bucket_counts() directly and is unaffected, which is why
-            // /metrics/json reported count=4846 while /metrics omitted the
-            // metric entirely. Using the same bucket-walk here closes that
-            // drift.
             for (const auto& hist : histograms_) {
                 serializeHistogramPrometheus(*hist, output);
             }
@@ -729,11 +753,7 @@ template <uint8_t N>
 void TentMetrics::serializeHistogramPrometheus(
     metrics::CachedDynamicHistogram<N>& hist, std::string& out) const {
     // Walk the same bucket-counter / sum-counter data the JSON path uses, so
-    // the two endpoints cannot drift. Unlike ylt's serialize() this never
-    // silently drops a histogram that has observed >=1 sample: ylt clears its
-    // output string (taking the # HELP / # TYPE header with it) whenever
-    // every label combo has sum_==0, which is reachable in production when
-    // sub-microsecond latencies truncate to 0 under int64_t observation.
+    // the two endpoints cannot drift.
     //
     // Templated over label arity N: the per-transport histograms are N=1 and
     // the transport-attempt latency histogram is N=2. For N=1 the emitted
@@ -976,6 +996,10 @@ bool TentMetrics::tryGetJsonMetrics(std::string& result) {
                 sumCounterValues(&read_failures_total_);
             root[write_failures_total_.str_name()] =
                 sumCounterValues(&write_failures_total_);
+            for (auto& cell : mnnvl_events_total_.copy()) {
+                root["tent_mnnvl_" + cell->label[0] + "_total"] =
+                    cell->value.load(std::memory_order_relaxed);
+            }
             root[failover_total_.str_name()] =
                 sumCounterValues(&failover_total_);
             root[transport_attempts_total_.str_name()] =
@@ -1121,14 +1145,20 @@ std::string TentMetrics::getSummaryString() {
 
 // Stub implementations when metrics are disabled at compile time
 Status TentMetrics::initialize(const MetricsConfig& config) {
+    // No backend exists in this build, so every configuration remains a
+    // successful no-op; the mutex only preserves lifecycle thread safety.
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     config_ = config;
-    initialized_ = true;
+    initialized_.store(true, std::memory_order_release);
     LOG(INFO)
         << "TENT metrics disabled at compile time (TENT_METRICS_ENABLED=0)";
     return Status::OK();
 }
 
-void TentMetrics::shutdown() { initialized_ = false; }
+void TentMetrics::shutdown() {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    initialized_.store(false, std::memory_order_release);
+}
 
 void TentMetrics::recordReadCompleted(TransportType, size_t, double) {}
 void TentMetrics::recordWriteCompleted(TransportType, size_t, double) {}
@@ -1155,6 +1185,7 @@ void TentMetrics::recordInflightAttemptStarted(TransportType) {}
 void TentMetrics::recordInflightAttemptFinished(TransportType) {}
 void TentMetrics::recordRegisteredBufferBytes(TransportType, int64_t) {}
 void TentMetrics::recordStageLatency(Stage, TransportType, double) {}
+void TentMetrics::recordMnnvlEvent(MnnvlEvent) {}
 
 std::string TentMetrics::getPrometheusMetrics() {
     return "# TENT metrics disabled at compile time\n";

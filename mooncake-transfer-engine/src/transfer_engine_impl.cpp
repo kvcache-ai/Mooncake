@@ -19,6 +19,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <netdb.h>
+#include <set>
 #include <string>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -30,9 +33,13 @@
 
 #include "transfer_metadata_plugin.h"
 #include "common.h"
+#include "error.h"
 #include "transport/transport.h"
 #include "transport/rdma_twosided/rdma_twosided_transport.h"
 #include "transport/shm_transport/shm_transport.h"
+#if defined(USE_HYLINK) && defined(ENABLE_MULTI_PROTOCOL)
+#include "transport/rdma_transport/rdma_transport.h"
+#endif
 #ifdef USE_BAREX
 #include "transport/barex_transport/barex_transport.h"
 #endif
@@ -40,20 +47,21 @@
 namespace mooncake {
 
 namespace {
+struct RpcSocketGuard {
+    explicit RpcSocketGuard(int& fd) : fd(fd) {}
+    RpcSocketGuard(const RpcSocketGuard&) = delete;
+    RpcSocketGuard& operator=(const RpcSocketGuard&) = delete;
+
+    int& fd;
+    ~RpcSocketGuard() {
+        if (fd >= 0) close(fd);
+    }
+};
+
 bool overlapWithRegion(uintptr_t addr, uint64_t length, void* region_addr,
                        uint64_t region_length) {
     return overlap(reinterpret_cast<void*>(addr), length, region_addr,
                    region_length);
-}
-
-void recordUnregisterError(int ret, int& first_error) {
-    if (!ret) return;
-    // ERR_ADDRESS_NOT_REGISTERED is safe for an untracked shared-memory
-    // allocation only when no transport reports a stronger failure.
-    if (!first_error || (first_error == ERR_ADDRESS_NOT_REGISTERED &&
-                         ret != ERR_ADDRESS_NOT_REGISTERED)) {
-        first_error = ret;
-    }
 }
 
 Transport* tryInstallShmTransport(MultiTransport* multi_transports,
@@ -120,7 +128,9 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                              const std::string& local_server_name,
                              const std::string& ip_or_host_name,
                              uint64_t rpc_port) {
+    rpc_meta_entry_conflict_ = false;
     TransferMetadata::RpcMetaDesc desc;
+    RpcSocketGuard rpc_socket_guard{desc.sockfd};
     std::string rpc_binding_method;
 
     if (!setFilesLimit()) {
@@ -140,11 +150,10 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #endif
 
 #if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT)
-    // The only difference in initializing the Ascend Transport is that the
-    // `local_server_name` must include the physical NPU card ID. The format
-    // changes from `ip:port` to `ip:port:npu_x`, e.g., `"0.0.0.0:12345:npu_2"`.
-    // While the desc_name stored in the metadata remains in the format of
-    // ip:port.
+    // Ascend builds also accept the legacy `ip:port:npu_x` local_server_name
+    // form. The NPU id is only informational now (the Ascend Direct transport
+    // selects devices through ACL/adxl); the segment name stored in the
+    // metadata stays in the `ip:port` form.
     int devicePhyId = -1;
     auto [host_name, port] =
         parseHostNameWithPortAscend(local_server_name, &devicePhyId);
@@ -163,21 +172,68 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         metadata_conn_string == P2PHANDSHAKE) {
         rpc_binding_method = "legacy/P2P";
         desc.ip_or_host_name = host_name;
+        // Record a resolvable IP rather than the local hostname: peers cannot
+        // look up a name like a K8s pod id, and BarexTransport's TCP connector
+        // only accepts numeric addresses. Only barex needs this, so every other
+        // transport keeps publishing the name the caller supplied.
+        if (use_barex_) {
+            struct in_addr tmp_addr;
+            struct in6_addr tmp_addr6;
+            bool is_ip =
+                inet_pton(AF_INET, host_name.c_str(), &tmp_addr) == 1 ||
+                inet_pton(AF_INET6, host_name.c_str(), &tmp_addr6) == 1;
+            if (!is_ip) {
+                struct addrinfo hints, *res = nullptr;
+                memset(&hints, 0, sizeof(hints));
+                hints.ai_family = AF_UNSPEC;
+                hints.ai_socktype = SOCK_STREAM;
+                bool resolved = false;
+                if (getaddrinfo(host_name.c_str(), nullptr, &hints, &res) ==
+                        0 &&
+                    res) {
+                    // Prefer IPv4, then fall back to IPv6.
+                    const struct addrinfo* pick = nullptr;
+                    for (auto* p = res; p && !pick; p = p->ai_next)
+                        if (p->ai_family == AF_INET) pick = p;
+                    for (auto* p = res; p && !pick; p = p->ai_next)
+                        if (p->ai_family == AF_INET6) pick = p;
+                    char ipstr[INET6_ADDRSTRLEN];
+                    if (pick) {
+                        const void* src =
+                            pick->ai_family == AF_INET
+                                ? (const void*)&(
+                                      (struct sockaddr_in*)pick->ai_addr)
+                                      ->sin_addr
+                                : (const void*)&(
+                                      (struct sockaddr_in6*)pick->ai_addr)
+                                      ->sin6_addr;
+                        if (inet_ntop(pick->ai_family, src, ipstr,
+                                      sizeof(ipstr))) {
+                            desc.ip_or_host_name = ipstr;
+                            resolved = true;
+                        }
+                    }
+                    freeaddrinfo(res);
+                }
+                if (resolved) {
+                    LOG(INFO) << "Resolved hostname " << host_name << " to IP "
+                              << desc.ip_or_host_name;
+                } else {
+                    auto ip_list = findLocalIpAddresses();
+                    if (!ip_list.empty()) {
+                        desc.ip_or_host_name = ip_list[0];
+                        LOG(INFO)
+                            << "Cannot resolve hostname " << host_name
+                            << ", using local IP " << desc.ip_or_host_name;
+                    } else {
+                        LOG(WARNING) << "Cannot resolve hostname " << host_name
+                                     << " and no local IP found";
+                    }
+                }
+            }
+        }
         desc.rpc_port = port;
         desc.sockfd = -1;
-#ifdef USE_BAREX
-        if (use_barex_) {
-            int tmp_fd = -1;
-            desc.barex_port = findAvailableTcpPort(tmp_fd, true);
-            if (desc.barex_port == 0) {
-                LOG(ERROR)
-                    << "Barex: No valid port found for local barex service.";
-                return -1;
-            }
-            close(tmp_fd);
-            tmp_fd = -1;
-        }
-#endif
         if (metadata_conn_string == P2PHANDSHAKE) {
             rpc_binding_method = "P2P handshake";
             desc.rpc_port = findAvailableTcpPort(desc.sockfd);
@@ -185,15 +241,8 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                 LOG(ERROR) << "P2P: No valid port found for local TCP service.";
                 return -1;
             }
-#if defined(USE_ASCEND)
-            // The current version of Ascend Transport does not support IPv6,
-            // but it will be added in a future release.
-            local_server_name_ =
-                desc.ip_or_host_name + ":" + std::to_string(desc.rpc_port);
-#else
             local_server_name_ = maybeWrapIpV6(desc.ip_or_host_name) + ":" +
                                  std::to_string(desc.rpc_port);
-#endif
         }
     } else {
         rpc_binding_method = "new RPC mapping";
@@ -221,6 +270,24 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         }
     }
 
+#ifdef USE_BAREX
+    if (use_barex_) {
+        // Allocate Barex listener port across both legacy/P2P and default
+        // new RPC mapping paths. Running after desc.rpc_port reservation
+        // avoids colliding with desc.rpc_port whenever desc.sockfd is held.
+        // The probe socket stays bound so the port cannot be taken while the
+        // RDMA resources are being set up: BarexTransport releases it just
+        // before XListener binds that port, and TmpFdGuard below releases it
+        // on every failure exit from init().
+        desc.tmp_sockfd = -1;
+        desc.barex_port = findAvailableTcpPort(desc.tmp_sockfd, true);
+        if (desc.barex_port == 0) {
+            LOG(ERROR) << "Barex: No valid port found for local barex service.";
+            return -1;
+        }
+    }
+#endif
+
     LOG(INFO) << "Transfer Engine RPC using " << rpc_binding_method
               << ", listening on " << desc.ip_or_host_name << ":"
               << desc.rpc_port
@@ -232,17 +299,22 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
               << "";
 
     metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
-#ifdef USE_ASCEND
-    std::string mutable_server_name =
-        local_server_name_ + ":npu_" + std::to_string(devicePhyId);
+    // init() has many failure exits, and barex may never start at all, so
+    // release the reserved port on every path out of here. When barex does
+    // start, startHandshakeDaemon() has already closed the fd before binding
+    // it, and closeTmpFd() is idempotent, so this is then a no-op.
+    struct TmpFdGuard {
+        std::shared_ptr<TransferMetadata> metadata;
+        ~TmpFdGuard() { metadata->closeTmpFd(); }
+    } tmp_fd_guard{metadata_};
     multi_transports_ =
-        std::make_shared<MultiTransport>(metadata_, mutable_server_name);
-#else
-    multi_transports_ =
-        std::make_shared<MultiTransport>(metadata_, local_server_name_);
-#endif
+        std::make_unique<MultiTransport>(metadata_, local_server_name_);
+    multi_transports_->setRdmaNotifyEnabled(rdma_notify_enabled_);
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
-    if (ret) return ret;
+    if (ret) {
+        rpc_meta_entry_conflict_ = ret == ERR_RPC_META_CONFLICT;
+        return ret;
+    }
 
     // Universal TCP force mechanism: if MC_FORCE_TCP is set, skip all other
     // transport installation logic and use TCP transport only. This allows
@@ -312,8 +384,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
     auto_discover_config_.enabled = false;
 #endif
 
-#if defined(USE_CXL) && !defined(USE_ASCEND) && \
-    !defined(USE_ASCEND_HETEROGENEOUS)
+#if defined(USE_CXL) && !defined(USE_ASCEND_HETEROGENEOUS)
     if (std::getenv("MC_CXL_DEV_PATH") != nullptr) {
         Transport* cxl_transport =
             multi_transports_->installTransport("cxl", local_topology_);
@@ -391,7 +462,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         }
 #elif defined(USE_MACA)
 
-        if (getenv("MC_MACA_HOST_TRANSPORT")) {
+        if (globalConfig().maca_host_transport) {
             if ((local_topology_->getHcaList().size() > 0 &&
                  !getenv("MC_FORCE_TCP")) ||
                 getenv("MC_FORCE_HCA")) {
@@ -481,13 +552,15 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
             LOG(INFO) << "Using " << gpu_p2p_name << " transport "
                       << "(forced or no HCA detected)";
         } else if (!no_hca || force_hca) {
-            Transport* t =
-                multi_transports_->installTransport("rdma", local_topology_);
+            const char* rdma_protocol =
+                globalConfig().use_rdma_twosided ? "rdma_twosided" : "rdma";
+            Transport* t = multi_transports_->installTransport(rdma_protocol,
+                                                               local_topology_);
             if (!t) {
                 LOG(ERROR) << "Failed to install RDMA transport";
                 return -1;
             }
-            LOG(INFO) << "Using RDMA transport (RoCE/iWARP)";
+            LOG(INFO) << "Using RDMA transport, type=" << rdma_protocol;
         } else {
 #ifdef USE_TCP
             Transport* t = multi_transports_->installTransport("tcp", nullptr);
@@ -542,10 +615,25 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #endif
         // TODO: install other transports automatically
 
+#if defined(USE_HYLINK) && defined(ENABLE_MULTI_PROTOCOL)
+        // Opt-in: MC_ENABLE_HYLINK=1 (default off). After RDMA/TCP so the
+        // segment protocol becomes "rdma,hylink" or "tcp,hylink". Install
+        // HipTransport below only if HyLink was not installed.
+        if (envFlagEnabled("MC_ENABLE_HYLINK")) {
+            Transport* hylink_transport =
+                multi_transports_->installTransport("hylink", nullptr);
+            if (!hylink_transport) {
+                LOG(WARNING) << "MC_ENABLE_HYLINK is set but failed to install "
+                                "HyLink transport (HSL unavailable)";
+            } else {
+                LOG(INFO) << "MC_ENABLE_HYLINK is set, HyLink transport "
+                             "installed";
+            }
+        }
+#endif
+
 #ifdef USE_HIP
-        // HIP transport handles intra-node GPU P2P via XGMI/IPC and can
-        // coexist with the cross-node transport (RDMA/TCP) selected above.
-        {
+        if (!multi_transports_->getTransport("hylink")) {
             Transport* hip_transport =
                 multi_transports_->installTransport("hip", nullptr);
             if (!hip_transport) {
@@ -564,10 +652,22 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 
 int TransferEngineImpl::freeEngine() {
     if (metadata_) {
-        metadata_->removeRpcMetaEntry(local_server_name_);
-        metadata_.reset();
+        if (rpc_meta_entry_conflict_) {
+            LOG(WARNING) << "Preserving existing RPC metadata entry after a "
+                            "duplicate-key conflict for "
+                         << local_server_name_;
+        } else {
+            metadata_->removeRpcMetaEntry(local_server_name_);
+        }
     }
+    rpc_meta_entry_conflict_ = false;
+    multi_transports_.reset();
+    metadata_.reset();
     return 0;
+}
+
+static bool supportsRegistrationReuse(const std::string& proto) {
+    return proto != "nvmeof" && proto != "barex";
 }
 
 // Only for testing
@@ -577,6 +677,11 @@ Transport* TransferEngineImpl::installTransport(const std::string& proto,
     if (transport) {
         LOG(WARNING) << "Transport " << proto << " already installed";
         return transport;
+    }
+    if (memory_registration_reuse_ && !supportsRegistrationReuse(proto)) {
+        LOG(ERROR) << "Transport " << proto
+                   << " does not support memory registration reuse";
+        return nullptr;
     }
 #ifdef USE_NCCL_HOST
     if (proto == "nccl" && !local_memory_regions_.empty()) {
@@ -603,26 +708,10 @@ Transport* TransferEngineImpl::installTransport(const std::string& proto,
     // shared lock here. If future modifications allow installTransport() to be
     // invoked concurrently, a std::shared_lock<std::shared_mutex> should be
     // added to ensure thread safety.
-    std::vector<MemoryRegion> registered_regions;
     for (auto& [_, entry] : local_memory_regions_) {
         int ret = transport->registerLocalMemory(
             entry.addr, entry.length, entry.location, entry.remote_accessible);
-        if (ret < 0) {
-            transport->unregisterLocalMemory(entry.addr, true);
-            for (auto it = registered_regions.rbegin();
-                 it != registered_regions.rend(); ++it) {
-                transport->unregisterLocalMemory(it->addr, true);
-            }
-            multi_transports_->transport_map_.erase(proto);
-            return nullptr;
-        }
-        registered_regions.push_back(entry);
-    }
-    const auto installed_transport =
-        multi_transports_->transport_map_.at(proto);
-    for (const auto& entry : registered_regions) {
-        registered_transports_[reinterpret_cast<uintptr_t>(entry.addr)].insert(
-            installed_transport);
+        if (ret < 0) return nullptr;
     }
     return transport;
 }
@@ -654,22 +743,13 @@ int TransferEngineImpl::freeSharedMemory(void* addr) {
     if (!shm) return ERR_INVALID_ARGUMENT;
     std::string shm_name;
     if (!shm->getShmName(addr, &shm_name)) return ERR_INVALID_ARGUMENT;
-    int uret = unregisterLocalMemoryInternal(addr, true,
-                                             /*keep_address_reserved=*/true);
-    if (uret) {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
-        const bool still_tracked =
-            local_memory_regions_.count(reinterpret_cast<uintptr_t>(addr)) != 0;
-        if (uret != ERR_ADDRESS_NOT_REGISTERED || still_tracked) {
-            LOG(WARNING)
-                << "unregisterLocalMemory failed before freeSharedMemory, ret="
-                << uret;
-            return uret;
-        }
+    int uret = unregisterLocalMemory(addr, true);
+    if (uret && uret != ERR_ADDRESS_NOT_REGISTERED) {
+        LOG(WARNING) << "unregisterLocalMemory failed before freeSharedMemory, "
+                        "ret="
+                     << uret;
     }
-    int ret = shm->freeSharedMemory(addr);
-    releaseUnregisterReservation(addr);
-    return ret;
+    return shm->freeSharedMemory(addr);
 }
 
 #if (defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_MACA)) && \
@@ -726,7 +806,7 @@ int TransferEngineImpl::sendNotifyByID(
 
 int TransferEngineImpl::sendNotifyByName(
     std::string remote_agent, TransferMetadata::NotifyDesc notify_msg) {
-    if (globalConfig().rdma_notify_enabled) {
+    if (rdmaNotifyEnabled()) {
         Transport* transport = getTransport("rdma_twosided");
         if (!transport) transport = getTransport("rdma");
         auto* rdma_twosided = dynamic_cast<RdmaTwoSidedTransport*>(transport);
@@ -822,60 +902,195 @@ bool TransferEngineImpl::checkOverlap(void* addr, uint64_t length) {
     return hasOverlapLocked(reinterpret_cast<uintptr_t>(addr), length);
 }
 
+int TransferEngineImpl::enableMemoryRegistrationReuse() {
+    std::lock_guard<std::mutex> transaction(registration_reuse_mutex_);
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (memory_registration_reuse_) return 0;
+    if (!registering_memory_regions_.empty()) return ERR_INVALID_ARGUMENT;
+    for (auto transport : multi_transports_->listTransports())
+        if (!supportsRegistrationReuse(transport->getName()))
+            return ERR_NOT_IMPLEMENTED;
+    for (auto& [base, region] : local_memory_regions_) {
+        region.users = 1;
+        ++registration_users_[base];
+    }
+    memory_registration_reuse_ = true;
+    return 0;
+}
+
+int TransferEngineImpl::registerReusableMemory(
+    const std::vector<BufferEntry>& buffers, const std::string& location) {
+    std::lock_guard<std::mutex> transaction(registration_reuse_mutex_);
+    retryFailedRollbacks();
+    std::vector<BufferEntry> new_buffers;
+    std::vector<uintptr_t> bases;
+    std::set<uintptr_t> addresses;
+    {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        for (const auto& buffer : buffers) {
+            auto addr = reinterpret_cast<uintptr_t>(buffer.addr);
+            if (!buffer.length ||
+                buffer.length > std::numeric_limits<uintptr_t>::max() - addr ||
+                !addresses.insert(addr).second)
+                return ERR_INVALID_ARGUMENT;
+            auto next = local_memory_regions_.upper_bound(addr);
+            if (next != local_memory_regions_.begin()) {
+                const auto& [base, region] = *std::prev(next);
+                if (addr - base < region.length &&
+                    buffer.length <= region.length - (addr - base)) {
+                    if (region.releasing) return ERR_CONTEXT;
+                    if (region.location != location)
+                        return ERR_INVALID_ARGUMENT;
+                    if (!region.remote_accessible)
+                        return ERR_ADDRESS_OVERLAPPED;
+                    bases.push_back(base);
+                    continue;
+                }
+            }
+            new_buffers.push_back(buffer);
+            bases.push_back(addr);
+        }
+    }
+    if (!new_buffers.empty()) {
+        int ret = registerLocalMemoryBatchImpl(new_buffers, location);
+        if (ret) return ret;
+    }
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        ++local_memory_regions_.at(bases[i]).users;
+        ++registration_users_[reinterpret_cast<uintptr_t>(buffers[i].addr)];
+    }
+    return 0;
+}
+
+int TransferEngineImpl::unregisterReusableMemory(
+    const std::vector<void*>& addresses) {
+    std::lock_guard<std::mutex> transaction(registration_reuse_mutex_);
+    retryFailedRollbacks();
+    std::map<uintptr_t, size_t> releases;
+    std::set<uintptr_t> unique;
+    std::vector<void*> expired;
+    {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        for (auto ptr : addresses) {
+            auto addr = reinterpret_cast<uintptr_t>(ptr);
+            if (!unique.insert(addr).second) return ERR_INVALID_ARGUMENT;
+            if (!registration_users_.count(addr))
+                return ERR_ADDRESS_NOT_REGISTERED;
+            auto region = std::prev(local_memory_regions_.upper_bound(addr));
+            ++releases[region->first];
+        }
+        for (const auto& [base, count] : releases) {
+            auto& region = local_memory_regions_.at(base);
+            if (region.users == count) {
+                region.releasing = true;
+                expired.push_back(reinterpret_cast<void*>(base));
+            }
+        }
+    }
+    if (!expired.empty()) {
+        int ret = releaseReusableRegions(expired);
+        if (ret) return ret;
+    }
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    for (const auto& [base, count] : releases) {
+        auto region = local_memory_regions_.find(base);
+        if (region != local_memory_regions_.end())
+            region->second.users -= count;
+    }
+    for (auto ptr : addresses) {
+        auto user = registration_users_.find(reinterpret_cast<uintptr_t>(ptr));
+        if (user != registration_users_.end() && --user->second == 0)
+            registration_users_.erase(user);
+    }
+    return 0;
+}
+
+int TransferEngineImpl::releaseReusableRegions(
+    const std::vector<void*>& regions) {
+    // On retry, some transports may have already unregistered the region.
+    auto transports = multi_transports_->listTransports();
+    int first_error = 0;
+    for (auto transport : transports) {
+        for (auto addr : regions) {
+            int ret = transport->unregisterLocalMemory(addr, false);
+            if (ret && ret != ERR_ADDRESS_NOT_REGISTERED && !first_error)
+                first_error = ret;
+        }
+    }
+    if (!transports.empty()) {
+        int metadata_ret = metadata_->updateLocalSegmentDesc();
+        if (!first_error) first_error = metadata_ret;
+    }
+    if (first_error) return first_error;
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    for (auto addr : regions) {
+        clearSkipRegistrationLocked(addr);
+        eraseMemoryRegionLocked(addr);
+    }
+    return 0;
+}
+
+void TransferEngineImpl::releaseFailedRegistrationBuffer(
+    TransferEngine::OwnedBuffer buffer) {
+    std::lock_guard<std::mutex> transaction(registration_reuse_mutex_);
+    if (std::find(failed_rollbacks_.begin(), failed_rollbacks_.end(),
+                  buffer.get()) != failed_rollbacks_.end()) {
+        failed_rollback_buffers_.push_back(std::move(buffer));
+    }
+}
+
+void TransferEngineImpl::retryFailedRollbacks() {
+    if (failed_rollbacks_.empty()) return;
+    if (releaseReusableRegions(failed_rollbacks_) == 0) {
+        failed_rollbacks_.clear();
+        failed_rollback_buffers_.clear();
+    }
+}
+
 int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
                                             const std::string& location,
                                             bool remote_accessible,
                                             bool update_metadata) {
+    if (memory_registration_reuse_)
+        return registerReusableMemory({{addr, length}}, location);
     if (length == 0) {
         LOG(ERROR)
             << "Transfer Engine does not support zero length memory region";
         return ERR_INVALID_ARGUMENT;
     }
+
     std::vector<MemoryRegion> regions = {
         {addr, length, location, remote_accessible}};
-    std::unique_lock<std::mutex> shm_validation_lock;
-    auto shm_it = multi_transports_->transport_map_.find("shm");
-    if (shm_it != multi_transports_->transport_map_.end()) {
-        auto* shm = dynamic_cast<ShmTransport*>(shm_it->second.get());
-        if (shm) {
-            int ret = shm->lockAndValidateRegistrationRanges(
-                {{addr, length}}, &shm_validation_lock);
-            if (ret) return ret;
-        }
-    }
     if (!tryReserveMemoryRegions(regions)) {
         LOG(ERROR)
             << "Transfer Engine does not support overlapped memory region";
         return ERR_ADDRESS_OVERLAPPED;
     }
-    if (shm_validation_lock.owns_lock()) shm_validation_lock.unlock();
 
-    std::vector<RegisteredRecord> successful_registrations;
+    std::vector<Transport*> attempted_transports;
     for (auto transport : multi_transports_->listTransports()) {
-        RegisteredRecord record{
-            transport,         addr,           length, location,
-            remote_accessible, update_metadata};
+        attempted_transports.push_back(transport);
         int ret = transport->registerLocalMemory(
             addr, length, location, remote_accessible, update_metadata);
         if (ret < 0) {
             // Roll back the transports that already registered so a partial
             // failure doesn't leave the region registered on some of them.
             // Mirrors registerLocalMemoryBatch (#2869).
-            int cleanup_ret =
-                transport->unregisterLocalMemory(addr, update_metadata);
-            if (cleanup_ret != 0) {
-                successful_registrations.push_back(record);
+            for (auto it = attempted_transports.rbegin();
+                 it != attempted_transports.rend(); ++it) {
+                int rollback_ret =
+                    (*it)->unregisterLocalMemory(addr, update_metadata);
+                if (rollback_ret != 0 &&
+                    rollback_ret != ERR_ADDRESS_NOT_REGISTERED) {
+                    LOG(WARNING)
+                        << "Failed to roll back registration for "
+                        << (*it)->getName() << ", ret=" << rollback_ret;
+                }
             }
-            auto rollback_failures =
-                rollbackRegistrations(successful_registrations);
-            std::unordered_set<uintptr_t> quarantined_addresses;
-            if (!rollback_failures.empty()) {
-                quarantined_addresses.insert(reinterpret_cast<uintptr_t>(addr));
-            }
-            releaseMemoryRegions(regions, &quarantined_addresses);
+            releaseMemoryRegions(regions);
             return ret;
         }
-        successful_registrations.push_back(record);
     }
 
     commitMemoryRegions(regions);
@@ -884,99 +1099,39 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
 
 int TransferEngineImpl::unregisterLocalMemory(void* addr,
                                               bool update_metadata) {
-    return unregisterLocalMemoryInternal(addr, update_metadata,
-                                         /*keep_address_reserved=*/false);
-}
-
-int TransferEngineImpl::unregisterLocalMemoryInternal(
-    void* addr, bool update_metadata, bool keep_address_reserved) {
-    const auto address = reinterpret_cast<uintptr_t>(addr);
-    TransportSet registered_transports;
-    TransportSet completed_transports;
-    bool tracked = false;
+    if (memory_registration_reuse_) return unregisterReusableMemory({addr});
+    // Best-effort: try every transport so one failure can't leave the region
+    // registered on the others; mirrors unregisterLocalMemoryBatch (#2869).
+    // A transport reporting ERR_ADDRESS_NOT_REGISTERED has already reached
+    // the desired terminal state (it may have unregistered on an earlier
+    // retry). Counting it as a failure would keep the top-level region
+    // forever and make #4240's partial-unregister case never converge. This
+    // is the same convergence rule releaseReusableRegions() uses on the
+    // reuse path; any other error still blocks address reuse.
+    //
+    // Fail-closed guard: only treat ERR_ADDRESS_NOT_REGISTERED as terminal
+    // when the address was actually registered at the top level. An address
+    // that was never registered must keep returning ERR_ADDRESS_NOT_REGISTERED
+    // (the existing contract), and must not be erased from bookkeeping.
     {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        if (hasOverlapInMapLocked(quarantined_memory_regions_, address, 1) ||
-            unregistering_memory_regions_.count(address) != 0 ||
-            hasOverlapInMapLocked(unregistering_memory_regions_, address, 1) ||
-            hasOverlapInMapLocked(registering_memory_regions_, address, 1)) {
-            return ERR_TOO_MANY_REQUESTS;
-        }
-        auto region = local_memory_regions_.find(address);
-        tracked = region != local_memory_regions_.end();
-        if (tracked) {
-            unregistering_memory_regions_[address] = region->second;
-            registered_transports = registered_transports_[address];
-            completed_transports = unregistered_transports_[address];
-        } else {
-            unregistering_memory_regions_[address] = {addr, 0, "", false};
-            for (const auto& [_, transport] :
-                 multi_transports_->transport_map_) {
-                registered_transports.insert(transport);
-            }
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        if (local_memory_regions_.find(reinterpret_cast<uintptr_t>(addr)) ==
+            local_memory_regions_.end()) {
+            return ERR_ADDRESS_NOT_REGISTERED;
         }
     }
-
-    // Preserve successful per-transport progress across retries. Calling an
-    // already-completed transport again can return ERR_ADDRESS_NOT_REGISTERED
-    // and permanently mask the recovery of a transport that failed earlier.
     int first_error = 0;
-    std::vector<std::shared_ptr<Transport>> newly_completed;
-    for (const auto& transport : registered_transports) {
-        if (completed_transports.count(transport)) continue;
+    for (auto& transport : multi_transports_->listTransports()) {
         int ret = transport->unregisterLocalMemory(addr, update_metadata);
-        if (ret == 0)
-            newly_completed.push_back(transport);
-        else
-            recordUnregisterError(ret, first_error);
+        if (ret && ret != ERR_ADDRESS_NOT_REGISTERED && !first_error)
+            first_error = ret;
     }
+    if (first_error) return first_error;
 
-    {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        if (tracked) {
-            auto& completed = unregistered_transports_[address];
-            completed.insert(newly_completed.begin(), newly_completed.end());
-        }
-        const bool keep_reserved =
-            keep_address_reserved &&
-            (!first_error ||
-             (!tracked && first_error == ERR_ADDRESS_NOT_REGISTERED));
-        if (!keep_reserved) {
-            unregistering_memory_regions_.erase(address);
-        }
-        if (tracked && !first_error) {
-            eraseMemoryRegionLocked(addr);
-            unregistered_transports_.erase(address);
-        }
-    }
-    return first_error;
-}
-
-void TransferEngineImpl::releaseUnregisterReservation(void* addr) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    unregistering_memory_regions_.erase(reinterpret_cast<uintptr_t>(addr));
-}
-
-std::vector<TransferEngineImpl::RegisteredRecord>
-TransferEngineImpl::rollbackRegistrations(
-    const std::vector<RegisteredRecord>& records) {
-    LOG(INFO) << "Rolling back " << records.size() << " registered regions";
-
-    std::vector<RegisteredRecord> failures;
-    for (auto it = records.rbegin(); it != records.rend(); ++it) {
-        const auto& record = *it;
-        if (record.transport) {
-            int ret = record.transport->unregisterLocalMemory(
-                record.addr, record.update_metadata);
-            if (ret) {
-                LOG(WARNING) << "Failed to roll back registration for "
-                             << record.transport->getName()
-                             << ", addr=" << record.addr << ", ret=" << ret;
-                failures.push_back(record);
-            }
-        }
-    }
-    return failures;
+    clearSkipRegistrationLocked(addr);
+    eraseMemoryRegionLocked(addr);
+    return 0;
 }
 
 #ifdef ENABLE_MULTI_PROTOCOL
@@ -985,78 +1140,25 @@ TransferEngineImpl::rollbackRegistrations(
 int TransferEngineImpl::mp_registerLocalMemory(
     std::unordered_map<std::string, std::vector<RegisteredBuffer>>&
         buffer_map) {
+    if (memory_registration_reuse_) return ERR_NOT_IMPLEMENTED;
     // ========== Phase 1: Pre-check ==========
-    std::map<uintptr_t, MemoryRegion> unique_regions;
     for (const auto& entry : buffer_map) {
-        std::unordered_set<uintptr_t> protocol_addresses;
         for (const auto& buffer : entry.second) {
+            if (checkOverlap(buffer.addr, buffer.length)) {
+                LOG(ERROR) << "Transfer Engine does not support overlapped "
+                              "memory region";
+                return ERR_ADDRESS_OVERLAPPED;
+            }
             if (buffer.length == 0) {
                 LOG(ERROR) << "Transfer Engine does not support zero length "
                               "memory region";
-                return ERR_INVALID_ARGUMENT;
-            }
-            const auto address = reinterpret_cast<uintptr_t>(buffer.addr);
-            if (!protocol_addresses.insert(address).second) {
-                LOG(ERROR) << "Duplicate memory region for transport "
-                           << entry.first << ": " << buffer.addr;
-                return ERR_INVALID_ARGUMENT;
-            }
-            auto [it, inserted] = unique_regions.emplace(
-                address,
-                MemoryRegion{buffer.addr, buffer.length, buffer.location,
-                             buffer.remote_accessible});
-            if (!inserted &&
-                (it->second.length != buffer.length ||
-                 it->second.location != buffer.location ||
-                 it->second.remote_accessible != buffer.remote_accessible)) {
-                LOG(ERROR) << "Conflicting attributes for memory region "
-                           << buffer.addr;
                 return ERR_INVALID_ARGUMENT;
             }
         }
     }
 
     // ========== Phase 2: Prepare rollback records ==========
-    std::vector<MemoryRegion> regions;
-    regions.reserve(unique_regions.size());
-    for (const auto& [_, region] : unique_regions) {
-        regions.push_back(region);
-    }
-    auto shm_it = multi_transports_->transport_map_.find("shm");
-    ShmTransport* shm = shm_it == multi_transports_->transport_map_.end()
-                            ? nullptr
-                            : dynamic_cast<ShmTransport*>(shm_it->second.get());
-    std::vector<Transport::BufferEntry> shm_buffers;
-    if (shm) {
-        shm_buffers.reserve(unique_regions.size());
-        for (const auto& [_, region] : unique_regions) {
-            shm_buffers.push_back({region.addr, region.length});
-        }
-    }
-    std::unique_lock<std::mutex> shm_validation_lock;
-    if (shm) {
-        int ret = shm->lockAndValidateRegistrationRanges(shm_buffers,
-                                                         &shm_validation_lock);
-        if (ret) return ret;
-    }
-    if (!tryReserveMemoryRegions(regions)) {
-        LOG(ERROR)
-            << "Transfer Engine does not support overlapped memory region";
-        return ERR_ADDRESS_OVERLAPPED;
-    }
-    if (shm_validation_lock.owns_lock()) shm_validation_lock.unlock();
-
     std::vector<TransferEngineImpl::RegisteredRecord> success_records;
-    RegisteredTransportMap registered_transport_map;
-    auto rollback_and_release = [&] {
-        auto rollback_failures = rollbackRegistrations(success_records);
-        std::unordered_set<uintptr_t> quarantined_addresses;
-        for (const auto& record : rollback_failures) {
-            quarantined_addresses.insert(
-                reinterpret_cast<uintptr_t>(record.addr));
-        }
-        releaseMemoryRegions(regions, &quarantined_addresses);
-    };
 
     // Reserve space to reduce reallocations
     size_t total_buffers = 0;
@@ -1070,13 +1172,12 @@ int TransferEngineImpl::mp_registerLocalMemory(
         const std::string& protocol = entry.first;
         const auto& buffer_list = entry.second;
 
-        auto transport_it = multi_transports_->transport_map_.find(protocol);
-        if (transport_it == multi_transports_->transport_map_.end()) {
+        auto transport = multi_transports_->getTransport(protocol);
+        if (!transport) {
             LOG(ERROR) << "Transport " << protocol << " not found";
-            rollback_and_release();
+            rollbackAllRegistrations(success_records);
             return -1;
         }
-        const auto& transport = transport_it->second;
 
         for (const auto& buffer : buffer_list) {
             int ret = transport->registerLocalMemory(
@@ -1089,153 +1190,85 @@ int TransferEngineImpl::mp_registerLocalMemory(
                            << " length=" << buffer.length;
 
                 // ========== Phase 4: Rollback on failure ==========
-                // Compensate the failed attempt separately. Any nonzero result
-                // is ambiguous because lower-level resources may exist before
-                // metadata becomes visible.
-                int cleanup_ret = transport->unregisterLocalMemory(
-                    buffer.addr, buffer.update_metadata);
-                if (cleanup_ret != 0) {
-                    success_records.push_back(
-                        TransferEngineImpl::RegisteredRecord{
-                            transport.get(), buffer.addr, buffer.length,
-                            buffer.location, buffer.remote_accessible,
-                            buffer.update_metadata});
-                }
-                rollback_and_release();
+                rollbackAllRegistrations(success_records);
                 return ret;
             }
 
+            // Record successful registration for potential rollback
             success_records.push_back(TransferEngineImpl::RegisteredRecord{
-                transport.get(), buffer.addr, buffer.length, buffer.location,
-                buffer.remote_accessible, buffer.update_metadata});
-            registered_transport_map[reinterpret_cast<uintptr_t>(buffer.addr)]
-                .insert(transport);
+                transport, buffer.addr, buffer.length, buffer.location,
+                buffer.remote_accessible});
         }
     }
 
     // ========== Phase 5: Commit to system state ==========
-    commitMemoryRegions(regions, &registered_transport_map);
+    {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        for (const auto& record : success_records) {
+            insertMemoryRegionLocked({record.addr, record.length,
+                                      record.location,
+                                      record.remote_accessible});
+        }
+    }
 
     return 0;
+}
+
+void TransferEngineImpl::rollbackAllRegistrations(
+    const std::vector<RegisteredRecord>& records) {
+    LOG(INFO) << "Rolling back " << records.size() << " registered regions";
+
+    for (const auto& record : records) {
+        if (record.transport) {
+            record.transport->unregisterLocalMemory(record.addr, true);
+        }
+    }
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    for (const auto& record : records) {
+        clearSkipRegistrationLocked(record.addr);
+    }
 }
 
 int TransferEngineImpl::mp_unregisterLocalMemory(
     std::unordered_map<std::string, std::vector<RegisteredBuffer>>&
         buffer_map) {
-    std::unordered_map<uintptr_t, bool> tracked_addresses;
-    std::unordered_map<uintptr_t,
-                       std::unordered_set<std::shared_ptr<Transport>>>
-        completed_by_address;
-    RegisteredTransportMap registered_by_address;
-    std::unordered_map<uintptr_t, void*> unique_addresses;
-    for (const auto& [_, buffers] : buffer_map) {
-        for (const auto& buffer : buffers) {
-            unique_addresses[reinterpret_cast<uintptr_t>(buffer.addr)] =
-                buffer.addr;
-        }
-    }
-    {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        for (const auto& [address, addr] : unique_addresses) {
-            if (hasOverlapInMapLocked(quarantined_memory_regions_, address,
-                                      1) ||
-                unregistering_memory_regions_.count(address) != 0 ||
-                hasOverlapInMapLocked(unregistering_memory_regions_, address,
-                                      1) ||
-                hasOverlapInMapLocked(registering_memory_regions_, address,
-                                      1)) {
-                return ERR_TOO_MANY_REQUESTS;
-            }
-        }
-        for (const auto& [address, addr] : unique_addresses) {
-            auto region = local_memory_regions_.find(address);
-            const bool tracked = region != local_memory_regions_.end();
-            tracked_addresses[address] = tracked;
-            if (tracked) {
-                unregistering_memory_regions_[address] = region->second;
-                registered_by_address[address] =
-                    registered_transports_[address];
-                auto completed = unregistered_transports_.find(address);
-                if (completed != unregistered_transports_.end()) {
-                    completed_by_address[address] = completed->second;
-                }
-            } else {
-                unregistering_memory_regions_[address] = {addr, 0, "", false};
-            }
-        }
-    }
+    if (memory_registration_reuse_) return ERR_NOT_IMPLEMENTED;
+    for (const auto& buffer_entry : buffer_map) {
+        const std::string& protocol = buffer_entry.first;
+        const std::vector<RegisteredBuffer>& buffer_list = buffer_entry.second;
 
-    int first_error = 0;
-    std::unordered_map<uintptr_t,
-                       std::unordered_set<std::shared_ptr<Transport>>>
-        newly_completed;
-    std::vector<std::string> protocols;
-    protocols.reserve(buffer_map.size());
-    for (const auto& [protocol, _] : buffer_map) {
-        protocols.push_back(protocol);
-    }
-    std::sort(protocols.begin(), protocols.end());
-    for (const auto& protocol : protocols) {
-        const std::vector<RegisteredBuffer>& buffer_list =
-            buffer_map.at(protocol);
-
-        auto transport_it = multi_transports_->transport_map_.find(protocol);
-        if (transport_it == multi_transports_->transport_map_.end()) {
+        auto transport = multi_transports_->getTransport(protocol);
+        if (!transport) {
             LOG(ERROR) << "Transport " << protocol << " not found";
-            recordUnregisterError(ERR_INVALID_ARGUMENT, first_error);
-            continue;
+            return -1;
         }
-        const auto& transport = transport_it->second;
 
         for (const auto& buffer : buffer_list) {
-            const auto address = reinterpret_cast<uintptr_t>(buffer.addr);
-            if (tracked_addresses[address] &&
-                registered_by_address[address].count(transport) == 0) {
-                recordUnregisterError(ERR_ADDRESS_NOT_REGISTERED, first_error);
-                continue;
-            }
-            if (completed_by_address[address].count(transport) != 0 ||
-                newly_completed[address].count(transport) != 0) {
-                continue;
-            }
             int ret = transport->unregisterLocalMemory(buffer.addr,
                                                        buffer.update_metadata);
-            if (ret == 0)
-                newly_completed[address].insert(transport);
-            else
-                recordUnregisterError(ret, first_error);
-        }
-    }
-
-    std::unique_lock<std::shared_mutex> lock(mutex_);
-    bool all_tracked_complete = true;
-    for (const auto& [address, tracked] : tracked_addresses) {
-        if (tracked) {
-            auto& completed = unregistered_transports_[address];
-            const auto& additions = newly_completed[address];
-            completed.insert(additions.begin(), additions.end());
-            for (const auto& transport : registered_by_address[address]) {
-                if (completed.count(transport) == 0) {
-                    all_tracked_complete = false;
-                    break;
-                }
+            if (ret) {
+                return ret;
             }
         }
-        unregistering_memory_regions_.erase(address);
-    }
-    if (all_tracked_complete) {
-        for (const auto& [address, tracked] : tracked_addresses) {
-            if (tracked)
-                eraseMemoryRegionLocked(reinterpret_cast<void*>(address));
+
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        for (const auto& buffer : buffer_list) {
+            if (protocol == "rdma") clearSkipRegistrationLocked(buffer.addr);
+            eraseMemoryRegionLocked(buffer.addr);
         }
-    } else if (!first_error) {
-        first_error = ERR_TOO_MANY_REQUESTS;
     }
-    return first_error;
+    return 0;
 }
 #endif
 
 int TransferEngineImpl::registerLocalMemoryBatch(
+    const std::vector<BufferEntry>& buffer_list, const std::string& location) {
+    if (memory_registration_reuse_)
+        return registerReusableMemory(buffer_list, location);
+    return registerLocalMemoryBatchImpl(buffer_list, location);
+}
+
+int TransferEngineImpl::registerLocalMemoryBatchImpl(
     const std::vector<BufferEntry>& buffer_list, const std::string& location) {
     std::vector<BufferEntry> sorted_buffers = buffer_list;
     std::sort(sorted_buffers.begin(), sorted_buffers.end(),
@@ -1263,6 +1296,7 @@ int TransferEngineImpl::registerLocalMemoryBatch(
             }
         }
     }
+
     std::vector<MemoryRegion> regions;
     std::vector<void*> addr_list;
     regions.reserve(buffer_list.size());
@@ -1271,53 +1305,47 @@ int TransferEngineImpl::registerLocalMemoryBatch(
         regions.push_back({buffer.addr, buffer.length, location, true});
         addr_list.push_back(buffer.addr);
     }
-    std::unique_lock<std::mutex> shm_validation_lock;
-    auto shm_it = multi_transports_->transport_map_.find("shm");
-    if (shm_it != multi_transports_->transport_map_.end()) {
-        auto* shm = dynamic_cast<ShmTransport*>(shm_it->second.get());
-        if (shm) {
-            int ret = shm->lockAndValidateRegistrationRanges(
-                buffer_list, &shm_validation_lock);
-            if (ret) return ret;
-        }
-    }
     if (!tryReserveMemoryRegions(regions)) {
         LOG(ERROR)
             << "Transfer Engine does not support overlapped memory region";
         return ERR_ADDRESS_OVERLAPPED;
     }
-    if (shm_validation_lock.owns_lock()) shm_validation_lock.unlock();
 
-    std::vector<Transport*> successful_transports;
+    std::vector<Transport*> attempted_transports;
     for (auto transport : multi_transports_->listTransports()) {
+        attempted_transports.push_back(transport);
         int ret = transport->registerLocalMemoryBatch(buffer_list, location);
         if (ret) {
-            int cleanup_ret = transport->unregisterLocalMemoryBatch(addr_list);
-            if (cleanup_ret != 0) {
-                successful_transports.push_back(transport);
-            }
+            // The transport only reports the regions that failed. The ones
+            // that did register are released below too, so say so here.
+            LOG(ERROR) << "Failed to register a batch of " << buffer_list.size()
+                       << " memory region(s) with transport "
+                       << transport->getName() << " (ret=" << ret
+                       << "); unregistering the whole batch, so none of its "
+                          "regions stays registered";
             bool rollback_failed = false;
-            for (auto it = successful_transports.rbegin();
-                 it != successful_transports.rend(); ++it) {
+            for (auto it = attempted_transports.rbegin();
+                 it != attempted_transports.rend(); ++it) {
                 int rollback_ret = (*it)->unregisterLocalMemoryBatch(addr_list);
-                if (rollback_ret != 0) {
+                if (rollback_ret != 0 &&
+                    rollback_ret != ERR_ADDRESS_NOT_REGISTERED) {
                     rollback_failed = true;
                     LOG(WARNING)
                         << "Failed to roll back batch registration for "
                         << (*it)->getName() << ", ret=" << rollback_ret;
                 }
             }
-            std::unordered_set<uintptr_t> quarantined_addresses;
-            if (rollback_failed) {
-                for (auto* addr : addr_list) {
-                    quarantined_addresses.insert(
-                        reinterpret_cast<uintptr_t>(addr));
+            if (rollback_failed && memory_registration_reuse_) {
+                for (auto& region : regions) {
+                    region.releasing = true;
+                    failed_rollbacks_.push_back(region.addr);
                 }
+                commitMemoryRegions(regions);
+            } else {
+                releaseMemoryRegions(regions);
             }
-            releaseMemoryRegions(regions, &quarantined_addresses);
             return ret;
         }
-        successful_transports.push_back(transport);
     }
 
     commitMemoryRegions(regions);
@@ -1326,99 +1354,52 @@ int TransferEngineImpl::registerLocalMemoryBatch(
 
 int TransferEngineImpl::unregisterLocalMemoryBatch(
     const std::vector<void*>& addr_list) {
-    std::unordered_map<uintptr_t, void*> unique_addresses;
-    std::unordered_map<std::shared_ptr<Transport>, std::vector<void*>>
-        tracked_addresses_by_transport;
-    std::unordered_map<std::shared_ptr<Transport>, std::vector<void*>>
-        untracked_addresses_by_transport;
-    for (auto* addr : addr_list) {
-        unique_addresses[reinterpret_cast<uintptr_t>(addr)] = addr;
-    }
-    {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        for (const auto& [address, _] : unique_addresses) {
-            if (hasOverlapInMapLocked(quarantined_memory_regions_, address,
-                                      1) ||
-                unregistering_memory_regions_.count(address) != 0 ||
-                hasOverlapInMapLocked(unregistering_memory_regions_, address,
-                                      1) ||
-                hasOverlapInMapLocked(registering_memory_regions_, address,
-                                      1)) {
-                return ERR_TOO_MANY_REQUESTS;
-            }
-        }
-        for (const auto& [address, addr] : unique_addresses) {
-            auto region = local_memory_regions_.find(address);
-            unregistering_memory_regions_[address] =
-                region != local_memory_regions_.end()
-                    ? region->second
-                    : MemoryRegion{addr, 0, "", false};
-            TransportSet transports;
-            if (region != local_memory_regions_.end()) {
-                auto registered = registered_transports_.find(address);
-                if (registered != registered_transports_.end()) {
-                    transports = registered->second;
-                }
-                if (transports.empty()) {
-                    for (const auto& [_, transport] :
-                         multi_transports_->transport_map_) {
-                        transports.insert(transport);
-                    }
-                }
-                auto completed = unregistered_transports_.find(address);
-                if (completed != unregistered_transports_.end()) {
-                    for (const auto& transport : completed->second) {
-                        transports.erase(transport);
-                    }
-                }
-                for (const auto& transport : transports) {
-                    tracked_addresses_by_transport[transport].push_back(addr);
-                }
-            } else {
-                for (const auto& [_, transport] :
-                     multi_transports_->transport_map_) {
-                    untracked_addresses_by_transport[transport].push_back(addr);
-                }
-            }
-        }
-    }
+    if (memory_registration_reuse_) return unregisterReusableMemory(addr_list);
+    return unregisterLocalMemoryBatchImpl(addr_list);
+}
 
+int TransferEngineImpl::unregisterLocalMemoryBatchImpl(
+    const std::vector<void*>& addr_list) {
     int first_error = 0;
-    std::unordered_set<uintptr_t> failed_addresses;
-    for (const auto& [transport, addresses] :
-         untracked_addresses_by_transport) {
-        int ret = transport->unregisterLocalMemoryBatch(addresses);
-        recordUnregisterError(ret, first_error);
-    }
-    for (const auto& [transport, addresses] : tracked_addresses_by_transport) {
-        int ret = transport->unregisterLocalMemoryBatch(addresses);
-        if (ret) {
-            recordUnregisterError(ret, first_error);
-            for (auto* addr : addresses) {
-                failed_addresses.insert(reinterpret_cast<uintptr_t>(addr));
+    // Same convergence rule as the scalar path and releaseReusableRegions():
+    // ERR_ADDRESS_NOT_REGISTERED means the transport already reached the
+    // terminal state on an earlier retry, so a retry must converge when all
+    // transports report either success or already-unregistered. Any other
+    // error continues to block address reuse. See #4240.
+    //
+    // Fail-closed guard: if none of the addresses is registered at the top
+    // level, keep returning ERR_ADDRESS_NOT_REGISTERED rather than treating
+    // an all-missing batch as a successful unregister.
+    {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        bool any_registered = false;
+        for (auto* addr : addr_list) {
+            if (local_memory_regions_.count(
+                    reinterpret_cast<uintptr_t>(addr)) != 0) {
+                any_registered = true;
+                break;
             }
         }
+        if (!any_registered) return ERR_ADDRESS_NOT_REGISTERED;
     }
+    for (auto transport : multi_transports_->listTransports()) {
+        int ret = transport->unregisterLocalMemoryBatch(addr_list);
+        if (ret && ret != ERR_ADDRESS_NOT_REGISTERED && !first_error)
+            first_error = ret;
+    }
+    if (first_error) return first_error;
 
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    for (const auto& [address, addr] : unique_addresses) {
-        unregistering_memory_regions_.erase(address);
-        if (failed_addresses.count(address) != 0) {
-            auto region = local_memory_regions_.find(address);
-            if (region != local_memory_regions_.end()) {
-                quarantined_memory_regions_[address] = region->second;
-            }
-        } else {
-            eraseMemoryRegionLocked(addr);
-        }
+    for (auto& addr : addr_list) {
+        clearSkipRegistrationLocked(addr);
+        eraseMemoryRegionLocked(addr);
     }
-    return first_error;
+    return 0;
 }
 
 bool TransferEngineImpl::hasOverlapLocked(uintptr_t addr,
                                           uint64_t length) const {
     return hasOverlapInMapLocked(local_memory_regions_, addr, length) ||
-           hasOverlapInMapLocked(quarantined_memory_regions_, addr, length) ||
            hasOverlapInMapLocked(registering_memory_regions_, addr, length);
 }
 
@@ -1450,20 +1431,12 @@ bool TransferEngineImpl::hasOverlapInMapLocked(const MemoryRegionMap& regions,
 bool TransferEngineImpl::tryReserveMemoryRegions(
     const std::vector<MemoryRegion>& regions) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    for (const auto& [_, region] : unregistering_memory_regions_) {
-        if (region.length == 0) {
-            return false;
-        }
-    }
     std::vector<uintptr_t> reserved;
     reserved.reserve(regions.size());
 
     for (const auto& region : regions) {
         auto addr = reinterpret_cast<uintptr_t>(region.addr);
-        if (unregistering_memory_regions_.count(addr) != 0 ||
-            hasOverlapInMapLocked(unregistering_memory_regions_, addr,
-                                  region.length) ||
-            hasOverlapLocked(addr, region.length)) {
+        if (hasOverlapLocked(addr, region.length)) {
             for (auto reserved_addr : reserved) {
                 registering_memory_regions_.erase(reserved_addr);
             }
@@ -1476,41 +1449,22 @@ bool TransferEngineImpl::tryReserveMemoryRegions(
 }
 
 void TransferEngineImpl::commitMemoryRegions(
-    const std::vector<MemoryRegion>& regions,
-    const RegisteredTransportMap* registered_transport_map) {
+    const std::vector<MemoryRegion>& regions) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     for (const auto& region : regions) {
-        const auto address = reinterpret_cast<uintptr_t>(region.addr);
-        registering_memory_regions_.erase(address);
+        registering_memory_regions_.erase(
+            reinterpret_cast<uintptr_t>(region.addr));
         insertMemoryRegionLocked(region);
-        auto& registered = registered_transports_[address];
-        registered.clear();
-        if (registered_transport_map) {
-            auto transports = registered_transport_map->find(address);
-            if (transports != registered_transport_map->end()) {
-                registered = transports->second;
-            }
-        } else {
-            for (const auto& [_, transport] :
-                 multi_transports_->transport_map_) {
-                registered.insert(transport);
-            }
-        }
-        unregistered_transports_.erase(address);
     }
 }
 
 void TransferEngineImpl::releaseMemoryRegions(
-    const std::vector<MemoryRegion>& regions,
-    const std::unordered_set<uintptr_t>* quarantined_addresses) {
+    const std::vector<MemoryRegion>& regions) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     for (const auto& region : regions) {
-        const auto address = reinterpret_cast<uintptr_t>(region.addr);
-        registering_memory_regions_.erase(address);
-        if (quarantined_addresses &&
-            quarantined_addresses->count(address) != 0) {
-            quarantined_memory_regions_[address] = region;
-        }
+        clearSkipRegistrationLocked(region.addr);
+        registering_memory_regions_.erase(
+            reinterpret_cast<uintptr_t>(region.addr));
     }
 }
 
@@ -1519,10 +1473,16 @@ void TransferEngineImpl::insertMemoryRegionLocked(const MemoryRegion& region) {
 }
 
 void TransferEngineImpl::eraseMemoryRegionLocked(void* addr) {
-    const auto address = reinterpret_cast<uintptr_t>(addr);
-    local_memory_regions_.erase(address);
-    registered_transports_.erase(address);
-    unregistered_transports_.erase(address);
+    local_memory_regions_.erase(reinterpret_cast<uintptr_t>(addr));
+}
+
+void TransferEngineImpl::clearSkipRegistrationLocked(void* addr) {
+#if defined(USE_HYLINK) && defined(ENABLE_MULTI_PROTOCOL)
+    // Clear the skip record before releasing mutex_ and allowing address reuse.
+    auto* rdma =
+        dynamic_cast<RdmaTransport*>(multi_transports_->getTransport("rdma"));
+    if (rdma) rdma->clearSkipRegistration(addr);
+#endif
 }
 
 #ifdef WITH_METRICS
@@ -1580,8 +1540,6 @@ void TransferEngineImpl::StartMetricsReportingThread() {
         return;
     }
 
-    should_stop_metrics_thread_ = false;
-
     // Initialize previous bucket counts
     {
         std::lock_guard<std::mutex> lock(metrics_snapshot_mutex_);
@@ -1589,23 +1547,14 @@ void TransferEngineImpl::StartMetricsReportingThread() {
         prev_bucket_counts_.resize(bucket_counts.size(), 0);
     }
 
-    metrics_reporting_thread_ = std::thread([this]() {
-        LOG(INFO) << "Metrics reporting thread started (interval: "
-                  << metrics_interval_seconds_ << "s)";
-        constexpr double kBytesPerMegabyte = 1024.0 * 1024.0;
-
-        while (!should_stop_metrics_thread_) {
-            // Sleep for the interval, checking periodically for stop signal
-            for (uint64_t i = 0;
-                 i < metrics_interval_seconds_ && !should_stop_metrics_thread_;
-                 ++i) {
-                std::this_thread::sleep_for(std::chrono::seconds(1));
-            }
-
-            if (should_stop_metrics_thread_) {
-                break;  // Exit if stopped during sleep
-            }
-
+    LOG(INFO) << "Metrics reporting thread started (interval: "
+              << metrics_interval_seconds_ << "s)";
+    const auto interval =
+        TimerScheduler::ClampSeconds(metrics_interval_seconds_);
+    metrics_reporting_scheduler_.Stop();
+    metrics_reporting_timer_ = metrics_reporting_scheduler_.CreateTimer(
+        [this, interval](TimerScheduler::Timer& self) {
+            constexpr double kBytesPerMegabyte = 1024.0 * 1024.0;
             auto bytes_transferred_in_interval =
                 transferred_bytes_counter_.value();
             transferred_bytes_counter_
@@ -1643,7 +1592,8 @@ void TransferEngineImpl::StartMetricsReportingThread() {
 
             // Skip if no data to report
             if (!has_throughput && !has_latency) {
-                continue;
+                self.Enable(interval);
+                return;
             }
 
             // Build metrics log message
@@ -1658,7 +1608,8 @@ void TransferEngineImpl::StartMetricsReportingThread() {
 
             if (!has_latency) {
                 LOG(INFO) << log_msg.str();
-                continue;
+                self.Enable(interval);
+                return;
             }
 
             // Append latency distribution
@@ -1700,16 +1651,17 @@ void TransferEngineImpl::StartMetricsReportingThread() {
             }
 
             LOG(INFO) << log_msg.str();
-        }
-        LOG(INFO) << "Metrics reporting thread stopped";
-    });
+            self.Enable(interval);
+        });
+    metrics_reporting_timer_->Enable(interval);
+    metrics_reporting_scheduler_.Start();
 }
 
 void TransferEngineImpl::StopMetricsReportingThread() {
-    should_stop_metrics_thread_ = true;  // Signal the thread to stop
-    if (metrics_reporting_thread_.joinable()) {
+    if (metrics_reporting_scheduler_.IsRunning()) {
         LOG(INFO) << "Waiting for metrics reporting thread to join...";
-        metrics_reporting_thread_.join();  // Wait for the thread to finish
+        metrics_reporting_scheduler_.Stop();
+        metrics_reporting_timer_.reset();
         LOG(INFO) << "Metrics reporting thread joined";
     }
 }

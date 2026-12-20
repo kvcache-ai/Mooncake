@@ -1,9 +1,12 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <barrier>
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <span>
 #include <string>
@@ -14,6 +17,7 @@
 #include "conductor/prefixindex/hash_strategy.h"
 #include "conductor/prefixindex/prefix_indexer.h"
 #include "prefix_indexer_test_peer.h"
+#include "test_fixtures.h"
 
 namespace {
 
@@ -36,6 +40,7 @@ using mooncake::conductor::prefixindex::SharedClear;
 using mooncake::conductor::prefixindex::SharedMutation;
 using mooncake::conductor::prefixindex::SharedObjectOwner;
 using mooncake::conductor::prefixindex::StorageTier;
+using mooncake::conductor::prefixindex::VllmExtraKeyFormat;
 
 constexpr char kRootDigest[] =
     "4e1195df020de59e0d65a33a4279f1183e7ae4e5d980e309f8b55adff2e61c3e";
@@ -262,6 +267,254 @@ BlockPresenceSnapshot Presence(const PrefixCacheTable& table,
     return table_snapshot.contexts.at(TestContext()).blocks.at(prefix);
 }
 
+// Independent oracle: scan each tier from the start over a frozen owner view.
+// It intentionally does not share the production cursor or candidate masks.
+std::map<std::string, CacheHitResult> ReferenceQuery(
+    const PrefixCacheTable& table, const ContextKey& context,
+    const std::vector<int32_t>& tokens,
+    std::optional<std::string> filter = std::nullopt) {
+    const auto snapshot = PrefixCacheTableTestPeer::Snapshot(table);
+    const auto& state = snapshot.contexts.at(context);
+    std::string error;
+    auto strategy = mooncake::conductor::prefixindex::CreateHashStrategy(
+        state.profile, &error);
+    EXPECT_TRUE(error.empty());
+    std::vector<HashBlock> blocks;
+    EXPECT_TRUE(
+        strategy->Compute(context, tokens, std::nullopt, &blocks).empty());
+    const size_t logical_tokens = state.profile.strategy == "sglang_bigram"
+                                      ? tokens.size() - 1
+                                      : tokens.size();
+    std::map<std::string, CacheHitResult> result;
+    for (const auto& [instance, ranks] : state.instance_ranks) {
+        if (filter && instance != *filter) continue;
+        for (int64_t rank : ranks) {
+            auto engine_matches = [&](const auto& owners) {
+                return std::any_of(owners.begin(), owners.end(),
+                                   [&](const EngineOwner& owner) {
+                                       return owner.instance_id == instance &&
+                                              owner.dp_rank == rank;
+                                   });
+            };
+            std::array<int64_t, 4> lengths{};
+            for (size_t tier = 0; tier < lengths.size(); ++tier) {
+                size_t depth = 0;
+                for (const auto& hash : blocks) {
+                    const auto found = state.blocks.find(hash.projected);
+                    if (found == state.blocks.end()) break;
+                    const auto& owners = found->second;
+                    bool present = engine_matches(owners.device_owners);
+                    if (tier >= 1) {
+                        present |= engine_matches(owners.cpu_local_owners);
+                    }
+                    if (tier >= 2) present |= !owners.cpu_share_owners.empty();
+                    if (tier == 3) {
+                        for (const auto& owner : owners.disk_owners) {
+                            const auto* engine =
+                                std::get_if<EngineOwner>(&owner);
+                            present |=
+                                !engine || (engine->instance_id == instance &&
+                                            engine->dp_rank == rank);
+                        }
+                    }
+                    if (!present) break;
+                    ++depth;
+                }
+                lengths[tier] =
+                    std::min(depth * static_cast<size_t>(context.block_size),
+                             logical_tokens);
+            }
+            auto& hit = result[instance];
+            const auto match =
+                RankMatch(lengths[0], lengths[1], lengths[2], lengths[3]);
+            hit.dp.emplace(rank, match.device);
+            hit.rank_matches.emplace(rank, match);
+            hit.device = std::max(hit.device, match.device);
+            hit.cpu_local = std::max(hit.cpu_local, match.cpu_local);
+            hit.cpu_share = std::max(hit.cpu_share, match.cpu_share);
+            hit.disk = std::max(hit.disk, match.disk);
+            hit.longest_match_tokens = hit.disk;
+        }
+    }
+    return result;
+}
+
+TEST(Query, BatchedCandidatesMatchIndependentTierOracleAcrossSourceChanges) {
+    std::mt19937 random(20261009);
+    for (const auto& profile :
+         {TestProfile(), SglangProfile(), SglangBigramProfile()}) {
+        for (int iteration = 0; iteration < 24; ++iteration) {
+            SCOPED_TRACE(profile.strategy + ":" + std::to_string(iteration));
+            PrefixCacheTable table;
+            const auto context = TestContext();
+            const auto tokens = Tokens(97);
+            std::string error;
+            auto strategy =
+                mooncake::conductor::prefixindex::CreateHashStrategy(profile,
+                                                                     &error);
+            ASSERT_TRUE(strategy) << error;
+            std::vector<HashBlock> blocks;
+            ASSERT_EQ(strategy->Compute(context, tokens, std::nullopt, &blocks),
+                      "");
+            for (int instance = 0; instance < 8; ++instance) {
+                const std::string id = "instance-" + std::to_string(instance);
+                for (int rank = 0; rank < 2; ++rank) {
+                    auto registration = Registration(id, rank);
+                    registration.profile = profile;
+                    RegisterOrFail(table, registration);
+                    for (int stream = 0; stream < 3; ++stream) {
+                        for (const auto& block : blocks) {
+                            auto mutation =
+                                Device({block.projected},
+                                       DeviceOwner(
+                                           id, rank,
+                                           "stream-" + std::to_string(stream)));
+                            for (auto tier :
+                                 {StorageTier::kDevice, StorageTier::kCpuLocal,
+                                  StorageTier::kDisk}) {
+                                if (random() % 3 == 0) continue;
+                                mutation.tier = tier;
+                                ASSERT_EQ(table.StoreEngine(mutation), "");
+                            }
+                        }
+                    }
+                }
+            }
+            for (const auto& block : blocks) {
+                for (auto tier : {StorageTier::kCpuShare, StorageTier::kDisk}) {
+                    if (random() % 2 != 0) {
+                        ASSERT_EQ(
+                            table.StoreShared(Shared({block.projected}, tier)),
+                            "");
+                    }
+                }
+            }
+            auto check = [&] {
+                const auto before = PrefixCacheTableTestPeer::Snapshot(table);
+                EXPECT_EQ(table.Query(context, tokens),
+                          ReferenceQuery(table, context, tokens));
+                for (const auto& filter :
+                     {"instance-0", "instance-4", "instance-7", "absent"}) {
+                    EXPECT_EQ(
+                        table.Query(context, tokens, std::nullopt, filter),
+                        ReferenceQuery(table, context, tokens, filter));
+                }
+                EXPECT_EQ(PrefixCacheTableTestPeer::Snapshot(table), before);
+            };
+            check();
+            auto clear = ClearFor(DeviceOwner("instance-0", 0, "stream-0"));
+            clear.tier = std::nullopt;
+            ASSERT_EQ(table.ClearEngine(clear), "");
+            check();
+            ASSERT_EQ(table.Unregister(context, "instance-7", 1), "");
+            check();
+        }
+    }
+}
+
+TEST(Query, BatchedGlobalMissRetainsEveryRegisteredRank) {
+    PrefixCacheTable table;
+    for (int instance = 0; instance < 8; ++instance) {
+        for (int rank = 0; rank < 2; ++rank) {
+            RegisterOrFail(
+                table,
+                Registration("instance-" + std::to_string(instance), rank));
+        }
+    }
+    for (const auto& tokens : {Tokens(97), std::vector<int32_t>{}}) {
+        EXPECT_EQ(table.Query(TestContext(), tokens),
+                  ReferenceQuery(table, TestContext(), tokens));
+    }
+}
+
+TEST(Query, SmallSelectionAndSingleInstanceMultiRankMatchOracle) {
+    std::mt19937 random(20261125);
+    PrefixCacheTable table;
+    const auto context = TestContext();
+    const auto profile = SglangProfile();
+    const auto tokens = Tokens(97);
+    std::string error;
+    auto strategy =
+        mooncake::conductor::prefixindex::CreateHashStrategy(profile, &error);
+    ASSERT_TRUE(strategy) << error;
+    std::vector<HashBlock> blocks;
+    ASSERT_EQ(strategy->Compute(context, tokens, std::nullopt, &blocks), "");
+
+    // Register 4 instances x 1 rank first to exercise the small multi-instance
+    // direct path, then expand to 10 instances x 4 ranks to exercise filtered
+    // multi-rank queries across beginning/middle/end of the owner set.
+    for (int instance = 0; instance < 4; ++instance) {
+        const std::string id = "replica-" + std::to_string(instance);
+        auto registration = Registration(id, 0);
+        registration.profile = profile;
+        RegisterOrFail(table, registration);
+    }
+    for (const auto& block : blocks) {
+        ASSERT_EQ(table.StoreEngine(Device({block.projected},
+                                           DeviceOwner("replica-0", 0, "s0"))),
+                  "");
+        ASSERT_EQ(table.StoreShared(
+                      Shared({block.projected}, StorageTier::kCpuShare)),
+                  "");
+    }
+    EXPECT_EQ(table.Query(context, tokens),
+              ReferenceQuery(table, context, tokens));
+
+    for (int instance = 0; instance < 10; ++instance) {
+        const std::string id = "replica-" + std::to_string(instance);
+        for (int rank = 0; rank < 4; ++rank) {
+            if (instance < 4 && rank == 0) continue;
+            auto registration = Registration(id, rank);
+            registration.profile = profile;
+            RegisterOrFail(table, registration);
+        }
+        for (int rank = 0; rank < 4; ++rank) {
+            for (const auto& block : blocks) {
+                if (random() % 4 == 0) continue;
+                ASSERT_EQ(
+                    table.StoreEngine(Device({block.projected},
+                                             DeviceOwner(id, rank, "s-" + id))),
+                    "");
+            }
+        }
+    }
+    EXPECT_EQ(table.Query(context, tokens),
+              ReferenceQuery(table, context, tokens));
+    for (const auto& filter : {"replica-0", "replica-5", "replica-9"}) {
+        EXPECT_EQ(table.Query(context, tokens, std::nullopt, filter),
+                  ReferenceQuery(table, context, tokens, filter));
+    }
+}
+
+TEST(Query, SparseEngineOwnersWithManySharedCandidatesMatchOracle) {
+    PrefixCacheTable table;
+    const auto context = TestContext();
+    const auto profile = SglangProfile();
+    const auto tokens = Tokens(context.block_size);
+    std::string error;
+    auto strategy =
+        mooncake::conductor::prefixindex::CreateHashStrategy(profile, &error);
+    ASSERT_TRUE(strategy) << error;
+    std::vector<HashBlock> blocks;
+    ASSERT_EQ(strategy->Compute(context, tokens, std::nullopt, &blocks), "");
+    ASSERT_EQ(blocks.size(), 1u);
+
+    for (int instance = 0; instance < 64; ++instance) {
+        auto registration =
+            Registration("replica-" + std::to_string(instance), 0);
+        registration.profile = profile;
+        RegisterOrFail(table, registration);
+    }
+    ASSERT_EQ(table.StoreEngine(Device({blocks[0].projected},
+                                       DeviceOwner("replica-0", 0, "s0"))),
+              "");
+    ASSERT_EQ(table.StoreShared(
+                  Shared({blocks[0].projected}, StorageTier::kCpuShare)),
+              "");
+    EXPECT_EQ(table.Query(context, tokens),
+              ReferenceQuery(table, context, tokens));
+}
+
 TEST(Registration, InvalidInputsDoNotCreateContextState) {
     std::vector<EngineRegistration> invalid;
 
@@ -332,6 +585,81 @@ TEST(Registration, ForgedSeedRootPairIsRejectedWithoutMutation) {
     EXPECT_NE(conflicting.error.find("does not match"), std::string::npos);
     EXPECT_FALSE(conflicting.inserted);
     EXPECT_EQ(PrefixCacheTableTestPeer::Snapshot(table), registered);
+}
+
+// Issue #5903: a vLLM >= v0.31 publisher indexes block hashes computed over
+// tagged extra keys.  A tagged context must recompute the same chain at query
+// time, so salted queries match the full prefix.
+TEST(Registration, TaggedFormatMatchesVllmSaltedBlockHashes) {
+    PrefixCacheTable table;
+    EngineRegistration registration = Registration();
+    registration.context = TestContext(4);
+    registration.effective_block_size = 4;
+    registration.profile = PickleProfile();
+    registration.extra_key_format = VllmExtraKeyFormat::kTagged;
+    RegisterOrFail(table, registration);
+
+    // The block hashes vLLM 0.31.0rc3+ publishes for this request, pinned in
+    // the sha256 golden fixture.
+    const Json::Value fixture = mooncake::conductor::test::LoadJsonFixture(
+        "hash_golden_vectors_sha256.json");
+    const Json::Value* salted = nullptr;
+    for (const auto& test_case : fixture["cases"]) {
+        if (test_case["name"].asString() == "salt_first_block_only") {
+            salted = &test_case;
+        }
+    }
+    ASSERT_NE(salted, nullptr);
+    ASSERT_EQ((*salted)["cache_salt"].asString(), "tenant-salt");
+    std::vector<ProjectedPrefix> published;
+    for (const auto& block : (*salted)["expected_tagged"]) {
+        published.push_back(ProjectedPrefix{
+            mooncake::conductor::test::ParseU64(block["projected_decimal"])});
+    }
+    ASSERT_EQ(published.size(), 2u);
+
+    EngineMutation mutation = Device(published);
+    mutation.context = registration.context;
+    mutation.effective_block_size = 4;
+    ASSERT_EQ(table.StoreEngine(mutation), "");
+
+    const std::vector<int32_t> tokens{1, 2, 3, 4, 5, 6, 7, 8};
+    const auto salted_hits =
+        table.Query(registration.context, tokens, std::string("tenant-salt"));
+    ASSERT_TRUE(salted_hits.contains("instance-a"));
+    EXPECT_EQ(salted_hits.at("instance-a").longest_match_tokens, 8);
+
+    // A different salt must not reuse the tenant's cache.
+    const auto other_salt =
+        table.Query(registration.context, tokens, std::string("other-salt"));
+    if (other_salt.contains("instance-a")) {
+        EXPECT_EQ(other_salt.at("instance-a").longest_match_tokens, 0);
+    }
+}
+
+TEST(Registration, ExtraKeyFormatConflictIsRejectedWithoutMutation) {
+    PrefixCacheTable table;
+    // A Mooncake publisher may bind the context before any engine does.
+    ASSERT_EQ(table.BindLayout(TestContext(), TestProfile(), nullptr), "");
+    EngineRegistration tagged = Registration("instance-a");
+    tagged.extra_key_format = VllmExtraKeyFormat::kTagged;
+    RegisterOrFail(table, tagged);
+    const auto registered = PrefixCacheTableTestPeer::Snapshot(table);
+
+    EngineRegistration untagged = Registration("instance-b");
+    untagged.extra_key_format = VllmExtraKeyFormat::kUntagged;
+    const auto rejected = table.Register(untagged);
+    EXPECT_NE(rejected.error.find("extra-key format"), std::string::npos)
+        << rejected.error;
+    EXPECT_FALSE(rejected.inserted);
+    EXPECT_EQ(PrefixCacheTableTestPeer::Snapshot(table), registered);
+
+    // Without a detected version an engine joins with the context's format.
+    RegisterOrFail(table, Registration("instance-c"));
+    EXPECT_EQ(PrefixCacheTableTestPeer::Snapshot(table)
+                  .contexts.at(TestContext())
+                  .extra_key_format,
+              VllmExtraKeyFormat::kTagged);
 }
 
 TEST(Registration, SglangSeedVariantsShareContextAndBinding) {

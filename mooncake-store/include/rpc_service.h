@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cold_write.h"
+
 #include <csignal>
 
 #include <string>
@@ -13,7 +15,9 @@
 #include "rpc_types.h"
 #include "master_config.h"
 #include "kv_event/kv_event_publisher.h"
-#include "segment.h"
+#include "segment/mounted_region.h"
+#include "segment/status.h"
+#include "segment/usage.h"
 
 namespace mooncake {
 
@@ -23,6 +27,10 @@ class WrappedMasterService {
    public:
     void SetBatchOpLogTerminalCallback(
         OrderedOpLogWriter::TerminalCallback callback);
+    ErrorCode StartBatchOpLogPruningWorker(uint64_t chunk_batch_count,
+                                           uint64_t max_batches_per_second);
+    void RequestStopBatchOpLogPruningWorker();
+    void StopBatchOpLogPruningWorker();
     void StopBatchOpLogWriter();
     void StopHttpMetadataCleanup();
     // Restore lifecycle hooks (RFC #4700, slice 1). Serving means "committed
@@ -100,10 +108,26 @@ class WrappedMasterService {
     tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListForAdmin(
         const std::string& key, const std::string& tenant_id = "default");
 
+    std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+    BatchPiecePutStart(const UUID& client_id, const std::string& tenant_id,
+                       const std::vector<PiecePutStartItem>& items,
+                       const ReplicateConfig& config);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPiecePutFinish(
+        const UUID& client_id, const std::string& tenant_id,
+        const std::vector<PiecePutFinishRequest>& items);
+
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> PutStart(
         const UUID& client_id, const std::string& key,
         const uint64_t slice_length, const ReplicateConfig& config,
         const std::string& tenant_id = "default");
+
+    tl::expected<std::string, ErrorCode> ValidateColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> FinishColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> ReattachColdWrite(
+        const UUID& owner, const ColdWriteRequest& request);
 
     tl::expected<void, ErrorCode> PutEnd(
         const UUID& client_id, const ObjectMeta& object_meta,
@@ -163,6 +187,10 @@ class WrappedMasterService {
 
     tl::expected<void, ErrorCode> Remove(
         const std::string& key, bool force = false,
+        const std::string& tenant_id = "default");
+
+    tl::expected<long, ErrorCode> RemoveByPrefixes(
+        const std::vector<std::string>& prefixes, bool force = false,
         const std::string& tenant_id = "default");
 
     tl::expected<long, ErrorCode> RemoveByRegex(
@@ -238,8 +266,9 @@ class WrappedMasterService {
     tl::expected<std::pair<uint64_t, uint64_t>, ErrorCode> QuerySegmentForAdmin(
         const std::string& segment);
 
-    tl::expected<void, ErrorCode> MountLocalDiskSegment(const UUID& client_id,
-                                                        bool enable_offloading);
+    tl::expected<void, ErrorCode> MountLocalDiskSegment(
+        const UUID& client_id, bool enable_offloading,
+        const std::string& write_endpoint);
 
     tl::expected<void, ErrorCode> UnmountLocalDiskSegment(
         const UUID& client_id);
@@ -290,8 +319,13 @@ class WrappedMasterService {
     tl::expected<UUID, ErrorCode> CreateDrainJob(
         const CreateDrainJobRequest& request);
 
+    tl::expected<UUID, ErrorCode> CreateTimedDrainJob(
+        const CreateDrainJobRequest& request, uint64_t timeout_ms);
+
     tl::expected<QueryJobResponse, ErrorCode> QueryDrainJob(const UUID& job_id);
 
+    tl::expected<ListDrainJobsResponse, ErrorCode> ListDrainJobs(
+        const DrainJobListRequest& request);
     tl::expected<void, ErrorCode> CancelDrainJob(const UUID& job_id);
 
     tl::expected<SegmentStatus, ErrorCode> QuerySegmentStatus(
@@ -316,6 +350,9 @@ class WrappedMasterService {
     WeightMetadataStore::Result<ListWeightRevisionsResponse>
     ListWeightRevisions(const ListWeightRevisionsRequest& request,
                         const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionMetadata> UpdateWeightPolicy(
+        const UpdateWeightPolicyRequest& request,
+        const std::string& tenant_id = "default");
     WeightMetadataStore::Result<WeightRevisionLease> AcquireWeightRevisionLease(
         const AcquireWeightRevisionLeaseRequest& request,
         const std::string& tenant_id = "default");
@@ -363,7 +400,14 @@ class WrappedMasterService {
                                                  const std::string& source,
                                                  const std::string& target);
 
+    tl::expected<void, ErrorCode> CancelTask(const UUID& task_id,
+                                             const std::string& tenant_id);
+    tl::expected<bool, ErrorCode> IsTaskCancellationRequested(
+        const UUID& client_id, const UUID& task_id);
     tl::expected<QueryTaskResponse, ErrorCode> QueryTask(const UUID& task_id);
+
+    tl::expected<ListTasksResponse, ErrorCode> ListTasks(
+        const TaskListRequest& request);
 
     tl::expected<std::vector<TaskAssignment>, ErrorCode> FetchTasks(
         const UUID& client_id, size_t batch_size);
@@ -412,6 +456,14 @@ class WrappedMasterService {
                                              const std::string& key,
                                              const std::string& tenant_id);
 
+    std::vector<tl::expected<void, ErrorCode>> BatchRevokeSharedKv(
+        const UUID& client_id, const std::vector<SharedKvObjectRef>& objects,
+        ReplicaType replica_type, const std::string& tenant_id);
+
+    tl::expected<void, ErrorCode> InvalidateSharedKv(
+        const std::string& key, const std::string& tenant_id,
+        uint64_t expected_allocation_id);
+
     tl::expected<void, ErrorCode> EvictDiskReplica(const UUID& client_id,
                                                    const std::string& key,
                                                    const std::string& tenant_id,
@@ -428,6 +480,10 @@ class WrappedMasterService {
     std::vector<tl::expected<void, ErrorCode>> BatchEvictDiskReplica(
         const UUID& client_id, const std::vector<std::string>& keys,
         const std::string& tenant_id, ReplicaType replica_type);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchEvictLocalDiskBuckets(
+        const UUID& client_id, const std::vector<std::string>& scoped_keys,
+        const std::vector<uint32_t>& bucket_ends);
 
     bool KvEventsEnabled() const;
     KvEventPublisher::Stats GetKvEventStats() const;

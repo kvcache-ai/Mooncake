@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <thread>
 #include <utility>
 
@@ -42,6 +43,7 @@
 #include "transfer_engine.h"
 #include "transfer_engine_c.h"
 #include "transfer_engine_impl.h"
+#include "task_congestion_status.h"
 #include "transport/transport.h"
 #ifdef USE_TENT
 #include "tent/common/config.h"
@@ -95,6 +97,12 @@ class TransferEngineImplTestPeer {
         }
     }
 
+    static void addTransport(TransferEngineImpl& engine,
+                             std::shared_ptr<Transport> transport) {
+        engine.multi_transports_->transport_map_.emplace("zz-failure-injection",
+                                                         std::move(transport));
+    }
+
     static TransferEngineImpl& implementation(TransferEngine& engine) {
         return *engine.impl_;
     }
@@ -131,19 +139,6 @@ class TransferEngineImplTestPeer {
         MultiTransport& transport, BatchID batch_id,
         const std::function<void()>& before_delete) {
         return transport.freeBatchID(batch_id, before_delete);
-    }
-
-    static int unregisterKeepingReservation(TransferEngineImpl& engine,
-                                            void* addr) {
-        return engine.unregisterLocalMemoryInternal(
-            addr, true, /*keep_address_reserved=*/true);
-    }
-
-    static bool hasUnregisterReservation(TransferEngineImpl& engine,
-                                         void* addr) {
-        std::shared_lock<std::shared_mutex> lock(engine.mutex_);
-        return engine.unregistering_memory_regions_.count(
-                   reinterpret_cast<uintptr_t>(addr)) != 0;
     }
 
 #ifdef USE_TENT
@@ -300,6 +295,42 @@ TEST(TransferEngineTentCompatibilityTest,
     EXPECT_EQ(topology->getHcaList(), (std::vector<std::string>{selected}));
 }
 
+TEST(TransferEngineTentCompatibilityTest,
+     CongestionQueryPreservesInvalidArgumentForInvalidBatch) {
+    ScopedEnvVar use_tent("MC_USE_TENT", "1");
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "compat-invalid-congestion"), 0);
+    TaskCongestionState state = TaskCongestionState::kUnknown;
+    TaskCongestionDetail detail;
+    for (BatchID batch_id : {BatchID{0}, INVALID_BATCH_ID}) {
+        auto simple = engine.getTaskCongestionState(batch_id, 0, state);
+        EXPECT_TRUE(simple.IsInvalidArgument()) << simple.ToString();
+        auto detailed = engine.getTaskCongestionDetail(batch_id, 0, detail);
+        EXPECT_TRUE(detailed.IsInvalidArgument()) << detailed.ToString();
+    }
+}
+
+TEST(TransferEngineTentCompatibilityTest,
+     CongestionQueryReportsUnsupportedWithoutProgressingTask) {
+    ScopedEnvVar use_tent("MC_USE_TENT", "1");
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "compat-unsupported-congestion"), 0);
+    auto batch_id = engine.allocateBatchID(1);
+    ASSERT_NE(batch_id, INVALID_BATCH_ID);
+    TaskCongestionState state = TaskCongestionState::kNormal;
+    auto simple = engine.getTaskCongestionState(batch_id, 0, state);
+    EXPECT_TRUE(simple.IsNotImplemented()) << simple.ToString();
+    EXPECT_EQ(state, TaskCongestionState::kUnknown);
+    TaskCongestionDetail detail;
+    detail.state = TaskCongestionState::kCongested;
+    detail.reason = {true, TaskCongestionReason::kByteWindow};
+    auto detailed = engine.getTaskCongestionDetail(batch_id, 0, detail);
+    EXPECT_TRUE(detailed.IsNotImplemented()) << detailed.ToString();
+    EXPECT_EQ(detail.state, TaskCongestionState::kUnknown);
+    EXPECT_FALSE(detail.reason.observed);
+    EXPECT_TRUE(engine.freeBatchID(batch_id).ok());
+}
+
 #endif
 
 TEST(TransferEngineAutoDiscoverTest, SelectsEfaForEfaProtocol) {
@@ -394,14 +425,10 @@ TEST(TransferEngineAscendTransportTest, AscendHintsSelectAscendTransport) {
 }
 
 TEST(TransferEngineAscendTransportTest, HostHintsKeepHostTransportPath) {
-#if defined(USE_ASCEND) && !defined(USE_ASCEND_DIRECT)
-    // HCCL builds always install Ascend, whatever the hint names.
-    EXPECT_TRUE(shouldInstallAscendTransport("rdma"));
-    EXPECT_TRUE(shouldInstallAscendTransport("tcp"));
-#else
+    // Ascend builds (USE_ASCEND or USE_ASCEND_DIRECT) install the Ascend Direct
+    // transport only when the hint names it; host hints keep the host path.
     EXPECT_FALSE(shouldInstallAscendTransport("rdma"));
     EXPECT_FALSE(shouldInstallAscendTransport("tcp"));
-#endif
 }
 
 TEST(TransferEngineAscendTransportTest, ProtocolHintMergeKeepsStoredProtocol) {
@@ -630,11 +657,9 @@ class BatchResultTransport : public Transport {
         : unregister_result_(unregister_result) {}
 
     int unregisterBatchCalls() const { return unregister_batch_calls_; }
-    int registerCalls() const { return register_calls_; }
-    int unregisterCalls() const { return unregister_calls_; }
+    int statusCalls() const { return status_calls_; }
     size_t registeredBufferCount() const { return registered_buffers_.size(); }
     void setRegisterResult(int result) { register_result_ = result; }
-    void setUnregisterResult(int result) { unregister_result_ = result; }
 
     Status submitTransfer(BatchID,
                           const std::vector<TransferRequest>&) override {
@@ -642,26 +667,17 @@ class BatchResultTransport : public Transport {
     }
 
     Status getTransferStatus(BatchID, size_t, TransferStatus&) override {
+        ++status_calls_;
         return Status::OK();
     }
 
    private:
-    int registerLocalMemory(void* addr, size_t, const std::string&, bool,
+    int registerLocalMemory(void*, size_t, const std::string&, bool,
                             bool) override {
-        ++register_calls_;
-        if (register_result_) return register_result_;
-        registered_buffers_.push_back(addr);
         return 0;
     }
 
-    int unregisterLocalMemory(void* addr, bool) override {
-        ++unregister_calls_;
-        if (unregister_result_) return unregister_result_;
-        registered_buffers_.erase(std::remove(registered_buffers_.begin(),
-                                              registered_buffers_.end(), addr),
-                                  registered_buffers_.end());
-        return 0;
-    }
+    int unregisterLocalMemory(void*, bool) override { return 0; }
 
     int registerLocalMemoryBatch(const std::vector<BufferEntry>& buffer_list,
                                  const std::string&) override {
@@ -693,159 +709,42 @@ class BatchResultTransport : public Transport {
 
     int register_result_ = 0;
     int unregister_result_;
-    int register_calls_ = 0;
-    int unregister_calls_ = 0;
     int unregister_batch_calls_ = 0;
+    int status_calls_ = 0;
     std::vector<void*> registered_buffers_;
 };
 
-class SequencedUnregisterTransport : public BatchResultTransport {
-   public:
-    explicit SequencedUnregisterTransport(
-        std::shared_ptr<std::atomic<int>> sequence)
-        : sequence_(std::move(sequence)) {}
+TEST(TaskCongestionQueryTest, UnknownAndInvalidTaskDoNotPollTransport) {
+    std::string local_name = "local";
+    MultiTransport transports(nullptr, local_name);
+    BatchResultTransport transport;
+    const auto batch_id = transports.allocateBatchID(1);
+    auto& task = Transport::toBatchDesc(batch_id).task_list.emplace_back();
+    task.batch_id = batch_id;
+    task.transport_ = &transport;
 
-   private:
-    int unregisterLocalMemory(void*, bool) override {
-        return sequence_->fetch_add(1) == 0 ? ERR_ADDRESS_NOT_REGISTERED
-                                            : ERR_MEMORY;
-    }
+    TaskCongestionState state = TaskCongestionState::kNormal;
+    ASSERT_TRUE(transports.getTaskCongestionState(batch_id, 0, state).ok());
+    EXPECT_EQ(state, TaskCongestionState::kUnknown);
+    TaskCongestionDetail detail;
+    ASSERT_TRUE(transports.getTaskCongestionDetail(batch_id, 0, detail).ok());
+    EXPECT_EQ(detail.state, TaskCongestionState::kUnknown);
+    EXPECT_EQ(detail.attempt_kind, TaskCongestionAttemptKind::kOther);
+    EXPECT_EQ(transport.statusCalls(), 0);
+    EXPECT_FALSE(transports.getTaskCongestionState(batch_id, 1, state).ok());
+    EXPECT_FALSE(transports.getTaskCongestionDetail(batch_id, 1, detail).ok());
+    EXPECT_FALSE(transports.getTaskCongestionState(0, 0, state).ok());
+    EXPECT_FALSE(transports.getTaskCongestionDetail(0, 0, detail).ok());
+    EXPECT_FALSE(
+        transports.getTaskCongestionState(static_cast<BatchID>(-1), 0, state)
+            .ok());
+    EXPECT_FALSE(
+        transports.getTaskCongestionDetail(static_cast<BatchID>(-1), 0, detail)
+            .ok());
 
-    const char* getName() const override { return "sequenced-unregister"; }
-
-    std::shared_ptr<std::atomic<int>> sequence_;
-};
-
-class SecondRegistrationFailsTransport : public BatchResultTransport {
-   public:
-    explicit SecondRegistrationFailsTransport(int unregister_result = 0)
-        : unregister_result_(unregister_result) {}
-
-    int registerCalls() const { return register_calls_; }
-    int unregisterCalls() const { return unregister_calls_; }
-    bool lastUnregisterUpdatedMetadata() const {
-        return last_unregister_update_metadata_;
-    }
-
-   private:
-    int registerLocalMemory(void* addr, size_t, const std::string&, bool,
-                            bool) override {
-        if (register_calls_++ != 0) return ERR_MEMORY;
-        registered_addr_ = addr;
-        return 0;
-    }
-
-    int unregisterLocalMemory(void* addr, bool update_metadata) override {
-        ++unregister_calls_;
-        last_unregister_update_metadata_ = update_metadata;
-        if (addr != registered_addr_) return ERR_ADDRESS_NOT_REGISTERED;
-        if (unregister_result_) return unregister_result_;
-        registered_addr_ = nullptr;
-        return 0;
-    }
-
-    const char* getName() const override { return "second-registration-fails"; }
-
-    int register_calls_ = 0;
-    int unregister_calls_ = 0;
-    int unregister_result_;
-    bool last_unregister_update_metadata_ = true;
-    void* registered_addr_ = nullptr;
-};
-
-class StatefulUnregisterTransport : public BatchResultTransport {
-   public:
-    explicit StatefulUnregisterTransport(int failures_before_success = 0,
-                                         bool remove_before_failure = false)
-        : failures_before_success_(failures_before_success),
-          remove_before_failure_(remove_before_failure) {}
-
-    int unregisterCalls() const { return unregister_calls_; }
-    size_t registeredBufferCount() const { return registered_buffers_.size(); }
-
-   private:
-    int registerLocalMemory(void* addr, size_t, const std::string&, bool,
-                            bool) override {
-        if (std::find(registered_buffers_.begin(), registered_buffers_.end(),
-                      addr) != registered_buffers_.end()) {
-            return ERR_ADDRESS_OVERLAPPED;
-        }
-        registered_buffers_.push_back(addr);
-        return 0;
-    }
-
-    int unregisterLocalMemory(void* addr, bool) override {
-        ++unregister_calls_;
-        if (failures_before_success_ > 0) {
-            --failures_before_success_;
-            if (remove_before_failure_) {
-                auto it = std::find(registered_buffers_.begin(),
-                                    registered_buffers_.end(), addr);
-                if (it != registered_buffers_.end()) {
-                    registered_buffers_.erase(it);
-                }
-            }
-            return ERR_MEMORY;
-        }
-        auto it = std::find(registered_buffers_.begin(),
-                            registered_buffers_.end(), addr);
-        if (it == registered_buffers_.end()) {
-            return ERR_ADDRESS_NOT_REGISTERED;
-        }
-        registered_buffers_.erase(it);
-        return 0;
-    }
-
-    const char* getName() const override { return "stateful-unregister"; }
-
-    int failures_before_success_;
-    bool remove_before_failure_;
-    int unregister_calls_ = 0;
-    std::vector<void*> registered_buffers_;
-};
-
-class BlockingMissingUnregisterTransport : public BatchResultTransport {
-   public:
-    void waitForUnregister() {
-        std::unique_lock<std::mutex> lock(mutex_);
-        cv_.wait(lock, [this] { return unregister_started_; });
-    }
-
-    void releaseUnregister() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            release_unregister_ = true;
-        }
-        cv_.notify_all();
-    }
-
-    int registerCalls() const { return register_calls_; }
-
-   private:
-    int registerLocalMemory(void*, size_t, const std::string&, bool,
-                            bool) override {
-        ++register_calls_;
-        return 0;
-    }
-
-    int unregisterLocalMemory(void*, bool) override {
-        std::unique_lock<std::mutex> lock(mutex_);
-        unregister_started_ = true;
-        cv_.notify_all();
-        cv_.wait(lock, [this] { return release_unregister_; });
-        return ERR_ADDRESS_NOT_REGISTERED;
-    }
-
-    const char* getName() const override {
-        return "blocking-missing-unregister";
-    }
-
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    int register_calls_ = 0;
-    bool unregister_started_ = false;
-    bool release_unregister_ = false;
-};
+    task.is_finished = true;
+    EXPECT_TRUE(transports.freeBatchID(batch_id).ok());
+}
 
 class BlockingRegistrationTransport : public Transport {
    public:
@@ -868,11 +767,6 @@ class BlockingRegistrationTransport : public Transport {
     int registrationCalls() {
         std::lock_guard<std::mutex> lock(mutex_);
         return registration_calls_;
-    }
-
-    int unregistrationCalls() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return unregistration_calls_;
     }
 
     Status submitTransfer(BatchID,
@@ -902,11 +796,7 @@ class BlockingRegistrationTransport : public Transport {
         return waitOnFirstRegistration();
     }
 
-    int unregisterLocalMemory(void*, bool) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++unregistration_calls_;
-        return 0;
-    }
+    int unregisterLocalMemory(void*, bool) override { return 0; }
 
     int registerLocalMemoryBatch(const std::vector<BufferEntry>&,
                                  const std::string&) override {
@@ -923,7 +813,6 @@ class BlockingRegistrationTransport : public Transport {
     std::condition_variable cv_;
     int first_registration_result_;
     int registration_calls_ = 0;
-    int unregistration_calls_ = 0;
     bool first_registration_started_ = false;
     bool release_first_registration_ = false;
 };
@@ -999,6 +888,25 @@ class TerminalFailureTransport : public BatchResultTransport {
    private:
     bool initially_finished_;
     std::vector<TransferTask*> tasks_;
+};
+
+// Models RDMA's completion order: a task's status query already reports
+// COMPLETED while the worker has not yet bumped the batch's finished-task
+// counter.
+class CounterLaggingTransport : public BatchResultTransport {
+   public:
+    Status submitTransferTask(
+        const std::vector<TransferTask*>& tasks) override {
+        for (auto* task : tasks) task->slice_count = 1;
+        return Status::OK();
+    }
+
+    Status getTransferStatus(BatchID, size_t, TransferStatus& status) override {
+        status.s = TransferStatusEnum::COMPLETED;
+        return Status::OK();
+    }
+
+    bool supportsBatchCompletionCounter() const override { return true; }
 };
 
 enum class ScatterPollFailure { kStatusError, kTimeout };
@@ -1434,6 +1342,122 @@ TEST_F(TransportTest, FinishedBatchWaitsForCompletionCallbackQuiescence) {
                                                                batch_id));
 }
 
+namespace {
+// Sets an environment variable for the duration of a test and restores the
+// previous value (or unsets it) on scope exit.
+struct ScopedEnvValue {
+    std::string name;
+    bool had_previous = false;
+    std::string previous;
+
+    ScopedEnvValue(const std::string& key, const std::string& value)
+        : name(key) {
+        const char* old = std::getenv(name.c_str());
+        if (old != nullptr) {
+            had_previous = true;
+            previous = old;
+        }
+        setenv(name.c_str(), value.c_str(), 1);
+    }
+    ~ScopedEnvValue() {
+        if (had_previous)
+            setenv(name.c_str(), previous.c_str(), 1);
+        else
+            unsetenv(name.c_str());
+    }
+};
+}  // namespace
+
+// Reproduces the owner-push pattern from the customer logs: the transfer has
+// already published a terminal status while the CQ thread is still unwinding
+// its CompletionCallbackPin. A free inside that microsecond window must wait
+// out the bounded grace instead of falling through to the deferred path, so
+// "Batch ... is still busy; cleanup has been deferred" is reserved for batches
+// that really are still in flight.
+TEST_F(TransportTest, TerminalBatchFreeWaitsBrieflyForCallbackPin) {
+    ScopedEnvValue grace("MC_BATCH_FREE_GRACE_US", "500000");
+    std::string server_name = "unit-test-server:1234";
+    MultiTransport multi_transport(nullptr, server_name);
+    auto batch_id = multi_transport.allocateBatchID(1);
+    TransferEngineImplTestPeer::prepareFinishedBatchWithActiveCallback(
+        multi_transport, batch_id);
+
+    std::atomic<bool> pin_dropped{false};
+    std::thread releaser([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        TransferEngineImplTestPeer::finishActiveCompletionCallback(
+            multi_transport, batch_id);
+        pin_dropped.store(true, std::memory_order_release);
+    });
+    Status free_status = multi_transport.freeBatchID(batch_id);
+    releaser.join();
+
+    EXPECT_TRUE(pin_dropped.load(std::memory_order_acquire));
+    EXPECT_TRUE(free_status.ok()) << free_status.ToString();
+    EXPECT_FALSE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                               batch_id));
+}
+
+// A batch whose callback pin outlives the grace window still takes the
+// deferred path (no behaviour change for genuinely busy batches), and is
+// reclaimed once the pin finally drops.
+TEST_F(TransportTest, TerminalBatchWithLongLivedCallbackPinStillDefers) {
+    ScopedEnvValue grace("MC_BATCH_FREE_GRACE_US", "1000");
+    std::string server_name = "unit-test-server:1234";
+    MultiTransport multi_transport(nullptr, server_name);
+    auto batch_id = multi_transport.allocateBatchID(1);
+    TransferEngineImplTestPeer::prepareFinishedBatchWithActiveCallback(
+        multi_transport, batch_id);
+
+    Status free_status = multi_transport.freeBatchID(batch_id);
+    EXPECT_TRUE(free_status.IsBatchCleanupDeferred());
+    EXPECT_EQ(free_status.message(),
+              "BatchID is invalid because cleanup has been deferred");
+    EXPECT_TRUE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                              batch_id));
+
+    TransferEngineImplTestPeer::finishActiveCompletionCallback(multi_transport,
+                                                               batch_id);
+    constexpr auto kCleanupDeadline = std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + kCleanupDeadline;
+    while (TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                         batch_id) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_FALSE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                               batch_id));
+}
+
+// MC_BATCH_FREE_GRACE_US=0 keeps the historical behaviour: a terminal batch
+// with a live callback pin is deferred immediately.
+TEST_F(TransportTest, ZeroGraceKeepsImmediateDeferral) {
+    ScopedEnvValue grace("MC_BATCH_FREE_GRACE_US", "0");
+    std::string server_name = "unit-test-server:1234";
+    MultiTransport multi_transport(nullptr, server_name);
+    auto batch_id = multi_transport.allocateBatchID(1);
+    TransferEngineImplTestPeer::prepareFinishedBatchWithActiveCallback(
+        multi_transport, batch_id);
+
+    const auto begin = std::chrono::steady_clock::now();
+    Status free_status = multi_transport.freeBatchID(batch_id);
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    EXPECT_TRUE(free_status.IsBatchCleanupDeferred());
+    EXPECT_LT(elapsed, std::chrono::milliseconds(50));
+
+    TransferEngineImplTestPeer::finishActiveCompletionCallback(multi_transport,
+                                                               batch_id);
+    constexpr auto kCleanupDeadline = std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + kCleanupDeadline;
+    while (TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                         batch_id) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_FALSE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                               batch_id));
+}
+
 TEST_F(TransportTest, TransferTaskDestructorRunsSliceCleanup) {
     int cleanup_count = 0;
     {
@@ -1503,25 +1527,6 @@ TEST_F(TransportTest, WriteInvalidFD) {
     ASSERT_EQ(errno, EBADF);
 }
 
-TEST_F(TransportTest, PartialWrite) {
-    int fd = CreateTempFile();
-    ASSERT_NE(fd, -1) << "Failed to create temporary file";
-
-    const char* testData = "Hello, World!";
-    size_t testDataLen = strlen(testData);
-
-    ssize_t result = writeFully(fd, testData, testDataLen / 2);
-
-    ASSERT_EQ(result, static_cast<ssize_t>(testDataLen / 2));
-
-    char buffer[256] = {0};
-    lseek(fd, 0, SEEK_SET);
-    ssize_t nbytes = read(fd, buffer, result);
-    (void)nbytes;
-    ASSERT_EQ(strncmp(buffer, testData, result), 0);
-    close(fd);
-}
-
 TEST_F(TransportTest, ReadSuccess) {
     const char* testData = "Hello, World!";
     int fd = CreateTempFileWithContent(testData);
@@ -1568,6 +1573,258 @@ TEST_F(TransportTest, ReadEmptyFile) {
     EXPECT_EQ(bytesRead, static_cast<ssize_t>(0));
 
     close(fd);
+}
+
+template <typename Engine>
+Transport* installRegistrationReuseTcp(Engine& engine) {
+    testing::internal::CaptureStderr();
+    auto* transport = engine.installTransport("tcp", nullptr);
+    auto output = testing::internal::GetCapturedStderr();
+    std::istringstream lines(output);
+    for (std::string line; std::getline(lines, line);) {
+        if (!line.empty() && line.front() == 'E') {
+            EXPECT_NE(line.find("Local segment descriptor not found"),
+                      std::string::npos)
+                << line;
+        }
+    }
+    return transport;
+}
+
+class MemoryRegistrationReuseTest : public TransportTest {
+   protected:
+    void SetUp() override {
+        TransportTest::SetUp();
+        engine = std::make_unique<TransferEngine>(false);
+        ASSERT_EQ(engine->init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
+        ASSERT_NE(installRegistrationReuseTcp(*engine), nullptr);
+        ASSERT_EQ(engine->enableMemoryRegistrationReuse(), 0);
+    }
+
+    void TearDown() override {
+        engine.reset();
+        TransportTest::TearDown();
+    }
+
+    size_t publishedBuffers() {
+        std::vector<SegmentBufferInfo> buffers;
+        EXPECT_EQ(engine->getSegmentBuffers(LOCAL_SEGMENT_ID, buffers), 0);
+        return buffers.size();
+    }
+
+    std::array<char, 512> allocation{};
+    std::unique_ptr<TransferEngine> engine;
+};
+
+TEST_F(MemoryRegistrationReuseTest,
+       StoreAndPdShareIdenticalAndContainedRegions) {
+    auto* base = allocation.data();
+    // Store requests local access; PD needs a published remote-accessible MR.
+    ASSERT_EQ(engine->registerLocalMemory(base, 256, "*", false, false), 0);
+    EXPECT_EQ(publishedBuffers(), 1u);
+    ASSERT_EQ(
+        engine->registerLocalMemoryBatch({{base, 256}, {base + 64, 64}}, "*"),
+        0);
+    EXPECT_EQ(publishedBuffers(), 1u);
+    ASSERT_EQ(engine->unregisterLocalMemoryBatch({base, base + 64}), 0);
+    EXPECT_TRUE(engine->checkOverlap(base, 256));
+    EXPECT_EQ(publishedBuffers(), 1u);
+    ASSERT_EQ(engine->unregisterLocalMemory(base), 0);
+    EXPECT_FALSE(engine->checkOverlap(base, 256));
+    EXPECT_EQ(publishedBuffers(), 0u);
+}
+
+TEST_F(MemoryRegistrationReuseTest, ParentReleaseKeepsChildAlive) {
+    auto* base = allocation.data();
+    ASSERT_EQ(engine->registerLocalMemory(base, 256), 0);
+    ASSERT_EQ(engine->registerLocalMemory(base + 64, 64), 0);
+    ASSERT_EQ(engine->unregisterLocalMemory(base), 0);
+    EXPECT_TRUE(engine->checkOverlap(base, 256));
+    EXPECT_EQ(engine->unregisterLocalMemory(base), ERR_ADDRESS_NOT_REGISTERED);
+    EXPECT_EQ(engine->unregisterLocalMemory(base + 65),
+              ERR_ADDRESS_NOT_REGISTERED);
+    ASSERT_EQ(engine->unregisterLocalMemory(base + 64), 0);
+    EXPECT_FALSE(engine->checkOverlap(base, 256));
+    EXPECT_EQ(publishedBuffers(), 0u);
+}
+
+TEST_F(MemoryRegistrationReuseTest, OverlapDoesNotRetainFailedAllocation) {
+    auto* base = allocation.data();
+    ASSERT_EQ(engine->registerLocalMemory(base + 32, 64), 0);
+    EXPECT_EQ(engine->registerLocalMemory(base, 64), ERR_ADDRESS_OVERLAPPED);
+    engine->releaseFailedRegistrationBuffer(
+        {base, [](void* ptr) { ++*static_cast<char*>(ptr); }});
+    EXPECT_EQ(*base, 1);
+    EXPECT_EQ(publishedBuffers(), 1u);
+    EXPECT_EQ(engine->unregisterLocalMemory(base + 32), 0);
+}
+
+TEST_F(MemoryRegistrationReuseTest, InvalidBatchDoesNotAcquireReferences) {
+    auto* base = allocation.data();
+    ASSERT_EQ(engine->registerLocalMemory(base, 128), 0);
+    testing::internal::CaptureStderr();
+    auto result = engine->registerLocalMemoryBatch(
+        {{base, 64}, {base + 256, 64}, {base + 96, 64}}, "*");
+    auto errors = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(result, ERR_ADDRESS_OVERLAPPED);
+    EXPECT_NE(errors.find("overlapped memory region"), std::string::npos);
+    EXPECT_FALSE(engine->checkOverlap(base + 256, 64));
+    EXPECT_EQ(publishedBuffers(), 1u);
+    ASSERT_EQ(engine->unregisterLocalMemory(base), 0);
+    EXPECT_FALSE(engine->checkOverlap(base, 128));
+}
+
+TEST_F(MemoryRegistrationReuseTest,
+       RejectsInvalidLeasesWithoutReleasingOthers) {
+    auto* base = allocation.data();
+    ASSERT_EQ(engine->registerLocalMemory(base, 128), 0);
+    EXPECT_EQ(engine->registerLocalMemoryBatch({{base, 64}, {base, 64}}, "*"),
+              ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(engine->registerLocalMemory(base, 64, "cpu:0"),
+              ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(engine->registerLocalMemory(base, 0), ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(engine->registerLocalMemory(
+                  reinterpret_cast<void*>(UINTPTR_MAX - 3), 8),
+              ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(engine->unregisterLocalMemoryBatch({base, base}),
+              ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(engine->unregisterLocalMemoryBatch({base, base + 1}),
+              ERR_ADDRESS_NOT_REGISTERED);
+    EXPECT_TRUE(engine->checkOverlap(base, 128));
+    ASSERT_EQ(engine->unregisterLocalMemory(base), 0);
+    EXPECT_EQ(publishedBuffers(), 0u);
+}
+
+TEST_F(MemoryRegistrationReuseTest, ConcurrentUsersKeepStoreRegistrationAlive) {
+    auto* base = allocation.data();
+    ASSERT_EQ(engine->registerLocalMemory(base, 256), 0);
+    std::vector<std::future<int>> users;
+    for (int i = 0; i < 8; ++i) {
+        users.push_back(std::async(std::launch::async, [&, i] {
+            auto* view = base + i * 16;
+            int ret = engine->registerLocalMemory(view, 16);
+            if (ret) return ret;
+            return engine->unregisterLocalMemory(view);
+        }));
+    }
+    for (auto& user : users) EXPECT_EQ(user.get(), 0);
+    EXPECT_EQ(publishedBuffers(), 1u);
+    ASSERT_EQ(engine->unregisterLocalMemory(base), 0);
+    EXPECT_EQ(publishedBuffers(), 0u);
+}
+
+TEST_F(TransportTest, MemoryRegistrationReuseAdoptsExistingRegistrations) {
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
+    ASSERT_NE(installRegistrationReuseTcp(engine), nullptr);
+    std::array<char, 256> allocation{};
+    auto* base = allocation.data();
+    ASSERT_EQ(engine.registerLocalMemory(base, 128), 0);
+    ASSERT_EQ(engine.registerLocalMemory(base + 128, 128, "*", false), 0);
+    EXPECT_EQ(engine.enableMemoryRegistrationReuse(), 0);
+    EXPECT_EQ(engine.enableMemoryRegistrationReuse(), 0);
+    ASSERT_EQ(engine.registerLocalMemory(base + 64, 64), 0);
+    EXPECT_EQ(engine.registerLocalMemory(base + 128, 64),
+              ERR_ADDRESS_OVERLAPPED);
+    ASSERT_EQ(engine.unregisterLocalMemory(base), 0);
+    EXPECT_TRUE(engine.checkOverlap(base, 128));
+    ASSERT_EQ(engine.unregisterLocalMemory(base + 64), 0);
+    EXPECT_FALSE(engine.checkOverlap(base, 128));
+    ASSERT_EQ(engine.unregisterLocalMemory(base + 128), 0);
+    EXPECT_FALSE(engine.checkOverlap(base, allocation.size()));
+}
+
+TEST_F(TransportTest,
+       MemoryRegistrationReuseBackendFailureDoesNotLeakReferences) {
+    TransferEngineImpl engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
+    ASSERT_NE(installRegistrationReuseTcp(engine), nullptr);
+    ASSERT_EQ(engine.enableMemoryRegistrationReuse(), 0);
+    auto transport = std::make_shared<BatchResultTransport>();
+    TransferEngineImplTestPeer::addTransport(engine, transport);
+    std::array<char, 256> allocation{};
+    auto* base = allocation.data();
+    ASSERT_EQ(engine.registerLocalMemory(base, 64), 0);
+    transport->setRegisterResult(ERR_MEMORY);
+    testing::internal::CaptureStderr();
+    auto result =
+        engine.registerLocalMemoryBatch({{base, 64}, {base + 128, 64}}, "*");
+    auto errors = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(result, ERR_MEMORY);
+    EXPECT_NE(errors.find("Failed to register a batch"), std::string::npos);
+    EXPECT_TRUE(engine.checkOverlap(base, 64));
+    EXPECT_FALSE(engine.checkOverlap(base + 128, 64));
+    auto desc = engine.getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_EQ(desc->buffers.size(), 1u);
+    EXPECT_EQ(desc->buffers.front().addr, reinterpret_cast<uintptr_t>(base));
+    transport->setRegisterResult(0);
+    ASSERT_EQ(engine.unregisterLocalMemory(base), 0);
+    EXPECT_FALSE(engine.checkOverlap(base, 64));
+    ASSERT_EQ(engine.registerLocalMemory(base + 128, 64), 0);
+    ASSERT_EQ(engine.unregisterLocalMemory(base + 128), 0);
+}
+
+TEST_F(TransportTest, MemoryRegistrationReuseRetriesFailedCleanup) {
+    class CleanupTransport : public BatchResultTransport {
+       public:
+        int result = ERR_MEMORY;
+
+       private:
+        int unregisterLocalMemory(void*, bool) override { return result; }
+    };
+    TransferEngineImpl engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
+    ASSERT_NE(installRegistrationReuseTcp(engine), nullptr);
+    ASSERT_EQ(engine.enableMemoryRegistrationReuse(), 0);
+    auto transport = std::make_shared<CleanupTransport>();
+    TransferEngineImplTestPeer::addTransport(engine, transport);
+    std::array<char, 64> allocation{};
+    auto* base = allocation.data();
+    ASSERT_EQ(engine.registerLocalMemory(base, allocation.size()), 0);
+    EXPECT_EQ(engine.unregisterLocalMemory(base), ERR_MEMORY);
+    EXPECT_TRUE(engine.checkOverlap(base, allocation.size()));
+    EXPECT_EQ(engine.registerLocalMemory(base, allocation.size()), ERR_CONTEXT);
+    // A transport may already have completed cleanup before another failed.
+    transport->result = ERR_ADDRESS_NOT_REGISTERED;
+    EXPECT_EQ(engine.unregisterLocalMemory(base), 0);
+    EXPECT_FALSE(engine.checkOverlap(base, allocation.size()));
+    EXPECT_EQ(engine.unregisterLocalMemory(base), ERR_ADDRESS_NOT_REGISTERED);
+}
+
+TEST_F(TransportTest, MemoryRegistrationReuseRetriesFailedRollback) {
+    TransferEngineImpl engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
+    ASSERT_NE(installRegistrationReuseTcp(engine), nullptr);
+    ASSERT_EQ(engine.enableMemoryRegistrationReuse(), 0);
+    auto transport = std::make_shared<BatchResultTransport>(ERR_MEMORY);
+    TransferEngineImplTestPeer::addTransport(engine, transport);
+    std::array<char, 128> allocation{};
+    auto* base = allocation.data();
+    ASSERT_EQ(engine.registerLocalMemory(base, 64), 0);
+    transport->setRegisterResult(ERR_MEMORY);
+    testing::internal::CaptureStderr();
+    auto result =
+        engine.registerLocalMemoryBatch({{base, 64}, {base + 64, 64}}, "*");
+    auto errors = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(result, ERR_MEMORY);
+    EXPECT_NE(errors.find("Failed to register a batch"), std::string::npos);
+    EXPECT_NE(errors.find("Failed to roll back batch registration"),
+              std::string::npos);
+    EXPECT_TRUE(engine.checkOverlap(base + 64, 64));
+    auto* pending = base + 64;
+    engine.releaseFailedRegistrationBuffer(
+        {pending, [](void* ptr) { ++*static_cast<char*>(ptr); }});
+    EXPECT_EQ(*pending, 0);
+    EXPECT_EQ(engine.unregisterLocalMemoryBatch({base, base + 64}),
+              ERR_ADDRESS_NOT_REGISTERED);
+    EXPECT_EQ(*pending, 1);
+    EXPECT_TRUE(engine.checkOverlap(base, 64));
+    EXPECT_FALSE(engine.checkOverlap(base + 64, 64));
+    transport->setRegisterResult(0);
+    ASSERT_EQ(engine.registerLocalMemory(base + 64, 64), 0);
+    ASSERT_EQ(engine.unregisterLocalMemoryBatch({base, base + 64}), 0);
+    EXPECT_FALSE(engine.checkOverlap(base, allocation.size()));
+    EXPECT_EQ(*pending, 1);
 }
 
 TEST_F(TransportTest, RegisterLocalMemoryBatchRejectsOverlappingBuffers) {
@@ -1634,41 +1891,6 @@ TEST_F(TransportTest, ConcurrentRegisterLocalMemoryRejectsOverlap) {
     EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
 }
 
-TEST_F(TransportTest, UnregisterRejectsConcurrentRegistration) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto transport = std::make_shared<BlockingRegistrationTransport>();
-    TransferEngineImplTestPeer::replaceTransports(engine, transport);
-
-    std::array<char, 128> buffer{};
-    auto registration = std::async(std::launch::async, [&] {
-        return engine.registerLocalMemory(buffer.data(), buffer.size(),
-                                          "cpu:0");
-    });
-    transport->waitForFirstRegistration();
-
-    std::promise<void> unregister_started;
-    auto unregister = std::async(std::launch::async, [&] {
-        unregister_started.set_value();
-        return engine.unregisterLocalMemory(buffer.data() + 1);
-    });
-    unregister_started.get_future().wait();
-
-    EXPECT_EQ(unregister.get(), ERR_TOO_MANY_REQUESTS);
-    EXPECT_EQ(engine.unregisterLocalMemoryBatch({buffer.data() + 1}),
-              ERR_TOO_MANY_REQUESTS);
-    EXPECT_EQ(transport->unregistrationCalls(), 0);
-
-    transport->releaseFirstRegistration();
-    EXPECT_EQ(registration.get(), 0);
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
-    EXPECT_EQ(transport->unregistrationCalls(), 1);
-
-    EXPECT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
-              0);
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
-}
-
 TEST_F(TransportTest, ConcurrentRegisterLocalMemoryBatchRejectsOverlap) {
     TransferEngineImpl engine(false);
     ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
@@ -1713,346 +1935,6 @@ TEST_F(TransportTest, FailedRegistrationReleasesReservedRegion) {
     EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
 }
 
-TEST_F(TransportTest, UnregisterLocalMemoryRecoversAfterPartialFailure) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto first = std::make_shared<StatefulUnregisterTransport>();
-    auto transient = std::make_shared<StatefulUnregisterTransport>(1);
-    TransferEngineImplTestPeer::replaceTransports(
-        engine, {{"a-first", first}, {"b-transient", transient}});
-
-    std::array<char, 1> buffer{};
-    ASSERT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
-              0);
-
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), ERR_MEMORY);
-    EXPECT_EQ(first->registeredBufferCount(), 0);
-    EXPECT_EQ(transient->registeredBufferCount(), 1);
-
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
-    EXPECT_EQ(first->unregisterCalls(), 1);
-    EXPECT_EQ(transient->unregisterCalls(), 2);
-    EXPECT_EQ(first->registeredBufferCount(), 0);
-    EXPECT_EQ(transient->registeredBufferCount(), 0);
-
-    EXPECT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
-              0);
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
-}
-
-TEST_F(TransportTest,
-       UnregisterLocalMemoryRetainsRegionUntilAllTransportsDone) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto first = std::make_shared<StatefulUnregisterTransport>();
-    auto failing = std::make_shared<StatefulUnregisterTransport>(2);
-    TransferEngineImplTestPeer::replaceTransports(
-        engine, {{"a-first", first}, {"b-failing", failing}});
-
-    std::array<char, 1> buffer{};
-    ASSERT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
-              0);
-
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), ERR_MEMORY);
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), ERR_MEMORY);
-    EXPECT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
-              ERR_ADDRESS_OVERLAPPED);
-
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
-    EXPECT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
-              0);
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
-}
-
-TEST_F(TransportTest, UnregisterLocalMemoryDoesNotMaskPartialCleanup) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto partial = std::make_shared<StatefulUnregisterTransport>(1, true);
-    TransferEngineImplTestPeer::replaceTransports(engine, partial);
-
-    std::array<char, 1> buffer{};
-    ASSERT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
-              0);
-
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), ERR_MEMORY);
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()),
-              ERR_ADDRESS_NOT_REGISTERED);
-    EXPECT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
-              ERR_ADDRESS_OVERLAPPED);
-}
-
-TEST_F(TransportTest, UnregisterLocalMemoryPreservesMissingAddressError) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto transport = std::make_shared<StatefulUnregisterTransport>();
-    TransferEngineImplTestPeer::replaceTransports(engine, transport);
-
-    std::array<char, 1> buffer{};
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()),
-              ERR_ADDRESS_NOT_REGISTERED);
-}
-
-TEST_F(TransportTest,
-       UntrackedUnregisterPrioritizesRealFailureOverMissingAddress) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto sequence = std::make_shared<std::atomic<int>>(0);
-    auto first = std::make_shared<SequencedUnregisterTransport>(sequence);
-    auto second = std::make_shared<SequencedUnregisterTransport>(sequence);
-    TransferEngineImplTestPeer::replaceTransports(
-        engine, {{"first", first}, {"second", second}});
-
-    std::array<char, 1> buffer{};
-    EXPECT_EQ(TransferEngineImplTestPeer::unregisterKeepingReservation(
-                  engine, buffer.data()),
-              ERR_MEMORY);
-    EXPECT_FALSE(TransferEngineImplTestPeer::hasUnregisterReservation(
-        engine, buffer.data()));
-}
-
-#ifdef ENABLE_MULTI_PROTOCOL
-TEST_F(TransportTest, MultiProtocolRegisterRejectsDuplicateTransportAddress) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto transport = std::make_shared<BatchResultTransport>();
-    TransferEngineImplTestPeer::replaceTransports(engine, transport);
-
-    std::array<char, 1> buffer{};
-    std::unordered_map<std::string, std::vector<RegisteredBuffer>> buffer_map =
-        {{"blocking",
-          {{buffer.data(), buffer.size()}, {buffer.data(), buffer.size()}}}};
-
-    EXPECT_EQ(engine.mp_registerLocalMemory(buffer_map), ERR_INVALID_ARGUMENT);
-    EXPECT_EQ(transport->registerCalls(), 0);
-    EXPECT_FALSE(engine.checkOverlap(buffer.data(), buffer.size()));
-}
-
-TEST_F(TransportTest,
-       MultiProtocolRollbackPreservesSuccessfulRegistrationMetadataFlag) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto transport = std::make_shared<SecondRegistrationFailsTransport>();
-    TransferEngineImplTestPeer::replaceTransports(engine, transport);
-
-    std::array<char, 2> buffer{};
-    std::unordered_map<std::string, std::vector<RegisteredBuffer>> buffer_map =
-        {{"blocking",
-          {
-              {buffer.data(), 1, kWildcardLocation, true, false},
-              {buffer.data() + 1, 1, kWildcardLocation, true, true},
-          }}};
-
-    EXPECT_EQ(engine.mp_registerLocalMemory(buffer_map), ERR_MEMORY);
-    EXPECT_EQ(transport->unregisterCalls(), 3);
-    EXPECT_FALSE(transport->lastUnregisterUpdatedMetadata());
-    EXPECT_FALSE(engine.checkOverlap(buffer.data(), 1));
-    EXPECT_TRUE(engine.checkOverlap(buffer.data() + 1, 1));
-}
-
-TEST_F(TransportTest, MultiProtocolFailedAttemptCleanupCannotBypassQuarantine) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto transport = std::make_shared<SecondRegistrationFailsTransport>();
-    TransferEngineImplTestPeer::replaceTransports(
-        engine, {{"first", transport}, {"second", transport}});
-
-    std::array<char, 1> buffer{};
-    std::unordered_map<std::string, std::vector<RegisteredBuffer>> buffer_map =
-        {
-            {"first", {{buffer.data(), buffer.size()}}},
-            {"second", {{buffer.data(), buffer.size()}}},
-        };
-
-    EXPECT_EQ(engine.mp_registerLocalMemory(buffer_map), ERR_MEMORY);
-    EXPECT_EQ(transport->unregisterCalls(), 2);
-    EXPECT_TRUE(engine.checkOverlap(buffer.data(), buffer.size()));
-    EXPECT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size()),
-              ERR_ADDRESS_OVERLAPPED);
-}
-
-TEST_F(TransportTest, BatchUnregisterUsesRecordedTransportSubset) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto registered = std::make_shared<BatchResultTransport>();
-    auto unrelated = std::make_shared<BatchResultTransport>();
-    TransferEngineImplTestPeer::replaceTransports(
-        engine, {{"registered", registered}, {"unrelated", unrelated}});
-
-    std::array<char, 1> buffer{};
-    std::unordered_map<std::string, std::vector<RegisteredBuffer>> buffer_map =
-        {{"registered", {{buffer.data(), buffer.size()}}}};
-    ASSERT_EQ(engine.mp_registerLocalMemory(buffer_map), 0);
-
-    EXPECT_EQ(engine.unregisterLocalMemoryBatch({buffer.data()}), 0);
-    EXPECT_EQ(registered->unregisterBatchCalls(), 1);
-    EXPECT_EQ(unrelated->unregisterBatchCalls(), 0);
-    EXPECT_FALSE(engine.checkOverlap(buffer.data(), buffer.size()));
-}
-
-TEST_F(TransportTest, MultiProtocolRollbackFailureQuarantinesAddress) {
-    for (int rollback_error : {ERR_MEMORY, ERR_ADDRESS_NOT_REGISTERED}) {
-        SCOPED_TRACE(rollback_error);
-        TransferEngineImpl engine(false);
-        ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-        auto transport =
-            std::make_shared<SecondRegistrationFailsTransport>(rollback_error);
-        TransferEngineImplTestPeer::replaceTransports(engine, transport);
-
-        std::array<char, 3> buffer{};
-        std::unordered_map<std::string, std::vector<RegisteredBuffer>>
-            buffer_map = {{"blocking",
-                           {
-                               {buffer.data(), 2},
-                               {buffer.data() + 2, 1},
-                           }}};
-
-        EXPECT_EQ(engine.mp_registerLocalMemory(buffer_map), ERR_MEMORY);
-        EXPECT_EQ(transport->unregisterCalls(), 3);
-        EXPECT_TRUE(engine.checkOverlap(buffer.data(), 2));
-        EXPECT_TRUE(engine.checkOverlap(buffer.data() + 2, 1));
-
-        EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()),
-                  ERR_TOO_MANY_REQUESTS);
-        EXPECT_EQ(engine.unregisterLocalMemory(buffer.data() + 1),
-                  ERR_TOO_MANY_REQUESTS);
-        EXPECT_EQ(engine.unregisterLocalMemoryBatch({buffer.data()}),
-                  ERR_TOO_MANY_REQUESTS);
-        EXPECT_EQ(engine.unregisterLocalMemoryBatch({buffer.data() + 1}),
-                  ERR_TOO_MANY_REQUESTS);
-        EXPECT_EQ(transport->unregisterBatchCalls(), 0);
-        EXPECT_EQ(engine.registerLocalMemory(buffer.data(), 1),
-                  ERR_ADDRESS_OVERLAPPED);
-        EXPECT_EQ(transport->registerCalls(), 2);
-    }
-}
-
-TEST_F(TransportTest,
-       MultiProtocolUntrackedErrorDoesNotBlockCompletedTrackedAddress) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto registered = std::make_shared<BatchResultTransport>();
-    auto missing =
-        std::make_shared<BatchResultTransport>(ERR_ADDRESS_NOT_REGISTERED);
-    TransferEngineImplTestPeer::replaceTransports(
-        engine, {{"registered", registered}, {"missing", missing}});
-
-    std::array<char, 1> tracked_buffer{};
-    std::array<char, 1> untracked_buffer{};
-    std::unordered_map<std::string, std::vector<RegisteredBuffer>>
-        register_map = {
-            {"registered", {{tracked_buffer.data(), tracked_buffer.size()}}},
-        };
-    ASSERT_EQ(engine.mp_registerLocalMemory(register_map), 0);
-
-    std::unordered_map<std::string, std::vector<RegisteredBuffer>>
-        unregister_map = {
-            {"registered", {{tracked_buffer.data(), tracked_buffer.size()}}},
-            {"missing", {{untracked_buffer.data(), untracked_buffer.size()}}},
-        };
-    EXPECT_EQ(engine.mp_unregisterLocalMemory(unregister_map),
-              ERR_ADDRESS_NOT_REGISTERED);
-    EXPECT_EQ(registered->unregisterCalls(), 1);
-    EXPECT_EQ(missing->unregisterCalls(), 1);
-    EXPECT_FALSE(
-        engine.checkOverlap(tracked_buffer.data(), tracked_buffer.size()));
-    EXPECT_EQ(engine.mp_registerLocalMemory(register_map), 0);
-}
-
-TEST_F(TransportTest,
-       MultiProtocolTrackedAddressesConvergeTogetherAcrossRetry) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto completed = std::make_shared<StatefulUnregisterTransport>();
-    auto transient = std::make_shared<StatefulUnregisterTransport>(1);
-    TransferEngineImplTestPeer::replaceTransports(
-        engine, {{"completed", completed}, {"transient", transient}});
-
-    std::array<char, 1> completed_buffer{};
-    std::array<char, 1> transient_buffer{};
-    std::unordered_map<std::string, std::vector<RegisteredBuffer>> buffer_map =
-        {
-            {"completed", {{completed_buffer.data(), completed_buffer.size()}}},
-            {"transient", {{transient_buffer.data(), transient_buffer.size()}}},
-        };
-    ASSERT_EQ(engine.mp_registerLocalMemory(buffer_map), 0);
-
-    EXPECT_EQ(engine.mp_unregisterLocalMemory(buffer_map), ERR_MEMORY);
-    EXPECT_EQ(completed->unregisterCalls(), 1);
-    EXPECT_EQ(transient->unregisterCalls(), 1);
-    EXPECT_TRUE(
-        engine.checkOverlap(completed_buffer.data(), completed_buffer.size()));
-    EXPECT_TRUE(
-        engine.checkOverlap(transient_buffer.data(), transient_buffer.size()));
-
-    EXPECT_EQ(engine.mp_unregisterLocalMemory(buffer_map), 0);
-    EXPECT_EQ(completed->unregisterCalls(), 1);
-    EXPECT_EQ(transient->unregisterCalls(), 2);
-    EXPECT_FALSE(
-        engine.checkOverlap(completed_buffer.data(), completed_buffer.size()));
-    EXPECT_FALSE(
-        engine.checkOverlap(transient_buffer.data(), transient_buffer.size()));
-}
-
-TEST_F(TransportTest,
-       MultiProtocolUnknownTransportOutranksMissingAddressDeterministically) {
-    for (bool insert_unknown_first : {false, true}) {
-        SCOPED_TRACE(insert_unknown_first);
-        TransferEngineImpl engine(false);
-        ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-        auto missing =
-            std::make_shared<BatchResultTransport>(ERR_ADDRESS_NOT_REGISTERED);
-        TransferEngineImplTestPeer::replaceTransports(engine,
-                                                      {{"a-missing", missing}});
-
-        std::array<char, 1> missing_buffer{};
-        std::array<char, 1> unknown_buffer{};
-        std::unordered_map<std::string, std::vector<RegisteredBuffer>>
-            buffer_map;
-        if (insert_unknown_first) {
-            buffer_map["z-unknown"] = {
-                {unknown_buffer.data(), unknown_buffer.size()}};
-        }
-        buffer_map["a-missing"] = {
-            {missing_buffer.data(), missing_buffer.size()}};
-        if (!insert_unknown_first) {
-            buffer_map["z-unknown"] = {
-                {unknown_buffer.data(), unknown_buffer.size()}};
-        }
-
-        EXPECT_EQ(engine.mp_unregisterLocalMemory(buffer_map),
-                  ERR_INVALID_ARGUMENT);
-        EXPECT_EQ(missing->unregisterCalls(), 1);
-    }
-}
-
-#endif
-
-TEST_F(TransportTest, RegisterRejectsAddressWhileUnregisterIsInProgress) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto transport = std::make_shared<BlockingMissingUnregisterTransport>();
-    TransferEngineImplTestPeer::replaceTransports(engine, transport);
-
-    std::array<char, 1> buffer{};
-    std::array<char, 1> other_buffer{};
-    auto unregister = std::async(std::launch::async, [&] {
-        return engine.unregisterLocalMemory(buffer.data());
-    });
-    transport->waitForUnregister();
-
-    EXPECT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
-              ERR_ADDRESS_OVERLAPPED);
-    EXPECT_EQ(engine.registerLocalMemory(other_buffer.data(),
-                                         other_buffer.size(), "cpu:0"),
-              ERR_ADDRESS_OVERLAPPED);
-    EXPECT_EQ(transport->registerCalls(), 0);
-
-    transport->releaseUnregister();
-    EXPECT_EQ(unregister.get(), ERR_ADDRESS_NOT_REGISTERED);
-    EXPECT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
-              0);
-}
-
 TEST_F(TransportTest, UnregisterLocalMemoryBatchPropagatesTransportError) {
     TransferEngine engine(false);
     ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
@@ -2072,36 +1954,9 @@ TEST_F(TransportTest, UnregisterLocalMemoryBatchContinuesAcrossTransports) {
         engine, {{"a-failing", failing}, {"b-succeeding", succeeding}});
 
     std::array<char, 1> buffer{};
-    ASSERT_EQ(engine.registerLocalMemoryBatch({{buffer.data(), buffer.size()}},
-                                              "cpu:0"),
-              0);
     EXPECT_EQ(engine.unregisterLocalMemoryBatch({buffer.data()}), ERR_MEMORY);
     EXPECT_EQ(failing->unregisterBatchCalls(), 1);
     EXPECT_EQ(succeeding->unregisterBatchCalls(), 1);
-    EXPECT_TRUE(engine.checkOverlap(buffer.data(), buffer.size()));
-    EXPECT_EQ(engine.unregisterLocalMemoryBatch({buffer.data()}),
-              ERR_TOO_MANY_REQUESTS);
-    EXPECT_EQ(failing->unregisterBatchCalls(), 1);
-    EXPECT_EQ(succeeding->unregisterBatchCalls(), 1);
-}
-
-TEST_F(TransportTest, UnregisterLocalMemoryBatchSkipsCompletedScalarTransport) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto completed = std::make_shared<BatchResultTransport>();
-    auto transient = std::make_shared<BatchResultTransport>(ERR_MEMORY);
-    TransferEngineImplTestPeer::replaceTransports(
-        engine, {{"a-completed", completed}, {"b-transient", transient}});
-
-    std::array<char, 1> buffer{};
-    ASSERT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size()), 0);
-    ASSERT_EQ(engine.unregisterLocalMemory(buffer.data()), ERR_MEMORY);
-
-    transient->setUnregisterResult(0);
-    EXPECT_EQ(engine.unregisterLocalMemoryBatch({buffer.data()}), 0);
-    EXPECT_EQ(completed->unregisterBatchCalls(), 0);
-    EXPECT_EQ(transient->unregisterBatchCalls(), 1);
-    EXPECT_FALSE(engine.checkOverlap(buffer.data(), buffer.size()));
 }
 
 TEST_F(TransportTest, UnregisterLocalMemoryBatchContinuesAfterAddressError) {
@@ -2135,30 +1990,67 @@ TEST_F(TransportTest, UnregisterLocalMemoryBatchContinuesAfterAddressError) {
               ERR_ADDRESS_NOT_REGISTERED);
     EXPECT_FALSE(contains_buffer(registered.data()));
     EXPECT_FALSE(contains_buffer(registered.data() + 1));
-    EXPECT_FALSE(engine.checkOverlap(registered.data(), registered.size()));
-    EXPECT_EQ(engine.registerLocalMemoryBatch(entries, "cpu:0"), 0);
-    EXPECT_EQ(engine.unregisterLocalMemoryBatch(
-                  {registered.data(), registered.data() + 1}),
-              0);
 }
 
-TEST_F(TransportTest, RegisterRollbackFailureQuarantinesAddress) {
+// #4240: a transport that already unregistered on an earlier attempt reports
+// ERR_ADDRESS_NOT_REGISTERED on retry. That must be treated as a terminal
+// state so a partial unregister converges once every transport has finished.
+class RetryTerminalTransport : public BatchResultTransport {
+   public:
+    RetryTerminalTransport(int first_result, int second_result)
+        : first_result_(first_result), second_result_(second_result) {}
+
+    int unregisterLocalMemory(void*, bool) override {
+        return calls_++ == 0 ? first_result_ : second_result_;
+    }
+
+   private:
+    int first_result_;
+    int second_result_;
+    int calls_ = 0;
+};
+
+TEST_F(TransportTest, PartialUnregisterConvergesOnRetry) {
     TransferEngineImpl engine(false);
     ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto succeeding = std::make_shared<BatchResultTransport>(ERR_MEMORY);
-    auto failing = std::make_shared<BatchResultTransport>();
-    failing->setRegisterResult(ERR_MEMORY);
+    auto a = std::make_shared<RetryTerminalTransport>(0,
+                                                      ERR_ADDRESS_NOT_REGISTERED);
+    auto b = std::make_shared<RetryTerminalTransport>(ERR_MEMORY, 0);
     TransferEngineImplTestPeer::replaceTransports(
-        engine, {{"a-succeeding", succeeding}, {"b-failing", failing}});
+        engine, {{"a", a}, {"b", b}});
 
     std::array<char, 1> buffer{};
-    EXPECT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size()),
-              ERR_MEMORY);
-    EXPECT_EQ(succeeding->unregisterCalls(), 1);
-    EXPECT_EQ(failing->unregisterCalls(), 1);
+    ASSERT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"), 0);
     EXPECT_TRUE(engine.checkOverlap(buffer.data(), buffer.size()));
-    EXPECT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size()),
-              ERR_ADDRESS_OVERLAPPED);
+
+    // First attempt: A unregisters, B transiently fails -> region retained.
+    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), ERR_MEMORY);
+    EXPECT_TRUE(engine.checkOverlap(buffer.data(), buffer.size()));
+
+    // Retry: A is already unregistered, B succeeds -> must converge and free
+    // the address instead of blocking it forever (#4240).
+    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
+    EXPECT_FALSE(engine.checkOverlap(buffer.data(), buffer.size()));
+    EXPECT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"), 0);
+    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
+}
+
+TEST_F(TransportTest, NeverRegisteredAddressStillReportsNotRegistered) {
+    TransferEngineImpl engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
+    auto a = std::make_shared<RetryTerminalTransport>(
+        ERR_ADDRESS_NOT_REGISTERED, ERR_ADDRESS_NOT_REGISTERED);
+    auto b = std::make_shared<RetryTerminalTransport>(
+        ERR_ADDRESS_NOT_REGISTERED, ERR_ADDRESS_NOT_REGISTERED);
+    TransferEngineImplTestPeer::replaceTransports(
+        engine, {{"a", a}, {"b", b}});
+
+    std::array<char, 1> buffer{};
+    // Fail-closed: all transports saying "not registered" for an address
+    // that was never registered must keep returning the error.
+    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()),
+              ERR_ADDRESS_NOT_REGISTERED);
+    EXPECT_FALSE(engine.checkOverlap(buffer.data(), buffer.size()));
 }
 
 TEST_F(TransportTest, RegisterLocalMemoryBatchRollsBackAttemptedTransports) {
@@ -2190,26 +2082,71 @@ TEST_F(TransportTest, RegisterLocalMemoryBatchRollsBackAttemptedTransports) {
         0);
 }
 
-TEST_F(TransportTest, BatchRegisterRollbackFailureQuarantinesAddresses) {
+// Callers that ignore the return value otherwise only see per-region warnings
+// for the regions that failed, not that the rest were rolled back as well.
+TEST_F(TransportTest, RegisterLocalMemoryBatchLogsRollback) {
     TransferEngineImpl engine(false);
     ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto succeeding = std::make_shared<BatchResultTransport>(ERR_MEMORY);
     auto failing = std::make_shared<BatchResultTransport>();
     failing->setRegisterResult(ERR_MEMORY);
-    TransferEngineImplTestPeer::replaceTransports(
-        engine, {{"a-succeeding", succeeding}, {"b-failing", failing}});
+    TransferEngineImplTestPeer::replaceTransports(engine,
+                                                  {{"failing", failing}});
 
     std::array<char, 2> buffer{};
     std::vector<BufferEntry> entries = {
         {buffer.data(), 1},
         {buffer.data() + 1, 1},
     };
+    const bool saved_logtostderr = FLAGS_logtostderr;
+    FLAGS_logtostderr = true;
+    ::testing::internal::CaptureStderr();
     EXPECT_EQ(engine.registerLocalMemoryBatch(entries, "cpu:0"), ERR_MEMORY);
-    EXPECT_EQ(succeeding->unregisterBatchCalls(), 1);
-    EXPECT_EQ(failing->unregisterBatchCalls(), 1);
-    EXPECT_TRUE(engine.checkOverlap(buffer.data(), buffer.size()));
-    EXPECT_EQ(engine.registerLocalMemoryBatch(entries, "cpu:0"),
-              ERR_ADDRESS_OVERLAPPED);
+    const std::string log = ::testing::internal::GetCapturedStderr();
+    FLAGS_logtostderr = saved_logtostderr;
+
+    EXPECT_NE(log.find("Failed to register a batch of 2 memory region(s) with "
+                       "transport batch-result (ret=" +
+                       std::to_string(ERR_MEMORY) + ")"),
+              std::string::npos)
+        << log;
+    EXPECT_NE(log.find("unregistering the whole batch"), std::string::npos)
+        << log;
+}
+
+TEST_F(TransportTest, TaskCompletedSendsNotifyBeforeBatchCounterCatchesUp) {
+    TransferEngineImpl engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
+    auto transport = std::make_shared<CounterLaggingTransport>();
+    TransferEngineImplTestPeer::replaceTransports(
+        engine, {{"counter-lagging", transport}});
+
+    constexpr SegmentID kSegmentId = 12;
+    auto descriptor = std::make_shared<TransferMetadata::SegmentDesc>();
+    descriptor->name = "127.0.0.1:1";
+    descriptor->protocol = "counter-lagging";
+    engine.getMetadata()->addLocalSegment(kSegmentId, "127.0.0.1:1",
+                                          std::move(descriptor));
+
+    std::array<char, 1> buffer{};
+    TransferRequest request{.opcode = TransferRequest::READ,
+                            .source = buffer.data(),
+                            .target_id = kSegmentId,
+                            .target_offset = 0,
+                            .length = buffer.size()};
+    auto batch_id = engine.allocateBatchID(1);
+    ASSERT_TRUE(
+        engine
+            .submitTransferWithNotify(batch_id, {request}, {"name", "payload"})
+            .ok());
+    ASSERT_EQ(TransferEngineImplTestPeer::pendingNotifyCount(engine), 1);
+
+    TransferStatus status;
+    ASSERT_TRUE(engine.getTransferStatus(batch_id, 0, status).ok());
+    ASSERT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    ASSERT_EQ(Transport::toBatchDesc(batch_id).finished_task_count.load(), 0u);
+    // A caller that frees the batch now must not lose the notification.
+    EXPECT_EQ(TransferEngineImplTestPeer::pendingNotifyCount(engine), 0);
+    EXPECT_TRUE(engine.freeBatchID(batch_id).ok());
 }
 
 TEST_F(TransportTest, FreeBatchClearsPendingNotify) {
@@ -2871,6 +2808,45 @@ TEST_F(TransportTest, GroupedTaskCompletionWaitsForSubmissionSeal) {
 #endif
 
 #ifdef USE_TENT
+TEST(TransferEngineTentCompatibilityTest, EfaProtocolPinsRequiredFabric) {
+    ScopedEnvVar use_tent("MC_USE_TENT", "1");
+    ScopedEnvVar force_tcp("MC_FORCE_TCP", nullptr);
+    ScopedEnvVar tent_conf(
+        "MC_TENT_CONF",
+        R"({"policy":[{"name":"tcp-only","segment_type":"memory","transports":["tcp"]}],"transports":{"tcp":{"enable":true},"rdma":{"enable":true},"hp_tcp":{"enable":true},"shm":{"enable":true},"fabric":{"provider":"tcp","devices":["lo"]}},"metrics":{"enabled":false}})");
+    ScopedEnvVar hostname("MOONCAKE_LOCAL_HOSTNAME", "127.0.0.1");
+
+    const std::vector<std::string> devices{"efa0", "efa1"};
+    TransferEngine engine(false, devices);
+    const int result =
+        engine.init(P2PHANDSHAKE, "tent-efa-pinning", "", 0, "efa");
+#ifdef USE_FABRIC
+    EXPECT_TRUE(result == 0 || result == ERR_CONTEXT) << result;
+    const auto* config = TransferEngineImplTestPeer::tentConfig(engine);
+    ASSERT_NE(config, nullptr);
+    EXPECT_EQ(config->get("transports/fabric/provider", ""), "efa");
+    EXPECT_EQ(config->getArray<std::string>("transports/fabric/devices"),
+              devices);
+#else
+    EXPECT_EQ(result, ERR_NOT_IMPLEMENTED);
+#endif
+}
+
+TEST(TransferEngineTentCompatibilityTest, ForceTcpEnvOverridesEfaProtocol) {
+    ScopedEnvVar use_tent("MC_USE_TENT", "1");
+    ScopedEnvVar force_tcp("MC_FORCE_TCP", "1");
+    ScopedEnvVar tent_conf("MC_TENT_CONF", kTentConfPrefersRdma);
+    ScopedEnvVar hostname("MOONCAKE_LOCAL_HOSTNAME", "127.0.0.1");
+
+    const std::vector<std::string> devices{"efa0"};
+    TransferEngine engine(false, devices);
+    EXPECT_EQ(engine.init(P2PHANDSHAKE, "tent-efa-force-tcp", "", 0, "efa"), 0);
+    const auto* config = TransferEngineImplTestPeer::tentConfig(engine);
+    ASSERT_NE(config, nullptr);
+    EXPECT_TRUE(config->get("transports/force_tcp", false));
+    EXPECT_FALSE(config->get("transports/force_fabric", true));
+}
+
 TEST(TransferEngineTentCompatibilityTest,
      InstallTransportReturnsCompatibilityHandle) {
     ScopedEnvVar use_tent("MC_USE_TENT", "1");

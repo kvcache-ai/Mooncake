@@ -65,6 +65,7 @@ impl StorageOwnerState {
     ) -> Self {
         let offload_mode = cold_tier.offload_mode;
         let offload_priority = cold_tier.offload_priority;
+        let nof_backing_tracking_enabled = !cold_tier.nof_targets.is_empty();
         let staging_pool_bytes = std::env::var("MC_STORE_RS_STAGING_POOL_BYTES")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -72,6 +73,8 @@ impl StorageOwnerState {
         let staging_slot_ttl =
             Duration::from_millis(cold_tier.rate_limits.staging_slot_ttl_ms.max(1));
         let restore_max_distinct_flights = cold_tier.rate_limits.restore_max_distinct_flights;
+        let hot_replicas = super::super::HotReplicaTracker::for_runtime(&runtime);
+        let stale_candidate_reconcile_started_at_ms = current_time_ms();
         Self {
             runtime,
             route_ops,
@@ -79,12 +82,32 @@ impl StorageOwnerState {
             allocator: allocator.clone(),
             state,
             cold_tier_devices: ColdTierDeviceManager::new(cold_tier),
-            hot_replicas: super::super::HotReplicaTracker::default(),
+            hot_replicas,
+            nof_backing_tracking_enabled,
             nof_backings: super::super::HotReplicaTracker::default(),
             pending_offloads: super::super::ColdTierOffloadManager::new(offload_priority),
             cold_tier_cleanup: super::super::ColdTierCleanupManager::default(),
             initial_cold_backing_repair_at_ms: AtomicU64::new(0),
-            stale_reclaim_scan_completed_at_ms: AtomicU64::new(0),
+            extent_orphan_sweep_at_ms: AtomicU64::new(0),
+            pending_evictions: parking_lot::Mutex::new(BTreeMap::new()),
+            pending_deletes: parking_lot::Mutex::new(super::super::PendingDeleteQueue::default()),
+            pending_cold_deletes: parking_lot::Mutex::new(
+                super::super::PendingColdDeleteQueue::default(),
+            ),
+            pending_delete_gc_cursors: parking_lot::Mutex::new(BTreeMap::new()),
+            pending_delete_next_due_at_ms: AtomicU64::new(u64::MAX),
+            pending_publication_authority_retry: parking_lot::Mutex::new(
+                super::super::PendingPublicationAuthorityRetry::default(),
+            ),
+            // Treat startup as the last successful baseline so an idle owner
+            // does not immediately spend an eviction on reconciliation.
+            stale_candidate_reconcile_completed_at_ms: AtomicU64::new(
+                stale_candidate_reconcile_started_at_ms,
+            ),
+            stale_candidate_reconcile_started_at_ms: AtomicU64::new(
+                stale_candidate_reconcile_started_at_ms,
+            ),
+            stale_candidate_reconcile_in_progress: AtomicBool::new(false),
             offload_mode,
             offload_priority,
             owner_cold_restore_flights: super::super::OwnerColdRestoreFlightMap::new(
@@ -145,6 +168,16 @@ impl StorageOwnerState {
         allow_nof: bool,
     ) -> Result<Option<super::super::PendingBackingRoute>> {
         let replica_count = cold_tier_replica_count();
+        // A provider-addressed physical target publishes its placement in `cold_backing` so the
+        // route stays the only placement authority; logical-object NoF targets keep their
+        // request-local backing out of the route.
+        let wrap_nof = |backing| {
+            if self.cold_tier_devices.nof_targets.is_physical() {
+                super::super::PendingBackingRoute::Cold(backing)
+            } else {
+                super::super::PendingBackingRoute::Nof(backing)
+            }
+        };
         if !self.cold_tier_devices.has_any_local_backend() {
             if !allow_nof {
                 return Ok(None);
@@ -163,7 +196,7 @@ impl StorageOwnerState {
                 .cold_tier_devices
                 .nof_targets
                 .pending_backing(route, length, checksum)?
-                .map(super::super::PendingBackingRoute::Nof));
+                .map(&wrap_nof));
         }
         let select_devices = |s: &Self| -> Result<Vec<ColdTierDeviceRecord>> {
             if replica_count > 1 {
@@ -198,7 +231,7 @@ impl StorageOwnerState {
                     .nof_targets
                     .pending_backing(route, length, checksum)?
                 {
-                    return Ok(Some(super::super::PendingBackingRoute::Nof(backing)));
+                    return Ok(Some(wrap_nof(backing)));
                 }
             }
             tracing::debug!(
@@ -209,14 +242,7 @@ impl StorageOwnerState {
             );
             return Ok(None);
         };
-        let object_locator = format!(
-            "{}@v{}",
-            route
-                .canonical_key
-                .clone()
-                .unwrap_or_else(|| route.key.0.clone()),
-            route.version.0,
-        );
+        let object_locator = super::cold_backing_object_locator(route);
         let owner = self
             .cold_tier_devices
             .current_target_owner(&primary.device_id, None)?;
@@ -719,6 +745,7 @@ impl ColdTierDeviceManager {
             devices: config.devices,
             watermarks: config.watermarks,
             admission: Arc::new(ColdTierAdmission::new(config.rate_limits)),
+            accumulated_write_bytes: parking_lot::Mutex::new(BTreeMap::new()),
             runtime: config.runtime,
         }
     }
@@ -867,16 +894,27 @@ impl ColdTierDeviceManager {
             .into_iter()
             .filter(|device| self.offload_rejection_reason(device, length).is_none())
             .collect();
+        let mut accumulated_write_bytes = self.accumulated_write_bytes.lock();
         let candidates = eligible
             .iter()
             .map(|device| ReplicaWriteCandidate {
                 target_id: &device.device_id,
                 score: self.device_offload_score(device),
-                accumulated_writes: 0,
+                accumulated_write_bytes: accumulated_write_bytes
+                    .get(&device.device_id)
+                    .copied()
+                    .unwrap_or_default(),
             })
             .collect::<Vec<_>>();
-        DEFAULT_REPLICA_LOAD_BALANCE_STRATEGY
-            .select_write_targets(&candidates, n)
+        let selected = DEFAULT_REPLICA_LOAD_BALANCE_STRATEGY.select_write_targets(&candidates, n);
+        for index in &selected {
+            let target_id = &eligible[*index].device_id;
+            let bytes = accumulated_write_bytes
+                .entry(target_id.clone())
+                .or_default();
+            *bytes = bytes.saturating_add(length);
+        }
+        selected
             .into_iter()
             .map(|index| eligible[index].clone())
             .collect()
@@ -982,6 +1020,14 @@ impl ColdTierDeviceManager {
 
     pub(in super::super) fn foreground_offload_kick_batch(&self) -> usize {
         self.admission.config.foreground_offload_kick_batch.max(1)
+    }
+
+    pub(in super::super) fn offload_parallelism(&self) -> usize {
+        self.admission.config.offload_runtime_max_in_flight.max(1)
+    }
+
+    pub(in super::super) fn offload_poll_interval(&self) -> Duration {
+        Duration::from_millis(self.admission.config.offload_poll_interval_ms.max(1))
     }
 
     pub(in super::super) fn pressure_increment_pending(&self) {

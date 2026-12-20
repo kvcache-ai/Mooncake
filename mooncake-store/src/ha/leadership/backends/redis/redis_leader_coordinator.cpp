@@ -1,5 +1,7 @@
 #include "ha/leadership/backends/redis/redis_leader_coordinator.h"
 
+#include <algorithm>
+#include <limits>
 #include <chrono>
 #include <exception>
 #include <memory>
@@ -12,6 +14,7 @@
 
 #include "types.h"
 #include "config/ha_cluster_namespace_config.h"
+#include "config/redis_connection_config.h"
 #ifdef STORE_USE_REDIS
 #include <hiredis/hiredis.h>
 #endif
@@ -26,7 +29,6 @@ namespace redis {
 
 namespace {
 
-using common::redis::ConnectRedis;
 using common::redis::IsStringReply;
 using common::redis::RedisReplyPtr;
 using common::redis::SanitizeHashTagComponent;
@@ -35,8 +37,7 @@ using common::redis::SanitizeHashTagComponent;
 
 constexpr auto kViewChangePollInterval = std::chrono::milliseconds(200);
 constexpr auto kMinimumRenewInterval = std::chrono::milliseconds(200);
-constexpr auto kRedisLeaseTtl =
-    std::chrono::seconds(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
+constexpr auto kMaxReconciliationTimeout = std::chrono::milliseconds(500);
 
 constexpr char kLeaderAddressField[] = "leader_address";
 constexpr char kViewVersionField[] = "view_version";
@@ -275,18 +276,10 @@ RedisLeaderCoordinator::ReadCurrentView() {
         return tl::make_unexpected(err);
     }
 
-    auto* raw_reply = static_cast<redisReply*>(
-        redisCommand(context_, "HMGET %b %s %s %s", master_view_key_.data(),
-                     master_view_key_.size(), kLeaderAddressField,
-                     kViewVersionField, kOwnerTokenField));
-    RedisReplyPtr reply(raw_reply);
+    auto reply = ExecuteLocked({"HMGET", master_view_key_, kLeaderAddressField,
+                                kViewVersionField, kOwnerTokenField},
+                               false);
     if (reply == nullptr) {
-        LOG(WARNING) << "Redis HMGET failed for key=" << master_view_key_
-                     << ", error="
-                     << (context_ != nullptr && context_->err != 0
-                             ? context_->errstr
-                             : "connection error");
-        DisconnectLocked();
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     if (reply->type == REDIS_REPLY_ERROR) {
@@ -350,24 +343,13 @@ RedisLeaderCoordinator::TryAcquireLeadership(
             return tl::make_unexpected(err);
         }
 
-        const auto ttl_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                kRedisLeaseTtl)
-                .count();
-        auto* raw_reply = static_cast<redisReply*>(
-            redisCommand(context_, "EVAL %s 2 %b %b %b %lld %b",
-                         kAcquireLeadershipScript, master_view_key_.data(),
-                         master_view_key_.size(), view_version_key_.data(),
-                         view_version_key_.size(), leader_address.data(),
-                         leader_address.size(), static_cast<long long>(ttl_ms),
-                         owner_token.data(), owner_token.size()));
-        RedisReplyPtr reply(raw_reply);
+        const auto ttl_ms = lease_ttl_.count();
+        auto reply =
+            ExecuteLocked({"EVAL", kAcquireLeadershipScript, "2",
+                           master_view_key_, view_version_key_, leader_address,
+                           std::to_string(ttl_ms), owner_token},
+                          true);
         if (reply == nullptr) {
-            LOG(WARNING) << "Redis acquire leadership failed, error="
-                         << (context_ != nullptr && context_->err != 0
-                                 ? context_->errstr
-                                 : "connection error");
-            DisconnectLocked();
             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         }
         if (reply->type == REDIS_REPLY_ERROR) {
@@ -415,7 +397,7 @@ RedisLeaderCoordinator::TryAcquireLeadership(
         .view = MasterView{.leader_address = leader_address,
                            .view_version = view_version},
         .owner_token = std::move(owner_token),
-        .lease_ttl = kRedisLeaseTtl,
+        .lease_ttl = lease_ttl_,
     };
 
     return AcquireLeadershipResult{
@@ -427,8 +409,10 @@ RedisLeaderCoordinator::TryAcquireLeadership(
 
 tl::expected<bool, ErrorCode> RedisLeaderCoordinator::RenewLeadership(
     const LeadershipSession& session) {
-    if (session.owner_token.empty() ||
-        session.lease_ttl <= std::chrono::milliseconds::zero()) {
+    if (session.owner_token.empty() || spec_.leader_lease_ttl_sec <= 0 ||
+        spec_.leader_lease_ttl_sec >
+            std::numeric_limits<int64_t>::max() / 1000 ||
+        session.lease_ttl.count() != spec_.leader_lease_ttl_sec * 1000) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -457,6 +441,7 @@ tl::expected<bool, ErrorCode> RedisLeaderCoordinator::RenewLeadership(
                 return tl::make_unexpected(err);
             }
             bool renewed = false;
+            const auto renewal_started = std::chrono::steady_clock::now();
             err = RenewLeadershipOnceLocked(session, renewed);
             if (err != ErrorCode::OK) {
                 return tl::make_unexpected(err);
@@ -471,22 +456,23 @@ tl::expected<bool, ErrorCode> RedisLeaderCoordinator::RenewLeadership(
             renew_stop_requested_ = false;
             renew_result_ = ErrorCode::OK;
             ClearLeadershipMonitorStateLocked();
-            renew_thread_ = std::thread([this, session]() {
+            renew_thread_ = std::thread([this, session, renewal_started]() {
                 const auto renew_interval =
                     ResolveRenewInterval(session.lease_ttl);
+                auto next_renewal = renewal_started + renew_interval;
                 ErrorCode renew_result = ErrorCode::OK;
                 LeadershipLossReason loss_reason =
                     LeadershipLossReason::kLostLeadership;
 
                 while (true) {
                     std::unique_lock<std::mutex> lock(state_mutex_);
-                    if (renew_cv_.wait_for(lock, renew_interval,
-                                           [this, &session] {
-                                               return shutdown_requested_ ||
-                                                      renew_stop_requested_ ||
-                                                      renew_owner_token_ !=
-                                                          session.owner_token;
-                                           })) {
+                    if (renew_cv_.wait_until(lock, next_renewal,
+                                             [this, &session] {
+                                                 return shutdown_requested_ ||
+                                                        renew_stop_requested_ ||
+                                                        renew_owner_token_ !=
+                                                            session.owner_token;
+                                             })) {
                         break;
                     }
 
@@ -497,6 +483,9 @@ tl::expected<bool, ErrorCode> RedisLeaderCoordinator::RenewLeadership(
                         break;
                     }
 
+                    // ACK latency must not extend the lease renewal cadence.
+                    next_renewal =
+                        std::chrono::steady_clock::now() + renew_interval;
                     bool renewed = false;
                     err = RenewLeadershipOnceLocked(session, renewed);
                     if (err != ErrorCode::OK) {
@@ -687,33 +676,110 @@ LeadershipLossReason RedisLeaderCoordinator::ClassifyLeadershipLossReason(
 }
 
 ErrorCode RedisLeaderCoordinator::ConnectLocked() {
-    if (connected_ && context_ != nullptr) {
-        return ErrorCode::OK;
+    if (connected_ && client_) return ErrorCode::OK;
+    auto config = RedisConnectionConfig::FromEnvironment();
+    if (!config) return config.error();
+    if (spec_.leader_lease_ttl_sec <= 0 ||
+        spec_.leader_lease_ttl_sec >
+            std::numeric_limits<int64_t>::max() / 1000) {
+        return ErrorCode::INVALID_PARAMS;
     }
-
-    auto context = ConnectRedis(spec_.connstring, ErrorCode::INTERNAL_ERROR);
-    if (!context) {
-        if (context.error() == ErrorCode::INVALID_PARAMS) {
-            LOG(ERROR) << "Invalid Redis HA backend configuration";
-        } else {
-            LOG(WARNING) << "Failed to connect Redis HA backend";
+    lease_ttl_ = std::chrono::milliseconds(spec_.leader_lease_ttl_sec * 1000);
+    const bool persistent =
+        config->durability_profile == RedisDurabilityProfile::kPersistent;
+    if (!spec_.redis_read_only) {
+        const auto ack_budget = std::chrono::milliseconds(
+            config->replication_ack_timeout_ms +
+            (persistent ? config->aof_ack_timeout_ms : 0));
+        if (ack_budget >= lease_ttl_ / 2) {
+            LOG(ERROR)
+                << "Redis leadership acknowledgement budget must be less "
+                   "than half leader_lease_ttl_sec";
+            return ErrorCode::INVALID_PARAMS;
         }
-        DisconnectLocked();
-        return context.error();
     }
-
-    DisconnectLocked();
-    context_ = context->release();
+    require_aof_ = persistent && !spec_.redis_read_only;
+    replication_ack_timeout_ =
+        std::chrono::milliseconds(config->replication_ack_timeout_ms);
+    aof_ack_timeout_ = std::chrono::milliseconds(config->aof_ack_timeout_ms);
+    reconciliation_timeout_ =
+        std::min(std::chrono::milliseconds(config->command_timeout_ms),
+                 kMaxReconciliationTimeout);
+    auto client = std::make_unique<common::redis::RedisClusterClient>();
+    const auto result = client->ConnectDetailed(
+        spec_.connstring, spec_.ha_redis_expected_replicas_per_shard,
+        spec_.redis_read_only, require_aof_);
+    if (result.error != ErrorCode::OK) {
+        LOG(ERROR) << "Redis leadership startup failed: error="
+                   << toString(result.error) << " routing_error="
+                   << common::redis::RedisClusterClient::RoutingErrorName(
+                          result.routing_error);
+        return result.error;
+    }
+    client_ = std::move(client);
     connected_ = true;
     return ErrorCode::OK;
 }
 
 void RedisLeaderCoordinator::DisconnectLocked() {
-    if (context_ != nullptr) {
-        redisFree(context_);
-        context_ = nullptr;
-    }
+    client_.reset();
     connected_ = false;
+}
+
+RedisReplyPtr RedisLeaderCoordinator::ExecuteLocked(
+    const std::vector<std::string>& command, bool write) {
+    const auto started = std::chrono::steady_clock::now();
+    const auto deadline = started + lease_ttl_ / 2;
+    if (write) reconciliation_ = OwnershipReconciliation::NotNeeded;
+    {
+        auto lease =
+            client_->Execute(command, master_view_key_, write, deadline);
+        if (lease.reply && lease.error == ErrorCode::OK) {
+            if (!write || lease.reply->type == REDIS_REPLY_ERROR)
+                return std::move(lease.reply);
+            const auto replicas = spec_.ha_redis_expected_replicas_per_shard;
+            const auto ack =
+                client_->Wait(lease, replicas, replication_ack_timeout_);
+            bool confirmed = ack && *ack == replicas;
+            if (confirmed && require_aof_) {
+                const auto aof =
+                    client_->WaitAof(lease, replicas, aof_ack_timeout_);
+                confirmed = aof && aof->first == 1 && aof->second == replicas;
+            }
+            // Both waits share the execution connection and original deadline.
+            // Reserve half the TTL for renewal scheduling and stop on
+            // uncertainty.
+            if (confirmed && std::chrono::steady_clock::now() < deadline)
+                return std::move(lease.reply);
+        }
+    }
+    if (write) {
+        const auto reconciliation_deadline =
+            std::chrono::steady_clock::now() + reconciliation_timeout_;
+        auto observed =
+            client_->Execute({"HGET", master_view_key_, kOwnerTokenField},
+                             master_view_key_, false, reconciliation_deadline);
+        const auto& expected_owner = command[1] == kAcquireLeadershipScript
+                                         ? command.back()
+                                         : command[4];
+        const auto owner = GetReplyString(observed.reply.get());
+        auto state = OwnershipReconciliation::Unknown;
+        if (observed.error == ErrorCode::OK && observed.reply) {
+            if (owner)
+                state = *owner == expected_owner
+                            ? OwnershipReconciliation::MatchingUnconfirmed
+                            : OwnershipReconciliation::Lost;
+            else if (observed.reply->type == REDIS_REPLY_NIL)
+                state = OwnershipReconciliation::Lost;
+        }
+        reconciliation_ = state;
+        LOG(WARNING) << "Redis leadership write unconfirmed; reconciliation="
+                     << (state == OwnershipReconciliation::MatchingUnconfirmed
+                             ? "matching-unconfirmed"
+                         : state == OwnershipReconciliation::Lost ? "lost"
+                                                                  : "unknown");
+    }
+    return {};
 }
 
 ErrorCode RedisLeaderCoordinator::RenewLeadershipOnceLocked(
@@ -726,18 +792,11 @@ ErrorCode RedisLeaderCoordinator::RenewLeadershipOnceLocked(
     const auto ttl_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(session.lease_ttl)
             .count();
-    auto* raw_reply = static_cast<redisReply*>(
-        redisCommand(context_, "EVAL %s 1 %b %b %lld", kRenewLeadershipScript,
-                     master_view_key_.data(), master_view_key_.size(),
-                     session.owner_token.data(), session.owner_token.size(),
-                     static_cast<long long>(ttl_ms)));
-    RedisReplyPtr reply(raw_reply);
+    auto reply =
+        ExecuteLocked({"EVAL", kRenewLeadershipScript, "1", master_view_key_,
+                       session.owner_token, std::to_string(ttl_ms)},
+                      true);
     if (reply == nullptr) {
-        LOG(WARNING) << "Redis renew leadership failed, error="
-                     << (context_ != nullptr && context_->err != 0
-                             ? context_->errstr
-                             : "connection error");
-        DisconnectLocked();
         return ErrorCode::INTERNAL_ERROR;
     }
     if (reply->type == REDIS_REPLY_ERROR) {
@@ -769,17 +828,10 @@ ErrorCode RedisLeaderCoordinator::ReleaseLeadershipOnceLocked(
         return err;
     }
 
-    auto* raw_reply = static_cast<redisReply*>(
-        redisCommand(context_, "EVAL %s 1 %b %b", kReleaseLeadershipScript,
-                     master_view_key_.data(), master_view_key_.size(),
-                     owner_token.data(), owner_token.size()));
-    RedisReplyPtr reply(raw_reply);
+    auto reply = ExecuteLocked(
+        {"EVAL", kReleaseLeadershipScript, "1", master_view_key_, owner_token},
+        true);
     if (reply == nullptr) {
-        LOG(WARNING) << "Redis release leadership failed, error="
-                     << (context_ != nullptr && context_->err != 0
-                             ? context_->errstr
-                             : "connection error");
-        DisconnectLocked();
         return ErrorCode::INTERNAL_ERROR;
     }
     if (reply->type == REDIS_REPLY_ERROR) {

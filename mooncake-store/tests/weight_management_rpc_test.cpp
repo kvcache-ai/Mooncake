@@ -58,6 +58,16 @@ TEST(WeightManagementRpcTest,
         .identity = Identity(),
         .expected_payload_count = 1,
         .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+            },
     });
     ASSERT_TRUE(begin.has_value());
     ASSERT_TRUE(Domain(begin).has_value());
@@ -88,6 +98,16 @@ TEST(WeightManagementRpcTest, RegistersEveryApiAndBindsTenant) {
         .payload_group_id = {},
         .expected_payload_count = 1,
         .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+            },
     };
     auto begin = client.BeginWeightImport(begin_request);
     ASSERT_TRUE(Domain(begin).has_value());
@@ -276,6 +296,17 @@ TEST_F(WeightManagementTcpTest, LeaseProtectsPublishedBytesUntilManagedDelete) {
         .payload_group_id = {},
         .expected_payload_count = 1,
         .expected_logical_bytes = kPayloadSize,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = ComputeWeightAffinityMappingSha256(
+                    {{payload_key, kPayloadSize, "payload"}}),
+            },
     });
     ASSERT_TRUE(begin.has_value());
     ASSERT_TRUE(begin->has_value());
@@ -287,8 +318,10 @@ TEST_F(WeightManagementTcpTest, LeaseProtectsPublishedBytesUntilManagedDelete) {
         std::vector<std::string>{(*begin)->manifest.payload_group_id};
     // No hard pin: protection must come from managed group membership.
     ASSERT_FALSE(config.with_hard_pin);
+    config.residency_affinity_ids = std::vector<std::string>{"payload"};
     ASSERT_NO_FATAL_FAILURE(PutBytes(payload_key, payload, config));
     config.data_type = ObjectDataType::METADATA;
+    config.residency_affinity_ids.reset();
     ASSERT_NO_FATAL_FAILURE(PutBytes(manifest_key, manifest, config));
     auto ready = reader_->CommitWeightImport(CommitWeightImportRequest{
         .identity = Identity(),
@@ -313,6 +346,34 @@ TEST_F(WeightManagementTcpTest, LeaseProtectsPublishedBytesUntilManagedDelete) {
     ASSERT_TRUE(view.has_value());
     ASSERT_TRUE(view->has_value());
     EXPECT_EQ(**ready, (*view)->metadata);
+
+    MasterClient policy_client(generate_uuid(), nullptr, "default");
+    ASSERT_EQ(ErrorCode::OK, policy_client.Connect(server_.master_address()));
+    const UpdateWeightPolicyRequest policy_request{
+        .identity = Identity(),
+        .expected_metadata_generation = (*ready)->metadata_generation,
+        .policy = {.preferred_residency = WeightResidencyState::HOT,
+                   .migration_mode = WeightMigrationMode::PINNED},
+    };
+    const auto updated = policy_client.UpdateWeightPolicy(policy_request);
+    ASSERT_TRUE(updated && *updated);
+    EXPECT_EQ("default", (*updated)->identity.tenant_id);
+    EXPECT_EQ(policy_request.policy, (*updated)->policy);
+    EXPECT_FALSE((*updated)->operation_id);
+    const auto retried = policy_client.UpdateWeightPolicy(policy_request);
+    ASSERT_TRUE(retried && *retried);
+    EXPECT_EQ(**updated, **retried);
+    const auto observed_policy =
+        reader_->GetWeightRevision({.identity = Identity()});
+    ASSERT_TRUE(observed_policy && *observed_policy);
+    EXPECT_EQ(**updated, (*observed_policy)->metadata);
+    ready = policy_client.UpdateWeightPolicy({
+        .identity = Identity(),
+        .expected_metadata_generation = (*updated)->metadata_generation,
+        .policy = {.preferred_residency = WeightResidencyState::HOT,
+                   .migration_mode = WeightMigrationMode::MANUAL},
+    });
+    ASSERT_TRUE(ready && *ready);
 
     auto lease = reader_->AcquireWeightRevisionLease({
         .identity = Identity(),

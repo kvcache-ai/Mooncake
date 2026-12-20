@@ -29,11 +29,85 @@
 #include <string>
 #include <vector>
 
+#ifdef USE_CUDA
+#include "cuda_driver.h"
+#include <cuda_runtime.h>
+#endif
+
 #include "tent/common/config.h"
 #include "tent/common/types.h"
 #include "tent/runtime/segment.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/runtime/transport.h"
+
+#ifdef TENT_TEST_CUDA_POINTER_QUERY
+namespace {
+thread_local CUdeviceptr watched_pointer = 0;
+thread_local int pointer_queries = 0;
+thread_local int queries_before_failure = 0;
+using PointerGetAttributesFn = decltype(&::cuPointerGetAttributes);
+std::atomic<PointerGetAttributesFn> real_pointer_get_attributes{nullptr};
+}  // namespace
+
+extern "C" void* __real_dlsym(void* handle, const char* name);
+
+extern "C" CUresult __wrap_cuPointerGetAttributes(
+    unsigned int count, CUpointer_attribute* attributes, void** values,
+    CUdeviceptr ptr) {
+    if (watched_pointer && ptr == watched_pointer &&
+        ++pointer_queries > queries_before_failure)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    const auto real = real_pointer_get_attributes.load();
+    return real ? real(count, attributes, values, ptr)
+                : CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND;
+}
+
+extern "C" void* __wrap_dlsym(void* handle, const char* name) {
+    void* symbol = __real_dlsym(handle, name);
+    if (symbol && std::strcmp(name, "cuPointerGetAttributes") == 0) {
+        real_pointer_get_attributes.store(
+            reinterpret_cast<PointerGetAttributesFn>(symbol));
+        return reinterpret_cast<void*>(&__wrap_cuPointerGetAttributes);
+    }
+    return symbol;
+}
+#endif
+
+#ifdef TENT_TEST_PLATFORM_LOADER
+#include "tent/platform/cpu.h"
+
+namespace mooncake {
+namespace tent {
+namespace {
+std::atomic<bool> use_unknown_host_platform{false};
+
+class UnknownHostPlatform : public CpuPlatform {
+   public:
+    explicit UnknownHostPlatform(std::shared_ptr<Config> conf)
+        : CpuPlatform(std::move(conf)) {}
+    MemoryType getMemoryType(void*) override { return MTYPE_UNKNOWN; }
+    const std::vector<RangeLocation> getLocation(void* addr, size_t size,
+                                                 bool) override {
+        return {{(uint64_t)addr, size, kWildcardLocation}};
+    }
+};
+}  // namespace
+
+Platform& realPlatformLoader(std::shared_ptr<Config>) asm(
+    "__real_" TENT_TEST_PLATFORM_LOADER);
+Platform& wrappedPlatformLoader(std::shared_ptr<Config>) asm(
+    "__wrap_" TENT_TEST_PLATFORM_LOADER);
+
+Platform& wrappedPlatformLoader(std::shared_ptr<Config> conf) {
+    if (use_unknown_host_platform) {
+        static UnknownHostPlatform platform(conf);
+        return platform;
+    }
+    return realPlatformLoader(std::move(conf));
+}
+}  // namespace tent
+}  // namespace mooncake
+#endif
 
 namespace mooncake {
 namespace tent {
@@ -58,7 +132,15 @@ class FakeTransport : public Transport {
         caps.dram_to_dram = true;
     }
 
+    void enableGpuCapsForTest() {
+        caps.gpu_to_gpu = true;
+        caps.gpu_to_dram = true;
+        caps.dram_to_gpu = true;
+    }
+
     std::atomic<int> submit_calls{0};
+    int warmup_calls = 0;
+    int registration_calls = 0;
     std::vector<uint64_t> submitted_device_masks;
     std::vector<std::string> submitted_qp_pools;
     std::vector<size_t> submitted_request_counts;
@@ -108,6 +190,7 @@ class FakeTransport : public Transport {
     }
 
     Status addMemoryBuffer(BufferDesc& desc, const MemoryOptions&) override {
+        ++registration_calls;
         desc.transports.push_back(self_type_);
         return Status::OK();
     }
@@ -131,7 +214,10 @@ class FakeTransport : public Transport {
         std::free(addr);
         return Status::OK();
     }
-    bool warmupMemory(void*, size_t) override { return false; }
+    bool warmupMemory(void*, size_t) override {
+        ++warmup_calls;
+        return false;
+    }
     const char* getName() const override {
         return self_type_ == RDMA ? "<fake-rdma>" : "<fake-tcp>";
     }
@@ -184,6 +270,96 @@ Request makeLocalWriteRequest(uint8_t* buf, size_t len) {
     r.length = len;
     return r;
 }
+
+#ifdef TENT_TEST_PLATFORM_LOADER
+TEST(TransportRegistration, NonCudaUnknownHostMemoryKeepsLocationFallback) {
+    use_unknown_host_platform = true;
+    struct ResetPlatform {
+        ~ResetPlatform() { use_unknown_host_platform = false; }
+    } reset;
+    TransferEngineImpl engine(makeMinimalP2PConfig());
+    ASSERT_TRUE(engine.available());
+    std::shared_ptr<FakeTransport> rdma, tcp;
+    installFakeRdmaAndTcp(engine, rdma, tcp);
+    std::vector<char> host(4096);
+    auto& platform = Platform::getLoader();
+    ASSERT_EQ(MTYPE_UNKNOWN, platform.getMemoryType(host.data()));
+    const auto locations = platform.getLocation(host.data(), host.size());
+    ASSERT_EQ(1, locations.size());
+    EXPECT_EQ(kWildcardLocation, locations[0].location);
+    ASSERT_TRUE(engine.registerLocalMemory(host.data(), host.size()).ok());
+    EXPECT_EQ(1, rdma->warmup_calls);
+    EXPECT_EQ(1, tcp->warmup_calls);
+    EXPECT_EQ(1, rdma->registration_calls);
+    EXPECT_EQ(1, tcp->registration_calls);
+    EXPECT_TRUE(engine.unregisterLocalMemory(host.data(), host.size()).ok());
+}
+#endif
+
+#ifdef USE_CUDA
+TEST(TransportRegistration, ManagedMemoryNeverReachesWarmupOrRegistration) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) GTEST_SKIP();
+    TransferEngineImpl engine(makeMinimalP2PConfig());
+    ASSERT_TRUE(engine.available());
+    std::shared_ptr<FakeTransport> rdma, tcp;
+    installFakeRdmaAndTcp(engine, rdma, tcp);
+    void* ptr = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMallocManaged(&ptr, 4096));
+    std::shared_ptr<void> allocation(ptr, [](void* p) { cudaFree(p); });
+    for (const char* location : {"*", "cpu:0", "cuda:0"}) {
+        MemoryOptions options;
+        options.location = location;
+        auto status = engine.registerLocalMemory({ptr}, {4096}, options);
+        EXPECT_TRUE(status.IsInvalidArgument());
+        EXPECT_NE(status.message().find("CUDA Managed memory"),
+                  std::string_view::npos);
+    }
+    auto status = engine.registerLocalMemory(nullptr, 4096);
+    EXPECT_TRUE(status.IsInvalidArgument());
+    EXPECT_NE(status.message().find("CUresult " +
+                                    std::to_string(CUDA_ERROR_INVALID_VALUE)),
+              std::string_view::npos);
+    std::vector<char> host(4096);
+#ifdef TENT_TEST_CUDA_POINTER_QUERY
+    watched_pointer = reinterpret_cast<CUdeviceptr>(host.data());
+    pointer_queries = queries_before_failure = 0;
+    status = engine.registerLocalMemory(host.data(), host.size());
+    watched_pointer = 0;
+    EXPECT_EQ(1, pointer_queries);
+    EXPECT_TRUE(status.IsInvalidArgument());
+    EXPECT_NE(status.message().find("CUresult " +
+                                    std::to_string(CUDA_ERROR_INVALID_CONTEXT)),
+              std::string_view::npos);
+#endif
+    EXPECT_EQ(0, rdma->warmup_calls);
+    EXPECT_EQ(0, tcp->warmup_calls);
+    EXPECT_EQ(0, rdma->registration_calls);
+    EXPECT_EQ(0, tcp->registration_calls);
+#ifdef TENT_TEST_CUDA_POINTER_QUERY
+    watched_pointer = reinterpret_cast<CUdeviceptr>(host.data());
+    pointer_queries = 0;
+    queries_before_failure = 1;
+#endif
+    status = engine.registerLocalMemory(host.data(), host.size());
+#ifdef TENT_TEST_CUDA_POINTER_QUERY
+    watched_pointer = 0;
+    EXPECT_EQ(1, pointer_queries);
+#endif
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(1, rdma->registration_calls);
+    EXPECT_EQ(1, tcp->registration_calls);
+    EXPECT_TRUE(engine.unregisterLocalMemory(host.data(), host.size()).ok());
+    void* device = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&device, 4096));
+    std::shared_ptr<void> device_allocation(device,
+                                            [](void* p) { cudaFree(p); });
+    ASSERT_TRUE(engine.registerLocalMemory(device, 4096).ok());
+    EXPECT_EQ(2, rdma->registration_calls);
+    EXPECT_EQ(2, tcp->registration_calls);
+    EXPECT_TRUE(engine.unregisterLocalMemory(device, 4096).ok());
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // 1. hint=RDMA / hint=TCP routing
@@ -465,6 +641,85 @@ TEST(TransportPolicy, SplitsRdmaSubBatchesByResolvedPolicy) {
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
 }
 
+// The Ascend platform classifies the source as device memory even for
+// a host vector. Exercise the same policy and task mappings on both builds.
+class DirectSubmitFake : public FakeTransport {
+   public:
+    explicit DirectSubmitFake(TransportType type) : FakeTransport(type) {
+        caps.gpu_to_dram = true;
+        caps.gpu_to_gpu = true;
+    }
+};
+
+TEST(TransportPolicy, UnregisteredSourcesRespectSizeAndNamedPolicies) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    json small = {{"name", "small"},
+                  {"segment_type", "memory"},
+                  {"max_size", 128},
+                  {"transports", {"ascend"}}};
+    json large = {
+        {"name", "large"}, {"segment_type", "memory"}, {"transports", {"tcp"}}};
+    cfg->set("policy", json::array({small, large}));
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto direct = std::make_shared<DirectSubmitFake>(AscendDirect);
+    auto tcp = std::make_shared<DirectSubmitFake>(TCP);
+    engine.swapTransportForTest(AscendDirect, direct);
+    engine.swapTransportForTest(TCP, tcp);
+
+    std::vector<uint8_t> target(2048), source(2048);
+    ASSERT_TRUE(engine.registerLocalMemory(target.data(), target.size()).ok());
+    auto make_request = [&](size_t offset, size_t length) {
+        auto req = makeLocalWriteRequest(target.data() + offset, length);
+        req.source = source.data() + offset;
+        return req;
+    };
+    auto named = make_request(1024, 64);
+    named.policy_name = "large";
+    const auto batch = engine.allocateBatch(4);
+    ASSERT_TRUE(
+        engine
+            .submitTransfer(batch, {make_request(0, 64), make_request(64, 256),
+                                    make_request(512, 64), named})
+            .ok());
+    EXPECT_EQ(direct->submitted_request_counts, std::vector<size_t>({2}));
+    EXPECT_EQ(tcp->submitted_request_counts, std::vector<size_t>({2}));
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(target.data(), target.size()).ok());
+}
+
+TEST(TransportPolicy, AppendedMergedOwnersPreservePublicLengths) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto rdma = std::make_shared<DirectSubmitFake>(RDMA);
+    engine.swapTransportForTest(RDMA, rdma);
+    std::vector<uint8_t> buf(4096);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
+    const auto batch = engine.allocateBatch(4);
+    auto write = [&](size_t offset, size_t length) {
+        return makeLocalWriteRequest(buf.data() + offset, length);
+    };
+    ASSERT_TRUE(engine.submitTransfer(batch, {write(0, 16)}).ok());
+    ASSERT_TRUE(engine
+                    .submitTransfer(
+                        batch, {write(128, 64), write(512, 32), write(32, 96)})
+                    .ok());
+    EXPECT_EQ(rdma->submitted_request_counts, std::vector<size_t>({1, 2}));
+    const size_t lengths[] = {16, 64, 32, 96};
+    for (size_t i = 0; i < 4; ++i) {
+        TransferStatus status;
+        ASSERT_TRUE(engine.getTransferStatus(batch, i, status).ok());
+        EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(status.transferred_bytes, lengths[i]);
+    }
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
+}
+
 // A failed homogeneous group may return without appending any transport task.
 // The next group must derive its task ID from the SubBatch's actual size, not
 // from the number of requests the engine intended to submit.
@@ -519,6 +774,169 @@ TEST(TransportPolicy, SyncFailureDoesNotShiftLaterGroupTaskIds) {
 
     EXPECT_TRUE(engine.freeBatch(batch_id).ok());
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+}
+
+// Verify DirectRouteCache keeps routes separate by request length whenever
+// TransportSelector reports size-constrained selector policies.
+TEST(TransportPolicy, DirectRouteCacheRespectsSizeConstrainedPolicies) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    json small_tcp;
+    small_tcp["name"] = "small-tcp";
+    small_tcp["segment_type"] = "memory";
+    small_tcp["max_size"] = 256;
+    small_tcp["transports"] = {"tcp"};
+    json large_rdma;
+    large_rdma["name"] = "large-rdma";
+    large_rdma["segment_type"] = "memory";
+    large_rdma["min_size"] = 257;
+    large_rdma["transports"] = {"rdma"};
+    cfg->set("policy", json::array({small_tcp, large_rdma}));
+
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+    installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+    fake_rdma->enableGpuCapsForTest();
+    fake_tcp->enableGpuCapsForTest();
+
+    std::vector<uint8_t> buf(4096, 0xAB);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
+
+    // Cycle 3 distinct slice sizes (64B -> TCP, 192B -> TCP, 512B -> RDMA)
+    // inside the same registered buffer, separated by gaps so they do not
+    // merge, exercising 4-way associativity for 3-slice-per-layer layouts
+    // (e.g. K/V/Indexer) alongside size-constrained policies.
+    std::vector<Request> reqs = {
+        makeLocalWriteRequest(buf.data() + 0, 64),
+        makeLocalWriteRequest(buf.data() + 128, 192),
+        makeLocalWriteRequest(buf.data() + 512, 512),
+        makeLocalWriteRequest(buf.data() + 1280, 64),
+        makeLocalWriteRequest(buf.data() + 1536, 192),
+        makeLocalWriteRequest(buf.data() + 2048, 512),
+    };
+    BatchID batch_id = engine.allocateBatch(reqs.size());
+    ASSERT_TRUE(engine.submitTransfer(batch_id, reqs).ok());
+    ASSERT_EQ(fake_tcp->submitted_request_counts.size(), 1u);
+    ASSERT_EQ(fake_rdma->submitted_request_counts.size(), 1u);
+    EXPECT_EQ(fake_tcp->submitted_request_counts[0], 4u);
+    EXPECT_EQ(fake_rdma->submitted_request_counts[0], 2u);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
+}
+
+// Verify DirectRouteCache is cleared and disabled for the rest of the batch if
+// any request triggers invalidateRemote() inside resolveTransport().
+TEST(TransportPolicy, DirectRouteCacheInvalidatesAfterMetadataRefresh) {
+    auto peer_cfg = makeMinimalP2PConfig();
+    peer_cfg->set("merge_requests", true);
+    TransferEngineImpl peer(peer_cfg);
+    ASSERT_TRUE(peer.available());
+    auto peer_fabric = std::make_shared<FakeTransport>(FABRIC);
+    auto peer_tcp = std::make_shared<FakeTransport>(TCP);
+    std::string peer_seg = peer.getSegmentName();
+    ASSERT_TRUE(peer_fabric->install(peer_seg, nullptr, nullptr).ok());
+    ASSERT_TRUE(peer_tcp->install(peer_seg, nullptr, nullptr).ok());
+    peer_fabric->enableGpuCapsForTest();
+    peer_tcp->enableGpuCapsForTest();
+    peer.swapTransportForTest(FABRIC, peer_fabric);
+    peer.swapTransportForTest(TCP, peer_tcp);
+
+    std::vector<uint8_t> remote_buf_a(4096, 0x11);
+    std::vector<uint8_t> remote_buf_b(4096, 0x22);
+    // Initial remote state: buf_a supports FABRIC+TCP, buf_b supports TCP only.
+    ASSERT_TRUE(
+        peer.registerLocalMemory(remote_buf_a.data(), remote_buf_a.size())
+            .ok());
+    peer.swapTransportForTest(FABRIC, nullptr);
+    ASSERT_TRUE(
+        peer.registerLocalMemory(remote_buf_b.data(), remote_buf_b.size())
+            .ok());
+    peer.swapTransportForTest(FABRIC, peer_fabric);
+
+    auto client_cfg = makeMinimalP2PConfig();
+    client_cfg->set("merge_requests", true);
+
+    TransferEngineImpl client(client_cfg);
+    ASSERT_TRUE(client.available());
+    auto client_fabric = std::make_shared<FakeTransport>(FABRIC);
+    auto client_tcp = std::make_shared<FakeTransport>(TCP);
+    std::string client_seg = client.getSegmentName();
+    ASSERT_TRUE(client_fabric->install(client_seg, nullptr, nullptr).ok());
+    ASSERT_TRUE(client_tcp->install(client_seg, nullptr, nullptr).ok());
+    client_fabric->enableGpuCapsForTest();
+    client_tcp->enableGpuCapsForTest();
+    client.swapTransportForTest(FABRIC, client_fabric);
+    client.swapTransportForTest(TCP, client_tcp);
+
+    SegmentID remote_id = 0;
+    ASSERT_TRUE(client.openSegment(remote_id, peer.getSegmentName()).ok());
+    // Prime client's thread-local remote cache with the initial peer metadata.
+    SegmentInfo initial_info;
+    ASSERT_TRUE(client.getSegmentInfo(remote_id, initial_info).ok());
+
+    // Now swap remote capabilities on peer: buf_a becomes TCP-only, buf_b
+    // gains FABRIC+TCP.
+    ASSERT_TRUE(
+        peer.unregisterLocalMemory(remote_buf_a.data(), remote_buf_a.size())
+            .ok());
+    ASSERT_TRUE(
+        peer.unregisterLocalMemory(remote_buf_b.data(), remote_buf_b.size())
+            .ok());
+    ASSERT_TRUE(
+        peer.registerLocalMemory(remote_buf_b.data(), remote_buf_b.size())
+            .ok());
+    peer.swapTransportForTest(FABRIC, nullptr);
+    ASSERT_TRUE(
+        peer.registerLocalMemory(remote_buf_a.data(), remote_buf_a.size())
+            .ok());
+    peer.swapTransportForTest(FABRIC, peer_fabric);
+
+    // Keep local_buf unregistered so pass_through preserves the A -> B -> C
+    // request order (matching UBMem / unregistered-source batches).
+    std::vector<uint8_t> local_buf(4096, 0x33);
+    auto make_remote_write = [&](size_t local_off, uint8_t* remote_base,
+                                 size_t remote_off, TransportType hint) {
+        Request r;
+        r.opcode = Request::WRITE;
+        r.source = local_buf.data() + local_off;
+        r.target_id = remote_id;
+        r.target_offset = reinterpret_cast<uint64_t>(remote_base) + remote_off;
+        r.length = 64;
+        r.transport_hint = hint;
+        return r;
+    };
+
+    // Request A hits stale cache -> FABRIC (or fresh -> TCP if proactive push
+    // already arrived). Request B hints FABRIC on buf_b, forcing
+    // invalidateRemote() if stale, refreshing buf_a to TCP-only. Request C
+    // targets buf_a with identical key to A and must NEVER reuse stale FABRIC.
+    std::vector<Request> reqs = {
+        make_remote_write(0, remote_buf_a.data(), 0, UNSPEC),
+        make_remote_write(128, remote_buf_b.data(), 0, FABRIC),
+        make_remote_write(256, remote_buf_a.data(), 128, UNSPEC),
+    };
+    BatchID batch_id = client.allocateBatch(reqs.size());
+    ASSERT_TRUE(client.submitTransfer(batch_id, reqs).ok());
+    ASSERT_EQ(client_tcp->submitted_request_counts.size(), 1u);
+    ASSERT_EQ(client_fabric->submitted_request_counts.size(), 1u);
+    // Request C (at minimum; also A if proactive invalidation beat submit)
+    // must route via TCP rather than reusing a stale FABRIC cache entry.
+    EXPECT_GE(client_tcp->submitted_request_counts[0], 1u);
+    EXPECT_LE(client_fabric->submitted_request_counts[0], 2u);
+    EXPECT_EQ(client_fabric->submitted_request_counts[0] +
+                  client_tcp->submitted_request_counts[0],
+              3u);
+
+    EXPECT_TRUE(client.freeBatch(batch_id).ok());
+    EXPECT_TRUE(client.closeSegment(remote_id).ok());
+    EXPECT_TRUE(
+        peer.unregisterLocalMemory(remote_buf_a.data(), remote_buf_a.size())
+            .ok());
+    EXPECT_TRUE(
+        peer.unregisterLocalMemory(remote_buf_b.data(), remote_buf_b.size())
+            .ok());
 }
 
 }  // namespace

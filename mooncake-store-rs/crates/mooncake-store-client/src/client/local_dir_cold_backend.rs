@@ -451,6 +451,7 @@ fn route_from_recovered_cold_object(
         replicas: Vec::new(),
     };
     let mut route = ObjectRoute {
+        storage_policy: recovered.manifest.storage_policy.clone(),
         key: recovered.manifest.key.clone(),
         namespace: recovered.manifest.namespace.clone(),
         logical_key: recovered.manifest.logical_key.clone(),
@@ -782,6 +783,18 @@ pub(super) fn reconcile_cold_tier_startup(
         return Ok(());
     }
     for device in devices {
+        let final_dir = device
+            .root_dir
+            .join(encode_backend_component(&device.cold_tier_id));
+        let pending_dir = device
+            .root_dir
+            .join("__pending__")
+            .join(encode_backend_component(&device.cold_tier_id));
+        // Snapshot both directories before the recovery scan starts. The metadata lease is
+        // already Active while this replay runs, so concurrent offloads can create new files
+        // here; the orphan sweep below must only judge what existed when the replay began.
+        let final_candidates = snapshot_cold_tier_directory(&final_dir)?;
+        let pending_candidates = snapshot_cold_tier_directory(&pending_dir)?;
         let routes = route_directory.list_routes_by_cold_backing(
             observer,
             &mooncake_store_core::ColdBackingRouteFilter {
@@ -951,15 +964,8 @@ pub(super) fn reconcile_cold_tier_startup(
                 );
             }
         }
-        let final_dir = device
-            .root_dir
-            .join(encode_backend_component(&device.cold_tier_id));
-        let pending_dir = device
-            .root_dir
-            .join("__pending__")
-            .join(encode_backend_component(&device.cold_tier_id));
-        quarantine_orphan_cold_tier_files(&final_dir, &live_final_paths)?;
-        quarantine_orphan_cold_tier_files(&pending_dir, &live_pending_paths)?;
+        quarantine_orphan_cold_tier_files(&final_dir, &final_candidates, &live_final_paths)?;
+        quarantine_orphan_cold_tier_files(&pending_dir, &pending_candidates, &live_pending_paths)?;
         gc_orphan_quarantine(&final_dir);
         gc_orphan_quarantine(&pending_dir);
         let routes_used_bytes = used_bytes;
@@ -999,8 +1005,40 @@ pub(super) fn reconcile_cold_tier_startup(
     Ok(())
 }
 
+fn snapshot_cold_tier_directory(
+    directory: &std::path::Path,
+) -> Result<BTreeSet<std::path::PathBuf>> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) => {
+            return Err(StoreError::Transport(format!(
+                "failed to snapshot cold tier directory {}: {error}",
+                directory.display()
+            )))
+        }
+    };
+    let mut paths = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            StoreError::Transport(format!(
+                "failed to snapshot cold tier directory {}: {error}",
+                directory.display()
+            ))
+        })?;
+        paths.insert(entry.path());
+    }
+    Ok(paths)
+}
+
+/// Moves orphaned cold-tier objects into `__orphan_quarantine__` and drops leftover temp files.
+///
+/// `candidates` is the snapshot taken before the startup replay began. Files that appear in the
+/// directory afterwards are concurrent writes or renames made by this reconcile, so they are left
+/// in place and judged by the next startup reconcile instead of being swept as orphans.
 fn quarantine_orphan_cold_tier_files(
     directory: &std::path::Path,
+    candidates: &BTreeSet<std::path::PathBuf>,
     live_paths: &BTreeSet<std::path::PathBuf>,
 ) -> Result<()> {
     let entries = match std::fs::read_dir(directory) {
@@ -1022,6 +1060,9 @@ fn quarantine_orphan_cold_tier_files(
             ))
         })?;
         let path = entry.path();
+        if !candidates.contains(&path) {
+            continue;
+        }
         let extension = path.extension().and_then(|ext| ext.to_str());
         if extension
             .map(|ext| ext.starts_with("tmp-"))
@@ -1337,32 +1378,6 @@ impl PersistentStorageBackend for LocalDirPersistentStorageBackend {
 mod tests {
     use super::*;
 
-    struct TestTempDir(std::path::PathBuf);
-    impl TestTempDir {
-        fn new(path: std::path::PathBuf) -> Self {
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("test temp dir should be creatable");
-            Self(path)
-        }
-        fn path(&self) -> &std::path::Path {
-            &self.0
-        }
-    }
-    impl Drop for TestTempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-            if let Some(parent) = self.0.parent() {
-                if parent
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("mooncake-store-client-cold-backend-"))
-                {
-                    let _ = std::fs::remove_dir(parent);
-                }
-            }
-        }
-    }
-
     #[test]
     fn encode_backend_payload_roundtrips_with_checksum() {
         let payload = b"hello cold tier";
@@ -1400,6 +1415,7 @@ mod tests {
         let payload = b"manifest payload";
         let checksum = payload_checksum(payload);
         let manifest = ColdObjectManifest {
+            storage_policy: None,
             key: ObjectKey::new("tenant::key"),
             namespace: Some(NamespaceScope {
                 tenant: "tenant".to_string(),
@@ -1585,7 +1601,7 @@ mod tests {
 
     #[test]
     fn local_dir_backend_put_get_delete_cycle() {
-        let root = TestTempDir::new(default_cold_tier_root().join("local-dir-put-get-delete"));
+        let root = TestTempDir::new("local-dir-put-get-delete");
         let backend = LocalDirPersistentStorageBackend::new_with_root(root.path());
         let payload = b"cycle-payload";
         let checksum = payload_checksum(payload);
@@ -1617,7 +1633,7 @@ mod tests {
 
     #[test]
     fn local_dir_scan_recovered_objects_reads_self_describing_bin() {
-        let root = TestTempDir::new(default_cold_tier_root().join("local-dir-scan-manifest"));
+        let root = TestTempDir::new("local-dir-scan-manifest");
         let backend = LocalDirPersistentStorageBackend::new_with_root(root.path());
         let payload = b"recover-me";
         let checksum = payload_checksum(payload);
@@ -1635,6 +1651,7 @@ mod tests {
             replicas: Vec::new(),
         };
         let route = ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("recover-key"),
             namespace: Some(NamespaceScope {
                 tenant: "tenant".to_string(),
@@ -1688,6 +1705,7 @@ mod tests {
         );
         let recovered = RecoveredColdObject {
             manifest: ColdObjectManifest {
+                storage_policy: None,
                 key: ObjectKey::new("recover-nof-key"),
                 namespace: Some(NamespaceScope {
                     tenant: "tenant".to_string(),
@@ -1745,6 +1763,7 @@ mod tests {
         replacement
             .replicas
             .push(mooncake_store_core::ReplicaRoute {
+                allocation_id: None,
                 owner: nof.owner.clone(),
                 segment_name: mooncake_store_core::SegmentName::new("replacement"),
                 offset: None,
@@ -1783,7 +1802,7 @@ mod tests {
 
     #[test]
     fn local_dir_backend_pending_source_lifecycle() {
-        let root = TestTempDir::new(default_cold_tier_root().join("local-dir-pending-source"));
+        let root = TestTempDir::new("local-dir-pending-source");
         let backend = LocalDirPersistentStorageBackend::new_with_root(root.path());
         let payload = b"pending-src";
         let checksum = payload_checksum(payload);
@@ -1809,7 +1828,7 @@ mod tests {
 
     #[test]
     fn collect_local_dir_file_stats_counts_recursive_files() {
-        let root = TestTempDir::new(default_cold_tier_root().join("file-stats-recursive"));
+        let root = TestTempDir::new("file-stats-recursive");
         let sub = root.path().join("a").join("b");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(root.path().join("top.bin"), b"12345").unwrap();
@@ -1822,7 +1841,7 @@ mod tests {
 
     #[test]
     fn collect_local_dir_file_stats_returns_zero_for_missing_dir() {
-        let root = TestTempDir::new(default_cold_tier_root().join("file-stats-missing"));
+        let root = TestTempDir::new("file-stats-missing");
         let missing = root.path().join("nonexistent");
         let (count, bytes) =
             LocalDirPersistentStorageBackend::collect_file_stats(&missing).unwrap();
@@ -1846,11 +1865,77 @@ mod tests {
 
     #[test]
     fn remove_file_optional_removes_existing_file() {
-        let root = TestTempDir::new(default_cold_tier_root().join("remove-optional-existing"));
+        let root = TestTempDir::new("remove-optional-existing");
         let path = root.path().join("to-remove.bin");
         std::fs::write(&path, b"removable").unwrap();
         let result = remove_file_optional(&path, "test").unwrap();
         assert!(result);
         assert!(!path.exists());
+    }
+
+    /// The orphan sweep runs after the startup replay, while this node already accepts
+    /// writes, so files created during the replay must not be judged by the pre-replay snapshot.
+    #[test]
+    fn quarantine_sweep_skips_files_created_after_startup_snapshot() {
+        let root = TestTempDir::new("local-dir-quarantine-snapshot");
+        let device_dir = root.path().join("device-snapshot");
+        std::fs::create_dir_all(&device_dir).unwrap();
+        let stale_orphan = device_dir.join("snapshot-orphan.bin");
+        let stale_tmp = device_dir.join("snapshot-orphan.tmp-111-222-333");
+        std::fs::write(&stale_orphan, b"stale").unwrap();
+        std::fs::write(&stale_tmp, b"partial").unwrap();
+        let candidates = snapshot_cold_tier_directory(&device_dir).unwrap();
+
+        // Written by a concurrent offload once the replay is already running.
+        let late_object = device_dir.join("concurrent-write.bin");
+        let late_tmp = device_dir.join("concurrent-write.tmp-444-555-666");
+        std::fs::write(&late_object, b"fresh").unwrap();
+        std::fs::write(&late_tmp, b"in-flight").unwrap();
+
+        quarantine_orphan_cold_tier_files(&device_dir, &candidates, &BTreeSet::new()).unwrap();
+
+        let quarantine = device_dir.join("__orphan_quarantine__");
+        assert!(
+            quarantine.join("snapshot-orphan.bin").exists(),
+            "orphan from before the replay should be quarantined"
+        );
+        assert!(!stale_orphan.exists());
+        assert!(
+            !stale_tmp.exists(),
+            "temp files from before the replay are still cleaned up"
+        );
+        assert!(
+            late_object.exists(),
+            "objects written during the replay must stay in place"
+        );
+        assert!(
+            late_tmp.exists(),
+            "temp files written during the replay must not be deleted"
+        );
+        assert_eq!(
+            std::fs::read_dir(&quarantine).unwrap().count(),
+            1,
+            "only the pre-snapshot orphan may be quarantined"
+        );
+    }
+
+    #[test]
+    fn quarantine_sweep_keeps_snapshot_files_listed_as_live() {
+        let root = TestTempDir::new("local-dir-quarantine-live");
+        let device_dir = root.path().join("device-live");
+        std::fs::create_dir_all(&device_dir).unwrap();
+        let recovered = device_dir.join("recovered.bin");
+        std::fs::write(&recovered, b"recovered").unwrap();
+        let candidates = snapshot_cold_tier_directory(&device_dir).unwrap();
+        let mut live_paths = BTreeSet::new();
+        live_paths.insert(recovered.clone());
+
+        quarantine_orphan_cold_tier_files(&device_dir, &candidates, &live_paths).unwrap();
+
+        assert!(
+            recovered.exists(),
+            "recovered payload listed as live must stay in place"
+        );
+        assert!(!device_dir.join("__orphan_quarantine__").exists());
     }
 }
