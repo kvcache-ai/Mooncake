@@ -2455,6 +2455,8 @@ class MasterService {
         std::deque<DrainCandidate> ready;
         std::deque<DrainCandidate> delayed;
         uint64_t blocked_units{0};
+        // At most one wake for the current head of the delayed queue.
+        TimerScheduler::Clock::time_point retry_wake_at{};
     };
 
     enum class DrainStopReason { NONE, USER, TIMEOUT };
@@ -2500,10 +2502,10 @@ class MasterService {
     tl::expected<UUID, ErrorCode> CreateMoveTaskInternal(
         const std::string& key, const TenantId& tenant_id,
         const std::string& source, const std::string& target,
-        std::optional<UUID> drain_job_id);
+        const DrainJob* drain_job);
     void ProcessDrainJobs();
     void ProcessDrainJobBatch(
-        const std::vector<std::shared_ptr<DrainJob>>& jobs);
+        const std::vector<std::shared_ptr<DrainJob>>& jobs, bool full_sweep);
     void NotifyJobDispatch(const UUID& job_id);
     void ProcessDrainJobStop(DrainJob& job);
     bool ApplyDrainJobTimeout(DrainJob& job);
@@ -2541,6 +2543,7 @@ class MasterService {
     std::map<UUID, std::shared_ptr<DrainJob>> drain_jobs_
         GUARDED_BY(job_mutex_);
     DeadlineQueue<std::weak_ptr<DrainJob>> drain_job_deadlines_;
+    DeadlineQueue<UUID> drain_retry_deadlines_;
 
     std::unique_ptr<KvEventPublisher> kv_event_publisher_;
     bool kv_events_enabled_{false};

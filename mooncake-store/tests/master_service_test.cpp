@@ -6717,6 +6717,53 @@ TEST_F(MasterServiceTest, DrainJobSweepIsNotDelayedBySlowCompletionRound) {
               std::chrono::milliseconds(700));
 }
 
+TEST_F(MasterServiceTest, ExpiredDrainCannotDispatchBeforeTimeoutCallback) {
+    MasterService service(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build());
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    const auto source = PrepareSimpleSegment(service, "source", 0x300000000);
+    PrepareSimpleSegment(service, "target", 0x400000000);
+    PutObjectOnSegment(service, source.client_id, "source");
+    CreateDrainJobRequest request;
+    request.segments = {"source"};
+    const auto job = service.CreateTimedDrainJob(request, 1);
+    ASSERT_TRUE(job);
+    const auto after_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+    WaitUntil(
+        [&] { return std::chrono::steady_clock::now() >= after_deadline; });
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    const auto tasks = service.FetchTasks(source.client_id, 1);
+    ASSERT_TRUE(tasks);
+    EXPECT_TRUE(tasks->empty());
+    const auto result = service.QueryDrainJob(*job);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->status, JobStatus::TIMED_OUT);
+}
+
+TEST_F(MasterServiceTest, MoveReclaimsOnlyUnleasedMemoryBeforeNextSweep) {
+    MasterService service(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(60000).build());
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    MasterServiceTestPeer::StopEvictionForTesting(service);
+    const auto source = PrepareSimpleSegment(service, "source", 0x300000000);
+    PrepareSimpleSegment(service, "target", 0x400000000);
+    const auto tenant = TenantId::Default();
+    for (bool leased : {false, true}) {
+        const auto key =
+            PutObjectOnSegment(service, source.client_id, "source");
+        if (leased) {
+            ASSERT_TRUE(service.GetReplicaList(key, tenant));
+        }
+        ASSERT_TRUE(service.MoveStart(source.client_id, key, tenant, "source",
+                                      "target"));
+        ASSERT_TRUE(service.MoveEnd(source.client_id, key, tenant));
+        const auto usage = service.QuerySegments("source");
+        ASSERT_TRUE(usage);
+        EXPECT_EQ(usage->first > 0, leased);
+    }
+}
+
 TEST_F(MasterServiceTest, DrainJobWaitsBeforeRetryingFailedMove) {
     auto service_config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
@@ -6741,8 +6788,9 @@ TEST_F(MasterServiceTest, DrainJobWaitsBeforeRetryingFailedMove) {
     WaitUntil([&] { return FailPendingMoveTasks(*service_, source.client_id); },
               std::chrono::milliseconds(4000), std::chrono::milliseconds(5));
 
-    EXPECT_GE(std::chrono::steady_clock::now() - failed_at,
-              std::chrono::milliseconds(400));
+    const auto elapsed = std::chrono::steady_clock::now() - failed_at;
+    EXPECT_GE(elapsed, std::chrono::milliseconds(400));
+    EXPECT_LT(elapsed, std::chrono::milliseconds(900));
 }
 
 TEST_F(MasterServiceTest, CancelDrainJobSettlesWithoutWaitingForPollInterval) {

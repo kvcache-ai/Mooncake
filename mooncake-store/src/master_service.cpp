@@ -788,6 +788,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
                            [this](const std::weak_ptr<DrainJob>& job) {
                                HandleDrainJobTimeout(job);
                            }),
+      drain_retry_deadlines_(periodic_scheduler_,
+                             [this](const UUID& id) { NotifyJobDispatch(id); }),
       ha_journal_(HaJournalConfig{
           .enabled = enable_oplog_,
           .multi_tenant = config.enable_multi_tenants,
@@ -8565,8 +8567,9 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
         }
     }
     if (!(enable_ha_ && enable_oplog_)) {
+        const bool memory_source = source->is_memory_replica();
         const auto release_at =
-            source->is_memory_replica()
+            memory_source
                 ? read_deadline
                 : std::max(read_deadline, now + put_start_release_timeout_sec_);
         auto source_replica = PopReplicasWithCacheTotalAccounting(
@@ -8575,9 +8578,13 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
             });
         if (!source_replica.empty()) {
             dfs_manager_.FreeReplicas(key, source_replica);
-            std::lock_guard lock(discarded_replicas_mutex_);
-            discarded_replicas_.emplace_back(std::move(source_replica),
-                                             release_at);
+            // An unleased memory source can be released on commit. Otherwise
+            // even the last completed move would wait for a reclamation sweep.
+            if (!memory_source || release_at > now) {
+                std::lock_guard lock(discarded_replicas_mutex_);
+                discarded_replicas_.emplace_back(std::move(source_replica),
+                                                 release_at);
+            }
         }
     }
 
@@ -11785,14 +11792,14 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
 tl::expected<UUID, ErrorCode> MasterService::CreateMoveTask(
     const std::string& key, const TenantId& tenant_id,
     const std::string& source, const std::string& target) {
-    return CreateMoveTaskInternal(key, tenant_id, source, target, std::nullopt);
+    return CreateMoveTaskInternal(key, tenant_id, source, target, nullptr);
 }
 
 tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
     const std::string& key, const TenantId& tenant_id,
     const std::string& source, const std::string& target,
-    std::optional<UUID> drain_job_id) {
-    const bool retained_by_drain = drain_job_id.has_value();
+    const DrainJob* drain_job) {
+    const bool retained_by_drain = drain_job != nullptr;
     auto normalized_tenant_result = ResolveTenantIdForWrite(tenant_id);
     if (!normalized_tenant_result) {
         return tl::make_unexpected(normalized_tenant_result.error());
@@ -11921,14 +11928,17 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
-    return task_manager_.get_write_access()
-        .submit_task_typed<TaskType::REPLICA_MOVE>(
-            select_client,
-            {.tenant_id = object_id.tenant_id.value(),
-             .key = object_id.user_key,
-             .source = source,
-             .target = target},
-            drain_job_id);
+    auto tasks = task_manager_.get_write_access();
+    if (drain_job && DrainJobStopRequested(*drain_job)) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    return tasks.submit_task_typed<TaskType::REPLICA_MOVE>(
+        select_client,
+        {.tenant_id = object_id.tenant_id.value(),
+         .key = object_id.user_key,
+         .source = source,
+         .target = target},
+        drain_job ? std::optional<UUID>(drain_job->id) : std::nullopt);
 }
 
 tl::expected<QueryTaskResponse, ErrorCode> MasterService::QueryTask(
@@ -12022,8 +12032,11 @@ bool MasterService::IsDrainJobTerminal(JobStatus status) {
 }
 
 bool MasterService::DrainJobStopRequested(const DrainJob& job) {
+    // Dispatch and the timeout callback share one scheduler thread. A round
+    // can outlast its deadline while it waits for a lock or scans metadata.
     return job.stop_reason.load(std::memory_order_relaxed) !=
-           DrainStopReason::NONE;
+               DrainStopReason::NONE ||
+           (job.deadline && TimerScheduler::Clock::now() >= *job.deadline);
 }
 
 tl::expected<void, ErrorCode> MasterService::ValidateDrainRequestLocked(
@@ -12248,6 +12261,10 @@ void MasterService::ProcessDrainJobStop(DrainJob& job) {
     if (IsDrainJobTerminal(job.status) || !DrainJobStopRequested(job)) {
         return;
     }
+    // Only an elapsed deadline can request a stop without setting a reason.
+    auto expected = DrainStopReason::NONE;
+    job.stop_reason.compare_exchange_strong(expected, DrainStopReason::TIMEOUT,
+                                            std::memory_order_relaxed);
     if (job.status != JobStatus::CANCELING) {
         job.status = JobStatus::CANCELING;
         job.plan.reset();
@@ -12580,7 +12597,7 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
         --slots;
         auto task_id =
             CreateMoveTaskInternal(candidate.object.key, candidate.tenant_id,
-                                   source_segment, move->target, job.id);
+                                   source_segment, move->target, &job);
         if (task_id) {
             job.active_tasks.emplace(
                 *task_id, ActiveDrainTask{std::move(candidate), move->bytes,
@@ -12772,18 +12789,19 @@ void MasterService::ProcessDrainJobs() {
         }
     }
 
-    ProcessDrainJobBatch(jobs);
+    ProcessDrainJobBatch(jobs, /*full_sweep=*/true);
 }
 
 void MasterService::ProcessDrainJobBatch(
-    const std::vector<std::shared_ptr<DrainJob>>& jobs) {
+    const std::vector<std::shared_ptr<DrainJob>>& jobs, bool full_sweep) {
     bool swept_discarded_replicas = false;
     for (const auto& job : jobs) {
         std::lock_guard<std::mutex> job_lock(job->mutex);
         if (IsDrainJobTerminal(job->status)) {
             continue;
         }
-        if (!swept_discarded_replicas) {
+        // This walks the global list, including replicas unrelated to this job.
+        if (full_sweep && !swept_discarded_replicas) {
             std::shared_lock<std::shared_mutex> snapshot_lock(
                 master_state_mutex_);
             ReleaseExpiredDiscardedReplicas(std::chrono::system_clock::now());
@@ -12798,6 +12816,23 @@ void MasterService::ProcessDrainJobBatch(
             continue;
         }
         ScheduleDrainJobTasks(*job);
+        if (DrainJobStopRequested(*job)) {
+            ProcessDrainJobStop(*job);
+            continue;
+        }
+        // A completion round can start a backoff just after a sweep. Waiting
+        // for the next two sweeps would almost double the retry interval.
+        if (job->plan && job->plan->ready.empty() &&
+            !job->plan->delayed.empty() &&
+            job->active_tasks.size() < job->request.max_concurrency &&
+            job_dispatch_active_.load(std::memory_order_acquire)) {
+            auto& plan = *job->plan;
+            const auto retry_at = plan.delayed.front().retry_at;
+            if (retry_at != plan.retry_wake_at) {
+                plan.retry_wake_at = retry_at;
+                drain_retry_deadlines_.Schedule(job->id, retry_at);
+            }
+        }
     }
 }
 
@@ -12867,7 +12902,7 @@ void MasterService::RunJobDispatchTick() {
                     }
                 }
             }
-            ProcessDrainJobBatch(jobs);
+            ProcessDrainJobBatch(jobs, /*full_sweep=*/false);
         }
     }
 
