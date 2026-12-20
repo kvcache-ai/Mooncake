@@ -907,7 +907,7 @@ TEST_F(DummyClientSessionTest, TimedOutReadCannotOverwriteReusedSharedBuffer) {
         lock.unlock();
         FAIL() << "Range RPC did not time out";
     }
-    EXPECT_EQ(read.get(), std::vector<int>{toInt(ErrorCode::RPC_FAIL)});
+    EXPECT_EQ(read.get(), std::vector<int>{toInt(ErrorCode::RPC_TIMEOUT)});
     std::memset(dest.get(), 'z', 64);
     lock.unlock();
 

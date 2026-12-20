@@ -50,6 +50,10 @@ int AsyncTransferExecutor::initialize() {
 }
 
 void AsyncTransferExecutor::finalize() {
+    // Wait out an in-progress disconnectAllPeers(). Stopping the query
+    // thread first still drops active_async_tasks_, so that call would go
+    // on to Disconnect while this function destroys the engines.
+    std::lock_guard<std::mutex> disconnect_all(disconnect_all_mutex_);
     if (finalized_) {
         return;
     }
@@ -67,17 +71,17 @@ void AsyncTransferExecutor::finalize() {
 
 TransferExecutorBase::ExecuteResult AsyncTransferExecutor::execute(
     size_t local_engine_idx, const std::string& target_adxl_engine_name,
-    adxl::TransferOp operation,
+    hixl::TransferOp operation,
     const std::vector<Transport::Slice*>& slice_list) {
     if (local_engine_idx >= adxl_engines_.size()) {
         LOG(ERROR) << "Invalid local_engine_idx: " << local_engine_idx;
-        return {.ret = -1, .status = adxl::FAILED, .retryable = false};
+        return {.ret = -1, .status = hixl::FAILED, .retryable = false};
     }
 
     if (!params_.auto_connect) {
         int ret = checkAndConnect(local_engine_idx, target_adxl_engine_name);
         if (ret != 0) {
-            return {.ret = -1, .status = adxl::FAILED, .retryable = true};
+            return {.ret = -1, .status = hixl::FAILED, .retryable = true};
         }
     }
 
@@ -92,28 +96,19 @@ TransferExecutorBase::ExecuteResult AsyncTransferExecutor::execute(
             return !running_ || active_async_tasks_ < kAsyncTaskLimit;
         });
         if (!running_) {
-            return {.ret = -1, .status = adxl::FAILED, .retryable = false};
+            return {.ret = -1, .status = hixl::FAILED, .retryable = false};
         }
         active_async_tasks_++;
     }
 
-    std::vector<adxl::TransferOpDesc> op_descs;
-    op_descs.reserve(slice_list.size());
-    for (const auto* slice : slice_list) {
-        adxl::TransferOpDesc op_desc{};
-        op_desc.local_addr = reinterpret_cast<uintptr_t>(slice->source_addr);
-        op_desc.remote_addr =
-            reinterpret_cast<uintptr_t>(slice->ascend_direct.dest_addr);
-        op_desc.len = slice->length;
-        op_descs.emplace_back(op_desc);
-    }
+    auto op_descs = buildMergedOpDescs(slice_list);
 
-    adxl::TransferReq req_handle;
+    hixl::TransferReq req_handle;
     auto status = adxl_engines_[local_engine_idx]->TransferAsync(
         target_adxl_engine_name.c_str(), operation, op_descs,
-        adxl::TransferArgs(), req_handle);
+        hixl::TransferArgs(), req_handle);
 
-    if (status == adxl::SUCCESS) {
+    if (status == hixl::SUCCESS) {
         recordConnectedSegment(local_engine_idx, target_adxl_engine_name);
         QueryBatch batch;
         batch.slices = slice_list;
@@ -137,13 +132,18 @@ TransferExecutorBase::ExecuteResult AsyncTransferExecutor::execute(
         if (active_async_tasks_ > 0) {
             active_async_tasks_--;
         }
-        async_task_cv_.notify_one();
+        async_task_cv_.notify_all();
     }
     if (!params_.auto_connect) {
         disconnect(local_engine_idx, target_adxl_engine_name,
                    kDefaultDisconnectTime);
     }
     return {.ret = -1, .status = status, .retryable = true};
+}
+
+void AsyncTransferExecutor::drainInFlightTransfers() {
+    std::unique_lock<std::mutex> lock(async_task_mutex_);
+    async_task_cv_.wait(lock, [this] { return active_async_tasks_ == 0; });
 }
 
 void AsyncTransferExecutor::queryThreadLoop() {
@@ -191,6 +191,22 @@ void AsyncTransferExecutor::queryThreadLoop() {
                 std::chrono::microseconds(kQueryPollIntervalMicros));
         }
     }
+    abandonInFlightBatches(pending_batches);
+}
+
+void AsyncTransferExecutor::abandonInFlightBatches(
+    std::vector<QueryBatch>& pending) {
+    {
+        std::lock_guard<std::mutex> lock(query_mutex_);
+        while (!query_slice_queue_.empty()) {
+            pending.emplace_back(std::move(query_slice_queue_.front()));
+            query_slice_queue_.pop();
+        }
+    }
+    for (auto& batch : pending) {
+        markBatchFailed(batch, "Async executor stopped", false);
+    }
+    pending.clear();
 }
 
 void AsyncTransferExecutor::fetchPendingBatches(
@@ -235,7 +251,8 @@ void AsyncTransferExecutor::failAllPendingOnRoute(
             continue;
         }
 
-        markBatchFailed(batch, reason, false);
+        // Disconnect before the async counter drops. disconnectAllPeers waits
+        // for that counter, then walks the peer table itself.
         if (!cleaned_up && engine_idx < adxl_engines_.size() &&
             !target.empty()) {
             if (params_.auto_connect && adxl_already_disconnected) {
@@ -245,6 +262,7 @@ void AsyncTransferExecutor::failAllPendingOnRoute(
             }
             cleaned_up = true;
         }
+        markBatchFailed(batch, reason, false);
 
         std::swap(pending[j], pending.back());
         pending.pop_back();
@@ -283,13 +301,13 @@ void AsyncTransferExecutor::processOneBatch(QueryBatch& batch,
     }
 
     auto handle =
-        static_cast<adxl::TransferReq>(batch.slices[0]->ascend_direct.handle);
+        static_cast<hixl::TransferReq>(batch.slices[0]->ascend_direct.handle);
 
-    adxl::TransferStatus task_status;
+    hixl::TransferStatus task_status;
     auto ret =
         adxl_engines_[batch.engine_idx]->GetTransferStatus(handle, task_status);
 
-    if (ret != adxl::SUCCESS || task_status == adxl::TransferStatus::FAILED) {
+    if (ret != hixl::SUCCESS || task_status == hixl::TransferStatus::FAILED) {
         result.done = true;
         result.fail_entire_route = true;
         result.adxl_already_disconnected = true;
@@ -301,15 +319,13 @@ void AsyncTransferExecutor::processOneBatch(QueryBatch& batch,
         return;
     }
 
-    if (task_status == adxl::TransferStatus::COMPLETED) {
-        for (auto* slice : batch.slices) {
-            slice->markSuccess();
-        }
-        handleTaskFinished();
+    if (task_status == hixl::TransferStatus::COMPLETED) {
+        Transport::Slice::markSuccessBatch(batch.slices);
         if (params_.use_short_connection) {
             disconnect(batch.engine_idx, batch.target_adxl_engine_name,
                        params_.connect_timeout);
         }
+        handleTaskFinished();
         result.done = true;
         return;
     }
@@ -330,7 +346,7 @@ void AsyncTransferExecutor::handleTaskFinished() {
     if (active_async_tasks_ > 0) {
         active_async_tasks_--;
     }
-    async_task_cv_.notify_one();
+    async_task_cv_.notify_all();
 }
 
 }  // namespace mooncake

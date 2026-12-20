@@ -44,7 +44,8 @@ class RealClientTeardownTest : public ::testing::Test {
                                       .build()));
 
         // Accept the real master handshake but leave BatchPutRevoke
-        // unregistered, producing an immediate RPC_FAIL without a timeout.
+        // unregistered, producing an immediate RPC_NOT_SUPPORTED without a
+        // timeout.
         const int port = getFreeTcpPort();
         failing_master_ = std::make_unique<coro_rpc::coro_rpc_server>(
             1, port, "127.0.0.1", std::chrono::seconds(0), true);
@@ -155,11 +156,11 @@ class RealClientTeardownTest : public ::testing::Test {
         // The proxy acknowledges MEMORY End for two keys, then fails NoF
         // revoke. Simulate lost End and revoke replies directly at Master.
         EXPECT_EQ(client_->batch_put_session_end({keys[0], keys[2]}),
-                  std::vector<int>(2, toInt(ErrorCode::RPC_FAIL)));
+                  std::vector<int>(2, toInt(ErrorCode::RPC_NOT_SUPPORTED)));
         ASSERT_TRUE(master->PutEnd(id, ObjectMeta{keys[1], std::nullopt},
                                    ReplicaType::MEMORY));
         ASSERT_TRUE(master->PutRevoke(id, keys[2], ReplicaType::NOF_SSD));
-        EXPECT_EQ(client_->tearDownAll(), toInt(ErrorCode::RPC_FAIL));
+        EXPECT_EQ(client_->tearDownAll(), toInt(ErrorCode::RPC_NOT_SUPPORTED));
         ASSERT_EQ(ReconnectMaster(), ErrorCode::OK);
         EXPECT_EQ(client_->tearDownAll(), 0);
         EXPECT_TRUE(PendingStateEmpty());
@@ -200,8 +201,10 @@ TEST_F(RealClientTeardownTest,
 }
 
 TEST_F(RealClientTeardownTest, ExplicitCloseRetainsFailedSessionForRetry) {
-    EXPECT_EQ(client_->tearDownAll(), static_cast<int>(ErrorCode::RPC_FAIL));
-    EXPECT_EQ(client_->tearDownAll(), static_cast<int>(ErrorCode::RPC_FAIL));
+    EXPECT_EQ(client_->tearDownAll(),
+              static_cast<int>(ErrorCode::RPC_NOT_SUPPORTED));
+    EXPECT_EQ(client_->tearDownAll(),
+              static_cast<int>(ErrorCode::RPC_NOT_SUPPORTED));
     EXPECT_TRUE(HasPendingSession());
     EXPECT_TRUE(IsMapped(mapping_));
 

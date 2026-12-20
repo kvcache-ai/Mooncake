@@ -70,6 +70,13 @@ struct LogicalTransferRuntimePolicy {
     bool enable_auto_failover_on_poll{kDefaultAutoFailoverOnPoll};
 };
 
+// Routes ProxyManager's host-to-host hops of a staged request as the staged
+// request itself was routed.
+struct StagedRoute {
+    Request request;
+    SelectionResult route;  // Staged request's route, without staging.
+};
+
 struct TaskInfo {
     TransportType type{UNSPEC};
     int sub_task_id{-1};
@@ -78,13 +85,16 @@ struct TaskInfo {
     int xport_priority{0};                // transport priority (for fallback)
     int failover_count{0};                // number of failover attempts
     int metadata_refresh_retry_count{0};  // same-transport stale-cache retries
-    bool suppress_failover{false};        // permanent transport result
+    std::atomic<bool> suppress_failover{false};  // permanent transport result
     LogicalTransferRuntimePolicy runtime_policy;
     uint64_t device_mask{~0ULL};  // Device mask for quota allocation
     std::string qp_pool;          // Named QP pool (RFC #2568 step 3), "" = none
     Request request;
     size_t public_length{0};  // Original API request; request may be merged.
+    // Set on a staged request's host-to-host hops, which route with it.
+    std::shared_ptr<const StagedRoute> staged_route;
     bool staging{false};
+    bool staged_retried{false};
     bool cancel_requested{false};
     TransferStatusEnum status{TransferStatusEnum::PENDING};
     std::atomic<TransferStatusEnum> staging_status{TransferStatusEnum::PENDING};
@@ -126,13 +136,16 @@ struct TaskInfo {
           xport_priority(other.xport_priority),
           failover_count(other.failover_count),
           metadata_refresh_retry_count(other.metadata_refresh_retry_count),
-          suppress_failover(other.suppress_failover),
+          suppress_failover(
+              other.suppress_failover.load(std::memory_order_relaxed)),
           runtime_policy(other.runtime_policy),
           device_mask(other.device_mask),
           qp_pool(other.qp_pool),
           request(other.request),
           public_length(other.public_length),
+          staged_route(other.staged_route),
           staging(other.staging),
+          staged_retried(other.staged_retried),
           cancel_requested(other.cancel_requested),
           status(other.status),
           staging_status(other.staging_status.load(std::memory_order_relaxed)),
@@ -157,13 +170,16 @@ struct TaskInfo {
           xport_priority(other.xport_priority),
           failover_count(other.failover_count),
           metadata_refresh_retry_count(other.metadata_refresh_retry_count),
-          suppress_failover(other.suppress_failover),
+          suppress_failover(
+              other.suppress_failover.load(std::memory_order_relaxed)),
           runtime_policy(other.runtime_policy),
           device_mask(other.device_mask),
           qp_pool(std::move(other.qp_pool)),
           request(std::move(other.request)),
           public_length(other.public_length),
+          staged_route(std::move(other.staged_route)),
           staging(other.staging),
+          staged_retried(other.staged_retried),
           cancel_requested(other.cancel_requested),
           status(other.status),
           staging_status(other.staging_status.load(std::memory_order_relaxed)),
@@ -189,13 +205,17 @@ struct TaskInfo {
             xport_priority = other.xport_priority;
             failover_count = other.failover_count;
             metadata_refresh_retry_count = other.metadata_refresh_retry_count;
-            suppress_failover = other.suppress_failover;
+            suppress_failover.store(
+                other.suppress_failover.load(std::memory_order_relaxed),
+                std::memory_order_relaxed);
             runtime_policy = other.runtime_policy;
             device_mask = other.device_mask;
             qp_pool = other.qp_pool;
             request = other.request;
             public_length = other.public_length;
+            staged_route = other.staged_route;
             staging = other.staging;
+            staged_retried = other.staged_retried;
             cancel_requested = other.cancel_requested;
             status = other.status;
             staging_status.store(
@@ -225,13 +245,17 @@ struct TaskInfo {
             xport_priority = other.xport_priority;
             failover_count = other.failover_count;
             metadata_refresh_retry_count = other.metadata_refresh_retry_count;
-            suppress_failover = other.suppress_failover;
+            suppress_failover.store(
+                other.suppress_failover.load(std::memory_order_relaxed),
+                std::memory_order_relaxed);
             runtime_policy = other.runtime_policy;
             device_mask = other.device_mask;
             qp_pool = std::move(other.qp_pool);
             request = std::move(other.request);
             public_length = other.public_length;
+            staged_route = std::move(other.staged_route);
             staging = other.staging;
+            staged_retried = other.staged_retried;
             cancel_requested = other.cancel_requested;
             status = other.status;
             staging_status.store(
@@ -302,6 +326,11 @@ class TransferEngineImpl {
                                bool internal);
 
     Status freeLocalMemory(void* addr);
+
+    Status mapRemoteMemory(SegmentID peer, void* gva, size_t size,
+                           TransportType type);
+
+    Status unmapRemoteMemory(SegmentID peer, void* gva, TransportType type);
 
     Status registerLocalMemory(void* addr, size_t size,
                                Permission permission = kGlobalReadWrite);
@@ -432,6 +461,8 @@ class TransferEngineImpl {
     void notifyBatchMaybeReady(BatchID batch_id,
                                bool poll_until_terminal = false);
 
+    bool supportsParallelBatchSubmit(SegmentID peer) const;
+
    private:
     friend class ProgressWorker;
 
@@ -496,13 +527,16 @@ class TransferEngineImpl {
     Status submitTransferRequiringPostSubmitCancellation(
         BatchID batch_id, const std::vector<Request>& request_list);
 
-    Status submitTransfer(BatchID batch_id,
-                          const std::vector<Request>& request_list,
-                          const Notification* notifi, QueueOwnerKind owner_kind,
-                          bool require_post_submit_cancellation = false);
+    Status submitTransfer(
+        BatchID batch_id, const std::vector<Request>& request_list,
+        const Notification* notifi, QueueOwnerKind owner_kind,
+        bool require_post_submit_cancellation = false,
+        std::shared_ptr<const StagedRoute> staged_route = nullptr);
 
-    Status submitStagingTransfer(BatchID batch_id,
-                                 const std::vector<Request>& request_list);
+    // Pass `staged_route` for the host-to-host hops of a staged request.
+    Status submitStagingTransfer(
+        BatchID batch_id, const std::vector<Request>& request_list,
+        std::shared_ptr<const StagedRoute> staged_route = nullptr);
 
     Status enqueuePreparedSubmit(Batch* batch, const PreparedSubmit& prepared,
                                  QueueOwnerKind owner_kind);
@@ -510,12 +544,16 @@ class TransferEngineImpl {
     bool shouldQueueSubmit(const PreparedSubmit& prepared,
                            QueueOwnerKind owner_kind) const;
 
-    Status prepareSubmit(Batch* batch, const std::vector<Request>& request_list,
-                         PreparedSubmit& prepared,
-                         bool require_post_submit_cancellation = false);
+    Status prepareSubmit(
+        Batch* batch, const std::vector<Request>& request_list,
+        PreparedSubmit& prepared,
+        const std::unordered_set<SegmentID>& unreachable,
+        bool require_post_submit_cancellation = false,
+        std::shared_ptr<const StagedRoute> staged_route = nullptr);
 
-    Status commitPreparedSubmit(Batch* batch, const PreparedSubmit& prepared,
-                                QueueOwnerKind owner_kind);
+    Status commitPreparedSubmit(
+        Batch* batch, const PreparedSubmit& prepared, QueueOwnerKind owner_kind,
+        const std::vector<Request>* original_requests = nullptr);
 
     void attachProgressNotifier(Batch* batch, Transport::SubBatchRef sub_batch);
 
@@ -558,6 +596,29 @@ class TransferEngineImpl {
     // flight.
     Status cancelQueuedOwners(BatchID batch_id);
 
+    // Stop failover even when a transport can only drain posted work.
+    Status cancelBatch(BatchID batch_id);
+
+    // Caller holds the progress lock and handles any merged aliases.
+    Status cancelOwnerTask(Batch& batch, TaskInfo& owner);
+
+    // One node per bounded waitTransfer, living on that call's stack. Refill
+    // walks bounded_waits_ instead of every queued owner. The node stays
+    // linked until its own wait returns.
+    struct BoundedWait {
+        BoundedWait* next = nullptr;
+        BatchID batch_id = 0;
+        std::chrono::steady_clock::time_point deadline{};
+        bool linked = false;
+
+        BoundedWait() = default;
+        BoundedWait(const BoundedWait&) = delete;
+        BoundedWait& operator=(const BoundedWait&) = delete;
+    };
+
+    void linkBoundedWait(BoundedWait& wait);
+    void unlinkBoundedWait(BoundedWait& wait);
+
     Status retireQueueForBatch(Batch* batch);
 
     Status pollTaskStatus(Batch* batch, size_t task_id,
@@ -571,7 +632,20 @@ class TransferEngineImpl {
                           bool force_failover);
 
     SelectionResult resolveTransport(const Request& req, int transport_index,
-                                     bool invalidate_on_fail = true);
+                                     bool invalidate_on_fail = true,
+                                     bool* invalidated = nullptr);
+
+    // For a staged hop: the staged request's route at index 0, then its next
+    // candidates. Otherwise resolveTransport(req, transport_index).
+    SelectionResult resolveRoute(const Request& req, const StagedRoute* staged,
+                                 int transport_index,
+                                 bool* invalidated = nullptr);
+
+    // Null when the hops route by themselves.
+    static std::shared_ptr<const StagedRoute> hopRoute(
+        const SelectionResult& route, const Request& request);
+
+    bool batchSuppressesFailover(BatchID batch_id);
 
     // Verify that req.transport_hint is usable for this request
     Status validateTransportHint(const Request& req, size_t request_index);
@@ -675,6 +749,7 @@ class TransferEngineImpl {
         std::vector<size_t> public_task_ids;
         size_t byte_charge{0};
         bool in_dispatch_window{false};
+        bool unreachable{false};
     };
 
    private:
@@ -719,6 +794,10 @@ class TransferEngineImpl {
     // freelist, and ProgressWorker. Recursive because freeBatch ->
     // lazyFreeBatch -> getTransferStatus can re-enter. See issue #2116.
     std::recursive_mutex progress_mutex_;
+    // Stack nodes of in-flight bounded waits. Guarded by progress_mutex_.
+    // Null unless some waitTransfer has a finite deadline, so refill skips
+    // the expiry check on the poll hot path.
+    BoundedWait* bounded_waits_ = nullptr;
     // Guarded by progress_mutex_. Emptied (abandoned on purpose) at the end of
     // deconstruct(), after the transports have been destroyed.
     DeferredStageTeardown deferred_stage_teardown_;
@@ -729,8 +808,8 @@ class TransferEngineImpl {
     // independent batches do not serialize.
     //
     // Exception: enable_runtime_queue=true keeps those paths on
-    // progress_mutex_ because queued_owners_ / dispatch window are
-    // engine-global. The runtime queue is off by default.
+    // progress_mutex_ because queued_owners_ / dispatch window /
+    // bounded_waits_ are engine-global. The runtime queue is off by default.
     //
     // The batch registry (alive / active membership) lives INSIDE the same
     // shard: membership changes and lookups are O(1) set ops taken while

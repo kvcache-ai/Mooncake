@@ -33,11 +33,17 @@ def _run_python(
 
 
 _CPP_PUBLIC_NAMES = {
+    "NOF_ENABLED",
     "RangedReadSnapshot",
+    "KeyProber",
     "ObjectDataType",
+    "KVCacheKind",
     "SoftPinAction",
     "ReplicateConfig",
     "ExistOptions",
+    "PieceTarget",
+    "PutItem",
+    "PhysicalPlacement",
     "ReplicaStatus",
     "MemoryDescriptor",
     "DiskDescriptor",
@@ -107,8 +113,12 @@ sys.modules[native.__name__] = native
 
 store = importlib.import_module("mooncake.store")
 assert store._BACKEND == "cpp"
-assert set(expected) == set(store.__all__)
-assert all(getattr(store, name) is getattr(native, name) for name in expected if name != "EngramStore")
+assert set(expected) == set(store.__all__) - store._WEIGHT_EXPORTS
+assert all(
+    getattr(store, name) is getattr(native, name)
+    for name in expected
+    if name != "EngramStore"
+)
 from mooncake.engram import EngramStore
 assert store.EngramStore is EngramStore
 assert not hasattr(store, "EngramStoreConfig")
@@ -207,19 +217,11 @@ native.MooncakeDistributedStore = type("RsStore", (), {})
 native.MooncakeHostMemAllocator = type("RsAllocator", (), {})
 native.BufferPool = type("RsBufferPool", (), {})
 native.ReplicateConfig = type("RsReplicateConfig", (), {})
-native.ParallelAxis = type("ParallelAxis", (), {})
-native.TensorParallelism = type("TensorParallelism", (), {})
-native.ReadTarget = type("ReadTarget", (), {})
 native.init_tracing = lambda *args: None
 native.metrics_text = lambda: ""
 native.start_metrics_server = lambda *args: "127.0.0.1:1"
 native.stop_metrics_server = lambda: None
 native.metrics_server_address = lambda: None
-for name, value in {
-    "AXIS_DP": 1, "AXIS_TP": 2, "AXIS_EP": 3, "AXIS_PP": 4,
-    "READ_MODE_AS_STORED": 1, "READ_MODE_SHARD": 2, "READ_MODE_FULL": 3,
-}.items():
-    setattr(native, name, lambda value=value: value)
 sys.modules[native.__name__] = native
 
 store = importlib.import_module("mooncake.store")
@@ -244,13 +246,16 @@ for name in (
     "_serialize_tensor",
     "_tensor_metadata_size",
     "_deserialize_tensor",
+    "PieceTarget",
+    "PutItem",
+    "PhysicalPlacement",
 ):
     try:
         getattr(store, name)
     except AttributeError as error:
         assert "C++ Store API" in str(error)
     else:
-        raise AssertionError(f"Store-RS must reject C++ internal helper {name}")
+        raise AssertionError(f"Store-RS must reject C++-only Store API {name}")
 """,
         backend="rs",
     )
