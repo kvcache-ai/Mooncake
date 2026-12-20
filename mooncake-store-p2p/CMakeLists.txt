@@ -110,6 +110,9 @@ nanobind_add_module(store_p2p ${MOONCAKE_NANOBIND_ABI} python/p2p_store_py.cpp)
 set_target_properties(
     store_p2p PROPERTIES OUTPUT_NAME "_store_p2p"
                          INSTALL_RPATH "$ORIGIN")
+if(COMMAND mooncake_set_heavy_compile_target)
+    mooncake_set_heavy_compile_target(store_p2p)
+endif()
 target_include_directories(store_p2p PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-integration")
 target_link_libraries(
