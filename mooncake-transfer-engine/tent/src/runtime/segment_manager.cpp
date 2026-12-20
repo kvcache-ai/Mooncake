@@ -66,7 +66,30 @@ Status SegmentManager::closeRemote(SegmentID handle) {
     auto segment_name = id_to_name_map_[handle];
     name_to_id_map_.erase(segment_name);
     id_to_name_map_.erase(handle);
-    version_.fetch_add(1, std::memory_order_relaxed);
+    version_.fetch_add(1, std::memory_order_release);
+    return Status::OK();
+}
+
+Status SegmentManager::refreshRemote(const std::string &segment_name) {
+    if (segment_name.empty()) {
+        return Status::InvalidArgument("Empty segment name" LOC_MARK);
+    }
+    SegmentID handle = 0;
+    {
+        RWSpinlock::ReadGuard guard(lock_);
+        auto it = name_to_id_map_.find(segment_name);
+        if (it == name_to_id_map_.end()) {
+            return Status::InvalidArgument("Segment not opened" LOC_MARK);
+        }
+        handle = it->second;
+    }
+    SegmentDescRef desc;
+    CHECK_STATUS(getRemote(desc, handle));
+    if (!desc) {
+        return Status::InternalError(
+            "Fetched null segment descriptor" LOC_MARK);
+    }
+    version_.fetch_add(1, std::memory_order_release);
     return Status::OK();
 }
 
@@ -115,7 +138,7 @@ Status SegmentManager::getRemoteCached(SegmentDesc *&desc, SegmentID handle) {
 Status SegmentManager::getRemoteCached(SegmentDescRef &desc, SegmentID handle) {
     auto &cache = tl_remote_cache_.get();
     auto current_ts = getCurrentTimeInNano();
-    auto current_version = version_.load(std::memory_order_relaxed);
+    auto current_version = version_.load(std::memory_order_acquire);
     if (current_ts - cache.last_refresh >
             static_cast<uint64_t>(TENT_SEGMENT_DESC_TTL_MS) * 1000000 ||
         cache.version != current_version) {
@@ -163,6 +186,10 @@ Status SegmentManager::getRemote(SegmentDescRef &desc, SegmentID handle) {
     if (segment_name.starts_with(kLocalFileSegmentPrefix)) {
         CHECK_STATUS(makeFileRemote(desc, segment_name));
     } else {
+        if (!registry_) {
+            return Status::InternalError(
+                "Segment registry is not initialized" LOC_MARK);
+        }
         CHECK_STATUS(registry_->getSegmentDesc(desc, segment_name));
     }
     return Status::OK();
@@ -190,7 +217,7 @@ Status SegmentManager::invalidateAllCacheForRemote(
     // introduce additional complexity and might slightly degrade the
     // fast-path performance of `getRemoteCached`.
     (void)segment_name;
-    version_.fetch_add(1, std::memory_order_relaxed);
+    version_.fetch_add(1, std::memory_order_release);
     return Status::OK();
 }
 

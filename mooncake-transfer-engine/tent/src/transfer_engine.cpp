@@ -306,6 +306,10 @@ Status TransferEngine::closeSegment(SegmentID handle) {
     return impl_->closeSegment(handle);
 }
 
+Status TransferEngine::refreshSegment(const std::string& segment_name) {
+    return impl_->refreshSegment(segment_name);
+}
+
 Status TransferEngine::getSegmentInfo(SegmentID handle, SegmentInfo& info) {
     return impl_->getSegmentInfo(handle, info);
 }
