@@ -168,6 +168,8 @@ class TransferEngine {
 
     int closeSegment(SegmentHandle handle);
 
+    int refreshCachedSegment(const std::string& segment_name);
+
     int removeLocalSegment(const std::string& segment_name);
 
     // Do not call concurrently with memory registration.

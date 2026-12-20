@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <set>
 #include <string>
@@ -960,6 +961,205 @@ TEST(SegmentTrackerTest, ConcurrentWritersVsSnapshotReaders) {
 
     EXPECT_EQ(failures.load(), 0);
     EXPECT_TRUE(buffersOf(manager->getLocal()).empty());
+}
+
+namespace {
+
+class FakeSegmentRegistry : public SegmentRegistry {
+   public:
+    void setDesc(const std::string& name, SegmentDescRef desc) {
+        std::lock_guard<std::mutex> guard(mu_);
+        descs_[name] = std::move(desc);
+    }
+
+    void setFailNext(bool fail) {
+        std::lock_guard<std::mutex> guard(mu_);
+        fail_next_ = fail;
+    }
+
+    void blockNextGet() {
+        std::lock_guard<std::mutex> guard(mu_);
+        block_next_ = true;
+        entered_block_ = false;
+        release_block_ = false;
+    }
+
+    void waitUntilGetBlocked() {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [&] { return entered_block_; });
+    }
+
+    void releaseBlockedGet() {
+        {
+            std::lock_guard<std::mutex> guard(mu_);
+            release_block_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    int getCount() const {
+        std::lock_guard<std::mutex> guard(mu_);
+        return get_count_;
+    }
+
+    Status getSegmentDesc(SegmentDescRef& desc,
+                          const std::string& segment_name) override {
+        std::unique_lock<std::mutex> lock(mu_);
+        ++get_count_;
+        if (fail_next_) {
+            fail_next_ = false;
+            return Status::RpcServiceError("injected registry error");
+        }
+        auto it = descs_.find(segment_name);
+        if (it == descs_.end()) {
+            return Status::InvalidArgument("unknown segment");
+        }
+        desc = it->second;
+        if (block_next_) {
+            block_next_ = false;
+            entered_block_ = true;
+            cv_.notify_all();
+            cv_.wait(lock, [&] { return release_block_; });
+        }
+        return Status::OK();
+    }
+
+    Status putSegmentDesc(SegmentDescRef&) override { return Status::OK(); }
+
+    Status deleteSegmentDesc(const std::string&) override {
+        return Status::OK();
+    }
+
+   private:
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::unordered_map<std::string, SegmentDescRef> descs_;
+    bool fail_next_ = false;
+    bool block_next_ = false;
+    bool entered_block_ = false;
+    bool release_block_ = false;
+    int get_count_ = 0;
+};
+
+SegmentDescRef makeRemoteDesc(const std::string& name, uint64_t addr,
+                              uint64_t length) {
+    auto desc = std::make_shared<SegmentDesc>();
+    desc->name = name;
+    desc->type = SegmentType::Memory;
+    desc->machine_id = "remote_machine";
+    MemorySegmentDesc detail;
+    detail.buffers.push_back(makeBuffer(addr, length));
+    desc->detail = std::move(detail);
+    return desc;
+}
+
+}  // namespace
+
+TEST(SegmentManagerTest, RefreshRemoteRejectsEmptyAndUncached) {
+    auto registry = std::make_unique<FakeSegmentRegistry>();
+    auto* registry_ptr = registry.get();
+    SegmentManager manager(std::move(registry));
+
+    EXPECT_FALSE(manager.refreshRemote("").ok());
+    EXPECT_FALSE(manager.refreshRemote("127.0.0.1:19999").ok());
+    EXPECT_EQ(registry_ptr->getCount(), 0);
+}
+
+TEST(SegmentManagerTest, RefreshRemoteUpdatesCachedDescAcrossThreads) {
+    auto registry = std::make_unique<FakeSegmentRegistry>();
+    auto* registry_ptr = registry.get();
+    const std::string peer = "127.0.0.1:20001";
+    registry_ptr->setDesc(peer, makeRemoteDesc(peer, 0x10000, 0x1000));
+
+    SegmentManager manager(std::move(registry));
+    SegmentID handle = 0;
+    ASSERT_TRUE(manager.openRemote(handle, peer).ok());
+
+    SegmentDescRef initial_main;
+    ASSERT_TRUE(manager.getRemoteCached(initial_main, handle).ok());
+    ASSERT_EQ(buffersOf(initial_main).size(), 1u);
+    EXPECT_EQ(buffersOf(initial_main)[0].addr, 0x10000u);
+
+    // Populate a separate worker thread's TLS cache before refresh.
+    std::atomic<bool> worker_primed{false};
+    std::atomic<bool> start_recheck{false};
+    uint64_t worker_before = 0;
+    uint64_t worker_after = 0;
+    std::thread worker([&] {
+        SegmentDescRef ref;
+        ASSERT_TRUE(manager.getRemoteCached(ref, handle).ok());
+        worker_before = buffersOf(ref)[0].addr;
+        worker_primed.store(true, std::memory_order_release);
+        while (!start_recheck.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        SegmentDescRef refreshed;
+        ASSERT_TRUE(manager.getRemoteCached(refreshed, handle).ok());
+        worker_after = buffersOf(refreshed)[0].addr;
+    });
+
+    while (!worker_primed.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    registry_ptr->setDesc(peer, makeRemoteDesc(peer, 0x20000, 0x2000));
+    const int fetches_before = registry_ptr->getCount();
+    ASSERT_TRUE(manager.refreshRemote(peer).ok());
+    EXPECT_EQ(registry_ptr->getCount(), fetches_before + 1);
+
+    // Calling thread immediately serves the refreshed descriptor from cache
+    // without an extra registry fetch, and the SegmentID stays stable.
+    SegmentID handle_after = 0;
+    ASSERT_TRUE(manager.openRemote(handle_after, peer).ok());
+    EXPECT_EQ(handle_after, handle);
+    SegmentDescRef refreshed_main;
+    ASSERT_TRUE(manager.getRemoteCached(refreshed_main, handle).ok());
+    EXPECT_EQ(buffersOf(refreshed_main)[0].addr, 0x20000u);
+    EXPECT_EQ(registry_ptr->getCount(), fetches_before + 1);
+
+    // Other threads observe the version bump and reload the updated desc.
+    start_recheck.store(true, std::memory_order_release);
+    worker.join();
+    EXPECT_EQ(worker_before, 0x10000u);
+    EXPECT_EQ(worker_after, 0x20000u);
+
+    // Registry errors propagate cleanly to the caller.
+    registry_ptr->setFailNext(true);
+    EXPECT_FALSE(manager.refreshRemote(peer).ok());
+}
+
+TEST(SegmentManagerTest,
+     RefreshRemoteDoesNotPinStaleDescOnConcurrentInvalidation) {
+    auto registry = std::make_unique<FakeSegmentRegistry>();
+    auto* registry_ptr = registry.get();
+    const std::string peer = "127.0.0.1:20002";
+    registry_ptr->setDesc(peer, makeRemoteDesc(peer, 0x10000, 0x1000));
+
+    SegmentManager manager(std::move(registry));
+    SegmentID handle = 0;
+    ASSERT_TRUE(manager.openRemote(handle, peer).ok());
+
+    registry_ptr->blockNextGet();
+    uint64_t addr_after_refresh = 0;
+    Status refresh_status = Status::OK();
+    std::thread refresher([&] {
+        refresh_status = manager.refreshRemote(peer);
+        SegmentDescRef ref;
+        ASSERT_TRUE(manager.getRemoteCached(ref, handle).ok());
+        addr_after_refresh = buffersOf(ref)[0].addr;
+    });
+
+    // Wait until refreshRemote has fetched the stale 0x10000 snapshot and is
+    // paused before installing it, then publish a newer descriptor and bump
+    // version_ via invalidateAllCacheForRemote.
+    registry_ptr->waitUntilGetBlocked();
+    registry_ptr->setDesc(peer, makeRemoteDesc(peer, 0x30000, 0x3000));
+    ASSERT_TRUE(manager.invalidateAllCacheForRemote(peer).ok());
+    registry_ptr->releaseBlockedGet();
+    refresher.join();
+
+    EXPECT_TRUE(refresh_status.ok());
+    EXPECT_EQ(addr_after_refresh, 0x30000u);
 }
 
 }  // namespace tent

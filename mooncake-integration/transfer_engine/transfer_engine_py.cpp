@@ -338,6 +338,10 @@ TransferEnginePy::TransferEnginePy() {
 }
 
 TransferEnginePy::~TransferEnginePy() {
+    {
+        std::lock_guard<std::mutex> guard(async_batch_mutex_);
+        async_batch_meta_.clear();
+    }
     for (auto& handle : handle_map_) engine_->closeSegment(handle.second);
     handle_map_.clear();
     engine_.reset();
@@ -1298,6 +1302,7 @@ batch_id_t TransferEnginePy::batchTransferAsync(
     const int nic_hint_id = resolveNicHint(nic_hint);
     std::vector<TransferRequest> entries;
     batch_id_t batch_id = 0;
+    uint64_t total_length = 0;
     for (size_t i = 0; i < batch_size; ++i) {
         TransferRequest entry;
         if (opcode == TransferOpcode::WRITE) {
@@ -1313,16 +1318,24 @@ batch_id_t TransferEnginePy::batchTransferAsync(
         entry.transport_hint = parseTransportHint(transport_hint);
         entry.nic_hint = nic_hint_id;
         entries.push_back(entry);
+        const uint64_t len = lengths[i];
+        total_length =
+            (total_length > std::numeric_limits<uint64_t>::max() - len)
+                ? std::numeric_limits<uint64_t>::max()
+                : total_length + len;
     }
 
+    const bool use_tent = engine_->isUsingTent();
+    int64_t start_ts = 0;
     for (int retry = 0; retry < max_retry; ++retry) {
         batch_id = engine_->allocateBatchID(batch_size);
         if (!Transport::isValidBatchID(batch_id)) {
             return 0;
         }
-        if (!engine_->isUsingTent()) {
+        start_ts = getCurrentTimeInNano();
+        if (!use_tent) {
             auto batch_desc = reinterpret_cast<BatchDesc*>(batch_id);
-            batch_desc->start_timestamp = getCurrentTimeInNano();
+            batch_desc->start_timestamp = start_ts;
         }
 
         if (enable_completion_notification) {
@@ -1341,8 +1354,12 @@ batch_id_t TransferEnginePy::batchTransferAsync(
             }
         }
 
+        if (use_tent) {
+            recordAsyncBatchMeta(batch_id, start_ts, total_length);
+        }
         Status s = engine_->submitTransfer(batch_id, entries);
         if (!s.ok()) {
+            if (use_tent) eraseAsyncBatchMeta(batch_id);
             engine_->freeBatchID(batch_id);
             if (enable_completion_notification &&
                 s.IsCompletionNotificationUnsupported()) {
@@ -1357,6 +1374,27 @@ batch_id_t TransferEnginePy::batchTransferAsync(
     return batch_id;
 }
 
+void TransferEnginePy::recordAsyncBatchMeta(batch_id_t batch_id,
+                                            int64_t start_ts,
+                                            uint64_t total_length) {
+    std::lock_guard<std::mutex> guard(async_batch_mutex_);
+    async_batch_meta_[batch_id] = AsyncBatchMeta{start_ts, total_length};
+}
+
+bool TransferEnginePy::lookupAsyncBatchMeta(batch_id_t batch_id,
+                                            AsyncBatchMeta& out) {
+    std::lock_guard<std::mutex> guard(async_batch_mutex_);
+    auto it = async_batch_meta_.find(batch_id);
+    if (it == async_batch_meta_.end()) return false;
+    out = it->second;
+    return true;
+}
+
+void TransferEnginePy::eraseAsyncBatchMeta(batch_id_t batch_id) {
+    std::lock_guard<std::mutex> guard(async_batch_mutex_);
+    async_batch_meta_.erase(batch_id);
+}
+
 int TransferEnginePy::getBatchTransferStatus(
     const std::vector<batch_id_t>& batch_ids) {
     py::gil_scoped_release release;
@@ -1369,41 +1407,61 @@ int TransferEnginePy::getBatchTransferStatus(
     const bool use_tent = engine_->isUsingTent();
     const auto call_start_ts = getCurrentTimeInNano();
     TransferStatus status;
-    std::unordered_map<batch_id_t, int64_t> timeout_table{};
+    struct BatchWaitEntry {
+        int64_t start_timestamp;
+        int64_t timeout_ns;
+    };
+    auto compute_timeout_ns = [this](uint64_t total_length) -> int64_t {
+        constexpr uint64_t kMaxInt64 =
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        if (total_length >= kMaxInt64 ||
+            transfer_timeout_nsec_ >= kMaxInt64 - total_length) {
+            return std::numeric_limits<int64_t>::max();
+        }
+        return static_cast<int64_t>(total_length + transfer_timeout_nsec_);
+    };
+    std::unordered_map<batch_id_t, BatchWaitEntry> timeout_table{};
     for (auto& batch_id : batch_ids) {
-        int64_t total_length = 0;
-        if (!use_tent) {
+        if (use_tent) {
+            AsyncBatchMeta meta{call_start_ts, 0};
+            lookupAsyncBatchMeta(batch_id, meta);
+            timeout_table[batch_id] = BatchWaitEntry{
+                meta.start_timestamp, compute_timeout_ns(meta.total_length)};
+        } else {
+            uint64_t total_length = 0;
             auto batch_desc = reinterpret_cast<BatchDesc*>(batch_id);
             const size_t task_count = batch_desc->task_list.size();
 
             for (size_t task_id = 0; task_id < task_count; task_id++) {
                 auto& task = batch_desc->task_list[task_id];
                 for (auto& slice : task.slice_list) {
-                    total_length += slice->length;
+                    const uint64_t len = slice->length;
+                    total_length = (total_length >
+                                    std::numeric_limits<uint64_t>::max() - len)
+                                       ? std::numeric_limits<uint64_t>::max()
+                                       : total_length + len;
                 }
             }
+            timeout_table[batch_id] = BatchWaitEntry{
+                batch_desc->start_timestamp, compute_timeout_ns(total_length)};
         }
-
-        timeout_table[batch_id] = total_length + transfer_timeout_nsec_;
     }
 
     bool failed_or_timeout = false;
     std::unordered_set<batch_id_t> remove_ids{};
     while (!timeout_table.empty() && !failed_or_timeout) {
         for (auto& entry : timeout_table) {
-            const auto start_timestamp =
-                use_tent ? call_start_ts
-                         : reinterpret_cast<BatchDesc*>(entry.first)
-                               ->start_timestamp;
             Status s = engine_->getBatchTransferStatus(entry.first, status);
             if (!s.ok()) {
                 failed_or_timeout = true;
                 break;
             }
             if (status.s == TransferStatusEnum::COMPLETED) {
+                if (use_tent) eraseAsyncBatchMeta(entry.first);
                 engine_->freeBatchID(entry.first);
                 LOG(INFO) << "Batch Transfer completed!";
                 remove_ids.insert(entry.first);
+                continue;
             } else if (status.s == TransferStatusEnum::FAILED) {
                 failed_or_timeout = true;
             } else if (status.s == TransferStatusEnum::TIMEOUT) {
@@ -1412,12 +1470,15 @@ int TransferEnginePy::getBatchTransferStatus(
             } else if (status.s != TransferStatusEnum::WAITING &&
                        status.s != TransferStatusEnum::PENDING) {
                 failed_or_timeout = true;
-            }
-            auto current_ts = getCurrentTimeInNano();
-            if (current_ts - start_timestamp > entry.second) {
-                LOG(INFO) << "Sync batch data transfer timeout after "
-                          << current_ts - start_timestamp << "ns";
-                failed_or_timeout = true;
+            } else {
+                auto current_ts = getCurrentTimeInNano();
+                if (current_ts - entry.second.start_timestamp >
+                    entry.second.timeout_ns) {
+                    LOG(INFO)
+                        << "Sync batch data transfer timeout after "
+                        << current_ts - entry.second.start_timestamp << "ns";
+                    failed_or_timeout = true;
+                }
             }
         }
 
@@ -1430,6 +1491,7 @@ int TransferEnginePy::getBatchTransferStatus(
 
     if (failed_or_timeout) {
         for (auto& entry : timeout_table) {
+            if (use_tent) eraseAsyncBatchMeta(entry.first);
             engine_->freeBatchID(entry.first);
         }
     }
@@ -1460,9 +1522,10 @@ batch_id_t TransferEnginePy::transferSubmitWrite(
     if (!Transport::isValidBatchID(batch_id)) {
         return 0;
     }
-    if (!engine_->isUsingTent()) {
-        reinterpret_cast<BatchDesc*>(batch_id)->start_timestamp =
-            getCurrentTimeInNano();
+    const bool use_tent = engine_->isUsingTent();
+    const auto start_ts = getCurrentTimeInNano();
+    if (!use_tent) {
+        reinterpret_cast<BatchDesc*>(batch_id)->start_timestamp = start_ts;
     }
     TransferRequest entry;
     entry.opcode = TransferRequest::WRITE;
@@ -1473,8 +1536,12 @@ batch_id_t TransferEnginePy::transferSubmitWrite(
     entry.transport_hint = parseTransportHint(transport_hint);
     entry.nic_hint = resolveNicHint(nic_hint);
 
+    if (use_tent) {
+        recordAsyncBatchMeta(batch_id, start_ts, length);
+    }
     Status s = engine_->submitTransfer(batch_id, {entry});
     if (!s.ok()) {
+        if (use_tent) eraseAsyncBatchMeta(batch_id);
         engine_->freeBatchID(batch_id);
         return 0;
     }
@@ -1486,9 +1553,11 @@ int TransferEnginePy::checkSingleBatchStatus(batch_id_t batch_id) {
     if (!engine_ || !Transport::isValidBatchID(batch_id)) {
         return -1;
     }
+    const bool use_tent = engine_->isUsingTent();
     TransferStatus status;
     Status s = engine_->getBatchTransferStatus(batch_id, status);
     if (!s.ok()) {
+        if (use_tent) eraseAsyncBatchMeta(batch_id);
         Status free_s = engine_->freeBatchID(batch_id);
         return (free_s.ok() || free_s.IsBatchCleanupDeferred()) ? -2 : -1;
     }
@@ -1497,10 +1566,12 @@ int TransferEnginePy::checkSingleBatchStatus(batch_id_t batch_id) {
         return 0;
     }
     if (status.s == TransferStatusEnum::COMPLETED) {
+        if (use_tent) eraseAsyncBatchMeta(batch_id);
         engine_->freeBatchID(batch_id);
         return 1;
     }
     if (status.s == TransferStatusEnum::TIMEOUT) {
+        if (use_tent) eraseAsyncBatchMeta(batch_id);
         engine_->freeBatchID(batch_id);
         return -2;
     }
@@ -1510,7 +1581,7 @@ int TransferEnginePy::checkSingleBatchStatus(batch_id_t batch_id) {
     // tasks may still have DMA in flight. Check per-task drainage before
     // freeing BatchDesc so undrained/timed-out batches return -2 instead of -1.
     bool all_tasks_drained = true;
-    if (!engine_->isUsingTent()) {
+    if (!use_tent) {
         auto* batch_desc = reinterpret_cast<BatchDesc*>(batch_id);
         const size_t task_count = batch_desc->task_list.size();
         for (size_t task_id = 0; task_id < task_count; ++task_id) {
@@ -1529,6 +1600,7 @@ int TransferEnginePy::checkSingleBatchStatus(batch_id_t batch_id) {
             }
         }
     }
+    if (use_tent) eraseAsyncBatchMeta(batch_id);
     engine_->freeBatchID(batch_id);
     return all_tasks_drained ? -1 : -2;
 }
@@ -1924,9 +1996,7 @@ int TransferEnginePy::sendProbe(const std::string& peer_server_name) {
 int TransferEnginePy::refreshSession(const std::string& peer_server_name) {
     py::gil_scoped_release release;
     if (!engine_) return -1;
-    auto metadata = engine_->getMetadata();
-    if (!metadata) return ERR_NOT_IMPLEMENTED;
-    return metadata->refreshCachedSegment(peer_server_name);
+    return engine_->refreshCachedSegment(peer_server_name);
 }
 
 // Implementation of coro_rpc_interface binding function
@@ -2292,9 +2362,10 @@ NB_MODULE(engine, m) {
             .def("get_notifies", &TransferEnginePy::getNotifies)
             .def("refresh_session", &TransferEnginePy::refreshSession,
                  py::arg("peer_server_name"),
-                 "Refresh one cached peer descriptor on the classic backend. "
-                 "Returns 0 if metadata is accepted, including unchanged data; "
-                 "non-zero on failure. Does not prove data-plane health.")
+                 "Refresh one cached peer descriptor on the classic or TENT "
+                 "backend. Returns 0 if metadata is accepted, including "
+                 "unchanged data; non-zero on failure. Does not prove "
+                 "data-plane health.")
             .def("send_probe", &TransferEnginePy::sendProbe,
                  py::arg("peer_server_name"),
                  "Send a JSON-RPC probe to peer to verify reachability. "
@@ -2333,6 +2404,9 @@ NB_MODULE(engine, m) {
                 }
                 // Non-blocking ownership release: OK or BatchCleanupDeferred
                 // both invalidate the handle. Does not poll status in a loop.
+                if (engine->isUsingTent()) {
+                    self.eraseAsyncBatchMeta(batch_id);
+                }
                 auto status = engine->freeBatchID(batch_id);
                 if (!status.ok() && !status.IsBatchCleanupDeferred()) {
                     throw std::runtime_error(status.ToString());

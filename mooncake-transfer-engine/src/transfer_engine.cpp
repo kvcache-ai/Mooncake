@@ -200,6 +200,12 @@ int TransferEngine::closeSegment(SegmentHandle handle) {
     return impl_->closeSegment(handle);
 }
 
+int TransferEngine::refreshCachedSegment(const std::string& segment_name) {
+    auto metadata = impl_ ? impl_->getMetadata() : nullptr;
+    if (!metadata) return ERR_NOT_IMPLEMENTED;
+    return metadata->refreshCachedSegment(segment_name);
+}
+
 int TransferEngine::removeLocalSegment(const std::string& segment_name) {
     return impl_->removeLocalSegment(segment_name);
 }
@@ -900,6 +906,17 @@ int TransferEngine::closeSegment(SegmentHandle handle) {
         return tentToClassicError(status.code());
     } else
         return impl_->closeSegment(handle);
+}
+
+int TransferEngine::refreshCachedSegment(const std::string& segment_name) {
+    if (use_tent_) {
+        if (!impl_tent_) return ERR_CONTEXT;
+        auto status = impl_tent_->refreshSegment(segment_name);
+        return tentToClassicError(status.code());
+    }
+    auto metadata = impl_ ? impl_->getMetadata() : nullptr;
+    if (!metadata) return ERR_NOT_IMPLEMENTED;
+    return metadata->refreshCachedSegment(segment_name);
 }
 
 int TransferEngine::removeLocalSegment(const std::string& segment_name) {

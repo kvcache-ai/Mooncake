@@ -313,6 +313,8 @@ class TransferEnginePy {
 
     std::shared_ptr<TransferEngine> getEngine() const { return engine_; }
 
+    void eraseAsyncBatchMeta(batch_id_t batch_id);
+
     // Experimental: the caller must globally fence transfers and exclude all
     // concurrent submissions and memory registration changes. This mutex does
     // not establish engine-wide quiescence. Failure can leave a partial reset.
@@ -358,6 +360,16 @@ class TransferEnginePy {
 
     int checkSingleBatchStatus(batch_id_t batch_id);
 
+    struct AsyncBatchMeta {
+        int64_t start_timestamp;
+        uint64_t total_length;
+    };
+
+    void recordAsyncBatchMeta(batch_id_t batch_id, int64_t start_ts,
+                              uint64_t total_length);
+
+    bool lookupAsyncBatchMeta(batch_id_t batch_id, AsyncBatchMeta &out);
+
     char *allocateRawBuffer(size_t capacity);
 
     int findClassId(size_t size);
@@ -369,6 +381,8 @@ class TransferEnginePy {
     Transport *xport_;
 
     std::mutex mutex_;
+    std::mutex async_batch_mutex_;
+    std::unordered_map<batch_id_t, AsyncBatchMeta> async_batch_meta_;
     std::vector<std::stack<char *>> free_list_;
     std::vector<char *> buffer_list_;
     std::unordered_set<char *> large_buffer_list_;

@@ -123,6 +123,27 @@ if(WITH_TE)
     endif()
   endif()
 
+  if(BUILD_UNIT_TESTS)
+    if(USE_TENT)
+      set(_mc_py_test_ld_path
+          "$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$ENV{LD_LIBRARY_PATH}"
+      )
+    else()
+      set(_mc_py_test_ld_path
+          "$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:asio_shared>:$ENV{LD_LIBRARY_PATH}"
+      )
+    endif()
+    add_test(
+      NAME classic_python_refresh_and_async_status_test
+      COMMAND
+        ${CMAKE_COMMAND} -E env MC_USE_TENT=0 MOONCAKE_LOCAL_HOSTNAME=127.0.0.1
+        PYTHONPATH=$<TARGET_FILE_DIR:engine>
+        LD_LIBRARY_PATH=${_mc_py_test_ld_path} ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tent_refresh_and_async_status.py)
+    set_tests_properties(classic_python_refresh_and_async_status_test
+                         PROPERTIES TIMEOUT 60)
+  endif()
+
   if(BUILD_UNIT_TESTS AND USE_TENT)
     add_test(
       NAME tent_python_send_probe_test
@@ -143,6 +164,17 @@ if(WITH_TE)
         ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tent_first_buffer.py)
     set_tests_properties(tent_python_first_buffer_test PROPERTIES TIMEOUT 60)
+    add_test(
+      NAME tent_python_refresh_and_async_status_test
+      COMMAND
+        ${CMAKE_COMMAND} -E env MC_USE_TENT=1 MOONCAKE_LOCAL_HOSTNAME=127.0.0.1
+        "MC_TENT_CONF={\"transports\":{\"rdma\":{\"enable\":false},\"tcp\":{\"enable\":true},\"gds\":{\"enable\":false},\"shm\":{\"enable\":false}}}"
+        PYTHONPATH=$<TARGET_FILE_DIR:engine>
+        LD_LIBRARY_PATH=$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$ENV{LD_LIBRARY_PATH}
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tent_refresh_and_async_status.py)
+    set_tests_properties(tent_python_refresh_and_async_status_test
+                         PROPERTIES TIMEOUT 60)
   endif()
 endif()
 

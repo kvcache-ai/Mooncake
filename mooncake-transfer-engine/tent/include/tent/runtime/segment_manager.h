@@ -55,6 +55,11 @@ class SegmentManager {
 
     Status closeRemote(SegmentID handle);
 
+    // Strictly re-fetches an already-opened remote segment's descriptor and
+    // invalidates all thread-local caches on success. Does not open uncached
+    // segments.
+    Status refreshRemote(const std::string &segment_name);
+
     // Use `withCachedSegment()` when you want automatic
     // cache invalidation and retry on stale segment cache.
     Status getRemoteCached(SegmentDesc *&desc, SegmentID handle);
