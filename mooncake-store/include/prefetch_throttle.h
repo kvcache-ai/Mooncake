@@ -101,12 +101,14 @@ class PrefetchThrottle {
     // With dedup disabled (ttl == 0) every key passes and NO entry is
     // stored: expired entries would never be swept (MaybeSweep is driven by
     // the TTL), so recording them would grow the table without bound.
-    std::vector<std::string> reserve(const std::vector<std::string>& keys) {
+    std::vector<std::string> reserve(const std::vector<std::string>& keys,
+                                     int64_t* reserved_at = nullptr) {
         const int64_t ttl_ms = dedup_ttl_ms_.load(std::memory_order_relaxed);
         if (ttl_ms <= 0) {
             return keys;
         }
         const int64_t now = NowMs();
+        if (reserved_at) *reserved_at = now;
         std::vector<std::string> out;
         out.reserve(keys.size());
         for (const auto& key : keys) {
@@ -123,6 +125,23 @@ class PrefetchThrottle {
             out.push_back(key);
         }
         return out;
+    }
+
+    // A queued job can outlive the dedup TTL. Only shorten the backoff
+    // for untouched reservations belonging to this job.
+    void markSkipped(const std::string& key, int64_t reserved_at) {
+        // Get-side kicks bypass global cooldown. Keep a shorter dedup TTL.
+        if (cooldown_ms_.load(std::memory_order_relaxed) >=
+            dedup_ttl_ms_.load(std::memory_order_relaxed)) {
+            return;
+        }
+        Shard& shard = ShardFor(key);
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto it = shard.entries.find(key);
+        if (it != shard.entries.end() && it->second.trigger_ms == reserved_at &&
+            it->second.state == State::kTriggered) {
+            it->second.state = State::kFailed;
+        }
     }
 
     void markInFlight(const std::string& key) {

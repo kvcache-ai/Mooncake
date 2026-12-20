@@ -84,6 +84,46 @@ TEST(PrefetchThrottleTest, FailedKeyRetriesAfterBackoffNotFullTtl) {
     EXPECT_EQ(throttle.reserve({"a"}).size(), 1u);
 }
 
+TEST(PrefetchThrottleTest, SkippedKeysRetryWithoutResettingOtherReservations) {
+    PrefetchThrottle throttle;
+    throttle.configure(/*cooldown_sec=*/0, /*dedup_ttl_sec=*/30);
+    int64_t stamp = -1;
+    const auto keys = MakeKeys("local", 4);
+    ASSERT_EQ(throttle.reserve(keys, &stamp), keys);
+    throttle.markInFlight(keys[1]);
+    throttle.markCompleted(keys[2]);
+    for (const auto& key : keys) throttle.markSkipped(key, stamp - 1);
+    EXPECT_TRUE(throttle.reserve(keys).empty());
+    for (const auto& key : keys) throttle.markSkipped(key, stamp);
+    EXPECT_EQ(throttle.reserve(keys),
+              (std::vector<std::string>{keys[0], keys[3]}));
+    EXPECT_EQ(throttle.stateOf(keys[1]), PrefetchThrottle::State::kInFlight);
+    EXPECT_EQ(throttle.stateOf(keys[2]), PrefetchThrottle::State::kCompleted);
+}
+
+TEST(PrefetchThrottleTest, SkippingDoesNotExtendShortDedupTtl) {
+    PrefetchThrottle throttle;
+    throttle.configure(/*cooldown_sec=*/30, /*dedup_ttl_sec=*/1);
+    int64_t stamp = -1;
+    const std::vector<std::string> keys{"failed", "skipped"};
+    ASSERT_EQ(throttle.reserve(keys, &stamp), keys);
+    throttle.markInFlight("failed");
+    throttle.markFailed("failed");
+    throttle.enterCooldown();
+    throttle.markSkipped("skipped", stamp);
+    EXPECT_TRUE(throttle.reserve(keys).empty());
+
+    // A get-side kick bypasses global cooldown but still calls reserve().
+    const auto deadline = stamp + 5000;
+    std::vector<std::string> retry;
+    while ((retry = throttle.reserve(keys)).empty()) {
+        ASSERT_LT(PrefetchThrottle::NowMs(), deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(throttle.inCooldown());
+    EXPECT_EQ(retry, std::vector<std::string>{"skipped"});
+}
+
 TEST(PrefetchThrottleTest, CooldownBlocksUntilWindowExpires) {
     PrefetchThrottle throttle;
     throttle.configure(1, 60);

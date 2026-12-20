@@ -12,10 +12,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -139,6 +143,100 @@ class PrefetchTeardownTest : public ::testing::Test {
     std::shared_ptr<DummyClient> dummy_;
     std::unique_ptr<coro_rpc::coro_rpc_server> server_;
 };
+
+class PrefetchPressureTest : public PrefetchTeardownTest {
+   protected:
+    void SetUp() override {
+        char path[] = "/tmp/mc-prefetch-XXXXXX";
+        ASSERT_NE(mkdtemp(path), nullptr);
+        root_ = path;
+        ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                      .set_rpc_port(0)
+                                      .set_http_metrics_port(0)
+                                      .set_http_metadata_port(0)
+                                      .set_enable_offload(true)
+                                      .build()));
+        client_ = RealClient::create();
+        ConfigDict config = {
+            {CONFIG_KEY_LOCAL_HOSTNAME, "127.0.0.1"},
+            {CONFIG_KEY_METADATA_SERVER, "P2PHANDSHAKE"},
+            {CONFIG_KEY_GLOBAL_SEGMENT_SIZE, "0"},
+            {CONFIG_KEY_LOCAL_BUFFER_SIZE, "16777216"},
+            {CONFIG_KEY_PROTOCOL, "tcp"},
+            {CONFIG_KEY_MASTER_SERVER_ADDR, master_.master_address()},
+            {CONFIG_KEY_ENABLE_SSD_PREFETCH, "true"},
+            {"enable_ssd_offload", "true"},
+            {"ssd_offload_path", root_},
+            {"ipc_socket_path", IpcPath()},
+        };
+        // Avoid waiting for two full offload heartbeat intervals in CI.
+        constexpr auto interval = "MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS";
+        std::optional<std::string> previous;
+        if (const char* old = std::getenv(interval)) previous = old;
+        ASSERT_EQ(setenv(interval, "1", 1), 0);
+        auto setup = client_->setup_internal(config);
+        if (previous) {
+            setenv(interval, previous->c_str(), 1);
+        } else {
+            unsetenv(interval);
+        }
+        ASSERT_TRUE(setup.has_value());
+    }
+
+    void TearDown() override {
+        PrefetchTeardownTest::TearDown();
+        if (!root_.empty()) std::filesystem::remove_all(root_);
+    }
+
+    std::string root_;
+};
+
+TEST_F(PrefetchPressureTest, LocalPressureStopsAcrossMetadataChunks) {
+    std::vector<std::string> segments;
+    ASSERT_EQ(
+        client_->allocateAndMountSegment(16 << 20, "tcp", "cpu:0", segments),
+        0);
+    // One key beyond the 128-key metadata chunk.
+    std::vector<std::string> keys;
+    const std::string value(4096, 'x');
+    for (int i = 0; i < 129; ++i) {
+        keys.push_back("pressure_" + std::to_string(i));
+        ASSERT_EQ(client_->put(keys.back(), std::span<const char>(value)), 0);
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    for (;;) {
+        auto replicas = client_->batch_get_replica_desc(keys);
+        if (replicas.size() == keys.size() &&
+            std::all_of(
+                replicas.begin(), replicas.end(), [](const auto& entry) {
+                    return std::any_of(entry.second.begin(), entry.second.end(),
+                                       [](const auto& r) {
+                                           return r.is_local_disk_replica();
+                                       });
+                })) {
+            break;
+        }
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    // Keep the SSD holder alive but leave no DRAM for promotion.
+    ASSERT_EQ(client_->unmountAndFreeSegment(segments), 0);
+    auto throttle = PrefetcherOrNull()->throttle();
+    ExistOptions options;
+    options.prefetch_to_memory = true;
+    ASSERT_EQ(client_->batchIsExist(keys, options),
+              std::vector<int>(keys.size(), 1));
+    ShutdownPrefetcher();
+    EXPECT_EQ(std::count_if(keys.begin(), keys.end(),
+                            [&](const auto& key) {
+                                return throttle->promoteAttempted(key);
+                            }),
+              1);
+    for (const auto& key : keys) {
+        EXPECT_EQ(throttle->stateOf(key), PrefetchThrottle::State::kFailed);
+    }
+}
 
 TEST_F(PrefetchTeardownTest, CloseJoinsBlockedPrefetchJob) {
     ASSERT_NE(PrefetcherOrNull(), nullptr)
