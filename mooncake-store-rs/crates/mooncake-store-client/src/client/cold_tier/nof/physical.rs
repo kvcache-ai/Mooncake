@@ -57,6 +57,14 @@ pub trait NofHealth: Send + Sync {
 /// The executor derives its persistent layout from the opaque object key. A value may be one
 /// record or multiple executor-private records.
 pub trait NofPhysicalWrite: Send + Sync {
+    /// Rejects a write before provider I/O.
+    ///
+    /// Replacement deletes the current value first. A deterministic rejection has to happen
+    /// before that delete, or the old value is lost even though the new value was never stored.
+    fn validate_request(&self, _request: &NofPhysicalWriteRequest<'_>) -> Result<()> {
+        Ok(())
+    }
+
     fn put_batch(&self, requests: &[NofPhysicalWriteRequest<'_>]) -> Vec<Result<()>>;
 }
 

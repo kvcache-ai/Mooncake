@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import itertools
 import json
+import math
 import random
 import statistics
 import subprocess
@@ -10,7 +11,7 @@ from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 
-CONVERTER_VERSION = "2"
+CONVERTER_VERSION = "3"
 FORMAT = "mooncake-master-profile-v1"
 # Same bin ceiling as the C++ WeightedSampler receives.
 MAX_BINS = 32
@@ -274,6 +275,7 @@ def summarize(rows, replay, timestamp_scale, max_keys, max_batch, page_scale):
     read_requests = 0
     write_requests = 0
     read_access = Counter()
+    whole_pages = page_scale == int(page_scale)
     gaps_us = []
     previous_ms = None
     count = 0
@@ -284,10 +286,12 @@ def summarize(rows, replay, timestamp_scale, max_keys, max_batch, page_scale):
             pages = to_pages(len(hits), page_scale)
             read_sizes.extend(split_batches(pages, max_batch))
             read_keys += pages
-            # Count the hits in page units as well: the denominator is the
-            # written page count, so a trace whose block is smaller than a page
-            # must not inflate the hot-key share by counting blocks.
-            read_access.update(int(block * page_scale) for block in hits)
+            if whole_pages:
+                # Block IDs are opaque and may lose precision as floats.
+                read_access.update(hits)
+            else:
+                # Preserve the existing bucketing heuristic for fractional scales.
+                read_access.update(int(block * page_scale) for block in hits)
         if new_keys:
             write_requests += 1
             pages = to_pages(new_keys, page_scale)
@@ -316,20 +320,34 @@ def summarize(rows, replay, timestamp_scale, max_keys, max_batch, page_scale):
     }
 
 
-def hot_fraction(access, written_keys):
-    # Smallest share of the written key space that covers 80% of read hits.
-    # GeneratePlan sizes the hot window from the keys already written, so the
-    # denominator is the write count, not the number of keys that were hit.
+def hot_page_count(access, page_scale):
     total = sum(access.values())
-    if total == 0 or written_keys <= 0:
+    if total == 0:
+        return 0
+    if page_scale == int(page_scale):
+        pages = int(page_scale)
+        remaining = (4 * total * pages + 4) // 5
+    else:
+        pages = 1
+        remaining = math.ceil(0.8 * total)
+
+    # Each page in a fully hit block has the same frequency. Only the last
+    # block may contribute fewer pages than a whole block.
+    count = 0
+    for frequency in sorted(access.values(), reverse=True):
+        if remaining <= frequency * pages:
+            return count + (remaining + frequency - 1) // frequency
+        remaining -= frequency * pages
+        count += pages
+    return 0
+
+
+def hot_fraction(access, written_keys, page_scale=1):
+    # GeneratePlan sizes the hot window from the keys already written.
+    count = hot_page_count(access, page_scale)
+    if count == 0 or written_keys <= 0:
         return 0.15
-    ordered = sorted(access.values(), reverse=True)
-    running = 0
-    for index, value in enumerate(ordered, 1):
-        running += value
-        if running >= 0.8 * total:
-            return max(0.0001, min(1.0, round(index / written_keys, 4)))
-    return 1.0
+    return max(0.0001, min(1.0, round(count / written_keys, 4)))
 
 
 def histogram(sizes):
@@ -435,7 +453,9 @@ def build_profile(args, stats):
         # read or the write branch.
         "prefix_probe_ratio": 0.0,
         "prefix_probe_hit_ratio": 0.0,
-        "hot_key_fraction": hot_fraction(stats["read_access"], write_keys),
+        "hot_key_fraction": hot_fraction(
+            stats["read_access"], write_keys, args.page_scale
+        ),
         "hot_access_prob": 0.8,
         "put_batch_pmf": histogram(stats["write_sizes"]),
         "get_batch_pmf": histogram(stats["read_sizes"]),

@@ -44,6 +44,16 @@ and ordinary Reader execution between different participant sets. The inplace
 entry point retains its same-participant precondition; streaming does not relax
 it. Logical plan cache hits still require fresh runtime binding and guards.
 
+`get_chunks(generation, requests)` and `ack_chunks(generation, completions,
+consumer)` batch independent writers at one ordinal, preserving request order.
+Each triple contains `(writer, ordinal, digest)` or `(writer, ordinal, token)`.
+Malformed batches are rejected before any ACK. ACKs apply sequentially, so a
+later failure can leave a valid prefix acknowledged; all original per-chunk
+lease and failure checks remain in force. A matching static digest omits the
+record table before copying the response. Every returned nested field remains
+isolated from coordinator metadata; cold and mismatched requests retain the
+complete record table.
+
 ## Optional source packing
 
 `mooncake.reshard.weight.stream_chunks` provides `plan_chunks`, `chunk_nbytes`,
@@ -65,6 +75,22 @@ coverage; empty intersections are omitted. The count must be a positive integer
 no greater than the global axis extent. One partition returns the original
 shard. Views preserve dtype, global geometry, payload bytes, and adapter fields
 such as owner references, without allocating tensor storage.
+
+For target boundaries that differ from equal partitions, call
+`partition_source_views(shard, axis, boundaries=edges)` instead. Choose exactly
+one mode. Explicit global-axis edges must be strictly increasing integers,
+include zero and the global extent, and exclude booleans. The adapter derives
+these edges from actual target geometry; the SDK reuses the same intersection
+and aliasing view path for both modes.
+After validating the complete source box, partitioning clips only the selected
+axis; other dimensions retain their original shape and offset.
+
+`TiledCOOReadPlan.compact()` retains immutable execution geometry after the
+adapter has derived its framework columns from `tile_runs`. Its
+`CompactTiledCOOReadPlan` result omits source/target object graphs, packs signed
+64-bit geometry into bytes, and preserves larger integers losslessly. It reuses
+`bind_dense` and `bind_offsets` validation and retains no physical addresses.
+The adapter must still rebind fresh physical storage for each update.
 
 ```python
 from mooncake.reshard.weight.stream_chunks import iter_packed_chunks, plan_chunks

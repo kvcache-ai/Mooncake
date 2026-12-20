@@ -1,9 +1,14 @@
 #pragma once
 
+#include <atomic>
 #include <shared_mutex>
+#include <span>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
+#include "common/transparent_string_hash.h"
 #include "placement/index.h"
 #include "placement/replica_allocator.h"
 #include "segment/catalog.h"
@@ -22,8 +27,7 @@ class SegmentPool final {
     class WriteAccess;
     class ReadAccess;
 
-    explicit SegmentPool(RegionDriverRegistry region_drivers)
-        : region_drivers_(std::move(region_drivers)) {}
+    explicit SegmentPool(RegionDriverRegistry region_drivers);
     ~SegmentPool();
 
     WriteAccess AcquireWriteAccess();
@@ -38,19 +42,35 @@ class SegmentPool final {
         return ReplicaAllocator<Policy>(std::move(policy))
             .Allocate(access, request, diagnostics);
     }
+
     // Allocates one replica under the read lock, with no segment/kind fallback.
     tl::expected<Replica, ErrorCode> AllocateInSegment(
         std::string_view segment_name, AllocationCandidateKind kind,
-        size_t size, ReplicaType replica_type = ReplicaType::MEMORY) const;
+        size_t size, ReplicaType replica_type = ReplicaType::MEMORY,
+        std::span<const std::string> preferred_hca_names = {}) const;
 
     [[nodiscard]] StorageUsageSnapshot GetMemoryUsageSnapshot() const;
     [[nodiscard]] StorageUsage GetMemoryUsage() const noexcept {
-        return usage_tracker_->GetUsage();
+        return memory_usage_tracker_->GetUsage();
     }
+
+    [[nodiscard]] StorageUsageSnapshot GetNoFUsageSnapshot() const;
+    [[nodiscard]] StorageUsage GetNoFUsage() const noexcept {
+        return nof_usage_tracker_->GetUsage();
+    }
+
+    [[nodiscard]] bool HasNoFRegions() const noexcept {
+        return nof_region_count_.load(std::memory_order_acquire) > 0;
+    }
+
+    void ReleaseCapacityMetrics() noexcept;
 
    private:
     ScopedPlacementReadAccess AcquirePlacementAccess() const;
-    void ReleaseCapacityMetrics();
+    void ReleaseCapacityMetricsLocked() noexcept;
+    bool ExistsMemorySegmentNameLocked(std::string_view name) const;
+    bool IsMemorySegmentAllocatableLocked(std::string_view name) const;
+    bool HasAllocatedMemoryLocked(std::string_view name) const;
     RegionDriver* GetDriver(RegionKind kind);
     const RegionDriver* GetDriver(RegionKind kind) const;
     RegionResource* GetResource(const MountedRegion& mounted);
@@ -61,7 +81,15 @@ class SegmentPool final {
     RegionDriverRegistry region_drivers_;
     RegionCatalog catalog_;
     std::unordered_set<UUID, boost::hash<UUID>> capacity_accounted_region_ids_;
-    std::shared_ptr<StorageUsageTracker> usage_tracker_ =
+    std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>
+        fenced_drain_sources_;
+    std::unordered_map<std::string, std::unordered_set<UUID, boost::hash<UUID>>,
+                       TransparentStringHash, std::equal_to<>>
+        retained_unmounted_names_;
+    std::atomic<size_t> nof_region_count_{0};
+    std::shared_ptr<StorageUsageTracker> memory_usage_tracker_ =
+        std::make_shared<StorageUsageTracker>();
+    std::shared_ptr<StorageUsageTracker> nof_usage_tracker_ =
         std::make_shared<StorageUsageTracker>();
 };
 
