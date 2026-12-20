@@ -855,15 +855,14 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
     }
 }
 
-void Client::EnterHaRuntimeMode() {
+void Client::EnterRuntimeMode() {
+    // Both HA and direct clients use fast-fail heartbeats and reconnect probes
+    // after initialization. Foreground RPCs keep their usual retry policy.
+    master_client_.EnableHaConnectionPolicy();
+
     if (!leader_coordinator_) {
         return;
     }
-
-    // Foreground RPCs keep their normal retry policy. Only the HA heartbeat
-    // and leader-readiness probes use the separately configured fast-fail
-    // control pool once initialization has completed.
-    master_client_.EnableHaConnectionPolicy();
 
     // Failed initialization attempts must not join a blocking backend watch
     // before RealClient can retry with a different Store endpoint.
@@ -1451,7 +1450,7 @@ Client::CreateWithError(const std::string& local_hostname,
     // this only performs RPC calls
     if (protocol == "rpc_only") {
         LOG(INFO) << "Use rpc only. Skip initializing transfer engine.";
-        client->EnterHaRuntimeMode();
+        client->EnterRuntimeMode();
         return client;
     }
 
@@ -1480,7 +1479,7 @@ Client::CreateWithError(const std::string& local_hostname,
         LOG(ERROR) << "Failed to initialize local hot cache";
     }
 
-    client->EnterHaRuntimeMode();
+    client->EnterRuntimeMode();
     return client;
 }
 

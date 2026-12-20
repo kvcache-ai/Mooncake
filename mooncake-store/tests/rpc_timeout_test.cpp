@@ -8,10 +8,8 @@
 //   3. The offload requester honors the same timeout and error mapping.
 //   4. MasterClient does not add its own retry delay around a failed leader
 //      connection; the HA monitor owns that retry schedule.
-//   5. HA MasterClient bounds failed leader connections while non-HA clients
-//      retain the default initial-connection retry policy.
-//   6. HA MasterClient bounds control-plane probes without changing the
-//      foreground RPC retry policy.
+//   5. HA and non-HA clients bound runtime heartbeats and readiness probes
+//      while retaining the initial and foreground RPC retry policy.
 //
 // The end-to-end test points a MasterClient at a "black hole" TCP listener: a
 // socket that accepts the connection (so connect() succeeds) but never sends a
@@ -20,6 +18,7 @@
 
 #include <gtest/gtest.h>
 #include <glog/logging.h>
+#include <ylt/coro_rpc/coro_rpc_server.hpp>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -33,11 +32,15 @@
 #include <vector>
 #include <optional>
 #include <string>
+#include <utility>
 
+#include "client_service.h"
 #include "master_client.h"
+#include "master_rpc_contract.h"
 #include "pyclient.h"
 #include "test_server_helpers.h"
 #include "types.h"
+#include "version.h"
 
 namespace mooncake {
 namespace {
@@ -113,6 +116,28 @@ class BlackHoleServer {
     uint16_t port_ = 0;
 };
 
+tl::expected<std::string, ErrorCode> ServiceReady() {
+    return GetMooncakeStoreVersion();
+}
+
+tl::expected<GetStorageConfigResponse, ErrorCode> GetStorageConfig() {
+    return GetStorageConfigResponse{};
+}
+
+tl::expected<void, ErrorCode> MountLocalDiskSegment(const UUID&, bool,
+                                                    const std::string&) {
+    return {};
+}
+
+tl::expected<std::vector<TaskAssignment>, ErrorCode> FetchTasks(const UUID&,
+                                                                size_t) {
+    return std::vector<TaskAssignment>{};
+}
+
+// Accept the heartbeat on an established connection but withhold the reply.
+void DropPing(coro_rpc::context<tl::expected<PingResponse, ErrorCode>>,
+              const UUID&) {}
+
 }  // namespace
 
 // Change #1 and #2: the new error code exists with the documented value and a
@@ -155,6 +180,50 @@ TEST_F(RpcTimeoutEnvTest, RpcTimesOutAgainstUnresponsiveMaster) {
         << "returned too early to be the configured timeout";
     EXPECT_LT(elapsed, 5000) << "did not honor MC_RPC_TIMEOUT_MS (default 30s "
                                 "timeout still active?)";
+}
+
+TEST_F(RpcTimeoutEnvTest, NonHaHeartbeatTimesOutBeforeForegroundDeadline) {
+    ASSERT_EQ(setenv("MC_RPC_TIMEOUT_MS", "6000", 1), 0);
+    coro_rpc::coro_rpc_server server(2, 0, "127.0.0.1");
+    server.register_handler<ServiceReady>(
+        coro_rpc::func_id<&MasterRpcContract::ServiceReady>());
+    server.register_handler<GetStorageConfig>(
+        coro_rpc::func_id<&MasterRpcContract::GetStorageConfig>());
+    server.register_handler<MountLocalDiskSegment>(
+        coro_rpc::func_id<&MasterRpcContract::MountLocalDiskSegment>());
+    server.register_handler<FetchTasks>(
+        coro_rpc::func_id<&MasterRpcContract::FetchTasks>());
+    server.register_handler<DropPing>(
+        coro_rpc::func_id<&MasterRpcContract::Ping>());
+    server.async_start();
+    ASSERT_FALSE(server.get_errc());
+
+    auto client =
+        Client::Create("127.0.0.1", "P2PHANDSHAKE", "rpc_only", std::nullopt,
+                       "127.0.0.1:" + std::to_string(server.port()));
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE((*client)->is_ping_healthy());
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_TRUE((*client)->MountLocalDiskSegment(false).has_value());
+    while ((*client)->is_ping_healthy() &&
+           std::chrono::steady_clock::now() - start < std::chrono::seconds(4)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_FALSE((*client)->is_ping_healthy());
+    EXPECT_GE(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(1500));
+}
+
+TEST_F(RpcTimeoutEnvTest, RuntimeReadinessProbeTimesOutAfterConnecting) {
+    ASSERT_EQ(setenv("MC_RPC_TIMEOUT_MS", "6000", 1), 0);
+    BlackHoleServer server;
+    MasterClient client(generate_uuid());
+    client.EnableHaConnectionPolicy();
+
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(client.Connect(server.address()), ErrorCode::RPC_TIMEOUT);
+    EXPECT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::seconds(4));
 }
 
 // #3909: tearing a client down while timeout-backed requests are in flight
@@ -316,18 +385,20 @@ TEST_F(RpcTimeoutEnvTest, TimeoutEnvOverridesAreOptIn) {
     ::unsetenv("MC_RPC_TIMEOUT_MS");
     ::unsetenv("MC_RPC_CONNECT_TIMEOUT_MS");
 
-    auto non_ha_config = detail::MakeMasterRpcClientPoolConfig();
-    EXPECT_EQ(non_ha_config.connect_retry_count, 3u);
-    EXPECT_EQ(non_ha_config.reconnect_wait_time,
-              std::chrono::milliseconds(1000));
-    EXPECT_EQ(non_ha_config.client_config.connect_timeout_duration,
+    auto foreground = detail::MakeMasterRpcClientPoolConfig();
+    EXPECT_EQ(foreground.connect_retry_count, 3u);
+    EXPECT_EQ(foreground.reconnect_wait_time, std::chrono::milliseconds(1000));
+    EXPECT_EQ(foreground.client_config.connect_timeout_duration,
               std::chrono::seconds(30));
 
-    auto ha_config = detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true);
-    EXPECT_EQ(ha_config.connect_retry_count, 0u);
-    EXPECT_EQ(ha_config.reconnect_wait_time, std::chrono::milliseconds(0));
-    EXPECT_EQ(ha_config.client_config.connect_timeout_duration,
+    auto control =
+        detail::MakeMasterRpcClientPoolConfig(/*runtime_control=*/true);
+    EXPECT_EQ(control.connect_retry_count, 0u);
+    EXPECT_EQ(control.reconnect_wait_time, std::chrono::milliseconds(0));
+    EXPECT_EQ(control.client_config.connect_timeout_duration,
               std::chrono::seconds(1));
+    EXPECT_EQ(control.client_config.request_timeout_duration,
+              std::chrono::seconds(2));
 
     StubClientConfig defaults;
     detail::ApplyRpcTimeoutOverrides(defaults,
@@ -350,7 +421,7 @@ TEST_F(RpcTimeoutEnvTest, TimeoutEnvOverridesAreOptIn) {
 
     // The master pool is built from the same helper, so it sees them too.
     auto master_config =
-        detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true);
+        detail::MakeMasterRpcClientPoolConfig(/*runtime_control=*/true);
     EXPECT_EQ(master_config.client_config.request_timeout_duration,
               std::chrono::milliseconds(1500));
     EXPECT_EQ(master_config.connect_retry_count, 0u);
@@ -361,6 +432,23 @@ TEST_F(RpcTimeoutEnvTest, TimeoutEnvOverridesAreOptIn) {
               std::chrono::seconds(30));
     EXPECT_EQ(original_master_config.client_config.connect_timeout_duration,
               std::chrono::seconds(30));
+}
+
+TEST_F(RpcTimeoutEnvTest, RuntimeControlCapsOnlyLongTimeouts) {
+    for (const auto& [timeout_ms, control_ms] :
+         {std::pair{-1, -1}, {0, 0}, {500, 500}, {6000, 2000}}) {
+        SCOPED_TRACE(timeout_ms);
+        ASSERT_EQ(
+            setenv("MC_RPC_TIMEOUT_MS", std::to_string(timeout_ms).c_str(), 1),
+            0);
+        auto foreground = detail::MakeMasterRpcClientPoolConfig();
+        auto control =
+            detail::MakeMasterRpcClientPoolConfig(/*runtime_control=*/true);
+        EXPECT_EQ(foreground.client_config.request_timeout_duration,
+                  std::chrono::milliseconds(timeout_ms));
+        EXPECT_EQ(control.client_config.request_timeout_duration,
+                  std::chrono::milliseconds(control_ms));
+    }
 }
 
 TEST_F(RpcTimeoutEnvTest, OverridesPreserveCallerPolicyAndUseResolvedValues) {
