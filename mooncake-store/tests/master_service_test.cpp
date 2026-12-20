@@ -6445,10 +6445,13 @@ TEST_F(MasterServiceTest, FirstCapacityWaiterGetsTheNextFreeSlot) {
     request.max_concurrency = 1;
     const auto job = service.CreateDrainJob(request);
     ASSERT_TRUE(job);
+    const auto start = std::chrono::steady_clock::now();
     MasterServiceTestPeer::RunDrainRoundForTesting(service);
-    const auto first =
-        MasterServiceTestPeer::FirstCapacityWaiterForTesting(service, *job);
+    std::chrono::steady_clock::time_point retry_at;
+    const auto first = MasterServiceTestPeer::FirstCapacityWaiterForTesting(
+        service, *job, &retry_at);
     ASSERT_FALSE(first.empty());
+    EXPECT_GE(retry_at, start + std::chrono::seconds(1));
 
     ASSERT_TRUE(service.Remove(filler, TenantId::Default(), /*force=*/true));
     MasterServiceTestPeer::RunDrainRoundForTesting(service);
@@ -6503,6 +6506,40 @@ TEST_F(MasterServiceTest, CapacityMissLeavesTheSlotForASmallerObject) {
                   .get_memory_descriptor()
                   .buffer_descriptor.transport_endpoint_,
               "target");
+}
+
+TEST_F(MasterServiceTest, CapacityWaitersLeaveProbeBudgetForReadyObjects) {
+    MasterService service(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build());
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    constexpr size_t unit = 64 * 1024;
+    const auto source = PrepareSimpleSegment(service, "source", 0x300000000);
+    PrepareSimpleSegment(service, "target", 0x400000000, 3 * unit);
+    for (int i = 0; i < 70; ++i) {
+        PutObjectOnSegment(service, source.client_id, "source", 2 * unit);
+    }
+    const auto small =
+        PutObjectOnSegment(service, source.client_id, "source", unit);
+    CreateDrainJobRequest request;
+    request.segments = {"source"};
+    request.max_concurrency = 2;
+    const auto job = service.CreateDrainJob(request);
+    ASSERT_TRUE(job);
+    MasterServiceTestPeer::QueueLargeWaitersForTesting(service, *job, small);
+    const auto first =
+        MasterServiceTestPeer::FirstCapacityWaiterForTesting(service, *job);
+    // The first reservation leaves one unit. None of the other 69 large
+    // objects fit, but the ready object does.
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    auto tasks = service.FetchTasks(source.client_id, 2);
+    ASSERT_TRUE(tasks);
+    ASSERT_EQ(tasks->size(), 2u);
+    ReplicaMovePayload payload;
+    struct_json::from_json(payload, tasks->front().payload);
+    EXPECT_EQ(payload.key, first);
+    struct_json::from_json(payload, tasks->back().payload);
+    EXPECT_EQ(payload.key, small);
+    EXPECT_EQ(service.QueryDrainJob(*job)->blocked_units, 69u);
 }
 
 TEST_F(MasterServiceTest, DrainReservationsCannotShareOneLargeAllocator) {

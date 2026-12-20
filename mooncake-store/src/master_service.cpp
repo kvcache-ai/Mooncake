@@ -12643,9 +12643,18 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
     // allowed in flight. Keep looking for smaller objects that can fit.
     constexpr size_t kMaxExtraProbes = 64;
     size_t budget = slots + kMaxExtraProbes;
+    // Probe the oldest waiter first, but leave half the budget for fresh
+    // work or due retries even when reservations block the entire prefix.
+    const size_t capacity_budget = budget / 2;
+    size_t capacity_probes = 0;
     std::deque<DrainCandidate> blocked_on_capacity;
     auto next_candidate = [&]() -> DrainCandidate {
-        if (!plan.capacity_wait.empty()) {
+        const bool other_work =
+            !plan.ready.empty() ||
+            (!plan.delayed.empty() && plan.delayed.front().retry_at <= now);
+        if (!plan.capacity_wait.empty() &&
+            (!other_work || capacity_probes < capacity_budget)) {
+            ++capacity_probes;
             auto pending = std::move(plan.capacity_wait.front());
             plan.capacity_wait.pop_front();
             --plan.blocked_units;
@@ -12690,8 +12699,8 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
             if (miss == DrainTargetMiss::kTargetsFull ||
                 miss == DrainTargetMiss::kNoRoom) {
                 // A task completion can free reserved space immediately.
-                // Only spend a retry on genuine pressure, at most once per
-                // sweep interval, even when completions wake us more often.
+                // Back off charging genuine pool pressure (1s, then 2s).
+                // Still probe on every wake so freed room is usable at once.
                 if (miss == DrainTargetMiss::kNoRoom &&
                     candidate.retry_at <= now) {
                     if (candidate.failed_attempts + 1 >= kMaxDrainUnitRetries) {
@@ -12700,8 +12709,8 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
                         continue;
                     }
                     ++candidate.failed_attempts;
-                    candidate.retry_at = now + std::chrono::milliseconds(
-                                                   kJobDispatchThreadSleepMs);
+                    candidate.retry_at =
+                        now + std::chrono::seconds(candidate.failed_attempts);
                     request_eviction = true;
                 }
                 candidate.blocked = true;
@@ -12758,10 +12767,16 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
         }
     }
 
-    // Restore the original order without selecting a blocked object twice.
-    while (!blocked_on_capacity.empty()) {
-        plan.capacity_wait.push_front(std::move(blocked_on_capacity.back()));
-        blocked_on_capacity.pop_back();
+    // Preserve first refusal for the oldest waiter. Rotate the rest so
+    // smaller waiters beyond the probe budget can also use partial room.
+    if (!blocked_on_capacity.empty()) {
+        plan.capacity_wait.push_front(std::move(blocked_on_capacity.front()));
+        blocked_on_capacity.pop_front();
+        while (!blocked_on_capacity.empty()) {
+            plan.capacity_wait.push_back(
+                std::move(blocked_on_capacity.front()));
+            blocked_on_capacity.pop_front();
+        }
     }
     if (request_eviction && drain_allow_eviction_ && eviction_ratio_ > 0.0) {
         need_mem_eviction_ = true;

@@ -2453,7 +2453,7 @@ class MasterService {
         std::vector<DrainSourceProgress> sources;
         std::deque<DrainCandidate> ready;
         std::deque<DrainCandidate> delayed;
-        // Unrestricted capacity waits and reservations retain dispatch order.
+        // The oldest capacity waiter gets the first probe each round.
         std::deque<DrainCandidate> capacity_wait;
         uint64_t blocked_units{0};
     };
