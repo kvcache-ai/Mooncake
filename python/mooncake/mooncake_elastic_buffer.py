@@ -2348,8 +2348,16 @@ class ElasticBuffer:
             return max(1, min(24, sm_count // 4))
         return max(1, min(40, sm_count // 2, num_experts * max(1, num_topk)))
 
+    def _require_num_experts(self, num_experts: Optional[int]) -> int:
+        if num_experts is None or num_experts % self.num_ranks:
+            raise ValueError(
+                "num_experts is required and must be divisible by num_ranks"
+            )
+        return num_experts
+
     def bind_layout(self, num_experts: int) -> ExpertLayout:
         """Bind once per MoE layer. Rebind after scaling or redistributing experts."""
+        num_experts = self._require_num_experts(num_experts)
         return ExpertLayout(self, num_experts, self.num_ranks, self._generation)
 
     def dispatch(
@@ -2412,8 +2420,7 @@ class ElasticBuffer:
                 raise AssertionError(
                     "topk_idx must be provided when cached handle is not provided"
                 )
-            if num_experts is None:
-                raise ValueError("num_experts is required for fresh dispatch")
+            num_experts = self._require_num_experts(num_experts)
             expert_alignment = 1 if expert_alignment is None else expert_alignment
             do_cpu_sync = True if do_cpu_sync is None else do_cpu_sync
         if do_expand:
