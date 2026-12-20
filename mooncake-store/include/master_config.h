@@ -119,6 +119,7 @@ struct MasterConfig {
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
+    bool drain_allow_eviction = false;
     bool allow_evict_soft_pinned_objects;
     double eviction_ratio;
     double eviction_high_watermark_ratio;
@@ -287,6 +288,7 @@ class MasterServiceSupervisorConfig {
     // Parameters with default values (optional parameters)
     double tenant_eviction_high_watermark_ratio =
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
+    bool drain_allow_eviction = false;
     uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
     uint64_t weight_migration_max_members_per_round =
@@ -400,6 +402,7 @@ class MasterServiceSupervisorConfig {
             config.weight_migration_max_members_per_round;
         weight_migration_max_bytes_per_round =
             config.weight_migration_max_bytes_per_round;
+        drain_allow_eviction = config.drain_allow_eviction;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
         eviction_ratio = config.eviction_ratio;
@@ -621,6 +624,7 @@ class WrappedMasterServiceConfig {
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
+    bool drain_allow_eviction = false;
     bool allow_evict_soft_pinned_objects =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
     bool enable_metric_reporting = true;
@@ -731,6 +735,7 @@ class WrappedMasterServiceConfig {
             config.weight_migration_max_members_per_round;
         weight_migration_max_bytes_per_round =
             config.weight_migration_max_bytes_per_round;
+        drain_allow_eviction = config.drain_allow_eviction;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
         enable_metric_reporting = config.metrics.enabled;
@@ -873,6 +878,7 @@ class WrappedMasterServiceConfig {
             config.weight_migration_max_members_per_round;
         weight_migration_max_bytes_per_round =
             config.weight_migration_max_bytes_per_round;
+        drain_allow_eviction = config.drain_allow_eviction;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
         enable_metric_reporting = metrics.enabled;
@@ -987,6 +993,7 @@ class MasterServiceConfigBuilder {
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round_ =
         DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
+    bool drain_allow_eviction_ = false;
     bool allow_evict_soft_pinned_objects_ =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
     double eviction_ratio_ = DEFAULT_EVICTION_RATIO;
@@ -1080,6 +1087,11 @@ class MasterServiceConfigBuilder {
     MasterServiceConfigBuilder& set_weight_migration_max_bytes_per_round(
         uint64_t max_bytes) {
         weight_migration_max_bytes_per_round_ = max_bytes;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_drain_allow_eviction(bool allow) {
+        drain_allow_eviction_ = allow;
         return *this;
     }
 
@@ -1401,6 +1413,7 @@ class MasterServiceConfig {
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
+    bool drain_allow_eviction = false;
     bool allow_evict_soft_pinned_objects =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
     double eviction_ratio = DEFAULT_EVICTION_RATIO;
@@ -1502,6 +1515,7 @@ class MasterServiceConfig {
             config.weight_migration_max_members_per_round;
         weight_migration_max_bytes_per_round =
             config.weight_migration_max_bytes_per_round;
+        drain_allow_eviction = config.drain_allow_eviction;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
         eviction_ratio = config.eviction_ratio;
@@ -1628,6 +1642,7 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
         weight_migration_max_members_per_round_;
     config.weight_migration_max_bytes_per_round =
         weight_migration_max_bytes_per_round_;
+    config.drain_allow_eviction = drain_allow_eviction_;
     config.allow_evict_soft_pinned_objects = allow_evict_soft_pinned_objects_;
     config.eviction_ratio = eviction_ratio_;
     config.eviction_high_watermark_ratio = eviction_high_watermark_ratio_;

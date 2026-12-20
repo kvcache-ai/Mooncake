@@ -518,6 +518,18 @@ class MasterServiceTestPeer {
         service.ProcessDrainJobs();
     }
 
+    static std::string FirstCapacityWaiterForTesting(MasterService& service,
+                                                     const UUID& job_id) {
+        std::shared_ptr<MasterService::DrainJob> job;
+        {
+            std::lock_guard lock(service.job_mutex_);
+            job = service.drain_jobs_.at(job_id);
+        }
+        std::lock_guard lock(job->mutex);
+        if (!job->plan || job->plan->capacity_wait.empty()) return {};
+        return job->plan->capacity_wait.front().object.key;
+    }
+
     static void MakeDrainRetriesDueForTesting(MasterService& service,
                                               const UUID& job_id) {
         std::shared_ptr<MasterService::DrainJob> job;
@@ -527,8 +539,11 @@ class MasterServiceTestPeer {
         }
         std::lock_guard lock(job->mutex);
         if (job->plan) {
-            for (auto& candidate : job->plan->delayed) {
-                candidate.retry_at = {};
+            for (auto* queue :
+                 {&job->plan->delayed, &job->plan->capacity_wait}) {
+                for (auto& candidate : *queue) {
+                    candidate.retry_at = {};
+                }
             }
         }
     }

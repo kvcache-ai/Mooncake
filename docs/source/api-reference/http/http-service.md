@@ -589,15 +589,20 @@ cleanup is complete, the job reaches `CANCELED` for a user cancellation or
 `TIMED_OUT` for a deadline. After a timeout, unfinished source segments stay
 `DRAINING` so a new job can resume draining them.
 
-A drain accounts for in-flight moves when choosing targets. If only those
-moves occupy the available space, the object waits without spending a retry.
-If the whole pool is full and eviction is enabled, the master requests
-eviction and retries. An untimed job can keep waiting if no space is freed.
+A drain accounts for unfinished moves on each target. When an object cannot
+fit, smaller objects can still use the available slots. Unrestricted drains
+retry capacity waiters first. With explicit targets or a fabric restriction,
+a lack of space puts the object behind ready work. Reservations alone do not
+consume retries. A full or unavailable target set consumes up to three attempts,
+spaced at least 500 ms apart. An object larger than every eligible native
+allocator fails immediately.
 
-With explicit `target_segments` or a fabric restriction, the master avoids
-pool-wide eviction. After three rounds without room, the object counts as
-failed. The same limit applies when all eligible targets fail to allocate
-the object. An object larger than every eligible target fails immediately.
+Drains do not request eviction by default. With `--drain_allow_eviction=true`
+and a positive eviction ratio, an unrestricted drain may request pool-wide
+eviction. This can discard source replicas as well as data on unrelated
+segments. A successful drain means the sources are empty. Only completed
+moves count toward migrated bytes. Explicit targets and fabric-restricted
+moves never request eviction. Normal watermark eviction is unchanged.
 
 #### `POST /api/v1/drain_jobs`
 Create an untimed drain job for the given segments. To set a deadline, use

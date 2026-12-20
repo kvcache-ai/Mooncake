@@ -179,6 +179,9 @@ DEFINE_uint64(weight_migration_max_bytes_per_round,
               mooncake::DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND,
               "Maximum managed weight logical bytes migrated per revision "
               "round");
+DEFINE_bool(drain_allow_eviction, false,
+            "Allow unrestricted drain jobs to request pool-wide eviction, "
+            "including replicas on the source. Disabled by default.");
 DEFINE_bool(allow_evict_soft_pinned_objects,
             mooncake::DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS,
             "Whether to allow eviction of soft pinned objects during eviction");
@@ -652,6 +655,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
         "weight_migration_max_bytes_per_round",
         &master_config.weight_migration_max_bytes_per_round,
         FLAGS_weight_migration_max_bytes_per_round);
+    default_config.GetBool("drain_allow_eviction",
+                           &master_config.drain_allow_eviction,
+                           FLAGS_drain_allow_eviction);
     default_config.GetBool("allow_evict_soft_pinned_objects",
                            &master_config.allow_evict_soft_pinned_objects,
                            FLAGS_allow_evict_soft_pinned_objects);
@@ -1031,6 +1037,11 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.weight_migration_max_bytes_per_round =
             FLAGS_weight_migration_max_bytes_per_round;
+    }
+    if (!conf_set ||
+        (google::GetCommandLineFlagInfo("drain_allow_eviction", &info) &&
+         !info.is_default)) {
+        master_config.drain_allow_eviction = FLAGS_drain_allow_eviction;
     }
     if ((google::GetCommandLineFlagInfo("allow_evict_soft_pinned_objects",
                                         &info) &&
@@ -1840,6 +1851,7 @@ int main(int argc, char* argv[]) {
         << master_config.weight_migration_max_members_per_round
         << ", weight_migration_max_bytes_per_round="
         << master_config.weight_migration_max_bytes_per_round
+        << ", drain_allow_eviction=" << master_config.drain_allow_eviction
         << ", allow_evict_soft_pinned_objects="
         << master_config.allow_evict_soft_pinned_objects
         << ", kv_cache_kind_evict=" << master_config.kv_cache_kind_evict

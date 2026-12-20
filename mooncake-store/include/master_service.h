@@ -1871,6 +1871,7 @@ class MasterService {
     const uint64_t default_kv_lease_ttl_;     // in milliseconds
     const uint64_t default_kv_soft_pin_ttl_;  // in milliseconds
     const uint64_t max_kv_soft_pin_ttl_;      // in milliseconds
+    const bool drain_allow_eviction_;
     const bool allow_evict_soft_pinned_objects_;
     const KVCacheKindPolicy kv_cache_kind_policy_;
 
@@ -2452,6 +2453,8 @@ class MasterService {
         std::vector<DrainSourceProgress> sources;
         std::deque<DrainCandidate> ready;
         std::deque<DrainCandidate> delayed;
+        // Unrestricted capacity waits and reservations retain dispatch order.
+        std::deque<DrainCandidate> capacity_wait;
         uint64_t blocked_units{0};
     };
 
@@ -2491,9 +2494,18 @@ class MasterService {
         size_t bytes;
     };
 
+    struct DrainReservations {
+        size_t bytes{0};
+        std::vector<size_t> objects;
+        void Add(size_t size) {
+            bytes += size;
+            objects.push_back(size);
+        }
+    };
+
     enum class DrainTargetMiss {
-        // No eligible memory segment is available.
-        kBusy,
+        // No usable target remains after placement filtering.
+        kNoTarget,
         // Every target lacks room for now, counting this job's moves.
         kTargetsFull,
         // As kTargetsFull, but a target could hold the object once some of
@@ -2543,7 +2555,7 @@ class MasterService {
         const DrainMove& move, const std::string& source_segment,
         const CreateDrainJobRequest& request,
         const std::unordered_set<std::string>* failed_targets,
-        const std::unordered_map<std::string, size_t>& pending_bytes);
+        const std::unordered_map<std::string, DrainReservations>& pending);
 
     std::atomic<bool> job_dispatch_active_{false};
     TimerScheduler::TimerPtr job_dispatch_timer_;

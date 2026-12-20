@@ -286,6 +286,18 @@ TEST(MasterServiceConfigTest, WeightCapabilityConfirmationPropagates) {
     EXPECT_TRUE(built.weight_management_oplog_capability_confirmed);
 }
 
+TEST(MasterServiceConfigTest, DrainEvictionRequiresOptIn) {
+    MasterConfig config{};
+    EXPECT_FALSE(config.drain_allow_eviction);
+    EXPECT_FALSE(MasterServiceConfig::builder().build().drain_allow_eviction);
+    config.drain_allow_eviction = true;
+    const MasterServiceSupervisorConfig supervisor(config);
+    EXPECT_TRUE(MasterServiceConfig(WrappedMasterServiceConfig(config, 1))
+                    .drain_allow_eviction);
+    EXPECT_TRUE(MasterServiceConfig(WrappedMasterServiceConfig(supervisor, 1))
+                    .drain_allow_eviction);
+}
+
 TEST(MasterServiceConfigTest, EvictionWorkerThreadsPropagates) {
     EXPECT_EQ(DEFAULT_EVICTION_WORKER_THREADS,
               MasterServiceConfig{}.eviction_worker_threads);

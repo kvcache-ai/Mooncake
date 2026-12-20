@@ -6394,9 +6394,167 @@ std::vector<std::string> RunPendingMoveTasks(MasterService& service,
 
 }  // namespace
 
-TEST_F(MasterServiceTest, DrainIntoFullTargetEvictsInsteadOfFailingMoves) {
-    auto service_config =
+TEST_F(MasterServiceTest, DrainDoesNotEvictItsOwnSourceByDefault) {
+    auto config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    constexpr size_t size = 64 * 1024;
+    const auto source = PrepareSimpleSegment(service, "source", 0x300000000);
+    PrepareSimpleSegment(service, "target", 0x400000000, size);
+    ReplicateConfig pinned;
+    pinned.preferred_segment = "target";
+    pinned.with_hard_pin = true;
+    PutCompletedObject(service, source.client_id, "full", pinned, size);
+    const auto key =
+        PutObjectOnSegment(service, source.client_id, "source", size);
+    CreateDrainJobRequest request;
+    request.segments = {"source"};
+    const auto job = service.CreateDrainJob(request);
+    ASSERT_TRUE(job);
+    const auto evictions =
+        MasterMetricManager::instance().get_mem_eviction_attempts();
+    for (int i = 0; i < 4; ++i) {
+        MasterServiceTestPeer::MakeDrainRetriesDueForTesting(service, *job);
+        MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    }
+    const auto result = service.QueryDrainJob(*job);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->status, JobStatus::FAILED);
+    EXPECT_EQ(result->migrated_bytes, 0u);
+    EXPECT_TRUE(service.GetReplicaList(key, TenantId::Default()));
+    EXPECT_EQ(MasterMetricManager::instance().get_mem_eviction_attempts(),
+              evictions);
+}
+
+TEST_F(MasterServiceTest, FirstCapacityWaiterGetsTheNextFreeSlot) {
+    auto config =
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    constexpr size_t size = 64 * 1024;
+    const auto source = PrepareSimpleSegment(service, "source", 0x300000000);
+    const auto target =
+        PrepareSimpleSegment(service, "target", 0x400000000, size);
+    const auto filler =
+        PutObjectOnSegment(service, target.client_id, "target", size);
+    PutObjectOnSegment(service, source.client_id, "source", size);
+    PutObjectOnSegment(service, source.client_id, "source", size);
+    CreateDrainJobRequest request;
+    request.segments = {"source"};
+    request.max_concurrency = 1;
+    const auto job = service.CreateDrainJob(request);
+    ASSERT_TRUE(job);
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    const auto first =
+        MasterServiceTestPeer::FirstCapacityWaiterForTesting(service, *job);
+    ASSERT_FALSE(first.empty());
+
+    ASSERT_TRUE(service.Remove(filler, TenantId::Default(), /*force=*/true));
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    ASSERT_TRUE(ExecutePendingMoveTasks(service, source.client_id));
+    const auto moved = service.GetReplicaList(first, TenantId::Default());
+    ASSERT_TRUE(moved);
+    ASSERT_EQ(moved->replicas.size(), 1u);
+    EXPECT_EQ(moved->replicas.front()
+                  .get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              "target");
+}
+
+TEST_F(MasterServiceTest, CapacityMissLeavesTheSlotForASmallerObject) {
+    auto config =
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    constexpr size_t unit = 64 * 1024;
+    const auto source = PrepareSimpleSegment(service, "source", 0x300000000);
+    const auto target =
+        PrepareSimpleSegment(service, "target", 0x400000000, 2 * unit);
+    PutObjectOnSegment(service, target.client_id, "target", unit);
+    const auto large =
+        PutObjectOnSegment(service, source.client_id, "source", 2 * unit);
+    ReplicateConfig placement;
+    placement.preferred_segment = "source";
+    const auto tenant = TenantId::Default();
+    ASSERT_TRUE(
+        service.PutStart(source.client_id, "small", tenant, unit, placement));
+
+    CreateDrainJobRequest request;
+    request.segments = {"source"};
+    request.max_concurrency = 1;
+    const auto job = service.CreateDrainJob(request);
+    ASSERT_TRUE(job);
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    ASSERT_EQ(
+        MasterServiceTestPeer::FirstCapacityWaiterForTesting(service, *job),
+        large);
+
+    // The smaller object becomes movable while the larger one still waits.
+    ASSERT_TRUE(
+        service.PutEnd(source.client_id, "small", tenant, ReplicaType::MEMORY));
+    MasterServiceTestPeer::MakeDrainRetriesDueForTesting(service, *job);
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    ASSERT_TRUE(ExecutePendingMoveTasks(service, source.client_id));
+    const auto moved = service.GetReplicaList("small", tenant);
+    ASSERT_TRUE(moved);
+    ASSERT_EQ(moved->replicas.size(), 1u);
+    EXPECT_EQ(moved->replicas.front()
+                  .get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              "target");
+}
+
+TEST_F(MasterServiceTest, DrainReservationsCannotShareOneLargeAllocator) {
+    auto config =
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    constexpr size_t unit = 64 * 1024;
+    const auto source = PrepareSimpleSegment(service, "source", 0x300000000);
+    PrepareSimpleSegment(service, "target", 0x400000000, 10 * unit);
+    PrepareSimpleSegment(service, "target", 0x500000000, 6 * unit);
+    PutObjectOnSegment(service, source.client_id, "source", 9 * unit);
+    PutObjectOnSegment(service, source.client_id, "source", 7 * unit);
+    CreateDrainJobRequest request;
+    request.segments = {"source"};
+    request.max_concurrency = 2;
+    const auto job = service.CreateDrainJob(request);
+    ASSERT_TRUE(job);
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    const auto status = service.QueryDrainJob(*job);
+    ASSERT_TRUE(status);
+    EXPECT_EQ(status->active_units, 1u);
+    EXPECT_EQ(status->blocked_units, 1u);
+    EXPECT_EQ(status->failed_units, 0u);
+}
+
+TEST_F(MasterServiceTest, DrainStopsRetryingRemovedExplicitTarget) {
+    MasterService service(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build());
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    const auto source = PrepareSimpleSegment(service, "source", 0x300000000);
+    const auto target = PrepareSimpleSegment(service, "target", 0x400000000);
+    PutObjectOnSegment(service, source.client_id, "source");
+    const auto job = service.CreateDrainJob(
+        {.segments = {"source"}, .target_segments = {"target"}});
+    ASSERT_TRUE(job);
+    ASSERT_TRUE(service.UnmountSegment(target.segment_id, target.client_id));
+    for (int i = 0; i < 4; ++i) {
+        MasterServiceTestPeer::MakeDrainRetriesDueForTesting(service, *job);
+        MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    }
+    const auto result = service.QueryDrainJob(*job);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->status, JobStatus::FAILED);
+    EXPECT_EQ(result->failed_units, 1u);
+}
+
+TEST_F(MasterServiceTest, DrainIntoFullTargetEvictsInsteadOfFailingMoves) {
+    auto service_config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(0)
+                              .set_drain_allow_eviction(true)
+                              .build();
     auto service = std::make_unique<MasterService>(service_config);
     constexpr size_t kTargetSize = 1024 * 1024;
     constexpr size_t kObjectSize = 64 * 1024;
@@ -6439,8 +6597,10 @@ TEST_F(MasterServiceTest, DrainIntoFullTargetEvictsInsteadOfFailingMoves) {
 }
 
 TEST_F(MasterServiceTest, DrainIntoRequestedFullTargetFailsWithoutEvicting) {
-    auto service_config =
-        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
+    auto service_config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(0)
+                              .set_drain_allow_eviction(true)
+                              .build();
     auto service = std::make_unique<MasterService>(service_config);
     constexpr size_t kTargetSize = 1024 * 1024;
     constexpr size_t kObjectSize = 64 * 1024;
@@ -6492,6 +6652,7 @@ TEST_F(MasterServiceTest, DrainIntoFullSameFabricTargetFailsWithoutEvicting) {
     MasterServiceConfig service_config;
     service_config.memory_allocator = BufferAllocatorType::OFFSET;
     service_config.default_kv_lease_ttl = 0;
+    service_config.drain_allow_eviction = true;
     MasterService service(service_config);
     constexpr size_t kTargetSize = 1024 * 1024;
     constexpr size_t kObjectSize = 64 * 1024;
@@ -6706,6 +6867,9 @@ TEST_F(MasterServiceTest, DrainFailsObjectLargerThanEveryTarget) {
     PrepareSimpleSegment(*service, "segment_0", 0x300000000,
                          kDefaultSegmentSize);
     PrepareSimpleSegment(*service, "segment_1", 0x400000000, kTargetSize);
+    // Equal combined capacity, but neither allocation can hold this object.
+    ASSERT_TRUE(service->MountSegment(
+        MakeSegment("segment_1", 0x500000000, kTargetSize), generate_uuid()));
     const std::string key = PutObjectOnSegment(*service, generate_uuid(),
                                                "segment_0", 2 * kTargetSize);
     const int64_t eviction_attempts =
@@ -6805,7 +6969,7 @@ TEST_F(MasterServiceTest, DrainKeepsFailedTargetOutWhileOtherTargetsAreFull) {
     const auto job_id = service.CreateDrainJob(request);
     ASSERT_TRUE(job_id);
     std::vector<std::string> targets;
-    for (int round = 0; round < 4; ++round) {
+    for (int round = 0; round < 3; ++round) {
         MasterServiceTestPeer::MakeDrainRetriesDueForTesting(service, *job_id);
         MasterServiceTestPeer::RunDrainRoundForTesting(service);
         auto assignments = service.FetchTasks(source.client_id, 1);
@@ -6827,6 +6991,14 @@ TEST_F(MasterServiceTest, DrainKeepsFailedTargetOutWhileOtherTargetsAreFull) {
     ASSERT_TRUE(query);
     EXPECT_EQ(query->status, JobStatus::RUNNING);
     EXPECT_EQ(query->blocked_units, 1u);
+    MasterServiceTestPeer::MakeDrainRetriesDueForTesting(service, *job_id);
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    const auto failed = service.QueryDrainJob(*job_id);
+    ASSERT_TRUE(failed);
+    EXPECT_EQ(failed->status, JobStatus::FAILED);
+    EXPECT_EQ(failed->failed_units, 1u);
+    EXPECT_TRUE(service.FetchTasks(source.client_id, 1)->empty());
 }
 
 TEST_F(MasterServiceTest, SetSegmentStatusStopsAndRestoresAllocation) {
