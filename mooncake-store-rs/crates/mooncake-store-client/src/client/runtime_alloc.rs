@@ -1256,8 +1256,6 @@ impl StoreClient {
             capacity_bytes: usize,
             location: String,
             alignment: usize,
-            hugepage_enabled: Option<bool>,
-            hugepage_size_bytes: Option<usize>,
             state: SegmentLifecycleState,
             tags: Vec<String>,
         }
@@ -1271,6 +1269,7 @@ impl StoreClient {
                 .map(|_| state.next_segment_name(&primary_segment))
                 .collect::<Vec<_>>()
         };
+        let page_mode = self.local_memory.page_mode()?;
         let mut extra_segments = Vec::with_capacity(extra_names.len());
         for (plan, segment_name) in storage_segments
             .into_iter()
@@ -1284,8 +1283,6 @@ impl StoreClient {
                 capacity_bytes: plan.capacity_bytes,
                 location: plan.location,
                 alignment: self.local_memory.alignment,
-                hugepage_enabled: self.local_memory.hugepage_enabled,
-                hugepage_size_bytes: self.local_memory.hugepage_size_bytes,
                 state: SegmentLifecycleState::Active,
                 tags: self.local_memory.tags.clone(),
             });
@@ -1300,10 +1297,7 @@ impl StoreClient {
                         plan.capacity_bytes,
                         &plan.location,
                         plan.alignment,
-                        mooncake_store_core::HugePageConfig::resolve(
-                            plan.hugepage_enabled,
-                            plan.hugepage_size_bytes,
-                        )?,
+                        page_mode,
                     )?;
                     Ok::<StartupSegmentRegistration, StoreError>(StartupSegmentRegistration {
                         segment_name: plan.segment_name,

@@ -14,6 +14,10 @@
 
 #include "transport/rdma_transport/rdma_endpoint.h"
 
+#ifdef WITH_METRICS
+#include "rail_metrics.h"
+#endif
+
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -465,6 +469,13 @@ void RdmaEndPoint::setPeerNicPath(const std::string &peer_nic_path) {
         return;
     }
     peer_nic_path_ = peer_nic_path;
+#ifdef WITH_METRICS
+    if (auto *registry = RailMetricsRegistry::instanceIfEnabled()) {
+        rail_counters_.store(
+            registry->getOrAdd(context_.deviceName(), peer_nic_path_),
+            std::memory_order_relaxed);
+    }
+#endif
 }
 
 std::string RdmaEndPoint::peerNicPath() const {
@@ -475,6 +486,11 @@ std::string RdmaEndPoint::peerNicPath() const {
 Transport::Slice::RdmaCompletionToken RdmaEndPoint::autoGidCompletionToken()
     const {
     RWSpinlock::ReadGuard guard(lock_);
+    return autoGidCompletionTokenLocked();
+}
+
+Transport::Slice::RdmaCompletionToken
+RdmaEndPoint::autoGidCompletionTokenLocked() const {
     if (!connected_auto_gid_ || !connected_auto_gid_->recovery_enabled) {
         return {0, 0, false, false};
     }
@@ -1446,6 +1462,7 @@ int RdmaEndPoint::submitPostSend(
     int cq_remaining = int(globalConfig().max_cqe) -
                        cq_outstanding_->load(std::memory_order_relaxed);
     if (cq_remaining <= 0) return 0;
+    const auto auto_gid_token = autoGidCompletionTokenLocked();
     const int signal_interval = globalConfig().rdma_signal_interval;
     const bool use_fifo = signal_interval > 1;
     const int period = rdmaSignalPeriod(signal_interval, max_wr_depth_);
@@ -1478,11 +1495,22 @@ int RdmaEndPoint::submitPostSend(
         wr_count = std::min(wr_count, cq_remaining);
         if (wr_count <= 0) continue;
 
+        // A cancellation can arrive between QPs. Leave the entire chain
+        // untouched so the worker can fail just its cancelled entries after
+        // releasing the endpoint locks.
+        auto first = slice_list.begin() + start;
+        if (Transport::BatchDesc::cancelled_batches.load(
+                std::memory_order_relaxed) &&
+            std::any_of(first, first + wr_count, Transport::isSliceCancelled))
+            break;
+
         // All WRs of this chain go out in one ibv_post_send below, so stamp
         // them with one clock read rather than one per WR under lock_.
         const int64_t post_ts = getCurrentTimeInNano();
         for (int i = 0; i < wr_count; ++i) {
             auto *slice = slice_list[start + i];
+            slice->rdma.endpoint = this;
+            slice->rdma.auto_gid_token = auto_gid_token;
             auto &sge = sge_list[i];
             sge.addr = (uint64_t)slice->source_addr;
             sge.length = slice->length;

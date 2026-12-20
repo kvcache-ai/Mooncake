@@ -151,6 +151,8 @@ class StorageFile {
         return FileLockRAII(fd_, FileLockRAII::LockType::READ);
     }
 
+    const std::string &filename() const { return filename_; }
+
     /**
      * @brief Gets the current error code
      * @return Current error code
@@ -248,6 +250,10 @@ class UringFile : public StorageFile {
     // thread's clone of it. Call after all I/O on the buffer has stopped and
     // before the buffer is freed.
     static void unregister_global_buffer();
+
+    // Whether this process may create an io_uring; container seccomp
+    // profiles commonly reject io_uring_setup even when the kernel allows it.
+    static bool is_supported();
 
     bool register_buffer(void *buffer, size_t length);
     void unregister_buffer();

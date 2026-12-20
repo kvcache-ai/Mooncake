@@ -52,9 +52,19 @@
 #include "transport/rdma_transport/endpoint_store.h"
 #include "transport/rdma_transport/rdma_gid_probe.h"
 #include "transport/rdma_transport/rdma_endpoint.h"
+#include "transport/rdma_transport/rdma_dc_context.h"
 #include "transport/rdma_transport/rdma_transport.h"
 #include "transport/rdma_transport/worker_pool.h"
 #include "transport/transport.h"
+
+#if defined(USE_MACA)
+// MACA 3.8.2 exports this extension although its public header omits it.
+extern "C" mcError_t mcMemGetHandleForAddressRangeExt(void *handle, void *dptr,
+                                                      size_t size,
+                                                      int handle_type,
+                                                      unsigned long long flags,
+                                                      size_t *offset);
+#endif
 
 namespace mooncake {
 static int isNullGid(union ibv_gid *gid) {
@@ -380,11 +390,63 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
         cq_list_[i].native = cq;
     }
 
-    native_notify_enabled_ = globalConfig().rdma_notify_enabled &&
+#ifdef USE_MLX5DV
+    {
+        mlx5dv_context dv_ctx = {};
+        dv_ctx.comp_mask = MLX5DV_CONTEXT_MASK_NUM_LAG_PORTS;
+        if (mlx5dv_query_device(context_, &dv_ctx) == 0)
+            num_lag_ports_ = dv_ctx.num_lag_ports;
+    }
+#endif
+
+    if (config.use_rdma_dc) {
+        if (std::string(engine_.getName()) != "rdma") {
+            LOG(ERROR) << "MC_USE_RDMA_DC is only supported on rdma transport, "
+                          "not "
+                       << engine_.getName();
+            return ERR_NOT_IMPLEMENTED;
+        }
+#ifndef USE_MLX5DV
+        LOG(ERROR) << "MC_USE_RDMA_DC requires building Mooncake with "
+                      "-DUSE_MLX5DV=ON";
+        return ERR_NOT_IMPLEMENTED;
+#else
+        if (config.rdma_signal_interval > 1) {
+            LOG(WARNING) << "RDMA DC mode forces every WR signaled on "
+                         << device_name_ << "; ignoring rdma_signal_interval="
+                         << config.rdma_signal_interval;
+        }
+        dc_context_ = std::make_unique<RdmaDcContext>(*this);
+        const int dc_ret = dc_context_->construct(transfer_worker_count_,
+                                                  config.rdma_dc_num_dci);
+        if (dc_ret != 0) {
+            dc_context_.reset();
+            return dc_ret;
+        }
+#endif
+    }
+
+    native_notify_enabled_ = !dcEnabled() && engine_.notifyEnabled() &&
                              std::string(engine_.getName()) == "rdma";
+    if (dcEnabled() && engine_.notifyEnabled()) {
+        LOG(INFO) << "RDMA DC mode disables native RDMA notifications on "
+                  << device_name_ << "; using OOB fallback";
+    }
+    if (!dcEnabled() && engine_.notifyEnabled()) {
+        notify_channel_ = ibv_create_comp_channel(context_);
+        const int flags =
+            notify_channel_ ? fcntl(notify_channel_->fd, F_GETFL) : -1;
+        if (flags == -1 ||
+            fcntl(notify_channel_->fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+            PLOG(WARNING) << "No notification completion channel on "
+                          << device_name_ << ", the notification workers poll";
+            if (notify_channel_) ibv_destroy_comp_channel(notify_channel_);
+            notify_channel_ = nullptr;
+        }
+    }
     if (native_notify_enabled_) {
         notify_cq_ = ibv_create_cq(context_, globalConfig().max_cqe, nullptr,
-                                   nullptr, 0);
+                                   notify_channel_, 0);
         if (!notify_cq_) {
             PLOG(ERROR) << "Failed to create notification completion queue";
             return ERR_CONTEXT;
@@ -393,12 +455,6 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
     worker_pool_ = std::make_shared<WorkerPool>(*this, socketId());
 
 #ifdef USE_MLX5DV
-    {
-        mlx5dv_context dv_ctx = {};
-        dv_ctx.comp_mask = MLX5DV_CONTEXT_MASK_NUM_LAG_PORTS;
-        if (mlx5dv_query_device(context_, &dv_ctx) == 0)
-            num_lag_ports_ = dv_ctx.num_lag_ports;
-    }
     LOG(INFO) << "RDMA device: " << context_->device->name << ", LID: " << lid_
               << ", GID: (GID_Index " << gid_index_ << ") " << gid()
               << ", num_lag_ports: " << (int)num_lag_ports_;
@@ -406,6 +462,12 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
     LOG(INFO) << "RDMA device: " << context_->device->name << ", LID: " << lid_
               << ", GID: (GID_Index " << gid_index_ << ") " << gid();
 #endif
+    if (dcEnabled()) {
+        LOG(INFO) << "RDMA DC enabled on " << device_name_
+                  << ": dct_num=" << dctNum() << ", dc_key=0x" << std::hex
+                  << dcKey() << std::dec
+                  << ", dci_per_worker=" << config.rdma_dc_num_dci;
+    }
 
     return 0;
 }
@@ -449,6 +511,20 @@ int RdmaContext::pollNotificationCq() {
     return count;
 }
 
+void RdmaContext::ackNotifyEvents() {
+    if (!notify_channel_) return;
+    ibv_cq *cq = nullptr;
+    void *cq_context = nullptr;
+    // An event that is read and not acknowledged blocks ibv_destroy_cq().
+    while (ibv_get_cq_event(notify_channel_, &cq, &cq_context) == 0)
+        ibv_ack_cq_events(cq, 1);
+}
+
+bool RdmaContext::armNotificationCq() {
+    ackNotifyEvents();
+    return ibv_req_notify_cq(notify_cq_, 0) == 0;
+}
+
 int RdmaContext::socketId() {
     std::string path =
         "/sys/class/infiniband/" + device_name_ + "/device/numa_node";
@@ -465,6 +541,11 @@ int RdmaContext::socketId() {
 
 int RdmaContext::deconstruct() {
     worker_pool_.reset();
+
+    if (dc_context_) {
+        dc_context_->deconstruct();
+        dc_context_.reset();
+    }
 
     // Graceful teardown order: QPs -> MRs.
     if (endpoint_store_) {
@@ -496,6 +577,11 @@ int RdmaContext::deconstruct() {
         } else {
             notify_cq_ = nullptr;
         }
+    }
+    if (notify_channel_) {
+        if (ibv_destroy_comp_channel(notify_channel_))
+            LOG(ERROR) << "Failed to destroy notification completion channel";
+        notify_channel_ = nullptr;
     }
     notify_endpoints_.clear();
 
@@ -574,37 +660,61 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
     // memory uses the plain ibv_reg_mr() path. GPU memory is exported once as a
     // dma_buf fd that every NIC then imports, so the driver keeps a single
     // BAR1 window for the buffer instead of one per NIC.
-    CUmemorytype memType;
-    CUresult result = cuPointerGetAttribute(
+    CUmemorytype memType{};
+    CUresult result = MOONCAKE_CUDA_SYMBOL(cuPointerGetAttribute)(
         &memType, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)addr);
+
+#if defined(USE_MACA)
+    const bool is_gpu_memory =
+        memType == CU_MEMORYTYPE_DEVICE || memType == CU_MEMORYTYPE_UNIFIED;
+#else
+    const bool is_gpu_memory = memType == CU_MEMORYTYPE_DEVICE;
+#endif
 
     if (result != CUDA_SUCCESS || memType == CU_MEMORYTYPE_HOST) {
         out.method = DmabufExport::Method::kHostReg;
 #if defined(USE_CUDA) || defined(USE_SUPA) || defined(USE_MACA)
-    } else if (memType == CU_MEMORYTYPE_DEVICE &&
-               globalConfig().with_nvidia_peermem && !data_direct) {
+    } else if (is_gpu_memory && globalConfig().with_nvidia_peermem &&
+               !data_direct) {
         // WITH_NVIDIA_PEERMEM env var is set: use ibv_reg_mr() directly for
         // GPU memory (requires the nvidia-peermem kernel module to be loaded).
         out.method = DmabufExport::Method::kHostReg;
 #endif
-    } else if (memType == CU_MEMORYTYPE_DEVICE) {
+    } else if (is_gpu_memory) {
 #if defined(USE_CUDA) || defined(USE_SUPA)
         // Ensure a CUDA context is current — worker threads or callers
         // from non-CUDA threads may lack one.
         unsigned int devOrd = 0;
-        cuPointerGetAttribute(&devOrd, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,
-                              (CUdeviceptr)addr);
+        result = MOONCAKE_CUDA_SYMBOL(cuPointerGetAttribute)(
+            &devOrd, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, (CUdeviceptr)addr);
+        if (result != CUDA_SUCCESS) {
+            LOG(ERROR) << "Failed to get CUDA device ordinal: " << result;
+            return ERR_CONTEXT;
+        }
         CUdevice cuDev;
+        result = MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&cuDev, devOrd);
+        if (result != CUDA_SUCCESS) {
+            LOG(ERROR) << "Failed to get CUDA device: " << result;
+            return ERR_CONTEXT;
+        }
         CUcontext cuCtx;
-        cuDeviceGet(&cuDev, devOrd);
-        cuDevicePrimaryCtxRetain(&cuCtx, cuDev);
-        cuCtxSetCurrent(cuCtx);
+        result = MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRetain)(&cuCtx, cuDev);
+        if (result != CUDA_SUCCESS) {
+            LOG(ERROR) << "Failed to retain CUDA primary context: " << result;
+            return ERR_CONTEXT;
+        }
+        result = MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(cuCtx);
+        if (result != CUDA_SUCCESS) {
+            LOG(ERROR) << "Failed to set CUDA context current: " << result;
+            MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRelease)(cuDev);
+            return ERR_CONTEXT;
+        }
         // Remember which PCI root the GPU hangs off: Data Direct registration
         // only works on NICs whose Data Direct function shares that root.
         {
             char pci_bus_id[32] = {0};
-            if (cuDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), cuDev) ==
-                CUDA_SUCCESS)
+            if (MOONCAKE_CUDA_SYMBOL(cuDeviceGetPCIBusId)(
+                    pci_bus_id, sizeof(pci_bus_id), cuDev) == CUDA_SUCCESS)
                 out.pci_root = pciSysfsRoot(pci_bus_id);
         }
 
@@ -616,20 +726,38 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
 #endif
         CUdeviceptr allocBase;
         size_t allocSize;
-        result =
-            cuMemGetAddressRange(&allocBase, &allocSize, (CUdeviceptr)addr);
+        result = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange)(
+            &allocBase, &allocSize, (CUdeviceptr)addr);
         if (result != CUDA_SUCCESS) {
             const char *errStr;
-            cuGetErrorString(result, &errStr);
+            MOONCAKE_CUDA_SYMBOL(cuGetErrorString)(result, &errStr);
             LOG(ERROR) << "Failed to call cuMemGetAddressRange for "
                        << (uintptr_t)addr << " cuda error=" << errStr;
 #if defined(USE_CUDA) || defined(USE_SUPA)
-            cuDevicePrimaryCtxRelease(cuDev);
+            MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRelease)(cuDev);
 #endif
             return ERR_CONTEXT;
         }
 
         int dmabuf_fd;
+        // Without Data Direct, flags must be 0: the PCIE-BAR1 mapping flag is
+        // rejected (error 801) on some GPU/driver combinations (e.g. B200).
+        unsigned long long export_flags = 0;
+#if defined(USE_MACA)
+        // dmabuf allocation offset for maca platform
+        size_t dmabuf_fd_offset = 0;
+        // MACA attaches a non-zero offset to a DMA-BUF exported from a
+        // finegrained allocation. ibv_reg_dmabuf_mr() needs that offset, so
+        // the legacy export API cannot be used here.
+        result = mcMemGetHandleForAddressRangeExt(
+            &dmabuf_fd, reinterpret_cast<void *>(allocBase), allocSize,
+            mcMemHandleTypePosixFileDescriptor, export_flags,
+            &dmabuf_fd_offset);
+        CUdeviceptr exportBase = allocBase;
+        size_t exportSize = allocSize;
+        uint64_t exportOffset =
+            (uintptr_t)addr - (uintptr_t)allocBase + dmabuf_fd_offset;
+#else
         // cuMemGetAddressRange() only reports the mapping that contains addr.
         // For memory allocated through the CUDA virtual memory management API
         // (cuMemCreate + cuMemMap), as used by PyTorch's
@@ -681,26 +809,23 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
                        " expandable_segments, and for sub-ranges of a larger"
                        " allocation.";
         }
-
-        // Without Data Direct, flags must be 0: the PCIE-BAR1 mapping flag is
-        // rejected (error 801) on some GPU/driver combinations (e.g. B200).
-        unsigned long long export_flags = 0;
 #ifdef USE_CUDA
         if (data_direct)
             export_flags = CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE;
 #endif
-        result = cuMemGetHandleForAddressRange(
+        result = MOONCAKE_CUDA_SYMBOL(cuMemGetHandleForAddressRange)(
             &dmabuf_fd, exportBase, exportSize,
             CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, export_flags);
+#endif
         if (result != CUDA_SUCCESS) {
             const char *errStr;
-            cuGetErrorString(result, &errStr);
+            MOONCAKE_CUDA_SYMBOL(cuGetErrorString)(result, &errStr);
             LOG(ERROR) << "Failed to retrieve dmabuf for " << (uintptr_t)addr
                        << " base=" << (uintptr_t)exportBase
                        << " size=" << exportSize << " flags=" << export_flags
                        << " cuda error=" << errStr;
 #if defined(USE_CUDA) || defined(USE_SUPA)
-            cuDevicePrimaryCtxRelease(cuDev);
+            MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRelease)(cuDev);
 #endif
             return ERR_CONTEXT;
         }
@@ -708,7 +833,7 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
         out.fd = dmabuf_fd;
         out.offset = exportOffset;
 #if defined(USE_CUDA) || defined(USE_SUPA)
-        cuDevicePrimaryCtxRelease(cuDev);
+        MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRelease)(cuDev);
 #endif
     }
 #elif defined(USE_HIP_DMABUF)
@@ -1105,7 +1230,9 @@ std::shared_ptr<RdmaEndPoint> RdmaContext::getEndpointByPtr(
 }
 
 int RdmaContext::disconnectAllEndpoints() {
-    return endpoint_store_->disconnectQPs();
+    const int dc_ret = dc_context_ ? dc_context_->drainAllDcis() : 0;
+    const int ep_ret = endpoint_store_ ? endpoint_store_->disconnectQPs() : 0;
+    return dc_ret ? dc_ret : ep_ret;
 }
 
 int RdmaContext::deleteEndpoint(const std::string &peer_nic_path) {
@@ -1157,8 +1284,21 @@ void RdmaContext::testOnlyInsertWaiting(std::shared_ptr<RdmaEndPoint> ep) {
     endpoint_store_->testOnlyInsertWaiting(std::move(ep));
 }
 
+bool RdmaContext::dcEnabled() const {
+    return dc_context_ && dc_context_->initialized();
+}
+
+uint32_t RdmaContext::dctNum() const {
+    return dc_context_ ? dc_context_->dctNum() : 0;
+}
+
+uint64_t RdmaContext::dcKey() const {
+    return dc_context_ ? dc_context_->dcKey() : 0;
+}
+
 size_t RdmaContext::getTotalQPNumber() const {
-    return endpoint_store_->getTotalQPNumber();
+    return (endpoint_store_ ? endpoint_store_->getTotalQPNumber() : 0) +
+           (dc_context_ ? dc_context_->getTotalQPNumber() : 0);
 }
 
 std::string RdmaContext::nicPath() const {
@@ -1441,8 +1581,21 @@ GidRefreshResult RdmaContext::refreshCurrentGid(std::string *previous_gid,
     const bool changed =
         next_gid_index != current.gid_index || next_gid_string != current.gid;
     if (changed) {
-        int ret =
-            engine_.refreshLocalDeviceDesc(device_name_, lid_, next_gid_string);
+        int ret = 0;
+        if (dc_context_) {
+            ret = dc_context_->refreshLocalDct(next_gid_index, new_gid);
+            if (ret) {
+                LOG(ERROR) << "Failed to refresh local DCT for " << device_name_
+                           << ": " << ret;
+                return GidRefreshResult::FAILED;
+            }
+            ret = engine_.refreshLocalDeviceDesc(
+                device_name_, lid_, next_gid_string, dc_context_->dctNum(),
+                dc_context_->dcKey());
+        } else {
+            ret = engine_.refreshLocalDeviceDesc(device_name_, lid_,
+                                                 next_gid_string);
+        }
         if (ret) {
             LOG(ERROR) << "Failed to refresh local device descriptor for "
                        << device_name_ << ": " << ret;
@@ -1598,7 +1751,7 @@ int RdmaContext::openRdmaDevice(const std::string &device_name, uint8_t port,
                 // cuInit is process-global and idempotent; call it once before
                 // the per-device loop, not per cuDeviceGet.
 #if defined(USE_CUDA) || defined(USE_SUPA)
-                CUresult result = cuInit(0);
+                CUresult result = MOONCAKE_CUDA_SYMBOL(cuInit)(0);
                 if (result != CUDA_SUCCESS) {
                     LOG(ERROR) << "Failed to initialize CUDA driver for RNIC "
                                << device_name;
@@ -1607,14 +1760,15 @@ int RdmaContext::openRdmaDevice(const std::string &device_name, uint8_t port,
 #endif
                 for (int gpu_device : mapped_gpu_devices) {
                     CUdevice cuDevice;
-                    CUresult result = cuDeviceGet(&cuDevice, gpu_device);
+                    CUresult result = MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(
+                        &cuDevice, gpu_device);
                     if (result != CUDA_SUCCESS) {
                         LOG(ERROR) << "Failed to query GPU device "
                                    << gpu_device << " for RNIC " << device_name;
                         goto cleanup_context_and_devices;
                     }
                     int dmaBufSupported;
-                    result = cuDeviceGetAttribute(
+                    result = MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
                         &dmaBufSupported, CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED,
                         cuDevice);
                     if (result != CUDA_SUCCESS) {
@@ -1821,8 +1975,9 @@ int RdmaContext::poll(int num_entries, ibv_wc *wc, int cq_index) {
 }
 
 int RdmaContext::submitPostSend(
-    const std::vector<Transport::Slice *> &slice_list) {
-    return worker_pool_->submitPostSend(slice_list);
+    const std::vector<Transport::Slice *> &slice_list,
+    LastPeerDevice *last_peer) {
+    return worker_pool_->submitPostSend(slice_list, last_peer);
 }
 
 void RdmaContext::trackPostedSlices(

@@ -1,5 +1,10 @@
 #pragma once
 
+#include <array>
+#include <thread>
+
+#include "cold_write.h"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -17,8 +22,10 @@
 #include <vector>
 
 #include "common/client_buffer_allocation.h"
+#include "timer_scheduler.h"
 #include "client_buffer.h"
 #include "client_service.h"
+#include "config/offload_read_chunk_config.h"
 #include "device/cuda_ipc_buffer_handle.h"
 #include "mutex.h"
 #include "common/network.h"
@@ -275,6 +282,16 @@ class RealClient : public PyClient {
         const std::vector<std::vector<size_t>> &all_sizes,
         const ReplicateConfig &config, bool stage_nonlocal);
 
+    /**
+     * @brief Multi-producer PiecePut entry point (zero-copy registered
+     * buffers).
+     * @see Client::BatchPut(std::span<const PutItem>, const ReplicateConfig&)
+     *      for buffer lifetime, error-isolation, and mode-support contracts.
+     */
+    std::vector<int> batch_put(
+        std::span<const Client::PutItem> items,
+        const ReplicateConfig &config = ReplicateConfig{}) override;
+
     std::vector<int> batch_get_session_start(
         const std::vector<std::string> &keys) override;
 
@@ -361,6 +378,9 @@ class RealClient : public PyClient {
     int remove(const std::string &key, bool force = false);
 
     long removeByRegex(const std::string &str, bool force = false);
+
+    long removeByPrefixes(const std::vector<std::string> &prefixes,
+                          bool force = false);
 
     long removeAll(bool force = false);
 
@@ -602,6 +622,13 @@ class RealClient : public PyClient {
         const ReplicateConfig &config, int32_t device_id,
         const UUID &client_id);
 
+    std::vector<tl::expected<void, ErrorCode>> batch_put_dummy_helper(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<PieceTarget> &targets, const ReplicateConfig &config,
+        int32_t device_id, const UUID &client_id);
+
     std::vector<tl::expected<void, ErrorCode>>
     batch_put_from_cuda_ipc_dummy_helper(
         const std::vector<CudaIpcWriteRequest> &requests,
@@ -779,7 +806,8 @@ class RealClient : public PyClient {
         const std::string &, LocalDiskOffloadObjects &)>;
 
     // Dependency-injected overload used to verify routing decisions without
-    // requiring multiple live SSD offload servers.
+    // requiring multiple live SSD offload servers. An empty local_disk_reader
+    // reads from the owners (batch_get_into_offload_object_internal).
     std::vector<tl::expected<int64_t, ErrorCode>> batch_get_into_internal(
         const std::vector<std::string> &keys,
         const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
@@ -951,6 +979,21 @@ class RealClient : public PyClient {
 
     tl::expected<PingResponse, ErrorCode> ping(const UUID &client_id);
 
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> cold_write_begin(
+        const ColdWriteRequest &request);
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> cold_write_chunk(
+        const ColdWriteChunk &chunk);
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> cold_write_cancel(
+        const ColdWriteRequest &request);
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> cold_write_finish(
+        const ColdWriteRequest &request);
+    tl::expected<void, ErrorCode> TransferColdRanges(
+        const ColdWriteRequest &request, const std::string &endpoint,
+        const std::vector<Slice> &slices, const std::vector<uint64_t> &offsets);
+    tl::expected<void, ErrorCode> WriteColdObject(
+        const std::string &key, const Replica::Descriptor &replica,
+        const std::vector<Slice> &slices, std::optional<uint64_t> checksum);
+
     async_simple::coro::Lazy<
         tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
     batch_get_offload_object(const std::vector<std::string> &keys,
@@ -1008,10 +1051,48 @@ class RealClient : public PyClient {
         int64_t object_size;
     };
 
+    // chunk_of_split_read: logs the per-call timing at VLOG(1) instead of
+    // INFO, because read_local_disk_objects logs one summary per owner read.
     tl::expected<void, ErrorCode> batch_get_into_offload_object_internal(
         const std::string &target_rpc_service_addr,
         std::unordered_map<std::string, std::vector<Slice>> &objects,
-        const OffloadReadRange *read_range = nullptr);
+        const OffloadReadRange *read_range = nullptr,
+        bool chunk_of_split_read = false);
+
+    // Whether a key's master lease has expired (IsLocalDiskMasterLeaseExpired
+    // on the key's query result). Called concurrently from the threads of one
+    // chunked read.
+    using LocalDiskLeaseCheck = std::function<bool(const std::string &)>;
+
+    struct LocalDiskReadResult {
+        // Keys that were not read, or whose master lease had expired when
+        // their chunk was read, with their error; empty when every key was
+        // read.
+        std::unordered_map<std::string, ErrorCode> failed_keys;
+        // The read was split into chunks, and the master lease of every key
+        // not in failed_keys was checked right after its own chunk was read.
+        // Callers then skip their own lease recheck: it would also fail keys
+        // that were read before a later chunk took the batch past its lease.
+        bool lease_checked = false;
+    };
+
+    // Reads the LOCAL_DISK objects of one owner for a batch get. A read
+    // larger than offload_read_chunk_config_.chunk_bytes is split into
+    // chunks, each its own read_chunk call (owner RPC + transfer + release),
+    // with chunk_concurrency in flight, and lease_expired is checked for each
+    // key right after its chunk is read (#5228); see offload_read_scheduler.h.
+    // An unsplit read is one read_chunk call, as before chunking, and leaves
+    // the lease recheck to the caller. read_chunk defaults to
+    // batch_get_into_offload_object_internal.
+    LocalDiskReadResult read_local_disk_objects(
+        const std::string &endpoint, LocalDiskOffloadObjects &objects,
+        const LocalDiskLeaseCheck &lease_expired,
+        const LocalDiskOffloadReader *read_chunk = nullptr);
+
+    // Read when the client is created (MOONCAKE_OFFLOAD_READ_CHUNK_BYTES,
+    // MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY).
+    OffloadReadChunkConfig offload_read_chunk_config_ =
+        OffloadReadChunkConfig::FromEnvironment();
 
     // Owner restore for LOCAL_DISK: RPC batch_get_offload_object or
     // BatchGetLocal. Callers copy out of the restored arena (sequential
@@ -1051,8 +1132,20 @@ class RealClient : public PyClient {
                      std::vector<std::string> &out_segment_ids);
 
     /**
+     * @brief Mount a caller-owned buffer, such as device memory lent by an
+     *        inference engine, and return segment ids. Protocols with a
+     *        registration limit split larger buffers. The caller keeps the
+     *        buffer alive until unmountSegment() returns for every id.
+     */
+    int mountSegment(void *buffer, size_t size, const std::string &protocol,
+                     const std::string &location,
+                     std::vector<std::string> &out_segment_ids);
+
+    /**
      * @brief Unmount segments by their ids and clean up local mmap/fd.
      * @param grace_period_seconds 0 = immediate unmount (legacy behavior).
+     *        Caller-owned buffers reject a positive grace period, since the
+     *        caller would free them while the store may still read them.
      */
     int unmountSegment(const std::vector<std::string> &segment_ids,
                        uint64_t grace_period_seconds = 0);
@@ -1088,6 +1181,8 @@ class RealClient : public PyClient {
         void *mmap_base = nullptr;
         size_t size = 0;
         std::string path;
+        // A caller-owned buffer has no mapping for the store to release.
+        bool caller_owned = false;
     };
 
     struct AllocatedSegmentRecord {
@@ -1258,9 +1353,18 @@ class RealClient : public PyClient {
     std::unordered_map<UUID, ShmContext, boost::hash<UUID>> shm_contexts_;
 
     mutable std::shared_mutex registered_buffer_mutex_;
+    // Reserve each address while TE and NoF registration run without the lock.
+    std::unordered_set<void *> registering_buffers_;
+    struct BufferCleanup {
+        enum class Stage { kTransferEngine, kNof, kComplete };
+        std::mutex mutex;
+        Stage stage = Stage::kTransferEngine;
+    };
     struct BufferRegistrationRecord {
         size_t size;
-        bool te_released = false;
+        // A cleanup attempt hides this range from readers. Queued unregisters
+        // keep the same cleanup state across retries and address reuse.
+        std::shared_ptr<BufferCleanup> cleanup = nullptr;
     };
     // A present record means "registered OR cleanup-pending": a record is
     // retained when NoF/TE cleanup failed, in which case the buffer must
@@ -1284,14 +1388,40 @@ class RealClient : public PyClient {
         ReplicaWriteMode write_mode{ReplicaWriteMode::SINGLE_REPLICA};
         bool writable{true};
         size_t inflight_transfers{0};
+        std::optional<ColdWriteRequest> cold_request;
     };
     mutable std::mutex session_mutex_;
     std::condition_variable session_cv_;
     std::unordered_map<std::string, QueryResult> get_sessions_;
     std::unordered_map<std::string, PutSessionEntry> put_sessions_;
+    // A start, end or revoke owns its keys until its RPCs return and the
+    // corresponding local session changes are applied.
+    std::unordered_set<std::string> put_session_operations_;
 
-    void wait_session_put_idle(std::unique_lock<std::mutex> &lock,
-                               const std::vector<std::string> &keys);
+    class PutSessionOperation {
+       public:
+        PutSessionOperation(RealClient &client, size_t key_count);
+        ~PutSessionOperation();
+        PutSessionOperation(const PutSessionOperation &) = delete;
+        PutSessionOperation &operator=(const PutSessionOperation &) = delete;
+
+        // Call with session_mutex_ held.
+        bool TryClaim(const std::string &key);
+
+       private:
+        RealClient &client_;
+        // References to claimed set elements survive rehash.
+        std::vector<const std::string *> keys_;
+    };
+
+    std::vector<tl::expected<void, ErrorCode>> prepare_put_session_finalize(
+        const std::vector<std::string> &keys, PutSessionOperation &operation);
+    void revoke_put_session_disks(
+        const std::vector<std::string> &keys,
+        std::vector<tl::expected<void, ErrorCode>> &results);
+    void revoke_put_sessions(
+        const std::vector<std::string> &keys,
+        std::vector<tl::expected<void, ErrorCode>> &results);
 
     // Dummy VA -> real VA using mapped_shms; last_hit_shm caches locality.
     bool map_dummy_range_in_shm(const MappedShm &shm, uint64_t dummy_addr,
@@ -1345,11 +1475,11 @@ class RealClient : public PyClient {
     std::atomic<int64_t> offload_rpc_read_count_{0};
 
     // Dummy Client manage related members
-    void dummy_client_monitor_func();
+    void run_dummy_client_monitor_tick();
     int start_dummy_client_monitor();
     void stop_dummy_client_monitor();
-    std::thread dummy_client_monitor_thread_;
-    std::atomic<bool> dummy_client_monitor_running_{false};
+    TimerScheduler dummy_client_monitor_scheduler_{1};
+    TimerScheduler::TimerPtr dummy_client_monitor_timer_;
     static constexpr uint64_t kDummyClientMonitorSleepMs =
         1000;  // 1000 ms sleep between client monitor checks
    private:
@@ -1387,6 +1517,15 @@ class RealClient : public PyClient {
         const UUID &client_id);
     bool try_expire_dummy_client(const UUID &client_id);
 
+    // Maps nested dummy SHM addresses under a shared dummy_client_mutex_ lock
+    // and invokes `fn(real_buffers)` while keeping that lock held.
+    template <typename ResultT, typename Fn>
+    std::vector<tl::expected<ResultT, ErrorCode>> WithMappedDummyMultiBuffers(
+        const UUID &client_id, int32_t device_id,
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes, Fn &&fn);
+
    public:
     int64_t view_version_ = 0;
 
@@ -1411,10 +1550,17 @@ class RealClient : public PyClient {
     tl::expected<std::string, ErrorCode> StartEmbeddedMaster(
         bool enable_ssd_offload);
 
-    std::mutex teardown_mutex_;
+    // Register and unregister share this lock while using the backends.
+    // Teardown takes it exclusively before destroying the client.
+    std::shared_mutex teardown_mutex_;
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
     RpcDrainGuard offload_rpc_drain_;
     friend class RealClientShutdownTestPeer;
+    void InitColdWrites();
+    void StopColdWrites();
+    struct ColdWriteSession;
+    struct ColdWriteRuntime;
+    std::shared_ptr<ColdWriteRuntime> cold_write_runtime_;
     std::unique_ptr<class EmbeddedMaster> embedded_master_;
 
     struct SessionRangeReadRequest {

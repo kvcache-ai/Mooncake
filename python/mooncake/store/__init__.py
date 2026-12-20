@@ -8,11 +8,16 @@ from types import ModuleType
 
 _CPP_EXPORTS = frozenset(
     {
+        "NOF_ENABLED",
         "RangedReadSnapshot",
+        "KeyProber",
         "ObjectDataType",
+        "KVCacheKind",
         "SoftPinAction",
         "ReplicateConfig",
         "ExistOptions",
+        "PieceTarget",
+        "PutItem",
         "PhysicalPlacement",
         "ReplicaStatus",
         "MemoryDescriptor",
@@ -75,6 +80,7 @@ _CPP_INTERNAL_EXPORTS = frozenset(
 
 _RS_EXPORTS = frozenset(
     {
+        "NOF_ENABLED",
         "MooncakeDistributedStore",
         "MooncakeHostMemAllocator",
         "BufferPool",
@@ -85,16 +91,6 @@ _RS_EXPORTS = frozenset(
         "metrics_text",
         "start_metrics_server",
         "stop_metrics_server",
-        "ParallelAxis",
-        "TensorParallelism",
-        "ReadTarget",
-        "AXIS_DP",
-        "AXIS_TP",
-        "AXIS_EP",
-        "AXIS_PP",
-        "READ_MODE_AS_STORED",
-        "READ_MODE_SHARD",
-        "READ_MODE_FULL",
     }
 )
 
@@ -123,13 +119,41 @@ elif _BACKEND == "rs":
     _EXPORTS = _RS_EXPORTS
 else:
     raise ValueError(
-        "MOONCAKE_STORE_BACKEND must be exactly 'cpp' or 'rs'; " f"got {_BACKEND!r}"
+        f"MOONCAKE_STORE_BACKEND must be exactly 'cpp' or 'rs'; got {_BACKEND!r}"
     )
 
-__all__ = sorted(_EXPORTS)
+_WEIGHT_EXPORTS = frozenset(
+    {
+        "WeightStore",
+        "WeightStoreWriter",
+        "StoreRegistrationLease",
+        "WeightStoreError",
+        "WeightSnapshotDescriptor",
+        "WeightSnapshotAdapter",
+        "WeightUploadPlan",
+        "WeightLoadPlan",
+        "UploadOperation",
+        "UploadReceipt",
+        "plan_weight_upload",
+        "begin_weight_snapshot",
+    }
+)
+
+__all__ = sorted(_EXPORTS | _WEIGHT_EXPORTS)
 
 
 def __getattr__(name: str):
+    if name in _WEIGHT_EXPORTS:
+        if _BACKEND == "rs" and name in {
+            "WeightStore",
+            "WeightStoreWriter",
+            "StoreRegistrationLease",
+            "begin_weight_snapshot",
+        }:
+            module = importlib.import_module("mooncake.store.rs.weight")
+        else:
+            module = importlib.import_module("mooncake.reshard.weight.store")
+        return getattr(module, name)
     if name == "EngramStore" and _BACKEND == "cpp":
         from mooncake.engram import EngramStore
 
@@ -149,4 +173,4 @@ def __getattr__(name: str):
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | _EXPORTS)
+    return sorted(set(globals()) | _EXPORTS | _WEIGHT_EXPORTS)

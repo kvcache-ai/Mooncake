@@ -540,8 +540,7 @@ char* TransferEnginePy::allocateRawBuffer(size_t capacity) {
     if (!buffer) return nullptr;
     int ret = engine_->registerLocalMemory(buffer, capacity, kWildcardLocation);
     if (ret) {
-        // A failed rollback leaves the engine tracking the buffer.
-        if (!engine_->checkOverlap(buffer, capacity)) freeMemory(buffer);
+        engine_->releaseFailedRegistrationBuffer({buffer, freeMemory});
         return nullptr;
     }
     return (char*)buffer;
@@ -1143,6 +1142,7 @@ int TransferEnginePy::batchTransferSync(
             opcode == TransferOpcode::WRITE ? peer_buffer_addresses : buffers,
             lengths);
     std::vector<TransferRequest> entries;
+    std::vector<uint8_t> states(notify ? 0 : batch_size);
     for (int retry = 0; retry < max_retry; ++retry) {
         const auto now = Clock::now();
         if (now >= deadline) {
@@ -1173,27 +1173,33 @@ int TransferEnginePy::batchTransferSync(
             }
             return requests;
         };
-        if (try_parallel_batch) {
-            TransferEngine::ParallelBatchTransferFailureInfo failure;
-            auto result = engine_->tryParallelBatchTransfer(
-                handle, batch_size, build_requests,
-                std::chrono::duration_cast<std::chrono::nanoseconds>(deadline -
-                                                                     now),
-                &failure);
-            if (result) {
-                if (result->ok()) return 0;
-                LOG(ERROR) << "Parallel batch transfer failed: "
-                           << result->ToString();
-                if (failure.submit_failed) {
-                    evictStaleSegment(target_hostname, handle);
-                    return -1;
-                }
-                if (!failure.retryable) return -1;
-                continue;
+        if (!notify) {
+            BatchTransferInfo info;
+            std::optional<Status> result;
+            if (try_parallel_batch)
+                result = engine_->tryParallelBatchTransfer(
+                    handle, batch_size, build_requests, deadline, states,
+                    &info);
+            if (!result)
+                result = engine_->transferSyncBatch(handle, batch_size,
+                                                    build_requests, deadline,
+                                                    states, &info);
+            if (result->ok() &&
+                info.allCompleted(states, TransferStatusEnum::COMPLETED))
+                return 0;
+            LOG(ERROR) << "Synchronous batch failed: peer=" << target_hostname
+                       << "; status=" << result->ToString()
+                       << "; stop_reason=" << static_cast<int>(info.stop_reason)
+                       << "; all_drained=" << info.all_drained
+                       << "; release=" << info.release_error;
+            if (info.submit_failed) {
+                evictStaleSegment(target_hostname, handle);
+                return -1;
             }
+            if (!info.retryable) return -1;
+            continue;
         }
-        // Build the full request vector only after parallel submission declines
-        // this attempt, before any work has been published.
+        // Notifications require one native batch for the entire request.
         if (entries.empty())
             entries = build_requests(0, batch_size);
         else
@@ -1201,12 +1207,9 @@ int TransferEnginePy::batchTransferSync(
         if (Clock::now() >= deadline) return -1;
         auto batch_id = engine_->allocateBatchID(batch_size);
         if (batch_id == INVALID_BATCH_ID) return -1;
-        Status s =
-            notify
-                ? engine_->submitTransferWithNotify(
-                      batch_id, entries,
-                      TransferMetadata::NotifyDesc{notify->name, notify->msg})
-                : engine_->submitTransfer(batch_id, entries);
+        Status s = engine_->submitTransferWithNotify(
+            batch_id, entries,
+            TransferMetadata::NotifyDesc{notify->name, notify->msg});
         if (!s.ok()) {
             LOG(ERROR) << "batchTransferSync: submitTransfer failed for "
                        << target_hostname << " (batch of " << batch_size
@@ -1601,7 +1604,7 @@ int TransferEnginePy::disconnectAllPeers() {
         return -1;
     }
     auto* transport = static_cast<AscendDirectTransport*>(base_transport);
-    pybind11::gil_scoped_release release;
+    py::gil_scoped_release release;
     return transport->disconnectAllPeers();
 #else
     LOG(ERROR) << "Mooncake was built without Ascend Direct transport";
@@ -1916,6 +1919,14 @@ int TransferEnginePy::sendProbe(const std::string& peer_server_name) {
     }
 
     return engine_->getMetadata()->sendProbe(peer_server_name);
+}
+
+int TransferEnginePy::refreshSession(const std::string& peer_server_name) {
+    py::gil_scoped_release release;
+    if (!engine_) return -1;
+    auto metadata = engine_->getMetadata();
+    if (!metadata) return ERR_NOT_IMPLEMENTED;
+    return metadata->refreshCachedSegment(peer_server_name);
 }
 
 // Implementation of coro_rpc_interface binding function
@@ -2279,12 +2290,26 @@ NB_MODULE(engine, m) {
             .def("warmup_efa_segment", &TransferEnginePy::warmupEfaSegment,
                  py::arg("segment_name"))
             .def("get_notifies", &TransferEnginePy::getNotifies)
+            .def("refresh_session", &TransferEnginePy::refreshSession,
+                 py::arg("peer_server_name"),
+                 "Refresh one cached peer descriptor on the classic backend. "
+                 "Returns 0 if metadata is accepted, including unchanged data; "
+                 "non-zero on failure. Does not prove data-plane health.")
             .def("send_probe", &TransferEnginePy::sendProbe,
                  py::arg("peer_server_name"),
                  "Send a JSON-RPC probe to peer to verify reachability. "
                  "Returns 0 on success, non-zero on failure. Used by "
                  "SGLang's failed-session blacklist recovery.")
             .def("get_engine", &TransferEnginePy::getEngine)
+            .def("reset_reshard_peers_quiescent",
+                 &TransferEnginePy::resetReshardPeersQuiescent,
+                 py::arg("peers"),
+                 "Experimental: close intra-node NVLink IPC mappings and "
+                 "invalidate metadata and Python handles for the listed peers. "
+                 "Caller must globally fence completed transfers and prevent "
+                 "concurrent submissions, registration, and unregistration. "
+                 "Returns 0 on success; failure may leave a partial reset and "
+                 "requires restarting the participating engines.")
             .def("get_engine_ptr", &TransferEnginePy::getEnginePtr);
 
     adaptor_cls

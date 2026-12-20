@@ -129,14 +129,13 @@ static bool peerMemoryModuleLoaded() {
 }
 
 void loadGlobalConfig(GlobalConfig& config) {
-    if (const char* value = std::getenv("MC_ASCEND_STANDALONE_SINGLE_SEGMENT");
+    if (const char* value = std::getenv("MC_ASCEND_STANDALONE_PAIRWISE");
         value != nullptr && value[0] != '\0') {
-        parseBoolConfigEnv(value, "MC_ASCEND_STANDALONE_SINGLE_SEGMENT",
-                           config.ascend_standalone_single_segment);
-    } else if (const char* legacy =
-                   std::getenv("ASCEND_STANDALONE_SINGLE_SEGMENT")) {
-        parseBoolConfigEnv(legacy, "ASCEND_STANDALONE_SINGLE_SEGMENT",
-                           config.ascend_standalone_single_segment);
+        parseBoolConfigEnv(value, "MC_ASCEND_STANDALONE_PAIRWISE",
+                           config.ascend_standalone_pairwise);
+    } else if (const char* legacy = std::getenv("ASCEND_STANDALONE_PAIRWISE")) {
+        parseBoolConfigEnv(legacy, "ASCEND_STANDALONE_PAIRWISE",
+                           config.ascend_standalone_pairwise);
     }
     // Without a peer-memory module, ibv_reg_mr() fails with EFAULT at the
     // first GPU buffer, so the dma_buf export is the default there;
@@ -383,6 +382,17 @@ void loadGlobalConfig(GlobalConfig& config) {
         }
     }
 
+    if (const char* max_seg_size_env = std::getenv("MC_MAX_SEG_SIZE")) {
+        const auto parsed = TryParseInteger<uint64_t>(
+            max_seg_size_env, {.trim_ascii_whitespace = true});
+        if (parsed.has_value() && *parsed > 0) {
+            config.max_seg_size = *parsed;
+        } else {
+            LOG(WARNING)
+                << "Ignore value from environment variable MC_MAX_SEG_SIZE";
+        }
+    }
+
     const char* retry_cnt_env = std::getenv("MC_RETRY_CNT");
     if (retry_cnt_env) {
         size_t val = atoi(retry_cnt_env);
@@ -458,6 +468,22 @@ void loadGlobalConfig(GlobalConfig& config) {
         else
             LOG(WARNING) << "Ignore value from environment variable "
                             "MC_HANDSHAKE_CONNECT_TIMEOUT";
+    }
+
+    const char* handshake_recv_timeout =
+        std::getenv("MC_HANDSHAKE_RECV_TIMEOUT");
+    if (handshake_recv_timeout) {
+        uint16_t seconds = 0;
+        const char* end =
+            handshake_recv_timeout + strlen(handshake_recv_timeout);
+        auto [ptr, ec] = std::from_chars(handshake_recv_timeout, end, seconds);
+        if (ec == std::errc() && ptr == end && seconds > 0 && seconds < 3600) {
+            config.handshake_recv_timeout = seconds;
+        } else {
+            LOG(WARNING) << "Ignoring MC_HANDSHAKE_RECV_TIMEOUT="
+                         << handshake_recv_timeout
+                         << ". Expected an integer from 1 to 3599 seconds";
+        }
     }
 
     const char* rdma_rail_pause_seconds =
@@ -766,6 +792,12 @@ void loadGlobalConfig(GlobalConfig& config) {
                             "MC_RDMA_NOTIFY_CONNECT_TIMEOUT_MS";
     }
 
+    const char* maca_host_transport_env = std::getenv("MC_MACA_HOST_TRANSPORT");
+    if (maca_host_transport_env) {
+        parseBoolConfigEnv(maca_host_transport_env, "MC_MACA_HOST_TRANSPORT",
+                           config.maca_host_transport);
+    }
+
     const char* enable_parallel_reg_mr =
         std::getenv("MC_ENABLE_PARALLEL_REG_MR");
     if (enable_parallel_reg_mr) {
@@ -970,6 +1002,82 @@ void loadGlobalConfig(GlobalConfig& config) {
                              << val;
         }
     }
+    auto trim_dc_token = [](const char* raw) -> std::string {
+        if (!raw) return "";
+        std::string s(raw);
+        size_t first = 0;
+        while (first < s.size() &&
+               (s[first] == ' ' || s[first] == '\t' || s[first] == '\n' ||
+                s[first] == '\r' || s[first] == '\v' || s[first] == '\f')) {
+            ++first;
+        }
+        size_t last = s.size();
+        while (last > first && (s[last - 1] == ' ' || s[last - 1] == '\t' ||
+                                s[last - 1] == '\n' || s[last - 1] == '\r' ||
+                                s[last - 1] == '\v' || s[last - 1] == '\f')) {
+            --last;
+        }
+        return s.substr(first, last - first);
+    };
+    auto to_lower_ascii = [](std::string s) -> std::string {
+        for (char& ch : s) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+        return s;
+    };
+    if (const char* val = std::getenv("MC_USE_RDMA_DC")) {
+        std::string lower = to_lower_ascii(trim_dc_token(val));
+        if (lower == "1" || lower == "true" || lower == "yes" ||
+            lower == "on") {
+            config.use_rdma_dc = true;
+        } else if (lower == "0" || lower == "false" || lower == "no" ||
+                   lower == "off") {
+            config.use_rdma_dc = false;
+        } else {
+            LOG(WARNING) << "Ignore MC_USE_RDMA_DC: expected 0/1/true/false, "
+                            "got: "
+                         << val;
+        }
+    }
+    if (const char* val = std::getenv("MC_RDMA_DC_NUM_DCI")) {
+        std::string token = trim_dc_token(val);
+        bool valid = !token.empty() && token[0] != '-';
+        size_t idx = (valid && token[0] == '+') ? 1 : 0;
+        if (idx >= token.size()) valid = false;
+        uint64_t parsed = 0;
+        for (; valid && idx < token.size(); ++idx) {
+            if (token[idx] < '0' || token[idx] > '9') {
+                valid = false;
+                break;
+            }
+            parsed = parsed * 10 + static_cast<uint64_t>(token[idx] - '0');
+            if (parsed > 64) {
+                valid = false;
+                break;
+            }
+        }
+        if (valid && parsed >= 1 && parsed <= 64) {
+            config.rdma_dc_num_dci = static_cast<size_t>(parsed);
+        } else {
+            LOG(WARNING) << "Ignore MC_RDMA_DC_NUM_DCI: expected integer in "
+                            "[1, 64], got: "
+                         << val;
+        }
+    }
+    if (const char* val = std::getenv("MC_RDMA_DC_DCI_SELECTION")) {
+        std::string lower = to_lower_ascii(trim_dc_token(val));
+        if (lower == "peer_hash") {
+            config.rdma_dc_dci_selection = RdmaDcDciSelection::PEER_HASH;
+        } else if (lower == "round_robin") {
+            config.rdma_dc_dci_selection = RdmaDcDciSelection::ROUND_ROBIN;
+        } else {
+            LOG(WARNING) << "Ignore MC_RDMA_DC_DCI_SELECTION: expected "
+                            "peer_hash or round_robin, got: "
+                         << val;
+        }
+    }
 }
 
 std::string mtuLengthToString(ibv_mtu mtu) {
@@ -1014,6 +1122,7 @@ void dumpGlobalConfig() {
     LOG(INFO) << "gid_index = " << config.gid_index;
     LOG(INFO) << "pkey_index = " << config.pkey_index;
     LOG(INFO) << "max_mr_size = " << config.max_mr_size;
+    LOG(INFO) << "max_seg_size = " << config.max_seg_size;
     LOG(INFO) << "max_cqe = " << config.max_cqe;
     LOG(INFO) << "max_ep_per_ctx = " << config.max_ep_per_ctx;
     LOG(INFO) << "num_qp_per_ep = " << config.num_qp_per_ep;
@@ -1079,6 +1188,13 @@ void dumpGlobalConfig() {
               << config.rdma_notify_max_pending_sends;
     LOG(INFO) << "rdma_notify_oob_fallback = "
               << (config.rdma_notify_oob_fallback ? "true" : "false");
+    LOG(INFO) << "use_rdma_dc = " << (config.use_rdma_dc ? "true" : "false");
+    LOG(INFO) << "rdma_dc_num_dci = " << config.rdma_dc_num_dci;
+    LOG(INFO) << "rdma_dc_dci_selection = "
+              << (config.rdma_dc_dci_selection ==
+                          RdmaDcDciSelection::ROUND_ROBIN
+                      ? "round_robin"
+                      : "peer_hash");
 }
 
 GlobalConfig& globalConfig() {
