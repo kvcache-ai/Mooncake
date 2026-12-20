@@ -1060,7 +1060,7 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                     return -1;
                 }
 
-                // The target registered a new allocation at this address.
+                // The descriptor carries another handle for this address.
                 if (it != remap_entries_.end()) {
                     retired_shm_addrs_.push_back(it->second.shm_addr);
                 }

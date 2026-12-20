@@ -541,7 +541,6 @@ TEST(HipIpcTest, TwoProcessCopies) {
         copy(TransferRequest::READ, back);
         EXPECT_TRUE(all(back, fill));
     }
-    EXPECT_TRUE(reused) << "no replacement reused the address";
 
     for (void* ptr : {local, back}) {
         engine.unregisterLocalMemory(ptr);
@@ -556,6 +555,10 @@ TEST(HipIpcTest, TwoProcessCopies) {
     int wstatus = 0;
     ASSERT_EQ(waitpid(pid, &wstatus, 0), pid);
     EXPECT_TRUE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    // Without a replacement at the previous buffer's address, which HIP does
+    // not promise, the reads above may never have met a stale mapping.
+    // GTEST_SKIP returns, so it comes after the cleanup.
+    if (!reused) GTEST_SKIP() << "No replacement got the previous address.";
 }
 
 namespace {

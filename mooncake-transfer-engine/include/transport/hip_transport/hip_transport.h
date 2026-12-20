@@ -88,8 +88,9 @@ class HipTransport : public Transport {
 
     std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
         remap_entries_;
-    // Replaced mappings: copies to them may still be in flight, so they stay
-    // open until destruction.
+    // Replaced mappings, guarded by remap_lock_ and closed at destruction.
+    // Copies to them may still be in flight, and closing an import can break
+    // a later export of a peer that keeps running (seen with amdgpu 6.16.13).
     std::vector<void*> retired_shm_addrs_;
     RWSpinlock remap_lock_;
     bool use_fabric_mem_;
