@@ -222,7 +222,8 @@ enum class ReclaimCase {
     kSegmentRemounted,
     kQueryFails,
     kExistingData,
-    kOffloadFails
+    kOffloadFails,
+    kMultipleBatches
 };
 
 // Sets (or unsets, for nullptr) one environment variable for a scope.
@@ -695,6 +696,36 @@ class FileStorageTest : public ::testing::Test {
                 reclaim_twice();
                 EXPECT_EQ(second_bucket, bucket_of());
                 EXPECT_EQ(populated, StoredFileBytes(config.storage_filepath));
+                break;
+            }
+            case ReclaimCase::kMultipleBatches: {
+                ASSERT_TRUE(client->Remove(key, true));
+                put('n');
+                tasks = drain_tasks();
+                ASSERT_EQ(1, tasks.size());
+                ASSERT_TRUE(storage.OffloadObjects(tasks));
+                const auto second_bucket = bucket_of();
+                ASSERT_TRUE(second_bucket);
+                ASSERT_GT(*second_bucket, *first_bucket);
+                ASSERT_TRUE(client->Remove(key, true));
+
+                storage.reclaim_passes_left_ = 1;
+                storage.reclaim_keys_per_pass_ = 1;
+                storage.next_reclaim_at_ = {};
+                storage.ReclaimRemovedObjects();
+                EXPECT_EQ(*second_bucket, storage.reclaim_cursor_);
+                ASSERT_EQ(2, storage.reclaim_dead_keys_.size());
+                EXPECT_TRUE(
+                    storage.reclaim_dead_keys_.at(*first_bucket).empty());
+                EXPECT_EQ(std::vector<std::string>({storage_key}),
+                          storage.reclaim_dead_keys_.at(*second_bucket));
+                EXPECT_EQ(second_bucket, bucket_of());
+
+                storage.next_reclaim_at_ =
+                    std::chrono::steady_clock::time_point::max();
+                storage.ReclaimRemovedObjects();
+                EXPECT_FALSE(bucket_of());
+                EXPECT_EQ(baseline, StoredFileBytes(config.storage_filepath));
                 break;
             }
             case ReclaimCase::kRetriedTask:
@@ -5242,10 +5273,11 @@ TEST_P(FileStorageReclaimTest, Scenario) { RunReclaimScenario(GetParam()); }
 
 std::string ReclaimCaseName(const ::testing::TestParamInfo<ReclaimCase>& info) {
     constexpr const char* kNames[] = {
-        "DeletesBucketOfRemovedObject", "OffloadsRePutKeyAfresh",
-        "KeepsLiveCopyOnRetriedTask",   "WaitsForRescanAfterSegmentLoss",
-        "ReopensAfterRemountRescan",    "PassFailsWhenQueryFails",
-        "DisabledOnNonEmptyDirectory",  "RunsWhenOffloadFails"};
+        "DeletesBucketOfRemovedObject",        "OffloadsRePutKeyAfresh",
+        "KeepsLiveCopyOnRetriedTask",          "WaitsForRescanAfterSegmentLoss",
+        "ReopensAfterRemountRescan",           "PassFailsWhenQueryFails",
+        "DisabledOnNonEmptyDirectory",         "RunsWhenOffloadFails",
+        "VisitsNextBatchAfterAnUnmappedBucket"};
     return kNames[static_cast<int>(info.param)];
 }
 
@@ -5254,7 +5286,8 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(ReclaimCase::kRemoved, ReclaimCase::kRePut,
                       ReclaimCase::kRetriedTask, ReclaimCase::kSegmentLost,
                       ReclaimCase::kSegmentRemounted, ReclaimCase::kQueryFails,
-                      ReclaimCase::kExistingData, ReclaimCase::kOffloadFails),
+                      ReclaimCase::kExistingData, ReclaimCase::kOffloadFails,
+                      ReclaimCase::kMultipleBatches),
     ReclaimCaseName);
 
 }  // namespace mooncake

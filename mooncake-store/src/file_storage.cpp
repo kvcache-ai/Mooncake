@@ -1538,18 +1538,26 @@ void FileStorage::ReclaimRemovedObjects() {
         }
         --reclaim_passes_left_;
 
-        auto candidates = bucket_backend->GetReclaimCandidates(
-            reclaim_cursor_, reclaim_keys_per_pass_);
-        std::vector<std::pair<int64_t, std::string>> bucket_keys;
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            auto& [bucket_id, storage_keys] = candidates[i];
-            reclaim_dead_keys_[bucket_id];
-            for (auto& storage_key : storage_keys) {
-                bucket_keys.emplace_back(bucket_id, std::move(storage_key));
-            }
-            if (bucket_keys.size() < kReclaimQueryKeys &&
-                i + 1 < candidates.size()) {
-                continue;
+        const auto deadline = now + kReclaimPassBudget;
+        size_t keys_remaining = reclaim_keys_per_pass_;
+        // Only copy the next batch of whole buckets. If a query runs out
+        // the budget, we have not copied any of the remaining candidates.
+        while (keys_remaining > 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            auto candidates = bucket_backend->GetReclaimCandidates(
+                reclaim_cursor_, std::min(keys_remaining, kReclaimQueryKeys));
+            std::vector<std::pair<int64_t, std::string>> bucket_keys;
+            auto last_bucket_id = reclaim_cursor_;
+            bool wrapped = false;
+            for (auto& [bucket_id, storage_keys] : candidates) {
+                if (!reclaim_dead_keys_.try_emplace(bucket_id).second) {
+                    wrapped = true;
+                    break;
+                }
+                last_bucket_id = bucket_id;
+                for (auto& key : storage_keys) {
+                    bucket_keys.emplace_back(bucket_id, std::move(key));
+                }
             }
             // A master that does not answer for every key voids this pass
             // and the previous one's verdicts; a later pass takes them again.
@@ -1560,11 +1568,12 @@ void FileStorage::ReclaimRemovedObjects() {
                 reclaim_dead_keys_.clear();
                 return;
             }
-            bucket_keys.clear();
-            reclaim_cursor_ = bucket_id;
-            if (std::chrono::steady_clock::now() >= now + kReclaimPassBudget) {
+            reclaim_cursor_ = last_bucket_id;
+            if (candidates.empty() || wrapped ||
+                bucket_keys.size() >= keys_remaining) {
                 break;
             }
+            keys_remaining -= bucket_keys.size();
         }
     }
     if (!verdicts.empty()) {
