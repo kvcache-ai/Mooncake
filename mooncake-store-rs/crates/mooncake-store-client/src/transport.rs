@@ -1954,6 +1954,7 @@ pub(crate) fn wait_for_batch_completion_detailed(
     let started = Instant::now();
     let mut last_progress_at = started;
     let mut last_transferred_bytes = 0u64;
+    let mut poll_interval = INITIAL_BATCH_POLL_INTERVAL;
     loop {
         let progress = transport
             .overall_status(batch_id)
@@ -1984,20 +1985,40 @@ pub(crate) fn wait_for_batch_completion_detailed(
                 last_transferred_bytes,
             ));
         }
-        if now.duration_since(last_progress_at) >= stall_timeout {
+        let stalled_for = now.duration_since(last_progress_at);
+        if stalled_for >= stall_timeout {
             return Err(BatchWaitError::stall_timeout(
                 batch_id,
                 stall_timeout,
                 last_transferred_bytes,
             ));
         }
-        thread::sleep(Duration::from_millis(2));
+        let (delay, next_interval) = next_batch_poll(
+            poll_interval,
+            request_deadline - now,
+            stall_timeout - stalled_for,
+        );
+        thread::sleep(delay);
+        poll_interval = next_interval;
     }
+}
+
+const INITIAL_BATCH_POLL_INTERVAL: Duration = Duration::from_micros(10);
+
+fn next_batch_poll(
+    interval: Duration,
+    request_remaining: Duration,
+    stall_remaining: Duration,
+) -> (Duration, Duration) {
+    // A short stall budget can clip this sleep, but progress may renew it on the next poll.
+    let delay = interval.min(request_remaining).min(stall_remaining);
+    let next_interval = (interval * 2).min(Duration::from_millis(2));
+    (delay, next_interval)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::BTreeMap;
     use std::ffi::c_void;
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -2015,25 +2036,25 @@ mod tests {
 
     use super::{
         classic_buffer_location, classic_te_local_server_name, classic_te_published_segment_name,
-        format_host_port, parse_rpc_server_address, registration_chunks, system_page_size,
-        wait_for_batch_completion, wait_for_batch_completion_detailed, BatchWaitFailureKind,
-        ClassicAllocationOwner, ClassicAllocationRecord, ClassicTeTransport, HttpStoreTransport,
-        HttpTransportServerHandle, StoreTransport,
+        format_host_port, next_batch_poll, parse_rpc_server_address, registration_chunks,
+        system_page_size, wait_for_batch_completion, wait_for_batch_completion_detailed,
+        BatchWaitFailureKind, ClassicAllocationOwner, ClassicAllocationRecord, ClassicTeTransport,
+        HttpStoreTransport, HttpTransportServerHandle, StoreTransport, INITIAL_BATCH_POLL_INTERVAL,
     };
 
-    struct ScriptedTransport {
-        statuses: Arc<Mutex<VecDeque<TransferProgress>>>,
+    struct ScriptedTransport<I> {
+        statuses: Mutex<I>,
     }
 
-    impl ScriptedTransport {
-        fn new(statuses: impl IntoIterator<Item = TransferProgress>) -> Self {
+    impl<I: Iterator<Item = TransferProgress>> ScriptedTransport<I> {
+        fn new(statuses: impl IntoIterator<IntoIter = I>) -> Self {
             Self {
-                statuses: Arc::new(Mutex::new(statuses.into_iter().collect())),
+                statuses: Mutex::new(statuses.into_iter()),
             }
         }
     }
 
-    impl StoreTransport for ScriptedTransport {
+    impl<I: Iterator<Item = TransferProgress> + Send> StoreTransport for ScriptedTransport<I> {
         fn segment_name(&self) -> Result<String> {
             Err(StoreError::Unsupported("unused in test".to_string()))
         }
@@ -2096,15 +2117,11 @@ mod tests {
         }
 
         fn overall_status(&self, _batch_id: u64) -> Result<TransferProgress> {
-            let progress = self
+            Ok(self
                 .statuses
                 .lock()
-                .pop_front()
-                .unwrap_or(TransferProgress {
-                    status: TransferStatus::Completed,
-                    transferred_bytes: 0,
-                });
-            Ok(progress)
+                .next()
+                .expect("unexpected extra status poll"))
         }
     }
 
@@ -2145,60 +2162,62 @@ mod tests {
         assert!(error.to_string().contains("failed"));
     }
 
-    #[test]
-    fn wait_for_batch_completion_times_out_when_progress_never_completes() {
-        let transport = ScriptedTransport::new([
-            TransferProgress {
-                status: TransferStatus::Waiting,
-                transferred_bytes: 0,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 0,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 0,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 0,
-            },
-        ]);
+    fn assert_batch_wait_schedule(budget_us: u64, expected_us: &[u64]) {
+        let mut remaining = Duration::from_micros(budget_us);
+        let mut interval = INITIAL_BATCH_POLL_INTERVAL;
+        for &expected in expected_us {
+            let (delay, next) = next_batch_poll(interval, remaining, Duration::MAX);
+            assert_eq!(delay, Duration::from_micros(expected));
+            assert_eq!(
+                next_batch_poll(interval, Duration::MAX, remaining),
+                (delay, next)
+            );
+            remaining -= delay;
+            interval = next;
+        }
+        assert!(remaining.is_zero());
+    }
 
-        let error = wait_for_batch_completion(&transport, 11, Duration::from_millis(3))
-            .expect_err("stuck batch should time out");
-        assert!(matches!(error, StoreError::Transport(_)));
-        assert!(
-            error.to_string().contains("stalled")
-                || error.to_string().contains("request deadline exceeded")
+    #[test]
+    fn wait_for_batch_completion_bounds_backoff_by_remaining_time() {
+        assert_batch_wait_schedule(750, &[10, 20, 40, 80, 160, 320, 120]);
+    }
+
+    #[test]
+    fn wait_for_batch_completion_caps_backoff_at_two_milliseconds() {
+        assert_batch_wait_schedule(
+            7_000,
+            &[10, 20, 40, 80, 160, 320, 640, 1_280, 2_000, 2_000, 450],
         );
     }
 
     #[test]
+    fn wait_for_batch_completion_times_out_when_progress_never_completes() {
+        let transport = ScriptedTransport::new(std::iter::repeat(TransferProgress {
+            status: TransferStatus::Pending,
+            transferred_bytes: 0,
+        }));
+
+        let error = wait_for_batch_completion_detailed(
+            &transport,
+            11,
+            Duration::from_millis(3),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .expect_err("stuck batch should time out");
+        assert_eq!(error.kind(), BatchWaitFailureKind::StallTimeout);
+        assert!(error.marks_runtime_suspect());
+        let error = StoreError::from(error);
+        assert!(matches!(error, StoreError::Transport(_)));
+        assert!(error.to_string().contains("stalled"));
+    }
+
+    #[test]
     fn wait_for_batch_completion_uses_request_deadline_when_progress_keeps_advancing() {
-        let transport = ScriptedTransport::new([
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 1,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 2,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 3,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 4,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 5,
-            },
-        ]);
+        let transport = ScriptedTransport::new((1..).map(|transferred_bytes| TransferProgress {
+            status: TransferStatus::Pending,
+            transferred_bytes,
+        }));
 
         let error = wait_for_batch_completion_detailed(
             &transport,
@@ -2215,34 +2234,22 @@ mod tests {
 
     #[test]
     fn wait_for_batch_completion_allows_steady_progress_past_stall_timeout() {
-        let transport = ScriptedTransport::new([
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 1,
+        let stall_timeout = Duration::from_millis(3);
+        let complete_at = Instant::now() + stall_timeout * 2;
+        let transport = ScriptedTransport::new((1..).map(|transferred_bytes| TransferProgress {
+            status: if Instant::now() < complete_at {
+                TransferStatus::Pending
+            } else {
+                TransferStatus::Completed
             },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 2,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 3,
-            },
-            TransferProgress {
-                status: TransferStatus::Pending,
-                transferred_bytes: 4,
-            },
-            TransferProgress {
-                status: TransferStatus::Completed,
-                transferred_bytes: 4,
-            },
-        ]);
+            transferred_bytes,
+        }));
 
         wait_for_batch_completion_detailed(
             &transport,
             17,
-            Duration::from_millis(3),
-            Instant::now() + Duration::from_millis(16),
+            stall_timeout,
+            Instant::now() + Duration::from_secs(1),
         )
         .expect("steady progress should keep the stall watchdog from firing");
     }
