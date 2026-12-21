@@ -76,21 +76,7 @@ jobs:
         CHECKOUT_REF: ${{ inputs.checkout_ref }}
         PR_NUMBER: ${{ inputs.pr_number }}
       shell: bash
-      run: |
-        set -euo pipefail
-        git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
-        if ! git cat-file -e "${CHECKOUT_REF}^{commit}" 2>/dev/null; then
-          if ! git fetch --no-tags origin "$CHECKOUT_REF"; then
-            [ -n "${PR_NUMBER:-}" ] && git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
-          fi
-        fi
-        git rev-parse --verify "${CHECKOUT_REF}^{commit}" >/dev/null
-        if ! git -c user.name="Mooncake CI" -c user.email="ci@mooncake.local" \
-          merge --no-edit "$CHECKOUT_REF"; then
-          echo "::error title=Merge conflict::PR commit ${CHECKOUT_REF} has merge conflicts with base ${BASE_REF}. Please rebase and re-run /ci."
-          git merge --abort 2>/dev/null || true
-          exit 1
-        fi
+      run: bash scripts/ci/merge_pr_head.sh
 
     - name: Set up Python ${{ matrix.python-version }}
       uses: actions/setup-python@v5
@@ -266,21 +252,7 @@ jobs:
         CHECKOUT_REF: ${{ inputs.checkout_ref }}
         PR_NUMBER: ${{ inputs.pr_number }}
       shell: bash
-      run: |
-        set -euo pipefail
-        git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
-        if ! git cat-file -e "${CHECKOUT_REF}^{commit}" 2>/dev/null; then
-          if ! git fetch --no-tags origin "$CHECKOUT_REF"; then
-            [ -n "${PR_NUMBER:-}" ] && git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
-          fi
-        fi
-        git rev-parse --verify "${CHECKOUT_REF}^{commit}" >/dev/null
-        if ! git -c user.name="Mooncake CI" -c user.email="ci@mooncake.local" \
-          merge --no-edit "$CHECKOUT_REF"; then
-          echo "::error title=Merge conflict::PR commit ${CHECKOUT_REF} has merge conflicts with base ${BASE_REF}. Please rebase and re-run /ci."
-          git merge --abort 2>/dev/null || true
-          exit 1
-        fi
+      run: bash scripts/ci/merge_pr_head.sh
 
     - name: Set up Python 3.12
       uses: actions/setup-python@v5
@@ -508,21 +480,7 @@ jobs:
         CHECKOUT_REF: ${{ inputs.checkout_ref }}
         PR_NUMBER: ${{ inputs.pr_number }}
       shell: bash
-      run: |
-        set -euo pipefail
-        git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
-        if ! git cat-file -e "${CHECKOUT_REF}^{commit}" 2>/dev/null; then
-          if ! git fetch --no-tags origin "$CHECKOUT_REF"; then
-            [ -n "${PR_NUMBER:-}" ] && git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
-          fi
-        fi
-        git rev-parse --verify "${CHECKOUT_REF}^{commit}" >/dev/null
-        if ! git -c user.name="Mooncake CI" -c user.email="ci@mooncake.local" \
-          merge --no-edit "$CHECKOUT_REF"; then
-          echo "::error title=Merge conflict::PR commit ${CHECKOUT_REF} has merge conflicts with base ${BASE_REF}. Please rebase and re-run /ci."
-          git merge --abort 2>/dev/null || true
-          exit 1
-        fi
+      run: bash scripts/ci/merge_pr_head.sh
 
     - name: Free up disk space
       uses: ./.github/actions/free-disk-space
@@ -720,21 +678,7 @@ jobs:
         CHECKOUT_REF: ${{ inputs.checkout_ref }}
         PR_NUMBER: ${{ inputs.pr_number }}
       shell: bash
-      run: |
-        set -euo pipefail
-        git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
-        if ! git cat-file -e "${CHECKOUT_REF}^{commit}" 2>/dev/null; then
-          if ! git fetch --no-tags origin "$CHECKOUT_REF"; then
-            [ -n "${PR_NUMBER:-}" ] && git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
-          fi
-        fi
-        git rev-parse --verify "${CHECKOUT_REF}^{commit}" >/dev/null
-        if ! git -c user.name="Mooncake CI" -c user.email="ci@mooncake.local" \
-          merge --no-edit "$CHECKOUT_REF"; then
-          echo "::error title=Merge conflict::PR commit ${CHECKOUT_REF} has merge conflicts with base ${BASE_REF}. Please rebase and re-run /ci."
-          git merge --abort 2>/dev/null || true
-          exit 1
-        fi
+      run: bash scripts/ci/merge_pr_head.sh
 
     - name: Set up Python 3.12
       uses: actions/setup-python@v5

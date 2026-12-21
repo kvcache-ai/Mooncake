@@ -1,5 +1,6 @@
 """Regression tests for dual-SHA ephemeral merge checkout and CTest error annotations."""
 
+import json
 import os
 import subprocess
 import tempfile
@@ -15,6 +16,8 @@ COMMENT_WF = ROOT / ".github/workflows/ci-comment.yml"
 WHEEL_WF = ROOT / ".github/workflows/_build-wheel.yaml"
 ROCM_WF = ROOT / ".github/workflows/ci_rocm.yml"
 XPU_WF = ROOT / ".github/workflows/ci_xpu.yml"
+CI_PATHS = ROOT / ".github/ci-paths.json"
+MERGE_SH = ROOT / "scripts/ci/merge_pr_head.sh"
 SUMMARIZE_SH = ROOT / ".github/actions/ctest-diagnostics/summarize.sh"
 
 
@@ -30,15 +33,12 @@ def _git(cwd, *args):
 
 
 class DualShaMergeCheckoutTest(unittest.TestCase):
-    def _extract_merge_step_script(self):
-        heavy = yaml.safe_load(HEAVY_WF.read_text())
-        steps = heavy["jobs"]["unit-tests"]["steps"]
-        merge_step = next(
-            s for s in steps if s.get("name") == "Merge PR head onto pinned base"
-        )
-        return merge_step["run"]
-
     def test_workflows_wire_base_ref_and_pr_number(self):
+        self.assertTrue(MERGE_SH.is_file())
+        paths = json.loads(CI_PATHS.read_text())
+        for group in ("src", "tent", "store_rs"):
+            self.assertIn("scripts/ci/merge_pr_head.sh", paths[group], group)
+
         comment = yaml.safe_load(COMMENT_WF.read_text())
         ci_with = comment["jobs"]["ci"]["with"]
         self.assertEqual(ci_with["base_ref"], "${{ needs.request.outputs.base_sha }}")
@@ -65,8 +65,12 @@ class DualShaMergeCheckoutTest(unittest.TestCase):
 
         for job_name in ("test-wheel-ubuntu", "unit-tests", "tent-ci", "store-rs-ci"):
             steps = heavy["jobs"][job_name]["steps"]
-            step_names = [s.get("name") for s in steps]
-            self.assertIn("Merge PR head onto pinned base", step_names, job_name)
+            merge_step = next(
+                s for s in steps if s.get("name") == "Merge PR head onto pinned base"
+            )
+            self.assertEqual(
+                merge_step["run"].strip(), "bash scripts/ci/merge_pr_head.sh", job_name
+            )
             checkout = next(
                 s
                 for s in steps
@@ -86,9 +90,18 @@ class DualShaMergeCheckoutTest(unittest.TestCase):
             (XPU_WF, "build-wheel-xpu"),
         ):
             wf = yaml.safe_load(wf_path.read_text())
+            steps = wf["jobs"][job_name]["steps"]
+            merge_step = next(
+                s for s in steps if s.get("name") == "Merge PR head onto pinned base"
+            )
+            self.assertEqual(
+                merge_step["run"].strip(),
+                "bash scripts/ci/merge_pr_head.sh",
+                wf_path.name,
+            )
             checkout = next(
                 s
-                for s in wf["jobs"][job_name]["steps"]
+                for s in steps
                 if str(s.get("uses", "")).startswith("actions/checkout@")
             )
             self.assertEqual(
@@ -98,7 +111,6 @@ class DualShaMergeCheckoutTest(unittest.TestCase):
             )
 
     def test_ephemeral_merge_inherits_main_actions_and_handles_conflicts(self):
-        merge_script = self._extract_merge_step_script()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             origin = root / "origin.git"
@@ -149,7 +161,7 @@ class DualShaMergeCheckoutTest(unittest.TestCase):
             _git(root, "clone", "--branch", "main", str(origin), str(work))
             _git(work, "checkout", "--detach", base_sha)
             res = subprocess.run(
-                ["bash", "-c", merge_script],
+                ["bash", str(MERGE_SH)],
                 cwd=work,
                 check=False,
                 env={
@@ -170,7 +182,7 @@ class DualShaMergeCheckoutTest(unittest.TestCase):
             # Case 2: Conflicting PR fails fast with a Merge conflict annotation.
             _git(work, "checkout", "--detach", base_sha)
             res_conflict = subprocess.run(
-                ["bash", "-c", merge_script],
+                ["bash", str(MERGE_SH)],
                 cwd=work,
                 check=False,
                 env={
