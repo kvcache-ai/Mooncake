@@ -123,13 +123,28 @@ int mooncake_store_setup(mooncake_store_t store, const char *local_hostname,
                          uint64_t local_buffer_size, const char *protocol,
                          const char *device_name,
                          const char *master_server_addr) {
+    return mooncake_store_setup_with_tenant_id(
+        store, local_hostname, metadata_server, global_segment_size,
+        local_buffer_size, protocol, device_name, master_server_addr,
+        "default");
+}
+
+int mooncake_store_setup_with_tenant_id(
+    mooncake_store_t store, const char *local_hostname,
+    const char *metadata_server, uint64_t global_segment_size,
+    uint64_t local_buffer_size, const char *protocol,
+    const char *device_name, const char *master_server_addr,
+    const char *tenant_id) {
     if (!store) return -1;
     try {
+        const char *tenant =
+            (tenant_id && tenant_id[0] != '\0') ? tenant_id : "default";
         return as_client(store)->setup_real(
             c_str_or(local_hostname, ""), c_str_or(metadata_server, ""),
             global_segment_size, local_buffer_size, c_str_or(protocol, "tcp"),
             c_str_or(device_name, ""),
-            c_str_or(master_server_addr, "127.0.0.1:50051"));
+            c_str_or(master_server_addr, "127.0.0.1:50051"), nullptr, "",
+            false, "", tenant);
     } catch (...) {
         return -1;
     }
