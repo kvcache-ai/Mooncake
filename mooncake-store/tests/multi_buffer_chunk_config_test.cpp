@@ -80,16 +80,8 @@ TEST_F(MultiBufferChunkConfigTest, ParsesZeroAndValidPositiveValues) {
 
 TEST_F(MultiBufferChunkConfigTest, InvalidValuesWarnAndFallBackToDefault) {
     const char* invalid_values[] = {
-        "",
-        " -1",
-        "-1",
-        "+10",
-        " 10",
-        "10 ",
-        "\t16\n",
-        "abc",
-        "32k",
-        "999999999999999999999999999999",
+        "",    " -1",    "-1",  "+10", " 10",
+        "10 ", "\t16\n", "abc", "32k", "999999999999999999999999999999",
     };
 
     for (const char* value : invalid_values) {

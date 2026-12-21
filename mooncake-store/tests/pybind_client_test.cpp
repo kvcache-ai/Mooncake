@@ -2948,11 +2948,11 @@ TEST_F(RealClientTest, TestBatchMultiBuffersChunkedDuplicateWriteKeysFallback) {
         ScopedEnvVar chunk_budget("MC_STORE_MULTI_BUFFER_MAX_SLICES",
                                   budget_value);
         auto client = RealClient::create();
-        EXPECT_EQ(client->setup_real(local_hostname, "P2PHANDSHAKE",
-                                     16 * 1024 * 1024, 16 * 1024 * 1024,
-                                     FLAGS_protocol, rdma_devices,
-                                     master_address_),
-                  0);
+        EXPECT_EQ(
+            client->setup_real(local_hostname, "P2PHANDSHAKE", 16 * 1024 * 1024,
+                               16 * 1024 * 1024, FLAGS_protocol, rdma_devices,
+                               master_address_),
+            0);
 
         constexpr size_t kEntryCount = 6;
         constexpr size_t kSlicesPerKey = 2;
@@ -2965,8 +2965,8 @@ TEST_F(RealClientTest, TestBatchMultiBuffersChunkedDuplicateWriteKeysFallback) {
             prefix + "k3",  prefix + "dup", prefix + "k4",
         };
         const std::vector<std::string> unique_keys = {
-            prefix + "dup", prefix + "k1", prefix + "k2", prefix + "k3",
-            prefix + "k4",
+            prefix + "dup", prefix + "k1", prefix + "k2",
+            prefix + "k3",  prefix + "k4",
         };
 
         std::string put_data(kEntryCount * kKeyBytes, '\0');
