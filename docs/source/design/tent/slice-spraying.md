@@ -303,6 +303,14 @@ peer publishes its own topology and may not run this policy, so failing a slice
 because another host has no local rail would turn a local setting into a
 cross-node outage.
 
+### CUDA rank 0
+
+By default, CUDA discovery puts the nearest NICs sharing a PCIe switch
+with the GPU in rank 0. Without a match it uses the original PCIe distance
+rule. Set `transports/rdma/prefer_same_switch=false` or
+`MC_RDMA_PREFER_SAME_SWITCH=0` to always use that rule. The NUMA fallback
+tiers, explicit matrices and scheduling policies are unchanged.
+
 ### Closest Tier Only
 
 ```json

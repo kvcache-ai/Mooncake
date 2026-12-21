@@ -191,11 +191,12 @@ static inline void setConfig(Config& config, const std::string& env_key,
 // Bool env vars: setFromString() stores "1" as int, so get(..., false) misses
 // it.
 static inline void setBoolConfig(Config& config, const std::string& env_key,
-                                 const std::string& config_key) {
+                                 const std::string& config_key,
+                                 bool default_value = false) {
     const char* val = std::getenv(env_key.c_str());
     if (!val) return;
-    config.set(config_key,
-               ConfigHelper::parseBool(val, config.get(config_key, false)));
+    config.set(config_key, ConfigHelper::parseBool(
+                               val, config.get(config_key, default_value)));
 }
 
 // Like setConfig, but parses the env value as a comma-separated list and
@@ -332,6 +333,9 @@ Status ConfigHelper::loadFromEnv(Config& config) {
                   "transports/rdma/log_slice_affinity");
     setBoolConfig(config, "MC_STRICT_LOCAL_NUMA",
                   "transports/rdma/strict_local_numa");
+    setBoolConfig(config, "MC_RDMA_PREFER_SAME_SWITCH",
+                  "transports/rdma/prefer_same_switch",
+                  /*default_value=*/true);
     // Same-name remote NIC affinity. Workers read this key when selecting.
     setBoolConfig(config, "MC_ENABLE_DEST_DEVICE_AFFINITY",
                   "transports/rdma/dest_device_affinity");

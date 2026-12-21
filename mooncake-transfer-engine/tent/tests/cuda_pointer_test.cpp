@@ -63,6 +63,14 @@ class CudaPointerTest : public testing::Test {
 };
 }  // namespace
 
+TEST(CudaTopologyTest, SharedSwitchRequiresMoreThanARootPort) {
+    const std::string root = "/sys/devices/pci0000:00/0000:00:01.0/";
+    EXPECT_FALSE(sharePciSwitch(root + "0000:01:0"));
+    EXPECT_TRUE(sharePciSwitch(root + "0000:01:00.0/0000:02:0"));
+    EXPECT_TRUE(sharePciSwitch(root + "0000:01:00.0/0000:02:01.0/"));
+    EXPECT_FALSE(sharePciSwitch("/sys/devices/pci0000:"));
+}
+
 TEST(CudaPeerMemoryTest, DetectsPeerMemoryProvidersAndHonorsOverride) {
     std::string dir = testing::TempDir() + "/tent-peermem-XXXXXX";
     ASSERT_NE(mkdtemp(dir.data()), nullptr);

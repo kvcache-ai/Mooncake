@@ -146,7 +146,8 @@ static int getNumaNodeFromPciDevice(const std::string& pci_bdf) {
     return numa_node;
 }
 
-static int getPciDistance(const char* bus1, const char* bus2) {
+static int getPciDistance(const char* bus1, const char* bus2,
+                          bool& same_switch) {
     char buf[PATH_MAX];
     char path1[PATH_MAX];
     char path2[PATH_MAX];
@@ -165,6 +166,7 @@ static int getPciDistance(const char* bus1, const char* bus2) {
         ptr1++;
         ptr2++;
     }
+    same_switch = sharePciSwitch(std::string_view(path1, ptr1 - path1));
     int distance = 0;
     for (; *ptr1; ptr1++) {
         distance += (*ptr1 == '/');
@@ -177,7 +179,8 @@ static int getPciDistance(const char* bus1, const char* bus2) {
 }
 
 static void discoverCudaTopology(std::vector<Topology::NicEntry>& nic_list,
-                                 std::vector<Topology::MemEntry>& mem_list) {
+                                 std::vector<Topology::MemEntry>& mem_list,
+                                 bool prefer_same_switch) {
     int device_count;
     auto err = cudaGetDeviceCount(&device_count);
     if (err != cudaSuccess) {
@@ -194,10 +197,20 @@ static void discoverCudaTopology(std::vector<Topology::NicEntry>& nic_list,
         }
         for (char* ch = pci_bus_id; (*ch = to_lower(*ch)); ch++);
         int numa_node = getNumaNodeFromPciDevice(pci_bus_id);
+        bool found_switch = false;
         int min_distance = INT_MAX;
         std::unordered_map<int, std::vector<int>> distance_map;
         for (const auto& device : nic_list) {
-            int dist = getPciDistance(device.pci_bus_id.c_str(), pci_bus_id);
+            bool same_switch = false;
+            int dist = getPciDistance(device.pci_bus_id.c_str(), pci_bus_id,
+                                      same_switch);
+            if (found_switch && !same_switch) continue;
+            if (prefer_same_switch && same_switch && !found_switch) {
+                // The first switch match replaces the distance-only candidates.
+                found_switch = true;
+                distance_map.clear();
+                min_distance = INT_MAX;
+            }
             distance_map[dist].push_back(&device - &nic_list[0]);
             min_distance = std::min(min_distance, dist);
         }
@@ -259,7 +272,8 @@ Status CudaPlatform::probe(std::vector<Topology::NicEntry>& nic_list,
     for (auto& entry : new_nic_list) nic_list.push_back(entry);
     insertFallbackMemEntry((int)nic_list.size(), mem_list);
     discoverCpuTopology(nic_list, mem_list);
-    discoverCudaTopology(nic_list, mem_list);
+    discoverCudaTopology(nic_list, mem_list,
+                         conf->get("transports/rdma/prefer_same_switch", true));
     return Status::OK();
 }
 

@@ -17,14 +17,25 @@
 
 #include "cuda_driver.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
+#include <string_view>
 
 #include "tent/common/config.h"
 
 namespace mooncake {
 namespace tent {
+
+// A shared PCIe switch has a complete bridge below the root port.
+// Count separators in /pci<domain>:<bus>/<root port>/<switch>/ because
+// the common prefix may end in the middle of the next BDF.
+inline bool sharePciSwitch(std::string_view prefix) {
+    auto root = prefix.find("/pci");
+    return root != std::string_view::npos &&
+           std::count(prefix.begin() + root, prefix.end(), '/') >= 4;
+}
 
 // cuInit() is idempotent and creates no context; the driver API does not
 // initialize itself lazily, so it must run before any driver query.
