@@ -926,13 +926,6 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
     const auto location_type = LocationParser(options.location).type();
     const bool host_location =
         options.location == kWildcardLocation || location_type == "cpu";
-    // XPU memory reaches RDMA only when the NIC accepts its dma-buf, and
-    // otherwise relies on XPU IPC or host staging. When the caller left the
-    // transport unspecified, the allocator picked here must not limit later
-    // registration of the buffer to that transport.
-    const bool unspecified_xpu =
-        selected_type == UNSPEC &&
-        (options.location == "xpu" || location_type == "xpu");
     if (selected_type == UNSPEC) {
         if (mnnvl_config_.require_fabric &&
             (location_type == "cuda" ||
@@ -973,19 +966,30 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
     if (options.global_address && !transport->supportsGlobalAddressing())
         return Status::NotImplemented(
             "Transport has no global-address allocator" LOC_MARK);
+    const bool transport_owned =
+        selected_type == SHM || selected_type == MNNVL ||
+        selected_type == NVLINK || selected_type == MEMFABRIC;
     const bool default_shm =
         selected_type == SHM && options.location == kWildcardLocation;
-    if (default_shm) options.location = "cpu:0";
-    auto status = transport->allocateLocalMemory(addr, size, options);
-    // Keep wildcard registration based on the actual memory-location probe.
-    if (default_shm) options.location = kWildcardLocation;
+    MemoryOptions alloc_options = options;
+    alloc_options.type = selected_type;
+    if (default_shm) alloc_options.location = "cpu:0";
+    auto status = transport->allocateLocalMemory(addr, size, alloc_options);
     if (!status.ok()) return status;
+    // Keep wildcard registration based on the actual memory-location probe.
+    if (default_shm) alloc_options.location = kWildcardLocation;
+    alloc_options.type = selected_type;
     AllocatedMemory entry{.addr = *addr,
                           .size = size,
                           .transport = transport.get(),
-                          .options = options};
-    entry.options.type = selected_type;
-    if (!unspecified_xpu) options.type = selected_type;
+                          .options = alloc_options};
+    const TransportType caller_type = options.type;
+    options = std::move(alloc_options);
+    // Only transport-owned allocators tie the buffer or its MemoryOptions
+    // metadata to that transport; generic Platform::allocate-backed transports
+    // leave an unspecified caller type as UNSPEC so registerLocalMemory()
+    // registers across all enabled transports.
+    options.type = transport_owned ? selected_type : caller_type;
     std::lock_guard<std::mutex> lock(mutex_);
     allocated_memory_.push_back(entry);
     return Status::OK();
