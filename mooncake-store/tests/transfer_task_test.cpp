@@ -341,8 +341,8 @@ TEST_F(TransferTaskTest, TransferSubmitterScatterWaitForKeepsTransferAlive) {
     constexpr size_t kFragmentSize = 1 << 20;
     constexpr size_t kSize = kFragmentCount * kFragmentSize;
     std::vector<char> source(kSize, 'T'), destination(kSize, 0);
-    std::vector<size_t> offsets(kFragmentCount), lengths(kFragmentCount,
-                                                         kFragmentSize);
+    std::vector<size_t> offsets(kFragmentCount),
+        lengths(kFragmentCount, kFragmentSize);
     for (size_t i = 0; i < kFragmentCount; ++i) offsets[i] = i * kFragmentSize;
     ASSERT_EQ(engine.registerLocalMemory(source.data(), kSize, "cpu:0"), 0);
     ASSERT_EQ(engine.registerLocalMemory(destination.data(), kSize, "cpu:0"),
