@@ -690,6 +690,7 @@ if(COMMAND mooncake_set_heavy_compile_target)
 endif()
 
 # Sources used only by Store clients and the complete mooncake_store library.
+add_subdirectory(compression)
 add_library(mooncake_store_client_objects OBJECT
             ${MOONCAKE_STORE_CLIENT_SOURCES})
 set_target_properties(mooncake_store_client_objects

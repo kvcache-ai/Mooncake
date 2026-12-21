@@ -350,8 +350,6 @@ TEST(RealClientLocalStreamingTest, LocalStreamingEndToEndAndFallbackSemantics) {
         *client, tail_lease->batch_id));
     EXPECT_TRUE(RealClientShutdownTestPeer::ReleaseOffloadBuffer(
         *client, holder_lease->batch_id));
-    const uint64_t after_overflow_batch_id =
-        FileStorageShutdownTestPeer::NextBatchId(*file_storage);
 
     // 4) Real legacy fallback on batch_get_into_offload_object_internal
     // (max_fragments exceeded -> NO_AVAILABLE_HANDLE, and destination
@@ -365,12 +363,15 @@ TEST(RealClientLocalStreamingTest, LocalStreamingEndToEndAndFallbackSemantics) {
     }
     std::unordered_map<std::string, std::vector<Slice>> fallback_req{
         {fallback_key, std::move(fallback_slices)}};
+    const int64_t rpc_before_fallback = client->get_offload_rpc_read_count();
+    const int64_t stream_before_fallback =
+        client->get_local_streaming_read_count();
     auto fallback_ok =
         RealClientShutdownTestPeer::BatchGetIntoOffloadObjectInternal(
             *client, local_addr, fallback_req);
     ASSERT_TRUE(fallback_ok.has_value()) << fallback_ok.error();
-    EXPECT_GT(FileStorageShutdownTestPeer::NextBatchId(*file_storage),
-              after_overflow_batch_id);
+    EXPECT_EQ(client->get_local_streaming_read_count(), stream_before_fallback);
+    EXPECT_EQ(client->get_offload_rpc_read_count(), rpc_before_fallback + 1);
     EXPECT_EQ(std::memcmp(fallback_out.data(), fallback_payload.data(),
                           fallback_payload.size()),
               0);
@@ -407,6 +408,9 @@ TEST(RealClientLocalStreamingTest, LocalStreamingEndToEndAndFallbackSemantics) {
     ASSERT_TRUE(FileStorageShutdownTestPeer::Register(*file_storage));
     ASSERT_TRUE(FileStorageShutdownTestPeer::Backend(*file_storage)->Init());
     EXPECT_EQ(FileStorageShutdownTestPeer::NextBatchId(*file_storage), 1u);
+    const int64_t rpc_before_ranged_fb = client->get_offload_rpc_read_count();
+    const int64_t stream_before_ranged_fb =
+        client->get_local_streaming_read_count();
     std::vector<char> ranged_fallback_out(512 * 1024, '\0');
     auto ranged_fb = RealClientShutdownTestPeer::ExecuteLocalDiskRangedRead(
         *client, key, ranged_fallback_out.data(), /*dst_offset=*/0,
@@ -414,7 +418,9 @@ TEST(RealClientLocalStreamingTest, LocalStreamingEndToEndAndFallbackSemantics) {
         payload.size(), local_addr);
     ASSERT_TRUE(ranged_fb.has_value()) << ranged_fb.error();
     EXPECT_EQ(*ranged_fb, static_cast<int64_t>(ranged_fallback_out.size()));
-    EXPECT_EQ(FileStorageShutdownTestPeer::NextBatchId(*file_storage), 2u);
+    EXPECT_EQ(client->get_local_streaming_read_count(),
+              stream_before_ranged_fb);
+    EXPECT_EQ(client->get_offload_rpc_read_count(), rpc_before_ranged_fb + 1);
     EXPECT_EQ(std::memcmp(ranged_fallback_out.data(), payload.data() + 12345,
                           ranged_fallback_out.size()),
               0);
@@ -734,7 +740,6 @@ TEST(RealClientPublicOffloadStreamingTest,
     EXPECT_EQ(owner_ranged[0][0], (std::vector<int64_t>{4096}));
     EXPECT_EQ(owner_client->get_local_streaming_read_count(), 0);
     EXPECT_EQ(owner_client->get_offload_rpc_read_count(), 2);
-    EXPECT_GT(FileStorageShutdownTestPeer::NextBatchId(*owner_storage), 1u);
 
     const std::string reader_host =
         "127.0.0.1:" + std::to_string(getFreeTcpPort());
@@ -759,6 +764,7 @@ TEST(RealClientPublicOffloadStreamingTest,
     EXPECT_EQ(ranged[0][0], (std::vector<int64_t>{4096}));
     EXPECT_EQ(reader_client->get_local_streaming_read_count(), 0);
     EXPECT_EQ(reader_client->get_offload_rpc_read_count(), 2);
+    EXPECT_GT(FileStorageShutdownTestPeer::NextBatchId(*owner_storage), 1u);
 
     // 2) A bad MOONCAKE_OFFLOAD_STREAM_* config logs an error and disables
     // streaming without failing client setup!

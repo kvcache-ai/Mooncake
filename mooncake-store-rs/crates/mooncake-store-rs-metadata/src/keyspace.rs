@@ -227,6 +227,15 @@ impl MetadataKeyspace {
         )
     }
 
+    /// Marker written after a device index has been rebuilt to include replica targets.
+    pub fn object_cold_tier_device_replica_epoch(&self, device_id: &str) -> String {
+        format!(
+            "{}/indexes/objects/by-cold-tier-device-replica-epoch/{}",
+            self.slot_tag,
+            encode_key_component(device_id)
+        )
+    }
+
     pub fn object_cold_backing_state_index(&self, state: ColdBackingState) -> String {
         format!(
             "{}/indexes/objects/by-cold-backing-state/{}",

@@ -309,6 +309,7 @@ struct TestAllocator {
     next_offset: Mutex<u64>,
     released: Mutex<Vec<ReleaseOp>>,
     pending_publication_reserves: AtomicUsize,
+    protected_create_reserves: Mutex<Vec<(String, bool, Vec<ObjectKey>)>>,
 }
 
 impl AllocatorService for TestAllocator {
@@ -378,6 +379,44 @@ impl AllocatorService for TestAllocator {
         self.pending_publication_reserves
             .fetch_add(requests.len(), Ordering::Relaxed);
         self.batch_reserve_specific(owner, requests)
+    }
+
+    fn batch_reserve_any_for_create(
+        &self,
+        owner: &ClientRuntimeId,
+        length_bytes: &[u64],
+        pending_publication: bool,
+        protected_keys: &[ObjectKey],
+    ) -> Vec<mooncake_store_core::Result<SegmentReservation>> {
+        self.protected_create_reserves.lock().push((
+            "any".to_string(),
+            pending_publication,
+            protected_keys.to_vec(),
+        ));
+        if pending_publication {
+            self.batch_reserve_any_with_pending_publication(owner, length_bytes)
+        } else {
+            self.batch_reserve_any(owner, length_bytes)
+        }
+    }
+
+    fn batch_reserve_specific_for_create(
+        &self,
+        owner: &ClientRuntimeId,
+        requests: &[ReserveSpecificOp],
+        pending_publication: bool,
+        protected_keys: &[ObjectKey],
+    ) -> Vec<mooncake_store_core::Result<SegmentReservation>> {
+        self.protected_create_reserves.lock().push((
+            "specific".to_string(),
+            pending_publication,
+            protected_keys.to_vec(),
+        ));
+        if pending_publication {
+            self.batch_reserve_specific_with_pending_publication(owner, requests)
+        } else {
+            self.batch_reserve_specific(owner, requests)
+        }
     }
 }
 
@@ -1469,6 +1508,33 @@ fn pending_publication_reservation_requires_explicit_allocator_support() {
         matches!(specific.as_slice(), [Err(StoreError::Unsupported(_))]),
         "a legacy allocator must reject lifecycle-specific reservations"
     );
+
+    let protected_any = allocator.batch_reserve_any_for_create(
+        &owner,
+        &[64],
+        false,
+        &[ObjectKey::new("protected")],
+    );
+    assert!(
+        matches!(protected_any.as_slice(), [Err(StoreError::Unsupported(_))]),
+        "a legacy allocator must reject protected create reservations"
+    );
+    let protected_specific = allocator.batch_reserve_specific_for_create(
+        &owner,
+        &[ReserveSpecificOp {
+            segment_name: SegmentName::new("segment-a"),
+            length_bytes: 64,
+        }],
+        false,
+        &[ObjectKey::new("protected")],
+    );
+    assert!(
+        matches!(
+            protected_specific.as_slice(),
+            [Err(StoreError::Unsupported(_))]
+        ),
+        "a legacy allocator must reject protected create reservations"
+    );
 }
 
 #[test]
@@ -1685,6 +1751,48 @@ fn control_plane_client_round_trips_routes_and_allocator_calls() {
             .load(Ordering::Relaxed),
         2,
         "only explicit publication reserves may create lifecycle pending state"
+    );
+
+    let protected_keys = vec![ObjectKey::new("create-a"), ObjectKey::new("create-b")];
+    let protected_any = client
+        .batch_reserve_any_for_create(&lease, &owner, &[10, 20], true, &protected_keys)
+        .expect("protected batch reserve_any should succeed");
+    assert_eq!(protected_any.len(), 2);
+
+    let protected_specific = client
+        .batch_reserve_specific_for_create(
+            &lease,
+            &owner,
+            &[ReserveSpecificOp {
+                segment_name: SegmentName::new("segment-protected"),
+                length_bytes: 18,
+            }],
+            false,
+            &protected_keys,
+        )
+        .expect("protected batch reserve_specific should succeed");
+    assert_eq!(protected_specific.len(), 1);
+    let protected_calls = allocator
+        .protected_create_reserves
+        .lock()
+        .iter()
+        .filter(|(_, _, keys)| !keys.is_empty())
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(protected_calls.len(), 2);
+    assert_eq!(protected_calls[0].0, "any");
+    assert!(protected_calls[0].1);
+    assert_eq!(protected_calls[0].2, protected_keys);
+    assert_eq!(protected_calls[1].0, "specific");
+    assert!(!protected_calls[1].1);
+    assert_eq!(protected_calls[1].2, protected_keys);
+
+    assert_eq!(
+        allocator
+            .pending_publication_reserves
+            .load(Ordering::Relaxed),
+        4,
+        "only the two protected reservations with pending_publication should count"
     );
 
     let release_results = client
@@ -2766,6 +2874,36 @@ fn control_plane_server_direct_paths_cover_validation_and_stream_dispatch() {
         let metrics = Arc::new(RecordingMetrics::default());
         init_peer_rpc_metrics_sink(|| metrics.clone());
 
+        let protected_keys = vec!["unary-create-a".to_string(), "unary-create-b".to_string()];
+        let unary_any = service
+            .batch_reserve_any(Request::new(pb::BatchReserveAnyRequest {
+                owner: Some(pb_runtime_id(&owner)),
+                length_bytes: vec![11, 22],
+                pending_publication: true,
+                protected_keys: protected_keys.clone(),
+            }))
+            .await
+            .expect("unary protected reserve_any should succeed")
+            .into_inner();
+        assert_eq!(unary_any.replies.len(), 2);
+        assert!(unary_any.replies.iter().all(|reply| reply.error.is_none()));
+
+        let unary_specific = service
+            .batch_reserve_specific(Request::new(pb::BatchReserveSpecificRequest {
+                owner: Some(pb_runtime_id(&owner)),
+                entries: vec![pb::ReserveSpecificEntry {
+                    segment_name: "unary-segment".to_string(),
+                    length_bytes: 33,
+                }],
+                pending_publication: false,
+                protected_keys,
+            }))
+            .await
+            .expect("unary protected reserve_specific should succeed")
+            .into_inner();
+        assert_eq!(unary_specific.replies.len(), 1);
+        assert!(unary_specific.replies[0].error.is_none());
+
         let get_reply = service
             .get_route(Request::new(pb::GetRouteRequest {
                 namespace: "ns-a".to_string(),
@@ -2927,6 +3065,7 @@ fn control_plane_server_direct_paths_cover_validation_and_stream_dispatch() {
                 owner: None,
                 length_bytes: vec![8, 16],
                 pending_publication: false,
+                protected_keys: Vec::new(),
             }))
             .await
             .expect_err("batch reserve_any requires owner");
@@ -2952,6 +3091,7 @@ fn control_plane_server_direct_paths_cover_validation_and_stream_dispatch() {
                     length_bytes: 32,
                 }],
                 pending_publication: false,
+                protected_keys: Vec::new(),
             }))
             .await
             .expect_err("batch reserve_specific requires owner");
@@ -3420,6 +3560,7 @@ fn allocator_reservation_rpcs_preserve_unrelated_route_rpc_progress() {
                                     owner,
                                     length_bytes: vec![16],
                                     pending_publication: false,
+                                    protected_keys: Vec::new(),
                                 })
                                 .await
                                 .map(|_| ()),
@@ -3440,6 +3581,7 @@ fn allocator_reservation_rpcs_preserve_unrelated_route_rpc_progress() {
                                         length_bytes: 16,
                                     }],
                                     pending_publication: false,
+                                    protected_keys: Vec::new(),
                                 })
                                 .await
                                 .map(|_| ()),

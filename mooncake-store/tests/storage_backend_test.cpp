@@ -10063,4 +10063,264 @@ TEST_F(StorageBackendTest, StreamWriteLargePayloadsAcrossNativeFormats) {
     }
 }
 
+TEST(BucketMultiDiskTest, MultiDiskParallelWriteAndReadMatchesBytes) {
+    namespace fs = std::filesystem;
+    auto pat = (fs::temp_directory_path() / "mc-mdpar-XXXXXX").string();
+    ASSERT_NE(mkdtemp(pat.data()), nullptr);
+    const std::string base = pat;
+    struct DirCleanup {
+        std::string path;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{base};
+    std::vector<std::string> roots = {base + "/d0", base + "/d1", base + "/d2"};
+    for (const auto& r : roots) fs::create_directories(r);
+
+    FileStorageConfig cfg;
+    cfg.storage_filepath = roots[0] + "," + roots[1] + "," + roots[2];
+    cfg.total_keys_limit = 100000;
+    cfg.total_size_limit = 256LL * 1024 * 1024;
+    cfg.use_uring = false;
+    BucketBackendConfig bcfg;
+    bcfg.bucket_size_limit = 64 * 1024;
+    bcfg.bucket_keys_limit = 2;
+    bcfg.max_total_size = 64LL * 1024 * 1024;
+
+    BucketStorageBackend backend(cfg, bcfg);
+    ASSERT_TRUE(backend.Init());
+
+    // Write 30 buckets across 3 disks using parallel RunDiskTasks.
+    constexpr int kBuckets = 30;
+    constexpr size_t kValSize = 16384;
+    std::vector<std::string> keys(kBuckets);
+    std::vector<std::string> vals(kBuckets);
+    std::vector<tl::expected<int64_t, ErrorCode>> write_res(kBuckets);
+    std::vector<std::function<void()>> write_tasks;
+    for (int i = 0; i < kBuckets; ++i) {
+        keys[i] = "md_key_" + std::to_string(i);
+        vals[i].assign(kValSize, static_cast<char>('a' + (i % 26)));
+        write_tasks.emplace_back([&, i]() {
+            std::unordered_map<std::string, std::vector<Slice>> obj;
+            obj[keys[i]] = {Slice{vals[i].data(), vals[i].size()}};
+            write_res[i] = backend.BatchOffload(obj, nullptr);
+        });
+    }
+    backend.RunDiskTasks(std::move(write_tasks));
+    for (int i = 0; i < kBuckets; ++i) {
+        ASSERT_TRUE(write_res[i])
+            << "Parallel multi-disk write failed at " << i;
+    }
+    for (const auto& r : roots) {
+        size_t files = 0;
+        for (const auto& e : fs::directory_iterator(r)) {
+            if (e.path().extension() == ".bucket") ++files;
+        }
+        EXPECT_GT(files, 0u) << "Expected buckets distributed on " << r;
+    }
+
+    // Read all 30 buckets across 3 disks in parallel and verify every byte.
+    std::vector<std::string> read_bufs(kBuckets, std::string(kValSize, '\0'));
+    std::unordered_map<std::string, Slice> load_map;
+    for (int i = 0; i < kBuckets; ++i) {
+        load_map[keys[i]] = Slice{read_bufs[i].data(), read_bufs[i].size()};
+    }
+    ASSERT_TRUE(backend.BatchLoad(load_map));
+    for (int i = 0; i < kBuckets; ++i) {
+        EXPECT_EQ(read_bufs[i], vals[i]) << "Mismatch at key " << i;
+    }
+    backend.RemoveAll();
+}
+
+TEST(BucketMultiDiskTest, MultiDiskParallelReadPropagatesErrorOnMissingBucket) {
+    namespace fs = std::filesystem;
+    auto pat = (fs::temp_directory_path() / "mc-mderr-XXXXXX").string();
+    ASSERT_NE(mkdtemp(pat.data()), nullptr);
+    const std::string base = pat;
+    struct DirCleanup {
+        std::string path;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{base};
+
+    std::vector<std::string> roots = {base + "/d0", base + "/d1", base + "/d2"};
+    for (const auto& r : roots) fs::create_directories(r);
+
+    FileStorageConfig cfg;
+    cfg.storage_filepath = roots[0] + "," + roots[1] + "," + roots[2];
+    cfg.total_keys_limit = 100000;
+    cfg.total_size_limit = 256LL * 1024 * 1024;
+    cfg.use_uring = false;
+    BucketBackendConfig bcfg;
+    bcfg.bucket_size_limit = 64 * 1024;
+    bcfg.bucket_keys_limit = 2;
+    bcfg.max_total_size = 64LL * 1024 * 1024;
+
+    BucketStorageBackend backend(cfg, bcfg);
+    ASSERT_TRUE(backend.Init());
+
+    constexpr int kBuckets = 9;
+    constexpr size_t kValSize = 8192;
+    std::vector<std::string> keys(kBuckets);
+    std::vector<std::string> vals(kBuckets);
+    for (int i = 0; i < kBuckets; ++i) {
+        keys[i] = "err_key_" + std::to_string(i);
+        vals[i].assign(kValSize, static_cast<char>('A' + i));
+        std::unordered_map<std::string, std::vector<Slice>> obj;
+        obj[keys[i]] = {Slice{vals[i].data(), vals[i].size()}};
+        ASSERT_TRUE(backend.BatchOffload(obj, nullptr));
+    }
+
+    // Delete one .bucket file on disk 1 to simulate an I/O failure on one disk.
+    bool deleted = false;
+    for (const auto& e : fs::directory_iterator(roots[1])) {
+        if (e.path().extension() == ".bucket") {
+            fs::remove(e.path());
+            deleted = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(deleted);
+
+    std::vector<std::string> read_bufs(kBuckets, std::string(kValSize, '\0'));
+    std::unordered_map<std::string, Slice> load_map;
+    for (int i = 0; i < kBuckets; ++i) {
+        load_map[keys[i]] = Slice{read_bufs[i].data(), read_bufs[i].size()};
+    }
+    auto res = backend.BatchLoad(load_map);
+    EXPECT_FALSE(res.has_value());
+    backend.RemoveAll();
+}
+
+TEST(BucketMultiDiskTest, RunDiskTasksPropagatesExceptionAndDrainsSiblings) {
+    namespace fs = std::filesystem;
+    auto pat = (fs::temp_directory_path() / "mc-mdexc-XXXXXX").string();
+    ASSERT_NE(mkdtemp(pat.data()), nullptr);
+    const std::string base = pat;
+    struct DirCleanup {
+        std::string path;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{base};
+
+    std::vector<std::string> roots = {base + "/d0", base + "/d1"};
+    for (const auto& r : roots) fs::create_directories(r);
+
+    FileStorageConfig cfg;
+    cfg.storage_filepath = roots[0] + "," + roots[1];
+    cfg.total_keys_limit = 10000;
+    cfg.total_size_limit = 64LL * 1024 * 1024;
+    cfg.use_uring = false;
+    BucketBackendConfig bcfg;
+    bcfg.bucket_size_limit = 64 * 1024;
+    bcfg.bucket_keys_limit = 2;
+    bcfg.max_total_size = 32LL * 1024 * 1024;
+
+    BucketStorageBackend backend(cfg, bcfg);
+    ASSERT_TRUE(backend.Init());
+
+    // Place the throwing task at index 0 and gate sibling disk-write tasks
+    // behind it so futures[0] resolves with an exception while siblings are
+    // still performing real bucket I/O. RunDiskTasks must drain every started
+    // worker before unwinding.
+    struct DrainGate {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool thrower_entered = false;
+        std::atomic<int> completed{0};
+    };
+    auto gate = std::make_shared<DrainGate>();
+    std::vector<std::string> payloads(2, std::string(8192, 'x'));
+    std::vector<std::function<void()>> tasks;
+    tasks.emplace_back([gate]() {
+        {
+            std::lock_guard<std::mutex> lk(gate->mu);
+            gate->thrower_entered = true;
+        }
+        gate->cv.notify_all();
+        throw std::runtime_error("injected disk worker error");
+    });
+    for (int i = 0; i < 2; ++i) {
+        tasks.emplace_back(
+            [gate, &backend, payload = payloads[i], i]() mutable {
+                {
+                    std::unique_lock<std::mutex> lk(gate->mu);
+                    if (!gate->cv.wait_for(lk, std::chrono::seconds(2), [&]() {
+                            return gate->thrower_entered;
+                        })) {
+                        return;
+                    }
+                }
+                std::unordered_map<std::string, std::vector<Slice>> obj;
+                obj["drain_key_" + std::to_string(i)] = {
+                    Slice{payload.data(), payload.size()}};
+                if (backend.BatchOffload(obj, nullptr)) {
+                    gate->completed.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+    }
+
+    EXPECT_THROW(backend.RunDiskTasks(std::move(tasks)), std::runtime_error);
+    EXPECT_EQ(gate->completed.load(), 2);
+    backend.RemoveAll();
+}
+
+TEST(BucketMultiDiskTest, RunDiskTasksExecutesMultiDiskTasksConcurrently) {
+    namespace fs = std::filesystem;
+    auto pat = (fs::temp_directory_path() / "mc-mdconc-XXXXXX").string();
+    ASSERT_NE(mkdtemp(pat.data()), nullptr);
+    const std::string base = pat;
+    struct DirCleanup {
+        std::string path;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{base};
+
+    std::vector<std::string> roots = {base + "/d0", base + "/d1"};
+    for (const auto& r : roots) fs::create_directories(r);
+
+    FileStorageConfig cfg;
+    cfg.storage_filepath = roots[0] + "," + roots[1];
+    cfg.total_keys_limit = 10000;
+    cfg.total_size_limit = 64LL * 1024 * 1024;
+    cfg.use_uring = false;
+    BucketBackendConfig bcfg;
+    bcfg.bucket_size_limit = 64 * 1024;
+    bcfg.bucket_keys_limit = 2;
+    bcfg.max_total_size = 32LL * 1024 * 1024;
+
+    BucketStorageBackend backend(cfg, bcfg);
+    ASSERT_TRUE(backend.Init());
+
+    std::mutex mu;
+    std::condition_variable cv;
+    int arrived = 0;
+    std::atomic<int> saw_both{0};
+    auto barrier_task = [&]() {
+        std::unique_lock<std::mutex> lk(mu);
+        if (++arrived == 2) {
+            cv.notify_all();
+            saw_both.fetch_add(1);
+            return;
+        }
+        if (cv.wait_for(lk, std::chrono::seconds(2),
+                        [&]() { return arrived == 2; })) {
+            saw_both.fetch_add(1);
+        }
+    };
+
+    std::vector<std::function<void()>> tasks;
+    tasks.emplace_back(barrier_task);
+    tasks.emplace_back(barrier_task);
+    backend.RunDiskTasks(std::move(tasks));
+    EXPECT_EQ(saw_both.load(), 2);
+}
+
 }  // namespace mooncake::test
