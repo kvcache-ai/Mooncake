@@ -35,6 +35,8 @@
 
 namespace mooncake::tent {
 
+std::atomic<bool> TentMetrics::runtime_enabled_{false};
+
 TentMetrics& TentMetrics::instance() {
     static TentMetrics instance;
     return instance;
@@ -287,11 +289,12 @@ void TentMetrics::registerHttpHandlers() {
 
 void TentMetrics::shutdown() {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-    if (!initialized_) return;
-
-    // Reject new accounting starts before teardown. Already-started pairs can
-    // still close through their TaskInfo token while initialized_ remains set.
+    // Reject new accounting starts and stop sampling before teardown.
+    // Already-started pairs can still close through their TaskInfo token while
+    // initialized_ remains set.
     accounting_ready_.store(false, std::memory_order_release);
+    runtime_enabled_.store(false, std::memory_order_relaxed);
+    if (!initialized_) return;
 
     // Stop metric reporting thread
     metric_report_running_ = false;
@@ -1157,6 +1160,7 @@ Status TentMetrics::initialize(const MetricsConfig& config) {
 
 void TentMetrics::shutdown() {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    runtime_enabled_.store(false, std::memory_order_relaxed);
     initialized_.store(false, std::memory_order_release);
 }
 

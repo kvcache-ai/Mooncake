@@ -2041,6 +2041,97 @@ TEST_F(MetricsHttpTest, HealthEndpointOk) {
     EXPECT_EQ(resp.body, "OK");
 }
 
+class ScopedUnsetEnv {
+   public:
+    explicit ScopedUnsetEnv(const char* name) : name_(name) {
+        if (const char* old = std::getenv(name)) {
+            old_value_ = old;
+            had_value_ = true;
+        }
+        unsetenv(name);
+    }
+
+    ~ScopedUnsetEnv() {
+        if (had_value_) {
+            setenv(name_.c_str(), old_value_.c_str(), 1);
+        } else {
+            unsetenv(name_.c_str());
+        }
+    }
+
+   private:
+    std::string name_;
+    std::string old_value_;
+    bool had_value_ = false;
+};
+
+TEST(MetricsOptInTest, ShutdownClearsRuntimeFlagWhenUninitialized) {
+    TentMetrics::instance().shutdown();
+    TentMetrics::setEnabled(true);
+    ASSERT_TRUE(TentMetrics::isEnabled());
+
+    TentMetrics::instance().shutdown();
+    EXPECT_FALSE(TentMetrics::isEnabled());
+    EXPECT_FALSE(TentMetrics::instance().isInitialized());
+}
+
+TEST(MetricsOptInTest, TransferEngineLeavesMetricsDormantByDefault) {
+    ScopedUnsetEnv unset_enabled(config_keys::ENV_METRICS_ENABLED);
+    TentMetrics::instance().shutdown();
+    ASSERT_FALSE(TentMetrics::instance().isInitialized());
+    ASSERT_FALSE(TentMetrics::isEnabled());
+
+    auto cfg = makeMetricsTestConfig();
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    EXPECT_FALSE(TentMetrics::instance().isInitialized());
+    EXPECT_FALSE(TentMetrics::isEnabled());
+    EXPECT_EQ(TentMetrics::instance().httpPort(), 0);
+
+    // Exercise the transfer hot path while metrics are dormant.
+    auto fake = std::make_shared<FakeTransport>(RDMA);
+    installFakeRdma(engine, fake);
+
+    constexpr size_t kLen = 4096;
+    std::vector<uint8_t> buf(kLen, 0xAB);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), kLen).ok());
+    BatchID batch = engine.allocateBatch(4);
+    ASSERT_NE(batch, (BatchID)0);
+    ASSERT_TRUE(
+        engine.submitTransfer(batch, {makeLocalWrite(buf.data(), kLen)}).ok());
+    EXPECT_EQ(pollUntilTerminal(engine, batch), TransferStatusEnum::COMPLETED);
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kLen).ok());
+    EXPECT_FALSE(TentMetrics::instance().isInitialized());
+    EXPECT_FALSE(TentMetrics::isEnabled());
+}
+
+TEST(MetricsOptInTest, TransferEngineInitializesMetricsWhenOptedIn) {
+    ScopedUnsetEnv unset_enabled(config_keys::ENV_METRICS_ENABLED);
+    TentMetrics::instance().shutdown();
+    ASSERT_FALSE(TentMetrics::instance().isInitialized());
+    ASSERT_FALSE(TentMetrics::isEnabled());
+
+    const uint16_t port = getFreeTcpPort();
+    auto cfg = makeMetricsTestConfig();
+    cfg->set(config_keys::METRICS_ENABLED, true);
+    cfg->set(config_keys::METRICS_HTTP_HOST, "127.0.0.1");
+    cfg->set(config_keys::METRICS_HTTP_PORT, static_cast<int>(port));
+    cfg->set(config_keys::METRICS_REPORT_INTERVAL, 0);
+
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    EXPECT_TRUE(TentMetrics::instance().isInitialized());
+    EXPECT_TRUE(TentMetrics::isEnabled());
+    EXPECT_EQ(TentMetrics::instance().httpPort(), port);
+
+    TentMetrics::instance().shutdown();
+    EXPECT_FALSE(TentMetrics::instance().isInitialized());
+    EXPECT_FALSE(TentMetrics::isEnabled());
+}
+
 #else  // !TENT_METRICS_ENABLED
 
 // When metrics are disabled at compile time, the recording path is a no-op

@@ -36,10 +36,11 @@ on:
         type: boolean
         default: false
       tent-metrics:
-        # Compile the TENT metrics instrumentation in; off by default, like
-        # TENT_METRICS_ENABLED itself.
+        # Compile the TENT metrics instrumentation in when use-tent is true.
+        # Metrics remain dormant at runtime unless a process opts in via
+        # TENT_METRICS_ENABLED=true or transfer-engine.json (metrics/enabled).
         type: boolean
-        default: false
+        default: true
       use-store-rs:
         # Test-only combined wheel used by the T-One Store-RS lane. Release
         # callers keep the default false and continue through build_wheel.sh.

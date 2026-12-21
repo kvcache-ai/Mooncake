@@ -61,7 +61,7 @@ class EnvVarGuard {
 TEST(MetricsConfigLoaderTest, GetDefaultConfigReturnsExpectedDefaults) {
     MetricsConfig config = MetricsConfigLoader::getDefaultConfig();
 
-    EXPECT_TRUE(config.enabled);
+    EXPECT_FALSE(config.enabled);
     EXPECT_EQ(config.http_host, "0.0.0.0");
     EXPECT_EQ(config.http_port, 9100);
     EXPECT_EQ(config.http_server_threads, 2);
@@ -75,7 +75,7 @@ TEST(MetricsConfigLoaderTest, GetDefaultConfigReturnsExpectedDefaults) {
 TEST(MetricsConfigLoaderTest, LoadFromConfigWithAllValues) {
     Config config;
     std::string json_content = R"({
-        "metrics/enabled": false,
+        "metrics/enabled": true,
         "metrics/http_port": 8080,
         "metrics/http_host": "127.0.0.1",
         "metrics/http_server_threads": 4,
@@ -85,7 +85,7 @@ TEST(MetricsConfigLoaderTest, LoadFromConfigWithAllValues) {
 
     MetricsConfig metrics_config = MetricsConfigLoader::loadFromConfig(config);
 
-    EXPECT_FALSE(metrics_config.enabled);
+    EXPECT_TRUE(metrics_config.enabled);
     EXPECT_EQ(metrics_config.http_port, 8080);
     EXPECT_EQ(metrics_config.http_host, "127.0.0.1");
     EXPECT_EQ(metrics_config.http_server_threads, 4);
@@ -102,7 +102,7 @@ TEST(MetricsConfigLoaderTest, LoadFromConfigWithPartialValues) {
     MetricsConfig metrics_config = MetricsConfigLoader::loadFromConfig(config);
 
     // Only http_port should be overridden, others should be defaults
-    EXPECT_TRUE(metrics_config.enabled);
+    EXPECT_FALSE(metrics_config.enabled);
     EXPECT_EQ(metrics_config.http_port, 9200);
     EXPECT_EQ(metrics_config.http_host, "0.0.0.0");
     EXPECT_EQ(metrics_config.http_server_threads, 2);
@@ -204,7 +204,7 @@ TEST(MetricsConfigLoaderTest, FileHttpSettingsPreserveUnsetFallbacks) {
 //------------------------------------------------------------------------------
 
 TEST(MetricsConfigLoaderTest, LoadFromEnvironmentWithAllVars) {
-    EnvVarGuard g1(config_keys::ENV_METRICS_ENABLED, "false");
+    EnvVarGuard g1(config_keys::ENV_METRICS_ENABLED, "true");
     EnvVarGuard g2(config_keys::ENV_METRICS_HTTP_PORT, "9999");
     EnvVarGuard g3(config_keys::ENV_METRICS_HTTP_HOST, "192.168.1.1");
     EnvVarGuard g4(config_keys::ENV_METRICS_HTTP_SERVER_THREADS, "8");
@@ -212,7 +212,7 @@ TEST(MetricsConfigLoaderTest, LoadFromEnvironmentWithAllVars) {
 
     MetricsConfig config = MetricsConfigLoader::loadFromEnvironment();
 
-    EXPECT_FALSE(config.enabled);
+    EXPECT_TRUE(config.enabled);
     EXPECT_EQ(config.http_port, 9999);
     EXPECT_EQ(config.http_host, "192.168.1.1");
     EXPECT_EQ(config.http_server_threads, 8);
@@ -226,7 +226,7 @@ TEST(MetricsConfigLoaderTest, LoadFromEnvironmentWithPartialVars) {
 
     EXPECT_EQ(config.http_port, 8888);
     // Other values should be defaults
-    EXPECT_TRUE(config.enabled);
+    EXPECT_FALSE(config.enabled);
     EXPECT_EQ(config.http_host, "0.0.0.0");
 }
 
@@ -272,11 +272,24 @@ TEST(MetricsConfigLoaderTest, LoadWithDefaultsConfigOverridesEnv) {
 }
 
 TEST(MetricsConfigLoaderTest, LoadWithDefaultsEnvOverridesDefault) {
-    EnvVarGuard g1(config_keys::ENV_METRICS_HTTP_PORT, "5555");
+    EnvVarGuard g1(config_keys::ENV_METRICS_ENABLED, "true");
+    EnvVarGuard g2(config_keys::ENV_METRICS_HTTP_PORT, "5555");
 
     MetricsConfig config = MetricsConfigLoader::loadWithDefaults(nullptr);
 
+    EXPECT_TRUE(config.enabled);
     EXPECT_EQ(config.http_port, 5555);
+}
+
+TEST(MetricsConfigLoaderTest, LoadWithDefaultsConfigDisablesEnvOptIn) {
+    EnvVarGuard g1(config_keys::ENV_METRICS_ENABLED, "true");
+
+    Config file_config;
+    ASSERT_TRUE(file_config.load(R"({"metrics/enabled": false})").ok());
+
+    MetricsConfig config = MetricsConfigLoader::loadWithDefaults(&file_config);
+
+    EXPECT_FALSE(config.enabled);
 }
 
 // Regression guard: the `metrics/latency_buckets` and `metrics/size_buckets`
