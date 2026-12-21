@@ -53,6 +53,7 @@
     "dependencies.sh",
     "scripts/ci/cmake_lld.cmake",
     "scripts/ci/run_tent_cpu_profile.sh",
+    "scripts/ci/run_tent_nds_cpu.py",
     "scripts/ci/run_transfer_engine_rust_smoke.sh",
     "scripts/ci/services.sh",
     ".github/actions/**",
