@@ -149,38 +149,74 @@ class RegisteredTransferEngine:
     ) -> TransferBatchReceipt | None:
         self._check_active()
         physical: list[TransferBatchRange] = []
-        resources: list[object] = []
-        for source_offset, target_ptr, size, owner in spans:
-            # Owner identity is mandatory: equal addresses alone do not pin the
-            # same allocation across framework storage replacement.
-            allocations = self._owner_allocations.get(id(owner), {})
-            matches = [
-                (base, capacity)
-                for base, capacity in allocations.items()
-                if base <= target_ptr < base + capacity
-            ]
-            if len(matches) != 1 or owner is None:
-                raise ValueError("Target must have one retained registration")
-            base, capacity = matches[0]
+        owners: dict[int, object] = {}
+        group_base = 0
+        group_capacity = 0
+        src_offsets: list[int] = []
+        dst_offsets: list[int] = []
+        sizes: list[int] = []
+
+        def _flush_group() -> None:
+            if not sizes:
+                return
             physical.append(
                 TransferBatchRange(
                     source_address,
                     source_capacity,
-                    base,
-                    capacity,
-                    (source_offset,),
-                    (target_ptr - base,),
-                    (size,),
+                    group_base,
+                    group_capacity,
+                    tuple(src_offsets),
+                    tuple(dst_offsets),
+                    tuple(sizes),
                 )
             )
-            resources.append(owner)
+            src_offsets.clear()
+            dst_offsets.clear()
+            sizes.clear()
+
+        for source_offset, target_ptr, size, owner in spans:
+            # Owner identity is mandatory: equal addresses alone do not pin the
+            # same allocation across framework storage replacement.
+            if owner is None:
+                raise ValueError("Target must have one retained registration")
+            allocations = self._owner_allocations.get(id(owner))
+            if not allocations:
+                raise ValueError("Target must have one retained registration")
+            if len(allocations) == 1:
+                base, capacity = next(iter(allocations.items()))
+                if not (base <= target_ptr < base + capacity):
+                    raise ValueError("Target must have one retained registration")
+            else:
+                base = capacity = 0
+                matched = False
+                for cand_base, cand_capacity in allocations.items():
+                    if cand_base <= target_ptr < cand_base + cand_capacity:
+                        if matched:
+                            raise ValueError(
+                                "Target must have one retained registration"
+                            )
+                        base = cand_base
+                        capacity = cand_capacity
+                        matched = True
+                if not matched:
+                    raise ValueError("Target must have one retained registration")
+            if sizes and (base != group_base or capacity != group_capacity):
+                _flush_group()
+            if not sizes:
+                group_base = base
+                group_capacity = capacity
+            src_offsets.append(source_offset)
+            dst_offsets.append(target_ptr - base)
+            sizes.append(size)
+            owners[id(owner)] = owner
+        _flush_group()
         if not physical:
             return None
         batch = TransferBatch.from_ranges(
             endpoint=source_endpoint, ranges=tuple(physical)
         )
         return self.execute_batch(
-            batch, TransferDirection.READ, resources=tuple(resources)
+            batch, TransferDirection.READ, resources=tuple(owners.values())
         )
 
     def drain_pending(self, *, timeout_ms: int = 1000) -> tuple[str, ...]:

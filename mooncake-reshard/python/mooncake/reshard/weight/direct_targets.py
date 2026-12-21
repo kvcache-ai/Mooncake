@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import repeat
+
 from ..contracts import RuntimeBindingFragment
 from .tiled_coo import TiledCOODenseFragment
 from .dense_bindings import DenseBindingSnapshot
@@ -24,7 +26,7 @@ def dense_fragment_spans(fragment, binding):
     )
 
 
-def _dense_fragment_spans(fragment, shape, strides, item, offset, capacity, address):
+def _check_dense_geometry(fragment, shape, strides, item, offset, capacity):
     values = (
         fragment.source_byte_offset,
         fragment.source_byte_count,
@@ -50,13 +52,30 @@ def _dense_fragment_spans(fragment, shape, strides, item, offset, capacity, addr
     last = offset + (dr + rows - 1) * sr + (dc + width - 1) * scol
     if last + item > capacity:
         raise ValueError("Dense geometry exceeds target allocation")
-    if scol == item and sr == width * item and sc == 0 and width == columns:
-        yield source, address + dr * sr + dc * item, rows * width * item
+    return source, rows, columns, dr, dc, sc, width, sr, scol
+
+
+def _dense_fragment_spans(fragment, shape, strides, item, offset, capacity, address):
+    source, rows, columns, dr, dc, sc, width, sr, scol = _check_dense_geometry(
+        fragment, shape, strides, item, offset, capacity
+    )
+    if scol == item:
+        row_bytes = width * item
+        s0 = source + sc * item
+        d0 = address + dr * sr + dc * item
+        if rows == 1 or (sr == row_bytes and sc == 0 and width == columns):
+            yield s0, d0, rows * row_bytes
+            return
+        s_stride = columns * item
+        yield from zip(
+            range(s0, s0 + rows * s_stride, s_stride),
+            range(d0, d0 + rows * sr, sr),
+            repeat(row_bytes, rows),
+        )
         return
     pending = None
     for row in range(rows):
-        for column in range(1 if scol == item else width):
-            size = width * item if scol == item else item
+        for column in range(width):
             s = source + (row * columns + sc + column) * item
             d = address + (dr + row) * sr + (dc + column) * scol
             if (
@@ -64,11 +83,11 @@ def _dense_fragment_spans(fragment, shape, strides, item, offset, capacity, addr
                 and pending[0] + pending[2] == s
                 and pending[1] + pending[2] == d
             ):
-                pending = pending[0], pending[1], pending[2] + size
+                pending = pending[0], pending[1], pending[2] + item
             else:
                 if pending:
                     yield pending
-                pending = s, d, size
+                pending = s, d, item
     if pending:
         yield pending
 
@@ -192,7 +211,11 @@ class RegisteredDenseTargets:
         validate_row=None,
     ):
         """Return ``(None, nbytes)``: direct writes need no returned staging arena."""
-        from ..transfer_engine import TransferBatchRange
+        from ..transfer_engine import (
+            TransferBatch,
+            TransferBatchRange,
+            TransferDirection,
+        )
 
         self.transport._check_active()
         if not self.active or self.poisoned:
@@ -212,9 +235,12 @@ class RegisteredDenseTargets:
             raise TypeError("Runtime fragments require validate_target")
         fragments = tuple(fragments)
         used = {}
+        planned = []
         total = segments = 0
-        # Validate every span before the first transfer, without retaining the
-        # expanded row list. A second bounded pass performs the same lowering.
+        owner_allocs_map = getattr(self.transport, "_owner_allocations", None)
+        use_registered_fallback = owner_allocs_map is None
+        # Validate every fragment up front in O(N_fragments) without retaining
+        # expanded per-row tuples, then lower coalesced runs per 8192-op batch.
         for fragment in fragments:
             if not isinstance(fragment, TiledCOODenseFragment):
                 raise TypeError("Expected typed dense fragments")
@@ -238,55 +264,207 @@ class RegisteredDenseTargets:
                     ):
                         raise ValueError("Target registration changed")
                     used[identity] = index
-                spans = self._snapshot_spans(fragment, index)
+                shape = snapshot.local_shapes[index]
+                strides = snapshot.strides_bytes[index]
+                storage_offset = snapshot.storage_offsets[index]
             else:
                 if binding.itemsize != itemsize:
                     raise ValueError("Dense target identity or itemsize differs")
+                base = binding.storage_address
+                allocation_capacity = binding.storage_nbytes
+                owner = binding.owner
                 if binding.placement_fragment_id not in used:
                     if validate_target is not None:
                         validate_target(binding)
                     if (
-                        self.transport.owners.get(binding.storage_address)
-                        is not binding.owner
-                        or self.transport.registered.get(binding.storage_address)
-                        != binding.storage_nbytes
+                        self.transport.owners.get(base) is not owner
+                        or self.transport.registered.get(base) != allocation_capacity
                     ):
                         raise ValueError("Target registration changed")
                     used[binding.placement_fragment_id] = binding
-                spans = dense_fragment_spans(fragment, binding)
-            for offset, address, size in spans:
-                if offset > capacity or size > capacity - offset:
-                    raise ValueError("Dense source exceeds its allocation")
-                total += size
-                segments += 1
+                shape = binding.local_shape
+                strides = binding.strides_bytes
+                storage_offset = binding.storage_offset_bytes
+            source, rows, columns, dr, dc, sc, width, sr, scol = _check_dense_geometry(
+                fragment, shape, strides, itemsize, storage_offset, allocation_capacity
+            )
+            if scol != itemsize:
+                raise ValueError("Target innermost dimension must have unit stride")
+            row_bytes = width * itemsize
+            s0 = source + sc * itemsize
+            t0 = storage_offset + dr * sr + dc * itemsize
+            if rows == 1 or (sr == row_bytes and sc == 0 and width == columns):
+                count = 1
+                seg_bytes = rows * row_bytes
+                s_stride = seg_bytes
+                t_stride = seg_bytes
+            else:
+                count = rows
+                seg_bytes = row_bytes
+                s_stride = columns * itemsize
+                t_stride = sr
+            last_src = s0 + (count - 1) * s_stride
+            if last_src > capacity or seg_bytes > capacity - last_src:
+                raise ValueError("Dense source exceeds its allocation")
             if fragment.source_byte_offset > capacity - fragment.source_byte_count:
                 raise ValueError("Dense source fragment exceeds its allocation")
-        pending = []
-        started = False
-        try:
-            for fragment in fragments:
-                binding = used[fragment.target_fragment_id]
-                if snapshot is not None:
-                    spans = self._snapshot_spans(fragment, binding)
-                    owner = snapshot.allocations[snapshot.allocation_indices[binding]][
-                        2
+            if owner_allocs_map is not None:
+                owner_allocs = owner_allocs_map.get(id(owner))
+                if not owner_allocs or owner is None:
+                    raise ValueError("Target must have one retained registration")
+                if len(owner_allocs) != 1:
+                    # Multiple allocations share this owner: verify every target
+                    # pointer resolves to a unique registration before starting
+                    # any transfer, and fall back to read_into_targets.
+                    use_registered_fallback = True
+                    first_ptr = base + t0
+                    last_ptr = first_ptr + (count - 1) * t_stride
+                    others = [
+                        (ob, ob + oc)
+                        for ob, oc in owner_allocs.items()
+                        if ob != base and ob <= last_ptr and ob + oc > first_ptr
                     ]
-                else:
-                    spans = dense_fragment_spans(fragment, binding)
-                    owner = binding.owner
-                for offset, address, size in spans:
-                    pending.append((offset, address, size, owner))
-                    if len(pending) == 8192:
-                        started = True
-                        self.transport.read_into_targets(
-                            endpoint, source_address, capacity, pending
-                        )
-                        pending = []
-            if pending:
-                started = True
-                self.transport.read_into_targets(
-                    endpoint, source_address, capacity, pending
+                    if others:
+                        for row_idx in range(count):
+                            target_ptr = first_ptr + row_idx * t_stride
+                            if any(lo <= target_ptr < hi for lo, hi in others):
+                                raise ValueError(
+                                    "Target must have one retained registration"
+                                )
+            total += count * seg_bytes
+            segments += count
+            planned.append(
+                (
+                    base,
+                    allocation_capacity,
+                    owner,
+                    s0,
+                    s_stride,
+                    t0,
+                    t_stride,
+                    count,
+                    seg_bytes,
                 )
+            )
+        if use_registered_fallback:
+            pending = []
+            started = False
+            try:
+                for (
+                    base,
+                    _allocation_capacity,
+                    owner,
+                    s0,
+                    s_stride,
+                    t0,
+                    t_stride,
+                    count,
+                    seg_bytes,
+                ) in planned:
+                    for row_idx in range(count):
+                        pending.append(
+                            (
+                                s0 + row_idx * s_stride,
+                                base + t0 + row_idx * t_stride,
+                                seg_bytes,
+                                owner,
+                            )
+                        )
+                        if len(pending) == 8192:
+                            started = True
+                            self.transport.read_into_targets(
+                                endpoint, source_address, capacity, pending
+                            )
+                            pending = []
+                if pending:
+                    started = True
+                    self.transport.read_into_targets(
+                        endpoint, source_address, capacity, pending
+                    )
+            except BaseException:
+                if started:
+                    self.poisoned = True
+                raise
+            self.metrics["read_calls"] += 1
+            self.metrics["transfer_segments"] += segments
+            return None, total
+        batch_ranges = []
+        group_base = 0
+        group_cap = 0
+        group_runs = []
+        batch_owners = {}
+        batch_ops = 0
+        started = False
+
+        def flush_group():
+            if not group_runs:
+                return
+            batch_ranges.append(
+                TransferBatchRange.from_runs(
+                    source_address,
+                    capacity,
+                    group_base,
+                    group_cap,
+                    group_runs,
+                )
+            )
+            group_runs.clear()
+
+        def flush_batch():
+            nonlocal batch_ops, started
+            flush_group()
+            if not batch_ranges:
+                return
+            batch = TransferBatch.from_ranges(
+                endpoint=endpoint, ranges=tuple(batch_ranges)
+            )
+            owners_tuple = tuple(batch_owners.values())
+            batch_ranges.clear()
+            batch_owners.clear()
+            batch_ops = 0
+            started = True
+            self.transport.execute_batch(
+                batch, TransferDirection.READ, resources=owners_tuple
+            )
+
+        try:
+            for (
+                base,
+                allocation_capacity,
+                owner,
+                s0,
+                s_stride,
+                t0,
+                t_stride,
+                count,
+                seg_bytes,
+            ) in planned:
+                idx = 0
+                while idx < count:
+                    take = min(count - idx, 8192 - batch_ops)
+                    if group_runs and (
+                        base != group_base or allocation_capacity != group_cap
+                    ):
+                        flush_group()
+                    if not group_runs:
+                        group_base = base
+                        group_cap = allocation_capacity
+                    s_start = s0 + idx * s_stride
+                    t_start = t0 + idx * t_stride
+                    group_runs.append(
+                        (
+                            range(s_start, s_start + take * s_stride, s_stride),
+                            range(t_start, t_start + take * t_stride, t_stride),
+                            seg_bytes,
+                        )
+                    )
+                    batch_owners[id(owner)] = owner
+                    batch_ops += take
+                    idx += take
+                    if batch_ops == 8192:
+                        flush_batch()
+            if batch_ops:
+                flush_batch()
         except BaseException:
             if started:
                 self.poisoned = True
