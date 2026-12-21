@@ -660,10 +660,9 @@ auto P2PMasterService::RegisterClient(const P2PRegisterClientRequest& req)
         return view_version_;
     };
 
-    // TODO: Registration mutates memory before
-    // recording OpLog. If persistence fails, this retry path reports success
-    // without retrying the missing registration log. Coordinate registration
-    // completion and retry semantics in the heartbeat/HA redesign.
+    // TODO(P2P HA): Retry a missing REGISTER_CLIENT OpLog entry before
+    // acknowledging re-registration. Segment mounts already retry their own
+    // records.
     if (client_manager_->GetClient(req.client_id)) {
         return reconcile_segments();
     }
