@@ -1,14 +1,16 @@
 mod client;
-// Tonic fixes the RPC error type as `tonic::Status`, and its generated async
-// service traits attach `#[must_use]` to futures that are already `must_use`.
-#[allow(clippy::double_must_use, clippy::result_large_err)]
-mod control_plane;
+use mooncake_store_peer_rpc as control_plane;
 mod memory;
 mod observability;
 mod placement;
 mod route_directory;
 mod transport;
 
+#[cfg(feature = "kvcs-capi")]
+pub use client::cold_tier::nof::{
+    build_targets as kvcs_build_targets, configurations_from_env as kvcs_configurations_from_env,
+    KvcsBackendConfig, KvcsCapiExecutor, KvcsLowLevelClient, KvcsMode,
+};
 pub use client::cold_tier::nof::{
     derive_physical_key, NofBackend, NofBacking, NofHealth, NofManagedAllocationRequest,
     NofManagedAllocator, NofManagedLimits, NofManagedLocator, NofManagedRead,
@@ -19,8 +21,6 @@ pub use client::cold_tier::nof::{
     NofPhysicalWriteRequest, NofStorageHealth, NofTargetConfig, OpaquePhysicalKey,
     PhysicalKeyInput,
 };
-#[cfg(feature = "kvcs-capi")]
-pub use client::cold_tier::nof::{KvcsCapiExecutor, KvcsLowLevelClient, KvcsMode};
 
 #[cfg(feature = "nof-spdk")]
 pub use client::cold_tier::nof::extent_store::{

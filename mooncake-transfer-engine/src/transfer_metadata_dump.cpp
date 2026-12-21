@@ -34,8 +34,15 @@ void TransferMetadata::SegmentDesc::dump() const {
     LOG(INFO) << "  topology: " << topology.toString();
     LOG(INFO) << "  devices: ";
     for (auto& device : devices) {
-        LOG(INFO) << "    device name " << device.name << ", lid " << device.lid
-                  << ", " << device.gid;
+        if (device.dct_num != 0) {
+            LOG(INFO) << "    device name " << device.name << ", lid "
+                      << device.lid << ", " << device.gid << ", dct_num "
+                      << device.dct_num << ", dc_key 0x" << std::hex
+                      << device.dc_key << std::dec;
+        } else {
+            LOG(INFO) << "    device name " << device.name << ", lid "
+                      << device.lid << ", " << device.gid;
+        }
     }
     LOG(INFO) << "  buffers: ";
     for (auto& buffer : buffers) {

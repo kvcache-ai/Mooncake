@@ -15,6 +15,7 @@
 #include "master_rpc_contract.h"
 #include "rpc_helper.h"
 #include "types.h"
+#include "common/prefix_matcher.h"
 #include "common/scoped_vlog_timer.h"
 #include "master_metric_manager.h"
 #include "version.h"
@@ -94,6 +95,16 @@ struct RpcNameTraits<&MasterRpcContract::BatchGetReplicaList> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::BatchPiecePutStart> {
+    static constexpr const char* value = "BatchPiecePutStart";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::BatchPiecePutFinish> {
+    static constexpr const char* value = "BatchPiecePutFinish";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::PutStart> {
     static constexpr const char* value = "PutStart";
 };
@@ -156,6 +167,11 @@ struct RpcNameTraits<&MasterRpcContract::BatchUpsertRevoke> {
 template <>
 struct RpcNameTraits<&MasterRpcContract::Remove> {
     static constexpr const char* value = "Remove";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::RemoveByPrefixes> {
+    static constexpr const char* value = "RemoveByPrefixes";
 };
 
 template <>
@@ -246,6 +262,19 @@ struct RpcNameTraits<&MasterRpcContract::GetStorageConfig> {
 template <>
 struct RpcNameTraits<&MasterRpcContract::ServiceReady> {
     static constexpr const char* value = "ServiceReady";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::ValidateColdWrite> {
+    static constexpr const char* value = "ValidateColdWrite";
+};
+template <>
+struct RpcNameTraits<&MasterRpcContract::ReattachColdWrite> {
+    static constexpr const char* value = "ReattachColdWrite";
+};
+template <>
+struct RpcNameTraits<&MasterRpcContract::FinishColdWrite> {
+    static constexpr const char* value = "FinishColdWrite";
 };
 
 template <>
@@ -431,6 +460,11 @@ struct RpcNameTraits<&MasterRpcContract::BatchEvictDiskReplica> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::BatchEvictLocalDiskBuckets> {
+    static constexpr const char* value = "BatchEvictLocalDiskBuckets";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::PollRemoveAll> {
     static constexpr const char* value = "PollRemoveAll";
 };
@@ -505,7 +539,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
                 metrics_->rpc_latency.observe(
                     {RpcNameTraits<ServiceMethod>::value}, latency.count());
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 
@@ -575,7 +609,7 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
                 metrics_->rpc_latency.observe(
                     {RpcNameTraits<ServiceMethod>::value}, latency.count());
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 
@@ -854,6 +888,31 @@ MasterClient::BatchGetReplicaListReadOnly(
     return result;
 }
 
+std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+MasterClient::BatchPiecePutStart(const std::vector<PiecePutStartItem>& items,
+                                 const ReplicateConfig& config) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchPiecePutStart");
+    timer.LogRequest("items_count=", items.size());
+
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchPiecePutStart,
+                                   PiecePutStartResponse>(
+        items.size(), client_id_, tenant_id_.value(), items, config);
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPiecePutFinish(
+    const std::vector<PiecePutFinishRequest>& items) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchPiecePutFinish");
+    timer.LogRequest("items_count=", items.size());
+
+    auto result =
+        invoke_batch_rpc<&MasterRpcContract::BatchPiecePutFinish, void>(
+            items.size(), client_id_, tenant_id_.value(), items);
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
 MasterClient::PutStart(const std::string& key,
                        const std::vector<size_t>& slice_lengths,
@@ -897,6 +956,21 @@ MasterClient::BatchPutStart(
         tenant_id_.value());
     timer.LogResponse("result=", result.size(), " operations");
     return result;
+}
+
+tl::expected<std::string, ErrorCode> MasterClient::ValidateColdWrite(
+    const ColdWriteRequest& request) {
+    return invoke_rpc<&MasterRpcContract::ValidateColdWrite, std::string>(
+        request);
+}
+tl::expected<void, ErrorCode> MasterClient::ReattachColdWrite(
+    const UUID& owner, const ColdWriteRequest& request) {
+    return invoke_rpc<&MasterRpcContract::ReattachColdWrite, void>(owner,
+                                                                   request);
+}
+tl::expected<void, ErrorCode> MasterClient::FinishColdWrite(
+    const ColdWriteRequest& request) {
+    return invoke_rpc<&MasterRpcContract::FinishColdWrite, void>(request);
 }
 
 tl::expected<void, ErrorCode> MasterClient::PutEnd(
@@ -1067,6 +1141,19 @@ tl::expected<void, ErrorCode> MasterClient::Remove(const std::string& key,
 
     auto result = invoke_rpc<&MasterRpcContract::Remove, void>(
         key, force, tenant_id_.value());
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<long, ErrorCode> MasterClient::RemoveByPrefixes(
+    const std::vector<std::string>& prefixes, bool force) {
+    ScopedVLogTimer timer(1, "MasterClient::RemoveByPrefixes");
+    timer.LogRequest("prefix_count=", prefixes.size(), ", force=", force);
+    if (!PrefixMatcher::IsValid(prefixes)) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto result = invoke_rpc<&MasterRpcContract::RemoveByPrefixes, long>(
+        prefixes, force, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1273,13 +1360,14 @@ MasterClient::GetStorageConfig() {
 }
 
 tl::expected<void, ErrorCode> MasterClient::MountLocalDiskSegment(
-    const UUID& client_id, bool enable_offloading) {
+    const UUID& client_id, bool enable_offloading,
+    const std::string& write_endpoint) {
     ScopedVLogTimer timer(1, "MasterClient::MountLocalDiskSegment");
     timer.LogRequest("client_id=", client_id,
                      ", enable_offloading=", enable_offloading);
 
     auto result = invoke_rpc<&MasterRpcContract::MountLocalDiskSegment, void>(
-        client_id, enable_offloading);
+        client_id, enable_offloading, write_endpoint);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1779,6 +1867,15 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchEvictDiskReplica(
             keys.size(), client_id_, keys, tenant_id, replica_type);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterClient::BatchEvictLocalDiskBuckets(
+    const std::vector<std::string>& scoped_keys,
+    const std::vector<uint32_t>& bucket_ends) {
+    return invoke_batch_rpc<&MasterRpcContract::BatchEvictLocalDiskBuckets,
+                            void>(bucket_ends.size(), client_id_, scoped_keys,
+                                  bucket_ends);
 }
 
 tl::expected<void, ErrorCode> MasterClient::PublishGatherEndpoint(

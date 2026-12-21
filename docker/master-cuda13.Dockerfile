@@ -31,7 +31,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates libibverbs1 ibverbs-providers libnuma1 libcurl4t64 libstdc++6 tini \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy stub libcuda and libcudart into the loader's default path, refresh the link cache
+# Older published wheels still link directly to libcuda.so.1. Keep the stub
+# for builds that install those wheels via MOONCAKE_VERSION.
 COPY --from=cudalibs /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/lib/libcuda.so.1
 COPY --from=cudalibs /usr/local/cuda/lib64/libcudart.so.13  /usr/local/lib/libcudart.so.13
 RUN ldconfig
