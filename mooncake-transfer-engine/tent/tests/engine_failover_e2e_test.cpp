@@ -50,6 +50,7 @@
 #include "tent/common/config_lifecycle.h"
 #include "tent/common/types.h"
 #include "tent/runtime/control_plane.h"
+#include "tent/runtime/proxy_manager.h"
 #include "tent/runtime/segment.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/runtime/transport.h"
@@ -645,6 +646,131 @@ TEST(EngineFailoverE2E, PostSubmitCancellationRequirementPinsValidatedRoute) {
     EXPECT_TRUE(engine.freeBatch(batch_id).ok());
     EXPECT_TRUE(
         engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+class BarexUncertainWriteTransport : public FakeTransport {
+   public:
+    BarexUncertainWriteTransport() : FakeTransport(BAREX) {}
+
+    Status getTransferStatus(SubBatchRef batch, int task_id,
+                             TransferStatus& result) override {
+        CHECK_STATUS(FakeTransport::getTransferStatus(batch, task_id, result));
+        result = {FAILED, 0};
+        const auto& req = static_cast<FakeSubBatch*>(batch)->requests[task_id];
+        if (req.opcode == Request::WRITE)
+            return Status::RpcServiceError("BareX WRITE outcome is unknown");
+        return Status::OK();
+    }
+};
+
+TEST(EngineFailoverE2E, BarexUncertainWriteIsNotReplayed) {
+    TransferEngineImpl engine(makeMinimalP2PConfig());
+    ASSERT_TRUE(engine.available());
+    auto primary = std::make_shared<BarexUncertainWriteTransport>();
+    auto fallback = std::make_shared<FakeTransport>(TCP);
+    engine.swapTransportForTest(BAREX, primary);
+    engine.swapTransportForTest(TCP, fallback);
+
+    std::vector<uint8_t> buffer(4096);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    const auto batch_id = engine.allocateBatch(2);
+    ASSERT_NE(batch_id, static_cast<BatchID>(0));
+    Request write{Request::WRITE, buffer.data(), LOCAL_SEGMENT_ID,
+                  reinterpret_cast<uint64_t>(buffer.data()), buffer.size()};
+    write.transport_hint = BAREX;
+    Request read = write;
+    read.opcode = Request::READ;
+    ASSERT_TRUE(engine.submitTransfer(batch_id, {write, read}).ok());
+    ASSERT_EQ(primary->submitted_request_count.load(), 2);
+
+    EXPECT_EQ(pollUntilDone(engine, batch_id, 0).s, FAILED);
+    EXPECT_EQ(fallback->submitted_request_count.load(), 0);
+    // The failed READ on the same route proves failover is available.
+    EXPECT_EQ(pollUntilDone(engine, batch_id, 1).s, COMPLETED);
+    EXPECT_EQ(fallback->submitted_request_count.load(), 1);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(EngineFailoverE2E, StagingWriteProtectsPublishedChunksOnly) {
+    // Two small chunks exercise the real PRE and CROSS stages on host memory.
+    // A PRE failure is safe to retry. Once one CROSS has published data, a
+    // failure in its sibling must not replay the entire parent.
+    constexpr size_t kChunk = 64;
+    for (bool fail_pre : {true, false}) {
+        SCOPED_TRACE(fail_pre);
+        std::vector<uint8_t> source(2 * kChunk), target(source.size());
+        const auto dest = reinterpret_cast<uint64_t>(target.data());
+        TransferEngineImpl engine(makeMinimalP2PConfig());
+        ASSERT_TRUE(engine.available());
+        auto transport =
+            std::make_shared<FakeTransport>(BAREX, [&](const Request& req) {
+                if (fail_pre || req.target_offset == dest + kChunk)
+                    return TransferStatus{FAILED, 0};
+                if (req.target_offset == dest) target.front() = 1;
+                return TransferStatus{COMPLETED, req.length};
+            });
+        engine.swapTransportForTest(BAREX, transport);
+        ASSERT_TRUE(
+            engine.registerLocalMemory(source.data(), source.size()).ok());
+        ASSERT_TRUE(
+            engine.registerLocalMemory(target.data(), target.size()).ok());
+        TaskInfo task;
+        task.staging = true;
+        task.request = {Request::WRITE, source.data(), LOCAL_SEGMENT_ID, dest,
+                        source.size()};
+        {
+            ProxyManager manager(&engine, kChunk, 2);
+            ASSERT_TRUE(
+                manager.submit(&task, 0, {"", kWildcardLocation, ""}).ok());
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (task.staging_status.load() == PENDING &&
+                   std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            ASSERT_EQ(task.staging_status.load(), FAILED);
+            EXPECT_EQ(task.suppress_failover, !fail_pre);
+            EXPECT_EQ(target.front(), fail_pre ? 0 : 1);
+        }
+        EXPECT_TRUE(engine.unregisterLocalMemory(source.data()).ok());
+        EXPECT_TRUE(engine.unregisterLocalMemory(target.data()).ok());
+    }
+}
+
+TEST(EngineFailoverE2E, BarexStagedWriteIsNotReplayedAfterDelegateFailure) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("enable_auto_failover_on_poll", true);
+    cfg->set("use_legacy_transport_selection", false);
+    std::vector<uint8_t> local(4096), remote(local.size());
+    TransferEngineImpl target(cfg), initiator(cfg);
+    ASSERT_TRUE(target.available());
+    ASSERT_TRUE(initiator.available());
+    auto network = std::make_shared<FakeTransport>(BAREX);
+    auto delegate = std::make_shared<BarexUncertainWriteTransport>();
+    initiator.swapTransportForTest(BAREX, network);
+    target.swapTransportForTest(BAREX, delegate);
+    ASSERT_TRUE(initiator.registerLocalMemory(local.data(), local.size()).ok());
+    ASSERT_TRUE(target.registerLocalMemory(remote.data(), remote.size()).ok());
+    SegmentID peer;
+    ASSERT_TRUE(initiator.openSegment(peer, target.getSegmentName()).ok());
+    const auto dest = reinterpret_cast<uint64_t>(remote.data());
+    // Stage the final copy on the peer. The cross-hop writes scratch only.
+    ASSERT_TRUE(TransferEngineImplTestPeer::setCachedPeerBufferToMlu(
+                    initiator, peer, dest, remote.size())
+                    .ok());
+    const auto batch = initiator.allocateBatch(1);
+    ASSERT_NE(batch, static_cast<BatchID>(0));
+    Request request{Request::WRITE, local.data(), peer, dest, local.size()};
+    ASSERT_TRUE(initiator.submitTransfer(batch, {request}).ok());
+    EXPECT_EQ(pollUntilDone(initiator, batch, 0).s, FAILED);
+    EXPECT_EQ(network->submitted_request_count.load(), 1);
+    EXPECT_EQ(delegate->submitted_request_count.load(), 1);
+    EXPECT_TRUE(initiator.freeBatch(batch).ok());
+    EXPECT_TRUE(initiator.closeSegment(peer).ok());
+    EXPECT_TRUE(initiator.unregisterLocalMemory(local.data()).ok());
+    EXPECT_TRUE(target.unregisterLocalMemory(remote.data()).ok());
 }
 
 TEST(EngineFailoverE2E, HpTcpPermanentFailureDoesNotFailOver) {

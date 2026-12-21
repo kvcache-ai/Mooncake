@@ -2,6 +2,20 @@
 # not add_test targets. tent/benchmark/hip_bandwidth_bench.cpp is a standalone
 # hipcc program.
 
+add_executable(tent_barex_attrs_test barex_attrs_test.cpp)
+target_link_libraries(tent_barex_attrs_test PRIVATE tent_common gtest gtest_main)
+target_include_directories(tent_barex_attrs_test PRIVATE ../include)
+add_test(NAME tent_barex_attrs_test COMMAND tent_barex_attrs_test)
+
+# Requires an explicitly selected NIC and a peer. Never start it from CTest.
+if(USE_BAREX)
+  add_executable(tent_barex_smoke EXCLUDE_FROM_ALL barex_smoke.cpp)
+  target_link_libraries(tent_barex_smoke PRIVATE tent_link_group)
+  if(TARGET asio_shared)
+    target_link_libraries(tent_barex_smoke PRIVATE asio_shared)
+  endif()
+endif()
+
 add_executable(tent_diagnostic_test diagnostic_test.cpp)
 target_link_libraries(tent_diagnostic_test PRIVATE tent_diagnostics gtest
                                                    gtest_main)

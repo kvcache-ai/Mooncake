@@ -303,7 +303,7 @@ TEST(TransportSelectorTest, ParseTransportType) {
 
 TEST(TransportSelectorTest, UbTransportNameRoundTrips) {
     const auto name = transportTypeName(UB);
-    EXPECT_EQ(name, "ub");
+    EXPECT_STREQ(name, "ub");
     EXPECT_EQ(parseTransportType(name), UB);
 }
 
@@ -327,7 +327,60 @@ TEST(TransportTypeTest, WireValuesRemainStableWithXpuAppended) {
     EXPECT_EQ(static_cast<int>(FABRIC), 16);
     EXPECT_EQ(static_cast<int>(MLU), 17);
     EXPECT_EQ(static_cast<int>(MEMFABRIC), 18);
-    EXPECT_EQ(static_cast<int>(kNumTransportTypes), 19);
+    EXPECT_EQ(static_cast<int>(BAREX), 19);
+    EXPECT_EQ(TRANSPORT_BAREX, static_cast<int>(BAREX));
+    EXPECT_EQ(static_cast<int>(kNumTransportTypes), 20);
+}
+
+TEST(TransportSelectorTest, ExplicitPolicyNeedsBarexRegistration) {
+    auto conf = std::make_shared<Config>();
+    ASSERT_TRUE(conf->load(R"({"policy":[{"name":"network",
+        "segment_type":"memory","transports":["barex","tcp"]}]})").ok());
+    TransportSelector selector(conf);
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes> transports{};
+    for (auto type : {BAREX, TCP}) {
+        auto transport = std::make_shared<FakeTransport>(type);
+        transport->setDramToDram(true);
+        transports[type] = transport;
+    }
+    std::vector<TransportType> advertised{TCP};
+    SelectionContext ctx{};
+    ctx.segment_type = SegmentType::Memory;
+    ctx.local_memory_type = ctx.remote_memory_type = MTYPE_CPU;
+    ctx.buffer_transports = &advertised;
+    EXPECT_EQ(selector.select(ctx, transports).transport, TCP);
+    EXPECT_EQ(selector.select(ctx, transports, 0, BAREX).transport, UNSPEC);
+    advertised.push_back(BAREX);
+    EXPECT_EQ(selector.select(ctx, transports).transport, BAREX);
+}
+
+TEST(TransportSelectorTest, ForcedNetworkDisablesBarex) {
+    Config config;
+    config.set("transports/barex/enable", true);
+    ConfigHelper::forceTcp(config);
+    EXPECT_FALSE(config.get("transports/barex/enable", true));
+    config.set("transports/barex/enable", true);
+    ConfigHelper::forceFabric(config, "efa");
+    EXPECT_FALSE(config.get("transports/barex/enable", true));
+}
+
+TEST(TransportSelectorTest, BarexHostStagingRequiresPeerRegistration) {
+    TransportSelector selector(std::make_shared<Config>());
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes> transports{};
+    auto barex = std::make_shared<FakeTransport>(BAREX);
+    barex->setDramToDram(true);
+    transports[BAREX] = barex;
+    std::vector<TransportType> advertised{BAREX};
+    SelectionContext ctx{};
+    ctx.segment_type = SegmentType::Memory;
+    ctx.same_machine = false;
+    ctx.local_memory_type = MTYPE_CPU;
+    ctx.remote_memory_type = MTYPE_CPU;
+    ctx.host_staging = true;
+    ctx.buffer_transports = &advertised;
+    EXPECT_EQ(selector.select(ctx, transports).transport, BAREX);
+    advertised = {TCP};
+    EXPECT_EQ(selector.select(ctx, transports).transport, UNSPEC);
 }
 
 // MPComm is appended after UB, so it takes wire value 12. The same integer is

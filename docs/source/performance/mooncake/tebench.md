@@ -90,6 +90,45 @@ When pacing is enabled, `Avg Lat (us)` includes the pacing gap because it is
 computed from wall-clock runtime, while `Avg Tx (us)` and Tx percentiles only
 measure transfer execution time.
 
+Warmup runs without pacing. Set `--warmup_ms=0` when the request rate must
+stay bounded throughout the run. The first operation can then include
+connection setup.
+
+#### BareX with TENT
+
+Build with `USE_TENT=ON` and `USE_BAREX=ON`. On each host point
+`MC_TENT_CONF` at its own [BareX configuration](../../design/tent/overview.md#tent-barex).
+Set `ACCL_USE_NICS` to the comma-separated device names in that configuration.
+This example alternates writes with verified reads, one operation at a time.
+
+Start the target first.
+
+```bash
+./tebench --backend=tent --xport_type=barex --tent_transport_hint=barex \
+  --metadata_type=p2p --seg_type=DRAM --local_numa_id=0 \
+  --total_buffer_size=2097152
+```
+
+Set `TARGET` to the segment name printed by the target and run the initiator.
+
+```bash
+./tebench --backend=tent --xport_type=barex --tent_transport_hint=barex \
+  --metadata_type=p2p --seg_type=DRAM --local_numa_id=0 \
+  --total_buffer_size=2097152 --target_seg_name="$TARGET" \
+  --start_block_size=2048 --max_block_size=65536 \
+  --start_batch_size=1 --max_batch_size=1 --start_num_threads=1 --max_num_threads=1 \
+  --duration=2 --warmup_ms=0 --request_interval_us=50000 --check_consistency=true
+```
+
+For CUDA memory, replace `--seg_type=DRAM --local_numa_id=0` with
+`--seg_type=VRAM --local_gpu_id=0` on both hosts.
+
+For multiple endpoints, use one target segment and one worker per visible
+device. Set `ACCL_ENABLE_MULTI_GPU=1` and use the same number of visible
+devices on both hosts with `--seg_type=VRAM --local_gpu_id=-1 --target_gpu_id=0`.
+Read `aggregate_throughput_gbps` (decimal GB/s) from `--result_output_jsonl`.
+The consistency example above includes the configured wait in its timing.
+
 ### 3.4 MLU Device Memory
 
 Build with `USE_TENT=ON`, `USE_MLU=ON`, `USE_CUDA=OFF` and
@@ -598,7 +637,7 @@ Worker thread `i` uses local buffer `i % local_buffers` and target buffer
 **Transport (TENT only)**
 
 * `--xport_type` : selects the benchmark transport, such as `tcp`, `hp_tcp`,
-  `rdma`, `shm`, or `nvlink`, and disables the other selectable transports.
+  `rdma`, `barex`, `shm`, or `nvlink`, and disables the other selectable transports.
   MLU VRAM runs also enable the local-copy transport needed for host staging.
   Empty means no transport
   is explicitly enabled or disabled by tebench — the engine reads the

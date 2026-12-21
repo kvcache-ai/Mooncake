@@ -101,6 +101,75 @@ transport-selector
 hp-tcp
 :::
 
+## TENT BareX
+
+Install the BareX SDK headers and `libaccl_barex`, then build with
+`-DUSE_TENT=ON -DUSE_BAREX=ON`. BareX is disabled by default. Replace
+the example address and device name with local values on each host.
+Choose distinct ports for BareX and TENT RPC.
+
+```json
+{
+  "metadata_type": "p2p",
+  "metadata_servers": "P2PHANDSHAKE",
+  "rpc_server_hostname": "192.0.2.10",
+  "rpc_server_port": 5001,
+  "transports": {
+    "barex": {
+      "enable": true,
+      "ip": "192.0.2.10",
+      "nic": "example0",
+      "port": 5000
+    }
+  }
+}
+```
+
+For multiple endpoints, replace `nic` and `port` with an `endpoints` array.
+Each entry requires a unique `nic`, a unique `port` and a nonempty `gpus`
+list of visible CUDA device ordinals. Assign each ordinal to at most one
+endpoint. Registration fails for unlisted devices. Host memory uses the
+first endpoint. Each host can choose its own mapping. Configure the SDK
+to expose all listed devices before initializing the engine.
+
+Register both buffers with `MemoryOptions::type = BAREX` and
+`kGlobalReadWrite`. Set `Request::transport_hint = BAREX` to select BareX
+for a request. An explicit transport enable or disable takes precedence
+over the corresponding switch in `MC_TENT_CONF`. A forced transport such as
+`MC_FORCE_TCP` still takes precedence over the caller.
+
+Use the same BareX implementation on both hosts. Buffers up to 64 MiB use
+one memory region. Larger buffers advertise a versioned list of keys for
+64 MiB regions and a possible shorter final region. A nonempty READ or
+WRITE must fit within both registrations. TENT splits a request at both
+sets of region boundaries and posts the pieces in one SDK batch. For GPU
+memory, use regular device allocations such as `cudaMalloc`. BareX rejects
+CUDA virtual memory management (VMM) allocations.
+
+Drain outstanding work on both hosts before unregistering memory. If
+registration rollback or deregistration fails, keep the allocation alive
+and retry unregistration with the original base and size. TENT withholds
+failed keys and blocks reuse until cleanup succeeds. A failed WRITE may
+have reached the peer, including earlier chunks of a staged transfer.
+Check the remote state before retrying at the application level.
+
+For a two-host smoke test, enable `-DBUILD_UNIT_TESTS=ON` and build the
+`tent_barex_smoke` target explicitly. It selects only BareX, writes 4096
+bytes, clears the local buffer and reads the data back. Both peers verify
+the contents. The default test uses CPU memory. To test device memory,
+build with `-DUSE_CUDA=ON` and pass `cuda:0` on both hosts. The platform
+must support device memory registration.
+
+Start the server with a fresh completion file path, then pass its `READY`
+address to the client. After the client exits successfully, create the
+completion file on the server within 90 seconds of `READY` to trigger
+verification.
+
+```text
+tent_barex_smoke server LOCAL_IP NIC BAREX_PORT RPC_PORT DONE_PATH [cuda:0]
+tent_barex_smoke client LOCAL_IP NIC BAREX_PORT RPC_PORT SERVER_IP:RPC_PORT [cuda:0]
+```
+
 ## TENT Quality of Service
 
 :::{toctree}

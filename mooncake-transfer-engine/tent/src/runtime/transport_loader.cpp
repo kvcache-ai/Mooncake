@@ -74,6 +74,10 @@
 #include "tent/transport/memfabric/memfabric_transport.h"
 #endif
 
+#ifdef USE_BAREX
+#include "tent/transport/barex/barex_transport.h"
+#endif
+
 namespace mooncake {
 namespace tent {
 
@@ -82,6 +86,14 @@ Status TransferEngineImpl::loadTransports() {
     if (mnnvl_config_.require_fabric)
         return Status::InvalidArgument("Strict MNNVL requires a CUDA build");
 #endif
+    if (conf_->get("transports/barex/enable", false)) {
+#ifdef USE_BAREX
+        transport_list_[BAREX] = std::make_shared<BarexTransport>();
+#else
+        return Status::NotImplemented("BareX requires USE_BAREX");
+#endif
+    }
+
     if (conf_->get("transports/tcp/enable", true))
         transport_list_[TCP] = std::make_shared<TcpTransport>();
 

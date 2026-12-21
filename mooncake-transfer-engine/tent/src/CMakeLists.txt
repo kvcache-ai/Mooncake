@@ -10,6 +10,10 @@ target_include_directories(
     $<INSTALL_INTERFACE:include>)
 target_compile_features(tent_interface INTERFACE cxx_std_20)
 
+if(USE_BAREX)
+  target_compile_definitions(tent_interface INTERFACE USE_BAREX)
+endif()
+
 # ascend_affinity.h lives next to the shared allocator implementation, but TENT
 # headers (tent/transport/ascend/ascend_direct_transport.h) include it, so the
 # header directory must be on every TENT consumer's include path.
@@ -252,6 +256,7 @@ foreach(
   tent_xport_hylink
   tent_xport_fabric
   tent_xport_memfabric
+  tent_xport_barex
   tent_metrics)
   if(TARGET ${tgt})
     target_link_libraries(tent_link_group INTERFACE ${tgt})

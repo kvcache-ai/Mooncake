@@ -480,18 +480,15 @@ bool TransportSelector::isTransportAvailable(
         return false;
     }
 
-    // MNNVL imports a handle from the peer buffer, even for another process
-    // on the same host. An explicit policy cannot supply a missing export.
-    // This checks registration, not link health. If MNNVL reports an in-flight
-    // link failure, resubmitTransferTask may retry the original request over
-    // RDMA if policy permits and RDMA is eligible. It does not resume at the
-    // last transferred byte.
-    if (type == MNNVL && context.segment_type == SegmentType::Memory &&
+    // An explicit policy cannot supply a missing MNNVL handle or BareX rkey,
+    // even when the peer runs on the same host.
+    if ((type == MNNVL || type == BAREX) &&
+        context.segment_type == SegmentType::Memory &&
         !context.local_segment &&
         (!context.buffer_transports ||
          std::find(context.buffer_transports->begin(),
                    context.buffer_transports->end(),
-                   MNNVL) == context.buffer_transports->end())) {
+                   type) == context.buffer_transports->end())) {
         return false;
     }
 
@@ -522,7 +519,7 @@ bool TransportSelector::isTransportAvailable(
     // The IPC route copies the original buffers; only the network leg of a
     // staged request runs on host stage buffers.
     if (context.host_staging && !xpu_ipc && !mlu_ipc) {
-        return (type == RDMA || type == FABRIC || type == TCP ||
+        return (type == RDMA || type == BAREX || type == FABRIC || type == TCP ||
                 type == HP_TCP) &&
                caps.dram_to_dram;
     }
