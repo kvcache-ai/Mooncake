@@ -270,13 +270,36 @@ The Master and Dummy-only processes do not load the SDK.
   Peers must use the same backend and `MOONCAKE_KVCS_NAMESPACE` (default:
   `default`, at most 64 bytes). `MOONCAKE_KVCS_EFC_SOCKET` defaults to
   `/var/run/kvcs/efc-grpc.sock`; `MOONCAKE_KVCS_MOUNTPOINT_INDEX` defaults to
-  `1` and accepts a `uint32` index. The read SDK worker and application I/O
-  window defaults are `32` and `8`, controlled by `MOONCAKE_KVCS_GET_WORKERS`
-  and `MOONCAKE_KVCS_IO_WORKERS` (each `1..128`).
+  `1` and accepts a `uint32` index.
 - Use `POST /kvcs/config?enabled=true` (or `false`) on each process's
   management HTTP endpoint to toggle admission without restarting. Disabling
   the Master preserves its index and probe cursor; disabling a Peer drops
   queued cold work and waits for submitted work to drain.
+
+Real Peers read the following environment variables when creating the KVCS
+backend. An unset or empty value uses the default. Set a positive decimal
+integer without whitespace; invalid values prevent KVCS from starting without
+preventing ordinary P2P service.
+
+| Variable | Default | Range | Effect |
+| --- | ---: | --- | --- |
+| `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` | 64 | 1–64 | Key slots per SDK ring in the shared GET/PUT client; also bounds the three operation batch sizes |
+| `MOONCAKE_KVCS_READ_KEYS_PER_BATCH` | 1 | 1–MAX | Physical keys per Mooncake GET batch |
+| `MOONCAKE_KVCS_WRITE_KEYS_PER_BATCH` | 16 | 1–MAX | Physical keys per Mooncake PUT batch |
+| `MOONCAKE_KVCS_QUERY_KEYS_PER_BATCH` | 50 | 1–MAX | Physical keys per Mooncake Query batch and key slots per SDK ring in the separate Query client |
+| `MOONCAKE_KVCS_IO_WORKERS` | 128 | 1–128 | Mooncake GET batch window |
+| `MOONCAKE_KVCS_WRITE_WORKERS` | 32 | 1–128 | Mooncake PUT batch window |
+| `MOONCAKE_KVCS_QUERY_WORKERS` | 128 | 1–128 | Mooncake Query batch window |
+| `MOONCAKE_KVCS_GET_WORKERS` | 64 | 1–128 | SDK GET workers in the shared GET/PUT client |
+| `MOONCAKE_KVCS_SET_WORKERS` | 32 | 1–128 | SDK SET workers in the shared GET/PUT client |
+| `MOONCAKE_KVCS_SIMPLE_WORKERS` | 32 | 1–128 | SDK SIMPLE workers in the Query client |
+
+The three application windows are independent. The GET/PUT client always
+allocates `MAX_KEYS_PER_BATCH` slots per ring, even if it submits smaller
+batches. The defaults require approximately **24.3 GiB of SDK shared memory per
+Real Peer**, before allowing for other shared-memory users. Lower `MAX` together
+with any operation batch sizes that exceed it, or reduce SDK worker counts, to
+fit smaller budgets.
 
 Ordinary replicas take precedence. Only a definitive ordinary miss can use a
 cold layout; replica descriptions and ordinary removal do not include the cold

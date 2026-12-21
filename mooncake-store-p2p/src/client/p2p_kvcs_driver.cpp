@@ -38,13 +38,23 @@ constexpr size_t kMaxValueSize = 4 * 1024 * 1024;
 constexpr size_t kMaxKeySize = 256;
 constexpr size_t kMaxParts = 1U << 20;
 constexpr std::string_view kPartSuffix = ".part_";
-constexpr int kDataBatchSize = 8;
-constexpr int kProbeBatchSize = 32;
-constexpr int kProbeWorkers = 16;
-constexpr int kWriterWindow = 2;
+constexpr int kMaxBatchKeys = 64;
 constexpr int kMaxWorkers = 128;
 constexpr size_t kPutIovLimit = 32;
 constexpr auto kProbeTimePerItem = std::chrono::microseconds(100);
+
+struct OperationTuning {
+    int batch_keys;
+    int window;
+    int sdk_workers;
+};
+
+struct KvcsTuning {
+    int max_batch_keys;
+    OperationTuning read;
+    OperationTuning write;
+    OperationTuning query;
+};
 
 // In the pinned SDK, a positive deadline can return from PUT before the ring
 // worker has consumed its borrowed DataSpans. Zero passes through to
@@ -171,7 +181,7 @@ struct Part {
 };
 
 struct Batch {
-    std::array<Part, kProbeBatchSize> parts{};
+    std::array<Part, kMaxBatchKeys> parts{};
     int count = 0;
 
     std::span<Part> Items() {
@@ -378,7 +388,7 @@ struct PutPayload {
 
 struct QueryResults {
     const SdkApi& api;
-    std::array<kvcs_query_result_t, kProbeBatchSize> items{};
+    std::array<kvcs_query_result_t, kMaxBatchKeys> items{};
     int count;
 
     ~QueryResults() { api.free_query(items.data(), count); }
@@ -387,31 +397,33 @@ struct QueryResults {
 class NativeDriver final : public P2PKvcsDriver {
    public:
     NativeDriver(const std::shared_ptr<SdkApi>& api, Client data, Client probe,
-                 uint32_t mountpoint_index, int read_window)
+                 uint32_t mountpoint_index, const KvcsTuning& tuning)
         : api_(api),
           data_(std::move(data)),
           probe_(std::move(probe)),
           opts_{.mountpoint_index = mountpoint_index},
-          reads_(read_window),
-          writes_(kWriterWindow),
-          probes_(kProbeWorkers) {}
+          tuning_(tuning),
+          reads_(tuning.read.window),
+          writes_(tuning.write.window),
+          probes_(tuning.query.window) {}
 
     std::vector<ErrorCode> Get(const std::vector<P2PKvcsIo>& requests,
                                Deadline deadline) override {
         ProbeBudget::ForegroundRead foreground(budget_);
-        return Run(requests, deadline, Operation::kGet, reads_, kDataBatchSize);
+        return Run(requests, deadline, Operation::kGet, reads_,
+                   tuning_.read.batch_keys);
     }
 
     std::vector<ErrorCode> Put(const std::vector<P2PKvcsIo>& requests,
                                Deadline deadline) override {
         return Run(requests, deadline, Operation::kPut, writes_,
-                   kDataBatchSize);
+                   tuning_.write.batch_keys);
     }
 
     std::vector<ErrorCode> Probe(const std::vector<P2PKvcsIo>& requests,
                                  Deadline deadline) override {
         return Run(requests, deadline, Operation::kProbe, probes_,
-                   kProbeBatchSize);
+                   tuning_.query.batch_keys);
     }
 
    private:
@@ -489,8 +501,8 @@ class NativeDriver final : public P2PKvcsDriver {
     void Process(Batch& batch, const std::vector<P2PKvcsIo>& requests,
                  Operation operation, Deadline deadline) {
         if (!IsAccepting() || Clock::now() >= deadline) return;
-        std::array<std::string, kProbeBatchSize> part_keys;
-        std::array<const char*, kProbeBatchSize> keys;
+        std::array<std::string, kMaxBatchKeys> part_keys;
+        std::array<const char*, kMaxBatchKeys> keys;
         for (int i = 0; i < batch.count; ++i) {
             const auto& part = batch.parts[i];
             const auto& io = requests[part.object];
@@ -518,12 +530,12 @@ class NativeDriver final : public P2PKvcsDriver {
     }
 
     void ReadBatch(Batch& batch, const char* const* keys, Deadline deadline) {
-        std::array<kvcs_ll_get_item_t, kDataBatchSize> items;
-        std::array<void*, kDataBatchSize> buffers;
-        std::array<size_t, kDataBatchSize> caps;
-        std::array<int, kDataBatchSize> statuses;
-        std::array<size_t, kDataBatchSize> lengths{};
-        std::array<Scratch, kDataBatchSize> scratch;
+        std::array<kvcs_ll_get_item_t, kMaxBatchKeys> items;
+        std::array<void*, kMaxBatchKeys> buffers;
+        std::array<size_t, kMaxBatchKeys> caps;
+        std::array<int, kMaxBatchKeys> statuses;
+        std::array<size_t, kMaxBatchKeys> lengths{};
+        std::array<Scratch, kMaxBatchKeys> scratch;
         statuses.fill(-EIO);
         for (int i = 0; i < batch.count; ++i) {
             const auto& part = batch.parts[i];
@@ -556,9 +568,9 @@ class NativeDriver final : public P2PKvcsDriver {
     }
 
     void WriteBatch(Batch& batch, const char* const* keys, Deadline deadline) {
-        std::array<PutPayload, kDataBatchSize> payloads;
-        std::array<kvcs_ll_put_item_t, kDataBatchSize> items;
-        std::array<kvcs_put_result_t, kDataBatchSize> results;
+        std::array<PutPayload, kMaxBatchKeys> payloads;
+        std::array<kvcs_ll_put_item_t, kMaxBatchKeys> items;
+        std::array<kvcs_put_result_t, kMaxBatchKeys> results;
         for (int i = 0; i < batch.count; ++i) {
             auto& payload = payloads[i];
             payload.Fill(batch.parts[i]);
@@ -609,23 +621,62 @@ class NativeDriver final : public P2PKvcsDriver {
     Client probe_;
     const kvcs_ll_batch_opts_t opts_;
     ProbeBudget budget_;
+    const KvcsTuning tuning_;
     BatchExecutor reads_;
     BatchExecutor writes_;
     BatchExecutor probes_;
 };
 
-int WorkerSetting(const char* name, int fallback) {
+int Setting(const char* name, int fallback, int maximum) {
     const char* value = std::getenv(name);
     if (!value || *value == '\0') return fallback;
     const auto end = value + std::strlen(value);
     int count = 0;
     const auto result = std::from_chars(value, end, count);
     if (result.ec != std::errc{} || result.ptr != end || count < 1 ||
-        count > kMaxWorkers) {
-        LOG(ERROR) << name << " must be in [1, " << kMaxWorkers << ']';
+        count > maximum) {
+        LOG(ERROR) << name << " must be in [1, " << maximum << ']';
         return 0;
     }
     return count;
+}
+
+tl::expected<KvcsTuning, ErrorCode> ReadTuning() {
+    const KvcsTuning tuning{
+        .max_batch_keys =
+            Setting("MOONCAKE_KVCS_MAX_KEYS_PER_BATCH", 64, kMaxBatchKeys),
+        .read = {Setting("MOONCAKE_KVCS_READ_KEYS_PER_BATCH", 1, kMaxBatchKeys),
+                 Setting("MOONCAKE_KVCS_IO_WORKERS", 128, kMaxWorkers),
+                 Setting("MOONCAKE_KVCS_GET_WORKERS", 64, kMaxWorkers)},
+        .write = {Setting("MOONCAKE_KVCS_WRITE_KEYS_PER_BATCH", 16,
+                          kMaxBatchKeys),
+                  Setting("MOONCAKE_KVCS_WRITE_WORKERS", 32, kMaxWorkers),
+                  Setting("MOONCAKE_KVCS_SET_WORKERS", 32, kMaxWorkers)},
+        .query = {Setting("MOONCAKE_KVCS_QUERY_KEYS_PER_BATCH", 50,
+                          kMaxBatchKeys),
+                  Setting("MOONCAKE_KVCS_QUERY_WORKERS", 128, kMaxWorkers),
+                  Setting("MOONCAKE_KVCS_SIMPLE_WORKERS", 32, kMaxWorkers)},
+    };
+    if (tuning.max_batch_keys == 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    for (const auto* operation : {&tuning.read, &tuning.write, &tuning.query}) {
+        if (operation->batch_keys == 0 || operation->window == 0 ||
+            operation->sdk_workers == 0) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+    }
+    if (std::max({tuning.read.batch_keys, tuning.write.batch_keys,
+                  tuning.query.batch_keys}) > tuning.max_batch_keys) {
+        LOG(ERROR) << "MOONCAKE_KVCS_MAX_KEYS_PER_BATCH="
+                   << tuning.max_batch_keys
+                   << " is smaller than an operation batch size (READ="
+                   << tuning.read.batch_keys
+                   << ", WRITE=" << tuning.write.batch_keys
+                   << ", QUERY=" << tuning.query.batch_keys << ')';
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return tuning;
 }
 
 }  // namespace
@@ -638,11 +689,8 @@ tl::expected<std::unique_ptr<P2PKvcsDriver>, ErrorCode> P2PKvcsDriver::Create(
         config.efc_socket.find('\0') != std::string::npos) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    const int get_workers = WorkerSetting("MOONCAKE_KVCS_GET_WORKERS", 32);
-    const int read_window = WorkerSetting("MOONCAKE_KVCS_IO_WORKERS", 8);
-    if (get_workers == 0 || read_window == 0) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
+    const auto tuning = ReadTuning();
+    if (!tuning) return tl::make_unexpected(tuning.error());
     try {
         auto api = std::make_shared<SdkApi>();
         if (!api->Load()) {
@@ -660,9 +708,9 @@ tl::expected<std::unique_ptr<P2PKvcsDriver>, ErrorCode> P2PKvcsDriver::Create(
         native.efc_socket = config.efc_socket.c_str();
         native.max_key_size = kMaxKeySize;
         native.max_value_size = kMaxValueSize;
-        native.max_keys_per_batch = kDataBatchSize;
-        native.get_workers = get_workers;
-        native.set_workers = 1;
+        native.max_keys_per_batch = tuning->max_batch_keys;
+        native.get_workers = tuning->read.sdk_workers;
+        native.set_workers = tuning->write.sdk_workers;
         native.simple_workers = 1;
         Client data(api->create(&native), api->destroy);
         if (!data) {
@@ -673,10 +721,11 @@ tl::expected<std::unique_ptr<P2PKvcsDriver>, ErrorCode> P2PKvcsDriver::Create(
 
         // Query is payload-free. Keep the unused GET/SET rings small (zero
         // worker counts select SDK defaults rather than disabling the rings).
-        native.max_keys_per_batch = kProbeBatchSize;
+        native.max_keys_per_batch = tuning->query.batch_keys;
         native.max_value_size = 32;
         native.get_workers = 1;
-        native.simple_workers = kProbeWorkers;
+        native.set_workers = 1;
+        native.simple_workers = tuning->query.sdk_workers;
         Client probe(api->create(&native), api->destroy);
         if (!probe) {
             LOG(ERROR) << "Failed to create P2P KVCS probe client for "
@@ -686,7 +735,7 @@ tl::expected<std::unique_ptr<P2PKvcsDriver>, ErrorCode> P2PKvcsDriver::Create(
 
         return std::unique_ptr<P2PKvcsDriver>(std::make_unique<NativeDriver>(
             api, std::move(data), std::move(probe), config.mountpoint_index,
-            read_window));
+            *tuning));
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to initialize P2P KVCS driver: " << e.what();
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
