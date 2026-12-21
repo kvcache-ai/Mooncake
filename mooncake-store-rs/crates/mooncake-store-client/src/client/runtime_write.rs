@@ -1723,6 +1723,7 @@ impl StoreClient {
                 cas_results[index] = result;
             }
         }
+        let mut missing_checksums = 0;
         let mut published = Vec::with_capacity(routes.len());
         let mut statuses = Vec::with_capacity(routes.len());
         for ((index, pending), cas_result) in
@@ -1730,6 +1731,10 @@ impl StoreClient {
         {
             match cas_result {
                 Ok(cas) if cas.applied => {
+                    // Publication is confirmed even if quota finalization later fails.
+                    if pending.route.replicas.iter().any(|replica| replica.checksum.is_none()) {
+                        missing_checksums += 1;
+                    }
                     let route = match self.finalize_published_route(
                         pending.quota_reservation.as_ref(),
                         &pending.route,
@@ -1819,6 +1824,7 @@ impl StoreClient {
                 }
             }
         }
+        registry::record_put_missing_checksums(missing_checksums);
         self.track_remote_storage_owners_best_effort(&published);
         Ok(statuses)
     }

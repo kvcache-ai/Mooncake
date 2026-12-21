@@ -42,6 +42,7 @@ pub(crate) const DELETE_MARKER_EVENT_TOTAL: &str = "mooncake_store_delete_marker
 pub(crate) const REPLICATION_PUBLISH_TOTAL: &str = "mooncake_store_replication_publish_total";
 pub(crate) const REPLICATION_PUBLISH_DURATION: &str =
     "mooncake_store_replication_publish_duration_seconds";
+pub(crate) const PUT_MISSING_CHECKSUM_TOTAL: &str = "mooncake_store_put_missing_checksum_total";
 pub(crate) const CHECKSUM_VALIDATION_TOTAL: &str = "mooncake_store_checksum_validation_total";
 pub(crate) const TENANT_QUOTA_RESERVATION_TOTAL: &str =
     "mooncake_store_tenant_quota_reservation_total";
@@ -117,6 +118,7 @@ pub struct MetricsSnapshot {
     pub delete_marker_events: Vec<CounterSample<ResultKey>>,
     pub replication_publish: Vec<CounterSample<ResultKey>>,
     pub replication_publish_duration: Vec<HistogramSample<ResultKey>>,
+    pub put_missing_checksum: u64,
     pub checksum_validation: Vec<CounterSample<ResultKey>>,
     pub tenant_quota_reservation: Vec<CounterSample<ResultKey>>,
     pub tenant_quota_finalize: Vec<CounterSample<ResultKey>>,
@@ -565,6 +567,7 @@ struct MetricsRegistry {
     delete_marker_events: CounterFamily<ResultKey>,
     replication_publish: CounterFamily<ResultKey>,
     replication_publish_duration: HistogramFamily<ResultKey>,
+    put_missing_checksum: u64,
     checksum_validation: CounterFamily<ResultKey>,
     tenant_quota_reservation: CounterFamily<ResultKey>,
     tenant_quota_finalize: CounterFamily<ResultKey>,
@@ -651,6 +654,7 @@ impl Default for MetricsRegistry {
             delete_marker_events: CounterFamily::default(),
             replication_publish: CounterFamily::default(),
             replication_publish_duration: HistogramFamily::default(),
+            put_missing_checksum: 0,
             checksum_validation: CounterFamily::default(),
             tenant_quota_reservation: CounterFamily::default(),
             tenant_quota_finalize: CounterFamily::default(),
@@ -848,6 +852,7 @@ impl MetricsRegistry {
             delete_marker_events: self.delete_marker_events.snapshot(),
             replication_publish: self.replication_publish.snapshot(),
             replication_publish_duration: self.replication_publish_duration.snapshot(),
+            put_missing_checksum: self.put_missing_checksum,
             checksum_validation: self.checksum_validation.snapshot(),
             tenant_quota_reservation: self
                 .tenant_quota_reservation
@@ -1212,6 +1217,13 @@ pub(crate) fn record_replication_publish(result: &'static str, duration: Duratio
     registry
         .replication_publish_duration
         .observe(key, duration.as_secs_f64());
+}
+
+pub(crate) fn record_put_missing_checksums(count: u64) {
+    if count != 0 {
+        let mut registry = global_metrics_registry().lock();
+        registry.put_missing_checksum = registry.put_missing_checksum.saturating_add(count);
+    }
 }
 
 pub(crate) fn record_checksum_validation(result: &'static str) {

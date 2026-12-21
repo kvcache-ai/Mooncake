@@ -833,6 +833,7 @@ Exporter families:
 - `mooncake_store_tenant_quota_reservation_total`, `mooncake_store_tenant_quota_finalize_total`, `mooncake_store_tenant_quota_abort_total`, `mooncake_store_tenant_quota_reconcile_total`
 - `mooncake_store_heartbeat_consecutive_failures`, `mooncake_store_heartbeat_last_success_ms`
 - `mooncake_store_membership_refresh_total`, `mooncake_store_membership_refresh_duration_seconds`
+- `mooncake_store_put_missing_checksum_total` counts each key once when PUT confirms publication of a route with a missing replica checksum. Reusing an existing route does not increment it.
 - `mooncake_store_checksum_validation_total`, `mooncake_store_replication_publish_duration_seconds`
 - `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_open_fds`
 

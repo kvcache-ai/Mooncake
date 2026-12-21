@@ -39,6 +39,8 @@ fn routed_status_writer(
 
 #[test]
 fn cuda_put_uses_registered_subranges_for_remote_writes() {
+    let _guard = metrics_test_lock().lock();
+    reset_metrics();
     let (owner, writer, transport) =
         routed_status_writer(Arc::new(InMemoryMetadataBackend::new()), "cuda-direct");
     let mut direct = [1u8, 2, 3, 4, 5];
@@ -60,6 +62,7 @@ fn cuda_put_uses_registered_subranges_for_remote_writes() {
     assert_eq!(sources[0][0], src as usize);
     let route = writer.query_route("direct").unwrap().unwrap();
     assert_eq!(route.replicas[0].checksum, None);
+    assert!(snapshot_metrics().put_missing_checksum >= 1);
     assert!(matches!(
         writer.put_from("direct", base.cast_const(), 4),
         Err(StoreError::Conflict(_))
