@@ -5911,8 +5911,7 @@ RealClient::get_into_ranges_internal(
                 if (!direct_read) continue;
                 for (size_t k = 0; k < dst_groups[j].size(); ++k) {
                     if (dst_groups[j][k] <= capacities[i] &&
-                        size_groups[j][k] <=
-                            capacities[i] - dst_groups[j][k]) {
+                        size_groups[j][k] <= capacities[i] - dst_groups[j][k]) {
                         caller_cache_renewal_candidates.insert(keys[j]);
                         break;
                     }
