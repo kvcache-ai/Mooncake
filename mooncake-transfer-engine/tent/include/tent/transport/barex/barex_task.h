@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -51,6 +52,16 @@ inline size_t batchPrefix(std::span<const Request> requests, uint64_t local,
         ++count;
     }
     return count;
+}
+
+// Called only for a complete compatible group. Amortize the second SDK
+// submission over two equally sized chains of at least 256 KiB each.
+inline bool useChannelPair(std::span<const Request> requests) {
+    if (requests.empty() || requests.size() % 2 != 0) return false;
+    const auto bytes = requests.front().length;
+    return bytes >= (512u * 1024 + requests.size() - 1) / requests.size() &&
+           std::all_of(requests.begin(), requests.end(),
+                       [bytes](const Request& r) { return r.length == bytes; });
 }
 
 // SDK callbacks own their results but the progress notifier refers to the

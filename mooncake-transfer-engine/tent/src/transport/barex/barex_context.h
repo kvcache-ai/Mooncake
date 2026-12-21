@@ -52,6 +52,7 @@ class BarexContext {
         int device;
         size_t endpoint;
         std::vector<uint32_t> lkeys;
+        std::vector<accl::barex::memp_t> regions;
         std::shared_ptr<barex::ProgressGate> progress;
     };
 
@@ -59,6 +60,7 @@ class BarexContext {
         std::shared_ptr<Registration> local;
         barex::Peer peer;
         Channel channel;
+        Channel secondary;
         size_t count = 0;
     };
 
@@ -118,12 +120,13 @@ class BarexContext {
         std::unique_ptr<accl::barex::XContext> server, client;
         std::unique_ptr<accl::barex::XListener> listener;
         std::unique_ptr<accl::barex::XConnector> connector;
-        // Separate channels for GPUs sharing a NIC. CPU uses device -1.
+        // Channels belong to the endpoint. GPU ordinals identify its lanes.
+        std::vector<int> lanes;
         std::map<Key, std::shared_ptr<Connection>> channels;
     };
 
     void drain();
-    Status connect(const Registration& local, const barex::Peer& peer,
+    Status connect(const Registration& local, const barex::Peer& peer, int lane,
                    Channel& out);
     bool release(Registration& reg);
     void finishRemoval(std::shared_ptr<Registration> reg, bool complete);

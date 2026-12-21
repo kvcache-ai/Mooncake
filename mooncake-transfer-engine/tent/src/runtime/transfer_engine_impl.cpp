@@ -2120,7 +2120,7 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
                 }
                 return remote_mem.getTransportAttrs(type) != nullptr;
             };
-            for (auto type : {RDMA, FABRIC, TCP, HP_TCP}) {
+            for (auto type : {BAREX, RDMA, FABRIC, TCP, HP_TCP}) {
                 if (transport_list_[type] && local_supports(type) &&
                     peer_supports(type)) {
                     staging_transports.push_back(type);
@@ -2188,6 +2188,7 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
                                              ? staging_transports
                                              : entry->transports;
                 for (auto type : candidates) {
+                    if (type <= UNSPEC || type >= kNumTransportTypes) continue;
                     if (local_mlu_staging) {
                         if (type == MLU) raw.push_back(type);
                         continue;
@@ -3003,8 +3004,9 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
         (local_mtype != MTYPE_XPU || transport_list_[XPU]) &&
         (local_mtype != MTYPE_MLU || transport_list_[MLU]);
     if (wants_host_staging && has_local_copy_transport &&
-        (transport_list_[RDMA] || transport_list_[FABRIC] ||
-         transport_list_[TCP] || transport_list_[HP_TCP])) {
+        (transport_list_[BAREX] || transport_list_[RDMA] ||
+         transport_list_[FABRIC] || transport_list_[TCP] ||
+         transport_list_[HP_TCP])) {
         std::string local_stage, remote_stage;
         if (isGpuType(local_mtype)) {
             local_stage = topology_->findNearMem(local);

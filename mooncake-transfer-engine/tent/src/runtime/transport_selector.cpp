@@ -529,8 +529,8 @@ bool TransportSelector::isTransportAvailable(
                       type) == context.buffer_transports->end()) {
             return false;
         }
-        return (type == RDMA || type == FABRIC || type == TCP ||
-                type == HP_TCP) &&
+        return (type == RDMA || type == BAREX || type == FABRIC ||
+                type == TCP || type == HP_TCP) &&
                caps.dram_to_dram;
     }
 

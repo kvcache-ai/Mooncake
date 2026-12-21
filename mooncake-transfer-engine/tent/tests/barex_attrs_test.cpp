@@ -132,6 +132,166 @@ TEST(BarexAttrs, FailedReleaseOnlyRetriesUnfinishedChunks) {
     EXPECT_EQ(keys, (decltype(keys){}));
 }
 
+TEST(BarexConfig, MapsGpuOrdinalsAndPreservesSingleNicDefault) {
+    Config conf;
+    conf.set("transports/barex/ip", "192.0.2.1");
+    conf.set("transports/barex/enable", true);
+    conf.set(
+        "transports/barex/endpoints",
+        json::array({{{"nic", "dev_02"}, {"port", 1}, {"gpus", {3, 0}}},
+                     {{"nic", "dev_00"}, {"port", 65535}, {"gpus", {2}}}}));
+    barex::EndpointPlan plan;
+    ASSERT_TRUE(plan.parse(conf).ok());
+    EXPECT_EQ(plan.ip, "192.0.2.1");
+    ASSERT_EQ(plan.endpoints.size(), 2u);
+    EXPECT_EQ(plan.endpoints[0].nic, "dev_02");
+    EXPECT_EQ(plan.endpoints[0].port, 1);
+    EXPECT_EQ(plan.endpoints[1].nic, "dev_00");
+    EXPECT_EQ(plan.endpoints[1].port, 65535);
+    EXPECT_EQ(plan.gpu_to_endpoint,
+              (std::map<int, size_t>{{0, 0}, {2, 1}, {3, 0}}));
+
+    Config legacy;
+    legacy.set("transports/barex/ip", "192.0.2.2");
+    legacy.set("transports/barex/nic", "test_device");
+    legacy.set("transports/barex/port", 5000);
+    ASSERT_TRUE(plan.parse(legacy).ok());
+    EXPECT_EQ(plan.ip, "192.0.2.2");
+    ASSERT_EQ(plan.endpoints.size(), 1u);
+    EXPECT_EQ(plan.endpoints[0].nic, "test_device");
+    EXPECT_EQ(plan.endpoints[0].port, 5000);
+    EXPECT_TRUE(plan.gpu_to_endpoint.empty());
+}
+
+TEST(BarexConfig, RejectsConflictsWithoutPublishingPartialResults) {
+    Config conf;
+    const json first = {{"nic", "dev_00"}, {"port", 4000}, {"gpus", {0, 1}}};
+    conf.set("transports/barex/ip", "192.0.2.1");
+    conf.set("transports/barex/endpoints", json::array({first}));
+    barex::EndpointPlan plan;
+    ASSERT_TRUE(plan.parse(conf).ok());
+    conf.set("transports/barex/ip", "192.0.2.2");
+    for (const auto& other : std::vector<json>{
+             {{"nic", "dev_00"}, {"port", 4001}, {"gpus", {2}}},
+             {{"nic", "dev_01"}, {"port", 4000}, {"gpus", {2}}},
+             {{"nic", "dev_01"}, {"port", 4001}, {"gpus", {2, 1}}},
+             {{"nic", "dev_01"}, {"port", 4001}, {"gpus", {2, 2}}}}) {
+        SCOPED_TRACE(other.dump());
+        conf.set("transports/barex/endpoints", json::array({first, other}));
+        EXPECT_TRUE(plan.parse(conf).IsInvalidArgument());
+        EXPECT_EQ(plan.ip, "192.0.2.1");
+        EXPECT_EQ(plan.endpoints.size(), 1u);
+        EXPECT_EQ(plan.gpu_to_endpoint,
+                  (std::map<int, size_t>{{0, 0}, {1, 0}}));
+    }
+}
+
+TEST(BarexConfig, RejectsMalformedEndpointsAndMixedForms) {
+    const json valid = {{"nic", "dev_00"}, {"port", 4000}, {"gpus", {0}}};
+    Config conf;
+    barex::EndpointPlan plan;
+    conf.set("transports/barex/ip", "192.0.2.1");
+    for (const auto& entries : std::vector<json>{
+             nullptr, valid, json::array(), json::array({42}),
+             json::array({{{"nic", "dev_00"}, {"port", 4000}}})}) {
+        conf.set("transports/barex/endpoints", entries);
+        EXPECT_TRUE(plan.parse(conf).IsInvalidArgument()) << entries;
+    }
+    const std::vector<std::pair<std::string, json>> invalid = {
+        {"nic", ""},
+        {"nic", 1},
+        {"nic", " "},
+        {"port", 0},
+        {"port", -1},
+        {"port", 65536},
+        {"port", UINT64_MAX},
+        {"port", "4000"},
+        {"port", 1.5},
+        {"gpus", 0},
+        {"gpus", json::array()},
+        {"gpus", {-1}},
+        {"gpus", {UINT64_MAX}},
+        {"gpus", {uint64_t{1} + std::numeric_limits<int>::max()}},
+        {"gpus", {false}},
+        {"gpus", {"0"}},
+        {"gpus", {1.5}},
+        {"unknown", 1}};
+    for (const auto& [key, value] : invalid) {
+        auto entry = valid;
+        entry[key] = value;
+        conf.set("transports/barex/endpoints", json::array({entry}));
+        EXPECT_TRUE(plan.parse(conf).IsInvalidArgument()) << entry;
+    }
+    conf.set("transports/barex/endpoints", json::array({valid}));
+    for (auto key : {"nic", "port", "gpus"}) {
+        Config mixed;
+        mixed.set("transports/barex/ip", "192.0.2.1");
+        mixed.set("transports/barex/endpoints", json::array({valid}));
+        mixed.set(std::string("transports/barex/") + key, valid[key]);
+        EXPECT_TRUE(plan.parse(mixed).IsInvalidArgument()) << key;
+    }
+    for (auto ip : {"", "0.0.0.0", "host", "::1"}) {
+        conf.set("transports/barex/ip", ip);
+        EXPECT_TRUE(plan.parse(conf).IsInvalidArgument()) << ip;
+    }
+}
+
+TEST(BarexTask, GroupsOnlyCompatibleConsecutiveRequests) {
+    std::array<char, 256> data{};
+    std::array<Request, 8> requests{};
+    for (size_t i = 0; i < requests.size(); ++i) {
+        auto& req = requests[i];
+        req.opcode = Request::WRITE;
+        req.source = data.data() + i * 32;
+        req.target_offset = 4096 + i * 32;
+        req.length = i + 1;
+    }
+    auto count = [&] {
+        return barex::batchPrefix(requests,
+                                  reinterpret_cast<uint64_t>(data.data()),
+                                  data.size(), 4096, data.size());
+    };
+    EXPECT_EQ(count(), 8u);
+    auto& next = requests[3];
+    const auto original = next;
+    next.target_offset = requests[2].target_offset + 1;
+    EXPECT_EQ(count(), 3u);
+    next = original;
+    next.target_id++;
+    EXPECT_EQ(count(), 3u);
+    next = original;
+    next.opcode = Request::READ;
+    EXPECT_EQ(count(), 3u);
+    next = original;
+    next.length = data.size();
+    EXPECT_EQ(count(), 3u);
+    next = original;
+    next.producer_event = data.data();
+    EXPECT_EQ(count(), 3u);
+    next = original;
+    next.deadline_ns = 42;
+    EXPECT_EQ(count(), 3u);
+    next = original;
+    for (auto& req : requests) req.opcode = Request::READ;
+    EXPECT_EQ(count(), 8u);
+    next.source = requests[2].source;
+    EXPECT_EQ(count(), 3u);
+}
+
+TEST(BarexTask, PairsOnlyLargeBalancedChains) {
+    std::array<Request, 8> batch{};
+    EXPECT_FALSE(barex::useChannelPair({}));
+    for (auto& req : batch) req.length = 64 * 1024 - 1;
+    EXPECT_FALSE(barex::useChannelPair(batch));
+    for (auto& req : batch) req.length++;
+    EXPECT_TRUE(barex::useChannelPair(batch));
+    for (auto& req : batch) req.length = 4 * 1024 * 1024;
+    EXPECT_TRUE(barex::useChannelPair(batch));
+    EXPECT_FALSE(barex::useChannelPair(std::span(batch).first(7)));
+    batch.back().length--;
+    EXPECT_FALSE(barex::useChannelPair(batch));
+}
+
 TEST(BarexTask, LateCompletionCannotNotifyRetiredEngine) {
     Request req{};
     req.opcode = Request::WRITE;

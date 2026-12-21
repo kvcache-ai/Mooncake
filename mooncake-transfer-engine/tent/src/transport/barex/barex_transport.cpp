@@ -70,11 +70,30 @@ struct Operation {
         auto done = [completion](bx::Status status) {
             completion->finish(status.IsOk(), true);
         };
-        auto result = opcode == Request::WRITE
-                          ? route.channel->WriteBatch(std::move(payload),
-                                                      std::move(done), true)
-                          : route.channel->ReadBatch(std::move(payload),
+        bx::BarexResult result;
+        if (payload->size() == 1) {
+            // A single span needs no SDK batch bookkeeping. Keep the
+            // registration's MR map and narrow only this copy of the view.
+            const auto& item = payload->front();
+            const auto& reg = *completion->local;
+            auto mem =
+                reg.regions[(item.sg.addr - reg.base) / barex::kChunkBytes];
+            mem.buf = reinterpret_cast<char*>(item.sg.addr);
+            mem.buf_len = item.sg.length;
+            result = opcode == Request::WRITE
+                         ? route.channel->WriteSingle(
+                               std::move(mem), item.r_addr, item.r_key, false,
+                               0, std::move(done), true)
+                         : route.channel->ReadSingle(std::move(mem),
+                                                     item.r_addr, item.r_key,
                                                      std::move(done), true);
+        } else {
+            result = opcode == Request::WRITE
+                         ? route.channel->WriteBatch(std::move(payload),
+                                                     std::move(done), true)
+                         : route.channel->ReadBatch(std::move(payload),
+                                                    std::move(done), true);
+        }
         if (result != bx::BAREX_SUCCESS) {
             // A synchronously rejected post never runs the callback.
             completion->finish(false, false);
@@ -142,7 +161,19 @@ Status BarexTransport::submitTransferTasks(
     CHECK_STATUS(
         context_->resolve(remaining, *first.payload, first.route, nullptr));
     if (first.route.count == requests.size()) {
-        first.post(remaining, *batch);
+        if (first.route.secondary) {
+            const auto half = remaining.size() / 2;
+            Operation second;
+            second.route.local = first.route.local;
+            second.route.channel = std::move(first.route.secondary);
+            auto& data = *first.payload;
+            second.payload->assign(data.begin() + half, data.end());
+            data.resize(half);
+            first.post(remaining.first(half), *batch);
+            second.post(remaining.subspan(half), *batch);
+        } else {
+            first.post(remaining, *batch);
+        }
         return Status::OK();
     }
 

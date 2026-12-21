@@ -493,6 +493,15 @@ target_link_libraries(tent_barex_attrs_test PRIVATE tent_common gtest
 target_include_directories(tent_barex_attrs_test PRIVATE ../include)
 add_test(NAME tent_barex_attrs_test COMMAND tent_barex_attrs_test)
 
+# Requires an explicitly selected NIC and a peer. Never start it from CTest.
+if(USE_BAREX)
+  add_executable(tent_barex_smoke EXCLUDE_FROM_ALL barex_smoke.cpp)
+  target_link_libraries(tent_barex_smoke PRIVATE tent_link_group)
+  if(TARGET asio_shared)
+    target_link_libraries(tent_barex_smoke PRIVATE asio_shared)
+  endif()
+endif()
+
 if(USE_HIP)
   find_package(HIP REQUIRED)
   add_executable(tent_rocm_platform_test rocm_platform_test.cpp)

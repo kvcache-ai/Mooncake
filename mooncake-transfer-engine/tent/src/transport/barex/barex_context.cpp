@@ -108,7 +108,18 @@ Status BarexContext::start(const Config& config,
         auto& endpoint = endpoints_.emplace_back(std::make_unique<Endpoint>());
         CHECK_STATUS(endpoint->start(*it, plan.ip, entry.port));
     }
+    for (const auto& [gpu, index] : plan.gpu_to_endpoint)
+        endpoints_[index]->lanes.push_back(gpu);
     gpu_to_endpoint_ = std::move(plan.gpu_to_endpoint);
+    // A device buffer may need a host stage and have no BareX key itself.
+    // Advertise support separately from the keys on registered buffers.
+    auto& segments = metadata->segmentManager();
+    CHECK_STATUS(segments.updateLocal([](SegmentDesc& segment) {
+        auto& memory = std::get<MemorySegmentDesc>(segment.detail);
+        memory.transport_attrs[BAREX] = "1";
+        return Status::OK();
+    }));
+    CHECK_STATUS(segments.synchronizeLocal());
     metadata_ = std::move(metadata);
     accepting_ = true;
     return Status::OK();
@@ -260,10 +271,9 @@ void BarexContext::Endpoint::close(const Channel& channel) {
 }
 
 Status BarexContext::connect(const Registration& local, const barex::Peer& peer,
-                             Channel& out) {
+                             int lane, Channel& out) {
     auto& endpoint = *endpoints_[local.endpoint];
-    const bool per_gpu = local.type == bx::GPU && !gpu_to_endpoint_.empty();
-    const Endpoint::Key key{peer.ip, peer.port, per_gpu ? local.device : -1};
+    const Endpoint::Key key{peer.ip, peer.port, lane};
     // Share an in-progress connect for this endpoint. An inactive cached
     // channel may be replaced once. Never retry a newly failed connection.
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -360,6 +370,7 @@ Status BarexContext::add(BufferDesc& desc, Permission permission) {
     std::vector<uint32_t> rkeys;
     const auto chunks = barex::chunkCount(desc.length);
     reg->lkeys.reserve(chunks);
+    reg->regions.reserve(chunks);
     rkeys.reserve(chunks);
     auto rollback = [&](Status status) {
         const bool complete = release(*reg);
@@ -391,6 +402,7 @@ Status BarexContext::add(BufferDesc& desc, Permission permission) {
             return rollback(Status::RdmaError("BareX MR has missing keys"));
         reg->lkeys.back() = it->second->lkey;
         rkeys.push_back(it->second->rkey);
+        reg->regions.push_back(std::move(mem));
         offset += size;
     }
     desc.transport_attrs[BAREX] = barex::encodeKeys(endpoint.local, rkeys);
@@ -557,7 +569,20 @@ Status BarexContext::resolve(std::span<const Request> requests,
                 route.channel = previous->channel;
                 return Status::OK();
             }
-            return connect(*local, route.peer, route.channel);
+            const auto& lanes = endpoints_[local->endpoint]->lanes;
+            const bool mapped = local->type == bx::GPU && !lanes.empty();
+            // Both GPUs use the same channel order. Keep a single metadata
+            // snapshot and never split a request across completions.
+            if (mapped && lanes.size() == 2 && !previous &&
+                route.count == requests.size() &&
+                payload.size() == route.count &&
+                barex::useChannelPair(requests)) {
+                CHECK_STATUS(
+                    connect(*local, route.peer, lanes[0], route.channel));
+                return connect(*local, route.peer, lanes[1], route.secondary);
+            }
+            return connect(*local, route.peer, mapped ? local->device : -1,
+                           route.channel);
         });
 }
 

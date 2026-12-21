@@ -483,6 +483,26 @@ TEST(TransportSelectorTest, ForcedNetworkDisablesBarex) {
     EXPECT_FALSE(config.get("transports/barex/enable", true));
 }
 
+TEST(TransportSelectorTest, BarexHostStagingRequiresPeerRegistration) {
+    TransportSelector selector(std::make_shared<Config>());
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    auto barex = std::make_shared<FakeTransport>(BAREX);
+    barex->setDramToDram(true);
+    transports[BAREX] = barex;
+    std::vector<TransportType> advertised{BAREX};
+    SelectionContext ctx{};
+    ctx.segment_type = SegmentType::Memory;
+    ctx.same_machine = false;
+    ctx.local_memory_type = MTYPE_CPU;
+    ctx.remote_memory_type = MTYPE_CPU;
+    ctx.host_staging = true;
+    ctx.buffer_transports = &advertised;
+    EXPECT_EQ(selector.select(ctx, transports).transport, BAREX);
+    advertised = {TCP};
+    EXPECT_EQ(selector.select(ctx, transports).transport, UNSPEC);
+}
+
 // MPComm is appended after UB, so it takes wire value 12. The same integer is
 // exposed through the C API macros and the Python binding, which makes it a
 // compatibility contract rather than an implementation detail. pybind.cpp
