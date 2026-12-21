@@ -91,8 +91,16 @@ struct BufferDesc {
                                    shm_path, mnnvl_handle, internal);
 };
 
-class BufferIndex {
+class BufferRangeIndex {
    public:
+    BufferRangeIndex() = default;
+    BufferRangeIndex(const BufferRangeIndex&) {}
+    BufferRangeIndex& operator=(const BufferRangeIndex&) {
+        return *this = BufferRangeIndex();
+    }
+    BufferRangeIndex(BufferRangeIndex&&) = default;
+    BufferRangeIndex& operator=(BufferRangeIndex&&) = default;
+
     void rebuild(const std::vector<BufferDesc>& buffers);
     bool validFor(const std::vector<BufferDesc>& buffers) const {
         return unique_cover_ && indexed_count_ == buffers.size();
@@ -130,7 +138,7 @@ struct MemorySegmentDesc {
     Topology topology;
     std::unordered_map<std::string, std::string> device_attrs;
     std::vector<BufferDesc> buffers;
-    BufferIndex buffer_index;
+    BufferRangeIndex buffer_range_index;
     std::vector<DeviceDesc> devices;
 
     // Transport-specific attributes (key-value pairs per transport type)
@@ -164,7 +172,7 @@ inline void to_json(json& j, const MemorySegmentDesc& m) {
 inline void from_json(const json& j, MemorySegmentDesc& m) {
     j.at("device_attrs").get_to(m.device_attrs);
     j.at("buffers").get_to(m.buffers);
-    m.buffer_index.rebuild(m.buffers);
+    m.buffer_range_index.rebuild(m.buffers);
     j.at("devices").get_to(m.devices);
     if (j.contains("topology")) {
         auto s = j.at("topology").get<std::string>();

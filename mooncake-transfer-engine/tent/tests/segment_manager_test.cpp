@@ -971,7 +971,7 @@ SegmentDesc memoryDesc(std::vector<BufferDesc> buffers) {
     desc.type = SegmentType::Memory;
     auto& memory = std::get<MemorySegmentDesc>(desc.detail);
     memory.buffers = std::move(buffers);
-    memory.buffer_index.rebuild(memory.buffers);
+    memory.buffer_range_index.rebuild(memory.buffers);
     return desc;
 }
 
@@ -988,7 +988,7 @@ const BufferDesc* firstCovering(const SegmentDesc& desc, uint64_t base,
 
 bool indexed(const SegmentDesc& desc) {
     const auto& memory = desc.getMemory();
-    return memory.buffer_index.validFor(memory.buffers);
+    return memory.buffer_range_index.validFor(memory.buffers);
 }
 
 }  // namespace
@@ -1084,7 +1084,15 @@ TEST(SegmentFindBufferTest, MatchesFirstCoveringScan) {
         if (rng() % 16 == 0) buffers.push_back(makeBuffer(top - 0x7f, 0x100));
         auto desc = memoryDesc(std::move(buffers));
         indexed_layouts += indexed(desc);
-        for (uint64_t base = 0; base <= 0x8400; base += 0x80) {
+        std::vector<uint64_t> bases{0};
+        for (const auto& buffer : desc.getMemory().buffers) {
+            const uint64_t end = buffer.addr + buffer.length;
+            for (uint64_t edge :
+                 {buffer.addr, buffer.addr + buffer.length / 2, end}) {
+                bases.insert(bases.end(), {edge - 1, edge, edge + 1});
+            }
+        }
+        for (uint64_t base : bases) {
             for (uint64_t length :
                  {0x0ul, 0x1ul, 0x80ul, 0x100ul, 0x180ul, 0x400ul, top}) {
                 ASSERT_EQ(desc.findBuffer(base, length),
@@ -1112,15 +1120,23 @@ TEST(SegmentFindBufferTest, PublishedAndFetchedSnapshotsStayCurrent) {
     ASSERT_TRUE(indexed(*before));
     ASSERT_NE(before->findBuffer(0x100000 + 200 * 0x2000, 0x1000), nullptr);
 
+    const BufferDesc* erased_in_mutator = &buffersOf(before)[0];
+    bool appended_found_in_mutator = false;
     ASSERT_TRUE(manager
-                    ->updateLocal([](SegmentDesc& desc) -> Status {
+                    ->updateLocal([&](SegmentDesc& desc) -> Status {
                         auto& buffers =
                             std::get<MemorySegmentDesc>(desc.detail).buffers;
                         buffers.erase(buffers.begin() + 200);
                         buffers.push_back(makeBuffer(0x1000, 0x1000));
+                        erased_in_mutator =
+                            desc.findBuffer(0x100000 + 200 * 0x2000, 0x1000);
+                        appended_found_in_mutator =
+                            desc.findBuffer(0x1000, 0x800) == &buffers.back();
                         return Status::OK();
                     })
                     .ok());
+    EXPECT_EQ(erased_in_mutator, nullptr);
+    EXPECT_TRUE(appended_found_in_mutator);
     auto after = manager->getLocal();
     ASSERT_TRUE(indexed(*after));
     EXPECT_EQ(after->findBuffer(0x100000 + 200 * 0x2000, 0x1000), nullptr);
@@ -1130,18 +1146,16 @@ TEST(SegmentFindBufferTest, PublishedAndFetchedSnapshotsStayCurrent) {
               &buffersOf(after)[200]);
 
     json encoded = *after;
-    auto fetched = encoded.get<SegmentDesc>();
+    SegmentDesc fetched;
+    fetched = encoded.get<SegmentDesc>();
     ASSERT_TRUE(indexed(fetched));
-    const auto& fetched_buffers = fetched.getMemory().buffers;
     EXPECT_EQ(fetched.findBuffer(0x100000 + 201 * 0x2000, 0x1000),
-              &fetched_buffers[200]);
+              &fetched.getMemory().buffers[200]);
 
-    SegmentDesc edited = *after;
-    std::get<MemorySegmentDesc>(edited.detail)
-        .buffers.push_back(makeBuffer(0x1000, 0x4000));
-    EXPECT_FALSE(indexed(edited));
-    EXPECT_EQ(edited.findBuffer(0x2000, 0x1000),
-              &edited.getMemory().buffers.back());
+    SegmentDesc copied = *after;
+    EXPECT_FALSE(indexed(copied));
+    EXPECT_EQ(copied.findBuffer(0x100000 + 201 * 0x2000, 0x1000),
+              &copied.getMemory().buffers[200]);
 }
 
 }  // namespace tent

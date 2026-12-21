@@ -79,7 +79,7 @@ Status SegmentManager::updateLocal(
     CHECK_STATUS(mutator(*next));
     if (next->type == SegmentType::Memory) {
         auto &memory = std::get<MemorySegmentDesc>(next->detail);
-        memory.buffer_index.rebuild(memory.buffers);
+        memory.buffer_range_index.rebuild(memory.buffers);
     }
     // MLU installs this transport attribute once. Carry a publication number
     // even when an update removes the last MLU buffer, so importers can retire

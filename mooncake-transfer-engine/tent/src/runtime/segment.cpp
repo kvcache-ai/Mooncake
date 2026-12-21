@@ -26,7 +26,7 @@
 
 namespace mooncake {
 namespace tent {
-void BufferIndex::rebuild(const std::vector<BufferDesc> &buffers) {
+void BufferRangeIndex::rebuild(const std::vector<BufferDesc> &buffers) {
     entries_.clear();
     empty_entries_.clear();
     entries_.reserve(buffers.size());
@@ -63,14 +63,15 @@ void BufferIndex::rebuild(const std::vector<BufferDesc> &buffers) {
     indexed_count_ = buffers.size();
 }
 
-std::optional<size_t> BufferIndex::find(uint64_t base, uint64_t length) const {
+std::optional<size_t> BufferRangeIndex::find(uint64_t base,
+                                             uint64_t length) const {
     if (!unique_cover_) return std::nullopt;
     if (length == 0) return findPoint(base);
     return findRange(base, length);
 }
 
-std::optional<size_t> BufferIndex::findRange(uint64_t base,
-                                             uint64_t length) const {
+std::optional<size_t> BufferRangeIndex::findRange(uint64_t base,
+                                                  uint64_t length) const {
     auto after = std::upper_bound(
         entries_.begin(), entries_.end(), base,
         [](uint64_t value, const Entry &entry) { return value < entry.begin; });
@@ -80,7 +81,7 @@ std::optional<size_t> BufferIndex::findRange(uint64_t base,
     return candidate->position;
 }
 
-std::optional<size_t> BufferIndex::findPoint(uint64_t base) const {
+std::optional<size_t> BufferRangeIndex::findPoint(uint64_t base) const {
     auto starts_before = [](const Entry &entry, uint64_t value) {
         return entry.begin < value;
     };
@@ -108,8 +109,8 @@ BufferDesc *SegmentDesc::findBuffer(uint64_t base, uint64_t length) {
     if (type != SegmentType::Memory) return nullptr;
     auto &cast = std::get<MemorySegmentDesc>(detail);
     if (base + length < base) return nullptr;
-    if (cast.buffer_index.validFor(cast.buffers)) {
-        auto position = cast.buffer_index.find(base, length);
+    if (cast.buffer_range_index.validFor(cast.buffers)) {
+        auto position = cast.buffer_range_index.find(base, length);
         return position ? &cast.buffers[*position] : nullptr;
     }
     for (auto &entry : cast.buffers) {
