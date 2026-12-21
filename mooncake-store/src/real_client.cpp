@@ -985,9 +985,8 @@ RealClient::~RealClient() {
     // All close paths share the same ordered teardown owner.
     // A destructor cannot propagate errors, but a teardown failure (e.g.
     // unconfirmed NoF cleanup) must still leave a trace.
-    if (!tearDownAll_internal()) {
-        LOG(ERROR) << "RealClient teardown completed with cleanup failures; "
-                      "some buffers must stay mapped until process exit";
+    if (!tearDownAll_internal(/*final_teardown=*/true)) {
+        LOG(ERROR) << "RealClient teardown completed with cleanup failures";
     }
 }
 
@@ -2025,7 +2024,8 @@ int RealClient::initAll(const std::string &protocol_,
         initAll_internal(protocol_, device_name, mount_segment_size));
 }
 
-tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
+tl::expected<void, ErrorCode> RealClient::tearDownAll_internal(
+    bool final_teardown) {
     std::lock_guard teardown_lock(teardown_mutex_);
     // Serialize complete cleanup, including retries after a failed unregister.
     closed_.store(true, std::memory_order_release);
@@ -2064,7 +2064,18 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         if (!result) storage_shutdown_error_ = result.error();
     }
 
-    ErrorCode cleanup_error = storage_shutdown_error_;
+    ErrorCode cleanup_error = cleanup_session_state(real_sessions_);
+    for (auto &[client_id, context] : shm_contexts_) {
+        const auto result = cleanup_dummy_sessions(context);
+        if (cleanup_error == ErrorCode::OK) cleanup_error = result;
+    }
+    // Explicit close keeps Client and mappings alive to retry uncertain
+    // revokes. Destruction must join Client workers before releasing segment
+    // memory.
+    if (cleanup_error != ErrorCode::OK && !final_teardown) {
+        return tl::unexpected(cleanup_error);
+    }
+    if (cleanup_error == ErrorCode::OK) cleanup_error = storage_shutdown_error_;
     if (client_) {
         if (!egm_segment_ptrs_.empty()) {
             for (auto it = egm_segment_ptrs_.rbegin();
@@ -3637,6 +3648,10 @@ tl::expected<void, ErrorCode> RealClient::unmap_shm_locked(
     }
 
     auto &context = it->second;
+    if (auto result = cleanup_dummy_sessions(context);
+        result != ErrorCode::OK) {
+        return tl::unexpected(result);
+    }
     context.client_buffer_allocator.reset();
 
     // Retry previously quarantined segments (unregister failed earlier) before
@@ -3938,6 +3953,10 @@ tl::expected<void, ErrorCode> RealClient::ascend_unmap_shm_locked(
     }
 
     auto &context = it->second;
+    if (auto result = cleanup_dummy_sessions(context);
+        result != ErrorCode::OK) {
+        return tl::unexpected(result);
+    }
     context.client_buffer_allocator.reset();
 
     // Retry previously quarantined segments (unregister failed earlier) before
@@ -4106,9 +4125,8 @@ tl::expected<void, ErrorCode> RealClient::unregister_shm_buffer_internal(
                 // be able to tell "nothing was registered here" apart from "the
                 // teardown did not run", so that it keeps its local bookkeeping
                 // and retries instead of leaking this mapping until process
-                // exit. DummyClient::unregister_buffer() only drops its
-                // shm->registered flag for OK / INTERNAL_ERROR /
-                // INVALID_PARAMS.
+                // exit. DummyClient::unregister_buffer() retains its local
+                // registration on RPC_FAIL so that it can retry.
                 LOG(ERROR) << "Cannot unregister shm buffer for client_id="
                            << client_id
                            << ": could not set the Ascend context for device "
@@ -4505,7 +4523,8 @@ RealClient::allocate_buffer_dummy(size_t size, const UUID &client_id) {
     for (const auto &shm : context.mapped_shms) {
         const uint64_t shm_start = reinterpret_cast<uint64_t>(shm.shm_buffer);
         const uint64_t shm_end = shm_start + shm.shm_size;
-        if (real_addr >= shm_start && allocated_size <= shm_end - real_addr) {
+        if (real_addr >= shm_start && real_addr < shm_end &&
+            allocated_size <= shm_end - real_addr) {
             const uint64_t dummy_addr = real_addr - shm.shm_addr_offset;
             context.active_handles[dummy_addr] = std::move(handle);
             return std::make_tuple(dummy_addr, allocated_size);
@@ -7784,8 +7803,181 @@ std::vector<int> RealClient::batch_put(std::span<const Client::PutItem> items,
     return ToPyResults(internal_results);
 }
 
+namespace {
+
+std::vector<int> InvalidDummySessions(size_t count) {
+    return std::vector<int>(count, toInt(ErrorCode::INVALID_PARAMS));
+}
+
+}  // namespace
+
+bool RealClient::claim_session_put_owner(SessionState &sessions,
+                                         const std::string &key) {
+    std::lock_guard<std::mutex> lock(session_put_owners_mutex_);
+    return session_put_owners_.emplace(key, &sessions).second;
+}
+
+void RealClient::release_session_put_owner(SessionState &sessions,
+                                           const std::string &key) {
+    std::lock_guard<std::mutex> lock(session_put_owners_mutex_);
+    auto it = session_put_owners_.find(key);
+    if (it != session_put_owners_.end() && it->second == &sessions) {
+        session_put_owners_.erase(it);
+    }
+}
+
+RealClient::ShmContext *RealClient::find_open_dummy_context_locked(
+    const UUID &client_id) {
+    auto it = shm_contexts_.find(client_id);
+    if (it == shm_contexts_.end() || it->second.sessions_closing)
+        return nullptr;
+    return &it->second;
+}
+
+std::vector<int> RealClient::batch_get_session_start_dummy_helper(
+    const std::vector<std::string> &keys, const UUID &client_id) {
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    auto *context = find_open_dummy_context_locked(client_id);
+    if (!context) return InvalidDummySessions(keys.size());
+    return batch_get_session_start_impl(context->sessions, keys);
+}
+
+int RealClient::batch_get_session_end_dummy_helper(
+    const std::vector<std::string> &keys, const UUID &client_id) {
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    auto *context = find_open_dummy_context_locked(client_id);
+    if (!context) return toInt(ErrorCode::INVALID_PARAMS);
+    return batch_get_session_end_impl(context->sessions, keys);
+}
+
+std::vector<int> RealClient::batch_put_session_start_dummy_helper(
+    const std::vector<std::string> &keys, const std::vector<size_t> &sizes,
+    const ReplicateConfig &config, const UUID &client_id) {
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    auto *context = find_open_dummy_context_locked(client_id);
+    if (!context) return InvalidDummySessions(keys.size());
+    return batch_put_session_start_impl(context->sessions, keys, sizes, config);
+}
+
+std::vector<int> RealClient::finish_dummy_put_sessions(
+    const std::vector<std::string> &keys, const UUID &client_id, bool commit) {
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    auto *context = find_open_dummy_context_locked(client_id);
+    if (!context) return InvalidDummySessions(keys.size());
+    return commit ? batch_put_session_end_impl(context->sessions, keys)
+                  : batch_put_session_revoke_impl(context->sessions, keys);
+}
+
+std::vector<int> RealClient::execute_dummy_session_ranges(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<uint64_t>> &addresses,
+    const std::vector<std::vector<size_t>> &sizes,
+    const std::vector<std::vector<size_t>> &offsets, int32_t device_id,
+    const UUID &client_id, bool is_write) {
+#ifdef USE_ASCEND_DIRECT
+    if (protocol == "ascend" &&
+        !ContextManager::getInstance().setCurrentContextByPhysicalId(
+            device_id)) {
+        return InvalidDummySessions(keys.size());
+    }
+#else
+    (void)device_id;
+#endif
+    // Hold the mappings and their session namespace until all synchronous
+    // transfers finish. Disconnect/TTL cleanup takes the exclusive lock.
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    auto *context = find_open_dummy_context_locked(client_id);
+    if (!context || addresses.size() != keys.size() ||
+        sizes.size() != keys.size() || offsets.size() != keys.size()) {
+        return InvalidDummySessions(keys.size());
+    }
+    std::vector<std::vector<void *>> buffers(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        auto mapped = map_dummy_addrs_to_real_ptrs(*context, addresses[i],
+                                                   sizes[i], client_id);
+        if (mapped) {
+            buffers[i] = std::move(*mapped);
+        } else if (sizes[i].empty()) {
+            // A failed row must fail the range API's buffer-count check,
+            // including a malformed row claiming zero sizes.
+            buffers[i].push_back(nullptr);
+        }
+    }
+    return is_write ? batch_put_from_multi_buffer_ranges_impl(
+                          context->sessions, keys, buffers, sizes, offsets)
+                    : batch_get_into_multi_buffer_ranges_impl(
+                          context->sessions, keys, buffers, sizes, offsets);
+}
+
+ErrorCode RealClient::cleanup_dummy_sessions(ShmContext &context) {
+    // The caller holds the exclusive dummy lock, so no handler can still use
+    // this context or add a reservation while cleanup runs.
+    context.sessions_closing = true;
+    return cleanup_session_state(context.sessions);
+}
+
+ErrorCode RealClient::cleanup_session_state(SessionState &sessions) {
+    std::vector<std::string> keys;
+    {
+        std::lock_guard<std::mutex> lock(sessions.mutex);
+        sessions.get_sessions.clear();
+        for (const auto &[key, entry] : sessions.put_sessions) {
+            keys.push_back(key);
+        }
+    }
+    if (keys.empty()) return ErrorCode::OK;
+    for (int result : batch_put_session_revoke_impl(sessions, keys)) {
+        if (result != 0 && result != toInt(ErrorCode::ILLEGAL_CLIENT)) {
+            return static_cast<ErrorCode>(result);
+        }
+    }
+    return ErrorCode::OK;
+}
 std::vector<int> RealClient::batch_get_session_start(
     const std::vector<std::string> &keys) {
+    return batch_get_session_start_impl(real_sessions_, keys);
+}
+
+std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes,
+    const std::vector<std::vector<size_t>> &all_src_offsets) {
+    return batch_get_into_multi_buffer_ranges_impl(
+        real_sessions_, keys, all_buffers, all_sizes, all_src_offsets);
+}
+
+int RealClient::batch_get_session_end(const std::vector<std::string> &keys) {
+    return batch_get_session_end_impl(real_sessions_, keys);
+}
+
+std::vector<int> RealClient::batch_put_session_start(
+    const std::vector<std::string> &keys, const std::vector<size_t> &sizes,
+    const ReplicateConfig &config) {
+    return batch_put_session_start_impl(real_sessions_, keys, sizes, config);
+}
+
+std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes,
+    const std::vector<std::vector<size_t>> &all_dst_offsets) {
+    return batch_put_from_multi_buffer_ranges_impl(
+        real_sessions_, keys, all_buffers, all_sizes, all_dst_offsets);
+}
+
+std::vector<int> RealClient::batch_put_session_end(
+    const std::vector<std::string> &keys) {
+    return batch_put_session_end_impl(real_sessions_, keys);
+}
+
+std::vector<int> RealClient::batch_put_session_revoke(
+    const std::vector<std::string> &keys) {
+    return batch_put_session_revoke_impl(real_sessions_, keys);
+}
+
+std::vector<int> RealClient::batch_get_session_start_impl(
+    SessionState &sessions, const std::vector<std::string> &keys) {
     std::vector<int> results(
         keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     if (!client_) {
@@ -7805,18 +7997,18 @@ std::vector<int> RealClient::batch_get_session_start(
     }
     auto local_endpoints = client_->GetLocalEndpoints();
 
-    std::lock_guard<std::mutex> lock(session_mutex_);
+    std::lock_guard<std::mutex> lock(sessions.mutex);
     for (size_t i = 0; i < keys.size(); ++i) {
         if (!query_results[i]) {
             results[i] = static_cast<int>(toInt(query_results[i].error()));
-            get_sessions_.erase(keys[i]);
+            sessions.get_sessions.erase(keys[i]);
             continue;
         }
 
         const auto &query_result = query_results[i].value();
         if (query_result.IsLeaseExpired()) {
             results[i] = static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
-            get_sessions_.erase(keys[i]);
+            sessions.get_sessions.erase(keys[i]);
             continue;
         }
 
@@ -7825,13 +8017,13 @@ std::vector<int> RealClient::batch_get_session_start(
         if (!replica) {
             LOG(ERROR) << "No supported complete replica for key: " << keys[i];
             results[i] = static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
-            get_sessions_.erase(keys[i]);
+            sessions.get_sessions.erase(keys[i]);
             continue;
         }
 
-        get_sessions_.erase(keys[i]);
-        get_sessions_.emplace(keys[i],
-                              FilterQueryResult(query_result, *replica));
+        sessions.get_sessions.erase(keys[i]);
+        sessions.get_sessions.emplace(
+            keys[i], FilterQueryResult(query_result, *replica));
         results[i] = 0;
     }
     return results;
@@ -7885,7 +8077,7 @@ bool RealClient::validate_session_range_batch_arguments(
 
 std::vector<RealClient::SessionRangeReadRequest>
 RealClient::prepare_session_range_read_requests(
-    const std::vector<std::string> &keys,
+    SessionState &sessions, const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const std::vector<std::vector<size_t>> &all_src_offsets,
@@ -7893,7 +8085,7 @@ RealClient::prepare_session_range_read_requests(
     std::vector<SessionRangeReadRequest> requests;
     requests.reserve(keys.size());
 
-    std::lock_guard<std::mutex> lock(session_mutex_);
+    std::lock_guard<std::mutex> lock(sessions.mutex);
     auto validation_time = std::chrono::steady_clock::now();
     for (size_t request_index = 0; request_index < keys.size();
          ++request_index) {
@@ -7905,10 +8097,10 @@ RealClient::prepare_session_range_read_requests(
             continue;
         }
 
-        auto session = get_sessions_.find(keys[request_index]);
-        if (session == get_sessions_.end()) continue;
+        auto session = sessions.get_sessions.find(keys[request_index]);
+        if (session == sessions.get_sessions.end()) continue;
         if (session->second.IsLeaseExpired(validation_time)) {
-            get_sessions_.erase(session);
+            sessions.get_sessions.erase(session);
             results[request_index] =
                 static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
             continue;
@@ -7964,7 +8156,7 @@ RealClient::prepare_session_range_read_requests(
             std::vector<void *>(buffers.begin(), buffers.end()),
             std::vector<size_t>(sizes.begin(), sizes.end()),
             std::vector<size_t>(offsets.begin(), offsets.end()),
-            transferred_bytes, session->second.lease_timeout});
+            transferred_bytes, session->second.lease_timeout, &sessions});
     }
     return requests;
 }
@@ -8040,7 +8232,8 @@ void RealClient::execute_session_memory_range_reads(
         return;
     }
 
-    std::lock_guard<std::mutex> lock(session_mutex_);
+    auto &sessions = *requests.front().session_state;
+    std::lock_guard<std::mutex> lock(sessions.mutex);
     const auto completion_time = std::chrono::steady_clock::now();
     for (size_t request_index = 0; request_index < requests.size();
          ++request_index) {
@@ -8524,7 +8717,8 @@ bool RealClient::invalidate_expired_get_session(
     if (std::chrono::steady_clock::now() < request.lease_deadline) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(session_mutex_);
+    auto &sessions = *request.session_state;
+    std::lock_guard<std::mutex> lock(sessions.mutex);
     mark_get_session_lease_expired_locked(request, results);
     return true;
 }
@@ -8533,7 +8727,13 @@ void RealClient::mark_get_session_lease_expired_locked(
     const SessionRangeReadRequest &request, std::vector<int> &results) {
     results[request.result_index] =
         static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
-    get_sessions_.erase(request.object_key);
+    auto &cache = request.session_state->get_sessions;
+    auto it = cache.find(request.object_key);
+    // An older transfer may finish after another thread renewed this key.
+    if (it != cache.end() &&
+        it->second.lease_timeout <= request.lease_deadline) {
+        cache.erase(it);
+    }
 }
 
 void RealClient::fail_file_backed_requests_for_key(
@@ -8546,8 +8746,8 @@ void RealClient::fail_file_backed_requests_for_key(
     }
 }
 
-std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
-    const std::vector<std::string> &keys,
+std::vector<int> RealClient::batch_get_into_multi_buffer_ranges_impl(
+    SessionState &sessions, const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const std::vector<std::vector<size_t>> &all_src_offsets) {
@@ -8559,7 +8759,7 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
     }
 
     auto requests = prepare_session_range_read_requests(
-        keys, all_buffers, all_sizes, all_src_offsets, results);
+        sessions, keys, all_buffers, all_sizes, all_src_offsets, results);
     auto read_plan =
         classify_session_range_read_requests(std::move(requests), results);
 
@@ -8571,29 +8771,30 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
     return results;
 }
 
-int RealClient::batch_get_session_end(const std::vector<std::string> &keys) {
-    std::lock_guard<std::mutex> lock(session_mutex_);
+int RealClient::batch_get_session_end_impl(
+    SessionState &sessions, const std::vector<std::string> &keys) {
+    std::lock_guard<std::mutex> lock(sessions.mutex);
     for (const auto &key : keys) {
-        get_sessions_.erase(key);
+        sessions.get_sessions.erase(key);
     }
     return 0;
 }
 
-RealClient::PutSessionOperation::PutSessionOperation(RealClient &client,
+RealClient::PutSessionOperation::PutSessionOperation(SessionState &sessions,
                                                      size_t key_count)
-    : client_(client) {
+    : sessions_(sessions) {
     keys_.reserve(key_count);
 }
 
 RealClient::PutSessionOperation::~PutSessionOperation() {
-    std::lock_guard<std::mutex> lock(client_.session_mutex_);
+    std::lock_guard<std::mutex> lock(sessions_.mutex);
     for (const auto *key : keys_) {
-        client_.put_session_operations_.erase(*key);
+        sessions_.put_session_operations.erase(*key);
     }
 }
 
 bool RealClient::PutSessionOperation::TryClaim(const std::string &key) {
-    auto [it, inserted] = client_.put_session_operations_.insert(key);
+    auto [it, inserted] = sessions_.put_session_operations.insert(key);
     if (!inserted) {
         return false;
     }
@@ -8601,9 +8802,9 @@ bool RealClient::PutSessionOperation::TryClaim(const std::string &key) {
     return true;
 }
 
-std::vector<int> RealClient::batch_put_session_start(
-    const std::vector<std::string> &keys, const std::vector<size_t> &sizes,
-    const ReplicateConfig &config) {
+std::vector<int> RealClient::batch_put_session_start_impl(
+    SessionState &sessions, const std::vector<std::string> &keys,
+    const std::vector<size_t> &sizes, const ReplicateConfig &config) {
     std::vector<int> results(keys.size(), 0);
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
@@ -8653,15 +8854,16 @@ std::vector<int> RealClient::batch_put_session_start(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     }
 
-    PutSessionOperation operation(*this, keys.size());
+    PutSessionOperation operation(sessions, keys.size());
     std::vector<std::string> start_keys;
     std::vector<uint64_t> start_sizes;
     std::vector<size_t> start_indices;
     {
-        std::lock_guard<std::mutex> lock(session_mutex_);
+        std::lock_guard<std::mutex> lock(sessions.mutex);
         for (size_t i = 0; i < keys.size(); ++i) {
-            if (put_sessions_.count(keys[i]) != 0 ||
-                !operation.TryClaim(keys[i])) {
+            if (sessions.put_sessions.count(keys[i]) != 0 ||
+                !operation.TryClaim(keys[i]) ||
+                !claim_session_put_owner(sessions, keys[i])) {
                 LOG(ERROR) << "Put session already exists or is busy for key: "
                            << keys[i];
                 results[i] = static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
@@ -8681,60 +8883,50 @@ std::vector<int> RealClient::batch_put_session_start(
     auto start_responses =
         client_->StartBatchPutForSizes(start_keys, start_sizes, start_config);
     std::vector<std::string> keys_to_revoke;
-    {
-        for (size_t j = 0; j < start_keys.size(); ++j) {
-            const size_t i = start_indices[j];
-            if (!start_responses[j]) {
-                results[i] =
-                    static_cast<int>(toInt(start_responses[j].error()));
-                continue;
+    for (size_t j = 0; j < start_keys.size(); ++j) {
+        const size_t i = start_indices[j];
+        if (!start_responses[j]) {
+            results[i] = static_cast<int>(toInt(start_responses[j].error()));
+            if (start_responses[j].error() == ErrorCode::RPC_FAIL ||
+                start_responses[j].error() == ErrorCode::RPC_TIMEOUT) {
+                // Master may have reserved this key before its reply was
+                // lost. Keep a sealed entry so revoke/cleanup can resolve
+                // the outcome before another namespace reuses the key.
+                std::lock_guard<std::mutex> lock(sessions.mutex);
+                sessions.put_sessions[keys[i]] = PutSessionEntry{
+                    .write_mode = write_mode,
+                    .writable = false,
+                };
+            } else {
+                release_session_put_owner(sessions, keys[i]);
             }
-            auto replicas = std::move(start_responses[j].value());
-            bool has_memory_replica = false;
-            for (const auto &replica : replicas) {
-                if (replica.is_memory_replica()) {
-                    has_memory_replica = true;
-                    break;
-                }
-            }
-            std::optional<ColdWriteRequest> cold_request;
-            if (!has_memory_replica) {
-                if (replicas.size() == 1 &&
-                    replicas.front().is_local_disk_replica()) {
-                    const auto &replica = replicas.front();
-                    const auto &disk = replica.get_local_disk_descriptor();
-                    const auto now =
-                        std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::system_clock::now().time_since_epoch())
-                            .count();
-                    cold_request = ColdWriteRequest{client_->getClientId(),
-                                                    disk.client_id,
-                                                    replica.id,
-                                                    client_->tenant_id(),
-                                                    keys[i],
-                                                    disk.object_size,
-                                                    now + 300000,
-                                                    std::nullopt,
-                                                    true};
-                    auto begin = client_requester_->cold_write_begin(
-                        disk.transport_endpoint, *cold_request);
-                    if (!begin) {
-                        results[i] = toInt(begin.error());
-                        keys_to_revoke.push_back(keys[i]);
-                        std::lock_guard lock(session_mutex_);
-                        put_sessions_[keys[i]] = PutSessionEntry{
-                            .replicas = std::move(replicas),
-                            .object_size = static_cast<uint64_t>(sizes[i]),
-                            .write_mode = write_mode,
-                            .writable = false,
-                        };
-                        continue;
-                    }
-                } else {
+            continue;
+        }
+        auto replicas = std::move(start_responses[j].value());
+        const bool has_memory_replica =
+            std::any_of(replicas.begin(), replicas.end(),
+                        [](const auto &r) { return r.is_memory_replica(); });
+        std::optional<ColdWriteRequest> cold_request;
+        if (!has_memory_replica) {
+            if (replicas.size() == 1 &&
+                replicas.front().is_local_disk_replica()) {
+                const auto &replica = replicas.front();
+                const auto &disk = replica.get_local_disk_descriptor();
+                const auto now =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+                cold_request = ColdWriteRequest{
+                    client_->getClientId(), disk.client_id, replica.id,
+                    client_->tenant_id(),   keys[i],        disk.object_size,
+                    now + 300000,           std::nullopt,   true};
+                auto begin = client_requester_->cold_write_begin(
+                    disk.transport_endpoint, *cold_request);
+                if (!begin) {
+                    results[i] = toInt(begin.error());
                     keys_to_revoke.push_back(keys[i]);
-                    results[i] = toInt(ErrorCode::INVALID_REPLICA);
-                    std::lock_guard lock(session_mutex_);
-                    put_sessions_[keys[i]] = PutSessionEntry{
+                    std::lock_guard<std::mutex> lock(sessions.mutex);
+                    sessions.put_sessions[keys[i]] = PutSessionEntry{
                         .replicas = std::move(replicas),
                         .object_size = static_cast<uint64_t>(sizes[i]),
                         .write_mode = write_mode,
@@ -8742,15 +8934,26 @@ std::vector<int> RealClient::batch_put_session_start(
                     };
                     continue;
                 }
+            } else {
+                keys_to_revoke.push_back(keys[i]);
+                results[i] = toInt(ErrorCode::INVALID_REPLICA);
+                std::lock_guard<std::mutex> lock(sessions.mutex);
+                sessions.put_sessions[keys[i]] = PutSessionEntry{
+                    .replicas = std::move(replicas),
+                    .object_size = static_cast<uint64_t>(sizes[i]),
+                    .write_mode = write_mode,
+                    .writable = false,
+                };
+                continue;
             }
-            std::lock_guard<std::mutex> lock(session_mutex_);
-            put_sessions_[keys[i]] = PutSessionEntry{
-                .replicas = std::move(replicas),
-                .object_size = static_cast<uint64_t>(sizes[i]),
-                .write_mode = write_mode,
-                .cold_request = std::move(cold_request),
-            };
         }
+        std::lock_guard<std::mutex> lock(sessions.mutex);
+        sessions.put_sessions[keys[i]] = PutSessionEntry{
+            .replicas = std::move(replicas),
+            .object_size = static_cast<uint64_t>(sizes[i]),
+            .write_mode = write_mode,
+            .cold_request = std::move(cold_request),
+        };
     }
     if (!keys_to_revoke.empty()) {
         if (auto hot_cache = client_->GetHotCache()) {
@@ -8758,19 +8961,20 @@ std::vector<int> RealClient::batch_put_session_start(
         }
         std::vector<tl::expected<void, ErrorCode>> cleanup(
             keys_to_revoke.size());
-        revoke_put_sessions(keys_to_revoke, cleanup);
-        std::lock_guard<std::mutex> lock(session_mutex_);
+        revoke_put_sessions(sessions, keys_to_revoke, cleanup);
+        std::lock_guard<std::mutex> lock(sessions.mutex);
         // These keys never had a writable session. Leave any remaining
         // reservation to the Master and allow a fresh start after it is gone.
         for (const auto &key : keys_to_revoke) {
-            put_sessions_.erase(key);
+            sessions.put_sessions.erase(key);
+            release_session_put_owner(sessions, key);
         }
     }
     return results;
 }
 
-std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
-    const std::vector<std::string> &keys,
+std::vector<int> RealClient::batch_put_from_multi_buffer_ranges_impl(
+    SessionState &sessions, const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const std::vector<std::vector<size_t>> &all_dst_offsets) {
@@ -8791,7 +8995,7 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
     std::vector<std::string> inflight_keys;
 
     {
-        std::lock_guard<std::mutex> lock(session_mutex_);
+        std::lock_guard<std::mutex> lock(sessions.mutex);
         for (size_t i = 0; i < keys.size(); ++i) {
             const auto &buffers = all_buffers[i];
             const auto &sizes = all_sizes[i];
@@ -8800,22 +9004,26 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
                 buffers.size() != offsets.size()) {
                 continue;
             }
-            auto it = put_sessions_.find(keys[i]);
-            if (it == put_sessions_.end() || !it->second.writable) {
+            auto it = sessions.put_sessions.find(keys[i]);
+            if (it == sessions.put_sessions.end() || !it->second.writable) {
                 continue;
             }
             bool overflow = false;
+            size_t row_bytes = 0;
             std::vector<Slice> entry_slices;
             std::vector<uint64_t> entry_offsets;
             entry_slices.reserve(buffers.size());
             entry_offsets.reserve(buffers.size());
             for (size_t j = 0; j < buffers.size(); ++j) {
-                if (is_object_range_overflow(
+                if (is_object_range_overflow(row_bytes, sizes[j],
+                                             std::numeric_limits<int>::max()) ||
+                    is_object_range_overflow(
                         offsets[j], sizes[j],
                         static_cast<size_t>(it->second.object_size))) {
                     overflow = true;
                     break;
                 }
+                row_bytes += sizes[j];
                 entry_slices.emplace_back(Slice{buffers[j], sizes[j]});
                 entry_offsets.push_back(static_cast<uint64_t>(offsets[j]));
             }
@@ -8837,25 +9045,22 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
     }
 
     struct InflightGuard {
-        RealClient *self;
+        SessionState *sessions;
         std::vector<std::string> keys;
         ~InflightGuard() {
-            if (!self) {
-                return;
-            }
-            std::lock_guard<std::mutex> lock(self->session_mutex_);
+            std::lock_guard<std::mutex> lock(sessions->mutex);
             for (const auto &key : keys) {
-                auto it = self->put_sessions_.find(key);
-                if (it == self->put_sessions_.end()) {
+                auto it = sessions->put_sessions.find(key);
+                if (it == sessions->put_sessions.end()) {
                     continue;
                 }
                 if (it->second.inflight_transfers > 0) {
                     --it->second.inflight_transfers;
                 }
             }
-            self->session_cv_.notify_all();
+            sessions->cv.notify_all();
         }
-    } inflight_guard{this, std::move(inflight_keys)};
+    } inflight_guard{&sessions, std::move(inflight_keys)};
 
     std::vector<std::vector<Replica::Descriptor>> hot_replicas;
     std::vector<std::vector<Slice>> hot_slices;
@@ -8906,23 +9111,24 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
 }
 
 std::vector<tl::expected<void, ErrorCode>>
-RealClient::prepare_put_session_finalize(const std::vector<std::string> &keys,
+RealClient::prepare_put_session_finalize(SessionState &sessions,
+                                         const std::vector<std::string> &keys,
                                          PutSessionOperation &operation) {
     std::vector<tl::expected<void, ErrorCode>> results(
         keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    std::unique_lock<std::mutex> lock(session_mutex_);
+    std::unique_lock<std::mutex> lock(sessions.mutex);
     for (size_t i = 0; i < keys.size(); ++i) {
-        auto it = put_sessions_.find(keys[i]);
-        if (it == put_sessions_.end() || !operation.TryClaim(keys[i])) {
+        auto it = sessions.put_sessions.find(keys[i]);
+        if (it == sessions.put_sessions.end() || !operation.TryClaim(keys[i])) {
             continue;
         }
         it->second.writable = false;
         results[i] = {};
     }
-    session_cv_.wait(lock, [&] {
+    sessions.cv.wait(lock, [&] {
         for (size_t i = 0; i < keys.size(); ++i) {
             if (results[i] &&
-                put_sessions_.at(keys[i]).inflight_transfers > 0) {
+                sessions.put_sessions.at(keys[i]).inflight_transfers > 0) {
                 return false;
             }
         }
@@ -8932,17 +9138,17 @@ RealClient::prepare_put_session_finalize(const std::vector<std::string> &keys,
 }
 
 void RealClient::revoke_put_session_disks(
-    const std::vector<std::string> &keys,
+    SessionState &sessions, const std::vector<std::string> &keys,
     std::vector<tl::expected<void, ErrorCode>> &results) {
     std::vector<std::string> disk_keys;
     std::vector<size_t> disk_indices;
     {
-        std::lock_guard<std::mutex> lock(session_mutex_);
+        std::lock_guard<std::mutex> lock(sessions.mutex);
         for (size_t i = 0; i < keys.size(); ++i) {
             if (!results[i]) {
                 continue;
             }
-            const auto &replicas = put_sessions_.at(keys[i]).replicas;
+            const auto &replicas = sessions.put_sessions.at(keys[i]).replicas;
             if (std::any_of(replicas.begin(), replicas.end(),
                             [](const Replica::Descriptor &replica) {
                                 return replica.is_disk_replica();
@@ -8972,18 +9178,18 @@ void RealClient::revoke_put_session_disks(
             results[i] = tl::unexpected(responses[j].error());
             continue;
         }
-        std::lock_guard<std::mutex> lock(session_mutex_);
+        std::lock_guard<std::mutex> lock(sessions.mutex);
         // A later End/Revoke failure must not re-revoke a disk reservation
         // already released by this attempt.
-        std::erase_if(put_sessions_.at(keys[i]).replicas,
+        std::erase_if(sessions.put_sessions.at(keys[i]).replicas,
                       [](const Replica::Descriptor &replica) {
                           return replica.is_disk_replica();
                       });
     }
 }
 
-std::vector<int> RealClient::batch_put_session_end(
-    const std::vector<std::string> &keys) {
+std::vector<int> RealClient::batch_put_session_end_impl(
+    SessionState &sessions, const std::vector<std::string> &keys) {
     std::vector<tl::expected<void, ErrorCode>> results(
         keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     if (!client_) {
@@ -8991,12 +9197,14 @@ std::vector<int> RealClient::batch_put_session_end(
         return ToPyResults(results);
     }
 
-    PutSessionOperation operation(*this, keys.size());
-    results = prepare_put_session_finalize(keys, operation);
-    revoke_put_session_disks(keys, results);
+    PutSessionOperation operation(sessions, keys.size());
+    results = prepare_put_session_finalize(sessions, keys, operation);
+    revoke_put_session_disks(sessions, keys, results);
     std::vector<std::string> end_keys;
     std::vector<size_t> end_indices;
     std::vector<char> has_nof;
+    std::vector<std::string> nof_revoke_keys;
+    std::vector<size_t> nof_indices;
     struct ColdEnd {
         std::string key;
         std::string endpoint;
@@ -9005,18 +9213,29 @@ std::vector<int> RealClient::batch_put_session_end(
     };
     std::vector<ColdEnd> cold_ends;
     {
-        std::unique_lock<std::mutex> lock(session_mutex_);
+        std::lock_guard<std::mutex> lock(sessions.mutex);
         for (size_t i = 0; i < keys.size(); ++i) {
             if (!results[i]) {
                 continue;
             }
-            const auto &session = put_sessions_.at(keys[i]);
+            const auto &session = sessions.put_sessions.at(keys[i]);
             if (session.cold_request) {
                 cold_ends.push_back({keys[i],
                                      session.replicas.front()
                                          .get_local_disk_descriptor()
                                          .transport_endpoint,
                                      *session.cold_request, i});
+                continue;
+            }
+            if (session.replicas.empty()) {
+                // An uncertain start has no descriptor proving which ranges
+                // were allocated or written. Only revoke may resolve it.
+                results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
+            if (session.memory_finalized) {
+                nof_revoke_keys.push_back(keys[i]);
+                nof_indices.push_back(i);
                 continue;
             }
             bool nof = false;
@@ -9043,19 +9262,22 @@ std::vector<int> RealClient::batch_put_session_end(
     for (const auto &cold : cold_ends) {
         auto result =
             client_requester_->cold_write_finish(cold.endpoint, cold.request);
-        std::lock_guard lock(session_mutex_);
+        std::lock_guard<std::mutex> lock(sessions.mutex);
         if (result) {
-            put_sessions_.erase(cold.key);
+            sessions.put_sessions.erase(cold.key);
+            release_session_put_owner(sessions, cold.key);
             results[cold.index] = {};
         } else {
             results[cold.index] = tl::unexpected(result.error());
             if (result.error() == ErrorCode::INVALID_WRITE) {
-                auto found = put_sessions_.find(cold.key);
-                if (found != put_sessions_.end()) found->second.writable = true;
+                auto found = sessions.put_sessions.find(cold.key);
+                if (found != sessions.put_sessions.end()) {
+                    found->second.writable = true;
+                }
             }
         }
     }
-    if (end_keys.empty()) {
+    if (end_keys.empty() && nof_revoke_keys.empty()) {
         return ToPyResults(results);
     }
 
@@ -9064,18 +9286,15 @@ std::vector<int> RealClient::batch_put_session_end(
     for (const auto &key : end_keys) {
         end_metas.emplace_back(ObjectMeta{key, std::nullopt});
     }
-    auto end_responses = client_->BatchPutEnd(end_metas, ReplicaType::MEMORY);
+    std::vector<tl::expected<void, ErrorCode>> end_responses;
+    if (!end_metas.empty()) {
+        end_responses = client_->BatchPutEnd(end_metas, ReplicaType::MEMORY);
+    }
     if (end_responses.size() != end_keys.size()) {
-        for (size_t j = 0; j < end_keys.size(); ++j) {
-            results[end_indices[j]] = tl::unexpected(ErrorCode::RPC_FAIL);
-        }
-        return ToPyResults(results);
+        end_responses.assign(end_keys.size(),
+                             tl::unexpected(ErrorCode::RPC_FAIL));
     }
 
-    std::vector<std::string> nof_revoke_keys;
-    std::vector<size_t> nof_revoke_end_indices;
-    nof_revoke_keys.reserve(end_keys.size());
-    nof_revoke_end_indices.reserve(end_keys.size());
     for (size_t j = 0; j < end_keys.size(); ++j) {
         const size_t i = end_indices[j];
         if (!end_responses[j]) {
@@ -9083,13 +9302,16 @@ std::vector<int> RealClient::batch_put_session_end(
             continue;
         }
         if (has_nof[j]) {
+            std::lock_guard<std::mutex> lock(sessions.mutex);
+            sessions.put_sessions.at(end_keys[j]).memory_finalized = true;
             nof_revoke_keys.push_back(end_keys[j]);
-            nof_revoke_end_indices.push_back(j);
+            nof_indices.push_back(i);
             continue;
         }
         {
-            std::lock_guard<std::mutex> lock(session_mutex_);
-            put_sessions_.erase(end_keys[j]);
+            std::lock_guard<std::mutex> lock(sessions.mutex);
+            sessions.put_sessions.erase(end_keys[j]);
+            release_session_put_owner(sessions, end_keys[j]);
         }
         results[i] = {};
     }
@@ -9102,30 +9324,30 @@ std::vector<int> RealClient::batch_put_session_end(
         client_->BatchPutRevoke(nof_revoke_keys, ReplicaType::NOF_SSD);
     if (nof_revoke_responses.size() != nof_revoke_keys.size()) {
         for (size_t k = 0; k < nof_revoke_keys.size(); ++k) {
-            const size_t j = nof_revoke_end_indices[k];
-            results[end_indices[j]] = tl::unexpected(ErrorCode::RPC_FAIL);
+            results[nof_indices[k]] = tl::unexpected(ErrorCode::RPC_FAIL);
         }
         return ToPyResults(results);
     }
     for (size_t k = 0; k < nof_revoke_keys.size(); ++k) {
-        const size_t j = nof_revoke_end_indices[k];
-        const size_t i = end_indices[j];
+        const size_t i = nof_indices[k];
         if (!nof_revoke_responses[k] &&
-            nof_revoke_responses[k].error() != ErrorCode::OBJECT_NOT_FOUND) {
+            nof_revoke_responses[k].error() != ErrorCode::OBJECT_NOT_FOUND &&
+            nof_revoke_responses[k].error() != ErrorCode::INVALID_WRITE) {
             results[i] = tl::unexpected(nof_revoke_responses[k].error());
             continue;
         }
         {
-            std::lock_guard<std::mutex> lock(session_mutex_);
-            put_sessions_.erase(nof_revoke_keys[k]);
+            std::lock_guard<std::mutex> lock(sessions.mutex);
+            sessions.put_sessions.erase(nof_revoke_keys[k]);
+            release_session_put_owner(sessions, nof_revoke_keys[k]);
         }
         results[i] = {};
     }
     return ToPyResults(results);
 }
 
-std::vector<int> RealClient::batch_put_session_revoke(
-    const std::vector<std::string> &keys) {
+std::vector<int> RealClient::batch_put_session_revoke_impl(
+    SessionState &sessions, const std::vector<std::string> &keys) {
     std::vector<tl::expected<void, ErrorCode>> results(
         keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     if (!client_) {
@@ -9133,94 +9355,119 @@ std::vector<int> RealClient::batch_put_session_revoke(
         return ToPyResults(results);
     }
 
-    PutSessionOperation operation(*this, keys.size());
-    results = prepare_put_session_finalize(keys, operation);
-    revoke_put_sessions(keys, results);
+    PutSessionOperation operation(sessions, keys.size());
+    results = prepare_put_session_finalize(sessions, keys, operation);
+    revoke_put_sessions(sessions, keys, results);
     return ToPyResults(results);
 }
 
 void RealClient::revoke_put_sessions(
-    const std::vector<std::string> &keys,
+    SessionState &sessions, const std::vector<std::string> &keys,
     std::vector<tl::expected<void, ErrorCode>> &results) {
-    revoke_put_session_disks(keys, results);
-    std::vector<std::string> revoke_keys;
-    std::vector<size_t> revoke_indices;
+    revoke_put_session_disks(sessions, keys, results);
+    std::vector<size_t> active_indices;
+    active_indices.reserve(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
-        if (results[i]) {
-            revoke_keys.push_back(keys[i]);
-            revoke_indices.push_back(i);
+        if (!results[i]) {
+            continue;
         }
-    }
-    if (revoke_keys.empty()) {
-        return;
-    }
-
-    std::vector<std::string> safe_keys;
-    std::vector<size_t> safe_indices;
-    std::vector<size_t> cold_indices;
-    for (size_t j = 0; j < revoke_keys.size(); ++j) {
         std::optional<ColdWriteRequest> request;
         std::string endpoint;
         {
-            std::lock_guard lock(session_mutex_);
-            auto found = put_sessions_.find(revoke_keys[j]);
-            if (found != put_sessions_.end() && found->second.cold_request) {
+            std::lock_guard<std::mutex> lock(sessions.mutex);
+            auto found = sessions.put_sessions.find(keys[i]);
+            if (found == sessions.put_sessions.end()) {
+                continue;
+            }
+            if (found->second.cold_request) {
                 request = found->second.cold_request;
                 endpoint = found->second.replicas.front()
                                .get_local_disk_descriptor()
                                .transport_endpoint;
+            } else if (!found->second.memory_finalized) {
+                // A lost revoke reply must not allow a subsequent End to
+                // publish.
+                found->second.replicas.clear();
             }
         }
         if (request) {
             auto cancelled =
                 client_requester_->cold_write_cancel(endpoint, *request);
             if (!cancelled) {
-                results[revoke_indices[j]] = tl::unexpected(cancelled.error());
+                results[i] = tl::unexpected(cancelled.error());
                 continue;
             }
         }
-        if (request) cold_indices.push_back(safe_keys.size());
-        safe_keys.push_back(revoke_keys[j]);
-        safe_indices.push_back(revoke_indices[j]);
+        active_indices.push_back(i);
     }
-    revoke_keys = std::move(safe_keys);
-    revoke_indices = std::move(safe_indices);
-    if (revoke_keys.empty()) return;
-    if (client_->GetHotCache() && !revoke_keys.empty()) {
-        client_->GetHotCache()->RemoveHotKeys(revoke_keys);
+    if (active_indices.empty()) {
+        return;
     }
-    std::vector<tl::expected<void, ErrorCode>> revoke_responses(
-        revoke_keys.size(), tl::unexpected(ErrorCode::RPC_FAIL));
-    for (const auto type : {ReplicaType::ALL, ReplicaType::LOCAL_DISK}) {
+
+    for (const auto type :
+         {ReplicaType::ALL, ReplicaType::LOCAL_DISK, ReplicaType::NOF_SSD}) {
         std::vector<std::string> typed_keys;
         std::vector<size_t> typed_indices;
-        for (size_t j = 0; j < revoke_keys.size(); ++j) {
-            const bool cold =
-                std::binary_search(cold_indices.begin(), cold_indices.end(), j);
-            if (cold != (type == ReplicaType::LOCAL_DISK)) continue;
-            typed_keys.push_back(revoke_keys[j]);
-            typed_indices.push_back(j);
-        }
-        if (typed_keys.empty()) continue;
-        auto responses = client_->BatchPutRevoke(typed_keys, type);
-        if (responses.size() != typed_keys.size()) continue;
-        for (size_t j = 0; j < responses.size(); ++j)
-            revoke_responses[typed_indices[j]] = std::move(responses[j]);
-    }
-    std::lock_guard<std::mutex> lock(session_mutex_);
-    for (size_t j = 0; j < revoke_keys.size(); ++j) {
-        const size_t i = revoke_indices[j];
-        if (!revoke_responses[j]) {
-            if (revoke_responses[j].error() == ErrorCode::OBJECT_NOT_FOUND) {
-                put_sessions_.erase(revoke_keys[j]);
-                results[i] = {};
-            } else {
-                results[i] = tl::unexpected(revoke_responses[j].error());
+        {
+            std::lock_guard<std::mutex> lock(sessions.mutex);
+            for (const size_t i : active_indices) {
+                auto it = sessions.put_sessions.find(keys[i]);
+                if (it == sessions.put_sessions.end()) {
+                    continue;
+                }
+                const bool cold = it->second.cold_request.has_value();
+                if (type == ReplicaType::LOCAL_DISK) {
+                    if (!cold) continue;
+                } else if (type == ReplicaType::ALL) {
+                    if (cold || it->second.memory_finalized) continue;
+                } else {
+                    if (cold || !it->second.memory_finalized) continue;
+                }
+                typed_keys.push_back(keys[i]);
+                typed_indices.push_back(i);
             }
+        }
+        if (typed_keys.empty()) {
             continue;
         }
-        put_sessions_.erase(revoke_keys[j]);
-        results[i] = {};
+        if ((type == ReplicaType::ALL || type == ReplicaType::LOCAL_DISK) &&
+            client_->GetHotCache()) {
+            client_->GetHotCache()->RemoveHotKeys(typed_keys);
+        }
+        auto responses = client_->BatchPutRevoke(typed_keys, type);
+        std::lock_guard<std::mutex> lock(sessions.mutex);
+        for (size_t j = 0; j < typed_keys.size(); ++j) {
+            const size_t i = typed_indices[j];
+            if (responses.size() != typed_keys.size()) {
+                results[i] = tl::unexpected(ErrorCode::RPC_FAIL);
+                continue;
+            }
+            auto it = sessions.put_sessions.find(typed_keys[j]);
+            if (it == sessions.put_sessions.end()) {
+                results[i] = {};
+                continue;
+            }
+            const auto error =
+                responses[j] ? ErrorCode::OK : responses[j].error();
+            if (type == ReplicaType::ALL && error == ErrorCode::INVALID_WRITE &&
+                it->second.write_mode ==
+                    ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
+                // A lost MEMORY End reply can leave a completed MEMORY and
+                // a PROCESSING NoF. ALL rejects that pair; retry NoF only.
+                it->second.memory_finalized = true;
+                continue;
+            }
+            if (error != ErrorCode::OK &&
+                error != ErrorCode::OBJECT_NOT_FOUND &&
+                error != ErrorCode::INVALID_WRITE) {
+                results[i] = tl::unexpected(error);
+                if (error != ErrorCode::ILLEGAL_CLIENT) continue;
+            } else {
+                results[i] = {};
+            }
+            sessions.put_sessions.erase(it);
+            release_session_put_owner(sessions, typed_keys[j]);
+        }
     }
 }
 
@@ -9855,6 +10102,24 @@ tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
 
 void RealClient::run_dummy_client_monitor_tick() {
     const auto ttl = std::chrono::seconds(dummy_client_live_ttl_sec_);
+    // Retry any closing dummy contexts whose earlier session revocation failed.
+    std::vector<UUID> closing_clients;
+    {
+        std::shared_lock<std::shared_mutex> shm_lock(dummy_client_mutex_);
+        for (const auto &[id, context] : shm_contexts_) {
+            if (context.sessions_closing) {
+                closing_clients.push_back(id);
+            }
+        }
+    }
+    for (const auto &client_id : closing_clients) {
+        if (globalConfig().ascend_agent_mode) {
+            (void)ascend_unmap_shm_internal(client_id);
+        } else {
+            (void)unmap_shm_internal(client_id);
+        }
+    }
+
     std::vector<UUID> expired_clients;
     {
         std::lock_guard<std::mutex> lock(dummy_heartbeat_mutex_);
