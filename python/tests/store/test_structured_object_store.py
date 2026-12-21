@@ -24,6 +24,7 @@ from mooncake.structured_object_store import (
     import_dataproto_ref,
     import_ref,
     is_dataproto_ref_handle,
+    StructuredMemberRange,
     raw_destination,
     tensor_object_buffer,
 )
@@ -6284,3 +6285,98 @@ def test_shared_cleanup_does_not_suppress_corrupt_present_manifest(
     with pytest.raises(json.JSONDecodeError):
         MooncakeBundleTransfer(store).remove_bundle({"manifest_key": key})
     assert native.objects[key] == b"not-json"
+
+
+def test_materialize_ranges_batch_shares_one_transfer() -> None:
+    store, transfer = make_transfer()
+    left = bytes(range(64))
+    right = bytes(range(64, 128))
+    left_ref = transfer.put_structured_object(structured_payload(payload=left))
+    right_ref = transfer.put_structured_object(structured_payload(payload=right))
+    left_buf = ctypes.create_string_buffer(16)
+    right_buf = ctypes.create_string_buffer(16)
+    before = store.get_into_ranges_calls
+
+    assert transfer.materialize_ranges_batch([]) == []
+    assert store.get_into_ranges_calls == before
+
+    results = transfer.materialize_ranges_batch(
+        [
+            (
+                transfer.read_spec(left_ref),
+                [StructuredMemberRange("payload", 8, 16, 0)],
+                {
+                    "payload": raw_destination(
+                        ctypes.addressof(left_buf),
+                        16,
+                        left_buf,
+                        pre_registered=True,
+                    )
+                },
+            ),
+            (
+                transfer.read_spec(right_ref),
+                [StructuredMemberRange("payload", 4, 16, 0)],
+                {
+                    "payload": raw_destination(
+                        ctypes.addressof(right_buf),
+                        16,
+                        right_buf,
+                        pre_registered=True,
+                    )
+                },
+            ),
+        ]
+    )
+
+    assert store.get_into_ranges_calls == before + 1
+    assert bytes(left_buf.raw) == left[8:24]
+    assert bytes(right_buf.raw) == right[4:20]
+    assert len(results) == 2
+    assert results[0].objects["payload"].ptr == ctypes.addressof(left_buf)
+
+
+def test_materialize_ranges_batch_splits_at_range_budget(monkeypatch) -> None:
+    monkeypatch.setattr(sos, "MAX_MATRIX_RANGES", 2)
+    store, transfer = make_transfer()
+    payload = bytes(range(8))
+    ref = transfer.put_structured_object(structured_payload(payload=payload))
+    buf = ctypes.create_string_buffer(3)
+    before = store.get_into_ranges_calls
+
+    transfer.materialize_ranges_batch(
+        [
+            (
+                transfer.read_spec(ref),
+                [
+                    StructuredMemberRange("payload", 0, 1, 0),
+                    StructuredMemberRange("payload", 2, 1, 1),
+                    StructuredMemberRange("payload", 4, 1, 2),
+                ],
+                {
+                    "payload": raw_destination(
+                        ctypes.addressof(buf), 3, buf, pre_registered=True
+                    )
+                },
+            )
+        ]
+    )
+
+    assert store.get_into_ranges_calls == before + 2
+    assert bytes(buf.raw) == bytes([payload[0], payload[2], payload[4]])
+
+
+def test_materialize_ranges_into_still_rejects_empty_ranges() -> None:
+    _store, transfer = make_transfer()
+    ref = transfer.put_structured_object(structured_payload(payload=b"abcd"))
+    buf = ctypes.create_string_buffer(4)
+    with pytest.raises(ValueError, match="requires ranges"):
+        transfer.materialize_ranges_into(
+            transfer.read_spec(ref),
+            [],
+            {
+                "payload": raw_destination(
+                    ctypes.addressof(buf), 4, buf, pre_registered=True
+                )
+            },
+        )
