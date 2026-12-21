@@ -397,9 +397,25 @@ int RdmaContext::enable() {
     }
 
     // Create dedicated notification CQ
+    notify_comp_channel_ = verbs_.ibv_create_comp_channel(native_context_);
+    if (!notify_comp_channel_) {
+        PLOG(WARNING) << "ibv_create_comp_channel for notifications on "
+                      << device_name_ << ", polling the notification CQ";
+    } else if (fcntl(notify_comp_channel_->fd, F_SETFL,
+                     fcntl(notify_comp_channel_->fd, F_GETFL) | O_NONBLOCK)) {
+        PLOG(WARNING) << "fcntl O_NONBLOCK on the notification channel of "
+                      << device_name_ << ", polling the notification CQ";
+        verbs_.ibv_destroy_comp_channel(notify_comp_channel_);
+        notify_comp_channel_ = nullptr;
+    }
+    const int notify_comp_vector =
+        native_context_->num_comp_vectors == 0
+            ? 0
+            : params_->device.num_cq_list % native_context_->num_comp_vectors;
     notify_cq_ = new RdmaCQ();
-    int notify_ret = notify_cq_->construct(this, params_->device.max_cqe,
-                                           params_->device.num_cq_list);
+    int notify_ret =
+        notify_cq_->construct(this, params_->device.max_cqe,
+                              notify_comp_channel_, notify_comp_vector);
     if (notify_ret) {
         LOG(ERROR) << "Failed to create notification CQ for " << device_name_;
         disable();
@@ -456,7 +472,8 @@ int RdmaContext::enable() {
 
 int RdmaContext::disable() {
     if (!native_context_ && !native_pd_ && event_fd_ < 0 &&
-        comp_channel_.empty() && cq_list_.empty() && !notify_cq_) {
+        comp_channel_.empty() && cq_list_.empty() && !notify_cq_ &&
+        !notify_comp_channel_) {
         LOG(WARNING) << "RDMA context " << name() << " has been deconstructed";
         return 0;
     }
@@ -490,6 +507,11 @@ void RdmaContext::cleanupResources() {
     if (notify_cq_) {
         delete notify_cq_;
         notify_cq_ = nullptr;
+    }
+    if (notify_comp_channel_) {
+        if (verbs_.ibv_destroy_comp_channel(notify_comp_channel_))
+            PLOG(ERROR) << "ibv_destroy_comp_channel";
+        notify_comp_channel_ = nullptr;
     }
 
     if (event_fd_ >= 0) {
@@ -828,6 +850,29 @@ RdmaAddressRefreshResult RdmaContext::refreshAddress(
         gid_index_ = next_address.gid_index;
     }
     return RdmaAddressRefreshResult::CHANGED;
+}
+
+int RdmaContext::notifyEventFd() const {
+    return notify_comp_channel_ ? notify_comp_channel_->fd : -1;
+}
+
+bool RdmaContext::armNotifyCq() {
+    if (!notify_cq_ || !notify_comp_channel_) return false;
+    const int ret = ibv_req_notify_cq(notify_cq_->cq(), 0);
+    if (ret) {
+        LOG(WARNING) << "ibv_req_notify_cq on the notification CQ of "
+                     << device_name_ << ": " << strerror(ret);
+        return false;
+    }
+    return true;
+}
+
+void RdmaContext::consumeNotifyEvents() {
+    if (!notify_comp_channel_) return;
+    ibv_cq* cq = nullptr;
+    void* cq_context = nullptr;
+    while (verbs_.ibv_get_cq_event(notify_comp_channel_, &cq, &cq_context) == 0)
+        verbs_.ibv_ack_cq_events(cq, 1);
 }
 
 RdmaCQ* RdmaContext::cq(int index) {
