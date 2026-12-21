@@ -9457,7 +9457,6 @@ auto MasterService::NotifyOffloadSuccess(
                     const bool evict_copy =
                         offloading_task->token != 0 &&
                         !(obj_metadata.IsGrouped() &&
-                          obj_metadata.IsGrouped() &&
                           weight_manager_.IsManagedGroup(
                               std::string(obj_metadata.group_id())));
                     const auto queued_at = offloading_task->start_time;
