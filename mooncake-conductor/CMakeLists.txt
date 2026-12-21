@@ -76,6 +76,7 @@ add_library(
   src/zmq/msg_decoder.cpp
   src/zmq/msgpack_reader.cpp
   src/zmq/zmq_client.cpp
+  src/store_snapshot_reader.cpp
   src/kvevent/object_key_parser.cpp
   src/kvevent/config.cpp
   src/kvevent/engine_version.cpp

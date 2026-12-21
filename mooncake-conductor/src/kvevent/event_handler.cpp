@@ -314,6 +314,14 @@ KVEventHandler::KVEventHandler(EventManager* manager, common::ServiceConfig svc,
                                prefixindex::SourceLayout layout)
     : manager_(manager), service_(std::move(svc)), layout_(std::move(layout)) {}
 
+bool KVEventHandler::ReadyForSnapshot() const {
+    const auto* model = prefixindex::FindModelCacheSpec(service_.model_name);
+    if (!model || !model->RequiresGroupedMatching()) return true;
+    prefixindex::SourceLayout deployment;
+    return manager_->GetIndexer()->GetDeployment(ContextFromService(service_),
+                                                 &deployment);
+}
+
 bool KVEventHandler::AttachDeployment(
     const prefixindex::SourceLayout& binding) {
     // Even if this handler already has the layout, the index must record the
@@ -497,6 +505,24 @@ void KVEventHandler::OnSourceStale(const std::string& cache_pool_key,
     } else {
         LOG(WARNING) << "Retracted stale source service_key=" << cache_pool_key
                      << " endpoint=" << service_.endpoint
+                     << " last_sequence=" << metadata.sequence
+                     << " reason=" << reason;
+    }
+}
+
+void KVEventHandler::OnSourceReset(const std::string& cache_pool_key,
+                                   const zmq::MessageMetadata& metadata,
+                                   const std::string& reason) {
+    // Like OnSourceStale this runs on the source's own event loop between
+    // dispatches, so no batch of ours is in flight while the index is mutated.
+    // Unlike it, the handler stays available for the rebuild that follows.
+    if (std::string error = RetractIndexEntries(); !error.empty()) {
+        LOG(ERROR) << "Failed to retract source before rebuild service_key="
+                   << cache_pool_key << " endpoint=" << service_.endpoint
+                   << " error=" << error;
+    } else {
+        LOG(WARNING) << "Retracted source before rebuild service_key="
+                     << cache_pool_key << " endpoint=" << service_.endpoint
                      << " last_sequence=" << metadata.sequence
                      << " reason=" << reason;
     }
@@ -905,8 +931,12 @@ std::string KVEventHandler::HandleMooncakeBatch(
     const zmq::MessageMetadata& metadata) {
     if (layout_.layout && !layout_.layout->unavailable_reason.empty()) {
         if (!manager_->GetIndexer()->GetDeployment(ContextFromService(service_),
-                                                   &layout_))
+                                                   &layout_)) {
+            if (service_.replay_endpoint.starts_with("http://")) {
+                return "waiting for the engine's cache deployment";
+            }
             return QueuePending(batch, metadata);
+        }
         layout_.source = prefixindex::LayoutSource::kMooncake;
     }
     if (!pending_.empty()) DrainPending();
@@ -1330,6 +1360,10 @@ std::string KVEventHandler::ClearMooncakeBindings(
 
 std::string KVEventHandler::InvalidateEndpoint() {
     MarkUnavailable();
+    return RetractIndexEntries();
+}
+
+std::string KVEventHandler::RetractIndexEntries() {
     std::unique_lock<std::mutex> grouped_lock;
     if (grouped_context())
         grouped_lock = std::unique_lock(grouped_dispatch_mu_);
