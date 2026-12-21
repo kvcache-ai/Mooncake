@@ -81,6 +81,7 @@ struct PiecePutClientCaps {
     bool uses_kvcs{false};
     bool object_checksum_enabled{false};
     bool legacy_tcp_proto_forced{false};
+    bool uses_hf3fs_kvcache{false};
 };
 
 inline std::optional<std::string_view> CheckClientPiecePutSupport(
@@ -93,6 +94,9 @@ inline std::optional<std::string_view> CheckClientPiecePutSupport(
     }
     if (caps.uses_kvcs) {
         return "KVCS DFS backend is not supported";
+    }
+    if (caps.uses_hf3fs_kvcache) {
+        return "3FS KVCache DFS backend is not supported";
     }
     if (caps.object_checksum_enabled) {
         return "object checksum validation is enabled";

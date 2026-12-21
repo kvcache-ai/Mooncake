@@ -463,6 +463,17 @@ struct DistributedFSDescriptor {
              aligned_size, shard_idx);
 };
 
+// Key-native DFS providers address an object by the Mooncake key. The
+// descriptor carries the size and leaves file placement to the provider.
+inline DistributedFSDescriptor MakeKeyNativeDfsDescriptor(
+    uint64_t size) noexcept {
+    DistributedFSDescriptor descriptor;
+    descriptor.object_size = size;
+    descriptor.aligned_size = size;
+    descriptor.shard_idx = -1;
+    return descriptor;
+}
+
 // Shared replicas are independent of the writer client lifetime.
 struct SharedKvDescriptor {
     // Payload bytes, excluding the inline metadata.

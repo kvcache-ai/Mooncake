@@ -1,12 +1,14 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
 #include <utility>
+#include <limits>
 #include <vector>
 
 #include "config/distributed_storage_config.h"
@@ -62,6 +64,13 @@ struct DistributedStorageEnvironment {
     ScopedEnvVar deferred_free_seconds{"MOONCAKE_DFS_DEFERRED_FREE_SECONDS"};
     ScopedEnvVar eviction_check_interval{
         "MOONCAKE_DFS_EVICTION_CHECK_INTERVAL"};
+    ScopedEnvVar hf3fs_launcher{"MOONCAKE_HF3FS_KVCACHE_LAUNCHER"};
+    ScopedEnvVar hf3fs_table{"MOONCAKE_HF3FS_KVCACHE_TABLE"};
+    ScopedEnvVar hf3fs_timeout{"MOONCAKE_HF3FS_KVCACHE_TIMEOUT_US"};
+    ScopedEnvVar hf3fs_buffer_bytes{"MOONCAKE_HF3FS_KVCACHE_BUFFER_BYTES"};
+    ScopedEnvVar hf3fs_buffers{"MOONCAKE_HF3FS_KVCACHE_BUFFERS"};
+    ScopedEnvVar hf3fs_ec_data{"MOONCAKE_HF3FS_KVCACHE_EC_DATA"};
+    ScopedEnvVar hf3fs_ec_parity{"MOONCAKE_HF3FS_KVCACHE_EC_PARITY"};
 };
 
 void ExpectDefaultConfig(const DistributedStorageConfig& config) {
@@ -79,6 +88,15 @@ void ExpectDefaultConfig(const DistributedStorageConfig& config) {
     EXPECT_EQ(config.eviction_check_interval, std::chrono::seconds(5));
     EXPECT_TRUE(config.object_storage_config_path.empty());
     EXPECT_FALSE(config.UsesKvcs());
+    EXPECT_FALSE(config.UsesHf3fsKvCache());
+    EXPECT_FALSE(config.UsesKeyNativeObjectStorage());
+    EXPECT_TRUE(config.hf3fs_kvcache_launcher.empty());
+    EXPECT_TRUE(config.hf3fs_kvcache_table.empty());
+    EXPECT_EQ(config.hf3fs_kvcache_timeout_us, 30000000u);
+    EXPECT_EQ(config.hf3fs_kvcache_buffer_bytes, 64ULL << 20);
+    EXPECT_EQ(config.hf3fs_kvcache_buffers, 4);
+    EXPECT_EQ(config.hf3fs_kvcache_ec_data, 2u);
+    EXPECT_EQ(config.hf3fs_kvcache_ec_parity, 1u);
 }
 
 DistributedStorageConfig ValidConfig() {
@@ -332,6 +350,83 @@ TEST(DistributedStorageConfigValidationTest, RejectsInvalidAllocatorSettings) {
     eviction_disabled.eviction_enabled = false;
     eviction_disabled.eviction_check_interval = std::chrono::seconds(0);
     EXPECT_TRUE(eviction_disabled.ValidateForAllocator());
+}
+
+
+DistributedStorageConfig ValidHf3fsKvCacheConfig() {
+    DistributedStorageConfig config;
+    config.fs_adapter_type = "hf3fs-kvcache";
+    config.single_tenant = true;
+    config.hf3fs_kvcache_launcher = "/tmp/hf3fs-kvcache-launcher.toml";
+    config.hf3fs_kvcache_table = "kv";
+    config.hf3fs_kvcache_timeout_us = 1000;
+    config.hf3fs_kvcache_buffer_bytes = 4096;
+    config.hf3fs_kvcache_buffers = 2;
+    config.hf3fs_kvcache_ec_data = 2;
+    config.hf3fs_kvcache_ec_parity = 1;
+    return config;
+}
+
+TEST_F(DistributedStorageConfigTest, Hf3fsKvCacheReadsEnvironment) {
+    env.fs_adapter.Set("hf3fs-kvcache");
+    env.hf3fs_launcher.Set("/var/lib/3fs/launcher.toml");
+    env.hf3fs_table.Set("blocks");
+    env.hf3fs_timeout.Set("250000");
+    env.hf3fs_buffer_bytes.Set("8388608");
+    env.hf3fs_buffers.Set("8");
+    env.hf3fs_ec_data.Set("4");
+    env.hf3fs_ec_parity.Set("2");
+
+    const auto config = DistributedStorageConfig::FromEnvironment();
+
+    EXPECT_TRUE(config.UsesHf3fsKvCache());
+    EXPECT_TRUE(config.UsesKeyNativeObjectStorage());
+    EXPECT_TRUE(config.UsesObjectStorage());
+    EXPECT_FALSE(config.UsesKvcs());
+    EXPECT_EQ(config.hf3fs_kvcache_launcher, "/var/lib/3fs/launcher.toml");
+    EXPECT_EQ(config.hf3fs_kvcache_table, "blocks");
+    EXPECT_EQ(config.hf3fs_kvcache_timeout_us, 250000u);
+    EXPECT_EQ(config.hf3fs_kvcache_buffer_bytes, 8388608u);
+    EXPECT_EQ(config.hf3fs_kvcache_buffers, 8);
+    EXPECT_EQ(config.hf3fs_kvcache_ec_data, 4u);
+    EXPECT_EQ(config.hf3fs_kvcache_ec_parity, 2u);
+    EXPECT_TRUE(config.Validate());
+    EXPECT_FALSE(config.ValidateForAllocator());
+}
+
+TEST_F(DistributedStorageConfigTest, Hf3fsKvCacheRejectsInvalidSettings) {
+    const auto mutations = std::vector<std::pair<const char*, std::function<void(DistributedStorageConfig&)>>>{
+        {"relative launcher",
+         [](auto& config) { config.hf3fs_kvcache_launcher = "launcher.toml"; }},
+        {"empty launcher",
+         [](auto& config) { config.hf3fs_kvcache_launcher.clear(); }},
+        {"empty table", [](auto& config) { config.hf3fs_kvcache_table.clear(); }},
+        {"table colon",
+         [](auto& config) { config.hf3fs_kvcache_table = "kv:1"; }},
+        {"table too long",
+         [](auto& config) { config.hf3fs_kvcache_table.assign(17, 'a'); }},
+        {"unaligned buffer",
+         [](auto& config) { config.hf3fs_kvcache_buffer_bytes = 4097; }},
+        {"zero buffer",
+         [](auto& config) { config.hf3fs_kvcache_buffer_bytes = 0; }},
+        {"zero buffer count",
+         [](auto& config) { config.hf3fs_kvcache_buffers = 0; }},
+        {"zero ec data",
+         [](auto& config) { config.hf3fs_kvcache_ec_data = 0; }},
+        {"ec data overflow",
+         [](auto& config) {
+             config.hf3fs_kvcache_ec_data =
+                 static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1;
+         }},
+        {"multi tenant",
+         [](auto& config) { config.single_tenant = false; }},
+    };
+    for (const auto& [name, mutate] : mutations) {
+        SCOPED_TRACE(name);
+        auto config = ValidHf3fsKvCacheConfig();
+        mutate(config);
+        EXPECT_FALSE(config.Validate());
+    }
 }
 
 }  // namespace

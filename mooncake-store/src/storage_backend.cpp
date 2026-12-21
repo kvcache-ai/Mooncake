@@ -67,6 +67,7 @@ std::string ErrnoSuffix(int err) {
 }  // namespace
 
 #include "storage/distributed/distributed_storage_backend.h"
+#include "storage/distributed/hf3fs_kvcache/hf3fs_kvcache_object_storage_adapter.h"
 #include "storage/distributed/kvcs/kvcs_object_storage_adapter.h"
 #include "storage/distributed/posix_fs_adapter.h"
 #ifdef HAVE_OSS_ADAPTER
@@ -7710,6 +7711,23 @@ CreateStorageBackend(const FileStorageConfig& config) {
                 object_storage_adapter =
                     std::make_unique<KvcsObjectStorageAdapter>(
                         distributed_config.object_storage_config_path);
+            } else if (distributed_config.UsesHf3fsKvCache()) {
+                Hf3fsKvCacheOptions options;
+                options.launcher_path =
+                    distributed_config.hf3fs_kvcache_launcher;
+                options.table = distributed_config.hf3fs_kvcache_table;
+                options.timeout_us =
+                    distributed_config.hf3fs_kvcache_timeout_us;
+                options.buffer_bytes =
+                    distributed_config.hf3fs_kvcache_buffer_bytes;
+                options.buffers = distributed_config.hf3fs_kvcache_buffers;
+                options.ec_data = static_cast<uint32_t>(
+                    distributed_config.hf3fs_kvcache_ec_data);
+                options.ec_parity = static_cast<uint32_t>(
+                    distributed_config.hf3fs_kvcache_ec_parity);
+                object_storage_adapter =
+                    std::make_unique<Hf3fsKvCacheObjectStorageAdapter>(
+                        std::move(options));
             } else {
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }

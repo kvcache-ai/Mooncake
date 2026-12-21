@@ -23,12 +23,26 @@ struct DistributedStorageConfig {
     std::chrono::seconds deferred_free_duration{30};
     std::chrono::seconds eviction_check_interval{5};
     std::string object_storage_config_path;
+    std::string hf3fs_kvcache_launcher;
+    std::string hf3fs_kvcache_table;
+    uint64_t hf3fs_kvcache_timeout_us = 30000000;
+    uint64_t hf3fs_kvcache_buffer_bytes = 64ULL << 20;
+    int hf3fs_kvcache_buffers = 4;
+    uint64_t hf3fs_kvcache_ec_data = 2;
+    uint64_t hf3fs_kvcache_ec_parity = 1;
 
     bool UsesObjectStorage() const {
         return fs_adapter_type == "oss" || fs_adapter_type == "s3" ||
-               fs_adapter_type == "kvcs-lowlevel";
+               fs_adapter_type == "kvcs-lowlevel" ||
+               fs_adapter_type == "hf3fs-kvcache";
     }
     bool UsesKvcs() const { return fs_adapter_type == "kvcs-lowlevel"; }
+    bool UsesHf3fsKvCache() const {
+        return fs_adapter_type == "hf3fs-kvcache";
+    }
+    bool UsesKeyNativeObjectStorage() const {
+        return UsesKvcs() || UsesHf3fsKvCache();
+    }
 
     bool Validate() const;
     bool ValidateForAllocator() const;

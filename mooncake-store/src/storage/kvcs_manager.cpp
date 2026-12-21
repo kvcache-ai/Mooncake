@@ -164,11 +164,7 @@ void KvcsManager::Stop() {
 
 DistributedFSDescriptor KvcsManager::MakeDescriptor(
     uint64_t size) const noexcept {
-    DistributedFSDescriptor descriptor;
-    descriptor.object_size = size;
-    descriptor.aligned_size = size;
-    descriptor.shard_idx = -1;
-    return descriptor;
+    return MakeKeyNativeDfsDescriptor(size);
 }
 
 DfsUsageSnapshot KvcsManager::Usage() const {

@@ -76,6 +76,16 @@ class DistributedStorageBackend : public StorageBackendInterface {
         return UsesObjectStorage() && distributed_config_.UsesKvcs();
     }
 
+    bool UsesHf3fsKvCache() const {
+        return UsesObjectStorage() && distributed_config_.UsesHf3fsKvCache();
+    }
+
+    // KVCS and 3FS KVCache address objects by Mooncake key. OSS and S3 do not.
+    bool UsesKeyNativeObjectStorage() const {
+        return UsesObjectStorage() &&
+               distributed_config_.UsesKeyNativeObjectStorage();
+    }
+
     // True when reads go through a filesystem adapter that can read straight
     // into arbitrary host memory without an intermediate buffer.
     bool SupportsArbitraryHostReadBuffers() const;
