@@ -61,7 +61,7 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
                 LOG(ERROR) << "RPC call failed: " << result.error().msg;
                 co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 
@@ -105,7 +105,7 @@ std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
                 }
                 co_return error_results;
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 
@@ -439,20 +439,18 @@ std::shared_ptr<BufferHandle> DummyClient::get_buffer(
     return nullptr;
 }
 
-std::tuple<uint64_t, size_t> DummyClient::get_buffer_info(
+tl::expected<std::string, ErrorCode> DummyClient::get(
     const std::string& key, const std::optional<ReadConfig>& config) {
-    // TODO(v6 S2-03): Keep the allocation alive until Dummy releases it.
-    // Real returns only an address and size and releases the allocation before
-    // the RPC reply is consumed. It cannot tell when Dummy finishes reading,
-    // so another allocation can overwrite the data.
-    auto result =
-        invoke_rpc<&RealClient::get_buffer_info_dummy_helper,
-                   std::tuple<uint64_t, size_t>>(key, config, client_id_);
-    if (!result.has_value()) {
-        LOG(ERROR) << "Get buffer failed: " << toString(result.error());
-        return std::make_tuple(0, 0);
-    }
-    return result.value();
+    return invoke_rpc<&RealClient::get_dummy_helper, std::string>(key, config,
+                                                                  client_id_);
+}
+
+std::vector<tl::expected<std::string, ErrorCode>> DummyClient::get_batch(
+    const std::vector<std::string>& keys,
+    const std::optional<ReadConfig>& config) {
+    if (keys.empty()) return {};
+    return invoke_batch_rpc<&RealClient::get_batch_dummy_helper, std::string>(
+        keys.size(), keys, config, client_id_);
 }
 
 // TODO(v6 S3-20): Evaluate owning buffer handles for Dummy batch reads.

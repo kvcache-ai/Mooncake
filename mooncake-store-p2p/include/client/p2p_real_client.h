@@ -250,15 +250,6 @@ class RealClient : public PyClient {
         const std::optional<ReadConfig>& config = std::nullopt) override;
 
     /**
-     * @brief Get buffer information (address and size) for a key
-     * @param key Key to get buffer information for
-     * @return Tuple containing buffer address and size, or (0, 0) if error
-     */
-    std::tuple<uint64_t, size_t> get_buffer_info(
-        const std::string& key,
-        const std::optional<ReadConfig>& config = std::nullopt) override;
-
-    /**
      * @brief Get buffers containing the data for multiple keys (batch version)
      * @param keys Vector of keys to get data for
      * @return Vector of std::shared_ptr<BufferHandle> buffers containing the
@@ -304,10 +295,13 @@ class RealClient : public PyClient {
     int64_t getSize(const std::string& key) override;
 
     // Dummy client helper functions that return tl::expected
-    tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>
-    get_buffer_info_dummy_helper(const std::string& key,
-                                 const std::optional<ReadConfig>& config,
-                                 const UUID& client_id);
+    tl::expected<std::string, ErrorCode> get_dummy_helper(
+        const std::string& key, const std::optional<ReadConfig>& config,
+        const UUID& client_id);
+
+    std::vector<tl::expected<std::string, ErrorCode>> get_batch_dummy_helper(
+        const std::vector<std::string>& keys,
+        const std::optional<ReadConfig>& config, const UUID& client_id);
 
     tl::expected<void, ErrorCode> put_dummy_helper(
         const std::string& key, std::span<const char> value,
