@@ -29,18 +29,9 @@ struct ObjectState {
     // An in-place overwrite invalidates the old contents even if a pending
     // REMOVED replica still retains their tier. Consumed on write release.
     bool kv_content_invalidated{false};
-    // Async offload-on-evict: eviction does not try to queue this object's
-    // offload again before this second of the system clock (0: no wait), set
-    // when its copy failed or could not be queued for a reason other than a
-    // full destination. The key stays filed at its rank in the eviction index
-    // (its memory is free), so a round meets it again in its turn and passes
-    // it over until then, and a round that may drop (force_evict under
-    // pressure) ignores it. Fits in the padding after the fields above.
-    uint32_t offload_retry_after{0};
 
     bool HasWorkInFlight() const noexcept {
-        return is_processing || replication_task() || offloading_task() ||
-               promotion_task();
+        return is_processing || replication_task() || promotion_task();
     }
     bool HasTaskFields() const noexcept { return tasks_.has_value(); }
 
@@ -79,23 +70,6 @@ struct ObjectState {
     void ClearReplicationTask() noexcept {
         Clear(&TaskFields::replication_task);
     }
-
-    const OffloadingTask* offloading_task() const noexcept {
-        if (!tasks_ || !tasks_->offloading_task) {
-            return nullptr;
-        }
-        return &*tasks_->offloading_task;
-    }
-    OffloadingTask* offloading_task() noexcept {
-        if (!tasks_ || !tasks_->offloading_task) {
-            return nullptr;
-        }
-        return &*tasks_->offloading_task;
-    }
-    OffloadingTask& EmplaceOffloadingTask(OffloadingTask value) {
-        return Emplace(&TaskFields::offloading_task, std::move(value));
-    }
-    void ClearOffloadingTask() noexcept { Clear(&TaskFields::offloading_task); }
 
     const PromotionTask* promotion_task() const noexcept {
         if (!tasks_ || !tasks_->promotion_task) {
@@ -167,32 +141,11 @@ struct ObjectState {
         }
     }
 
-    // Whether eviction may try to queue this object's offload at `now`.
-    bool OffloadRetryDue(std::chrono::system_clock::time_point now) const {
-        return offload_retry_after == 0 ||
-               SecondsOf(now) >= offload_retry_after;
-    }
-    // Holds eviction's next offload attempt back until at least `until`.
-    void DelayOffloadRetry(std::chrono::system_clock::time_point until) {
-        offload_retry_after = SecondsOf(until) + 1;
-    }
-
    private:
-    static uint32_t SecondsOf(std::chrono::system_clock::time_point at) {
-        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
-                                 at.time_since_epoch())
-                                 .count();
-        return seconds <= 0 ? 0
-               : seconds >= std::numeric_limits<uint32_t>::max() - 1
-                   ? std::numeric_limits<uint32_t>::max() - 1
-                   : static_cast<uint32_t>(seconds);
-    }
-
     struct TaskFields {
         // Present only while is_processing is true (PiecePut).
         HeapOptional<PieceWriteState> piece_write;
         HeapOptional<ReplicationTask> replication_task;
-        HeapOptional<OffloadingTask> offloading_task;
         HeapOptional<PromotionTask> promotion_task;
         // The dynamic replica proposal admitted for this key and not yet
         // started by its CopyStart, and how long the key waits before the next
@@ -229,8 +182,7 @@ struct ObjectState {
 
     void ReleaseIdleTasks() noexcept {
         if (!tasks_->piece_write && !tasks_->replication_task &&
-            !tasks_->offloading_task && !tasks_->promotion_task &&
-            !tasks_->promotion_candidate &&
+            !tasks_->promotion_task && !tasks_->promotion_candidate &&
             !tasks_->dynamic_replication_pending &&
             (tasks_->dynamic_replication_cooldown == TimePoint{} ||
              tasks_->dynamic_replication_cooldown <=
