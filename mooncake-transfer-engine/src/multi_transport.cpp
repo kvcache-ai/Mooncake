@@ -108,6 +108,20 @@ bool isClassicRdma(Transport* transport) {
     const auto& ti = typeid(*transport);
     return ti == typeid(RdmaTransport) || ti == typeid(RdmaTwoSidedTransport);
 }
+
+#ifdef ENABLE_MULTI_PROTOCOL
+// GPU buffers on another host are reachable only through a fabric export in
+// a vPOD shared with this host (UALink); IPC and POSIX fd exports are not.
+bool isFabricReachable(const TransferMetadata::BufferDesc& buffer) {
+#ifdef USE_HIP
+    return buffer.protocol == "hip" &&
+           HipTransport::isFabricReachable(buffer.shm_name);
+#else
+    (void)buffer;
+    return false;
+#endif
+}
+#endif
 }  // namespace
 
 MultiTransport::MultiTransport(std::shared_ptr<TransferMetadata> metadata,
@@ -1523,7 +1537,8 @@ Status MultiTransport::selectTransport(const TransferRequest& entry,
         // cross-host target must skip its hip buffers and fall back to rdma.
         // This makes the intra-node fast path (hip) and the cross-node path
         // (rdma) work automatically from a single multi-protocol segment,
-        // without requiring the operator to set MC_DISABLE_HIP.
+        // without requiring the operator to set MC_DISABLE_HIP. hip buffers
+        // exported as fabric memory stay eligible across hosts of one vPOD.
         const bool local_ipc_reachable = isLocalIpcReachableTarget(
             target_segment_desc->name, local_server_name_);
         std::string chosen;
@@ -1539,7 +1554,7 @@ Status MultiTransport::selectTransport(const TransferRequest& entry,
                 entry.target_offset < start + buffer.length) {
                 if ((buffer.protocol == "hip" || buffer.protocol == "musa" ||
                      buffer.protocol == "shm") &&
-                    !local_ipc_reachable) {
+                    !local_ipc_reachable && !isFabricReachable(buffer)) {
                     continue;
                 }
                 int priority = protocol_priority(buffer.protocol);
@@ -1616,10 +1631,20 @@ Status MultiTransport::mp_selectTransport(const TransferRequest& entry,
     // hip GPU IPC and POSIX SHM cannot reach a remote host; downgrade an
     // explicit intra-node preference to a cross-host-capable transport
     // (mirrors the locality gate in selectTransport). Prefer rdma, then tcp.
+    auto fabric_reachable_target = [&]() {
+        for (const auto& buffer : target_segment_desc->buffers) {
+            if (buffer.protocol == preferred_proto &&
+                entry.target_offset >= buffer.addr &&
+                entry.target_offset < buffer.addr + buffer.length)
+                return isFabricReachable(buffer);
+        }
+        return false;
+    };
     if ((preferred_proto == "hip" || preferred_proto == "musa" ||
          preferred_proto == "shm") &&
         !isLocalIpcReachableTarget(target_segment_desc->name,
-                                   local_server_name_)) {
+                                   local_server_name_) &&
+        !fabric_reachable_target()) {
         std::string fallback;
         for (const char* candidate : {"rdma", "tcp"}) {
             if (std::find(protos.begin(), protos.end(), candidate) !=

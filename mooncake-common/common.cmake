@@ -697,6 +697,25 @@ if(USE_HIP)
     message(STATUS "HIP batched memcpy is enabled")
   endif()
 
+  # Sharing memory across hosts of a UALink vPOD needs fabric handles.
+  set(CMAKE_REQUIRED_INCLUDES ${HIP_INCLUDE_DIRS})
+  set(CMAKE_REQUIRED_DEFINITIONS -D__HIP_PLATFORM_AMD__)
+  check_cxx_source_compiles(
+    "#include <hip/hip_runtime_api.h>
+    int main() {
+      hipMemFabricHandle_t handle;
+      (void)handle;
+      return (int)hipMemHandleTypeFabric +
+             (int)hipDeviceAttributeHandleTypeFabricSupported;
+    }"
+    MC_HIP_HAS_FABRIC_HANDLE)
+  unset(CMAKE_REQUIRED_INCLUDES)
+  unset(CMAKE_REQUIRED_DEFINITIONS)
+  if(MC_HIP_HAS_FABRIC_HANDLE)
+    add_compile_definitions(MC_HIP_HAS_FABRIC_HANDLE)
+    message(STATUS "HIP fabric handles are enabled")
+  endif()
+
   find_program(HIPIFY_PERL_EXECUTABLE hipify-perl)
   if(NOT HIPIFY_PERL_EXECUTABLE)
     message(

@@ -27,6 +27,12 @@ namespace mooncake {
 
 class TransferMetadata;
 
+// GPU-to-GPU transport over mapped device memory. Each registered buffer is
+// shared as one of (see hip_share_handle.h):
+//   - HIP IPC handle (hipMalloc memory, same host),
+//   - POSIX fd (VMM memory with MC_USE_HIP_IPC=0, same host),
+//   - fabric handles (VMM memory on a UALink device), reachable from any
+//     host in the same UALink vPOD.
 class HipTransport : public Transport {
    public:
     HipTransport();
@@ -45,6 +51,10 @@ class HipTransport : public Transport {
     static void* allocatePinnedLocalMemory(size_t length);
 
     static void freePinnedLocalMemory(void* addr);
+
+    // True when shm_name is a fabric export from the vPOD of a local device,
+    // i.e. the buffer is reachable even though it lives on another host.
+    static bool isFabricReachable(const std::string& shm_name);
 
    protected:
     int install(std::string& local_server_name,
@@ -85,6 +95,9 @@ class HipTransport : public Transport {
         uint64_t length;
         // Decides how the mapping is closed.
         hip_share::Kind kind;
+        // Local devices granted access to a fabric mapping, one bit each.
+        // IPC and POSIX fd mappings are accessible from every device.
+        uint64_t access_mask = 0;
     };
 
     // One request, resolved to the device that runs it and the addresses it
@@ -132,10 +145,17 @@ class HipTransport : public Transport {
     int registerLocked(void* addr, size_t length, const std::string& location,
                        bool remote_accessible);
 
+    // Publishes VMM memory on a UALink device as fabric handles. Returns 1,
+    // leaving the buffer to the IPC or POSIX fd path, when it cannot be.
+    int registerFabric(void* addr, size_t length, const std::string& location);
+
+    // Callers hold remap_lock_ exclusively.
+    int grantAccess(OpenedShmEntry& entry, int device);
+
     std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
         remap_entries_;
     RWSpinlock remap_lock_;
-    bool use_fabric_mem_;
+    bool use_posix_fd_;
     bool memcpy_batch_;
 
     std::mutex register_mutex_;
@@ -150,6 +170,8 @@ class HipTransport : public Transport {
         // duplicate it while it is open, and it keeps the allocation alive
         // until closed.
         int export_fd = -1;
+        // Length of a fabric export, which can span several allocations.
+        uint64_t fabric_length = 0;
     };
     std::unordered_map<uint64_t, uint64_t> registered_addr_to_base_;
     std::unordered_map<uint64_t, BaseRegistration> registered_base_refs_;

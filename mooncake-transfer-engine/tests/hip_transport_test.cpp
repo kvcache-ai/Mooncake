@@ -753,26 +753,34 @@ TEST(HipIpcTest, SameProcessOwnersShareAllocation) {
 
 namespace {
 
-// MC_USE_HIP_IPC=0 shares VMM memory through POSIX fds. Read when a
-// transport is constructed and by the pinned allocator.
-class PosixFdMode {
+class ScopedEnv {
    public:
-    PosixFdMode() {
-        const char* old = getenv("MC_USE_HIP_IPC");
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        const char* old = getenv(name);
         if (old) old_ = old;
         had_old_ = old != nullptr;
-        setenv("MC_USE_HIP_IPC", "0", 1);
+        setenv(name, value, 1);
     }
-    ~PosixFdMode() {
+    ~ScopedEnv() {
         if (had_old_)
-            setenv("MC_USE_HIP_IPC", old_.c_str(), 1);
+            setenv(name_, old_.c_str(), 1);
         else
-            unsetenv("MC_USE_HIP_IPC");
+            unsetenv(name_);
     }
 
    private:
+    const char* name_;
     std::string old_;
     bool had_old_ = false;
+};
+
+// MC_USE_HIP_IPC=0 shares VMM memory through POSIX fds. Read when a
+// transport is constructed and by the pinned allocator. On UALink devices
+// the memory would be shared as fabric memory instead.
+class PosixFdMode {
+   private:
+    ScopedEnv posix_fd_{"MC_USE_HIP_IPC", "0"};
+    ScopedEnv no_fabric_{"MC_HIP_FABRIC_DISABLE", "1"};
 };
 
 void* allocVmm(size_t size, uint8_t fill) {

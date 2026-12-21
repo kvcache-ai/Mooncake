@@ -35,6 +35,7 @@
 #include "hip_device_guard.h"
 #include "transfer_metadata.h"
 #include "transport/hip_transport/hip_share_handle.h"
+#include "transport/hip_transport/ualink_topology.h"
 #include "transport/transport.h"
 
 namespace mooncake {
@@ -62,6 +63,10 @@ static_assert(sizeof(hipxFabricHandle) == hip_share::kLegacyPosixFdBytes,
               "legacy POSIX fd share handle layout changed");
 static_assert(sizeof(hipIpcMemHandle_t) == hip_share::kLegacyIpcBytes,
               "legacy IPC share handle layout changed");
+#ifdef MC_HIP_HAS_FABRIC_HANDLE
+static_assert(sizeof(hipMemFabricHandle_t) <= hip_share::kMaxHandleBytes,
+              "fabric handle does not fit the share descriptor");
+#endif
 
 // RAII wrapper for file descriptor management
 struct FdGuard {
@@ -368,16 +373,17 @@ static int getNumEvents() {
     return kDefaultNumEvents;
 }
 
-static bool supportFabricMem() {
-    // By default, use IPC mode. Fabric memory is enabled only when
-    // MC_USE_HIP_IPC=0 or MC_USE_NVLINK_IPC=0 is explicitly set.
+static bool posixFdMode() {
+    // By default, use IPC mode. Same-host sharing of VMM memory through POSIX
+    // fds is enabled only when MC_USE_HIP_IPC=0 or MC_USE_NVLINK_IPC=0 is
+    // explicitly set.
     const char* hip_ipc = getenv("MC_USE_HIP_IPC");
     const char* nvlink_ipc = getenv("MC_USE_NVLINK_IPC");
 
-    bool fabric_enabled = (hip_ipc && strcmp(hip_ipc, "0") == 0) ||
-                          (nvlink_ipc && strcmp(nvlink_ipc, "0") == 0);
+    bool posix_fd = (hip_ipc && strcmp(hip_ipc, "0") == 0) ||
+                    (nvlink_ipc && strcmp(nvlink_ipc, "0") == 0);
 
-    if (!fabric_enabled) {
+    if (!posix_fd) {
         return false;
     }
 
@@ -393,7 +399,7 @@ static bool supportFabricMem() {
     }
 
     // Check if all devices support virtual memory management,
-    // which is required for fabric memory operations
+    // which is required for POSIX fd sharing
     for (int device_id = 0; device_id < num_devices; ++device_id) {
         hipDevice_t device;
         if (!checkHip(hipDeviceGet(&device, device_id),
@@ -416,14 +422,309 @@ static bool supportFabricMem() {
     return true;
 }
 
+#ifdef MC_HIP_HAS_FABRIC_HANDLE
+// The attribute only says the GPU has UALink; an accelerator that is not
+// provisioned yet still creates fabric allocations and fails at export. Every
+// step is expected to fail off-fabric, so each sticky error is consumed here
+// rather than surfacing at an unrelated call later.
+static bool fabricRoundTrip(int device) {
+    int supported = 0;
+    if (hipDeviceGetAttribute(&supported,
+                              hipDeviceAttributeHandleTypeFabricSupported,
+                              device) != hipSuccess ||
+        !supported) {
+        (void)hipGetLastError();
+        return false;
+    }
+    // hipMemImportFromShareableHandle imports onto the current device.
+    HipDeviceGuard guard(device);
+    if (!guard.set_ok()) {
+        (void)hipGetLastError();
+        return false;
+    }
+    hipMemAllocationProp prop = {};
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id = device;
+    prop.requestedHandleType = hipMemHandleTypeFabric;
+    size_t granularity = 0;
+    if (hipMemGetAllocationGranularity(&granularity, &prop,
+                                       hipMemAllocationGranularityMinimum) !=
+            hipSuccess ||
+        granularity == 0) {
+        (void)hipGetLastError();
+        return false;
+    }
+    hipMemGenericAllocationHandle_t handle;
+    if (hipMemCreate(&handle, granularity, &prop, 0) != hipSuccess) {
+        (void)hipGetLastError();
+        return false;
+    }
+    hipMemFabricHandle_t shared = {};
+    hipMemGenericAllocationHandle_t imported;
+    const bool ok =
+        hipMemExportToShareableHandle(&shared, handle, hipMemHandleTypeFabric,
+                                      0) == hipSuccess &&
+        hipMemImportFromShareableHandle(&imported, &shared,
+                                        hipMemHandleTypeFabric) == hipSuccess;
+    if (ok)
+        (void)hipMemRelease(imported);
+    else
+        (void)hipGetLastError();
+    (void)hipMemRelease(handle);
+    if (!ok) {
+        LOG(WARNING) << "HipTransport: device " << device
+                     << " reports UALink but cannot export or import a fabric "
+                        "handle (accelerator not provisioned?); fabric "
+                        "sharing is disabled on it";
+    }
+    return ok;
+}
+#endif
+
+// Whether memory on `device` is shared through fabric handles.
+static bool deviceSupportsFabric(int device) {
+#ifdef MC_HIP_HAS_FABRIC_HANDLE
+    if (ualink::fabricDisabledByEnv()) return false;
+    static std::mutex mutex;
+    static std::map<int, bool> cache;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = cache.find(device);
+    if (it != cache.end()) return it->second;
+    const bool supported = fabricRoundTrip(device);
+    cache[device] = supported;
+    return supported;
+#else
+    (void)device;
+    return false;
+#endif
+}
+
+// Whether addr is VMM memory created with the fabric handle type.
+static bool isFabricAllocation(void* addr) {
+#ifdef MC_HIP_HAS_FABRIC_HANDLE
+    hipMemGenericAllocationHandle_t handle;
+    if (hipMemRetainAllocationHandle(&handle, addr) != hipSuccess) {
+        (void)hipGetLastError();
+        return false;
+    }
+    hipMemAllocationProp prop = {};
+    hipError_t err = hipMemGetAllocationPropertiesFromHandle(&prop, handle);
+    (void)hipMemRelease(handle);
+    if (err != hipSuccess) {
+        (void)hipGetLastError();
+        return false;
+    }
+    return (static_cast<int>(prop.requestedHandleTypes) &
+            static_cast<int>(hipMemHandleTypeFabric)) != 0;
+#else
+    (void)addr;
+    return false;
+#endif
+}
+
+static const std::vector<ualink::VpodInfo>& localVpods() {
+    static const std::vector<ualink::VpodInfo> vpods = []() {
+        std::vector<ualink::VpodInfo> result;
+        int count = 0;
+        if (hipGetDeviceCount(&count) != hipSuccess) {
+            (void)hipGetLastError();
+            return result;
+        }
+        for (int device = 0; device < count; ++device) {
+            char bdf[64] = {0};
+            if (hipDeviceGetPCIBusId(bdf, sizeof(bdf), device) != hipSuccess) {
+                (void)hipGetLastError();
+                result.emplace_back();
+                continue;
+            }
+            result.push_back(ualink::resolveVpod(bdf));
+        }
+        return result;
+    }();
+    return vpods;
+}
+
+static ualink::VpodInfo localVpod(int device) {
+    const auto& vpods = localVpods();
+    if (device < 0 || static_cast<size_t>(device) >= vpods.size()) return {};
+    return vpods[device];
+}
+
+#ifdef MC_HIP_HAS_FABRIC_HANDLE
+static size_t fabricMapAlignment() {
+    static const size_t alignment = []() -> size_t {
+        hipMemAllocationProp prop = {};
+        prop.type = hipMemAllocationTypePinned;
+        prop.location.type = hipMemLocationTypeDevice;
+        prop.location.id = 0;
+        prop.requestedHandleType = hipMemHandleTypeFabric;
+        size_t granularity = 0;
+        if (hipMemGetAllocationGranularity(
+                &granularity, &prop, hipMemAllocationGranularityRecommended) !=
+            hipSuccess) {
+            (void)hipGetLastError();
+            return 0;
+        }
+        return granularity;
+    }();
+    return alignment;
+}
+#endif
+
+// Maps every chunk of a fabric export into one contiguous VA range. Access
+// is granted separately, per device.
+static int importFabric(const hip_share::Descriptor& share, uint64_t length,
+                        void** base_out) {
+#ifdef MC_HIP_HAS_FABRIC_HANDLE
+    uint64_t total = 0;
+    for (const auto& chunk : share.chunks) total += chunk.size;
+    if (total != length) {
+        LOG(ERROR) << "HipTransport: fabric chunks cover " << total
+                   << " bytes but buffer length is " << length;
+        return ERR_INVALID_ARGUMENT;
+    }
+    void* base = nullptr;
+    if (!checkHip(hipMemAddressReserve((hipDeviceptr_t*)&base, length,
+                                       fabricMapAlignment(), nullptr, 0),
+                  "HipTransport: hipMemAddressReserve failed")) {
+        return ERR_MEMORY;
+    }
+    size_t mapped = 0;
+    auto rollback = [&]() {
+        for (size_t i = 0; i < mapped; ++i) {
+            const auto& chunk = share.chunks[i];
+            (void)hipMemUnmap((hipDeviceptr_t)((char*)base + chunk.offset),
+                              chunk.size);
+        }
+        (void)hipMemAddressFree((hipDeviceptr_t)base, length);
+    };
+    for (const auto& chunk : share.chunks) {
+        hipMemFabricHandle_t fabric_handle = {};
+        memcpy(fabric_handle.data, chunk.handle.data(),
+               std::min(chunk.handle.size(), sizeof(fabric_handle.data)));
+        hipMemGenericAllocationHandle_t handle;
+        if (!checkHip(hipMemImportFromShareableHandle(&handle, &fabric_handle,
+                                                      hipMemHandleTypeFabric),
+                      "HipTransport: fabric handle import failed")) {
+            rollback();
+            return ERR_MEMORY;
+        }
+        hipError_t err = hipMemMap((hipDeviceptr_t)((char*)base + chunk.offset),
+                                   chunk.size, 0, handle, 0);
+        // The mapping keeps the allocation alive.
+        (void)hipMemRelease(handle);
+        if (!checkHip(err, "HipTransport: hipMemMap of fabric chunk failed")) {
+            rollback();
+            return ERR_MEMORY;
+        }
+        ++mapped;
+    }
+    *base_out = base;
+    return 0;
+#else
+    (void)share;
+    (void)length;
+    (void)base_out;
+    LOG(ERROR) << "HipTransport: built without HIP fabric handle support";
+    return ERR_NOT_IMPLEMENTED;
+#endif
+}
+
+// Exports [addr, addr + length) as fabric handles, one per backing
+// allocation. The published range is widened to whole allocations.
+static int exportFabric(void* addr, size_t length, int device,
+                        TransferMetadata::BufferDesc& desc) {
+#ifdef MC_HIP_HAS_FABRIC_HANDLE
+    hip_share::Descriptor share;
+    share.kind = hip_share::Kind::kFabric;
+    share.owner_pid = getpid();
+    share.owner_device = device;
+    auto vpod = localVpod(device);
+    if (vpod.valid) {
+        share.ppod_id = vpod.ppod_id;
+        share.vpod_id = vpod.vpod_id;
+    }
+
+    const uint64_t end = (uint64_t)addr + length;
+    uint64_t cursor = (uint64_t)addr;
+    uint64_t region_base = 0;
+    while (cursor < end) {
+        hipMemGenericAllocationHandle_t handle;
+        if (hipMemRetainAllocationHandle(&handle, (void*)cursor) !=
+            hipSuccess) {
+            (void)hipGetLastError();
+            LOG(WARNING) << "HipTransport: " << (void*)cursor
+                         << " is not backed by a VMM allocation";
+            return ERR_INVALID_ARGUMENT;
+        }
+        hipDeviceptr_t base = nullptr;
+        size_t size = 0;
+        hipError_t err =
+            hipMemGetAddressRange(&base, &size, (hipDeviceptr_t)cursor);
+        hipMemFabricHandle_t fabric_handle = {};
+        if (err == hipSuccess)
+            err = hipMemExportToShareableHandle(&fabric_handle, handle,
+                                                hipMemHandleTypeFabric, 0);
+        (void)hipMemRelease(handle);
+        if (err != hipSuccess || size == 0) {
+            (void)hipGetLastError();
+            LOG(WARNING) << "HipTransport: fabric export at " << (void*)cursor
+                         << " failed: " << hipGetErrorString(err);
+            return ERR_INVALID_ARGUMENT;
+        }
+        if (share.chunks.empty()) region_base = (uint64_t)base;
+        hip_share::Chunk chunk;
+        chunk.offset = (uint64_t)base - region_base;
+        chunk.size = size;
+        chunk.handle.assign(fabric_handle.data,
+                            fabric_handle.data + sizeof(fabric_handle.data));
+        if (chunk.offset !=
+            (share.chunks.empty()
+                 ? 0
+                 : share.chunks.back().offset + share.chunks.back().size)) {
+            LOG(WARNING) << "HipTransport: allocations under " << addr
+                         << " are not virtually contiguous";
+            return ERR_INVALID_ARGUMENT;
+        }
+        share.chunks.push_back(std::move(chunk));
+        cursor = (uint64_t)base + size;
+    }
+
+    desc.addr = region_base;
+    desc.length = cursor - region_base;
+    desc.shm_name = hip_share::encodeToShmName(share);
+    if (globalConfig().trace) {
+        LOG(INFO) << "HipTransport: fabric export " << addr << " +" << length
+                  << " -> base " << (void*)region_base << " +" << desc.length
+                  << " in " << share.chunks.size() << " chunk(s), vpod "
+                  << (vpod.valid ? std::to_string(vpod.vpod_id) : "none");
+    }
+    return 0;
+#else
+    (void)addr;
+    (void)length;
+    (void)device;
+    (void)desc;
+    return ERR_NOT_IMPLEMENTED;
+#endif
+}
+
 HipTransport::HipTransport()
-    : use_fabric_mem_(supportFabricMem()),
+    : use_posix_fd_(posixFdMode()),
       memcpy_batch_(memcpyBatchEnabled()),
       stream_pool_(getNumStreams()),
       event_pool_(getNumEvents()) {
-    LOG(INFO) << "HipTransport: memcpy_batch=" << memcpy_batch_;
+    const auto vpod = localVpod(0);
+    LOG(INFO) << "HipTransport: memcpy_batch=" << memcpy_batch_
+              << " posix_fd=" << use_posix_fd_
+              << " fabric=" << deviceSupportsFabric(0) << " vpod="
+              << (vpod.valid ? std::to_string(vpod.vpod_id) + "@" +
+                                   (vpod.ppod_id.empty() ? "*" : vpod.ppod_id) +
+                                   " (" + vpod.source + ")"
+                             : std::string("none"));
     // Enable P2P access for IPC mode
-    if (!use_fabric_mem_) {
+    if (!use_posix_fd_) {
         int num_devices = 0;
         if (!checkHip(hipGetDeviceCount(&num_devices),
                       "HipTransport: hipGetDeviceCount failed")) {
@@ -441,7 +742,7 @@ HipTransport::~HipTransport() {
     {
         std::lock_guard<std::mutex> lock(register_mutex_);
         for (auto& [base, registration] : registered_base_refs_) {
-            if (!use_fabric_mem_) {
+            if (!use_posix_fd_) {
                 removeLocalIpcExport(base, registration.shm_name);
             }
             if (registration.export_fd >= 0) close(registration.export_fd);
@@ -679,6 +980,8 @@ Status HipTransport::prepareRequest(const TransferRequest& request,
             return Status::InvalidArgument("failed to set device context");
         }
         cache.current_device = device_id;
+        // A fabric mapping is accessible only from the devices granted it.
+        cache.target_id = UINT64_MAX;
     }
 
     uint64_t dest_addr = request.target_offset;
@@ -893,8 +1196,11 @@ int HipTransport::registerLocked(void* addr, size_t length,
         LOG(INFO) << "register memory: addr " << addr << ", length " << length;
     }
 
+    int fabric_rc = registerFabric(addr, length, location);
+    if (fabric_rc != 1) return fabric_rc;
+
     // IPC-based memory registration
-    if (!use_fabric_mem_) {
+    if (!use_posix_fd_) {
         // Only device memory can be exported via HIP IPC. Callers that register
         // a batch across all transports (e.g. SGLang's PD metadata/aux buffers,
         // which live in host memory) also hand those host buffers to this
@@ -1061,6 +1367,67 @@ int HipTransport::registerLocked(void* addr, size_t length,
     }
 }
 
+int HipTransport::registerFabric(void* addr, size_t length,
+                                 const std::string& location) {
+    const int device = pointerDevice(addr);
+    if (device < 0 || !deviceSupportsFabric(device) ||
+        !isFabricAllocation(addr)) {
+        return 1;
+    }
+
+    // Re-registering the same address is idempotent; a sub-range of an
+    // already published buffer just takes another reference.
+    if (registered_addr_to_base_.count((uint64_t)addr)) return 0;
+    void* alloc_base = nullptr;
+    size_t alloc_size = 0;
+    if (!checkHip(hipMemGetAddressRange((hipDeviceptr_t*)&alloc_base,
+                                        &alloc_size, (hipDeviceptr_t)addr),
+                  "HipTransport: hipMemGetAddressRange failed")) {
+        return -1;
+    }
+    const uint64_t base = (uint64_t)alloc_base;
+    auto it = registered_base_refs_.find(base);
+    if (it != registered_base_refs_.end()) {
+        // Published through IPC or a POSIX fd.
+        if (it->second.fabric_length == 0) return 1;
+        if ((uint64_t)addr + length > base + it->second.fabric_length) {
+            // Publishing a wider buffer would leave peers with the narrower
+            // mapping of the old one.
+            LOG(ERROR) << "HipTransport: " << addr << " +" << length
+                       << " runs past the fabric buffer published at "
+                       << alloc_base << " +" << it->second.fabric_length
+                       << "; register the enclosing range first";
+            return ERR_INVALID_ARGUMENT;
+        }
+        it->second.refs++;
+        registered_addr_to_base_[(uint64_t)addr] = base;
+        return 0;
+    }
+
+    BufferDesc desc;
+    if (exportFabric(addr, length, device, desc)) {
+        LOG(WARNING) << "HipTransport: " << addr
+                     << " is not fabric-exportable, falling back to "
+                     << (use_posix_fd_ ? "POSIX fd" : "IPC");
+        return 1;
+    }
+    desc.name = location;
+#ifdef ENABLE_MULTI_PROTOCOL
+    desc.protocol = "hip";
+#endif
+    int rc = metadata_->addLocalMemoryBuffer(desc, true);
+    if (rc) {
+        // addLocalMemoryBuffer appends the desc before publishing it; drop
+        // the leftover so a failed registration leaves nothing behind for a
+        // later rollback or unregister to miss.
+        metadata_->removeLocalMemoryBuffer((void*)base, isOwnDesc, false);
+        return rc;
+    }
+    registered_addr_to_base_[(uint64_t)addr] = base;
+    registered_base_refs_[base] = {1, {}, -1, desc.length};
+    return 0;
+}
+
 int HipTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
     // Hold register_mutex_ through the metadata removal, mirroring the
     // register path, so a concurrent register of another sub-range cannot
@@ -1094,7 +1461,7 @@ int HipTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
     // physical page.
     auto reg_it = registered_base_refs_.find(base);
     if (--reg_it->second.refs > 0) return 0;
-    if (!use_fabric_mem_) removeLocalIpcExport(base, reg_it->second.shm_name);
+    if (!use_posix_fd_) removeLocalIpcExport(base, reg_it->second.shm_name);
     if (reg_it->second.export_fd >= 0) close(reg_it->second.export_fd);
     registered_base_refs_.erase(reg_it);
     return metadata_->removeLocalMemoryBuffer((void*)base, isOwnDesc,
@@ -1120,12 +1487,21 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                 if (buffer) *buffer = {entry.addr, entry.length, mapped};
                 return 0;
             };
+            // Fabric mappings are granted to the device running the copy.
+            int device = -1;
+            auto accessible = [&](const OpenedShmEntry& opened) {
+                if (opened.kind != hip_share::Kind::kFabric) return true;
+                if (device < 0 && hipGetDevice(&device) != hipSuccess) {
+                    device = 0;
+                }
+                return device < 64 && (opened.access_mask >> device) & 1;
+            };
             // Check if already remapped (shared lock)
             remap_lock_.lockShared();
-            if (remap_entries_.count(std::make_pair(target_id, entry.addr))) {
-                auto shm_addr =
-                    remap_entries_[std::make_pair(target_id, entry.addr)]
-                        .shm_addr;
+            auto it =
+                remap_entries_.find(std::make_pair(target_id, entry.addr));
+            if (it != remap_entries_.end() && accessible(it->second)) {
+                auto shm_addr = it->second.shm_addr;
                 remap_lock_.unlockShared();
                 return found((uint64_t)shm_addr);
             }
@@ -1134,7 +1510,7 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
             // Exported by this process: copy to it directly. Never cached, so
             // once its owner unregisters it or is destroyed, the next transfer
             // misses here and fails on the IPC path below.
-            if (!use_fabric_mem_ &&
+            if (!use_posix_fd_ &&
                 isLocalIpcExport(entry.addr, entry.shm_name)) {
                 return found(entry.addr);
             }
@@ -1162,6 +1538,9 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                     case hip_share::Kind::kPosixFd:
                         rc = openShareableHandle(raw, entry.length, &shm_addr);
                         break;
+                    case hip_share::Kind::kFabric:
+                        rc = importFabric(share, entry.length, &shm_addr);
+                        break;
                     default:
                         LOG(ERROR)
                             << "HipTransport: cannot open a "
@@ -1181,15 +1560,58 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                     shm_entry;
             }
 
-            // Calculate relocated address
-            auto shm_addr =
-                remap_entries_[std::make_pair(target_id, entry.addr)].shm_addr;
-            return found((uint64_t)shm_addr);
+            auto& opened =
+                remap_entries_[std::make_pair(target_id, entry.addr)];
+            if (!accessible(opened) && grantAccess(opened, device)) {
+                return -1;
+            }
+            return found((uint64_t)opened.shm_addr);
         }
     }
     LOG(ERROR) << "Requested address " << (void*)dest_addr << " to "
                << (void*)(dest_addr + length) << " not found!";
     return ERR_INVALID_ARGUMENT;
+}
+
+int HipTransport::grantAccess(OpenedShmEntry& entry, int device) {
+    hipMemAccessDesc access = {};
+    access.location.type = hipMemLocationTypeDevice;
+    access.location.id = device;
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    if (!checkHip(hipMemSetAccess((hipDeviceptr_t)entry.shm_addr, entry.length,
+                                  &access, 1),
+                  "HipTransport: hipMemSetAccess on imported buffer failed")) {
+        return ERR_MEMORY;
+    }
+    if (device >= 0 && device < 64) entry.access_mask |= 1ull << device;
+    return 0;
+}
+
+bool HipTransport::isFabricReachable(const std::string& shm_name) {
+    if (ualink::fabricDisabledByEnv()) return false;
+    static std::mutex mutex;
+    static std::unordered_map<std::string, bool> cache;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = cache.find(shm_name);
+        if (it != cache.end()) return it->second;
+    }
+    hip_share::Descriptor share;
+    bool reachable = hip_share::decodeFromShmName(shm_name, share) &&
+                     share.kind == hip_share::Kind::kFabric;
+    if (reachable) {
+        reachable = false;
+        for (const auto& vpod : localVpods()) {
+            if (ualink::sameVpod(vpod, share.ppod_id, share.vpod_id)) {
+                reachable = true;
+                break;
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    if (cache.size() >= 4096) cache.clear();
+    cache[shm_name] = reachable;
+    return reachable;
 }
 
 int HipTransport::registerLocalMemoryBatch(
@@ -1215,7 +1637,12 @@ int HipTransport::unregisterLocalMemoryBatch(
 }
 
 void* HipTransport::allocatePinnedLocalMemory(size_t size) {
-    if (!supportFabricMem()) {
+    int hipDev;
+    if (!checkHip(hipGetDevice(&hipDev), "HipTransport: hipGetDevice failed")) {
+        return nullptr;
+    }
+    const bool fabric = deviceSupportsFabric(hipDev);
+    if (!fabric && !posixFdMode()) {
         void* ptr = nullptr;
         if (!checkHip(hipMalloc(&ptr, size),
                       "HipTransport: hipMalloc failed")) {
@@ -1229,12 +1656,7 @@ void* HipTransport::allocatePinnedLocalMemory(size_t size) {
     hipMemAllocationProp prop = {};
     hipMemGenericAllocationHandle_t handle;
     void* ptr = nullptr;
-    int hipDev;
     int flag = 0;
-
-    if (!checkHip(hipGetDevice(&hipDev), "HipTransport: hipGetDevice failed")) {
-        return nullptr;
-    }
 
     if (!checkHip(hipDeviceGet(&currentDev, hipDev),
                   "HipTransport: hipDeviceGet failed")) {
@@ -1243,7 +1665,12 @@ void* HipTransport::allocatePinnedLocalMemory(size_t size) {
 
     prop.type = hipMemAllocationTypePinned;
     prop.location.type = hipMemLocationTypeDevice;
+#ifdef MC_HIP_HAS_FABRIC_HANDLE
+    prop.requestedHandleType =
+        fabric ? hipMemHandleTypeFabric : HIPX_MEM_HANDLE_TYPE_POSIX_FD;
+#else
     prop.requestedHandleType = HIPX_MEM_HANDLE_TYPE_POSIX_FD;
+#endif
     prop.location.id = currentDev;
 
     hipError_t result = hipDeviceGetAttribute(
