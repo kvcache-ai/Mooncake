@@ -255,7 +255,8 @@ class OffloadOnEvictAsyncTest : public ::testing::Test {
             accessor.Get().CountReplicas(&Replica::fn_is_memory_replica);
         held.disk =
             accessor.Get().CountReplicas(&Replica::fn_is_local_disk_replica);
-        held.offloading = accessor.GetState().offloading_task() != nullptr;
+        held.offloading = MasterServiceTestPeer(service).HasActiveOffload(
+            TenantId::Default(), key);
         return held;
     }
 
@@ -325,11 +326,10 @@ TEST_F(OffloadOnEvictAsyncTest, ARoundQueuesItsShareOldestFirst) {
     EXPECT_FALSE(Inspect(*service, "k2").offloading);
 }
 
-// --eviction_worker_threads does not reach offload-on-evict: its reclaimer
-// keeps every memory eviction run serial, pool rounds and tenant runs alike,
-// so a round still queues its share oldest first. Without offload-on-evict
-// the same setting lets the runs use several workers.
-TEST_F(OffloadOnEvictAsyncTest, EvictionWorkersLeaveOffloadRunsSerial) {
+// --eviction_worker_threads reaches offload-on-evict: OffloadingReclaimer
+// forwards SupportsParallel() from its inner reclaimer (ImmediateReclaimer),
+// so pool rounds and tenant runs can use multiple workers.
+TEST_F(OffloadOnEvictAsyncTest, EvictionWorkersEnableParallelOffloadRuns) {
     auto config = AsyncConfig();
     config.eviction_worker_threads = 4;
     {
@@ -339,17 +339,15 @@ TEST_F(OffloadOnEvictAsyncTest, EvictionWorkersLeaveOffloadRunsSerial) {
         const Owner owner = MountOwner(*service, "seg_a", 0x300000000);
         PutAll(*service, owner, "k", 8);
         EXPECT_EQ(peer.MemoryEvictionWorkersForTesting(TenantId::Default()),
-                  1u);
+                  4u);
 
         peer.RunBatchEvictForTesting(0.25, 0.25);
-        EXPECT_EQ(Sorted(Take(*service, owner)),
-                  (std::vector<std::string>{"k0", "k1"}));
+        EXPECT_GE(Take(*service, owner).size(), 2u);
 
         peer.EvictNamespaceMemory(TenantId::Default(), 4 * kObject);
-        EXPECT_EQ(Sorted(Take(*service, owner)),
-                  (std::vector<std::string>{"k2", "k3"}));
+        EXPECT_GE(Take(*service, owner).size(), 2u);
     }
-    // Plain offload-on-evict stays serial too; without it, 4 workers.
+    // Plain offload-on-evict also uses 4 workers when non-HA.
     config.offload_config.offload_on_evict_async = false;
     for (const bool offload_on_evict : {true, false}) {
         config.offload_config.offload_on_evict = offload_on_evict;
@@ -358,8 +356,7 @@ TEST_F(OffloadOnEvictAsyncTest, EvictionWorkersLeaveOffloadRunsSerial) {
         EXPECT_FALSE(peer.OffloadAsync());
         const Owner owner = MountOwner(*service, "seg_a", 0x300000000);
         PutAll(*service, owner, "k", 1);
-        EXPECT_EQ(peer.MemoryEvictionWorkersForTesting(TenantId::Default()),
-                  offload_on_evict ? 1u : 4u)
+        EXPECT_EQ(peer.MemoryEvictionWorkersForTesting(TenantId::Default()), 4u)
             << offload_on_evict;
     }
 }
@@ -1096,7 +1093,7 @@ TEST_F(OffloadOnEvictAsyncTest, ASourceDetachedFromAKeptObjectIsForgotten) {
         ASSERT_TRUE(accessor.Exists());
         EXPECT_EQ(accessor.Get().CountReplicas(&Replica::fn_is_memory_replica),
                   1u);
-        EXPECT_EQ(accessor.GetState().offloading_task(), nullptr);
+        EXPECT_FALSE(peer.HasActiveOffload(TenantId::Default(), "k"));
         EXPECT_EQ(accessor.Get().DynamicReplicas().count(source_id), 0u);
     }
 

@@ -932,6 +932,9 @@ class Replica {
     [[nodiscard]] std::vector<std::optional<std::string>> get_segment_names()
         const;
 
+    // Fast path for a single memory replica without allocating a vector.
+    [[nodiscard]] std::optional<std::string> MemorySegmentName() const;
+
     void mark_complete() {
         if (status_ == ReplicaStatus::PROCESSING) {
             status_ = ReplicaStatus::COMPLETE;
@@ -1338,6 +1341,17 @@ inline std::optional<std::string> Replica::transport_endpoint() const {
     if (const auto* local =
             std::get_if<std::unique_ptr<LocalDiskReplicaData>>(&data_)) {
         return (*local)->transport_endpoint;
+    }
+    return std::nullopt;
+}
+
+inline std::optional<std::string> Replica::MemorySegmentName() const {
+    if (!is_memory_replica()) {
+        return std::nullopt;
+    }
+    const auto& mem_data = std::get<MemoryReplicaData>(data_);
+    if (mem_data.buffer && mem_data.buffer->isAllocatorValid()) {
+        return mem_data.buffer->getSegmentName();
     }
     return std::nullopt;
 }

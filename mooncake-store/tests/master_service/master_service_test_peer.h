@@ -77,12 +77,12 @@ class MasterServiceTestPeer {
     bool OffloadAsync() const { return service_.offload_async_; }
     size_t OffloadOwnerRoom() const { return service_.offload_owner_room(); }
     // Eviction's copies in flight (pending or taken), as
-    // LocalSsdTaskDispatcher counts them.
+    // OffloadManager counts them.
     class OffloadsInFlightView {
        public:
         explicit OffloadsInFlightView(
-            const mooncake::LocalSsdTaskDispatcher& task_dispatcher)
-            : task_dispatcher_(task_dispatcher) {}
+            const mooncake::OffloadManager& offload_manager)
+            : offload_manager_(offload_manager) {}
         uint64_t objects() const { return Sum(nullptr, nullptr, false); }
         uint64_t objects(const UUID& owner) const {
             return Sum(&owner, nullptr, false);
@@ -95,7 +95,7 @@ class MasterServiceTestPeer {
         // copying them.
         size_t detached_sources() const {
             size_t count = 0;
-            for (const auto& owner : task_dispatcher_.GetOffloadStates()) {
+            for (const auto& owner : offload_manager_.GetOffloadStates()) {
                 count += owner.detached_sources;
             }
             return count;
@@ -106,17 +106,21 @@ class MasterServiceTestPeer {
                      bool bytes) const {
             uint64_t sum = 0;
             for (const auto& state :
-                 task_dispatcher_.GetOffloadStates(tenant_id)) {
+                 offload_manager_.GetOffloadStates(tenant_id)) {
                 if (owner == nullptr || state.client_id == *owner) {
                     sum += bytes ? state.bytes() : state.objects();
                 }
             }
             return sum;
         }
-        const mooncake::LocalSsdTaskDispatcher& task_dispatcher_;
+        const mooncake::OffloadManager& offload_manager_;
     };
     OffloadsInFlightView OffloadsInFlight() const {
-        return OffloadsInFlightView(service_.local_ssd_task_dispatcher_);
+        return OffloadsInFlightView(service_.offload_manager_);
+    }
+    bool HasActiveOffload(const TenantId& tenant_id,
+                          std::string_view key) const {
+        return service_.offload_manager_.HasActiveOffload(tenant_id, key);
     }
     // Sets the offload_evict gauges (pending, stalled bytes) now.
     void PublishOffloadGaugesForTesting() {
@@ -748,12 +752,20 @@ class MasterServiceTestPeer {
     }
 
     tl::expected<void, ErrorCode> PushOffloadingQueue(
-        const ObjectIdentity& object_id, Replica& replica,
-        std::vector<UUID>* mirror_clients = nullptr) {
-        auto queued =
-            service_.PushOffloadingQueue(object_id, replica, mirror_clients);
-        if (!queued) {
-            return tl::make_unexpected(queued.error());
+        const ObjectIdentity& object_id, Replica& replica) {
+        OffloadManager::StartOptions opts;
+        opts.enqueue.pending_limit =
+            service_.offload_config_.offloading_queue_limit;
+        Replica* ptr = &replica;
+        auto pushed = service_.offload_manager_.Start(
+            object_id.tenant_id, object_id.user_key,
+            std::span<Replica* const>(&ptr, 1), opts);
+        if (pushed.result != eviction::OffloadQueue::Pushed::Result::kQueued) {
+            return tl::make_unexpected(
+                pushed.result ==
+                        eviction::OffloadQueue::Pushed::Result::kOwnerFull
+                    ? ErrorCode::KEYS_ULTRA_LIMIT
+                    : ErrorCode::UNABLE_OFFLOADING);
         }
         return {};
     }

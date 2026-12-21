@@ -104,11 +104,11 @@ TEST(ObjectRouteTest, PublishMakesTheObjectReachableUnderItsKey) {
 TEST(ObjectRouteTest, ClearingTasksReclaimsOnlyIdleState) {
     route::ObjectState state;
     EXPECT_FALSE(state.HasTaskFields());
-    state.ClearOffloadingTask();
+    state.ClearReplicationTask();
     EXPECT_FALSE(state.HasTaskFields());
-    state.EmplaceOffloadingTask({});
+    state.EmplaceReplicationTask({});
     state.EmplacePromotionTask({});
-    state.ClearOffloadingTask();
+    state.ClearReplicationTask();
     ASSERT_NE(state.promotion_task(), nullptr);
     EXPECT_TRUE(state.HasWorkInFlight());
     state.ClearPromotionTask();
@@ -818,22 +818,22 @@ TEST(ObjectRouteTest, WriteCursorChangesMetadataAndState) {
     for (const char* key : {"k1", "k2"}) {
         auto guard = route.WriteKey(key);
         test::PublishEnvelope(guard);
-        guard.state().EmplaceOffloadingTask({});
+        guard.state().EmplaceReplicationTask({});
     }
 
     // A write cursor may change a task, but not whether the object has work
     // in flight: it does not run the observer.
     for (auto object : route.WriteCursor()) {
         object.metadata().MutablePart(0).SetChecksum(42);
-        object.state().offloading_task()->mirror_clients.push_back(UUID{3, 4});
+        object.state().replication_task()->replica_ids.push_back(42);
     }
     for (const char* key : {"k1", "k2"}) {
         auto guard = route.Read(key);
         ASSERT_TRUE(guard.has_value());
         ASSERT_TRUE(guard->metadata().GetPart(0).checksum().has_value());
         EXPECT_EQ(*guard->metadata().GetPart(0).checksum(), 42u);
-        ASSERT_TRUE(guard->state().offloading_task());
-        EXPECT_EQ(guard->state().offloading_task()->mirror_clients.size(), 1u);
+        ASSERT_TRUE(guard->state().replication_task());
+        EXPECT_EQ(guard->state().replication_task()->replica_ids.size(), 1u);
     }
 }
 

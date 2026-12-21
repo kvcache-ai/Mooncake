@@ -49,6 +49,7 @@
 #include "local_ssd/manager.h"
 #include "local_ssd/mount_lock.h"
 #include "local_ssd/task_dispatcher.h"
+#include "offload/offload_manager.h"
 #include "tenant/quota_policy.h"
 #include "types.h"
 #include "weight_store_manager.h"
@@ -1717,7 +1718,7 @@ class MasterService {
     };
     AsyncEvictionTick RunAsyncMemoryEviction();
     // Async: when the eviction thread last swept what expired, all of it
-    // (DiscardExpired) or the offloads alone (EndExpiredOffloads).
+    // (DiscardExpired) or the offloads alone (ReapExpiredOffloads).
     struct AsyncSweeps {
         std::chrono::system_clock::time_point all;
         std::chrono::system_clock::time_point offloads;
@@ -1745,30 +1746,29 @@ class MasterService {
     size_t offload_owner_room() const;
     // Async: sets the offload_evict gauges from the copies in flight.
     void PublishOffloadEvictGauges();
-    // Async, under the key's lock, as the object (or the replica the copy
-    // reads) goes: cancels a copy still queued, or, when a store already
-    // took it, hands its source replica to the copies in flight
-    // (LocalSsdTaskDispatcher::DetachOffloadSource), so its memory is not
-    // reused while a store reads it. Either way the task goes.
-    void DetachOrCancelOffload(ObjectMetadata& metadata,
-                               route::ObjectState& state,
-                               const ObjectIdentity& object_id);
-    // Under master_state_mutex_: the tracked offloads in `ended` ended
-    // without a report (their client went, or they expired); each takes its
-    // client off its task, and the task goes with its last one.
-    void EndOffloads(
-        const std::vector<LocalSsdTaskDispatcher::EndedOffload>& ended);
-    // Async, under master_state_mutex_: ends the tracked offloads no report
-    // ended by their deadline (EndOffloads). Returns how many.
-    size_t EndExpiredOffloads(std::chrono::system_clock::time_point now);
+    // Pop the source replica out of an object so tracked in-flight offloads
+    // can keep its memory alive until they complete or expire.
+    OffloadManager::DetachedSource PopDetachedOffloadSource(
+        ObjectMetadata& metadata, ReplicaID source_id);
+
+    // Re-files keys whose offload ended without landing (NACK, disable,
+    // unmount, expiry) so LeaseEvictionIndex observes their unpinned replicas.
+    void RefileEvictionKeys(
+        const std::vector<OffloadManager::EndedKey>& ended_keys);
+
+    // Reaps expired offload tasks from OffloadManager and notifies async
+    // eviction if any tracked copy ended. Returns how many tasks expired.
+    size_t ReapExpiredOffloads(std::chrono::system_clock::time_point now);
 
     struct LocalSsdUnregisterResult {
         int64_t reported_capacity = 0;
-        std::vector<LocalSsdTaskDispatcher::EndedOffload> ended_offloads;
+        bool tracked_offload_ended = false;
+        std::vector<OffloadManager::EndedKey> ended_offload_keys;
     };
     // Caller holds master_state_mutex_ (shared or unique). Atomically
-    // registers/unregisters a client across LocalSsdManager and
-    // LocalSsdTaskDispatcher under local_ssd_mount_lock_.LockExclusive.
+    // registers/unregisters a client across LocalSsdManager,
+    // LocalSsdTaskDispatcher, and OffloadManager under
+    // local_ssd_mount_lock_.LockExclusive.
     void RegisterLocalSsdClient(const UUID& client_id, bool enable_offloading,
                                 const std::string& write_endpoint);
     std::optional<LocalSsdUnregisterResult> UnregisterLocalSsdClient(
@@ -1780,27 +1780,10 @@ class MasterService {
     bool ProbeNoFSegment(const std::string& te_endpoint,
                          std::string* error_reason);
 
-    // Pushes an offload mirror for `replica` onto its host client's LocalSSD
-    // mailbox. When `mirror_clients` is non-null, the destination client is
-    // appended to it on success. With `tracked` (async offload-on-evict),
-    // the copy is tracked in flight with those options, and its token
-    // returned; otherwise 0.
-    tl::expected<uint64_t, ErrorCode> PushOffloadingQueue(
-        const ObjectIdentity& object_id, Replica& replica,
-        std::vector<UUID>* mirror_clients = nullptr,
-        const OffloadEnqueueOptions* tracked = nullptr,
-        bool managed_weight = false);
     // Async offload-on-evict: how a copy outside eviction (a managed weight
     // member's move) is tracked: its source is kept for it if its object
     // goes, but it takes no eviction room.
     OffloadEnqueueOptions TrackedOffloadOptions() const;
-
-    // Cancels the offload task on `object_id`, dropping the task marker
-    // (releasing its source ReplicaPin) along with its mirrors. Returns false
-    // without touching the task if any mirror has already been drained by a
-    // store worker.
-    bool CancelQueuedOffloadTask(route::ObjectState& state,
-                                 const ObjectIdentity& object_id);
 
     auto UnmountSegmentImpl(
         const UUID& segment_id, const UUID& client_id,
@@ -2226,7 +2209,7 @@ class MasterService {
 
     // offload_on_evict_async with its prerequisites met (offload on,
     // offload_on_evict, no OpLog). Its eviction settings and round live in
-    // MemoryEviction; its copies in flight in local_ssd_task_dispatcher_.
+    // MemoryEviction; its copies in flight in offload_manager_.
     bool offload_async_{false};
     // A key whose offload failed is passed over this long by eviction.
     static constexpr std::chrono::seconds kOffloadNackBackoff{10};
@@ -2336,6 +2319,7 @@ class MasterService {
     LocalSsdMountLock local_ssd_mount_lock_;
     LocalSsdManager local_ssd_manager_;
     LocalSsdTaskDispatcher local_ssd_task_dispatcher_;
+    OffloadManager offload_manager_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
     // Non-empty when the master's immutable runtime mode (OpLog, disk replica,
