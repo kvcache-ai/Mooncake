@@ -19,6 +19,9 @@
 
 namespace mooncake {
 
+template <typename>
+struct DefaultNodeStorage {};
+
 // Externally synchronized, single-table, node-stable hash map backed by
 // Boost.Intrusive incremental linear hashing.
 //
@@ -27,7 +30,7 @@ namespace mooncake {
 // mutations may step incremental rehash and invalidate iterators.
 template <typename Key, typename Value, typename Hash,
           typename KeyEqual = std::equal_to<>,
-          typename NodeAllocator = std::allocator<std::pair<const Key, Value>>>
+          template <typename> class NodeStorage = DefaultNodeStorage>
 class IncrementalNodeMap {
     static_assert(
         std::is_empty_v<Hash> && std::is_empty_v<KeyEqual> &&
@@ -70,7 +73,9 @@ class IncrementalNodeMap {
     static constexpr size_t kMaxMinShrinkBuckets =
         kMaxPow2 < (size_t{1} << 31) ? kMaxPow2 : (size_t{1} << 31);
 
-    struct Node {
+    // Nodes must be allocated via new/make_unique (never make_shared) so
+    // optional class-specific NodeStorage operator new/delete applies.
+    struct Node : NodeStorage<Node> {
         boost::intrusive::unordered_set_member_hook<
             boost::intrusive::link_mode<boost::intrusive::normal_link>,
             boost::intrusive::store_hash<true>>
@@ -89,38 +94,10 @@ class IncrementalNodeMap {
         Node& operator=(Node&&) = delete;
     };
 
-    using NodeAlloc = typename std::allocator_traits<
-        NodeAllocator>::template rebind_alloc<Node>;
-    using NodeAllocTraits = std::allocator_traits<NodeAlloc>;
-    static_assert(
-        std::is_empty_v<NodeAlloc> &&
-            std::is_nothrow_default_constructible_v<NodeAlloc> &&
-            NodeAllocTraits::is_always_equal::value,
-        "IncrementalNodeMap requires a stateless, always-equal NodeAllocator");
+    static_assert(std::is_empty_v<NodeStorage<Node>>,
+                  "IncrementalNodeMap requires a stateless NodeStorage");
 
-    struct NodeDeleter {
-        void operator()(Node* p) const noexcept {
-            NodeAlloc alloc;
-            NodeAllocTraits::destroy(alloc, p);
-            NodeAllocTraits::deallocate(alloc, p, 1);
-        }
-    };
-
-    using NodeHandle = std::unique_ptr<Node, NodeDeleter>;
-
-    template <typename K, typename... Args>
-    static NodeHandle MakeNode(K&& key, Args&&... args) {
-        NodeAlloc alloc;
-        Node* const p = NodeAllocTraits::allocate(alloc, 1);
-        try {
-            NodeAllocTraits::construct(alloc, p, std::forward<K>(key),
-                                       std::forward<Args>(args)...);
-        } catch (...) {
-            NodeAllocTraits::deallocate(alloc, p, 1);
-            throw;
-        }
-        return NodeHandle(p);
-    }
+    using NodeHandle = std::unique_ptr<Node>;
 
     static constexpr size_t MixHash(size_t hash) noexcept {
         uint64_t x = static_cast<uint64_t>(hash);
@@ -335,8 +312,8 @@ class IncrementalNodeMap {
     template <typename KeyArg, typename... Args>
     std::pair<iterator, bool> try_emplace(KeyArg&& key_arg, Args&&... args) {
         if (!set_.has_value()) {
-            auto node = MakeNode(std::forward<KeyArg>(key_arg),
-                                 std::forward<Args>(args)...);
+            auto node = std::make_unique<Node>(std::forward<KeyArg>(key_arg),
+                                               std::forward<Args>(args)...);
             InitTable();
             const auto [commit_it, ok] = set_->insert_unique(*node);
             assert(ok);
@@ -352,8 +329,8 @@ class IncrementalNodeMap {
         if (!check.second) {
             return {iterator(check.first), false};
         }
-        auto node = MakeNode(std::forward<KeyArg>(key_arg),
-                             std::forward<Args>(args)...);
+        auto node = std::make_unique<Node>(std::forward<KeyArg>(key_arg),
+                                           std::forward<Args>(args)...);
         if (NeedsGrow()) {
             if (grow_oom_backoff_ > 0) {
                 --grow_oom_backoff_;

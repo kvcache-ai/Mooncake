@@ -5,11 +5,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <functional>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -19,6 +17,29 @@
 
 namespace mooncake::test {
 namespace {
+
+struct CountingNodeStorageStats {
+    size_t allocs = 0;
+    size_t deallocs = 0;
+    size_t last_dealloc_bytes = 0;
+    size_t expected_node_bytes = 0;
+};
+
+CountingNodeStorageStats g_counting_storage_stats{};
+
+template <typename Node>
+struct CountingNodeStorage {
+    static void* operator new(size_t bytes) {
+        ++g_counting_storage_stats.allocs;
+        g_counting_storage_stats.expected_node_bytes = sizeof(Node);
+        return ::operator new(bytes);
+    }
+    static void operator delete(void* p, size_t bytes) noexcept {
+        ++g_counting_storage_stats.deallocs;
+        g_counting_storage_stats.last_dealloc_bytes = bytes;
+        ::operator delete(p);
+    }
+};
 
 struct TransparentIdentityHash {
     using is_transparent = void;
@@ -313,14 +334,25 @@ TEST(IncrementalNodeMapTest,
             }
         }
     };
-    IncrementalNodeMap<std::string, ThrowingValue, TransparentStringHash,
-                       std::equal_to<>>
-        tmap;
-    EXPECT_THROW((void)tmap.try_emplace("bad", 1, true), std::runtime_error);
-    EXPECT_TRUE(tmap.empty());
-    EXPECT_EQ(tmap.bucket_count(), 0u);
-    ASSERT_TRUE(tmap.try_emplace("good", 7, false).second);
-    EXPECT_EQ(tmap.find("good")->second.v, 7);
+    g_counting_storage_stats = {};
+    {
+        IncrementalNodeMap<std::string, ThrowingValue, TransparentStringHash,
+                           std::equal_to<>, CountingNodeStorage>
+            tmap;
+        EXPECT_THROW((void)tmap.try_emplace("bad", 1, true),
+                     std::runtime_error);
+        EXPECT_TRUE(tmap.empty());
+        EXPECT_EQ(tmap.bucket_count(), 0u);
+        EXPECT_EQ(g_counting_storage_stats.allocs, 1u);
+        EXPECT_EQ(g_counting_storage_stats.deallocs, 1u);
+        EXPECT_EQ(g_counting_storage_stats.last_dealloc_bytes,
+                  g_counting_storage_stats.expected_node_bytes);
+        ASSERT_TRUE(tmap.try_emplace("good", 7, false).second);
+        EXPECT_EQ(tmap.find("good")->second.v, 7);
+        EXPECT_EQ(g_counting_storage_stats.allocs, 2u);
+        EXPECT_EQ(g_counting_storage_stats.deallocs, 1u);
+    }
+    EXPECT_EQ(g_counting_storage_stats.deallocs, 2u);
 
     // 4. Conditional noexcept: noexcept transparent keys stay noexcept, while a
     // throwing heterogeneous key propagates its exception cleanly instead of
@@ -389,71 +421,6 @@ TEST(IncrementalNodeMapTest, CollidingHashPreservesOtherKeys) {
     }
     EXPECT_TRUE(map.empty());
     EXPECT_EQ(map.bucket_count(), 0u);
-}
-
-struct CountingNodeAllocStats {
-    size_t allocs = 0;
-    size_t deallocs = 0;
-};
-
-CountingNodeAllocStats g_counting_node_alloc_stats{};
-
-template <typename T>
-struct CountingNodeAllocator {
-    using value_type = T;
-    using is_always_equal = std::true_type;
-
-    CountingNodeAllocator() noexcept = default;
-    template <typename U>
-    constexpr CountingNodeAllocator(const CountingNodeAllocator<U>&) noexcept {}
-
-    [[nodiscard]] T* allocate(size_t n) {
-        ++g_counting_node_alloc_stats.allocs;
-        return std::allocator<T>{}.allocate(n);
-    }
-
-    void deallocate(T* p, size_t n) noexcept {
-        ++g_counting_node_alloc_stats.deallocs;
-        std::allocator<T>{}.deallocate(p, n);
-    }
-};
-
-TEST(IncrementalNodeMapTest, CustomNodeAllocatorHandlesLifecycleAndCtorThrow) {
-    struct ThrowOnFlag {
-        explicit ThrowOnFlag(bool should_throw) {
-            if (should_throw) {
-                throw std::runtime_error("ctor boom");
-            }
-        }
-    };
-
-    g_counting_node_alloc_stats = {};
-    {
-        IncrementalNodeMap<
-            std::string, ThrowOnFlag, TransparentStringHash, std::equal_to<>,
-            CountingNodeAllocator<std::pair<const std::string, ThrowOnFlag>>>
-            map;
-        EXPECT_THROW((void)map.try_emplace("bad", true), std::runtime_error);
-        EXPECT_TRUE(map.empty());
-        EXPECT_EQ(g_counting_node_alloc_stats.allocs, 1u);
-        EXPECT_EQ(g_counting_node_alloc_stats.deallocs, 1u);
-
-        constexpr size_t kKeys = 64;
-        for (size_t i = 0; i < kKeys; ++i) {
-            ASSERT_TRUE(map.try_emplace("k" + std::to_string(i), false).second);
-        }
-        EXPECT_GT(map.bucket_count(),
-                  (IncrementalNodeMap<
-                      std::string, ThrowOnFlag,
-                      TransparentStringHash>::kDefaultInitialBuckets));
-        EXPECT_EQ(g_counting_node_alloc_stats.allocs, 1u + kKeys);
-        EXPECT_EQ(g_counting_node_alloc_stats.deallocs, 1u);
-
-        ASSERT_EQ(map.erase("k0"), 1u);
-        EXPECT_EQ(g_counting_node_alloc_stats.deallocs, 2u);
-    }
-    EXPECT_EQ(g_counting_node_alloc_stats.allocs,
-              g_counting_node_alloc_stats.deallocs);
 }
 
 }  // namespace

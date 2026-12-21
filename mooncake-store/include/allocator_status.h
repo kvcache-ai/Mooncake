@@ -243,16 +243,14 @@ struct SlotThreadState {
         const size_t idx =
             g_slot_arena_rr.fetch_add(1, std::memory_order_relaxed);
         arena = g_slot_arenas[idx % kSlotArenaCount];
-        size_t sz = sizeof(tcache);
-        has_tcache = (mallctl("tcache.create", &tcache, &sz, nullptr, 0) == 0);
+        has_tcache = ReadJemallocKnob("tcache.create", tcache);
     }
 
     ~SlotThreadState() {
         g_slot_tls_destroyed = true;
         if (has_tcache) {
-            unsigned tc = tcache;
-            has_tcache = false;
-            mallctl("tcache.destroy", nullptr, nullptr, &tc, sizeof(tc));
+            mallctl("tcache.destroy", nullptr, nullptr, &tcache,
+                    sizeof(tcache));
         }
     }
 };
@@ -266,9 +264,9 @@ inline void* JemallocSlotAlloc(size_t bytes) {
     int flags = MALLOCX_ARENA(g_slot_arenas[0]) | MALLOCX_TCACHE_NONE;
     if (!g_slot_tls_destroyed) {
         const auto& st = GetSlotThreadState();
-        const int tc =
-            st.has_tcache ? MALLOCX_TCACHE(st.tcache) : MALLOCX_TCACHE_NONE;
-        flags = MALLOCX_ARENA(st.arena) | tc;
+        flags =
+            MALLOCX_ARENA(st.arena) |
+            (st.has_tcache ? MALLOCX_TCACHE(st.tcache) : MALLOCX_TCACHE_NONE);
     }
     void* p = mallocx(bytes ? bytes : 1, flags);
     if (!p) {
@@ -300,8 +298,7 @@ inline void InstallSlotArenas() {
     std::call_once(once, [] {
         size_t created = 0;
         for (unsigned& a : detail::g_slot_arenas) {
-            size_t sz = sizeof(a);
-            if (mallctl("arenas.create", &a, &sz, nullptr, 0) != 0) {
+            if (!ReadJemallocKnob("arenas.create", a)) {
                 for (size_t i = 0; i < created; ++i) {
                     const std::string cmd =
                         "arena." + std::to_string(detail::g_slot_arenas[i]) +

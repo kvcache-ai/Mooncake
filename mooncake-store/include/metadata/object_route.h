@@ -227,54 +227,33 @@ class KeySlot {
 // Routes IncrementalNodeMap slot nodes to dedicated jemalloc arenas while
 // keeping transient bucket arrays on the default allocator so bucket frees
 // cannot create decay holes inside node hugepages.
-template <typename T>
-struct SlotArenaAllocator {
-    using value_type = T;
-    using is_always_equal = std::true_type;
-    static_assert(alignof(T) <= alignof(std::max_align_t));
-
-    SlotArenaAllocator() noexcept = default;
-    template <typename U>
-    constexpr SlotArenaAllocator(const SlotArenaAllocator<U>&) noexcept {}
-
-    [[nodiscard]] T* allocate(std::size_t n) {
-        if (n > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
-            throw std::bad_array_new_length();
-        }
-        const std::size_t bytes = n * sizeof(T);
+template <typename Node>
+struct SlotNodeStorage {
+    static void* operator new(std::size_t bytes) {
+        static_assert(alignof(Node) <= alignof(std::max_align_t) &&
+                      alignof(Node) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
         if (const auto* hooks =
-                mooncake::g_slot_arena_hooks.load(std::memory_order_acquire)) {
-            return static_cast<T*>(hooks->alloc(bytes));
+                g_slot_arena_hooks.load(std::memory_order_acquire)) {
+            return hooks->alloc(bytes);
         }
-        return static_cast<T*>(::operator new(bytes));
+        return ::operator new(bytes);
     }
 
-    void deallocate(T* p, std::size_t n) noexcept {
-        if (!p) {
-            return;
-        }
-        const std::size_t bytes = n * sizeof(T);
+    static void operator delete(void* ptr, std::size_t bytes) noexcept {
         if (const auto* hooks =
-                mooncake::g_slot_arena_hooks.load(std::memory_order_acquire)) {
-            hooks->dealloc(p, bytes);
+                g_slot_arena_hooks.load(std::memory_order_acquire)) {
+            hooks->dealloc(ptr, bytes);
             return;
         }
-        ::operator delete(p);
+        ::operator delete(ptr);
     }
 };
-
-template <typename T, typename U>
-inline bool operator==(const SlotArenaAllocator<T>&,
-                       const SlotArenaAllocator<U>&) noexcept {
-    return true;
-}
 
 // Each slot is built in its map node and stays there across incremental
 // splits/merges and backing bucket-array swaps, so a slot's address and its
 // key's remain stable.
-using SlotMap = IncrementalNodeMap<
-    std::string, KeySlot, TransparentStringHash, std::equal_to<>,
-    SlotArenaAllocator<std::pair<const std::string, KeySlot>>>;
+using SlotMap = IncrementalNodeMap<std::string, KeySlot, TransparentStringHash,
+                                   std::equal_to<>, SlotNodeStorage>;
 
 // One of a route's stripes: a share of its slots under one lock.
 // Cacheline-aligned so adjacent stripes do not false-share their shared_mutex,
