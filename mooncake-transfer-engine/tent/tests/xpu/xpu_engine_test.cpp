@@ -1494,8 +1494,9 @@ TEST_F(XpuParallelBatchSubmitTest, StagingPoolsAndOptInHostBuffersPrepareDma) {
     eng_b.reset();
 
     // 2. Opt-in (`transports/xpu/host_register=true`): caller DRAM buffers are
-    // prepared on registration for direct local XPU<->DRAM KV offload and
-    // released on unregisterLocalMemory.
+    // prepared on registration for direct local XPU<->DRAM KV offload,
+    // non-identical overlapping sub-ranges fall back cleanly without breaking
+    // the outer import, and balanced unregistration releases DMA tracking.
     auto opt_in = std::make_unique<TransferEngineImpl>(make_staged_cfg(true));
     ASSERT_TRUE(opt_in->available());
     void* pinned_dram = nullptr;
@@ -1506,6 +1507,20 @@ TEST_F(XpuParallelBatchSubmitTest, StagingPoolsAndOptInHostBuffersPrepareDma) {
     EXPECT_EQ(TransferEngineImplTestPeer::hasPreparedHost(*opt_in, pinned_dram,
                                                           kLength),
               supports_prepare);
+
+    ASSERT_TRUE(
+        opt_in->registerLocalMemory({pinned_dram}, {kLength / 2}, host_opts)
+            .ok());
+    EXPECT_FALSE(TransferEngineImplTestPeer::hasPreparedHost(
+        *opt_in, pinned_dram, kLength / 2));
+    EXPECT_EQ(TransferEngineImplTestPeer::hasPreparedHost(*opt_in, pinned_dram,
+                                                          kLength),
+              supports_prepare);
+    EXPECT_TRUE(opt_in->unregisterLocalMemory(pinned_dram, kLength / 2).ok());
+    EXPECT_EQ(TransferEngineImplTestPeer::hasPreparedHost(*opt_in, pinned_dram,
+                                                          kLength),
+              supports_prepare);
+
     if (supports_prepare) {
         EXPECT_TRUE(opt_in->freeLocalMemory(pinned_dram).IsInvalidArgument());
     }
