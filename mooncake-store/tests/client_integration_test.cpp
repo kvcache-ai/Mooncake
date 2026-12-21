@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -23,6 +24,7 @@
 
 #include "allocator.h"
 #include "client_service.h"
+#include "local_hot_cache.h"
 #include "topology.h"
 #include "real_client.h"
 #include "types.h"
@@ -2777,6 +2779,1270 @@ TEST_F(ClientIntegrationTest, MountSegmentAndGetIdAndUnmountSegmentById) {
         << "UnmountSegment failed: " << toString(unmount2.error());
 
     free(test_buffer);
+}
+
+namespace {
+
+class MockNofInitiator final : public NVMeoFInitiator {
+   public:
+    static constexpr uint64_t kFailOffsetThreshold = 0x10000000ULL;
+
+    NofSegmentHandle* OpenSegment(const std::string&) override {
+        return reinterpret_cast<NofSegmentHandle*>(&sentinel_);
+    }
+
+    bool ProbeSegment(const std::string&, uint32_t, std::string*) override {
+        return !fail_io_.load();
+    }
+
+    uint32_t GetBlockSize(const NofSegmentHandle*) override { return 512; }
+
+    int SubmitIO(NofSegmentHandle*, void* buf, uint64_t offset, uint64_t size,
+                 NofIOOp op, NofIOAdaptor* adaptor) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        bool fail = fail_io_.load() || offset >= kFailOffsetThreshold;
+        if (!fail) {
+            if (op == NofIOOp::kWrite) {
+                storage_[offset].assign(static_cast<const char*>(buf), size);
+                ++write_count_;
+            } else if (op == NofIOOp::kRead) {
+                auto it = storage_.find(offset);
+                if (it == storage_.end() || it->second.size() != size) {
+                    fail = true;
+                } else {
+                    std::memcpy(buf, it->second.data(), size);
+                }
+            }
+        }
+        pending_.push_back({adaptor, fail});
+        return 0;
+    }
+
+    int64_t PollCompletion(NofSegmentHandle*,
+                           uint32_t max_completions) override {
+        int64_t completed = 0;
+        while (true) {
+            std::pair<NofIOAdaptor*, bool> entry;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (pending_.empty() ||
+                    (max_completions != 0 &&
+                     completed >= static_cast<int64_t>(max_completions))) {
+                    break;
+                }
+                entry = pending_.front();
+                pending_.erase(pending_.begin());
+            }
+            NofIOCompletion completion;
+            completion.success = !entry.second;
+            if (entry.second) {
+                completion.sc = 1;
+                completion.error_string = "mock_nof_io_error";
+            }
+            entry.first->cb(entry.first->ctx, completion);
+            ++completed;
+        }
+        return completed;
+    }
+
+    ErrorCode RegisterMemory(void*, size_t) override { return ErrorCode::OK; }
+    ErrorCode UnregisterMemory(void*) override { return ErrorCode::OK; }
+
+    NofCapabilities GetCapabilities() const override {
+        NofCapabilities caps;
+        caps.supports_sgl = true;
+        caps.dma_alignment = 1;
+        caps.requires_memory_registration = false;
+        return caps;
+    }
+
+    size_t write_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return write_count_;
+    }
+
+    void ResetWriteCount() {
+        std::lock_guard<std::mutex> lock(mu_);
+        write_count_ = 0;
+    }
+
+    std::atomic<bool> fail_io_{false};
+
+   private:
+    alignas(64) uint64_t sentinel_{0};
+    mutable std::mutex mu_;
+    std::vector<std::pair<NofIOAdaptor*, bool>> pending_;
+    std::unordered_map<uint64_t, std::string> storage_;
+    size_t write_count_{0};
+};
+
+class DualReplicaRpcProxy {
+   public:
+    explicit DualReplicaRpcProxy(std::shared_ptr<WrappedMasterService> service)
+        : service_(std::move(service)) {
+        server_.register_handler<
+            &WrappedMasterService::Ping, &WrappedMasterService::ServiceReady,
+            &WrappedMasterService::MountSegment,
+            &WrappedMasterService::ReMountSegment,
+            &WrappedMasterService::UnmountSegment,
+            &WrappedMasterService::GracefulUnmountSegment,
+            &WrappedMasterService::GetStorageConfig,
+            &WrappedMasterService::GetFsdir, &WrappedMasterService::FetchTasks,
+            &WrappedMasterService::ExistKey,
+            &WrappedMasterService::BatchExistKey,
+            &WrappedMasterService::BatchGetReplicaList,
+            &WrappedMasterService::PutStart, &WrappedMasterService::PutEnd,
+            &WrappedMasterService::PutRevoke,
+            &WrappedMasterService::BatchPutStart,
+            &WrappedMasterService::UpsertStart,
+            &WrappedMasterService::UpsertEnd,
+            &WrappedMasterService::UpsertRevoke, &WrappedMasterService::Remove,
+            &WrappedMasterService::BatchRemove>(service_.get());
+        server_.register_handler<&DualReplicaRpcProxy::GetReplicaList>(
+            this, coro_rpc::func_id<&WrappedMasterService::GetReplicaList>());
+        server_.register_handler<&DualReplicaRpcProxy::BatchUpsertStart>(
+            this, coro_rpc::func_id<&WrappedMasterService::BatchUpsertStart>());
+        server_.register_handler<&DualReplicaRpcProxy::BatchUpsertEnd>(
+            this, coro_rpc::func_id<&WrappedMasterService::BatchUpsertEnd>());
+        server_.register_handler<&DualReplicaRpcProxy::BatchUpsertRevoke>(
+            this,
+            coro_rpc::func_id<&WrappedMasterService::BatchUpsertRevoke>());
+        server_.register_handler<&DualReplicaRpcProxy::BatchPutEnd>(
+            this, coro_rpc::func_id<&WrappedMasterService::BatchPutEnd>());
+        server_.register_handler<&DualReplicaRpcProxy::BatchPutRevoke>(
+            this, coro_rpc::func_id<&WrappedMasterService::BatchPutRevoke>());
+        auto serving = server_.async_start();
+        EXPECT_FALSE(serving.hasResult());
+    }
+
+    ~DualReplicaRpcProxy() { Stop(); }
+
+    void Stop() {
+        if (!stopped_) {
+            stopped_ = true;
+            server_.stop();
+        }
+    }
+
+    std::string Address() const {
+        return "127.0.0.1:" + std::to_string(server_.port());
+    }
+
+    void ResetStats() {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        batch_upsert_end_calls_ = 0;
+        batch_upsert_revoke_calls_ = 0;
+        end_replica_types_.clear();
+        revoke_replica_types_.clear();
+        fail_memory_keys_.clear();
+        extra_failed_memory_keys_.clear();
+        fail_nof_keys_.clear();
+        truncate_batch_put_end_memory_ = false;
+        fail_batch_upsert_end_reply_ = false;
+        on_end_before_commit_ = nullptr;
+    }
+
+    void SetFailMemoryKeys(std::unordered_set<std::string> keys) {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        fail_memory_keys_ = std::move(keys);
+    }
+
+    void SetExtraFailedMemoryKeys(std::unordered_set<std::string> keys) {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        extra_failed_memory_keys_ = std::move(keys);
+    }
+
+    void SetFailNofKeys(std::unordered_set<std::string> keys) {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        fail_nof_keys_ = std::move(keys);
+    }
+
+    void SetTruncateBatchPutEndMemory(bool enable) {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        truncate_batch_put_end_memory_ = enable;
+    }
+
+    void SetFailBatchUpsertEndReply(bool enable) {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        fail_batch_upsert_end_reply_ = enable;
+    }
+
+    void SetOnEndBeforeCommit(std::function<void()> cb) {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        on_end_before_commit_ = std::move(cb);
+    }
+
+    size_t batch_upsert_end_calls() const {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        return batch_upsert_end_calls_;
+    }
+
+    size_t batch_upsert_revoke_calls() const {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        return batch_upsert_revoke_calls_;
+    }
+
+    std::vector<ReplicaType> end_replica_types() const {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        return end_replica_types_;
+    }
+
+    std::vector<ReplicaType> revoke_replica_types() const {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        return revoke_replica_types_;
+    }
+
+   private:
+    struct FakeNofEntry {
+        Replica::Descriptor desc;
+        std::optional<uint64_t> object_checksum;
+    };
+
+    tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaList(
+        const std::string& key, const std::string& tenant_id) {
+        auto res = service_->GetReplicaList(key, tenant_id);
+        if (res.has_value()) {
+            return res;
+        }
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        auto it = committed_fake_nof_.find(key);
+        if (it != committed_fake_nof_.end()) {
+            return GetReplicaListResponse(
+                std::vector<Replica::Descriptor>{it->second.desc}, 5000,
+                it->second.object_checksum);
+        }
+        return res;
+    }
+
+    std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+    BatchUpsertStart(const UUID& client_id,
+                     const std::vector<std::string>& keys,
+                     const std::vector<uint64_t>& slice_lengths,
+                     const ReplicateConfig& config,
+                     const std::string& tenant_id) {
+        auto master_config = config;
+        const bool inject_nof = master_config.nof_replica_num > 0;
+        if (inject_nof) {
+            master_config.nof_replica_num = 0;
+        }
+        auto results = service_->BatchUpsertStart(
+            client_id, keys, slice_lengths, master_config, tenant_id);
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        for (size_t i = 0; i < results.size(); ++i) {
+            if (!results[i]) {
+                continue;
+            }
+            if (fail_memory_keys_.count(keys[i]) > 0) {
+                for (auto& replica : *results[i]) {
+                    if (replica.is_memory_replica()) {
+                        replica.get_memory_descriptor()
+                            .buffer_descriptor.size_ = slice_lengths[i] / 2;
+                    }
+                }
+            }
+            if (extra_failed_memory_keys_.count(keys[i]) > 0) {
+                for (const auto& replica : *results[i]) {
+                    if (replica.is_memory_replica()) {
+                        Replica::Descriptor bad_sibling = replica;
+                        bad_sibling.get_memory_descriptor()
+                            .buffer_descriptor.size_ = slice_lengths[i] / 2;
+                        results[i]->push_back(std::move(bad_sibling));
+                        break;
+                    }
+                }
+            }
+            if (inject_nof) {
+                NoFDescriptor nof_desc{};
+                nof_desc.buffer_descriptor.size_ = slice_lengths[i];
+                const bool fail_this_nof = fail_nof_keys_.count(keys[i]) > 0;
+                nof_desc.buffer_descriptor.buffer_address_ =
+                    fail_this_nof ? MockNofInitiator::kFailOffsetThreshold +
+                                        4096ULL * (++next_nof_slot_)
+                                  : 65536ULL * (++next_nof_slot_);
+                nof_desc.buffer_descriptor.protocol_ = "nof";
+                nof_desc.buffer_descriptor.transport_endpoint_ = "mock-nof-ep";
+                Replica::Descriptor desc;
+                desc.descriptor_variant = std::move(nof_desc);
+                desc.status = ReplicaStatus::PROCESSING;
+                pending_fake_nof_[keys[i]] = desc;
+                results[i]->push_back(std::move(desc));
+            }
+        }
+        return results;
+    }
+
+    std::vector<tl::expected<void, ErrorCode>> BatchUpsertEnd(
+        const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
+        const std::string& tenant_id) {
+        std::function<void()> before_commit;
+        bool fail_reply = false;
+        {
+            std::lock_guard<std::mutex> lock(stats_mu_);
+            ++batch_upsert_end_calls_;
+            before_commit = on_end_before_commit_;
+            fail_reply = fail_batch_upsert_end_reply_;
+            for (const auto& meta : object_metas) {
+                auto it = pending_fake_nof_.find(meta.key);
+                if (it != pending_fake_nof_.end()) {
+                    auto committed = it->second;
+                    committed.status = ReplicaStatus::COMPLETE;
+                    committed_fake_nof_[meta.key] = {std::move(committed),
+                                                     meta.object_checksum};
+                    pending_fake_nof_.erase(it);
+                }
+            }
+        }
+        if (before_commit) {
+            before_commit();
+        }
+        auto res = service_->BatchUpsertEnd(client_id, object_metas, tenant_id);
+        if (fail_reply) {
+            return std::vector<tl::expected<void, ErrorCode>>(
+                object_metas.size(), tl::unexpected(ErrorCode::RPC_FAIL));
+        }
+        return res;
+    }
+
+    std::vector<tl::expected<void, ErrorCode>> BatchUpsertRevoke(
+        const UUID& client_id, const std::vector<std::string>& keys,
+        const std::string& tenant_id) {
+        {
+            std::lock_guard<std::mutex> lock(stats_mu_);
+            ++batch_upsert_revoke_calls_;
+            for (const auto& key : keys) {
+                pending_fake_nof_.erase(key);
+                committed_fake_nof_.erase(key);
+            }
+        }
+        return service_->BatchUpsertRevoke(client_id, keys, tenant_id);
+    }
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPutEnd(
+        const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
+        ReplicaType replica_type, const std::string& tenant_id) {
+        bool all_fake_nof =
+            (replica_type == ReplicaType::NOF_SSD) && !object_metas.empty();
+        bool truncate_mem = false;
+        std::function<void()> before_commit;
+        {
+            std::lock_guard<std::mutex> lock(stats_mu_);
+            end_replica_types_.push_back(replica_type);
+            if (replica_type == ReplicaType::MEMORY) {
+                truncate_mem = truncate_batch_put_end_memory_;
+                before_commit = on_end_before_commit_;
+            }
+            if (replica_type == ReplicaType::NOF_SSD) {
+                for (const auto& meta : object_metas) {
+                    auto it = pending_fake_nof_.find(meta.key);
+                    if (it == pending_fake_nof_.end()) {
+                        all_fake_nof = false;
+                        continue;
+                    }
+                    auto committed = it->second;
+                    committed.status = ReplicaStatus::COMPLETE;
+                    committed_fake_nof_[meta.key] = {std::move(committed),
+                                                     meta.object_checksum};
+                    pending_fake_nof_.erase(it);
+                }
+            }
+        }
+        if (before_commit) {
+            before_commit();
+        }
+        if (all_fake_nof) {
+            return std::vector<tl::expected<void, ErrorCode>>(
+                object_metas.size(), tl::expected<void, ErrorCode>{});
+        }
+        auto res = service_->BatchPutEnd(client_id, object_metas, replica_type,
+                                         tenant_id);
+        if (truncate_mem && !res.empty()) {
+            res.pop_back();
+        }
+        return res;
+    }
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
+        const UUID& client_id, const std::vector<std::string>& keys,
+        ReplicaType replica_type, const std::string& tenant_id) {
+        bool all_fake_nof =
+            (replica_type == ReplicaType::NOF_SSD) && !keys.empty();
+        {
+            std::lock_guard<std::mutex> lock(stats_mu_);
+            revoke_replica_types_.push_back(replica_type);
+            if (replica_type == ReplicaType::NOF_SSD) {
+                for (const auto& key : keys) {
+                    if (pending_fake_nof_.erase(key) == 0) {
+                        all_fake_nof = false;
+                    }
+                    committed_fake_nof_.erase(key);
+                }
+            }
+        }
+        if (all_fake_nof) {
+            return std::vector<tl::expected<void, ErrorCode>>(
+                keys.size(), tl::expected<void, ErrorCode>{});
+        }
+        return service_->BatchPutRevoke(client_id, keys, replica_type,
+                                        tenant_id);
+    }
+
+    std::shared_ptr<WrappedMasterService> service_;
+    coro_rpc::coro_rpc_server server_{4, 0, "127.0.0.1"};
+    mutable std::mutex stats_mu_;
+    size_t batch_upsert_end_calls_{0};
+    size_t batch_upsert_revoke_calls_{0};
+    uint64_t next_nof_slot_{0};
+    std::vector<ReplicaType> end_replica_types_;
+    std::vector<ReplicaType> revoke_replica_types_;
+    std::unordered_map<std::string, Replica::Descriptor> pending_fake_nof_;
+    std::unordered_map<std::string, FakeNofEntry> committed_fake_nof_;
+    std::unordered_set<std::string> fail_memory_keys_;
+    std::unordered_set<std::string> extra_failed_memory_keys_;
+    std::unordered_set<std::string> fail_nof_keys_;
+    bool truncate_batch_put_end_memory_{false};
+    bool fail_batch_upsert_end_reply_{false};
+    std::function<void()> on_end_before_commit_;
+    bool stopped_{false};
+};
+
+std::string MakePatternPayload(size_t size, char base_char) {
+    std::string data(size, '\0');
+    for (size_t i = 0; i < size; ++i) {
+        data[i] = static_cast<char>((base_char + (i % 61)) & 0x7f);
+    }
+    return data;
+}
+
+}  // namespace
+
+TEST_F(ClientIntegrationTest,
+       BatchUpsertDuplicateKeysLastWriteWinsAndChecksumValid) {
+    constexpr size_t kLocalAllocSize = 64 * 1024 * 1024;
+    SimpleAllocator local_alloc(kLocalAllocSize);
+    ASSERT_TRUE(test_client_
+                    ->RegisterLocalMemory(local_alloc.getBase(),
+                                          kLocalAllocSize, "cpu:0", false,
+                                          false)
+                    .has_value());
+    struct UnregGuard {
+        std::shared_ptr<Client> client;
+        void* base;
+        ~UnregGuard() {
+            if (client && base) {
+                (void)client->unregisterLocalMemory(base, false);
+            }
+        }
+    } unreg_guard{test_client_, local_alloc.getBase()};
+
+    const std::string key_dup = "mc08_client_dup_lww";
+    const std::string key_unique = "mc08_client_unique_lww";
+    const std::string key_existing = "mc08_client_existing_lww";
+    const std::string key_zero_mid = "mc08_client_zero_mid_slice";
+    const std::string key_dup_zero_mid = "mc08_client_dup_zero_mid_slice";
+
+    const std::string val0 = MakePatternPayload(4096, 'A');
+    const std::string val1 = MakePatternPayload(8192, 'U');
+    const std::string val2 = MakePatternPayload(16384, 'Z');
+    const std::string val_zero_mid = MakePatternPayload(4096, 'Q');
+
+    void* buf0 = local_alloc.allocate(val0.size());
+    void* buf1 = local_alloc.allocate(val1.size());
+    void* buf2 = local_alloc.allocate(val2.size());
+    void* buf_zero_mid = local_alloc.allocate(val_zero_mid.size());
+    ASSERT_TRUE(buf0 != nullptr && buf1 != nullptr && buf2 != nullptr &&
+                buf_zero_mid != nullptr);
+    std::memcpy(buf0, val0.data(), val0.size());
+    std::memcpy(buf1, val1.data(), val1.size());
+    std::memcpy(buf2, val2.data(), val2.size());
+    std::memcpy(buf_zero_mid, val_zero_mid.data(), val_zero_mid.size());
+
+    // Pre-populate key_existing with initial value of same size as val0.
+    {
+        std::vector<Slice> init_slices{Slice{buf0, val0.size()}};
+        ReplicateConfig init_cfg;
+        init_cfg.replica_num = 1;
+        auto put_res = test_client_->Put(key_existing, init_slices, init_cfg);
+        ASSERT_TRUE(put_res.has_value()) << toString(put_res.error());
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(default_kv_lease_ttl_));
+    }
+
+    {
+        const std::vector<ObjectKey> keys = {key_dup, key_unique, key_dup};
+        std::vector<std::vector<Slice>> batched_slices{
+            {Slice{buf0, val0.size()}},
+            {Slice{buf1, val1.size()}},
+            {Slice{buf2, val2.size()}}};
+        ReplicateConfig config;
+        config.replica_num = 1;
+        config.data_type = ObjectDataType::KVCACHE;
+        config.group_ids =
+            std::vector<std::string>{"grp_dup", "grp_u", "grp_dup"};
+        config.residency_affinity_ids =
+            std::vector<std::string>{"aff_dup", "aff_u", "aff_dup"};
+        config.session_ids =
+            std::vector<std::string>{"sess_0", "sess_u", "sess_2"};
+        config.per_key_preferred_hca_names =
+            std::vector<std::vector<std::string>>{
+                {"mlx5_0"}, {"mlx5_1"}, {"mlx5_2"}};
+        config.kv_cache_kinds = std::vector<KVCacheKind>{
+            KVCacheKind::FULL, KVCacheKind::SWA, KVCacheKind::MAMBA};
+
+        auto results = test_client_->BatchUpsert(keys, batched_slices, config);
+        ASSERT_EQ(results.size(), 3u);
+        for (size_t i = 0; i < results.size(); ++i) {
+            ASSERT_TRUE(results[i].has_value())
+                << "index " << i << ": " << toString(results[i].error());
+        }
+
+        // Duplicate overwrite on an existing key (Case B -> Case C resize).
+        std::vector<std::vector<Slice>> dup_existing_slices{
+            {Slice{buf0, val0.size()}}, {Slice{buf2, val2.size()}}};
+        ReplicateConfig plain_cfg;
+        plain_cfg.replica_num = 1;
+        auto existing_results = test_client_->BatchUpsert(
+            {key_existing, key_existing}, dup_existing_slices, plain_cfg);
+        ASSERT_EQ(existing_results.size(), 2u);
+        ASSERT_TRUE(existing_results[0].has_value());
+        ASSERT_TRUE(existing_results[1].has_value());
+
+        // Multi-buffer input containing a 0-byte middle slice with non-null
+        // pointers must succeed for both single-key and winning duplicate
+        // entries.
+        auto* mid_ptr = static_cast<char*>(buf_zero_mid);
+        std::vector<Slice> zero_mid_entry{Slice{mid_ptr, 2048},
+                                          Slice{mid_ptr + 2048, 0},
+                                          Slice{mid_ptr + 2048, 2048}};
+        std::vector<std::vector<Slice>> single_mid_slices{zero_mid_entry};
+        auto single_mid_res = test_client_->BatchUpsert(
+            {key_zero_mid}, single_mid_slices, plain_cfg);
+        ASSERT_EQ(single_mid_res.size(), 1u);
+        ASSERT_TRUE(single_mid_res[0].has_value())
+            << toString(single_mid_res[0].error());
+
+        ReplicateConfig dup_mid_cfg;
+        dup_mid_cfg.replica_num = 1;
+        dup_mid_cfg.group_ids = std::vector<std::string>{"grp_mid", "grp_mid"};
+        dup_mid_cfg.residency_affinity_ids =
+            std::vector<std::string>{"aff_mid", "aff_mid"};
+        std::vector<std::vector<Slice>> dup_mid_slices{
+            {Slice{buf0, val0.size()}}, zero_mid_entry};
+        auto dup_mid_res = test_client_->BatchUpsert(
+            {key_dup_zero_mid, key_dup_zero_mid}, dup_mid_slices, dup_mid_cfg);
+        ASSERT_EQ(dup_mid_res.size(), 2u);
+        ASSERT_TRUE(dup_mid_res[0].has_value())
+            << toString(dup_mid_res[0].error());
+        ASSERT_TRUE(dup_mid_res[1].has_value())
+            << toString(dup_mid_res[1].error());
+    }
+
+    auto verify_client_key = [&](const std::string& key,
+                                 const std::string& expected) {
+        auto query = test_client_->Query(key);
+        ASSERT_TRUE(query.has_value())
+            << key << ": " << toString(query.error());
+        if (ClientObjectChecksumConfig::IsEnabledAtFirstUse()) {
+            ASSERT_TRUE(query->object_checksum.has_value());
+            EXPECT_EQ(*query->object_checksum,
+                      ComputeCrcChecksum(expected.data(), expected.size()));
+        }
+        void* read_buf = local_alloc.allocate(expected.size());
+        ASSERT_NE(read_buf, nullptr);
+        std::vector<Slice> read_slices{Slice{read_buf, expected.size()}};
+        auto get_res = test_client_->Get(key, read_slices);
+        ASSERT_TRUE(get_res.has_value())
+            << key << ": " << toString(get_res.error());
+        EXPECT_EQ(std::memcmp(read_buf, expected.data(), expected.size()), 0);
+        local_alloc.deallocate(read_buf, expected.size());
+    };
+
+    verify_client_key(key_dup, val2);
+    verify_client_key(key_unique, val1);
+    verify_client_key(key_existing, val2);
+    verify_client_key(key_zero_mid, val_zero_mid);
+    verify_client_key(key_dup_zero_mid, val_zero_mid);
+
+    local_alloc.deallocate(buf0, val0.size());
+    local_alloc.deallocate(buf1, val1.size());
+    local_alloc.deallocate(buf2, val2.size());
+    local_alloc.deallocate(buf_zero_mid, val_zero_mid.size());
+
+    // RealClient::upsert_batch: last-writer-wins + staging allocation only once
+    // per unique key (6 x 300 KiB > 1 MiB staging buffer succeeds).
+    auto real_client = RealClient::create();
+    const std::string rdma_devices =
+        (FLAGS_protocol == std::string("rdma")) ? FLAGS_device_name : "";
+    ASSERT_EQ(real_client->setup_real("localhost:17943", "P2PHANDSHAKE", 0,
+                                      1024 * 1024, FLAGS_protocol, rdma_devices,
+                                      master_address_),
+              0);
+
+    const std::string rc_dup = "mc08_rc_dup_lww";
+    const std::string rc_unique = "mc08_rc_unique_lww";
+    const std::string rc_big_dup = "mc08_rc_big_dup_coalesce";
+
+    ReplicateConfig rc_cfg;
+    rc_cfg.replica_num = 1;
+    ASSERT_EQ(real_client->upsert_batch(
+                  {rc_dup, rc_unique, rc_dup},
+                  {std::span<const char>(val0.data(), val0.size()),
+                   std::span<const char>(val1.data(), val1.size()),
+                   std::span<const char>(val2.data(), val2.size())},
+                  rc_cfg),
+              0);
+
+    auto verify_real_key = [&](const std::string& key,
+                               const std::string& expected) {
+        auto handle = real_client->get_buffer(key);
+        ASSERT_NE(handle, nullptr) << "get_buffer failed for " << key;
+        ASSERT_EQ(handle->size(), expected.size());
+        EXPECT_EQ(std::memcmp(handle->ptr(), expected.data(), expected.size()),
+                  0);
+    };
+    verify_real_key(rc_dup, val2);
+    verify_real_key(rc_unique, val1);
+    if (ClientObjectChecksumConfig::IsEnabledAtFirstUse()) {
+        auto rc_query = test_client_->Query(rc_dup);
+        ASSERT_TRUE(rc_query.has_value());
+        ASSERT_TRUE(rc_query->object_checksum.has_value());
+        EXPECT_EQ(*rc_query->object_checksum,
+                  ComputeCrcChecksum(val2.data(), val2.size()));
+    }
+
+    constexpr size_t kBigPayloadSize = 300 * 1024;
+    const std::string big_old = MakePatternPayload(kBigPayloadSize, 'B');
+    const std::string big_win = MakePatternPayload(kBigPayloadSize, 'W');
+    std::vector<std::string> big_keys(6, rc_big_dup);
+    std::vector<std::span<const char>> big_values(
+        5, std::span<const char>(big_old.data(), big_old.size()));
+    big_values.emplace_back(big_win.data(), big_win.size());
+    EXPECT_EQ(real_client->upsert_batch(big_keys, big_values, rc_cfg), 0);
+    verify_real_key(rc_big_dup, big_win);
+    EXPECT_EQ(real_client->tearDownAll(), 0);
+
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(default_kv_lease_ttl_));
+    test_client_->BatchRemove({key_dup, key_unique, key_existing, key_zero_mid,
+                               key_dup_zero_mid, rc_dup, rc_unique, rc_big_dup},
+                              /*force=*/true);
+}
+
+TEST_F(ClientIntegrationTest,
+       BatchUpsertDuplicateKeysNoGarbagePublishOnTransferFailure) {
+    constexpr size_t kSize = 4096;
+    const std::string key_fresh = "mc08_dup_fail_fresh";
+    const std::string key_existing = "mc08_dup_fail_existing";
+
+    const std::string safe_v0 = MakePatternPayload(kSize, 'S');
+    const std::string data_0 = MakePatternPayload(kSize, 'A');
+    const std::string data_1 = MakePatternPayload(kSize, 'B');
+
+    void* safe_buf = client_buffer_allocator_->allocate(kSize);
+    void* buf0 = client_buffer_allocator_->allocate(kSize);
+    void* buf1 = client_buffer_allocator_->allocate(kSize);
+    void* staged0 = client_buffer_allocator_->allocate(kSize);
+    void* staged1 = client_buffer_allocator_->allocate(kSize);
+    ASSERT_TRUE(safe_buf != nullptr && buf0 != nullptr && buf1 != nullptr &&
+                staged0 != nullptr && staged1 != nullptr);
+    std::memcpy(safe_buf, safe_v0.data(), kSize);
+    std::memcpy(buf0, data_0.data(), kSize);
+    std::memcpy(buf1, data_1.data(), kSize);
+    std::memcpy(staged0, data_0.data(), kSize);
+    std::memcpy(staged1, data_1.data(), kSize);
+
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.preferred_segment = "localhost:17812";
+
+    {
+        std::vector<Slice> init_slices{Slice{safe_buf, kSize}};
+        ASSERT_TRUE(
+            test_client_->Put(key_existing, init_slices, config).has_value());
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(default_kv_lease_ttl_));
+    }
+
+    // Fail only the winning duplicate's staging/transfer (buf1); buf0 stays
+    // valid so unpatched BatchUpsert would call BatchUpsertEnd for entry 0 and
+    // publish unwritten slab memory on R_1 as COMPLETE.
+    Client::WriteBufferStager stager = [&](const std::vector<Slice>& slices)
+        -> tl::expected<std::vector<Slice>, ErrorCode> {
+        if (!slices.empty() && slices[0].ptr == buf1) {
+            return tl::unexpected(ErrorCode::TRANSFER_FAIL);
+        }
+        return std::vector<Slice>{Slice{staged0, kSize}};
+    };
+
+    for (const std::string& key : {key_fresh, key_existing}) {
+        std::vector<std::vector<Slice>> batched_slices{{Slice{buf0, kSize}},
+                                                       {Slice{buf1, kSize}}};
+        auto results = test_client_->BatchUpsert({key, key}, batched_slices,
+                                                 config, stager);
+        ASSERT_EQ(results.size(), 2u);
+        EXPECT_FALSE(results[0].has_value());
+        EXPECT_FALSE(results[1].has_value());
+        EXPECT_EQ(results[0].error(), ErrorCode::TRANSFER_FAIL);
+        EXPECT_EQ(results[1].error(), ErrorCode::TRANSFER_FAIL);
+
+        auto query = test_client_->Query(key);
+        ASSERT_FALSE(query.has_value())
+            << "Failed winning duplicate published memory for " << key;
+        EXPECT_EQ(query.error(), ErrorCode::OBJECT_NOT_FOUND);
+    }
+
+    client_buffer_allocator_->deallocate(safe_buf, kSize);
+    client_buffer_allocator_->deallocate(buf0, kSize);
+    client_buffer_allocator_->deallocate(buf1, kSize);
+    client_buffer_allocator_->deallocate(staged0, kSize);
+    client_buffer_allocator_->deallocate(staged1, kSize);
+}
+
+TEST_F(ClientIntegrationTest,
+       BatchUpsertDuplicateKeysGroupAndInvalidSliceGuardrails) {
+    constexpr size_t kSize = 4096;
+    const std::string val0 = MakePatternPayload(kSize, 'G');
+    const std::string val1 = MakePatternPayload(kSize, 'H');
+
+    void* buf0 = client_buffer_allocator_->allocate(kSize);
+    void* buf1 = client_buffer_allocator_->allocate(kSize);
+    ASSERT_TRUE(buf0 != nullptr && buf1 != nullptr);
+    std::memcpy(buf0, val0.data(), kSize);
+    std::memcpy(buf1, val1.data(), kSize);
+
+    auto verify_retained = [&](const std::string& key,
+                               const std::string& expected) {
+        auto query = test_client_->Query(key);
+        ASSERT_TRUE(query.has_value())
+            << key << ": " << toString(query.error());
+        if (ClientObjectChecksumConfig::IsEnabledAtFirstUse()) {
+            ASSERT_TRUE(query->object_checksum.has_value());
+            EXPECT_EQ(*query->object_checksum,
+                      ComputeCrcChecksum(expected.data(), expected.size()));
+        }
+        void* read_buf = client_buffer_allocator_->allocate(expected.size());
+        ASSERT_NE(read_buf, nullptr);
+        std::vector<Slice> read_slices{Slice{read_buf, expected.size()}};
+        auto get_res = test_client_->Get(key, read_slices);
+        ASSERT_TRUE(get_res.has_value())
+            << key << ": " << toString(get_res.error());
+        EXPECT_EQ(std::memcmp(read_buf, expected.data(), expected.size()), 0);
+        client_buffer_allocator_->deallocate(read_buf, expected.size());
+    };
+
+    auto check_client_dup_rejected =
+        [&](const std::string& key, const ReplicateConfig& cfg,
+            std::vector<std::vector<Slice>> slices) {
+            auto res = test_client_->BatchUpsert({key, key}, slices, cfg);
+            ASSERT_EQ(res.size(), 2u);
+            ASSERT_TRUE(res[0].has_value()) << toString(res[0].error());
+            ASSERT_FALSE(res[1].has_value());
+            EXPECT_EQ(res[1].error(), ErrorCode::INVALID_PARAMS);
+            verify_retained(key, val0);
+        };
+
+    // Conflicting group_ids / residency_affinity_ids reject the duplicate while
+    // retaining the first valid entry.
+    const std::string key_grp = "mc08_client_grp_conflict";
+    const std::string key_grp_empty = "mc08_client_grp_empty_conflict";
+    const std::string key_aff = "mc08_client_aff_conflict";
+    {
+        ReplicateConfig cfg;
+        cfg.replica_num = 1;
+        cfg.group_ids = std::vector<std::string>{"g1", "g2"};
+        check_client_dup_rejected(key_grp, cfg,
+                                  {{Slice{buf0, kSize}}, {Slice{buf1, kSize}}});
+        cfg.group_ids = std::vector<std::string>{"g1", ""};
+        check_client_dup_rejected(key_grp_empty, cfg,
+                                  {{Slice{buf0, kSize}}, {Slice{buf1, kSize}}});
+        cfg.group_ids.reset();
+        cfg.residency_affinity_ids = std::vector<std::string>{"a1", "a2"};
+        check_client_dup_rejected(key_aff, cfg,
+                                  {{Slice{buf0, kSize}}, {Slice{buf1, kSize}}});
+    }
+
+    // Trailing empty, null-ptr, and zero-size slices leave prior valid entry
+    // intact under both checksum-off and checksum-on.
+    const std::string key_empty_tail = "mc08_client_empty_slice_tail";
+    const std::string key_null_tail = "mc08_client_null_slice_tail";
+    const std::string key_zero_tail = "mc08_client_zero_slice_tail";
+    {
+        ReplicateConfig cfg;
+        cfg.replica_num = 1;
+        check_client_dup_rejected(key_empty_tail, cfg,
+                                  {{Slice{buf0, kSize}}, {}});
+        check_client_dup_rejected(
+            key_null_tail, cfg,
+            {{Slice{buf0, kSize}}, {Slice{nullptr, kSize}}});
+        check_client_dup_rejected(key_zero_tail, cfg,
+                                  {{Slice{buf0, kSize}}, {Slice{buf1, 0}}});
+    }
+
+    // RealClient::upsert_batch rejects conflicting group_ids /
+    // residency_affinity_ids up front without creating partial keys.
+    auto real_client = RealClient::create();
+    const std::string rdma_devices =
+        (FLAGS_protocol == std::string("rdma")) ? FLAGS_device_name : "";
+    ASSERT_EQ(real_client->setup_real("localhost:17944", "P2PHANDSHAKE", 0,
+                                      4 * 1024 * 1024, FLAGS_protocol,
+                                      rdma_devices, master_address_),
+              0);
+
+    std::vector<std::span<const char>> rc_vals{
+        std::span<const char>(val0.data(), val0.size()),
+        std::span<const char>(val1.data(), val1.size())};
+    for (const auto& [k, pair, is_group] :
+         std::vector<std::tuple<std::string, std::vector<std::string>, bool>>{
+             {"mc08_rc_g1_g2", {"g1", "g2"}, true},
+             {"mc08_rc_g1_empty", {"g1", ""}, true},
+             {"mc08_rc_a1_a2", {"a1", "a2"}, false},
+             {"mc08_rc_a1_empty", {"a1", ""}, false}}) {
+        ReplicateConfig cfg;
+        cfg.replica_num = 1;
+        if (is_group) {
+            cfg.group_ids = pair;
+        } else {
+            cfg.residency_affinity_ids = pair;
+        }
+        EXPECT_EQ(real_client->upsert_batch({k, k}, rc_vals, cfg),
+                  toInt(ErrorCode::INVALID_PARAMS));
+        EXPECT_EQ(real_client->isExist(k), 0);
+    }
+    EXPECT_EQ(real_client->tearDownAll(), 0);
+
+    client_buffer_allocator_->deallocate(buf0, kSize);
+    client_buffer_allocator_->deallocate(buf1, kSize);
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(default_kv_lease_ttl_));
+    test_client_->BatchRemove({key_grp, key_grp_empty, key_aff, key_empty_tail,
+                               key_null_tail, key_zero_tail},
+                              /*force=*/true);
+}
+
+TEST_F(ClientIntegrationTest,
+       BatchUpsertFlexibleDualReplicaPartialFailureCommitsSurvivingTier) {
+    InProcMaster local_master;
+    ASSERT_TRUE(local_master.Start(InProcMasterConfigBuilder()
+                                       .set_http_metadata_port(0)
+                                       .set_default_kv_lease_ttl(5000)
+                                       .build()));
+    DualReplicaRpcProxy proxy(local_master.service());
+    auto mock_nof = std::make_shared<MockNofInitiator>();
+
+    auto provider_client =
+        Client::Create("localhost:17946", "P2PHANDSHAKE", FLAGS_protocol,
+                       std::nullopt, local_master.master_address());
+    ASSERT_TRUE(provider_client.has_value());
+    constexpr size_t kSegSize = 64 * 1024 * 1024;
+    void* seg_ptr = allocate_buffer_allocator_memory(kSegSize);
+    ASSERT_NE(seg_ptr, nullptr);
+    ASSERT_TRUE((*provider_client)
+                    ->MountSegment(seg_ptr, kSegSize, FLAGS_protocol)
+                    .has_value());
+
+    auto writer_client = Client::Create(
+        "localhost:17947", "P2PHANDSHAKE", FLAGS_protocol, std::nullopt,
+        proxy.Address(), nullptr, {}, "default", mock_nof);
+    ASSERT_TRUE(writer_client.has_value());
+
+    constexpr size_t kAllocSize = 64 * 1024 * 1024;
+    SimpleAllocator alloc(kAllocSize);
+    ASSERT_TRUE((*writer_client)
+                    ->RegisterLocalMemory(alloc.getBase(), kAllocSize, "cpu:0",
+                                          false, false)
+                    .has_value());
+
+    constexpr size_t kSize = 4096;
+    const std::string init_b = MakePatternPayload(kSize, 'M');
+    const std::string init_c = MakePatternPayload(kSize, 'N');
+    const std::string val_a = MakePatternPayload(kSize, 'X');
+    const std::string val_b = MakePatternPayload(kSize, 'Y');
+    const std::string val_c = MakePatternPayload(kSize * 2, 'Z');
+    const std::string val_d = MakePatternPayload(kSize, 'W');
+
+    auto alloc_fill = [&](const std::string& data) -> void* {
+        void* p = alloc.allocate(data.size());
+        if (!p) {
+            ADD_FAILURE() << "SimpleAllocator failed to allocate "
+                          << data.size() << " bytes";
+            return nullptr;
+        }
+        std::memcpy(p, data.data(), data.size());
+        return p;
+    };
+
+    void* ptr_init_b = alloc_fill(init_b);
+    void* ptr_init_c = alloc_fill(init_c);
+    void* ptr_a = alloc_fill(val_a);
+    void* ptr_b = alloc_fill(val_b);
+    void* ptr_c = alloc_fill(val_c);
+    void* ptr_d = alloc_fill(val_d);
+    ASSERT_NE(ptr_init_b, nullptr);
+    ASSERT_NE(ptr_init_c, nullptr);
+    ASSERT_NE(ptr_a, nullptr);
+    ASSERT_NE(ptr_b, nullptr);
+    ASSERT_NE(ptr_c, nullptr);
+    ASSERT_NE(ptr_d, nullptr);
+
+    ReplicateConfig mem_only_cfg;
+    mem_only_cfg.replica_num = 1;
+    std::vector<Slice> init_b_slices{{ptr_init_b, kSize}};
+    std::vector<Slice> init_c_slices{{ptr_init_c, kSize}};
+    ASSERT_TRUE((*writer_client)
+                    ->Put("dual_case_b", init_b_slices, mem_only_cfg)
+                    .has_value());
+    ASSERT_TRUE((*writer_client)
+                    ->Put("dual_case_c", init_c_slices, mem_only_cfg)
+                    .has_value());
+
+    ReplicateConfig dual_cfg;
+    dual_cfg.replica_num = 1;
+    dual_cfg.nof_replica_num = 1;
+    dual_cfg.dfs_replica_num = 0;
+
+    // 1) NOF_SSD fails while MEMORY succeeds across Case A (new), Case B
+    // (same size), and Case C (different size).
+    mock_nof->fail_io_ = true;
+    proxy.ResetStats();
+    {
+        std::vector<ObjectKey> keys{"dual_case_a", "dual_case_b",
+                                    "dual_case_c"};
+        std::vector<std::vector<Slice>> slices{{Slice{ptr_a, kSize}},
+                                               {Slice{ptr_b, kSize}},
+                                               {Slice{ptr_c, kSize * 2}}};
+        auto res = (*writer_client)->BatchUpsert(keys, slices, dual_cfg);
+        ASSERT_EQ(res.size(), 3u);
+        for (const auto& item : res) {
+            ASSERT_TRUE(item.has_value()) << toString(item.error());
+        }
+        EXPECT_EQ(proxy.batch_upsert_end_calls(), 0u);
+        EXPECT_EQ(proxy.batch_upsert_revoke_calls(), 0u);
+        EXPECT_EQ(proxy.end_replica_types(),
+                  (std::vector<ReplicaType>{ReplicaType::MEMORY}));
+        EXPECT_EQ(proxy.revoke_replica_types(),
+                  (std::vector<ReplicaType>{ReplicaType::NOF_SSD}));
+
+        auto verify_mem = [&](const std::string& key,
+                              const std::string& expected) {
+            auto q = (*writer_client)->Query(key);
+            ASSERT_TRUE(q.has_value()) << key << ": " << toString(q.error());
+            ASSERT_EQ(q->replicas.size(), 1u);
+            EXPECT_TRUE(q->replicas[0].is_memory_replica());
+            EXPECT_EQ(q->replicas[0].status, ReplicaStatus::COMPLETE);
+            if (ClientObjectChecksumConfig::IsEnabledAtFirstUse()) {
+                ASSERT_TRUE(q->object_checksum.has_value());
+                EXPECT_EQ(*q->object_checksum,
+                          ComputeCrcChecksum(expected.data(), expected.size()));
+            }
+            void* rbuf = alloc.allocate(expected.size());
+            ASSERT_NE(rbuf, nullptr);
+            std::vector<Slice> rslice{Slice{rbuf, expected.size()}};
+            auto g = (*writer_client)->Get(key, rslice);
+            ASSERT_TRUE(g.has_value()) << key << ": " << toString(g.error());
+            EXPECT_EQ(std::memcmp(rbuf, expected.data(), expected.size()), 0);
+            alloc.deallocate(rbuf, expected.size());
+        };
+        verify_mem("dual_case_a", val_a);
+        verify_mem("dual_case_b", val_b);
+        verify_mem("dual_case_c", val_c);
+    }
+
+    // 2) Both MEMORY and NOF_SSD succeed -> ReplicaType::ALL uses
+    // BatchUpsertEnd.
+    mock_nof->fail_io_ = false;
+    proxy.ResetStats();
+    {
+        std::vector<std::vector<Slice>> slices{{Slice{ptr_d, kSize}}};
+        auto res =
+            (*writer_client)->BatchUpsert({"dual_both_ok"}, slices, dual_cfg);
+        ASSERT_EQ(res.size(), 1u);
+        ASSERT_TRUE(res[0].has_value()) << toString(res[0].error());
+        EXPECT_EQ(proxy.batch_upsert_end_calls(), 1u);
+        EXPECT_EQ(proxy.batch_upsert_revoke_calls(), 0u);
+        EXPECT_TRUE(proxy.end_replica_types().empty());
+        EXPECT_TRUE(proxy.revoke_replica_types().empty());
+    }
+
+    auto verify_readback = [&](Client& client, const std::string& key,
+                               const std::string& expected,
+                               bool expect_memory) {
+        auto q = client.Query(key);
+        ASSERT_TRUE(q.has_value()) << key << ": " << toString(q.error());
+        ASSERT_EQ(q->replicas.size(), 1u);
+        if (expect_memory) {
+            EXPECT_TRUE(q->replicas[0].is_memory_replica());
+        } else {
+            EXPECT_TRUE(q->replicas[0].is_nof_replica());
+        }
+        EXPECT_EQ(q->replicas[0].status, ReplicaStatus::COMPLETE);
+        if (ClientObjectChecksumConfig::IsEnabledAtFirstUse()) {
+            ASSERT_TRUE(q->object_checksum.has_value());
+            EXPECT_EQ(*q->object_checksum,
+                      ComputeCrcChecksum(expected.data(), expected.size()));
+        }
+        void* rbuf = alloc.allocate(expected.size());
+        ASSERT_NE(rbuf, nullptr);
+        std::vector<Slice> rslice{Slice{rbuf, expected.size()}};
+        auto g = client.Get(key, rslice);
+        ASSERT_TRUE(g.has_value()) << key << ": " << toString(g.error());
+        EXPECT_EQ(std::memcmp(rbuf, expected.data(), expected.size()), 0);
+        alloc.deallocate(rbuf, expected.size());
+    };
+
+    // 3a) Short staged buffer (2048 for 4096) MUST be rejected before transfer
+    // so NoF never commits a truncated write.
+    void* half_staged = alloc.allocate(kSize / 2);
+    ASSERT_NE(half_staged, nullptr);
+    Client::WriteBufferStager half_stager = [&](const std::vector<Slice>&)
+        -> tl::expected<std::vector<Slice>, ErrorCode> {
+        return std::vector<Slice>{Slice{half_staged, kSize / 2}};
+    };
+    mock_nof->fail_io_ = false;
+    mock_nof->ResetWriteCount();
+    proxy.ResetStats();
+    {
+        std::vector<std::vector<Slice>> slices{{Slice{ptr_a, kSize}}};
+        auto res = (*writer_client)
+                       ->BatchUpsert({"dual_short_staged"}, slices, dual_cfg,
+                                     half_stager);
+        ASSERT_EQ(res.size(), 1u);
+        ASSERT_FALSE(res[0].has_value());
+        EXPECT_EQ(res[0].error(), ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(mock_nof->write_count(), 0u);
+        EXPECT_EQ(proxy.batch_upsert_end_calls(), 0u);
+        EXPECT_EQ(proxy.batch_upsert_revoke_calls(), 1u);
+        EXPECT_TRUE(proxy.end_replica_types().empty());
+        EXPECT_TRUE(proxy.revoke_replica_types().empty());
+        EXPECT_FALSE((*writer_client)->Query("dual_short_staged").has_value());
+    }
+
+    // 3b) MEMORY fails while NOF_SSD succeeds with full-length payload ->
+    // BatchPutEnd(NOF_SSD) + BatchPutRevoke(MEMORY) and full readback matches.
+    mock_nof->fail_io_ = false;
+    proxy.ResetStats();
+    proxy.SetFailMemoryKeys({"dual_nof_wins"});
+    {
+        std::vector<std::vector<Slice>> slices{{Slice{ptr_a, kSize}}};
+        auto res =
+            (*writer_client)->BatchUpsert({"dual_nof_wins"}, slices, dual_cfg);
+        ASSERT_EQ(res.size(), 1u);
+        ASSERT_TRUE(res[0].has_value()) << toString(res[0].error());
+        EXPECT_EQ(proxy.batch_upsert_end_calls(), 0u);
+        EXPECT_EQ(proxy.batch_upsert_revoke_calls(), 0u);
+        EXPECT_EQ(proxy.end_replica_types(),
+                  (std::vector<ReplicaType>{ReplicaType::NOF_SSD}));
+        EXPECT_EQ(proxy.revoke_replica_types(),
+                  (std::vector<ReplicaType>{ReplicaType::MEMORY}));
+        EXPECT_FALSE(local_master.service()
+                         ->GetReplicaList("dual_nof_wins", "default")
+                         .has_value());
+        verify_readback(**writer_client, "dual_nof_wins", val_a,
+                        /*expect_memory=*/false);
+    }
+
+    // 4) Both MEMORY and NOF_SSD fail -> ReplicaType::ALL uses
+    // BatchUpsertRevoke.
+    mock_nof->fail_io_ = true;
+    proxy.ResetStats();
+    proxy.SetFailMemoryKeys({"dual_both_fail"});
+    {
+        std::vector<std::vector<Slice>> slices{{Slice{ptr_a, kSize}}};
+        auto res =
+            (*writer_client)->BatchUpsert({"dual_both_fail"}, slices, dual_cfg);
+        ASSERT_EQ(res.size(), 1u);
+        ASSERT_FALSE(res[0].has_value());
+        EXPECT_EQ(res[0].error(), ErrorCode::TRANSFER_FAIL);
+        EXPECT_EQ(proxy.batch_upsert_end_calls(), 0u);
+        EXPECT_EQ(proxy.batch_upsert_revoke_calls(), 1u);
+        EXPECT_TRUE(proxy.end_replica_types().empty());
+        EXPECT_TRUE(proxy.revoke_replica_types().empty());
+        EXPECT_FALSE((*writer_client)->Query("dual_both_fail").has_value());
+    }
+
+    // 5) Duplicate keys under FLEXIBLE_DUAL_REPLICA partial failure coalesce
+    // cleanly to last-writer-wins.
+    mock_nof->fail_io_ = true;
+    proxy.ResetStats();
+    {
+        std::vector<std::vector<Slice>> slices{{Slice{ptr_a, kSize}},
+                                               {Slice{ptr_c, kSize * 2}}};
+        auto res =
+            (*writer_client)
+                ->BatchUpsert({"dual_dup", "dual_dup"}, slices, dual_cfg);
+        ASSERT_EQ(res.size(), 2u);
+        ASSERT_TRUE(res[0].has_value());
+        ASSERT_TRUE(res[1].has_value());
+        EXPECT_EQ(proxy.end_replica_types(),
+                  (std::vector<ReplicaType>{ReplicaType::MEMORY}));
+        EXPECT_EQ(proxy.revoke_replica_types(),
+                  (std::vector<ReplicaType>{ReplicaType::NOF_SSD}));
+        verify_readback(**writer_client, "dual_dup", val_c,
+                        /*expect_memory=*/true);
+    }
+
+    // 6) Same-tier mixed success/failure (2 MEMORY replicas where 1 succeeds
+    // and 1 fails): MEMORY tier MUST NOT be finalized or marked COMPLETE.
+    mock_nof->fail_io_ = false;
+    proxy.ResetStats();
+    proxy.SetExtraFailedMemoryKeys({"same_tier_mem_partial_nof_ok"});
+    {
+        std::vector<std::vector<Slice>> slices{{Slice{ptr_b, kSize}}};
+        auto res = (*writer_client)
+                       ->BatchUpsert({"same_tier_mem_partial_nof_ok"}, slices,
+                                     dual_cfg);
+        ASSERT_EQ(res.size(), 1u);
+        ASSERT_TRUE(res[0].has_value()) << toString(res[0].error());
+        EXPECT_EQ(proxy.batch_upsert_end_calls(), 0u);
+        EXPECT_EQ(proxy.end_replica_types(),
+                  (std::vector<ReplicaType>{ReplicaType::NOF_SSD}));
+        EXPECT_EQ(proxy.revoke_replica_types(),
+                  (std::vector<ReplicaType>{ReplicaType::MEMORY}));
+        EXPECT_FALSE(
+            local_master.service()
+                ->GetReplicaList("same_tier_mem_partial_nof_ok", "default")
+                .has_value());
+        verify_readback(**writer_client, "same_tier_mem_partial_nof_ok", val_b,
+                        /*expect_memory=*/false);
+    }
+    mock_nof->fail_io_ = true;
+    proxy.ResetStats();
+    proxy.SetExtraFailedMemoryKeys({"same_tier_mem_partial_nof_fail"});
+    {
+        std::vector<std::vector<Slice>> slices{{Slice{ptr_b, kSize}}};
+        auto res = (*writer_client)
+                       ->BatchUpsert({"same_tier_mem_partial_nof_fail"}, slices,
+                                     dual_cfg);
+        ASSERT_EQ(res.size(), 1u);
+        ASSERT_FALSE(res[0].has_value());
+        EXPECT_EQ(res[0].error(), ErrorCode::TRANSFER_FAIL);
+        EXPECT_EQ(proxy.batch_upsert_end_calls(), 0u);
+        EXPECT_EQ(proxy.batch_upsert_revoke_calls(), 1u);
+        EXPECT_TRUE(proxy.end_replica_types().empty());
+        EXPECT_FALSE(
+            local_master.service()
+                ->GetReplicaList("same_tier_mem_partial_nof_fail", "default")
+                .has_value());
+    }
+
+    // 7) Malformed mixed-group finalize response: truncated BatchPutEnd(MEMORY)
+    // fails only the affected partial-finalize keys with RPC_FAIL while the
+    // healthy end_all_group key still commits and reads back cleanly.
+    mock_nof->fail_io_ = false;
+    proxy.ResetStats();
+    proxy.SetFailNofKeys({"mixed_mem_a", "mixed_mem_b"});
+    proxy.SetTruncateBatchPutEndMemory(true);
+    {
+        std::vector<ObjectKey> keys{"mixed_all_ok", "mixed_mem_a",
+                                    "mixed_mem_b"};
+        std::vector<std::vector<Slice>> slices{{Slice{ptr_d, kSize}},
+                                               {Slice{ptr_a, kSize}},
+                                               {Slice{ptr_b, kSize}}};
+        auto res = (*writer_client)->BatchUpsert(keys, slices, dual_cfg);
+        ASSERT_EQ(res.size(), 3u);
+        ASSERT_TRUE(res[0].has_value()) << toString(res[0].error());
+        ASSERT_FALSE(res[1].has_value());
+        ASSERT_FALSE(res[2].has_value());
+        EXPECT_EQ(res[1].error(), ErrorCode::RPC_FAIL);
+        EXPECT_EQ(res[2].error(), ErrorCode::RPC_FAIL);
+        EXPECT_EQ(proxy.batch_upsert_end_calls(), 1u);
+        EXPECT_EQ(proxy.end_replica_types(),
+                  (std::vector<ReplicaType>{ReplicaType::MEMORY}));
+        EXPECT_EQ(proxy.revoke_replica_types(),
+                  (std::vector<ReplicaType>{ReplicaType::NOF_SSD}));
+        verify_readback(**writer_client, "mixed_all_ok", val_d,
+                        /*expect_memory=*/true);
+    }
+
+    // 8) Hot-cache consistency after End reply loss (both full BatchUpsertEnd
+    // RPC_FAIL and partial BatchPutEnd(MEMORY) truncated response): master
+    // commits the new value while the reply fails, and in-flight stale fill
+    // tokens must still be invalidated so subsequent reads see the new value.
+    // LocalHotCache is disabled when MOONCAKE_STORE_CHECKSUM=1.
+    if (!ClientObjectChecksumConfig::IsEnabledAtFirstUse()) {
+        struct ScopedHotCacheEnv {
+            std::optional<std::string> prev;
+            ScopedHotCacheEnv() {
+                if (const char* v =
+                        std::getenv("MC_STORE_LOCAL_HOT_CACHE_SIZE")) {
+                    prev = v;
+                }
+                setenv("MC_STORE_LOCAL_HOT_CACHE_SIZE", "33554432", 1);
+            }
+            ~ScopedHotCacheEnv() {
+                if (prev.has_value()) {
+                    setenv("MC_STORE_LOCAL_HOT_CACHE_SIZE", prev->c_str(), 1);
+                } else {
+                    unsetenv("MC_STORE_LOCAL_HOT_CACHE_SIZE");
+                }
+            }
+        } env_guard;
+
+        auto hc_client = Client::Create(
+            "localhost:17948", "P2PHANDSHAKE", FLAGS_protocol, std::nullopt,
+            proxy.Address(), nullptr, {}, "default", mock_nof);
+        ASSERT_TRUE(hc_client.has_value());
+        ASSERT_TRUE((*hc_client)->IsHotCacheEnabled());
+        auto hot_cache = (*hc_client)->GetHotCache();
+        ASSERT_NE(hot_cache, nullptr);
+        ASSERT_TRUE((*hc_client)
+                        ->RegisterLocalMemory(alloc.getBase(), kAllocSize,
+                                              "cpu:0", false, false)
+                        .has_value());
+
+        auto verify_reply_loss_invalidation = [&](const std::string& key,
+                                                  bool partial_truncated) {
+            std::vector<Slice> init_slice{{ptr_a, kSize}};
+            ASSERT_TRUE(
+                (*hc_client)->Put(key, init_slice, mem_only_cfg).has_value());
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+            HotCachePutToken mid_token{};
+            mock_nof->fail_io_ = partial_truncated;
+            proxy.ResetStats();
+            if (partial_truncated) {
+                proxy.SetTruncateBatchPutEndMemory(true);
+            } else {
+                proxy.SetFailBatchUpsertEndReply(true);
+            }
+            proxy.SetOnEndBeforeCommit(
+                [&]() { mid_token = hot_cache->AcquirePutToken(key); });
+
+            std::vector<std::vector<Slice>> up_slices{{Slice{ptr_b, kSize}}};
+            auto res = (*hc_client)->BatchUpsert({key}, up_slices, dual_cfg);
+            ASSERT_EQ(res.size(), 1u);
+            ASSERT_FALSE(res[0].has_value());
+            EXPECT_EQ(res[0].error(), ErrorCode::RPC_FAIL);
+            EXPECT_FALSE(hot_cache->IsPutTokenValid(key, mid_token));
+
+            {
+                LocalHotCacheHandler handler(hot_cache, 1);
+                ASSERT_TRUE(
+                    handler.SubmitPutTask(key, Slice{ptr_a, kSize}, mid_token));
+            }
+            EXPECT_FALSE(hot_cache->HasHotKey(key));
+            verify_readback(**hc_client, key, val_b, /*expect_memory=*/true);
+        };
+
+        verify_reply_loss_invalidation("hc_end_reply_loss_all", false);
+        verify_reply_loss_invalidation("hc_end_reply_loss_partial", true);
+        (void)(*hc_client)->unregisterLocalMemory(alloc.getBase(), false);
+        hc_client.reset();
+    }
+
+    alloc.deallocate(half_staged, kSize / 2);
+    alloc.deallocate(ptr_init_b, kSize);
+    alloc.deallocate(ptr_init_c, kSize);
+    alloc.deallocate(ptr_a, kSize);
+    alloc.deallocate(ptr_b, kSize);
+    alloc.deallocate(ptr_c, kSize * 2);
+    alloc.deallocate(ptr_d, kSize);
+
+    writer_client.reset();
+    EXPECT_TRUE(
+        (*provider_client)->UnmountSegment(seg_ptr, kSegSize).has_value());
+    provider_client.reset();
+    free(seg_ptr);
+    proxy.Stop();
+    local_master.Stop();
 }
 
 }  // namespace testing

@@ -410,10 +410,17 @@ bool HasExpectedReplicaAllocation(const ReplicateConfig& config,
     }
     if (DetermineReplicaWriteMode(config) ==
         ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
-        return summary.allocated_memory_replicas +
-                   summary.allocated_nof_replicas +
-                   summary.allocated_shared_replicas >
-               0;
+        const bool shared = config.shared_nvme_kv_replica_num > 0;
+        const size_t secondary_allocated =
+            shared ? summary.allocated_shared_replicas
+                   : summary.allocated_nof_replicas;
+        const size_t unexpected_secondary =
+            shared ? summary.allocated_nof_replicas
+                   : summary.allocated_shared_replicas;
+        return summary.allocated_dfs_replicas == 0 &&
+               unexpected_secondary == 0 &&
+               (summary.allocated_memory_replicas > 0 ||
+                secondary_allocated > 0);
     }
     return summary.allocated_memory_replicas == config.replica_num &&
            summary.allocated_nof_replicas == config.nof_replica_num &&
@@ -474,14 +481,32 @@ FinalizeDecision DetermineFinalizeDecision(
                              : ErrorCode::NO_AVAILABLE_HANDLE};
     }
 
-    const bool memory_succeeded = summary.successful_memory_transfers > 0;
+    if (!allocation_satisfied) {
+        return {.end_type = std::nullopt,
+                .revoke_type = ReplicaType::ALL,
+                .success = false,
+                .error = ErrorCode::NO_AVAILABLE_HANDLE};
+    }
+
+    const bool memory_succeeded = summary.allocated_memory_replicas > 0 &&
+                                  summary.successful_memory_transfers ==
+                                      summary.allocated_memory_replicas &&
+                                  summary.failed_memory_transfers == 0;
 
     const bool shared = config.shared_nvme_kv_replica_num > 0;
     const auto secondary_type =
         shared ? ReplicaType::SHARED_NVME_KV : ReplicaType::NOF_SSD;
+    const auto secondary_allocated = shared ? summary.allocated_shared_replicas
+                                            : summary.allocated_nof_replicas;
     const bool secondary_succeeded =
-        shared ? summary.successful_shared_transfers > 0
-               : summary.successful_nof_transfers > 0;
+        shared ? (summary.allocated_shared_replicas > 0 &&
+                  summary.successful_shared_transfers ==
+                      summary.allocated_shared_replicas &&
+                  summary.failed_shared_transfers == 0)
+               : (summary.allocated_nof_replicas > 0 &&
+                  summary.successful_nof_transfers ==
+                      summary.allocated_nof_replicas &&
+                  summary.failed_nof_transfers == 0);
 
     if (memory_succeeded && secondary_succeeded) {
         return {.end_type = ReplicaType::ALL,
@@ -491,9 +516,6 @@ FinalizeDecision DetermineFinalizeDecision(
     }
 
     if (memory_succeeded) {
-        const auto secondary_allocated = shared
-                                             ? summary.allocated_shared_replicas
-                                             : summary.allocated_nof_replicas;
         return {.end_type = ReplicaType::MEMORY,
                 .revoke_type = secondary_allocated > 0
                                    ? std::optional{secondary_type}
@@ -514,7 +536,7 @@ FinalizeDecision DetermineFinalizeDecision(
             .revoke_type = ReplicaType::ALL,
             .success = false,
             .error = summary.first_error == ErrorCode::OK
-                         ? ErrorCode::NO_AVAILABLE_HANDLE
+                         ? ErrorCode::TRANSFER_FAIL
                          : summary.first_error};
 }
 
@@ -2811,10 +2833,18 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
 
     const auto finalize_decision =
         DetermineFinalizeDecision(client_cfg, transfer_summary);
+    bool attempted_end = false;
+    auto invalidate_hot_cache = [&]() {
+        if (hot_cache_ && attempted_end) {
+            hot_cache_->RemoveHotKey(key);
+        }
+    };
     if (finalize_decision.end_type.has_value()) {
+        attempted_end = true;
         auto end_result = master_client_.UpsertEnd(
             ObjectMeta{key, object_checksum}, *finalize_decision.end_type);
         if (!end_result) {
+            invalidate_hot_cache();
             ErrorCode err = end_result.error();
             LOG(ERROR) << "Failed to end upsert operation: " << err;
             return tl::unexpected(err);
@@ -2824,6 +2854,7 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
         auto revoke_result =
             master_client_.UpsertRevoke(key, *finalize_decision.revoke_type);
         if (!revoke_result) {
+            invalidate_hot_cache();
             LOG(ERROR) << "Failed to revoke upsert operation";
             return tl::unexpected(revoke_result.error());
         }
@@ -2836,9 +2867,7 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
     // RemoveHotKey() and UpsertEnd could have read the old value and submitted
     // an async hot-cache fill with a still-valid token. Invalidate again now
     // that the new value is committed so that stale fill cannot publish.
-    if (hot_cache_) {
-        hot_cache_->RemoveHotKey(key);
-    }
+    invalidate_hot_cache();
 
     return {};
 }
@@ -3790,9 +3819,36 @@ std::vector<uint64_t> CollectSharedKvAllocationIds(
     return allocation_ids;
 }
 
-}  // namespace
+std::optional<size_t> TryCalculateValidSliceSize(
+    const std::vector<Slice>& slices, bool allow_zero_size = false) {
+    if (slices.empty()) {
+        return std::nullopt;
+    }
+    size_t total_size = 0;
+    for (const auto& slice : slices) {
+        if (slice.ptr == nullptr || (!allow_zero_size && slice.size == 0)) {
+            return std::nullopt;
+        }
+        const auto addr = reinterpret_cast<uintptr_t>(slice.ptr);
+        if (slice.size > std::numeric_limits<uintptr_t>::max() - addr ||
+            slice.size > std::numeric_limits<size_t>::max() - total_size) {
+            return std::nullopt;
+        }
+        total_size += slice.size;
+    }
+    return total_size > 0 ? std::optional<size_t>(total_size) : std::nullopt;
+}
 
-void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
+bool IsValidBatchUpsertSlices(const std::vector<Slice>& slices) {
+    return TryCalculateValidSliceSize(slices, /*allow_zero_size=*/true)
+        .has_value();
+}
+
+template <typename EndFn, typename RevokeFn>
+void FinalizeBatchOperations(std::vector<PutOperation>& ops, EndFn&& end_fn,
+                             RevokeFn&& revoke_fn, LocalHotCache* hot_cache,
+                             const char* all_end_name,
+                             const char* all_revoke_name) {
     struct BatchFinalizeGroup {
         std::vector<std::string> keys;
         std::vector<size_t> indices;
@@ -3811,6 +3867,7 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
     std::vector<bool> should_succeed(ops.size(), false);
     std::vector<ErrorCode> terminal_errors(ops.size(), ErrorCode::OK);
     std::vector<std::optional<ErrorCode>> finalize_rpc_errors(ops.size());
+    std::vector<std::string> finalized_keys;
 
     auto add_group_entry = [](BatchFinalizeGroup& group, const std::string& key,
                               size_t index) {
@@ -3899,10 +3956,20 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
                 ObjectMeta{group.keys[i], ops[group.indices[i]].object_checksum,
                            ops[group.indices[i]].shared_kv_allocation_id});
         }
-        auto responses = master_client_.BatchPutEnd(object_metas, replica_type);
+        if (hot_cache != nullptr) {
+            finalized_keys.insert(finalized_keys.end(), group.keys.begin(),
+                                  group.keys.end());
+        }
+        auto responses = end_fn(object_metas, replica_type);
+        const char* rpc_name =
+            replica_type == ReplicaType::ALL ? all_end_name : "BatchPutEnd";
         if (responses.size() != group.keys.size()) {
+            LOG(ERROR) << rpc_name << " response size mismatch: expected "
+                       << group.keys.size() << ", got " << responses.size();
             for (size_t idx : group.indices) {
-                finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
+                if (!finalize_rpc_errors[idx].has_value()) {
+                    finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
+                }
                 complete_finalize_action(idx);
             }
             return;
@@ -3910,9 +3977,12 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         for (size_t i = 0; i < responses.size(); ++i) {
             const size_t op_idx = group.indices[i];
             if (!responses[i]) {
-                finalize_rpc_errors[op_idx] = responses[i].error();
-                LOG(ERROR) << "Failed to BatchPutEnd key " << group.keys[i]
-                           << ": " << toString(responses[i].error());
+                if (!finalize_rpc_errors[op_idx].has_value()) {
+                    finalize_rpc_errors[op_idx] = responses[i].error();
+                }
+                LOG(ERROR) << "Failed to " << rpc_name << " key "
+                           << group.keys[i] << ": "
+                           << toString(responses[i].error());
                 complete_finalize_action(op_idx);
                 continue;
             }
@@ -3925,12 +3995,19 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         if (group.keys.empty()) {
             return;
         }
-        auto responses = master_client_.BatchPutRevoke(
-            group.keys, replica_type,
-            CollectSharedKvAllocationIds(ops, group.indices));
+        auto responses =
+            revoke_fn(group.keys, replica_type,
+                      CollectSharedKvAllocationIds(ops, group.indices));
+        const char* rpc_name = replica_type == ReplicaType::ALL
+                                   ? all_revoke_name
+                                   : "BatchPutRevoke";
         if (responses.size() != group.keys.size()) {
+            LOG(ERROR) << rpc_name << " response size mismatch: expected "
+                       << group.keys.size() << ", got " << responses.size();
             for (size_t idx : group.indices) {
-                finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
+                if (!finalize_rpc_errors[idx].has_value()) {
+                    finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
+                }
                 complete_finalize_action(idx);
             }
             return;
@@ -3938,9 +4015,12 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         for (size_t i = 0; i < responses.size(); ++i) {
             const size_t op_idx = group.indices[i];
             if (!responses[i]) {
-                finalize_rpc_errors[op_idx] = responses[i].error();
-                LOG(ERROR) << "Failed to BatchPutRevoke key " << group.keys[i]
-                           << ": " << toString(responses[i].error());
+                if (!finalize_rpc_errors[op_idx].has_value()) {
+                    finalize_rpc_errors[op_idx] = responses[i].error();
+                }
+                LOG(ERROR) << "Failed to " << rpc_name << " key "
+                           << group.keys[i] << ": "
+                           << toString(responses[i].error());
                 complete_finalize_action(op_idx);
                 continue;
             }
@@ -3956,6 +4036,16 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
     process_revoke_group(revoke_memory_group, ReplicaType::MEMORY);
     process_revoke_group(revoke_nof_group, ReplicaType::NOF_SSD);
     process_revoke_group(revoke_shared_group, ReplicaType::SHARED_NVME_KV);
+
+    // Post-commit invalidation for every upsert that dispatched an End RPC
+    // (including reply-loss / malformed-response failures where the master may
+    // have committed): a concurrent read between StartBatchUpsert()'s
+    // pre-invalidation and End could have read the old value and submitted an
+    // async hot-cache fill with a still-valid token. Invalidate again after
+    // End/Revoke so stale fills cannot publish.
+    if (hot_cache != nullptr && !finalized_keys.empty()) {
+        hot_cache->RemoveHotKeys(finalized_keys);
+    }
 
     auto append_finalize_error_context = [&](PutOperation& op, size_t index) {
         if (finalize_rpc_errors[index].has_value()) {
@@ -4007,125 +4097,40 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
     }
 }
 
+}  // namespace
+
+void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
+    FinalizeBatchOperations(
+        ops,
+        [this](const std::vector<ObjectMeta>& object_metas,
+               ReplicaType replica_type) {
+            return master_client_.BatchPutEnd(object_metas, replica_type);
+        },
+        [this](const std::vector<std::string>& keys, ReplicaType replica_type,
+               const std::vector<uint64_t>& shared_allocation_ids) {
+            return master_client_.BatchPutRevoke(keys, replica_type,
+                                                 shared_allocation_ids);
+        },
+        /*hot_cache=*/nullptr, "BatchPutEnd", "BatchPutRevoke");
+}
+
 void Client::FinalizeBatchUpsert(std::vector<PutOperation>& ops) {
-    std::vector<ObjectMeta> successful_object_metas;
-    std::vector<size_t> successful_indices;
-    std::vector<std::string> failed_keys;
-    std::vector<size_t> failed_indices;
-
-    successful_object_metas.reserve(ops.size());
-    successful_indices.reserve(ops.size());
-    failed_keys.reserve(ops.size());
-    failed_indices.reserve(ops.size());
-
-    for (size_t i = 0; i < ops.size(); ++i) {
-        auto& op = ops[i];
-        if (!op.IsResolved() && !op.replicas.empty() &&
-            HasExpectedReplicaAllocation(op.ToReplicateConfig(),
-                                         op.transfer_summary) &&
-            AllAllocatedTransfersSucceeded(op.transfer_summary)) {
-            successful_object_metas.emplace_back(
-                ObjectMeta{op.key, op.object_checksum});
-            successful_indices.emplace_back(i);
-            continue;
-        }
-
-        if (!op.IsResolved() && !op.replicas.empty()) {
-            const auto error = op.transfer_summary.first_error == ErrorCode::OK
-                                   ? ErrorCode::TRANSFER_FAIL
-                                   : op.transfer_summary.first_error;
-            op.SetTerminalError(
-                error, PutOperationState::TRANSFER_FAILED,
-                op.failure_context.value_or(
-                    "Replica transfer failed before upsert finalize"));
-        }
-        if (!op.IsSuccessful() && !op.replicas.empty()) {
-            failed_keys.emplace_back(op.key);
-            failed_indices.emplace_back(i);
-        }
-    }
-
-    // Process successful operations
-    std::vector<std::string> finalized_keys;
-    if (!successful_object_metas.empty()) {
-        finalized_keys.reserve(successful_object_metas.size());
-        auto end_responses =
-            master_client_.BatchUpsertEnd(successful_object_metas);
-        if (end_responses.size() != successful_object_metas.size()) {
-            LOG(ERROR) << "BatchUpsertEnd response size mismatch: expected "
-                       << successful_object_metas.size() << ", got "
-                       << end_responses.size();
-            for (size_t idx : successful_indices) {
-                ops[idx].SetError(ErrorCode::RPC_FAIL,
-                                  "BatchUpsertEnd response size mismatch");
-            }
-        } else {
-            for (size_t i = 0; i < end_responses.size(); ++i) {
-                const size_t op_idx = successful_indices[i];
-                if (!end_responses[i]) {
-                    LOG(ERROR) << "Failed to finalize upsert for key "
-                               << successful_object_metas[i].key << ": "
-                               << toString(end_responses[i].error());
-                    ops[op_idx].SetError(end_responses[i].error(),
-                                         "BatchUpsertEnd failed");
-                } else {
-                    ops[op_idx].SetSuccess();
-                    finalized_keys.emplace_back(successful_object_metas[i].key);
-                    VLOG(1) << "Successfully completed upsert for key "
-                            << successful_object_metas[i].key;
-                }
-            }
-        }
-    }
-
-    // Success-side invalidation for finalized upserts only: a concurrent read
-    // between StartBatchUpsert()'s pre-invalidation and BatchUpsertEnd could
-    // have read the old value and submitted an async hot-cache fill with a
-    // still-valid token. Invalidate again now that the new values are
-    // committed so those stale fills cannot publish.
-    if (hot_cache_ && !finalized_keys.empty()) {
-        hot_cache_->RemoveHotKeys(finalized_keys);
-    }
-
-    // Process failed operations that need cleanup
-    if (!failed_keys.empty()) {
-        auto revoke_responses = master_client_.BatchUpsertRevoke(failed_keys);
-        if (revoke_responses.size() != failed_keys.size()) {
-            LOG(ERROR) << "BatchUpsertRevoke response size mismatch: expected "
-                       << failed_keys.size() << ", got "
-                       << revoke_responses.size();
-            for (size_t idx : failed_indices) {
-                ops[idx].SetError(ErrorCode::RPC_FAIL,
-                                  "BatchUpsertRevoke response size mismatch");
-            }
-        } else {
-            for (size_t i = 0; i < revoke_responses.size(); ++i) {
-                const size_t op_idx = failed_indices[i];
-                if (!revoke_responses[i]) {
-                    LOG(ERROR)
-                        << "Failed to revoke upsert for key " << failed_keys[i]
-                        << ": " << toString(revoke_responses[i].error());
-                    std::string original_context =
-                        ops[op_idx].failure_context.value_or("unknown error");
-                    ops[op_idx].failure_context =
-                        original_context + "; revoke also failed";
-                } else {
-                    LOG(INFO) << "Successfully revoked failed upsert for key "
-                              << failed_keys[i];
-                }
-            }
-        }
-    }
-
-    // Ensure all operations have definitive results
-    for (auto& op : ops) {
-        if (!op.IsResolved()) {
-            op.SetError(ErrorCode::INTERNAL_ERROR,
-                        "Operation not resolved after finalization");
-            LOG(ERROR) << "Operation for key " << op.key
-                       << " was not properly resolved";
-        }
-    }
+    FinalizeBatchOperations(
+        ops,
+        [this](const std::vector<ObjectMeta>& object_metas,
+               ReplicaType replica_type) {
+            return replica_type == ReplicaType::ALL
+                       ? master_client_.BatchUpsertEnd(object_metas)
+                       : master_client_.BatchPutEnd(object_metas, replica_type);
+        },
+        [this](const std::vector<std::string>& keys, ReplicaType replica_type,
+               const std::vector<uint64_t>& shared_allocation_ids) {
+            return replica_type == ReplicaType::ALL
+                       ? master_client_.BatchUpsertRevoke(keys)
+                       : master_client_.BatchPutRevoke(keys, replica_type,
+                                                       shared_allocation_ids);
+        },
+        hot_cache_.get(), "BatchUpsertEnd", "BatchUpsertRevoke");
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::CollectResults(
@@ -4181,10 +4186,24 @@ void Client::StageWriteBuffersForRemoteReplicas(
                         })) {
             continue;
         }
+        const size_t expected_size = CalculateSliceSize(op.slices);
         auto staged_slices = stager(op.slices);
         if (!staged_slices) {
             op.SetError(staged_slices.error(),
                         "Failed to stage non-local write buffers");
+            continue;
+        }
+        const auto staged_size =
+            TryCalculateValidSliceSize(*staged_slices,
+                                       /*allow_zero_size=*/true);
+        if (!staged_size || *staged_size != expected_size) {
+            LOG(ERROR) << "Staged write buffer length mismatch for key="
+                       << op.key << ": expected=" << expected_size
+                       << ", staged="
+                       << (staged_size ? std::to_string(*staged_size)
+                                       : "invalid");
+            op.SetError(ErrorCode::INVALID_PARAMS,
+                        "Staged write buffer length mismatch");
             continue;
         }
         op.slices = std::move(*staged_slices);
@@ -4308,10 +4327,19 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
+    if (keys.size() != batched_slices.size()) {
+        LOG(ERROR) << "BatchUpsert size mismatch: keys=" << keys.size()
+                   << ", batched_slices=" << batched_slices.size();
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    if (keys.empty()) {
+        return {};
     }
     if (config.shared_nvme_kv_replica_num > 0) {
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -4322,8 +4350,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }
-    std::vector<PutOperation> ops = CreatePutOperations(keys, batched_slices);
-    ComputeBatchObjectChecksums(ops);
     if (client_cfg.prefer_alloc_in_same_node) {
         if (auto err = ValidatePreferSameNodeWriteConfig(client_cfg)) {
             return std::vector<tl::expected<void, ErrorCode>>(
@@ -4331,11 +4357,82 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
         }
     }
 
-    StartBatchUpsert(ops, client_cfg);
+    std::vector<tl::expected<void, ErrorCode>> final_results(
+        keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    struct CoalescedKeyEntry {
+        size_t winning_index = 0;
+        std::vector<size_t> covered_indices;
+    };
+    std::vector<CoalescedKeyEntry> coalesced_entries;
+    coalesced_entries.reserve(keys.size());
+    std::unordered_map<std::string_view, size_t> entry_pos_by_key;
+    entry_pos_by_key.reserve(keys.size());
+
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (keys[i].empty() || !IsValidBatchUpsertSlices(batched_slices[i])) {
+            LOG(ERROR) << "Invalid BatchUpsert entry at index " << i
+                       << ", key=" << keys[i];
+            continue;
+        }
+        auto [it, inserted] =
+            entry_pos_by_key.emplace(keys[i], coalesced_entries.size());
+        if (inserted) {
+            coalesced_entries.push_back(CoalescedKeyEntry{i, {i}});
+            continue;
+        }
+        auto& entry = coalesced_entries[it->second];
+        const size_t canonical_idx = entry.winning_index;
+        if ((client_cfg.group_ids.has_value() &&
+             client_cfg.group_ids->at(canonical_idx) !=
+                 client_cfg.group_ids->at(i)) ||
+            (client_cfg.residency_affinity_ids.has_value() &&
+             client_cfg.residency_affinity_ids->at(canonical_idx) !=
+                 client_cfg.residency_affinity_ids->at(i))) {
+            LOG(ERROR) << "Conflicting group_ids or residency_affinity_ids "
+                       << "for duplicate key " << keys[i] << " at index " << i;
+            continue;
+        }
+        entry.winning_index = i;
+        entry.covered_indices.push_back(i);
+    }
+
+    if (coalesced_entries.empty()) {
+        return final_results;
+    }
+
+    std::sort(coalesced_entries.begin(), coalesced_entries.end(),
+              [](const CoalescedKeyEntry& lhs, const CoalescedKeyEntry& rhs) {
+                  return lhs.winning_index < rhs.winning_index;
+              });
+
+    std::vector<ObjectKey> unique_keys;
+    std::vector<std::vector<Slice>> unique_batched_slices;
+    std::vector<size_t> unique_indices;
+    unique_keys.reserve(coalesced_entries.size());
+    unique_batched_slices.reserve(coalesced_entries.size());
+    unique_indices.reserve(coalesced_entries.size());
+    for (const auto& entry : coalesced_entries) {
+        unique_keys.emplace_back(keys[entry.winning_index]);
+        unique_batched_slices.emplace_back(batched_slices[entry.winning_index]);
+        unique_indices.push_back(entry.winning_index);
+    }
+
+    std::optional<ReplicateConfig> compact_cfg;
+    if (unique_indices.size() != keys.size() && client_cfg.HasPerKeyHints()) {
+        compact_cfg = client_cfg.ForKeySubset(unique_indices);
+    }
+    const ReplicateConfig& effective_cfg =
+        compact_cfg ? *compact_cfg : client_cfg;
+
+    std::vector<PutOperation> ops =
+        CreatePutOperations(unique_keys, unique_batched_slices);
+    ComputeBatchObjectChecksums(ops);
+
+    StartBatchUpsert(ops, effective_cfg);
     StageWriteBuffersForRemoteReplicas(ops, stager);
     auto t0 = std::chrono::steady_clock::now();
     SubmitTransfers(ops,
-                    group_by_target || client_cfg.prefer_alloc_in_same_node);
+                    group_by_target || effective_cfg.prefer_alloc_in_same_node);
     WaitForTransfers(ops);
     SubmitDfsWrites(ops);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -4346,7 +4443,13 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     }
 
     FinalizeBatchUpsert(ops);
-    return CollectResults(ops);
+    auto unique_results = CollectResults(ops);
+    for (size_t u = 0; u < coalesced_entries.size(); ++u) {
+        for (size_t input_idx : coalesced_entries[u].covered_indices) {
+            final_results[input_idx] = unique_results[u];
+        }
+    }
+    return final_results;
 }
 
 std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
