@@ -51,15 +51,26 @@ class SegmentTracker {
    public:
     // on_removed runs after rollback publication under the tracker mutex,
     // outside SegmentManager's snapshot writer lock.
-    Status addInBatch(std::vector<BufferDesc>& desc_list,
-                      std::function<Status(std::vector<BufferDesc>&)> callback,
-                      std::function<Status(BufferDesc&)> on_removed = {});
+    // validate runs under the same mutex, before any reference is acquired.
+    // Its second argument is the exact existing range, or nullptr.
+    Status addInBatch(
+        std::vector<BufferDesc>& desc_list,
+        std::function<Status(std::vector<BufferDesc>&)> callback,
+        std::function<Status(BufferDesc&)> on_removed = {},
+        std::function<Status(const BufferDesc&, const BufferDesc*)> validate =
+            {});
 
     Status add(uint64_t base, size_t length,
                std::function<Status(BufferDesc&)> callback);
 
     Status remove(uint64_t base, size_t length,
                   std::function<Status(BufferDesc&)> callback);
+
+    // A snapshot alone cannot guard an allocation against free. An add
+    // registers before publication and a remove withdraws before teardown.
+    [[nodiscard]] std::unique_lock<std::recursive_mutex> lockRegistrations() {
+        return std::unique_lock(mutex_);
+    }
 
     // Iterates over the current snapshot; entries are immutable. Callers
     // needing a mutable copy (e.g. transports scrubbing keys during

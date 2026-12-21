@@ -79,6 +79,9 @@ struct BufferDesc {
     std::vector<uint32_t> lkey;  // not uploaded, available in local only
 
     bool internal{false};
+    // Local retry state only. A partially removed registration must not
+    // acquire new references, even if other transports still have keys.
+    bool cleanup_pending{false};
     // Local registration policy, deliberately excluded from JSON metadata.
     Permission permission{kGlobalReadWrite};
     // Local-only ownership token; copies in registry snapshots retain identity.

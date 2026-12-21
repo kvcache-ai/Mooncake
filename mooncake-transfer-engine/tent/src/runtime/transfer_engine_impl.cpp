@@ -543,6 +543,7 @@ Status TransferEngineImpl::construct() {
                                              topology_, conf_);
             if (!status.ok()) {
                 const bool required =
+                    transport_index == static_cast<size_t>(BAREX) ||
                     (mnnvl_config_.require_fabric &&
                      transport_index == static_cast<size_t>(MNNVL)) ||
                     (hp_tcp_transport_config_.enabled &&
@@ -890,6 +891,8 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
             options.type = MNNVL;  // EGM: host memory NVLink peers can address
         else if (transport_list_[SHM])
             options.type = SHM;
+        else if (transport_list_[BAREX])
+            options.type = BAREX;
         else if (transport_list_[RDMA])
             options.type = RDMA;
         else if (transport_list_[UB])
@@ -903,6 +906,8 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
     } else {
         if (transport_list_[MNNVL])
             options.type = MNNVL;
+        else if (transport_list_[BAREX])
+            options.type = BAREX;
         else if (transport_list_[RDMA])
             options.type = RDMA;
         else if (transport_list_[UB])
@@ -942,6 +947,8 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
         else if (host_location && transport_list_[MNNVL] &&
                  transport_list_[MNNVL]->capabilities().dram_to_dram)
             selected_type = MNNVL;  // EGM: host memory NVLink peers can address
+        else if (transport_list_[BAREX])
+            selected_type = BAREX;
         else if (transport_list_[RDMA])
             selected_type = RDMA;
         else if (transport_list_[UB])
@@ -1004,20 +1011,39 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
 }
 
 Status TransferEngineImpl::freeLocalMemory(void* addr) {
+    // Serialize the overlap check and free with BareX registration callbacks,
+    // including rollback after the descriptor has been withdrawn.
+    std::unique_lock<std::recursive_mutex> registrations;
+    if (transport_list_[BAREX] && local_segment_tracker_)
+        registrations = local_segment_tracker_->lockRegistrations();
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = allocated_memory_.begin(); it != allocated_memory_.end();
          ++it) {
         if (it->addr == addr) {
-            if (it->options.global_address) {
+            const auto& barex = transport_list_[BAREX];
+            if (it->options.global_address || barex) {
+                BufferDesc range{};
+                range.addr = reinterpret_cast<uint64_t>(addr);
+                range.length = it->size;
+                if (barex && barex->hasQuarantinedBuffer(range))
+                    return Status::InvalidArgument(
+                        "BareX registration cleanup is pending" LOC_MARK);
                 auto segment = metadata_->segmentManager().getLocal();
                 if (segment) {
-                    const auto base = reinterpret_cast<uint64_t>(addr);
-                    for (const auto& buffer :
-                         std::get<MemorySegmentDesc>(segment->detail).buffers) {
-                        if (buffer.addr < base + it->size &&
-                            base < buffer.addr + buffer.length)
+                    for (const auto& buffer : segment->getMemory().buffers) {
+                        const bool overlaps =
+                            buffer.addr < range.addr
+                                ? range.addr - buffer.addr < buffer.length
+                                : buffer.addr - range.addr < range.length;
+                        if (!overlaps) continue;
+                        if (it->options.global_address)
                             return Status::InvalidArgument(
                                 "Unregister GVA memory before freeing "
+                                "it" LOC_MARK);
+                        if (buffer.cleanup_pending ||
+                            barex->tracksLocalBuffer(buffer))
+                            return Status::InvalidArgument(
+                                "Unregister BareX memory before freeing "
                                 "it" LOC_MARK);
                     }
                 }
@@ -1120,6 +1146,7 @@ std::vector<TransportType> TransferEngineImpl::getSupportedTransports(
     if (transport_list_[TPU]) result.push_back(TPU);
     if (transport_list_[XPU]) result.push_back(XPU);
     if (transport_list_[MLU]) result.push_back(MLU);
+    if (transport_list_[BAREX]) result.push_back(BAREX);
     if (transport_list_[RDMA]) result.push_back(RDMA);
     if (transport_list_[UB]) result.push_back(UB);
     if (transport_list_[FABRIC]) result.push_back(FABRIC);
@@ -1312,17 +1339,28 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                     }
                 }
                 if (!s.ok()) {
-                    // addMemoryBuffer implementations are required to be
-                    // transactional, but invoke remove on the failing
-                    // transport as defensive cleanup for a partially
-                    // constructed backend.
-                    for (auto& desc : descs) {
-                        auto cleanup =
-                            transport_list_[type]->removeMemoryBuffer(desc);
-                        if (!cleanup.ok()) LOG(WARNING) << cleanup.ToString();
+                    // BareX rolls back its own batch and reports stuck MRs.
+                    if (type != BAREX) {
+                        for (auto& desc : descs) {
+                            auto cleanup =
+                                transport_list_[type]->removeMemoryBuffer(desc);
+                            if (!cleanup.ok())
+                                LOG(WARNING) << cleanup.ToString();
+                        }
                     }
                     descs = before;
                     if (first_error.ok()) first_error = s;
+                    // A rollback can strand a live MR without publishing a
+                    // descriptor. Do not mask this with UNSPEC fallback.
+                    if (type == BAREX &&
+                        std::any_of(descs.begin(), descs.end(),
+                                    [&](const BufferDesc& desc) {
+                                        return transport_list_[BAREX]
+                                            ->hasQuarantinedBuffer(desc);
+                                    })) {
+                        rollbackRegisteredTransports();
+                        return s;
+                    }
                     if (type == MNNVL && required_export) {
                         TentMetrics::instance().recordMnnvlEvent(
                             TentMetrics::MnnvlEvent::StrictFailure);
@@ -1375,6 +1413,20 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
         [&](BufferDesc& desc) {
             need_sync = true;
             return deregisterRemovedBuffer(desc);
+        },
+        [&](const BufferDesc& requested, const BufferDesc* existing) {
+            const auto& barex = transport_list_[BAREX];
+            if (!barex) return Status::OK();
+            if (barex->hasQuarantinedBuffer(requested))
+                return Status::RdmaError(
+                    "Unregister quarantined BareX range first" LOC_MARK);
+            if (existing && options.type == BAREX &&
+                (existing->permission != requested.permission ||
+                 !barex->tracksLocalBuffer(*existing) ||
+                 !existing->transport_attrs.count(BAREX)))
+                return Status::InvalidArgument(
+                    "Existing BareX access does not match" LOC_MARK);
+            return Status::OK();
         });
     // Synchronize local segment to metadata server so remote peers can see the
     // new buffers
@@ -1389,15 +1441,7 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
 // WARNING: before exiting TE, make sure that all local memory are
 // unregistered, otherwise the CUDA may halt!
 Status TransferEngineImpl::unregisterLocalMemory(void* addr, size_t size) {
-    bool removed = false;
-    auto status = local_segment_tracker_->remove(
-        (uint64_t)addr, size, [&](BufferDesc& desc) -> Status {
-            removed = true;
-            return deregisterRemovedBuffer(desc);
-        });
-    if (!removed) return status;
-    auto synced = metadata_->segmentManager().synchronizeLocal();
-    return status.ok() ? synced : status;
+    return unregisterLocalMemory(std::vector<void*>{addr}, {size});
 }
 
 Status TransferEngineImpl::unregisterLocalMemory(
@@ -1410,12 +1454,21 @@ Status TransferEngineImpl::unregisterLocalMemory(
     Status first_error;
     for (size_t i = 0; i < addr_list.size(); ++i) {
         bool removed = false;
+        const auto base = reinterpret_cast<uint64_t>(addr_list[i]);
+        const auto length = size_list.empty() ? 0 : size_list[i];
         auto status = local_segment_tracker_->remove(
-            (uint64_t)addr_list[i], size_list.empty() ? 0 : size_list[i],
-            [&](BufferDesc& desc) -> Status {
+            base, length, [&](BufferDesc& desc) -> Status {
                 removed = true;
                 return deregisterRemovedBuffer(desc);
             });
+        if (!removed && status.ok() && transport_list_[BAREX]) {
+            // A failed registration rollback has no descriptor. Use an
+            // atomic quarantine-only removal so a live MR is never touched.
+            BufferDesc range{};
+            range.addr = base;
+            range.length = length;
+            status = transport_list_[BAREX]->removeQuarantinedBuffer(range);
+        }
         if (removed) removed_any = true;
         if (!status.ok()) {
             first_error = status;
@@ -1445,18 +1498,28 @@ Status TransferEngineImpl::deregisterRemovedBuffer(BufferDesc& desc) {
         auto status = transport->removeMemoryBuffer(transport_desc);
         if (!status.ok()) {
             if (first_error.ok()) first_error = status;
-            continue;
+            // A preflight failure leaves the MR intact. A partial BareX
+            // deregistration explicitly withdraws its key even on failure.
+            // Preserve the other transports' cleanup progress in either case.
+            if (transport_type != BAREX ||
+                !original_desc.transport_attrs.count(BAREX) ||
+                transport_desc.transport_attrs.count(BAREX))
+                continue;
+        } else {
+            desc = std::move(transport_desc);
         }
-        desc = std::move(transport_desc);
-        desc.transports.erase(
-            std::remove(desc.transports.begin(), desc.transports.end(),
-                        transport_type),
-            desc.transports.end());
+        std::erase(desc.transports, transport_type);
+        if (transport_type == BAREX) desc.transport_attrs.erase(BAREX);
         if (advertised) {
             TentMetrics::instance().recordRegisteredBufferBytes(
                 transport_type, -static_cast<int64_t>(original_desc.length));
         }
     }
+    // A busy BareX registration may outlive another transport's keys. Only
+    // an intact registration can safely acquire another reference.
+    if (!first_error.ok() && original_desc.transport_attrs.count(BAREX) &&
+        desc.transports != registered_transports)
+        desc.cleanup_pending = true;
     return first_error;
 }
 
@@ -2676,6 +2739,13 @@ std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
                         boundaries[i].target_key = std::nullopt;
                     } else {
                         boundaries[i].target_key = toBufferKey(buffer);
+                        // A BareX scatter/gather entry has a 32-bit length.
+                        if (r.transport_hint == BAREX ||
+                            (r.transport_hint == UNSPEC &&
+                             buffer->transport_attrs.count(BAREX))) {
+                            auto& limit = boundaries[i].max_merge_bytes;
+                            limit = std::min<uint64_t>(limit, UINT32_MAX);
+                        }
                     }
                 });
                 // Invariant: when this lambda returns NeedsRefreshCache, all
@@ -4332,9 +4402,9 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
     if (task.type == HP_TCP) task_status = {PENDING, 0};
     Status result =
         transport->getTransferStatus(sub_batch, task.sub_task_id, task_status);
-    if (task.type == TCP && task_status.s == FAILED &&
-        result.IsRpcServiceError()) {
-        // Standard TCP reports an uncertain WRITE through this error result.
+    if ((task.type == TCP || task.type == BAREX) &&
+        result.IsRpcServiceError() && task_status.s == FAILED) {
+        // The peer may already have observed this WRITE. Never replay it.
         finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
         task.suppress_failover.store(true, std::memory_order_release);
         return Status::OK();
