@@ -5649,3 +5649,357 @@ def test_shared_cleanup_does_not_suppress_corrupt_present_manifest(
     with pytest.raises(json.JSONDecodeError):
         MooncakeBundleTransfer(store).remove_bundle({"manifest_key": key})
     assert native.objects[key] == b"not-json"
+
+
+class _ZeroSleepDirectReadStore:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.registered: set[int] = set()
+        self.registered_history: list[int] = []
+        self.unregistered_history: list[int] = []
+        self.register_buffer_calls = 0
+        self.unregister_buffer_calls = 0
+        self.get_keys: list[str] = []
+        self.get_into_calls = 0
+        self.get_into_ranges_calls = 0
+
+    def reset_counters(self) -> None:
+        self.registered_history.clear()
+        self.unregistered_history.clear()
+        self.register_buffer_calls = 0
+        self.unregister_buffer_calls = 0
+        self.get_keys.clear()
+        self.get_into_calls = 0
+        self.get_into_ranges_calls = 0
+
+    def put(self, key: str, value, config=None) -> int:
+        self.objects[key] = bytes(value)
+        return 0
+
+    def get(self, key: str) -> bytes:
+        self.get_keys.append(key)
+        return self.objects[key]
+
+    def is_exist(self, key: str) -> int:
+        return int(key in self.objects)
+
+    def remove(self, key: str, force: bool = False) -> int:
+        self.objects.pop(key, None)
+        return 0
+
+    def register_buffer(self, buffer_ptr: int, size: int) -> int:
+        self.register_buffer_calls += 1
+        self.registered_history.append(buffer_ptr)
+        self.registered.add(buffer_ptr)
+        return 0
+
+    def unregister_buffer(self, buffer_ptr: int) -> int:
+        self.unregister_buffer_calls += 1
+        self.unregistered_history.append(buffer_ptr)
+        self.registered.remove(buffer_ptr)
+        return 0
+
+    def get_into(self, key: str, ptr: int, size: int) -> int:
+        self.get_into_calls += 1
+        data = self.objects[key]
+        if len(data) > size:
+            return -1
+        ctypes.memmove(ptr, data, len(data))
+        return len(data)
+
+    def get_into_ranges(
+        self,
+        buffer_ptrs: list[int],
+        all_keys: list[list[str]],
+        all_dst_offsets: list[list[list[int]]],
+        all_src_offsets: list[list[list[int]]],
+        all_sizes: list[list[list[int]]],
+    ) -> list[list[list[int]]]:
+        self.get_into_ranges_calls += 1
+        results: list[list[list[int]]] = []
+        for base_ptr, keys, dst_groups, src_groups, size_groups in zip(
+            buffer_ptrs, all_keys, all_dst_offsets, all_src_offsets, all_sizes
+        ):
+            buffer_results: list[list[int]] = []
+            for key, dst_offsets, src_offsets, sizes in zip(
+                keys, dst_groups, src_groups, size_groups
+            ):
+                data = self.objects[key]
+                key_results: list[int] = []
+                for dst_offset, src_offset, size in zip(
+                    dst_offsets, src_offsets, sizes
+                ):
+                    end = src_offset + size
+                    if end > len(data):
+                        key_results.append(-1)
+                        continue
+                    ctypes.memmove(base_ptr + dst_offset, data[src_offset:end], size)
+                    key_results.append(size)
+                buffer_results.append(key_results)
+            results.append(buffer_results)
+        return results
+
+
+class _ZeroSleepNoRegisterDirectReadStore(_ZeroSleepDirectReadStore):
+    register_buffer = None
+    unregister_buffer = None
+
+
+def test_ndarray_pre_registered_raw_destination_skips_buffer_registration() -> None:
+    store = _ZeroSleepDirectReadStore()
+    _, transfer = make_transfer(store)
+    values = np.arange(24, dtype=np.int64).reshape(4, 2, 3)
+
+    # 1. materialize_into full read and step=1 slice
+    obj_ref = transfer.put_structured_object(
+        StructuredObjectPayload(buffers={"arr": values})
+    )
+    obj_chunk_keys = {
+        chunk["key"] for chunk in obj_ref.manifest["buffers"]["arr"]["chunks"]
+    }
+
+    full_buf = np.empty_like(values)
+    full_ptr = full_buf.ctypes.data
+    store.registered.add(full_ptr)
+    store.reset_counters()
+    full_result = transfer.materialize_into(
+        transfer.read_spec(obj_ref),
+        {
+            "arr": raw_destination(
+                full_ptr, full_buf.nbytes, full_buf, pre_registered=True
+            )
+        },
+    )
+    assert store.register_buffer_calls == 0
+    assert store.unregister_buffer_calls == 0
+    assert full_ptr in store.registered
+    assert store.get_into_calls == 1
+    assert store.get_into_ranges_calls == 0
+    assert not (set(store.get_keys) & obj_chunk_keys)
+    assert np.array_equal(full_result.objects["arr"], values)
+    assert np.array_equal(full_buf, values)
+
+    slice_buf = np.empty((2, 2, 3), dtype=np.int64)
+    slice_ptr = slice_buf.ctypes.data
+    store.registered.add(slice_ptr)
+    store.reset_counters()
+    slice_result = transfer.materialize_into(
+        transfer.read_spec(obj_ref).slice_member("arr", axis=0, start=1, end=3, step=1),
+        {
+            "arr": raw_destination(
+                slice_ptr, slice_buf.nbytes, slice_buf, pre_registered=True
+            )
+        },
+    )
+    assert store.register_buffer_calls == 0
+    assert store.unregister_buffer_calls == 0
+    assert slice_ptr in store.registered
+    assert store.get_into_calls == 0
+    assert store.get_into_ranges_calls == 1
+    assert not (set(store.get_keys) & obj_chunk_keys)
+    assert np.array_equal(slice_result.objects["arr"], values[1:3])
+    assert np.array_equal(slice_buf, values[1:3])
+
+    # 2. get_dataproto full read and rows=slice(1, 3)
+    dp_ref = transfer.put_dataproto(SimpleDataProto(batch={"arr": values}))
+    dp_chunk_keys = {
+        chunk["key"]
+        for chunk in dp_ref.stage_refs["default"].manifest["buffers"]["batch.arr"][
+            "chunks"
+        ]
+    }
+
+    dp_full_buf = np.empty_like(values)
+    dp_full_ptr = dp_full_buf.ctypes.data
+    store.registered.add(dp_full_ptr)
+    store.reset_counters()
+    dp_full = transfer.get_dataproto(
+        dp_ref,
+        destinations={
+            "arr": raw_destination(
+                dp_full_ptr, dp_full_buf.nbytes, dp_full_buf, pre_registered=True
+            )
+        },
+    )
+    assert store.register_buffer_calls == 0
+    assert store.unregister_buffer_calls == 0
+    assert dp_full_ptr in store.registered
+    assert store.get_into_calls == 1
+    assert store.get_into_ranges_calls == 0
+    assert not (set(store.get_keys) & dp_chunk_keys)
+    assert np.array_equal(dp_full["batch"]["arr"], values)
+    assert np.array_equal(dp_full_buf, values)
+
+    dp_slice_buf = np.empty((2, 2, 3), dtype=np.int64)
+    dp_slice_ptr = dp_slice_buf.ctypes.data
+    store.registered.add(dp_slice_ptr)
+    store.reset_counters()
+    dp_slice = transfer.get_dataproto(
+        dp_ref,
+        rows=slice(1, 3),
+        destinations={
+            "arr": raw_destination(
+                dp_slice_ptr, dp_slice_buf.nbytes, dp_slice_buf, pre_registered=True
+            )
+        },
+    )
+    assert store.register_buffer_calls == 0
+    assert store.unregister_buffer_calls == 0
+    assert dp_slice_ptr in store.registered
+    assert store.get_into_calls == 0
+    assert store.get_into_ranges_calls == 1
+    assert not (set(store.get_keys) & dp_chunk_keys)
+    assert np.array_equal(dp_slice["batch"]["arr"], values[1:3])
+    assert np.array_equal(dp_slice_buf, values[1:3])
+
+
+def test_ndarray_pre_registered_raw_destination_direct_read_without_register_apis() -> (
+    None
+):
+    store = _ZeroSleepNoRegisterDirectReadStore()
+    _, transfer = make_transfer(store)
+    values = np.arange(24, dtype=np.int64).reshape(4, 2, 3)
+    ref = transfer.put_structured_object(
+        StructuredObjectPayload(buffers={"arr": values})
+    )
+    chunk_keys = {chunk["key"] for chunk in ref.manifest["buffers"]["arr"]["chunks"]}
+
+    # Full read uses get_into directly without falling back to store.get().
+    full_buf = np.empty_like(values)
+    store.reset_counters()
+    full_result = transfer.materialize_into(
+        transfer.read_spec(ref),
+        {
+            "arr": raw_destination(
+                full_buf.ctypes.data, full_buf.nbytes, full_buf, pre_registered=True
+            )
+        },
+    )
+    assert store.get_into_calls == 1
+    assert store.get_into_ranges_calls == 0
+    assert not (set(store.get_keys) & chunk_keys)
+    assert np.array_equal(full_result.objects["arr"], values)
+    assert np.array_equal(full_buf, values)
+
+    # step=1 slice uses get_into_ranges directly without falling back to store.get().
+    slice_buf = np.empty((2, 2, 3), dtype=np.int64)
+    store.reset_counters()
+    slice_result = transfer.materialize_into(
+        transfer.read_spec(ref).slice_member("arr", axis=0, start=1, end=3, step=1),
+        {
+            "arr": raw_destination(
+                slice_buf.ctypes.data, slice_buf.nbytes, slice_buf, pre_registered=True
+            )
+        },
+    )
+    assert store.get_into_calls == 0
+    assert store.get_into_ranges_calls == 1
+    assert not (set(store.get_keys) & chunk_keys)
+    assert np.array_equal(slice_result.objects["arr"], values[1:3])
+    assert np.array_equal(slice_buf, values[1:3])
+
+    # pre_registered=False without register_buffer support still falls back to get().
+    fallback_buf = np.empty_like(values)
+    store.reset_counters()
+    fallback_result = transfer.materialize_into(
+        transfer.read_spec(ref),
+        {
+            "arr": raw_destination(
+                fallback_buf.ctypes.data,
+                fallback_buf.nbytes,
+                fallback_buf,
+                pre_registered=False,
+            )
+        },
+    )
+    assert store.get_into_calls == 0
+    assert store.get_into_ranges_calls == 0
+    assert set(store.get_keys) & chunk_keys
+    assert np.array_equal(fallback_result.objects["arr"], values)
+    assert np.array_equal(fallback_buf, values)
+
+
+def test_ndarray_pre_registered_raw_destination_step2_still_registers_temp_buffer() -> (
+    None
+):
+    store = _ZeroSleepDirectReadStore()
+    _, transfer = make_transfer(store)
+    values = np.arange(24, dtype=np.int64).reshape(4, 2, 3)
+    ref = transfer.put_structured_object(
+        StructuredObjectPayload(buffers={"arr": values})
+    )
+    chunk_keys = {chunk["key"] for chunk in ref.manifest["buffers"]["arr"]["chunks"]}
+
+    dst_buf = np.empty((2, 2, 3), dtype=np.int64)
+    dst_ptr = dst_buf.ctypes.data
+    store.registered.add(dst_ptr)
+    store.reset_counters()
+    result = transfer.materialize_into(
+        transfer.read_spec(ref).slice_member("arr", axis=0, start=0, end=4, step=2),
+        {"arr": raw_destination(dst_ptr, dst_buf.nbytes, dst_buf, pre_registered=True)},
+    )
+    assert store.register_buffer_calls == 1
+    assert store.unregister_buffer_calls == 1
+    assert store.registered_history == store.unregistered_history
+    assert dst_ptr not in store.registered_history
+    assert dst_ptr in store.registered
+    assert store.get_into_calls + store.get_into_ranges_calls == 1
+    assert not (set(store.get_keys) & chunk_keys)
+    assert np.array_equal(result.objects["arr"], values[::2])
+    assert np.array_equal(dst_buf, values[::2])
+
+
+def test_ndarray_unregistered_raw_destination_still_registers_and_unregisters() -> None:
+    store = _ZeroSleepDirectReadStore()
+    _, transfer = make_transfer(store)
+    values = np.arange(24, dtype=np.int64).reshape(4, 2, 3)
+    ref = transfer.put_structured_object(
+        StructuredObjectPayload(buffers={"arr": values})
+    )
+    chunk_keys = {chunk["key"] for chunk in ref.manifest["buffers"]["arr"]["chunks"]}
+
+    # Full read with pre_registered=False registers and unregisters the destination.
+    full_buf = np.empty_like(values)
+    full_ptr = full_buf.ctypes.data
+    store.reset_counters()
+    full_result = transfer.materialize_into(
+        transfer.read_spec(ref),
+        {
+            "arr": raw_destination(
+                full_ptr, full_buf.nbytes, full_buf, pre_registered=False
+            )
+        },
+    )
+    assert store.register_buffer_calls == 1
+    assert store.unregister_buffer_calls == 1
+    assert store.registered_history == [full_ptr]
+    assert store.unregistered_history == [full_ptr]
+    assert full_ptr not in store.registered
+    assert store.get_into_calls == 1
+    assert store.get_into_ranges_calls == 0
+    assert not (set(store.get_keys) & chunk_keys)
+    assert np.array_equal(full_result.objects["arr"], values)
+    assert np.array_equal(full_buf, values)
+
+    # step=1 slice with pre_registered=False registers and unregisters the destination.
+    slice_buf = np.empty((2, 2, 3), dtype=np.int64)
+    slice_ptr = slice_buf.ctypes.data
+    store.reset_counters()
+    slice_result = transfer.materialize_into(
+        transfer.read_spec(ref).slice_member("arr", axis=0, start=1, end=3, step=1),
+        {
+            "arr": raw_destination(
+                slice_ptr, slice_buf.nbytes, slice_buf, pre_registered=False
+            )
+        },
+    )
+    assert store.register_buffer_calls == 1
+    assert store.unregister_buffer_calls == 1
+    assert store.registered_history == [slice_ptr]
+    assert store.unregistered_history == [slice_ptr]
+    assert slice_ptr not in store.registered
+    assert store.get_into_calls == 0
+    assert store.get_into_ranges_calls == 1
+    assert not (set(store.get_keys) & chunk_keys)
+    assert np.array_equal(slice_result.objects["arr"], values[1:3])
+    assert np.array_equal(slice_buf, values[1:3])
