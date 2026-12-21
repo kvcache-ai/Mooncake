@@ -607,10 +607,18 @@ void NofWorkerPool::workerThread(int work_idx) {
                             block_size * block_size;
                         const uint64_t page_cap =
                             to_page_end != 0 ? to_page_end : chunk_bytes;
-                        const uint32_t submit_bytes =
-                            static_cast<uint32_t>(std::min<uint64_t>(
-                                {avail_bytes, task->remaining_bytes,
-                                 chunk_bytes, page_cap}));
+                        const uint64_t next_bytes = std::min(
+                            {task->remaining_bytes, chunk_bytes, page_cap});
+                        // Don't split a chunk just to spend residual credit.
+                        // With no I/O in flight, even a sub-chunk limit must
+                        // make progress. Otherwise poll before retrying.
+                        if (next_bytes > avail_bytes &&
+                            nof_qos->inflight_blocks[i] != 0) {
+                            avail_blocks = 0;
+                            break;
+                        }
+                        const uint32_t submit_bytes = static_cast<uint32_t>(
+                            std::min(avail_bytes, next_bytes));
                         const uint64_t submit_off =
                             task->byte_offset + sent_bytes;
                         void* submit_ptr =
