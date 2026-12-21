@@ -4972,7 +4972,8 @@ void TransferEngineImpl::recordTaskCompletionMetrics(
     TransferStatusEnum new_status) {
 #if TENT_METRICS_ENABLED
     if (prev_status == PENDING && new_status != PENDING && !task.derived) {
-        if (!TentMetrics::isEnabled() && !task.logical_observability_active &&
+        if (task.start_time.time_since_epoch().count() == 0 &&
+            !task.logical_observability_active &&
             !task.attempt_observability_active) {
             task.attempt_active = false;
             task.start_time = std::chrono::steady_clock::time_point{};
@@ -4982,10 +4983,6 @@ void TransferEngineImpl::recordTaskCompletionMetrics(
         // path already recorded. The first terminal observation consumes the
         // pairing tokens and clears start_time; treat that existing lifecycle
         // state as the idempotency guard for all metric families.
-        if (task.start_time.time_since_epoch().count() == 0 &&
-            !task.logical_observability_active && !task.attempt_active) {
-            return;
-        }
         auto end_time = std::chrono::steady_clock::now();
         // Close the physical attempt only after the task has transitioned to
         // its terminal state. Consume each pairing token before observing so
