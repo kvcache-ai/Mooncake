@@ -485,7 +485,9 @@ class TestConverter(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
-    def run_converter(self, trace, out, *extra):
+    def run_converter(self, trace, out, *extra, block_tokens=64):
+        if block_tokens is not None:
+            extra = ("--trace-block-tokens", str(block_tokens), *extra)
         return subprocess.run(
             [
                 sys.executable,
@@ -496,14 +498,63 @@ class TestConverter(unittest.TestCase):
                 str(out),
                 "--name",
                 "tiny-trace",
-                "--trace-block-tokens",
-                "64",
                 *extra,
             ],
             capture_output=True,
             text=True,
             check=False,
         )
+
+    def test_partial_final_blocks_match_explicit_block_size(self):
+        # Two IDs for 1024 tokens require at least 512 tokens per block.
+        # Two IDs for 513 tokens rule out every larger size.
+        rows = [
+            {"input_length": 1024, "hash_ids": [1, 2]},
+            {"input_length": 513, "hash_ids": [1, 3]},
+            {"input_length": 513, "hash_ids": [1, 4]},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            trace = Path(td) / "trace.jsonl"
+            trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            profiles = []
+            for size in (None, 512):
+                out = Path(td) / str(size)
+                result = self.run_converter(
+                    trace, out, "--global-share", "1.0", block_tokens=size
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                profiles.append(json.loads((out / "tiny-trace.json").read_text()))
+            self.assertEqual(profiles[0]["provenance"]["trace_block_tokens"], 512)
+            self.assertEqual(profiles[0]["provenance"]["replay_write_keys"], 32)
+            self.assertEqual(profiles[0], profiles[1])
+
+    def test_missing_input_lengths_require_an_explicit_size(self):
+        with tempfile.TemporaryDirectory() as td:
+            trace = self.write_trace(td)
+            result = self.run_converter(trace, Path(td) / "out", block_tokens=None)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--trace-block-tokens is required", result.stderr)
+
+    def test_block_size_inference_bounds_and_fallback(self):
+        for lengths, expected in [
+            ([(75, 1), (76, 2)], 75),  # A single ID still sets a lower bound.
+            ([(20, 1), (40, 1)], 30),  # No upper bound.
+            ([(100, 2), (108, 2)], 52),  # Multiple possible sizes.
+            ([(1024, 2), (513, 2), (513, 2), (600, 1)], 384),  # Conflicting rows.
+            ([(0, 1), (75, 1), (76, 2)], 38),  # Invalid length.
+        ]:
+            with self.subTest(lengths=lengths), tempfile.TemporaryDirectory() as td:
+                trace = Path(td) / "trace.jsonl"
+                rows = [
+                    {"input_length": length, "hash_ids": list(range(count))}
+                    for length, count in lengths
+                ]
+                trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                out = Path(td) / "profiles"
+                result = self.run_converter(trace, out, block_tokens=0)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                profile = json.loads((out / "tiny-trace.json").read_text())
+                self.assertEqual(profile["provenance"]["trace_block_tokens"], expected)
 
     def test_replays_a_trace_into_a_valid_profile(self):
         with tempfile.TemporaryDirectory() as td:
