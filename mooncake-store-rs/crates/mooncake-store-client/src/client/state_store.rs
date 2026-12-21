@@ -225,9 +225,16 @@ impl StoreState {
         buffer: *mut c_void,
         size: usize,
     ) -> Result<()> {
+        if buffer.is_null() {
+            return Err(StoreError::Allocator("registered buffer must not be null".into()));
+        }
         self.ensure_non_overlapping(buffer, size)?;
+        let kind = MemoryKind::of(buffer).map_err(StoreError::Transport)?;
+        if matches!(kind, MemoryKind::Cuda(_)) && !transport.supports_cuda_buffers() {
+            return Err(StoreError::Unsupported("transport does not support CUDA buffers".into()));
+        }
         transport.register_memory(buffer, size)?;
-        self.registered_buffers.insert(buffer as usize, size);
+        self.registered_buffers.insert(buffer as usize, RegisteredBuffer { size, kind });
         Ok(())
     }
 
@@ -237,14 +244,14 @@ impl StoreState {
         buffer: *mut c_void,
         size: usize,
     ) -> Result<()> {
-        match self.registered_buffers.get(&(buffer as usize)).copied() {
-            Some(registered) if registered == size => {
+        match self.registered_buffers.get(&(buffer as usize)) {
+            Some(registered) if registered.size == size => {
                 transport.unregister_memory(buffer, size)?;
                 self.registered_buffers.remove(&(buffer as usize));
                 Ok(())
             }
             Some(registered) => Err(StoreError::Allocator(format!(
-                "registered buffer size mismatch: requested={size} registered={registered}"
+                "registered buffer size mismatch: requested={size} registered={}", registered.size
             ))),
             None => Err(StoreError::NotFound(format!(
                 "registered buffer {:p} not found",
@@ -256,24 +263,21 @@ impl StoreState {
     fn registered_buffer_size(&self, buffer: *mut c_void) -> Result<usize> {
         self.registered_buffers
             .get(&(buffer as usize))
-            .copied()
+            .map(|r| r.size)
             .ok_or_else(|| {
                 StoreError::NotFound(format!("registered buffer {:p} not found", buffer))
             })
     }
 
     fn buffer_is_registered(&self, buffer: *mut c_void, size: usize) -> bool {
+        self.registered_range(buffer, size).is_some()
+    }
+
+    fn registered_range(&self, buffer: *mut c_void, size: usize) -> Option<&RegisteredBuffer> {
         let start = buffer as usize;
-        let Some(end) = start.checked_add(size) else {
-            return false;
-        };
-        self.registered_buffers
-            .range(..=start)
-            .next_back()
-            .is_some_and(|(registered_start, registered_size)| {
-                let registered_end = registered_start.saturating_add(*registered_size);
-                start >= *registered_start && end <= registered_end
-            })
+        let end = start.checked_add(size)?;
+        let (base, registered) = self.registered_buffers.range(..=start).next_back()?;
+        (end <= base.checked_add(registered.size)?).then_some(registered)
     }
 
     fn ensure_non_overlapping(&self, buffer: *mut c_void, size: usize) -> Result<()> {
@@ -281,13 +285,13 @@ impl StoreState {
         let end = start
             .checked_add(size)
             .ok_or_else(|| StoreError::Allocator("registered buffer range overflow".to_string()))?;
-        if let Some((other_start, other_size)) = self
+        if let Some((other_start, other)) = self
             .registered_buffers
             .range(..=start)
             .next_back()
             .map(|(key, value)| (*key, *value))
         {
-            let other_end = other_start.saturating_add(other_size);
+            let other_end = other_start.saturating_add(other.size);
             if start < other_end {
                 return Err(StoreError::Allocator(format!(
                     "registered buffer overlaps existing range {:x}..{:x}",

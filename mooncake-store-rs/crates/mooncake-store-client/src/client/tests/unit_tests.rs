@@ -21,7 +21,7 @@ use crate::{
 
 use super::super::{
     align_up_u64, control_bind_host, flatten_slices, payload_checksum, scatter_into_buffers,
-    LiveClientCache, StoreState,
+    LiveClientCache, MemoryKind, RegisteredBuffer, StoreState,
 };
 use super::{storage_config, test_future_expiry_ms};
 
@@ -528,6 +528,20 @@ fn store_state_default_buffer_is_registered_returns_false() {
     let state = StoreState::default();
     let addr = 0x1234_5678usize as *mut std::ffi::c_void;
     assert!(!state.buffer_is_registered(addr, 64));
+}
+
+#[test]
+fn registered_range_checks_bounds_and_device_id() {
+    let mut state = StoreState::default();
+    let base = 0x1000usize;
+    let kind = MemoryKind::Cuda(7);
+    state
+        .registered_buffers
+        .insert(base, RegisteredBuffer { size: 32, kind });
+    let ptr = (base + 24) as *mut std::ffi::c_void;
+    assert_eq!(state.registered_range(ptr, 8).unwrap().kind, kind);
+    assert!(state.registered_range(ptr, 9).is_none());
+    assert!(state.registered_range(ptr, usize::MAX).is_none());
 }
 
 // ===========================================================================

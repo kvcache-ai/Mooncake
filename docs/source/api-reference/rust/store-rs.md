@@ -267,9 +267,11 @@ replace mutable objects.
 
 Behavior boundary:
 
-- `put_from` and `batch_put_from` send remote writes from the registered source buffer directly
+- `put_from` and `batch_put_from` send remote writes directly from registered host buffers.
+- For CUDA sources, both calls copy directly into local DRAM replicas. For remote replicas, Classic TE or TENT selects the transfer path from the registered CUDA source. Transport registration errors propagate to the caller. CPU-only builds require host pointers.
+- `register_buffer` does not synchronize CUDA streams. Before `put_from` or `batch_put_from`, wait for all CUDA writes to the source ranges to complete. Keep the ranges registered, allocated, and unchanged until the copy completes.
+- Store-RS records the same checksum in every `ReplicaRoute` when it has a local DRAM replica. CUDA writes with only remote replicas leave the checksum unset.
 - `batch_get_into` reads remote payloads directly into registered destination buffers
-- registered source buffers that are not host-readable, such as CUDA buffers, are used only as direct transfer sources; they cannot satisfy local-storage writes or staged scratch writes, and the published replica route omits the CPU payload checksum for those writes
 - `put_from` and routed `batch_put_from` reject existing object routes with `StoreError::Conflict`; concurrent creators use create-only route CAS, the losing writer releases its temporary reservation, and the first published payload remains authoritative
 - `ReplicaRoute::offset` is the transport target address for the payload; `segment_offset` is allocator bookkeeping, so writers translate allocator reservations through the segment announcement's published storage target chunks, and local reads plus drain migration translate `offset` back through the same storage target map before copying from local storage
 - unregistered `get_into` targets use staged copies. A single host buffer can be written without flattening. Multiple buffers are combined, and device buffers that require staging are copied to host memory first.

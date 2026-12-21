@@ -594,10 +594,16 @@ mod state_core_tests {
 
 }
 
+#[derive(Clone, Copy)]
+struct RegisteredBuffer {
+    size: usize,
+    kind: MemoryKind,
+}
+
 #[derive(Default)]
 struct StoreState {
     memory: Option<LocalMemoryState>,
-    registered_buffers: BTreeMap<usize, usize>,
+    registered_buffers: BTreeMap<usize, RegisteredBuffer>,
     local_transports: BTreeMap<String, Arc<dyn StoreTransport>>,
     remote_segments: BTreeMap<String, u64>,
     remote_segment_infos: BTreeMap<String, SegmentInfo>,

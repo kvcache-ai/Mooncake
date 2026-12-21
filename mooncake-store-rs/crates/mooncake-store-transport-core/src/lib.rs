@@ -54,6 +54,10 @@ pub trait StoreTransport: Send + Sync {
         false
     }
 
+    fn supports_cuda_buffers(&self) -> bool {
+        false
+    }
+
     fn register_memory(&self, addr: *mut c_void, size: usize) -> Result<()>;
 
     fn unregister_memory(&self, addr: *mut c_void, size: usize) -> Result<()>;

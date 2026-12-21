@@ -846,6 +846,26 @@ impl StoreClient {
     ) -> Result<ObjectRoute> {
         let tenant = object.tenant.unwrap_or(self.default_tenant());
         self.ensure_control_plane_tenant(tenant)?;
+        let kind = self.state.lock().registered_range(buffer, size).map(|r| r.kind)
+            .ok_or_else(|| StoreError::Allocator("PUT source is no longer registered".into()))?;
+        if kind != MemoryKind::Host {
+            let item = BatchPutItem {
+                tenant: Some(tenant),
+                domain: object.domain,
+                object_set: object.object_set,
+                qos_tier: object.qos_tier,
+                key: object.key,
+                value: None,
+                value_len: size,
+                registered_source: Some(buffer),
+            };
+            let statuses = if protected_keys.is_empty() {
+                self.batch_put_scoped_routed_statuses(&[item], policy)
+            } else {
+                self.batch_put_scoped_routed_statuses_inner(&[item], policy, protected_keys)
+            };
+            return Self::expect_exactly_one(statuses, "device put_from")?;
+        }
         let object_id = LogicalObjectId::new(
             NamespaceScope::with_defaults(Some(tenant), object.domain, object.object_set),
             object.key,

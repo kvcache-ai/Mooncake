@@ -1267,65 +1267,33 @@ impl StoreClient {
                                     .map(|memory| memory.has_storage_segment(&target.segment_name))
                                     .unwrap_or(false);
                             let offset = if is_local {
-                                // NPU device sources cannot be hashed/copied on
-                                // the CPU; stage them into host memory once.
-                                let staged_source: Option<Vec<u8>> =
-                                    if entry.value.is_none() {
-                                        match entry.registered_source {
-                                            Some(source)
-                                                if mooncake_store_rs_transport::ascend_pointer_is_device(
-                                                    source,
-                                                ) == Some(true) =>
-                                            {
-                                                let mut host = vec![0u8; entry.value_len];
-                                                mooncake_store_rs_transport::ascend_copy_d2h(
-                                                    host.as_mut_ptr().cast::<c_void>(),
-                                                    source.cast::<c_void>(),
-                                                    entry.value_len,
-                                                )
-                                                .map_err(StoreError::Transport)?;
-                                                Some(host)
-                                            }
-                                            _ => None,
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                let value: &[u8] = if let Some(value) = entry.value {
-                                    value
-                                } else if let Some(host) = staged_source.as_deref() {
-                                    host
-                                } else if let Some(source) = entry.registered_source {
-                                    unsafe {
-                                        slice::from_raw_parts(
-                                            source.cast::<u8>(),
-                                            entry.value_len,
-                                        )
-                                    }
+                                let (source, kind) = if let Some(value) = entry.value {
+                                    (value.as_ptr().cast(), MemoryKind::Host)
                                 } else {
-                                    return Err(StoreError::InvalidState(format!(
-                                        "tenant={} key={} batch write has no host value or registered source",
-                                        entry.tenant,
-                                        entry.object_id.logical_key
-                                    )));
-                                };
-                                if route_checksum.is_none() {
-                                    route_checksum = Some(payload_checksum(value));
-                                }
-                                let addr = {
+                                    let ptr = entry.registered_source.ok_or_else(|| {
+                                        StoreError::InvalidState("missing batch PUT source".into())
+                                    })?;
                                     let state = self.state.lock();
-                                    state.memory_ref()?.storage_address(
-                                        &target.segment_name,
-                                        reservation.offset_bytes as usize,
-                                    )?
+                                    let registered = state.registered_range(ptr, entry.value_len).ok_or_else(|| {
+                                        StoreError::Allocator("PUT source is no longer registered".into())
+                                    })?;
+                                    (ptr.cast_const(), registered.kind)
                                 };
-                                unsafe {
-                                    ptr::copy_nonoverlapping(
-                                        value.as_ptr(),
-                                        addr.cast::<u8>(),
-                                        entry.value_len,
-                                    );
+                                let destination = self.state.lock().memory_ref()?.storage_slice(
+                                    &target.segment_name,
+                                    reservation.offset_bytes as usize,
+                                    entry.value_len,
+                                )?;
+                                let addr = destination.as_ptr().cast_mut();
+                                if kind != MemoryKind::Host
+                                    && MemoryKind::of(addr.cast()).map_err(StoreError::Transport)? != MemoryKind::Host
+                                {
+                                    return Err(StoreError::Unsupported("device PUT requires a local DRAM destination".into()));
                                 }
+                                // The reservation owns the destination. Hash only initialized host bytes.
+                                unsafe { kind.copy_to_host(addr, source, entry.value_len) }
+                                    .map_err(StoreError::Transport)?;
+                                route_checksum.get_or_insert_with(|| payload_checksum(destination.as_slice()));
                                 addr as u64
                             } else {
                                 if target.storage_runtime != self.lease.runtime
@@ -1373,6 +1341,12 @@ impl StoreClient {
                                 tier: ReplicaTier::Dram,
                                 priority: priority as u16,
                             });
+                        }
+                        // A remote replica may precede the local one in placement order.
+                        if entry.registered_source.is_some() && route_checksum.is_some() {
+                            for replica in &mut replicas {
+                                replica.checksum = route_checksum;
+                            }
                         }
                         if !remote_requests.is_empty() {
                             remote_writes.push(RemoteBatchWrite {

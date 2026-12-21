@@ -58,12 +58,14 @@ Main capabilities:
 - `batch_get_into`
 - registered subranges inside a larger caller-owned buffer
 
-Remote read behavior:
+Read and write behavior
 
 - when a `batch_get_into` destination range is already registered, the runtime issues direct remote batch reads into that buffer instead of staging through local scratch first
 - unregistered destination buffers still use the existing scratch-window planner and direct single-object fallback path when needed
-- `put_from` and `batch_put_from` now preserve the same registered-buffer zero-copy contract for remote writes: the transport request sources point at the caller-registered buffer ranges instead of a scratch copy
-- non-host-readable registered sources such as CUDA buffers are never exposed as CPU slices; routed writes use the registered transfer source directly, reject local/staged fallback placement, and publish replicas without a CPU payload checksum
+- `put_from` and `batch_put_from` use registered host buffers directly for remote writes.
+- For CUDA sources, Store-RS copies directly into local DRAM replicas. Remote writes pass the registered address to Classic TE or TENT. The transport selects a route and handles any internal staging. Store-RS does not retry failed registrations or transfers through host scratch.
+- Registration records the address range and device ID. Neither `register_buffer` nor the synchronous device-to-host copy waits for independent producer streams. Callers must complete all writes to each source range before `put_from` or `batch_put_from` and keep the range registered, allocated, and unchanged until the copy completes.
+- Store-RS computes the XXH3-64 checksum of the full CUDA payload from a local replica and sets `ReplicaRoute::checksum` on all replicas. CUDA writes with only remote replicas leave the checksum unset.
 - `batch_put_from` uses the same registered-buffer batch writer in both default local-write mode and explicit routed-write mode when the batch has a shared replication policy
 - routed `batch_put_from` refreshes membership and re-ranks placement candidates on retry, so rollout-era write failures can fall forward onto newly visible live storage runtimes instead of reusing only the stale pre-retry ranking
 - routed `batch_put_from` applies the same retry envelope to reserve-stage placement gaps, so brief hot-upgrade windows with no active `storage=true` owner wait for successor promotion instead of failing the batch immediately

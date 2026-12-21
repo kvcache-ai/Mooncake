@@ -1,3 +1,4 @@
+use super::super::MemoryKind;
 use super::*;
 
 fn routed_status_writer(
@@ -34,6 +35,39 @@ fn routed_status_writer(
         .expect("writer should register");
     wait_for_membership_convergence(&[&storage, &writer]);
     (storage, writer, writer_transport)
+}
+
+#[test]
+fn cuda_put_uses_registered_subranges_for_remote_writes() {
+    let (owner, writer, transport) =
+        routed_status_writer(Arc::new(InMemoryMetadataBackend::new()), "cuda-direct");
+    let mut direct = [1u8, 2, 3, 4, 5];
+    let base = direct.as_mut_ptr().cast();
+    writer.register_buffer(base, direct.len()).unwrap();
+    // TestTransport reads host backing, so a registered range can stand in for a TE source.
+    writer
+        .state
+        .lock()
+        .registered_buffers
+        .get_mut(&(base as usize))
+        .unwrap()
+        .kind = MemoryKind::Cuda(0);
+    let src = direct[1..].as_ptr().cast();
+    writer
+        .batch_put_from(&[PutFromRequest::new("direct", src, 4)])
+        .unwrap();
+    let sources = transport.submitted_request_sources();
+    assert_eq!(sources[0][0], src as usize);
+    let route = writer.query_route("direct").unwrap().unwrap();
+    assert_eq!(route.replicas[0].checksum, None);
+    assert!(matches!(
+        writer.put_from("direct", base.cast_const(), 4),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(owner.get("direct").unwrap(), [2, 3, 4, 5]);
+    writer.put_from("single", src, 4).unwrap();
+    assert_eq!(owner.get("single").unwrap(), [2, 3, 4, 5]);
+    writer.unregister_buffer(base, direct.len()).unwrap();
 }
 
 #[test]

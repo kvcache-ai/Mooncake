@@ -35,8 +35,9 @@ set(STORE_RS_CLI_RELEASE_DIR ${STORE_RS_CLI_CARGO_TARGET_DIR}/release)
 set(STORE_RS_PYTHON_RELEASE_DIR ${STORE_RS_PYTHON_CARGO_TARGET_DIR}/release)
 set(STORE_RS_EXTENSION_SUFFIX ".${Python3_SOABI}${CMAKE_SHARED_MODULE_SUFFIX}")
 
-add_library(mooncake_store_rs_classic_shim SHARED
-            ${STORE_RS_SHIM_SOURCES}/classic_shim.cc)
+add_library(
+  mooncake_store_rs_classic_shim SHARED ${STORE_RS_SHIM_SOURCES}/classic_shim.cc
+                                        ${STORE_RS_SHIM_SOURCES}/cuda_shim.cc)
 target_compile_features(mooncake_store_rs_classic_shim PRIVATE cxx_std_20)
 target_include_directories(
   mooncake_store_rs_classic_shim
@@ -65,8 +66,9 @@ if(BUILD_UNIT_TESTS)
                "MC_RDMA_NOTIFY_ENABLED=1;MC_USE_TENT=0;MC_USE_TEV1=0")
 endif()
 
-add_library(mooncake_store_rs_tent_shim SHARED
-            ${STORE_RS_SHIM_SOURCES}/tent_shim.cc)
+add_library(
+  mooncake_store_rs_tent_shim SHARED ${STORE_RS_SHIM_SOURCES}/tent_shim.cc
+                                     ${STORE_RS_SHIM_SOURCES}/cuda_shim.cc)
 target_compile_features(mooncake_store_rs_tent_shim PRIVATE cxx_std_20)
 target_include_directories(
   mooncake_store_rs_tent_shim

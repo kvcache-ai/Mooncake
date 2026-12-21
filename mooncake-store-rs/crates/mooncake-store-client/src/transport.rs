@@ -380,6 +380,10 @@ impl StoreTransportFactory for ClassicTeTransportFactory {
 }
 
 impl StoreTransport for TentStoreTransport {
+    fn supports_cuda_buffers(&self) -> bool {
+        true
+    }
+
     fn segment_name(&self) -> Result<String> {
         TentEngine::segment_name(&self.0)
     }
@@ -999,6 +1003,10 @@ impl StoreTransport for HttpStoreTransport {
 }
 
 impl StoreTransport for ClassicTeTransport {
+    fn supports_cuda_buffers(&self) -> bool {
+        true
+    }
+
     fn segment_name(&self) -> Result<String> {
         Ok(self.segment_name.clone())
     }

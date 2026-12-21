@@ -262,6 +262,15 @@ cmake --build "$MOONCAKE_BUILD_DIR" --target build_store_rs --parallel
 
 This out-of-tree build provides the native artifacts and standalone binaries. For a Python wheel only, skip the separate CMake build command; the wheel builder configures and builds its own CMake tree.
 
+To write KV cache data from CUDA device memory with `put_from` or
+`batch_put_from`, add `-DUSE_CUDA=ON` to the CMake configure command above.
+For a CUDA-enabled Store-RS wheel, run the following from the repository root.
+
+```bash
+uv build --wheel -Ccmake.define.WITH_STORE_RS=ON -Ccmake.define.WITH_TE=ON \
+  -Ccmake.define.USE_TENT=ON -Ccmake.define.USE_CUDA=ON
+```
+
 The root wheel owns the mooncake Python package. Build and install one wheel,
 then select its Store backend before importing mooncake.store:
 
