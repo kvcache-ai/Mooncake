@@ -52,4 +52,14 @@ if(NOT MOONCAKE_PG_HOST_TESTS_ONLY AND USE_CUDA)
     PRIVATE mooncake_pg gtest_main asio_shared yalantinglibs::yalantinglibs
             CUDA::cudart ${CMAKE_DL_LIBS})
   gtest_discover_tests(pg_tree_runtime_host_test)
+
+  add_executable(pg_reduce_kernel_test reduce_kernel_test.cpp)
+  target_compile_features(pg_reduce_kernel_test PRIVATE cxx_std_20)
+  target_include_directories(
+    pg_reduce_kernel_test
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-transfer-engine/include)
+  target_link_libraries(pg_reduce_kernel_test PRIVATE mooncake_pg_device
+                                                      gtest_main CUDA::cudart)
+  gtest_discover_tests(pg_reduce_kernel_test)
 endif()
