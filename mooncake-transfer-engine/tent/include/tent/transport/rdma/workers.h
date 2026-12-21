@@ -339,20 +339,26 @@ class Workers {
 
     // Returns nullptr with `pending` set while the remote descriptor is being
     // fetched or the endpoint is being connected in the background; the
-    // worker never waits on a peer here.
+    // worker never waits on a peer here. When the last descriptor fetch or
+    // endpoint setup failed and the next one cannot start yet, returns
+    // nullptr with `retry_at` set to the earliest time it can; otherwise
+    // `retry_at` is 0.
     std::shared_ptr<RdmaEndPoint> getEndpoint(PostPath path, bool& pending,
-                                              uint64_t fresh_since);
+                                              uint64_t fresh_since,
+                                              uint64_t& retry_at);
 
     // Background endpoint setup. ControlClient::bootstrap() waits out its RPC
     // timeout on an unresponsive peer, so it runs on setup threads and never
     // on a worker, which would stall every other peer's slices on its lane.
     // Returns true while a setup for `key` is queued or running (`pending`)
-    // and false if the last one failed less than kConnectFailureHoldNs ago.
+    // and false if the last one failed less than kConnectFailureHoldNs ago,
+    // with `retry_at` set to when that hold ends.
     bool scheduleConnect(const std::string& key,
                          std::shared_ptr<RdmaEndPoint> endpoint,
                          const std::string& segment_name,
                          const std::string& device_name,
-                         const std::string& rpc_server_addr);
+                         const std::string& rpc_server_addr,
+                         uint64_t& retry_at);
     void connectLoop();
     void stopConnectThreads();
 

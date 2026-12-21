@@ -54,6 +54,10 @@ class SegmentManager {
     SegmentManager &operator=(const SegmentManager &) = delete;
 
    public:
+    // How long a failed background fetch is held: lookups in that window get
+    // its error and do not start another fetch.
+    static constexpr uint64_t kFailedFetchHoldNs = 1000000000ull;  // 1 s
+
     Status openRemote(SegmentID &handle, const std::string &segment_name);
 
     Status closeRemote(SegmentID handle);
@@ -334,7 +338,6 @@ class SegmentManager {
         uint64_t failed_at = 0;
         Status error;
     };
-    static constexpr uint64_t kFailedFetchHoldNs = 1000000000ull;  // 1 s
     static constexpr int kMaxFetchThreads = 8;
     std::mutex shared_mu_;
     std::unordered_map<SegmentID, SharedRemoteEntry> shared_remote_;

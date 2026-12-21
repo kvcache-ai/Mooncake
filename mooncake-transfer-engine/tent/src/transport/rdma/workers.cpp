@@ -643,7 +643,9 @@ void Workers::markPosted(WorkerContext& worker, RdmaSlice* slice,
 
 std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path,
                                                    bool& pending,
-                                                   uint64_t fresh_since) {
+                                                   uint64_t fresh_since,
+                                                   uint64_t& retry_at) {
+    retry_at = 0;
     std::string rpc_server_addr, target_seg_name, target_dev_name,
         target_nic_path_name;
     RouteHint hint;
@@ -675,6 +677,9 @@ std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path,
     if (pending) return nullptr;
     if (!status.ok()) {
         LOG(ERROR) << status.ToString();
+        // A failed fetch is held, and only a lookup after the hold starts
+        // another one.
+        retry_at = getCurrentTimeInNano() + SegmentManager::kFailedFetchHoldNs;
         return nullptr;
     }
 
@@ -694,7 +699,7 @@ std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path,
     if (endpoint->status() != RdmaEndPoint::EP_READY) {
         pending = scheduleConnect(
             std::to_string(path.local_device_id) + "/" + peer_name, endpoint,
-            target_seg_name, target_dev_name, rpc_server_addr);
+            target_seg_name, target_dev_name, rpc_server_addr, retry_at);
         return nullptr;
     }
     return endpoint;
@@ -704,14 +709,17 @@ bool Workers::scheduleConnect(const std::string& key,
                               std::shared_ptr<RdmaEndPoint> endpoint,
                               const std::string& segment_name,
                               const std::string& device_name,
-                              const std::string& rpc_server_addr) {
+                              const std::string& rpc_server_addr,
+                              uint64_t& retry_at) {
     std::lock_guard<std::mutex> lock(connect_mu_);
     auto it = connect_states_.find(key);
     if (it != connect_states_.end()) {
         if (it->second.inflight) return true;
-        if (getCurrentTimeInNano() <
-            it->second.failed_at + kConnectFailureHoldNs)
+        const uint64_t hold_end = it->second.failed_at + kConnectFailureHoldNs;
+        if (getCurrentTimeInNano() < hold_end) {
+            retry_at = hold_end;
             return false;
+        }
     }
     if (connect_stop_) return false;
     connect_states_[key] = {true, 0};
@@ -935,9 +943,10 @@ void Workers::asyncPostSend() {
         if (slices.empty()) continue;
         bool pending = false;
         uint64_t fresh_since = UINT64_MAX;
+        uint64_t retry_at = 0;
         for (auto slice : slices)
             fresh_since = std::min(fresh_since, slice->enqueue_ts);
-        auto endpoint = getEndpoint(path, pending, fresh_since);
+        auto endpoint = getEndpoint(path, pending, fresh_since, retry_at);
         if (!endpoint) {
             std::vector<RdmaSlice*> clone;
             slices.swap(clone);
@@ -948,11 +957,18 @@ void Workers::asyncPostSend() {
                     continue;
                 }
                 // Waiting for a background descriptor fetch or endpoint
-                // setup is not a failed attempt.
-                if (pending)
-                    slice->not_before_ts = now() + kPendingRetryNs;
-                else
+                // setup is not a failed attempt. A failed one is held, and
+                // no new attempt starts until the hold ends: count it once
+                // and keep the slice out until then, so that each retry the
+                // slice spends is a real attempt, as when the worker
+                // connected inline.
+                uint64_t not_before = 0;
+                if (pending) {
+                    not_before = now() + kPendingRetryNs;
+                } else {
                     slice->retry_count++;
+                    not_before = retry_at;
+                }
                 releaseSliceQuota(slice, getCurrentTimeInNano());
                 if (slice->retry_count >=
                     transport_->params_->workers.max_retry_count) {
@@ -973,6 +989,7 @@ void Workers::asyncPostSend() {
                     // wire on the rail admit() selected: clear any probe/trial
                     // it armed so the rail is not stranded.
                     cancelSliceProbe(slice);
+                    slice->not_before_ts = not_before;
                     submitFromTick(worker, slice);
                 }
             }
