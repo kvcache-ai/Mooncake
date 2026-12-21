@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -47,10 +48,10 @@ BandThresholds ResolveThresholds(const BlockIndexConfig& config) {
  * keeps node addresses stable across rehashes, so intrusive chains need neither
  * a second map nor separately allocated list nodes.
  *
- * Every membership or ordering mutation takes ordering_mu_ before one shard's
- * mutex. Lookup, Stats and SnapshotShard take only a shard shared lock and
- * never inspect links. SelectVictims takes only ordering_mu_: all nodes and
- * their immutable entries remain stable until it releases that lock.
+ * Membership changes and accesses take ordering_mu_ before one shard's mutex.
+ * Lookup, Stats and SnapshotShard take only a shard shared lock and never
+ * inspect links. Selection and background reordering need only ordering_mu_:
+ * all nodes and their immutable entries remain stable under that lock.
  */
 class OrderedBlockIndex : public BlockIndex {
    public:
@@ -278,10 +279,23 @@ class OrderedBlockIndex : public BlockIndex {
         return std::lock_guard<std::mutex>(ordering_mu_);
     }
 
+    Node* BandHead(size_t band) noexcept { return heads_[band]; }
+
+    void MoveToLru(Node& node, size_t band) noexcept {
+        Unlink(node);
+        node.band = band;
+        node.next = nullptr;
+        node.previous = tails_[band];
+        if (node.previous) node.previous->next = &node;
+        if (!heads_[band]) heads_[band] = &node;
+        tails_[band] = &node;
+    }
+
    private:
-    // Called under ordering_mu_ once per insertion or validated access.
-    // Publication has already started, so this must not allocate or throw.
+    // Hooks run under ordering_mu_ and must not allocate or throw. Record
+    // one touch per successful insertion or validated access.
     virtual size_t RecordTouch(Node& node) noexcept = 0;
+    virtual void BeforeUnlink(const Node&) noexcept {}
 
     using EntryMap =
         std::unordered_map<RegistrationId, Node, RegistrationIdHash>;
@@ -302,6 +316,7 @@ class OrderedBlockIndex : public BlockIndex {
     }
 
     void Unlink(Node& node) noexcept {
+        BeforeUnlink(node);
         if (node.previous) {
             node.previous->next = node.next;
         } else {
@@ -356,7 +371,21 @@ class TinyLfuLruBlockIndex final : public OrderedBlockIndex {
         : OrderedBlockIndex(config, tiler_id),
           sketch_(ResolveSketchCapacity(config, capacity)) {}
 
+    Clock::time_point MaintainIfDue(const Clock& clock) override {
+        if (clock.Now() < scan_.next_scan) return scan_.next_scan;
+
+        const auto interval = ScanDecayedBands();
+        scan_.next_scan = clock.Now() + interval;
+        return scan_.next_scan;
+    }
+
    private:
+    static constexpr size_t kScanBatchSize = 32;
+    static constexpr auto kScanLockBudget = std::chrono::microseconds(10);
+    static constexpr auto kIdlePollInterval = std::chrono::milliseconds(20);
+    static constexpr auto kScanInterval = std::chrono::milliseconds(1);
+    static constexpr auto kCatchUpInterval = std::chrono::microseconds(250);
+
     static size_t ResolveSketchCapacity(const BlockIndexConfig& config,
                                         size_t capacity) {
         constexpr size_t kDefaultSketchCapacity = 1u << 16;
@@ -367,12 +396,72 @@ class TinyLfuLruBlockIndex final : public OrderedBlockIndex {
         return std::clamp(capacity, kMinSketchCapacity, kMaxSketchCapacity);
     }
 
+    struct DecayScanState {
+        // Only the maintenance worker reads or writes this deadline.
+        Clock::time_point next_scan = Clock::time_point::min();
+
+        // Protected by the ordering lock. The cursor borrows a linked node.
+        // While idle, epoch identifies the last completed sweep.
+        size_t band = kNumHeatBands;
+        Node* cursor = nullptr;
+        uint64_t epoch = 0;
+        std::chrono::microseconds batch_interval = kScanInterval;
+    };
+
     size_t RecordTouch(Node& node) noexcept override {
         const auto hash = StringHash{}(node.entry->block.key);
         return BandFor(sketch_.IncrementAndEstimate(hash));
     }
 
+    void BeforeUnlink(const Node& node) noexcept override {
+        // Access, erase and drain can detach the next node between batches.
+        if (scan_.cursor == &node) scan_.cursor = node.next;
+    }
+
+    std::chrono::microseconds ScanDecayedBands() {
+        auto order_lock = LockOrdering();
+        const auto deadline =
+            std::chrono::steady_clock::now() + kScanLockBudget;
+        const uint64_t latest_epoch = sketch_.reset_count();
+        if (scan_.band == kNumHeatBands) {
+            if (latest_epoch == scan_.epoch) return kIdlePollInterval;
+            scan_.epoch = latest_epoch;
+            scan_.band = static_cast<size_t>(HeatBand::kWarm);
+            scan_.cursor = BandHead(scan_.band);
+        } else if (latest_epoch != scan_.epoch) {
+            // Finish the current sweep even if resets outpace the worker.
+            // The next sweep will fold all intervening resets into one.
+            scan_.batch_interval = kCatchUpInterval;
+        }
+
+        size_t examined = 0;
+        for (;;) {
+            // Lower bands are already finished when we append to their LRU
+            // ends. New insertions and accesses land behind us at the MRU.
+            while (!scan_.cursor) {
+                if (++scan_.band == kNumHeatBands) {
+                    if (latest_epoch != scan_.epoch) return kCatchUpInterval;
+                    scan_.batch_interval = kScanInterval;
+                    return kIdlePollInterval;
+                }
+                scan_.cursor = BandHead(scan_.band);
+            }
+            // Always make progress, even if the first node uses the budget.
+            if (examined == kScanBatchSize ||
+                (examined && std::chrono::steady_clock::now() >= deadline)) {
+                return scan_.batch_interval;
+            }
+            Node& node = *scan_.cursor;
+            scan_.cursor = node.next;
+            ++examined;
+            const auto hash = StringHash{}(node.entry->block.key);
+            const size_t band = BandFor(sketch_.Estimate(hash));
+            if (band < node.band) MoveToLru(node, band);
+        }
+    }
+
     FrequencySketch sketch_;
+    DecayScanState scan_;
 };
 
 }  // namespace

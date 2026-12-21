@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,7 @@ namespace mooncake {
 namespace {
 
 constexpr size_t kForEachKeyBatchSize = 512;
+constexpr auto kOffloadCheckInterval = std::chrono::milliseconds(20);
 constexpr auto kLeaseDrainReportInterval = std::chrono::seconds(10);
 constexpr auto kLeaseDrainPollInterval = std::chrono::milliseconds(100);
 
@@ -1040,14 +1042,14 @@ tl::expected<void, ErrorCode> DataManager::Init() {
         evict_engine_->SetEvictionObserver(
             [metric = tier_metric_](UUID id) { metric->OnEvicted(id); });
     }
-    maintenance_worker_ = std::thread([this] {
-        std::unique_lock<std::mutex> lock(maintenance_mu_);
-        while (!maintenance_stopped_) {
-            MaintainTiers();
-            maintenance_cv_.wait_for(lock, std::chrono::milliseconds(20),
-                                     [this] { return maintenance_stopped_; });
-        }
-    });
+
+    try {
+        maintenance_worker_ =
+            std::thread(&DataManager::MaintenanceWorkerMain, this);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Failed to start tier maintenance: " << e.what();
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
     initialized_ = true;
     LOG(INFO) << "DataManager initialized with " << tilers_.Size()
               << " logical tilers, registry_shards="
@@ -1080,6 +1082,29 @@ void DataManager::ObserveReplica(const BlockRegistrationHandle& registration,
             key_retention_metric_->OnKeyCreated(change.birth);
         else
             key_retention_metric_->OnKeyRemoved(change.birth);
+    }
+}
+
+void DataManager::MaintenanceWorkerMain() {
+    const SteadyClock timer;
+    auto next_offload = timer.Now();
+    std::unique_lock<std::mutex> lock(maintenance_mu_);
+    while (!maintenance_stopped_) {
+        if (timer.Now() >= next_offload) {
+            MaintainTiers();
+            next_offload = timer.Now() + kOffloadCheckInterval;
+        }
+
+        // Stop joins this worker before tearing down the tiers. Do not
+        // hold the maintenance mutex while waiting on an index.
+        lock.unlock();
+        auto wake = next_offload;
+        for (const auto& tiler : tilers_.by_priority) {
+            wake = std::min(wake, tiler->Index()->MaintainIfDue(timer));
+        }
+        lock.lock();
+        maintenance_cv_.wait_until(lock, wake,
+                                   [this] { return maintenance_stopped_; });
     }
 }
 
