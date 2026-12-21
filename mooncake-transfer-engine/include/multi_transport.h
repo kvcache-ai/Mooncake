@@ -164,6 +164,13 @@ class MultiTransport {
     // callback saved, or else from its slice counters.
     static void recordFinishedTask(Transport::TransferTask &task);
 
+    // PathStatsRegistry side of recordTaskStart()/recordTaskEnd(); fed
+    // whenever the registry is enabled, independently of the exporter.
+    static void recordPathStart(Transport::TransferTask &task,
+                                const TransferRequest &request);
+    static void recordPathEnd(Transport::TransferTask &task,
+                              const TransferStatus &status);
+
     // True while the metrics record tasks.
     static bool metricsEnabled();
 

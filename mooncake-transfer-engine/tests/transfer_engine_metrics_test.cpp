@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include "path_stats.h"
 #include "rail_metrics.h"
 #include "transfer_engine_impl.h"
 #include "transfer_engine_metrics.h"
@@ -276,6 +277,118 @@ TEST(EngineMetricsDeathTest, DisabledCollectionDoesNotRecordTransfers) {
                     EXPECT_EQ(latencyCount(direction), 0);
                     EXPECT_EQ(sizeCount(direction), 0);
                 }
+            });
+            check();
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+// The path stats registry reads MC_TE_PATH_STATS once per process.
+TEST(PathStatsDeathTest, EngineReportsWindowedStatsPerTargetSegment) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ASSERT_EXIT(
+        {
+            unsetenv("MC_TE_METRIC");
+            setenv("MC_TE_PATH_STATS", "1", 1);
+            auto check = ([] {
+                // Independent of the Prometheus exporter.
+                ASSERT_FALSE(TransferEngineMetrics::isEnabled());
+                TransferEngineImpl engine(false);
+                ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
+                auto transport = std::make_shared<FakeTransport>(65536);
+                TransferEngineImplTestPeer::installTransport(engine, transport);
+                for (SegmentID id : {42, 43}) {
+                    auto desc =
+                        std::make_shared<TransferMetadata::SegmentDesc>();
+                    desc->name = "fake-segment-" + std::to_string(id);
+                    desc->protocol = "fake";
+                    engine.getMetadata()->addLocalSegment(id, desc->name,
+                                                          std::move(desc));
+                }
+                std::vector<TransferRequest> entries;
+                for (SegmentID id : {42, 42, 43}) {
+                    auto request = makeRequest(TransferRequest::READ, 65536);
+                    request.target_id = id;
+                    entries.push_back(request);
+                }
+                transport->task_status[2] = TransferStatusEnum::FAILED;
+                auto batch =
+                    TransferEngineImplTestPeer::allocateBatch(engine, 3);
+                ASSERT_TRUE(engine.submitTransfer(batch, entries).ok());
+
+                PathStatsSnapshot stats;
+                ASSERT_TRUE(engine.getPathStats(42, stats).ok());
+                EXPECT_EQ(stats.transport, "fake");
+                EXPECT_EQ(stats.inflight_bytes, 2u * 65536);
+
+                TransferStatus status;
+                for (size_t task = 0; task < entries.size(); ++task) {
+                    EXPECT_TRUE(
+                        engine.getTransferStatus(batch, task, status).ok());
+                    // A second terminal observation is not counted again.
+                    EXPECT_TRUE(
+                        engine.getTransferStatus(batch, task, status).ok());
+                }
+                const size_t size_class = pathStatsSizeClass(65536);
+                ASSERT_TRUE(engine.getPathStats(42, stats).ok());
+                EXPECT_EQ(stats.inflight_bytes, 0u);
+                EXPECT_EQ(stats.window[size_class].count, 2u);
+                EXPECT_EQ(stats.window[size_class].bytes, 2u * 65536);
+                EXPECT_EQ(stats.window[size_class].failures, 0u);
+                ASSERT_TRUE(engine.getPathStats("fake-segment-43", stats).ok());
+                EXPECT_EQ(stats.window[size_class].count, 0u);
+                EXPECT_EQ(stats.window[size_class].failures, 1u);
+                EXPECT_EQ(stats.inflight_bytes, 0u);
+
+                // Unknown names never trigger a metadata fetch.
+                EXPECT_EQ(engine.getPathStats("never-opened", stats).code(),
+                          Status::Code::kInvalidArgument);
+                // A segment without samples reads as empty.
+                ASSERT_TRUE(engine.getPathStats(44, stats).ok());
+                EXPECT_EQ(stats.window[size_class].count, 0u);
+                EXPECT_EQ(engine.listPathStats().size(), 2u);
+                EXPECT_TRUE(
+                    TransferEngineImplTestPeer::freeBatch(engine, batch).ok());
+            });
+            check();
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST(PathStatsDeathTest, DisabledPathStatsReportNotImplemented) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ASSERT_EXIT(
+        {
+            unsetenv("MC_TE_PATH_STATS");
+            auto check = ([] {
+                TransferEngineImpl engine(false);
+                ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
+                auto transport = std::make_shared<FakeTransport>(4096);
+                TransferEngineImplTestPeer::installTransport(engine, transport);
+                auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+                desc->name = "fake-segment";
+                desc->protocol = "fake";
+                engine.getMetadata()->addLocalSegment(42, "fake-segment",
+                                                      std::move(desc));
+                auto request = makeRequest(TransferRequest::READ, 4096);
+                request.target_id = 42;
+                std::vector<TransferRequest> entries{request};
+                auto batch =
+                    TransferEngineImplTestPeer::allocateBatch(engine, 1);
+                ASSERT_TRUE(engine.submitTransfer(batch, entries).ok());
+                auto& task = Transport::toBatchDesc(batch).task_list[0];
+                EXPECT_EQ(task.path_stats, nullptr);
+                PathStatsSnapshot stats;
+                EXPECT_EQ(engine.getPathStats(42, stats).code(),
+                          Status::Code::kNotImplemented);
+                EXPECT_TRUE(engine.listPathStats().empty());
+                EXPECT_EQ(PathStatsRegistry::instanceIfEnabled(), nullptr);
+                TransferStatus status;
+                EXPECT_TRUE(engine.getTransferStatus(batch, 0, status).ok());
+                EXPECT_TRUE(
+                    TransferEngineImplTestPeer::freeBatch(engine, batch).ok());
             });
             check();
             std::exit(::testing::Test::HasFailure() ? 1 : 0);

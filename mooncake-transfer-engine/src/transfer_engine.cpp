@@ -365,6 +365,20 @@ Status TransferEngine::getNicLoadStats(std::vector<NicLoadStats>& stats) const {
     return Status::OK();
 }
 
+Status TransferEngine::getPathStats(SegmentHandle target,
+                                    PathStatsSnapshot& stats) const {
+    return impl_->getPathStats(target, stats);
+}
+
+Status TransferEngine::getPathStats(const std::string& segment_name,
+                                    PathStatsSnapshot& stats) const {
+    return impl_->getPathStats(segment_name, stats);
+}
+
+std::vector<PathStatsSnapshot> TransferEngine::listPathStats() const {
+    return impl_->listPathStats();
+}
+
 Transport* TransferEngine::getTransport(const std::string& proto) {
     return impl_->getTransport(proto);
 }
@@ -1227,6 +1241,25 @@ Status TransferEngine::drainCompletions(std::vector<BatchCompletion>& out) {
             "completion eventfd is not available for the TENT runtime");
     }
     return impl_->drainCompletions(out);
+}
+
+Status TransferEngine::getPathStats(SegmentHandle target,
+                                    PathStatsSnapshot& stats) const {
+    if (use_tent_)
+        return Status::NotImplemented("path stats are not available in TENT");
+    return impl_->getPathStats(target, stats);
+}
+
+Status TransferEngine::getPathStats(const std::string& segment_name,
+                                    PathStatsSnapshot& stats) const {
+    if (use_tent_)
+        return Status::NotImplemented("path stats are not available in TENT");
+    return impl_->getPathStats(segment_name, stats);
+}
+
+std::vector<PathStatsSnapshot> TransferEngine::listPathStats() const {
+    if (use_tent_) return {};
+    return impl_->listPathStats();
 }
 
 Status TransferEngine::getNicLoadStats(std::vector<NicLoadStats>& stats) const {

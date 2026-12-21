@@ -44,6 +44,7 @@ namespace mooncake {
 
 class RdmaEndPoint;
 class TransferMetadata;
+class PathStatsEntry;
 /// By default, these functions return 0 (or non-null pointer) on success and
 /// return -1 (or null pointer) on failure. The errno is set accordingly on
 /// failure.
@@ -759,6 +760,13 @@ class Transport {
         // WAITING). Atomic: a poll may read them while the callback writes.
         volatile int64_t end_ticks = 0;
         volatile int end_status = WAITING;
+        // Set at submit while PathStatsRegistry is enabled and the task has
+        // a single target; the registry owns the entry. recordTaskEnd()
+        // releases it once, guarded by path_stats_recorded.
+        PathStatsEntry *path_stats = nullptr;
+        uint64_t path_stats_bytes = 0;
+        int64_t path_stats_start_ticks = 0;
+        volatile bool path_stats_recorded = false;
 #endif
 
         // record the origin request

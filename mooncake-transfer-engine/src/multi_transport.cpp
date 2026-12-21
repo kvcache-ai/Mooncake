@@ -29,6 +29,7 @@
 
 #include "config.h"
 #include "multi_transport_locality.h"
+#include "path_stats.h"
 #ifdef WITH_METRICS
 #include "transfer_engine_metrics.h"
 #endif
@@ -133,6 +134,12 @@ MultiTransport::~MultiTransport() {
     deferred_cleanup_cv_.notify_one();
     if (deferred_cleanup_thread_.joinable()) {
         deferred_cleanup_thread_.join();
+    }
+    // A later transport allocated at the same address must not inherit
+    // these paths' statistics.
+    if (auto* path_stats = PathStatsRegistry::instanceIfEnabled()) {
+        for (const auto& entry : transport_map_)
+            path_stats->retireTransport(entry.second.get());
     }
     // Joining transports first stops CQ threads before the completion queue
     // is destroyed, so a last callback cannot push onto a freed list.
@@ -601,8 +608,74 @@ void MultiTransport::deferredCleanupLoop() {
 
 #ifdef WITH_METRICS
 
+namespace {
+
+bool isTerminal(Transport::TransferStatusEnum s) {
+    return s == Transport::TransferStatusEnum::COMPLETED ||
+           s == Transport::TransferStatusEnum::FAILED ||
+           s == Transport::TransferStatusEnum::CANCELED ||
+           s == Transport::TransferStatusEnum::TIMEOUT;
+}
+
+}  // namespace
+
+void MultiTransport::recordPathStart(Transport::TransferTask& task,
+                                     const TransferRequest& request) {
+    auto* registry = PathStatsRegistry::instanceIfEnabled();
+    if (!registry || task.path_stats || !task.transport_) return;
+    // `request` is the first of the task's request_count adjacent requests.
+    // Grouped scatter keeps their opcode and transport equal but not their
+    // target, and a task's latency cannot be split across targets.
+    const TransferRequest* requests = &request;
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < task.request_count; ++i) {
+        if (requests[i].target_id != request.target_id) {
+            registry->onMixedTargetTask();
+            return;
+        }
+        bytes += requests[i].length;
+    }
+    task.path_stats_bytes = bytes;
+    task.path_stats_start_ticks =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    task.path_stats = registry->onStart(
+        task.transport_, task.transport_->getName(), request.target_id, bytes);
+}
+
+void MultiTransport::recordPathEnd(Transport::TransferTask& task,
+                                   const TransferStatus& status) {
+    if (!isTerminal(status.s)) return;
+    if (__atomic_exchange_n(&task.path_stats_recorded, true, __ATOMIC_ACQ_REL))
+        return;
+    auto* registry = PathStatsRegistry::instanceIfEnabled();
+    if (!registry) return;
+    const bool completed = status.s == Transport::TransferStatusEnum::COMPLETED;
+    uint64_t latency_us = 0;
+    if (completed) {
+        using Clock = std::chrono::steady_clock;
+        const int64_t end_ticks =
+            __atomic_load_n(&task.end_ticks, __ATOMIC_RELAXED);
+        const int64_t end = end_ticks != 0
+                                ? end_ticks
+                                : Clock::now().time_since_epoch().count();
+        if (end > task.path_stats_start_ticks) {
+            latency_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    Clock::duration(end - task.path_stats_start_ticks))
+                    .count());
+        }
+    }
+    // A task refused before any slice was created moved no data: only give
+    // back its inflight bytes.
+    const bool moved =
+        __atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE) != 0;
+    registry->onEnd(task.path_stats, task.path_stats_bytes, latency_us,
+                    completed, moved);
+}
+
 void MultiTransport::recordTaskStart(Transport::TransferTask& task,
                                      const TransferRequest& request) {
+    recordPathStart(task, request);
     if (!TransferEngineMetrics::isEnabled()) return;
     if (task.start_time.time_since_epoch().count() != 0) return;
     // Scatter grouping keeps every request in a task on the same opcode.
@@ -612,6 +685,7 @@ void MultiTransport::recordTaskStart(Transport::TransferTask& task,
 
 void MultiTransport::recordTaskEnd(Transport::TransferTask& task,
                                    const TransferStatus& status) {
+    if (task.path_stats) recordPathEnd(task, status);
     const auto start = task.start_time;
     if (start.time_since_epoch().count() == 0) return;
 

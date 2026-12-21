@@ -869,6 +869,55 @@ Transport::SegmentHandle TransferEngineImpl::openSegment(
     return sid;
 }
 
+Status TransferEngineImpl::getPathStats(SegmentID target,
+                                        PathStatsSnapshot& stats) const {
+#ifdef WITH_METRICS
+    auto* registry = PathStatsRegistry::instanceIfEnabled();
+    if (!registry)
+        return Status::NotImplemented(
+            "path stats are disabled; set MC_TE_PATH_STATS=1");
+    std::vector<const void*> transports;
+    for (auto* transport : multi_transports_->listTransports())
+        transports.push_back(transport);
+    auto snapshot = registry->get(transports, target);
+    if (snapshot) {
+        stats = std::move(*snapshot);
+    } else {
+        stats = PathStatsSnapshot{};
+        stats.target = target;
+        stats.window_ms = registry->windowMs();
+    }
+    return Status::OK();
+#else
+    (void)target;
+    (void)stats;
+    return Status::NotImplemented("path stats require a WITH_METRICS build");
+#endif
+}
+
+Status TransferEngineImpl::getPathStats(const std::string& segment_name,
+                                        PathStatsSnapshot& stats) const {
+    const SegmentID target = metadata_->getCachedSegmentID(segment_name);
+    if (target == static_cast<SegmentID>(-1))
+        return Status::InvalidArgument("segment " + segment_name +
+                                       " is not open in this engine");
+    return getPathStats(target, stats);
+}
+
+std::vector<PathStatsSnapshot> TransferEngineImpl::listPathStats() const {
+#ifdef WITH_METRICS
+    auto* registry = PathStatsRegistry::instanceIfEnabled();
+    if (!registry) return {};
+    std::vector<const void*> transports;
+    for (auto* transport : multi_transports_->listTransports())
+        transports.push_back(transport);
+    if (transports.empty()) return {};
+    return registry->list(transports);
+#else
+    return {};
+#endif
+}
+
 Status TransferEngineImpl::CheckSegmentStatus(SegmentID sid) {
 #ifdef USE_BAREX
     if (use_barex_) {
