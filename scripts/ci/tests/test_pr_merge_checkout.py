@@ -68,7 +68,9 @@ class DualShaMergeCheckoutTest(unittest.TestCase):
             step_names = [s.get("name") for s in steps]
             self.assertIn("Merge PR head onto pinned base", step_names, job_name)
             checkout = next(
-                s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")
+                s
+                for s in steps
+                if str(s.get("uses", "")).startswith("actions/checkout@")
             )
             # In GitHub Actions expressions, 0 is falsy so `cond && 0 || 1` always
             # evaluates to 1. Verify we use `base_ref == '' && 1 || 0` instead.
@@ -225,9 +227,7 @@ class CTestDiagnosticsAnnotationTest(unittest.TestCase):
                 if line.startswith("::error title=Failed CTest::")
             ]
             self.assertEqual(len(annotations), 5)
-            self.assertEqual(
-                annotations[0], "::error title=Failed CTest::Suite.Case1"
-            )
+            self.assertEqual(annotations[0], "::error title=Failed CTest::Suite.Case1")
             self.assertIn("### Failed test cases", summary.read_text())
 
     def test_summarize_fallback_with_fewer_than_five_targets_exits_zero(self):
