@@ -26,6 +26,9 @@ pub fn finalize_real_dispatcher_setup(
 }
 
 pub struct CompatRuntime {
+    // Keep the embedded HTTP transport server before `client` so Rust drops
+    // and joins the server before `client` unmaps/frees local storage memory.
+    _http_transport_server: Option<HttpTransportServerHandle>,
     pub client: StoreClient,
     pub stable_id: String,
     pub epoch: ClientEpoch,
@@ -33,8 +36,6 @@ pub struct CompatRuntime {
     pub segment_name: String,
     pub expires_at_ms: u64,
     pub lease_ttl_ms: u64,
-    // Keep the embedded HTTP transport server alive for the runtime lifetime.
-    _http_transport_server: Option<HttpTransportServerHandle>,
 }
 
 #[derive(Clone, Debug)]
@@ -103,13 +104,19 @@ impl CompatRuntimeArgs {
             CompatTransportConfig::ClassicTe(config) => {
                 Arc::new(ClassicTeTransportFactory::new(config))
             }
-            CompatTransportConfig::Http => Arc::new(HttpStoreTransportFactory::new(
-                http_transport_metadata,
-                http_transport_server
-                    .as_ref()
-                    .map(|server| server.address().to_string())
-                    .unwrap_or_default(),
-            )),
+            CompatTransportConfig::Http => {
+                let mut factory = HttpStoreTransportFactory::new(
+                    http_transport_metadata,
+                    http_transport_server
+                        .as_ref()
+                        .map(|server| server.address().to_string())
+                        .unwrap_or_default(),
+                );
+                if let Some(server) = http_transport_server.as_ref() {
+                    factory = factory.with_server(server);
+                }
+                Arc::new(factory)
+            }
         };
         let transport = factory.create(&segment_name)?;
         let mut local_memory = LocalMemoryConfig::new()
@@ -178,19 +185,12 @@ impl CompatRuntimeArgs {
         }
 
         let client = builder.build(expires_at_ms)?;
+        let epoch = client.runtime_id().epoch;
         if is_http {
             client.register_local_memory()?;
-            if let Some(server) = http_transport_server.as_ref() {
-                server.publish_segment(
-                    &segment_name,
-                    client.local_memory_base_addr()?,
-                    plan.storage_bytes,
-                );
-            }
         }
-        let epoch = client.runtime_id().epoch;
-
-        Ok(CompatRuntime {
+        let runtime = CompatRuntime {
+            _http_transport_server: http_transport_server,
             client,
             stable_id,
             epoch,
@@ -198,8 +198,18 @@ impl CompatRuntimeArgs {
             segment_name,
             expires_at_ms,
             lease_ttl_ms,
-            _http_transport_server: http_transport_server,
-        })
+        };
+        if is_http {
+            if let Some(server) = runtime._http_transport_server.as_ref() {
+                server.publish_segment(
+                    &runtime.segment_name,
+                    runtime.client.local_memory_base_addr()?,
+                    plan.storage_bytes,
+                );
+            }
+        }
+
+        Ok(runtime)
     }
 }
 
@@ -1243,6 +1253,489 @@ mod tests {
                 .get("pos-key")
                 .expect("remote http get from positive-storage writer should succeed"),
             b"positive-storage-payload"
+        );
+    }
+
+    const HTTP_TEST_PAYLOAD: &[u8; 16] = b"http-live-bytes!";
+
+    fn send_http_request(addr: &str, request: &[u8]) -> (String, Vec<u8>) {
+        use std::io::{Read, Write};
+
+        let mut stream =
+            TcpStream::connect(addr).expect("http transport server should accept connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("http test read timeout should set");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("http test write timeout should set");
+        stream
+            .write_all(request)
+            .expect("http test request write should succeed");
+        stream
+            .flush()
+            .expect("http test request flush should succeed");
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .expect("http test response should read");
+        let header_end = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("http test response should contain header terminator");
+        let headers = String::from_utf8(raw[..header_end].to_vec())
+            .expect("http response headers should be valid UTF-8");
+        let body = raw[header_end + 4..].to_vec();
+        (headers, body)
+    }
+
+    fn build_http_compat_runtime_in_memory(
+        stable_id: &str,
+        segment_name: &str,
+    ) -> (super::CompatRuntime, String) {
+        use std::sync::Arc;
+
+        use mooncake_store_client::{
+            HttpStoreTransportFactory, HttpTransportServerHandle, LocalMemoryConfig,
+            StoreClientBuilder, StoreTransportFactory,
+        };
+        use mooncake_store_core::{ClientEpoch, CompatibilityDescriptor, MetadataBackend};
+        use mooncake_store_rs_metadata::InMemoryMetadataBackend;
+
+        let server = HttpTransportServerHandle::start("127.0.0.1:0")
+            .expect("http transport server should start");
+        let server_addr = server.address().to_string();
+        let metadata: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::default());
+        let factory: Arc<dyn StoreTransportFactory> = Arc::new(
+            HttpStoreTransportFactory::new(metadata.clone(), server_addr.clone())
+                .with_server(&server),
+        );
+        let transport = factory
+            .create(segment_name)
+            .expect("http store transport should build");
+        let storage_bytes = 2048usize;
+        let local_memory = LocalMemoryConfig::new()
+            .storage_bytes(storage_bytes)
+            .scratch_bytes(1024)
+            .location("cpu:0")
+            .use_hugepage(false)
+            .madv_hugepage(false);
+        let client = StoreClientBuilder::new(metadata, stable_id)
+            .state(ClientLifecycleState::Active)
+            .activate_on_local_memory_registration()
+            .compatibility(CompatibilityDescriptor::default())
+            .segment_name(segment_name.to_string())
+            .local_memory(local_memory)
+            .transport(transport)
+            .transport_factory(factory)
+            .label(http_transport_label(), &server_addr)
+            .build(now_ms().saturating_add(60_000))
+            .expect("store client should build");
+        client
+            .register_local_memory()
+            .expect("local memory registration should succeed");
+        let epoch = client.runtime_id().epoch;
+        let runtime = super::CompatRuntime {
+            _http_transport_server: Some(server),
+            client,
+            stable_id: stable_id.to_string(),
+            epoch: ClientEpoch(epoch.0),
+            initial_state: ClientLifecycleState::Active,
+            segment_name: segment_name.to_string(),
+            expires_at_ms: now_ms().saturating_add(60_000),
+            lease_ttl_ms: 60_000,
+        };
+        let base_addr = runtime
+            .client
+            .local_memory_base_addr()
+            .expect("local memory base addr should exist");
+        unsafe {
+            std::ptr::write_bytes(base_addr.cast::<u8>(), 0, storage_bytes);
+            std::ptr::copy_nonoverlapping(
+                HTTP_TEST_PAYLOAD.as_ptr(),
+                base_addr.cast::<u8>(),
+                HTTP_TEST_PAYLOAD.len(),
+            );
+        }
+        runtime
+            ._http_transport_server
+            .as_ref()
+            .expect("http server handle should exist")
+            .publish_segment(&runtime.segment_name, base_addr, storage_bytes);
+        (runtime, server_addr)
+    }
+
+    #[test]
+    fn compat_runtime_drop_stops_http_transport_server_before_releasing_local_storage() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use mooncake_store_client::{
+            HttpTransportServerHandle, LocalMemoryConfig, StoreClientBuilder, StoreTransport,
+        };
+        use mooncake_store_core::{ClientEpoch, CompatibilityDescriptor, MetadataBackend};
+        use mooncake_store_rs_metadata::InMemoryMetadataBackend;
+        use mooncake_store_rs_transport::{SegmentInfo, TransferProgress, TransferRequest};
+
+        use super::CompatRuntime;
+        use crate::test_support::TestTransport;
+
+        struct DropOrderSpyTransport {
+            inner: TestTransport,
+            is_server_shutdown: Box<dyn Fn() -> bool + Send + Sync>,
+            storage_base: Arc<AtomicUsize>,
+            storage_unregistered: Arc<AtomicBool>,
+            storage_freed: Arc<AtomicBool>,
+            server_stopped_before_unregister: Arc<AtomicBool>,
+            server_stopped_before_free: Arc<AtomicBool>,
+        }
+
+        impl StoreTransport for DropOrderSpyTransport {
+            fn segment_name(&self) -> mooncake_store_core::Result<String> {
+                self.inner.segment_name()
+            }
+
+            fn rpc_server_address(&self) -> mooncake_store_core::Result<(String, u16)> {
+                self.inner.rpc_server_address()
+            }
+
+            fn open_segment(&self, segment_name: &str) -> mooncake_store_core::Result<u64> {
+                self.inner.open_segment(segment_name)
+            }
+
+            fn close_segment(&self, handle: u64) -> mooncake_store_core::Result<()> {
+                self.inner.close_segment(handle)
+            }
+
+            fn get_segment_info(&self, handle: u64) -> mooncake_store_core::Result<SegmentInfo> {
+                self.inner.get_segment_info(handle)
+            }
+
+            fn adopt_local_memory(
+                &self,
+                addr: *mut c_void,
+                size: usize,
+                location: &str,
+            ) -> mooncake_store_core::Result<()> {
+                self.inner.adopt_local_memory(addr, size, location)
+            }
+
+            fn allocate_memory(
+                &self,
+                size: usize,
+                location: &str,
+            ) -> mooncake_store_core::Result<*mut c_void> {
+                self.inner.allocate_memory(size, location)
+            }
+
+            fn free_memory(&self, addr: *mut c_void) -> mooncake_store_core::Result<()> {
+                if addr as usize == self.storage_base.load(Ordering::SeqCst) {
+                    let stopped = (self.is_server_shutdown)();
+                    self.server_stopped_before_free
+                        .store(stopped, Ordering::SeqCst);
+                    self.storage_freed.store(true, Ordering::SeqCst);
+                }
+                self.inner.free_memory(addr)
+            }
+
+            fn register_memory(
+                &self,
+                addr: *mut c_void,
+                size: usize,
+            ) -> mooncake_store_core::Result<()> {
+                self.inner.register_memory(addr, size)
+            }
+
+            fn unregister_memory(
+                &self,
+                addr: *mut c_void,
+                size: usize,
+            ) -> mooncake_store_core::Result<()> {
+                if addr as usize == self.storage_base.load(Ordering::SeqCst) {
+                    let stopped = (self.is_server_shutdown)();
+                    self.server_stopped_before_unregister
+                        .store(stopped, Ordering::SeqCst);
+                    self.storage_unregistered.store(true, Ordering::SeqCst);
+                }
+                self.inner.unregister_memory(addr, size)
+            }
+
+            fn allocate_batch(&self, batch_size: usize) -> mooncake_store_core::Result<u64> {
+                self.inner.allocate_batch(batch_size)
+            }
+
+            fn free_batch(&self, batch_id: u64) -> mooncake_store_core::Result<()> {
+                self.inner.free_batch(batch_id)
+            }
+
+            fn submit(
+                &self,
+                batch_id: u64,
+                requests: &[TransferRequest],
+            ) -> mooncake_store_core::Result<()> {
+                self.inner.submit(batch_id, requests)
+            }
+
+            fn task_status(
+                &self,
+                batch_id: u64,
+                task_id: usize,
+            ) -> mooncake_store_core::Result<TransferProgress> {
+                self.inner.task_status(batch_id, task_id)
+            }
+
+            fn overall_status(
+                &self,
+                batch_id: u64,
+            ) -> mooncake_store_core::Result<TransferProgress> {
+                self.inner.overall_status(batch_id)
+            }
+        }
+
+        let server = HttpTransportServerHandle::start("127.0.0.1:0")
+            .expect("http transport server should start");
+        let server_addr = server.address().to_string();
+        let is_server_shutdown = Box::new(server.shutdown_observer());
+        let storage_base = Arc::new(AtomicUsize::new(0));
+        let storage_unregistered = Arc::new(AtomicBool::new(false));
+        let storage_freed = Arc::new(AtomicBool::new(false));
+        let server_stopped_before_unregister = Arc::new(AtomicBool::new(false));
+        let server_stopped_before_free = Arc::new(AtomicBool::new(false));
+
+        let segment_name = "compat-drop-order-segment".to_string();
+        let storage_bytes = 2048usize;
+        let transport: Arc<dyn StoreTransport> = Arc::new(DropOrderSpyTransport {
+            inner: TestTransport::new(&segment_name),
+            is_server_shutdown,
+            storage_base: Arc::clone(&storage_base),
+            storage_unregistered: Arc::clone(&storage_unregistered),
+            storage_freed: Arc::clone(&storage_freed),
+            server_stopped_before_unregister: Arc::clone(&server_stopped_before_unregister),
+            server_stopped_before_free: Arc::clone(&server_stopped_before_free),
+        });
+        let metadata: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::default());
+        let local_memory = LocalMemoryConfig::new()
+            .storage_bytes(storage_bytes)
+            .scratch_bytes(1024)
+            .location("cpu:0")
+            .use_hugepage(false)
+            .madv_hugepage(false);
+        let client = StoreClientBuilder::new(metadata, "compat-drop-order-node")
+            .state(ClientLifecycleState::Active)
+            .activate_on_local_memory_registration()
+            .compatibility(CompatibilityDescriptor::default())
+            .segment_name(segment_name.clone())
+            .local_memory(local_memory)
+            .transport(transport)
+            .label(http_transport_label(), &server_addr)
+            .build(now_ms().saturating_add(60_000))
+            .expect("store client should build");
+        client
+            .register_local_memory()
+            .expect("local memory registration should succeed");
+        let base_addr = client
+            .local_memory_base_addr()
+            .expect("local memory base addr should exist");
+        storage_base.store(base_addr as usize, Ordering::SeqCst);
+        server.publish_segment(&segment_name, base_addr, storage_bytes);
+
+        let epoch = client.runtime_id().epoch;
+        let runtime = CompatRuntime {
+            _http_transport_server: Some(server),
+            client,
+            stable_id: "compat-drop-order-node".to_string(),
+            epoch: ClientEpoch(epoch.0),
+            initial_state: ClientLifecycleState::Active,
+            segment_name,
+            expires_at_ms: now_ms().saturating_add(60_000),
+            lease_ttl_ms: 60_000,
+        };
+
+        let (health_headers, _) = send_http_request(
+            &server_addr,
+            b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(
+            health_headers.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK while CompatRuntime is live, got {health_headers:?}"
+        );
+
+        drop(runtime);
+
+        assert!(
+            TcpStream::connect(&server_addr).is_err(),
+            "embedded HTTP transport server listener must be closed after CompatRuntime drop"
+        );
+        assert!(
+            storage_unregistered.load(Ordering::SeqCst),
+            "StoreClient drop must unregister local storage"
+        );
+        assert!(
+            storage_freed.load(Ordering::SeqCst),
+            "StoreClient drop must free local storage"
+        );
+        assert!(
+            server_stopped_before_unregister.load(Ordering::SeqCst),
+            "embedded HTTP transport server must stop before StoreClient unregisters local storage"
+        );
+        assert!(
+            server_stopped_before_free.load(Ordering::SeqCst),
+            "embedded HTTP transport server must stop before StoreClient frees local storage"
+        );
+    }
+
+    fn build_http_read_batch_request(batch_id: u64, segment_name: &str) -> Vec<u8> {
+        use mooncake_store_rs_transport::{Opcode, TransferBatchHints};
+
+        let batch_json = serde_json::json!({
+            "batch_id": batch_id,
+            "hints": TransferBatchHints::default(),
+            "items": [{
+                "opcode": Opcode::Read,
+                "segment_name": segment_name,
+                "target_offset": 0,
+                "length": HTTP_TEST_PAYLOAD.len(),
+                "body_offset": 0
+            }]
+        })
+        .to_string();
+        format!(
+            "POST /v1/transport/submit-batch HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Mooncake-Body-Length: 0\r\n\r\n{}",
+            batch_json.len(),
+            batch_json
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn compat_runtime_partial_move_client_drop_unpublishes_http_segment_before_free() {
+        let segment_name = "compat-partial-move-segment";
+        let (runtime, server_addr) =
+            build_http_compat_runtime_in_memory("compat-partial-move-node", segment_name);
+
+        let open_req = format!(
+            "GET /v1/transport/open-segment/{segment_name} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        );
+        let (live_open_headers, _) = send_http_request(&server_addr, open_req.as_bytes());
+        assert!(
+            live_open_headers.starts_with("HTTP/1.1 200 OK"),
+            "expected published segment while client is live, got {live_open_headers:?}"
+        );
+        let (live_batch_headers, live_batch_body) = send_http_request(
+            &server_addr,
+            &build_http_read_batch_request(1, segment_name),
+        );
+        assert!(
+            live_batch_headers.starts_with("HTTP/1.1 200 OK"),
+            "expected batch read to succeed while client is live, got {live_batch_headers:?}"
+        );
+        assert!(
+            live_batch_body.ends_with(HTTP_TEST_PAYLOAD),
+            "expected live batch read to return initialized payload bytes"
+        );
+
+        // Mirror partial-move callers (e.g. StoreDispatcher startup failure in Python/CLI):
+        // move `runtime.client` out and drop it while `runtime._http_transport_server` stays alive.
+        let moved_client = runtime.client;
+        drop(moved_client);
+
+        let (health_headers, _) = send_http_request(
+            &server_addr,
+            b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(
+            health_headers.starts_with("HTTP/1.1 200 OK"),
+            "embedded HTTP server should still be running in outer runtime scope, got {health_headers:?}"
+        );
+
+        let (after_drop_open_headers, _) = send_http_request(&server_addr, open_req.as_bytes());
+        assert!(
+            after_drop_open_headers.starts_with("HTTP/1.1 404 Not Found"),
+            "dropping partially-moved client must unpublish segment from embedded HTTP server, got {after_drop_open_headers:?}"
+        );
+
+        let (after_drop_batch_headers, after_drop_batch_body) = send_http_request(
+            &server_addr,
+            &build_http_read_batch_request(2, segment_name),
+        );
+        let after_drop_batch_text = String::from_utf8_lossy(&after_drop_batch_body);
+        assert!(
+            after_drop_batch_headers.starts_with("HTTP/1.1 400 Bad Request")
+                && after_drop_batch_text.contains("not found"),
+            "batch read after partial-move client drop must reject unpublished segment without UAF, got {after_drop_batch_headers:?} {after_drop_batch_text:?}"
+        );
+    }
+
+    #[test]
+    fn http_transport_retire_segment_unpublishes_server_segment_before_free() {
+        use mooncake_store_core::SegmentName;
+
+        let segment_name = "compat-retire-segment";
+        let (runtime, server_addr) =
+            build_http_compat_runtime_in_memory("compat-retire-node", segment_name);
+
+        let open_req = format!(
+            "GET /v1/transport/open-segment/{segment_name} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        );
+        let (live_open_headers, _) = send_http_request(&server_addr, open_req.as_bytes());
+        assert!(
+            live_open_headers.starts_with("HTTP/1.1 200 OK"),
+            "expected published segment before retire, got {live_open_headers:?}"
+        );
+        let (live_batch_headers, live_batch_body) = send_http_request(
+            &server_addr,
+            &build_http_read_batch_request(1, segment_name),
+        );
+        assert!(
+            live_batch_headers.starts_with("HTTP/1.1 200 OK"),
+            "expected batch read to succeed before retire, got {live_batch_headers:?}"
+        );
+        assert!(
+            live_batch_body.ends_with(HTTP_TEST_PAYLOAD),
+            "expected live batch read before retire to return initialized payload bytes"
+        );
+
+        runtime
+            .client
+            .expand_local_memory(1024)
+            .expect("expand_local_memory should add a second active segment");
+
+        let segment = SegmentName::new(segment_name);
+        runtime
+            .client
+            .drain_segment(&segment)
+            .expect("drain_segment should succeed");
+        let retired = runtime
+            .client
+            .retire_segment(&segment)
+            .expect("retire_segment should succeed");
+        assert!(retired, "empty draining segment should retire cleanly");
+
+        let (health_headers, _) = send_http_request(
+            &server_addr,
+            b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(
+            health_headers.starts_with("HTTP/1.1 200 OK"),
+            "embedded HTTP server should stay alive after segment retirement, got {health_headers:?}"
+        );
+
+        let (after_retire_open_headers, _) = send_http_request(&server_addr, open_req.as_bytes());
+        assert!(
+            after_retire_open_headers.starts_with("HTTP/1.1 404 Not Found"),
+            "retire_segment must unpublish retired segment from embedded HTTP server, got {after_retire_open_headers:?}"
+        );
+
+        let (after_retire_batch_headers, after_retire_batch_body) = send_http_request(
+            &server_addr,
+            &build_http_read_batch_request(2, segment_name),
+        );
+        let after_retire_batch_text = String::from_utf8_lossy(&after_retire_batch_body);
+        assert!(
+            after_retire_batch_headers.starts_with("HTTP/1.1 400 Bad Request")
+                && after_retire_batch_text.contains("not found"),
+            "batch read after retire_segment must reject unpublished segment without UAF, got {after_retire_batch_headers:?} {after_retire_batch_text:?}"
         );
     }
 
