@@ -1,13 +1,40 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <ctime>
+#include <limits>
 #include <map>
 #include <thread>
+#include <vector>
 
 #include "client_metric.h"
 
 namespace mooncake::test {
+namespace {
+
+std::chrono::system_clock::time_point MakeLocalTime(int year, int month,
+                                                    int day, int hour,
+                                                    int minute, int second) {
+    std::tm tm_val{};
+    tm_val.tm_year = year - 1900;
+    tm_val.tm_mon = month - 1;
+    tm_val.tm_mday = day;
+    tm_val.tm_hour = hour;
+    tm_val.tm_min = minute;
+    tm_val.tm_sec = second;
+    tm_val.tm_isdst = -1;
+    return std::chrono::system_clock::from_time_t(std::mktime(&tm_val));
+}
+
+bool HasMetricLine(const std::string& serialized, const std::string& line) {
+    const std::string needle = "\n" + line + "\n";
+    return serialized.find(needle) != std::string::npos ||
+           serialized.rfind(line + "\n", 0) == 0;
+}
+
+}  // namespace
 
 class SsdMetricsTest : public ::testing::Test {
    protected:
@@ -45,6 +72,8 @@ TEST_F(SsdMetricsTest, SerializeTest) {
     EXPECT_TRUE(serialized.find("mooncake_ssd_read_bytes_total") !=
                 std::string::npos);
     EXPECT_TRUE(serialized.find("mooncake_ssd_write_bytes_total") !=
+                std::string::npos);
+    EXPECT_TRUE(serialized.find("mooncake_ssd_daily_write_bytes") !=
                 std::string::npos);
     EXPECT_TRUE(serialized.find("mooncake_ssd_read_ops_total") !=
                 std::string::npos);
@@ -250,6 +279,151 @@ TEST_F(SsdMetricsTest, LatencyBucketBoundaryTest) {
 
     std::cout << "Bucket boundary test serialization:\n"
               << serialized << std::endl;
+}
+
+TEST_F(SsdMetricsTest, DailyWriteBytesAccumulatesAndResetsOnNewDay) {
+    auto now = MakeLocalTime(2026, 6, 15, 23, 59, 50);
+    SsdMetric metrics({}, [&now]() { return now; });
+
+    // A fresh metric emits 0 so scrapers always see the daily gauge.
+    std::string serialized;
+    metrics.serialize(serialized);
+    EXPECT_TRUE(HasMetricLine(serialized, "mooncake_ssd_daily_write_bytes 0"))
+        << serialized;
+    EXPECT_EQ(metrics.GetDailyWriteBytes(), 0);
+    EXPECT_NE(metrics.summary_metrics().find("SSD Daily Write: 0 B"),
+              std::string::npos);
+
+    // Multiple writes on the same day accumulate.
+    constexpr int64_t kFirstWrite = 100 * 1024 * 1024;  // 100 MB
+    constexpr int64_t kSecondWrite = 50 * 1024 * 1024;  // 50 MB
+    metrics.ObserveWrite(4, kFirstWrite, 1000);
+    now = MakeLocalTime(2026, 6, 15, 23, 59, 59);
+    metrics.ObserveWrite(2, kSecondWrite, 2000);
+
+    const int64_t day1_total = kFirstWrite + kSecondWrite;
+    EXPECT_EQ(metrics.GetDailyWriteBytes(), day1_total);
+    EXPECT_EQ(metrics.ssd_write_bytes.value(), day1_total);
+
+    serialized.clear();
+    metrics.serialize(serialized);
+    EXPECT_TRUE(HasMetricLine(serialized, "mooncake_ssd_daily_write_bytes " +
+                                              std::to_string(day1_total)))
+        << serialized;
+    EXPECT_NE(metrics.summary_metrics().find("SSD Daily Write: 150.00 MB"),
+              std::string::npos);
+
+    // Crossing local midnight resets the daily gauge on scrape even with no new
+    // writes, while the cumulative counter keeps all-time bytes.
+    now = MakeLocalTime(2026, 6, 16, 0, 0, 0);
+    serialized.clear();
+    metrics.serialize(serialized);
+    EXPECT_TRUE(HasMetricLine(serialized, "mooncake_ssd_daily_write_bytes 0"))
+        << serialized;
+    EXPECT_EQ(metrics.GetDailyWriteBytes(), 0);
+    EXPECT_EQ(metrics.ssd_write_bytes.value(), day1_total);
+    EXPECT_NE(metrics.summary_metrics().find("SSD Daily Write: 0 B"),
+              std::string::npos);
+
+    // Writes on day 2 only count towards day 2.
+    constexpr int64_t kDay2Write = 20 * 1024 * 1024;  // 20 MB
+    now = MakeLocalTime(2026, 6, 16, 0, 0, 5);
+    metrics.ObserveWrite(1, kDay2Write, 500);
+    EXPECT_EQ(metrics.GetDailyWriteBytes(), kDay2Write);
+    EXPECT_EQ(metrics.ssd_write_bytes.value(), day1_total + kDay2Write);
+
+    // Skipping multiple days and writing directly resets before adding.
+    constexpr int64_t kDay5Write = 10 * 1024 * 1024;  // 10 MB
+    now = MakeLocalTime(2026, 6, 19, 12, 0, 0);
+    metrics.ObserveWrite(1, kDay5Write, 500);
+    EXPECT_EQ(metrics.GetDailyWriteBytes(), kDay5Write);
+    EXPECT_EQ(metrics.ssd_write_bytes.value(),
+              day1_total + kDay2Write + kDay5Write);
+}
+
+TEST_F(SsdMetricsTest, DailyWriteBytesIgnoresNonPositiveAndSaturates) {
+    auto now = MakeLocalTime(2026, 6, 15, 10, 0, 0);
+    SsdMetric metrics({}, [&now]() { return now; });
+
+    metrics.RecordDailyWriteBytes(4096);
+    metrics.RecordDailyWriteBytes(0);
+    metrics.RecordDailyWriteBytes(-1024);
+    EXPECT_EQ(metrics.GetDailyWriteBytes(), 4096);
+
+    // Non-positive write on a new day still triggers midnight rollover.
+    now = MakeLocalTime(2026, 6, 16, 8, 0, 0);
+    metrics.RecordDailyWriteBytes(0);
+    EXPECT_EQ(metrics.GetDailyWriteBytes(), 0);
+
+    // Saturate at INT64_MAX instead of overflowing.
+    metrics.RecordDailyWriteBytes(std::numeric_limits<int64_t>::max() - 10);
+    metrics.RecordDailyWriteBytes(100);
+    EXPECT_EQ(metrics.GetDailyWriteBytes(),
+              std::numeric_limits<int64_t>::max());
+}
+
+TEST_F(SsdMetricsTest, DailyWriteBytesWithStaticLabels) {
+    auto now = MakeLocalTime(2026, 6, 15, 12, 0, 0);
+    std::map<std::string, std::string> labels = {{"instance_id", "node-1"},
+                                                 {"cluster_id", "prod"}};
+    SsdMetric metrics(labels, [&now]() { return now; });
+    metrics.RecordDailyWriteBytes(8192);
+
+    std::string serialized;
+    metrics.serialize(serialized);
+    EXPECT_TRUE(
+        HasMetricLine(serialized,
+                      "mooncake_ssd_daily_write_bytes{cluster_id=\"prod\","
+                      "instance_id=\"node-1\"} 8192"))
+        << serialized;
+}
+
+TEST_F(SsdMetricsTest, DailyWriteBytesConcurrentWritesAndScrapes) {
+    std::atomic<int64_t> day_index{0};
+    const auto base_day = MakeLocalTime(2026, 6, 15, 12, 0, 0);
+    SsdMetric metrics({}, [&]() {
+        return base_day + std::chrono::hours(
+                              24 * day_index.load(std::memory_order_acquire));
+    });
+
+    constexpr int kWriterThreads = 4;
+    constexpr int kWritesPerThread = 200;
+    constexpr int64_t kBytesPerWrite = 1024;
+
+    auto run_day_batch = [&]() {
+        std::atomic<bool> stop_scraper{false};
+        std::thread scraper([&]() {
+            while (!stop_scraper.load(std::memory_order_acquire)) {
+                std::string serialized;
+                metrics.serialize(serialized);
+            }
+        });
+
+        std::vector<std::thread> writers;
+        writers.reserve(kWriterThreads);
+        for (int t = 0; t < kWriterThreads; ++t) {
+            writers.emplace_back([&]() {
+                for (int i = 0; i < kWritesPerThread; ++i) {
+                    metrics.ObserveWrite(1, kBytesPerWrite, 100);
+                }
+            });
+        }
+        for (auto& w : writers) {
+            w.join();
+        }
+        stop_scraper.store(true, std::memory_order_release);
+        scraper.join();
+    };
+
+    run_day_batch();
+    const int64_t expected_per_day = static_cast<int64_t>(kWriterThreads) *
+                                     kWritesPerThread * kBytesPerWrite;
+    EXPECT_EQ(metrics.GetDailyWriteBytes(), expected_per_day);
+
+    day_index.store(1, std::memory_order_release);
+    run_day_batch();
+    EXPECT_EQ(metrics.GetDailyWriteBytes(), expected_per_day);
+    EXPECT_EQ(metrics.ssd_write_bytes.value(), 2 * expected_per_day);
 }
 
 }  // namespace mooncake::test

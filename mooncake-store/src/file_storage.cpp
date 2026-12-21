@@ -1304,18 +1304,21 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                                               .count();
                         int64_t total_bytes = 0;
                         for (const auto& metadata : metadatas) {
-                            total_bytes += metadata.data_size;
+                            if (metadata.data_size > 0) {
+                                if (total_bytes >
+                                    std::numeric_limits<int64_t>::max() -
+                                        metadata.data_size) {
+                                    total_bytes =
+                                        std::numeric_limits<int64_t>::max();
+                                } else {
+                                    total_bytes += metadata.data_size;
+                                }
+                            }
                         }
-                        ssd_metric_->ssd_write_ops.inc(keys.size());
-                        ssd_metric_->ssd_write_bytes.inc(total_bytes);
-                        ssd_metric_->ssd_write_latency_us.observe(elapsed_us);
-                        ssd_metric_->ssd_write_latency_summary.observe(
-                            elapsed_us);
-                        ssd_metric_->ssd_total_ops.inc(keys.size());
-                        ssd_metric_->ssd_total_bytes.inc(total_bytes);
-                        ssd_metric_->ssd_total_latency_us.observe(elapsed_us);
-                        ssd_metric_->ssd_total_latency_summary.observe(
-                            elapsed_us);
+                        ssd_metric_->ObserveWrite(
+                            static_cast<int64_t>(keys.size()), total_bytes,
+                            static_cast<uint64_t>(
+                                std::max<int64_t>(elapsed_us, 0)));
                     } catch (const std::exception& error) {
                         LOG(WARNING)
                             << "Offload metric update failed after success: "
@@ -2023,12 +2026,39 @@ tl::expected<int64_t, ErrorCode> FileStorage::OffloadStream(
     std::function<ErrorCode(const std::vector<std::string>&,
                             std::vector<StorageObjectMetadata>&)>
         complete) {
-    std::unique_lock lock(disk_write_mutex_);
-    return storage_backend_->OffloadStream(
-        key, size, writer, std::move(complete),
-        [this](const std::vector<std::string>& keys) {
-            return NotifyEvictedDiskReplicas(keys);
-        });
+    const auto offload_start = std::chrono::steady_clock::now();
+    tl::expected<int64_t, ErrorCode> result;
+    {
+        std::unique_lock lock(disk_write_mutex_);
+        result = storage_backend_->OffloadStream(
+            key, size, writer, std::move(complete),
+            [this](const std::vector<std::string>& keys) {
+                return NotifyEvictedDiskReplicas(keys);
+            });
+    }
+    if (result && ssd_metric_) {
+        try {
+            const auto elapsed_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - offload_start)
+                    .count();
+            const int64_t written_bytes =
+                size > static_cast<uint64_t>(
+                           std::numeric_limits<int64_t>::max())
+                    ? std::numeric_limits<int64_t>::max()
+                    : static_cast<int64_t>(size);
+            ssd_metric_->ObserveWrite(
+                1, written_bytes,
+                static_cast<uint64_t>(std::max<int64_t>(elapsed_us, 0)));
+        } catch (const std::exception& error) {
+            LOG(WARNING)
+                << "Offload stream metric update failed after success: "
+                << error.what();
+        } catch (...) {
+            LOG(WARNING) << "Offload stream metric update failed after success";
+        }
+    }
+    return result;
 }
 
 void FileStorage::RemoveAll() {

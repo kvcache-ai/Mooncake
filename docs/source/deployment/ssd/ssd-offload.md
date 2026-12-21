@@ -311,9 +311,16 @@ Eviction reclaims buckets without compacting or moving live payloads. However,
 evicted data may be offloaded again, so the write volume under LRU depends on the
 workload; a higher hit rate alone does not establish lower SSD wear. Compare the
 increase in `mooncake_ssd_write_bytes_total` per completed request alongside hit
-rate using the same replay and settings, changing only the eviction policy.
-Per-drive host-write counters can reveal uneven writes and help assess each
-SSD's endurance budget; this client counter does not measure physical NAND
+rate using the same replay and settings, changing only the eviction policy. To
+check daily write volume against an SSD's rated daily endurance budget (DWPD),
+query the gauge `mooncake_ssd_daily_write_bytes` on `/metrics` (or the
+`SSD Daily Write` line on `/metrics/summary`). It tracks logical payload bytes
+written by this client process (through both batch offloads and streaming/cold
+writes) during the current local calendar day and resets to `0` at local
+midnight (`00:00`), including on scrape when no writes have occurred yet that
+day; it is kept in memory per process and restarts at `0` after a process
+restart. Per-drive host-write counters can reveal uneven writes and help assess
+each SSD's endurance budget; these client metrics do not measure physical NAND
 writes or device-internal garbage collection.
 
 To enable four workers with buffered writes, set these variables before
