@@ -675,6 +675,28 @@ if(USE_HIP)
   add_compile_definitions(USE_HIP __HIP_PLATFORM_AMD__)
   message(STATUS "HIP support is enabled")
 
+  # Runtimes without hipMemcpyBatchAsync copy one request at a time.
+  include(CheckCXXSourceCompiles)
+  set(CMAKE_REQUIRED_INCLUDES ${HIP_INCLUDE_DIRS})
+  set(CMAKE_REQUIRED_DEFINITIONS -D__HIP_PLATFORM_AMD__)
+  check_cxx_source_compiles(
+    "#include <hip/hip_runtime_api.h>
+    #include <type_traits>
+    static_assert(std::is_same<decltype(&hipMemcpyBatchAsync),
+                               hipError_t (*)(void**, void**, size_t*, size_t,
+                                              hipMemcpyAttributes*, size_t*,
+                                              size_t, size_t*,
+                                              hipStream_t)>::value,
+                  \"\");
+    int main() { return 0; }"
+    MC_HIP_HAS_MEMCPY_BATCH)
+  unset(CMAKE_REQUIRED_INCLUDES)
+  unset(CMAKE_REQUIRED_DEFINITIONS)
+  if(MC_HIP_HAS_MEMCPY_BATCH)
+    add_compile_definitions(MC_HIP_HAS_MEMCPY_BATCH)
+    message(STATUS "HIP batched memcpy is enabled")
+  endif()
+
   find_program(HIPIFY_PERL_EXECUTABLE hipify-perl)
   if(NOT HIPIFY_PERL_EXECUTABLE)
     message(
