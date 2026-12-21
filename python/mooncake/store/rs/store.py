@@ -171,6 +171,11 @@ class _BatchStatusResult(list):
             return self.status_code() == other
         return super().__eq__(other)
 
+    def __ne__(self, other):
+        if isinstance(other, int):
+            return self.status_code() != other
+        return super().__ne__(other)
+
     def __int__(self) -> int:
         return self.status_code()
 
