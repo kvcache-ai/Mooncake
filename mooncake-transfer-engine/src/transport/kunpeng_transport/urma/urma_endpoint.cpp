@@ -399,13 +399,18 @@ int UrmaContext::doProcessContextEvents() {
 }
 
 void* UrmaContext::retrieveRemoteSeg(const std::string& remoteSegmentStr) {
+    if (remoteSegmentStr.size() != 2 * sizeof(urma_seg_t)) return nullptr;
     {
         std::shared_lock<std::shared_mutex> lock(remote_seg_mutex_);
         auto ret = import_tseg_map.find(remoteSegmentStr);
         if (ret != import_tseg_map.end()) return ret->second;
     }
     std::vector<unsigned char> output_buffer;
-    deserializeBinaryData(remoteSegmentStr, output_buffer);
+    try {
+        deserializeBinaryData(remoteSegmentStr, output_buffer);
+    } catch (const std::invalid_argument&) {
+        return nullptr;
+    }
     urma_seg_t* handle = (urma_seg_t*)malloc(sizeof(urma_seg_t));
     if (!handle) return nullptr;
     memcpy(handle, output_buffer.data(), sizeof(urma_seg_t));

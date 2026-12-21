@@ -274,6 +274,8 @@ int UbWorkerPool::submitPostSend(
                        << slice->target_id << " buffer_id=" << buffer_id
                        << " device_id" << device_id
                        << " dest_addr=" << slice->ub.dest_addr;
+            slice->markFailed();
+            continue;
         }
         auto peer_nic_path =
             MakeNicPath(peer_segment_desc->nicPathServerName(),
@@ -492,6 +494,11 @@ void UbWorkerPool::redispatch(std::vector<Transport::Slice*>& slice_list,
             auto targetSegment =
                 peer_segment_desc->buffers[buffer_id].tseg[device_id];
             slice->ub.r_seg = context_.retrieveRemoteSeg(targetSegment);
+            if (!slice->ub.r_seg) {
+                slice->markFailed();
+                processed_slice_count_++;
+                continue;
+            }
             auto peer_nic_path =
                 MakeNicPath(peer_segment_desc->nicPathServerName(),
                             peer_segment_desc->devices[device_id].name);
