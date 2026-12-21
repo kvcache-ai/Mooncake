@@ -126,6 +126,19 @@ class XpuPlatform : public CpuPlatform {
 
     Status freePinnedHost(void *ptr, size_t size) override;
 
+    // Import/release an existing host buffer (e.g. TENT's NUMA-allocated
+    // staging pool) into the Level Zero context with prepare_for_device_copy
+    // so device copies use DMA while keeping ordinary host pages for RDMA.
+    // kSkipped means the active backend needs or supports no import (e.g.
+    // OpenCL CPU fallback or already-USM host memory).
+    enum class HostPrepareStatus : uint8_t {
+        kPrepared,
+        kSkipped,
+        kFailed,
+    };
+    HostPrepareStatus prepareHost(void *addr, size_t length);
+    Status releaseHost(void *addr, size_t length);
+
     // Same-host, cross-process sharing of XPU allocations (used by
     // XpuTransport, not part of the generic Platform interface).
     //

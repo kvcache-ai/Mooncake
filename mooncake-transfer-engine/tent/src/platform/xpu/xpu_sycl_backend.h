@@ -458,6 +458,106 @@ class XpuSyclBackend {
 #endif
     }
 
+    enum HostPrepareResult {
+        kHostPrepareOk = 0,
+        // Not a single-context Level Zero setup (e.g. OpenCL CPU fallback) or
+        // `ptr` is already USM memory in the shared context.
+        kHostPrepareSkipped = 1,
+        kHostPrepareFailed = 2,
+    };
+
+    // Import an existing host memory range (such as TENT's NUMA-allocated
+    // ProxyManager staging pool, or a caller-registered DRAM buffer when
+    // `transports/xpu/host_register` is enabled) into the shared Level Zero
+    // SYCL context via prepare_for_device_copy so VRAM<->DRAM copies run by
+    // DMA instead of driver staging buffers, while leaving the pages ordinary
+    // anonymous memory compatible with ibv_reg_mr.
+    int prepareHost(void *ptr, size_t size) {
+        if (!ptr || size == 0) return kHostPrepareFailed;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        if (size > UINTPTR_MAX - addr) return kHostPrepareFailed;
+#ifdef SYCL_EXT_ONEAPI_COPY_OPTIMIZE
+        std::unique_lock<std::shared_mutex> lock(mu_);
+        if (!initialized_.load(std::memory_order_relaxed) ||
+            contexts_.size() != 1)
+            return kHostPrepareSkipped;
+        if (classifyLocked(ptr) >= 0) return kHostPrepareFailed;
+        try {
+            if (contexts_[0].get_backend() !=
+                sycl::backend::ext_oneapi_level_zero)
+                return kHostPrepareSkipped;
+            if (sycl::get_pointer_type(ptr, contexts_[0]) !=
+                sycl::usm::alloc::unknown)
+                return kHostPrepareSkipped;
+            for (auto &entry : prepared_host_) {
+                if (entry.base == addr && entry.size == size) {
+                    ++entry.refs;
+                    return kHostPrepareOk;
+                }
+            }
+            sycl::ext::oneapi::experimental::prepare_for_device_copy(
+                ptr, size, contexts_[0]);
+            prepared_host_.push_back(PreparedHost{addr, size, 1});
+            return kHostPrepareOk;
+        } catch (const sycl::exception &) {
+            return kHostPrepareFailed;
+        }
+#else
+        return kHostPrepareSkipped;
+#endif
+    }
+
+    // Release a host range imported by prepareHost. If release_from_device_copy
+    // fails, the range stays tracked in prepared_host_ so XpuPlatform::free
+    // refuses to unmap backing pages the GPU driver may still reference.
+    int releaseHost(void *ptr, size_t size) {
+        if (!ptr || size == 0) return 1;
+#ifdef SYCL_EXT_ONEAPI_COPY_OPTIMIZE
+        std::unique_lock<std::shared_mutex> lock(mu_);
+        if (!initialized_.load(std::memory_order_relaxed) ||
+            contexts_.size() != 1)
+            return 1;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        for (size_t i = 0; i < prepared_host_.size(); ++i) {
+            auto &entry = prepared_host_[i];
+            if (entry.base != addr || entry.size != size) continue;
+            if (entry.refs > 1) {
+                --entry.refs;
+                return 0;
+            }
+            if (fail_next_host_release_.exchange(false,
+                                                 std::memory_order_acq_rel)) {
+                return 1;
+            }
+            try {
+                sycl::ext::oneapi::experimental::release_from_device_copy(
+                    ptr, contexts_[0]);
+            } catch (const sycl::exception &) {
+                return 1;
+            }
+            prepared_host_.erase(prepared_host_.begin() + i);
+            return 0;
+        }
+        return 1;
+#else
+        (void)size;
+        return 1;
+#endif
+    }
+
+    bool hasPreparedHostOverlap(const void *ptr, size_t size) {
+        if (!ptr) return false;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        const uintptr_t end =
+            size == 0 ? (addr == UINTPTR_MAX ? UINTPTR_MAX : addr + 1)
+                      : (size > UINTPTR_MAX - addr ? UINTPTR_MAX : addr + size);
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        for (const auto &entry : prepared_host_) {
+            if (addr < entry.base + entry.size && entry.base < end) return true;
+        }
+        return false;
+    }
+
     bool isDevicePtr(const void *addr) {
         std::shared_lock<std::shared_mutex> lock(mu_);
         return classifyLocked(addr) >= 0;
@@ -1092,6 +1192,11 @@ class XpuSyclBackend {
         size_t size;
         int device;
     };
+    struct PreparedHost {
+        uintptr_t base;
+        size_t size;
+        size_t refs;
+    };
 
     // Layout of the Intel compute runtime's IPC memory handle, from
     // level_zero/core/source/context/context.h (#pragma pack(1)). Legacy
@@ -1354,6 +1459,8 @@ class XpuSyclBackend {
     std::vector<bool> peer_;
     std::vector<Alloc> allocs_;
     std::vector<Import> imports_;
+    std::vector<PreparedHost> prepared_host_;
+    std::atomic<bool> fail_next_host_release_{false};
 };
 
 }  // namespace tent

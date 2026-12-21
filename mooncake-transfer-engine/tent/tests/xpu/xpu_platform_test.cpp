@@ -62,6 +62,18 @@ class XpuSyclBackendTestPeer {
         }
         return false;
     }
+    static bool isSingleContextLevelZero() {
+        auto &be = XpuSyclBackend::instance();
+        be.init();
+        std::shared_lock<std::shared_mutex> lock(be.mu_);
+        return be.contexts_.size() == 1 &&
+               be.contexts_[0].get_backend() ==
+                   sycl::backend::ext_oneapi_level_zero;
+    }
+    static void failNextHostRelease() {
+        XpuSyclBackend::instance().fail_next_host_release_.store(
+            true, std::memory_order_release);
+    }
 };
 
 namespace {
@@ -752,6 +764,67 @@ TEST_F(XpuPlatformTest, ImportRejectsBadArguments) {
         platform_->importIpc(handle, getpid(), 4096, device_count_, &mapped)
             .ok());
     EXPECT_EQ(mapped, nullptr);
+}
+
+TEST_F(XpuPlatformTest, PrepareAndReleaseHostMemory) {
+    constexpr size_t kSize = 64 * 1024;
+    EXPECT_EQ(platform_->prepareHost(nullptr, kSize),
+              XpuPlatform::HostPrepareStatus::kFailed);
+    int stack_byte = 0;
+    EXPECT_EQ(platform_->prepareHost(&stack_byte, 0),
+              XpuPlatform::HostPrepareStatus::kFailed);
+
+    MemoryOptions dev_opts;
+    dev_opts.location = "xpu:0";
+    void *dev = nullptr;
+    ASSERT_TRUE(platform_->allocate(&dev, kSize, dev_opts).ok());
+    EXPECT_EQ(platform_->prepareHost(dev, kSize),
+              XpuPlatform::HostPrepareStatus::kFailed);
+
+    MemoryOptions host_opts;
+    host_opts.location = "cpu:0";
+    void *host = nullptr;
+    ASSERT_TRUE(platform_->allocate(&host, kSize, host_opts).ok());
+    ASSERT_NE(host, nullptr);
+
+    std::vector<uint8_t> seed(kSize), readback(kSize, 0);
+    for (size_t i = 0; i < kSize; ++i) seed[i] = static_cast<uint8_t>(i % 251);
+    std::memcpy(host, seed.data(), kSize);
+
+    const auto status = platform_->prepareHost(host, kSize);
+    if (XpuSyclBackendTestPeer::isSingleContextLevelZero()) {
+        ASSERT_EQ(status, XpuPlatform::HostPrepareStatus::kPrepared);
+        // Re-preparing the same range refcounts it until balanced releases run.
+        EXPECT_EQ(platform_->prepareHost(host, kSize),
+                  XpuPlatform::HostPrepareStatus::kPrepared);
+        EXPECT_TRUE(platform_->releaseHost(host, kSize).ok());
+
+        // Prepared host pages stay classified as host memory, support DMA
+        // copies, and cannot be NUMA-freed while still imported.
+        EXPECT_EQ(platform_->getMemoryType(host), MTYPE_CPU);
+        ASSERT_TRUE(platform_->copy(dev, host, kSize).ok());
+        std::memset(host, 0, kSize);
+        ASSERT_TRUE(platform_->copy(host, dev, kSize).ok());
+        EXPECT_EQ(0, std::memcmp(host, seed.data(), kSize));
+        EXPECT_TRUE(platform_->free(host, kSize).IsInvalidArgument());
+
+        // A failed release keeps the range tracked so free() still refuses it.
+        XpuSyclBackendTestPeer::failNextHostRelease();
+        EXPECT_FALSE(platform_->releaseHost(host, kSize).ok());
+        EXPECT_TRUE(platform_->free(host, kSize).IsInvalidArgument());
+
+        EXPECT_TRUE(platform_->releaseHost(host, kSize).ok());
+        EXPECT_FALSE(platform_->releaseHost(host, kSize).ok());
+    } else {
+        EXPECT_EQ(status, XpuPlatform::HostPrepareStatus::kSkipped);
+        ASSERT_TRUE(platform_->copy(dev, host, kSize).ok());
+        std::memset(host, 0, kSize);
+        ASSERT_TRUE(platform_->copy(host, dev, kSize).ok());
+        EXPECT_EQ(0, std::memcmp(host, seed.data(), kSize));
+    }
+
+    EXPECT_TRUE(platform_->free(host, kSize).ok());
+    EXPECT_TRUE(platform_->free(dev, kSize).ok());
 }
 
 }  // namespace
