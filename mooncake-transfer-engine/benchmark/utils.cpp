@@ -434,6 +434,7 @@ static std::vector<std::pair<std::string, std::string>>& coldPhases() {
 }
 
 void recordColdPhase(const std::string& name, double us) {
+    if (!XferBenchConfig::cold_path) return;
     char value[64];
     std::snprintf(value, sizeof(value), "%.1f", us);
     coldPhases().emplace_back(name, value);
@@ -444,8 +445,11 @@ void recordColdPhaseNs(const std::string& name, uint64_t ns) {
 }
 
 void recordColdCount(const std::string& name, uint64_t count) {
+    if (!XferBenchConfig::cold_path) return;
     coldPhases().emplace_back(name, std::to_string(count));
 }
+
+void clearColdPhases() { coldPhases().clear(); }
 
 std::string coldPhaseLine(const std::string& role) {
     std::string out = "[cold] role=" + role;

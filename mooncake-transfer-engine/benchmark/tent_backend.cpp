@@ -17,6 +17,7 @@
 #include "utils.h"
 #include "split_output.h"
 #include "char_util.h"
+#include "numa_first_touch.h"
 
 #include <atomic>
 #include "tent/common/types.h"
@@ -296,7 +297,8 @@ int TENTBenchRunner::allocateBuffers() {
             CHECK_FAIL(
                 engine_->allocateLocalMemory(&buf, total_buffer_size, options));
             if (XferBenchConfig::cold_path && device_prefix == "cpu") {
-                memset(buf, 0, total_buffer_size);
+                CpuAffinityGuard guard(idx);
+                firstTouchPages(buf, total_buffer_size);
             }
             pinned_buffer_list_.push_back(buf);
             pinned_buffer_seg_type_.push_back(seg_type);

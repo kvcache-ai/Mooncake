@@ -293,11 +293,19 @@ bool validateColdPath(const BenchConfig& config, std::string* error) {
                     "classes");
     }
     if (XferBenchConfig::deadline_us != 0 ||
+        XferBenchConfig::deadline_tight_threads != 0 ||
         XferBenchConfig::request_interval_us != 0 ||
         XferBenchConfig::tent_intent_type != "unspec") {
         return fail(error,
                     "--cold_path cannot be combined with --deadline_us, "
-                    "--request_interval_us or --tent_intent_type");
+                    "--deadline_tight_threads, --request_interval_us or "
+                    "--tent_intent_type");
+    }
+    if (!XferBenchConfig::result_output_jsonl.empty() ||
+        !XferBenchConfig::qos_output_jsonl.empty()) {
+        return fail(error,
+                    "--cold_path cannot be combined with "
+                    "--result_output_jsonl or --qos_output_jsonl");
     }
     return true;
 }

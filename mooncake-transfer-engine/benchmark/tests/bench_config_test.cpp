@@ -145,6 +145,11 @@ TEST(BenchConfigTest, ColdPathRejectsUnsupportedInitiatorFlags) {
         {[] { XferBenchConfig::request_interval_us = 100; }, "--cold_path"},
         {[] { XferBenchConfig::tent_intent_type = "migration"; },
          "--cold_path"},
+        {[] { XferBenchConfig::deadline_tight_threads = 1; }, "--cold_path"},
+        {[] { XferBenchConfig::result_output_jsonl = "out.jsonl"; },
+         "--cold_path"},
+        {[] { XferBenchConfig::qos_output_jsonl = "qos.jsonl"; },
+         "--cold_path"},
         {[] { XferBenchConfig::duration = 0; }, "--duration"},
     };
     for (const auto& [apply, expected] : cases) {

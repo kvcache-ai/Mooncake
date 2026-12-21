@@ -507,9 +507,6 @@ int TEBenchRunner::allocateBuffers() {
                            << i;
                 return -1;
             }
-            if (XferBenchConfig::cold_path) {
-                memset(pinned_buffer_list_[i], 0, total_buffer_size);
-            }
             alloc_ns += timer.lap_ns();
             if (engine_->registerLocalMemory(pinned_buffer_list_[i],
                                              total_buffer_size, location)) {

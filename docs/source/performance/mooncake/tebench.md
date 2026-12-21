@@ -362,7 +362,7 @@ one-off costs of a process once and prints them as a single `[cold]` line:
 | Field | Meaning |
 | ----- | ------- |
 | `engine_init_us` | Creating and initializing the transfer engine |
-| `alloc_us`, `register_us` | Allocating the buffers and registering them, summed over buffers. DRAM is prefaulted during allocation, so registration does not include page faults |
+| `alloc_us`, `register_us` | Allocating the buffers and registering them, summed over buffers. DRAM pages are first touched on their NUMA node during allocation, so registration does not include page faults |
 | `open_segment_us` | Opening the target segments and reading their buffer lists |
 | `first_us`, `second_us` | The first and second transfer to the target |
 | `steady_batches`, `steady_p50_us` | Transfers and their median after `--warmup_ms`, over `--duration` seconds |
@@ -372,8 +372,9 @@ one-off costs of a process once and prints them as a single `[cold]` line:
 The initiator uses one thread and `--start_block_size` and
 `--start_batch_size`, and requires `--op_type=read` or `write` and a positive
 `--duration`. It rejects `--check_consistency`, `--target_access=random`, QoS
-and workload classes, `--deadline_us`, `--request_interval_us` and
-`--tent_intent_type`. The target
+and workload classes, `--deadline_us`, `--deadline_tight_threads`,
+`--request_interval_us`, `--tent_intent_type`, `--result_output_jsonl` and
+`--qos_output_jsonl`. The target
 prints its setup and teardown phases as one `role=target` line when it exits.
 A run that fails prints no `[cold]` line. Start a new target for every run to
 measure the first transfer to a new peer. Combine with
