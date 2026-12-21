@@ -145,4 +145,47 @@ TEST(BarexTask, LateCompletionCannotNotifyRetiredEngine) {
     EXPECT_EQ(task.poll(req.length, status),
               barex::Task::Outcome::UncertainWrite);
 }
+
+TEST(BarexTask, PublishesOutcomeBeforeNotifying) {
+    using Outcome = barex::Task::Outcome;
+    const struct {
+        Request::OpCode opcode;
+        bool success;
+        bool accepted;
+        Outcome expected;
+    } cases[] = {
+        {Request::WRITE, false, false, Outcome::Failed},
+        {Request::WRITE, false, true, Outcome::UncertainWrite},
+        {Request::READ, false, true, Outcome::Failed},
+        {Request::READ, true, true, Outcome::Completed},
+        {Request::WRITE, true, true, Outcome::Completed},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(static_cast<int>(test.expected));
+        Request req{};
+        req.opcode = test.opcode;
+        req.length = 4096;
+        int notifications = 0;
+        TransferStatus status{FAILED, 123};
+        barex::Task task(
+            req.opcode, 42,
+            [&](BatchID id) {
+                ++notifications;
+                EXPECT_EQ(id, 42u);
+                EXPECT_EQ(task.poll(req.length, status), test.expected);
+            },
+            std::make_shared<barex::ProgressGate>());
+        EXPECT_EQ(task.poll(req.length, status), Outcome::Pending);
+        EXPECT_EQ(status.s, PENDING);
+        EXPECT_EQ(status.transferred_bytes, 0u);
+        EXPECT_EQ(notifications, 0);
+        task.finish(test.success, test.accepted);
+        EXPECT_EQ(notifications, 1);
+        TransferStatus sibling{};
+        EXPECT_EQ(task.poll(17, sibling), test.expected);
+        EXPECT_EQ(sibling.transferred_bytes, test.success ? 17u : 0u);
+        EXPECT_EQ(status.s, test.success ? COMPLETED : FAILED);
+        EXPECT_EQ(status.transferred_bytes, test.success ? req.length : 0u);
+    }
+}
 }  // namespace mooncake::tent
