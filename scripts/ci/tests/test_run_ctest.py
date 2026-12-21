@@ -29,6 +29,8 @@ class RunCTestTest(unittest.TestCase):
         }
         # An inherited workflow setting must not affect the unset-value case.
         env.pop("CTEST_LABEL_EXCLUDE", None)
+        env.pop("CTEST_RETRY_FAILED", None)
+        env.pop("GITHUB_STEP_SUMMARY", None)
         env.update(overrides)
         return subprocess.run(
             [
@@ -45,9 +47,22 @@ sudo() {
   "$@"
 }
 ctest() {
+  local call_num=1
+  if [ -f "$SUITE_TMP/ctest.calls" ]; then
+    call_num=$(( $(cat "$SUITE_TMP/ctest.calls") + 1 ))
+  fi
+  echo "$call_num" > "$SUITE_TMP/ctest.calls"
   printf '%s\\0' "$@" > "$SUITE_TMP/ctest.args"
+  printf '%s\\0' "$@" > "$SUITE_TMP/ctest.args.${call_num}"
   printf '%s\\0' "$PWD" "$LD_LIBRARY_PATH" "$MC_METADATA_SERVER" \\
     "$DEFAULT_KV_LEASE_TTL" > "$SUITE_TMP/ctest.env"
+  if [ "$call_num" -eq 1 ] && [ -n "${INITIAL_FAILED_LOG:-}" ]; then
+    mkdir -p Testing/Temporary
+    printf '%s\\n' "$INITIAL_FAILED_LOG" > Testing/Temporary/LastTestsFailed.log
+  fi
+  if [ "$call_num" -gt 1 ] && [ -n "${CTEST_RETRY_STATUS:-}" ]; then
+    return "$CTEST_RETRY_STATUS"
+  fi
   return "$CTEST_STATUS"
 }
 source "$SCRIPT"
@@ -129,6 +144,47 @@ source "$SCRIPT"
         result = self.run_suite(CTEST_STATUS="23", CTEST_LABEL_EXCLUDE="nvlink_gpu")
         self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
         self.assertIn("--label-exclude", self.recorded("ctest.args"))
+
+    def test_retry_failed_passes_on_retry_and_records_flaky_pass(self):
+        summary = self.root / "summary.md"
+        result = self.run_suite(
+            CTEST_STATUS="8",
+            CTEST_RETRY_FAILED="1",
+            CTEST_RETRY_STATUS="0",
+            INITIAL_FAILED_LOG="12:master_service_ssd_test",
+            GITHUB_STEP_SUMMARY=str(summary),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / "ctest.calls").read_text().strip(), "2")
+        self.assertEqual(
+            self.recorded("ctest.args.2"),
+            ["--rerun-failed", "--parallel", "6", "--output-on-failure"],
+        )
+        self.assertIn(
+            "::warning title=FLAKY_PASS::CTest passed on retry (1/1) after initial failure: master_service_ssd_test",
+            result.stdout,
+        )
+        self.assertIn("master_service_ssd_test", summary.read_text())
+
+    def test_retry_failed_propagates_persistent_failure(self):
+        result = self.run_suite(
+            CTEST_STATUS="8",
+            CTEST_RETRY_FAILED="1",
+            CTEST_RETRY_STATUS="8",
+            INITIAL_FAILED_LOG="7:rpc_timeout_test",
+        )
+        self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+        self.assertEqual((self.root / "ctest.calls").read_text().strip(), "2")
+        self.assertNotIn("FLAKY_PASS", result.stdout)
+
+    def test_retry_failed_skips_when_last_tests_failed_missing(self):
+        result = self.run_suite(
+            CTEST_STATUS="8",
+            CTEST_RETRY_FAILED="1",
+            CTEST_RETRY_STATUS="0",
+        )
+        self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+        self.assertEqual((self.root / "ctest.calls").read_text().strip(), "1")
 
 
 if __name__ == "__main__":

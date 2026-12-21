@@ -11,6 +11,14 @@ on:
         description: Immutable source revision selected by the caller
         type: string
         default: ''
+      base_ref:
+        description: Optional immutable base-branch SHA to merge checkout_ref onto
+        type: string
+        default: ''
+      pr_number:
+        description: Optional PR number used as a fetch fallback for fork PR heads
+        type: string
+        default: ''
       variant:
         # cuda | cuda13 | non-cuda
         type: string
@@ -74,11 +82,34 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_ref || github.sha }}
+          ref: ${{ inputs.base_ref || inputs.checkout_ref || github.sha }}
+          fetch-depth: ${{ inputs.base_ref == '' && 1 || 0 }}
           persist-credentials: false
 
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory '*'
+
+      - name: Merge PR head onto pinned base
+        if: inputs.base_ref != '' && inputs.checkout_ref != '' && inputs.base_ref != inputs.checkout_ref
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+          CHECKOUT_REF: ${{ inputs.checkout_ref }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "${CHECKOUT_REF}^{commit}" 2>/dev/null; then
+            if ! git fetch --no-tags origin "$CHECKOUT_REF"; then
+              [ -n "${PR_NUMBER:-}" ] && git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+            fi
+          fi
+          git rev-parse --verify "${CHECKOUT_REF}^{commit}" >/dev/null
+          if ! git -c user.name="Mooncake CI" -c user.email="ci@mooncake.local" \
+            merge --no-edit "$CHECKOUT_REF"; then
+            echo "::error title=Merge conflict::PR commit ${CHECKOUT_REF} has merge conflicts with base ${BASE_REF}. Please rebase and re-run /ci."
+            git merge --abort 2>/dev/null || true
+            exit 1
+          fi
 
       - name: Configure build profile
         shell: bash

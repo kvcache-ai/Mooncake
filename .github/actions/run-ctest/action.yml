@@ -16,6 +16,9 @@ inputs:
   timeout:
     description: Optional default per-test timeout in seconds (CTest --timeout)
     default: ''
+  retry-failed:
+    description: Maximum number of --rerun-failed retries for transient flakes (0 disables retries)
+    default: '0'
 runs:
   using: composite
   steps:
@@ -26,4 +29,5 @@ runs:
         CTEST_LABEL_EXCLUDE: ${{ inputs.label-exclude }}
         CTEST_EXCLUDE_REGEX: ${{ inputs.exclude-regex }}
         CTEST_TIMEOUT: ${{ inputs.timeout }}
+        CTEST_RETRY_FAILED: ${{ inputs.retry-failed }}
       run: bash "$GITHUB_ACTION_PATH/run.sh"
