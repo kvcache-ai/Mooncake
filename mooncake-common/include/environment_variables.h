@@ -397,6 +397,12 @@ struct GatherReadEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_QUEUE_MS);
 };
 
+struct CudaVmmStagingEnvironmentVariables {
+    // Keep as strings so malformed/out-of-range values can be warned about.
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_VMM_STAGING_BYTES);
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_VMM_FORCE_TIER);
+};
+
 #undef MC_DEFINE_ENV_VAR
 
 }  // namespace mooncake

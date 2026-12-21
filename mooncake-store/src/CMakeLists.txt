@@ -168,11 +168,13 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     config/rpc_timeout_config.cpp
     config/transfer_submitter_config.cpp
     config/egm_store_pool_config.cpp
+    config/cuda_vmm_staging_config.cpp
     device/accelerator_device.cpp
     device/accelerator_registry.cpp
     device/runtime_accelerator.cpp
     device/cuda_like_accelerator_device.cpp
     device/cuda_ipc_buffer.cpp
+    device/cuda_vmm_staging.cpp
     device/hip_accelerator_device.cpp
     device/ascend_accelerator_device.cpp
     device/sunrise_accelerator_device.cpp

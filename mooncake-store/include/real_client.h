@@ -27,6 +27,7 @@
 #include "client_service.h"
 #include "config/offload_read_chunk_config.h"
 #include "device/cuda_ipc_buffer_handle.h"
+#include "device/cuda_vmm_staging.h"
 #include "mutex.h"
 #include "common/network.h"
 #include "pyclient.h"
@@ -1472,6 +1473,10 @@ class RealClient : public PyClient {
     // calls retry the cleanup and keep reporting the failure until it heals.
     std::atomic<bool> nof_buffer_cleanup_failed_{false};
 
+    // Latched when teardown's CUDA VMM staging shutdown left quarantined
+    // stages or registrations: refuse re-initialization on this RealClient.
+    std::atomic<bool> vmm_cleanup_failed_{false};
+
     // Counts every LOCAL_DISK read served via peer offload-RPC.
     std::atomic<int64_t> offload_rpc_read_count_{0};
 
@@ -1706,6 +1711,28 @@ class RealClient : public PyClient {
     // must hold dummy_client_mutex_. Failures stay quarantined; returns OK
     // only when nothing remains quarantined.
     ErrorCode RetryQuarantinedShmsLocked();
+
+    tl::expected<void, ErrorCode> register_buffer_native_locked(void *buffer,
+                                                                size_t size);
+    tl::expected<void, ErrorCode> unregister_buffer_native_locked(void *buffer);
+    std::vector<tl::expected<void, ErrorCode>> batch_put_from_native(
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+        const ReplicateConfig &config);
+    std::vector<tl::expected<void, ErrorCode>> batch_upsert_from_native(
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+        const ReplicateConfig &config);
+    std::vector<tl::expected<int64_t, ErrorCode>> batch_get_into_native(
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes);
+    std::vector<tl::expected<int64_t, ErrorCode>>
+    batch_get_into_multi_buffers_native(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        bool prefer_alloc_in_same_node, bool exact_size_only = false);
+    std::unique_ptr<device::CudaVmmStaging> vmm_staging_;
 };
 
 }  // namespace mooncake

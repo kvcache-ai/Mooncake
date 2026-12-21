@@ -4719,9 +4719,13 @@ tl::expected<void, ErrorCode> Client::RegisterLocalMemory(
     if (!check_result) {
         return tl::unexpected(check_result.error());
     }
-    if (this->transfer_engine_->registerLocalMemory(
-            addr, length, location, remote_accessible, update_metadata) != 0) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    const int rc = this->transfer_engine_->registerLocalMemory(
+        addr, length, location, remote_accessible, update_metadata);
+    if (rc != 0) {
+        return tl::unexpected((rc == ERR_INVALID_ARGUMENT ||
+                               rc == ERR_ADDRESS_OVERLAPPED)
+                                  ? ErrorCode::INVALID_PARAMS
+                                  : ErrorCode::TRANSFER_FAIL);
     }
     return {};
 }
