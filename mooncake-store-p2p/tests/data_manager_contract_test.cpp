@@ -1,10 +1,4 @@
-// Contract tests for the DataManager interface.
-//
-// Every case here is written against `p2p/client/data_manager.h` and the
-// factory only: no concrete implementation type, no private member access.
-// The suite is parameterized over DataManagerVersion so the same assertions
-// run against V1 and V2. They define the shared API behavior and provide the
-// baseline for data_manager_differential_test.cpp.
+// Public DataManager behavior with deterministic background draining.
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -18,7 +12,9 @@
 #include <memory>
 #include <mutex>
 #include <regex>
+#include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -27,9 +23,7 @@
 #include <async_simple/coro/SyncAwait.h>
 
 #include "client_buffer.h"
-#include "client/data_manager.h"
-#include "client/data_manager_factory.h"
-#include "client/data_manager_test_hook.h"
+#include "data_manager/data_manager_test_helper.h"
 #include "client/data_manager_types.h"
 #include "transfer_engine.h"
 #include "common/types.h"
@@ -65,8 +59,7 @@ constexpr const char* kDramOnlyTiers = R"({
             "type": "DRAM",
             "capacity": 268435456,
             "priority": 10,
-            "tags": ["fast", "local"],
-            "allocator_type": "OFFSET"
+            "tags": ["fast", "local"]
         }
     ]
 })";
@@ -79,11 +72,10 @@ constexpr const char* kSmallDramPlusStorageTiers = R"({
             "type": "DRAM",
             "capacity": 8388608,
             "priority": 100,
-            "tags": ["dram"],
-            "allocator_type": "OFFSET"
+            "tags": ["dram"]
         },
         {
-            "type": "STORAGE",
+            "type": "SSD",
             "capacity": 1073741824,
             "priority": 10,
             "tags": ["ssd"]
@@ -99,18 +91,17 @@ constexpr const char* kTinyDramPlusStorageTiers = R"({
             "type": "DRAM",
             "capacity": 4194304,
             "priority": 100,
-            "tags": ["dram"],
-            "allocator_type": "OFFSET"
+            "tags": ["dram"]
         },
         {
-            "type": "STORAGE",
+            "type": "SSD",
             "capacity": 268435456,
             "priority": 10,
             "tags": ["ssd"]
         }
     ],
-    "v2": {"allocation_failure": {"try_evict": true, "max_evict_rounds": 2,
-                                  "evict_timeout_ms": 500}}
+    "allocation_failure": {"try_evict": true, "max_evict_rounds": 2,
+                                  "evict_timeout_ms": 500}
 })";
 
 // The same topology with reclaim switched off, so exhaustion stays exhaustion.
@@ -120,17 +111,16 @@ constexpr const char* kTinyDramNoEvictTiers = R"({
             "type": "DRAM",
             "capacity": 4194304,
             "priority": 100,
-            "tags": ["dram"],
-            "allocator_type": "OFFSET"
+            "tags": ["dram"]
         },
         {
-            "type": "STORAGE",
+            "type": "SSD",
             "capacity": 268435456,
             "priority": 10,
             "tags": ["ssd"]
         }
     ],
-    "v2": {"allocation_failure": {"try_evict": false}}
+    "allocation_failure": {"try_evict": false}
 })";
 
 /**
@@ -200,31 +190,28 @@ struct ManagerEnv {
     }
 };
 
-std::unique_ptr<ManagerEnv> MakeManager(DataManagerVersion version,
-                                        const char* tiers_json,
-                                        LocalTransferMode mode,
-                                        uint32_t lease_duration_ms = 0) {
+std::unique_ptr<ManagerEnv> MakeManager(
+    const char* tiers_json, const std::filesystem::path& storage_file) {
     auto env = std::make_unique<ManagerEnv>();
     env->transfer_engine = std::make_shared<TransferEngine>(false);
     env->recorder = std::make_shared<CallbackRecorder>();
 
-    DataManagerConfig config;
-    config.version = version;
-    config.tier_config = ParseJson(tiers_json);
-    config.v1_lock_shard_count = 64;
-    config.local_transfer.mode = mode;
-    // Deterministic: run the copy on the Wait() caller thread.
-    config.local_transfer.local_io_worker_num = 0;
-    config.local_transfer.te_async_poll_worker_num = 0;
-    config.key_lease.duration_ms = lease_duration_ms;
-    // The TransferEngine below is constructed but never init()ed, which is all
-    // the local Put/Get/lease paths need. Registering tier memory against an
-    // un-initialized engine would dereference an absent transport.
-    config.register_tiers_with_transfer_engine = false;
-    // Keep the suite fast. The bound itself is what UnwaitedPutHandle... and
-    // WaitAfterStop... assert; five real seconds per case would only measure
-    // the default.
-    config.stop_drain_timeout = std::chrono::milliseconds(300);
+    auto tiers = ParseJson(tiers_json);
+    for (auto& tier : tiers["tiers"]) {
+        if (tier["type"].asString() == "SSD")
+            tier["file_path"] = storage_file.string();
+    }
+    auto options = ParseDataManagerOptions(tiers);
+    if (!options) {
+        ADD_FAILURE() << "Invalid test tier configuration: " << options.error();
+        return nullptr;
+    }
+    // Run copies on the Wait() caller without an initialized transfer engine.
+    options->local_transfer.mode = LocalTransferMode::MEMCPY;
+    options->local_transfer.local_io_worker_num = 0;
+    options->local_transfer.te_async_poll_worker_num = 0;
+    options->register_tiers_with_transfer_engine = false;
+    options->stop_drain_timeout = std::chrono::milliseconds(300);
 
     auto recorder = env->recorder;
     MetadataCallbacks callbacks;
@@ -252,10 +239,10 @@ std::unique_ptr<ManagerEnv> MakeManager(DataManagerVersion version,
         recorder->rectifies.emplace_back(std::string(key), tier_id);
     };
 
-    auto created = CreateDataManager(config, env->transfer_engine,
-                                     std::move(callbacks), {});
+    auto created = DataManager::Create(*options, env->transfer_engine,
+                                       std::move(callbacks), {});
     if (!created) {
-        ADD_FAILURE() << "CreateDataManager failed: "
+        ADD_FAILURE() << "DataManager::Create failed: "
                       << toString(created.error());
         return nullptr;
     }
@@ -263,93 +250,11 @@ std::unique_ptr<ManagerEnv> MakeManager(DataManagerVersion version,
     return env;
 }
 
-std::string VersionSuffix(DataManagerVersion version) {
-    return ToString(version);
-}
-
-/**
- * @struct VersionCapabilities
- * @brief What a version implements today.
- *
- * The contract is written once and runs against every version; a version that
- * has not reached a given surface yet skips those cases explicitly rather than
- * having them deleted or weakened. Each `false` here is a phase still to land,
- * and flipping it to `true` is what makes the corresponding contract binding.
- */
-struct VersionCapabilities {
-    bool forward_protocol = true;  // PreWrite / Commit / Revoke / Pin / UnPin
-    bool remote_io = true;  // Read/WriteRemoteDataAsync, TransferDataAsync
-    bool slow_tier = true;  // a storage tier can be configured at all
-
-    /**
-     * Reclaiming space never destroys an object that exists on only one tier.
-     *
-     * Unlike the fields above, this one is NOT a phase still to land -- it is a
-     * decided difference. V1 demotes such a replica to a slower tier. V2's
-     * reclaim path is tier-local by design: it does not
-     * look at other tiers, does not demote and does not wait for an offload,
-     * and durability is delegated entirely to the offload pipeline. If offload
-     * has not copied the block down when the tier fills, the object is lost.
-     *
-     * It is a capability rather than a deleted assertion so that the
-     * difference stays in the contract where a reader will find it. V2 counts
-     * every such loss in EvictStats::victims_sole_replica.
-     */
-    bool reclaim_preserves_sole_replica = true;
-};
-
-VersionCapabilities CapabilitiesOf(DataManagerVersion version) {
-    switch (version) {
-        case DataManagerVersion::kV1:
-            return VersionCapabilities{};
-        case DataManagerVersion::kV2: {
-            VersionCapabilities capabilities;
-            capabilities.reclaim_preserves_sole_replica = false;
-            return capabilities;
-        }
-    }
-    return VersionCapabilities{};
-}
-
 }  // namespace
 
-// GTEST_SKIP() expands to a return, so these have to be macros used directly
-// in a test body: wrapping them in a helper would mark the test skipped and
-// then keep running it.
-#define SKIP_UNLESS_FORWARD_PROTOCOL()                              \
-    do {                                                            \
-        if (!CapabilitiesOf(GetParam()).forward_protocol) {         \
-            GTEST_SKIP() << "forward protocol not implemented for " \
-                         << VersionSuffix(GetParam()) << " yet";    \
-        }                                                           \
-    } while (0)
-
-#define SKIP_UNLESS_REMOTE_IO()                                  \
-    do {                                                         \
-        if (!CapabilitiesOf(GetParam()).remote_io) {             \
-            GTEST_SKIP() << "remote IO not implemented for "     \
-                         << VersionSuffix(GetParam()) << " yet"; \
-        }                                                        \
-    } while (0)
-
-#define SKIP_UNLESS_SLOW_TIER()                                    \
-    do {                                                           \
-        if (!CapabilitiesOf(GetParam()).slow_tier) {               \
-            GTEST_SKIP() << "slow-tier pools not implemented for " \
-                         << VersionSuffix(GetParam()) << " yet";   \
-        }                                                          \
-    } while (0)
-
-// ===========================================================================
-// Fixture
-// ===========================================================================
-
-class DataManagerContractTest
-    : public ::testing::TestWithParam<DataManagerVersion> {
+class DataManagerContractTest : public ::testing::Test {
    protected:
     static void SetUpTestSuite() {
-        setenv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
-               "bucket_storage_backend", 1);
         static std::once_flag logging_once;
         std::call_once(logging_once, [] {
             google::InitGoogleLogging("DataManagerContractTest");
@@ -357,35 +262,20 @@ class DataManagerContractTest
         });
     }
 
-    void SetUp() override {
-        storage_path_ = "/tmp/mooncake_dm_contract_" +
-                        VersionSuffix(GetParam()) + "_" +
-                        std::to_string(reinterpret_cast<uintptr_t>(this));
-        std::filesystem::remove_all(storage_path_);
-        std::filesystem::create_directories(storage_path_);
-        setenv("MOONCAKE_OFFLOAD_FILE_STORAGE_PATH", storage_path_.c_str(), 1);
+    void SetUp() override { SetUpWith(kDramOnlyTiers); }
 
-        env_ =
-            MakeManager(GetParam(), kDramOnlyTiers, LocalTransferMode::MEMCPY);
+    void SetUpWith(const char* tiers_json) {
+        env_ = MakeManager(tiers_json, storage_file_);
         ASSERT_NE(env_, nullptr);
     }
 
     void TearDown() override {
         env_.reset();
-        std::filesystem::remove_all(storage_path_);
+        std::filesystem::remove(storage_file_);
     }
 
     DataManager& dm() { return *env_->manager; }
     CallbackRecorder& recorder() { return *env_->recorder; }
-
-    // Background work is asynchronous in V2, so a comparison taken right after
-    // the last API call would race it. The hook is reached by dynamic_cast
-    // precisely so the production interface carries no test-only method.
-    static void Drain(DataManager& manager) {
-        if (auto* hook = dynamic_cast<DataManagerTestHook*>(&manager)) {
-            hook->DrainForTest();
-        }
-    }
 
     // --- helpers -----------------------------------------------------------
 
@@ -423,7 +313,10 @@ class DataManagerContractTest
         return out;
     }
 
-    std::string storage_path_;
+    const std::filesystem::path storage_file_ =
+        std::filesystem::temp_directory_path() /
+        ("mooncake_dm_contract_" + std::to_string(generate_uuid().first) +
+         ".data");
     std::unique_ptr<ManagerEnv> env_;
 };
 
@@ -431,7 +324,7 @@ class DataManagerContractTest
 // Put / Get: happy paths
 // ===========================================================================
 
-TEST_P(DataManagerContractTest, PutThenGetSingleSlice) {
+TEST_F(DataManagerContractTest, PutThenGetSingleSlice) {
     const std::string key = "contract_single";
     const std::string payload = MakePayload(4096);
 
@@ -443,7 +336,7 @@ TEST_P(DataManagerContractTest, PutThenGetSingleSlice) {
     EXPECT_EQ(*got, payload);
 }
 
-TEST_P(DataManagerContractTest, GetScattersIntoMultipleSlices) {
+TEST_F(DataManagerContractTest, GetScattersIntoMultipleSlices) {
     const std::string key = "contract_multi_slice";
     const std::string payload = MakePayload(3000);
     ASSERT_TRUE(Put(key, payload).has_value());
@@ -461,7 +354,7 @@ TEST_P(DataManagerContractTest, GetScattersIntoMultipleSlices) {
     EXPECT_EQ(handle.value().data_size, static_cast<int64_t>(payload.size()));
 }
 
-TEST_P(DataManagerContractTest, GetWithAllocatorReturnsExactSizedBuffer) {
+TEST_F(DataManagerContractTest, GetWithAllocatorReturnsExactSizedBuffer) {
     const std::string key = "contract_allocator";
     const std::string payload = MakePayload(2048);
     ASSERT_TRUE(Put(key, payload).has_value());
@@ -483,7 +376,7 @@ TEST_P(DataManagerContractTest, GetWithAllocatorReturnsExactSizedBuffer) {
 // Put / Get: argument validation
 // ===========================================================================
 
-TEST_P(DataManagerContractTest, PutRejectsEmptyKey) {
+TEST_F(DataManagerContractTest, PutRejectsEmptyKey) {
     const std::string payload = MakePayload(16);
     std::vector<Slice> slices = {
         {const_cast<char*>(payload.data()), payload.size()}};
@@ -498,7 +391,7 @@ TEST_P(DataManagerContractTest, PutRejectsEmptyKey) {
     EXPECT_FALSE(dm().Exist(""));
 }
 
-TEST_P(DataManagerContractTest, PutRejectsZeroLengthPayload) {
+TEST_F(DataManagerContractTest, PutRejectsZeroLengthPayload) {
     const std::string key = "contract_zero_len";
     char dummy = 0;
     std::vector<Slice> slices = {{&dummy, 0}};
@@ -513,7 +406,7 @@ TEST_P(DataManagerContractTest, PutRejectsZeroLengthPayload) {
     EXPECT_FALSE(dm().Exist(key));
 }
 
-TEST_P(DataManagerContractTest, PutRejectsAllocationLargerThanCapacity) {
+TEST_F(DataManagerContractTest, PutRejectsAllocationLargerThanCapacity) {
     const std::string key = "contract_too_big";
     const std::string payload = MakePayload(1024);
     // Far beyond the configured 256MiB DRAM tier.
@@ -525,7 +418,7 @@ TEST_P(DataManagerContractTest, PutRejectsAllocationLargerThanCapacity) {
     EXPECT_FALSE(dm().Exist(key));
 }
 
-TEST_P(DataManagerContractTest, GetRejectsTooSmallDestination) {
+TEST_F(DataManagerContractTest, GetRejectsTooSmallDestination) {
     const std::string key = "contract_small_dest";
     const std::string payload = MakePayload(4096);
     ASSERT_TRUE(Put(key, payload).has_value());
@@ -542,7 +435,7 @@ TEST_P(DataManagerContractTest, GetRejectsTooSmallDestination) {
     }
 }
 
-TEST_P(DataManagerContractTest, GetMissingKeyReturnsObjectNotFound) {
+TEST_F(DataManagerContractTest, GetMissingKeyReturnsObjectNotFound) {
     std::string out(16, '\0');
     std::vector<Slice> slices = {{out.data(), out.size()}};
     auto handle = dm().Get("contract_absent", slices);
@@ -554,7 +447,7 @@ TEST_P(DataManagerContractTest, GetMissingKeyReturnsObjectNotFound) {
 // Put: duplicates and concurrency
 // ===========================================================================
 
-TEST_P(DataManagerContractTest, DuplicatePutIsRejected) {
+TEST_F(DataManagerContractTest, DuplicatePutIsRejected) {
     const std::string key = "contract_dup";
     const std::string payload = MakePayload(512);
     ASSERT_TRUE(Put(key, payload).has_value());
@@ -569,7 +462,7 @@ TEST_P(DataManagerContractTest, DuplicatePutIsRejected) {
     EXPECT_EQ(*got, payload);
 }
 
-TEST_P(DataManagerContractTest, ConcurrentSameKeyPutHasExactlyOneWinner) {
+TEST_F(DataManagerContractTest, ConcurrentSameKeyPutHasExactlyOneWinner) {
     const std::string key = "contract_race";
     const std::string payload = MakePayload(1024);
     constexpr int kThreads = 8;
@@ -598,7 +491,7 @@ TEST_P(DataManagerContractTest, ConcurrentSameKeyPutHasExactlyOneWinner) {
 // claim nor a committed replica and would allocate a second full-size block
 // for an object that is about to exist -- and on a tight tier those wasted
 // allocations are what turn write contention into an eviction storm.
-TEST_P(DataManagerContractTest, WriteClaimIsHeldUntilThePutTaskCompletes) {
+TEST_F(DataManagerContractTest, WriteClaimIsHeldUntilThePutTaskCompletes) {
     const std::string key = "contract_claim_span";
     const std::string payload = MakePayload(4096);
     std::vector<Slice> slices = {
@@ -630,7 +523,7 @@ TEST_P(DataManagerContractTest, WriteClaimIsHeldUntilThePutTaskCompletes) {
 // the memcpy and take its own full-size allocation. The payload here is large
 // enough that the copy dominates, and the assertion can never false-fail --
 // a correct implementation simply never hands out a second handle.
-TEST_P(DataManagerContractTest, NoSecondWriterSlipsInWhileAPutIsCopying) {
+TEST_F(DataManagerContractTest, NoSecondWriterSlipsInWhileAPutIsCopying) {
     const std::string key = "contract_claim_during_copy";
     const std::string payload = MakePayload(32ULL * 1024 * 1024);
     std::vector<Slice> slices = {
@@ -671,7 +564,7 @@ TEST_P(DataManagerContractTest, NoSecondWriterSlipsInWhileAPutIsCopying) {
     EXPECT_EQ(*got, payload);
 }
 
-TEST_P(DataManagerContractTest, ConcurrentDistinctKeyPutAllSucceed) {
+TEST_F(DataManagerContractTest, ConcurrentDistinctKeyPutAllSucceed) {
     constexpr int kThreads = 8;
     const std::string payload = MakePayload(1024);
 
@@ -697,7 +590,7 @@ TEST_P(DataManagerContractTest, ConcurrentDistinctKeyPutAllSucceed) {
 // Key lifetime: implementations must copy the key, not borrow it
 // ===========================================================================
 
-TEST_P(DataManagerContractTest, PutTaskOutlivesCallerKeyStorage) {
+TEST_F(DataManagerContractTest, PutTaskOutlivesCallerKeyStorage) {
     const std::string key_value(64, 'k');
     const std::string payload = MakePayload(1024);
     std::vector<Slice> slices = {
@@ -715,7 +608,7 @@ TEST_P(DataManagerContractTest, PutTaskOutlivesCallerKeyStorage) {
     EXPECT_EQ(*got, payload);
 }
 
-TEST_P(DataManagerContractTest, GetTaskOutlivesCallerKeyStorage) {
+TEST_F(DataManagerContractTest, GetTaskOutlivesCallerKeyStorage) {
     const std::string key_value(64, 'g');
     const std::string payload = MakePayload(1024);
     ASSERT_TRUE(Put(key_value, payload).has_value());
@@ -735,7 +628,7 @@ TEST_P(DataManagerContractTest, GetTaskOutlivesCallerKeyStorage) {
 // Metadata queries
 // ===========================================================================
 
-TEST_P(DataManagerContractTest, QueryReturnsTierAndSize) {
+TEST_F(DataManagerContractTest, QueryReturnsTierAndSize) {
     const std::string key = "contract_query";
     const std::string payload = MakePayload(777);
     ASSERT_TRUE(Put(key, payload).has_value());
@@ -757,7 +650,7 @@ TEST_P(DataManagerContractTest, QueryReturnsTierAndSize) {
     EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
-TEST_P(DataManagerContractTest, QueryObjectSizeMatchesPayload) {
+TEST_F(DataManagerContractTest, QueryObjectSizeMatchesPayload) {
     const std::string key = "contract_size";
     const std::string payload = MakePayload(1234);
     ASSERT_TRUE(Put(key, payload).has_value());
@@ -771,7 +664,7 @@ TEST_P(DataManagerContractTest, QueryObjectSizeMatchesPayload) {
     EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
-TEST_P(DataManagerContractTest, ExistHonoursTierFilter) {
+TEST_F(DataManagerContractTest, ExistHonoursTierFilter) {
     const std::string key = "contract_exist";
     ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
 
@@ -784,7 +677,7 @@ TEST_P(DataManagerContractTest, ExistHonoursTierFilter) {
     EXPECT_FALSE(dm().Exist(key, UUID{0xdead, 0xbeef}));
 }
 
-TEST_P(DataManagerContractTest, GetReplicaTierIdsListsExactReplicas) {
+TEST_F(DataManagerContractTest, GetReplicaTierIdsListsExactReplicas) {
     const std::string key = "contract_replicas";
     ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
 
@@ -796,7 +689,7 @@ TEST_P(DataManagerContractTest, GetReplicaTierIdsListsExactReplicas) {
     EXPECT_TRUE(dm().GetReplicaTierIds("contract_replicas_absent").empty());
 }
 
-TEST_P(DataManagerContractTest, GetTierViewsReportsConfiguredTopology) {
+TEST_F(DataManagerContractTest, GetTierViewsReportsConfiguredTopology) {
     auto views = dm().GetTierViews();
     ASSERT_EQ(views.size(), 1U);
     EXPECT_EQ(views[0].type, MemoryType::DRAM);
@@ -810,7 +703,7 @@ TEST_P(DataManagerContractTest, GetTierViewsReportsConfiguredTopology) {
 // Delete / RemoveAll
 // ===========================================================================
 
-TEST_P(DataManagerContractTest, DeleteRemovesKeyAndNotifiesMaster) {
+TEST_F(DataManagerContractTest, DeleteRemovesKeyAndNotifiesMaster) {
     const std::string key = "contract_delete";
     ASSERT_TRUE(Put(key, MakePayload(128)).has_value());
     ASSERT_TRUE(dm().Exist(key));
@@ -821,7 +714,7 @@ TEST_P(DataManagerContractTest, DeleteRemovesKeyAndNotifiesMaster) {
     EXPECT_TRUE(recorder().SawRemove(key));
 }
 
-TEST_P(DataManagerContractTest, DeleteWithNotifyMasterFalseSkipsCallback) {
+TEST_F(DataManagerContractTest, DeleteWithNotifyMasterFalseSkipsCallback) {
     const std::string key = "contract_delete_silent";
     ASSERT_TRUE(Put(key, MakePayload(128)).has_value());
     const size_t before = recorder().RemoveCount();
@@ -832,13 +725,13 @@ TEST_P(DataManagerContractTest, DeleteWithNotifyMasterFalseSkipsCallback) {
     EXPECT_EQ(recorder().RemoveCount(), before);
 }
 
-TEST_P(DataManagerContractTest, DeleteMissingKeyReturnsObjectNotFound) {
+TEST_F(DataManagerContractTest, DeleteMissingKeyReturnsObjectNotFound) {
     auto result = dm().Delete("contract_delete_absent");
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
-TEST_P(DataManagerContractTest, DeleteOnWrongTierLeavesReplicaIntact) {
+TEST_F(DataManagerContractTest, DeleteOnWrongTierLeavesReplicaIntact) {
     const std::string key = "contract_delete_wrong_tier";
     ASSERT_TRUE(Put(key, MakePayload(128)).has_value());
 
@@ -851,7 +744,7 @@ TEST_P(DataManagerContractTest, DeleteOnWrongTierLeavesReplicaIntact) {
     EXPECT_TRUE(dm().Exist(key)) << "a wrong tier id must not drop the replica";
 }
 
-TEST_P(DataManagerContractTest, RegexDeleteMatchesSubstringsAndKeepsOtherData) {
+TEST_F(DataManagerContractTest, RegexDeleteMatchesSubstringsAndKeepsOtherData) {
     const auto payload = MakePayload(128);
     ASSERT_TRUE(Put("item-17-end", payload).has_value());
     ASSERT_TRUE(Put("item-xy-end", payload).has_value());
@@ -882,7 +775,7 @@ TEST_P(DataManagerContractTest, RegexDeleteMatchesSubstringsAndKeepsOtherData) {
     EXPECT_EQ(recorder().RemoveCount(), 2u);
 }
 
-TEST_P(DataManagerContractTest, ConcurrentRegexDeletesCountEachKeyOnce) {
+TEST_F(DataManagerContractTest, ConcurrentRegexDeletesCountEachKeyOnce) {
     constexpr long count = 32;
     for (long i = 0; i < count; ++i) {
         ASSERT_TRUE(
@@ -899,7 +792,7 @@ TEST_P(DataManagerContractTest, ConcurrentRegexDeletesCountEachKeyOnce) {
     EXPECT_EQ(recorder().RemoveCount(), static_cast<size_t>(count));
 }
 
-TEST_P(DataManagerContractTest, RemoveAllReturnsDistinctKeyCount) {
+TEST_F(DataManagerContractTest, RemoveAllReturnsDistinctKeyCount) {
     constexpr int kKeys = 5;
     for (int i = 0; i < kKeys; ++i) {
         ASSERT_TRUE(
@@ -920,7 +813,7 @@ TEST_P(DataManagerContractTest, RemoveAllReturnsDistinctKeyCount) {
     EXPECT_EQ(*again, 0);
 }
 
-TEST_P(DataManagerContractTest, InFlightGetSurvivesConcurrentDelete) {
+TEST_F(DataManagerContractTest, InFlightGetSurvivesConcurrentDelete) {
     const std::string key = "contract_delete_race";
     const std::string payload = MakePayload(8192);
     ASSERT_TRUE(Put(key, payload).has_value());
@@ -950,7 +843,7 @@ TEST_P(DataManagerContractTest, InFlightGetSurvivesConcurrentDelete) {
 // ForEachKeyBatch
 // ===========================================================================
 
-TEST_P(DataManagerContractTest, ForEachKeyBatchEmitsOneEntryPerReplica) {
+TEST_F(DataManagerContractTest, ForEachKeyBatchEmitsOneEntryPerReplica) {
     constexpr int kKeys = 6;
     for (int i = 0; i < kKeys; ++i) {
         ASSERT_TRUE(Put("contract_walk_" + std::to_string(i), MakePayload(100))
@@ -973,7 +866,7 @@ TEST_P(DataManagerContractTest, ForEachKeyBatchEmitsOneEntryPerReplica) {
     }
 }
 
-TEST_P(DataManagerContractTest, ForEachKeyBatchStopsWhenCallbackReturnsFalse) {
+TEST_F(DataManagerContractTest, ForEachKeyBatchStopsWhenCallbackReturnsFalse) {
     for (int i = 0; i < 50; ++i) {
         ASSERT_TRUE(
             Put("contract_stopwalk_" + std::to_string(i), MakePayload(64))
@@ -988,7 +881,7 @@ TEST_P(DataManagerContractTest, ForEachKeyBatchStopsWhenCallbackReturnsFalse) {
     EXPECT_EQ(batches, 1) << "returning false must stop the walk immediately";
 }
 
-TEST_P(DataManagerContractTest, ForEachKeyBatchOnEmptyStoreEmitsNothing) {
+TEST_F(DataManagerContractTest, ForEachKeyBatchOnEmptyStoreEmitsNothing) {
     size_t entries = 0;
     dm().ForEachKeyBatch([&](std::vector<ReplicaLocation>&& batch) {
         entries += batch.size();
@@ -1001,7 +894,7 @@ TEST_P(DataManagerContractTest, ForEachKeyBatchOnEmptyStoreEmitsNothing) {
 // Hot key statistics
 // ===========================================================================
 
-TEST_P(DataManagerContractTest, SuccessfulQueryCountsTowardsHotKeyStats) {
+TEST_F(DataManagerContractTest, SuccessfulQueryCountsTowardsHotKeyStats) {
     const std::string key = "contract_hot";
     ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
 
@@ -1028,11 +921,8 @@ TEST_P(DataManagerContractTest, SuccessfulQueryCountsTowardsHotKeyStats) {
 // invisible to HARecoveryManager's hot-key phase until someone read it.
 //
 // The assertion is on the score of a key that was committed and then read
-// once: two accesses if the commit counted, one if it did not. Asserting mere
-// presence after a bare commit would be knife-edge on V1, whose decaying
-// collector reports exactly the tracking threshold for a single access and
-// prunes it on an unlucky rounding.
-TEST_P(DataManagerContractTest, CommitCountsAsAnAccess) {
+// once. Counting both gives two accesses before decay.
+TEST_F(DataManagerContractTest, CommitCountsAsAnAccess) {
     const std::string key = "contract_warm_on_commit";
     ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
     ASSERT_TRUE(dm().Query(key).has_value());
@@ -1044,13 +934,12 @@ TEST_P(DataManagerContractTest, CommitCountsAsAnAccess) {
     }
     ASSERT_NE(found, nullptr) << "a committed and read key must be tracked";
     // The discriminator is one access versus two, so the threshold sits
-    // between them: V1 scores are floating point and land a few ulps under an
-    // exact 2.0.
+    // between them to allow for a little decay before the snapshot.
     EXPECT_GT(found->recent_heat_score, 1.5)
         << "the commit itself must have counted as an access";
 }
 
-TEST_P(DataManagerContractTest, SuccessfulQueryObjectSizeCountsAsAnAccess) {
+TEST_F(DataManagerContractTest, SuccessfulQueryObjectSizeCountsAsAnAccess) {
     const std::string present = "contract_size_heat_present";
     const std::string absent = "contract_size_heat_absent";
     ASSERT_TRUE(Put(present, MakePayload(64)).has_value());
@@ -1075,7 +964,7 @@ TEST_P(DataManagerContractTest, SuccessfulQueryObjectSizeCountsAsAnAccess) {
     EXPECT_EQ(top.hot_keys[0].key, present);
 }
 
-TEST_P(DataManagerContractTest, HotKeyStatsRespectRequestedLimit) {
+TEST_F(DataManagerContractTest, HotKeyStatsRespectRequestedLimit) {
     for (int i = 0; i < 10; ++i) {
         const std::string key = "contract_hotlimit_" + std::to_string(i);
         ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
@@ -1095,8 +984,7 @@ TEST_P(DataManagerContractTest, HotKeyStatsRespectRequestedLimit) {
 // PreWrite / WriteCommit / WriteRevoke
 // ===========================================================================
 
-TEST_P(DataManagerContractTest, PreWriteCommitMakesObjectVisible) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, PreWriteCommitMakesObjectVisible) {
     const std::string key = "contract_prewrite";
     const std::string payload = MakePayload(256);
 
@@ -1119,8 +1007,41 @@ TEST_P(DataManagerContractTest, PreWriteCommitMakesObjectVisible) {
     EXPECT_TRUE(recorder().SawAdd(key));
 }
 
-TEST_P(DataManagerContractTest, PreWriteRejectsInvalidArguments) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, ObservesLocalAndDirectTransferWritesOnce) {
+    const std::string local_payload = MakePayload(256, 'l');
+    const std::string remote_payload = MakePayload(512, 'r');
+    std::vector<std::string> observed_keys;
+    std::vector<std::string> observed_payloads;
+    std::vector<bool> observed_host;
+    dm().SetWriteInputObserver(
+        [&](std::string_view key, std::span<const Slice> slices, bool host) {
+            observed_keys.emplace_back(key);
+            auto& payload = observed_payloads.emplace_back();
+            for (const auto& slice : slices) {
+                payload.append(static_cast<const char*>(slice.ptr), slice.size);
+            }
+            observed_host.push_back(host);
+        });
+
+    ASSERT_TRUE(Put("observed_local", local_payload).has_value());
+    EXPECT_EQ(observed_keys, (std::vector<std::string>{"observed_local"}));
+
+    auto pre = dm().PreWrite("observed_remote", remote_payload.size());
+    ASSERT_TRUE(pre.has_value()) << toString(pre.error());
+    EXPECT_EQ(observed_payloads.size(), 1u);
+    std::memcpy(reinterpret_cast<void*>(pre->remote_buffer.addr),
+                remote_payload.data(), remote_payload.size());
+    ASSERT_TRUE(dm().WriteCommit("observed_remote", pre->write_operation_id)
+                    .has_value());
+
+    EXPECT_EQ(observed_keys,
+              (std::vector<std::string>{"observed_local", "observed_remote"}));
+    EXPECT_EQ(observed_payloads,
+              (std::vector<std::string>{local_payload, remote_payload}));
+    EXPECT_EQ(observed_host, (std::vector<bool>{false, true}));
+}
+
+TEST_F(DataManagerContractTest, PreWriteRejectsInvalidArguments) {
     auto empty_key = dm().PreWrite("", 128);
     ASSERT_FALSE(empty_key.has_value());
     EXPECT_EQ(empty_key.error(), ErrorCode::INVALID_PARAMS);
@@ -1130,8 +1051,7 @@ TEST_P(DataManagerContractTest, PreWriteRejectsInvalidArguments) {
     EXPECT_EQ(zero_size.error(), ErrorCode::INVALID_PARAMS);
 }
 
-TEST_P(DataManagerContractTest, ConcurrentPreWriteOnSameKeyHasOneWinner) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, ConcurrentPreWriteOnSameKeyHasOneWinner) {
     const std::string key = "contract_prewrite_race";
     auto first = dm().PreWrite(key, 128);
     ASSERT_TRUE(first.has_value());
@@ -1146,8 +1066,7 @@ TEST_P(DataManagerContractTest, ConcurrentPreWriteOnSameKeyHasOneWinner) {
     ASSERT_TRUE(dm().WriteRevoke(key, first->write_operation_id).has_value());
 }
 
-TEST_P(DataManagerContractTest, PreWriteOnCommittedKeyIsRejected) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, PreWriteOnCommittedKeyIsRejected) {
     const std::string key = "contract_prewrite_exists";
     ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
 
@@ -1156,8 +1075,7 @@ TEST_P(DataManagerContractTest, PreWriteOnCommittedKeyIsRejected) {
     EXPECT_EQ(pre.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
 }
 
-TEST_P(DataManagerContractTest, WriteCommitRejectsWrongToken) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, WriteCommitRejectsWrongToken) {
     const std::string key = "contract_commit_token";
     auto pre = dm().PreWrite(key, 128);
     ASSERT_TRUE(pre.has_value());
@@ -1172,8 +1090,7 @@ TEST_P(DataManagerContractTest, WriteCommitRejectsWrongToken) {
     EXPECT_TRUE(dm().Exist(key));
 }
 
-TEST_P(DataManagerContractTest, WriteCommitRejectsInvalidArguments) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, WriteCommitRejectsInvalidArguments) {
     auto empty_key = dm().WriteCommit("", generate_uuid());
     ASSERT_FALSE(empty_key.has_value());
     EXPECT_EQ(empty_key.error(), ErrorCode::INVALID_PARAMS);
@@ -1183,15 +1100,13 @@ TEST_P(DataManagerContractTest, WriteCommitRejectsInvalidArguments) {
     EXPECT_EQ(zero_token.error(), ErrorCode::INVALID_PARAMS);
 }
 
-TEST_P(DataManagerContractTest, WriteCommitWithoutPreWriteFails) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, WriteCommitWithoutPreWriteFails) {
     auto result = dm().WriteCommit("contract_commit_orphan", generate_uuid());
     ASSERT_FALSE(result.has_value());
     EXPECT_FALSE(dm().Exist("contract_commit_orphan"));
 }
 
-TEST_P(DataManagerContractTest, WriteRevokeReleasesTheLease) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, WriteRevokeReleasesTheLease) {
     const std::string key = "contract_revoke";
     auto pre = dm().PreWrite(key, 128);
     ASSERT_TRUE(pre.has_value());
@@ -1205,15 +1120,13 @@ TEST_P(DataManagerContractTest, WriteRevokeReleasesTheLease) {
     ASSERT_TRUE(dm().WriteRevoke(key, again->write_operation_id).has_value());
 }
 
-TEST_P(DataManagerContractTest, WriteRevokeIsIdempotentForUnknownKey) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, WriteRevokeIsIdempotentForUnknownKey) {
     auto result = dm().WriteRevoke("contract_revoke_absent", generate_uuid());
     EXPECT_TRUE(result.has_value())
         << "revoking a lease that does not exist must be a no-op success";
 }
 
-TEST_P(DataManagerContractTest, WriteRevokeRejectsForeignToken) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, WriteRevokeRejectsForeignToken) {
     const std::string key = "contract_revoke_token";
     auto pre = dm().PreWrite(key, 128);
     ASSERT_TRUE(pre.has_value());
@@ -1230,8 +1143,7 @@ TEST_P(DataManagerContractTest, WriteRevokeRejectsForeignToken) {
 // PinKey / UnPinKey
 // ===========================================================================
 
-TEST_P(DataManagerContractTest, PinKeyReturnsUsableAddressAndRefCounts) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, PinKeyReturnsUsableAddressAndRefCounts) {
     const std::string key = "contract_pin";
     const std::string payload = MakePayload(512);
     ASSERT_TRUE(Put(key, payload).has_value());
@@ -1255,22 +1167,19 @@ TEST_P(DataManagerContractTest, PinKeyReturnsUsableAddressAndRefCounts) {
     ASSERT_TRUE(dm().UnPinKey(key, first->read_operation_id).has_value());
 }
 
-TEST_P(DataManagerContractTest, PinKeyOnMissingKeyReturnsObjectNotFound) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, PinKeyOnMissingKeyReturnsObjectNotFound) {
     auto pin = dm().PinKey("contract_pin_absent");
     ASSERT_FALSE(pin.has_value());
     EXPECT_EQ(pin.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
-TEST_P(DataManagerContractTest, PinKeyRejectsEmptyKey) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, PinKeyRejectsEmptyKey) {
     auto pin = dm().PinKey("");
     ASSERT_FALSE(pin.has_value());
     EXPECT_EQ(pin.error(), ErrorCode::INVALID_PARAMS);
 }
 
-TEST_P(DataManagerContractTest, UnPinKeyRejectsForeignToken) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, UnPinKeyRejectsForeignToken) {
     const std::string key = "contract_unpin_token";
     ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
     auto pin = dm().PinKey(key);
@@ -1283,16 +1192,14 @@ TEST_P(DataManagerContractTest, UnPinKeyRejectsForeignToken) {
     ASSERT_TRUE(dm().UnPinKey(key, pin->read_operation_id).has_value());
 }
 
-TEST_P(DataManagerContractTest, UnPinKeyIsIdempotentWithoutLease) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, UnPinKeyIsIdempotentWithoutLease) {
     const std::string key = "contract_unpin_absent";
     ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
     // Never pinned: unpinning is a no-op success.
     EXPECT_TRUE(dm().UnPinKey(key, generate_uuid()).has_value());
 }
 
-TEST_P(DataManagerContractTest, UnPinKeyRejectsInvalidArguments) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, UnPinKeyRejectsInvalidArguments) {
     auto empty_key = dm().UnPinKey("", generate_uuid());
     ASSERT_FALSE(empty_key.has_value());
     EXPECT_EQ(empty_key.error(), ErrorCode::INVALID_PARAMS);
@@ -1302,8 +1209,7 @@ TEST_P(DataManagerContractTest, UnPinKeyRejectsInvalidArguments) {
     EXPECT_EQ(zero_token.error(), ErrorCode::INVALID_PARAMS);
 }
 
-TEST_P(DataManagerContractTest, PinnedDataStaysReadableAfterDelete) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, PinnedDataStaysReadableAfterDelete) {
     const std::string key = "contract_pin_delete";
     const std::string payload = MakePayload(1024);
     ASSERT_TRUE(Put(key, payload).has_value());
@@ -1326,8 +1232,7 @@ TEST_P(DataManagerContractTest, PinnedDataStaysReadableAfterDelete) {
 // Remote IO (no RDMA required for these cases)
 // ===========================================================================
 
-TEST_P(DataManagerContractTest, ReadRemoteDataAsyncMissingKeyIsNotFound) {
-    SKIP_UNLESS_REMOTE_IO();
+TEST_F(DataManagerContractTest, ReadRemoteDataAsyncMissingKeyIsNotFound) {
     std::vector<RemoteBufferDesc> dest;
     RemoteBufferDesc desc;
     desc.segment_endpoint = "127.0.0.1:1";
@@ -1341,8 +1246,7 @@ TEST_P(DataManagerContractTest, ReadRemoteDataAsyncMissingKeyIsNotFound) {
     EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
-TEST_P(DataManagerContractTest, ReadRemoteDataAsyncRejectsInvalidBuffers) {
-    SKIP_UNLESS_REMOTE_IO();
+TEST_F(DataManagerContractTest, ReadRemoteDataAsyncRejectsInvalidBuffers) {
     const std::string key = "contract_remote_invalid";
     ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
 
@@ -1359,8 +1263,7 @@ TEST_P(DataManagerContractTest, ReadRemoteDataAsyncRejectsInvalidBuffers) {
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
 
-TEST_P(DataManagerContractTest, TransferDataAsyncRejectsInvalidPeerBuffers) {
-    SKIP_UNLESS_REMOTE_IO();
+TEST_F(DataManagerContractTest, TransferDataAsyncRejectsInvalidPeerBuffers) {
     std::vector<char> local(128, 0);
     std::vector<RemoteBufferDesc> peers;
     RemoteBufferDesc desc;
@@ -1375,7 +1278,7 @@ TEST_P(DataManagerContractTest, TransferDataAsyncRejectsInvalidPeerBuffers) {
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
 
-TEST_P(DataManagerContractTest, GetCoroExecutorIsNeverNull) {
+TEST_F(DataManagerContractTest, GetCoroExecutorIsNeverNull) {
     EXPECT_NE(dm().GetCoroExecutor(), nullptr);
     dm().Stop();
     EXPECT_NE(dm().GetCoroExecutor(), nullptr)
@@ -1386,7 +1289,7 @@ TEST_P(DataManagerContractTest, GetCoroExecutorIsNeverNull) {
 // Route rectification
 // ===========================================================================
 
-TEST_P(DataManagerContractTest, RectifyReadRouteFiresOnlyOnLocalMiss) {
+TEST_F(DataManagerContractTest, RectifyReadRouteFiresOnlyOnLocalMiss) {
     const std::string present = "contract_rectify_present";
     ASSERT_TRUE(Put(present, MakePayload(64)).has_value());
 
@@ -1398,7 +1301,7 @@ TEST_P(DataManagerContractTest, RectifyReadRouteFiresOnlyOnLocalMiss) {
     EXPECT_EQ(recorder().RectifyCount(), 1U);
 }
 
-TEST_P(DataManagerContractTest, SetRectifyCallbackReplacesAndDisables) {
+TEST_F(DataManagerContractTest, SetRectifyCallbackReplacesAndDisables) {
     std::atomic<int> calls{0};
     dm().SetRectifyCallback(
         [&](std::string_view, std::optional<UUID>) { calls.fetch_add(1); });
@@ -1417,8 +1320,7 @@ TEST_P(DataManagerContractTest, SetRectifyCallbackReplacesAndDisables) {
 // Lifecycle
 // ===========================================================================
 
-TEST_P(DataManagerContractTest, LeaseDrainKeepsCompletionOperationsAvailable) {
-    SKIP_UNLESS_FORWARD_PROTOCOL();
+TEST_F(DataManagerContractTest, LeaseDrainKeepsCompletionOperationsAvailable) {
     const std::string read_key = "contract_drain_read";
     const std::string write_key = "contract_drain_write";
     ASSERT_TRUE(Put(read_key, MakePayload(64)).has_value());
@@ -1452,7 +1354,7 @@ TEST_P(DataManagerContractTest, LeaseDrainKeepsCompletionOperationsAvailable) {
     dm().WaitForLeaseDrain();
 }
 
-TEST_P(DataManagerContractTest, StopAndDestroyAreIdempotent) {
+TEST_F(DataManagerContractTest, StopAndDestroyAreIdempotent) {
     ASSERT_TRUE(Put("contract_stop", MakePayload(64)).has_value());
     dm().Stop();
     dm().Stop();
@@ -1462,7 +1364,7 @@ TEST_P(DataManagerContractTest, StopAndDestroyAreIdempotent) {
     // crash or a hang is the assertion.
 }
 
-TEST_P(DataManagerContractTest, MutatingApisFailAfterStop) {
+TEST_F(DataManagerContractTest, MutatingApisFailAfterStop) {
     const std::string key = "contract_after_stop";
     ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
     dm().Stop();
@@ -1488,7 +1390,7 @@ TEST_P(DataManagerContractTest, MutatingApisFailAfterStop) {
 // returns a plain bool and cannot say "shutting down", so answering false for
 // an intact replica would be a wrong answer, not a rejection -- and
 // RectifyReadRoute would then ask Master to drop a perfectly good replica.
-TEST_P(DataManagerContractTest, CommittedDataStaysVisibleAfterStop) {
+TEST_F(DataManagerContractTest, CommittedDataStaysVisibleAfterStop) {
     const std::string key = "contract_visible_after_stop";
     ASSERT_TRUE(Put(key, MakePayload(256)).has_value());
     const auto tier_ids_before = dm().GetReplicaTierIds(key);
@@ -1505,7 +1407,7 @@ TEST_P(DataManagerContractTest, CommittedDataStaysVisibleAfterStop) {
         << "shutting down must not be mistaken for a local miss";
 }
 
-TEST_P(DataManagerContractTest, UnwaitedPutHandleDestructionDoesNotBlockStop) {
+TEST_F(DataManagerContractTest, UnwaitedPutHandleDestructionDoesNotBlockStop) {
     const std::string payload = MakePayload(4096);
     std::vector<Slice> slices = {
         {const_cast<char*>(payload.data()), payload.size()}};
@@ -1523,7 +1425,7 @@ TEST_P(DataManagerContractTest, UnwaitedPutHandleDestructionDoesNotBlockStop) {
         << "Stop() must not wait forever for a handle the caller never ran";
 }
 
-TEST_P(DataManagerContractTest, WaitAfterStopCompletesWithAnError) {
+TEST_F(DataManagerContractTest, WaitAfterStopCompletesWithAnError) {
     const std::string payload = MakePayload(4096);
     std::vector<Slice> slices = {
         {const_cast<char*>(payload.data()), payload.size()}};
@@ -1545,21 +1447,7 @@ TEST_P(DataManagerContractTest, WaitAfterStopCompletesWithAnError) {
 
 class DataManagerTieredContractTest : public DataManagerContractTest {
    protected:
-    void SetUp() override {
-        SKIP_UNLESS_SLOW_TIER();
-        storage_path_ = "/tmp/mooncake_dm_contract_tiered_" +
-                        VersionSuffix(GetParam()) + "_" +
-                        std::to_string(reinterpret_cast<uintptr_t>(this));
-        std::filesystem::remove_all(storage_path_);
-        std::filesystem::create_directories(storage_path_);
-        setenv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
-               "bucket_storage_backend", 1);
-        setenv("MOONCAKE_OFFLOAD_FILE_STORAGE_PATH", storage_path_.c_str(), 1);
-
-        env_ = MakeManager(GetParam(), kSmallDramPlusStorageTiers,
-                           LocalTransferMode::MEMCPY);
-        ASSERT_NE(env_, nullptr);
-    }
+    void SetUp() override { SetUpWith(kSmallDramPlusStorageTiers); }
 
     UUID DramTierId() {
         for (const auto& view : env_->manager->GetTierViews()) {
@@ -1578,7 +1466,7 @@ class DataManagerTieredContractTest : public DataManagerContractTest {
     }
 };
 
-TEST_P(DataManagerTieredContractTest, TierViewsCoverEveryConfiguredTier) {
+TEST_F(DataManagerTieredContractTest, TierViewsCoverEveryConfiguredTier) {
     auto views = env_->manager->GetTierViews();
     ASSERT_EQ(views.size(), 2U);
     EXPECT_NE(DramTierId(), StorageTierId());
@@ -1587,7 +1475,7 @@ TEST_P(DataManagerTieredContractTest, TierViewsCoverEveryConfiguredTier) {
     }
 }
 
-TEST_P(DataManagerTieredContractTest, SlowTierIsReportedAsItsOwnMedium) {
+TEST_F(DataManagerTieredContractTest, SlowTierIsReportedAsItsOwnMedium) {
     UUID dram = DramTierId();
     UUID storage = StorageTierId();
     for (const auto& view : env_->manager->GetTierViews()) {
@@ -1607,7 +1495,7 @@ TEST_P(DataManagerTieredContractTest, SlowTierIsReportedAsItsOwnMedium) {
 
 // A local write lands on the fast tier and is visible only there, even though
 // a much larger slow tier is configured and free.
-TEST_P(DataManagerTieredContractTest, LocalWritesLandOnTheFastTierOnly) {
+TEST_F(DataManagerTieredContractTest, LocalWritesLandOnTheFastTierOnly) {
     const std::string key = "contract_tiered_placement";
     const std::string payload = MakePayload(4096);
     std::vector<Slice> slices = {
@@ -1638,7 +1526,7 @@ TEST_P(DataManagerTieredContractTest, LocalWritesLandOnTheFastTierOnly) {
     EXPECT_FALSE(env_->manager->Exist(key));
 }
 
-TEST_P(DataManagerTieredContractTest, ForEachKeyBatchReportsTheHoldingTier) {
+TEST_F(DataManagerTieredContractTest, ForEachKeyBatchReportsTheHoldingTier) {
     const std::string payload = MakePayload(1024);
     for (int i = 0; i < 4; ++i) {
         const std::string key = "contract_tiered_walk_" + std::to_string(i);
@@ -1664,28 +1552,16 @@ TEST_P(DataManagerTieredContractTest, ForEachKeyBatchReportsTheHoldingTier) {
     }
 }
 
-// An intentional divergence, recorded in executable form (exemption 3 of the
-// plan's differential list). Asked to pre-write onto a tier that cannot expose
-// an address, V1 silently redirects to DRAM and hands back an address for
-// storage the caller did not ask for; V2 refuses.
-TEST_P(DataManagerTieredContractTest,
-       PreWriteOntoTheSlowTierDivergesByVersion) {
+TEST_F(DataManagerTieredContractTest, PreWriteRejectsNonAddressableTier) {
     const std::string key = "contract_tiered_prewrite";
     auto result = env_->manager->PreWrite(key, 4096, StorageTierId());
 
-    if (GetParam() == DataManagerVersion::kV2) {
-        ASSERT_FALSE(result.has_value());
-        EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-        EXPECT_FALSE(env_->manager->Exist(key));
-    } else {
-        ASSERT_TRUE(result.has_value()) << toString(result.error());
-        EXPECT_NE(result->remote_buffer.addr, 0U);
-        ASSERT_TRUE(env_->manager->WriteRevoke(key, result->write_operation_id)
-                        .has_value());
-    }
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_FALSE(env_->manager->Exist(key));
 }
 
-TEST_P(DataManagerTieredContractTest, PutNeverSpillsOntoTheSlowTier) {
+TEST_F(DataManagerTieredContractTest, PutNeverSpillsOntoTheSlowTier) {
     // The DRAM tier is 8MiB; ask for more than that while the storage tier has
     // a whole gigabyte free.
     const size_t oversized = 32ULL * 1024 * 1024;
@@ -1710,20 +1586,6 @@ TEST_P(DataManagerTieredContractTest, PutNeverSpillsOntoTheSlowTier) {
  */
 class DataManagerEvictionContractTest : public DataManagerContractTest {
    protected:
-    void SetUpWith(const char* tiers_json) {
-        storage_path_ = "/tmp/mooncake_dm_contract_evict_" +
-                        VersionSuffix(GetParam()) + "_" +
-                        std::to_string(reinterpret_cast<uintptr_t>(this));
-        std::filesystem::remove_all(storage_path_);
-        std::filesystem::create_directories(storage_path_);
-        setenv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
-               "bucket_storage_backend", 1);
-        setenv("MOONCAKE_OFFLOAD_FILE_STORAGE_PATH", storage_path_.c_str(), 1);
-
-        env_ = MakeManager(GetParam(), tiers_json, LocalTransferMode::MEMCPY);
-        ASSERT_NE(env_, nullptr);
-    }
-
     void SetUp() override { SetUpWith(kTinyDramPlusStorageTiers); }
 
     UUID DramTierId() {
@@ -1750,18 +1612,12 @@ class DataManagerEvictionContractTest : public DataManagerContractTest {
             if (!Put(prefix + std::to_string(i), payload).has_value()) break;
             ++written;
         }
-        Drain(dm());
+        dm().DrainForTest();
         return written;
     }
 };
 
-// What a full fast tier does is a policy decision, and the two versions decide
-// differently. V2 reclaims: AllocateWithPolicy drives its eviction engine and
-// the write goes through. V1 asks its scheduler, and the legacy scheduler
-// configured here declines, so the write fails. Neither spills to the slow
-// tier -- that part is the shared contract, pinned by
-// PutNeverSpillsOntoTheSlowTier.
-TEST_P(DataManagerEvictionContractTest, FullFastTierReclaimsOnlyUnderV2) {
+TEST_F(DataManagerEvictionContractTest, FullFastTierReclaimsSpace) {
     constexpr size_t kBlock = 256 * 1024;
     const size_t written = FillFastTier(kBlock, 24, "evict_fill_");
     ASSERT_GT(written, 4U) << "the tier should have taken several blocks";
@@ -1769,25 +1625,17 @@ TEST_P(DataManagerEvictionContractTest, FullFastTierReclaimsOnlyUnderV2) {
     const std::string payload(kBlock, 'z');
     auto extra = Put("evict_new_key", payload);
 
-    if (GetParam() == DataManagerVersion::kV2) {
-        ASSERT_TRUE(extra.has_value())
-            << "a full fast tier must reclaim rather than refuse: "
-            << toString(extra.error());
-        EXPECT_TRUE(dm().Exist("evict_new_key"));
-        auto got = Get("evict_new_key", payload.size());
-        ASSERT_TRUE(got.has_value());
-        EXPECT_EQ(*got, payload);
-    } else {
-        ASSERT_FALSE(extra.has_value());
-        EXPECT_EQ(extra.error(), ErrorCode::NO_AVAILABLE_HANDLE);
-    }
-    // Either way the new key must not have landed on the slow tier.
+    ASSERT_TRUE(extra.has_value()) << toString(extra.error());
+    EXPECT_TRUE(dm().Exist("evict_new_key"));
+    auto got = Get("evict_new_key", payload.size());
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ(*got, payload);
     EXPECT_FALSE(dm().Exist("evict_new_key", StorageTierId()));
 }
 
 // Reclaim chooses what to drop; it must never damage what it keeps. Every key
 // still visible after a run of reclaiming writes has to read back byte-exact.
-TEST_P(DataManagerEvictionContractTest, SurvivorsRemainReadableAfterReclaim) {
+TEST_F(DataManagerEvictionContractTest, SurvivorsRemainReadableAfterReclaim) {
     constexpr size_t kBlock = 256 * 1024;
     const size_t written = FillFastTier(kBlock, 24, "evict_survivor_");
     ASSERT_GT(written, 4U);
@@ -1800,11 +1648,8 @@ TEST_P(DataManagerEvictionContractTest, SurvivorsRemainReadableAfterReclaim) {
         }
         ++rounds_written;
     }
-    Drain(dm());
-    if (rounds_written == 0) {
-        GTEST_SKIP() << "this version does not reclaim in this configuration, "
-                        "so there is no reclaim to check";
-    }
+    dm().DrainForTest();
+    ASSERT_GT(rounds_written, 0U);
 
     for (size_t i = 0; i < written; ++i) {
         const std::string key = "evict_survivor_" + std::to_string(i);
@@ -1828,7 +1673,7 @@ TEST_P(DataManagerEvictionContractTest, SurvivorsRemainReadableAfterReclaim) {
 // The read key is written FIRST on purpose: if reads were invisible, the LRU
 // would only know commit order and would move the older -- read -- key off the
 // fast tier first, which is exactly the failure this pins.
-TEST_P(DataManagerEvictionContractTest, ReadKeysOutliveUnreadOnesUnderReclaim) {
+TEST_F(DataManagerEvictionContractTest, ReadKeysOutliveUnreadOnesUnderReclaim) {
     constexpr size_t kBlock = 256 * 1024;
     const std::string warm_payload = MakePayload(kBlock, 'w');
     const std::string cold_payload = MakePayload(kBlock, 'c');
@@ -1839,20 +1684,15 @@ TEST_P(DataManagerEvictionContractTest, ReadKeysOutliveUnreadOnesUnderReclaim) {
         auto got = Get("evict_warm", kBlock);
         ASSERT_TRUE(got.has_value()) << toString(got.error());
     }
-    Drain(dm());
+    dm().DrainForTest();
 
     // Just enough pressure to force a handful of demotions. Filling harder
     // would push both keys off the fast tier and the comparison would say
     // nothing.
     const size_t written = FillFastTier(kBlock, 14, "evict_pressure_");
-    if (written == 0) {
-        GTEST_SKIP() << "this version does not reclaim in this configuration";
-    }
-    Drain(dm());
+    ASSERT_GT(written, 0U);
+    dm().DrainForTest();
 
-    // The property being pinned is the ORDER reclamation chose, and it holds
-    // for both versions: the key that was read has to outlive the one that was
-    // not. What differs is what happens to the loser.
     const UUID fast = DramTierId();
     EXPECT_TRUE(dm().Exist("evict_warm", fast))
         << "the read key left the fast tier, so reads are not reaching the "
@@ -1863,23 +1703,8 @@ TEST_P(DataManagerEvictionContractTest, ReadKeysOutliveUnreadOnesUnderReclaim) {
     ASSERT_TRUE(warm.has_value());
     EXPECT_EQ(*warm, warm_payload);
 
-    if (CapabilitiesOf(GetParam()).reclaim_preserves_sole_replica) {
-        // V1: the sole replica was moved down, not dropped, so it is still
-        // readable and its bytes are unchanged.
-        ASSERT_FALSE(dm().GetReplicaTierIds("evict_cold").empty())
-            << "the cold key was lost rather than demoted";
-        auto cold = Get("evict_cold", kBlock);
-        ASSERT_TRUE(cold.has_value());
-        EXPECT_EQ(*cold, cold_payload);
-        return;
-    }
-
-    // V2: the cold key may be gone entirely -- that is the accepted cost of a
-    // tier-local reclaim path. What is NOT acceptable is a half-state, so the
-    // two observables have to agree: either the key still has a replica and
-    // reads intact, or it has none and reads report a clean miss. A key that
-    // Master still points at but nobody can read would be a bug on top of the
-    // trade-off.
+    // Tier-local reclaim can drop the last replica before offload completes.
+    // Reads and replica listings must agree on whether the cold key survived.
     const bool cold_survives = !dm().GetReplicaTierIds("evict_cold").empty();
     auto cold = Get("evict_cold", kBlock);
     if (cold_survives) {
@@ -1899,21 +1724,13 @@ TEST_P(DataManagerEvictionContractTest, ReadKeysOutliveUnreadOnesUnderReclaim) {
  */
 class DataManagerNoEvictContractTest : public DataManagerEvictionContractTest {
    protected:
-    void SetUp() override {
-        if (GetParam() != DataManagerVersion::kV2) {
-            // try_evict is a V2 configuration knob; V1 always evicts on a
-            // strict DRAM allocation and offers no way to turn that off.
-            GTEST_SKIP() << "try_evict=false is not configurable for "
-                         << VersionSuffix(GetParam());
-        }
-        SetUpWith(kTinyDramNoEvictTiers);
-    }
+    void SetUp() override { SetUpWith(kTinyDramNoEvictTiers); }
 };
 
 // With reclaim disabled, a full fast tier is simply full: no victim is chosen,
 // nothing is evicted, and the write fails rather than silently landing on the
 // slow tier.
-TEST_P(DataManagerNoEvictContractTest, ExhaustionIsReportedWhenEvictIsOff) {
+TEST_F(DataManagerNoEvictContractTest, ExhaustionIsReportedWhenEvictIsOff) {
     constexpr size_t kBlock = 256 * 1024;
     const size_t written = FillFastTier(kBlock, 64, "noevict_fill_");
     ASSERT_GT(written, 4U);
@@ -1932,33 +1749,5 @@ TEST_P(DataManagerNoEvictContractTest, ExhaustionIsReportedWhenEvictIsOff) {
     // Nor did it quietly land on the slow tier.
     EXPECT_FALSE(dm().Exist("noevict_new_key"));
 }
-
-INSTANTIATE_TEST_SUITE_P(
-    Versions, DataManagerEvictionContractTest,
-    ::testing::Values(DataManagerVersion::kV1, DataManagerVersion::kV2),
-    [](const ::testing::TestParamInfo<DataManagerVersion>& info) {
-        return VersionSuffix(info.param);
-    });
-
-INSTANTIATE_TEST_SUITE_P(
-    Versions, DataManagerNoEvictContractTest,
-    ::testing::Values(DataManagerVersion::kV1, DataManagerVersion::kV2),
-    [](const ::testing::TestParamInfo<DataManagerVersion>& info) {
-        return VersionSuffix(info.param);
-    });
-
-INSTANTIATE_TEST_SUITE_P(
-    Versions, DataManagerContractTest,
-    ::testing::Values(DataManagerVersion::kV1, DataManagerVersion::kV2),
-    [](const ::testing::TestParamInfo<DataManagerVersion>& info) {
-        return VersionSuffix(info.param);
-    });
-
-INSTANTIATE_TEST_SUITE_P(
-    Versions, DataManagerTieredContractTest,
-    ::testing::Values(DataManagerVersion::kV1, DataManagerVersion::kV2),
-    [](const ::testing::TestParamInfo<DataManagerVersion>& info) {
-        return VersionSuffix(info.param);
-    });
 
 }  // namespace mooncake

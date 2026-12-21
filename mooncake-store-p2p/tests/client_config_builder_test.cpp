@@ -191,26 +191,16 @@ TEST_F(RuntimeConfigBuilderTest, DictRejectsInvalidNumericInputs) {
         {"local_hostname", "127.0.0.1"},
         {"metadata_server", "P2PHANDSHAKE"},
         {"tiered_backend_config", kTieredConfigJson}};
-    for (const auto* key : {"local_buffer_size",
-                            "route_cache_max_memory_bytes",
-                            "client_rpc_port",
-                            "heartbeat_rpc_port",
-                            "http_port",
-                            "rpc_thread_num",
-                            "lock_shard_count",
-                            "local_io_worker_num",
-                            "te_async_poll_worker_num",
-                            "business_coro_worker_num",
-                            "async_sender_thread_count",
-                            "async_max_batch_size",
-                            "async_route_queue_size",
-                            "route_cache_ttl_ms",
-                            "metric_report_interval_seconds",
-                            "p2p_key_lease_duration_ms",
-                            "p2p_key_lease_scan_interval_ms",
-                            "redis_db_index",
-                            "redis_master_view_ttl_sec",
-                            "redis_heartbeat_interval_sec"}) {
+    for (const auto* key :
+         {"local_buffer_size", "route_cache_max_memory_bytes",
+          "client_rpc_port", "heartbeat_rpc_port", "http_port",
+          "rpc_thread_num", "local_io_worker_num", "te_async_poll_worker_num",
+          "business_coro_worker_num", "async_sender_thread_count",
+          "async_max_batch_size", "async_route_queue_size",
+          "route_cache_ttl_ms", "metric_report_interval_seconds",
+          "p2p_key_lease_duration_ms", "p2p_key_lease_scan_interval_ms",
+          "redis_db_index", "redis_master_view_ttl_sec",
+          "redis_heartbeat_interval_sec"}) {
         SCOPED_TRACE(key);
         auto values = base;
         values[key] = "invalid";
@@ -222,7 +212,7 @@ TEST_F(RuntimeConfigBuilderTest, DictRejectsInvalidNumericInputs) {
     const std::pair<const char*, const char*> invalid_values[] = {
         {"client_rpc_port", "65536"},
         {"rpc_thread_num", "1 MB"},
-        {"lock_shard_count", "1.5"},
+        {"local_io_worker_num", "1.5"},
         {"async_sender_thread_count", "-1"},
         {"redis_db_index", "2147483648"}};
     for (const auto& [key, value] : invalid_values) {
@@ -276,7 +266,6 @@ TEST(ClientConfigBuilderTest, BuildP2PClientConfigUsesDefaults) {
                       .value();
 
     EXPECT_FALSE(config.start_local_only);
-    EXPECT_EQ(config.data_manager_version, "v1");
     EXPECT_FALSE(config.tiered_backend_config.isNull());
     EXPECT_TRUE(config.tiered_backend_config.isMember("tiers"));
     EXPECT_EQ(config.tiered_backend_config["tiers"].size(), 1u);
@@ -319,23 +308,16 @@ TEST(ClientConfigBuilderTest, HeartbeatTimeoutConfigIsValidated) {
     }
 }
 
-TEST(ClientConfigBuilderTest, DataManagerVersionIsReadFromTheTierConfig) {
-    static constexpr const char* kV2Config = R"({
-  "data_manager_version": "v2",
-  "tiers": [
-    {
-      "type": "DRAM",
-      "capacity": 1048576,
-      "priority": 10
-    }
-  ]
-})";
+TEST(ClientConfigBuilderTest, PreservesDataManagerTuning) {
     auto config = P2PClientConfigBuilder::build_p2p_real_client(
-                      "127.0.0.1:12345", "http://127.0.0.1:8080/metadata",
-                      "tcp", std::nullopt, "127.0.0.1:50051", kV2Config)
-                      .value();
-    EXPECT_EQ(config.data_manager_version, "v2");
-    EXPECT_EQ(config.tiered_backend_config["tiers"].size(), 1u);
+        {{"tiered_backend_config", R"({
+          "tiers": [{"type":"DRAM", "capacity":"1MB"}],
+          "lease_shard_count": 7, "block_index": {"shard_count": 32}
+        })"}});
+    ASSERT_TRUE(config);
+    const auto& tuning = config->tiered_backend_config;
+    EXPECT_EQ(tuning["lease_shard_count"].asUInt(), 7u);
+    EXPECT_EQ(tuning["block_index"]["shard_count"].asUInt(), 32u);
 }
 
 TEST(ClientConfigBuilderTest, PreservesAscendAddressForTransferEngine) {
@@ -402,10 +384,13 @@ TEST(ClientConfigBuilderTest, BuildP2PClientConfigKeyLeaseOverrides) {
     auto config = P2PClientConfigBuilder::build_p2p_real_client(
                       "127.0.0.1:12345", "http://127.0.0.1:8080/metadata",
                       "tcp", std::nullopt, "127.0.0.1:50051", kTieredConfigJson,
-                      0, nullptr, "", 12345, 8, 2048, 512 * 1024 * 1024, 120000,
-                      "te", 32, 9003, true, {}, 0, 2000, 0, 3333, 444)
+                      0, nullptr, "", 12345, 8, 512 * 1024 * 1024, 120000, "te",
+                      32, 9003, true, {}, 0, 2000, 0, 3333, 444)
                       .value();
 
+    EXPECT_EQ(config.rpc_thread_num, 8u);
+    EXPECT_EQ(config.route_cache_max_memory_bytes, 512u * 1024 * 1024);
+    EXPECT_EQ(config.route_cache_ttl_ms, 120000u);
     EXPECT_EQ(config.p2p_key_lease_duration_ms, 3333u);
     EXPECT_EQ(config.p2p_key_lease_scan_interval_ms, 444u);
 }
@@ -439,7 +424,7 @@ TEST(ClientConfigBuilderTest,
         P2PClientConfigBuilder::build_p2p_real_client(
             "127.0.0.1:12345", "http://127.0.0.1:8080/metadata", "tcp",
             std::nullopt, "127.0.0.1:50051", kTieredConfigJson, 0, nullptr, "",
-            12345, 8, 2048, 512 * 1024 * 1024, 120000, "memcpy", 3)
+            12345, 8, 512 * 1024 * 1024, 120000, "memcpy", 3)
             .value();
 
     EXPECT_EQ(config.local_io_worker_num, 3u);
@@ -461,10 +446,9 @@ TEST(ClientConfigBuilderTest, BuildP2PTransferModesPreserveWorkerArguments) {
         auto config = P2PClientConfigBuilder::build_p2p_real_client(
             "127.0.0.1:12345", "http://127.0.0.1:8080/metadata", "tcp",
             std::nullopt, "127.0.0.1:50051", kTieredConfigJson, 0, nullptr, "",
-            12345, 2, 1024, 100 * 1024 * 1024, 60 * 1000, test.name, 5, 9003,
-            true, {}, 0, 2000, 0, 0, 0, "reverse", "", true, 60,
-            DEFAULT_CLUSTER_ID, "", 0, 5, 2, "", 0, test.poll_workers,
-            test.start_local_only);
+            12345, 2, 100 * 1024 * 1024, 60 * 1000, test.name, 5, 9003, true,
+            {}, 0, 2000, 0, 0, 0, "reverse", "", true, 60, DEFAULT_CLUSTER_ID,
+            "", 0, 5, 2, "", 0, test.poll_workers, test.start_local_only);
         ASSERT_TRUE(config);
         EXPECT_EQ(config->local_transfer_mode, test.mode);
         EXPECT_EQ(config->local_io_worker_num, 5u);
@@ -503,8 +487,8 @@ TEST(ClientConfigBuilderTest, BuildP2PClientConfigParsesTransferDirectionMode) {
         P2PClientConfigBuilder::build_p2p_real_client(
             "127.0.0.1:12345", "http://127.0.0.1:8080/metadata", "tcp",
             std::nullopt, "127.0.0.1:50051", kTieredConfigJson, 0, nullptr, "",
-            12345, 2, 1024, 300 * 1024 * 1024, 5 * 60 * 1000, "te", 32, 9003,
-            true, {}, 0, 2000, 0, 0, 0, "forward")
+            12345, 2, 300 * 1024 * 1024, 5 * 60 * 1000, "te", 32, 9003, true,
+            {}, 0, 2000, 0, 0, 0, "forward")
             .value();
     EXPECT_EQ(forward.transfer_direction_mode, TransferDirectionMode::FORWARD);
 }
@@ -514,8 +498,8 @@ TEST(ClientConfigBuilderTest,
     auto error_result = P2PClientConfigBuilder::build_p2p_real_client(
         "127.0.0.1:12345", "http://127.0.0.1:8080/metadata", "tcp",
         std::nullopt, "127.0.0.1:50051", kTieredConfigJson, 0, nullptr, "",
-        12345, 2, 1024, 300 * 1024 * 1024, 5 * 60 * 1000, "te", 32, 9003, true,
-        {}, 0, 2000, 0, 0, 0, "invalid");
+        12345, 2, 300 * 1024 * 1024, 5 * 60 * 1000, "te", 32, 9003, true, {}, 0,
+        2000, 0, 0, 0, "invalid");
     ASSERT_FALSE(error_result);
     EXPECT_EQ(error_result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -524,7 +508,7 @@ TEST(ClientConfigBuilderTest, BuildP2PClientConfigRejectsInvalidTransferMode) {
     auto error_result = P2PClientConfigBuilder::build_p2p_real_client(
         "127.0.0.1:12345", "http://127.0.0.1:8080/metadata", "tcp",
         std::nullopt, "127.0.0.1:50051", kTieredConfigJson, 0, nullptr, "",
-        12345, 8, 2048, 512 * 1024 * 1024, 120000, "invalid_mode");
+        12345, 8, 512 * 1024 * 1024, 120000, "invalid_mode");
     ASSERT_FALSE(error_result);
     EXPECT_EQ(error_result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -565,7 +549,8 @@ TEST(ClientConfigBuilderTest, LoadFromFilePath) {
 TEST(ClientConfigBuilderTest, InvalidTieredConfigInputsReturnError) {
     // Preserve the missing-file, malformed-inline-JSON and empty-input cases.
     for (const auto* input :
-         {"/nonexistent/path/tiered.json", "{ not valid json", ""}) {
+         {"/nonexistent/path/tiered.json", "{ not valid json", "",
+          R"({"tiers":{"type":"DRAM"}})", R"({"tiers":[]})"}) {
         SCOPED_TRACE(std::string("tiered_backend_config=") + input);
         auto result = P2PClientConfigBuilder::build_p2p_real_client(
             "127.0.0.1:12345", "http://127.0.0.1:8080/metadata", "tcp",

@@ -102,8 +102,7 @@ TEST_F(ClientHttpMetricsTest, ConfigBuilderMetricsSettings) {
             "127.0.0.1", "http://127.0.0.1:8080/metadata", "tcp", std::nullopt,
             "127.0.0.1:50051",
             R"({"tiers": [{"type": "memory", "capacity": 1073741824}]})", 0,
-            nullptr, "", 12345, 2, 1024, 300 * 1024 * 1024, 5 * 60 * 1000, "te",
-            32,
+            nullptr, "", 12345, 2, 300 * 1024 * 1024, 5 * 60 * 1000, "te", 32,
             9005,   // http_port
             false,  // enable_http_server
             {}      // labels
@@ -121,8 +120,7 @@ TEST_F(ClientHttpMetricsTest, MetricsDisabled) {
             "127.0.0.1", "http://127.0.0.1:8080/metadata", "tcp", std::nullopt,
             "127.0.0.1:50051",
             R"({"tiers": [{"type": "memory", "capacity": 1073741824}]})", 0,
-            nullptr, "", 12345, 2, 1024, 300 * 1024 * 1024, 5 * 60 * 1000, "te",
-            32,
+            nullptr, "", 12345, 2, 300 * 1024 * 1024, 5 * 60 * 1000, "te", 32,
             9003,  // http_port
             false  // enable_http_server = false
             )
@@ -142,8 +140,7 @@ TEST_F(ClientHttpMetricsTest, ConfigWithLabels) {
             "127.0.0.1", "http://127.0.0.1:8080/metadata", "tcp", std::nullopt,
             "127.0.0.1:50051",
             R"({"tiers": [{"type": "memory", "capacity": 1073741824}]})", 0,
-            nullptr, "", 12345, 2, 1024, 300 * 1024 * 1024, 5 * 60 * 1000, "te",
-            32,
+            nullptr, "", 12345, 2, 300 * 1024 * 1024, 5 * 60 * 1000, "te", 32,
             9003,   // http_port
             true,   // enable_http_server
             labels  // labels

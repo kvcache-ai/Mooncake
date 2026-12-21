@@ -133,4 +133,6 @@ class PyClient {
     virtual bool is_initialized() const = 0;
 };
 
+inline PyClient::~PyClient() = default;
+
 }  // namespace mooncake

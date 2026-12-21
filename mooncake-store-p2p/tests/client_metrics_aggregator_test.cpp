@@ -43,7 +43,7 @@ void ExpectMetricValue(const std::string& text, const std::string& name,
 }
 
 size_t NumRetentionBuckets() {
-    return p2p::metric_util::LifetimeBuckets().size() + 1;
+    return metric_util::LifetimeBuckets().size() + 1;
 }
 
 std::vector<int64_t> ZeroRetentionBuckets() {

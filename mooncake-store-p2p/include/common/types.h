@@ -150,7 +150,7 @@ enum class ErrorCode : int32_t {
     TASK_PENDING_LIMIT_EXCEEDED =
         -1401,  ///< Total pending tasks exceed the limit.
 
-    // Tiered backend errors (Range: -1500 to -1599)
+    // DataManager errors (Range: -1500 to -1599)
     EMPTY_REPLICAS = -1500,
     TIER_NOT_FOUND = -1501,
     DATA_COPY_FAILED = -1502,
@@ -177,18 +177,6 @@ inline std::ostream& operator<<(std::ostream& os,
 struct Slice {
     void* ptr{nullptr};
     size_t size{0};
-};
-
-// Shared storage metadata; field and reflection order are part of the wire
-// contract.
-struct StorageObjectMetadata {
-    int64_t bucket_id;
-    int64_t offset;
-    int64_t key_size;
-    int64_t data_size;
-    std::string transport_endpoint;
-    YLT_REFL(StorageObjectMetadata, bucket_id, offset, key_size, data_size,
-             transport_endpoint);
 };
 
 inline constexpr size_t kMinSliceSize = 64;

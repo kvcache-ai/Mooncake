@@ -10,15 +10,13 @@
 
 #include <async_simple/coro/SyncAwait.h>
 #include <glog/logging.h>
-#include <json/json.h>
 #include <ylt/coro_io/client_pool.hpp>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
 #include "client/client_rpc_service.h"
 #include "client/data_manager.h"
-#include "client/tiered_cache/tiered_backend.h"
-#include "client/data_manager/v1/data_manager_v1.h"
+#include "data_manager/data_manager_test_helper.h"
 #include "test_subprocess_lifecycle.h"
 #include "transfer_engine.h"
 #include "common/types.h"
@@ -29,17 +27,9 @@ namespace mooncake::testing {
 inline constexpr char kPeerRpcServerChildMode[] =
     "--mooncake-child-mode=rpc-server";
 
-inline bool ParseJsonString(const std::string& json_str, Json::Value& value) {
-    Json::CharReaderBuilder builder;
-    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
-    std::string errs;
-    return reader->parse(json_str.data(), json_str.data() + json_str.size(),
-                         &value, &errs);
-}
-
 class PeerClientTestControlRpcService {
    public:
-    explicit PeerClientTestControlRpcService(DataManagerV1& data_manager)
+    explicit PeerClientTestControlRpcService(DataManager& data_manager)
         : data_manager_(data_manager) {}
 
     tl::expected<void, ErrorCode> PutKey(const std::string& key,
@@ -64,7 +54,7 @@ class PeerClientTestControlRpcService {
     }
 
    private:
-    DataManagerV1& data_manager_;
+    DataManager& data_manager_;
 };
 
 inline void RegisterPeerClientTestControlRpcService(
@@ -161,38 +151,13 @@ class PeerClientRpcServerStack {
     bool Start() {
         transfer_engine_ = std::make_shared<TransferEngine>(false);
 
-        const std::string json_config_str = R"({
-            "tiers": [
-                {
-                    "type": "DRAM",
-                    "capacity": 1073741824,
-                    "priority": 10,
-                    "tags": ["fast", "local"],
-                    "allocator_type": "OFFSET"
-                }
-            ]
-        })";
-        Json::Value config;
-        if (!ParseJsonString(json_config_str, config)) {
-            LOG(ERROR) << "Could not parse the peer test tier configuration";
+        auto manager = CreateDramDataManager(transfer_engine_, 1ULL << 30);
+        if (!manager) {
+            LOG(ERROR) << "Could not initialize the peer test DataManager: "
+                       << manager.error();
             return false;
         }
-
-        auto tiered_backend = std::make_unique<TieredBackend>();
-        auto init_result =
-            tiered_backend->Init(config, nullptr, nullptr, nullptr, nullptr);
-        if (!init_result.has_value()) {
-            LOG(ERROR) << "Could not initialize the peer test tier: "
-                       << init_result.error();
-            return false;
-        }
-
-        LocalTransferConfig local_transfer_config;
-        local_transfer_config.mode = LocalTransferMode::MEMCPY;
-        local_transfer_config.local_io_worker_num = 32;
-        data_manager_ = std::make_unique<DataManagerV1>(
-            std::move(tiered_backend), transfer_engine_,
-            /*lock_shard_count=*/1024, local_transfer_config);
+        data_manager_ = std::move(*manager);
         rpc_service_ =
             std::make_unique<ClientRpcService>(*data_manager_, generate_uuid());
         rpc_service_->SetReady();
@@ -241,7 +206,7 @@ class PeerClientRpcServerStack {
 
    private:
     std::shared_ptr<TransferEngine> transfer_engine_;
-    std::unique_ptr<DataManagerV1> data_manager_;
+    std::unique_ptr<DataManager> data_manager_;
     std::unique_ptr<ClientRpcService> rpc_service_;
     std::unique_ptr<PeerClientTestControlRpcService> control_service_;
     std::unique_ptr<coro_rpc::coro_rpc_server> server_;

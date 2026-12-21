@@ -1,4 +1,5 @@
 #include "client/p2p_client_service.h"
+#include "client/data_manager.h"
 #include "util/metric_util.h"
 
 #include <glog/logging.h>
@@ -459,26 +460,6 @@ bool ConfigureDiscovery(TransferEngine& engine, const P2PClientConfig& config) {
     return enabled;
 }
 
-tl::expected<void, ErrorCode> CheckRegisterMemoryParams(const void* addr,
-                                                        size_t length) {
-    if (addr == nullptr) {
-        LOG(ERROR) << "addr is nullptr";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (length == 0) {
-        LOG(ERROR) << "length is 0";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    // Tcp is not limited by max_mr_size, but we ignore it for now.
-    auto max_mr_size = globalConfig().max_mr_size;  // Max segment size
-    if (length > max_mr_size) {
-        LOG(ERROR) << "length " << length
-                   << " is larger than max_mr_size: " << max_mr_size;
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return {};
-}
-
 }  // namespace
 
 // ============================================================================
@@ -589,11 +570,11 @@ ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
     auto err = InitTransferEngine(config);
     if (err != ErrorCode::OK) return err;
 
-    // 2. Initialize TieredBackend + DataManager.
+    // 2. Initialize the DataManager.
     //    Callbacks stay local until registration is published below.
     err = InitStorage(config);
     if (err != ErrorCode::OK) {
-        LOG(ERROR) << "Failed to initialize TieredBackend";
+        LOG(ERROR) << "Failed to initialize storage";
         return err;
     }
 
@@ -883,17 +864,12 @@ std::string P2PClientService::local_endpoint() const {
 }
 
 ErrorCode P2PClientService::InitStorage(const P2PClientConfig& config) {
-    DataManagerConfig dm_config;
-    auto parsed_version = ParseDataManagerVersion(config.data_manager_version);
-    if (!parsed_version) {
-        LOG(ERROR) << "Invalid data_manager_version='"
-                   << config.data_manager_version << "', expected v1 or v2";
-        return ErrorCode::INVALID_PARAMS;
+    auto options = ParseDataManagerOptions(config.tiered_backend_config);
+    if (!options) {
+        LOG(ERROR) << "Invalid DataManager configuration: " << options.error();
+        return options.error();
     }
-    dm_config.version = *parsed_version;
-    dm_config.tier_config = config.tiered_backend_config;
-    dm_config.v1_lock_shard_count = config.lock_shard_count;
-
+    auto& dm_config = *options;
     local_transfer_mode_ = config.local_transfer_mode;
     dm_config.local_transfer.mode = config.local_transfer_mode;
     dm_config.local_transfer.te_endpoint = te_endpoint_;
@@ -954,8 +930,8 @@ ErrorCode P2PClientService::InitStorage(const P2PClientConfig& config) {
         dm_metrics.key_retention = metrics_->key_retention;
     }
 
-    auto data_manager = CreateDataManager(dm_config, transfer_engine_,
-                                          std::move(callbacks), dm_metrics);
+    auto data_manager = DataManager::Create(dm_config, transfer_engine_,
+                                            std::move(callbacks), dm_metrics);
     if (!data_manager) {
         LOG(ERROR) << "Failed to create DataManager: "
                    << toString(data_manager.error());
@@ -1017,15 +993,18 @@ ErrorCode P2PClientService::InitLocalBufferAllocator(
 // Memory registration
 // ============================================================================
 
+bool P2PClientService::TransferBufferNeedsRemoteAccess() const {
+    // REVERSE uses the request buffer on the peer. Local TE copies also use
+    // it as a target on the local segment, which can require an RDMA rkey.
+    return transfer_direction_mode_ == TransferDirectionMode::REVERSE ||
+           local_transfer_mode_ == LocalTransferMode::TE;
+}
+
 tl::expected<void, ErrorCode> P2PClientService::RegisterTransferBuffer(
     void* addr, size_t length, const std::string& location,
     bool update_metadata) {
-    // REVERSE uses the request buffer on the peer. Local TE copies also use
-    // it as a target on the local segment, which can require an RDMA rkey.
-    const bool remote_accessible =
-        transfer_direction_mode_ == TransferDirectionMode::REVERSE ||
-        local_transfer_mode_ == LocalTransferMode::TE;
-    return RegisterLocalMemory(addr, length, location, remote_accessible,
+    return RegisterLocalMemory(addr, length, location,
+                               TransferBufferNeedsRemoteAccess(),
                                update_metadata);
 }
 
@@ -1037,22 +1016,24 @@ tl::expected<void, ErrorCode> P2PClientService::RegisterLocalMemory(
         LOG(ERROR) << "Cannot register memory during shutdown";
         return tl::unexpected(ErrorCode::SHUTTING_DOWN);
     }
-    auto check_result = CheckRegisterMemoryParams(addr, length);
-    if (!check_result) {
-        LOG(ERROR) << "RegisterLocalMemory param check failed, addr=" << addr
-                   << ", length=" << length << ", location=" << location
-                   << ", error=" << toString(check_result.error());
-        return tl::unexpected(check_result.error());
+    // RDMA can split one buffer across multiple MRs in the transfer engine.
+    if (!addr || length == 0 ||
+        length > UINTPTR_MAX - reinterpret_cast<uintptr_t>(addr)) {
+        LOG(ERROR) << "Invalid registration address range, addr=" << addr
+                   << ", length=" << length;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (!transfer_engine_) {
         LOG(ERROR) << "Memory registration requires a transfer engine";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (transfer_engine_->registerLocalMemory(
-            addr, length, location, remote_accessible, update_metadata) != 0) {
+    const int rc = transfer_engine_->registerLocalMemory(
+        addr, length, location, remote_accessible, update_metadata);
+    if (rc != 0) {
         LOG(ERROR) << "transfer_engine registerLocalMemory failed, addr="
                    << addr << ", length=" << length << ", location=" << location
-                   << ", remote_accessible=" << remote_accessible;
+                   << ", remote_accessible=" << remote_accessible
+                   << ", rc=" << rc;
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     return {};
@@ -1105,9 +1086,16 @@ tl::expected<void, ErrorCode> P2PClientService::unregisterLocalMemory(
         shared_host_buffers_.erase(reinterpret_cast<uintptr_t>(addr));
     }
     // Cleanup (including SHM rollback) must still work after admission closes.
-    if (transfer_engine_->unregisterLocalMemory(addr, update_metadata) != 0) {
+    if (!addr || !transfer_engine_) {
+        LOG(ERROR) << "Cannot unregister memory, addr=" << addr
+                   << ", engine=" << transfer_engine_.get();
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const int rc =
+        transfer_engine_->unregisterLocalMemory(addr, update_metadata);
+    if (rc != 0) {
         LOG(ERROR) << "transfer_engine unregisterLocalMemory failed, addr="
-                   << addr;
+                   << addr << ", rc=" << rc;
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     return {};
@@ -2885,9 +2873,7 @@ P2PClientService::BatchCreateGetHandlesImpl(
     }
 
     if (IsLocalService()) {
-        // DEGRADED: master is unreachable, so a local miss is the terminal
-        // answer. The underlying TieredBackend keeps its miss at VLOG; surface
-        // the end-to-end miss here as a warning.
+        // A local miss is final while the master is unreachable.
         for (size_t i : miss_indices) {
             LOG(WARNING) << "degraded service: key not found locally"
                          << ", key=" << keys[i];
@@ -3177,7 +3163,7 @@ async_simple::coro::Lazy<ErrorCode> P2PClientService::RunForwardReadOnRoute(
         UnPinKeyRequest cleanup;
         cleanup.key = req->key;
         cleanup.read_operation_id = read_operation_id;
-        p2p::metric_util::Stopwatch rollback_sw;
+        metric_util::Stopwatch rollback_sw;
         bool cleanup_ok = false;
         ErrorCode cleanup_error = ErrorCode::OK;
         for (int attempt = 0; attempt < kRevokeRetryMaxCnt; ++attempt) {
@@ -4071,7 +4057,7 @@ P2PClientService::RemoteForwardWriteOp::RunForwardRemotePut(
             WriteRevokeRequest revoke_req;
             revoke_req.key = write_req->key;
             revoke_req.write_operation_id = pre.value().write_operation_id;
-            p2p::metric_util::Stopwatch rollback_sw;
+            metric_util::Stopwatch rollback_sw;
             tl::expected<void, ErrorCode> revoke_res;
             for (int attempt = 0; attempt < kRevokeRetryMaxCnt; ++attempt) {
                 if (metrics) {

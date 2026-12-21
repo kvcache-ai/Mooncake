@@ -28,8 +28,6 @@ function(add_p2p_common_test name)
 endfunction()
 
 add_p2p_common_test(buffer_allocator_test CUSTOM_MAIN buffer_allocator_test.cpp)
-add_p2p_common_test(posix_file_test CUSTOM_MAIN posix_file_test.cpp)
-add_p2p_common_test(thread_pool_test CUSTOM_MAIN thread_pool_test.cpp)
 add_p2p_common_test(offset_allocator_test CUSTOM_MAIN offset_allocator_test.cpp)
 add_p2p_common_test(utils_test utils_test.cpp)
 add_p2p_common_test(network_test network_test.cpp)
@@ -116,37 +114,40 @@ set_tests_properties(p2p_client_integration_test p2p_client_cross_process_test
 # Explicit benchmark binary: never count it as a default functional CTest.
 add_p2p_store_executable(peer_client_perf_test peer_client_perf_test.cpp)
 add_p2p_store_test(client_rpc_service_test client_rpc_service_test.cpp)
-add_p2p_store_test(data_manager_v1_test data_manager_v1_test.cpp)
 add_p2p_store_test(data_manager_contract_test data_manager_contract_test.cpp)
-add_p2p_store_test(data_manager_differential_test data_manager_differential_test.cpp)
+add_p2p_store_test(data_manager_replay_test data_manager/replay_test.cpp)
 
-# V2 component tests
-add_p2p_store_test(v2_block_registry_test v2/block_registry_test.cpp)
-add_p2p_store_test(v2_block_index_test v2/block_index_test.cpp)
-add_p2p_store_test(v2_block_pool_test v2/block_pool_test.cpp)
-add_p2p_store_test(v2_local_copy_engine_test v2/local_copy_engine_test.cpp)
-add_p2p_store_test(v2_block_index_ordering_test
-                   v2/block_index_ordering_test.cpp)
-add_p2p_store_test(v2_block_index_failure_test v2/block_index_failure_test.cpp)
-set_tests_properties(v2_block_index_test v2_block_index_ordering_test
-                     v2_block_index_failure_test PROPERTIES TIMEOUT 60)
-add_p2p_store_test(v2_eviction_policy_test v2/eviction_policy_test.cpp)
-add_p2p_store_test(v2_movement_tracker_test v2/movement_tracker_test.cpp)
-add_p2p_store_test(v2_tier_graph_test v2/tier_graph_test.cpp)
-add_p2p_store_test(v2_frequency_tracker_test v2/frequency_tracker_test.cpp)
-add_p2p_store_test(v2_lease_manager_test v2/lease_manager_test.cpp)
-add_p2p_store_test(v2_transfer_coordinator_test v2/transfer_coordinator_test.cpp)
-set_tests_properties(v2_transfer_coordinator_test PROPERTIES TIMEOUT 60)
-add_p2p_store_test(v2_data_manager_transfer_test v2/data_manager_transfer_test.cpp)
-set_tests_properties(v2_data_manager_transfer_test PROPERTIES TIMEOUT 60)
-add_p2p_store_test(v2_tiler_manager_test v2/tiler_manager_test.cpp)
-add_p2p_store_test(v2_config_test v2/config_test.cpp)
-add_p2p_store_test(v2_metrics_test v2/metrics_test.cpp)
-add_p2p_store_test(v2_event_center_test v2/event_center_test.cpp)
-add_p2p_store_test(v2_movement_consumers_test v2/movement_consumers_test.cpp)
-add_p2p_store_test(v2_migration_engine_test v2/migration_engine_test.cpp)
-set_tests_properties(v2_migration_engine_test PROPERTIES TIMEOUT 60)
-add_p2p_store_test(v2_evict_engine_test v2/evict_engine_test.cpp)
+# DataManager component tests
+add_p2p_store_test(tinylfu_sketch_test data_manager/tinylfu_sketch_test.cpp)
+add_p2p_store_test(block_registry_test data_manager/block_registry_test.cpp)
+add_p2p_store_test(block_index_test data_manager/block_index_test.cpp)
+add_p2p_store_test(block_pool_test data_manager/block_pool_test.cpp)
+add_p2p_store_test(local_copy_engine_test data_manager/p2p_local_copy_engine_test.cpp)
+add_p2p_store_test(block_index_ordering_test
+                   data_manager/block_index_ordering_test.cpp)
+add_p2p_store_test(block_index_failure_test data_manager/block_index_failure_test.cpp)
+set_tests_properties(block_index_test block_index_ordering_test
+                     block_index_failure_test PROPERTIES TIMEOUT 60)
+add_p2p_store_test(eviction_policy_test data_manager/eviction_policy_test.cpp)
+add_p2p_store_test(movement_tracker_test data_manager/movement_tracker_test.cpp)
+add_p2p_store_test(tier_graph_test data_manager/tier_graph_test.cpp)
+add_p2p_store_test(frequency_tracker_test data_manager/frequency_tracker_test.cpp)
+add_p2p_store_test(lease_manager_test data_manager/lease_manager_test.cpp)
+add_p2p_store_test(transfer_coordinator_test data_manager/transfer_coordinator_test.cpp)
+set_tests_properties(transfer_coordinator_test PROPERTIES TIMEOUT 60)
+add_p2p_store_test(data_manager_transfer_test data_manager/data_manager_transfer_test.cpp)
+set_tests_properties(data_manager_transfer_test PROPERTIES TIMEOUT 60)
+add_p2p_store_test(data_manager_rdma_test data_manager/data_manager_rdma_test.cpp)
+set_tests_properties(data_manager_rdma_test PROPERTIES
+    LABELS "p2p;client;hardware" TIMEOUT 180)
+add_p2p_store_test(tiler_manager_test data_manager/tiler_manager_test.cpp)
+add_p2p_store_test(data_manager_config_test data_manager/config_test.cpp)
+add_p2p_store_test(metrics_test data_manager/metrics_test.cpp)
+add_p2p_store_test(event_center_test data_manager/event_center_test.cpp)
+add_p2p_store_test(movement_consumers_test data_manager/movement_consumers_test.cpp)
+add_p2p_store_test(migration_engine_test data_manager/migration_engine_test.cpp)
+set_tests_properties(migration_engine_test PROPERTIES TIMEOUT 60)
+add_p2p_store_test(evict_engine_test data_manager/evict_engine_test.cpp)
 add_p2p_store_test(route_cache_test route_cache_test.cpp)
 add_p2p_store_test(async_metadata_notifier_test async_metadata_notifier_test.cpp)
 add_p2p_store_test(runtime_config_store_test runtime_config_store_test.cpp)
@@ -155,21 +156,6 @@ add_p2p_common_test(hybrid_metric_test hybrid_metric_test.cpp)
 add_p2p_store_test(p2p_client_config_builder_test client_config_builder_test.cpp)
 add_p2p_store_test(client_http_metrics_test client_http_metrics_test.cpp)
 
-# tiered cache
-add_p2p_store_test(tiered_backend_test tiered_backend_test.cpp)
-add_p2p_store_test(storage_tier_test storage_tier_test.cpp)
-add_p2p_store_test(v1_bucket_storage_backend_test bucket_storage_backend_test.cpp)
-add_p2p_store_test(scheduler_integration_test scheduler_integration_test.cpp)
-add_p2p_store_test(multi_lru_test multi_lru_test.cpp)
-add_p2p_store_test(event_driven_policy_test event_driven_policy_test.cpp)
-add_p2p_store_test(event_driven_scheduler_test event_driven_scheduler_test.cpp)
-add_p2p_store_test(bounded_dedup_queue_test bounded_dedup_queue_test.cpp)
-add_p2p_store_test(tinylfu_sketch_test tinylfu_sketch_test.cpp)
-add_p2p_store_test(tier_role_resolver_test tier_role_resolver_test.cpp)
-if(USE_ASCEND_CACHE_TIER)
-    add_p2p_store_test(ascend_tier_test ascend_tier_test.cpp)
-endif()
-
 # Normal RPC connection/heartbeat coverage also applies without HA.
 add_p2p_store_test(heartbeat_dedicated_port_test
                    heartbeat_dedicated_port_test.cpp)
@@ -177,15 +163,12 @@ set_tests_properties(p2p_client_integration_test p2p_client_cross_process_test
     p2p_client_http_endpoints_test
     p2p_register_concurrency_test client_rpc_service_test
     runtime_config_store_test client_http_metrics_test
-    heartbeat_dedicated_port_test scheduler_integration_test
+    heartbeat_dedicated_port_test
     PROPERTIES LABELS "p2p;client;integration")
 set_tests_properties(p2p_register_concurrency_test heartbeat_dedicated_port_test
     p2p_master_service_test p2p_client_manager_test p2p_client_meta_test
     p2p_segment_manager_test
     PROPERTIES TIMEOUT 180)
-if(USE_ASCEND_CACHE_TIER)
-    set_tests_properties(ascend_tier_test PROPERTIES LABELS "p2p;client;hardware")
-endif()
 
 # HA
 add_p2p_store_test(p2p_client_ha_test p2p_client_ha_test.cpp)
@@ -242,7 +225,7 @@ if(STORE_USE_REDIS)
         redis_oplog_trim_worker_test PROPERTIES LABELS "p2p;ha;redis")
 endif()
 
-add_p2p_store_test(v2_review_regression_test v2/review_regression_test.cpp)
-set_tests_properties(v2_review_regression_test PROPERTIES TIMEOUT 60)
+add_p2p_store_test(review_regression_test data_manager/review_regression_test.cpp)
+set_tests_properties(review_regression_test PROPERTIES TIMEOUT 60)
 
 add_subdirectory(e2e)

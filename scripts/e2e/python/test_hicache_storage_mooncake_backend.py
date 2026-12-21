@@ -150,10 +150,7 @@ class HiCacheStorageMooncakeBackendBaseMixin(HiCacheStorageBaseMixin):
         cls.mooncake_real_port = find_available_port(cls.mooncake_master_port + 1)
         metadata_url = f"http://127.0.0.1:{cls.mooncake_metadata_port}/metadata"
         # One 4 GiB DRAM tier for the standalone Real.
-        tier_config = (
-            '{"tiers":[{"type":"DRAM","capacity":4294967296,'
-            '"priority":100,"allocator_type":"OFFSET"}]}'
-        )
+        tier_config = '{"tiers":[{"type":"DRAM","capacity":4294967296,"priority":100}]}'
         cls.real_service_process = cls._spawn_service(
             "P2P Real",
             [

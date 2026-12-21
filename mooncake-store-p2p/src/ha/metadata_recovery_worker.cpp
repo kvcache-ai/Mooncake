@@ -1,4 +1,5 @@
 #include "ha/metadata_recovery_worker.h"
+#include "client/data_manager.h"
 
 #include <glog/logging.h>
 
