@@ -1253,13 +1253,19 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
         })?;
         let length_bytes = request.length_bytes;
         let pending_publication = request.pending_publication;
+        let protected_keys = request
+            .protected_keys
+            .into_iter()
+            .map(ObjectKey::new)
+            .collect::<Vec<_>>();
         let allocator = self.allocator.clone();
         let results = run_blocking_allocator("batch reserve_any", move || {
-            if pending_publication {
-                allocator.batch_reserve_any_with_pending_publication(&owner, &length_bytes)
-            } else {
-                allocator.batch_reserve_any(&owner, &length_bytes)
-            }
+            allocator.batch_reserve_any_for_create(
+                &owner,
+                &length_bytes,
+                pending_publication,
+                &protected_keys,
+            )
         })
         .await?;
         let replies = results
@@ -1356,13 +1362,19 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
             })
             .collect::<Vec<_>>();
         let pending_publication = request.pending_publication;
+        let protected_keys = request
+            .protected_keys
+            .into_iter()
+            .map(ObjectKey::new)
+            .collect::<Vec<_>>();
         let allocator = self.allocator.clone();
         let results = run_blocking_allocator("batch reserve_specific", move || {
-            if pending_publication {
-                allocator.batch_reserve_specific_with_pending_publication(&owner, &entries)
-            } else {
-                allocator.batch_reserve_specific(&owner, &entries)
-            }
+            allocator.batch_reserve_specific_for_create(
+                &owner,
+                &entries,
+                pending_publication,
+                &protected_keys,
+            )
         })
         .await?;
         let replies = results
