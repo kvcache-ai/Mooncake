@@ -69,6 +69,17 @@ pub struct MooncakeStoreLib {
         device_name: *const ::std::os::raw::c_char,
         master_server_addr: *const ::std::os::raw::c_char,
     ) -> ::std::os::raw::c_int,
+    pub mooncake_store_setup_with_tenant_id: unsafe extern "C" fn(
+        store: mooncake_store_t,
+        local_hostname: *const ::std::os::raw::c_char,
+        metadata_server: *const ::std::os::raw::c_char,
+        global_segment_size: u64,
+        local_buffer_size: u64,
+        protocol: *const ::std::os::raw::c_char,
+        device_name: *const ::std::os::raw::c_char,
+        master_server_addr: *const ::std::os::raw::c_char,
+        tenant_id: *const ::std::os::raw::c_char,
+    ) -> ::std::os::raw::c_int,
     pub mooncake_store_init_all: unsafe extern "C" fn(
         store: mooncake_store_t,
         protocol: *const ::std::os::raw::c_char,
@@ -204,6 +215,9 @@ impl MooncakeStoreLib {
         let mooncake_store_create = __library.get(b"mooncake_store_create\0").map(|sym| *sym)?;
         let mooncake_store_destroy = __library.get(b"mooncake_store_destroy\0").map(|sym| *sym)?;
         let mooncake_store_setup = __library.get(b"mooncake_store_setup\0").map(|sym| *sym)?;
+        let mooncake_store_setup_with_tenant_id = __library
+            .get(b"mooncake_store_setup_with_tenant_id\0")
+            .map(|sym| *sym)?;
         let mooncake_store_init_all = __library
             .get(b"mooncake_store_init_all\0")
             .map(|sym| *sym)?;
@@ -265,6 +279,7 @@ impl MooncakeStoreLib {
             mooncake_store_create,
             mooncake_store_destroy,
             mooncake_store_setup,
+            mooncake_store_setup_with_tenant_id,
             mooncake_store_init_all,
             mooncake_store_health_check,
             mooncake_store_put,
@@ -313,6 +328,30 @@ impl MooncakeStoreLib {
             protocol,
             device_name,
             master_server_addr,
+        )
+    }
+    pub unsafe fn mooncake_store_setup_with_tenant_id(
+        &self,
+        store: mooncake_store_t,
+        local_hostname: *const ::std::os::raw::c_char,
+        metadata_server: *const ::std::os::raw::c_char,
+        global_segment_size: u64,
+        local_buffer_size: u64,
+        protocol: *const ::std::os::raw::c_char,
+        device_name: *const ::std::os::raw::c_char,
+        master_server_addr: *const ::std::os::raw::c_char,
+        tenant_id: *const ::std::os::raw::c_char,
+    ) -> ::std::os::raw::c_int {
+        (self.mooncake_store_setup_with_tenant_id)(
+            store,
+            local_hostname,
+            metadata_server,
+            global_segment_size,
+            local_buffer_size,
+            protocol,
+            device_name,
+            master_server_addr,
+            tenant_id,
         )
     }
     pub unsafe fn mooncake_store_init_all(
