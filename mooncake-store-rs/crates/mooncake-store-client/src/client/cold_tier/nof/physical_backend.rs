@@ -82,70 +82,71 @@ impl NofPhysicalStorageBackend {
                 }
             }
         }
-        let requests = accepted
-            .iter()
-            .map(|write| NofPhysicalWriteRequest {
-                key: write.key.clone(),
-                value: write.payload,
-            })
-            .collect::<Vec<_>>();
         // A physical provider write is insert-only, so replacing an existing value under the
         // stable logical key needs a delete first. Validation failures are removed above so
         // that delete does not run for a value the provider will reject. The C++ low-level
         // adapter documents the same non-atomic replacement; if the put fails after the
         // delete, the previous value is not restored.
-        if !requests.is_empty() {
-            let deletes = requests
+        let ready_to_put = if accepted.is_empty() {
+            Vec::new()
+        } else if let Some(delete) = self.target.backing.physical_delete() {
+            let deletes = accepted
                 .iter()
-                .map(|request| NofPhysicalDeleteRequest {
-                    key: request.key.clone(),
+                .map(|write| NofPhysicalDeleteRequest {
+                    key: write.key.clone(),
                 })
                 .collect::<Vec<_>>();
-            if let Some(delete) = self.target.backing.physical_delete() {
-                let delete_results = delete.delete_batch(&deletes);
-                if let Err(error) =
-                    ensure_batch_len("physical delete", deletes.len(), delete_results.len())
-                {
-                    return results
-                        .into_iter()
-                        .map(|_| Err(StoreError::Transport(error.to_string())))
-                        .collect();
+            let delete_results = delete.delete_batch(&deletes);
+            if let Err(error) =
+                ensure_batch_len("physical delete", deletes.len(), delete_results.len())
+            {
+                for write in accepted {
+                    results[write.index] = Some(Err(error.clone()));
                 }
-                // A key that is not there yet is the normal first write.
-                if let Some(error) = delete_results
-                    .into_iter()
-                    .find_map(|result| result.err())
-                    .filter(|error| !matches!(error, StoreError::NotFound(_)))
-                {
-                    return results
-                        .into_iter()
-                        .map(|_| {
-                            Err(StoreError::Transport(format!(
-                                "physical pre-delete failed: {error}"
-                            )))
-                        })
-                        .collect();
+                Vec::new()
+            } else {
+                let mut ready = Vec::with_capacity(accepted.len());
+                for (write, status) in accepted.into_iter().zip(delete_results) {
+                    match status {
+                        // A key that is not there yet is the normal first write.
+                        Ok(()) | Err(StoreError::NotFound(_)) => ready.push(write),
+                        Err(error) => results[write.index] = Some(Err(error)),
+                    }
                 }
+                ready
             }
-        }
-        let put_results = self
-            .target
-            .backing
-            .physical_write()
-            .expect("physical write capability was checked during construction")
-            .put_batch(&requests);
-        let put_results = ensure_batch_len("physical put", accepted.len(), put_results.len())
-            .map(|_| put_results)
-            .unwrap_or_else(|error| repeated_error(accepted.len(), error));
-        for (write, status) in accepted.iter().zip(put_results) {
-            match status {
-                Ok(()) => {
-                    results[write.index] = Some(Ok(ColdBackingRoute {
-                        state: ColdBackingState::Materialized,
-                        ..write.cold_backing.clone()
-                    }));
+        } else {
+            accepted
+        };
+
+        if !ready_to_put.is_empty() {
+            let requests = ready_to_put
+                .iter()
+                .map(|write| NofPhysicalWriteRequest {
+                    key: write.key.clone(),
+                    value: write.payload,
+                })
+                .collect::<Vec<_>>();
+            let put_results = self
+                .target
+                .backing
+                .physical_write()
+                .expect("physical write capability was checked during construction")
+                .put_batch(&requests);
+            let put_results =
+                ensure_batch_len("physical put", ready_to_put.len(), put_results.len())
+                    .map(|_| put_results)
+                    .unwrap_or_else(|error| repeated_error(ready_to_put.len(), error));
+            for (write, status) in ready_to_put.iter().zip(put_results) {
+                match status {
+                    Ok(()) => {
+                        results[write.index] = Some(Ok(ColdBackingRoute {
+                            state: ColdBackingState::Materialized,
+                            ..write.cold_backing.clone()
+                        }));
+                    }
+                    Err(error) => results[write.index] = Some(Err(error)),
                 }
-                Err(error) => results[write.index] = Some(Err(error)),
             }
         }
 
@@ -305,6 +306,11 @@ mod tests {
         values: Mutex<HashMap<OpaquePhysicalKey, Vec<u8>>>,
         max_value_size: Option<usize>,
         delete_calls: AtomicUsize,
+        put_batches: AtomicUsize,
+        put_keys: Mutex<Vec<OpaquePhysicalKey>>,
+        delete_errors: Mutex<HashMap<OpaquePhysicalKey, StoreError>>,
+        truncate_delete_results: Option<usize>,
+        truncate_put_results: Option<usize>,
     }
     impl MemoryExecutor {
         fn reject_oversized(&self, value: &[u8]) -> Result<()> {
@@ -350,15 +356,24 @@ mod tests {
             self.reject_oversized(request.value)
         }
         fn put_batch(&self, requests: &[NofPhysicalWriteRequest<'_>]) -> Vec<Result<()>> {
+            self.put_batches.fetch_add(1, Ordering::Relaxed);
+            self.put_keys
+                .lock()
+                .unwrap()
+                .extend(requests.iter().map(|request| request.key.clone()));
             let mut values = self.values.lock().unwrap();
-            requests
+            let mut results = requests
                 .iter()
                 .map(|request| {
                     self.reject_oversized(request.value)?;
                     values.insert(request.key.clone(), request.value.to_vec());
                     Ok(())
                 })
-                .collect()
+                .collect::<Vec<_>>();
+            if let Some(len) = self.truncate_put_results {
+                results.truncate(len);
+            }
+            results
         }
     }
 
@@ -376,16 +391,24 @@ mod tests {
         fn delete_batch(&self, requests: &[NofPhysicalDeleteRequest]) -> Vec<Result<()>> {
             self.delete_calls
                 .fetch_add(requests.len(), Ordering::Relaxed);
+            let delete_errors = self.delete_errors.lock().unwrap();
             let mut values = self.values.lock().unwrap();
-            requests
+            let mut results = requests
                 .iter()
                 .map(|request| {
+                    if let Some(error) = delete_errors.get(&request.key) {
+                        return Err(error.clone());
+                    }
                     values
                         .remove(&request.key)
                         .map(|_| ())
                         .ok_or_else(|| StoreError::NotFound("test key".to_string()))
                 })
-                .collect()
+                .collect::<Vec<_>>();
+            if let Some(len) = self.truncate_delete_results {
+                results.truncate(len);
+            }
+            results
         }
     }
 
@@ -455,5 +478,251 @@ mod tests {
         let health = backend.health().unwrap();
         assert_eq!(health.capacity_bytes, None);
         assert_eq!(health.available_bytes, None);
+    }
+
+    #[test]
+    fn pre_delete_error_after_not_found_fails_only_that_item_without_putting_it() {
+        let executor = Arc::new(MemoryExecutor::default());
+        let backend = memory_backend(executor.clone());
+        let existing_payload = b"old".to_vec();
+        let existing_route = route("failing-delete", &existing_payload);
+        backend
+            .put_object(&existing_route, &existing_payload)
+            .unwrap();
+        executor.put_keys.lock().unwrap().clear();
+
+        let failing_key = backend.root_key(&existing_route).unwrap();
+        executor.delete_errors.lock().unwrap().insert(
+            failing_key.clone(),
+            StoreError::Transport("delete io error".to_string()),
+        );
+
+        let new_payload = b"fresh".to_vec();
+        let new_route = route("new-key", &new_payload);
+        let replacement_payload = b"new".to_vec();
+        let replacement_route = route("failing-delete", &replacement_payload);
+        let writes = [
+            ColdObjectWrite {
+                route: None,
+                cold_backing: &new_route,
+                payload: &new_payload,
+            },
+            ColdObjectWrite {
+                route: None,
+                cold_backing: &replacement_route,
+                payload: &replacement_payload,
+            },
+        ];
+
+        let results = backend.put_objects_batch(&writes);
+        assert_eq!(results.len(), 2);
+        let materialized = results[0]
+            .as_ref()
+            .expect("first write should succeed after NotFound pre-delete");
+        assert_eq!(materialized.state, ColdBackingState::Materialized);
+        assert_eq!(backend.get_object(materialized).unwrap(), Some(new_payload));
+        assert!(
+            matches!(
+                &results[1],
+                Err(StoreError::Transport(message)) if message.contains("delete io error")
+            ),
+            "expected pre-delete Transport error, got {:?}",
+            results[1]
+        );
+        let expected_new_key = backend.root_key(&new_route).unwrap();
+        assert_eq!(*executor.put_keys.lock().unwrap(), vec![expected_new_key]);
+        assert_eq!(
+            backend.get_object(&existing_route).unwrap(),
+            Some(existing_payload)
+        );
+    }
+
+    #[test]
+    fn pre_delete_error_preserves_prior_validation_error() {
+        let executor = Arc::new(MemoryExecutor {
+            max_value_size: Some(4),
+            ..MemoryExecutor::default()
+        });
+        let backend = memory_backend(executor.clone());
+        let oversized_payload = vec![9; 5];
+        let oversized_route = route("oversized", &oversized_payload);
+        let failing_payload = b"ok".to_vec();
+        let failing_route = route("failing-delete", &failing_payload);
+        let failing_key = backend.root_key(&failing_route).unwrap();
+        executor.delete_errors.lock().unwrap().insert(
+            failing_key,
+            StoreError::Transport("delete boom".to_string()),
+        );
+
+        let writes = [
+            ColdObjectWrite {
+                route: None,
+                cold_backing: &oversized_route,
+                payload: &oversized_payload,
+            },
+            ColdObjectWrite {
+                route: None,
+                cold_backing: &failing_route,
+                payload: &failing_payload,
+            },
+        ];
+
+        let results = backend.put_objects_batch(&writes);
+        assert_eq!(results.len(), 2);
+        assert!(
+            matches!(&results[0], Err(StoreError::InvalidState(_))),
+            "expected preserved InvalidState validation error, got {:?}",
+            results[0]
+        );
+        assert!(
+            matches!(
+                &results[1],
+                Err(StoreError::Transport(message)) if message.contains("delete boom")
+            ),
+            "expected Transport pre-delete error, got {:?}",
+            results[1]
+        );
+        assert_eq!(executor.put_batches.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn all_pre_delete_failures_skip_put_batch() {
+        let executor = Arc::new(MemoryExecutor::default());
+        let backend = memory_backend(executor.clone());
+        let payload = b"ok".to_vec();
+        let failing_route = route("failing-delete-only", &payload);
+        let failing_key = backend.root_key(&failing_route).unwrap();
+        executor.delete_errors.lock().unwrap().insert(
+            failing_key,
+            StoreError::Backpressure("delete queue full".to_string()),
+        );
+
+        let writes = [ColdObjectWrite {
+            route: None,
+            cold_backing: &failing_route,
+            payload: &payload,
+        }];
+
+        let results = backend.put_objects_batch(&writes);
+        assert_eq!(results.len(), 1);
+        assert!(
+            matches!(
+                &results[0],
+                Err(StoreError::Backpressure(message)) if message.contains("delete queue full")
+            ),
+            "expected Backpressure pre-delete error, got {:?}",
+            results[0]
+        );
+        assert_eq!(executor.put_batches.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pre_delete_length_mismatch_preserves_prior_validation_error() {
+        let executor = Arc::new(MemoryExecutor {
+            max_value_size: Some(4),
+            truncate_delete_results: Some(0),
+            ..MemoryExecutor::default()
+        });
+        let backend = memory_backend(executor.clone());
+        let oversized_payload = vec![9; 5];
+        let oversized_route = route("oversized", &oversized_payload);
+        let valid_payload = b"ok".to_vec();
+        let valid_route = route("valid", &valid_payload);
+
+        let writes = [
+            ColdObjectWrite {
+                route: None,
+                cold_backing: &oversized_route,
+                payload: &oversized_payload,
+            },
+            ColdObjectWrite {
+                route: None,
+                cold_backing: &valid_route,
+                payload: &valid_payload,
+            },
+        ];
+
+        let results = backend.put_objects_batch(&writes);
+        assert_eq!(results.len(), 2);
+        assert!(
+            matches!(&results[0], Err(StoreError::InvalidState(_))),
+            "expected preserved InvalidState validation error, got {:?}",
+            results[0]
+        );
+        assert!(
+            matches!(
+                &results[1],
+                Err(StoreError::Transport(message)) if message.contains("physical delete")
+            ),
+            "expected Transport length-mismatch error, got {:?}",
+            results[1]
+        );
+        assert_eq!(executor.put_batches.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn put_batch_length_mismatch_preserves_validation_and_pre_delete_errors() {
+        let executor = Arc::new(MemoryExecutor {
+            max_value_size: Some(4),
+            truncate_put_results: Some(0),
+            ..MemoryExecutor::default()
+        });
+        let backend = memory_backend(executor.clone());
+        let oversized_payload = vec![9; 5];
+        let oversized_route = route("oversized", &oversized_payload);
+        let failing_payload = b"fail".to_vec();
+        let failing_route = route("failing-delete", &failing_payload);
+        let failing_key = backend.root_key(&failing_route).unwrap();
+        executor.delete_errors.lock().unwrap().insert(
+            failing_key,
+            StoreError::Backpressure("delete busy".to_string()),
+        );
+        let valid_payload = b"ok".to_vec();
+        let valid_route = route("valid", &valid_payload);
+        let valid_key = backend.root_key(&valid_route).unwrap();
+
+        let writes = [
+            ColdObjectWrite {
+                route: None,
+                cold_backing: &oversized_route,
+                payload: &oversized_payload,
+            },
+            ColdObjectWrite {
+                route: None,
+                cold_backing: &failing_route,
+                payload: &failing_payload,
+            },
+            ColdObjectWrite {
+                route: None,
+                cold_backing: &valid_route,
+                payload: &valid_payload,
+            },
+        ];
+
+        let results = backend.put_objects_batch(&writes);
+        assert_eq!(results.len(), 3);
+        assert!(
+            matches!(&results[0], Err(StoreError::InvalidState(_))),
+            "expected preserved InvalidState validation error, got {:?}",
+            results[0]
+        );
+        assert!(
+            matches!(
+                &results[1],
+                Err(StoreError::Backpressure(message)) if message.contains("delete busy")
+            ),
+            "expected preserved Backpressure pre-delete error, got {:?}",
+            results[1]
+        );
+        assert!(
+            matches!(
+                &results[2],
+                Err(StoreError::Transport(message)) if message.contains("physical put")
+            ),
+            "expected Transport put length-mismatch error, got {:?}",
+            results[2]
+        );
+        assert_eq!(executor.put_batches.load(Ordering::Relaxed), 1);
+        assert_eq!(*executor.put_keys.lock().unwrap(), vec![valid_key]);
     }
 }
