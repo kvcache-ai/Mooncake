@@ -415,16 +415,29 @@ class MooncakeStoreService:
             elif mode == "prefill":
                 async with self._state_lock:
                     if self.mounted_segment_ids:
-                        ret = self.store.unmount_segment(self.mounted_segment_ids)
-                        if ret != 0:
+                        # Unmount one id at a time (as decode mode and
+                        # handle_unmount_shm do) so a partial failure drops
+                        # already-freed ids and retries only the remaining ones.
+                        failed_unmount_ids = []
+                        first_error = None
+                        for sid in list(self.mounted_segment_ids):
+                            ret = self.store.unmount_segment([sid])
+                            if ret != 0:
+                                failed_unmount_ids.append(sid)
+                                if first_error is None:
+                                    first_error = ret
+                        self.mounted_segment_ids = failed_unmount_ids
+                        if failed_unmount_ids:
                             return web.Response(
                                 status=500,
                                 text=json.dumps(
-                                    {"error": f"Unmount failed, ret={ret}"}
+                                    {
+                                        "error": f"Unmount failed, ret={first_error}",
+                                        "failed_segment_ids": failed_unmount_ids,
+                                    }
                                 ),
                                 content_type="application/json",
                             )
-                        self.mounted_segment_ids.clear()
 
                     self.current_mode = "prefill"
                     self.last_mount_info.clear()

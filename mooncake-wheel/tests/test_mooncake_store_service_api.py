@@ -245,6 +245,40 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.mounted_segment_ids, [])
         self.assertEqual(self.service.current_mode, "prefill")
 
+    async def test_reconfigure_prefill_partial_unmount_drops_succeeded_ids(self):
+        succeeded_id = "00000000-0000-0000-0000-000000000001"
+        failed_id = "00000000-0000-0000-0000-000000000002"
+        self.service.current_mode = "decode"
+        self.service.mounted_segment_ids = [succeeded_id, failed_id]
+        self.service.last_mount_info = {"path": "/dev/shm/seg"}
+        self.fake_store.unmount_failures.add(failed_id)
+
+        resp = await self.service.handle_reconfigure(FakeRequest({"mode": "prefill"}))
+
+        self.assertEqual(resp.status, 500)
+        body = json.loads(resp.text)
+        self.assertEqual(body["error"], "Unmount failed, ret=-1")
+        self.assertEqual(body["failed_segment_ids"], [failed_id])
+        self.assertEqual(
+            self.fake_store.unmount_calls,
+            [([succeeded_id], 0), ([failed_id], 0)],
+        )
+        # Only the segment that actually failed remains tracked; decode stays active.
+        self.assertEqual(self.service.mounted_segment_ids, [failed_id])
+        self.assertEqual(self.service.current_mode, "decode")
+
+        # Retrying prefill after the transient error clears only retries failed_id.
+        self.fake_store.unmount_failures.clear()
+        self.fake_store.unmount_calls.clear()
+        retry_resp = await self.service.handle_reconfigure(
+            FakeRequest({"mode": "prefill"})
+        )
+        self.assertEqual(retry_resp.status, 200)
+        self.assertEqual(self.fake_store.unmount_calls, [([failed_id], 0)])
+        self.assertEqual(self.service.mounted_segment_ids, [])
+        self.assertEqual(self.service.current_mode, "prefill")
+        self.assertEqual(self.service.last_mount_info, {})
+
     async def test_unmount_shm_updates_state_for_partial_success(self):
         succeeded_id = "00000000-0000-0000-0000-000000000001"
         failed_id = "00000000-0000-0000-0000-000000000002"
