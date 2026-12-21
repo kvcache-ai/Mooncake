@@ -2,10 +2,14 @@
 #include <json/json.h>
 
 #include <algorithm>
+#include <atomic>
+#include <barrier>
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "conductor/kvevent/conductor_service.h"
@@ -1217,6 +1221,1014 @@ TEST(SpecialKVDeployment,
     // p2 never received the deployment: its reader keeps an empty domain set,
     // so the same shared copy stays invisible. This pins the pre-fix behaviour.
     EXPECT_EQ(hits.at("p2").cpu_share, 0);
+}
+
+Json::Value AscendPoolDeclaration() {
+    Json::Value root;
+    root["format"] = "ascend-store-v1";
+    root["model_name"] = "GLM-5.3-Flash-w8a8";
+    root["hash_unit_tokens"] = 16;
+    root["alignment_tokens"] = 16;
+    root["transient_alignment_tokens"] = 4;
+    root["storage_domain"] = "ascend://pool:1";
+    const auto append_group = [&root](int64_t id, const char* kind,
+                                      bool align) {
+        Json::Value group;
+        group["group_idx"] = id;
+        group["kind"] = kind;
+        group["block_tokens"] = 16;
+        if (align) group["mamba_cache_mode"] = "align";
+        group["key_prefixes"].append(
+            std::string("GLM-5.3-Flash-w8a8") +
+            "@dcp:0@head_or_tp_rank:0@pp_rank:0@group:" + std::to_string(id) +
+            "@cache_role:kv@cache_family:default@");
+        root["groups"].append(group);
+    };
+    append_group(0, "mla_attention", false);
+    append_group(2, "mamba", true);
+    return root;
+}
+
+TEST(SpecialKVDeployment, DeclarationPropagationDrainsPeerPendingQueue) {
+    EventManager manager({}, 0);
+    PrefixCacheTable* index = manager.GetIndexer();
+    ASSERT_NE(index, nullptr);
+
+    auto p0 = Service();
+    p0.model_name = "GLM-5.3-Flash";
+    auto p1 = p0;
+    p1.instance_id = "p1";
+    p1.endpoint = "tcp://127.0.0.1:49001";
+    const ContextKey context{"default", p0.model_name, "", 16};
+
+    for (const auto& service : {p0, p1}) {
+        const auto placeholder = ResolveModelLayout(service);
+        ASSERT_NE(placeholder.layout, nullptr);
+        ASSERT_FALSE(placeholder.layout->unavailable_reason.empty());
+        ASSERT_EQ(
+            index
+                ->Register({.context = context,
+                            .profile = service.hash_profile,
+                            .instance_id = service.instance_id,
+                            .dp_rank = service.dp_rank,
+                            .effective_block_size = 16,
+                            .layout = placeholder.layout,
+                            .readable_domains = placeholder.readable_domains})
+                .error,
+            "");
+        kvevent::EventManagerTestPeer::FakeActiveService(
+            manager,
+            kvevent::MakeServiceKey(service.instance_id, service.tenant_id,
+                                    service.dp_rank),
+            service, placeholder);
+    }
+
+    auto p0_handler = kvevent::EventManagerTestPeer::HandlerFor(
+        manager,
+        kvevent::MakeServiceKey(p0.instance_id, p0.tenant_id, p0.dp_rank));
+    auto p1_handler = kvevent::EventManagerTestPeer::HandlerFor(
+        manager,
+        kvevent::MakeServiceKey(p1.instance_id, p1.tenant_id, p1.dp_rank));
+    ASSERT_NE(p0_handler, nullptr);
+    ASSERT_NE(p1_handler, nullptr);
+
+    std::string error;
+    auto strategy = CreateHashStrategy(p0.hash_profile, &error);
+    ASSERT_NE(strategy, nullptr) << error;
+    std::vector<HashBlock> hashes;
+    ASSERT_EQ(strategy->Compute(context, Tokens(), std::nullopt, &hashes), "");
+    ASSERT_GE(hashes.size(), 2u);
+
+    // Feed early BlockStored events to p1 before any layout declaration arrives
+    // so they are buffered in p1's pending_ queue.
+    zmq::VllmEventBatch early_batch;
+    {
+        zmq::VllmStoredEvent dense;
+        dense.block_size = 16;
+        dense.medium = "GPU";
+        dense.group_idx = 0;
+        dense.kv_cache_spec_kind = "mla_attention";
+        dense.block_hashes = {hashes[0].projected.value};
+        early_batch.events.push_back({.event = zmq::VllmEvent(dense)});
+
+        zmq::VllmStoredEvent checkpoint;
+        checkpoint.block_size = 16;
+        checkpoint.medium = "GPU";
+        checkpoint.group_idx = 2;
+        checkpoint.kv_cache_spec_kind = "mamba";
+        checkpoint.block_hashes = {hashes[0].projected.value};
+        checkpoint.token_ids = std::vector<int32_t>{};
+        early_batch.events.push_back({.event = zmq::VllmEvent(checkpoint)});
+    }
+    ASSERT_EQ(p1_handler->HandleBatch(early_batch, Metadata(p1)), "");
+    EXPECT_EQ(index->Query(context, Tokens()).at("p1").device, 0);
+
+    // Propagating the layout from p0 must attach the layout to p1 and drain
+    // p1's buffered events immediately without another batch on p1.
+    zmq::VllmStoredEvent announcement;
+    announcement.block_size = 16;
+    announcement.medium = "GPU";
+    announcement.group_idx = 0;
+    announcement.kv_cache_spec_kind = "mla_attention";
+    announcement.block_hashes = {hashes[0].projected.value};
+    announcement.kv_cache_layout = AscendPoolDeclaration().toStyledString();
+    ASSERT_EQ(p0_handler->HandleBatch(Batch(announcement), Metadata(p0)), "");
+
+    const auto hits = index->Query(context, Tokens());
+    ASSERT_EQ(hits.count("p1"), 1u);
+    EXPECT_EQ(hits.at("p1").device, 16);
+}
+
+TEST(SpecialKVDeployment, AttachDeploymentRejectsUnavailableHandler) {
+    EventManager manager({}, 0);
+    PrefixCacheTable* index = manager.GetIndexer();
+    ASSERT_NE(index, nullptr);
+
+    auto p0 = Service();
+    p0.model_name = "GLM-5.3-Flash";
+    auto p1 = p0;
+    p1.instance_id = "p1";
+    p1.endpoint = "tcp://127.0.0.1:49001";
+    const ContextKey context{"default", p0.model_name, "", 16};
+
+    for (const auto& service : {p0, p1}) {
+        const auto placeholder = ResolveModelLayout(service);
+        ASSERT_NE(placeholder.layout, nullptr);
+        ASSERT_EQ(
+            index
+                ->Register({.context = context,
+                            .profile = service.hash_profile,
+                            .instance_id = service.instance_id,
+                            .dp_rank = service.dp_rank,
+                            .effective_block_size = 16,
+                            .layout = placeholder.layout,
+                            .readable_domains = placeholder.readable_domains})
+                .error,
+            "");
+        kvevent::EventManagerTestPeer::FakeActiveService(
+            manager,
+            kvevent::MakeServiceKey(service.instance_id, service.tenant_id,
+                                    service.dp_rank),
+            service, placeholder);
+    }
+
+    auto p1_handler = kvevent::EventManagerTestPeer::HandlerFor(
+        manager,
+        kvevent::MakeServiceKey(p1.instance_id, p1.tenant_id, p1.dp_rank));
+    ASSERT_NE(p1_handler, nullptr);
+
+    SourceLayout binding;
+    ASSERT_EQ(ResolveVllmDeployment(
+                  p0, AscendPoolDeclaration().toStyledString(), &binding),
+              "");
+    ASSERT_EQ(index->ActivateDeployment(context, p0.hash_profile, binding,
+                                        p0.instance_id, p0.dp_rank),
+              "");
+
+    p1_handler->MarkUnavailable();
+    EXPECT_FALSE(p1_handler->AttachDeployment(binding));
+
+    std::string error;
+    auto strategy = CreateHashStrategy(p0.hash_profile, &error);
+    ASSERT_NE(strategy, nullptr) << error;
+    std::vector<HashBlock> hashes;
+    ASSERT_EQ(strategy->Compute(context, Tokens(), std::nullopt, &hashes), "");
+    for (size_t slot = 0; slot < 2; ++slot) {
+        GroupMutation shared{
+            .context = context,
+            .prefixes = {hashes.front().projected},
+            .group = slot,
+            .part = size_t{0},
+            .tier = StorageTier::kCpuShare,
+            .owner = SharedObjectOwner{.source_stream = "store",
+                                       .backend_id = "backend",
+                                       .object_id =
+                                           "object-" + std::to_string(slot)},
+            .storage_domain = "ascend://pool:1"};
+        ASSERT_EQ(index->StoreGrouped(shared), "") << "slot " << slot;
+    }
+
+    const auto hits = index->Query(context, Tokens());
+    ASSERT_EQ(hits.count("p0"), 1u);
+    ASSERT_EQ(hits.count("p1"), 1u);
+    EXPECT_EQ(hits.at("p0").cpu_share, 16);
+    EXPECT_EQ(hits.at("p1").cpu_share, 0);
+}
+
+TEST(SpecialKVDeployment,
+     ConcurrentDualEnginePropagationIsRaceAndDeadlockFree) {
+    auto p0 = Service();
+    p0.model_name = "GLM-5.3-Flash";
+    auto p1 = p0;
+    p1.instance_id = "p1";
+    p1.endpoint = "tcp://127.0.0.1:49001";
+    const ContextKey context{"default", p0.model_name, "", 16};
+    const std::string declaration = AscendPoolDeclaration().toStyledString();
+
+    std::string error;
+    auto strategy = CreateHashStrategy(p0.hash_profile, &error);
+    ASSERT_NE(strategy, nullptr) << error;
+    std::vector<HashBlock> hashes;
+    ASSERT_EQ(strategy->Compute(context, Tokens(), std::nullopt, &hashes), "");
+    ASSERT_GE(hashes.size(), 3u);
+
+    auto make_batch = [&](size_t blocks, bool include_layout) {
+        zmq::VllmEventBatch batch;
+        zmq::VllmStoredEvent dense;
+        dense.block_size = 16;
+        dense.medium = "GPU";
+        dense.group_idx = 0;
+        dense.kv_cache_spec_kind = "mla_attention";
+        for (size_t i = 0; i < blocks; ++i) {
+            dense.block_hashes.emplace_back(hashes[i].projected.value);
+        }
+        if (include_layout) {
+            dense.kv_cache_layout = declaration;
+        }
+        batch.events.push_back({.event = zmq::VllmEvent(dense)});
+
+        zmq::VllmStoredEvent checkpoint;
+        checkpoint.block_size = 16;
+        checkpoint.medium = "GPU";
+        checkpoint.group_idx = 2;
+        checkpoint.kv_cache_spec_kind = "mamba";
+        checkpoint.block_hashes = {hashes[blocks - 1].projected.value};
+        checkpoint.token_ids = std::vector<int32_t>{};
+        batch.events.push_back({.event = zmq::VllmEvent(checkpoint)});
+        return batch;
+    };
+
+    const auto p0_batch = make_batch(1, true);
+    const auto p1_batch = make_batch(2, true);
+
+    constexpr int kIterations = 50;
+    for (int iter = 0; iter < kIterations; ++iter) {
+        EventManager manager({}, 0);
+        PrefixCacheTable* index = manager.GetIndexer();
+        ASSERT_NE(index, nullptr);
+
+        for (const auto& service : {p0, p1}) {
+            const auto placeholder = ResolveModelLayout(service);
+            ASSERT_NE(placeholder.layout, nullptr);
+            ASSERT_EQ(index
+                          ->Register({.context = context,
+                                      .profile = service.hash_profile,
+                                      .instance_id = service.instance_id,
+                                      .dp_rank = service.dp_rank,
+                                      .effective_block_size = 16,
+                                      .layout = placeholder.layout,
+                                      .readable_domains =
+                                          placeholder.readable_domains})
+                          .error,
+                      "");
+            kvevent::EventManagerTestPeer::FakeActiveService(
+                manager,
+                kvevent::MakeServiceKey(service.instance_id, service.tenant_id,
+                                        service.dp_rank),
+                service, placeholder);
+        }
+
+        auto p0_handler = kvevent::EventManagerTestPeer::HandlerFor(
+            manager,
+            kvevent::MakeServiceKey(p0.instance_id, p0.tenant_id, p0.dp_rank));
+        auto p1_handler = kvevent::EventManagerTestPeer::HandlerFor(
+            manager,
+            kvevent::MakeServiceKey(p1.instance_id, p1.tenant_id, p1.dp_rank));
+        ASSERT_NE(p0_handler, nullptr);
+        ASSERT_NE(p1_handler, nullptr);
+
+        std::barrier start(2);
+        std::string err0;
+        std::string err1;
+        {
+            std::jthread t0([&] {
+                start.arrive_and_wait();
+                err0 = p0_handler->HandleBatch(p0_batch, Metadata(p0));
+            });
+            std::jthread t1([&] {
+                start.arrive_and_wait();
+                err1 = p1_handler->HandleBatch(p1_batch, Metadata(p1));
+            });
+        }
+        ASSERT_EQ(err0, "") << "iter " << iter;
+        ASSERT_EQ(err1, "") << "iter " << iter;
+
+        for (size_t slot = 0; slot < 2; ++slot) {
+            GroupMutation shared{
+                .context = context,
+                .prefixes = {hashes[0].projected, hashes[1].projected,
+                             hashes[2].projected},
+                .group = slot,
+                .part = size_t{0},
+                .tier = StorageTier::kCpuShare,
+                .owner = SharedObjectOwner{.source_stream = "store",
+                                           .backend_id = "backend",
+                                           .object_id = "object-" +
+                                                        std::to_string(slot)},
+                .storage_domain = "ascend://pool:1"};
+            ASSERT_EQ(index->StoreGrouped(shared), "")
+                << "iter " << iter << " slot " << slot;
+        }
+
+        const auto hits = index->Query(context, Tokens());
+        ASSERT_EQ(hits.count("p0"), 1u) << "iter " << iter;
+        ASSERT_EQ(hits.count("p1"), 1u) << "iter " << iter;
+        EXPECT_EQ(hits.at("p0").device, 16) << "iter " << iter;
+        EXPECT_EQ(hits.at("p1").device, 32) << "iter " << iter;
+        EXPECT_EQ(hits.at("p0").cpu_share, 48) << "iter " << iter;
+        EXPECT_EQ(hits.at("p1").cpu_share, 48) << "iter " << iter;
+    }
+}
+
+template <typename Predicate>
+bool WaitUntil(
+    Predicate&& predicate,
+    std::chrono::steady_clock::duration timeout = std::chrono::seconds(5)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+common::ServiceConfig MakeGlmVllmService(const std::string& instance_id,
+                                         int port) {
+    auto service = Service(PublisherKind::kVllm);
+    service.model_name = "GLM-5.3-Flash";
+    service.instance_id = instance_id;
+    service.endpoint = "tcp://127.0.0.1:" + std::to_string(port);
+    return service;
+}
+
+common::ServiceConfig MakeGlmMooncakeService(const std::string& instance_id,
+                                             int port) {
+    auto service = Service(PublisherKind::kMooncake);
+    service.model_name = "GLM-5.3-Flash";
+    service.instance_id = instance_id;
+    service.endpoint = "tcp://127.0.0.1:" + std::to_string(port);
+    return service;
+}
+
+std::shared_ptr<KVEventHandler> RegisterGlmEngine(
+    EventManager& manager, const ContextKey& context,
+    const common::ServiceConfig& service, bool use_placeholder_layout = true) {
+    const auto placeholder = ResolveModelLayout(service);
+    EXPECT_NE(placeholder.layout, nullptr);
+    EXPECT_EQ(manager.GetIndexer()
+                  ->Register({.context = context,
+                              .profile = service.hash_profile,
+                              .instance_id = service.instance_id,
+                              .dp_rank = service.dp_rank,
+                              .effective_block_size = 16,
+                              .layout = placeholder.layout,
+                              .readable_domains = placeholder.readable_domains})
+                  .error,
+              "");
+    const std::string key = kvevent::MakeServiceKey(
+        service.instance_id, service.tenant_id, service.dp_rank);
+    kvevent::EventManagerTestPeer::FakeActiveService(
+        manager, key, service,
+        use_placeholder_layout ? placeholder : SourceLayout{});
+    return kvevent::EventManagerTestPeer::HandlerFor(manager, key);
+}
+
+zmq::VllmEventBatch MakeAscendVllmBatch(
+    const std::vector<HashBlock>& hashes, size_t blocks,
+    const std::optional<std::string>& declaration) {
+    zmq::VllmEventBatch batch;
+    zmq::VllmStoredEvent dense;
+    dense.block_size = 16;
+    dense.medium = "GPU";
+    dense.group_idx = 0;
+    dense.kv_cache_spec_kind = "mla_attention";
+    for (size_t i = 0; i < blocks; ++i) {
+        dense.block_hashes.emplace_back(hashes[i].projected.value);
+    }
+    if (declaration.has_value()) {
+        dense.kv_cache_layout = *declaration;
+    }
+    batch.events.push_back({.event = zmq::VllmEvent(dense)});
+
+    zmq::VllmStoredEvent checkpoint;
+    checkpoint.block_size = 16;
+    checkpoint.medium = "GPU";
+    checkpoint.group_idx = 2;
+    checkpoint.kv_cache_spec_kind = "mamba";
+    checkpoint.block_hashes = {hashes[blocks - 1].projected.value};
+    checkpoint.token_ids = std::vector<int32_t>{};
+    batch.events.push_back({.event = zmq::VllmEvent(checkpoint)});
+    return batch;
+}
+
+void StoreAscendSharedBlocks(PrefixCacheTable* index, const ContextKey& context,
+                             const std::vector<HashBlock>& hashes,
+                             size_t blocks) {
+    std::vector<ProjectedPrefix> prefixes;
+    prefixes.reserve(blocks);
+    for (size_t i = 0; i < blocks; ++i) {
+        prefixes.push_back(hashes[i].projected);
+    }
+    for (size_t slot = 0; slot < 2; ++slot) {
+        GroupMutation shared{
+            .context = context,
+            .prefixes = prefixes,
+            .group = slot,
+            .part = size_t{0},
+            .tier = StorageTier::kCpuShare,
+            .owner = SharedObjectOwner{.source_stream = "store",
+                                       .backend_id = "backend",
+                                       .object_id =
+                                           "object-" + std::to_string(slot)},
+            .storage_domain = "ascend://pool:1"};
+        ASSERT_EQ(index->StoreGrouped(shared), "") << "slot " << slot;
+    }
+}
+
+TEST(SpecialKVDeployment,
+     UnsubscribeWaitsForInFlightAttachAndRejectsLateAttach) {
+    EventManager manager({}, 0);
+    PrefixCacheTable* index = manager.GetIndexer();
+    ASSERT_NE(index, nullptr);
+
+    const auto p0 = MakeGlmVllmService("p0", 49000);
+    const auto p1 = MakeGlmVllmService("p1", 49001);
+    const ContextKey context{"default", p0.model_name, "", 16};
+    const std::string declaration = AscendPoolDeclaration().toStyledString();
+
+    auto p0_handler = RegisterGlmEngine(manager, context, p0);
+    auto p1_handler = RegisterGlmEngine(manager, context, p1);
+    ASSERT_NE(p0_handler, nullptr);
+    ASSERT_NE(p1_handler, nullptr);
+
+    std::string error;
+    auto strategy = CreateHashStrategy(p0.hash_profile, &error);
+    ASSERT_NE(strategy, nullptr) << error;
+    std::vector<HashBlock> hashes;
+    ASSERT_EQ(strategy->Compute(context, Tokens(), std::nullopt, &hashes), "");
+    ASSERT_GE(hashes.size(), 2u);
+
+    // Queue an early batch on p1 so the in-flight AttachDeployment exercises
+    // both ActivateDeployment and DrainPending before Unsubscribe completes.
+    ASSERT_EQ(p1_handler->HandleBatch(
+                  MakeAscendVllmBatch(hashes, 1, std::nullopt), Metadata(p1)),
+              "");
+    EXPECT_EQ(index->Query(context, Tokens()).at("p1").device, 0);
+
+    SourceLayout binding;
+    ASSERT_EQ(ResolveVllmDeployment(p0, declaration, &binding), "");
+    ASSERT_EQ(index->ActivateDeployment(context, p0.hash_profile, binding,
+                                        p0.instance_id, p0.dp_rank),
+              "");
+
+    std::atomic<bool> attach_done{false};
+    std::atomic<bool> unsub_done{false};
+    bool attach_ok = false;
+    std::pair<bool, std::string> unsub_result{false, ""};
+    // Declare threads before state_lock so state_lock always unlocks before
+    // jthread destruction even if an assertion exits early.
+    std::jthread attach_thread;
+    std::jthread unsub_thread;
+    {
+        auto state_lock =
+            PrefixCacheTableTestPeer::LockContextState(*index, context);
+        ASSERT_TRUE(state_lock.owns_lock());
+
+        attach_thread = std::jthread([&] {
+            attach_ok = p1_handler->AttachDeployment(binding);
+            attach_done.store(true, std::memory_order_release);
+        });
+        const bool entered_activate = WaitUntil([&] {
+            return kvevent::KVEventHandlerTestPeer::AttachActivationAttempts(
+                       *p1_handler) > 0 ||
+                   attach_done.load(std::memory_order_acquire);
+        });
+        if (!entered_activate || attach_done.load(std::memory_order_acquire)) {
+            state_lock.unlock();
+            ASSERT_TRUE(entered_activate)
+                << "timed out waiting for AttachDeployment to enter "
+                   "ActivateDeployment";
+            FAIL() << "AttachDeployment exited early while context state was "
+                      "locked";
+        }
+
+        unsub_thread = std::jthread([&] {
+            unsub_result = kvevent::EventManagerTestPeer::Unsubscribe(
+                manager, p1.instance_id, p1.tenant_id, p1.dp_rank);
+            unsub_done.store(true, std::memory_order_release);
+        });
+        const bool marked_unavailable = WaitUntil([&] {
+            return !kvevent::KVEventHandlerTestPeer::IsAvailable(*p1_handler) ||
+                   unsub_done.load(std::memory_order_acquire);
+        });
+        if (!marked_unavailable) {
+            state_lock.unlock();
+            FAIL() << "timed out waiting for UnsubscribeFromService to mark "
+                      "handler unavailable";
+        }
+
+        // UnsubscribeFromService must block in WaitForIdle until the in-flight
+        // AttachDeployment finishes, while rejecting any new attachment.
+        EXPECT_FALSE(unsub_done.load(std::memory_order_acquire));
+        EXPECT_FALSE(p1_handler->AttachDeployment(binding));
+    }
+    attach_thread.join();
+    unsub_thread.join();
+
+    EXPECT_TRUE(attach_ok);
+    ASSERT_TRUE(unsub_result.first) << unsub_result.second;
+    EXPECT_EQ(unsub_result.second, "");
+    const std::string p1_key =
+        kvevent::MakeServiceKey(p1.instance_id, p1.tenant_id, p1.dp_rank);
+    EXPECT_EQ(kvevent::EventManagerTestPeer::HandlerFor(manager, p1_key),
+              nullptr);
+    EXPECT_EQ(kvevent::EventManagerTestPeer::CleanupQuarantinedCount(manager),
+              0u);
+    EXPECT_FALSE(p1_handler->AttachDeployment(binding));
+
+    StoreAscendSharedBlocks(index, context, hashes, 1);
+    auto hits = index->Query(context, Tokens());
+    ASSERT_EQ(hits.count("p0"), 1u);
+    EXPECT_EQ(hits.at("p0").cpu_share, 16);
+    EXPECT_EQ(hits.count("p1"), 0u);
+
+    // Re-registering p1 with empty readable_domains must succeed (proving no
+    // orphaned reader domain remained in HybridIndex), and a late attach on
+    // the old unsubscribed handler must not mutate the new registration.
+    const auto placeholder = ResolveModelLayout(p1);
+    ASSERT_EQ(index
+                  ->Register({.context = context,
+                              .profile = p1.hash_profile,
+                              .instance_id = p1.instance_id,
+                              .dp_rank = p1.dp_rank,
+                              .effective_block_size = 16,
+                              .layout = placeholder.layout,
+                              .readable_domains = placeholder.readable_domains})
+                  .error,
+              "");
+    EXPECT_FALSE(p1_handler->AttachDeployment(binding));
+    hits = index->Query(context, Tokens());
+    ASSERT_EQ(hits.count("p1"), 1u);
+    EXPECT_EQ(hits.at("p1").cpu_share, 0);
+    EXPECT_EQ(hits.at("p1").device, 0);
+}
+
+TEST(SpecialKVDeployment,
+     UnsubscribeRacesCleanlyWithPropagationHandleBatchAndGroupedContext) {
+    const auto p0 = MakeGlmVllmService("p0", 49000);
+    const auto p1 = MakeGlmVllmService("p1", 49001);
+    const auto store = MakeGlmMooncakeService("master", 49002);
+    const ContextKey context{"default", p0.model_name, "", 16};
+    const std::string declaration = AscendPoolDeclaration().toStyledString();
+
+    std::string error;
+    auto strategy = CreateHashStrategy(p0.hash_profile, &error);
+    ASSERT_NE(strategy, nullptr) << error;
+    std::vector<HashBlock> hashes;
+    ASSERT_EQ(strategy->Compute(context, Tokens(), std::nullopt, &hashes), "");
+    ASSERT_GE(hashes.size(), 2u);
+
+    SourceLayout binding;
+    ASSERT_EQ(ResolveVllmDeployment(p0, declaration, &binding), "");
+    const auto p0_batch = MakeAscendVllmBatch(hashes, 1, declaration);
+    const auto p1_batch = MakeAscendVllmBatch(hashes, 2, std::nullopt);
+
+    constexpr int kIterations = 40;
+    for (int iter = 0; iter < kIterations; ++iter) {
+        EventManager manager({}, 0);
+        PrefixCacheTable* index = manager.GetIndexer();
+        ASSERT_NE(index, nullptr);
+
+        auto p0_handler = RegisterGlmEngine(manager, context, p0);
+        // Alternate empty vs placeholder layout on p1 so grouped_context()
+        // exercises both false->true transitions and placeholder activation.
+        auto p1_handler = RegisterGlmEngine(
+            manager, context, p1, /*use_placeholder_layout=*/(iter % 2 == 0));
+        ASSERT_NE(p0_handler, nullptr);
+        ASSERT_NE(p1_handler, nullptr);
+
+        const std::string store_key = kvevent::MakeServiceKey(
+            store.instance_id, store.tenant_id, store.dp_rank);
+        kvevent::EventManagerTestPeer::FakeActiveService(
+            manager, store_key, store, ResolveModelLayout(store));
+        auto store_handler =
+            kvevent::EventManagerTestPeer::HandlerFor(manager, store_key);
+        ASSERT_NE(store_handler, nullptr);
+
+        std::barrier start(5);
+        std::string err0;
+        std::string err1;
+        std::pair<bool, std::string> unsub_result{false, ""};
+        {
+            std::jthread t0([&] {
+                start.arrive_and_wait();
+                err0 = p0_handler->HandleBatch(p0_batch, Metadata(p0));
+            });
+            std::jthread t1([&] {
+                start.arrive_and_wait();
+                err1 = p1_handler->HandleBatch(p1_batch, Metadata(p1));
+                (void)kvevent::KVEventHandlerTestPeer::GroupedContext(
+                    *p1_handler);
+            });
+            std::jthread t2([&] {
+                start.arrive_and_wait();
+                manager.PropagateDeployment(context, binding);
+            });
+            std::jthread t3([&] {
+                start.arrive_and_wait();
+                store_handler->RefreshDeployment();
+                (void)kvevent::KVEventHandlerTestPeer::GroupedContext(
+                    *store_handler);
+            });
+            std::jthread t4([&] {
+                start.arrive_and_wait();
+                unsub_result = kvevent::EventManagerTestPeer::Unsubscribe(
+                    manager, p1.instance_id, p1.tenant_id, p1.dp_rank);
+            });
+        }
+
+        EXPECT_EQ(err0, "") << "iter " << iter;
+        EXPECT_TRUE(err1.empty() || err1 == "subscription unavailable")
+            << "iter " << iter << " err1=" << err1;
+        ASSERT_TRUE(unsub_result.first)
+            << "iter " << iter << " " << unsub_result.second;
+        EXPECT_EQ(unsub_result.second, "") << "iter " << iter;
+        const std::string p1_key =
+            kvevent::MakeServiceKey(p1.instance_id, p1.tenant_id, p1.dp_rank);
+        EXPECT_EQ(kvevent::EventManagerTestPeer::HandlerFor(manager, p1_key),
+                  nullptr)
+            << "iter " << iter;
+        EXPECT_EQ(
+            kvevent::EventManagerTestPeer::CleanupQuarantinedCount(manager), 0u)
+            << "iter " << iter;
+        EXPECT_FALSE(p1_handler->AttachDeployment(binding)) << "iter " << iter;
+
+        StoreAscendSharedBlocks(index, context, hashes, 2);
+        const auto hits = index->Query(context, Tokens());
+        ASSERT_EQ(hits.count("p0"), 1u) << "iter " << iter;
+        EXPECT_EQ(hits.at("p0").device, 16) << "iter " << iter;
+        EXPECT_EQ(hits.at("p0").cpu_share, 32) << "iter " << iter;
+        EXPECT_EQ(hits.count("p1"), 0u) << "iter " << iter;
+    }
+}
+
+TEST(SpecialKVDeployment, StopWaitsForInFlightAttachAndRejectsLateAttach) {
+    const auto p0 = MakeGlmVllmService("p0", 49000);
+    const auto p1 = MakeGlmVllmService("p1", 49001);
+    const auto p2 = MakeGlmVllmService("p2", 49002);
+    const ContextKey context{"default", p0.model_name, "", 16};
+    const std::string declaration = AscendPoolDeclaration().toStyledString();
+
+    std::string error;
+    auto strategy = CreateHashStrategy(p0.hash_profile, &error);
+    ASSERT_NE(strategy, nullptr) << error;
+    std::vector<HashBlock> hashes;
+    ASSERT_EQ(strategy->Compute(context, Tokens(), std::nullopt, &hashes), "");
+    ASSERT_GE(hashes.size(), 2u);
+
+    SourceLayout binding;
+    ASSERT_EQ(ResolveVllmDeployment(p0, declaration, &binding), "");
+    const auto p0_batch = MakeAscendVllmBatch(hashes, 1, declaration);
+    const auto p1_batch = MakeAscendVllmBatch(hashes, 1, std::nullopt);
+
+    // Deterministic barrier: Stop() must wait for an in-flight
+    // AttachDeployment() to drain before completing and reject late attaches.
+    {
+        EventManager manager({}, 0);
+        PrefixCacheTable* index = manager.GetIndexer();
+        ASSERT_NE(index, nullptr);
+
+        auto p0_handler = RegisterGlmEngine(manager, context, p0);
+        auto p1_handler = RegisterGlmEngine(manager, context, p1);
+        auto p2_handler = RegisterGlmEngine(manager, context, p2);
+        ASSERT_NE(p0_handler, nullptr);
+        ASSERT_NE(p1_handler, nullptr);
+        ASSERT_NE(p2_handler, nullptr);
+
+        ASSERT_EQ(p1_handler->HandleBatch(p1_batch, Metadata(p1)), "");
+        ASSERT_EQ(index->ActivateDeployment(context, p0.hash_profile, binding,
+                                            p0.instance_id, p0.dp_rank),
+                  "");
+
+        std::atomic<bool> attach_done{false};
+        std::atomic<bool> stop_done{false};
+        bool attach_ok = false;
+        std::jthread attach_thread;
+        std::jthread stop_thread;
+        {
+            auto state_lock =
+                PrefixCacheTableTestPeer::LockContextState(*index, context);
+            ASSERT_TRUE(state_lock.owns_lock());
+
+            attach_thread = std::jthread([&] {
+                attach_ok = p1_handler->AttachDeployment(binding);
+                attach_done.store(true, std::memory_order_release);
+            });
+            const bool entered_activate = WaitUntil([&] {
+                return kvevent::KVEventHandlerTestPeer::
+                               AttachActivationAttempts(*p1_handler) > 0 ||
+                       attach_done.load(std::memory_order_acquire);
+            });
+            if (!entered_activate ||
+                attach_done.load(std::memory_order_acquire)) {
+                state_lock.unlock();
+                ASSERT_TRUE(entered_activate)
+                    << "timed out waiting for AttachDeployment to enter "
+                       "ActivateDeployment";
+                FAIL() << "AttachDeployment exited early while context state "
+                          "was locked";
+            }
+
+            stop_thread = std::jthread([&] {
+                manager.Stop();
+                stop_done.store(true, std::memory_order_release);
+            });
+            const bool marked_unavailable = WaitUntil([&] {
+                return !kvevent::KVEventHandlerTestPeer::IsAvailable(
+                           *p1_handler) ||
+                       stop_done.load(std::memory_order_acquire);
+            });
+            if (!marked_unavailable) {
+                state_lock.unlock();
+                FAIL() << "timed out waiting for Stop to mark handler "
+                          "unavailable";
+            }
+
+            EXPECT_TRUE(manager.IsStopped());
+            EXPECT_FALSE(stop_done.load(std::memory_order_acquire));
+            EXPECT_FALSE(p1_handler->AttachDeployment(binding));
+            EXPECT_FALSE(p2_handler->AttachDeployment(binding));
+            manager.PropagateDeployment(context, binding);
+        }
+        attach_thread.join();
+        stop_thread.join();
+
+        EXPECT_TRUE(attach_ok);
+        EXPECT_TRUE(stop_done.load(std::memory_order_acquire));
+        EXPECT_TRUE(manager.IsStopped());
+        EXPECT_FALSE(p1_handler->AttachDeployment(binding));
+        EXPECT_FALSE(p2_handler->AttachDeployment(binding));
+        EXPECT_EQ(p0_handler->HandleBatch(p0_batch, Metadata(p0)),
+                  "subscription unavailable");
+
+        StoreAscendSharedBlocks(index, context, hashes, 1);
+        const auto hits = index->Query(context, Tokens());
+        ASSERT_EQ(hits.count("p0"), 1u);
+        ASSERT_EQ(hits.count("p1"), 1u);
+        ASSERT_EQ(hits.count("p2"), 1u);
+        EXPECT_EQ(hits.at("p0").cpu_share, 16);
+        EXPECT_EQ(hits.at("p1").cpu_share, 16);
+        EXPECT_EQ(hits.at("p1").device, 16);
+        // p2 never attached before Stop(), so its reader domain stays empty.
+        EXPECT_EQ(hits.at("p2").cpu_share, 0);
+    }
+
+    // Repeated concurrent Stop() racing with HandleBatch, PropagateDeployment,
+    // and direct AttachDeployment.
+    constexpr int kIterations = 30;
+    for (int iter = 0; iter < kIterations; ++iter) {
+        EventManager manager({}, 0);
+        auto p0_handler = RegisterGlmEngine(manager, context, p0);
+        auto p1_handler = RegisterGlmEngine(
+            manager, context, p1, /*use_placeholder_layout=*/(iter % 2 == 0));
+        auto p2_handler = RegisterGlmEngine(manager, context, p2);
+        ASSERT_NE(p0_handler, nullptr);
+        ASSERT_NE(p1_handler, nullptr);
+        ASSERT_NE(p2_handler, nullptr);
+
+        std::barrier start(5);
+        std::string err0;
+        std::string err1;
+        {
+            std::jthread t0([&] {
+                start.arrive_and_wait();
+                err0 = p0_handler->HandleBatch(p0_batch, Metadata(p0));
+            });
+            std::jthread t1([&] {
+                start.arrive_and_wait();
+                err1 = p1_handler->HandleBatch(p1_batch, Metadata(p1));
+            });
+            std::jthread t2([&] {
+                start.arrive_and_wait();
+                (void)p2_handler->AttachDeployment(binding);
+            });
+            std::jthread t3([&] {
+                start.arrive_and_wait();
+                manager.PropagateDeployment(context, binding);
+            });
+            std::jthread t4([&] {
+                start.arrive_and_wait();
+                manager.Stop();
+            });
+        }
+
+        EXPECT_TRUE(manager.IsStopped()) << "iter " << iter;
+        EXPECT_TRUE(err0.empty() || err0 == "subscription unavailable" ||
+                    err0 == "manager stopped")
+            << "iter " << iter << " err0=" << err0;
+        EXPECT_TRUE(err1.empty() || err1 == "subscription unavailable" ||
+                    err1 == "manager stopped")
+            << "iter " << iter << " err1=" << err1;
+        EXPECT_FALSE(p0_handler->AttachDeployment(binding)) << "iter " << iter;
+        EXPECT_FALSE(p1_handler->AttachDeployment(binding)) << "iter " << iter;
+        EXPECT_FALSE(p2_handler->AttachDeployment(binding)) << "iter " << iter;
+        EXPECT_FALSE(p0_handler->HandleBatch(p0_batch, Metadata(p0)).empty())
+            << "iter " << iter;
+    }
+}
+
+TEST(SpecialKVDeployment, MultiThreadConcurrentDeploymentLifecycleStress) {
+    const auto p0 = MakeGlmVllmService("p0", 49000);
+    const auto p1 = MakeGlmVllmService("p1", 49001);
+    const auto p2 = MakeGlmVllmService("p2", 49002);
+    const auto p3 = MakeGlmVllmService("p3", 49003);
+    const auto store = MakeGlmMooncakeService("master", 49004);
+    const ContextKey context{"default", p0.model_name, "", 16};
+    const auto declaration_json = AscendPoolDeclaration();
+    const std::string declaration = declaration_json.toStyledString();
+
+    std::string error;
+    auto strategy = CreateHashStrategy(p0.hash_profile, &error);
+    ASSERT_NE(strategy, nullptr) << error;
+    std::vector<HashBlock> hashes;
+    ASSERT_EQ(strategy->Compute(context, Tokens(), std::nullopt, &hashes), "");
+    ASSERT_GE(hashes.size(), 3u);
+
+    SourceLayout binding;
+    ASSERT_EQ(ResolveVllmDeployment(p0, declaration, &binding), "");
+
+    const auto p0_batch = MakeAscendVllmBatch(hashes, 1, declaration);
+    const auto p1_batch = MakeAscendVllmBatch(hashes, 2, declaration);
+    const auto p2_batch = MakeAscendVllmBatch(hashes, 1, std::nullopt);
+
+    zmq::MooncakeEventBatch store_batch;
+    {
+        zmq::MooncakeStoredEvent stored;
+        stored.fields.backend_id = "master";
+        stored.fields.tenant_id = "default";
+        stored.fields.medium = "cpu";
+        stored.fields.model_name = "GLM-5.3-Flash-w8a8";
+        stored.object.object_key =
+            declaration_json["groups"][0]["key_prefixes"][0].asString() +
+            DigestToHex(hashes[0].digest);
+        store_batch.events.push_back({.event = zmq::MooncakeEvent(stored)});
+    }
+
+    constexpr int kRounds = 25;
+    for (int round = 0; round < kRounds; ++round) {
+        EventManager manager({}, 0);
+        PrefixCacheTable* index = manager.GetIndexer();
+        ASSERT_NE(index, nullptr);
+
+        const bool use_placeholder = (round % 2 == 0);
+        const bool stop_round = ((round / 2) % 2 == 1);
+
+        auto p0_handler = RegisterGlmEngine(manager, context, p0);
+        auto p1_handler = RegisterGlmEngine(manager, context, p1);
+        auto p2_handler =
+            RegisterGlmEngine(manager, context, p2, use_placeholder);
+        auto p3_handler =
+            RegisterGlmEngine(manager, context, p3, !use_placeholder);
+        ASSERT_NE(p0_handler, nullptr);
+        ASSERT_NE(p1_handler, nullptr);
+        ASSERT_NE(p2_handler, nullptr);
+        ASSERT_NE(p3_handler, nullptr);
+
+        const std::string store_key = kvevent::MakeServiceKey(
+            store.instance_id, store.tenant_id, store.dp_rank);
+        kvevent::EventManagerTestPeer::FakeActiveService(
+            manager, store_key, store, ResolveModelLayout(store));
+        auto store_handler =
+            kvevent::EventManagerTestPeer::HandlerFor(manager, store_key);
+        ASSERT_NE(store_handler, nullptr);
+
+        if (use_placeholder) {
+            ASSERT_EQ(p2_handler->HandleBatch(p2_batch, Metadata(p2)), "");
+        }
+
+        std::barrier start(8);
+        std::string err0;
+        std::string err1;
+        std::pair<bool, std::string> unsub_p3{false, ""};
+        {
+            std::jthread w0([&] {
+                start.arrive_and_wait();
+                for (int step = 0; step < 3; ++step) {
+                    const auto err =
+                        p0_handler->HandleBatch(p0_batch, Metadata(p0));
+                    if (err0.empty() && !err.empty()) {
+                        err0 = err;
+                    }
+                }
+            });
+            std::jthread w1([&] {
+                start.arrive_and_wait();
+                for (int step = 0; step < 3; ++step) {
+                    const auto err =
+                        p1_handler->HandleBatch(p1_batch, Metadata(p1));
+                    if (err1.empty() && !err.empty()) {
+                        err1 = err;
+                    }
+                }
+            });
+            std::jthread w2([&] {
+                start.arrive_and_wait();
+                for (int step = 0; step < 4; ++step) {
+                    (void)p2_handler->HandleBatch(p2_batch, Metadata(p2));
+                    (void)kvevent::KVEventHandlerTestPeer::GroupedContext(
+                        *p2_handler);
+                }
+            });
+            std::jthread w3([&] {
+                start.arrive_and_wait();
+                for (int step = 0; step < 4; ++step) {
+                    (void)p3_handler->AttachDeployment(binding);
+                    (void)kvevent::KVEventHandlerTestPeer::GroupedContext(
+                        *p3_handler);
+                }
+            });
+            std::jthread w4([&] {
+                start.arrive_and_wait();
+                for (int step = 0; step < 4; ++step) {
+                    store_handler->RefreshDeployment();
+                    (void)store_handler->HandleBatch(store_batch,
+                                                     Metadata(store));
+                    (void)kvevent::KVEventHandlerTestPeer::GroupedContext(
+                        *store_handler);
+                }
+            });
+            std::jthread w5([&] {
+                start.arrive_and_wait();
+                for (int step = 0; step < 4; ++step) {
+                    manager.PropagateDeployment(context, binding);
+                    manager.RefreshMooncakeDeployments(context);
+                    (void)index->Query(context, Tokens());
+                }
+            });
+            std::jthread w6([&] {
+                start.arrive_and_wait();
+                unsub_p3 = kvevent::EventManagerTestPeer::Unsubscribe(
+                    manager, p3.instance_id, p3.tenant_id, p3.dp_rank);
+            });
+            std::jthread w7([&] {
+                start.arrive_and_wait();
+                if (stop_round) {
+                    manager.Stop();
+                } else {
+                    for (int step = 0; step < 4; ++step) {
+                        (void)index->Query(context, Tokens());
+                        (void)kvevent::KVEventHandlerTestPeer::GroupedContext(
+                            *p0_handler);
+                        (void)kvevent::KVEventHandlerTestPeer::GroupedContext(
+                            *p1_handler);
+                    }
+                }
+            });
+        }
+
+        ASSERT_TRUE(unsub_p3.first)
+            << "round " << round << " " << unsub_p3.second;
+        EXPECT_EQ(unsub_p3.second, "") << "round " << round;
+        const std::string p3_key =
+            kvevent::MakeServiceKey(p3.instance_id, p3.tenant_id, p3.dp_rank);
+        EXPECT_EQ(kvevent::EventManagerTestPeer::HandlerFor(manager, p3_key),
+                  nullptr)
+            << "round " << round;
+        EXPECT_EQ(
+            kvevent::EventManagerTestPeer::CleanupQuarantinedCount(manager), 0u)
+            << "round " << round;
+        EXPECT_FALSE(p3_handler->AttachDeployment(binding))
+            << "round " << round;
+
+        if (stop_round) {
+            EXPECT_TRUE(manager.IsStopped()) << "round " << round;
+            EXPECT_FALSE(p0_handler->AttachDeployment(binding))
+                << "round " << round;
+            EXPECT_FALSE(p1_handler->AttachDeployment(binding))
+                << "round " << round;
+            EXPECT_FALSE(p2_handler->AttachDeployment(binding))
+                << "round " << round;
+        } else {
+            EXPECT_EQ(err0, "") << "round " << round;
+            EXPECT_EQ(err1, "") << "round " << round;
+            StoreAscendSharedBlocks(index, context, hashes, 2);
+            const auto hits = index->Query(context, Tokens());
+            ASSERT_EQ(hits.count("p0"), 1u) << "round " << round;
+            ASSERT_EQ(hits.count("p1"), 1u) << "round " << round;
+            ASSERT_EQ(hits.count("p2"), 1u) << "round " << round;
+            EXPECT_EQ(hits.count("p3"), 0u) << "round " << round;
+            EXPECT_EQ(hits.at("p0").device, 16) << "round " << round;
+            EXPECT_EQ(hits.at("p1").device, 32) << "round " << round;
+            EXPECT_EQ(hits.at("p0").cpu_share, 32) << "round " << round;
+            EXPECT_EQ(hits.at("p1").cpu_share, 32) << "round " << round;
+            EXPECT_EQ(hits.at("p2").cpu_share, 32) << "round " << round;
+            if (use_placeholder) {
+                EXPECT_EQ(hits.at("p2").device, 16) << "round " << round;
+            }
+        }
+    }
 }
 
 }  // namespace
