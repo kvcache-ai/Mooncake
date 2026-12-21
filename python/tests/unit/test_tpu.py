@@ -57,10 +57,17 @@ class FakeProvider:
 
 class TpuTest(unittest.TestCase):
     def setUp(self):
+        adapter_patch = mock.patch.object(tpu, "_adapter", None)
+        adapter_patch.start()
+        self.addCleanup(adapter_patch.stop)
+        env_patch = mock.patch.dict(os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop(tpu.ADAPTER_LIB_ENV, None)
+
         self.lib = FakeAdapterLib()
-        self.adapter = tpu.TpuAdapter(
-            path="/fake/libmooncake_tpu_pjrt.so", lib=self.lib
-        )
+        with mock.patch.object(tpu, "_load_adapter", return_value=self.lib):
+            self.adapter = tpu.TpuAdapter("/fake/libmooncake_tpu_pjrt.so")
         self.provider = FakeProvider()
 
     def test_prepare_registers_every_shard_and_binds_provider(self):
@@ -92,6 +99,17 @@ class TpuTest(unittest.TestCase):
         self.assertEqual(self.lib.registered, {})
         with self.assertRaises(ValueError):
             tpu.unregister(shards[0], adapter=self.adapter)
+
+    def test_unregister_nested(self):
+        shards = tpu.prepare(
+            [[1, 2], [3]], provider=self.provider, adapter=self.adapter
+        )
+
+        tpu.unregister(shards, adapter=self.adapter)
+        self.assertEqual(self.lib.registered, {})
+        self.assertEqual(sorted(self.lib.released), [1, 2, 3])
+        tpu.unregister([], adapter=self.adapter)
+        tpu.unregister([[]], adapter=self.adapter)
 
     def test_register_with_engine_passes_fake_addrs_and_sizes(self):
         shards = tpu.prepare([[1], [2]], provider=self.provider, adapter=self.adapter)
@@ -251,14 +269,6 @@ class TpuTest(unittest.TestCase):
             self.assertIsNone(self.lib.provider_path)
             self.assertEqual(self.lib.registered, {})
 
-    def test_prepare_injected_mock_adapter_does_not_bind_env_or_singleton(self):
-        with mock.patch.object(tpu, "_adapter", None), mock.patch.dict(
-            os.environ, {tpu.ADAPTER_LIB_ENV: "/somewhere/else.so"}, clear=True
-        ):
-            tpu.prepare([[1]], provider=self.provider, adapter=self.adapter)
-            self.assertEqual(os.environ[tpu.ADAPTER_LIB_ENV], "/somewhere/else.so")
-            self.assertIsNone(tpu._adapter)
-
     def test_get_adapter_concurrent_loads_once(self):
         entered = threading.Event()
         release = threading.Event()
@@ -395,9 +405,24 @@ class TpuTest(unittest.TestCase):
                 "tpu_sync.solutions.mooncake.torch.mooncake_provider"
             )
 
+    def test_framework_blank_env_falls_back_to_default(self):
+        for value in ("", "   "):
+            with self.subTest(value=value), mock.patch.dict(
+                os.environ, {tpu.FRAMEWORK_ENV: value}, clear=True
+            ), mock.patch.object(
+                tpu.importlib, "import_module", return_value=self.provider
+            ) as import_module:
+                tpu.prepare([[1]], adapter=self.adapter)
+                import_module.assert_called_once_with(
+                    "tpu_sync.solutions.mooncake.torch.mooncake_provider"
+                )
+
     def test_framework_validation(self):
-        with self.assertRaisesRegex(ValueError, "unsupported TPU framework"):
-            tpu.prepare([[1]], framework="flax", adapter=self.adapter)
+        for value in ("flax", "   "):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                ValueError, "unsupported TPU framework"
+            ):
+                tpu.prepare([[1]], framework=value, adapter=self.adapter)
         with self.assertRaisesRegex(ValueError, "not both"):
             tpu.prepare(
                 [[1]],

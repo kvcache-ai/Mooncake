@@ -49,7 +49,7 @@ import dataclasses
 import importlib
 import os
 import threading
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, Union
 
 # Environment variable TENT's TpuPjrtShim reads to locate the adapter.
 ADAPTER_LIB_ENV = "MC_TPU_PJRT_LIB"
@@ -113,10 +113,9 @@ def _load_adapter(path: str) -> ctypes.CDLL:
 class TpuAdapter:
     """Thin wrapper over the adapter's control API (tpu_pjrt_adapter.h)."""
 
-    def __init__(self, path: Optional[str] = None, lib: Any = None):
+    def __init__(self, path: Optional[str] = None):
         self.path = _normalize_adapter_path(path or default_adapter_path())
-        self._owns_lib = lib is None
-        self._lib = _load_adapter(self.path) if self._owns_lib else lib
+        self._lib = _load_adapter(self.path)
 
     def load_provider(self, provider_path: str) -> None:
         if self._lib.mc_tpu_adapter_load_provider(provider_path.encode()) != 0:
@@ -170,7 +169,7 @@ def _validate_adapter_path_locked(path: str) -> None:
 
 
 def _bind_adapter(adapter: TpuAdapter) -> None:
-    """Validates ``MC_TPU_PJRT_LIB`` and binds a real adapter for TENT."""
+    """Validates ``MC_TPU_PJRT_LIB`` and binds ``adapter`` for TENT."""
     global _adapter
     with _adapter_lock:
         _validate_adapter_path_locked(adapter.path)
@@ -205,7 +204,7 @@ def _default_provider(framework: Optional[str] = None) -> Any:
         (
             framework
             if framework is not None
-            else os.environ.get(FRAMEWORK_ENV) or DEFAULT_FRAMEWORK
+            else os.environ.get(FRAMEWORK_ENV, "").strip() or DEFAULT_FRAMEWORK
         )
         .strip()
         .lower()
@@ -256,7 +255,7 @@ def prepare(
     provider = provider if provider is not None else _default_provider(framework)
     if adapter is None:
         adapter = get_adapter()
-    elif getattr(adapter, "_owns_lib", False):
+    else:
         _bind_adapter(adapter)
     adapter.load_provider(provider.library_path())
 
@@ -273,23 +272,41 @@ def prepare(
     except Exception:
         for handle in pending:
             adapter.release_buffer(handle)
-        unregister([shard for per_array in out for shard in per_array], adapter=adapter)
+        unregister(out, adapter=adapter)
         raise
     return out
 
 
+def _flatten_shards(
+    shards: Union[Sequence[TpuShard], Sequence[Sequence[TpuShard]]],
+) -> List[TpuShard]:
+    flat: List[TpuShard] = []
+    for item in shards:
+        if isinstance(item, TpuShard):
+            flat.append(item)
+        else:
+            flat.extend(item)
+    return flat
+
+
 def unregister(
-    shards: Sequence[TpuShard], *, adapter: Optional[TpuAdapter] = None
+    shards: Union[Sequence[TpuShard], Sequence[Sequence[TpuShard]]],
+    *,
+    adapter: Optional[TpuAdapter] = None,
 ) -> None:
-    """Unregisters shards from the adapter; unregister them from the engine first."""
+    """Unregisters shards from the adapter; unregister them from the engine first.
+
+    Accepts either a flat sequence of ``TpuShard`` or the nested per-array
+    sequence returned by ``prepare()``.
+    """
     adapter = adapter if adapter is not None else get_adapter()
-    for shard in shards:
+    for shard in _flatten_shards(shards):
         adapter.unregister(shard.fake_addr)
 
 
 def register_with_engine(engine: Any, shards: Sequence[Sequence[TpuShard]]) -> None:
     """Registers every shard's fake address with a TransferEngine."""
-    flat = [shard for per_array in shards for shard in per_array]
+    flat = _flatten_shards(shards)
     if not flat:
         return
     rc = engine.batch_register_memory(

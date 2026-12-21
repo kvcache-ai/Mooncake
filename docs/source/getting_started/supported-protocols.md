@@ -605,9 +605,10 @@ Transfers at offsets the provider rejects fail; Mooncake never rounds them.
    and only then shut down the framework runtime that owns the device memory:
 
    ```python
-   flat = [shard for per_array in shards for shard in per_array]
-   engine.batch_unregister_memory([shard.fake_addr for shard in flat])
-   tpu.unregister(flat)  # The adapter then releases the provider handles.
+   engine.batch_unregister_memory(
+       [shard.fake_addr for per_array in shards for shard in per_array]
+   )
+   tpu.unregister(shards)  # The adapter then releases the provider handles.
    ```
 
 **Design notes:**
