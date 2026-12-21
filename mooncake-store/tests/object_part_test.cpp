@@ -334,11 +334,45 @@ TEST(EnvelopePartTest, ColdMetadataAllocatesLazilyAndReclaimsWhenIdle) {
     bare->SetSessionId("");
     EXPECT_FALSE(bare->HasColdMetadata());
 
+    // No-op soft-pin actions on a bare object must not allocate ColdMetadata.
+    bare->BeginSoftPinAction({SoftPinAction::PRESERVE, {}}, {rid});
+    EXPECT_FALSE(bare->HasPendingSoftPinAction());
+    EXPECT_FALSE(bare->HasColdMetadata());
+    bare->BeginSoftPinAction({SoftPinAction::DISABLE, {}}, {rid});
+    EXPECT_FALSE(bare->HasPendingSoftPinAction());
+    EXPECT_FALSE(bare->HasColdMetadata());
+    bare->BeginSoftPinAction(
+        {SoftPinAction::ENABLE, std::chrono::milliseconds::zero()}, {rid});
+    EXPECT_FALSE(bare->HasPendingSoftPinAction());
+    EXPECT_FALSE(bare->HasColdMetadata());
+
     bare->BeginSoftPinAction({SoftPinAction::ENABLE, std::chrono::seconds(10)},
                              {rid});
     EXPECT_TRUE(bare->HasPendingSoftPinAction());
     EXPECT_TRUE(bare->HasColdMetadata());
     bare->ClearPendingSoftPinAction();
+    EXPECT_FALSE(bare->HasPendingSoftPinAction());
+    EXPECT_FALSE(bare->HasColdMetadata());
+
+    // Overwriting a pending ENABLE with a no-op PRESERVE clears and reclaims.
+    bare->BeginSoftPinAction({SoftPinAction::ENABLE, std::chrono::seconds(10)},
+                             {rid});
+    EXPECT_TRUE(bare->HasPendingSoftPinAction());
+    bare->BeginSoftPinAction({SoftPinAction::PRESERVE, {}}, {rid});
+    EXPECT_FALSE(bare->HasPendingSoftPinAction());
+    EXPECT_FALSE(bare->HasColdMetadata());
+
+    // When a committed soft-pin already exists, DISABLE/PRESERVE still record
+    // a pending action so CommitPendingSoftPin can update or expire it.
+    ASSERT_TRUE(bare->ApplySoftPin(
+                        {SoftPinAction::ENABLE, std::chrono::seconds(60)}, now)
+                    .active);
+    bare->BeginSoftPinAction({SoftPinAction::DISABLE, {}}, {rid});
+    EXPECT_TRUE(bare->HasPendingSoftPinAction());
+    EXPECT_TRUE(bare->PendingSoftPinOwnsReplica(rid));
+    const auto committed_disable = bare->CommitPendingSoftPin(now);
+    EXPECT_FALSE(committed_disable.active);
+    EXPECT_EQ(committed_disable.metric_delta, -1);
     EXPECT_FALSE(bare->HasPendingSoftPinAction());
     EXPECT_FALSE(bare->HasColdMetadata());
 

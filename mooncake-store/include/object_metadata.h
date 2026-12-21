@@ -714,6 +714,12 @@ struct ObjectMetadata {
     void BeginSoftPinAction(
         const ResolvedSoftPinRequest& request,
         std::unordered_set<ReplicaID> eligible_replica_ids) {
+        if (!HasSoftPinRaw() &&
+            (request.action != SoftPinAction::ENABLE ||
+             request.ttl == std::chrono::milliseconds::zero())) {
+            ClearPendingSoftPinAction();
+            return;
+        }
         EnsureCold().pending_soft_pin_action = PendingSoftPinAction{
             request.action, request.ttl, std::move(eligible_replica_ids)};
     }
