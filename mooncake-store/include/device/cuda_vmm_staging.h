@@ -75,8 +75,7 @@ class CudaVmmStaging {
                                       const BatchWriteFn& staged_write_fn = {});
     std::optional<PutRes> TryBatchUpsert(
         const std::vector<VmmKeySlices>& keys, const ReplicateConfig& config,
-        const NativePutFn& native_fn,
-        const BatchWriteFn& staged_write_fn = {});
+        const NativePutFn& native_fn, const BatchWriteFn& staged_write_fn = {});
     std::optional<GetRes> TryBatchGet(const std::vector<VmmKeySlices>& keys,
                                       bool exact_size_match,
                                       const NativeGetFn& native_fn,

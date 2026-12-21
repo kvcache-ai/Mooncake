@@ -5285,13 +5285,13 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_native_locked(
                               "free or remap this buffer.";
             } else {
                 nof_uncertain = false;
-                LOG(WARNING) << "NoF memory registration failed for buffer "
-                             << buffer << ", size " << registration_size << ": "
-                             << toString(rc)
-                             << "; buffer stays registered with the transfer "
-                                "engine, but NoF I/O to it will fail. Use "
-                                "hugepage-backed memory for NoF, or set "
-                                "MC_NOF_BACKEND=none if NoF is not intended.";
+                LOG(WARNING)
+                    << "NoF memory registration failed for buffer " << buffer
+                    << ", size " << registration_size << ": " << toString(rc)
+                    << "; buffer stays registered with the transfer "
+                       "engine, but NoF I/O to it will fail. Use "
+                       "hugepage-backed memory for NoF, or set "
+                       "MC_NOF_BACKEND=none if NoF is not intended.";
             }
         }
         {
@@ -6514,13 +6514,12 @@ std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
             ks, config,
             [&](const std::vector<size_t> &idxs,
                 device::CudaVmmStaging::PutRes &out) {
-                const ReplicateConfig sub_cfg =
-                    config.HasPerKeyHints() ? config.ForKeySubset(idxs)
-                                            : config;
-                auto nr = batch_put_from_native(PickSubset(keys, idxs),
-                                                PickSubset(buffers, idxs),
-                                                PickSubset(sizes, idxs),
-                                                sub_cfg);
+                const ReplicateConfig sub_cfg = config.HasPerKeyHints()
+                                                    ? config.ForKeySubset(idxs)
+                                                    : config;
+                auto nr = batch_put_from_native(
+                    PickSubset(keys, idxs), PickSubset(buffers, idxs),
+                    PickSubset(sizes, idxs), sub_cfg);
                 for (size_t j = 0; j < idxs.size() && j < nr.size(); ++j)
                     out[idxs[j]] = nr[j];
             });
@@ -6788,13 +6787,12 @@ RealClient::batch_upsert_from_internal(const std::vector<std::string> &keys,
             ks, config,
             [&](const std::vector<size_t> &idxs,
                 device::CudaVmmStaging::PutRes &out) {
-                const ReplicateConfig sub_cfg =
-                    config.HasPerKeyHints() ? config.ForKeySubset(idxs)
-                                            : config;
-                auto nr = batch_upsert_from_native(PickSubset(keys, idxs),
-                                                   PickSubset(buffers, idxs),
-                                                   PickSubset(sizes, idxs),
-                                                   sub_cfg);
+                const ReplicateConfig sub_cfg = config.HasPerKeyHints()
+                                                    ? config.ForKeySubset(idxs)
+                                                    : config;
+                auto nr = batch_upsert_from_native(
+                    PickSubset(keys, idxs), PickSubset(buffers, idxs),
+                    PickSubset(sizes, idxs), sub_cfg);
                 for (size_t j = 0; j < idxs.size() && j < nr.size(); ++j)
                     out[idxs[j]] = nr[j];
             });
@@ -7144,8 +7142,8 @@ RealClient::batch_get_into_dummy_helper(
     // Hold teardown_mutex_ before dummy_client_mutex_ (strict lock order) for
     // the entire operation to prevent teardown or SHM unmap while
     // batch_get_into_internal is using the translated buffers.
-    auto lifetime_lock = std::make_shared<std::shared_lock<std::shared_mutex>>(
-        teardown_mutex_);
+    auto lifetime_lock =
+        std::make_shared<std::shared_lock<std::shared_mutex>>(teardown_mutex_);
     auto lock = std::make_shared<std::shared_lock<std::shared_mutex>>(
         dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
@@ -9682,9 +9680,9 @@ RealClient::batch_upsert_from_multi_buffers_internal(
             ks, config,
             [&](const std::vector<size_t> &idxs,
                 device::CudaVmmStaging::PutRes &out) {
-                const ReplicateConfig sub_cfg =
-                    config.HasPerKeyHints() ? config.ForKeySubset(idxs)
-                                            : config;
+                const ReplicateConfig sub_cfg = config.HasPerKeyHints()
+                                                    ? config.ForKeySubset(idxs)
+                                                    : config;
                 auto nr = BatchWriteFromMultiBuffers(
                     client_, PickSubset(keys, idxs),
                     PickSubset(all_buffers, idxs), PickSubset(all_sizes, idxs),
@@ -9696,9 +9694,9 @@ RealClient::batch_upsert_from_multi_buffers_internal(
             [&](const std::vector<std::string> &ck,
                 const std::vector<void *> &cb, const std::vector<size_t> &cs,
                 const ReplicateConfig &ccfg) {
-                return BatchWriteContiguousFromStaging(
-                    client_, ck, cb, cs, ccfg, stage_nonlocal,
-                    &Client::BatchUpsert);
+                return BatchWriteContiguousFromStaging(client_, ck, cb, cs,
+                                                       ccfg, stage_nonlocal,
+                                                       &Client::BatchUpsert);
             });
         if (staged) return *staged;
     }
@@ -9747,9 +9745,9 @@ RealClient::batch_put_from_multi_buffers_internal(
             ks, config,
             [&](const std::vector<size_t> &idxs,
                 device::CudaVmmStaging::PutRes &out) {
-                const ReplicateConfig sub_cfg =
-                    config.HasPerKeyHints() ? config.ForKeySubset(idxs)
-                                            : config;
+                const ReplicateConfig sub_cfg = config.HasPerKeyHints()
+                                                    ? config.ForKeySubset(idxs)
+                                                    : config;
                 auto nr = BatchWriteFromMultiBuffers(
                     client_, PickSubset(keys, idxs),
                     PickSubset(all_buffers, idxs), PickSubset(all_sizes, idxs),
@@ -9761,9 +9759,9 @@ RealClient::batch_put_from_multi_buffers_internal(
             [&](const std::vector<std::string> &ck,
                 const std::vector<void *> &cb, const std::vector<size_t> &cs,
                 const ReplicateConfig &ccfg) {
-                return BatchWriteContiguousFromStaging(
-                    client_, ck, cb, cs, ccfg, stage_nonlocal,
-                    &Client::BatchPut);
+                return BatchWriteContiguousFromStaging(client_, ck, cb, cs,
+                                                       ccfg, stage_nonlocal,
+                                                       &Client::BatchPut);
             });
         if (staged) return *staged;
     }

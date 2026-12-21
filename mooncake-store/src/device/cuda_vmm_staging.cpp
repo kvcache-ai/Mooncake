@@ -68,8 +68,8 @@ bool IsTransportRegError(ErrorCode ec) noexcept {
 
 struct ThreadCtxRestorer {
     CUcontext saved = nullptr;
-    bool ok = isCudaDriverAvailable() &&
-              CU(cuCtxGetCurrent)(&saved) == CUDA_SUCCESS;
+    bool ok =
+        isCudaDriverAvailable() && CU(cuCtxGetCurrent)(&saved) == CUDA_SUCCESS;
     ~ThreadCtxRestorer() noexcept {
         CUcontext cur = nullptr;
         if (ok && CU(cuCtxGetCurrent)(&cur) == CUDA_SUCCESS && cur != saved) {
@@ -739,13 +739,13 @@ struct CudaVmmStaging::Impl {
         if (CU(cuDeviceGet)(&cs->dev, dev_ord) != CUDA_SUCCESS) return nullptr;
 
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 11030
-        int fo = 0;
+        int opts = 0;
         int ord = 0;
         if (CU(cuDeviceGetAttribute)(
-                &fo, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS,
+                &opts, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS,
                 cs->dev) == CUDA_SUCCESS) {
             cs->flush_gdr =
-                (fo & CU_FLUSH_GPU_DIRECT_RDMA_WRITES_OPTION_HOST) != 0;
+                (opts & CU_FLUSH_GPU_DIRECT_RDMA_WRITES_OPTION_HOST) != 0;
         }
         if (CU(cuDeviceGetAttribute)(
                 &ord, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING,
@@ -782,28 +782,27 @@ struct CudaVmmStaging::Impl {
             size_t fv = 0;
             size_t tv = 0;
             const size_t db = kInitDescCap * sizeof(SliceDesc);
-            bool ok = CU(cuMemGetInfo)(&fv, &tv) == CUDA_SUCCESS &&
-                      fv >= cfg.staging_bytes * 2u + db * 2u + kVramHeadroom &&
-                      CU(cuModuleLoadData)(&cs->mod, kCudaVmmKernelsPtx) ==
-                          CUDA_SUCCESS &&
-                      CU(cuModuleGetFunction)(&cs->fn[0], cs->mod,
-                                              "vmm_gather_kernel") ==
-                          CUDA_SUCCESS &&
-                      CU(cuModuleGetFunction)(&cs->fn[1], cs->mod,
-                                              "vmm_scatter_kernel") ==
-                          CUDA_SUCCESS;
+            bool ok =
+                CU(cuMemGetInfo)(&fv, &tv) == CUDA_SUCCESS &&
+                fv >= cfg.staging_bytes * 2u + db * 2u + kVramHeadroom &&
+                CU(cuModuleLoadData)(&cs->mod, kCudaVmmKernelsPtx) ==
+                    CUDA_SUCCESS &&
+                CU(cuModuleGetFunction)(&cs->fn[0], cs->mod,
+                                        "vmm_gather_kernel") == CUDA_SUCCESS &&
+                CU(cuModuleGetFunction)(&cs->fn[1], cs->mod,
+                                        "vmm_scatter_kernel") == CUDA_SUCCESS;
             for (int i = 0; ok && i < 2; ++i) {
                 unsigned int sync = 1u;
                 void* hd = nullptr;
                 auto& d = cs->dir[i];
-                ok = CU(cuMemAlloc)(&d.gpu, cfg.staging_bytes) ==
-                         CUDA_SUCCESS &&
-                     CU(cuPointerSetAttribute)(&sync,
-                                               CU_POINTER_ATTRIBUTE_SYNC_MEMOPS,
-                                               d.gpu) == CUDA_SUCCESS &&
-                     CU(cuMemHostAlloc)(&hd, db, CU_MEMHOSTALLOC_PORTABLE) ==
-                         CUDA_SUCCESS &&
-                     CU(cuMemAlloc)(&d.d_descs, db) == CUDA_SUCCESS;
+                ok =
+                    CU(cuMemAlloc)(&d.gpu, cfg.staging_bytes) == CUDA_SUCCESS &&
+                    CU(cuPointerSetAttribute)(&sync,
+                                              CU_POINTER_ATTRIBUTE_SYNC_MEMOPS,
+                                              d.gpu) == CUDA_SUCCESS &&
+                    CU(cuMemHostAlloc)(&hd, db, CU_MEMHOSTALLOC_PORTABLE) ==
+                        CUDA_SUCCESS &&
+                    CU(cuMemAlloc)(&d.d_descs, db) == CUDA_SUCCESS;
                 if (ok) {
                     d.h_descs = static_cast<SliceDesc*>(hd);
                     d.desc_cap = kInitDescCap;
@@ -958,13 +957,13 @@ struct CudaVmmStaging::Impl {
                 if (d.tier == VmmStageTier::Tier1GpuDirect) {
                     if (n_descs > 0) ok = LaunchKernel(cs->fn[dir], d, n_descs);
                     for (size_t i = 0; ok && i < hops.size(); ++i) {
-                        ok = (is_put ? CU(cuMemcpyHtoDAsync)(
-                                           d.gpu + hops[i].off, hops[i].ptr,
-                                           hops[i].len, d.stream)
-                                     : CU(cuMemcpyDtoHAsync)(
-                                           hops[i].ptr, d.gpu + hops[i].off,
-                                           hops[i].len, d.stream)) ==
-                             CUDA_SUCCESS;
+                        ok = (is_put
+                                  ? CU(cuMemcpyHtoDAsync)(d.gpu + hops[i].off,
+                                                          hops[i].ptr,
+                                                          hops[i].len, d.stream)
+                                  : CU(cuMemcpyDtoHAsync)(
+                                        hops[i].ptr, d.gpu + hops[i].off,
+                                        hops[i].len, d.stream)) == CUDA_SUCCESS;
                     }
                 } else if (n_descs > 0) {
                     ok = is_put
@@ -992,10 +991,9 @@ struct CudaVmmStaging::Impl {
                      (is_put ? CU(cuMemcpyDtoHAsync)(hs + dops[i].off, dp,
                                                      dops[i].len,
                                                      scs->dir[dir].stream)
-                             : CU(cuMemcpyHtoDAsync)(dp, hs + dops[i].off,
-                                                     dops[i].len,
-                                                     scs->dir[dir].stream)) ==
-                         CUDA_SUCCESS &&
+                             : CU(cuMemcpyHtoDAsync)(
+                                   dp, hs + dops[i].off, dops[i].len,
+                                   scs->dir[dir].stream)) == CUDA_SUCCESS &&
                      g.Release();
             }
         }
@@ -1176,18 +1174,17 @@ struct CudaVmmStaging::Impl {
                         } else {
                             CtxStage* scs =
                                 cs ? cs : EnsureCtxStage(r.dev, r.ctx);
-                            if (!scs ||
-                                scs->dir[dir].st != StageState::Ready) {
+                            if (!scs || scs->dir[dir].st != StageState::Ready) {
                                 ok = false;
                             } else {
                                 dops.push_back(
                                     {scs, kd->ks->buffers[s], off, n});
-                                if (!cs &&
-                                    std::none_of(
-                                        streams.begin(), streams.end(),
-                                        [&](const StreamRef& e) {
-                                            return e.st == scs->dir[dir].stream;
-                                        })) {
+                                if (!cs && std::none_of(
+                                               streams.begin(), streams.end(),
+                                               [&](const StreamRef& e) {
+                                                   return e.st ==
+                                                          scs->dir[dir].stream;
+                                               })) {
                                     streams.push_back({scs->ctx,
                                                        scs->dir[dir].stream,
                                                        &scs->dir[dir].st});
@@ -1255,9 +1252,9 @@ struct CudaVmmStaging::Impl {
                             transfer_fail = true;
                         }
                     } else {
-                        (*put_out)[cdescs[k]->orig] = tl::unexpected(
-                            threw ? ErrorCode::TRANSFER_FAIL
-                                  : ErrorCode::INTERNAL_ERROR);
+                        (*put_out)[cdescs[k]->orig] =
+                            tl::unexpected(threw ? ErrorCode::TRANSFER_FAIL
+                                                 : ErrorCode::INTERNAL_ERROR);
                     }
                 }
                 if (transfer_fail) {
@@ -1342,9 +1339,8 @@ struct CudaVmmStaging::Impl {
                     if (drain_failed) QuarantineChunkEntries(cdescs);
                 }
                 for (const auto& [idx, got] : pending) {
-                    (*get_out)[idx] =
-                        ok ? tl::expected<int64_t, ErrorCode>(got)
-                           : tl::unexpected(slice_err);
+                    (*get_out)[idx] = ok ? tl::expected<int64_t, ErrorCode>(got)
+                                         : tl::unexpected(slice_err);
                 }
                 if (!ok && d.st == StageState::Poisoned) return fail_from(pos);
             }
@@ -1785,8 +1781,8 @@ std::optional<tl::expected<void, ErrorCode>> CudaVmmStaging::UnregisterBuffer(
             return tl::unexpected(ErrorCode::NOT_REGISTERED);
         }
         if (entry->quarantined) {
-            LOG(ERROR) << "Refusing to unregister quarantined buffer "
-                       << buffer << " (unconfirmed GPU stream drain)";
+            LOG(ERROR) << "Refusing to unregister quarantined buffer " << buffer
+                       << " (unconfirmed GPU stream drain)";
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
         entry->st = RegSt::Retiring;
@@ -1796,8 +1792,8 @@ std::optional<tl::expected<void, ErrorCode>> CudaVmmStaging::UnregisterBuffer(
             entry->unreg_in_progress = false;
             lk.unlock();
             impl_->reg_cv.notify_all();
-            LOG(ERROR) << "Refusing to unregister quarantined buffer "
-                       << buffer << " (GPU stream drain failed during op)";
+            LOG(ERROR) << "Refusing to unregister quarantined buffer " << buffer
+                       << " (GPU stream drain failed during op)";
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
         mode = entry->mode;

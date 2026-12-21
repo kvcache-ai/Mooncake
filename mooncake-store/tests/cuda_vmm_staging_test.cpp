@@ -63,8 +63,8 @@ TEST(CudaVmmStagingConfigTest, DefaultsWhenUnset) {
     ScopedEnvVar e1(
         CudaVmmStagingEnvironmentVariables::MC_STORE_VMM_STAGING_BYTES,
         nullptr);
-    ScopedEnvVar e2(
-        CudaVmmStagingEnvironmentVariables::MC_STORE_VMM_FORCE_TIER, nullptr);
+    ScopedEnvVar e2(CudaVmmStagingEnvironmentVariables::MC_STORE_VMM_FORCE_TIER,
+                    nullptr);
     auto cfg = CudaVmmStagingConfig::FromEnvironment();
     EXPECT_EQ(cfg.staging_bytes, CudaVmmStagingConfig::kDefaultStagingBytes);
     EXPECT_EQ(cfg.force_tier, 0);
@@ -163,8 +163,8 @@ void FillUniquePattern(uint8_t* dst, size_t n, uint64_t key_id,
     size_t off = 0;
     uint64_t word = 0;
     while (off < n) {
-        const uint64_t h = SplitMix64((key_id << 40) ^ (layer_id << 24) ^
-                                      (salt << 56) ^ word);
+        const uint64_t h =
+            SplitMix64((key_id << 40) ^ (layer_id << 24) ^ (salt << 56) ^ word);
         const size_t chunk = std::min(sizeof(h), n - off);
         std::memcpy(dst + off, &h, chunk);
         off += chunk;
@@ -209,7 +209,7 @@ struct MockStore {
     CUcontext ctx = nullptr;
     std::mutex mu;
     std::unordered_map<void*, size_t> native_regs;
-    std::unordered_map<std::string, std::vector<uint8_t>> kv;
+    std::unordered_map<std::string, std::vector<uint8_t> > kv;
     bool reject_gpu_reg = false;
     bool reject_host_reg = false;
     bool throw_on_gpu_reg = false;
@@ -222,9 +222,9 @@ struct MockStore {
     bool poison_staging_on_get = true;
     int put_calls = 0;
     int upsert_calls = 0;
-    std::vector<std::vector<std::string>> observed_group_ids;
-    std::vector<std::vector<std::string>> observed_session_ids;
-    std::vector<std::vector<std::string>> observed_write_keys;
+    std::vector<std::vector<std::string> > observed_group_ids;
+    std::vector<std::vector<std::string> > observed_session_ids;
+    std::vector<std::vector<std::string> > observed_write_keys;
     std::function<void()> on_put_hook;
 
     struct ScopedCtx {
@@ -265,10 +265,11 @@ struct MockStore {
         return true;
     }
 
-    device::CudaVmmStaging::PutRes DoWrite(
-        bool is_upsert, const std::vector<std::string>& keys,
-        const std::vector<void*>& bufs, const std::vector<size_t>& sizes,
-        const ReplicateConfig& cfg) {
+    device::CudaVmmStaging::PutRes DoWrite(bool is_upsert,
+                                           const std::vector<std::string>& keys,
+                                           const std::vector<void*>& bufs,
+                                           const std::vector<size_t>& sizes,
+                                           const ReplicateConfig& cfg) {
         if (on_put_hook) on_put_hook();
         {
             std::lock_guard lk(mu);
@@ -435,9 +436,9 @@ struct VmmAlloc {
     size_t gran = 0;
     CUmemGenericAllocationHandle handle = 0;
 
-    bool Create(int dev, size_t req_bytes,
-                CUmemAccess_flags access_flags =
-                    CU_MEM_ACCESS_FLAGS_PROT_READWRITE) {
+    bool Create(
+        int dev, size_t req_bytes,
+        CUmemAccess_flags access_flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE) {
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -497,9 +498,9 @@ TEST(CudaVmmRegistrationTableTest, RejectsAllOverlapGeometriesAndBadInputs) {
 
     EXPECT_FALSE(staging.RegisterBuffer(nullptr, 64).has_value());
     EXPECT_FALSE(staging.RegisterBuffer(base, 0).has_value());
-    EXPECT_FALSE(staging.RegisterBuffer(
-                            reinterpret_cast<void*>(~uintptr_t{0} - 15), 32)
-                     .has_value());
+    EXPECT_FALSE(
+        staging.RegisterBuffer(reinterpret_cast<void*>(~uintptr_t{0} - 15), 32)
+            .has_value());
 
     ASSERT_TRUE(staging.RegisterBuffer(base, 1024).has_value());
     // 1. Identical range / same base
@@ -598,9 +599,9 @@ TEST(CudaVmmGpuIntegrationTest, FiftySevenLayerVmmRoundTripAllThreeTiers) {
 
         std::vector<device::VmmKeySlices> gks = {
             {&key, get_bufs.data(), szs.data(), kLayers}};
-        auto gres = staging.TryBatchGet(
-            gks, /*exact_size_match=*/true,
-            [](const std::vector<size_t>&, auto&) {});
+        auto gres =
+            staging.TryBatchGet(gks, /*exact_size_match=*/true,
+                                [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(gres.has_value());
         ASSERT_EQ(gres->size(), 1u);
         ASSERT_TRUE((*gres)[0].has_value()) << "tier=" << tier;
@@ -651,13 +652,11 @@ TEST(CudaVmmGpuIntegrationTest, AutoTierFallbackAndVmmValidation) {
         void* gbuf = reinterpret_cast<void*>(vmm.ptr + 131072);
         size_t sz = src.size();
         ReplicateConfig rc{};
-        auto pr = staging.TryBatchPut(
-            {{&k, &pbuf, &sz, 1}}, rc,
-            [](const std::vector<size_t>&, auto&) {});
+        auto pr = staging.TryBatchPut({{&k, &pbuf, &sz, 1}}, rc,
+                                      [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(pr && (*pr)[0].has_value());
-        auto gr = staging.TryBatchGet(
-            {{&k, &gbuf, &sz, 1}}, true,
-            [](const std::vector<size_t>&, auto&) {});
+        auto gr = staging.TryBatchGet({{&k, &gbuf, &sz, 1}}, true,
+                                      [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(gr && (*gr)[0].has_value());
         ASSERT_EQ(CU(cuMemcpyDtoH)(dst.data(), vmm.ptr + 131072, dst.size()),
                   CUDA_SUCCESS);
@@ -688,13 +687,11 @@ TEST(CudaVmmGpuIntegrationTest, AutoTierFallbackAndVmmValidation) {
         void* gbuf = reinterpret_cast<void*>(vmm.ptr + 131072);
         size_t sz = src.size();
         ReplicateConfig rc{};
-        auto pr = staging.TryBatchPut(
-            {{&k, &pbuf, &sz, 1}}, rc,
-            [](const std::vector<size_t>&, auto&) {});
+        auto pr = staging.TryBatchPut({{&k, &pbuf, &sz, 1}}, rc,
+                                      [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(pr && (*pr)[0].has_value());
-        auto gr = staging.TryBatchGet(
-            {{&k, &gbuf, &sz, 1}}, true,
-            [](const std::vector<size_t>&, auto&) {});
+        auto gr = staging.TryBatchGet({{&k, &gbuf, &sz, 1}}, true,
+                                      [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(gr && (*gr)[0].has_value());
         ASSERT_EQ(CU(cuMemcpyDtoH)(dst.data(), vmm.ptr + 131072, dst.size()),
                   CUDA_SUCCESS);
@@ -745,8 +742,8 @@ TEST(CudaVmmGpuIntegrationTest, AutoTierFallbackAndVmmValidation) {
         cfg.staging_bytes = 4ULL << 20;
         device::CudaVmmStaging staging(store.MakeBackend(), cfg);
 
-        auto r = staging.RegisterBuffer(reinterpret_cast<void*>(regular_gpu),
-                                        65536);
+        auto r =
+            staging.RegisterBuffer(reinterpret_cast<void*>(regular_gpu), 65536);
         EXPECT_FALSE(r.has_value());
         EXPECT_FALSE(staging.HasVmmBuffers());
         EXPECT_TRUE(staging.Shutdown());
@@ -824,12 +821,10 @@ TEST(CudaVmmGpuIntegrationTest, Unaligned1ByteMixedHostSentinelsAndOversize) {
     FillUniquePattern(reg_host_src.data(), reg_host_src.size(), 9, 1);
     std::vector<uint8_t> reg_host_dst(128, 0xDE);  // Sentinel 0xDE
     std::vector<uint8_t> unreg_host(64, 0x3C);
-    ASSERT_TRUE(
-        staging.RegisterBuffer(reg_host_src.data(), reg_host_src.size())
-            .has_value());
-    ASSERT_TRUE(
-        staging.RegisterBuffer(reg_host_dst.data(), reg_host_dst.size())
-            .has_value());
+    ASSERT_TRUE(staging.RegisterBuffer(reg_host_src.data(), reg_host_src.size())
+                    .has_value());
+    ASSERT_TRUE(staging.RegisterBuffer(reg_host_dst.data(), reg_host_dst.size())
+                    .has_value());
 
     // Actual 1-byte slice + 7B + 13B + 17B (host) + 65537B = 65575 bytes.
     constexpr size_t kSrcArea = 131072;
@@ -851,9 +846,8 @@ TEST(CudaVmmGpuIntegrationTest, Unaligned1ByteMixedHostSentinelsAndOversize) {
     constexpr size_t kTotalMix = 1 + 7 + 13 + 17 + 65537;
 
     ReplicateConfig rc{};
-    auto pres = staging.TryBatchPut(
-        {{&k_mix, put_bufs, mix_szs, 5}}, rc,
-        [](const std::vector<size_t>&, auto&) {});
+    auto pres = staging.TryBatchPut({{&k_mix, put_bufs, mix_szs, 5}}, rc,
+                                    [](const std::vector<size_t>&, auto&) {});
     ASSERT_TRUE(pres.has_value());
     ASSERT_TRUE((*pres)[0].has_value());
 
@@ -863,9 +857,9 @@ TEST(CudaVmmGpuIntegrationTest, Unaligned1ByteMixedHostSentinelsAndOversize) {
                          reinterpret_cast<void*>(vmm.ptr + kDstBase + 103),
                          reg_host_dst.data() + 11,
                          reinterpret_cast<void*>(vmm.ptr + kDstBase + 4099)};
-    auto gres = staging.TryBatchGet(
-        {{&k_mix, get_bufs, mix_szs, 5}}, /*exact_size_match=*/true,
-        [](const std::vector<size_t>&, auto&) {});
+    auto gres = staging.TryBatchGet({{&k_mix, get_bufs, mix_szs, 5}},
+                                    /*exact_size_match=*/true,
+                                    [](const std::vector<size_t>&, auto&) {});
     ASSERT_TRUE(gres.has_value());
     ASSERT_TRUE((*gres)[0].has_value());
     EXPECT_EQ(*(*gres)[0], static_cast<int64_t>(kTotalMix));
@@ -893,17 +887,16 @@ TEST(CudaVmmGpuIntegrationTest, Unaligned1ByteMixedHostSentinelsAndOversize) {
     EXPECT_EQ(reg_host_dst[28], 0xDE);
     // Slice 4: 65537B at dst+4099 from src+2049
     EXPECT_EQ(dev_dst[4098], 0xDE);
-    EXPECT_EQ(
-        std::memcmp(dev_dst.data() + 4099, dev_init.data() + 2049, 65537), 0);
+    EXPECT_EQ(std::memcmp(dev_dst.data() + 4099, dev_init.data() + 2049, 65537),
+              0);
     EXPECT_EQ(dev_dst[4099 + 65537], 0xDE);
 
     // Mixed VMM + unregistered host slice MUST be rejected.
     std::string k_bad = "mix_unreg";
     void* bad_bufs[2] = {vmm_ptr, unreg_host.data()};
     size_t bad_szs[2] = {32, 32};
-    auto bres = staging.TryBatchPut(
-        {{&k_bad, bad_bufs, bad_szs, 2}}, rc,
-        [](const std::vector<size_t>&, auto&) {});
+    auto bres = staging.TryBatchPut({{&k_bad, bad_bufs, bad_szs, 2}}, rc,
+                                    [](const std::vector<size_t>&, auto&) {});
     ASSERT_TRUE(bres.has_value());
     EXPECT_FALSE((*bres)[0].has_value());
     EXPECT_EQ((*bres)[0].error(), ErrorCode::INVALID_PARAMS);
@@ -914,9 +907,9 @@ TEST(CudaVmmGpuIntegrationTest, Unaligned1ByteMixedHostSentinelsAndOversize) {
     void* get_exact_bufs[2] = {reinterpret_cast<void*>(vmm.ptr + 524288),
                                reinterpret_cast<void*>(vmm.ptr + 655360)};
     size_t get_exact_szs[2] = {65536, 65536};  // > kTotalMix
-    auto eg = staging.TryBatchGet(
-        {{&k_mix, get_exact_bufs, get_exact_szs, 2}}, /*exact_size_match=*/true,
-        [](const std::vector<size_t>&, auto&) {});
+    auto eg = staging.TryBatchGet({{&k_mix, get_exact_bufs, get_exact_szs, 2}},
+                                  /*exact_size_match=*/true,
+                                  [](const std::vector<size_t>&, auto&) {});
     ASSERT_TRUE(eg.has_value());
     ASSERT_FALSE((*eg)[0].has_value());
     EXPECT_EQ((*eg)[0].error(), ErrorCode::INVALID_PARAMS);
@@ -950,9 +943,9 @@ TEST(CudaVmmGpuIntegrationTest, Unaligned1ByteMixedHostSentinelsAndOversize) {
     EXPECT_EQ((*eg2)[0].error(), ErrorCode::INVALID_PARAMS);
 
     // Subsequent correctly sized multi-buffer GET must immediately succeed!
-    auto eg_ok = staging.TryBatchGet(
-        {{&k_mix, get_bufs, mix_szs, 5}}, /*exact_size_match=*/true,
-        [](const std::vector<size_t>&, auto&) {});
+    auto eg_ok = staging.TryBatchGet({{&k_mix, get_bufs, mix_szs, 5}},
+                                     /*exact_size_match=*/true,
+                                     [](const std::vector<size_t>&, auto&) {});
     ASSERT_TRUE(eg_ok.has_value());
     ASSERT_TRUE((*eg_ok)[0].has_value());
     EXPECT_EQ(*(*eg_ok)[0], static_cast<int64_t>(kTotalMix));
@@ -960,9 +953,9 @@ TEST(CudaVmmGpuIntegrationTest, Unaligned1ByteMixedHostSentinelsAndOversize) {
     // Single-buffer GET still allows short reads (exact_size_match=false).
     void* short_buf[1] = {reinterpret_cast<void*>(vmm.ptr + 786432)};
     size_t short_sz[1] = {131072};
-    auto sg = staging.TryBatchGet(
-        {{&k_mix, short_buf, short_sz, 1}}, /*exact_size_match=*/false,
-        [](const std::vector<size_t>&, auto&) {});
+    auto sg = staging.TryBatchGet({{&k_mix, short_buf, short_sz, 1}},
+                                  /*exact_size_match=*/false,
+                                  [](const std::vector<size_t>&, auto&) {});
     ASSERT_TRUE(sg.has_value());
     ASSERT_TRUE((*sg)[0].has_value());
     EXPECT_EQ(*(*sg)[0], static_cast<int64_t>(kTotalMix));
@@ -970,9 +963,9 @@ TEST(CudaVmmGpuIntegrationTest, Unaligned1ByteMixedHostSentinelsAndOversize) {
     // Malformed / overflowing multi-buffer slice sum rejected cleanly.
     void* ovf_bufs[2] = {vmm_ptr, vmm_ptr};
     size_t ovf_szs[2] = {std::numeric_limits<size_t>::max() - 15, 32};
-    auto og = staging.TryBatchGet(
-        {{&k_mix, ovf_bufs, ovf_szs, 2}}, /*exact_size_match=*/true,
-        [](const std::vector<size_t>&, auto&) {});
+    auto og = staging.TryBatchGet({{&k_mix, ovf_bufs, ovf_szs, 2}},
+                                  /*exact_size_match=*/true,
+                                  [](const std::vector<size_t>&, auto&) {});
     ASSERT_TRUE(og.has_value());
     EXPECT_FALSE((*og)[0].has_value());
     EXPECT_EQ((*og)[0].error(), ErrorCode::INVALID_PARAMS);
@@ -1002,9 +995,9 @@ TEST(CudaVmmGpuIntegrationTest, Unaligned1ByteMixedHostSentinelsAndOversize) {
     EXPECT_FALSE((*poisoned_put)[0].has_value());
     EXPECT_EQ((*poisoned_put)[0].error(), ErrorCode::INTERNAL_ERROR);
 
-    auto healthy_get = staging.TryBatchGet(
-        {{&k0, b0, s0, 1}}, /*exact_size_match=*/false,
-        [](const std::vector<size_t>&, auto&) {});
+    auto healthy_get =
+        staging.TryBatchGet({{&k0, b0, s0, 1}}, /*exact_size_match=*/false,
+                            [](const std::vector<size_t>&, auto&) {});
     ASSERT_TRUE(healthy_get.has_value());
     EXPECT_TRUE((*healthy_get)[0].has_value());
 
@@ -1047,26 +1040,24 @@ TEST(CudaVmmGpuIntegrationTest, UpsertPerKeyHintsAndQuarantineTests) {
         std::string kup = "upsert_key";
         size_t sz4k = v1.size();
         ReplicateConfig rc{};
-        auto p1 = staging.TryBatchPut(
-            {{&kup, &vmm_ptr, &sz4k, 1}}, rc,
-            [](const std::vector<size_t>&, auto&) {});
+        auto p1 = staging.TryBatchPut({{&kup, &vmm_ptr, &sz4k, 1}}, rc,
+                                      [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(p1 && (*p1)[0].has_value());
         EXPECT_EQ(store.put_calls, 1);
         EXPECT_EQ(store.upsert_calls, 0);
 
         ASSERT_EQ(CU(cuMemcpyHtoD)(vmm.ptr, v2.data(), v2.size()),
                   CUDA_SUCCESS);
-        auto u1 = staging.TryBatchUpsert(
-            {{&kup, &vmm_ptr, &sz4k, 1}}, rc,
-            [](const std::vector<size_t>&, auto&) {});
+        auto u1 =
+            staging.TryBatchUpsert({{&kup, &vmm_ptr, &sz4k, 1}}, rc,
+                                   [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(u1 && (*u1)[0].has_value());
         EXPECT_EQ(store.put_calls, 1);     // Never forwarded to PUT!
         EXPECT_EQ(store.upsert_calls, 1);  // Routed to UPSERT!
 
         void* gdst = reinterpret_cast<void*>(vmm.ptr + 8192);
-        auto gr = staging.TryBatchGet(
-            {{&kup, &gdst, &sz4k, 1}}, true,
-            [](const std::vector<size_t>&, auto&) {});
+        auto gr = staging.TryBatchGet({{&kup, &gdst, &sz4k, 1}}, true,
+                                      [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(gr && (*gr)[0].has_value());
         ASSERT_EQ(CU(cuMemcpyDtoH)(out.data(), vmm.ptr + 8192, out.size()),
                   CUDA_SUCCESS);
@@ -1152,17 +1143,15 @@ TEST(CudaVmmGpuIntegrationTest, UpsertPerKeyHintsAndQuarantineTests) {
         std::string kn = "after_timeout_put";
         size_t sz = 4096;
         ReplicateConfig rc{};
-        auto r1 = staging.TryBatchPut(
-            {{&kt, &vmm_ptr, &sz, 1}}, rc,
-            [](const std::vector<size_t>&, auto&) {});
+        auto r1 = staging.TryBatchPut({{&kt, &vmm_ptr, &sz, 1}}, rc,
+                                      [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(r1 && !(*r1)[0].has_value());
         EXPECT_EQ((*r1)[0].error(), ErrorCode::TRANSFER_FAIL);
 
         // Subsequent PUT must be refused because PUT stage is quarantined!
         store.fail_transfer_key.clear();
-        auto r2 = staging.TryBatchPut(
-            {{&kn, &vmm_ptr, &sz, 1}}, rc,
-            [](const std::vector<size_t>&, auto&) {});
+        auto r2 = staging.TryBatchPut({{&kn, &vmm_ptr, &sz, 1}}, rc,
+                                      [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(r2 && !(*r2)[0].has_value());
         EXPECT_EQ((*r2)[0].error(), ErrorCode::INTERNAL_ERROR);
         EXPECT_FALSE(staging.Shutdown());
@@ -1180,23 +1169,20 @@ TEST(CudaVmmGpuIntegrationTest, UpsertPerKeyHintsAndQuarantineTests) {
         std::string kt = "rdma_timeout_get";
         size_t sz = 4096;
         ReplicateConfig rc{};
-        auto p = staging.TryBatchPut(
-            {{&kt, &vmm_ptr, &sz, 1}}, rc,
-            [](const std::vector<size_t>&, auto&) {});
+        auto p = staging.TryBatchPut({{&kt, &vmm_ptr, &sz, 1}}, rc,
+                                     [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(p && (*p)[0].has_value());
 
         store.fail_transfer_key = kt;
-        auto g1 = staging.TryBatchGet(
-            {{&kt, &vmm_ptr, &sz, 1}}, true,
-            [](const std::vector<size_t>&, auto&) {});
+        auto g1 = staging.TryBatchGet({{&kt, &vmm_ptr, &sz, 1}}, true,
+                                      [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(g1 && !(*g1)[0].has_value());
         EXPECT_EQ((*g1)[0].error(), ErrorCode::TRANSFER_FAIL);
 
         // Subsequent GET must be refused because GET stage is quarantined!
         store.fail_transfer_key.clear();
-        auto g2 = staging.TryBatchGet(
-            {{&kt, &vmm_ptr, &sz, 1}}, true,
-            [](const std::vector<size_t>&, auto&) {});
+        auto g2 = staging.TryBatchGet({{&kt, &vmm_ptr, &sz, 1}}, true,
+                                      [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(g2 && !(*g2)[0].has_value());
         EXPECT_EQ((*g2)[0].error(), ErrorCode::INTERNAL_ERROR);
         EXPECT_FALSE(staging.Shutdown());
@@ -1245,9 +1231,8 @@ TEST(CudaVmmGpuIntegrationTest,
     std::string kn = "native_zero_copy";
     size_t nsz = 4096;
     ReplicateConfig rc{};
-    auto np = staging.TryBatchPut(
-        {{&kn, &nat_ptr, &nsz, 1}}, rc,
-        [](const std::vector<size_t>&, auto&) {});
+    auto np = staging.TryBatchPut({{&kn, &nat_ptr, &nsz, 1}}, rc,
+                                  [](const std::vector<size_t>&, auto&) {});
     EXPECT_FALSE(np.has_value());
 
     // Context-less worker thread runs PUT+GET without leaking a CUDA context.
@@ -1281,9 +1266,8 @@ TEST(CudaVmmGpuIntegrationTest,
         }
         std::string kw = "ctxless_key";
         size_t wsz = 1024;
-        auto wp = staging.TryBatchPut(
-            {{&kw, &vmm_ptr, &wsz, 1}}, rc,
-            [](const std::vector<size_t>&, auto&) {});
+        auto wp = staging.TryBatchPut({{&kw, &vmm_ptr, &wsz, 1}}, rc,
+                                      [](const std::vector<size_t>&, auto&) {});
         if (!wp.has_value() || !(*wp)[0].has_value()) return;
         CUcontext after = nullptr;
         if (CU(cuCtxGetCurrent)(&after) != CUDA_SUCCESS || after != nullptr) {
@@ -1315,9 +1299,8 @@ TEST(CudaVmmGpuIntegrationTest,
     std::thread putter([&]() {
         std::string kl = "lease_key";
         size_t lsz = 1024;
-        auto r = staging.TryBatchPut(
-            {{&kl, &vmm_ptr, &lsz, 1}}, rc,
-            [](const std::vector<size_t>&, auto&) {});
+        auto r = staging.TryBatchPut({{&kl, &vmm_ptr, &lsz, 1}}, rc,
+                                     [](const std::vector<size_t>&, auto&) {});
         putter_ok.store(r.has_value() && (*r)[0].has_value(),
                         std::memory_order_release);
     });
@@ -1376,9 +1359,8 @@ TEST(CudaVmmGpuIntegrationTest,
         ReplicateConfig flex_rc{};
         flex_rc.replica_num = 1;
         flex_rc.nof_replica_num = 1;
-        auto rf = staging.TryBatchPut(
-            {{&kf, &vmm_ptr, &sz, 1}}, flex_rc,
-            [](const std::vector<size_t>&, auto&) {});
+        auto rf = staging.TryBatchPut({{&kf, &vmm_ptr, &sz, 1}}, flex_rc,
+                                      [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(rf.has_value());
         ASSERT_FALSE((*rf)[0].has_value());
         EXPECT_EQ((*rf)[0].error(), ErrorCode::NOT_SUPPORTED);
@@ -1386,9 +1368,8 @@ TEST(CudaVmmGpuIntegrationTest,
 
         // PUT stage must remain healthy for normal SINGLE_REPLICA write.
         ReplicateConfig single_rc{};
-        auto rs = staging.TryBatchPut(
-            {{&ks, &vmm_ptr, &sz, 1}}, single_rc,
-            [](const std::vector<size_t>&, auto&) {});
+        auto rs = staging.TryBatchPut({{&ks, &vmm_ptr, &sz, 1}}, single_rc,
+                                      [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(rs.has_value());
         EXPECT_TRUE((*rs)[0].has_value());
 
@@ -1413,9 +1394,8 @@ TEST(CudaVmmGpuIntegrationTest,
         std::string kq = "quarantine_reopen_key";
         size_t sz = 4096;
         ReplicateConfig rc{};
-        auto r = staging.TryBatchPut(
-            {{&kq, &vmm_ptr, &sz, 1}}, rc,
-            [](const std::vector<size_t>&, auto&) {});
+        auto r = staging.TryBatchPut({{&kq, &vmm_ptr, &sz, 1}}, rc,
+                                     [](const std::vector<size_t>&, auto&) {});
         ASSERT_TRUE(r && !(*r)[0].has_value());
         EXPECT_EQ((*r)[0].error(), ErrorCode::TRANSFER_FAIL);
 
@@ -1475,9 +1455,8 @@ TEST(CudaVmmGpuIntegrationTest,
         auto r = staging.RegisterBuffer(user_buf.data(), user_buf.size());
         EXPECT_FALSE(r.has_value());
         EXPECT_EQ(r.error(), ErrorCode::INTERNAL_ERROR);
-        EXPECT_FALSE(
-            staging.RegisterBuffer(user_buf.data(), user_buf.size())
-                .has_value());
+        EXPECT_FALSE(staging.RegisterBuffer(user_buf.data(), user_buf.size())
+                         .has_value());
         EXPECT_FALSE(staging.Shutdown());
         EXPECT_TRUE(staging.HasVmmBuffers());
         EXPECT_FALSE(staging.Reopen());
