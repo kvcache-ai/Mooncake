@@ -87,6 +87,32 @@ class PrefixCacheTableTestPeer {
                 .evicted_by_capacity = state->evicted_by_capacity};
     }
 
+    struct SlotState {
+        uint32_t next_engine_slot = 0;
+        std::set<uint32_t> free_engine_slots;
+        std::map<std::string, std::map<int64_t, uint32_t>> instance_rank_slots;
+    };
+
+    static std::optional<SlotState> Slots(const PrefixCacheTable& table,
+                                          const ContextKey& context) {
+        auto state = table.LoadContextState(context);
+        if (state == nullptr) return std::nullopt;
+        std::shared_lock state_lock(state->mutex);
+        return SlotState{state->next_engine_slot, state->free_engine_slots,
+                         state->instance_rank_slots};
+    }
+
+    static std::optional<size_t> BlockExtraWords(const PrefixCacheTable& table,
+                                                 const ContextKey& context,
+                                                 ProjectedPrefix prefix) {
+        auto state = table.LoadContextState(context);
+        if (state == nullptr) return std::nullopt;
+        std::shared_lock state_lock(state->mutex);
+        const auto block = state->blocks.find(prefix);
+        if (block == state->blocks.end()) return std::nullopt;
+        return block->second.tier_masks.extra_words.size();
+    }
+
     // Test-only capacity seam.  The per-context block limit is copied into a
     // ContextState by Register(), so it can only be changed before the first
     // registration; the lock plus the emptiness check keep that invariant.

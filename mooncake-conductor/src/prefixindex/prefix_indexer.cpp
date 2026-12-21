@@ -4,9 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <limits>
 #include <mutex>
-#include <string_view>
 #include <utility>
 
 #include "conductor/prefixindex/hash_strategy.h"
@@ -225,207 +225,349 @@ int64_t MatchedTokens(size_t block_count, int64_t block_size,
     return std::min(TokensForBlocks(block_count, block_size), queried);
 }
 
-// Project stream-scoped ownership into query candidates once per block.
-// Persistent owner sets remain unchanged: clearing one stream must not remove
-// another stream's copy for the same instance and rank.
-std::map<std::string, CacheHitResult> MatchMultipleCandidates(
+uint32_t AssignEngineSlot(ContextState& state, const std::string& instance_id,
+                          int64_t dp_rank) {
+    auto& rank_slots = state.instance_rank_slots[instance_id];
+    auto it = rank_slots.find(dp_rank);
+    if (it != rank_slots.end()) {
+        return it->second;
+    }
+    uint32_t slot = 0;
+    if (!state.free_engine_slots.empty()) {
+        auto lowest = state.free_engine_slots.begin();
+        slot = *lowest;
+        state.free_engine_slots.erase(lowest);
+    } else {
+        slot = state.next_engine_slot++;
+    }
+    rank_slots.emplace(dp_rank, slot);
+    return slot;
+}
+
+void ReleaseEngineSlot(ContextState& state, uint32_t slot) {
+    state.free_engine_slots.insert(slot);
+    while (state.next_engine_slot > 0 && !state.free_engine_slots.empty()) {
+        auto tail = std::prev(state.free_engine_slots.end());
+        if (*tail != state.next_engine_slot - 1) {
+            break;
+        }
+        state.free_engine_slots.erase(tail);
+        --state.next_engine_slot;
+    }
+}
+
+std::optional<uint32_t> FindEngineSlot(const ContextState& state,
+                                       const std::string& instance_id,
+                                       int64_t dp_rank) {
+    auto inst = state.instance_rank_slots.find(instance_id);
+    if (inst == state.instance_rank_slots.end()) {
+        return std::nullopt;
+    }
+    auto rank = inst->second.find(dp_rank);
+    if (rank == inst->second.end()) {
+        return std::nullopt;
+    }
+    return rank->second;
+}
+
+std::map<std::string, CacheHitResult> BuildZeroHitResults(
     const ContextState& state,
-    const std::map<std::string, std::set<int64_t>>& selected_instances,
-    size_t candidate_count, HashChain& chain, size_t block_count,
-    int64_t block_size, size_t queried_tokens, std::string* chain_error) {
+    const std::optional<std::string>& instance_filter) {
     std::map<std::string, CacheHitResult> results;
+    auto emit_instance = [&](const std::string& instance_id,
+                             const std::set<int64_t>& ranks) {
+        auto it =
+            results.emplace_hint(results.end(), instance_id, CacheHitResult{});
+        auto& result = it->second;
+        for (int64_t rank : ranks) {
+            result.dp.emplace_hint(result.dp.end(), rank, 0);
+            result.rank_matches.emplace_hint(result.rank_matches.end(), rank,
+                                             RankCacheHitResult{});
+        }
+    };
+    if (instance_filter.has_value()) {
+        auto it = state.instance_ranks.find(*instance_filter);
+        if (it != state.instance_ranks.end()) {
+            emit_instance(it->first, it->second);
+        }
+        return results;
+    }
+    for (const auto& [instance_id, ranks] : state.instance_ranks) {
+        emit_instance(instance_id, ranks);
+    }
+    return results;
+}
+
+// Match all selected (instance_id, dp_rank) candidates in a single pass using
+// per-block engine slot bitsets. Caller holds state.mutex (shared or unique).
+std::map<std::string, CacheHitResult> MatchCandidatesBitset(
+    const ContextState& state,
+    const std::optional<std::string>& instance_filter, HashChain& chain,
+    size_t block_count, int64_t block_size, size_t queried_tokens,
+    std::string* chain_error) {
+    if (instance_filter.has_value() &&
+        !state.instance_ranks.contains(*instance_filter)) {
+        return {};
+    }
+    if (state.instance_ranks.empty()) {
+        return {};
+    }
+
     // No tier can extend a prefix whose first block is absent. Preserve
-    // registered zero-hit ranks without allocating the owner projection.
+    // registered zero-hit ranks without allocating match buffers.
     const HashBlock* first =
         block_count == 0 ? nullptr : chain.At(0, chain_error);
     if (first == nullptr || !state.blocks.contains(first->projected)) {
         if (!chain_error->empty()) {
             return {};
         }
-        for (const auto& [instance_id, ranks] : selected_instances) {
-            auto& result = results[instance_id];
-            for (int64_t rank : ranks) {
-                result.dp.emplace(rank, 0);
-                result.rank_matches.emplace(rank, RankCacheHitResult{});
-            }
-        }
-        return results;
+        return BuildZeroHitResults(state, instance_filter);
     }
 
-    struct Candidate {
-        const std::string* instance_id;
-        int64_t rank;
-        uint8_t active = 0xf;
-        std::array<size_t, 4> depths{};
+    const uint32_t slot_space = state.next_engine_slot;
+    const size_t word_count = (static_cast<size_t>(slot_space) + 63) / 64;
+    if (word_count == 0) {
+        return BuildZeroHitResults(state, instance_filter);
+    }
+
+    // Stack-backed mask and active-word arrays cover up to 1024 slots
+    // (kInlineWords * 64) without heap allocation; per-slot depths below
+    // use a separate 128-slot inline buffer before falling back to heap.
+    constexpr size_t kInlineWords = 16;
+    std::array<uint64_t, kInlineWords> inline_dev{};
+    std::array<uint64_t, kInlineWords> inline_loc{};
+    std::array<uint64_t, kInlineWords> inline_shr{};
+    std::array<uint64_t, kInlineWords> inline_dsk{};
+    std::vector<uint64_t> heap_dev;
+    std::vector<uint64_t> heap_loc;
+    std::vector<uint64_t> heap_shr;
+    std::vector<uint64_t> heap_dsk;
+    uint64_t* dev_masks = inline_dev.data();
+    uint64_t* loc_masks = inline_loc.data();
+    uint64_t* shr_masks = inline_shr.data();
+    uint64_t* dsk_masks = inline_dsk.data();
+    if (word_count > kInlineWords) {
+        heap_dev.assign(word_count, 0);
+        heap_loc.assign(word_count, 0);
+        heap_shr.assign(word_count, 0);
+        heap_dsk.assign(word_count, 0);
+        dev_masks = heap_dev.data();
+        loc_masks = heap_loc.data();
+        shr_masks = heap_shr.data();
+        dsk_masks = heap_dsk.data();
+    }
+
+    auto enable_instance_slots = [&](const std::string& instance_id) {
+        auto it = state.instance_rank_slots.find(instance_id);
+        if (it == state.instance_rank_slots.end()) return;
+        for (const auto& [unused_rank, slot] : it->second) {
+            (void)unused_rank;
+            const size_t w = static_cast<size_t>(slot >> 6);
+            const uint64_t bit = uint64_t{1} << (slot & 63);
+            dev_masks[w] |= bit;
+            loc_masks[w] |= bit;
+            shr_masks[w] |= bit;
+            dsk_masks[w] |= bit;
+        }
     };
-    std::vector<Candidate> candidates;
-    candidates.reserve(candidate_count);
-    for (const auto& [instance_id, ranks] : selected_instances) {
-        for (int64_t rank : ranks) {
-            candidates.push_back({&instance_id, rank});
+    if (instance_filter.has_value()) {
+        enable_instance_slots(*instance_filter);
+    } else {
+        for (const auto& [instance_id, unused_ranks] : state.instance_ranks) {
+            (void)unused_ranks;
+            enable_instance_slots(instance_id);
         }
     }
 
-    // Skip the hash-map projection index when a single instance or a small
-    // candidate set is selected, or when the first block holds too few engine
-    // owners to amortize building the map: direct checks avoid map allocation
-    // and hashing overhead while still scanning each block's owners at most
-    // once and stopping as soon as every active candidate hits device.
-    constexpr size_t kDirectCandidateThreshold = 4;
-    const bool single_instance = selected_instances.size() == 1;
-    const auto& first_owners = state.blocks.at(first->projected);
-    const size_t first_engine_owners = first_owners.device_owners.size() +
-                                       first_owners.cpu_local_owners.size() +
-                                       first_owners.disk_owners.size();
-    const bool use_hash_index = !single_instance &&
-                                candidate_count > kDirectCandidateThreshold &&
-                                first_engine_owners > kDirectCandidateThreshold;
-    std::unordered_map<std::string_view, std::unordered_map<int64_t, size_t>>
-        candidate_index;
-    if (use_hash_index) {
-        candidate_index.reserve(selected_instances.size());
-        size_t idx = 0;
-        for (const auto& [instance_id, ranks] : selected_instances) {
-            auto& rank_index = candidate_index[instance_id];
-            rank_index.reserve(ranks.size());
-            for (int64_t rank : ranks) {
-                rank_index.emplace(rank, idx++);
-            }
+    std::array<size_t, kInlineWords> inline_active{};
+    std::vector<size_t> heap_active;
+    size_t* active_words = inline_active.data();
+    size_t active_word_count = 0;
+    if (word_count > kInlineWords) {
+        heap_active.reserve(word_count);
+        for (size_t w = 0; w < word_count; ++w) {
+            if (dsk_masks[w] != 0) heap_active.push_back(w);
+        }
+        active_words = heap_active.data();
+        active_word_count = heap_active.size();
+    } else {
+        for (size_t w = 0; w < word_count; ++w) {
+            if (dsk_masks[w] != 0) active_words[active_word_count++] = w;
         }
     }
 
-    std::vector<uint8_t> presence(candidate_count);
-    std::vector<size_t> active_candidates;
-    active_candidates.reserve(candidate_count);
-    for (size_t i = 0; i < candidate_count; ++i) active_candidates.push_back(i);
+    // Per-slot depths for [device, cpu_local, cpu_share, disk].
+    // Stack-backed for <= 128 slots; larger slot spaces fall back to heap.
+    constexpr size_t kInlineDepthSlots = 128;
+    std::array<std::array<size_t, 4>, kInlineDepthSlots> inline_depths;
+    std::vector<std::array<size_t, 4>> heap_depths;
+    std::array<size_t, 4>* depths = inline_depths.data();
+    if (slot_space > kInlineDepthSlots) {
+        heap_depths.assign(slot_space, {});
+        depths = heap_depths.data();
+    } else {
+        std::fill_n(depths, slot_space, std::array<size_t, 4>{});
+    }
 
-    for (size_t depth = 0; depth < block_count && !active_candidates.empty();
-         ++depth) {
+    auto record_dropped = [&](uint64_t dropped, size_t word_base, size_t tier,
+                              size_t depth) {
+        while (dropped != 0) {
+            const uint32_t bit =
+                static_cast<uint32_t>(std::countr_zero(dropped));
+            depths[word_base + bit][tier] = depth;
+            dropped &= dropped - 1;
+        }
+    };
+
+    size_t depth = 0;
+    for (; depth < block_count && active_word_count > 0; ++depth) {
         const HashBlock* hashed = chain.At(depth, chain_error);
         if (hashed == nullptr) break;
         auto block = state.blocks.find(hashed->projected);
         if (block == state.blocks.end()) break;
-        for (size_t i : active_candidates) presence[i] = 0;
-        const auto& owners = block->second;
-        size_t remaining_device = active_candidates.size();
-        auto mark_candidate = [&](size_t idx, uint8_t tiers) {
-            if ((candidates[idx].active & tiers) == 0) return;
-            const uint8_t prev = presence[idx];
-            presence[idx] = prev | tiers;
-            if (tiers == 0xf && (prev & 0x1) == 0) {
-                --remaining_device;
-            }
-        };
-        auto scan_owners = [&](auto&& lookup) {
-            for (const auto& owner : owners.device_owners) {
-                const size_t idx = lookup(owner);
-                if (idx != candidate_count) {
-                    mark_candidate(idx, 0xf);
-                    if (remaining_device == 0) return;
+
+        const BlockPresence& bp = block->second;
+        const bool has_cpu_share = !bp.cpu_share_owners.empty();
+        const bool has_shared_disk = bp.shared_disk_count > 0;
+
+        size_t next_active_count = 0;
+        for (size_t idx = 0; idx < active_word_count; ++idx) {
+            const size_t w = active_words[idx];
+            const size_t word_base = w << 6;
+
+            const auto& words = bp.tier_masks.Words(w);
+            const uint64_t bm_dev = words[BlockPresence::kDeviceMaskTier];
+            const uint64_t bm_loc =
+                bm_dev | words[BlockPresence::kCpuLocalMaskTier];
+            const uint64_t bm_shr = has_cpu_share ? ~uint64_t{0} : bm_loc;
+            const uint64_t bm_dsk =
+                has_shared_disk
+                    ? ~uint64_t{0}
+                    : (bm_shr | words[BlockPresence::kDiskEngineMaskTier]);
+
+            if (const uint64_t cur = dev_masks[w]; cur != 0) {
+                const uint64_t next = cur & bm_dev;
+                if (next != cur) {
+                    record_dropped(cur ^ next, word_base, 0, depth);
+                    dev_masks[w] = next;
                 }
             }
-            for (const auto& owner : owners.cpu_local_owners) {
-                const size_t idx = lookup(owner);
-                if (idx != candidate_count) {
-                    mark_candidate(idx, 0xe);
+            if (const uint64_t cur = loc_masks[w]; cur != 0) {
+                const uint64_t next = cur & bm_loc;
+                if (next != cur) {
+                    record_dropped(cur ^ next, word_base, 1, depth);
+                    loc_masks[w] = next;
                 }
             }
-            uint8_t shared_tiers = owners.cpu_share_owners.empty() ? 0 : 0xc;
-            for (const auto& owner : owners.disk_owners) {
-                if (const auto* engine = std::get_if<EngineOwner>(&owner)) {
-                    const size_t idx = lookup(*engine);
-                    if (idx != candidate_count) {
-                        mark_candidate(idx, 0x8);
-                    }
-                } else {
-                    shared_tiers |= 0x8;
+            if (const uint64_t cur = shr_masks[w]; cur != 0) {
+                const uint64_t next = cur & bm_shr;
+                if (next != cur) {
+                    record_dropped(cur ^ next, word_base, 2, depth);
+                    shr_masks[w] = next;
                 }
             }
-            if (shared_tiers != 0) {
-                for (size_t i : active_candidates) {
-                    presence[i] |= shared_tiers;
-                }
+            const uint64_t cur_dsk = dsk_masks[w];
+            const uint64_t next_dsk = cur_dsk & bm_dsk;
+            if (next_dsk != cur_dsk) {
+                record_dropped(cur_dsk ^ next_dsk, word_base, 3, depth);
+                dsk_masks[w] = next_dsk;
             }
-        };
-        if (single_instance) {
-            const std::string& target_instance =
-                selected_instances.begin()->first;
-            scan_owners([&](const EngineOwner& owner) -> size_t {
-                if (owner.instance_id != target_instance) {
-                    return candidate_count;
-                }
-                for (size_t i : active_candidates) {
-                    if (candidates[i].rank == owner.dp_rank) return i;
-                }
-                return candidate_count;
-            });
-        } else if (!use_hash_index ||
-                   active_candidates.size() <= kDirectCandidateThreshold) {
-            scan_owners([&](const EngineOwner& owner) -> size_t {
-                for (size_t i : active_candidates) {
-                    if (candidates[i].rank == owner.dp_rank &&
-                        *candidates[i].instance_id == owner.instance_id) {
-                        return i;
-                    }
-                }
-                return candidate_count;
-            });
-        } else {
-            scan_owners([&](const EngineOwner& owner) -> size_t {
-                auto instance = candidate_index.find(owner.instance_id);
-                if (instance == candidate_index.end()) {
-                    return candidate_count;
-                }
-                auto rank = instance->second.find(owner.dp_rank);
-                return rank == instance->second.end() ? candidate_count
-                                                      : rank->second;
-            });
+            if (next_dsk != 0) {
+                active_words[next_active_count++] = w;
+            }
         }
-        for (size_t offset = 0; offset < active_candidates.size();) {
-            const size_t i = active_candidates[offset];
-            auto& candidate = candidates[i];
-            // A tier cannot resume matching after a gap. Each bit denotes
-            // the cumulative prefix available at that tier or above.
-            candidate.active &= presence[i];
-            if (candidate.active == 0) {
-                active_candidates[offset] = active_candidates.back();
-                active_candidates.pop_back();
-                continue;
-            }
-            for (size_t tier = 0; tier < candidate.depths.size(); ++tier) {
-                if (candidate.active & (1 << tier)) {
-                    candidate.depths[tier] = depth + 1;
-                }
-            }
-            ++offset;
-        }
+        active_word_count = next_active_count;
     }
-    for (const auto& candidate : candidates) {
-        auto& result = results[*candidate.instance_id];
-        RankCacheHitResult match{
-            .device =
-                MatchedTokens(candidate.depths[0], block_size, queried_tokens),
-            .cpu_local =
-                MatchedTokens(candidate.depths[1], block_size, queried_tokens),
-            .cpu_share =
-                MatchedTokens(candidate.depths[2], block_size, queried_tokens),
-            .disk =
-                MatchedTokens(candidate.depths[3], block_size, queried_tokens)};
-        result.dp.emplace(candidate.rank, match.device);
-        result.rank_matches.emplace(candidate.rank, match);
-        result.device = std::max(result.device, match.device);
-        result.cpu_local = std::max(result.cpu_local, match.cpu_local);
-        result.cpu_share = std::max(result.cpu_share, match.cpu_share);
-        result.disk = std::max(result.disk, match.disk);
-        result.longest_match_tokens = result.disk;
-    }
+
     if (!chain_error->empty()) {
         return {};
+    }
+
+    // Any bit still set survived through all blocks [0, depth).
+    for (size_t idx = 0; idx < active_word_count; ++idx) {
+        const size_t w = active_words[idx];
+        const size_t word_base = w << 6;
+        if (dev_masks[w]) record_dropped(dev_masks[w], word_base, 0, depth);
+        if (loc_masks[w]) record_dropped(loc_masks[w], word_base, 1, depth);
+        if (shr_masks[w]) record_dropped(shr_masks[w], word_base, 2, depth);
+        if (dsk_masks[w]) record_dropped(dsk_masks[w], word_base, 3, depth);
+    }
+
+    std::map<std::string, CacheHitResult> results;
+    auto emit_instance = [&](const std::string& instance_id,
+                             const std::map<int64_t, uint32_t>& rank_slots) {
+        auto it =
+            results.emplace_hint(results.end(), instance_id, CacheHitResult{});
+        auto& result = it->second;
+        for (const auto& [rank, slot] : rank_slots) {
+            const auto& d = depths[slot];
+            const RankCacheHitResult match{
+                .device = MatchedTokens(d[0], block_size, queried_tokens),
+                .cpu_local = MatchedTokens(d[1], block_size, queried_tokens),
+                .cpu_share = MatchedTokens(d[2], block_size, queried_tokens),
+                .disk = MatchedTokens(d[3], block_size, queried_tokens)};
+            result.dp.emplace_hint(result.dp.end(), rank, match.device);
+            result.rank_matches.emplace_hint(result.rank_matches.end(), rank,
+                                             match);
+            result.device = std::max(result.device, match.device);
+            result.cpu_local = std::max(result.cpu_local, match.cpu_local);
+            result.cpu_share = std::max(result.cpu_share, match.cpu_share);
+            result.disk = std::max(result.disk, match.disk);
+        }
+        result.longest_match_tokens = result.disk;
+    };
+
+    if (instance_filter.has_value()) {
+        auto it = state.instance_rank_slots.find(*instance_filter);
+        if (it != state.instance_rank_slots.end()) {
+            emit_instance(it->first, it->second);
+        }
+    } else {
+        for (const auto& [instance_id, rank_slots] :
+             state.instance_rank_slots) {
+            emit_instance(instance_id, rank_slots);
+        }
     }
     return results;
 }
 
+VllmExtraKeyFormat ResolveEffectiveExtraKeyFormat(const ContextState& state,
+                                                  bool needs_format) {
+    return needs_format
+               ? state.extra_key_format.value_or(VllmExtraKeyFormat::kUntagged)
+               : VllmExtraKeyFormat::kUntagged;
+}
+
 }  // namespace
+
+const HashStrategy* SelectRawHashStrategy(
+    const ContextState& state, VllmExtraKeyFormat format,
+    std::unique_ptr<HashStrategy>* fallback, std::string* error) {
+    const HashStrategy* cached = format == VllmExtraKeyFormat::kTagged
+                                     ? state.raw_strategy_tagged.get()
+                                     : state.raw_strategy_untagged.get();
+    if (cached != nullptr) {
+        return cached;
+    }
+    *fallback = CreateHashStrategy(state.profile, error, HashDomain::kRaw,
+                                   std::nullopt, format);
+    return fallback->get();
+}
+
+ContextState::ContextState(HashProfile registered_profile, size_t block_limit)
+    : profile(std::move(registered_profile)), max_blocks(block_limit) {
+    std::string error;
+    raw_strategy_untagged =
+        CreateHashStrategy(profile, &error, HashDomain::kRaw, std::nullopt,
+                           VllmExtraKeyFormat::kUntagged);
+    if (profile.strategy == "vllm_v1") {
+        raw_strategy_tagged =
+            CreateHashStrategy(profile, &error, HashDomain::kRaw, std::nullopt,
+                               VllmExtraKeyFormat::kTagged);
+    } else {
+        raw_strategy_tagged = raw_strategy_untagged;
+    }
+}
 
 RegistrationResult PrefixCacheTable::ValidateRegistration(
     const EngineRegistration& registration) {
@@ -482,6 +624,8 @@ RegistrationResult PrefixCacheTable::Register(
         registration.dp_rank);
     candidate->instance_publishers[registration.instance_id].emplace(
         registration.dp_rank, registration.publisher_kind);
+    AssignEngineSlot(*candidate, registration.instance_id,
+                     registration.dp_rank);
 
     std::shared_ptr<ContextState> state;
     {
@@ -536,6 +680,7 @@ RegistrationResult PrefixCacheTable::Register(
                               .second;
     state->instance_publishers[registration.instance_id].emplace(
         registration.dp_rank, registration.publisher_kind);
+    AssignEngineSlot(*state, registration.instance_id, registration.dp_rank);
     return {.inserted = inserted, .error = ""};
 }
 
@@ -668,7 +813,23 @@ std::string PrefixCacheTable::Unregister(const ContextKey& context,
         }
     }
 
+    std::optional<uint32_t> removed_slot;
+    auto slot_inst = state->instance_rank_slots.find(instance_id);
+    if (slot_inst != state->instance_rank_slots.end()) {
+        auto slot_rank = slot_inst->second.find(dp_rank);
+        if (slot_rank != slot_inst->second.end()) {
+            removed_slot = slot_rank->second;
+            slot_inst->second.erase(slot_rank);
+            if (slot_inst->second.empty()) {
+                state->instance_rank_slots.erase(slot_inst);
+            }
+        }
+    }
+
     if (state->hybrid) {
+        if (removed_slot.has_value()) {
+            ReleaseEngineSlot(*state, *removed_slot);
+        }
         state->hybrid->Unregister(instance_id, dp_rank);
         return "";
     }
@@ -691,6 +852,12 @@ std::string PrefixCacheTable::Unregister(const ContextKey& context,
                    ref.first.dp_rank == dp_rank;
         });
         std::erase_if(presence.disk_owners, matches_engine);
+        if (removed_slot.has_value()) {
+            presence.ClearEngineSlotAllTiers(*removed_slot);
+        }
+    }
+    if (removed_slot.has_value()) {
+        ReleaseEngineSlot(*state, *removed_slot);
     }
     EraseEmptyBlocks(*state);
     return "";
@@ -724,9 +891,9 @@ std::string PrefixCacheTable::StoreEngine(const EngineMutation& mutation) {
 
     std::unique_lock state_lock(state->mutex);
     if (state->hybrid) return "special-KV context requires a grouped mutation";
-    auto instance = state->instance_ranks.find(mutation.owner.instance_id);
-    if (instance == state->instance_ranks.end() ||
-        !instance->second.contains(mutation.owner.dp_rank)) {
+    const auto slot = FindEngineSlot(*state, mutation.owner.instance_id,
+                                     mutation.owner.dp_rank);
+    if (!slot.has_value()) {
         return "engine owner instance/rank is not registered";
     }
     const bool vllm_local =
@@ -743,14 +910,21 @@ std::string PrefixCacheTable::StoreEngine(const EngineMutation& mutation) {
         }
         auto& presence = state->blocks[prefix];
         if (mutation.tier == StorageTier::kDevice) {
-            presence.device_owners.insert(mutation.owner);
+            if (presence.device_owners.insert(mutation.owner).second) {
+                presence.AddEngineSlot(BlockPresence::kDeviceMaskTier, *slot);
+            }
         } else if (mutation.tier == StorageTier::kCpuLocal) {
-            presence.cpu_local_owners.insert(mutation.owner);
+            if (presence.cpu_local_owners.insert(mutation.owner).second) {
+                presence.AddEngineSlot(BlockPresence::kCpuLocalMaskTier, *slot);
+            }
             if (vllm_local) {
                 ++presence.cpu_local_refs[mutation.owner];
             }
         } else {
-            presence.disk_owners.insert(mutation.owner);
+            if (presence.disk_owners.insert(mutation.owner).second) {
+                presence.AddEngineSlot(BlockPresence::kDiskEngineMaskTier,
+                                       *slot);
+            }
         }
         TouchOrder(*state, prefix);
     }
@@ -769,12 +943,18 @@ std::string PrefixCacheTable::RemoveEngine(const EngineMutation& mutation) {
 
     std::unique_lock state_lock(state->mutex);
     if (state->hybrid) return "special-KV context requires a grouped mutation";
+    const auto slot = FindEngineSlot(*state, mutation.owner.instance_id,
+                                     mutation.owner.dp_rank);
     // Only prefixes in the mutation can become empty, so avoid a full scan.
     for (ProjectedPrefix prefix : mutation.prefixes) {
         auto block = state->blocks.find(prefix);
         if (block != state->blocks.end()) {
             if (mutation.tier == StorageTier::kDevice) {
-                block->second.device_owners.erase(mutation.owner);
+                if (block->second.device_owners.erase(mutation.owner) > 0 &&
+                    slot.has_value()) {
+                    block->second.RemoveEngineSlot(
+                        BlockPresence::kDeviceMaskTier, *slot);
+                }
             } else if (mutation.tier == StorageTier::kCpuLocal) {
                 auto& refs = block->second.cpu_local_refs;
                 if (auto ref = refs.find(mutation.owner); ref != refs.end()) {
@@ -783,9 +963,17 @@ std::string PrefixCacheTable::RemoveEngine(const EngineMutation& mutation) {
                     }
                     refs.erase(ref);
                 }
-                block->second.cpu_local_owners.erase(mutation.owner);
+                if (block->second.cpu_local_owners.erase(mutation.owner) > 0 &&
+                    slot.has_value()) {
+                    block->second.RemoveEngineSlot(
+                        BlockPresence::kCpuLocalMaskTier, *slot);
+                }
             } else {
-                block->second.disk_owners.erase(mutation.owner);
+                if (block->second.disk_owners.erase(mutation.owner) > 0 &&
+                    slot.has_value()) {
+                    block->second.RemoveEngineSlot(
+                        BlockPresence::kDiskEngineMaskTier, *slot);
+                }
             }
             if (block->second.Empty()) {
                 state->blocks.erase(block);
@@ -811,17 +999,31 @@ std::string PrefixCacheTable::ClearEngine(const EngineClear& clear) {
                              clear.tier);
         return "";
     }
+    const auto slot =
+        FindEngineSlot(*state, clear.owner.instance_id, clear.owner.dp_rank);
     for (auto& [unused_prefix, presence] : state->blocks) {
         (void)unused_prefix;
         if (!clear.tier || *clear.tier == StorageTier::kDevice) {
-            presence.device_owners.erase(clear.owner);
+            if (presence.device_owners.erase(clear.owner) > 0 &&
+                slot.has_value()) {
+                presence.RemoveEngineSlot(BlockPresence::kDeviceMaskTier,
+                                          *slot);
+            }
         }
         if (!clear.tier || *clear.tier == StorageTier::kCpuLocal) {
-            presence.cpu_local_owners.erase(clear.owner);
+            if (presence.cpu_local_owners.erase(clear.owner) > 0 &&
+                slot.has_value()) {
+                presence.RemoveEngineSlot(BlockPresence::kCpuLocalMaskTier,
+                                          *slot);
+            }
             presence.cpu_local_refs.erase(clear.owner);
         }
         if (!clear.tier || *clear.tier == StorageTier::kDisk) {
-            presence.disk_owners.erase(clear.owner);
+            if (presence.disk_owners.erase(clear.owner) > 0 &&
+                slot.has_value()) {
+                presence.RemoveEngineSlot(BlockPresence::kDiskEngineMaskTier,
+                                          *slot);
+            }
         }
     }
     EraseEmptyBlocks(*state);
@@ -843,22 +1045,36 @@ std::string PrefixCacheTable::StoreShared(const SharedMutation& mutation) {
         auto& presence = state->blocks[prefix];
         if (mutation.tier == StorageTier::kCpuShare) {
             presence.cpu_share_owners.insert(mutation.owner);
-            std::erase_if(
-                presence.cpu_local_owners, [&](const EngineOwner& owner) {
-                    auto instance =
-                        state->instance_publishers.find(owner.instance_id);
-                    if (instance == state->instance_publishers.end()) {
-                        return false;
-                    }
+            for (auto it = presence.cpu_local_owners.begin();
+                 it != presence.cpu_local_owners.end();) {
+                const EngineOwner& owner = *it;
+                auto instance =
+                    state->instance_publishers.find(owner.instance_id);
+                bool is_vllm = false;
+                if (instance != state->instance_publishers.end()) {
                     auto rank = instance->second.find(owner.dp_rank);
-                    return rank != instance->second.end() &&
-                           rank->second == common::PublisherKind::kVllm;
-                });
+                    is_vllm = rank != instance->second.end() &&
+                              rank->second == common::PublisherKind::kVllm;
+                }
+                if (is_vllm) {
+                    if (auto slot = FindEngineSlot(*state, owner.instance_id,
+                                                   owner.dp_rank);
+                        slot.has_value()) {
+                        presence.RemoveEngineSlot(
+                            BlockPresence::kCpuLocalMaskTier, *slot);
+                    }
+                    it = presence.cpu_local_owners.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             std::erase_if(presence.cpu_local_refs, [&](const auto& ref) {
                 return !presence.cpu_local_owners.contains(ref.first);
             });
         } else {
-            presence.disk_owners.insert(mutation.owner);
+            if (presence.disk_owners.insert(mutation.owner).second) {
+                ++presence.shared_disk_count;
+            }
         }
         TouchOrder(*state, prefix);
     }
@@ -884,7 +1100,9 @@ std::string PrefixCacheTable::RemoveShared(const SharedMutation& mutation) {
             if (mutation.tier == StorageTier::kCpuShare) {
                 block->second.cpu_share_owners.erase(mutation.owner);
             } else {
-                block->second.disk_owners.erase(mutation.owner);
+                if (block->second.disk_owners.erase(mutation.owner) > 0) {
+                    --block->second.shared_disk_count;
+                }
             }
             if (block->second.Empty()) {
                 state->blocks.erase(block);
@@ -916,7 +1134,9 @@ std::string PrefixCacheTable::ClearShared(const SharedClear& clear) {
             presence.cpu_share_owners.erase(clear.owner);
         }
         if (!clear.tier.has_value() || *clear.tier == StorageTier::kDisk) {
-            presence.disk_owners.erase(clear.owner);
+            if (presence.disk_owners.erase(clear.owner) > 0) {
+                --presence.shared_disk_count;
+            }
         }
     }
     EraseEmptyBlocks(*state);
@@ -976,52 +1196,25 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
                                     instance_filter);
     }
 
-    // Resolve the optional filter and copy rank sets before probing. The copies
-    // remain valid while the probe releases and reacquires state.mutex.
-    std::map<std::string, std::set<int64_t>> selected_instances;
-    auto extra_key_format = VllmExtraKeyFormat::kUntagged;
+    // Inspect filter/format/emptiness without deep-copying instance_ranks.
     const bool needs_extra_key_format =
         DependsOnExtraKeyFormat(state->profile, context, cache_salt);
+    auto extra_key_format = VllmExtraKeyFormat::kUntagged;
+    bool blocks_empty = false;
     {
         std::shared_lock select_lock(state->mutex);
         if (instance_filter.has_value()) {
-            auto instance = state->instance_ranks.find(*instance_filter);
-            if (instance == state->instance_ranks.end()) {
+            if (!state->instance_ranks.contains(*instance_filter)) {
                 return results;
             }
-            selected_instances.emplace(instance->first, instance->second);
-        } else {
-            selected_instances = state->instance_ranks;
+        } else if (state->instance_ranks.empty()) {
+            return results;
         }
-        if (needs_extra_key_format) {
-            extra_key_format =
-                state->extra_key_format.value_or(VllmExtraKeyFormat::kUntagged);
-        }
-    }
-    if (selected_instances.empty()) {
-        return results;
+        blocks_empty = state->blocks.empty();
+        extra_key_format =
+            ResolveEffectiveExtraKeyFormat(*state, needs_extra_key_format);
     }
 
-    // The profile is immutable, and the shared_ptr keeps state alive while the
-    // hash strategy and chain are built without holding state.mutex.
-    std::string strategy_error;
-    auto strategy =
-        CreateHashStrategy(state->profile, &strategy_error, HashDomain::kRaw,
-                           std::nullopt, extra_key_format);
-    if (!strategy) {
-        LOG(ERROR) << "Registered hash profile became invalid: "
-                   << strategy_error;
-        return results;
-    }
-
-    std::string chain_error;
-    auto chain = strategy->CreateChain(context, token_ids,
-                                       std::move(cache_salt), &chain_error);
-    if (!chain) {
-        LOG(ERROR) << "Query hash chain setup failed: " << chain_error;
-        return results;
-    }
-    const size_t block_count = chain->BlockCount();
     // Reusable logical KV positions carried by this query. The bigram chains
     // hash token pairs, so n raw tokens cover n - 1 positions and the chain is
     // built over that length. Capping at the raw count there would still let a
@@ -1031,138 +1224,127 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
             ? token_ids.size() - 1
             : token_ids.size();
 
-    // Probe indexed block presence in chunks. Hashing runs outside the lock;
-    // each chunk holds a shared lock only for table lookups.
-    constexpr size_t kProbeChunkMin = 8;
-    constexpr size_t kProbeChunkMax = 512;
-    size_t chunk = kProbeChunkMin;
-    size_t probe_depth = 0;
-    bool probe_stalled = false;
-    while (!probe_stalled && probe_depth < block_count) {
-        const size_t chunk_end = std::min(probe_depth + chunk, block_count);
-        chunk = std::min(chunk * 2, kProbeChunkMax);
-        // Compute hashes without holding state.mutex; retain any error for the
-        // final check below.
-        for (size_t i = probe_depth; i < chunk_end; ++i) {
-            if (chain->At(i, &chain_error) == nullptr) {
-                probe_stalled = true;
-                break;
+    // ContextState::extra_key_format transitions at most once (from nullopt to
+    // the first versioned engine registration). If a concurrent registration
+    // establishes a different format while we hash unlocked, retry with the
+    // updated format so matching never pairs untagged hashes with a tagged
+    // engine (or vice versa).
+    constexpr int kMaxFormatRetries = 3;
+    for (int attempt = 0; attempt < kMaxFormatRetries; ++attempt) {
+        std::string strategy_error;
+        std::unique_ptr<HashStrategy> fallback_strategy;
+        const HashStrategy* strategy_ptr = SelectRawHashStrategy(
+            *state, extra_key_format, &fallback_strategy, &strategy_error);
+        if (strategy_ptr == nullptr) {
+            LOG(ERROR) << "Registered hash profile became invalid: "
+                       << strategy_error;
+            return results;
+        }
+
+        std::string chain_error;
+        auto chain = strategy_ptr->CreateChain(
+            context, token_ids,
+            needs_extra_key_format ? cache_salt : std::move(cache_salt),
+            &chain_error);
+        if (!chain) {
+            LOG(ERROR) << "Query hash chain setup failed: " << chain_error;
+            return results;
+        }
+        const size_t block_count = chain->BlockCount();
+
+        // Fast path for empty prompts or empty tables (re-checked under
+        // state->mutex after chain input validation has already succeeded).
+        if (block_count == 0 || blocks_empty) {
+            std::shared_lock state_lock(state->mutex);
+            if (block_count == 0 || state->blocks.empty()) {
+                return BuildZeroHitResults(*state, instance_filter);
+            }
+            blocks_empty = false;
+            if (needs_extra_key_format) {
+                const auto current_format =
+                    ResolveEffectiveExtraKeyFormat(*state, true);
+                if (current_format != extra_key_format) {
+                    extra_key_format = current_format;
+                    continue;
+                }
             }
         }
-        std::shared_lock probe_lock(state->mutex);
-        while (probe_depth < chunk_end) {
-            const HashBlock* hashed = chain->At(probe_depth, &chain_error);
-            if (hashed == nullptr ||
-                !state->blocks.contains(hashed->projected)) {
-                probe_stalled = true;
-                break;
+
+        // Probe indexed block presence in chunks. Hashing runs outside the
+        // lock; start with 1 block so cold misses hash only block 0, then ramp
+        // quickly (1 -> 8 -> 16 -> ... -> 512). Keep the final probe lock
+        // through the bitset match to avoid an extra unlock/relock cycle.
+        constexpr size_t kProbeChunkFirst = 1;
+        constexpr size_t kProbeChunkRamp = 8;
+        constexpr size_t kProbeChunkMax = 512;
+        size_t chunk = kProbeChunkFirst;
+        size_t probe_depth = 0;
+        bool format_changed = false;
+        while (probe_depth < block_count) {
+            const size_t chunk_end = std::min(probe_depth + chunk, block_count);
+            chunk = (chunk == kProbeChunkFirst)
+                        ? kProbeChunkRamp
+                        : std::min(chunk * 2, kProbeChunkMax);
+            // Compute hashes without holding state.mutex.
+            bool hash_failed = false;
+            for (size_t i = probe_depth; i < chunk_end; ++i) {
+                if (chain->At(i, &chain_error) == nullptr) {
+                    hash_failed = true;
+                    break;
+                }
             }
-            ++probe_depth;
-        }
-    }
-
-    std::shared_lock state_lock(state->mutex);
-
-    size_t candidate_count = 0;
-    for (const auto& [instance_id, ranks] : selected_instances) {
-        candidate_count += ranks.size();
-    }
-    if (candidate_count > 1) {
-        results = MatchMultipleCandidates(
-            *state, selected_instances, candidate_count, *chain, block_count,
-            context.block_size, queried_tokens, &chain_error);
-        if (!chain_error.empty()) {
-            LOG(ERROR) << "Query hash computation failed: " << chain_error;
-            return {};
-        }
-        return results;
-    }
-
-    // Hashes needed by the probe are memoized, so the final read-locked walk
-    // performs only vector access and indexed lookups.
-    auto advance_cursor = [&](size_t& cursor, const auto& present) {
-        while (cursor < block_count) {
-            const HashBlock* hashed = chain->At(cursor, &chain_error);
-            if (hashed == nullptr) {
-                cursor = block_count;  // stall every remaining walk
-                return;
+            if (hash_failed) {
+                LOG(ERROR) << "Query hash computation failed: " << chain_error;
+                return {};
             }
-            auto block = state->blocks.find(hashed->projected);
-            if (block == state->blocks.end() || !present(block->second)) {
-                break;
+
+            std::shared_lock probe_lock(state->mutex);
+            if (needs_extra_key_format) {
+                const auto current_format =
+                    ResolveEffectiveExtraKeyFormat(*state, true);
+                if (current_format != extra_key_format) {
+                    extra_key_format = current_format;
+                    format_changed = true;
+                    break;
+                }
             }
-            ++cursor;
+            bool stalled = false;
+            while (probe_depth < chunk_end) {
+                const HashBlock* hashed = chain->At(probe_depth, &chain_error);
+                if (hashed == nullptr ||
+                    !state->blocks.contains(hashed->projected)) {
+                    stalled = true;
+                    break;
+                }
+                ++probe_depth;
+            }
+            if (stalled || probe_depth == block_count) {
+                if (!chain_error.empty()) {
+                    LOG(ERROR)
+                        << "Query hash computation failed: " << chain_error;
+                    return {};
+                }
+                if (probe_depth == 0) {
+                    return BuildZeroHitResults(*state, instance_filter);
+                }
+                results = MatchCandidatesBitset(*state, instance_filter, *chain,
+                                                probe_depth, context.block_size,
+                                                queried_tokens, &chain_error);
+                if (!chain_error.empty()) {
+                    LOG(ERROR)
+                        << "Query hash computation failed: " << chain_error;
+                    return {};
+                }
+                return results;
+            }
         }
-    };
-
-    for (const auto& [instance_id, ranks] : selected_instances) {
-        CacheHitResult result;
-
-        for (int64_t rank : ranks) {
-            auto engine_present = [&](const std::set<EngineOwner>& owners) {
-                return std::any_of(owners.begin(), owners.end(),
-                                   [&](const EngineOwner& owner) {
-                                       return owner.instance_id ==
-                                                  instance_id &&
-                                              owner.dp_rank == rank;
-                                   });
-            };
-            auto device_present = [&](const BlockPresence& block) {
-                return engine_present(block.device_owners);
-            };
-
-            size_t cursor = 0;
-            advance_cursor(cursor, device_present);
-
-            RankCacheHitResult rank_match;
-            rank_match.device =
-                MatchedTokens(cursor, context.block_size, queried_tokens);
-
-            auto accessible = [&](const std::set<TierOwner>& owners) {
-                return std::any_of(
-                    owners.begin(), owners.end(), [&](const TierOwner& owner) {
-                        const auto* engine = std::get_if<EngineOwner>(&owner);
-                        return !engine || (engine->instance_id == instance_id &&
-                                           engine->dp_rank == rank);
-                    });
-            };
-            auto local_present = [&](const BlockPresence& block) {
-                return device_present(block) ||
-                       engine_present(block.cpu_local_owners);
-            };
-            // The allowed sets are nested; keep one cursor for all four tiers.
-            // Each successful prefix is visited once per rank, not per tier.
-            advance_cursor(cursor, local_present);
-            rank_match.cpu_local =
-                MatchedTokens(cursor, context.block_size, queried_tokens);
-
-            auto shared_present = [&](const BlockPresence& block) {
-                return !block.cpu_share_owners.empty() || local_present(block);
-            };
-            advance_cursor(cursor, shared_present);
-            rank_match.cpu_share =
-                MatchedTokens(cursor, context.block_size, queried_tokens);
-
-            advance_cursor(cursor, [&](const BlockPresence& block) {
-                return shared_present(block) || accessible(block.disk_owners);
-            });
-            rank_match.disk =
-                MatchedTokens(cursor, context.block_size, queried_tokens);
-
-            result.dp.emplace(rank, rank_match.device);
-            result.rank_matches.emplace(rank, rank_match);
-            result.device = std::max(result.device, rank_match.device);
-            result.cpu_local = std::max(result.cpu_local, rank_match.cpu_local);
-            result.cpu_share = std::max(result.cpu_share, rank_match.cpu_share);
-            result.disk = std::max(result.disk, rank_match.disk);
+        if (!format_changed) {
+            break;
         }
-        result.longest_match_tokens = result.disk;
-        results.emplace(instance_id, std::move(result));
     }
-    if (!chain_error.empty()) {
-        LOG(ERROR) << "Query hash computation failed: " << chain_error;
-        return {};
-    }
+    LOG_EVERY_N(WARNING, 100)
+        << "Prefix query exhausted extra_key_format retries for model="
+        << context.model_name;
     return results;
 }
 
