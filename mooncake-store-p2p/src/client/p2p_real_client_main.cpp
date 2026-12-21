@@ -43,6 +43,10 @@ DEFINE_string(master_server_address, "127.0.0.1:50051",
 DEFINE_string(protocol, "tcp", "Protocol");
 DEFINE_uint32(port, 50052, "Real Client service port");
 DEFINE_validator(port, ValidatePort<uint32_t>);
+DEFINE_uint32(dummy_heartbeat_rpc_port, 0,
+              "Dedicated loopback port for Dummy heartbeats. Must match "
+              "setup_dummy. Zero shares the Dummy business listener.");
+DEFINE_validator(dummy_heartbeat_rpc_port, ValidatePort<uint32_t>);
 DEFINE_string(redis_cluster_id, mooncake::DEFAULT_CLUSTER_ID,
               "Cluster ID for redis:// and etcd:// master discovery. "
               "Must match the master's --cluster_id.");
@@ -184,7 +188,8 @@ int main(int argc, char* argv[]) {
 
     auto client_inst = RealClient::create();
     auto res = client_inst->setup_internal(
-        *config, /*enable_dummy_service=*/true, FLAGS_threads, dummy_rpc_port);
+        *config, /*enable_dummy_service=*/true, FLAGS_threads, dummy_rpc_port,
+        static_cast<uint16_t>(FLAGS_dummy_heartbeat_rpc_port));
     if (!res) {
         LOG(FATAL) << "Failed to setup client: " << toString(res.error());
         return -1;

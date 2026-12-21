@@ -212,7 +212,9 @@ class DummyClient : public PyClient {
     ShmHelper* shm_helper_ = nullptr;
     std::string ipc_socket_path_;
 
-    // For high availability
+    // Shares the business pool unless a dedicated heartbeat port is set.
+    std::shared_ptr<coro_io::client_pool<coro_rpc::coro_rpc_client>>
+        heartbeat_pool_;
     std::thread ping_thread_;
     std::atomic<bool> ping_running_{false};
     void ping_thread_main();

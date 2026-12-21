@@ -28,6 +28,10 @@ struct DummyClientConfig {
 
     // The IPC socket path between dummy and real client.
     std::string ipc_socket_path;
+
+    // Zero shares the business pool and listener.
+    // Nonzero uses a dedicated pool and listener.
+    uint16_t dummy_heartbeat_rpc_port = 0;
 };
 
 enum class LocalTransferMode {

@@ -966,7 +966,8 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
         .def(
             "setup_dummy",
             [](MooncakeStorePyWrapper& self, size_t mem_pool_size,
-               size_t local_buffer_size, const std::string& server_address) {
+               size_t local_buffer_size, const std::string& server_address,
+               uint16_t dummy_heartbeat_rpc_port) {
                 auto& resource_tracker = ResourceTracker::getInstance();
                 self.use_dummy_client_ = true;
                 auto dummy_client = std::make_shared<DummyClient>();
@@ -975,7 +976,8 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 auto [ip, port] = parseHostNameWithPort(server_address);
                 auto config = P2PClientConfigBuilder::build_dummy(
                     mem_pool_size, local_buffer_size, server_address,
-                    "@mooncake_client_" + std::to_string(port) + ".sock");
+                    "@mooncake_client_" + std::to_string(port) + ".sock",
+                    dummy_heartbeat_rpc_port);
                 auto ret = dummy_client->setup(config);
                 self.store_ = dummy_client;
                 if (ret != 0) {
@@ -984,7 +986,7 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 return ret;
             },
             py::arg("mem_pool_size"), py::arg("local_buffer_size"),
-            py::arg("server_address"))
+            py::arg("server_address"), py::arg("dummy_heartbeat_rpc_port") = 0)
         .def("alloc_from_mem_pool",
              [](MooncakeStorePyWrapper& self, size_t size) {
                  if (!self.is_client_initialized()) {

@@ -338,7 +338,8 @@ class RealClient : public PyClient {
     // Standalone deployment enables both Dummy RPC and heartbeat monitoring.
     tl::expected<void, ErrorCode> setup_internal(
         const ClientConfig& config, bool enable_dummy_service = false,
-        size_t rpc_thread_count = 1, uint16_t rpc_port = 50052);
+        size_t rpc_thread_count = 1, uint16_t rpc_port = 50052,
+        uint16_t dummy_heartbeat_rpc_port = 0);
 
     tl::expected<void, ErrorCode> remove_internal(const std::string& key,
                                                   bool force = false);
@@ -507,7 +508,8 @@ class RealClient : public PyClient {
     ErrorCode start_ipc_server();
     ErrorCode stop_ipc_server();
 
-    ErrorCode start_dummy_rpc_server(size_t thread_count, uint16_t port);
+    ErrorCode start_dummy_rpc_server(size_t thread_count, uint16_t port,
+                                     uint16_t heartbeat_port);
 
     // Keep the service alive for the call. Service methods own admission.
     tl::expected<std::shared_ptr<ClientServiceImpl>, ErrorCode> GetService()
@@ -561,6 +563,7 @@ class RealClient : public PyClient {
     // without taking the lifecycle mutex.
     std::atomic<State> state_{State::UNINITIALIZED};
     std::unique_ptr<coro_rpc::coro_rpc_server> dummy_rpc_server_;
+    std::unique_ptr<coro_rpc::coro_rpc_server> dummy_heartbeat_server_;
     async_simple::Future<coro_rpc::err_code> dummy_rpc_exit_{nullptr};
 };
 

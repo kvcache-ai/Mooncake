@@ -7,12 +7,14 @@
 #include <sys/stat.h>  // For S_IRUSR, S_IWUSR
 #include <fcntl.h>     // For O_CREAT, O_RDWR
 #include <unistd.h>    // For ftruncate, close, shm_unlink
+#include <chrono>
 #include <cstdlib>
 #include <utility>
 
 #include "client/p2p_real_client.h"
 #include "client/p2p_dummy_client.h"
 #include "client/p2p_uds_transport.h"
+#include "common.h"
 #include "common/utils.h"
 #include "common/result.h"
 #include "common/scoped_vlog_timer.h"
@@ -21,27 +23,16 @@
 
 namespace mooncake {
 
+namespace {
+using RpcPool = coro_io::client_pool<coro_rpc::coro_rpc_client>;
+
+// Setup, heartbeat and teardown must work even when disconnected.
 template <auto ServiceMethod, typename ReturnType, typename... Args>
-tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
-    auto pool = client_accessor_.GetClientPool();
+tl::expected<ReturnType, ErrorCode> invoke_rpc_via(
+    const std::shared_ptr<RpcPool>& pool, Args&&... args) {
     if (!pool) {
         LOG(ERROR) << "Dummy Client has no RPC connection pool";
         return tl::make_unexpected(ErrorCode::RPC_FAIL);
-    }
-
-    if constexpr (
-        !std::is_same_v<std::remove_reference_t<decltype(ServiceMethod)>,
-                        std::remove_reference_t<decltype(&RealClient::ping)>> &&
-        !std::is_same_v<std::remove_reference_t<decltype(ServiceMethod)>,
-                        std::remove_reference_t<
-                            decltype(&RealClient::service_ready_internal)>> &&
-        !std::is_same_v<std::remove_reference_t<decltype(ServiceMethod)>,
-                        std::remove_reference_t<
-                            decltype(&RealClient::unmap_shm_internal)>>) {
-        if (!connected_) {
-            LOG(ERROR) << "Dummy Client not connected";
-            return tl::make_unexpected(ErrorCode::RPC_FAIL);
-        }
     }
 
     return async_simple::coro::syncAwait(
@@ -63,6 +54,18 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
             }
             co_return std::move(result->result());
         }());
+}
+
+}  // namespace
+
+template <auto ServiceMethod, typename ReturnType, typename... Args>
+tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
+    if (!connected_) {
+        LOG(ERROR) << "Dummy Client not connected";
+        return tl::make_unexpected(ErrorCode::RPC_FAIL);
+    }
+    return invoke_rpc_via<ServiceMethod, ReturnType>(
+        client_accessor_.GetClientPool(), std::forward<Args>(args)...);
 }
 
 template <auto ServiceMethod, typename ResultType, typename... Args>
@@ -134,10 +137,9 @@ ErrorCode DummyClient::connect(const std::string& server_address) {
         client_addr_param_ = server_address;
     }
     auto pool = client_accessor_.GetClientPool();
-    // The client pool does not have native connection check method, so we need
-    // to use custom ServiceReady API.
     auto result =
-        invoke_rpc<&RealClient::service_ready_internal, DeploymentMode>();
+        invoke_rpc_via<&RealClient::service_ready_internal, DeploymentMode>(
+            pool);
     if (!result.has_value()) {
         timer.LogResponse("error_code=", result.error());
         return result.error();
@@ -202,6 +204,7 @@ int DummyClient::setup(DummyClientConfig& config) {
 
     ipc_socket_path_ = config.ipc_socket_path;
     shm_helper_ = ShmHelper::getInstance();
+    std::shared_ptr<ShmHelper::ShmSegment> local_buffer_shm;
     if (config.local_buffer_size > 0) {
         void* base_addr = nullptr;
         try {
@@ -214,7 +217,7 @@ int DummyClient::setup(DummyClientConfig& config) {
         }
 
         // Attempt registration for the primary segment.
-        auto local_buffer_shm = shm_helper_->get_shm(base_addr);
+        local_buffer_shm = shm_helper_->get_shm(base_addr);
         if (!local_buffer_shm) {
             LOG(ERROR) << "Failed to get shm segment for base address";
             shm_helper_->free(base_addr);
@@ -241,8 +244,27 @@ int DummyClient::setup(DummyClientConfig& config) {
     }
 
     ping_running_ = true;
-    ping_thread_ = std::thread([this]() mutable { this->ping_thread_main(); });
-
+    try {
+        if (config.dummy_heartbeat_rpc_port == 0) {
+            heartbeat_pool_ = client_accessor_.GetClientPool();
+        } else {
+            const auto address = buildHostNameWithPort(
+                getHostNameWithoutPort(config.real_client_addr),
+                config.dummy_heartbeat_rpc_port);
+            heartbeat_pool_ = RpcPool::create(address);
+        }
+        ping_thread_ = std::thread([this] { ping_thread_main(); });
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Failed to start Dummy heartbeat: " << e.what();
+        if (tearDownAll() != 0) {
+            LOG(ERROR) << "Failed to roll back Dummy heartbeat startup";
+        }
+        if (local_buffer_shm) {
+            shm_helper_->set_registered(local_buffer_shm, false);
+            shm_helper_->free(local_buffer_shm->base_addr);
+        }
+        return -1;
+    }
     return 0;
 }
 
@@ -255,6 +277,7 @@ int DummyClient::tearDownAll() {
     if (ping_thread_.joinable()) {
         ping_thread_.join();
     }
+    heartbeat_pool_.reset();
     connected_ = false;
     deployment_mode_ = DeploymentMode::UNKNOWN;
 
@@ -263,7 +286,8 @@ int DummyClient::tearDownAll() {
 
 int64_t DummyClient::unregister_shm() {
     std::lock_guard lock(shm_mutex_);
-    auto result = invoke_rpc<&RealClient::unmap_shm_internal, void>(client_id_);
+    auto result = invoke_rpc_via<&RealClient::unmap_shm_internal, void>(
+        client_accessor_.GetClientPool(), client_id_);
     if (!result) {
         LOG(ERROR) << "Failed to unmap DummyClient SHM: " << result.error();
     }
@@ -628,7 +652,8 @@ void DummyClient::ping_thread_main() {
 
     while (ping_running_) {
         auto ping_result =
-            invoke_rpc<&RealClient::ping, DummyHeartbeatResponse>(client_id_);
+            invoke_rpc_via<&RealClient::ping, DummyHeartbeatResponse>(
+                heartbeat_pool_, client_id_);
         if (!ping_result) {
             LOG(ERROR) << "RealClient heartbeat failed: "
                        << ping_result.error();
@@ -675,8 +700,8 @@ void DummyClient::ping_thread_main() {
             // Reconnection Loop
             while (ping_running_) {
                 auto check_rpc =
-                    invoke_rpc<&RealClient::ping, DummyHeartbeatResponse>(
-                        client_id_);
+                    invoke_rpc_via<&RealClient::ping, DummyHeartbeatResponse>(
+                        heartbeat_pool_, client_id_);
                 if (!check_rpc) {
                     LOG(ERROR) << "RealClient reconnect ping failed: "
                                << check_rpc.error();

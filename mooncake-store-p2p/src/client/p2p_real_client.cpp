@@ -197,7 +197,8 @@ int RealClient::setup(const ClientConfig& config) {
 
 tl::expected<void, ErrorCode> RealClient::setup_internal(
     const ClientConfig& config, bool enable_dummy_service,
-    size_t rpc_thread_count, uint16_t rpc_port) {
+    size_t rpc_thread_count, uint16_t rpc_port,
+    uint16_t dummy_heartbeat_rpc_port) {
     auto startup_result = ErrorCode::OK;
     std::lock_guard lock(lifecycle_mutex_);
     if (state_.load(std::memory_order_acquire) != State::UNINITIALIZED) {
@@ -222,7 +223,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         LOG(ERROR) << "Failed to start Dummy monitor: " << startup_result;
     } else if (enable_dummy_service &&
                (startup_result = start_dummy_rpc_server(
-                    rpc_thread_count, rpc_port)) != ErrorCode::OK) {
+                    rpc_thread_count, rpc_port, dummy_heartbeat_rpc_port)) !=
+                   ErrorCode::OK) {
         LOG(ERROR) << "Failed to start Dummy RPC server: " << startup_result;
     } else {
         std::atomic_store_explicit(&client_service_, std::move(*client),
@@ -305,6 +307,9 @@ tl::expected<void, ErrorCode> RealClient::DestroyLocked(
     }
     if (dummy_rpc_server_) {
         dummy_rpc_server_->stop();
+    }
+    if (dummy_heartbeat_server_) {
+        dummy_heartbeat_server_->stop();
     }
 
     // Handlers have finished. Stop SHM reclamation and registration before
@@ -449,9 +454,29 @@ ErrorCode RealClient::stop_dummy_client_monitor() {
     return ErrorCode::OK;
 }
 
-ErrorCode RealClient::start_dummy_rpc_server(size_t thread_count,
-                                             uint16_t port) {
+ErrorCode RealClient::start_dummy_rpc_server(size_t thread_count, uint16_t port,
+                                             uint16_t heartbeat_port) {
+    if (heartbeat_port != 0 && heartbeat_port == port) {
+        LOG(ERROR) << "Dummy RPC and heartbeat ports must differ: " << port;
+        return ErrorCode::INVALID_PARAMS;
+    }
     try {
+        if (heartbeat_port != 0) {
+            dummy_heartbeat_server_ =
+                std::make_unique<coro_rpc::coro_rpc_server>(1, heartbeat_port,
+                                                            "127.0.0.1");
+            dummy_heartbeat_server_->register_handler<&RealClient::ping>(this);
+            auto started = dummy_heartbeat_server_->async_start();
+            if (started.hasResult()) {
+                LOG(ERROR) << "Dummy heartbeat server failed on port "
+                           << heartbeat_port << ": "
+                           << started.result().value().message();
+                return ErrorCode::RPC_FAIL;
+            }
+            LOG(INFO) << "Dummy heartbeat server listening at 127.0.0.1:"
+                      << heartbeat_port;
+        }
+
         dummy_rpc_server_ = std::make_unique<coro_rpc::coro_rpc_server>(
             thread_count, port, "127.0.0.1");
         register_dummy_rpc_handlers();
@@ -520,7 +545,9 @@ void RealClient::register_dummy_rpc_handlers() {
     server.register_handler<&RealClient::unmap_shm_internal>(this);
     server.register_handler<&RealClient::unregister_shm_buffer_internal>(this);
     server.register_handler<&RealClient::service_ready_internal>(this);
-    server.register_handler<&RealClient::ping>(this);
+    if (!dummy_heartbeat_server_) {
+        server.register_handler<&RealClient::ping>(this);
+    }
 }
 
 tl::expected<DeploymentMode, ErrorCode> RealClient::service_ready_internal() {
