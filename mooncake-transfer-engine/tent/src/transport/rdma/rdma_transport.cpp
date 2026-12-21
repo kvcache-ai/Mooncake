@@ -416,8 +416,10 @@ Status RdmaTransport::install(std::string& local_segment_name,
     workers_->start();
 
     // Start notification worker thread
-    notify_worker_running_ = true;
-    notify_worker_ = std::thread(&RdmaTransport::notifyWorkerThread, this);
+    if (params_->endpoint.enable_notifications) {
+        notify_worker_running_ = true;
+        notify_worker_ = std::thread(&RdmaTransport::notifyWorkerThread, this);
+    }
 
     installed_ = true;
     caps.dram_to_dram = true;
