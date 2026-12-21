@@ -1130,9 +1130,17 @@ Status ProxyManager::allocateStageBuffers(const std::string& location) {
             LOG(WARNING) << "Retaining failed staging allocation " << buf.chunks
                          << " because registration rollback failed: "
                          << removed;
+            retained_stage_buffers_.push_back(
+                {location, buf.chunks, /*unregistered=*/false});
             return registered;
         }
-        impl_->freeLocalMemory(buf.chunks);
+        auto freed = impl_->freeLocalMemory(buf.chunks);
+        if (!freed.ok()) {
+            LOG(WARNING) << "Retaining failed staging allocation " << buf.chunks
+                         << " because freeLocalMemory failed: " << freed;
+            retained_stage_buffers_.push_back(
+                {location, buf.chunks, /*unregistered=*/true});
+        }
         return registered;
     }
     buf.bitmap = new std::atomic_flag[chunk_count_];

@@ -800,8 +800,6 @@ TEST_P(TpuAdapterEngineTest, DmaUnmapMatchesInternalBufferRange) {
     const int before = env().dmaMappingCount();
 
     // Unaligned internal registration is skipped rather than failing.
-    // allocateLocalMemory() fills alloc_opts.type with the allocator transport,
-    // so build fresh options with UNSPEC to register across all transports.
     MemoryOptions internal_opts;
     internal_opts.location = "cpu:0";
     internal_opts.internal = true;

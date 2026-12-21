@@ -578,16 +578,76 @@ TEST(LocalMemoryLifecycle, StageMetadataFailureRetainsMemoryIfRollbackFails) {
     const auto buffers = TransferEngineImplTestPeer::localBuffers(engine);
     ASSERT_EQ(buffers.size(), 1u);
     EXPECT_TRUE(buffers.front().internal);
-    void* retained = reinterpret_cast<void*>(buffers.front().addr);
-    // A failed rollback remains owned by the engine and can be retried safely.
-    EXPECT_TRUE(engine.unregisterLocalMemory(retained).ok());
+    // A failed rollback remains retained by ProxyManager and can be retried
+    // safely via deconstruct().
+    EXPECT_TRUE(proxy.deconstruct().ok());
     EXPECT_EQ(tcp->remove_calls, 2);
     EXPECT_EQ(mlu->remove_calls, 1);
-    EXPECT_TRUE(engine.freeLocalMemory(retained).ok());
     EXPECT_EQ(mlu->free_calls, 1);
+    EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::deferredStageBufferCount(engine), 0u);
     EXPECT_TRUE(engine.getSegmentInfo(LOCAL_SEGMENT_ID, info).ok());
     EXPECT_TRUE(info.buffers.empty());
     EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+}
+
+TEST(LocalMemoryLifecycle,
+     StageMetadataFailureRetainsInProxyForRetryAndDeferredTeardown) {
+    // Rollback free failure: ProxyManager retains the unregistered arena so
+    // deconstruct() retries only freeLocalMemory().
+    {
+        TransferEngineImpl engine(makeConfig());
+        ASSERT_TRUE(engine.available());
+        auto tcp = std::make_shared<FailOnceRemoveTransport>(TCP);
+        auto mlu = std::make_shared<FailOnceRemoveTransport>(
+            MLU, /*fail=*/false, /*fail_free=*/true);
+        engine.swapTransportForTest(TCP, tcp);
+        engine.swapTransportForTest(MLU, mlu);
+
+        ProxyManager proxy(&engine, 4096, 2);
+        fail_next_segment_sync = true;
+        uint64_t address = 0;
+        EXPECT_TRUE(proxy.pinStageBuffer("cpu:0", address).IsMetadataError());
+        EXPECT_EQ(tcp->remove_calls, 1);
+        EXPECT_EQ(mlu->remove_calls, 1);
+        EXPECT_EQ(mlu->free_calls, 1);
+        EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+        EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(engine), 1u);
+
+        ASSERT_TRUE(proxy.deconstruct().ok());
+        EXPECT_EQ(tcp->remove_calls, 1);
+        EXPECT_EQ(mlu->remove_calls, 1);
+        EXPECT_EQ(mlu->free_calls, 2);
+        EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(engine), 0u);
+    }
+
+    // Persistent rollback failure on destruction: ~ProxyManager hands the
+    // retained arena to deferred teardown instead of leaking it untracked.
+    {
+        auto engine = std::make_unique<TransferEngineImpl>(makeConfig());
+        ASSERT_TRUE(engine->available());
+        auto tcp = std::make_shared<FailOnceRemoveTransport>(TCP, true);
+        auto mlu = std::make_shared<FailOnceRemoveTransport>(MLU);
+        engine->swapTransportForTest(TCP, tcp);
+        engine->swapTransportForTest(MLU, mlu);
+
+        {
+            ProxyManager proxy(engine.get(), 4096, 2);
+            fail_next_segment_sync = true;
+            uint64_t address = 0;
+            EXPECT_TRUE(
+                proxy.pinStageBuffer("cpu:0", address).IsMetadataError());
+            tcp->fail = true;  // Fail ~ProxyManager's retry as well.
+        }
+
+        EXPECT_EQ(tcp->remove_calls, 2);
+        EXPECT_EQ(mlu->free_calls, 0);
+        EXPECT_EQ(TransferEngineImplTestPeer::deferredStageBufferCount(*engine),
+                  1u);
+        engine.reset();
+        EXPECT_EQ(tcp->remove_calls, 3);
+        EXPECT_EQ(mlu->free_calls, 0);
+    }
 }
 
 #endif

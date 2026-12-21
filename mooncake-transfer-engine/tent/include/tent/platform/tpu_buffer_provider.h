@@ -101,6 +101,12 @@ typedef struct mc_tpu_buffer_provider {
 // `copy_to_host`, `copy_from_host`, and `release` must be non-null; `dma_map`
 // and `dma_unmap` are optional as a pair.
 //
+// Compatibility: the struct has no size field. A newer adapter (72-byte
+// zero-initialized table on LP64) safely loads an older 56-byte provider
+// without DMA mapping, whereas a newer 72-byte provider writes `dma_map` and
+// `dma_unmap` past a 56-byte table, so upgrading a provider to set them
+// requires an adapter built with this header.
+//
 // Returns 0 on success, non-zero on failure.
 typedef int (*mc_tpu_buffer_provider_get_fn)(mc_tpu_buffer_provider_t *out);
 
