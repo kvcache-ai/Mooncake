@@ -36,8 +36,7 @@ void RunKvcsBatch(const std::vector<size_t>& request_indices,
     if (request_indices.empty()) return;
     try {
         ScatterIndexedResults(
-            request_indices, call(), results,
-            [&](auto result, size_t i) {
+            request_indices, call(), results, [&](auto result, size_t i) {
                 return convert(std::move(result), request_indices[i]);
             });
     } catch (...) {

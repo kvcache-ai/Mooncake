@@ -66,7 +66,8 @@ std::optional<uint64_t> PaddedBytes(uint64_t logical, uint32_t data_fragments,
 }
 
 std::optional<uint64_t> AlignUp(uint64_t value, uint64_t align) {
-    if (align == 0 || value > std::numeric_limits<uint64_t>::max() - (align - 1)) {
+    if (align == 0 ||
+        value > std::numeric_limits<uint64_t>::max() - (align - 1)) {
         return std::nullopt;
     }
     return (value + align - 1) & ~(align - 1);
@@ -76,8 +77,7 @@ std::optional<uint64_t> AlignUp(uint64_t value, uint64_t align) {
 
 class UnavailableHf3fsKvCacheDriver final : public Hf3fsKvCacheDriver {
    public:
-    tl::expected<void, ErrorCode> Init(
-        const Hf3fsKvCacheOptions&) override {
+    tl::expected<void, ErrorCode> Init(const Hf3fsKvCacheOptions&) override {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
 
@@ -316,9 +316,9 @@ class Hf3fsKvCacheClientDriver final : public Hf3fsKvCacheDriver {
                     tl::make_unexpected(*prep_error);
             }
             const size_t consumed = writes.size() + (prep_error ? 1 : 0);
-            pending.erase(pending.begin(),
-                          pending.begin() +
-                              static_cast<std::ptrdiff_t>(consumed));
+            pending.erase(
+                pending.begin(),
+                pending.begin() + static_cast<std::ptrdiff_t>(consumed));
             Release(*slot);
         }
         return results;
@@ -404,8 +404,9 @@ class Hf3fsKvCacheClientDriver final : public Hf3fsKvCacheDriver {
                         if (!read_results[n]) {
                             const auto code = read_results[n].error().code();
                             if (!IsDefiniteMiss(code)) {
-                                LOG(WARNING) << "hf3fs kvcache read failed: "
-                                             << read_results[n].error().describe();
+                                LOG(WARNING)
+                                    << "hf3fs kvcache read failed: "
+                                    << read_results[n].error().describe();
                             }
                             results[index] =
                                 tl::make_unexpected(MapHf3fsStatus(code));
@@ -413,8 +414,8 @@ class Hf3fsKvCacheClientDriver final : public Hf3fsKvCacheDriver {
                         }
                         if (read_results[n]->dataLength !=
                             requests[index].size) {
-                            results[index] = tl::make_unexpected(
-                                ErrorCode::FILE_READ_FAIL);
+                            results[index] =
+                                tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
                             continue;
                         }
                         std::memcpy(requests[index].buffer,
@@ -430,9 +431,9 @@ class Hf3fsKvCacheClientDriver final : public Hf3fsKvCacheDriver {
                     tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
             const size_t consumed = reads.size() + (slice_failed ? 1 : 0);
-            pending.erase(pending.begin(),
-                          pending.begin() +
-                              static_cast<std::ptrdiff_t>(consumed));
+            pending.erase(
+                pending.begin(),
+                pending.begin() + static_cast<std::ptrdiff_t>(consumed));
             Release(*slot);
         }
         return results;
@@ -465,8 +466,7 @@ class Hf3fsKvCacheClientDriver final : public Hf3fsKvCacheDriver {
                                             session.options.timeout_us);
         if (checked.size() != blobs.size()) {
             for (size_t index : indexes) {
-                results[index] =
-                    tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+                results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
             return results;
         }
@@ -482,8 +482,7 @@ class Hf3fsKvCacheClientDriver final : public Hf3fsKvCacheDriver {
             }
             LOG(WARNING) << "hf3fs kvcache check failed: "
                          << checked[n].error().describe();
-            results[indexes[n]] =
-                tl::make_unexpected(MapHf3fsStatus(code));
+            results[indexes[n]] = tl::make_unexpected(MapHf3fsStatus(code));
         }
         return results;
     }
@@ -514,8 +513,7 @@ class Hf3fsKvCacheClientDriver final : public Hf3fsKvCacheDriver {
                                              session.options.timeout_us);
         if (removed.size() != blobs.size()) {
             for (size_t index : indexes) {
-                results[index] =
-                    tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+                results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
             return results;
         }

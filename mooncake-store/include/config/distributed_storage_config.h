@@ -37,9 +37,7 @@ struct DistributedStorageConfig {
                fs_adapter_type == "hf3fs-kvcache";
     }
     bool UsesKvcs() const { return fs_adapter_type == "kvcs-lowlevel"; }
-    bool UsesHf3fsKvCache() const {
-        return fs_adapter_type == "hf3fs-kvcache";
-    }
+    bool UsesHf3fsKvCache() const { return fs_adapter_type == "hf3fs-kvcache"; }
     bool UsesKeyNativeObjectStorage() const {
         return UsesKvcs() || UsesHf3fsKvCache();
     }

@@ -15,16 +15,14 @@ inline constexpr char kHf3fsKvCacheAdapterName[] = "hf3fs-kvcache";
 class Hf3fsKvCacheObjectStorageAdapter final : public ObjectStorageAdapter {
    public:
     explicit Hf3fsKvCacheObjectStorageAdapter(Hf3fsKvCacheOptions options);
-    Hf3fsKvCacheObjectStorageAdapter(
-        std::unique_ptr<Hf3fsKvCacheDriver> driver,
-        Hf3fsKvCacheOptions options);
+    Hf3fsKvCacheObjectStorageAdapter(std::unique_ptr<Hf3fsKvCacheDriver> driver,
+                                     Hf3fsKvCacheOptions options);
     ~Hf3fsKvCacheObjectStorageAdapter() override;
 
     tl::expected<void, ErrorCode> Put(const std::string& logical_key,
                                       std::span<const char> data) override;
     tl::expected<void, ErrorCode> PutV(const std::string& logical_key,
-                                       const iovec* iov,
-                                       int iovcnt) override;
+                                       const iovec* iov, int iovcnt) override;
     std::vector<tl::expected<void, ErrorCode>> PutBatch(
         const std::vector<ObjectPutRequest>& requests) override;
     tl::expected<size_t, ErrorCode> Get(const std::string& logical_key,
@@ -39,9 +37,7 @@ class Hf3fsKvCacheObjectStorageAdapter final : public ObjectStorageAdapter {
         std::span<const std::string> logical_keys) override;
     tl::expected<std::vector<KeyInfo>, ErrorCode> ListKeys() override;
     tl::expected<void, ErrorCode> Init() override;
-    const char* GetName() const override {
-        return kHf3fsKvCacheAdapterName;
-    }
+    const char* GetName() const override { return kHf3fsKvCacheAdapterName; }
 
    private:
     Hf3fsKvCacheOptions options_;

@@ -34,10 +34,9 @@ void ScatterIndexedResults(const std::vector<size_t>& indexes,
 }
 
 template <typename T>
-void ScatterIndexedResults(
-    const std::vector<size_t>& indexes,
-    std::vector<tl::expected<T, ErrorCode>> values,
-    std::vector<tl::expected<T, ErrorCode>>& results) {
+void ScatterIndexedResults(const std::vector<size_t>& indexes,
+                           std::vector<tl::expected<T, ErrorCode>> values,
+                           std::vector<tl::expected<T, ErrorCode>>& results) {
     ScatterIndexedResults(
         indexes, std::move(values), results,
         [](tl::expected<T, ErrorCode> result, size_t) { return result; });

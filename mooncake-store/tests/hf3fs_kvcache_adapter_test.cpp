@@ -13,8 +13,7 @@ namespace {
 
 class MemoryDriver final : public Hf3fsKvCacheDriver {
    public:
-    tl::expected<void, ErrorCode> Init(
-        const Hf3fsKvCacheOptions&) override {
+    tl::expected<void, ErrorCode> Init(const Hf3fsKvCacheOptions&) override {
         return {};
     }
 

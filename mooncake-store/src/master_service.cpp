@@ -7625,8 +7625,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    auto target_pred = [this, replica_type, &client_id,
-                        expected_replica_id,
+    auto target_pred = [this, replica_type, &client_id, expected_replica_id,
                         key_native_dfs](const Replica& r) {
         if (replica_type == ReplicaType::DISK) {
             return r.is_disk_replica();

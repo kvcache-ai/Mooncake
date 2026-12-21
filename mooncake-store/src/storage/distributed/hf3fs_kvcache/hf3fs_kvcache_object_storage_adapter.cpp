@@ -14,8 +14,7 @@ Hf3fsKvCacheObjectStorageAdapter::Hf3fsKvCacheObjectStorageAdapter(
     std::unique_ptr<Hf3fsKvCacheDriver> driver, Hf3fsKvCacheOptions options)
     : options_(std::move(options)), driver_(std::move(driver)) {}
 
-Hf3fsKvCacheObjectStorageAdapter::~Hf3fsKvCacheObjectStorageAdapter() =
-    default;
+Hf3fsKvCacheObjectStorageAdapter::~Hf3fsKvCacheObjectStorageAdapter() = default;
 
 tl::expected<void, ErrorCode> Hf3fsKvCacheObjectStorageAdapter::Init() {
     if (initialized_) return {};

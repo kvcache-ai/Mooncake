@@ -352,7 +352,6 @@ TEST(DistributedStorageConfigValidationTest, RejectsInvalidAllocatorSettings) {
     EXPECT_TRUE(eviction_disabled.ValidateForAllocator());
 }
 
-
 DistributedStorageConfig ValidHf3fsKvCacheConfig() {
     DistributedStorageConfig config;
     config.fs_adapter_type = "hf3fs-kvcache";
@@ -395,12 +394,14 @@ TEST_F(DistributedStorageConfigTest, Hf3fsKvCacheReadsEnvironment) {
 }
 
 TEST_F(DistributedStorageConfigTest, Hf3fsKvCacheRejectsInvalidSettings) {
-    const auto mutations = std::vector<std::pair<const char*, std::function<void(DistributedStorageConfig&)>>>{
+    const auto mutations = std::vector<
+        std::pair<const char*, std::function<void(DistributedStorageConfig&)>>>{
         {"relative launcher",
          [](auto& config) { config.hf3fs_kvcache_launcher = "launcher.toml"; }},
         {"empty launcher",
          [](auto& config) { config.hf3fs_kvcache_launcher.clear(); }},
-        {"empty table", [](auto& config) { config.hf3fs_kvcache_table.clear(); }},
+        {"empty table",
+         [](auto& config) { config.hf3fs_kvcache_table.clear(); }},
         {"table colon",
          [](auto& config) { config.hf3fs_kvcache_table = "kv:1"; }},
         {"table too long",
@@ -416,10 +417,10 @@ TEST_F(DistributedStorageConfigTest, Hf3fsKvCacheRejectsInvalidSettings) {
         {"ec data overflow",
          [](auto& config) {
              config.hf3fs_kvcache_ec_data =
-                 static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1;
+                 static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) +
+                 1;
          }},
-        {"multi tenant",
-         [](auto& config) { config.single_tenant = false; }},
+        {"multi tenant", [](auto& config) { config.single_tenant = false; }},
     };
     for (const auto& [name, mutate] : mutations) {
         SCOPED_TRACE(name);

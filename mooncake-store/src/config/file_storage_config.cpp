@@ -291,7 +291,8 @@ bool FileStorageConfig::Validate() const {
     // local-directory checks there.
     const bool uses_key_native =
         storage_backend_type == StorageBackendType::kDistributed &&
-        DistributedStorageConfig::FromEnvironment().UsesKeyNativeObjectStorage();
+        DistributedStorageConfig::FromEnvironment()
+            .UsesKeyNativeObjectStorage();
     if (!uses_key_native) {
         if (TrimAsciiWhitespace(storage_filepath).empty()) {
             LOG(ERROR) << "FileStorageConfig: storage_filepath must not be "

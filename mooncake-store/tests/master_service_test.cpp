@@ -181,7 +181,8 @@ TEST_F(MasterServiceTest,
     EXPECT_TRUE(MasterServiceTestPeer::UsesKvcs(service));
 }
 
-TEST_F(MasterServiceTest, Hf3fsKvCacheMintsKeyNativeDescriptorWithoutAllocator) {
+TEST_F(MasterServiceTest,
+       Hf3fsKvCacheMintsKeyNativeDescriptorWithoutAllocator) {
     ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
     ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");
     ScopedEnvVar adapter("MOONCAKE_DFS_FS_ADAPTER", "hf3fs-kvcache");
@@ -207,8 +208,8 @@ TEST_F(MasterServiceTest, Hf3fsKvCacheMintsKeyNativeDescriptorWithoutAllocator) 
     config.replica_num = 0;
     config.dfs_replica_num = 1;
     constexpr uint64_t kSize = 128;
-    auto first = service.PutStart(generate_uuid(), "hf3fs-a", TenantId::Default(),
-                                  kSize, config);
+    auto first = service.PutStart(generate_uuid(), "hf3fs-a",
+                                  TenantId::Default(), kSize, config);
     ASSERT_TRUE(first) << toString(first.error());
     ASSERT_EQ(first->size(), 1u);
     ASSERT_TRUE(first->front().is_dfs_replica());

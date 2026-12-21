@@ -6195,13 +6195,13 @@ void Client::ReconcileMissingKvcsReplica(
         replica_descriptor.id);
     if (!evicted) {
         LOG(WARNING) << "Failed to reconcile missing DFS object replica, key="
-                     << key
-                     << ", replica_id=" << replica_descriptor.id
+                     << key << ", replica_id=" << replica_descriptor.id
                      << ", error=" << toString(evicted.error());
     } else if (!*evicted) {
-        VLOG(1) << "DFS object replica was replaced before miss reconciliation, "
-                   "key="
-                << key << ", replica_id=" << replica_descriptor.id;
+        VLOG(1)
+            << "DFS object replica was replaced before miss reconciliation, "
+               "key="
+            << key << ", replica_id=" << replica_descriptor.id;
     }
 }
 
