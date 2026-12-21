@@ -5,7 +5,6 @@
 #include <optional>
 #include <vector>
 #include <span>
-#include <tuple>
 #include <ylt/util/tl/expected.hpp>
 
 #include "common/types.h"
@@ -84,10 +83,6 @@ class PyClient {
         const std::optional<WriteConfig>& config = std::nullopt) = 0;
 
     virtual std::shared_ptr<BufferHandle> get_buffer(
-        const std::string& key,
-        const std::optional<ReadConfig>& config = std::nullopt) = 0;
-
-    virtual std::tuple<uint64_t, size_t> get_buffer_info(
         const std::string& key,
         const std::optional<ReadConfig>& config = std::nullopt) = 0;
 

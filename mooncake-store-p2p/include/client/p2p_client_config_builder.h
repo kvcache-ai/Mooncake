@@ -25,15 +25,16 @@ namespace mooncake {
 
 class P2PClientConfigBuilder {
    public:
-    static DummyClientConfig build_dummy(size_t mem_pool_size,
-                                         size_t local_buffer_size,
-                                         const std::string& real_client_addr,
-                                         const std::string& ipc_socket_path) {
+    static DummyClientConfig build_dummy(
+        size_t mem_pool_size, size_t local_buffer_size,
+        const std::string& real_client_addr, const std::string& ipc_socket_path,
+        uint16_t dummy_heartbeat_rpc_port = 0) {
         DummyClientConfig config;
         config.mem_pool_size = mem_pool_size;
         config.local_buffer_size = local_buffer_size;
         config.real_client_addr = real_client_addr;
         config.ipc_socket_path = ipc_socket_path;
+        config.dummy_heartbeat_rpc_port = dummy_heartbeat_rpc_port;
         return config;
     }
 

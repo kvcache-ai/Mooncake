@@ -85,9 +85,15 @@ class DummyClient : public PyClient {
         const std::string& key,
         const std::optional<ReadConfig>& config = std::nullopt) override;
 
-    std::tuple<uint64_t, size_t> get_buffer_info(
+    // Byte RPCs copy the payload. Prefer get_into or batch_get_into for
+    // performance-sensitive reads into registered SHM.
+    tl::expected<std::string, ErrorCode> get(
         const std::string& key,
-        const std::optional<ReadConfig>& config = std::nullopt) override;
+        const std::optional<ReadConfig>& config = std::nullopt);
+
+    std::vector<tl::expected<std::string, ErrorCode>> get_batch(
+        const std::vector<std::string>& keys,
+        const std::optional<ReadConfig>& config = std::nullopt);
 
     std::vector<std::shared_ptr<BufferHandle>> batch_get_buffer(
         const std::vector<std::string>& keys,
@@ -206,7 +212,9 @@ class DummyClient : public PyClient {
     ShmHelper* shm_helper_ = nullptr;
     std::string ipc_socket_path_;
 
-    // For high availability
+    // Shares the business pool unless a dedicated heartbeat port is set.
+    std::shared_ptr<coro_io::client_pool<coro_rpc::coro_rpc_client>>
+        heartbeat_pool_;
     std::thread ping_thread_;
     std::atomic<bool> ping_running_{false};
     void ping_thread_main();

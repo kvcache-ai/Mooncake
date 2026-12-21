@@ -197,7 +197,8 @@ int RealClient::setup(const ClientConfig& config) {
 
 tl::expected<void, ErrorCode> RealClient::setup_internal(
     const ClientConfig& config, bool enable_dummy_service,
-    size_t rpc_thread_count, uint16_t rpc_port) {
+    size_t rpc_thread_count, uint16_t rpc_port,
+    uint16_t dummy_heartbeat_rpc_port) {
     auto startup_result = ErrorCode::OK;
     std::lock_guard lock(lifecycle_mutex_);
     if (state_.load(std::memory_order_acquire) != State::UNINITIALIZED) {
@@ -222,7 +223,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         LOG(ERROR) << "Failed to start Dummy monitor: " << startup_result;
     } else if (enable_dummy_service &&
                (startup_result = start_dummy_rpc_server(
-                    rpc_thread_count, rpc_port)) != ErrorCode::OK) {
+                    rpc_thread_count, rpc_port, dummy_heartbeat_rpc_port)) !=
+                   ErrorCode::OK) {
         LOG(ERROR) << "Failed to start Dummy RPC server: " << startup_result;
     } else {
         std::atomic_store_explicit(&client_service_, std::move(*client),
@@ -305,6 +307,9 @@ tl::expected<void, ErrorCode> RealClient::DestroyLocked(
     }
     if (dummy_rpc_server_) {
         dummy_rpc_server_->stop();
+    }
+    if (dummy_heartbeat_server_) {
+        dummy_heartbeat_server_->stop();
     }
 
     // Handlers have finished. Stop SHM reclamation and registration before
@@ -449,9 +454,29 @@ ErrorCode RealClient::stop_dummy_client_monitor() {
     return ErrorCode::OK;
 }
 
-ErrorCode RealClient::start_dummy_rpc_server(size_t thread_count,
-                                             uint16_t port) {
+ErrorCode RealClient::start_dummy_rpc_server(size_t thread_count, uint16_t port,
+                                             uint16_t heartbeat_port) {
+    if (heartbeat_port != 0 && heartbeat_port == port) {
+        LOG(ERROR) << "Dummy RPC and heartbeat ports must differ: " << port;
+        return ErrorCode::INVALID_PARAMS;
+    }
     try {
+        if (heartbeat_port != 0) {
+            dummy_heartbeat_server_ =
+                std::make_unique<coro_rpc::coro_rpc_server>(1, heartbeat_port,
+                                                            "127.0.0.1");
+            dummy_heartbeat_server_->register_handler<&RealClient::ping>(this);
+            auto started = dummy_heartbeat_server_->async_start();
+            if (started.hasResult()) {
+                LOG(ERROR) << "Dummy heartbeat server failed on port "
+                           << heartbeat_port << ": "
+                           << started.result().value().message();
+                return ErrorCode::RPC_FAIL;
+            }
+            LOG(INFO) << "Dummy heartbeat server listening at 127.0.0.1:"
+                      << heartbeat_port;
+        }
+
         dummy_rpc_server_ = std::make_unique<coro_rpc::coro_rpc_server>(
             thread_count, port, "127.0.0.1");
         register_dummy_rpc_handlers();
@@ -513,13 +538,16 @@ void RealClient::register_dummy_rpc_handlers() {
     server.register_handler<&RealClient::getSize_internal>(this);
     server.register_handler<&RealClient::get_replica_desc>(this);
     server.register_handler<&RealClient::batch_get_replica_desc>(this);
-    server.register_handler<&RealClient::get_buffer_info_dummy_helper>(this);
+    server.register_handler<&RealClient::get_dummy_helper>(this);
+    server.register_handler<&RealClient::get_batch_dummy_helper>(this);
     server.register_handler<&RealClient::batch_put_from_dummy_helper>(this);
     server.register_handler<&RealClient::batch_get_into_dummy_helper>(this);
     server.register_handler<&RealClient::unmap_shm_internal>(this);
     server.register_handler<&RealClient::unregister_shm_buffer_internal>(this);
     server.register_handler<&RealClient::service_ready_internal>(this);
-    server.register_handler<&RealClient::ping>(this);
+    if (!dummy_heartbeat_server_) {
+        server.register_handler<&RealClient::ping>(this);
+    }
 }
 
 tl::expected<DeploymentMode, ErrorCode> RealClient::service_ready_internal() {
@@ -1489,61 +1517,75 @@ RealClient::batch_put_from_multi_buffers_internal(
 
 std::shared_ptr<BufferHandle> RealClient::get_buffer(
     const std::string& key, const std::optional<ReadConfig>& config) {
+    // The local caller owns the handle. A future Dummy get_buffer must
+    // keep the allocation alive until Dummy finishes reading it. Returning
+    // just the address and length would let the pool reuse it too early.
     return get_buffer_internal(key, nullptr, config);
 }
 
-std::tuple<uint64_t, size_t> RealClient::get_buffer_info(
-    const std::string& key, const std::optional<ReadConfig>& config) {
-    auto buffer_handle = get_buffer_internal(key, nullptr, config);
-    if (!buffer_handle) {
-        LOG(ERROR) << "Failed to get buffer for key: " << key;
-        return std::make_tuple(0, 0);
-    }
-    uint64_t buffer_base = reinterpret_cast<uint64_t>(buffer_handle->ptr());
-    size_t buffer_size = buffer_handle->size();
-    return std::make_tuple(buffer_base, buffer_size);
-}
-
-tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>
-RealClient::get_buffer_info_dummy_helper(
+tl::expected<std::string, ErrorCode> RealClient::get_dummy_helper(
     const std::string& key, const std::optional<ReadConfig>& config,
     const UUID& client_id) {
-    auto context_ptr = find_shm_context(client_id);
-    if (!context_ptr) {
-        LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    auto results = get_batch_dummy_helper({key}, config, client_id);
+    return std::move(results.front());
+}
+
+std::vector<tl::expected<std::string, ErrorCode>>
+RealClient::get_batch_dummy_helper(const std::vector<std::string>& keys,
+                                   const std::optional<ReadConfig>& config,
+                                   const UUID& client_id) {
+    using Results = std::vector<tl::expected<std::string, ErrorCode>>;
+    if (keys.empty()) return {};
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return Results(keys.size(), tl::unexpected(service.error()));
     }
-    ShmContext& context = *context_ptr;
-    SharedMutexLocker lock(&context.mutex_, shared_lock);
-    if (!context.client_buffer_allocator_) {
+    auto context = find_shm_context(client_id);
+    if (!context) {
+        LOG(ERROR) << "No SHM context for Dummy get, client_id=" << client_id;
+        return Results(keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
+    // Pin the mapping through the last copy. Only owned bytes leave the RPC
+    // handler, so a reconnect or the next allocation cannot change the reply.
+    SharedMutexLocker lock(&context->mutex_, shared_lock);
+    if (!context->client_buffer_allocator_) {
         LOG(ERROR) << "Missing SHM buffer allocator for client_id="
                    << client_id;
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        return Results(keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-
-    auto buffer_handle =
-        get_buffer_internal(key, context.client_buffer_allocator_, config);
-    if (!buffer_handle) {
-        LOG(ERROR) << "Failed to get buffer for key: " << key;
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto handles =
+        (*service)->BatchGet(keys, config, context->client_buffer_allocator_);
+    if (handles.size() != keys.size()) {
+        LOG(ERROR) << "Dummy get expected " << keys.size() << " results, got "
+                   << handles.size();
+        return Results(keys.size(), tl::unexpected(ErrorCode::INTERNAL_ERROR));
     }
-    uint64_t buffer_base = reinterpret_cast<uint64_t>(buffer_handle->ptr());
-    size_t buffer_size = buffer_handle->size();
-
-    for (const auto& shm : context.mapped_shms_) {
-        uint64_t shm_start = reinterpret_cast<uint64_t>(shm.shm_buffer_);
-        uint64_t shm_end = shm_start + shm.shm_size_;
-
-        if (buffer_base >= shm_start && buffer_base < shm_end) {
-            // Convert real address to dummy address.
-            return std::make_tuple(buffer_base - shm.shm_addr_offset_,
-                                   buffer_size);
+    Results results;
+    results.reserve(keys.size());
+    for (const auto& handle : handles) {
+        if (!handle) {
+            if (handle.error() != ErrorCode::OBJECT_NOT_FOUND) {
+                LOG_EVERY_N(ERROR, 100)
+                    << "Dummy get failed for client_id=" << client_id
+                    << ", error=" << handle.error();
+            }
+            results.emplace_back(tl::unexpected(handle.error()));
+        } else if (!*handle) {
+            LOG(ERROR) << "Missing read handle for client_id=" << client_id;
+            results.emplace_back(tl::unexpected(ErrorCode::INTERNAL_ERROR));
+        } else {
+            try {
+                const auto* data = static_cast<const char*>((*handle)->ptr());
+                results.emplace_back(std::string(data, (*handle)->size()));
+            } catch (const std::exception& e) {
+                LOG(ERROR) << "Failed to copy Dummy get response: " << e.what();
+                results.emplace_back(tl::unexpected(ErrorCode::INTERNAL_ERROR));
+            }
         }
     }
-
-    LOG(ERROR) << "Buffer allocated at " << buffer_base
-               << " not found in any shared memory for client " << client_id;
-    return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    return results;
 }
 
 // Implementation of get_buffer_internal method

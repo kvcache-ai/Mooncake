@@ -168,6 +168,18 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         for key in existing_keys:
             self.assertEqual(self.store.remove(key), 0)
 
+    def test_get_batch_returns_owned_bytes_in_key_order(self):
+        first, second = "dummy_bytes_a", "dummy_bytes_b"
+        values = [b"left\x00right", b"\xff\x00\x01"]
+        self.assertEqual(self.store.put_batch([first, second], values), 0)
+        for key in (first, second):
+            self.addCleanup(self.store.remove, key)
+        self.assertEqual(self.store.get(first), values[0])
+        batch = self.store.get_batch([second, "dummy_bytes_missing", first, second])
+        self.assertEqual(batch, [values[1], b"", values[0], values[1]])
+        self.assertEqual(self.store.get_batch([first, second]), values)
+        self.assertEqual(batch[0], values[1])
+
     def test_get_batch_preserves_missing_positions(self):
         first, second = "dummy_batch_missing_first", "dummy_batch_missing_second"
         self.assertEqual(self.store.get_batch([]), [])

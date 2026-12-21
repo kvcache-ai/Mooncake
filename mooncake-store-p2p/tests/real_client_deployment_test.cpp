@@ -1850,13 +1850,8 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
                 id);
             EXPECT_EQ(late_reads.size(), 1);
             for (const auto& result : late_reads) expect_shutdown(result);
-            auto late_buffer = owner.client->get_buffer_info_dummy_helper(
-                "drain_key", std::nullopt, id);
-            EXPECT_FALSE(late_buffer);
-            if (!late_buffer) {
-                // An unavailable buffer becomes INVALID_PARAMS in this wrapper.
-                EXPECT_EQ(late_buffer.error(), ErrorCode::INVALID_PARAMS);
-            }
+            expect_shutdown(
+                owner.client->get_dummy_helper("drain_key", std::nullopt, id));
             {
                 SharedMutexLocker lock(&context->mutex_, shared_lock);
                 if (context->client_buffer_allocator_) {
@@ -2049,16 +2044,21 @@ TEST_F(RealClientDeploymentTest, DummyBytesUseShmWhenTheRealPoolIsFull) {
     ASSERT_TRUE(real.put_batch_dummy_helper({"batch"}, {bytes}, local, id));
     ASSERT_TRUE(
         real.put_parts_dummy_helper("parts", {bytes, bytes}, local, id));
-    auto result = real.get_buffer_info_dummy_helper("parts", std::nullopt, id);
+    auto result = real.get_dummy_helper("parts", std::nullopt, id);
     ASSERT_TRUE(result);
-    const auto [address, size] = *result;
-    ASSERT_EQ(size, 2 * value.size());
-    ASSERT_GE(address, base);
-    ASSERT_LE(address - base, SharedFile::kSize - size);
-    EXPECT_EQ(
-        std::string(static_cast<char*>(file.data) + (address - base), size),
-        value + value);
-    EXPECT_TRUE(real.unmap_shm_internal(id));
+    EXPECT_EQ(*result, value + value);
+    auto batch = real.get_batch_dummy_helper({"single", "missing", "batch"},
+                                             std::nullopt, id);
+    ASSERT_EQ(batch.size(), 3u);
+    ASSERT_TRUE(batch[0]);
+    EXPECT_FALSE(batch[1]);
+    ASSERT_TRUE(batch[2]);
+    ASSERT_TRUE(real.unmap_shm_internal(id));
+    // Overwrite the backing file after detachment. Replies own their bytes.
+    std::memset(file.data, 0, SharedFile::kSize);
+    EXPECT_EQ(*result, value + value);
+    EXPECT_EQ(*batch[0], value);
+    EXPECT_EQ(*batch[2], value);
 }
 
 TEST_F(RealClientDeploymentTest,

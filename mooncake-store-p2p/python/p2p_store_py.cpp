@@ -237,17 +237,14 @@ class MooncakeStorePyWrapper {
 
         {
             auto client = store_;
-            if (use_dummy_client_) {
+            if (auto dummy = std::dynamic_pointer_cast<DummyClient>(client)) {
+                // Dummy get copies the RPC payload into Python bytes.
+                // Prefer get_into for performance-sensitive reads.
                 py::gil_scoped_release release_gil;
-                auto [buffer_base, buffer_size] =
-                    client->get_buffer_info(key, config_opt);
-                if (buffer_size == 0) {
-                    py::gil_scoped_acquire acquire_gil;
-                    return kNullString;
-                }
+                auto data = dummy->get(key, config_opt);
                 py::gil_scoped_acquire acquire_gil;
-                return py::bytes(reinterpret_cast<char*>(buffer_base),
-                                 buffer_size);
+                if (!data) return kNullString;
+                return py::bytes(data->data(), data->size());
             } else {
                 py::gil_scoped_release release_gil;
                 auto buffer_handle = client->get_buffer(key, config_opt);
@@ -277,6 +274,25 @@ class MooncakeStorePyWrapper {
         {
             auto client = store_;
             py::gil_scoped_release release_gil;
+            if (auto dummy = std::dynamic_pointer_cast<DummyClient>(client)) {
+                // Dummy get_batch copies each RPC payload into Python bytes.
+                // Prefer batch_get_into for performance-sensitive reads.
+                auto data = dummy->get_batch(keys, config_opt);
+                py::gil_scoped_acquire acquire_gil;
+                if (data.size() != keys.size()) {
+                    LOG(ERROR) << "Dummy get_batch expected " << keys.size()
+                               << " results, got " << data.size();
+                    return std::vector<py::bytes>(keys.size(), empty_value);
+                }
+                std::vector<py::bytes> results;
+                results.reserve(keys.size());
+                for (const auto& item : data) {
+                    results.emplace_back(
+                        item ? py::bytes(item->data(), item->size())
+                             : empty_value);
+                }
+                return results;
+            }
             auto batch_data = client->batch_get_buffer(keys, config_opt);
             py::gil_scoped_acquire acquire_gil;
             if (batch_data.size() != keys.size()) {
@@ -950,7 +966,8 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
         .def(
             "setup_dummy",
             [](MooncakeStorePyWrapper& self, size_t mem_pool_size,
-               size_t local_buffer_size, const std::string& server_address) {
+               size_t local_buffer_size, const std::string& server_address,
+               uint16_t dummy_heartbeat_rpc_port) {
                 auto& resource_tracker = ResourceTracker::getInstance();
                 self.use_dummy_client_ = true;
                 auto dummy_client = std::make_shared<DummyClient>();
@@ -959,7 +976,8 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 auto [ip, port] = parseHostNameWithPort(server_address);
                 auto config = P2PClientConfigBuilder::build_dummy(
                     mem_pool_size, local_buffer_size, server_address,
-                    "@mooncake_client_" + std::to_string(port) + ".sock");
+                    "@mooncake_client_" + std::to_string(port) + ".sock",
+                    dummy_heartbeat_rpc_port);
                 auto ret = dummy_client->setup(config);
                 self.store_ = dummy_client;
                 if (ret != 0) {
@@ -968,7 +986,7 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 return ret;
             },
             py::arg("mem_pool_size"), py::arg("local_buffer_size"),
-            py::arg("server_address"))
+            py::arg("server_address"), py::arg("dummy_heartbeat_rpc_port") = 0)
         .def("alloc_from_mem_pool",
              [](MooncakeStorePyWrapper& self, size_t size) {
                  if (!self.is_client_initialized()) {
@@ -981,9 +999,13 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                  return client->alloc_from_mem_pool(size);
              })
         .def("get", &mooncake::MooncakeStorePyWrapper::get, py::arg("key"),
-             py::arg("config") = py::none())
+             py::arg("config") = py::none(),
+             "Return bytes. Dummy RPC adds a payload copy. For performance, "
+             "use get_into with a registered destination.")
         .def("get_batch", &mooncake::MooncakeStorePyWrapper::get_batch,
-             py::arg("keys"), py::arg("config") = py::none())
+             py::arg("keys"), py::arg("config") = py::none(),
+             "Return bytes in key order. Dummy RPC adds payload copies. For "
+             "performance, use batch_get_into with registered destinations.")
         .def(
             "get_buffer",
             [](MooncakeStorePyWrapper& self, const std::string& key,
