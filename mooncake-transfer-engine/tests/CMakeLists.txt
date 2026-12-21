@@ -579,6 +579,11 @@ if(USE_HIP)
   add_test(NAME hip_stream_pool_unset_test
            COMMAND ${CMAKE_COMMAND} -E env --unset=MC_HIP_STREAM_PRIORITY
                    $<TARGET_FILE:hip_stream_pool_test>)
+
+  add_executable(hip_share_handle_test ${WORKSPACE}/hip_share_handle_test.cpp)
+  target_link_libraries(hip_share_handle_test PUBLIC transfer_engine gtest
+                                                     gtest_main)
+  add_test(NAME hip_share_handle_test COMMAND hip_share_handle_test)
 endif()
 
 if(USE_UBSHMEM)
