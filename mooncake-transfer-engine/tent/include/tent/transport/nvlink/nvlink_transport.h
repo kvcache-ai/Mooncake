@@ -103,10 +103,13 @@ class NVLinkTransport : public Transport {
     void startTransfer(std::vector<NVLinkTask *> &tasks, NVLinkSubBatch *batch);
 
     Status relocateSharedMemoryAddress(uint64_t &dest_addr, uint64_t length,
-                                       uint64_t target_id, int src_device);
+                                       uint64_t target_id, int src_device,
+                                       bool fixed_address = false);
 
-    Status mapVmmMemory(uint64_t &address, size_t size, SegmentID peer,
-                        bool fixed_address, int device);
+    void retireMissingLocked(SegmentID peer, const MemorySegmentDesc &segment);
+    Status mapVmmLocked(const BufferDesc &buffer, SegmentID peer,
+                        bool fixed_address, int device,
+                        std::shared_ptr<CudaSharedMemory> &memory);
 
     Status setPeerAccess();
 
@@ -135,12 +138,20 @@ class NVLinkTransport : public Transport {
         SegmentID,
         std::unordered_map<uint64_t, std::unordered_map<int, OpenedShmEntry>>>;
 
-    RWSpinlock relocate_lock_;
+    // CUDA mapping operations can block. Never hold this mutex across RPC.
+    std::mutex relocate_lock_;
     HashMap relocate_map_;
     // Superseded IPC mappings stay open until uninstall() so copies already
     // queued on async_stream never hit use-after-unmap.
     std::unordered_map<SegmentID, std::vector<OpenedShmEntry>>
         retired_shm_entries_;
+
+    struct PeerState {
+        std::atomic<uint64_t> generation{0};
+        // Protected by relocate_lock_.
+        std::weak_ptr<const SegmentDesc> snapshot;
+    };
+    std::unordered_map<SegmentID, std::shared_ptr<PeerState>> peer_states_;
 
     // Thread-local relocate caches (built inside
     // relocateSharedMemoryAddress) outlive the transport object: a cache a
@@ -172,6 +183,7 @@ class NVLinkTransport : public Transport {
     struct OpenedVmmEntry {
         std::shared_ptr<CudaSharedMemory> memory;
         std::string exported_handle;
+        bool fixed_address;
     };
     using VmmMap =
         std::unordered_map<SegmentID,

@@ -65,13 +65,6 @@ bool rangeWithin(uint64_t addr, uint64_t len, uint64_t base, uint64_t size) {
     return addr >= base && (addr - base) <= size && len <= size - (addr - base);
 }
 
-bool rangesOverlap(uint64_t a_base, uint64_t a_size, uint64_t b_base,
-                   uint64_t b_size) {
-    if (a_size == 0 || b_size == 0) return false;
-    return a_base <= b_base ? (b_base - a_base) < a_size
-                            : (a_base - b_base) < b_size;
-}
-
 bool sameIpcHandle(const cudaIpcMemHandle_t& a, const cudaIpcMemHandle_t& b) {
     return std::memcmp(&a, &b, sizeof(cudaIpcMemHandle_t)) == 0;
 }
@@ -79,6 +72,27 @@ bool sameIpcHandle(const cudaIpcMemHandle_t& a, const cudaIpcMemHandle_t& b) {
 bool sameSnapshot(const std::weak_ptr<const SegmentDesc>& cached,
                   const SegmentDescRef& cur) {
     return cur && !cached.owner_before(cur) && !cur.owner_before(cached);
+}
+
+// Two threads can fetch distinct
+// copies of the same descriptor. Compare logical ranges too: unregistering a
+// sub-buffer can invalidate a TLS hit without retiring the parent allocation.
+bool samePublishedRanges(const SegmentDesc& a, const SegmentDesc& b) {
+    if (a.machine_id != b.machine_id) return false;
+    const auto& lhs = a.getMemory().buffers;
+    const auto& rhs = b.getMemory().buffers;
+    return std::equal(
+        lhs.begin(), lhs.end(), rhs.begin(), rhs.end(),
+        [](const BufferDesc& x, const BufferDesc& y) {
+            if (x.addr != y.addr || x.length != y.length ||
+                x.location != y.location || x.shm_path != y.shm_path)
+                return false;
+            auto l = x.transport_attrs.find(NVLINK);
+            auto r = y.transport_attrs.find(NVLINK);
+            if (l == x.transport_attrs.end())
+                return r == y.transport_attrs.end();
+            return r != y.transport_attrs.end() && l->second == r->second;
+        });
 }
 
 bool matchesCachedSnapshot(const std::weak_ptr<const SegmentDesc>& cached,
@@ -349,7 +363,7 @@ Status NVLinkTransport::uninstall() {
         if (!gva_allocations_.empty())
             return Status::InvalidArgument(
                 "Free GVA allocations before uninstall" LOC_MARK);
-        RWSpinlock::WriteGuard guard(relocate_lock_);
+        std::lock_guard<std::mutex> guard(relocate_lock_);
         for (auto& peer : vmm_mappings_)
             for (auto& entry : peer.second)
                 CHECK_STATUS(entry.second.memory->release());
@@ -372,6 +386,7 @@ Status NVLinkTransport::uninstall() {
             }
         }
         retired_shm_entries_.clear();
+        peer_states_.clear();
         // Invalidate thread-local relocate caches that still alias the
         // mappings closed above (see relocateSharedMemoryAddress).
         relocate_generation_.fetch_add(1, std::memory_order_release);
@@ -929,7 +944,8 @@ Status NVLinkTransport::removeMemoryBuffer(BufferDesc& desc) {
 Status NVLinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                                                     uint64_t length,
                                                     uint64_t target_id,
-                                                    int src_device) {
+                                                    int src_device,
+                                                    bool fixed_address) {
     if (length > UINT64_MAX - dest_addr) {
         return Status::InvalidArgument(
             "Requested range overflows address space" LOC_MARK);
@@ -947,263 +963,162 @@ Status NVLinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
     }
 
     struct CachedRange {
-        uint64_t buf_addr = 0;
-        uint64_t buf_len = 0;
-        uint64_t ipc_base = 0;
-        void* shm_addr = nullptr;
-        int src_device = -1;
+        uint64_t addr, length, mapped;
+        int device;
     };
-    struct SegmentRelocateCache {
+    struct PeerCache {
+        std::shared_ptr<PeerState> state;
+        uint64_t generation = 0;
         std::weak_ptr<const SegmentDesc> snapshot;
         std::vector<CachedRange> ranges;
     };
-    struct TlRelocateCache {
-        uint64_t instance_id = 0;
+    struct Cache {
+        uint64_t instance = 0;
         uint64_t generation = 0;
-        std::unordered_map<SegmentID, SegmentRelocateCache> entries;
+        std::unordered_map<SegmentID, PeerCache> peers;
     };
-    thread_local TlRelocateCache tl_relocate_cache;
-    const uint64_t current_generation =
-        relocate_generation_.load(std::memory_order_acquire);
-    if (tl_relocate_cache.instance_id != instance_id_ ||
-        tl_relocate_cache.generation != current_generation) {
-        tl_relocate_cache.entries.clear();
-        tl_relocate_cache.instance_id = instance_id_;
-        tl_relocate_cache.generation = current_generation;
+    thread_local Cache cache;
+    auto& manager = metadata_->segmentManager();
+    const auto lifetime = relocate_generation_.load(std::memory_order_acquire);
+    if (cache.instance != instance_id_ || cache.generation != lifetime)
+        cache = Cache{instance_id_, lifetime, {}};
+
+    auto& peer = cache.peers[target_id];
+    if (!peer.state) {
+        std::lock_guard<std::mutex> guard(relocate_lock_);
+        auto& state = peer_states_[target_id];
+        if (!state) state = std::make_shared<PeerState>();
+        peer.state = state;
     }
-
-    auto& segment_manager = metadata_->segmentManager();
-    auto tl_it = tl_relocate_cache.entries.find(target_id);
-    if (tl_it != tl_relocate_cache.entries.end()) {
-        if (!matchesCachedSnapshot(tl_it->second.snapshot, segment_manager,
-                                   target_id)) {
-            tl_relocate_cache.entries.erase(tl_it);
-        } else {
-            for (const auto& entry : tl_it->second.ranges) {
-                if (entry.src_device == src_device &&
-                    rangeWithin(dest_addr, length, entry.buf_addr,
-                                entry.buf_len)) {
-                    dest_addr = (dest_addr - entry.ipc_base) +
-                                reinterpret_cast<uint64_t>(entry.shm_addr);
-                    return Status::OK();
-                }
-            }
-        }
-    }
-
-    bool retried_after_retire = false;
-    BufferDesc* buffer = nullptr;
-    NvlinkAttrKind attr_kind = NvlinkAttrKind::kNone;
-    NvlinkIpcAttr ipc_attr{};
-    // Owning reference: `buffer` is used after the lambda returns.
-    SegmentDescRef pin;
-    void* shm_addr = nullptr;
-
+    auto& state = *peer.state;
     for (;;) {
-        buffer = nullptr;
-        attr_kind = NvlinkAttrKind::kNone;
-        ipc_attr = NvlinkIpcAttr{};
-        pin.reset();
-
-        CHECK_STATUS(segment_manager.withCachedSegment(
-            target_id, pin, [&](SegmentDesc* segment) {
-                buffer = segment->findBuffer(dest_addr, length);
-                if (!buffer) {
-                    LOG_EVERY_N(WARNING, 1000)
-                        << "NVLink relocation: no buffer covers target_addr=0x"
-                        << std::hex << dest_addr << std::dec
-                        << " length=" << length << " in segment " << target_id;
-                    return Status::NeedsRefreshCache(
-                        "Requested address is not in registered "
-                        "buffer" LOC_MARK);
-                }
-                auto attr_status =
-                    resolveNvlinkBufferAttr(*buffer, attr_kind, ipc_attr);
-                if (!attr_status.ok()) {
-                    LOG_EVERY_N(WARNING, 1000)
-                        << "NVLink relocation: invalid NVLink attributes for "
-                           "target buffer at 0x"
-                        << std::hex << buffer->addr << std::dec
-                        << " (location=" << buffer->location
-                        << "): " << attr_status.ToString();
-                    return attr_status;
-                }
-                if (attr_kind == NvlinkAttrKind::kNone) {
-                    LOG_EVERY_N(WARNING, 1000)
-                        << "NVLink relocation: target buffer at 0x" << std::hex
-                        << buffer->addr << std::dec
-                        << " (location=" << buffer->location
-                        << ") has no CUDA IPC handle; NVLink unavailable for "
-                           "it";
-                    return Status::NeedsRefreshCache(
-                        "Requested address is not in registered "
-                        "buffer" LOC_MARK);
-                }
+        const auto generation =
+            state.generation.load(std::memory_order_acquire);
+        const bool known = generation && peer.generation == generation;
+        if (known && !fixed_address &&
+            matchesCachedSnapshot(peer.snapshot, manager, target_id)) {
+            for (const auto& range : peer.ranges) {
+                if (range.device != src_device ||
+                    !rangeWithin(dest_addr, length, range.addr, range.length))
+                    continue;
+                if (state.generation.load(std::memory_order_acquire) !=
+                    generation)
+                    break;
+                dest_addr = range.mapped + (dest_addr - range.addr);
                 return Status::OK();
-            }));
-
-        if (attr_kind == NvlinkAttrKind::kVmm) {
-            return mapVmmMemory(dest_addr, length, target_id, false,
-                                src_device);
-        }
-
-        bool need_refresh_retry = false;
-        {
-            RWSpinlock::WriteGuard guard(relocate_lock_);
-            bool found = false;
-            auto target_it = relocate_map_.find(target_id);
-            if (target_it != relocate_map_.end()) {
-                auto base_it = target_it->second.find(ipc_attr.base_ptr);
-                if (base_it != target_it->second.end()) {
-                    auto dev_it = base_it->second.find(src_device);
-                    if (dev_it != base_it->second.end() &&
-                        dev_it->second.length == ipc_attr.alloc_size &&
-                        sameIpcHandle(dev_it->second.handle, ipc_attr.handle)) {
-                        shm_addr = dev_it->second.shm_addr;
-                        found = true;
-                    }
-                }
-            }
-
-            if (!found) {
-                auto retired_seg_it = retired_shm_entries_.find(target_id);
-                if (retired_seg_it != retired_shm_entries_.end()) {
-                    const auto& retired_vec = retired_seg_it->second;
-                    const bool handle_was_retired = std::any_of(
-                        retired_vec.begin(), retired_vec.end(),
-                        [&](const OpenedShmEntry& entry) {
-                            return sameIpcHandle(entry.handle, ipc_attr.handle);
-                        });
-                    if (handle_was_retired && target_id != LOCAL_SEGMENT_ID &&
-                        !retried_after_retire) {
-                        need_refresh_retry = true;
-                    }
-                }
-            }
-
-            if (!need_refresh_retry) {
-                bool retired_any = false;
-                if (!found) {
-                    // If a previously retired handle was genuinely re-published
-                    // after refresh, promote it instead of double-opening.
-                    OpenedShmEntry shm_entry{};
-                    bool promoted = false;
-                    auto retired_seg_it = retired_shm_entries_.find(target_id);
-                    if (retired_seg_it != retired_shm_entries_.end()) {
-                        auto& retired_vec = retired_seg_it->second;
-                        for (auto it = retired_vec.begin();
-                             it != retired_vec.end(); ++it) {
-                            if (it->cuda_id == src_device &&
-                                it->length == ipc_attr.alloc_size &&
-                                sameIpcHandle(it->handle, ipc_attr.handle)) {
-                                shm_entry = *it;
-                                shm_addr = shm_entry.shm_addr;
-                                retired_vec.erase(it);
-                                promoted = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (!promoted) {
-                        int saved_dev = -1;
-                        CHECK_CUDA(cudaGetDevice(&saved_dev));
-                        if (saved_dev != src_device) {
-                            CHECK_CUDA(cudaSetDevice(src_device));
-                        }
-                        auto open_err = cudaIpcOpenMemHandle(
-                            &shm_addr, ipc_attr.handle,
-                            cudaIpcMemLazyEnablePeerAccess);
-                        if (saved_dev != src_device) {
-                            cudaSetDevice(saved_dev);
-                        }
-                        CHECK_CUDA(open_err);
-                        shm_entry.shm_addr = shm_addr;
-                        shm_entry.length = ipc_attr.alloc_size;
-                        shm_entry.cuda_id = src_device;
-                        shm_entry.handle = ipc_attr.handle;
-                    }
-
-                    // Retire overlapping superseded entries while preserving
-                    // sibling-device mappings of the exact same segment.
-                    auto& seg_map = relocate_map_[target_id];
-                    for (auto base_it = seg_map.begin();
-                         base_it != seg_map.end();) {
-                        auto& by_dev = base_it->second;
-                        for (auto dev_it = by_dev.begin();
-                             dev_it != by_dev.end();) {
-                            const bool same_seg =
-                                base_it->first == ipc_attr.base_ptr &&
-                                dev_it->second.length == ipc_attr.alloc_size &&
-                                sameIpcHandle(dev_it->second.handle,
-                                              ipc_attr.handle);
-                            if (!same_seg &&
-                                rangesOverlap(
-                                    base_it->first, dev_it->second.length,
-                                    ipc_attr.base_ptr, ipc_attr.alloc_size)) {
-                                retired_shm_entries_[target_id].push_back(
-                                    dev_it->second);
-                                dev_it = by_dev.erase(dev_it);
-                                retired_any = true;
-                            } else {
-                                ++dev_it;
-                            }
-                        }
-                        if (by_dev.empty()) {
-                            base_it = seg_map.erase(base_it);
-                        } else {
-                            ++base_it;
-                        }
-                    }
-
-                    seg_map[ipc_attr.base_ptr][src_device] = shm_entry;
-                    if (retired_any) {
-                        relocate_generation_.fetch_add(
-                            1, std::memory_order_release);
-                    }
-                }
-
-                const uint64_t locked_generation =
-                    relocate_generation_.load(std::memory_order_acquire);
-                if (tl_relocate_cache.instance_id != instance_id_ ||
-                    tl_relocate_cache.generation != locked_generation) {
-                    tl_relocate_cache.entries.clear();
-                    tl_relocate_cache.instance_id = instance_id_;
-                    tl_relocate_cache.generation = locked_generation;
-                }
-                auto& seg_cache = tl_relocate_cache.entries[target_id];
-                if (!sameSnapshot(seg_cache.snapshot, pin)) {
-                    seg_cache.ranges.clear();
-                    seg_cache.snapshot = pin;
-                }
-                bool already_cached = false;
-                for (const auto& entry : seg_cache.ranges) {
-                    if (entry.src_device == src_device &&
-                        entry.buf_addr == buffer->addr &&
-                        entry.buf_len == buffer->length &&
-                        entry.ipc_base == ipc_attr.base_ptr &&
-                        entry.shm_addr == shm_addr) {
-                        already_cached = true;
-                        break;
-                    }
-                }
-                if (!already_cached) {
-                    seg_cache.ranges.push_back(
-                        CachedRange{buffer->addr, buffer->length,
-                                    ipc_attr.base_ptr, shm_addr, src_device});
-                }
-                break;
             }
         }
+        // SegmentManager's invalidateRemote only affects the caller. Never
+        // seed a new relocation epoch from an older thread-local descriptor.
+        if (!known && target_id != LOCAL_SEGMENT_ID)
+            CHECK_STATUS(manager.invalidateRemote(target_id));
 
-        // Drop relocate_lock_ before refreshing remote metadata.
-        retried_after_retire = true;
-        segment_manager.invalidateRemote(target_id);
+        SegmentDescRef pin;
+        BufferDesc* buffer = nullptr;
+        NvlinkAttrKind kind{};
+        NvlinkIpcAttr ipc{};
+        auto lookup = manager.withCachedSegment(
+            target_id, pin, [&](SegmentDesc* segment) -> Status {
+                buffer = segment->findBuffer(dest_addr, length);
+                if (!buffer)
+                    return Status::NeedsRefreshCache(
+                        "NVLink range is not registered" LOC_MARK);
+                CHECK_STATUS(resolveNvlinkBufferAttr(*buffer, kind, ipc));
+                if (fixed_address && kind != NvlinkAttrKind::kVmm)
+                    return Status::NotImplemented(
+                        "Buffer has no VMM handle" LOC_MARK);
+                if (kind == NvlinkAttrKind::kNone)
+                    return Status::NeedsRefreshCache(
+                        "Buffer has no NVLink handle" LOC_MARK);
+                return Status::OK();
+            });
+        if (!pin || pin->type != SegmentType::Memory ||
+            (!lookup.ok() && !lookup.IsNeedsRefreshCache() &&
+             !lookup.IsInvalidEntry()))
+            return lookup;
+
+        std::lock_guard<std::mutex> guard(relocate_lock_);
+        // An RPC or local lookup started before another thread published a
+        // replacement must not install its old result over that replacement.
+        if (generation != state.generation.load(std::memory_order_relaxed) ||
+            (target_id == LOCAL_SEGMENT_ID && pin != manager.getLocal()))
+            continue;
+        bool changed = false;
+        if (!known || !sameSnapshot(peer.snapshot, pin)) {
+            auto prior = state.snapshot.lock();
+            changed = !prior || !samePublishedRanges(*prior, *pin);
+            state.snapshot = pin;
+        }
+        if (changed) {
+            retireMissingLocked(target_id, pin->getMemory());
+            state.generation.fetch_add(1, std::memory_order_release);
+        }
+        peer.generation = state.generation.load(std::memory_order_relaxed);
+        if (!known || changed || !sameSnapshot(peer.snapshot, pin)) {
+            peer.snapshot = pin;
+            peer.ranges.clear();
+        }
+        CHECK_STATUS(lookup);
+        uint64_t mapped = 0;
+        if (kind == NvlinkAttrKind::kVmm) {
+            if (fixed_address && dest_addr != buffer->addr)
+                return Status::InvalidArgument(
+                    "Map the published region base" LOC_MARK);
+            if (pin->machine_id != machine_id_ && !pin->machine_id.empty())
+                return Status::InvalidArgument(
+                    "NVLink requires a same-host peer" LOC_MARK);
+            std::shared_ptr<CudaSharedMemory> memory;
+            CHECK_STATUS(mapVmmLocked(*buffer, target_id, fixed_address,
+                                      src_device, memory));
+            mapped = memory->address();
+        } else {
+            auto& bases = relocate_map_[target_id];
+            auto base = bases.find(ipc.base_ptr);
+            OpenedShmEntry entry{};
+            if (base != bases.end()) {
+                auto dev = base->second.find(src_device);
+                if (dev != base->second.end()) entry = dev->second;
+            }
+            if (!entry.shm_addr) {
+                // A handle may be legitimately published again. Reuse its
+                // retired mapping only after validating this snapshot.
+                auto& retired = retired_shm_entries_[target_id];
+                auto prior = std::find_if(
+                    retired.begin(), retired.end(),
+                    [&](const OpenedShmEntry& candidate) {
+                        return candidate.cuda_id == src_device &&
+                               candidate.length == ipc.alloc_size &&
+                               sameIpcHandle(candidate.handle, ipc.handle);
+                    });
+                if (prior != retired.end()) {
+                    entry = *prior;
+                    retired.erase(prior);
+                } else {
+                    entry.cuda_id = src_device;
+                    entry.length = ipc.alloc_size;
+                    entry.handle = ipc.handle;
+                    int saved = -1;
+                    CHECK_CUDA(cudaGetDevice(&saved));
+                    if (saved != src_device)
+                        CHECK_CUDA(cudaSetDevice(src_device));
+                    auto result =
+                        cudaIpcOpenMemHandle(&entry.shm_addr, ipc.handle,
+                                             cudaIpcMemLazyEnablePeerAccess);
+                    if (saved != src_device) cudaSetDevice(saved);
+                    CHECK_CUDA(result);
+                }
+                bases[ipc.base_ptr][src_device] = entry;
+            }
+            mapped = reinterpret_cast<uint64_t>(entry.shm_addr) +
+                     (buffer->addr - ipc.base_ptr);
+        }
+
+        if (!fixed_address)
+            peer.ranges.push_back(
+                {buffer->addr, buffer->length, mapped, src_device});
+        dest_addr = mapped + (dest_addr - buffer->addr);
+        return Status::OK();
     }
-
-    dest_addr =
-        (dest_addr - ipc_attr.base_ptr) + reinterpret_cast<uint64_t>(shm_addr);
-    return Status::OK();
 }
 
 Status NVLinkTransport::allocateLocalMemory(void** addr, size_t size,
@@ -1245,138 +1160,79 @@ Status NVLinkTransport::freeLocalMemory(void* addr, size_t size) {
     return Status::OK();
 }
 
-Status NVLinkTransport::mapVmmMemory(uint64_t& address, size_t size,
-                                     SegmentID peer, bool fixed_address,
-                                     int device) {
-    if (!installed_ || !address || !size || size > UINT64_MAX - address)
-        return Status::InvalidArgument("Invalid VMM range" LOC_MARK);
-    if (device < 0) CHECK_CUDA(cudaGetDevice(&device));
-    struct PeerVmmCache {
-        std::weak_ptr<const SegmentDesc> snapshot;
-        std::unordered_map<uint64_t, std::shared_ptr<CudaSharedMemory>>
-            mappings;
-    };
-    struct Cache {
-        uint64_t instance_id = 0;
-        uint64_t generation = 0;
-        int device = -1;
-        std::unordered_map<SegmentID, PeerVmmCache> peers;
-    };
-    thread_local Cache cache;
-    const uint64_t current_generation =
-        relocate_generation_.load(std::memory_order_acquire);
-    if (cache.instance_id != instance_id_ ||
-        cache.generation != current_generation || cache.device != device) {
-        cache.peers.clear();
-        cache.instance_id = instance_id_;
-        cache.generation = current_generation;
-        cache.device = device;
-    }
-    auto& segment_manager = metadata_->segmentManager();
-    if (!fixed_address) {
-        auto peer_it = cache.peers.find(peer);
-        if (peer_it != cache.peers.end()) {
-            if (!matchesCachedSnapshot(peer_it->second.snapshot,
-                                       segment_manager, peer)) {
-                cache.peers.erase(peer_it);
-            } else {
-                for (auto& [base, memory] : peer_it->second.mappings) {
-                    if (memory->mapped() &&
-                        rangeWithin(address, size, base, memory->size())) {
-                        address = memory->address() + address - base;
-                        return Status::OK();
-                    }
-                }
-            }
+void NVLinkTransport::retireMissingLocked(SegmentID peer,
+                                          const MemorySegmentDesc& segment) {
+    auto ipc = relocate_map_.find(peer);
+    auto vmm = vmm_mappings_.find(peer);
+    if (ipc == relocate_map_.end() && vmm == vmm_mappings_.end()) return;
+
+    // A single IPC allocation can back many registered subranges. Keep all
+    // sibling device mappings while at least one published range still uses it.
+    std::unordered_set<uint64_t> live_ipc, live_vmm;
+    for (const auto& buffer : segment.buffers) {
+        NvlinkAttrKind kind{};
+        NvlinkIpcAttr attr{};
+        if (!resolveNvlinkBufferAttr(buffer, kind, attr).ok()) continue;
+        if (kind == NvlinkAttrKind::kIpc && ipc != relocate_map_.end()) {
+            auto base = ipc->second.find(attr.base_ptr);
+            if (base == ipc->second.end() || base->second.empty()) continue;
+            const auto& entry = base->second.begin()->second;
+            if (entry.length == attr.alloc_size &&
+                sameIpcHandle(entry.handle, attr.handle))
+                live_ipc.insert(attr.base_ptr);
+        } else if (kind == NvlinkAttrKind::kVmm && vmm != vmm_mappings_.end()) {
+            auto region = vmm->second.find(buffer.addr);
+            if (region == vmm->second.end()) continue;
+            const auto& entry = region->second;
+            if (entry.exported_handle == buffer.transport_attrs.at(NVLINK) &&
+                entry.memory->size() == buffer.length)
+                live_vmm.insert(buffer.addr);
         }
     }
-    SegmentDescRef pin;
-    BufferDesc* buffer = nullptr;
-    std::string exported;
-    CHECK_STATUS(segment_manager.withCachedSegment(
-        peer, pin, [&](SegmentDesc* segment) -> Status {
-            buffer = segment->findBuffer(address, size);
-            if (!buffer)
-                return Status::NeedsRefreshCache(
-                    "VMM range is not registered" LOC_MARK);
-            if (fixed_address && address != buffer->addr)
-                return Status::InvalidArgument(
-                    "Map the published region base" LOC_MARK);
-            if (segment->machine_id != machine_id_ &&
-                !segment->machine_id.empty())
-                return Status::InvalidArgument(
-                    "NVLink requires a same-host peer" LOC_MARK);
-            auto attr_it = buffer->transport_attrs.find(NVLINK);
-            if (attr_it == buffer->transport_attrs.end() ||
-                attr_it->second.empty() ||
-                isEncodedNvlinkIpcAttr(attr_it->second))
-                return Status::NotImplemented(
-                    "Buffer has no VMM handle" LOC_MARK);
-            exported = attr_it->second;
-            return Status::OK();
-        }));
-    std::vector<CUmemAccessDesc> access;
-    access.push_back(CudaSharedMemory::deviceAccess(device));
-    RWSpinlock::WriteGuard guard(relocate_lock_);
+    if (ipc != relocate_map_.end())
+        std::erase_if(ipc->second, [&](const auto& pair) {
+            if (live_ipc.count(pair.first)) return false;
+            for (const auto& [device, entry] : pair.second)
+                retired_shm_entries_[peer].push_back(entry);
+            return true;
+        });
+    if (vmm != vmm_mappings_.end())
+        std::erase_if(vmm->second, [&](const auto& pair) {
+            // Explicit GVA mappings belong to the caller until unmap.
+            if (pair.second.fixed_address || live_vmm.count(pair.first))
+                return false;
+            retired_vmm_entries_.push_back(pair.second.memory);
+            return true;
+        });
+}
+
+Status NVLinkTransport::mapVmmLocked(
+    const BufferDesc& buffer, SegmentID peer, bool fixed_address, int device,
+    std::shared_ptr<CudaSharedMemory>& memory) {
+    const auto& exported = buffer.transport_attrs.at(NVLINK);
+    std::vector<CUmemAccessDesc> access{CudaSharedMemory::deviceAccess(device)};
     auto& regions = vmm_mappings_[peer];
-    auto existing = regions.find(buffer->addr);
-    const bool reusable = existing != regions.end() &&
-                          existing->second.exported_handle == exported &&
-                          existing->second.memory &&
-                          existing->second.memory->size() == buffer->length;
-    if (!reusable) {
-        // Import and map the replacement first so a failure leaves existing
-        // published mappings intact.
-        std::unique_ptr<CudaSharedMemory> memory;
-        CHECK_STATUS(CudaSharedMemory::importHandle(
-            exported, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, buffer->length,
-            &memory));
-        CHECK_STATUS(memory->map(access, fixed_address ? buffer->addr : 0));
-        bool retired_any = false;
-        for (auto it = regions.begin(); it != regions.end();) {
-            if (it->second.memory &&
-                rangesOverlap(it->first, it->second.memory->size(),
-                              buffer->addr, buffer->length)) {
-                retired_vmm_entries_.push_back(std::move(it->second.memory));
-                it = regions.erase(it);
-                retired_any = true;
-            } else {
-                ++it;
-            }
-        }
-        existing =
-            regions
-                .emplace(buffer->addr,
-                         OpenedVmmEntry{std::shared_ptr<CudaSharedMemory>(
-                                            std::move(memory)),
-                                        exported})
-                .first;
-        if (retired_any) {
-            relocate_generation_.fetch_add(1, std::memory_order_release);
-        }
-    } else {
-        if (fixed_address && existing->second.memory->address() != buffer->addr)
+    auto existing = regions.find(buffer.addr);
+    if (existing != regions.end()) {
+        auto& entry = existing->second;
+        if (entry.exported_handle != exported ||
+            entry.memory->size() != buffer.length ||
+            (fixed_address && entry.memory->address() != buffer.addr))
             return Status::InvalidArgument(
-                "Unmap the relocated region before mapping its global "
-                "address" LOC_MARK);
-        CHECK_STATUS(existing->second.memory->setAccess(access));
+                "Unmap the existing region before remapping" LOC_MARK);
+        CHECK_STATUS(entry.memory->setAccess(access));
+        entry.fixed_address |= fixed_address;
+        memory = entry.memory;
+        return Status::OK();
     }
-    const uint64_t locked_generation =
-        relocate_generation_.load(std::memory_order_acquire);
-    if (cache.instance_id != instance_id_ ||
-        cache.generation != locked_generation || cache.device != device) {
-        cache.peers.clear();
-        cache.instance_id = instance_id_;
-        cache.generation = locked_generation;
-        cache.device = device;
-    }
-    auto& peer_cache = cache.peers[peer];
-    if (!sameSnapshot(peer_cache.snapshot, pin)) {
-        peer_cache.mappings.clear();
-        peer_cache.snapshot = pin;
-    }
-    address = existing->second.memory->address() + address - buffer->addr;
-    peer_cache.mappings[buffer->addr] = existing->second.memory;
+    std::unique_ptr<CudaSharedMemory> imported;
+    CHECK_STATUS(CudaSharedMemory::importHandle(
+        exported, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, buffer.length,
+        &imported));
+    CHECK_STATUS(imported->map(access, fixed_address ? buffer.addr : 0));
+    memory = std::move(imported);
+    regions.emplace(buffer.addr,
+                    OpenedVmmEntry{memory, exported, fixed_address});
     return Status::OK();
 }
 
@@ -1385,20 +1241,22 @@ Status NVLinkTransport::mapRemoteMemory(SegmentID peer, void* address,
     if (peer == LOCAL_SEGMENT_ID)
         return Status::InvalidArgument("Expected a remote segment" LOC_MARK);
     uint64_t value = (uint64_t)address;
-    return mapVmmMemory(value, size, peer, true, -1);
+    if (!installed_ || !value || !size)
+        return Status::InvalidArgument("Invalid VMM range" LOC_MARK);
+    return relocateSharedMemoryAddress(value, size, peer, -1, true);
 }
 
 Status NVLinkTransport::unmapRemoteMemory(SegmentID peer, void* address) {
-    RWSpinlock::WriteGuard guard(relocate_lock_);
+    std::lock_guard<std::mutex> guard(relocate_lock_);
     auto remote = vmm_mappings_.find(peer);
     if (remote == vmm_mappings_.end() ||
         !remote->second.count((uint64_t)address))
         return Status::InvalidArgument("VMM mapping does not exist" LOC_MARK);
     auto region = remote->second.find((uint64_t)address);
+    peer_states_.at(peer)->generation.fetch_add(1, std::memory_order_release);
     CHECK_STATUS(region->second.memory->release());
     remote->second.erase(region);
     if (remote->second.empty()) vmm_mappings_.erase(remote);
-    relocate_generation_.fetch_add(1, std::memory_order_release);
     return Status::OK();
 }
 
