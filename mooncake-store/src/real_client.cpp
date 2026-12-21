@@ -450,6 +450,15 @@ size_t sum_successful_item_sizes(
     return total;
 }
 
+size_t sum_positive_results(
+    const std::vector<tl::expected<int64_t, ErrorCode>> &results) {
+    size_t total = 0;
+    for (const auto &result : results) {
+        if (result && *result > 0) total += static_cast<size_t>(*result);
+    }
+    return total;
+}
+
 size_t sum_positive_results(const std::vector<int64_t> &results) {
     size_t total = 0;
     for (int64_t result : results) {
@@ -6223,32 +6232,48 @@ RealClient::batch_put_from_dummy_helper(
     const std::vector<uint64_t> &dummy_buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config,
     int32_t device_id, const UUID &client_id) {
+    return execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
+        [&]() {
     // Set the device context for the current thread
 #ifdef USE_ASCEND_DIRECT
-    if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
-            device_id)) {
-        LOG(ERROR) << "Failed to set context for physical device " << device_id;
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
+            if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
+                    device_id)) {
+                LOG(ERROR) << "Failed to set context for physical device "
+                           << device_id;
+                return std::vector<tl::expected<void, ErrorCode>>(
+                    keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            }
 #endif
 
-    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
-        LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
-    auto &context = it->second;
+            std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+            auto it = shm_contexts_.find(client_id);
+            if (it == shm_contexts_.end()) {
+                LOG(ERROR) << "client_id=" << client_id
+                           << ", error=shm_not_mapped";
+                return std::vector<tl::expected<void, ErrorCode>>(
+                    keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            }
+            auto &context = it->second;
 
-    auto buffers_result =
-        map_dummy_addrs_to_real_ptrs(context, dummy_buffers, sizes, client_id);
-    if (!buffers_result) {
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(buffers_result.error()));
-    }
-    return batch_put_from_internal(keys, buffers_result.value(), sizes, config);
+            auto buffers_result = map_dummy_addrs_to_real_ptrs(
+                context, dummy_buffers, sizes, client_id);
+            if (!buffers_result) {
+                return std::vector<tl::expected<void, ErrorCode>>(
+                    keys.size(), tl::unexpected(buffers_result.error()));
+            }
+            return batch_put_from_internal(keys, buffers_result.value(), sizes,
+                                           config);
+        },
+        [this](const auto &) { return client_ != nullptr; },
+        [&](uint64_t latency_us, const auto &results) {
+            size_t bytes = 0;
+            for (size_t i = 0; i < results.size() && i < sizes.size(); ++i) {
+                if (results[i]) bytes += sizes[i];
+            }
+            client_->ObserveTransferOperation(TransferOperationKind::kWrite,
+                                              "batch_put_from", bytes,
+                                              latency_us);
+        });
 }
 
 std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
@@ -6793,13 +6818,24 @@ RealClient::batch_get_into_dummy_helper(
     const std::vector<uint64_t> &dummy_buffers,
     const std::vector<size_t> &sizes, int32_t device_id,
     const UUID &client_id) {
+    const auto start = std::chrono::steady_clock::now();
     // Hold shared_lock for the entire operation to prevent SHM from being
     // unmapped while batch_get_into_internal is using the translated buffers.
     auto lock = std::make_shared<std::shared_lock<std::shared_mutex>>(
         dummy_client_mutex_);
+    // execute_timed_operation is synchronous and cannot await the worker.
+    // Observe each return path explicitly.
+    auto observe = [&](size_t bytes) {
+        if (client_) {
+            client_->ObserveTransferOperation(TransferOperationKind::kRead,
+                                              "batch_get_into", bytes,
+                                              elapsed_us_since(start));
+        }
+    };
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
+        observe(0);
         co_return std::vector<tl::expected<int64_t, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
@@ -6808,6 +6844,7 @@ RealClient::batch_get_into_dummy_helper(
     auto buffers_result =
         map_dummy_addrs_to_real_ptrs(context, dummy_buffers, sizes, client_id);
     if (!buffers_result) {
+        observe(0);
         co_return std::vector<tl::expected<int64_t, ErrorCode>>(
             keys.size(), tl::unexpected(buffers_result.error()));
     }
@@ -6846,6 +6883,7 @@ RealClient::batch_get_into_dummy_helper(
 #endif
         return batch_get_into_internal(s->keys, s->buffers, s->sizes);
     });
+    observe(sum_positive_results(try_result.value()));
     co_return try_result.value();
 }
 
@@ -6896,11 +6934,25 @@ RealClient::batch_put_from_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
-    return WithMappedDummyMultiBuffers<void>(
-        client_id, device_id, keys, dummy_all_buffers, all_sizes,
-        [&](const std::vector<std::vector<void *>> &real_buffers) {
-            return batch_put_from_multi_buffers_internal(keys, real_buffers,
-                                                         all_sizes, config);
+    return execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
+        [&]() {
+            return WithMappedDummyMultiBuffers<void>(
+                client_id, device_id, keys, dummy_all_buffers, all_sizes,
+                [&](const std::vector<std::vector<void *>> &real_buffers) {
+                    return batch_put_from_multi_buffers_internal(
+                        keys, real_buffers, all_sizes, config);
+                });
+        },
+        [this](const auto &) { return client_ != nullptr; },
+        [&](uint64_t latency_us, const auto &results) {
+            size_t bytes = 0;
+            for (size_t i = 0; i < results.size() && i < all_sizes.size();
+                 ++i) {
+                if (results[i]) bytes += sum_sizes(all_sizes[i]);
+            }
+            client_->ObserveTransferOperation(TransferOperationKind::kWrite,
+                                              "batch_put_from_multi_buffers",
+                                              bytes, latency_us);
         });
 }
 
@@ -7083,11 +7135,23 @@ RealClient::batch_get_into_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node, int32_t device_id, const UUID &client_id) {
-    return WithMappedDummyMultiBuffers<int64_t>(
-        client_id, device_id, keys, dummy_all_buffers, all_sizes,
-        [&](const std::vector<std::vector<void *>> &real_buffers) {
-            return batch_get_into_multi_buffers_internal(
-                keys, real_buffers, all_sizes, prefer_alloc_in_same_node);
+    return execute_timed_operation<
+        std::vector<tl::expected<int64_t, ErrorCode>>>(
+        [&]() {
+            return WithMappedDummyMultiBuffers<int64_t>(
+                client_id, device_id, keys, dummy_all_buffers, all_sizes,
+                [&](const std::vector<std::vector<void *>> &real_buffers) {
+                    return batch_get_into_multi_buffers_internal(
+                        keys, real_buffers, all_sizes,
+                        prefer_alloc_in_same_node);
+                });
+        },
+        [this](const auto &) { return client_ != nullptr; },
+        [&](uint64_t latency_us, const auto &results) {
+            const size_t bytes = sum_positive_results(results);
+            client_->ObserveTransferOperation(TransferOperationKind::kRead,
+                                              "batch_get_into_multi_buffers",
+                                              bytes, latency_us);
         });
 }
 
