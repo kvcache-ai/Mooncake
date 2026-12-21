@@ -571,6 +571,26 @@ TEST(RegistrationLifecycle, PartialUnregisterPreservesRemainingRank) {
     EXPECT_EQ(EventManagerTestPeer::ServicesLen(manager), 0u);
 }
 
+TEST(RegistrationLifecycle,
+     LastUnsubscribeDiscardsContextAndAllowsProfileChange) {
+    EventManager manager({}, 0);
+    const auto service = VllmService("instance-1", "default", 0);
+    ASSERT_TRUE(EventManagerTestPeer::Register(manager, service).first);
+    ASSERT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 1);
+
+    const auto removed = EventManagerTestPeer::Unsubscribe(
+        manager, service.instance_id, service.tenant_id, service.dp_rank);
+    ASSERT_TRUE(removed.first) << removed.second;
+    ASSERT_TRUE(removed.second.empty());
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 0);
+
+    auto retry = VllmService("instance-1", "default", 0);
+    retry.hash_profile = TestProfile("1");
+    const auto registered = EventManagerTestPeer::Register(manager, retry);
+    ASSERT_TRUE(registered.first) << registered.second;
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 1);
+}
+
 TEST(EventManager, StopIsIdempotent) {
     EventManager manager({}, 0);
     manager.Stop();
