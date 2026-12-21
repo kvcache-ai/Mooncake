@@ -6783,9 +6783,7 @@ TEST_F(RdmaBufferRegistrationTest,
     void* dev_ptr = nullptr;
     ASSERT_EQ(cudaSuccess, cudaMalloc(&dev_ptr, 4096));
 
-    const char* prev_peermem = std::getenv("WITH_NVIDIA_PEERMEM");
-    const std::string saved_peermem = prev_peermem ? prev_peermem : "";
-    ASSERT_EQ(0, ::setenv("WITH_NVIDIA_PEERMEM", "1", 1));
+    ScopedEnvVar peermem_env("WITH_NVIDIA_PEERMEM", "1");
 
     int exported_fd = open("/dev/null", O_RDONLY);
     ASSERT_GE(exported_fd, 0);
@@ -6805,12 +6803,6 @@ TEST_F(RdmaBufferRegistrationTest,
     fake_mr.fail_plain_reg_mr = true;
     auto desc = describe(dev_ptr, 4096);
     auto status = manager_.addBuffer(desc, options_);
-
-    if (prev_peermem != nullptr) {
-        ::setenv("WITH_NVIDIA_PEERMEM", saved_peermem.c_str(), 1);
-    } else {
-        ::unsetenv("WITH_NVIDIA_PEERMEM");
-    }
 
     ASSERT_TRUE(status.ok()) << status.ToString();
     EXPECT_EQ(export_calls.load(), 1);

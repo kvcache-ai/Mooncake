@@ -616,8 +616,9 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
 
         if (!entry) {
             const void* end = static_cast<const char*>(addr) + length;
-            PLOG(ERROR) << "Failed to register GPU memory from " << addr
-                        << " to " << end << " in RDMA device " << device_name_;
+            PLOG(WARNING) << "Failed to register GPU memory from " << addr
+                          << " to " << end << " in RDMA device "
+                          << device_name_;
             return nullptr;
         }
         mr_set_mutex_.lock();
