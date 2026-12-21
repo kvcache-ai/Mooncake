@@ -1413,8 +1413,10 @@ class StoreScatterTransferOperation::Impl {
             poll();
             if (completed_) break;
             if (std::chrono::steady_clock::now() >= deadline) {
-                requestAbort(Status::Clock("scatter transfer wait timed out"));
-                return aggregate_status_;
+                // waitFor() is a polling deadline, not a transfer-cancellation
+                // request. Leave the operation alive so callers can refresh
+                // metadata and wait again without poisoning aggregate_status_.
+                return Status::Clock("scatter transfer wait timed out");
             }
             std::this_thread::sleep_for(kPollInterval);
         }

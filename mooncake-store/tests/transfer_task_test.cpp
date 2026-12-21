@@ -332,6 +332,42 @@ TEST_F(TransferTaskTest, TransferSubmitterScatterUsesTentDataPath) {
     EXPECT_EQ(engine.freeEngine(), 0);
 }
 
+TEST_F(TransferTaskTest, TransferSubmitterScatterWaitForKeepsTransferAlive) {
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:17937"), 0);
+    if (!engine.isUsingTent()) GTEST_SKIP() << "TENT is unavailable";
+
+    constexpr size_t kFragmentCount = 64;
+    constexpr size_t kFragmentSize = 1 << 20;
+    constexpr size_t kSize = kFragmentCount * kFragmentSize;
+    std::vector<char> source(kSize, 'T'), destination(kSize, 0);
+    std::vector<size_t> offsets(kFragmentCount), lengths(kFragmentCount,
+                                                         kFragmentSize);
+    for (size_t i = 0; i < kFragmentCount; ++i) offsets[i] = i * kFragmentSize;
+    ASSERT_EQ(engine.registerLocalMemory(source.data(), kSize, "cpu:0"), 0);
+    ASSERT_EQ(engine.registerLocalMemory(destination.data(), kSize, "cpu:0"),
+              0);
+
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort());
+    auto operation = submitter.submitNativeScatter(
+        {{.opcode = TransferRequest::READ,
+          .remote_segment = engine.getLocalIpAndPort(),
+          .remote_base_offset = reinterpret_cast<uintptr_t>(source.data()),
+          .remote_size = kSize,
+          .local_buffer = destination.data(),
+          .local_capacity = kSize,
+          .local_offsets = offsets,
+          .remote_offsets = offsets,
+          .lengths = lengths}},
+        TransferIntent::kForegroundGet);
+    const auto first = operation.waitFor(std::chrono::nanoseconds(0));
+    ASSERT_TRUE(first.IsClock()) << first.ToString();
+    ASSERT_TRUE(operation.wait().ok());
+    EXPECT_EQ(destination, source);
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
 TEST_F(TransferTaskTest, TransferSubmitterScatterContainsCallbackFailure) {
     TransferEngine engine(false);
     ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:17935"), 0);
