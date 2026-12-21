@@ -1,3 +1,4 @@
+#include "allocator_metric.h"
 #include "metadata/namespace.h"
 #include "metadata/object_route.h"
 #include "object_test_helpers.h"
@@ -1837,6 +1838,59 @@ TEST(ObjectRouteTest,
     EXPECT_EQ(route.ObjectCount(), 0u);
     EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), 0u);
     EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, target_stripe), 0u);
+}
+
+TEST(ObjectRouteTest, SlotArenaHooksRouteNodesOnly) {
+    EXPECT_TRUE(route::SlotArenaAllocator<route::KeySlot>{} ==
+                route::SlotArenaAllocator<void*>{});
+
+    static std::atomic<size_t> alloc_calls{0};
+    static std::atomic<size_t> dealloc_calls{0};
+    static std::atomic<size_t> undersized_allocs{0};
+    alloc_calls.store(0);
+    dealloc_calls.store(0);
+    undersized_allocs.store(0);
+
+    static const SlotArenaHooks kTestHooks{
+        [](size_t bytes) -> void* {
+            alloc_calls.fetch_add(1, std::memory_order_relaxed);
+            if (bytes < sizeof(route::KeySlot)) {
+                undersized_allocs.fetch_add(1, std::memory_order_relaxed);
+            }
+            return ::operator new(bytes);
+        },
+        [](void* ptr, size_t) noexcept {
+            dealloc_calls.fetch_add(1, std::memory_order_relaxed);
+            ::operator delete(ptr);
+        }};
+
+    struct HookGuard {
+        HookGuard() {
+            g_slot_arena_hooks.store(&kTestHooks, std::memory_order_release);
+        }
+        ~HookGuard() {
+            g_slot_arena_hooks.store(nullptr, std::memory_order_release);
+        }
+    } hook_guard;
+
+    constexpr size_t kKeys = 64;
+    const size_t stripe = ObjectRouteTestPeer::StripeIndex("slot-arena-0");
+    const auto keys = CollectKeysInStripe(stripe, "slot-arena-key-", kKeys);
+    {
+        ObjectRoute route;
+        for (const auto& key : keys) {
+            ASSERT_NE(PublishObject(route, key), 0u);
+        }
+        EXPECT_GT(ObjectRouteTestPeer::StripeBucketCount(route, stripe), 16u);
+        for (const auto& key : keys) {
+            EXPECT_TRUE(TearDownKey(route, key));
+        }
+        EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, stripe), 0u);
+    }
+
+    EXPECT_EQ(alloc_calls.load(), kKeys);
+    EXPECT_EQ(dealloc_calls.load(), kKeys);
+    EXPECT_EQ(undersized_allocs.load(), 0u);
 }
 
 }  // namespace
