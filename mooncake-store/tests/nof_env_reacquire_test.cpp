@@ -9,6 +9,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
+#include <string>
+
 #include "nof/spdk_initiator.h"
 
 namespace mooncake {
@@ -50,6 +53,28 @@ TEST(NofEnvReacquireTest, ConcurrentAllocatorsShareOneEnv) {
     if (q != nullptr) {
         second.Free(q);
     }
+}
+
+TEST(SpdkInitiatorTest, RepeatedOpensPreserveNamespaceIdentity) {
+    const char* transport = std::getenv("MC_NOF_TEST_TRANSPORT");
+    if (!transport || !*transport) {
+        GTEST_SKIP() << "Set MC_NOF_TEST_TRANSPORT to a controller with "
+                        "namespaces 1 and 2, without an ns: token";
+    }
+    SpdkInitiator initiator;
+    const std::string first = std::string(transport) + " ns:1";
+    const std::string second = std::string(transport) + " ns:2";
+    auto* one = initiator.OpenSegment(first);
+    auto* two = initiator.OpenSegment(second);
+    ASSERT_NE(one, nullptr);
+    ASSERT_NE(two, nullptr);
+    EXPECT_NE(one, two);
+    EXPECT_EQ(initiator.OpenSegment(first), one);
+    EXPECT_EQ(initiator.OpenSegment(second), two);
+    EXPECT_EQ(initiator.OpenSegment(std::string("ns:1 ") + transport), one);
+    EXPECT_EQ(initiator.OpenSegment(std::string(transport) + " ns:bad"),
+              nullptr);
+    EXPECT_EQ(initiator.OpenSegment(first), one);
 }
 
 }  // namespace
