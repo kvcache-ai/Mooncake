@@ -5744,7 +5744,9 @@ RealClient::get_into_ranges_internal(
             const auto &desc_b = b.get_dfs_descriptor();
             return desc_a.file_path == desc_b.file_path &&
                    desc_a.offset == desc_b.offset &&
-                   desc_a.object_size == desc_b.object_size;
+                   desc_a.object_size == desc_b.object_size &&
+                   desc_a.aligned_size == desc_b.aligned_size &&
+                   desc_a.shard_idx == desc_b.shard_idx;
         }
         if (a.is_nof_replica()) {
             const auto &buf_a = a.get_nof_descriptor().buffer_descriptor;
@@ -5872,6 +5874,81 @@ RealClient::get_into_ranges_internal(
         }
     }
 
+    // A caller cache does not carry the age of its lease. Direct reads renew
+    // these entries before use, so collect those keys once and renew them with
+    // one BatchQuery instead of issuing one Query per key.
+    std::unordered_set<std::string> caller_cache_renewal_candidates;
+    if (allow_query_refresh) {
+        for (size_t i = 0; i < buffer_count; ++i) {
+            if (!buffers[i] || (!buffer_capacities && capacities[i] == 0)) {
+                continue;
+            }
+            const auto &keys = all_keys[i];
+            const auto &dst_groups = all_dst_offsets[i];
+            const auto &src_groups = all_src_offsets[i];
+            const auto &size_groups = all_sizes[i];
+            if (keys.size() != dst_groups.size() ||
+                keys.size() != src_groups.size() ||
+                keys.size() != size_groups.size()) {
+                continue;
+            }
+            for (size_t j = 0; j < keys.size(); ++j) {
+                if (dst_groups[j].size() != src_groups[j].size() ||
+                    dst_groups[j].size() != size_groups[j].size()) {
+                    continue;
+                }
+                auto entry_it = metadata_cache.find(keys[j]);
+                if (entry_it == metadata_cache.end() ||
+                    !entry_it->second.from_caller_cache ||
+                    !entry_it->second.metadata) {
+                    continue;
+                }
+                const auto &replica = entry_it->second.metadata->replica;
+                const bool direct_read =
+                    !replica.is_memory_replica() ||
+                    (client_->CanUseLocalMemcpy(replica) &&
+                     runtime_accelerator.FindDeviceForPointer(buffers[i]));
+                if (!direct_read) continue;
+                for (size_t k = 0; k < dst_groups[j].size(); ++k) {
+                    if (dst_groups[j][k] <= capacities[i] &&
+                        size_groups[j][k] <=
+                            capacities[i] - dst_groups[j][k]) {
+                        caller_cache_renewal_candidates.insert(keys[j]);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    std::unordered_map<std::string, tl::expected<QueryResult, ErrorCode>>
+        caller_cache_renewals;
+    bool caller_cache_renewals_loaded = false;
+    auto load_caller_cache_renewals = [&](const std::string &current_key) {
+        if (caller_cache_renewals_loaded) return;
+        caller_cache_renewals_loaded = true;
+        std::vector<std::string> keys;
+        keys.reserve(caller_cache_renewal_candidates.size() + 1);
+        for (const auto &key : caller_cache_renewal_candidates) {
+            const auto entry_it = metadata_cache.find(key);
+            if (entry_it != metadata_cache.end() &&
+                entry_it->second.from_caller_cache &&
+                entry_it->second.metadata && entry_it->second.renewable) {
+                keys.push_back(key);
+            }
+        }
+        if (std::ranges::find(keys, current_key) == keys.end()) {
+            keys.push_back(current_key);
+        }
+        auto refreshed = client_->BatchQuery(keys);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            tl::expected<QueryResult, ErrorCode> query_result =
+                i < refreshed.size()
+                    ? std::move(refreshed[i])
+                    : tl::unexpected(ErrorCode::INTERNAL_ERROR);
+            caller_cache_renewals.emplace(keys[i], std::move(query_result));
+        }
+    };
+
     auto renew_blocking_metadata =
         [&](const std::string &key,
             ResolvedMetadataEntry &entry) -> tl::expected<void, ErrorCode> {
@@ -5884,7 +5961,18 @@ RealClient::get_into_ranges_internal(
                 }
                 return {};
             }
-            auto queried = client_->Query(key);
+            load_caller_cache_renewals(key);
+            const auto renewal_it = caller_cache_renewals.find(key);
+            if (renewal_it == caller_cache_renewals.end()) {
+                entry.renewable = false;
+                entry.refresh_at = entry.metadata->query_result.lease_timeout;
+                if (std::chrono::steady_clock::now() >=
+                    entry.metadata->query_result.lease_timeout) {
+                    return tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                }
+                return {};
+            }
+            const auto &queried = renewal_it->second;
             const auto now = std::chrono::steady_clock::now();
             if (queried && queried->lease_timeout > now) {
                 auto matched = std::ranges::find_if(
