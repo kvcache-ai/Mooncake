@@ -133,10 +133,11 @@ class DataManagerTransferTest : public ::testing::TestWithParam<LeaseState> {
         if (std::getenv("MC_USE_TENT") || std::getenv("MC_USE_TEV1")) {
             GTEST_SKIP() << "This test uses the Classic TE TCP transport";
         }
+        const int port = getFreeTcpPort();
+        ASSERT_GT(port, 0);
         engine_ = std::make_shared<TransferEngine>(false);
         ASSERT_EQ(
-            engine_->init("P2PHANDSHAKE",
-                          "127.0.0.1:" + std::to_string(getFreeTcpPort())),
+            engine_->init("P2PHANDSHAKE", "127.0.0.1:" + std::to_string(port)),
             0);
         ASSERT_NE(engine_->installTransport("tcp", nullptr), nullptr);
 

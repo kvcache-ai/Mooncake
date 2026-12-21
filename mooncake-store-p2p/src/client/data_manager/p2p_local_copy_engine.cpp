@@ -135,6 +135,13 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::ReadToSlices(
         request.source =
             CopyEndpoint::FromHandle(*from, offset, chunk, UUID{0, 0});
         request.destination = CopyEndpoint::FromHost(slice.ptr, chunk);
+        if (config_.mode == LocalTransferMode::TE) {
+            // The caller keeps the GET destination registered for TE writes.
+            // Only the part of this slice covered by the object is transferred.
+            request.destination.address =
+                TransferAddress{reinterpret_cast<uintptr_t>(slice.ptr), chunk};
+            request.destination.te_addressable = true;
+        }
         request.length = chunk;
         auto copied = Run(request);
         if (!copied) return copied;

@@ -106,6 +106,9 @@ add_p2p_store_test(p2p_client_integration_test
 add_p2p_store_test(p2p_client_cross_process_test CUSTOM_MAIN
                    p2p_client_integration_cross_process_test.cpp)
 add_p2p_store_test(p2p_client_http_endpoints_test p2p_client_http_endpoints_test.cpp)
+add_p2p_store_test(p2p_client_rdma_notify_test p2p_client_rdma_notify_test.cpp)
+set_tests_properties(p2p_client_rdma_notify_test PROPERTIES
+    LABELS "p2p;client;hardware" TIMEOUT 180)
 add_p2p_store_test(p2p_register_concurrency_test CUSTOM_MAIN p2p_register_concurrency_test.cpp)
 add_p2p_store_test(peer_client_test CUSTOM_MAIN peer_client_test.cpp)
 set_tests_properties(p2p_client_integration_test p2p_client_cross_process_test
@@ -227,5 +230,9 @@ endif()
 
 add_p2p_store_test(review_regression_test data_manager/review_regression_test.cpp)
 set_tests_properties(review_regression_test PROPERTIES TIMEOUT 60)
+
+if(COMMAND mooncake_set_heavy_compile_target)
+    mooncake_set_heavy_compile_target(p2p_master_service_test ha_integration_test)
+endif()
 
 add_subdirectory(e2e)

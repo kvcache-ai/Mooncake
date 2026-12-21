@@ -213,9 +213,10 @@ class DataManager final {
     tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> Put(
         std::string_view key, std::vector<Slice>& slices);
 
-    // IMPORTANT: the caller must keep the memory referenced by `slices` alive
-    // from the time Get() returns until TaskHandle::Wait() completes. The key
-    // does NOT have to outlive the call.
+    // Keep the destination memory alive through TaskHandle::Wait(). In TE
+    // mode, callers must also keep the destination registered for TE writes
+    // throughout the read, including buffers supplied by a custom allocator.
+    // The key does not have to outlive the call.
     tl::expected<ReadTaskHandle, ErrorCode> Get(
         std::string_view key, const std::vector<Slice>& slices);
 

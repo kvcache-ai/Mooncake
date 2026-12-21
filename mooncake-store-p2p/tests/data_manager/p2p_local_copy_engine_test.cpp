@@ -11,19 +11,23 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "client/data_manager/block_pool.h"
 #include "client/data_manager/copier.h"
 #include "client/data_manager/p2p_local_copy_engine.h"
 #include "client/data_manager/tiler_manager.h"
+#include "client/data_manager/transfer_coordinator.h"
 #include "common/types.h"
 
 namespace mooncake {
@@ -269,13 +273,13 @@ class P2PLocalCopyEngineTest : public ::testing::Test {
         std::filesystem::remove_all(storage_dir_);
     }
 
-    std::unique_ptr<TilerManager> MakeDramTiler(int32_t priority) {
+    std::unique_ptr<TilerManager> MakeDramTiler(
+        int32_t priority, std::shared_ptr<TransferEngine> engine = nullptr) {
         DramArenaConfig arena;
         arena.capacity_bytes = 8ULL * 1024 * 1024;
         DramBlockPoolConfig pool_config;
         pool_config.arenas.push_back(arena);
-        auto pool = CreateBlockPool(BlockPoolConfig(pool_config),
-                                    std::shared_ptr<TransferEngine>{});
+        auto pool = CreateBlockPool(BlockPoolConfig(pool_config), engine);
         if (!pool) {
             ADD_FAILURE() << "CreateBlockPool(DRAM): "
                           << toString(pool.error());
@@ -426,6 +430,64 @@ TEST_F(P2PLocalCopyEngineTest, TeModeWithoutACoordinatorFallsBack) {
     ImmutableBlock source = Commit(*dram_, "te/fallback", pattern, engine);
     ASSERT_TRUE(static_cast<bool>(source));
     EXPECT_GT(UsesOf(engine.Stats(), "dram_memcpy"), 0U);
+}
+
+TEST_F(P2PLocalCopyEngineTest, LocalGetUsesTeAndPropagatesWriteRejection) {
+    auto te = std::make_shared<TransferEngine>(false);
+    const char* proto = std::getenv("MC_TCP_PROTO");
+    if (te->isUsingTent() || (proto && std::string_view(proto) == "1")) {
+        GTEST_SKIP() << "Requires Classic TCP with acknowledged writes";
+    }
+    ASSERT_EQ(te->init("P2PHANDSHAKE", "127.0.0.1:0"), 0);
+    ASSERT_NE(te->installTransport("tcp", nullptr), nullptr);
+    TransferCoordinator coordinator(te, nullptr);
+    LocalTransferConfig config;
+    config.mode = LocalTransferMode::TE;
+    config.te_endpoint = te->getLocalIpAndPort();
+    P2PLocalCopyEngine reader(config, &coordinator);
+
+    // Seed the block separately so only GET contributes to the TE counts.
+    auto pool = MakeDramTiler(100, te);
+    ASSERT_NE(pool, nullptr);
+    config.mode = LocalTransferMode::MEMCPY;
+    P2PLocalCopyEngine cpu(config, &coordinator);
+    const auto pattern = Pattern(kBlockSize, 0x52);
+    auto source = Commit(*pool, "get/te", pattern, cpu);
+    ASSERT_TRUE(static_cast<bool>(source));
+
+    // The last slice has one extra byte of capacity outside the registration.
+    std::vector<uint8_t> out(kBlockSize + 2, 0);
+    auto* dst = out.data() + 1;
+    constexpr size_t kSplit = 123;
+    const std::vector<Slice> slices{
+        {dst, kSplit}, {nullptr, 0}, {dst + kSplit, kBlockSize - kSplit + 1}};
+    ASSERT_EQ(te->registerLocalMemory(dst, kBlockSize), 0);
+    auto read = reader.ReadToSlices(source, slices);
+    ASSERT_EQ(te->unregisterLocalMemory(dst), 0);
+    ASSERT_TRUE(read.has_value()) << read.error();
+    EXPECT_TRUE(std::equal(pattern.begin(), pattern.end(), dst));
+    EXPECT_EQ(out.front(), 0);
+    EXPECT_EQ(out.back(), 0);
+    EXPECT_EQ(UsesOf(reader.Stats(), "transfer_engine"), 2U);
+
+    // TCP rejects the first WRITE after deregistration. A memcpy retry would
+    // hide that error and overwrite the still-live destination.
+    std::fill(out.begin(), out.end(), 0);
+    auto rejected = reader.ReadToSlices(source, slices);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::TRANSFER_FAIL);
+    EXPECT_EQ(out, std::vector<uint8_t>(out.size(), 0));
+    const auto stats = reader.Stats();
+    EXPECT_EQ(UsesOf(stats, "transfer_engine"), 3U);
+    EXPECT_EQ(UsesOf(stats, "dram_memcpy"), 0U);
+    EXPECT_EQ(UsesOf(stats, "staged_read_write"), 0U);
+    EXPECT_EQ(stats.failures, 1U);
+
+    const auto before = UsesOf(cpu.Stats(), "dram_memcpy");
+    ASSERT_TRUE(cpu.ReadToSlices(source, slices).has_value());
+    EXPECT_TRUE(std::equal(pattern.begin(), pattern.end(), dst));
+    EXPECT_EQ(UsesOf(cpu.Stats(), "dram_memcpy"), before + 2);
+    EXPECT_EQ(UsesOf(cpu.Stats(), "transfer_engine"), 0U);
 }
 
 TEST_F(P2PLocalCopyEngineTest, DramToDramTakesTheMemcpyRoute) {

@@ -43,9 +43,10 @@ P2PMasterMetricManager::P2PMasterMetricManager()
           "Total memory capacity of the mounted segment", {"segment"}),
       file_allocated_size_(
           "master_allocated_file_size_bytes",
-          "Total bytes currently allocated for file storage in 3fs/nfs"),
-      file_total_capacity_("master_total_file_capacity_bytes",
-                           "Total capacity for file storage in 3fs/nfs"),
+          "Last reported usage in bytes across mounted SSD (NVMe) segments"),
+      file_total_capacity_(
+          "master_total_file_capacity_bytes",
+          "Total capacity in bytes of mounted SSD (NVMe) segments"),
       key_count_("master_key_count",
                  "Total number of keys managed by the master"),
       // Initialize Histogram (4KB, 64KB, 256KB, 1MB, 4MB, 16MB, 64MB)
@@ -97,19 +98,19 @@ P2PMasterMetricManager::P2PMasterMetricManager()
       exist_key_failures_("master_exist_key_failures_total",
                           "Total number of failed ExistKey requests"),
       remove_requests_("master_remove_requests_total",
-                       "Total number of Remove requests received"),
+                       "Completed Remove requests reported by clients"),
       remove_failures_("master_remove_failures_total",
-                       "Total number of failed Remove requests"),
+                       "Failed Remove requests reported by clients"),
       remove_by_regex_requests_(
           "master_remove_by_regex_requests_total",
-          "Total number of RemoveByRegex requests received"),
+          "Completed RemoveByRegex requests reported by clients"),
       remove_by_regex_failures_(
           "master_remove_by_regex_failures_total",
-          "Total number of failed RemoveByRegex requests"),
+          "Failed RemoveByRegex requests reported by clients"),
       remove_all_requests_("master_remove_all_requests_total",
-                           "Total number of Remove all requests received"),
+                           "Completed RemoveAll requests reported by clients"),
       remove_all_failures_("master_remove_all_failures_total",
-                           "Total number of failed Remove all requests"),
+                           "Failed RemoveAll requests reported by clients"),
 
       mount_segment_requests_("master_mount_segment_requests_total",
                               "Total number of MountSegment requests received"),

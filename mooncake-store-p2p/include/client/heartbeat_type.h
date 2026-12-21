@@ -76,10 +76,22 @@ struct KeyRetentionSnapshot {
 YLT_REFL(KeyRetentionSnapshot, live_count, removed_total, live_age_buckets,
          removed_buckets);
 
+struct RemoveCounts {
+    int64_t requests = 0;
+    int64_t failures = 0;
+};
+YLT_REFL(RemoveCounts, requests, failures);
+
+struct ClientRemovalMetrics {
+    RemoveCounts remove;
+    RemoveCounts remove_all;
+    RemoveCounts remove_by_regex;
+};
+YLT_REFL(ClientRemovalMetrics, remove, remove_all, remove_by_regex);
+
 // Metric snapshot carried by the SYNC_CLIENT_METRIC heartbeat task.
 // Granularity:
-// - total_request: request (batch) granularity; one BatchPut/BatchGet counts
-//   as ONE request, all keys in the batch share its latency sample.
+// - total_request: per-key granularity, including BatchPut/BatchGet.
 // - local_request / remote_request: per-operation granularity;
 //   with multi-replica failure retries, the op counts may EXCEED total_request.
 struct ClientMetricSnapshot {
@@ -87,9 +99,11 @@ struct ClientMetricSnapshot {
     DataMetricSnapshot local_request;
     RemoteDataMetricSnapshot remote_request;
     KeyRetentionSnapshot key_retention;
+    // Cumulative outcomes of calls completed by the initiating client.
+    ClientRemovalMetrics removals;
 };
 YLT_REFL(ClientMetricSnapshot, total_request, local_request, remote_request,
-         key_retention);
+         key_retention, removals);
 
 /**
  * @brief Param for SYNC_CLIENT_METRIC task.

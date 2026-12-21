@@ -13,7 +13,7 @@
 
 namespace mooncake {
 
-// Aggregate client metric snapshots into master_cluster_* gauges.
+// Aggregate client snapshots into cluster gauges and master removal counters.
 // TODO: Report per-medium hits from client observations, not replica metadata.
 class ClientMetricsAggregator {
    public:
@@ -47,6 +47,10 @@ class ClientMetricsAggregator {
                               const DataMetricSnapshot& new_v,
                               CounterGroup& group);
 
+    void ApplyRemoveMetricDelta(const UUID& client_id,
+                                const ClientRemovalMetrics& old_v,
+                                ClientRemovalMetrics& new_v);
+
     // Updates retention aggregates using this client's stored baseline.
     // Callers must hold mutex_ and replace or erase the stored snapshot
     // afterwards.
@@ -54,10 +58,10 @@ class ClientMetricsAggregator {
                          const KeyRetentionSnapshot& current);
 
     mutable std::mutex mutex_;
-    // Per-client baseline for signed deltas; subtracted on client removal.
+    // Per-client baselines. Only the gauges are subtracted on client removal.
     std::unordered_map<UUID, ClientMetricSnapshot> client_snapshots_;
 
-    CounterGroup total_;   // batch request granularity
+    CounterGroup total_;   // per-key granularity
     CounterGroup local_;   // per-op granularity
     CounterGroup remote_;  // per-op granularity
     ylt::metric::gauge_t remote_read_retries_;

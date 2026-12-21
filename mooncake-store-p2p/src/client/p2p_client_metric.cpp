@@ -34,33 +34,6 @@ DataMetricSnapshot SnapshotDataMetric(DataMetric& m) {
 
 }  // namespace
 
-P2PTransferMetric::P2PTransferMetric(std::map<std::string, std::string> labels)
-    : total_read_bytes("mooncake_transfer_read_bytes", "Total bytes read",
-                       labels),
-      total_write_bytes("mooncake_transfer_write_bytes", "Total bytes written",
-                        labels),
-      batch_put_latency_us("mooncake_transfer_batch_put_latency",
-                           "Batch Put transfer latency (us)",
-                           metric_util::LatencyBuckets(), labels),
-      batch_get_latency_us("mooncake_transfer_batch_get_latency",
-                           "Batch Get transfer latency (us)",
-                           metric_util::LatencyBuckets(), labels),
-      get_latency_us("mooncake_transfer_get_latency",
-                     "Get transfer latency (us)", metric_util::LatencyBuckets(),
-                     labels),
-      put_latency_us("mooncake_transfer_put_latency",
-                     "Put transfer latency (us)", metric_util::LatencyBuckets(),
-                     labels) {}
-
-void P2PTransferMetric::serialize(std::string& str) {
-    total_read_bytes.serialize(str);
-    total_write_bytes.serialize(str);
-    batch_put_latency_us.serialize(str);
-    batch_get_latency_us.serialize(str);
-    get_latency_us.serialize(str);
-    put_latency_us.serialize(str);
-}
-
 P2PMasterClientMetric::P2PMasterClientMetric(
     std::map<std::string, std::string> labels)
     : rpc_count("mooncake_client_rpc_count",
@@ -775,8 +748,10 @@ std::unique_ptr<P2PClientMetric> P2PClientMetric::Create(
 
 P2PClientMetric::P2PClientMetric(
     uint64_t interval_seconds, const std::map<std::string, std::string>& labels)
-    : transfer_metric(labels),
-      master_client_metric(labels),
+    : master_client_metric(labels),
+      heartbeat_send_failures("mooncake_p2p_heartbeat_send_failures_total",
+                              "Failed heartbeat calls to the P2P master",
+                              labels),
       total_request("mooncake_p2p_total", labels),
       local_request("mooncake_p2p_local", labels),
       remote_request("mooncake_p2p_remote", labels),
@@ -787,6 +762,8 @@ P2PClientMetric::P2PClientMetric(
           "mooncake_p2p_key_retention", labels)),
       should_stop_metrics_thread_(false),
       metrics_interval_seconds_(interval_seconds) {
+    // Export zero even before the first failed heartbeat.
+    heartbeat_send_failures.inc(0);
     // Start only after every metric used by the reporting thread exists.
     if (metrics_interval_seconds_ > 0) {
         StartMetricsReportingThread();
@@ -850,12 +827,15 @@ ClientMetricSnapshot P2PClientMetric::BuildSyncSnapshot() {
     snap.remote_request.read_retries = remote_request.read_retries.value();
     snap.remote_request.write_retries = remote_request.write_retries.value();
     snap.key_retention = key_retention->Snapshot();
+    snap.removals.remove = remove.Snapshot();
+    snap.removals.remove_all = remove_all.Snapshot();
+    snap.removals.remove_by_regex = remove_by_regex.Snapshot();
     return snap;
 }
 
 void P2PClientMetric::serialize(std::string& str) {
-    transfer_metric.serialize(str);
     master_client_metric.serialize(str);
+    heartbeat_send_failures.serialize(str);
     total_request.serialize(str);
     local_request.serialize(str);
     remote_request.serialize(str);
@@ -870,8 +850,9 @@ std::string P2PClientMetric::summary_metrics() {
     ss << "Client Metrics Summary\n";
 
     ss << master_client_metric.summary_metrics();
+    ss << "Heartbeat send failures=" << heartbeat_send_failures.value() << "\n";
 
-    ss << "=== P2P Total (per-request) ===\n";
+    ss << "=== P2P Total (per-key) ===\n";
     ss << total_request.summary_metrics();
 
     ss << "=== P2P Local (per-attempt) ===\n";

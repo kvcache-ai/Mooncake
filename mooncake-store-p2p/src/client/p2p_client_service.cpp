@@ -38,6 +38,7 @@
 #include "config/hugepage_config.h"
 #include "environ.h"
 #include "environment_variables.h"
+#include "http_body_limit.h"
 #include "transfer_engine.h"
 #include "util/transfer_engine_utils.h"
 
@@ -78,6 +79,8 @@ P2PClientService::P2PClientService(
         try {
             http_server_ =
                 std::make_unique<coro_http::coro_http_server>(1, http_port_);
+            // Copied onto each connection at accept time.
+            http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
             LOG(INFO) << "Client HTTP server created on port " << http_port_;
         } catch (const std::exception& e) {
             LOG(ERROR) << "Failed to create client HTTP server: " << e.what();
@@ -291,7 +294,12 @@ void P2PClientService::HeartbeatThreadMain() {
                     (void)HandleEventLocked(*event);
                 }
             } else {
-                LOG(ERROR) << "Failed to send heartbeat to P2P master";
+                LOG(ERROR) << "Failed to send heartbeat to P2P master"
+                           << ", client_id=" << client_id_
+                           << ", error=" << result.error();
+                if (metrics_) {
+                    metrics_->heartbeat_send_failures.inc();
+                }
                 if (heartbeat_fail_count < max_heartbeat_fail_count) {
                     ++heartbeat_fail_count;
                 }
@@ -741,6 +749,9 @@ std::shared_ptr<TransferEngine> P2PClientService::CreateTransferEngine(
     std::unique_ptr<AutoPortBinder>& reservation, ErrorCode& error) const {
     error = ErrorCode::OK;
     auto engine = std::make_shared<TransferEngine>();
+    // The Store never sends or reads TE notifications. Ordinary RDMA would
+    // register 32 MiB per endpoint for the unused notification channel.
+    engine->setRdmaNotifyEnabled(false);
     const auto& protocol = config.protocol;
     const bool use_tent = engine->isUsingTent();
 
@@ -1953,7 +1964,7 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPutImpl(
         }
     }
 
-    // Record batch-level metric and count successes in one pass.
+    // Record each key's result using the elapsed time of the whole batch.
     auto batch_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                              std::chrono::steady_clock::now() - batch_start)
                              .count();
@@ -2762,7 +2773,7 @@ std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::BatchGetImpl(
         }
     }
 
-    // Record batch-level metric and count successes in one pass.
+    // Record each key's result using the elapsed time of the whole batch.
     auto batch_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                              std::chrono::steady_clock::now() - batch_start)
                              .count();
@@ -3657,13 +3668,21 @@ tl::expected<P2PRouteDescriptor, ErrorCode> P2PClientService::QueryLocalRoute(
 }
 
 tl::expected<void, ErrorCode> P2PClientService::Remove(const ObjectKey& key,
-                                                       bool force) {
+                                                       bool /*force*/) {
     auto guard = AcquireInflightGuard();
+    tl::expected<void, ErrorCode> result;
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
-        return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
+        result = tl::unexpected(ErrorCode::SHUTTING_DOWN);
+    } else {
+        result = InnerRemove(key);
     }
-    (void)force;
+    if (metrics_) metrics_->remove.Record(result.has_value());
+    return result;
+}
+
+tl::expected<void, ErrorCode> P2PClientService::InnerRemove(
+    const ObjectKey& key) {
     if (key.empty()) {
         LOG(ERROR) << "Remove: empty key";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -3733,10 +3752,19 @@ tl::expected<void, ErrorCode> P2PClientService::Remove(const ObjectKey& key,
 tl::expected<long, ErrorCode> P2PClientService::RemoveByRegex(
     const ObjectKey& pattern, bool /*force*/) {
     auto guard = AcquireInflightGuard();
+    tl::expected<long, ErrorCode> result;
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
-        return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
+        result = tl::unexpected(ErrorCode::SHUTTING_DOWN);
+    } else {
+        result = InnerRemoveByRegex(pattern);
     }
+    if (metrics_) metrics_->remove_by_regex.Record(result.has_value());
+    return result;
+}
+
+tl::expected<long, ErrorCode> P2PClientService::InnerRemoveByRegex(
+    const ObjectKey& pattern) {
     if (!data_manager_) {
         LOG(ERROR) << "RemoveByRegex: data manager is not initialized";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
@@ -3809,13 +3837,20 @@ tl::expected<long, ErrorCode> P2PClientService::RemoveByRegex(
     return removed;
 }
 
-tl::expected<long, ErrorCode> P2PClientService::RemoveAll(bool force) {
+tl::expected<long, ErrorCode> P2PClientService::RemoveAll(bool /*force*/) {
     auto guard = AcquireInflightGuard();
+    tl::expected<long, ErrorCode> result;
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
-        return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
+        result = tl::unexpected(ErrorCode::SHUTTING_DOWN);
+    } else {
+        result = InnerRemoveAll();
     }
-    (void)force;
+    if (metrics_) metrics_->remove_all.Record(result.has_value());
+    return result;
+}
+
+tl::expected<long, ErrorCode> P2PClientService::InnerRemoveAll() {
     if (!data_manager_) {
         LOG(ERROR) << "RemoveAll: data manager is not initialized";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
@@ -4174,7 +4209,7 @@ void P2PClientService::RegisterStatusHttpMethods() {
                                             "Metrics not available");
                 return;
             }
-            resp.add_header("Content-Type", "text/plain; version=0.0.4");
+            resp.add_header("Content-Type", "text/plain");
             resp.set_status_and_content(status_type::ok,
                                         std::move(metrics.value()));
         });

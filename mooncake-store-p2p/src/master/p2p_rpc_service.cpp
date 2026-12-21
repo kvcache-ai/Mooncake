@@ -13,6 +13,7 @@
 #include "ha/ha_metric_manager.h"
 #include "ha/ha_status.h"
 #include "ha/p2p_status_http_server.h"
+#include "http_body_limit.h"
 #include "master/p2p_master_metric_manager.h"
 #include "common/rpc_helper.h"
 #include "common/scoped_vlog_timer.h"
@@ -65,6 +66,8 @@ P2PMasterRpcService::P2PMasterRpcService(const P2PMasterConfig& config,
                    config.metrics.host),
       metric_report_running_(config.metrics.enable_reporting),
       heartbeat_rpc_port_(config.rpc.heartbeat_port) {
+    // Copied onto each connection at accept time.
+    http_server_.set_max_http_body_size(kMaxHttpBodyBytes);
     HAStatusManager::instance().Configure(
         config.ha.enabled, config.cluster_id,
         buildHostNameWithPort(config.rpc.address, config.rpc.port),

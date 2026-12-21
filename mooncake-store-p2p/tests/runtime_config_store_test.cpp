@@ -9,7 +9,6 @@
 
 #include <ylt/coro_http/coro_http_client.hpp>
 
-#include "common/network.h"
 #include "client/p2p_client_config_builder.h"
 #include "client/p2p_client_service.h"
 #include "client/runtime_config_store.h"
@@ -53,13 +52,13 @@ class RuntimeConfigTest : public ::testing::Test {
         ASSERT_TRUE(master_.Start());
         master_address_ = master_.master_address();
 
-        const uint16_t http_port = static_cast<uint16_t>(getFreeTcpPort());
         const uint32_t rpc_port = 0;
-        client_ = CreateP2PClient("localhost:18951", rpc_port, http_port);
+        client_ = CreateP2PClient("localhost:18951", rpc_port, /*http_port=*/0);
         ASSERT_NE(client_, nullptr);
         ASSERT_TRUE(client_->IsHttpServerEnabled());
-        http_base_url_ =
-            "http://127.0.0.1:" + std::to_string(client_->GetHttpPort());
+        const auto http_port = client_->GetHttpPort();
+        ASSERT_NE(http_port, 0);
+        http_base_url_ = "http://127.0.0.1:" + std::to_string(http_port);
     }
 
     static void TearDownTestSuite() {

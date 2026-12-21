@@ -5,8 +5,10 @@
 #include <async_simple/Future.h>
 #include <boost/lockfree/queue.hpp>
 #include <boost/functional/hash.hpp>
-#include <memory>
 #include <future>
+#include <list>
+#include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -232,6 +234,9 @@ class RealClient : public PyClient {
         const std::vector<std::span<const char>>& values,
         const std::optional<WriteConfig>& config = std::nullopt) override;
 
+    // Snapshot of the local service state, or an empty string if unavailable.
+    [[nodiscard]] std::string get_service_state() const;
+
     [[nodiscard]] std::string get_hostname() const override;
 
     /**
@@ -377,11 +382,18 @@ class RealClient : public PyClient {
         size_t shm_size_ = 0;        // Actual mapping length for munmap.
         size_t requested_size_ = 0;  // Accessible bytes from dummy_base_addr_.
         uintptr_t dummy_base_addr_ = 0;
+        bool te_registered_ = true;  // Cleared before the first munmap attempt.
 
         void* translate(uint64_t address, size_t size) const;
+        ErrorCode release(ClientServiceImpl& service);
     };
 
+    enum class ShmState { ACTIVE, UNREGISTERING, UNMAPPING };
+
     struct ShmContext {
+        // Guarded by dummy_client_mutex_. Only group unmap hides the context.
+        ShmState state_ = ShmState::ACTIVE;
+
         mutable SharedMutex mutex_;
         std::vector<MappedShm> mapped_shms_ GUARDED_BY(mutex_);
         std::shared_ptr<ClientBufferAllocator> client_buffer_allocator_
@@ -485,6 +497,15 @@ class RealClient : public PyClient {
 
     std::shared_ptr<ShmContext> find_shm_context(const UUID& client_id);
 
+    tl::expected<void, ErrorCode> cleanup_shm(const UUID& client_id,
+                                              std::optional<uint64_t> base);
+    ErrorCode release_shm_context(ClientServiceImpl& service,
+                                  ShmContext& context,
+                                  std::optional<uint64_t> base);
+    ErrorCode release_shms(ClientServiceImpl& service,
+                           std::list<MappedShm>& mappings);
+    ErrorCode retry_quarantined_shms(ClientServiceImpl& service);
+
     void dummy_client_monitor_func();
     ErrorCode start_dummy_client_monitor();
     ErrorCode stop_dummy_client_monitor();
@@ -512,6 +533,11 @@ class RealClient : public PyClient {
     std::unordered_map<UUID, std::shared_ptr<ShmContext>, boost::hash<UUID>>
         shm_contexts_ GUARDED_BY(dummy_client_mutex_);
 
+    // Detached mappings belong to this RealClient, independent of any
+    // active Dummy context. Never hold this lock during TE or munmap.
+    Mutex quarantine_mutex_;
+    std::list<MappedShm> quarantine_shms_ GUARDED_BY(quarantine_mutex_);
+
     // Dummy Client manage related members
     std::thread dummy_client_monitor_thread_;
     std::atomic<bool> dummy_client_monitor_running_{false};
@@ -534,6 +560,8 @@ class RealClient : public PyClient {
     // Serializes setup/teardown, including resource initialization and cleanup.
     // Only setup/teardown holds this mutex.
     std::mutex lifecycle_mutex_;
+    // The RPC waiter and the closing thread observe the same final result.
+    bool shm_shutdown_failed_ = false;  // Protected by lifecycle_mutex_.
     enum class State { UNINITIALIZED, READY, CLOSING, CLOSED };
     // Publishes lifecycle state for status queries and deployment management
     // without taking the lifecycle mutex.

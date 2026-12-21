@@ -26,7 +26,10 @@ class TestP2PUninitializedStore(unittest.TestCase):
         self.assertEqual(store.get_size("one"), invalid_params)
         self.assertEqual(store.put("one", b"value"), invalid_params)
         self.assertEqual(store.remove("one"), invalid_params)
+        self.assertEqual(store.batch_remove(keys), [invalid_params] * len(keys))
+        self.assertEqual(store.batch_remove([]), [])
         self.assertEqual(store.get_hostname(), "")
+        self.assertEqual(store.get_service_state(), "")
         self.assertEqual(store.alloc_from_mem_pool(1), 0)
         self.assertIsNone(store.get_buffer("one"))
         self.assertEqual(store.batch_get_buffer(keys), [None, None])
@@ -75,11 +78,37 @@ class TestP2PStoreLifecycle(unittest.TestCase):
     def test_buffer_handle_survives_close(self):
         store = self.store
         self.assertEqual(store.setup(self.config), 0)
+        self.assertEqual(store.get_service_state(), "LOCAL_ONLY")
         self.assertEqual(store.put("live", b"data"), 0)
         handle = store.get_buffer("live")
         self.assertIsNotNone(handle)
         self.assertEqual(store.close(), 0)
         self.assertEqual(bytes(handle), b"data")
+
+    def test_batch_remove_local_only_preserves_order_and_duplicates(self):
+        store = self.store
+        self.assertEqual(store.setup(self.config), 0)
+        self.assertEqual(store.batch_remove([]), [])
+        keys = ["target.*", "target.keep", "last"]
+        self.assertEqual(store.put_batch(keys, [b"one", b"keep", b"two"]), 0)
+        self.assertEqual(
+            store.batch_remove(["target.*", "missing", "target.*", "", "last"]),
+            [0, -704, -704, -600, 0],
+        )
+        self.assertEqual(store.batch_is_exist(keys), [0, 1, 0])
+        self.assertEqual(store.get("target.keep"), b"keep")
+
+    def test_batch_remove_after_master_discovery_failure(self):
+        # Fail discovery before connecting, even when Redis support is enabled.
+        config = self.config | {
+            "start_local_only": False,
+            "master_server_addr": "redis://127.0.0.1:0",
+            "redis_db_index": -1,
+        }
+        self.assertEqual(self.store.setup(config), 0)
+        self.assertEqual(self.store.put("local", b"value"), 0)
+        self.assertEqual(self.store.batch_remove(["missing", "local"], True), [-704, 0])
+        self.assertEqual(self.store.is_exist("local"), 0)
 
 
 class TestP2PDistributedObjectStore(unittest.TestCase):
@@ -199,6 +228,7 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
         self.assertEqual(owner.unregister_memory(address), 0)
 
     def test_close_and_setup_again(self):
+        self.assertEqual(self.store.get_service_state(), "ONLINE")
         before = self.key("before_close")
         self.assertEqual(self.store.put(before, b"before"), 0)
         self.assertEqual(self.store.get(before), b"before")
@@ -207,8 +237,10 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
             logging.error("Store close failed: return code %s", result)
         self.assertEqual(result, 0)
 
+        self.assertEqual(self.store.get_service_state(), "")
         self.assertLess(self.store.get_size(before), 0)
         self.assertEqual(self.store.get_replica_desc(before), [])
+        self.assertEqual(self.store.batch_remove([before, "missing"]), [-600, -600])
 
         # Reuse the Python wrapper; setup creates a new native Real client.
         result = self.store.setup_p2p_real_client(
@@ -217,6 +249,7 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
         if result != 0:
             logging.error("P2P Store setup failed: return code %s", result)
             raise RuntimeError(f"P2P Store setup failed: return code {result}")
+        self.assertEqual(self.store.get_service_state(), "ONLINE")
         after = self.key("after_setup")
         self.assertEqual(self.store.put(after, b"after"), 0)
         self.assertEqual(self.store.get(after), b"after")
@@ -273,6 +306,25 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
         self.assertIsNotNone(handle)
         self.assertEqual(handle.size(), len(expected))
         self.assertEqual(bytes(handle), expected)
+
+    def test_batch_remove_matches_single_remove(self):
+        for force in (False, True):
+            with self.subTest(force=force):
+                single, first, missing, last = [
+                    self.key(f"{name}_{force}")
+                    for name in ("single", "first", "missing", "last")
+                ]
+                self.assertEqual(
+                    self.store.put_batch([single, first, last], [b"a", b"b", b"c"]), 0
+                )
+                success = self.store.remove(single, force)
+                absent = self.store.remove(missing, force)
+                self.assertEqual((success, absent), (0, -704))
+                self.assertEqual(
+                    self.store.batch_remove([first, missing, last], force=force),
+                    [success, absent, success],
+                )
+                self.assertEqual(self.store.batch_is_exist([first, last]), [0, 0])
 
     def test_batch_is_exist_preserves_order(self):
         first, second, missing = [

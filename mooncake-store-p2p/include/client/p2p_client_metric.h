@@ -21,19 +21,6 @@
 
 namespace mooncake {
 
-struct P2PTransferMetric {
-    P2PTransferMetric(std::map<std::string, std::string> labels = {});
-
-    ylt::metric::counter_t total_read_bytes;
-    ylt::metric::counter_t total_write_bytes;
-    ylt::metric::histogram_t batch_put_latency_us;
-    ylt::metric::histogram_t batch_get_latency_us;
-    ylt::metric::histogram_t get_latency_us;
-    ylt::metric::histogram_t put_latency_us;
-
-    void serialize(std::string& str);
-};
-
 struct P2PMasterClientMetric {
     std::array<std::string, 1> rpc_names = {"rpc_name"};
 
@@ -202,8 +189,8 @@ struct TierMetric {
         {"tier"}};
 
     /**
-     * @brief Live usage of a registered tier, polled only when metrics are
-     *        serialized.
+     * @brief Live usage of a registered tier, polled at registration and
+     *        when generating metrics or summaries.
      */
     using TierUsageFn = std::function<size_t()>;
 
@@ -304,14 +291,34 @@ struct KeyRetentionMetric {
     std::vector<std::atomic<int64_t>> cohorts_;
 };
 
+// Only the initiating client knows the final result across all replicas.
+// Keep these totals internal to avoid exporting a second set of delete metrics.
+class RemoveRequestMetric {
+   public:
+    void Record(bool success) {
+        auto& counter = success ? successes_ : failures_;
+        counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    RemoveCounts Snapshot() const {
+        // Count each outcome once, even if a deletion finishes during the read.
+        const auto failures = failures_.load(std::memory_order_relaxed);
+        const auto successes = successes_.load(std::memory_order_relaxed);
+        return {successes + failures, failures};
+    }
+
+   private:
+    std::atomic<int64_t> successes_{0};
+    std::atomic<int64_t> failures_{0};
+};
+
 struct P2PClientMetric {
    public:
-    P2PTransferMetric transfer_metric;
     P2PMasterClientMetric master_client_metric;
+    ylt::metric::counter_t heartbeat_send_failures;
 
-    // total_request is recorded at request (Batch) granularity:
-    // BatchPut/BatchGet counts as one request, and every key in the batch
-    // shares same latency sample (the time cost depend on the slowest key).
+    // BatchPut/BatchGet record results per key. Each latency sample uses
+    // the elapsed time of the whole batch.
     RequestMetric total_request;
     // local_request / remote_request are recorded at per-op granularity:
     // each individual local or remote read/write operation contributes its own
@@ -323,6 +330,9 @@ struct P2PClientMetric {
     // Per-tier storage metrics; initially empty. Shared with the DataManager.
     std::shared_ptr<TierMetric> tier_metric;
     std::shared_ptr<KeyRetentionMetric> key_retention;
+    RemoveRequestMetric remove;
+    RemoveRequestMetric remove_all;
+    RemoveRequestMetric remove_by_regex;
 
    public:
     static std::unique_ptr<P2PClientMetric> Create(

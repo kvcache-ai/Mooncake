@@ -160,6 +160,22 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricWithLabelsTest) {
                 std::string::npos);
 }
 
+TEST_F(P2PClientMetricsTest, HeartbeatSendFailuresIncludeZeroAndClientLabels) {
+    P2PClientMetric metrics(0, {{"instance_id", "test"}});
+    const std::string sample =
+        "mooncake_p2p_heartbeat_send_failures_total{instance_id=\"test\"} ";
+    std::string serialized;
+    metrics.serialize(serialized);
+    EXPECT_NE(serialized.find(sample + "0\n"), std::string::npos);
+
+    metrics.heartbeat_send_failures.inc(2);
+    serialized.clear();
+    metrics.serialize(serialized);
+    EXPECT_NE(serialized.find(sample + "2\n"), std::string::npos);
+    EXPECT_NE(metrics.summary_metrics().find("Heartbeat send failures=2"),
+              std::string::npos);
+}
+
 TEST_F(P2PClientMetricsTest, P2PMasterRpcSummaryPreservesAttemptCounts) {
     P2PMasterClientMetric metrics;
     EXPECT_EQ(metrics.summary_metrics(),
@@ -203,41 +219,28 @@ TEST_F(P2PClientMetricsTest, P2PReportingCanRestartAndStop) {
     EXPECT_EQ(reporting_metrics.GetReportingInterval(), 1u);
 }
 
-// Verify the metric exports all supported series.
 TEST_F(P2PClientMetricsTest, P2PClientMetricStandaloneContractTest) {
     auto p2p_metrics = P2PClientMetric::Create({});
     ASSERT_NE(p2p_metrics, nullptr);
 
-    // Add data to retained transfer metrics and P2P request metrics
-    p2p_metrics->transfer_metric.total_read_bytes.inc(1024 * 1024);  // 1 MB
-    p2p_metrics->transfer_metric.total_write_bytes.inc(2 * 1024 *
-                                                       1024);  // 2 MB
     p2p_metrics->total_request.get_requests.inc(100);
     p2p_metrics->total_request.put_requests.inc(50);
 
-    // Test serialize includes both retained transfer and P2P request metrics
     std::string serialized;
     p2p_metrics->serialize(serialized);
-    EXPECT_TRUE(serialized.find("mooncake_transfer_read_bytes") !=
-                std::string::npos);  // Retained transfer metric
-    EXPECT_TRUE(serialized.find("mooncake_transfer_write_bytes") !=
-                std::string::npos);  // Retained transfer metric
-    EXPECT_TRUE(serialized.find("mooncake_p2p_total_get_requests_total") !=
-                std::string::npos);  // P2P-specific metric
-    EXPECT_TRUE(serialized.find("mooncake_p2p_total_put_requests_total") !=
-                std::string::npos);  // P2P-specific metric
+    EXPECT_NE(serialized.find("mooncake_p2p_total_get_requests_total 100"),
+              std::string::npos);
+    EXPECT_NE(serialized.find("mooncake_p2p_total_put_requests_total 50"),
+              std::string::npos);
 
     // Test summary_metrics includes RPC and P2P request metrics.
-    // Note: transfer metrics are not recorded in P2P mode, so the P2P
-    // summary intentionally skips the transfer section.
     std::string summary = p2p_metrics->summary_metrics();
     EXPECT_TRUE(summary.find("RPC Metrics Summary") !=
                 std::string::npos);  // RPC summary
-    EXPECT_TRUE(summary.find("P2P Total (per-request)") !=
+    EXPECT_TRUE(summary.find("P2P Total (per-key)") !=
                 std::string::npos);  // P2P-specific summary
     EXPECT_TRUE(summary.find("Get: 100 requests") != std::string::npos);
     EXPECT_TRUE(summary.find("Put: 50 requests") != std::string::npos);
-    EXPECT_EQ(summary.find("Transfer Metrics Summary"), std::string::npos);
 }
 
 // Test P2PClientMetric peer_request_metrics (per-RPC peer metrics)
@@ -320,7 +323,7 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricBothLocalAndPeerTest) {
                 std::string::npos);
 
     std::string summary = metrics.summary_metrics();
-    EXPECT_TRUE(summary.find("P2P Total (per-request)") != std::string::npos);
+    EXPECT_TRUE(summary.find("P2P Total (per-key)") != std::string::npos);
     EXPECT_TRUE(summary.find("P2P Peer Request Metrics") != std::string::npos);
 
     std::cout << "P2P Both Local and Peer Metrics Summary:\n"
@@ -363,7 +366,7 @@ TEST_F(P2PClientMetricsTest, DataMetricRecordGetSemanticsTest) {
 TEST_F(P2PClientMetricsTest, BuildSyncSnapshotGoldenValues) {
     P2PClientMetric metrics;
 
-    // total_request (batch granularity).
+    // total_request (per-key granularity).
     metrics.total_request.RecordGet(100, ErrorCode::OK, 64);
     metrics.total_request.RecordGet(200, ErrorCode::OK, 128);
     metrics.total_request.RecordGet(50, ErrorCode::OBJECT_NOT_FOUND, 0);
@@ -374,6 +377,10 @@ TEST_F(P2PClientMetricsTest, BuildSyncSnapshotGoldenValues) {
     metrics.remote_request.RecordGet(250, ErrorCode::OK, 64);
     metrics.remote_request.read_retries.inc();
     metrics.remote_request.write_retries.inc(2);
+    metrics.remove.Record(true);
+    metrics.remove.Record(false);
+    metrics.remove_all.Record(true);
+    metrics.remove_by_regex.Record(false);
 
     auto snap = metrics.BuildSyncSnapshot();
 
@@ -394,6 +401,12 @@ TEST_F(P2PClientMetricsTest, BuildSyncSnapshotGoldenValues) {
     EXPECT_EQ(snap.remote_request.data.get_bytes, 64);
     EXPECT_EQ(snap.remote_request.read_retries, 1);
     EXPECT_EQ(snap.remote_request.write_retries, 2);
+    EXPECT_EQ(snap.removals.remove.requests, 2);
+    EXPECT_EQ(snap.removals.remove.failures, 1);
+    EXPECT_EQ(snap.removals.remove_all.requests, 1);
+    EXPECT_EQ(snap.removals.remove_all.failures, 0);
+    EXPECT_EQ(snap.removals.remove_by_regex.requests, 1);
+    EXPECT_EQ(snap.removals.remove_by_regex.failures, 1);
 }
 
 TEST_F(P2PClientMetricsTest, DataMetricRecordPutSemanticsTest) {
@@ -889,6 +902,9 @@ TEST_F(P2PClientMetricsTest, ClientMetricSnapshotStructPackRoundTrip) {
     snap.key_retention.live_age_buckets.assign(NumRetentionBuckets(), 0);
     snap.key_retention.live_age_buckets[4] = 7;
     snap.key_retention.removed_buckets.assign(NumRetentionBuckets(), 1);
+    snap.removals.remove = {9, 3};
+    snap.removals.remove_all = {5, 2};
+    snap.removals.remove_by_regex = {4, 1};
 
     auto buffer = struct_pack::serialize(snap);
     auto res = struct_pack::deserialize<ClientMetricSnapshot>(buffer);
@@ -900,6 +916,12 @@ TEST_F(P2PClientMetricsTest, ClientMetricSnapshotStructPackRoundTrip) {
               NumRetentionBuckets());
     EXPECT_EQ(res.value().key_retention.live_age_buckets[4], 7);
     EXPECT_EQ(res.value().key_retention.removed_buckets[0], 1);
+    EXPECT_EQ(res->removals.remove.requests, 9);
+    EXPECT_EQ(res->removals.remove.failures, 3);
+    EXPECT_EQ(res->removals.remove_all.requests, 5);
+    EXPECT_EQ(res->removals.remove_all.failures, 2);
+    EXPECT_EQ(res->removals.remove_by_regex.requests, 4);
+    EXPECT_EQ(res->removals.remove_by_regex.failures, 1);
 }
 
 }  // namespace mooncake::test

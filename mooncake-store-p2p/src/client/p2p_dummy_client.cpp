@@ -262,6 +262,7 @@ int DummyClient::tearDownAll() {
 }
 
 int64_t DummyClient::unregister_shm() {
+    std::lock_guard lock(shm_mutex_);
     auto result = invoke_rpc<&RealClient::unmap_shm_internal, void>(client_id_);
     if (!result) {
         LOG(ERROR) << "Failed to unmap DummyClient SHM: " << result.error();
@@ -271,6 +272,7 @@ int64_t DummyClient::unregister_shm() {
 
 // Dummy only register buffer within the shared memory region
 int DummyClient::register_buffer(void* buffer, size_t size) {
+    std::lock_guard lock(shm_mutex_);
     if (!is_initialized() || buffer == nullptr) {
         LOG(ERROR) << "DummyClient is uninitialized or buffer is null";
         return -1;
@@ -305,6 +307,7 @@ int DummyClient::register_buffer(void* buffer, size_t size) {
 }
 
 int DummyClient::unregister_buffer(void* buffer) {
+    std::lock_guard lock(shm_mutex_);
     if (!is_initialized() || buffer == nullptr) {
         LOG(ERROR) << "DummyClient is uninitialized or buffer is null";
         return -1;
@@ -325,8 +328,15 @@ int DummyClient::unregister_buffer(void* buffer) {
     }
     auto ret = invoke_rpc<&RealClient::unregister_shm_buffer_internal, void>(
         reinterpret_cast<uint64_t>(buffer), client_id_);
-    if (ret.has_value()) {
+    // Real owns cleanup after detachment (INTERNAL_ERROR) or has no such
+    // mapping (INVALID_PARAMS). An unconfirmed RPC must remain retryable.
+    if (ret || ret.error() == ErrorCode::INTERNAL_ERROR ||
+        ret.error() == ErrorCode::INVALID_PARAMS) {
         shm_helper_->set_registered(shm, false);
+    }
+    if (!ret) {
+        LOG(ERROR) << "Failed to unregister SHM, addr=" << buffer
+                   << ", error=" << ret.error();
     }
     return to_py_ret(ret);
 }
@@ -452,10 +462,22 @@ std::vector<std::shared_ptr<BufferHandle>> DummyClient::batch_get_buffer(
     return std::vector<std::shared_ptr<BufferHandle>>();
 }
 
-// TODO(v6 S2-14): Evaluate whole-object reads into a Dummy SHM buffer.
 int64_t DummyClient::get_into(const std::string& key, void* buffer, size_t size,
                               const std::optional<ReadConfig>& config) {
-    return -1;
+    auto results = batch_get_into({key}, {buffer}, {size}, config);
+    if (results.size() != 1) {
+        LOG(ERROR) << "Unexpected get_into result count, key=" << key
+                   << ", count=" << results.size();
+        return toInt(ErrorCode::RPC_FAIL);
+    }
+
+    const int64_t bytes_read = results.front();
+    if (std::cmp_greater(bytes_read, size)) {
+        LOG(ERROR) << "get_into result exceeds capacity, key=" << key
+                   << ", bytes_read=" << bytes_read << ", capacity=" << size;
+        return toInt(ErrorCode::RPC_FAIL);
+    }
+    return bytes_read;
 }
 
 std::string DummyClient::get_hostname() const {
@@ -488,10 +510,19 @@ std::vector<int> DummyClient::batch_put_from(
     return results;
 }
 
-// TODO(v6 S2-15): Evaluate single-key writes from a Dummy SHM buffer.
 int DummyClient::put_from(const std::string& key, void* buffer, size_t size,
                           const std::optional<WriteConfig>& config) {
-    return -1;
+    if (size == 0) {
+        LOG(ERROR) << "Empty put_from buffer, key=" << key;
+        return toInt(ErrorCode::INVALID_PARAMS);
+    }
+
+    auto results = batch_put_from({key}, {buffer}, {size}, config);
+    if (results.size() != 1) {
+        LOG(ERROR) << "Unexpected put_from result count, key=" << key
+                   << ", count=" << results.size();
+    }
+    return results.empty() ? -1 : results[0];
 }
 
 // ATTENTION:
@@ -576,6 +607,7 @@ std::vector<ObjectDescriptor> DummyClient::get_replica_desc(
 }
 
 bool DummyClient::reregister_all_shms() {
+    std::lock_guard lock(shm_mutex_);
     bool all_registered = true;
     for (const auto& shm_ptr : shm_helper_->get_registered_snapshot()) {
         if (register_shm_via_ipc(shm_ptr.get(), shm_ptr->is_local) != 0) {

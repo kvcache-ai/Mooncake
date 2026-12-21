@@ -15,10 +15,8 @@ set(MOONCAKE_STORE_P2P_SHARED_SOURCES
 
 set(MOONCAKE_STORE_P2P_MASTER_SOURCES
     master/p2p_route_table.cpp
-    master/p2p_master_service.cpp
     master/p2p_master_metric_manager.cpp
     master/p2p_segment_manager.cpp
-    master/p2p_rpc_service.cpp
     master/p2p_master.cpp
     master/p2p_client_meta.cpp
     master/p2p_client_manager.cpp
@@ -40,6 +38,12 @@ set(MOONCAKE_STORE_P2P_MASTER_SOURCES
     ha/p2p_status_http_server.cpp
 )
 
+# CMake 3.x assigns Ninja pools per target, so isolate the heavy sources.
+set(MOONCAKE_STORE_P2P_MASTER_HEAVY_SOURCES
+    master/p2p_master_service.cpp
+    master/p2p_rpc_service.cpp
+)
+
 set(MOONCAKE_STORE_P2P_CLIENT_SOURCES
     common/client_buffer_allocation.cpp
     config/hugepage_config.cpp
@@ -47,17 +51,12 @@ set(MOONCAKE_STORE_P2P_CLIENT_SOURCES
     config/client_auto_port_config.cpp
     client_buffer.cpp
     client/shm_helper.cpp
-    master/p2p_master_client.cpp
     client/p2p_client_config_builder.cpp
-    client/p2p_client_service.cpp
     client/p2p_kvcs_driver.cpp
     client/p2p_kvcs_peer.cpp
-    client/p2p_real_client.cpp
-    client/p2p_dummy_client.cpp
     client/p2p_uds_transport.cpp
     client/p2p_client_metric.cpp
     client/peer_client.cpp
-    client/client_rpc_service.cpp
     client/data_manager_types.cpp
     client/data_manager.cpp
     client/data_manager/common.cpp
@@ -84,6 +83,14 @@ set(MOONCAKE_STORE_P2P_CLIENT_SOURCES
     client/async_metadata_notifier.cpp
     client/runtime_config_store.cpp
     ha/metadata_recovery_worker.cpp
+)
+
+set(MOONCAKE_STORE_P2P_CLIENT_HEAVY_SOURCES
+    master/p2p_master_client.cpp
+    client/p2p_client_service.cpp
+    client/p2p_real_client.cpp
+    client/p2p_dummy_client.cpp
+    client/client_rpc_service.cpp
 )
 
 if(STORE_USE_REDIS)
@@ -121,42 +128,57 @@ endif()
 # Sources shared by the Master executable and the full Store library.
 add_library(mooncake_store_p2p_master_objects OBJECT
             ${MOONCAKE_STORE_P2P_MASTER_SOURCES})
-set_target_properties(mooncake_store_p2p_master_objects
-                      PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(mooncake_store_p2p_master_objects BEFORE
-                           PRIVATE ${MOONCAKE_STORE_P2P_INCLUDE_DIRS})
-target_link_libraries(
-  mooncake_store_p2p_master_objects
-  PRIVATE Mooncake::boost
-          Mooncake::xxhash
-          glog::glog
-          gflags::gflags
-          JsonCpp::JsonCpp
-          yaml-cpp
-          mooncake_common
-          asio_shared
-          yalantinglibs::yalantinglibs)
+add_library(mooncake_store_p2p_master_heavy_objects OBJECT
+            ${MOONCAKE_STORE_P2P_MASTER_HEAVY_SOURCES})
+foreach(target mooncake_store_p2p_master_objects
+               mooncake_store_p2p_master_heavy_objects)
+  set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(${target} BEFORE
+                             PRIVATE ${MOONCAKE_STORE_P2P_INCLUDE_DIRS})
+  target_link_libraries(
+    ${target}
+    PRIVATE Mooncake::boost
+            Mooncake::xxhash
+            glog::glog
+            gflags::gflags
+            JsonCpp::JsonCpp
+            yaml-cpp
+            mooncake_common
+            asio_shared
+            yalantinglibs::yalantinglibs)
+endforeach()
 
 # Sources used by P2P clients and the full Store library.
 add_library(mooncake_store_p2p_client_objects OBJECT
             ${MOONCAKE_STORE_P2P_CLIENT_SOURCES})
-set_target_properties(mooncake_store_p2p_client_objects
-                      PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(mooncake_store_p2p_client_objects BEFORE
-                           PRIVATE ${MOONCAKE_STORE_P2P_INCLUDE_DIRS}
-                                   ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(
-  mooncake_store_p2p_client_objects
-  PRIVATE Mooncake::boost
-          transfer_engine
-          glog::glog
-          gflags::gflags
-          JsonCpp::JsonCpp
-          yaml-cpp
-          mooncake_common
-          $<$<PLATFORM_ID:Linux>:numa>
-          asio_shared
-          yalantinglibs::yalantinglibs)
+add_library(mooncake_store_p2p_client_heavy_objects OBJECT
+            ${MOONCAKE_STORE_P2P_CLIENT_HEAVY_SOURCES})
+foreach(target mooncake_store_p2p_client_objects
+               mooncake_store_p2p_client_heavy_objects)
+  set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(${target} BEFORE
+                             PRIVATE ${MOONCAKE_STORE_P2P_INCLUDE_DIRS}
+                                     ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(
+    ${target}
+    PRIVATE Mooncake::boost
+            transfer_engine
+            glog::glog
+            gflags::gflags
+            JsonCpp::JsonCpp
+            yaml-cpp
+            mooncake_common
+            $<$<PLATFORM_ID:Linux>:numa>
+            asio_shared
+            yalantinglibs::yalantinglibs)
+  if(USE_TENT)
+    target_compile_definitions(${target} PRIVATE USE_TENT)
+    target_link_libraries(${target} PRIVATE tent)
+  endif()
+  if(USE_ASCEND_DIRECT)
+    target_include_directories(${target} PRIVATE "${ASCEND_INCLUDE_DIR}")
+  endif()
+endforeach()
 
 if(WITH_STORE_P2P_KVCS)
   find_package(PkgConfig REQUIRED)
@@ -167,16 +189,17 @@ if(WITH_STORE_P2P_KVCS)
                              PRIVATE ${P2P_KVCS_INCLUDE_DIRS})
 endif()
 
-if(USE_TENT)
-  target_compile_definitions(mooncake_store_p2p_client_objects PRIVATE USE_TENT)
-  target_link_libraries(mooncake_store_p2p_client_objects PRIVATE tent)
+if(COMMAND mooncake_set_heavy_compile_target)
+  mooncake_set_heavy_compile_target(mooncake_store_p2p_master_heavy_objects
+                                    mooncake_store_p2p_client_heavy_objects)
 endif()
 
 # Reduced Store library linked by the Master executable.
 add_library(
   mooncake_store_p2p_master STATIC
   $<TARGET_OBJECTS:mooncake_store_p2p_shared_objects>
-  $<TARGET_OBJECTS:mooncake_store_p2p_master_objects>)
+  $<TARGET_OBJECTS:mooncake_store_p2p_master_objects>
+  $<TARGET_OBJECTS:mooncake_store_p2p_master_heavy_objects>)
 target_include_directories(mooncake_store_p2p_master BEFORE
                            PUBLIC ${MOONCAKE_STORE_P2P_INCLUDE_DIRS})
 target_link_libraries(
@@ -190,7 +213,9 @@ add_library(
   mooncake_store_p2p
   $<TARGET_OBJECTS:mooncake_store_p2p_shared_objects>
   $<TARGET_OBJECTS:mooncake_store_p2p_master_objects>
-  $<TARGET_OBJECTS:mooncake_store_p2p_client_objects>)
+  $<TARGET_OBJECTS:mooncake_store_p2p_master_heavy_objects>
+  $<TARGET_OBJECTS:mooncake_store_p2p_client_objects>
+  $<TARGET_OBJECTS:mooncake_store_p2p_client_heavy_objects>)
 target_include_directories(mooncake_store_p2p BEFORE
                            PUBLIC ${MOONCAKE_STORE_P2P_INCLUDE_DIRS})
 target_link_libraries(
@@ -205,8 +230,11 @@ endif()
 
 if(STORE_USE_REDIS)
   # Discovery headers consumed by the Store and its callers expose hiredis.
-  foreach(target mooncake_store_p2p_shared_objects mooncake_store_p2p_master_objects
-                 mooncake_store_p2p_client_objects)
+  foreach(target mooncake_store_p2p_shared_objects
+                 mooncake_store_p2p_master_objects
+                 mooncake_store_p2p_master_heavy_objects
+                 mooncake_store_p2p_client_objects
+                 mooncake_store_p2p_client_heavy_objects)
     target_link_libraries(${target} PRIVATE Mooncake::hiredis)
   endforeach()
   target_link_libraries(mooncake_store_p2p_master PUBLIC Mooncake::hiredis)
@@ -214,8 +242,6 @@ if(STORE_USE_REDIS)
 endif()
 
 if(USE_ASCEND_DIRECT)
-  target_include_directories(mooncake_store_p2p_client_objects PRIVATE
-                             "${ASCEND_INCLUDE_DIR}")
   target_link_libraries(mooncake_store_p2p PRIVATE ascendcl)
 endif()
 

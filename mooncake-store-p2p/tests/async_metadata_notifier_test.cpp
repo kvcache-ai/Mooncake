@@ -264,8 +264,10 @@ TEST_F(AsyncMetadataNotifierTest, FailureCallbackInvoked) {
 }
 
 TEST_F(AsyncMetadataNotifierTest, RpcFailureDoesNotInvokeFailureCallback) {
+    const int port = getFreeTcpPort();
+    ASSERT_GT(port, 0);
     auto unreachable_client = std::make_unique<P2PMasterClient>(client_id_);
-    auto unreachable_addr = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto unreachable_addr = "127.0.0.1:" + std::to_string(port);
     auto ec = unreachable_client->Connect(unreachable_addr);
     ASSERT_NE(ec, ErrorCode::OK);
 

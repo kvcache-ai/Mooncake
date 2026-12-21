@@ -1,6 +1,5 @@
 #include "client_wrapper.h"
 
-#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -17,9 +16,6 @@ ClientTestWrapper::ClientTestWrapper(std::shared_ptr<P2PClientService> client,
 ClientTestWrapper::~ClientTestWrapper() {
     // Finish native teardown before releasing externally registered memory.
     client_.reset();
-    for (auto& [base, segment] : segments_) {
-        free(segment.base);
-    }
 }
 
 std::optional<std::shared_ptr<ClientTestWrapper>>
@@ -76,16 +72,6 @@ ClientTestWrapper::CreateClientWrapper(
         return std::nullopt;
     }
     return std::make_shared<ClientTestWrapper>(client, allocator);
-}
-
-ErrorCode ClientTestWrapper::Mount(const size_t size, void*& buffer) {
-    LOG(ERROR) << "P2P segments are managed by the configured storage tiers";
-    return ErrorCode::NOT_IMPLEMENTED;
-}
-
-ErrorCode ClientTestWrapper::Unmount(const void* buffer) {
-    LOG(ERROR) << "P2P segments are managed by the configured storage tiers";
-    return ErrorCode::NOT_IMPLEMENTED;
 }
 
 ErrorCode ClientTestWrapper::Get(const std::string& key, std::string& value) {

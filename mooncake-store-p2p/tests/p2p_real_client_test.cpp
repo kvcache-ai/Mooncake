@@ -739,6 +739,89 @@ TEST_F(P2PRealClientTest, RegisteredBufferSingleAndBatchRoundTrips) {
     EXPECT_EQ(std::memcmp(destination->ptr(), value.data(), value.size()), 0);
 }
 
+TEST_F(P2PRealClientTest, PutFromWithMetadataPreservesNonEmptyParts) {
+    ASSERT_NO_FATAL_FAILURE(
+        StartClients(2, "127.0.0.1", 0, TransferDirectionMode::FORWARD));
+    auto& client = *clients_[0];
+    auto service = RealClientTestHelper::NativeClient(client);
+    ASSERT_NE(service, nullptr);
+    const auto& allocator = service->local_buffer_allocator_;
+    ASSERT_NE(allocator, nullptr);
+    const std::string metadata("m\0d", 3);
+    const std::string data = "payload";
+    auto header = allocator->allocate(metadata.size());
+    auto body = allocator->allocate(data.size());
+    ASSERT_TRUE(header.has_value());
+    ASSERT_TRUE(body.has_value());
+    std::memcpy(header->ptr(), metadata.data(), metadata.size());
+    std::memcpy(body->ptr(), data.data(), data.size());
+
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    ASSERT_EQ(
+        client.put_from_with_metadata("metadata_only", nullptr, header->ptr(),
+                                      0, metadata.size(), local),
+        0);
+    ExpectValue(client.get_buffer("metadata_only"), metadata);
+    ASSERT_EQ(client.put_from_with_metadata("data_only", body->ptr(), nullptr,
+                                            data.size(), 0, local),
+              0);
+    ExpectValue(client.get_buffer("data_only"), data);
+    ASSERT_EQ(
+        client.put_from_with_metadata("combined", body->ptr(), header->ptr(),
+                                      data.size(), metadata.size(), local),
+        0);
+    ExpectValue(client.get_buffer("combined"), metadata + data);
+    EXPECT_EQ(
+        client.put_from_with_metadata("empty", nullptr, nullptr, 0, 0, local),
+        0);
+    EXPECT_EQ(client.isExist("empty"), 0);
+
+    // The runtime defaults force a remote write. FORWARD accepts one slice.
+    ASSERT_EQ(client.put_from_with_metadata("remote_metadata", nullptr,
+                                            header->ptr(), 0, metadata.size()),
+              0);
+    ExpectValue(clients_[1]->get_buffer("remote_metadata"), metadata);
+    EXPECT_EQ(client.put_from_with_metadata("remote_combined", body->ptr(),
+                                            header->ptr(), data.size(),
+                                            metadata.size()),
+              -toInt(ErrorCode::NOT_IMPLEMENTED));
+    EXPECT_EQ(client.isExist("remote_combined"), 0);
+}
+
+TEST_F(P2PRealClientTest, PutFromWithMetadataRejectsInvalidInputs) {
+    RealClient uninitialized;
+    EXPECT_EQ(
+        uninitialized.put_from_with_metadata("empty", nullptr, nullptr, 0, 0),
+        -1);
+
+    ASSERT_NO_FATAL_FAILURE(StartClients(1));
+    auto& client = *clients_[0];
+    auto service = RealClientTestHelper::NativeClient(client);
+    ASSERT_NE(service, nullptr);
+    ASSERT_NE(service->local_buffer_allocator_, nullptr);
+    auto header = service->local_buffer_allocator_->allocate(1);
+    ASSERT_TRUE(header.has_value());
+    std::memset(header->ptr(), 'm', 1);
+
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    EXPECT_EQ(client.put_from_with_metadata("null_data", nullptr, header->ptr(),
+                                            1, 1, local),
+              -1);
+    EXPECT_EQ(client.put_from_with_metadata("null_metadata", nullptr, nullptr,
+                                            0, 1, local),
+              -1);
+    auto invalid = local;
+    invalid.local_write_waterline = 0.0;
+    EXPECT_EQ(client.put_from_with_metadata("invalid_config", nullptr,
+                                            header->ptr(), 0, 1, invalid),
+              -toInt(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(
+        client.batchIsExist({"null_data", "null_metadata", "invalid_config"}),
+        (std::vector<int>{0, 0, 0}));
+}
+
 TEST_F(P2PRealClientTest, ReadIntoAcceptsCapacityAndRejectsShortBuffers) {
     ASSERT_NO_FATAL_FAILURE(StartClients());
     CheckReadIntoCapacities();

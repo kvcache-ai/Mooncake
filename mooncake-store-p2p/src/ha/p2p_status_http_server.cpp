@@ -6,6 +6,7 @@
 
 #include "ha/ha_metric_manager.h"
 #include "ha/ha_status.h"
+#include "http_body_limit.h"
 #include "master/p2p_master_metric_manager.h"
 #include "version.h"
 
@@ -51,7 +52,7 @@ void RegisterStatusHttpHandlers(coro_http::coro_http_server& server) {
                 P2PMasterMetricManager::instance().get_summary_string();
             summary += " | ";
             summary += HAMetricManager::instance().get_summary_string();
-            resp.add_header("Content-Type", "text/plain; version=0.0.4");
+            resp.add_header("Content-Type", "text/plain");
             resp.set_status_and_content(status_type::ok, std::move(summary));
         });
 
@@ -69,6 +70,8 @@ void P2PStatusHttpServer::Start() {
 
     server_ = std::make_unique<coro_http::coro_http_server>(
         /*thread_num=*/1, port_, host_);
+    // Copied onto each connection at accept time.
+    server_->set_max_http_body_size(kMaxHttpBodyBytes);
     RegisterStatusHttpHandlers(*server_);
     // Component info is process scoped. Initialize it before the supervisor
     // HTTP server becomes reachable so standby /metrics scrapes are complete.
