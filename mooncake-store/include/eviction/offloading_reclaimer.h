@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <ylt/util/tl/expected.hpp>
@@ -52,12 +53,42 @@ class OffloadQueue {
             // may.
             kOwnerFull,
             kRejected,
+            // Push has pinned the source and transferred the pin to its task.
+            // No second owner or route-local task should be created.
+            kQueuedWithPin,
         };
         Result result = Result::kRejected;
         // The id the copy was queued with, kept on the task; 0 for none.
         uint64_t token = 0;
 
-        [[nodiscard]] bool queued() const { return result == Result::kQueued; }
+        [[nodiscard]] bool queued() const {
+            return result == Result::kQueued ||
+                   result == Result::kQueuedWithPin;
+        }
+    };
+
+    // Pinned producers keep the raw replica behind the key lock. The
+    // receiver moves the ticket into its task to accept it, otherwise
+    // the producer releases it before unlocking. Never complete inline.
+    template <class Ticket>
+    class Receiver {
+       public:
+        struct Offer {
+            Ticket& pin;
+            const UUID& holder;
+            size_t bytes;
+            bool owner_full = false;
+        };
+        // True only while an active copy keeps this key's source pinned.
+        // The receiver owns task identity and releases pins outside its locks.
+        virtual bool HasActive(const TenantId&, std::string_view) const {
+            return false;
+        }
+        virtual void TryPush(Offer& offer) = 0;
+        virtual bool AllFull() const { return false; }
+
+       protected:
+        ~Receiver() = default;
     };
 
     // Queues `source`, a memory replica of the object `key` names, for a copy
@@ -65,6 +96,9 @@ class OffloadQueue {
     // appended to `mirror_clients`.
     virtual Pushed Push(const TenantId& tenant_id, const std::string& key,
                         Replica& source, std::vector<UUID>* mirror_clients) = 0;
+    virtual bool HasActive(const TenantId&, std::string_view) const {
+        return false;
+    }
     // Whether every destination is full, so no push can succeed now.
     [[nodiscard]] virtual bool AllFull() const { return false; }
 

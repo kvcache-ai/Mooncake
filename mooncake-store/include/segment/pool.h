@@ -43,6 +43,72 @@ class SegmentPool final {
             .Allocate(access, request, diagnostics);
     }
 
+    struct Allocation {
+        size_t index;
+        ReplicaAllocationRequest request;
+        // Partial successes stay owned by this record even on error.
+        std::vector<Replica> replicas;
+        PlacementDiagnostics diagnostics;
+        ErrorCode error = ErrorCode::OK;
+    };
+
+    // One placement view. The allocations outlive the pool lock; consumers
+    // recheck liveness under the destination key before installing them.
+    void BatchAllocate(std::span<Allocation> items, bool same_node,
+                       bool free_ratio_first) const {
+        if (items.empty()) return;
+        auto access = AcquirePlacementAccess();
+        std::string endpoint;
+        auto place = [&](auto policy) {
+            ReplicaAllocator allocator(policy);
+            for (auto& item : items) {
+                auto request = item.request;
+                if (!endpoint.empty()) {
+                    request.placement.preferred_segment_name = endpoint;
+                    request.placement.preferred_segment_names = {};
+                }
+                auto placed =
+                    allocator.Allocate(access, request, &item.diagnostics);
+                if (!placed) {
+                    item.error = placed.error();
+                    continue;
+                }
+                item.replicas = std::move(*placed);
+                if (same_node && item.index == 0 && !item.replicas.empty())
+                    endpoint =
+                        item.replicas.back().transport_endpoint().value_or("");
+            }
+        };
+        if (free_ratio_first)
+            place(FreeRatioFirstPlacementPolicy{});
+        else
+            place(RandomPlacementPolicy{});
+    }
+
+    struct Destinations {
+        std::span<const std::string> names;
+        size_t bytes;
+        std::vector<Replica>& replicas;
+        ErrorCode& error;
+    };
+    // The caller already checked the fabric. Never substitute a different
+    // segment.
+    void BatchAllocate(std::span<Destinations> items) const {
+        if (items.empty()) return;
+        auto access = AcquirePlacementAccess();
+        ReplicaAllocator allocator(RandomPlacementPolicy{});
+        for (auto& item : items) {
+            for (const auto& name : item.names) {
+                auto r = allocator.AllocateFrom(access, item.bytes, name);
+                if (!r) {
+                    item.error = r.error();
+                    break;
+                }
+                item.replicas.push_back(std::move(*r));
+            }
+        }
+    }
+
     // Allocates one replica under the read lock, with no segment/kind fallback.
     tl::expected<Replica, ErrorCode> AllocateInSegment(
         std::string_view segment_name, AllocationCandidateKind kind,

@@ -38,6 +38,7 @@
 // The owner keeps them in step with each write through the RouteObserver, so
 // they describe the key as of the last write guard released on it.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -58,6 +59,7 @@
 #include <utility>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
 #include <boost/intrusive/list.hpp>
 #include <glog/logging.h>
 
@@ -487,7 +489,14 @@ class ObjectRoute {
     // must not reach any route or block on locks ordered before a stripe/slot
     // lock. Missing keys are skipped.
     template <typename OnHit>
-    void BatchRead(std::span<const std::string> keys, OnHit&& on_hit) const;
+    void BatchRead(std::span<const std::string> keys, OnHit&& on_hit) const {
+        BatchReadKeys(keys, [&](size_t i, const ObjectMetadata& m, Generation,
+                                bool) { on_hit(i, m); });
+    }
+    // Same read discipline. Only the generation and the primary-write bit
+    // are needed by the store; the route keeps all task state private.
+    template <typename Key, typename OnHit>
+    void BatchReadKeys(std::span<const Key> keys, OnHit&& on_hit) const;
 
     // The object under `key`, held exclusively; nullopt when it holds none.
     [[nodiscard]] std::optional<WriteGuard> Write(std::string_view key) {
@@ -516,6 +525,11 @@ class ObjectRoute {
     // The key held exclusively whether or not it holds an object, so the
     // caller can publish one.
     [[nodiscard]] WriteGuard WriteKey(std::string_view key);
+
+    // The caller supplies one row per distinct key. Skip absent keys.
+    // All stripe locks are released before the first exclusive key lock.
+    template <class Entry, class Apply>
+    void BatchWrite(std::span<const Entry> rows, Apply apply);
 
     // Whether `key` holds an object right now. It takes the key's lock, so a
     // caller already holding that key must not ask.
@@ -551,7 +565,8 @@ class ObjectRoute {
     // not reach this route or another one (debug builds assert it), nor block
     // on a lock whose holder may be waiting on a route. One that acts after
     // the cursor keeps `ref()` and goes through Write(ref).
-    [[nodiscard]] Cursor<LockMode::kRead> ReadCursor() const;
+    [[nodiscard]] Cursor<LockMode::kRead> ReadCursor(
+        size_t first = 0, size_t end = kStripeCount) const;
     [[nodiscard]] Cursor<LockMode::kWrite> WriteCursor();
 
     // The member keys of one group, as a snapshot to resolve again: a key in
@@ -610,13 +625,20 @@ class ObjectRoute {
     static void ResolveDeferredReads(std::vector<DeferredRead>& deferred,
                                      OnHit& on_hit);
 
-    template <typename OnHit>
-    void BatchReadDirect(std::span<const std::string> keys,
-                         OnHit& on_hit) const;
-
-    template <typename OnHit>
-    void BatchReadGrouped(std::span<const std::string> keys,
-                          OnHit& on_hit) const;
+    static std::string_view KeyOf(const auto& row) {
+        if constexpr (requires { row.key; })
+            return row.key;
+        else
+            return row;
+    }
+    static size_t HashOf(const auto& row) {
+        if constexpr (requires { row.hash; })
+            return row.hash;
+        else
+            return TransparentStringHash{}(KeyOf(row));
+    }
+    template <typename Key, typename Visit>
+    void VisitStripes(std::span<const Key> keys, Visit visit) const;
 
     // The key locked in `kMode` on `route`, handed out only while it holds an
     // object and, given a `generation`, only while that is the current
@@ -783,7 +805,9 @@ class ObjectRoute::Cursor {
    private:
     friend class ObjectRoute;
 
-    explicit Cursor(const ObjectRoute& route) : route_(route) {
+    explicit Cursor(const ObjectRoute& route, size_t first = 0,
+                    size_t end = kStripeCount)
+        : route_(route), stripe_(first), end_(std::min(end, kStripeCount)) {
 #ifndef NDEBUG
         route_.live_cursors_.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -800,7 +824,7 @@ class ObjectRoute::Cursor {
     // the end. The position is always past the slot stood on, so this
     // resumes from it whichever phase the cursor is in.
     void Settle() NO_THREAD_SAFETY_ANALYSIS {
-        for (; stripe_ < kStripeCount; ++stripe_) {
+        for (; stripe_ < end_; ++stripe_) {
             Stripe& stripe = route_.stripes_[stripe_];
             if (!stripe_lock_.owns_lock()) {
                 AssertNotInCursor();
@@ -866,6 +890,7 @@ class ObjectRoute::Cursor {
 
     const ObjectRoute& route_;
     size_t stripe_ = 0;
+    size_t end_;
     std::shared_lock<std::shared_mutex> stripe_lock_;
     // The next slot to try in the stripe held.
     typename SlotMap::iterator slot_it_;
@@ -970,7 +995,9 @@ void ObjectRoute::ReadKeyInLockedStripe(Stripe& stripe, size_t index,
         return;
     }
     if (slot.record_.has_value()) {
-        on_hit(index, std::as_const(slot.record_->metadata));
+        on_hit(index, std::as_const(slot.record_->metadata),
+               Generation(slot.record_->generation),
+               bool(slot.record_->state.is_processing));
     }
 }
 
@@ -981,31 +1008,27 @@ void ObjectRoute::ResolveDeferredReads(std::vector<DeferredRead>& deferred,
         KeySlot& slot = *item.slot;
         std::shared_lock<std::shared_mutex> slot_lock(slot.mutex_);
         if (slot.record_.has_value()) {
-            on_hit(item.index, std::as_const(slot.record_->metadata));
+            on_hit(item.index, std::as_const(slot.record_->metadata),
+                   Generation(slot.record_->generation),
+                   bool(slot.record_->state.is_processing));
         }
     }
     deferred.clear();
 }
 
-template <typename OnHit>
-void ObjectRoute::BatchReadDirect(std::span<const std::string> keys,
-                                  OnHit& on_hit) const {
-    std::vector<DeferredRead> deferred;
-    for (size_t i = 0; i < keys.size(); ++i) {
-        const size_t hash = TransparentStringHash{}(keys[i]);
-        Stripe& stripe = stripes_[StripeIndexFromHash(hash)];
-        std::shared_lock<std::shared_mutex> stripe_lock(stripe.lock);
-        ReadKeyInLockedStripe(stripe, i, PrehashedStringView{keys[i], hash},
-                              deferred, on_hit);
+template <typename Key, typename Visit>
+void ObjectRoute::VisitStripes(std::span<const Key> keys, Visit visit) const {
+    constexpr size_t kStripeGroupThreshold = 256;
+    if (keys.size() < kStripeGroupThreshold ||
+        keys.size() > std::numeric_limits<uint32_t>::max()) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const size_t hash = HashOf(keys[i]);
+            Stripe& stripe = stripes_[StripeIndexFromHash(hash)];
+            std::shared_lock lock(stripe.lock);
+            visit(stripe, i, PrehashedStringView{KeyOf(keys[i]), hash});
+        }
+        return;
     }
-    if (!deferred.empty()) [[unlikely]] {
-        ResolveDeferredReads(deferred, on_hit);
-    }
-}
-
-template <typename OnHit>
-void ObjectRoute::BatchReadGrouped(std::span<const std::string> keys,
-                                   OnHit& on_hit) const {
     struct Scratch {
         std::vector<size_t> hashes;
         std::vector<HashedKeyIndex> grouped;
@@ -1019,7 +1042,7 @@ void ObjectRoute::BatchReadGrouped(std::span<const std::string> keys,
     // 1. Hash each key once and count how many fall into each stripe.
     std::array<uint32_t, kStripeCount> counts{};
     for (size_t i = 0; i < n; ++i) {
-        const size_t hash = TransparentStringHash{}(keys[i]);
+        const size_t hash = HashOf(keys[i]);
         scratch.hashes[i] = hash;
         ++counts[StripeIndexFromHash(hash)];
     }
@@ -1045,7 +1068,6 @@ void ObjectRoute::BatchReadGrouped(std::span<const std::string> keys,
     const size_t start_stripe = StripeIndexFromHash(
         next_start_stripe.fetch_add(137, std::memory_order_relaxed));
 
-    std::vector<DeferredRead> deferred;
     for (size_t step = 0; step < kStripeCount; ++step) {
         const size_t s = StripeIndexFromHash(start_stripe + step);
         if (counts[s] == 0) {
@@ -1053,10 +1075,7 @@ void ObjectRoute::BatchReadGrouped(std::span<const std::string> keys,
         }
         Stripe& stripe = stripes_[s];
         std::shared_lock<std::shared_mutex> stripe_lock(stripe.lock);
-        if (stripe.slots.empty()) {
-            continue;
-        }
-
+        if (stripe.slots.empty()) continue;
         const uint32_t begin = offsets[s];
         const uint32_t end = begin + counts[s];
         for (uint32_t pos = begin; pos < end; ++pos) {
@@ -1064,15 +1083,9 @@ void ObjectRoute::BatchReadGrouped(std::span<const std::string> keys,
                 __builtin_prefetch(&keys[scratch.grouped[pos + 2].index], 0, 1);
             }
             const HashedKeyIndex& entry = scratch.grouped[pos];
-            ReadKeyInLockedStripe(
-                stripe, entry.index,
-                PrehashedStringView{keys[entry.index], entry.hash}, deferred,
-                on_hit);
+            visit(stripe, entry.index,
+                  PrehashedStringView{KeyOf(keys[entry.index]), entry.hash});
         }
-    }
-
-    if (!deferred.empty()) [[unlikely]] {
-        ResolveDeferredReads(deferred, on_hit);
     }
 
     // Release scratch after unusually large batches so worker threads do not
@@ -1084,9 +1097,9 @@ void ObjectRoute::BatchReadGrouped(std::span<const std::string> keys,
     }
 }
 
-template <typename OnHit>
-void ObjectRoute::BatchRead(std::span<const std::string> keys,
-                            OnHit&& on_hit) const {
+template <typename Key, typename OnHit>
+void ObjectRoute::BatchReadKeys(std::span<const Key> keys,
+                                OnHit&& on_hit) const {
     AssertNotInCursor();
     if (keys.empty()) {
         return;
@@ -1094,7 +1107,8 @@ void ObjectRoute::BatchRead(std::span<const std::string> keys,
     if (report_reads_) {
         for (size_t i = 0; i < keys.size(); ++i) {
             if (auto guard = Read(keys[i])) {
-                on_hit(i, guard->metadata());
+                on_hit(i, guard->metadata(), guard->generation(),
+                       bool(guard->state().is_processing));
             }
         }
         return;
@@ -1103,12 +1117,27 @@ void ObjectRoute::BatchRead(std::span<const std::string> keys,
         return;
     }
 
-    constexpr size_t kStripeGroupThreshold = 256;
-    if (keys.size() < kStripeGroupThreshold ||
-        keys.size() > std::numeric_limits<uint32_t>::max()) {
-        BatchReadDirect(keys, on_hit);
-    } else {
-        BatchReadGrouped(keys, on_hit);
+    std::vector<DeferredRead> deferred;
+    VisitStripes(keys, [&](Stripe& s, size_t i, PrehashedStringView key) {
+        ReadKeyInLockedStripe(s, i, key, deferred, on_hit);
+    });
+    if (!deferred.empty()) ResolveDeferredReads(deferred, on_hit);
+}
+
+template <class Entry, class Apply>
+void ObjectRoute::BatchWrite(std::span<const Entry> rows, Apply apply) {
+    AssertNotInCursor();
+    if (rows.empty()) return;
+    boost::container::small_vector<std::pair<size_t, SlotHandle>, 1> held;
+    held.reserve(rows.size());
+    VisitStripes(rows, [&](Stripe& stripe, size_t i, PrehashedStringView key) {
+        const auto it = stripe.slots.find(key);
+        if (it != stripe.slots.end())
+            held.emplace_back(i, SlotHandle(stripe, it->second));
+    });
+    for (auto& [i, h] : held) {
+        WriteGuard guard(this, std::move(h));
+        if (guard.has_object()) apply(std::move(guard).HandOut(), i);
     }
 }
 
@@ -1142,8 +1171,9 @@ inline void ObjectRoute::TearDownLocked(KeySlot& slot) {
     object_count_.fetch_sub(1, std::memory_order_relaxed);
 }
 
-inline ObjectRoute::Cursor<LockMode::kRead> ObjectRoute::ReadCursor() const {
-    return Cursor<LockMode::kRead>(*this);
+inline ObjectRoute::Cursor<LockMode::kRead> ObjectRoute::ReadCursor(
+    size_t first, size_t end) const {
+    return Cursor<LockMode::kRead>(*this, first, end);
 }
 
 inline ObjectRoute::Cursor<LockMode::kWrite> ObjectRoute::WriteCursor() {
