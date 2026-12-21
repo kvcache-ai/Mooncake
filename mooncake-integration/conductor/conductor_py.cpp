@@ -1,7 +1,13 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <bit>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <set>
 #include <type_traits>
+#include <vector>
 
 #include "conductor/client/conductor_client.h"
 
@@ -99,6 +105,135 @@ void ValidateKeys(const py::dict& config,
     }
 }
 
+bool IsExactBufferFastPathType(PyObject* raw) {
+    if (Py_IS_TYPE(raw, &PyMemoryView_Type)) {
+        return true;
+    }
+    const char* tp_name = Py_TYPE(raw)->tp_name;
+    if (tp_name == nullptr) {
+        return false;
+    }
+    auto matches_exact = [raw](const char* mod_name,
+                               const char* attr_name) -> bool {
+        PyObject* name = PyUnicode_FromString(mod_name);
+        if (!name) {
+            PyErr_Clear();
+            return false;
+        }
+        PyObject* mod = PyImport_GetModule(name);
+        Py_DECREF(name);
+        if (!mod) {
+            PyErr_Clear();
+            return false;
+        }
+        PyObject* cls = PyObject_GetAttrString(mod, attr_name);
+        Py_DECREF(mod);
+        if (!cls) {
+            PyErr_Clear();
+            return false;
+        }
+        const bool exact = reinterpret_cast<PyObject*>(Py_TYPE(raw)) == cls;
+        Py_DECREF(cls);
+        return exact;
+    };
+    if (std::strcmp(tp_name, "numpy.ndarray") == 0) {
+        return matches_exact("numpy", "ndarray");
+    }
+    if (std::strcmp(tp_name, "array.array") == 0) {
+        return matches_exact("array", "array");
+    }
+    return false;
+}
+
+std::vector<int32_t> ExtractTokenIds(py::handle obj) {
+    PyObject* raw = obj.ptr();
+    Py_buffer view{};
+    if (IsExactBufferFastPathType(raw) && PyObject_CheckBuffer(raw)) {
+        if (PyObject_GetBuffer(raw, &view, PyBUF_FORMAT | PyBUF_STRIDES) == 0) {
+            struct BufferGuard {
+                Py_buffer* buf;
+                ~BufferGuard() { PyBuffer_Release(buf); }
+            } guard{&view};
+
+            const char* fmt = view.format;
+            constexpr char kNativeEndian =
+                std::endian::native == std::endian::little ? '<' : '>';
+            if (fmt && (*fmt == '@' || *fmt == '=' || *fmt == kNativeEndian)) {
+                ++fmt;
+            }
+            const bool valid_1d = view.ndim == 1 && view.shape != nullptr &&
+                                  view.shape[0] >= 0 && fmt != nullptr &&
+                                  fmt[0] != '\0' && fmt[1] == '\0';
+            const bool has_buf =
+                valid_1d && (view.shape[0] == 0 || view.buf != nullptr);
+            const size_t n = has_buf ? static_cast<size_t>(view.shape[0]) : 0;
+            const Py_ssize_t stride = (has_buf && view.strides != nullptr)
+                                          ? view.strides[0]
+                                          : view.itemsize;
+            const bool contig =
+                has_buf && (stride == view.itemsize || view.shape[0] <= 1);
+
+            // Hold the GIL while reading the buffer so another Python thread
+            // cannot mutate or resize a writable object concurrently.
+            // Concurrent native in-place mutation during copy is unsupported.
+            if (contig && view.itemsize == 4 && (*fmt == 'i' || *fmt == 'l')) {
+                std::vector<int32_t> out(n);
+                if (n > 0) {
+                    std::memcpy(out.data(), view.buf, n * sizeof(int32_t));
+                }
+                return out;
+            }
+
+            if (contig && view.itemsize == 8 && (*fmt == 'q' || *fmt == 'l')) {
+                std::vector<int32_t> out(n);
+                const auto* base = static_cast<const char*>(view.buf);
+                for (size_t i = 0; i < n; ++i) {
+                    int64_t v = 0;
+                    std::memcpy(&v, base + static_cast<ptrdiff_t>(i) * stride,
+                                sizeof(int64_t));
+                    if (v < std::numeric_limits<int32_t>::min() ||
+                        v > std::numeric_limits<int32_t>::max()) {
+                        throw py::type_error("token_ids out of int32 range");
+                    }
+                    out[i] = static_cast<int32_t>(v);
+                }
+                return out;
+            }
+        } else {
+            PyErr_Clear();
+        }
+    }
+
+    if (PyList_CheckExact(raw) || PyTuple_CheckExact(raw)) {
+        const Py_ssize_t n = PySequence_Fast_GET_SIZE(raw);
+        PyObject** items = PySequence_Fast_ITEMS(raw);
+        std::vector<int32_t> out(static_cast<size_t>(n));
+        Py_ssize_t i = 0;
+        for (; i < n; ++i) {
+            PyObject* item = items[i];
+            if (!PyLong_CheckExact(item)) {
+                break;
+            }
+            int overflow = 0;
+            const long v = PyLong_AsLongAndOverflow(item, &overflow);
+            if (overflow != 0 || v < std::numeric_limits<int32_t>::min() ||
+                v > std::numeric_limits<int32_t>::max()) {
+                break;
+            }
+            out[static_cast<size_t>(i)] = static_cast<int32_t>(v);
+        }
+        if (i == n) {
+            return out;
+        }
+    }
+
+    try {
+        return py::cast<std::vector<int32_t>>(obj);
+    } catch (const py::cast_error&) {
+        throw py::type_error("query(): incompatible function arguments");
+    }
+}
+
 }  // namespace
 
 class PyConductorClient {
@@ -123,21 +258,20 @@ class PyConductorClient {
     }
     py::dict query(const std::string& model_name, const std::string& lora_name,
                    int64_t block_size, const std::string& tenant_id,
-                   const std::vector<int32_t>& token_ids,
-                   const std::string& cache_salt,
+                   py::handle token_ids, const std::string& cache_salt,
                    const std::string& instance_filter) {
-        py::dict out;
         mooncake::conductor::QueryRequest req;
         req.context.tenant_id = tenant_id;
         req.context.model_name = model_name;
         req.context.lora_name = lora_name;
         req.context.block_size = block_size;
-        req.token_ids = token_ids;
+        req.token_ids = ExtractTokenIds(token_ids);
         if (!cache_salt.empty()) req.cache_salt = cache_salt;
         if (!instance_filter.empty()) req.instance_filter = instance_filter;
         py::gil_scoped_release release;
         auto result = client_.Query(req);
         py::gil_scoped_acquire acquire;
+        py::dict out;
         if (!result) {
             out["ret"] = static_cast<int>(result.error());
             out["hits"] = py::dict();

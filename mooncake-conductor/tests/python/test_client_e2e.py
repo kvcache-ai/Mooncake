@@ -13,6 +13,7 @@ The client always uses the installed public API, including its native extension.
 
 from __future__ import annotations
 
+import array
 import json
 import os
 import socket
@@ -272,6 +273,45 @@ def test_query_rank_keys_match_http(conductor_endpoints, rank):
                 http_result = msgpack.unpackb(response.read(), raw=False)
             # Both channels expose the same tier names, rank keys and token counts.
             assert result["hits"] == http_result["instances"]
+            if rank == 0:
+
+                class SubArray(array.array):
+                    def __iter__(self):
+                        return iter(tokens)
+
+                    def __getitem__(self, idx):
+                        return tokens[idx]
+
+                unaligned_i64 = memoryview(
+                    bytearray(b"\xff" + array.array("q", tokens).tobytes())
+                )[1:].cast("q")
+                containers = [
+                    tuple(tokens),
+                    array.array("i", tokens),
+                    array.array("q", tokens),
+                    unaligned_i64,
+                    SubArray("i", [0] * len(tokens)),
+                ]
+                try:
+                    import numpy as np
+
+                    containers.extend(
+                        [
+                            np.array(tokens, dtype=np.int32),
+                            np.array(tokens, dtype=np.int64),
+                            np.ma.masked_array(tokens, mask=False, dtype=np.int32),
+                        ]
+                    )
+                except ImportError:
+                    pass
+                for payload in containers:
+                    res = client.query(
+                        model_name="rank-model",
+                        block_size=case["block_size"],
+                        token_ids=payload,
+                    )
+                    assert res["ret"] == 0
+                    assert res["hits"]["rank-test"]["longest_matched"] == expected
             services = client.list_services()
             assert services["ret"] == 0
             assert services["count"] == 1

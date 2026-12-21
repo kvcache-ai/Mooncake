@@ -95,12 +95,12 @@ std::vector<ProjectedPrefix> ProjectedFor(const ContextKey& context,
 // register one engine whose first two blocks land on device, with all three
 // blocks also on cpu_share and disk via the shared pool.
 void SeedEngine(EventManager& manager, const ContextKey& context,
-                const HashProfile& profile,
-                const std::vector<int32_t>& tokens) {
+                const HashProfile& profile, const std::vector<int32_t>& tokens,
+                const std::string& instance_id = "e2e-engine") {
     ASSERT_TRUE(manager.GetIndexer()
                     ->Register({.context = context,
                                 .profile = profile,
-                                .instance_id = "e2e-engine",
+                                .instance_id = instance_id,
                                 .dp_rank = 0,
                                 .effective_block_size = context.block_size})
                     .error.empty());
@@ -110,7 +110,7 @@ void SeedEngine(EventManager& manager, const ContextKey& context,
                     ->StoreEngine({.context = context,
                                    .prefixes = {prefixes[0], prefixes[1]},
                                    .owner = {.source_stream = "e2e-stream",
-                                             .instance_id = "e2e-engine",
+                                             .instance_id = instance_id,
                                              .dp_rank = 0},
                                    .effective_block_size = context.block_size})
                     .empty());
@@ -683,6 +683,140 @@ TEST(ClientServerE2ETest, ConcurrentQueriesAcrossProtocols) {
 
     client.Close();
     manager.Stop();
+}
+
+TEST(ClientServerE2ETest, PooledClientConcurrencyLifecycleAndReconnect) {
+    const int port1 = test::PickFreeTcpPort();
+    const int port2 = test::PickFreeTcpPort();
+    ASSERT_GT(port1, 0);
+    ASSERT_GT(port2, 0);
+
+    QueryRequest request;
+    request.context = E2EContext();
+    request.token_ids = Sequence(1, 48);
+
+    auto start_mgr = [&](std::unique_ptr<EventManager>& out, int port,
+                         const std::string& engine_id) {
+        auto mgr = std::make_unique<EventManager>(
+            std::vector<common::ServiceConfig>{}, /*http_server_port=*/0, port);
+        ASSERT_TRUE(mgr->StartRPCServer());
+        mgr->Start();
+        out = std::move(mgr);
+        ASSERT_NO_FATAL_FAILURE(SeedEngine(*out, request.context, E2EProfile(),
+                                           request.token_ids, engine_id));
+    };
+
+    std::unique_ptr<EventManager> mgr1;
+    std::unique_ptr<EventManager> mgr2;
+    struct StopGuard {
+        std::unique_ptr<EventManager>& m1;
+        std::unique_ptr<EventManager>& m2;
+        ~StopGuard() {
+            if (m1) m1->Stop();
+            if (m2) m2->Stop();
+        }
+    } stop_guard{mgr1, mgr2};
+
+    ASSERT_NO_FATAL_FAILURE(start_mgr(mgr1, port1, "e2e-engine"));
+    const std::string addr1 = "127.0.0.1:" + std::to_string(port1);
+    const std::string addr2 = "127.0.0.1:" + std::to_string(port2);
+    ConductorClient client;
+    ASSERT_NO_FATAL_FAILURE(SetupWithRetry(client, addr1));
+
+    // Burst >32 concurrent callers (exceeds kMaxIdleClients=32).
+    constexpr int kOverCapThreads = 40;
+    std::atomic<int> ready{0}, ok{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> workers;
+    workers.reserve(kOverCapThreads);
+    for (int i = 0; i < kOverCapThreads; ++i) {
+        workers.emplace_back([&] {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int q = 0; q < 2; ++q) {
+                auto r = client.Query(request);
+                if (r && r->instances.count("e2e-engine") == 1u) {
+                    ok.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) < kOverCapThreads) {
+        std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& t : workers) t.join();
+    workers.clear();
+    EXPECT_EQ(ok.load(), kOverCapThreads * 2);
+
+    // Repeated Close/Setup transitions under concurrent queries.
+    std::atomic<bool> stop{false};
+    std::atomic<int> ok_lifecycle{0}, bad_payload{0}, bad_err{0};
+    struct JoinGuard {
+        std::atomic<bool>& flag;
+        std::vector<std::thread>& ws;
+        ~JoinGuard() {
+            flag.store(true, std::memory_order_relaxed);
+            for (auto& t : ws) {
+                if (t.joinable()) t.join();
+            }
+        }
+    } join_guard{stop, workers};
+    for (int t = 0; t < kConcurrencyThreadsPerChannel; ++t) {
+        workers.emplace_back([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                auto r = client.Query(request);
+                if (r) {
+                    auto it = r->instances.find("e2e-engine");
+                    if (it != r->instances.end() &&
+                        it->second.longest_match_tokens == 48) {
+                        ok_lifecycle.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        bad_payload.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else if (r.error() != ErrorCode::CONDUCTOR_UNAVAILABLE &&
+                           r.error() != ErrorCode::RPC_FAIL &&
+                           r.error() != ErrorCode::RPC_TIMEOUT) {
+                    bad_err.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (int cycle = 0; cycle < 10; ++cycle) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        client.Close();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        ASSERT_TRUE(client.Setup({addr1, 1000, 3000}).has_value());
+    }
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& t : workers) t.join();
+    EXPECT_GT(ok_lifecycle.load(), 0);
+    EXPECT_EQ(bad_payload.load(), 0);
+    EXPECT_EQ(bad_err.load(), 0);
+
+    // Same-port restart evicts broken pooled sockets without calling Setup().
+    mgr1->Stop();
+    mgr1.reset();
+    EXPECT_FALSE(client.Query(request).has_value());
+    ASSERT_NO_FATAL_FAILURE(start_mgr(mgr1, port1, "e2e-engine-same"));
+    tl::expected<QueryResult, ErrorCode> reconnected =
+        tl::make_unexpected(ErrorCode::RPC_FAIL);
+    for (int i = 0; i < kOverCapThreads + 2 && !reconnected; ++i) {
+        reconnected = client.Query(request);
+    }
+    ASSERT_TRUE(reconnected.has_value());
+    ASSERT_EQ(reconnected->instances.count("e2e-engine-same"), 1u);
+
+    // Switch to server 2 via Setup().
+    ASSERT_NO_FATAL_FAILURE(start_mgr(mgr2, port2, "e2e-engine-2"));
+    ASSERT_TRUE(client.Setup({addr2, 1000, 3000}).has_value());
+    auto switched = client.Query(request);
+    ASSERT_TRUE(switched.has_value());
+    EXPECT_EQ(switched->instances.count("e2e-engine-same"), 0u);
+    ASSERT_EQ(switched->instances.count("e2e-engine-2"), 1u);
+    client.Close();
 }
 
 TEST(ClientServerE2ETest, RegisterUnregisterEquivalenceAcrossProtocols) {

@@ -19,9 +19,9 @@ struct ConductorClientConfig {
     int64_t request_timeout_ms = 3000;
 };
 
-// Thread-safety: v1 serializes all calls on an internal mutex around a single
-// coro_rpc_client. Sufficient for control-plane rates; a pooled variant
-// (mirroring store's MasterClient client_accessor_) is the hot-path upgrade.
+// Thread-safety: safe for concurrent calls across threads; in-flight RPCs
+// borrow from a bounded generation-tagged pool of coro_rpc_client instances
+// while Setup/Close serialize lifecycle transitions and drain active calls.
 //
 // The pimpl idiom keeps coro_rpc headers out of this public header; wire types
 // come solely from conductor/client/types.h.
