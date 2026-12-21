@@ -1172,6 +1172,13 @@ std::pair<bool, std::string> EventManager::UnsubscribeFromService(
         }
         unregistering_.erase(svc_key);
         cleanup_quarantined_.erase(svc_key);
+        const auto context = ContextFromService(service);
+        const bool shared =
+            std::any_of(active_configs_.begin(), active_configs_.end(),
+                        [&](const auto& entry) {
+                            return ContextFromService(entry.second) == context;
+                        });
+        if (!shared) indexer_.DiscardUnusedContext(context);
     }
 
     LOG(INFO) << "Successfully unsubscribed from service service_key="
