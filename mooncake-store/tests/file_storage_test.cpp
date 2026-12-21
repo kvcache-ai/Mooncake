@@ -29,9 +29,11 @@
 #include <thread>
 #include <vector>
 
+#include "aligned_client_buffer.h"
 #include "allocator.h"
 #include "client_metric.h"
 #include "common/network.h"
+#include "config.h"
 #include "file_storage.h"
 #include "storage_backend.h"
 #include "tenant_id.h"
@@ -2146,8 +2148,10 @@ class FileStorageTest : public ::testing::Test {
         // buffers than the first.
         std::vector<FileStorage::LocalBatchResult> alive;
         for (int pass = 0; pass < 2; ++pass) {
-            auto result = fileStorage.BatchGetLocal(keys, sizes);
+            auto result = fileStorage.BatchGetLocal(
+                keys, sizes, /*prefer_pinned=*/pass == 0);
             ASSERT_TRUE(result) << result.error();
+            EXPECT_FALSE(result->from_pinned_arena);
             ASSERT_EQ(result->pointers.size(), keys.size());
             for (size_t i = 0; i < keys.size(); ++i) {
                 EXPECT_TRUE(in_staging(result->pointers[i], values[i].size()))
@@ -2167,9 +2171,10 @@ class FileStorageTest : public ::testing::Test {
             offsets.push_back(size / 3);
             lengths.push_back(std::min<int64_t>(size - size / 3, 5000));
         }
-        auto ranges =
-            fileStorage.BatchGetLocalRanges(keys, offsets, lengths, sizes);
+        auto ranges = fileStorage.BatchGetLocalRanges(
+            keys, offsets, lengths, sizes, /*prefer_pinned=*/false);
         ASSERT_TRUE(ranges) << ranges.error();
+        EXPECT_FALSE(ranges->from_pinned_arena);
         ASSERT_EQ(ranges->pointers.size(), keys.size());
         for (size_t i = 0; i < keys.size(); ++i) {
             EXPECT_TRUE(in_staging(ranges->pointers[i],
@@ -3108,6 +3113,155 @@ TEST_F(FileStorageTest, StagingHugepageNeedsStoreHugepage) {
         << logs;
 }
 
+#if defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM) || \
+    !defined(USE_MEMFABRIC)
+TEST_F(FileStorageTest, AscendStagingHugepagePolicyRespectsFabricMem) {
+    const bool prev_fabric = globalConfig().ascend_use_fabric_mem;
+    struct FabricGuard {
+        bool prev;
+        ~FabricGuard() { globalConfig().ascend_use_fabric_mem = prev; }
+    } guard{prev_fabric};
+    globalConfig().ascend_use_fabric_mem = false;
+
+    EXPECT_FALSE(AlignedClientBufferAllocator::uses_protocol_allocator("tcp"));
+    EXPECT_FALSE(AlignedClientBufferAllocator::uses_protocol_allocator("rdma"));
+    EXPECT_FALSE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ascend"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ubshmem"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("sunrise_link"));
+
+    globalConfig().ascend_use_fabric_mem = true;
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ascend"));
+}
+
+TEST_F(FileStorageTest, AscendStagingUsesHugetlbWhenNonFabric) {
+    constexpr size_t kPageSize = SZ_2MB;
+    constexpr long kPages = 2;
+    const long available = AvailableHugepages(kPageSize);
+    if (available < kPages) {
+        GTEST_SKIP() << "Needs " << kPages << " free 2MB hugepages, have "
+                     << available
+                     << " (/sys/kernel/mm/hugepages/hugepages-2048kB)";
+    }
+    const bool prev_fabric = globalConfig().ascend_use_fabric_mem;
+    struct FabricGuard {
+        bool prev;
+        ~FabricGuard() { globalConfig().ascend_use_fabric_mem = prev; }
+    } guard{prev_fabric};
+    globalConfig().ascend_use_fabric_mem = false;
+
+    ScopedEnv arena("MC_MMAP_ARENA_POOL_SIZE", nullptr);
+    ScopedEnv store_hugepage("MC_STORE_USE_HUGEPAGE", "1");
+    ScopedEnv page_size("MC_STORE_HUGEPAGE_SIZE", "2MB");
+
+    auto allocator = AlignedClientBufferAllocator::create(
+        kPages * kPageSize, "ascend", /*use_hugepage=*/true);
+    ASSERT_NE(allocator, nullptr);
+    const VmaInfo vma = FindVma(allocator->getBase());
+    EXPECT_TRUE(vma.hugetlb);
+    EXPECT_EQ(vma.kernel_page_kib, kPageSize / 1024);
+}
+#else
+TEST_F(FileStorageTest, AscendStagingHugepagePolicyRespectsMemFabricMode) {
+    ScopedEnv mf_store_proto("MF_STORE_PROTOCOL", nullptr);
+    ScopedEnv mf_proto("MF_PROTOCOL", nullptr);
+
+    EXPECT_FALSE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ascend"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ubshmem"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("sunrise_link"));
+
+    ScopedEnv sdma_proto("MF_STORE_PROTOCOL", "device_sdma");
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ascend"));
+}
+#endif
+
+TEST_F(FileStorageTest, DirectIOMemoryPolicyFollowsEnvAndUringSupport) {
+    auto uring_supported = [] { return true; };
+    auto uring_unsupported = [] { return false; };
+
+    // Baseline: neither aligned direct write nor io_uring is enabled.
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          nullptr);
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", nullptr);
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", nullptr);
+        const auto config = FileStorageConfig::FromEnvironment();
+        EXPECT_FALSE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+        EXPECT_FALSE(
+            FileStorage::NeedsDirectIOMemory(config, uring_unsupported));
+    }
+
+    // Bucket aligned direct write requests direct-IO-pinnable memory even
+    // without io_uring support, while non-aligned values or non-bucket
+    // backends do not.
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "bucket_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE",
+                               "aligned");
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "false");
+        const auto config = FileStorageConfig::FromEnvironment();
+        EXPECT_TRUE(
+            FileStorage::NeedsDirectIOMemory(config, uring_unsupported));
+    }
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "bucket_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", "0");
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "false");
+        const auto config = FileStorageConfig::FromEnvironment();
+        EXPECT_FALSE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+    }
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "file_per_key_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE",
+                               "aligned");
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "false");
+        const auto config = FileStorageConfig::FromEnvironment();
+        EXPECT_FALSE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+    }
+
+    // MOONCAKE_OFFLOAD_USE_URING=true only triggers direct-IO memory when
+    // USE_URING is compiled in AND the kernel supports io_uring.
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "bucket_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", nullptr);
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "true");
+        const auto config = FileStorageConfig::FromEnvironment();
+        ASSERT_TRUE(config.use_uring);
+        EXPECT_FALSE(
+            FileStorage::NeedsDirectIOMemory(config, uring_unsupported));
+#ifdef USE_URING
+        EXPECT_TRUE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+#else
+        EXPECT_FALSE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+#endif
+    }
+
+    // When io_uring falls back to POSIX on an unsupported kernel, bucket
+    // aligned direct writes still require direct-IO-pinnable memory.
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "bucket_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE",
+                               "aligned");
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "true");
+        const auto config = FileStorageConfig::FromEnvironment();
+        ASSERT_TRUE(config.use_uring);
+        EXPECT_TRUE(
+            FileStorage::NeedsDirectIOMemory(config, uring_unsupported));
+    }
+}
+
 #ifdef USE_URING
 TEST_F(FileStorageTest, UringUnavailableFallsBackToPosixBucket) {
     RunUringFallbackScenario(StorageBackendType::kBucket);
@@ -3218,6 +3372,7 @@ TEST_F(FileStorageTest, BatchGetUsesPinnedArenaAndFallsBackWhenFull) {
 
     auto pinned_result = fileStorage.BatchGetLocal(keys, sizes);
     ASSERT_TRUE(pinned_result);
+    EXPECT_TRUE(pinned_result->from_pinned_arena);
     ASSERT_EQ(pinned_result->pointers.size(), keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
         EXPECT_GE(pinned_result->pointers[i], arena_begin);
@@ -3230,6 +3385,7 @@ TEST_F(FileStorageTest, BatchGetUsesPinnedArenaAndFallsBackWhenFull) {
 
     auto fallback_result = fileStorage.BatchGetLocal(keys, sizes);
     ASSERT_TRUE(fallback_result);
+    EXPECT_FALSE(fallback_result->from_pinned_arena);
     ASSERT_EQ(fallback_result->pointers.size(), keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
         EXPECT_TRUE(fallback_result->pointers[i] < arena_begin ||
@@ -3238,6 +3394,18 @@ TEST_F(FileStorageTest, BatchGetUsesPinnedArenaAndFallsBackWhenFull) {
             std::string(reinterpret_cast<char*>(fallback_result->pointers[i]),
                         sizes[i]),
             batch_data.at(keys[i]));
+    }
+
+    // Releasing pinned_result frees the pinned arena, but prefer_pinned=false
+    // must still allocate from client_buffer_allocator_.
+    *pinned_result = {};
+    auto unpinned_result =
+        fileStorage.BatchGetLocal(keys, sizes, /*prefer_pinned=*/false);
+    ASSERT_TRUE(unpinned_result);
+    EXPECT_FALSE(unpinned_result->from_pinned_arena);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        EXPECT_TRUE(unpinned_result->pointers[i] < arena_begin ||
+                    unpinned_result->pointers[i] >= arena_begin + arena_size);
     }
 }
 

@@ -1304,6 +1304,7 @@ class RealClient : public PyClient {
     int64_t ssd_prefetch_cooldown_sec_ = DEFAULT_SSD_PREFETCH_COOLDOWN_SEC;
     int64_t ssd_prefetch_dedup_ttl_sec_ = DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC;
     bool use_hugepage_ = false;
+    bool prefer_direct_io_host_mmap_ = false;
     // NoF runtime (initiator + DMA allocator) created during setup_internal.
     // Both components are additionally owned by client_ /
     // client_buffer_allocator_ (in the PyClient base), so member declaration

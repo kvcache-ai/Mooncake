@@ -26,6 +26,7 @@
 #include "storage/distributed/distributed_storage_backend.h"
 #include "client_metric.h"
 #include "common/client_buffer_allocation.h"
+#include "config/bucket_backend_config.h"
 #include "config/hugepage_config.h"
 #include "device/accelerator_registry.h"
 #ifdef USE_URING
@@ -105,7 +106,8 @@ std::vector<OffloadTaskItem> BuildOffloadTasksFromStorageKeys(
 // an explicit request never falls back to base pages. When the switch is
 // ignored, the allocation is the same as without it.
 std::shared_ptr<AlignedClientBufferAllocator> CreateStagingBufferAllocator(
-    const FileStorageConfig& config, const std::string& protocol) {
+    const FileStorageConfig& config, const std::string& protocol,
+    bool (*uring_supported)()) {
     bool use_hugepage = config.staging_use_hugepage;
     if (use_hugepage && !HugepageConfig::IsEnabledFromEnvironment()) {
         LOG(WARNING) << "Ignoring MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE: "
@@ -121,8 +123,9 @@ std::shared_ptr<AlignedClientBufferAllocator> CreateStagingBufferAllocator(
         use_hugepage = false;
     }
     if (!use_hugepage) {
-        return AlignedClientBufferAllocator::create(config.local_buffer_size,
-                                                    protocol);
+        return AlignedClientBufferAllocator::create(
+            config.local_buffer_size, protocol, /*use_hugepage=*/false,
+            FileStorage::NeedsDirectIOMemory(config, uring_supported));
     }
     if (config.local_buffer_size <= 0) {
         const std::string message =
@@ -200,6 +203,28 @@ FileStorageHeartbeatSchedule::NextPoll(Clock::time_point now, bool productive,
     return next_maintenance_;
 }
 
+bool FileStorage::NeedsDirectIOMemory(const FileStorageConfig& config,
+                                      bool (*uring_supported)()) {
+#ifdef USE_URING
+    if (config.use_uring) {
+        const bool supported =
+            uring_supported ? uring_supported() : UringFile::is_supported();
+        if (supported) {
+            return true;
+        }
+    }
+#else
+    (void)uring_supported;
+#endif
+    if (config.storage_backend_type == StorageBackendType::kBucket) {
+        const auto bucket_config = BucketBackendConfig::FromEnvironment();
+        if (bucket_config.has_value() && bucket_config->aligned_direct_write) {
+            return true;
+        }
+    }
+    return false;
+}
+
 FileStorage::DiskErrorAction FileStorage::ClassifyDiskErrno(int err) {
     switch (err) {
         case ENODEV:
@@ -241,7 +266,13 @@ FileStorage::FileStorage(const FileStorageConfig& config,
       local_rpc_addr_(local_rpc_addr),
       pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()),
       client_buffer_allocator_(CreateStagingBufferAllocator(
-          config, client ? client->GetProtocol() : "")) {
+          config, client ? client->GetProtocol() : "",
+#ifdef USE_URING
+          uring_supported
+#else
+          nullptr
+#endif
+          )) {
     if (!config_.Validate()) {
         throw std::invalid_argument("Invalid FileStorage configuration");
     }
@@ -573,13 +604,14 @@ tl::expected<void, ErrorCode> FileStorage::Init(
 tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
 FileStorage::LoadBatch(const std::vector<std::string>& keys,
                        const std::vector<int64_t>& sizes, bool prefer_pinned) {
-    const bool use_pinned = prefer_pinned && pinned_restore_arena_allocator_;
-    auto& allocator = use_pinned ? *pinned_restore_arena_allocator_
-                                 : *client_buffer_allocator_;
+    bool used_pinned = prefer_pinned && pinned_restore_arena_allocator_;
+    auto& allocator = used_pinned ? *pinned_restore_arena_allocator_
+                                  : *client_buffer_allocator_;
     auto allocate_res = AllocateBatch(keys, sizes, allocator);
-    if (!allocate_res && use_pinned &&
+    if (!allocate_res && used_pinned &&
         allocate_res.error() == ErrorCode::BUFFER_OVERFLOW) {
         VLOG(1) << "Pinned SSD restore arena exhausted; using default arena";
+        used_pinned = false;
         allocate_res = AllocateBatch(keys, sizes, *client_buffer_allocator_);
     }
     if (!allocate_res) {
@@ -587,6 +619,7 @@ FileStorage::LoadBatch(const std::vector<std::string>& keys,
         return tl::make_unexpected(allocate_res.error());
     }
     auto allocated_batch = std::move(allocate_res.value());
+    allocated_batch->from_pinned_arena = used_pinned;
     auto result = BatchLoad(allocated_batch->slices);
     if (!result) {
         LOG(ERROR) << "Batch load object failed,err_code = " << result.error();
@@ -627,13 +660,14 @@ FileStorage::LoadRanges(const std::vector<std::string>& keys,
         }
     }
 
-    const bool use_pinned = prefer_pinned && pinned_restore_arena_allocator_;
-    auto& allocator = use_pinned ? *pinned_restore_arena_allocator_
-                                 : *client_buffer_allocator_;
+    bool used_pinned = prefer_pinned && pinned_restore_arena_allocator_;
+    auto& allocator = used_pinned ? *pinned_restore_arena_allocator_
+                                  : *client_buffer_allocator_;
     auto allocate_res = AllocateBatch(keys, lengths, allocator);
-    if (!allocate_res && use_pinned &&
+    if (!allocate_res && used_pinned &&
         allocate_res.error() == ErrorCode::BUFFER_OVERFLOW) {
         VLOG(1) << "Pinned SSD restore arena exhausted; using default arena";
+        used_pinned = false;
         allocate_res = AllocateBatch(keys, lengths, *client_buffer_allocator_);
     }
     if (!allocate_res) {
@@ -641,6 +675,7 @@ FileStorage::LoadRanges(const std::vector<std::string>& keys,
         return tl::make_unexpected(allocate_res.error());
     }
     auto allocated_batch = std::move(allocate_res.value());
+    allocated_batch->from_pinned_arena = used_pinned;
 
     std::unordered_map<std::string, StorageValueSpan> spans;
     spans.reserve(keys.size());
@@ -839,10 +874,13 @@ FileStorage::BatchGetResult FileStorage::ShareStagingBuffer(
 
 tl::expected<FileStorage::LocalBatchResult, ErrorCode>
 FileStorage::BatchGetLocal(const std::vector<std::string>& keys,
-                           const std::vector<int64_t>& sizes) {
+                           const std::vector<int64_t>& sizes,
+                           bool prefer_pinned) {
+    const bool want_pinned =
+        prefer_pinned && pinned_restore_arena_allocator_ != nullptr;
     auto key = BuildColdReadFlightKey(keys, sizes);
-    auto loaded = key ? LoadBatchShared(keys, sizes, true, *key)
-                      : LoadBatch(keys, sizes, true);
+    auto loaded = key ? LoadBatchShared(keys, sizes, want_pinned, *key)
+                      : LoadBatch(keys, sizes, want_pinned);
     if (!loaded) return tl::make_unexpected(loaded.error());
     LocalBatchResult result;
     if (key) {
@@ -852,6 +890,7 @@ FileStorage::BatchGetLocal(const std::vector<std::string>& keys,
     } else {
         result.pointers = (*loaded)->pointers;
     }
+    result.from_pinned_arena = (*loaded)->from_pinned_arena;
     // Shared metadata must remain immutable for the other readers.
     result.owner = std::move(*loaded);
     return result;
@@ -882,13 +921,18 @@ tl::expected<FileStorage::LocalBatchResult, ErrorCode>
 FileStorage::BatchGetLocalRanges(const std::vector<std::string>& keys,
                                  const std::vector<int64_t>& offsets,
                                  const std::vector<int64_t>& lengths,
-                                 const std::vector<int64_t>& object_sizes) {
-    auto load_result = LoadRanges(keys, offsets, lengths, object_sizes, true);
+                                 const std::vector<int64_t>& object_sizes,
+                                 bool prefer_pinned) {
+    const bool want_pinned =
+        prefer_pinned && pinned_restore_arena_allocator_ != nullptr;
+    auto load_result =
+        LoadRanges(keys, offsets, lengths, object_sizes, want_pinned);
     if (!load_result) return tl::make_unexpected(load_result.error());
 
     auto batch = std::move(load_result.value());
     LocalBatchResult result;
     result.pointers = std::move(batch->pointers);
+    result.from_pinned_arena = batch->from_pinned_arena;
     result.owner = std::move(batch);
     return result;
 }
