@@ -7,30 +7,454 @@
     }
 }
 
-.latest-blogs .sd-card {
-    height: 100%;
-    border-radius: 0.75rem;
-    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+/* Primary navigation */
+nav.bd-docs-nav {
+    margin-right: -.5rem;
 }
 
-.latest-blogs .sd-card:hover {
-    border-color: var(--pst-color-primary);
-    box-shadow: 0 4px 14px color-mix(in srgb, var(--pst-color-text-base) 8%, transparent);
+nav.bd-docs-nav p.caption {
+    margin: 1rem 0 .25rem;
+    font-size: .78rem;
+    letter-spacing: .055em;
+    text-transform: uppercase;
 }
 
-.latest-blogs .sd-card-img-top {
-    width: 100%;
-    height: 148px;
-    object-fit: cover;
+nav.bd-docs-nav li > a {
+    border-radius: .35rem;
+    line-height: 1.45;
+    padding: .3rem .55rem;
 }
 
-.latest-blogs .sd-card-title {
-    font-size: 1rem;
-    line-height: 1.4;
+nav.bd-docs-nav details > ul {
+    margin-left: .55rem;
+    padding-left: .5rem;
+    border-left: 1px solid var(--pst-color-border);
+    font-size: .875rem;
 }
 
-.latest-blogs .blog-card-date p {
-    margin-bottom: 0;
+nav.bd-docs-nav li.current > a:not(.current, :focus-visible) {
+    box-shadow: none;
+    color: var(--pst-color-text-base);
+}
+
+nav.bd-docs-nav li > a.current,
+nav.bd-docs-nav li > a:hover,
+nav.bd-docs-nav .toctree-toggle:hover {
+    background-color: color-mix(in srgb, var(--pst-color-primary) 9%, transparent);
+    color: var(--pst-color-primary);
+    text-decoration: none;
+}
+
+nav.bd-docs-nav .toctree-toggle {
+    border-radius: .35rem;
     color: var(--pst-color-text-muted);
-    font-size: 0.875rem;
+}
+
+nav.bd-docs-nav li.has-children > details:not([open]) > summary .fa-chevron-down {
+    transform: rotate(-90deg);
+}
+
+nav.bd-docs-nav li.has-children > details[open] > summary .fa-chevron-down {
+    transform: none;
+}
+
+/* The landing page has no secondary sidebar. */
+.bd-main .bd-content .bd-article-container:has(#mooncake-documentation) {
+    max-width: 68rem;
+}
+
+#mooncake-documentation {
+    --home-line: color-mix(in srgb, var(--pst-color-border) 75%, transparent);
+    padding-top: 1.5rem;
+}
+
+#mooncake-documentation h1,
+#mooncake-documentation h2 {
+    font-weight: 700;
+    letter-spacing: -0.035em;
+    text-wrap: balance;
+}
+
+#mooncake-documentation h1 {
+    font-size: clamp(1.8rem, 3.1vw, 2.75rem);
+    margin: 0;
+}
+
+#mooncake-documentation > p {
+    text-wrap: balance;
+    font-size: 1.125rem;
+    color: var(--pst-color-text-muted);
+    margin: 1rem 0 1.5rem;
+}
+
+.home-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .75rem;
+    padding: 0;
+}
+
+.home-actions p {
+    margin: 0;
+}
+
+.home-actions .sd-btn {
+    padding: .65rem 1.2rem;
+    border-radius: .5rem;
+    font-size: .95rem;
+    font-weight: 600;
+}
+
+.home-actions .sd-btn-primary {
+    --sd-color-primary: #215ed8;
+    --sd-color-primary-highlight: #164bb4;
+    --sd-color-primary-text: white;
+}
+
+.home-actions .home-deployment {
+    color: var(--pst-color-text-base);
+    border: 1px solid var(--pst-color-border);
+}
+
+.home-actions .home-deployment:hover {
+    background: var(--pst-color-surface);
+    border-color: var(--pst-color-primary);
+}
+
+#mooncake-documentation h2 {
+    margin: 2.5rem 0 1.1rem;
+    font-size: 1.55rem;
+}
+
+.home-guides,
+.home-blogs {
+    --sd-gutter-x: 0;
+}
+
+.home-guides .sd-card,
+#blogs .home-blogs .sd-card {
+    border: 1px solid var(--home-line);
+    border-radius: .8rem;
+}
+
+.home-guides .sd-card {
+    transition: border-color .15s, background-color .15s;
+}
+
+.home-guides .sd-card:is(:hover, :focus-within) {
+    border-color: var(--pst-color-primary);
+    background-color: color-mix(in srgb, var(--pst-color-primary) 4%, transparent);
+}
+
+.home-guides .sd-card-body {
+    padding: 1.25rem 1.25rem 1.25rem 4.75rem;
+}
+
+.home-guides .sd-card-title {
+    font-size: 1.06rem;
+    margin-bottom: .35rem;
+}
+
+.home-guides .sd-card-title::after {
+    content: "→";
+    float: right;
+    color: var(--pst-color-text-muted);
+}
+
+.home-guides .sd-octicon {
+    position: absolute;
+    left: 1.25rem;
+    width: 2.55rem;
+    height: 2.55rem;
+    padding: .58rem;
+    border-radius: .65rem;
+    color: var(--pst-color-primary);
+    background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.home-guides .sd-octicon-workflow { color: #119587; }
+.home-guides .sd-octicon-terminal { color: #9060db; }
+.home-guides .sd-octicon-tools { color: #dc8229; }
+
+.home-guides .sd-card-text {
+    font-size: .94rem;
+    line-height: 1.55;
+    color: var(--pst-color-text-muted);
+}
+
+#mooncake-documentation #core-components ul {
+    list-style: none;
+    padding: 0;
+}
+
+#mooncake-documentation #core-components > ul > li {
+    border-bottom: 1px solid var(--home-line);
+}
+
+#mooncake-documentation #core-components li p {
+    display: grid;
+    grid-template-columns: 11rem 1fr;
+    margin: 0;
+    padding: .8rem 0;
+}
+
+#mooncake-documentation #core-components li ul {
+    margin: 0;
+}
+
+#mooncake-documentation #core-components li li p {
+    position: relative;
+    grid-template-columns: 9.25rem 1fr;
+    padding: 0 0 .8rem 1.75rem;
+    color: var(--pst-color-text-muted);
+    font-size: .94rem;
+}
+
+#mooncake-documentation #core-components li li p::before {
+    content: "";
+    position: absolute;
+    left: .5rem;
+    top: -.35rem;
+    width: .8rem;
+    height: 1.1rem;
+    border: solid var(--pst-color-border);
+    border-width: 0 0 1px 1px;
+    border-bottom-left-radius: .25rem;
+}
+
+#mooncake-documentation #core-components li a {
+    font-weight: 600;
+    text-decoration: none;
+}
+
+#mooncake-documentation #core-components li a:hover {
+    text-decoration: underline;
+}
+
+#mooncake-documentation #blogs {
+    position: relative;
+}
+
+#mooncake-documentation #blogs > p {
+    position: absolute;
+    top: .2rem;
+    right: 0;
+    font-size: .9rem;
+    font-weight: 600;
+}
+
+.home-blogs .sd-col {
+    container-type: inline-size;
+}
+
+.home-blogs .sd-card {
+    --blog-accent: #367bf1;
+    --blog-ink: color-mix(in srgb, var(--blog-accent) 52%, var(--pst-color-text-base));
+    -webkit-tap-highlight-color: color-mix(in srgb, var(--blog-accent) 15%, transparent);
+    height: 100%;
+    overflow: hidden;
+    /* Override sphinx-design's hover zoom to keep diagram labels sharp. */
+    transform: none;
+}
+
+.home-blogs .blog-token-factory { --blog-accent: #0ca998; }
+.home-blogs .blog-bulk-transfer { --blog-accent: #8555ea; }
+.home-blogs .blog-ssd-offload { --blog-accent: #e89126; }
+.home-blogs .blog-ecosystem { --blog-accent: #f56042; }
+
+#blogs .home-blogs .sd-card-img-top {
+    width: 100%;
+    height: auto;
+    aspect-ratio: 16 / 9;
+    object-fit: contain;
+    padding: .5rem;
+    background: white;
+    border-radius: 0;
+    border-bottom: 1px solid var(--home-line);
+}
+
+.home-blogs .sd-card-body {
+    display: flex;
+    flex-direction: column;
+    gap: .55rem;
+    padding: 1.1rem;
+    background-image: linear-gradient(120deg, color-mix(in srgb, var(--blog-accent) 5%, transparent), transparent 70%);
+}
+
+.home-blogs .sd-card-title {
+    font-size: 1rem;
+    line-height: 1.45;
+    text-wrap: pretty;
+    margin: 0;
+}
+
+.home-blogs .sd-card-text {
+    color: var(--pst-color-text-muted);
+    font-size: .92rem;
+    margin: 0;
+}
+
+.home-blogs .sd-card-text:first-of-type {
+    order: -1;
+    font-size: .8rem;
+}
+
+.home-blogs .sd-card-text strong {
+    color: var(--blog-ink);
+}
+
+.home-blogs .sd-card-text:first-of-type::before {
+    content: "↗";
+    float: right;
+    font-size: 1.1rem;
+    line-height: 1.2;
+}
+
+@container (max-width: 17rem) {
+    .home-blogs .sd-card-body {
+        padding: .75rem;
+    }
+
+    .home-blogs .sd-card-text:first-of-type {
+        font-size: .75rem;
+        letter-spacing: -.02em;
+    }
+
+    .home-blogs .sd-card-text:first-of-type::before {
+        content: none;
+    }
+}
+
+/* Draw the accent along the card edge, clear of the original cover. */
+.home-blogs .sd-card::before {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    height: 3px;
+    background: var(--blog-accent);
+    transform: scaleX(0);
+    transform-origin: left;
+}
+
+#blogs .sd-card:is(:hover, :focus-within, :active) {
+    border-color: var(--blog-accent);
+    box-shadow: 0 10px 22px -8px color-mix(in srgb, var(--blog-accent) 32%, transparent);
+}
+
+.home-blogs .sd-card:is(:hover, :focus-within, :active)::before {
+    transform: scaleX(1);
+}
+
+.home-blogs .sd-card:is(:hover, :focus-within, :active) .sd-card-title,
+.home-blogs .sd-card:is(:hover, :focus-within, :active) .sd-card-text:first-of-type::before {
+    color: var(--blog-ink);
+}
+
+.home-blogs .sd-card:has(:focus-visible) {
+    outline: 2px solid var(--blog-ink);
+    outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .home-blogs .sd-card {
+        transition: transform .22s ease-out, box-shadow .22s, border-color .22s;
+    }
+
+    .home-blogs .sd-card::before {
+        transition: transform .32s cubic-bezier(.2, .7, .2, 1);
+    }
+
+    .home-blogs .sd-card-title,
+    .home-blogs .sd-card-text:first-of-type::before {
+        transition: color .2s, transform .22s ease-out;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+        .home-blogs .sd-card:hover {
+            transform: translateY(-4px);
+        }
+
+        .home-blogs .sd-card:hover .sd-card-text:first-of-type::before {
+            transform: translate(3px, -3px);
+        }
+    }
+
+    .home-blogs .sd-card:active {
+        transform: translateY(1px);
+        transition-duration: .08s;
+    }
+}
+
+#blogs .blog-featured .sd-card-img-top {
+    aspect-ratio: auto;
+    padding: 1rem;
+}
+
+@media (min-width: 768px) {
+    .home-blogs .blog-featured {
+        flex-direction: row;
+    }
+
+    #blogs .blog-featured .sd-card-img-top {
+        width: 48%;
+        align-self: stretch;
+        border-bottom: 0;
+        border-right: 1px solid var(--home-line);
+    }
+
+    .home-blogs .blog-featured .sd-card-body {
+        justify-content: center;
+        padding: 1.4rem;
+    }
+
+    .home-blogs .blog-featured .sd-card-title {
+        font-size: 1.25rem;
+        line-height: 1.35;
+    }
+}
+
+@media (max-width: 767px) {
+    #mooncake-documentation {
+        padding-top: .5rem;
+        overflow-wrap: anywhere;
+    }
+
+    #mooncake-documentation h1 {
+        font-size: clamp(1.7rem, 8.2vw, 2rem);
+    }
+
+    #mooncake-documentation > p {
+        font-size: 1rem;
+    }
+
+    .home-actions .sd-btn {
+        padding: .6rem .85rem;
+        font-size: .9rem;
+    }
+
+    #mooncake-documentation #core-components li p {
+        display: block;
+    }
+
+    .home-guides .sd-card-body {
+        padding: 1rem 1rem 1rem 4rem;
+    }
+
+    .home-guides .sd-octicon {
+        left: .9rem;
+        width: 2.25rem;
+        height: 2.25rem;
+        padding: .48rem;
+    }
+}
+
+@media (max-width: 375px) {
+    .home-actions {
+        gap: .5rem;
+    }
+
+    .home-actions .sd-btn {
+        padding: .65rem .45rem;
+        font-size: .82rem;
+    }
 }
