@@ -185,8 +185,11 @@ void BlockLogMutex(BlockingSink& sink) {
 class FirstSignalTest : public ::testing::TestWithParam<int> {};
 
 TEST_P(FirstSignalTest, FirstSignalSetsFlagAndKeepsRunning) {
-    Child child([](int ready_fd) {
-        if (!InstallShutdownSignalHandlers()) _exit(5);
+    const bool include_sighup = GetParam() == SIGHUP;
+    Child child([include_sighup](int ready_fd) {
+        // The test runner itself may have been started under nohup.
+        if (include_sighup && ::signal(SIGHUP, SIG_DFL) == SIG_ERR) _exit(5);
+        if (!InstallShutdownSignalHandlers(include_sighup)) _exit(5);
         SignalReady(ready_fd);
         const auto give_up = Clock::now() + 5s;
         while (!ShutdownRequested()) {
@@ -202,7 +205,7 @@ TEST_P(FirstSignalTest, FirstSignalSetsFlagAndKeepsRunning) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Signals, FirstSignalTest,
-                         ::testing::Values(SIGTERM, SIGINT));
+                         ::testing::Values(SIGTERM, SIGINT, SIGHUP));
 
 struct SignalPair {
     int first;
@@ -214,8 +217,11 @@ class SecondSignalTest : public ::testing::TestWithParam<SignalPair> {};
 
 TEST_P(SecondSignalTest, SecondSignalExits128PlusSigno) {
     const SignalPair pair = GetParam();
-    Child child([](int ready_fd) {
-        if (!InstallShutdownSignalHandlers()) _exit(5);
+    Child child([pair](int ready_fd) {
+        if (::signal(SIGHUP, SIG_DFL) == SIG_ERR) _exit(5);
+        if (!InstallShutdownSignalHandlers(pair.first == SIGHUP ||
+                                           pair.second == SIGHUP))
+            _exit(5);
         SignalReady(ready_fd);
         bool reported = false;
         const auto give_up = Clock::now() + 10s;
@@ -239,7 +245,9 @@ TEST_P(SecondSignalTest, SecondSignalExits128PlusSigno) {
 INSTANTIATE_TEST_SUITE_P(Pairs, SecondSignalTest,
                          ::testing::Values(SignalPair{SIGTERM, SIGTERM, 143},
                                            SignalPair{SIGTERM, SIGINT, 130},
-                                           SignalPair{SIGINT, SIGINT, 130}));
+                                           SignalPair{SIGINT, SIGINT, 130},
+                                           SignalPair{SIGHUP, SIGHUP, 129},
+                                           SignalPair{SIGHUP, SIGTERM, 143}));
 
 struct RecordedCall {
     int signo;
@@ -252,7 +260,11 @@ std::vector<RecordedCall>& Calls() {
 }
 
 int RecordingSigaction(int signo, const struct sigaction* act,
-                       struct sigaction*) {
+                       struct sigaction* old) {
+    if (!act) {
+        old->sa_handler = SIG_DFL;
+        return 0;
+    }
     Calls().push_back({signo, act->sa_flags, act->sa_handler});
     return 0;
 }
@@ -285,6 +297,74 @@ TEST(ShutdownRequestTest, InstallFailureReturnsFalse) {
     EXPECT_FALSE(detail::InstallShutdownSignalHandlersWith(&FailingSigaction));
     EXPECT_EQ(errno, EINVAL);
     EXPECT_EQ(Calls().size(), 1u);
+}
+
+TEST(ShutdownRequestTest, IncludeSighupInstallsAllThreeSignals) {
+    Calls().clear();
+    ASSERT_TRUE(
+        detail::InstallShutdownSignalHandlersWith(&RecordingSigaction, true));
+    ASSERT_EQ(Calls().size(), 3u);
+    EXPECT_EQ(Calls()[0].signo, SIGINT);
+    EXPECT_EQ(Calls()[1].signo, SIGTERM);
+    EXPECT_EQ(Calls()[2].signo, SIGHUP);
+    for (const auto& call : Calls()) {
+        EXPECT_TRUE(call.flags & SA_ONSTACK);
+        EXPECT_TRUE(call.flags & SA_RESTART);
+        EXPECT_FALSE(call.flags & SA_NODEFER);
+        EXPECT_EQ(call.handler, Calls()[0].handler);
+    }
+}
+
+TEST(ShutdownRequestTest, SighupInstallFailurePreservesErrno) {
+    Calls().clear();
+    errno = 0;
+    auto install =
+        +[](int signo, const struct sigaction* act, struct sigaction* old) {
+            RecordingSigaction(signo, act, old);
+            if (signo == SIGHUP && act) {
+                errno = EACCES;
+                return -1;
+            }
+            return 0;
+        };
+    EXPECT_FALSE(detail::InstallShutdownSignalHandlersWith(install, true));
+    EXPECT_EQ(errno, EACCES);
+    ASSERT_EQ(Calls().size(), 3u);
+    EXPECT_EQ(Calls().back().signo, SIGHUP);
+}
+
+TEST(ShutdownRequestTest, SighupQueryFailurePreservesErrno) {
+    Calls().clear();
+    errno = 0;
+    auto install =
+        +[](int signo, const struct sigaction* act, struct sigaction* old) {
+            if (!act) {
+                errno = EINVAL;
+                return -1;
+            }
+            return RecordingSigaction(signo, act, old);
+        };
+    EXPECT_FALSE(detail::InstallShutdownSignalHandlersWith(install, true));
+    EXPECT_EQ(errno, EINVAL);
+    EXPECT_EQ(Calls().size(), 2u);
+}
+
+TEST(ShutdownRequestTest, PreservesIgnoredSighup) {
+    Child child([](int) {
+        struct sigaction ignored{};
+        ignored.sa_handler = SIG_IGN;
+        sigemptyset(&ignored.sa_mask);
+        if (::sigaction(SIGHUP, &ignored, nullptr) != 0) _exit(2);
+        if (!InstallShutdownSignalHandlers(true)) _exit(3);
+        struct sigaction installed{};
+        if (::sigaction(SIGHUP, nullptr, &installed) != 0) _exit(4);
+        if (installed.sa_handler != SIG_IGN) _exit(5);
+        ::raise(SIGHUP);
+        if (ShutdownRequested()) _exit(6);
+        ::raise(SIGTERM);
+        _exit(ShutdownRequested() ? 0 : 7);
+    });
+    ExpectExitedWith(child.Wait(5s), 0);
 }
 
 TEST(ShutdownRequestTest, RealInstallSetsSaOnstack) {
