@@ -237,6 +237,18 @@ class UringFile : public StorageFile {
     };
     tl::expected<void, ErrorCode> batch_read(ReadDesc *descs, int cnt);
 
+    // Sliding-window batch read across files: items may target different
+    // UringFile instances of the calling thread, which share one ring. Keeps
+    // up to 32 reads in flight and submits a new one as soon as one completes.
+    // After the first failed read nothing more is submitted; the reads already
+    // in flight are still completed, and every desc records its own result.
+    struct BatchReadItem {
+        UringFile *file;
+        ReadDesc *desc;
+    };
+    static tl::expected<void, ErrorCode> batch_read_multi(BatchReadItem *items,
+                                                          int cnt);
+
     // Flush data to stable storage via IORING_FSYNC_DATASYNC.
     // Must be called after write_aligned and before writing dependent metadata.
     tl::expected<void, ErrorCode> datasync() override;
