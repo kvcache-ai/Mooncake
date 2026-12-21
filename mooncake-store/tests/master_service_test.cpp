@@ -7381,6 +7381,260 @@ TEST_F(MasterServiceTest, CrossMediaUnmountLeavesOtherTierIntact) {
 }
 #endif
 
+namespace {
+
+class HotPathVLogCaptureSink : public google::LogSink {
+   public:
+    HotPathVLogCaptureSink() : old_verbosity_(FLAGS_v) {
+        google::AddLogSink(this);
+    }
+    ~HotPathVLogCaptureSink() override {
+        google::RemoveLogSink(this);
+        FLAGS_v = old_verbosity_;
+    }
+
+    void send(google::LogSeverity severity, const char*,
+              const char* base_filename, int, const struct ::tm*,
+              const char* message, size_t message_len) override {
+        if (severity != google::GLOG_INFO) {
+            return;
+        }
+        const std::string_view file(base_filename);
+        const std::string_view text(message, message_len);
+        if (file == "master_service.cpp") {
+            if (text.find("action=put_start_begin") != std::string_view::npos ||
+                text.find("action=upsert_start_begin") !=
+                    std::string_view::npos) {
+                write_begin.fetch_add(1);
+            } else if (text.find("PutStart, create replicas:") !=
+                       std::string_view::npos) {
+                create_replicas.fetch_add(1);
+            } else if (text.find("Replica #") != std::string_view::npos) {
+                replica_detail.fetch_add(1);
+            } else if (text.find("action=upsert_start_case_a") !=
+                       std::string_view::npos) {
+                upsert_case_a.fetch_add(1);
+            } else if (text.find("action=upsert_start_case_b_inplace") !=
+                       std::string_view::npos) {
+                upsert_case_b.fetch_add(1);
+            } else if (text.find("action=upsert_start_case_c_reallocate") !=
+                       std::string_view::npos) {
+                upsert_case_c.fetch_add(1);
+            } else if (text.find("info=object_not_found") !=
+                           std::string_view::npos ||
+                       text.find("error=object_not_found") !=
+                           std::string_view::npos) {
+                service_not_found.fetch_add(1);
+            } else if (text.find("BatchReplicaClear: tenant=") !=
+                           std::string_view::npos &&
+                       text.find("successfully cleared") !=
+                           std::string_view::npos) {
+                replica_clear_detail.fetch_add(1);
+            } else if (text.find("error=object_has_lease") !=
+                       std::string_view::npos) {
+                remove_has_lease.fetch_add(1);
+            } else if (text.find("action=remove_skipped") !=
+                       std::string_view::npos) {
+                remove_skipped.fetch_add(1);
+            }
+        } else if (file == "rpc_service.cpp") {
+            if (text.find("BatchGetReplicaList failed for key[") !=
+                std::string_view::npos) {
+                wrapper_batch_get_miss.fetch_add(1);
+            }
+        } else if (file == "scoped_vlog_timer.h") {
+            if (text.find("BatchPutStart response:") !=
+                std::string_view::npos) {
+                batch_put_start_summary.fetch_add(1);
+            } else if (text.find("BatchGetReplicaList response:") !=
+                       std::string_view::npos) {
+                batch_get_summary.fetch_add(1);
+            } else if (text.find("BatchReplicaClear response:") !=
+                       std::string_view::npos) {
+                batch_replica_clear_summary.fetch_add(1);
+                if (text.find("vlog_clear_unique_key") !=
+                    std::string_view::npos) {
+                    replica_clear_raw_key_in_response.fetch_add(1);
+                }
+            }
+        }
+    }
+
+    void Reset() {
+        write_begin.store(0);
+        create_replicas.store(0);
+        replica_detail.store(0);
+        upsert_case_a.store(0);
+        upsert_case_b.store(0);
+        upsert_case_c.store(0);
+        service_not_found.store(0);
+        wrapper_batch_get_miss.store(0);
+        replica_clear_detail.store(0);
+        replica_clear_raw_key_in_response.store(0);
+        remove_has_lease.store(0);
+        remove_skipped.store(0);
+        batch_put_start_summary.store(0);
+        batch_get_summary.store(0);
+        batch_replica_clear_summary.store(0);
+    }
+
+    std::atomic<int> write_begin{0};
+    std::atomic<int> create_replicas{0};
+    std::atomic<int> replica_detail{0};
+    std::atomic<int> upsert_case_a{0};
+    std::atomic<int> upsert_case_b{0};
+    std::atomic<int> upsert_case_c{0};
+    std::atomic<int> service_not_found{0};
+    std::atomic<int> wrapper_batch_get_miss{0};
+    std::atomic<int> replica_clear_detail{0};
+    std::atomic<int> replica_clear_raw_key_in_response{0};
+    std::atomic<int> remove_has_lease{0};
+    std::atomic<int> remove_skipped{0};
+    std::atomic<int> batch_put_start_summary{0};
+    std::atomic<int> batch_get_summary{0};
+    std::atomic<int> batch_replica_clear_summary{0};
+
+   private:
+    int old_verbosity_;
+};
+
+}  // namespace
+
+TEST_F(MasterServiceTest, HotPathPerKeyLogsRequireVLog2) {
+    HotPathVLogCaptureSink sink;
+
+    auto run_workload = [&](int verbosity) {
+        FLAGS_v = verbosity;
+        sink.Reset();
+
+        WrappedMasterServiceConfig service_config;
+        service_config.default_kv_lease_ttl = 60000;
+        service_config.enable_metric_reporting = false;
+        WrappedMasterService service(service_config);
+
+        const auto client_id = generate_uuid();
+        Segment segment;
+        segment.id = generate_uuid();
+        segment.name = "vlog_hot_path_segment";
+        segment.base = 0x300000000;
+        segment.size = 16 * 1024 * 1024;
+        ASSERT_TRUE(service.MountSegment(segment, client_id).has_value());
+
+        ReplicateConfig config;
+        config.replica_num = 1;
+
+        // 1. BatchPutStart / BatchPutEnd (4 keys)
+        const std::vector<std::string> keys = {
+            "k_inplace", "k_reallocate", "vlog_clear_unique_key", "k_remove"};
+        const std::vector<uint64_t> sizes = {1024, 1024, 1024, 1024};
+        auto put_starts = service.BatchPutStart(client_id, keys, sizes, config);
+        ASSERT_EQ(put_starts.size(), keys.size());
+        for (const auto& r : put_starts) {
+            ASSERT_TRUE(r.has_value());
+        }
+        auto put_ends = service.BatchPutEnd(client_id, MakeObjectMetas(keys),
+                                            ReplicaType::MEMORY);
+        ASSERT_EQ(put_ends.size(), keys.size());
+        for (const auto& r : put_ends) {
+            ASSERT_TRUE(r.has_value());
+        }
+
+        // 2. BatchGetReplicaList (1 hit granting lease + 2 misses), single
+        //    ExistKey miss, single GetReplicaList miss.
+        auto gets = service.BatchGetReplicaList(
+            {"k_reallocate", "missing_a", "missing_b"});
+        ASSERT_EQ(gets.size(), 3u);
+        ASSERT_TRUE(gets[0].has_value());
+        ASSERT_FALSE(gets[1].has_value());
+        EXPECT_EQ(gets[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+        ASSERT_FALSE(gets[2].has_value());
+        EXPECT_EQ(gets[2].error(), ErrorCode::OBJECT_NOT_FOUND);
+
+        auto ex = service.ExistKey("missing_single");
+        ASSERT_TRUE(ex.has_value());
+        EXPECT_FALSE(ex.value());
+        auto single_get = service.GetReplicaList("missing_single");
+        ASSERT_FALSE(single_get.has_value());
+        EXPECT_EQ(single_get.error(), ErrorCode::OBJECT_NOT_FOUND);
+
+        // 3. BatchUpsertStart / BatchUpsertEnd covering all 3 cases:
+        //    Case A (new key), Case B (unleased same-size in-place),
+        //    Case C (leased size-change reallocation).
+        const std::vector<std::string> upsert_keys = {
+            "k_upsert_new", "k_inplace", "k_reallocate"};
+        auto upserts = service.BatchUpsertStart(client_id, upsert_keys,
+                                                {1024, 1024, 2048}, config);
+        ASSERT_EQ(upserts.size(), upsert_keys.size());
+        for (const auto& r : upserts) {
+            ASSERT_TRUE(r.has_value());
+        }
+        auto upsert_ends =
+            service.BatchUpsertEnd(client_id, MakeObjectMetas(upsert_keys));
+        ASSERT_EQ(upsert_ends.size(), upsert_keys.size());
+        for (const auto& r : upsert_ends) {
+            ASSERT_TRUE(r.has_value());
+        }
+
+        // 4. BatchReplicaClear must not serialize raw cleared keys at VLOG(1).
+        auto cleared =
+            service.BatchReplicaClear({"vlog_clear_unique_key"}, client_id, "");
+        ASSERT_TRUE(cleared.has_value());
+        ASSERT_EQ(cleared->size(), 1u);
+        EXPECT_EQ((*cleared)[0], "vlog_clear_unique_key");
+
+        // 5. Grant lease on k_remove, then exercise non-force BatchRemove
+        //    (leased refusal + missing key) and RemoveAll (skip + force).
+        ASSERT_TRUE(service.GetReplicaList("k_remove").has_value());
+        auto removed = service.BatchRemove({"k_remove", "missing_rm"},
+                                           /*force=*/false);
+        ASSERT_EQ(removed.size(), 2u);
+        ASSERT_FALSE(removed[0].has_value());
+        EXPECT_EQ(removed[0].error(), ErrorCode::OBJECT_HAS_LEASE);
+        ASSERT_FALSE(removed[1].has_value());
+        EXPECT_EQ(removed[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+
+        EXPECT_EQ(service.RemoveAll(/*force=*/false), 3);
+        EXPECT_EQ(service.RemoveAll(/*force=*/true), 1);
+    };
+
+    // At -v=1: per-RPC summaries stay intact, while per-key/per-replica
+    // hot-path details and raw cleared-key lists stay silent.
+    run_workload(1);
+    EXPECT_EQ(sink.batch_put_start_summary.load(), 1);
+    EXPECT_EQ(sink.batch_get_summary.load(), 1);
+    EXPECT_EQ(sink.batch_replica_clear_summary.load(), 1);
+    EXPECT_EQ(sink.replica_clear_raw_key_in_response.load(), 0);
+    EXPECT_EQ(sink.write_begin.load(), 0);
+    EXPECT_EQ(sink.create_replicas.load(), 0);
+    EXPECT_EQ(sink.replica_detail.load(), 0);
+    EXPECT_EQ(sink.upsert_case_a.load(), 0);
+    EXPECT_EQ(sink.upsert_case_b.load(), 0);
+    EXPECT_EQ(sink.upsert_case_c.load(), 0);
+    EXPECT_EQ(sink.service_not_found.load(), 0);
+    EXPECT_EQ(sink.wrapper_batch_get_miss.load(), 0);
+    EXPECT_EQ(sink.replica_clear_detail.load(), 0);
+    EXPECT_EQ(sink.remove_has_lease.load(), 0);
+    EXPECT_EQ(sink.remove_skipped.load(), 0);
+
+    // At -v=2: all demoted per-key and per-replica traces remain available.
+    run_workload(2);
+    EXPECT_EQ(sink.batch_put_start_summary.load(), 1);
+    EXPECT_EQ(sink.batch_get_summary.load(), 1);
+    EXPECT_EQ(sink.batch_replica_clear_summary.load(), 1);
+    EXPECT_EQ(sink.replica_clear_raw_key_in_response.load(), 0);
+    EXPECT_EQ(sink.write_begin.load(), 7);
+    EXPECT_EQ(sink.create_replicas.load(), 6);
+    EXPECT_EQ(sink.replica_detail.load(), 6);
+    EXPECT_EQ(sink.upsert_case_a.load(), 1);
+    EXPECT_EQ(sink.upsert_case_b.load(), 1);
+    EXPECT_EQ(sink.upsert_case_c.load(), 1);
+    EXPECT_EQ(sink.service_not_found.load(), 5);
+    EXPECT_EQ(sink.wrapper_batch_get_miss.load(), 2);
+    EXPECT_EQ(sink.replica_clear_detail.load(), 1);
+    EXPECT_EQ(sink.remove_has_lease.load(), 1);
+    EXPECT_EQ(sink.remove_skipped.load(), 1);
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {
