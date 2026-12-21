@@ -23,18 +23,35 @@
 #endif
 #include <netdb.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common.h"
 
 namespace mooncake {
+namespace detail {
+// Count complete components in /pci<domain>:<bus>/<root port>/<switch>/
+// so a shared root port or a partial PCI address alone cannot match.
+inline std::pair<bool, int> pciHcaRank(std::string_view common_prefix,
+                                       int distance, bool prefer_same_switch) {
+    if (!prefer_same_switch) return {false, distance};
+    auto root = common_prefix.find("/pci");
+    bool shared =
+        root != std::string_view::npos &&
+        std::count(common_prefix.begin() + root, common_prefix.end(), '/') >= 4;
+    return {!shared, distance};
+}
+}  // namespace detail
+
 struct TopologyEntry {
     std::string name;
     std::vector<std::string> preferred_hca;

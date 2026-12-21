@@ -14,6 +14,18 @@
 #include "transfer_metadata.h"
 #include "memory_location.h"
 
+TEST(TopologyTest, PreferSameSwitchBeforePciDistance) {
+    using mooncake::detail::pciHcaRank;
+    const std::string port = "/sys/devices/pci0000:00/0000:00:01.0/";
+    const auto sw = port + "0000:01:00.0/";
+    EXPECT_LT(pciHcaRank(sw, 4, true), pciHcaRank(port + "0000:01:0", 2, true));
+    EXPECT_LT(pciHcaRank(sw, 2, true), pciHcaRank(sw, 4, true));
+    EXPECT_EQ(pciHcaRank(sw, 2, true),
+              pciHcaRank(sw + "0000:02:01.0/", 2, true));
+    EXPECT_GT(pciHcaRank(sw, 4, false), pciHcaRank(port, 2, false));
+    EXPECT_LT(pciHcaRank(port, 2, true), pciHcaRank("", 4, true));
+}
+
 TEST(ToplogyTest, GetTopologyMatrix) {
     mooncake::Topology topology;
     topology.discover();

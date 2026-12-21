@@ -594,17 +594,18 @@ static std::vector<TopologyEntry> discoverCpuTopology(
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA) || defined(USE_ENFLAME)
 
-static int getPciDistance(const char *bus1, const char *bus2) {
+static std::pair<bool, int> getPciRank(const char *bus1, const char *bus2,
+                                       bool prefer_same_switch) {
     char buf[PATH_MAX];
     char path1[PATH_MAX];
     char path2[PATH_MAX];
     snprintf(buf, sizeof(buf), "/sys/bus/pci/devices/%s", bus1);
     if (realpath(buf, path1) == NULL) {
-        return -1;
+        return {true, -1};
     }
     snprintf(buf, sizeof(buf), "/sys/bus/pci/devices/%s", bus2);
     if (realpath(buf, path2) == NULL) {
-        return -1;
+        return {true, -1};
     }
 
     char *ptr1 = path1;
@@ -613,6 +614,7 @@ static int getPciDistance(const char *bus1, const char *bus2) {
         ptr1++;
         ptr2++;
     }
+    const std::string_view prefix(path1, ptr1 - path1);
     int distance = 0;
     for (; *ptr1; ptr1++) {
         distance += (*ptr1 == '/');
@@ -621,7 +623,7 @@ static int getPciDistance(const char *bus1, const char *bus2) {
         distance += (*ptr2 == '/');
     }
 
-    return distance;
+    return detail::pciHcaRank(prefix, distance, prefer_same_switch);
 }
 
 static bool isSameNumaNode(const char *bus1, const char *bus2) {
@@ -636,7 +638,8 @@ static bool isSameNumaNode(const char *bus1, const char *bus2) {
 }
 
 static std::vector<TopologyEntry> discoverCudaTopology(
-    const std::vector<InfinibandDevice> &all_hca, int *rc) {
+    const std::vector<InfinibandDevice> &all_hca, int *rc,
+    bool prefer_same_switch) {
     std::vector<TopologyEntry> topology;
     int device_count;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess) {
@@ -711,10 +714,6 @@ static std::vector<TopologyEntry> discoverCudaTopology(
         }
 #endif
 
-        // Find HCAs with minimum distance in one pass.
-        int min_distance = INT_MAX;
-        std::vector<std::string> min_distance_hcas;
-
         std::vector<InfinibandDevice> same_numa_hca;
         for (const auto &hca : all_hca) {
             if (isSameNumaNode(hca.pci_bus_id.c_str(), pci_bus_id)) {
@@ -724,25 +723,21 @@ static std::vector<TopologyEntry> discoverCudaTopology(
         const auto &candidate_preferred_hca =
             same_numa_hca.empty() ? all_hca : same_numa_hca;
 
+        std::pair<bool, int> best{true, INT_MAX};
         for (const auto &hca : candidate_preferred_hca) {
-            int distance = getPciDistance(hca.pci_bus_id.c_str(), pci_bus_id);
-            if (distance >= 0) {
-                if (distance < min_distance) {
-                    min_distance = distance;
-                    min_distance_hcas.clear();
-                    min_distance_hcas.push_back(hca.name);
-                } else if (distance == min_distance) {
-                    min_distance_hcas.push_back(hca.name);
-                }
+            auto rank = getPciRank(hca.pci_bus_id.c_str(), pci_bus_id,
+                                   prefer_same_switch);
+            if (rank.second < 0) continue;
+            if (rank < best) {
+                best = rank;
+                preferred_hca.clear();
             }
+            if (rank == best) preferred_hca.push_back(hca.name);
         }
 
-        // Add HCAs with minimum distance to preferred_hca, others to avail_hca
         for (const auto &hca : all_hca) {
-            if (std::find(min_distance_hcas.begin(), min_distance_hcas.end(),
-                          hca.name) != min_distance_hcas.end()) {
-                preferred_hca.push_back(hca.name);
-            } else {
+            if (std::find(preferred_hca.begin(), preferred_hca.end(),
+                          hca.name) == preferred_hca.end()) {
                 avail_hca.push_back(hca.name);
             }
         }
@@ -841,7 +836,14 @@ int Topology::discover(const std::vector<std::string> &filter,
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA) || defined(USE_ENFLAME)
     int cuda_rc = 0;
-    for (auto &ent : discoverCudaTopology(all_hca, &cuda_rc)) {
+    bool prefer_same_switch = false;
+#if defined(USE_CUDA) && !defined(USE_CXI)
+    prefer_same_switch = exclude_efa &&
+                         globalConfig().rdma_prefer_same_switch &&
+                         !globalConfig().rdma_data_direct;
+#endif
+    for (auto &ent :
+         discoverCudaTopology(all_hca, &cuda_rc, prefer_same_switch)) {
         matrix_[ent.name] = ent;
     }
     if (cuda_rc) return cuda_rc;

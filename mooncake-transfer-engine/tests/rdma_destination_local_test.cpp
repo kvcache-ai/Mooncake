@@ -137,6 +137,13 @@ GlobalConfig loadedConfig() {
     return config;
 }
 
+TEST(DestinationNicConfig, SameSwitchDefaultsOnAndCanBeDisabled) {
+    EnvVar unset("MC_RDMA_PREFER_SAME_SWITCH", nullptr);
+    EXPECT_TRUE(loadedConfig().rdma_prefer_same_switch);
+    EnvVar off("MC_RDMA_PREFER_SAME_SWITCH", "0");
+    EXPECT_FALSE(loadedConfig().rdma_prefer_same_switch);
+}
+
 TEST(DestinationNicConfig, ImpliesDestinationAffinity) {
     EnvVar affinity("MC_ENABLE_DEST_DEVICE_AFFINITY", nullptr);
     EnvVar peer_affinity("MC_ENABLE_HCA_PEER_AFFINITY", nullptr);
