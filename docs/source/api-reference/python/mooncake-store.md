@@ -758,16 +758,16 @@ config.with_hard_pin = True  # Keep this object in memory that will not be evict
 #### preferred_segment
 **Type:** `str`
 **Default:** `""` (empty string)
-**Description:** Specifies a preferred segment (node) for data allocation. This is typically the hostname:port of a target server.
+**Description:** Specifies a preferred segment for data allocation. Use the target store's registered name.
 
 ```python
 config = ReplicateConfig()
 
-# Preferred replica location ("host:port")
-config.preferred_segment = "localhost:12345"     # pin to a specific machine
+# Prefer the target store
+config.preferred_segment = target_store.get_hostname()
 
-# Alternatively, pin to the local host
-config.preferred_segment = self.get_hostname()
+# Alternatively, prefer the local store
+# config.preferred_segment = store.get_hostname()
 
 # Optional: speed up local transfers
 #   export MC_STORE_MEMCPY=1
@@ -2196,19 +2196,21 @@ if ret != 0:
 ---
 
 #### get_hostname()
-Get the hostname of the current store instance.
+Get the logical segment name of the current Store instance.
 
 ```python
 def get_hostname(self) -> str
 ```
 
 **Returns:**
-- `str`: Hostname and port of this store instance
+- `str`: The registered segment name. For the C++ backend using `P2PHANDSHAKE`
+  with TCP or RDMA, the format changed from `host:port` to `host@client_id`.
+  The ID is 32 lowercase hex digits and changes when the client restarts.
 
 **Example:**
 ```python
-hostname = store.get_hostname()
-print(f"Store running on: {hostname}")
+segment_name = store.get_hostname()
+print(f"Store segment: {segment_name}")
 ```
 
 ---

@@ -1,6 +1,7 @@
 #include "client_service.h"
 
 #include <boost/algorithm/string.hpp>
+#include <fmt/format.h>
 #include <glog/logging.h>
 
 #include "ascii_string.h"
@@ -4388,6 +4389,16 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchEvictDiskReplica(
     return master_client_.BatchEvictDiskReplica(keys, tenant_id, replica_type);
 }
 
+std::string Client::GetSegmentName() const {
+    if (metadata_connstring_ == P2PHANDSHAKE &&
+        (protocol_ == "tcp" || protocol_ == "rdma")) {
+        return fmt::format("{}@{:016x}{:016x}",
+                           getHostNameWithoutPort(local_hostname_),
+                           client_id_.first, client_id_.second);
+    }
+    return local_hostname_;
+}
+
 std::vector<int> Client::GetNicNumaNodes() const {
     std::set<int> nodes;
     if (!transfer_engine_) return {};
@@ -4508,7 +4519,7 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
 
         Segment segment;
         segment.id = generate_uuid();
-        segment.name = local_hostname_;
+        segment.name = GetSegmentName();
         segment.base = reinterpret_cast<uintptr_t>(buffer);
         segment.size = size;
         segment.protocol = protocol;

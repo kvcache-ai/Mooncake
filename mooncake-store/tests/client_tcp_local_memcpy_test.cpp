@@ -260,7 +260,7 @@ class TcpLocalMemcpyAutoEnableTest : public ::testing::Test {
 
         ReplicateConfig config;
         config.replica_num = 1;
-        config.preferred_segment = runtime.host_name;
+        config.preferred_segment = runtime.client->GetSegmentName();
 
         auto put = runtime.client->Put(key, write_slices, config);
         runtime.io_allocator->deallocate(write_buf, payload.size());
