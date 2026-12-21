@@ -22,11 +22,39 @@
 #include <fstream>
 
 #include "cuda_alike.h"
-#ifdef USE_CUDA
-#include <cuda.h>
-#endif
 
 namespace mooncake {
+
+namespace {
+
+// Skip /proc/self/smaps when /proc/self/maps shows addr is unmapped or a
+// private anonymous VMA (00:00 0); file-backed VMAs and errors fall back.
+bool mayHaveNonBasePageSize(void *addr) {
+    std::ifstream maps("/proc/self/maps");
+    if (!maps.is_open()) return true;
+
+    const uintptr_t target = reinterpret_cast<uintptr_t>(addr);
+    std::string line;
+    while (std::getline(maps, line)) {
+        unsigned long start = 0, end = 0, offset = 0, inode = 0;
+        unsigned int dev_major = 0, dev_minor = 0;
+        char perms[8] = {};
+        if (std::sscanf(line.c_str(), "%lx-%lx %7s %lx %x:%x %lu", &start, &end,
+                        perms, &offset, &dev_major, &dev_minor, &inode) != 7) {
+            return true;
+        }
+        if (target < start) return false;
+        if (target < end) {
+            const bool is_private_anon = perms[3] == 'p' && offset == 0 &&
+                                         dev_major == 0 && dev_minor == 0 &&
+                                         inode == 0;
+            return !is_private_anon;
+        }
+    }
+    return !maps.eof() || maps.bad();
+}
+
+}  // namespace
 
 size_t detectBufferPageSize(void *addr) {
     const size_t fallback = static_cast<size_t>(sysconf(_SC_PAGESIZE));
@@ -38,13 +66,15 @@ size_t detectBufferPageSize(void *addr) {
     CUpointer_attribute attributes[] = {CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
                                         CU_POINTER_ATTRIBUTE_IS_MANAGED};
     void *values[] = {&memory_type, &managed};
-    if (cuPointerGetAttributes(2, attributes, values,
-                               reinterpret_cast<CUdeviceptr>(addr)) ==
+    if (MOONCAKE_CUDA_SYMBOL(cuPointerGetAttributes)(
+            2, attributes, values, reinterpret_cast<CUdeviceptr>(addr)) ==
             CUDA_SUCCESS &&
         memory_type == CU_MEMORYTYPE_DEVICE && managed == 0) {
         return fallback;
     }
 #endif
+    if (!mayHaveNonBasePageSize(addr)) return fallback;
+
     std::ifstream smaps("/proc/self/smaps");
     if (!smaps.is_open()) return fallback;
 
@@ -58,6 +88,7 @@ size_t detectBufferPageSize(void *addr) {
             std::isxdigit(static_cast<unsigned char>(line[0]))) {
             unsigned long start = 0, end = 0;
             if (std::sscanf(line.c_str(), "%lx-%lx", &start, &end) == 2) {
+                if (target < start) break;
                 in_range = target >= start && target < end;
             }
         } else if (in_range && line.compare(0, 15, "KernelPageSize:") == 0) {

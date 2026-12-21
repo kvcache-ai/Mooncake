@@ -1006,7 +1006,7 @@ TEST(SegmentPoolTest, ConcurrentAllocationsRaceWithLifecycleAndLiveness) {
     for (int i = 0; i < kNumAllocThreads; ++i) {
         readers.emplace_back([&] {
             start_barrier.arrive_and_wait();
-            while (!writers_done.load(std::memory_order_acquire)) {
+            do {
                 ReplicaAllocationRequest req;
                 req.replicas.size = 4096;
                 req.replicas.count = 1;
@@ -1014,7 +1014,7 @@ TEST(SegmentPoolTest, ConcurrentAllocationsRaceWithLifecycleAndLiveness) {
                         pool.AllocateReplicas(req, RandomPlacementPolicy{})) {
                     successful_allocs.fetch_add(1, std::memory_order_relaxed);
                 }
-            }
+            } while (!writers_done.load(std::memory_order_acquire));
         });
     }
 

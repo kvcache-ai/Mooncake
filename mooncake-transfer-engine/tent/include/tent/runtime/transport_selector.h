@@ -231,7 +231,8 @@ class TransportSelector {
     // Coarse reachability for direct peer submissions. Internal staging uses
     // ProxyManager's own threads and can still use local-only transports.
     static bool isPeerReachable(TransportType type, bool same_machine) {
-        return same_machine || (type != NVLINK && type != SHM && type != TPU);
+        return same_machine ||
+               (type != NVLINK && type != SHM && type != TPU && type != XPU);
     }
 
    private:

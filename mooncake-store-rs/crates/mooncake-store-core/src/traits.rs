@@ -165,6 +165,9 @@ pub trait MetadataBackend: Send + Sync {
     /// Lists matching cold-backed routes in object-key order, after the exclusive
     /// continuation key and before applying the result limit.
     ///
+    /// A device filter matches the primary cold_tier_id and every secondary replica.
+    /// State and owner filters still apply to the primary backing only.
+    ///
     /// # Performance
     /// The default implementation filters the full route set in memory and is
     /// intended for tests or small datasets. Production backends should provide
@@ -190,7 +193,7 @@ pub trait MetadataBackend: Send + Sync {
             if filter
                 .device_id
                 .as_ref()
-                .is_some_and(|device_id| backing.cold_tier_id != *device_id)
+                .is_some_and(|device_id| !backing.contains_cold_tier_id(device_id))
             {
                 continue;
             }
