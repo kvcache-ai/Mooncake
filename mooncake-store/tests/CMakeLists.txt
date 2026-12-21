@@ -90,9 +90,12 @@ if(USE_TPU)
       MOCK_TPU_BUFFER_PROVIDER_LIB="$<TARGET_FILE:mock_tpu_buffer_provider>")
   # MOONCAKE_STORE_CHECKSUM is cached on first Client use, so run the
   # checksum-enabled TPU cases in their own process.
-  add_test(NAME tpu_store_checksum_test
-           COMMAND tpu_store_test
-                   "--gtest_filter=TpuStoreTest.StrictAlignmentLargePutFrom")
+  add_test(
+    NAME tpu_store_checksum_test
+    COMMAND
+      tpu_store_test
+      "--gtest_filter=TpuStoreTest.StrictAlignmentLargePutFrom:TpuStoreTest.LocalDiskMemcpyWithPinnedArenaFallback:TpuStoreTest.LocalDiskMultiBufferRoundTripAndDuplicateFanOut"
+  )
   set_tests_properties(tpu_store_checksum_test
                        PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
 endif()
