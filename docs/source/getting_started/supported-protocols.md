@@ -569,6 +569,9 @@ planned as a follow-up.
 - TPU memory is reported as a distinct memory type (`tpu:N` locations); the
   staging policy routes the local HBM ↔ host copy to the TPU device-copy
   transport and the cross-node hop to RDMA/TCP.
+- `TpuTransport` runs local HBM ↔ host copies on a background thread pool
+  configured by `transports/tpu/max_concurrent_tasks` (default `4`, valid range
+  `> 0`; non-positive values fail installation with `InvalidArgument`).
 - DMA-mapped (pinned) staging buffers for true async device DMA are a planned
   performance follow-up.
 
