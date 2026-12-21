@@ -17,6 +17,7 @@
 #include "utils.h"
 #include "split_output.h"
 #include "char_util.h"
+#include "pci_numa.h"
 
 #include <atomic>
 #include "tent/common/types.h"
@@ -406,16 +407,6 @@ int TENTBenchRunner::startInitiator(int num_threads) {
     LOG(INFO) << "Opened " << target_handles_.size() << " target segments";
     startWorkers(num_threads);
     return 0;
-}
-
-static inline int getNumaNodeFromPciDevice(const std::string& pci_bdf) {
-    std::string sysfs_path = "/sys/bus/pci/devices/" + pci_bdf + "/numa_node";
-    std::ifstream numa_file(sysfs_path);
-    if (!numa_file.is_open()) return -1;
-    int numa_node = -1;
-    numa_file >> numa_node;
-    if (numa_file.fail()) return -1;
-    return numa_node;
 }
 
 #if defined(USE_CUDA) || defined(USE_SUNRISE)

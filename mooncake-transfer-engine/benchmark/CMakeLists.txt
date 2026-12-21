@@ -291,6 +291,12 @@ if(BUILD_UNIT_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}/../tent/include")
   add_test(NAME tebench_bench_config_test COMMAND tebench_bench_config_test)
 
+  add_executable(tebench_pci_numa_test tests/pci_numa_test.cpp)
+  target_link_libraries(tebench_pci_numa_test PRIVATE gtest gtest_main)
+  target_include_directories(tebench_pci_numa_test
+                             PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  add_test(NAME tebench_pci_numa_test COMMAND tebench_pci_numa_test)
+
   add_test(
     NAME tebench_multinode_script_test
     COMMAND
