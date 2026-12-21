@@ -12,31 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Store client tests for TPU buffers, run against TENT's mock PJRT adapter
-// (tent/tests/tpu/mock_tpu_pjrt_adapter.cpp). No TPU hardware or PJRT runtime
-// is needed.
+// Store client tests for TPU buffers, run against Mooncake's built-in TPU
+// adapter (libmooncake_tpu_pjrt.so) and TENT's mock buffer provider
+// (tent/tests/tpu/mock_tpu_buffer_provider.cpp). No TPU hardware or PJRT
+// runtime is needed.
 //
-// A mock device buffer is a token, as on a real TPU: reading it yields poison
-// and writing it faults, while the bytes live where only the adapter reaches
-// them. A round trip therefore passes only if the Store never dereferenced
-// the token.
+// Each mock device buffer is exposed as a PROT_NONE synthetic fake address,
+// while the bytes live in the mock provider where only the adapter reaches
+// them. Any direct host read or write of a fake address faults, so a round
+// trip passes only if the Store never dereferenced it.
 
-#include <dlfcn.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "client_buffer.h"
 #include "device/accelerator_registry.h"
+#include "mock_tpu_env.h"
 #include "real_client.h"
 #include "test_server_helpers.h"
 
-#ifndef MOCK_TPU_PJRT_LIB
-#error "MOCK_TPU_PJRT_LIB must be defined by the build (path to mock adapter)"
+#ifndef TPU_PJRT_ADAPTER_LIB
+#error "TPU_PJRT_ADAPTER_LIB must be defined by the build"
+#endif
+#ifndef MOCK_TPU_BUFFER_PROVIDER_LIB
+#error "MOCK_TPU_BUFFER_PROVIDER_LIB must be defined by the build"
 #endif
 
 namespace mooncake::testing {
@@ -47,32 +54,42 @@ namespace {
 constexpr size_t kSize = 20 * 1024 * 1024 + 123;
 constexpr size_t kSegmentSize = 64 * 1024 * 1024;
 constexpr size_t kLocalBufferSize = 32 * 1024 * 1024;
+// tpu-sync rejects device offsets that are not multiples of 32 bytes.
+constexpr size_t kTpuSyncAlignment = 32;
 
 class TpuStoreTest : public ::testing::Test {
    protected:
     static void SetUpTestSuite() {
         google::InitGoogleLogging("tpu_store_test");
         FLAGS_logtostderr = 1;
-        // TpuPjrtShim loads the adapter once, on first use: name the mock
-        // before any Store call classifies a pointer.
-        setenv("MC_TPU_PJRT_LIB", MOCK_TPU_PJRT_LIB, 1);
-        // dlopen is reference-counted, so this is the image the shim loads.
-        void* mock = dlopen(MOCK_TPU_PJRT_LIB, RTLD_NOW | RTLD_GLOBAL);
-        ASSERT_NE(mock, nullptr) << dlerror();
-        register_device_ = reinterpret_cast<void* (*)(size_t, int)>(
-            dlsym(mock, "mock_tpu_pjrt_register_device"));
-        device_data_ = reinterpret_cast<void* (*)(const void*)>(
-            dlsym(mock, "mock_tpu_pjrt_device_data"));
-        reset_ =
-            reinterpret_cast<void (*)()>(dlsym(mock, "mock_tpu_pjrt_reset"));
-        ASSERT_TRUE(register_device_ && device_data_ && reset_);
+        // TpuPjrtShim loads the adapter once, on first use: load the built-in
+        // adapter and mock provider before any Store call classifies a pointer.
+        auto& env = tent::MockTpuEnv::instance();
+        std::string error;
+        ASSERT_TRUE(env.load(TPU_PJRT_ADAPTER_LIB, MOCK_TPU_BUFFER_PROVIDER_LIB,
+                             &error))
+            << error;
+        // Devices 0..3 must be known before the first TENT engine reads
+        // topology.
+        anchors_[0] = env.create(4096, /*device=*/0);
+        anchors_[1] = env.create(4096, /*device=*/3);
+        ASSERT_TRUE(anchors_[0] && anchors_[1]);
     }
-    static void TearDownTestSuite() { google::ShutdownGoogleLogging(); }
+    static void TearDownTestSuite() {
+        auto& env = tent::MockTpuEnv::instance();
+        for (auto& anchor : anchors_) {
+            if (anchor) env.unregister(anchor);
+        }
+        google::ShutdownGoogleLogging();
+    }
 
     void SetUp() override {
         // Only TENT moves TPU memory between clients. Set per test, because
         // the classic-engine case turns it off.
         setenv("MC_USE_TENT", "1", 1);
+        auto& env = tent::MockTpuEnv::instance();
+        env.setDeviceAlignment(0);
+        env.setFailCopies(false);
         ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
     }
 
@@ -80,7 +97,13 @@ class TpuStoreTest : public ::testing::Test {
         for (auto& client : clients_) client->tearDownAll();
         clients_.clear();
         master_.Stop();
-        if (reset_) reset_();
+        auto& env = tent::MockTpuEnv::instance();
+        for (auto& buf : buffers_) {
+            if (buf) env.unregister(buf);
+        }
+        buffers_.clear();
+        env.setDeviceAlignment(0);
+        env.setFailCopies(false);
     }
 
     // `local_memcpy` selects how a client reaches a replica it hosts itself:
@@ -98,8 +121,23 @@ class TpuStoreTest : public ::testing::Test {
         return client;
     }
 
-    static char* NewDeviceBuffer(size_t size, int device = 0) {
-        return static_cast<char*>(register_device_(size, device));
+    char* NewDeviceBuffer(size_t size, int device = 0) {
+        auto buf = tent::MockTpuEnv::instance().create(size, device);
+        if (!buf) return nullptr;
+        std::memset(buf.data, 0, size);
+        char* addr = static_cast<char*>(buf.addr());
+        buffers_.push_back(buf);
+        return addr;
+    }
+
+    void* DeviceData(const void* token) const {
+        const auto addr = reinterpret_cast<uintptr_t>(token);
+        for (const auto& buf : buffers_) {
+            if (addr >= buf.fake_addr && addr < buf.fake_addr + buf.size) {
+                return buf.data + (addr - buf.fake_addr);
+            }
+        }
+        return nullptr;
     }
 
     static std::vector<char> Payload(size_t size) {
@@ -108,8 +146,8 @@ class TpuStoreTest : public ::testing::Test {
         return data;
     }
 
-    static std::vector<char> DeviceBytes(const char* token, size_t size) {
-        auto* data = static_cast<const char*>(device_data_(token));
+    std::vector<char> DeviceBytes(const char* token, size_t size) const {
+        auto* data = static_cast<const char*>(DeviceData(token));
         return std::vector<char>(data, data + size);
     }
 
@@ -119,7 +157,7 @@ class TpuStoreTest : public ::testing::Test {
         char* source = NewDeviceBuffer(kSize);
         char* target = NewDeviceBuffer(kSize, /*device=*/1);
         ASSERT_TRUE(source && target);
-        std::memcpy(device_data_(source), payload.data(), kSize);
+        std::memcpy(DeviceData(source), payload.data(), kSize);
         ASSERT_EQ(client.register_buffer(source, kSize), 0);
         ASSERT_EQ(client.register_buffer(target, kSize), 0);
 
@@ -130,7 +168,7 @@ class TpuStoreTest : public ::testing::Test {
 
         // batch_get_into never stages in the client: the engine or the
         // memcpy workers get the device destination as it is.
-        std::memset(device_data_(target), 0, kSize);
+        std::memset(DeviceData(target), 0, kSize);
         EXPECT_EQ(client.batch_get_into({key}, {target}, {kSize}),
                   std::vector<int64_t>{static_cast<int64_t>(kSize)});
         EXPECT_EQ(DeviceBytes(target, kSize), payload);
@@ -139,12 +177,11 @@ class TpuStoreTest : public ::testing::Test {
         EXPECT_EQ(client.unregister_buffer(target), 0);
     }
 
-    static inline void* (*register_device_)(size_t, int) = nullptr;
-    static inline void* (*device_data_)(const void*) = nullptr;
-    static inline void (*reset_)() = nullptr;
+    static inline std::array<tent::MockTpuBuffer, 2> anchors_{};
 
     InProcMaster master_;
     std::vector<std::shared_ptr<RealClient>> clients_;
+    std::vector<tent::MockTpuBuffer> buffers_;
 };
 
 TEST_F(TpuStoreTest, RegistryClassifiesAndCopiesTpuMemory) {
@@ -188,17 +225,17 @@ TEST_F(TpuStoreTest, RegistryClassifiesAndCopiesTpuMemory) {
     char* big_dst = NewDeviceBuffer(kMultiChunkSize, /*device=*/1);
     char* overlap = NewDeviceBuffer(kMultiChunkSize + kShift, /*device=*/0);
     ASSERT_TRUE(big_src && big_dst && overlap);
-    std::memcpy(device_data_(big_src), big_payload.data(), kMultiChunkSize);
+    std::memcpy(DeviceData(big_src), big_payload.data(), kMultiChunkSize);
     ASSERT_TRUE(runtime.CopyAuto(big_dst, big_src, kMultiChunkSize));
     EXPECT_EQ(DeviceBytes(big_dst, kMultiChunkSize), big_payload);
 
     // dst > src overlap exercises the backwards 4 MiB-aligned chunk walk.
-    std::memcpy(device_data_(overlap), big_payload.data(), kMultiChunkSize);
+    std::memcpy(DeviceData(overlap), big_payload.data(), kMultiChunkSize);
     ASSERT_TRUE(runtime.CopyAuto(overlap + kShift, overlap, kMultiChunkSize));
     EXPECT_EQ(DeviceBytes(overlap + kShift, kMultiChunkSize), big_payload);
 
     // dst < src overlap exercises the forwards chunk walk.
-    std::memset(device_data_(overlap), 0, kShift);
+    std::memset(DeviceData(overlap), 0, kShift);
     ASSERT_TRUE(runtime.CopyAuto(overlap, overlap + kShift, kMultiChunkSize));
     EXPECT_EQ(DeviceBytes(overlap, kMultiChunkSize), big_payload);
 
@@ -268,7 +305,7 @@ TEST_F(TpuStoreTest, BatchGetIntoDuplicateKeyFansOutToTpuBuffers) {
     char* target1 = NewDeviceBuffer(kSize, /*device=*/0);
     char* target2 = NewDeviceBuffer(kSize, /*device=*/1);
     ASSERT_TRUE(source && target1 && target2);
-    std::memcpy(device_data_(source), payload.data(), kSize);
+    std::memcpy(DeviceData(source), payload.data(), kSize);
     ASSERT_EQ(client->register_buffer(source, kSize), 0);
     ASSERT_EQ(client->register_buffer(target1, kSize), 0);
     ASSERT_EQ(client->register_buffer(target2, kSize), 0);
@@ -315,6 +352,50 @@ TEST_F(TpuStoreTest, ClassicEngineStagesReadInClient) {
     ASSERT_EQ(client->get_into("tpu-classic", target, kSize),
               static_cast<int64_t>(kSize));
     EXPECT_EQ(DeviceBytes(target, kSize), payload);
+}
+
+// With a strict 32-byte device-offset provider (like tpu-sync), >16 MiB
+// put_from must keep interior slice offsets aligned for both MC_STORE_MEMCPY=1
+// and MOONCAKE_STORE_CHECKSUM=1 (even when MC_STORE_MEMCPY=0), while leaving
+// <= kMaxSliceSize TPU buffers and host buffers unchanged. Because
+// MOONCAKE_STORE_CHECKSUM is cached on first Client creation, CTest also runs
+// this case in a separate process via tpu_store_checksum_test.
+TEST_F(TpuStoreTest, StrictAlignmentLargePutFrom) {
+    constexpr size_t kThreeSlices = 40 * 1024 * 1024;
+    char* tpu_buf = NewDeviceBuffer(kThreeSlices, /*device=*/0);
+    ASSERT_NE(tpu_buf, nullptr);
+    const auto single = split_into_slices(tpu_buf, kMaxSliceSize);
+    ASSERT_EQ(single.size(), 1u);
+    EXPECT_EQ(single[0].size, kMaxSliceSize);
+
+    for (size_t len : {size_t{16 * 1024 * 1024}, kSize, kThreeSlices}) {
+        const auto slices = split_into_slices(tpu_buf, len);
+        ASSERT_GT(slices.size(), 1u);
+        size_t total = 0;
+        for (const auto& slice : slices) {
+            const size_t off = static_cast<const char*>(slice.ptr) - tpu_buf;
+            EXPECT_EQ(off, total);
+            EXPECT_EQ(off % 4096, 0u);
+            EXPECT_LE(slice.size, kMaxSliceSize);
+            total += slice.size;
+        }
+        EXPECT_EQ(total, len);
+    }
+
+    std::vector<char> host_buf(kSize);
+    const auto host_slices = split_into_slices(host_buf.data(), kSize);
+    ASSERT_EQ(host_slices.size(), 2u);
+    EXPECT_EQ(host_slices[0].size, kMaxSliceSize);
+
+    auto& env = tent::MockTpuEnv::instance();
+    env.setDeviceAlignment(kTpuSyncAlignment);
+    const int rejected_before = env.rejectedCount();
+
+    auto local = NewClient(kSegmentSize, /*local_memcpy=*/true);
+    auto remote = NewClient(0, /*local_memcpy=*/false);
+    RoundTrip(*local, "tpu-strict-local");
+    RoundTrip(*remote, "tpu-strict-remote");
+    EXPECT_EQ(env.rejectedCount(), rejected_before);
 }
 
 }  // namespace
