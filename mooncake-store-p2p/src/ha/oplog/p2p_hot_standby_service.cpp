@@ -240,8 +240,9 @@ ErrorCode P2PHotStandbyService::Start(
         } else {
             if (oplog_applier_ && !oplog_applier_->IsHealthy() &&
                 state_machine_.GetState() == StandbyState::FAILED) {
-                // TODO(P2P HA): Decide whether supervisor startup should fail
-                // here instead of joining election with a FAILED standby.
+                // TODO(P2P HA): Decide whether initial apply failure should
+                // abort startup or leave a FAILED standby available for
+                // diagnostics while election is blocked.
                 LOG(ERROR) << "P2PHotStandbyService: initial apply failed; "
                               "retaining FAILED state for operator action"
                            << ", failed_sequence_id="
@@ -476,8 +477,9 @@ ErrorCode P2PHotStandbyService::FinalCatchUpForPromotionLocked(
 
     static constexpr size_t kBatchSize = 1000;
     static constexpr size_t kMaxCatchUpBatches = 100;
-    // TODO: Define a clear fail/continue policy for incomplete final catch-up:
-    // classify non-trimmed read failures and monitor apply rate.
+    // TODO(P2P HA): Classify non-trimmed catch-up read failures and measure
+    // apply throughput. Promotion currently continues on these read failures
+    // or at the batch limit.
     uint64_t read_from_seq = current_applied_seq_id;
     size_t total_applied = 0;
     size_t batch_count = 0;

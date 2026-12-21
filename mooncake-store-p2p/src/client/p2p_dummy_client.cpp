@@ -455,7 +455,6 @@ std::tuple<uint64_t, size_t> DummyClient::get_buffer_info(
     return result.value();
 }
 
-// TODO(v6 S3-20): Evaluate owning buffer handles for Dummy batch reads.
 std::vector<std::shared_ptr<BufferHandle>> DummyClient::batch_get_buffer(
     const std::vector<std::string>& keys,
     const std::optional<ReadConfig>& config) {
@@ -549,15 +548,12 @@ std::vector<int64_t> DummyClient::batch_get_into(
     return results;
 }
 
-// TODO(v6 S3-17): Evaluate Dummy writes from separate data and metadata
-// buffers.
 int DummyClient::put_from_with_metadata(
     const std::string& key, void* buffer, void* metadata_buffer, size_t size,
     size_t metadata_size, const std::optional<WriteConfig>& config) {
     return -1;
 }
 
-// TODO(v6 S3-18): Evaluate Dummy batch writes from multiple SHM buffers.
 std::vector<int> DummyClient::batch_put_from_multi_buffers(
     const std::vector<std::string>& keys,
     const std::vector<std::vector<void*>>& all_buffer_ptrs,
@@ -567,7 +563,6 @@ std::vector<int> DummyClient::batch_put_from_multi_buffers(
     return vec;
 }
 
-// TODO(v6 S3-19): Evaluate Dummy batch reads into multiple SHM buffers.
 std::vector<int> DummyClient::batch_get_into_multi_buffers(
     const std::vector<std::string>& keys,
     const std::vector<std::vector<void*>>& all_buffer_ptrs,

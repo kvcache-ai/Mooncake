@@ -16,6 +16,7 @@
 
 #include "client/data_manager/block.h"
 #include "client/data_manager/block_registry.h"
+#include "client/data_manager/common.h"
 #include "common/types.h"
 
 namespace mooncake {
@@ -134,6 +135,15 @@ class BlockIndex {
     virtual BlockIndexStats Stats() const = 0;
     virtual UUID TilerId() const = 0;
     virtual size_t ShardFor(RegistrationId id) const = 0;
+
+    /**
+     * The shared maintenance worker calls this serially. Run bounded work
+     * if due and return the next absolute deadline on the supplied clock,
+     * or time_point::max() if the index needs no wakeup.
+     */
+    virtual Clock::time_point MaintainIfDue(const Clock&) {
+        return Clock::time_point::max();
+    }
 
    protected:
     /**

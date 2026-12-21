@@ -440,7 +440,11 @@ class DataManager final {
 
     /** Consumes the movement queue until the EventCenter closes it. */
     void MovementWorkerMain();
+
+    /** Schedules periodic offload checks and optional index maintenance. */
+    void MaintenanceWorkerMain();
     void MaintainTiers();
+
     void ObserveReplica(const BlockRegistrationHandle& registration,
                         const UUID& tiler_id, bool added);
     std::unique_ptr<TaskHandle<void>> DispatchLocalTask(

@@ -2042,12 +2042,8 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::CollectResults(
             results[i] = wait_result;
         }
         if (metrics && sizes) {
-            // TODO: local write per-op latency is timed around Wait().
-            // This is not fully accurate: for TE mode the transfer is submitted
-            // at Dispatch() and Wait() only polls, so elapsed may undercount;
-            // in a serial wait loop later keys may also undercount because
-            // their I/O makes progress while earlier keys are being waited on.
-            // Will be fixed once TE supports a completion callback.
+            // TODO: Measure local TE write latency from submission to
+            // completion. Per-key Wait() timing can undercount completed work.
             auto elapsed =
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - io_start)
@@ -2486,9 +2482,6 @@ P2PClientService::BatchGet(const std::vector<std::string>& keys,
                                                        extract_buf);
 }
 
-// TODO:
-// The `aggregate_same_segment_task` is currently ignored. Reads of different
-// keys on the same remote peer are not aggregated
 std::vector<tl::expected<int64_t, ErrorCode>> P2PClientService::BatchGet(
     const std::vector<std::string>& keys,
     const std::vector<std::vector<void*>>& all_buffers,

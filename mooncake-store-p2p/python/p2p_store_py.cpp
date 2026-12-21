@@ -1585,8 +1585,6 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                     return std::vector<int>(
                         keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
                 }
-                // TODO(v6 S3-18): Review the Python Dummy multi-buffer put
-                // contract with the native path.
                 if (self.use_dummy_client_) {
                     LOG(ERROR)
                         << "batch_put_from_multi_buffers is not supported for "
@@ -1617,8 +1615,6 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                     return std::vector<int>(
                         keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
                 }
-                // TODO(v6 S3-19): Review the Python Dummy multi-buffer get
-                // contract with the native path.
                 if (self.use_dummy_client_) {
                     LOG(ERROR)
                         << "batch_get_into_multi_buffers is not supported for "

@@ -1543,6 +1543,43 @@ TEST_F(DataManagerTieredContractTest, PutNeverSpillsOntoTheSlowTier) {
 // Reclaim on allocation failure
 // ===========================================================================
 
+class DataManagerDecayTest : public DataManagerContractTest {
+   protected:
+    void SetUp() override {
+        // Two 1 MiB blocks must fit without alignment padding before reclaim.
+        SetUpWith(R"({
+            "tiers": [{"type": "DRAM", "capacity": "2MB",
+                       "alignment": 1, "priority": 10}],
+            "block_index": {"sketch_capacity": 1, "band_warm_threshold": 7}
+        })");
+    }
+};
+
+TEST_F(DataManagerDecayTest, WorkerDemotesBeforeTheNextAllocationFailure) {
+    const std::string payload(1u << 20, 'x');
+    ASSERT_TRUE(Put("old", payload));
+    for (int i = 0; i < 8; ++i) ASSERT_TRUE(Get("old", payload.size()));
+    ASSERT_TRUE(Put("new", payload));  // Tenth increment triggers decay.
+    ASSERT_TRUE(dm().Exist("old"));
+    ASSERT_TRUE(dm().Exist("new"));
+
+    // Observe the real worker without helping it or touching either key.
+    auto* index = dm().tilers_.by_priority.front()->Index();
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (;;) {
+        const auto victims = index->SelectVictims(1);
+        ASSERT_EQ(victims.size(), 1u);
+        if (victims.front().key == "old") break;
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+        std::this_thread::yield();
+    }
+    ASSERT_TRUE(Put("next", payload));
+    EXPECT_FALSE(dm().Exist("old"));
+    EXPECT_TRUE(dm().Exist("new"));
+    EXPECT_TRUE(dm().Exist("next"));
+}
+
 /**
  * @class DataManagerEvictionContractTest
  * @brief A fast tier small enough to exhaust, so the reclaim path is reached
