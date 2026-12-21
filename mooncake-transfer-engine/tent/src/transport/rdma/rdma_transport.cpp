@@ -600,8 +600,19 @@ Status RdmaTransport::submitTransferTasks(
     // Distribute starting worker across threads to avoid contention
     static std::atomic<int> g_caller_threads(0);
     thread_local int tl_caller_id = g_caller_threads.fetch_add(1);
-    thread_local int tl_next_single_nic_worker = tl_caller_id;
-    int next_worker_idx = tl_caller_id;
+    thread_local int tl_last_worker = tl_caller_id;
+    auto worker_is_idle = [&](int worker) {
+        return slice_lists[worker].num_slices == 0 &&
+               workers_->inflightSlices(worker) == 0;
+    };
+    auto pick_worker = [&] {
+        const int last = tl_last_worker % num_workers;
+        for (int step = 0; step < num_workers; ++step) {
+            const int worker = (last + step) % num_workers;
+            if (worker_is_idle(worker)) return worker;
+        }
+        return (last + 1) % num_workers;
+    };
     for (auto& request : request_list) {
         bool flush_ready = false;
         auto opcode = request.opcode;
@@ -632,8 +643,6 @@ Status RdmaTransport::submitTransferTasks(
                            large_request_on_single_nic ? single_nic_block_size
                                                        : default_block_size,
                            max_slice_count);
-        int worker_idx = large_request_on_single_nic ? tl_next_single_nic_worker
-                                                     : next_worker_idx;
         const uint64_t block_size = plan.block_size;
         const uint64_t num_slices = plan.count;
 
@@ -679,13 +688,13 @@ Status RdmaTransport::submitTransferTasks(
                 slice->charged_dev = slice->source_dev_id;
             }
             offset += length;
-            int part_id = worker_idx % num_workers;
+            tl_last_worker = pick_worker();
+            const int part_id = tl_last_worker;
             auto& list = slice_lists[part_id];
             auto& tail = slice_tails[part_id];
             list.num_slices++;
             if (static_cast<size_t>(list.num_slices) >= watermarks[part_id])
                 flush_ready = true;
-            worker_idx++;
             if (list.first) {
                 tail->next = slice;
                 tail = slice;
@@ -693,10 +702,6 @@ Status RdmaTransport::submitTransferTasks(
                 list.first = tail = slice;
             }
         }
-        if (large_request_on_single_nic)
-            tl_next_single_nic_worker = worker_idx % num_workers;
-        else
-            next_worker_idx = worker_idx;
         // Flush a chunk to pipeline task slice submission and worker posting
         // Publish only after this task's slice count and references are
         // finalized

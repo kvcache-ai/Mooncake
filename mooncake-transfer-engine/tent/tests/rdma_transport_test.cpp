@@ -785,28 +785,22 @@ TEST_P(RdmaSingleNicSliceTest, OnlyOneNicCutsLargeRequestsIntoFewerSlices) {
 INSTANTIATE_TEST_SUITE_P(NicCounts, RdmaSingleNicSliceTest,
                          ::testing::Values(1, 2, 8));
 
-TEST_F(RdmaSliceMetadataLifetimeTest, OnlyLargeRequestsOnOneNicRotateWorkers) {
+TEST_F(RdmaSliceMetadataLifetimeTest, ReusesAnIdleWorkerAndMovesOffABusyOne) {
     ASSERT_TRUE(transport_.freeSubBatch(batch_).ok());
     RdmaTransportTestPeer::destroyWorkerContexts(*workers_);
-    auto& params = RdmaTransportTestPeer::params(transport_)->workers;
-    params.num_workers = 2;
-    params.block_size = 1024;
-    params.single_nic_block_size = 4096;
+    RdmaTransportTestPeer::params(transport_)->workers.num_workers = 2;
     RdmaTransportTestPeer::makeWorkerContexts(*workers_, 2, true);
-    RdmaTransportTestPeer::setRdmaDeviceCount(transport_, 1);
     ASSERT_TRUE(transport_.allocateSubBatch(batch_, 4).ok());
-    auto submitAndGetWorker = [&](uint64_t length) {
-        Request request = request_;
-        request.length = length;
-        EXPECT_TRUE(transport_.submitTransferTasks(batch_, {request}).ok());
+    auto submitAndGetWorker = [&] {
+        EXPECT_TRUE(transport_.submitTransferTasks(batch_, {request_}).ok());
         return static_cast<RdmaSubBatch*>(batch_)
             ->slice_chain.back()
             ->owner_worker.load();
     };
-    const int small_worker = submitAndGetWorker(1024);
-    EXPECT_EQ(submitAndGetWorker(1024), small_worker);
-    const int large_worker = submitAndGetWorker(4096);
-    EXPECT_NE(submitAndGetWorker(4096), large_worker);
+    const int first = submitAndGetWorker();
+    RdmaTransportTestPeer::addInflight(*workers_, first, -1);
+    EXPECT_EQ(submitAndGetWorker(), first);
+    EXPECT_NE(submitAndGetWorker(), first);
 }
 
 TEST_F(RdmaSliceMetadataLifetimeTest, AffinityRetryRechargesPinnedNic) {
