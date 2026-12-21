@@ -16,6 +16,7 @@
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstddef>
@@ -43,6 +44,10 @@ namespace mooncake {
 // - MC_HIP_NUM_EVENTS: number of HIP events per device
 constexpr int kDefaultNumStreams = 64;
 constexpr int kDefaultNumEvents = 64;
+#ifdef MC_HIP_HAS_MEMCPY_BATCH
+// hipMemcpyBatchAsync faults inside the runtime above this many copies.
+constexpr size_t kMaxCopiesPerBatch = 8192;
+#endif
 
 // HIP-specific type aliases
 constexpr auto HIPX_MEM_HANDLE_TYPE_FABRIC =
@@ -244,62 +249,25 @@ static int openShareableHandle(const std::vector<unsigned char>& buffer,
     return 0;
 }
 
-static int getDeviceFromPointer(void* ptr) {
-    if (!ptr) {
-        LOG(ERROR) << "HipTransport: null pointer passed to "
-                      "getDeviceFromPointer";
-        return -1;
-    }
-
+// Device ordinal owning ptr, or -1 for host / unknown memory.
+static int pointerDevice(const void* ptr) {
+    if (!ptr) return -1;
     hipPointerAttribute_t attributes;
-    hipError_t err = hipPointerGetAttributes(&attributes, ptr);
-    if (!checkHip(err, "HipTransport: hipPointerGetAttributes failed")) {
+    if (hipPointerGetAttributes(&attributes, ptr) != hipSuccess) {
+        // Clear the sticky error so it does not leak into caller HIP calls.
+        (void)hipGetLastError();
         return -1;
     }
-
-    if (attributes.type == hipMemoryTypeDevice) {
-        // GPU memory - return device ID
-        return attributes.device;
-    } else if (attributes.type == hipMemoryTypeHost ||
-               attributes.type == hipMemoryTypeUnregistered) {
-        // Host memory - return -1 to indicate CPU memory
-        // This is not an error, just indicates we should use current device
-        // context
-        if (globalConfig().trace) {
-            LOG(INFO) << "HipTransport: pointer " << ptr
-                      << " is host memory (type: " << attributes.type
-                      << "), will use current device context";
-        }
-        return -1;
-    } else {
-        LOG(WARNING) << "HipTransport: unknown memory type " << attributes.type
-                     << " for pointer " << ptr;
-        return -1;
-    }
+    return attributes.type == hipMemoryTypeDevice ? attributes.device : -1;
 }
 
-static int setDeviceContext(void* source_ptr, int& device_id) {
-    // Get device ID from source pointer
-    device_id = getDeviceFromPointer(source_ptr);
-
-    // For host memory, determine current device or use device 0
-    if (device_id < 0) {
-        int current_device = 0;
-        hipError_t err = hipGetDevice(&current_device);
-        if (err == hipSuccess) {
-            device_id = current_device;
-        } else {
-            device_id = 0;
-        }
-    }
-
-    // Set device context
-    if (!checkHip(hipSetDevice(device_id),
-                  "HipTransport: failed to set device context")) {
-        return -1;
-    }
-
-    return 0;
+static bool memcpyBatchEnabled() {
+#ifdef MC_HIP_HAS_MEMCPY_BATCH
+    const char* env = getenv("MC_HIP_MEMCPY_BATCH");
+    return !env || strcmp(env, "0") != 0;
+#else
+    return false;
+#endif
 }
 
 static void setupP2PAccess(int num_devices) {
@@ -445,8 +413,10 @@ static bool supportFabricMem() {
 
 HipTransport::HipTransport()
     : use_fabric_mem_(supportFabricMem()),
+      memcpy_batch_(memcpyBatchEnabled()),
       stream_pool_(getNumStreams()),
       event_pool_(getNumEvents()) {
+    LOG(INFO) << "HipTransport: memcpy_batch=" << memcpy_batch_;
     // Enable P2P access for IPC mode
     if (!use_fabric_mem_) {
         int num_devices = 0;
@@ -568,31 +538,72 @@ void releaseSliceEvent(Transport::Slice* slice) {
 }  // namespace
 
 Status HipTransport::submitDeviceCopies(int device_id,
-                                        const std::vector<Slice*>& slices) {
+                                        const std::vector<Prepared*>& items) {
     hipStream_t stream = stream_pool_.getNextStream(device_id);
     hipEvent_t event = stream ? event_pool_.getEvent(device_id) : nullptr;
     if (event == nullptr) {
         LOG(ERROR) << "HipTransport: failed to get a stream or event on device "
                    << device_id;
-        for (Slice* slice : slices) slice->markFailed();
+        for (Prepared* p : items) p->slice->markFailed();
         return Status::Memory("HipTransport: failed to get a stream or event");
     }
 
-    Status status = Status::OK();
-    std::vector<Slice*> posted;
-    for (Slice* slice : slices) {
-        hipError_t err;
-        if (slice->opcode == TransferRequest::READ) {
-            err = hipMemcpyAsync(slice->source_addr, slice->local.dest_addr,
-                                 slice->length, hipMemcpyDefault, stream);
-        } else {
-            err = hipMemcpyAsync(slice->local.dest_addr, slice->source_addr,
-                                 slice->length, hipMemcpyDefault, stream);
+    std::vector<Prepared*> posted;
+    std::vector<Prepared*> singles;
+#ifdef MC_HIP_HAS_MEMCPY_BATCH
+    std::vector<Prepared*> batched;
+    for (Prepared* p : items) {
+        (memcpy_batch_ && p->device_to_device ? batched : singles).push_back(p);
+    }
+    if (batched.size() == 1) singles.push_back(batched[0]);
+    std::vector<void*> dsts, srcs;
+    std::vector<size_t> sizes;
+    for (size_t begin = 0; batched.size() > 1 && begin < batched.size();
+         begin += kMaxCopiesPerBatch) {
+        const size_t count =
+            std::min(kMaxCopiesPerBatch, batched.size() - begin);
+        dsts.resize(count);
+        srcs.resize(count);
+        sizes.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            Prepared* p = batched[begin + i];
+            dsts[i] = p->dst;
+            srcs[i] = const_cast<void*>(p->src);
+            sizes[i] = p->slice->length;
         }
+        size_t fail_idx = count;
+        hipError_t err =
+            hipMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), count,
+                                nullptr, nullptr, 0, &fail_idx, stream);
+        size_t accepted = count;
+        if (err != hipSuccess) {
+            (void)hipGetLastError();
+            // Copies from fail_idx on are retried with hipMemcpyAsync. If
+            // the runtime enqueued some of them anyway, the retry writes the
+            // same bytes again.
+            accepted = fail_idx < count ? fail_idx : 0;
+            LOG_FIRST_N(WARNING, 10)
+                << "HipTransport: hipMemcpyBatchAsync failed on device "
+                << device_id << " (" << hipGetErrorString(err)
+                << "), using hipMemcpyAsync for " << count - accepted << " of "
+                << count << " copies";
+        }
+        auto first = batched.begin() + begin;
+        posted.insert(posted.end(), first, first + accepted);
+        singles.insert(singles.end(), first + accepted, first + count);
+    }
+#else
+    singles = items;
+#endif
+
+    Status status = Status::OK();
+    for (Prepared* p : singles) {
+        hipError_t err = hipMemcpyAsync(p->dst, p->src, p->slice->length,
+                                        hipMemcpyDefault, stream);
         if (checkHip(err, "HipTransport: hipMemcpyAsync failed")) {
-            posted.push_back(slice);
+            posted.push_back(p);
         } else {
-            slice->markFailed();
+            p->slice->markFailed();
             if (status.ok()) {
                 status =
                     Status::Memory("HipTransport: async memory copy failed");
@@ -609,52 +620,116 @@ Status HipTransport::submitDeviceCopies(int device_id,
         // Without an event, drain the copies in flight before failing them.
         event_pool_.putEvent(event, device_id);
         (void)hipStreamSynchronize(stream);
-        for (Slice* slice : posted) slice->markFailed();
+        for (Prepared* p : posted) p->slice->markFailed();
         return Status::Memory("HipTransport: failed to record event");
     }
 
     auto* completion =
         new HipCompletionEvent{event, device_id, &event_pool_, {posted.size()}};
-    for (Slice* slice : posted) {
-        slice->status = Slice::POSTED;
-        __atomic_store_n(&slice->local.hip_event, completion, __ATOMIC_RELEASE);
+    for (Prepared* p : posted) {
+        p->slice->status = Slice::POSTED;
+        __atomic_store_n(&p->slice->local.hip_event, completion,
+                         __ATOMIC_RELEASE);
     }
     return status;
+}
+
+int HipTransport::sourceDevice(const void* source, uint64_t length,
+                               PrepareCache& cache) {
+    const uint64_t begin = (uint64_t)source;
+    if (begin >= cache.src_begin && begin + length <= cache.src_end)
+        return cache.src_device;
+    {
+        RWSpinlock::ReadGuard guard(local_regions_lock_);
+        auto it = local_regions_.upper_bound(begin);
+        if (it != local_regions_.begin()) {
+            --it;
+            if (begin + length <= it->second.first) {
+                cache.src_begin = it->first;
+                cache.src_end = it->second.first;
+                cache.src_device = it->second.second;
+                return cache.src_device;
+            }
+        }
+    }
+    return pointerDevice(source);
+}
+
+Status HipTransport::prepareRequest(const TransferRequest& request,
+                                    Prepared& prepared, PrepareCache& cache) {
+    int device_id = sourceDevice(request.source, request.length, cache);
+    const bool src_on_device = device_id >= 0;
+    if (!src_on_device && hipGetDevice(&device_id) != hipSuccess) {
+        device_id = 0;
+    }
+    // Switch to the device that will run the copy (the local buffer's)
+    // before the first relocation of a target opens its IPC handle, which
+    // hipIpcOpenMemHandle maps for the current device.
+    if (device_id != cache.current_device) {
+        if (!checkHip(hipSetDevice(device_id),
+                      "HipTransport: failed to set device context")) {
+            return Status::InvalidArgument("failed to set device context");
+        }
+        cache.current_device = device_id;
+    }
+
+    uint64_t dest_addr = request.target_offset;
+    bool dst_on_device = true;
+    if (request.target_id != LOCAL_SEGMENT_ID) {
+        auto& target = cache.target;
+        const bool hit =
+            cache.target_id == request.target_id && dest_addr >= target.addr &&
+            dest_addr + request.length <= target.addr + target.length;
+        if (hit) {
+            dest_addr = dest_addr - target.addr + target.mapped;
+        } else {
+            cache.target_id = UINT64_MAX;
+            if (relocateSharedMemoryAddress(dest_addr, request.length,
+                                            request.target_id, &target)) {
+                return Status::Memory("device memory not registered");
+            }
+            cache.target_id = request.target_id;
+        }
+    } else {
+        dst_on_device = pointerDevice((void*)dest_addr) >= 0;
+    }
+
+    prepared.device_id = device_id;
+    if (request.opcode == TransferRequest::READ) {
+        prepared.dst = request.source;
+        prepared.src = (const void*)dest_addr;
+    } else {
+        prepared.dst = (void*)dest_addr;
+        prepared.src = request.source;
+    }
+    prepared.device_to_device = src_on_device && dst_on_device;
+    return Status::OK();
 }
 
 Status HipTransport::submitTasks(
     const std::vector<std::pair<TransferTask*, const TransferRequest*>>&
         tasks) {
     // Resolve every request first, so a bad one fails the whole submission
-    // instead of leaving earlier copies in flight behind an error. Switch to
-    // the device that will run the copy (the local buffer's) before the first
-    // relocation of a target opens its IPC handle, which hipIpcOpenMemHandle
-    // maps for the current device.
+    // instead of leaving earlier copies in flight behind an error.
     HipDeviceGuard device_guard;
-    std::vector<uint64_t> dest_addrs(tasks.size());
-    std::vector<int> device_ids(tasks.size(), -1);
+    std::vector<Prepared> prepared(tasks.size());
+    PrepareCache cache;
     Status status = Status::OK();
     for (size_t i = 0; i < tasks.size() && status.ok(); ++i) {
-        const TransferRequest& request = *tasks[i].second;
-        dest_addrs[i] = request.target_offset;
-        if (setDeviceContext(request.source, device_ids[i]) != 0) {
-            status = Status::InvalidArgument("failed to set device context");
-        } else if (request.target_id != LOCAL_SEGMENT_ID &&
-                   relocateSharedMemoryAddress(dest_addrs[i], request.length,
-                                               request.target_id)) {
-            status = Status::Memory("device memory not registered");
-        }
+        status = prepareRequest(*tasks[i].second, prepared[i], cache);
     }
 
-    std::map<int, std::vector<Slice*>> device_slices;
+    std::map<int, std::vector<Prepared*>> device_items;
     for (size_t i = 0; i < tasks.size(); ++i) {
         TransferTask& task = *tasks[i].first;
         const TransferRequest& request = *tasks[i].second;
+        Prepared& p = prepared[i];
         task.total_bytes = request.length;
 
         Slice* slice = getSliceCache().allocate();
         slice->source_addr = (char*)request.source;
-        slice->local.dest_addr = (char*)dest_addrs[i];
+        slice->local.dest_addr =
+            (char*)(request.opcode == TransferRequest::READ ? p.src : p.dst);
         slice->local.hip_event = nullptr;
         slice->length = request.length;
         slice->opcode = request.opcode;
@@ -665,27 +740,28 @@ Status HipTransport::submitTasks(
         slice->cleanup_callback = releaseSliceEvent;
         task.slice_list.push_back(slice);
         __sync_fetch_and_add(&task.slice_count, 1);
+        p.slice = slice;
 
         if (!status.ok()) {
             // Every task gets a failed slice so none reads as COMPLETED.
             slice->markFailed();
             continue;
         }
-        device_slices[device_ids[i]].push_back(slice);
+        device_items[p.device_id].push_back(&p);
     }
 
     // A failure on one device fails only its slices: copies already enqueued
     // on other devices stay tracked by their events, and the first error is
     // returned.
-    for (auto& [device_id, slices] : device_slices) {
+    for (auto& [device_id, items] : device_items) {
         Status device_status = Status::OK();
         if (!checkHip(hipSetDevice(device_id),
                       "HipTransport: failed to set device context")) {
-            for (Slice* slice : slices) slice->markFailed();
+            for (Prepared* p : items) p->slice->markFailed();
             device_status =
                 Status::InvalidArgument("failed to set device context");
         } else {
-            device_status = submitDeviceCopies(device_id, slices);
+            device_status = submitDeviceCopies(device_id, items);
         }
         if (status.ok()) status = device_status;
     }
@@ -695,8 +771,8 @@ Status HipTransport::submitTasks(
     // condition variable and never call getTransferStatus, which is what
     // finishes a slice here. Finish the copies before returning instead, as
     // before submission became asynchronous.
-    for (auto& [device_id, slices] : device_slices) {
-        for (Slice* slice : slices) finishSlice(slice, true);
+    for (auto& [device_id, items] : device_items) {
+        for (Prepared* p : items) finishSlice(p->slice, true);
     }
 #endif
     return status;
@@ -791,7 +867,20 @@ int HipTransport::registerLocalMemory(void* addr, size_t length,
                                       bool remote_accessible,
                                       bool update_metadata) {
     std::lock_guard<std::mutex> lock(register_mutex_);
+    int rc = registerLocked(addr, length, location, remote_accessible);
+    if (rc == 0 && registered_addr_to_base_.count((uint64_t)addr)) {
+        const int device = pointerDevice(addr);
+        if (device >= 0) {
+            RWSpinlock::WriteGuard guard(local_regions_lock_);
+            local_regions_[(uint64_t)addr] = {(uint64_t)addr + length, device};
+        }
+    }
+    return rc;
+}
 
+int HipTransport::registerLocked(void* addr, size_t length,
+                                 const std::string& location,
+                                 bool remote_accessible) {
     if (globalConfig().trace) {
         LOG(INFO) << "register memory: addr " << addr << ", length " << length;
     }
@@ -986,6 +1075,10 @@ int HipTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
     uint64_t base = alias_it->second;
     registered_addr_to_base_.erase(alias_it);
     skipped_addrs_.erase((uint64_t)addr);
+    {
+        RWSpinlock::WriteGuard guard(local_regions_lock_);
+        local_regions_.erase((uint64_t)addr);
+    }
     // Both maps are updated in pairs under this mutex, so the base always
     // has a refcount entry here. Only the last alias removes the shared
     // registration, whether it is keyed by IPC allocation base or fabric
@@ -1000,13 +1093,23 @@ int HipTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
 
 int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                                               uint64_t length,
-                                              uint64_t target_id) {
+                                              uint64_t target_id,
+                                              RelocatedBuffer* buffer) {
     auto desc = metadata_->getSegmentDescByID(target_id);
+    if (!desc) {
+        LOG(ERROR) << "HipTransport: unknown segment " << target_id;
+        return ERR_INVALID_ARGUMENT;
+    }
 
     // Search for matching buffer entry
     for (auto& entry : desc->buffers) {
         if (!entry.shm_name.empty() && entry.addr <= dest_addr &&
             dest_addr + length <= entry.addr + entry.length) {
+            auto found = [&](uint64_t mapped) {
+                dest_addr = dest_addr - entry.addr + mapped;
+                if (buffer) *buffer = {entry.addr, entry.length, mapped};
+                return 0;
+            };
             // Check if already remapped (shared lock)
             remap_lock_.lockShared();
             if (remap_entries_.count(std::make_pair(target_id, entry.addr))) {
@@ -1014,8 +1117,7 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                     remap_entries_[std::make_pair(target_id, entry.addr)]
                         .shm_addr;
                 remap_lock_.unlockShared();
-                dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
-                return 0;
+                return found((uint64_t)shm_addr);
             }
             remap_lock_.unlockShared();
 
@@ -1024,7 +1126,7 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
             // misses here and fails on the IPC path below.
             if (!use_fabric_mem_ &&
                 isLocalIpcExport(entry.addr, entry.shm_name)) {
-                return 0;
+                return found(entry.addr);
             }
 
             RWSpinlock::WriteGuard lock_guard(remap_lock_);
@@ -1061,8 +1163,7 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
             // Calculate relocated address
             auto shm_addr =
                 remap_entries_[std::make_pair(target_id, entry.addr)].shm_addr;
-            dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
-            return 0;
+            return found((uint64_t)shm_addr);
         }
     }
     LOG(ERROR) << "Requested address " << (void*)dest_addr << " to "
