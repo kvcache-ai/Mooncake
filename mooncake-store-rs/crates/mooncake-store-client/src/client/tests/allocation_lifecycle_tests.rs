@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-#[ignore = "known late-publication race: expired absence does not fence a delayed CAS"]
 fn expired_pending_publication_cannot_publish_after_owner_reuses_span() {
     struct BeforePublishGate {
         inner: Arc<dyn RouteDirectory>,
@@ -121,33 +120,13 @@ fn expired_pending_publication_cannot_publish_after_owner_reuses_span() {
     }
     let published = pending_write.join().expect("writer should finish");
     recovered.expect("recovery should run");
-    if replacement.is_ok() {
-        assert_eq!(
-            owner
-                .get("late-publication-replacement")
-                .expect("replacement must remain readable"),
-            b"abcdefghijklmnop",
-        );
-    }
-    if let Ok(published) = published {
-        if let Ok(replacement) = replacement {
-            assert_ne!(
-                published.replicas[0].allocation_id,
-                replacement.replicas[0].allocation_id,
-            );
-            assert_eq!(
-                published.replicas[0].segment_offset, replacement.replicas[0].segment_offset,
-                "test must exercise actual physical span reuse",
-            );
-        }
-        assert_eq!(
-            writer
-                .get("late-publication")
-                .expect("a successful put must remain readable"),
-            b"0123456789abcdef",
-            "expired publication must not publish an allocation already reused by the owner",
-        );
-    }
+    published.expect("the delayed CAS should succeed");
+    assert_eq!(
+        writer.get("late-publication").unwrap(),
+        b"0123456789abcdef",
+        "the delayed CAS must still reference the original bytes",
+    );
+    assert!(replacement.is_err(), "the only span is still reserved");
 }
 
 #[test]

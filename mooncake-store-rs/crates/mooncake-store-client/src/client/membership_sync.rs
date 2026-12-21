@@ -159,6 +159,7 @@ impl AsyncReplicaTrackHandle {
     }
 
     fn spawn(
+        owner: Arc<StorageOwnerState>,
         runtime: &ClientRuntimeId,
         metadata: Arc<dyn MetadataBackend>,
         control_client: Arc<ControlPlaneClient>,
@@ -172,12 +173,13 @@ impl AsyncReplicaTrackHandle {
         let thread = std::thread::Builder::new()
             .name(format!("mooncake-replica-track-{stable_id}"))
             .spawn(move || {
-                loop {
-                    if shutdown_rx.try_recv().is_ok() {
-                        break;
+                let mut last_check = Instant::now();
+                while shutdown_rx.try_recv().is_err() {
+                    if last_check.elapsed() >= ASYNC_REPLICA_TRACK_RECV_TIMEOUT {
+                        owner.check_unknown_publications();
+                        last_check = Instant::now();
                     }
-                    let mut routes = match receiver.recv_timeout(ASYNC_REPLICA_TRACK_RECV_TIMEOUT)
-                    {
+                    let mut routes = match receiver.recv_timeout(ASYNC_REPLICA_TRACK_RECV_TIMEOUT) {
                         Ok(routes) => routes,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,

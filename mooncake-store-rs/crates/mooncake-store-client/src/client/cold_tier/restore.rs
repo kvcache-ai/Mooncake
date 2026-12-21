@@ -809,6 +809,7 @@ fn execute_restore_promotion(client: &StoreClient, task: &RestorePromotionTask) 
         Ok(cas) => cas,
         Err(error) => {
             client.handle_route_publish_error(
+                &next.key,
                 &error,
                 &reservations,
                 None,

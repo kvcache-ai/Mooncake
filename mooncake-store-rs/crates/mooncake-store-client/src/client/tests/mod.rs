@@ -21053,9 +21053,19 @@ fn internal_allocator_and_store_state_cover_edge_cases() {
 
 #[test]
 fn drain_stale_release_waits_for_pending_publish_deadline() {
+    check_drain_pending_publish_deadline(RouteControlMode::MetadataOnly);
+}
+
+#[test]
+fn drain_retains_expired_publication_until_explicit_release() {
+    check_drain_pending_publish_deadline(RouteControlMode::EmbeddedWrh);
+}
+
+fn check_drain_pending_publish_deadline(mode: RouteControlMode) {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("pending-deadline-store"));
     let client = StoreClientBuilder::new(metadata, "pending-deadline-store")
+        .route_control(mode)
         .state(ClientLifecycleState::Active)
         .label("pool", "pool-a")
         .label("storage", "true")
@@ -21083,12 +21093,21 @@ fn drain_stale_release_waits_for_pending_publish_deadline() {
     );
 
     sleep(Duration::from_millis(400));
-    assert_eq!(
-        client
-            .release_stale_local_allocations(&BTreeSet::new())
-            .expect("expired pending reservation should be released"),
-        1
-    );
+    let released = client
+        .release_stale_local_allocations(&BTreeSet::new())
+        .expect("drain should check the expired reservation");
+    if mode == RouteControlMode::EmbeddedWrh {
+        assert_eq!(released, 0);
+        {
+            let allocator = client.allocator.lock();
+            assert_eq!(allocator.usage_bytes().0, 64);
+            assert_eq!(allocator.unknown_bytes, 64);
+        }
+        client.release_reservation_or_enqueue(&reservation, "writer aborted");
+    } else {
+        assert_eq!(released, 1);
+    }
+    assert_eq!(client.allocator.lock().usage_bytes().0, 0);
     assert!(
         client
             .allocator
@@ -22507,7 +22526,7 @@ fn orphaned_pending_allocation_reclaims_after_publication_deadline() {
 }
 
 #[test]
-fn pending_publication_recovery_releases_absent_identity_without_candidate_scan() {
+fn pending_publication_recovery_retains_absent_identity_without_candidate_scan() {
     let _metrics_guard = metrics_test_lock().lock();
     reset_metrics();
     let metadata = Arc::new(InMemoryMetadataBackend::new());
@@ -22547,16 +22566,20 @@ fn pending_publication_recovery_releases_absent_identity_without_candidate_scan(
         owner
             .recover_due_pending_publications()
             .expect("absent pending publication recovery should succeed"),
-        1,
-        "only the exact confirmed-absent allocation should release"
+        0,
+        "absence cannot fence a delayed publish"
     );
-    assert_eq!(client.allocator.lock().usage_bytes().0, 0);
-    assert!(client
+    assert_eq!(
+        client.allocator.lock().usage_bytes().0,
+        reservation.length_bytes
+    );
+    assert!(!client
         .allocator
         .lock()
         .pending_allocations(now_ms())
         .is_empty());
-    assert_eq!(reservation.length_bytes, 16);
+    client.release_reservation_or_enqueue(&reservation, "writer aborted");
+    assert_eq!(client.allocator.lock().usage_bytes().0, 0);
 
     assert_eq!(
         directory.bounded_reads(),
@@ -22985,7 +23008,23 @@ fn delete_pending_queue_backpressure_preserves_pending_publication_recovery() {
         client
             .storage_owner
             .recover_due_pending_publications()
-            .expect("the retained fence must remain recoverable"),
+            .expect("absence alone must retain the fence"),
+        0
+    );
+    assert_eq!(client.allocator.lock().usage_bytes().0, 16);
+    client.storage_owner.pending_deletes.lock().entries.clear();
+    assert_eq!(
+        client
+            .storage_owner
+            .enqueue_delete_pending(std::slice::from_ref(&entry))
+            .expect("the retried notification should be accepted"),
+        1
+    );
+    assert_eq!(
+        client
+            .storage_owner
+            .process_pending_deletes(1)
+            .expect("the confirmed delete should release the retained generation"),
         1
     );
     assert_eq!(client.allocator.lock().usage_bytes().0, 0);

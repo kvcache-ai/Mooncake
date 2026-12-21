@@ -670,6 +670,7 @@ impl StoreClient {
                 Ok(cas) => cas,
                 Err(error) => {
                     self.handle_route_publish_error(
+                        &route.key,
                         &error,
                         &reservations,
                         quota_reservation.as_ref(),
@@ -706,6 +707,7 @@ impl StoreClient {
                         Ok(cas) => cas,
                         Err(error) => {
                             self.handle_route_publish_error(
+                                &route.key,
                                 &error,
                                 &reservations,
                                 quota_reservation.as_ref(),
@@ -1318,6 +1320,7 @@ impl StoreClient {
                 Ok(cas) => cas,
                 Err(error) => {
                     self.handle_route_publish_error(
+                        &next_route.key,
                         &error,
                         &reservations,
                         None,

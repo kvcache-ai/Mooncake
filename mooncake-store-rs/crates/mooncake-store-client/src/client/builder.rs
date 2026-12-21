@@ -811,6 +811,7 @@ impl StoreClientBuilder {
             storage_owner.clone(),
         )?;
         let async_replica_tracking = AsyncReplicaTrackHandle::spawn(
+            storage_owner.clone(),
             &runtime,
             runtime_metadata.clone(),
             control_client.clone(),

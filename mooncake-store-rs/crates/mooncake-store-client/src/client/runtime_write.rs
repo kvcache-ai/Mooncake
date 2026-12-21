@@ -1682,8 +1682,9 @@ impl StoreClient {
         let mut cas_results = match cas_results_result {
             Ok(results) => results,
             Err(error) => {
-                for entry in &prepared {
+                for (entry, pending) in prepared.iter().zip(&routes) {
                     self.handle_route_publish_error(
+                        &pending.route.key,
                         &error,
                         &entry.reservations,
                         entry.quota_reservation.as_ref(),
@@ -1825,6 +1826,7 @@ impl StoreClient {
                 }
                 Err(error) => {
                     self.handle_route_publish_error(
+                        &pending.route.key,
                         &error,
                         &prepared[index].reservations,
                         prepared[index].quota_reservation.as_ref(),
