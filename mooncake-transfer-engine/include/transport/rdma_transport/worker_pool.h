@@ -171,6 +171,9 @@ class WorkerPool {
     static bool shouldRetrySlice(Transport::Slice *slice);
 
     size_t failCancelledSlices(SliceList &slice_list);
+    size_t failLeftoverCancelledSlices(
+        SliceList &slice_list, uint64_t worker_cancel_epoch,
+        std::unique_lock<std::mutex> *endpoint_lifecycle_lock = nullptr);
 
     void refreshPublishedLocalTopology();
     GidRefreshResult refreshPublishedLocalGid();

@@ -1422,6 +1422,9 @@ void WorkerPool::performPostSend(int thread_id) {
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
             }
 #endif
+            // This includes short posts, zero DCI/CQ credit, target-id splits,
+            // and ACC-gated leftovers.
+            failLeftoverCancelledSlices(entry.second, worker_cancel_epoch);
             continue;
         }
         auto endpoint_lifecycle_lock =
@@ -1602,12 +1605,8 @@ void WorkerPool::performPostSend(int thread_id) {
         }
         // This includes short posts, a rejected chain, and zero CQ credit.
         // No terminal callbacks under the endpoint lifecycle lock.
-        if (!entry.second.empty() &&
-            Transport::BatchDesc::cancelEpoch() != worker_cancel_epoch) {
-            if (endpoint_lifecycle_lock.owns_lock())
-                endpoint_lifecycle_lock.unlock();
-            failCancelledSlices(entry.second);
-        }
+        failLeftoverCancelledSlices(entry.second, worker_cancel_epoch,
+                                    &endpoint_lifecycle_lock);
 #endif
     }
 
@@ -3033,6 +3032,19 @@ size_t WorkerPool::failCancelledSlices(SliceList &slice_list) {
         << "Worker: dropped " << dropped << " unposted cancelled slices on "
         << context_.deviceName();
     return dropped;
+}
+
+size_t WorkerPool::failLeftoverCancelledSlices(
+    SliceList &slice_list, uint64_t worker_cancel_epoch,
+    std::unique_lock<std::mutex> *endpoint_lifecycle_lock) {
+    if (slice_list.empty() ||
+        Transport::BatchDesc::cancelEpoch() == worker_cancel_epoch) {
+        return 0;
+    }
+    if (endpoint_lifecycle_lock && endpoint_lifecycle_lock->owns_lock()) {
+        endpoint_lifecycle_lock->unlock();
+    }
+    return failCancelledSlices(slice_list);
 }
 
 bool WorkerPool::isLocalWcFailure(const ibv_wc &wc) {
