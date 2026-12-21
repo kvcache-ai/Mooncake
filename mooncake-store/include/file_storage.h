@@ -228,6 +228,18 @@ class FileStorage {
      */
     bool ReleaseBuffer(uint64_t batch_id);
 
+    /**
+     * @brief Whether the configured offload backend will submit O_DIRECT or
+     * io_uring fixed-buffer I/O against Store segments and the staging buffer
+     * (so Ascend must avoid VM_PFNMAP aclrtMallocHost pages).
+     *
+     * Gated on USE_URING and uring_supported (defaulting to
+     * UringFile::is_supported) so builds or kernels without io_uring stay on
+     * the default POSIX allocator.
+     */
+    static bool NeedsDirectIOMemory(const FileStorageConfig& config,
+                                    bool (*uring_supported)() = nullptr);
+
    private:
     friend class FileStorageTest;
 #ifdef USE_URING
