@@ -61,7 +61,9 @@ void ResetMocks() {
     g_current_device = 0;
     g_provider_agent_mode = false;
     g_provider_use_fabric_mem = false;
+    unsetenv("MC_ASCEND_ENABLE_USE_FABRIC_MEM");
     unsetenv("ASCEND_ENABLE_USE_FABRIC_MEM");
+    unsetenv("MC_ASCEND_USE_SHMEM");
     unsetenv("ASCEND_USE_SHMEM");
 }
 
@@ -137,10 +139,24 @@ class AscendAllocatorTest : public ::testing::Test {
     void TearDown() override {
         ascend_allocator_set_config_provider(nullptr, nullptr);
         ContextManager::getInstance().finalize();
+        unsetenv("MC_ASCEND_USE_SHMEM");
         unsetenv("ASCEND_USE_SHMEM");
+        unsetenv("MC_ASCEND_ENABLE_USE_FABRIC_MEM");
         unsetenv("ASCEND_ENABLE_USE_FABRIC_MEM");
     }
 };
+
+TEST_F(AscendAllocatorTest, AgentModeStoreChunkCapSplitsAcrossDevices) {
+    g_device_count = 4;
+    ASSERT_TRUE(ContextManager::getInstance().initialize());
+    ascend_allocator_set_runtime_flags(true, false);
+    EXPECT_EQ(ascend_agent_mode_store_chunk_cap(4096), 1024u);
+
+    g_device_count = 8;
+    ContextManager::getInstance().finalize();
+    ASSERT_TRUE(ContextManager::getInstance().initialize());
+    EXPECT_EQ(ascend_agent_mode_store_chunk_cap(8192), 1024u);
+}
 
 TEST_F(AscendAllocatorTest, RuntimeFlagsSelectHostAllocation) {
     ascend_allocator_set_runtime_flags(false, false);
@@ -226,6 +242,98 @@ TEST_F(AscendAllocatorTest, SharedHostMemoryPublishesImportableHandle) {
     EXPECT_NE(handle.rfind("/proc/", 0), std::string::npos);
     ascend_free_memory("ascend", ptr);
     unsetenv("ASCEND_USE_SHMEM");
+}
+
+TEST_F(AscendAllocatorTest, McAscendEnvTakesPrecedenceOverLegacy) {
+    ascend_allocator_set_runtime_flags(false, false);
+    setenv("ASCEND_USE_SHMEM", "0", 1);
+    setenv("MC_ASCEND_USE_SHMEM", "1", 1);
+    void* ptr = ascend_allocate_memory(4096, "ascend");
+    ASSERT_NE(ptr, nullptr);
+    std::string handle;
+    EXPECT_TRUE(ascend_get_shared_host_handle(ptr, &handle));
+    ascend_free_memory("ascend", ptr);
+}
+
+TEST_F(AscendAllocatorTest, UseHostMmapAllocatesPrivateMmapWithoutAclMalloc) {
+    ascend_allocator_set_runtime_flags(false, false);
+    void* ptr = ascend_allocate_memory(4096, "ascend", /*use_host_mmap=*/true);
+    ASSERT_NE(ptr, nullptr);
+    EXPECT_EQ(g_malloc_host_calls, 0);
+    EXPECT_TRUE(ascend_is_store_memory(ptr, 4096));
+    std::string handle;
+    EXPECT_FALSE(ascend_get_shared_host_handle(ptr, &handle));
+
+    ascend_free_memory("ascend", ptr);
+    EXPECT_EQ(g_free_host_calls, 0);
+}
+
+TEST_F(AscendAllocatorTest, BestEffortPriorityOrder) {
+    ascend_allocator_set_runtime_flags(false, false);
+
+    // Tier 4: baseline uses aclrtMallocHost.
+    size_t actual = 0;
+    void* baseline =
+        ascend_allocate_memory_best_effort(4096, "ascend", &actual);
+    ASSERT_NE(baseline, nullptr);
+    EXPECT_EQ(actual, 4096u);
+    EXPECT_EQ(g_malloc_host_calls, 1);
+    ascend_free_memory("ascend", baseline);
+    EXPECT_EQ(g_free_host_calls, 1);
+
+    // Tier 3: use_host_mmap selects private mmap + THP without aclrtMallocHost.
+    actual = 0;
+    void* mmap_ptr = ascend_allocate_memory_best_effort(
+        4096, "ascend", &actual, nullptr, 0, false, /*use_host_mmap=*/true);
+    ASSERT_NE(mmap_ptr, nullptr);
+    EXPECT_EQ(actual, 4096u);
+    EXPECT_EQ(g_malloc_host_calls, 1);
+    EXPECT_TRUE(ascend_is_store_memory(mmap_ptr, 4096));
+    std::string handle;
+    EXPECT_FALSE(ascend_get_shared_host_handle(mmap_ptr, &handle));
+    ascend_free_memory("ascend", mmap_ptr);
+    EXPECT_EQ(g_free_host_calls, 1);
+
+    // Tier 2: caller-provided host_alloc (HugeTLB) takes precedence over
+    // use_host_mmap and MC_ASCEND_USE_SHMEM.
+    static int host_alloc_calls = 0;
+    host_alloc_calls = 0;
+    auto fake_hugetlb = [](size_t size, size_t, bool) -> void* {
+        ++host_alloc_calls;
+        return std::malloc(size);
+    };
+    setenv("MC_ASCEND_USE_SHMEM", "1", 1);
+    actual = 0;
+    void* hugetlb_ptr = ascend_allocate_memory_best_effort(
+        4096, "ascend", &actual, fake_hugetlb, 2 * 1024 * 1024, false,
+        /*use_host_mmap=*/true);
+    ASSERT_NE(hugetlb_ptr, nullptr);
+    EXPECT_EQ(actual, 4096u);
+    EXPECT_EQ(host_alloc_calls, 1);
+    EXPECT_EQ(g_malloc_host_calls, 1);
+    std::free(hugetlb_ptr);
+    unsetenv("MC_ASCEND_USE_SHMEM");
+
+    // ubshmem without FabricMem must fail even if host_alloc is supplied.
+    actual = 0;
+    void* ubshmem_ptr = ascend_allocate_memory_best_effort(
+        4096, "ubshmem", &actual, fake_hugetlb, 2 * 1024 * 1024, false,
+        /*use_host_mmap=*/true);
+    EXPECT_EQ(ubshmem_ptr, nullptr);
+    EXPECT_EQ(actual, 0u);
+    EXPECT_EQ(host_alloc_calls, 1);
+
+    // Tier 1: FabricMem takes precedence over host_alloc and use_host_mmap.
+    g_provider_agent_mode = false;
+    g_provider_use_fabric_mem = true;
+    ascend_allocator_set_config_provider(&AgentModeProvider,
+                                         &FabricMemProvider);
+    actual = 0;
+    (void)ascend_allocate_memory_best_effort(4096, "ascend", &actual,
+                                             fake_hugetlb, 2 * 1024 * 1024,
+                                             false, /*use_host_mmap=*/true);
+    EXPECT_EQ(host_alloc_calls, 1);
+    EXPECT_EQ(g_malloc_host_calls, 1);
 }
 
 }  // namespace

@@ -29,6 +29,8 @@ namespace tent {
 
 constexpr int32_t kAscendDefaultTransferTimeoutMs = 10000;
 constexpr int32_t kAscendDefaultBasePort = 20000;
+constexpr size_t kAscendDefaultThreadPoolSize = 16;
+constexpr size_t kAscendMaxThreadPoolSize = 32;
 // Disconnect timeout used when aborting the HIXL sessions of a timed-out route.
 // A caller-judged timeout must Disconnect the peer: HIXL never reports TIMEOUT
 // itself and has no cancel API, and Disconnect is what aborts the in-flight
@@ -37,13 +39,18 @@ constexpr int32_t kAscendTimeoutDisconnectMs = 1000;
 constexpr const char* kDefaultLocalCommRes = R"({"version":"1.3"})";
 constexpr const char* kHixlNameAttr = "hixl_name";
 constexpr const char* kHixlNamesAttr = "hixl_names";
+constexpr const char* kHixlPhysicalIdsAttr = "hixl_physical_ids";
+constexpr const char* kHixlBootIdAttr = "hixl_boot_id";
 
 struct AscendDirectOptions {
     int32_t transfer_timeout_ms = kAscendDefaultTransferTimeoutMs;
     int32_t base_port = kAscendDefaultBasePort;
+    size_t thread_pool_size = kAscendDefaultThreadPoolSize;
     bool agent_mode = false;
     bool store_te_init = false;
     bool use_fabric_mem = false;
+    bool use_shmem = false;
+    bool standalone_pairwise = false;
     bool roce_mode = false;
     std::string rdma_tc;
     std::string rdma_sl;
@@ -51,7 +58,9 @@ struct AscendDirectOptions {
     std::string global_resource_config;
 };
 
+const char* GetAscendEnv(const char* primary, const char* fallback = nullptr);
 bool ParseEnvEnabled(const char* name);
+bool ParseEnvEnabled(const char* primary, const char* fallback);
 
 // TE support for configuring HIXL's comm_resource_config.nic_topo_path in the
 // (already role-resolved) GlobalResourceConfig: fills it from the custom
@@ -107,6 +116,24 @@ class HixlNameResolver {
     // segment publishes no engine name.
     const std::string& Resolve(uint64_t dest_addr) const;
 
+    // Endpoint indices whose buffers cover the whole [dest, dest+length),
+    // deduplicated in registration order (primary first). One published name
+    // yields {0}. Empty means the caller should use Resolve() for the legacy
+    // point match.
+    void CoveringNameIndices(uint64_t dest_addr, size_t length,
+                             std::vector<size_t>& out) const;
+    std::vector<size_t> CoveringNameIndices(uint64_t dest_addr,
+                                            size_t length) const;
+
+    size_t NameCount() const { return names_.size(); }
+    const std::string& NameAt(size_t index) const;
+    int32_t PhysicalIdAt(size_t index) const;
+    const std::string& BootId() const { return boot_id_; }
+    // True when no two ranges partially overlap (any overlapping entries share
+    // identical [begin, begin+length)), so every slice within a buffer covers
+    // the exact same set of engine indices.
+    bool HasUniformRanges() const { return uniform_ranges_; }
+
    private:
     struct BufferRange {
         uint64_t begin;
@@ -115,7 +142,10 @@ class HixlNameResolver {
     };
 
     std::vector<std::string> names_;
+    std::vector<int32_t> physical_ids_;
+    std::string boot_id_;
     std::vector<BufferRange> ranges_;
+    bool uniform_ranges_{true};
 
     static const std::string empty_;
 };

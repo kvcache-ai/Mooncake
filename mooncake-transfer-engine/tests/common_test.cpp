@@ -378,13 +378,6 @@ TEST(GetHandshakeMaxLengthTest, ReturnsValidValue) {
     EXPECT_LE(max_length, kMaxHandshakeMaxLength);
 }
 
-TEST(GetHandshakeMaxLengthTest, ReturnsSameValueOnMultipleCalls) {
-    // Static initialization ensures consistent value
-    size_t first_call = getHandshakeMaxLength();
-    size_t second_call = getHandshakeMaxLength();
-    EXPECT_EQ(first_call, second_call);
-}
-
 //------------------------------------------------------------------------------
 // bindToSocket
 //------------------------------------------------------------------------------

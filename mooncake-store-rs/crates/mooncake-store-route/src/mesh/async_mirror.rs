@@ -503,6 +503,8 @@ mod tests {
 
         fn reconcile_suspects(&self, _leases: &[ClientLease]) {}
 
+        fn clear_suspect(&self, _runtime: &ClientRuntimeId) {}
+
         fn is_suspect(&self, _runtime: &ClientRuntimeId) -> bool {
             false
         }
@@ -537,6 +539,7 @@ mod tests {
             key: key.clone(),
             expected: None,
             next: Some(ObjectRoute {
+                storage_policy: None,
                 key,
                 namespace: None,
                 logical_key: None,

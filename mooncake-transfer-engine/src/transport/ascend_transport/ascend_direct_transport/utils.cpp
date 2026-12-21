@@ -15,7 +15,6 @@
 
 #include "transport/ascend_transport/ascend_direct_transport/utils.h"
 
-#include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
@@ -182,11 +181,12 @@ bool IsRoceModeEnabled() {
         LOG(WARNING) << "HCCL_INTRA_ROCE_ENABLE is not valid, value:"
                      << roce_enable_str;
     }
-    char* global_resource_config = std::getenv("ASCEND_GLOBAL_RESOURCE_CONFIG");
+    const char* global_resource_config = getEnvWithFallback(
+        "MC_ASCEND_GLOBAL_RESOURCE_CONFIG", "ASCEND_GLOBAL_RESOURCE_CONFIG");
     std::string resolved =
         ResolveAscendGlobalResourceConfig(global_resource_config);
-    LOG(INFO) << "[AscendTE] resolved ASCEND_GLOBAL_RESOURCE_CONFIG "
-                 "(protocol_desc): "
+    LOG(INFO) << "[AscendTE] resolved MC_ASCEND_GLOBAL_RESOURCE_CONFIG/"
+                 "ASCEND_GLOBAL_RESOURCE_CONFIG (protocol_desc): "
               << (resolved.empty() ? "(none)" : resolved);
     if (HasRoceProtocolDescInGlobalResourceConfig(resolved.c_str())) {
         return true;
@@ -377,6 +377,58 @@ std::string InjectNicTopoPathFromCustomTopoEnvTe(
     LOG(INFO) << "[AscendTE] comm_resource_config.nic_topo_path is empty, "
                  "injecting MC_CUSTOM_TOPO_JSON: "
               << custom_topo_json;
+    return SerializeCompactJson(root);
+}
+
+uint16_t AdxlRoceListenPort(uint16_t hixl_port) {
+    constexpr int kShift = 10000;
+    if (hixl_port <= static_cast<uint16_t>(65535 - kShift)) {
+        return static_cast<uint16_t>(hixl_port + kShift);
+    }
+    return static_cast<uint16_t>(hixl_port - kShift);
+}
+
+std::string InjectRoceListenPortIfMissing(const std::string& resolved_config,
+                                          uint16_t listen_port) {
+    constexpr const char* kListenPortKey = "listen_port";
+    constexpr const char* kListenPortFlatKey =
+        "comm_resource_config.listen_port";
+
+    Json::Value root;
+    if (resolved_config.empty()) {
+        root = Json::Value(Json::objectValue);
+    } else {
+        Json::CharReaderBuilder builder;
+        builder["collectComments"] = false;
+        std::string errs;
+        const std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+        if (!reader->parse(resolved_config.c_str(),
+                           resolved_config.c_str() + resolved_config.size(),
+                           &root, &errs) ||
+            !root.isObject()) {
+            return resolved_config;
+        }
+    }
+
+    if (root.isMember(kListenPortFlatKey) &&
+        !root[kListenPortFlatKey].isNull()) {
+        return resolved_config;
+    }
+    if (root.isMember(kCommResourceConfigKey) &&
+        root[kCommResourceConfigKey].isObject() &&
+        root[kCommResourceConfigKey].isMember(kListenPortKey) &&
+        !root[kCommResourceConfigKey][kListenPortKey].isNull()) {
+        return resolved_config;
+    }
+
+    if (root.isMember(kCommResourceConfigKey) &&
+        root[kCommResourceConfigKey].isObject()) {
+        root[kCommResourceConfigKey][kListenPortKey] =
+            static_cast<int>(listen_port);
+        root.removeMember(kListenPortFlatKey);
+    } else {
+        root[kListenPortFlatKey] = static_cast<int>(listen_port);
+    }
     return SerializeCompactJson(root);
 }
 

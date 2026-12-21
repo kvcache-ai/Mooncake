@@ -843,8 +843,28 @@ int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
 
     if (!reserveQuota(qp_index, wr_count, cqe_count)) return 0;
 
-    std::vector<ibv_send_wr> wr_list(wr_count, ibv_send_wr{});
-    std::vector<ibv_sge> sge_list(sge_count);
+    thread_local bool tl_post_buf_in_use = false;
+    thread_local std::vector<ibv_send_wr> tl_wr_list;
+    thread_local std::vector<ibv_sge> tl_sge_list;
+    std::vector<ibv_send_wr> local_wr_list;
+    std::vector<ibv_sge> local_sge_list;
+    const bool use_tl = !tl_post_buf_in_use;
+    struct TlBufGuard {
+        bool& flag;
+        bool active;
+        ~TlBufGuard() {
+            if (active) flag = false;
+        }
+    } tl_guard{tl_post_buf_in_use, use_tl};
+    if (use_tl) tl_post_buf_in_use = true;
+    auto& wr_list = use_tl ? tl_wr_list : local_wr_list;
+    auto& sge_list = use_tl ? tl_sge_list : local_sge_list;
+    if (wr_list.size() < static_cast<size_t>(wr_count)) {
+        wr_list.resize(static_cast<size_t>(wr_count));
+    }
+    if (sge_list.size() < static_cast<size_t>(sge_count)) {
+        sge_list.resize(static_cast<size_t>(sge_count));
+    }
     ibv_send_wr* bad_wr = nullptr;
     int sge_idx = 0;
 
@@ -852,6 +872,7 @@ int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
     for (int wr_idx = 0; wr_idx < wr_count; ++wr_idx) {
         auto current = slice_list[wr_idx];
         auto& wr = wr_list[wr_idx];
+        wr = ibv_send_wr{};
         for (int sge_off = 0; sge_off < kSgeEntries; ++sge_off) {
             auto& sge = sge_list[sge_idx + sge_off];
             sge.addr = (uint64_t)current->source_addr;
@@ -975,6 +996,41 @@ size_t RdmaEndPoint::acknowledge(
     } while (current != slice);
     cancelQuota(qp_index, num_entries, cqe_entries);
     return num_entries;
+}
+
+size_t RdmaEndPoint::acknowledgeBatch(
+    int qp_index, RdmaSlice* const* slices, size_t slice_count,
+    TransferStatusEnum status, const std::function<void(RdmaSlice*)>& on_swept,
+    uint8_t* out_transitioned) {
+    if (slice_count == 0) return 0;
+    if (out_transitioned) {
+        memset(out_transitioned, 0, slice_count * sizeof(uint8_t));
+    }
+    size_t total_entries = 0;
+    RWSpinlock::ReadGuard guard(lock_);
+    if (qp_index < 0 || qp_index >= (int)slice_queue_.size()) return 0;
+    std::lock_guard<TicketLock> qp_guard(queue_lock_list_[qp_index]);
+    auto& queue = slice_queue_[qp_index];
+    for (size_t i = 0; i < slice_count; ++i) {
+        RdmaSlice* slice = slices[i];
+        if (!queue.contains(slice)) continue;
+        RdmaSlice* current = nullptr;
+        do {
+            current = queue.pop();
+            if (!current) break;
+            ++total_entries;
+            if (current != slice && on_swept) on_swept(current);
+            const bool transitioned = updateSliceStatus(current, status);
+            if (current == slice && out_transitioned) {
+                out_transitioned[i] = transitioned ? 1 : 0;
+            }
+        } while (current != slice);
+    }
+    if (total_entries > 0) {
+        cancelQuota(qp_index, static_cast<int>(total_entries),
+                    static_cast<int>(total_entries));
+    }
+    return total_entries;
 }
 
 size_t RdmaEndPoint::markPrefix(

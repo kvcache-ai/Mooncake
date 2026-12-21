@@ -1,14 +1,14 @@
 use super::super::{
     cold_tier_device_id, current_time_ms, refresh_cold_tier_device_cache, registry, CasResult,
-    ColdObjectWrite, ColdTierCleanupGuard, ColdTierCleanupManager, ColdTierDeviceRecord,
-    ColdTierOffloadManager, ColdTierOffloadMode, ColdTierOffloadPriorityConfig,
-    ColdTierOffloadRunGuard, ColdTierPendingOffloadPolicy, FreeSchedulerState, ObjectKey,
-    ObjectRoute, OperationTracker, PendingOffloadCasContext, PendingOffloadCasOutcome,
-    PendingOffloadEntry, PendingOffloadKey, PendingOffloadMaterialization, PendingOffloadPayload,
-    PendingOffloadPrepareOutcome, PendingOffloadQueue, PendingOffloadQueueSnapshot,
-    PendingOffloadReadyRoute, PersistentStorageBackend, Result, RouteCasRequest, RouteState,
-    RouteVersion, StorageOwnerState, StoreError, DEFAULT_PENDING_OFFLOAD_RETRY_BASE_MS,
-    DEFAULT_PENDING_OFFLOAD_RETRY_MAX_MS,
+    ColdBackingIdentity, ColdObjectWrite, ColdTierCleanupGuard, ColdTierCleanupManager,
+    ColdTierDeviceRecord, ColdTierOffloadManager, ColdTierOffloadMode,
+    ColdTierOffloadPriorityConfig, ColdTierOffloadRunGuard, ColdTierPendingOffloadPolicy,
+    FreeSchedulerState, ObjectKey, ObjectRoute, OperationTracker, PendingOffloadCasContext,
+    PendingOffloadCasOutcome, PendingOffloadEntry, PendingOffloadKey,
+    PendingOffloadMaterialization, PendingOffloadPayload, PendingOffloadPrepareOutcome,
+    PendingOffloadQueue, PendingOffloadQueueSnapshot, PendingOffloadReadyRoute,
+    PersistentStorageBackend, Result, RouteCasRequest, RouteState, RouteVersion, StorageOwnerState,
+    StoreError, DEFAULT_PENDING_OFFLOAD_RETRY_BASE_MS, DEFAULT_PENDING_OFFLOAD_RETRY_MAX_MS,
 };
 use super::{
     backend_remove_cold_payload, backend_remove_pending_source, backend_store_cold_payload_batch,
@@ -16,6 +16,7 @@ use super::{
     pending_persistent_backing, persistent_backing_contains_target, persistent_backing_targets,
     pin_local_hot_replica_payload, read_local_hot_replica_payload, same_cold_payload,
 };
+use mooncake_store_core::ColdBackingRoute;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -671,12 +672,21 @@ pub(in super::super) fn prepare_pending_offload_entry(
         }
     };
     let managed_nof = route.nof_backing.is_some();
-    if !transient_nof && !managed_nof && cold_backing.owner != storage_owner.runtime {
+    let physical_nof = !managed_nof
+        && storage_owner
+            .cold_tier_devices
+            .nof_targets
+            .is_physical_target(&cold_backing.cold_tier_id);
+    if !transient_nof
+        && !physical_nof
+        && !managed_nof
+        && cold_backing.owner != storage_owner.runtime
+    {
         storage_owner.sync_route(&route);
         return Ok(PendingOffloadPrepareOutcome::Skipped);
     }
     let device_id = cold_tier_device_id(&cold_backing);
-    let device = if transient_nof || managed_nof {
+    let device = if transient_nof || physical_nof || managed_nof {
         None
     } else {
         let Some(device) = devices.get(device_id).cloned() else {
@@ -753,6 +763,7 @@ pub(in super::super) fn prepare_pending_offload_entry(
             route,
             cold_backing,
             transient_nof,
+            physical_nof,
             managed_nof,
             payload,
             device,
@@ -842,6 +853,10 @@ pub(in super::super) fn materialize_prepared_pending_offload_batch(
             return Err(error);
         }
     };
+    // Keep the sweep's live-index snapshot outside this batch's allocation,
+    // write, publication, rollback, and settlement window. Concurrent
+    // materialization batches can still share read access.
+    let _publication_guard = storage_owner.pending_offloads.publication_gate.read();
     if let Err(error) = reserve_pending_offload_batch(storage_owner, pending) {
         retry_pending_offload_batch(storage_owner, pending);
         return Err(error);
@@ -878,6 +893,8 @@ pub(in super::super) fn materialize_prepared_pending_offload_batch(
     // Write to replica backends (best-effort — failures are logged but don't
     // block the primary offload).
     write_pending_offload_replicas(storage_owner, pending, &mut ready);
+    // Reclaim can observe the new route as soon as the CAS applies.
+    let settlement = storage_owner.pending_offloads.guard_settlement(&ready);
     let cas_tracker = OperationTracker::new("cold_offload_route_cas_batch");
     let cas_results = match cas_pending_offload_routes(storage_owner, pending, &ready) {
         Ok(results) => {
@@ -909,15 +926,13 @@ pub(in super::super) fn materialize_prepared_pending_offload_batch(
     for backing in &outcome.cleanup {
         remove_unpublished_persistent_backing(storage_owner, backing);
     }
-    if let Err(error) = settle_pending_offload_batch(
+    settle_pending_offload_batch(
         storage_owner,
         pending,
         outcome.used_add_bytes,
         outcome.reserved_release_bytes,
-    ) {
-        complete_pending_offload_batch(storage_owner, pending);
-        return Err(error);
-    }
+    )?;
+    drop(settlement);
     // Signal cold restore waiters that new Materialized entries are available for
     // zero-I/O eviction. This is the "proxy execution" notification: offload completed
     // its SSD write, now cold restore can evict the clean entry instantly.
@@ -1092,15 +1107,6 @@ fn retry_pending_offload_batch(
 ) {
     for prepared in pending {
         storage_owner.pending_offloads.retry(prepared.entry.clone());
-    }
-}
-
-fn complete_pending_offload_batch(
-    storage_owner: &StorageOwnerState,
-    pending: &[PendingOffloadMaterialization],
-) {
-    for prepared in pending {
-        storage_owner.pending_offloads.complete(&prepared.entry.key);
     }
 }
 
@@ -1312,7 +1318,7 @@ fn rollback_ready_pending_offloads(
         // locators are idempotent and have no Mooncake capacity reservation, so retain them
         // for route confirmation/retry rather than risking an applied route pointing at data
         // we just deleted. Local Cold Tier keeps its established reservation rollback path.
-        if !pending[ready.index].transient_nof {
+        if !pending[ready.index].transient_nof && !pending[ready.index].physical_nof {
             remove_unpublished_persistent_backing(storage_owner, &ready.materialized_cold_backing);
         }
         reserved_release_bytes = checked_add_cold_tier_bytes(
@@ -1425,7 +1431,7 @@ fn apply_pending_offload_cas_result(
             // Per-item errors can also represent a lost CAS reply. See the batch-error path
             // above for why provider-managed NoF payloads are retained until retry confirms the
             // route; definite conflicts are handled by the preceding branch and cleaned up.
-            if !pending.transient_nof {
+            if !pending.transient_nof && !pending.physical_nof {
                 context
                     .outcome
                     .cleanup
@@ -1469,7 +1475,7 @@ fn reserve_pending_offload_batch(
     storage_owner: &StorageOwnerState,
     pending: &[PendingOffloadMaterialization],
 ) -> Result<()> {
-    if pending[0].transient_nof || pending[0].managed_nof {
+    if pending[0].transient_nof || pending[0].physical_nof || pending[0].managed_nof {
         return Ok(());
     }
     let reserved_bytes = sum_pending_offload_payload_bytes(pending)?;
@@ -1538,7 +1544,7 @@ fn settle_pending_offload_batch(
     used_add_bytes: i64,
     reserved_release_bytes: i64,
 ) -> Result<()> {
-    if pending[0].transient_nof || pending[0].managed_nof {
+    if pending[0].transient_nof || pending[0].physical_nof || pending[0].managed_nof {
         return Ok(());
     }
     storage_owner.apply_cold_tier_usage_delta(
@@ -1588,7 +1594,7 @@ fn rebuild_pending_offload_queue_with(
             .metadata
             .as_ref()
             .list_object_routes_by_cold_backing(&mooncake_store_core::ColdBackingRouteFilter {
-                device_id: Some(device_id),
+                device_id: Some(device_id.clone()),
                 state: Some(mooncake_store_core::ColdBackingState::PendingOffload),
                 ..mooncake_store_core::ColdBackingRouteFilter::default()
             })?;
@@ -1598,6 +1604,7 @@ fn rebuild_pending_offload_queue_with(
             };
             if route.state == RouteState::Active
                 && cold_backing.state == mooncake_store_core::ColdBackingState::PendingOffload
+                && cold_backing.cold_tier_id == device_id
             {
                 queue.push(route.key.clone(), route.version, Some(cold_backing.length));
             }
@@ -1629,12 +1636,84 @@ fn rebuild_pending_offload_queue_with(
 // ColdTierOffloadManager / PendingOffloadQueue impl blocks
 // ---------------------------------------------------------------------------
 
+impl From<&ColdBackingRoute> for ColdBackingIdentity {
+    fn from(backing: &ColdBackingRoute) -> Self {
+        Self {
+            owner: backing.owner.clone(),
+            cold_tier_id: backing.cold_tier_id.clone(),
+            object_locator: backing.object_locator.clone(),
+        }
+    }
+}
+
+struct ColdOffloadSettlementGuard<'a> {
+    manager: &'a ColdTierOffloadManager,
+    backings: Vec<ColdBackingIdentity>,
+}
+
+impl Drop for ColdOffloadSettlementGuard<'_> {
+    fn drop(&mut self) {
+        let mut settling = self.manager.settling_backings.lock();
+        for backing in self.backings.drain(..) {
+            if let std::collections::btree_map::Entry::Occupied(mut entry) = settling.entry(backing)
+            {
+                if *entry.get() == 1 {
+                    entry.remove();
+                } else {
+                    *entry.get_mut() -= 1;
+                }
+            }
+        }
+    }
+}
+
 impl ColdTierOffloadManager {
     pub(in super::super) fn new(priority: ColdTierOffloadPriorityConfig) -> Self {
         Self {
             queue: Mutex::new(PendingOffloadQueue::new(priority)),
             materializing: AtomicBool::new(false),
+            settling_backings: Mutex::new(BTreeMap::new()),
+            publication_gate: parking_lot::RwLock::new(()),
+            #[cfg(test)]
+            orphan_sweep_waiters: Mutex::new(0),
+            #[cfg(test)]
+            orphan_sweep_waiters_changed: parking_lot::Condvar::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn note_orphan_sweep_wait(&self) {
+        let mut waiters = self.orphan_sweep_waiters.lock();
+        *waiters += 1;
+        self.orphan_sweep_waiters_changed.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn note_orphan_sweep_acquired(&self) {
+        let mut waiters = self.orphan_sweep_waiters.lock();
+        *waiters = waiters.saturating_sub(1);
+        self.orphan_sweep_waiters_changed.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(in crate::client) fn wait_for_orphan_sweep_wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut waiters = self.orphan_sweep_waiters.lock();
+        while *waiters == 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if self
+                .orphan_sweep_waiters_changed
+                .wait_for(&mut waiters, remaining)
+                .timed_out()
+                && *waiters == 0
+            {
+                return false;
+            }
+        }
+        true
     }
 
     pub(in super::super) fn try_begin_materialization(
@@ -1696,6 +1775,30 @@ impl ColdTierOffloadManager {
         route_version: RouteVersion,
     ) -> Option<PendingOffloadEntry> {
         self.queue.lock().claim(route_key, route_version)
+    }
+
+    fn guard_settlement(
+        &self,
+        ready: &[PendingOffloadReadyRoute],
+    ) -> ColdOffloadSettlementGuard<'_> {
+        let backings = ready
+            .iter()
+            .map(|route| ColdBackingIdentity::from(&route.materialized_cold_backing))
+            .collect::<Vec<_>>();
+        let mut settling = self.settling_backings.lock();
+        for backing in &backings {
+            *settling.entry(backing.clone()).or_default() += 1;
+        }
+        ColdOffloadSettlementGuard {
+            manager: self,
+            backings,
+        }
+    }
+
+    pub(in super::super) fn is_settling(&self, backing: &ColdBackingRoute) -> bool {
+        self.settling_backings
+            .lock()
+            .contains_key(&ColdBackingIdentity::from(backing))
     }
 
     pub(in super::super) fn complete(&self, key: &PendingOffloadKey) {
