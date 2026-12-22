@@ -1,4 +1,5 @@
 #include "eviction/evictor.h"
+#include "storage/deferred_release.h"
 
 #include <glog/logging.h>
 
@@ -254,14 +255,17 @@ class Evictor::Pass {
             return;
         }
         // Freed as this returns, after the lock is let go.
-        const std::vector<Replica> detached = EvictLocked(*hold, entry);
+        DeferredRelease release;
+        const std::vector<Replica> detached =
+            EvictLocked(*hold, entry, release);
         hold.reset();
     }
 
     // Reclaims the object `hold` holds if it qualifies, tears it down if that
     // left it nothing valid, and returns the replicas it took.
     std::vector<Replica> EvictLocked(const route::WriteGuard& hold,
-                                     const Entry* entry) {
+                                     const Entry* entry,
+                                     DeferredRelease& release) {
         ++report_.visited;
         // Outside the cursor's selected rank range or no longer the same
         // entry: releasing the lock refiles the current publication.
@@ -291,7 +295,7 @@ class Evictor::Pass {
             }
         }
         if (effect->needs_teardown) {
-            evictor_.reclaimer_.TearDown(ns_, hold);
+            evictor_.reclaimer_.TearDown(ns_, hold, release);
         }
         return std::move(effect->detached);
     }

@@ -1,4 +1,5 @@
 #include "storage/dfs_manager.h"
+#include "storage/deferred_release.h"
 
 #include <glog/logging.h>
 
@@ -322,6 +323,7 @@ void DfsManager::RunShardEviction() {
 
             for (const size_t i : candidate_indexes) {
                 const auto& candidate = candidates[i];
+                DeferredRelease release;
                 auto guard = ns->objects.Write(candidate.key);
                 if (!guard) {
                     accepted[i] = true;
@@ -371,7 +373,7 @@ void DfsManager::RunShardEviction() {
                                !replica.is_processing();
                     });
                 if (erased > 0 && !metadata.IsValid()) {
-                    host_.tear_down(*ns, *guard);
+                    host_.tear_down(*ns, *guard, release);
                 }
             }
         });
@@ -495,6 +497,7 @@ bool DfsManager::RunBucketEvictionInternal(bool force_one) {
 
             if (logical_committed && ns != nullptr) {
                 for (const auto& candidate : candidates) {
+                    DeferredRelease release;
                     auto guard = ns->objects.Write(candidate.key);
                     if (!guard) {
                         continue;
@@ -508,7 +511,7 @@ bool DfsManager::RunBucketEvictionInternal(bool force_one) {
                     if (erased > 0) {
                         keep_until = std::max(keep_until, lease_deadline);
                         if (!metadata.IsValid()) {
-                            host_.tear_down(*ns, *guard);
+                            host_.tear_down(*ns, *guard, release);
                         }
                     }
                 }

@@ -15,6 +15,7 @@
 #include "types.h"
 
 namespace mooncake {
+class DeferredRelease;
 namespace eviction {
 
 class Reclaimer {
@@ -31,9 +32,11 @@ class Reclaimer {
         metadata::Namespace& ns, const route::WriteGuard& hold,
         const Plan& plan, const Report& so_far) = 0;
     // Tears down the object `hold` holds, which reclaiming left with nothing
-    // valid, under the lock Apply ran under.
+    // valid, under the lock Apply ran under. The caller keeps release alive
+    // until after it drops the guard.
     virtual void TearDown(metadata::Namespace& ns,
-                          const route::WriteGuard& hold) = 0;
+                          const route::WriteGuard& hold,
+                          DeferredRelease& release) = 0;
 
    protected:
     ~Reclaimer() = default;

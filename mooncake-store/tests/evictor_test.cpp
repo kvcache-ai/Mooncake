@@ -105,8 +105,8 @@ class FakeReclaimer final : public eviction::Reclaimer {
         return effect;
     }
 
-    void TearDown(metadata::Namespace&,
-                  const route::WriteGuard& hold) override {
+    void TearDown(metadata::Namespace&, const route::WriteGuard& hold,
+                  DeferredRelease&) override {
         torn_down.push_back(hold.key());
         hold.TearDown();
     }

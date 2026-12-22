@@ -14,6 +14,7 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "master_metric_manager.h"
@@ -153,7 +154,7 @@ TEST_F(MasterServiceSSDTest,
                            &observer);
     auto guard = ns.objects.WriteKey("idle");
     PublishEnvelope(guard);
-    MasterServiceTestPeer(service).EraseMetadata(ns, guard);
+    MasterServiceTestPeer(service).EraseMetadata(ns, std::move(guard));
     EXPECT_TRUE(observer.saw_teardown);
 }
 
