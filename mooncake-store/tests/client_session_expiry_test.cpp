@@ -12,7 +12,7 @@
 
 #include "client_offboarding.h"
 #include "client_session/client_session_registry_test_peer.h"
-#include "master_metric_manager.h"
+#include "metrics/registry.h"
 #include "replica.h"
 
 namespace mooncake::test {
@@ -100,6 +100,41 @@ TEST(ClientSessionExpiryTest, RefreshDefersRetirement) {
     auto retired = registry.PopExpired();
     ASSERT_TRUE(retired);
     EXPECT_EQ(retired->incarnation, record);
+}
+
+TEST(ClientSessionExpiryTest, RequestStopKeepsFinalRetirementUntilDrained) {
+    using WaitResult = ClientSessionRegistry::WaitResult;
+    std::promise<void> entered, resume;
+    auto release = resume.get_future();
+    bool pause = false;
+    ClientSessionRegistry registry(0s, 0s, [&] {
+        if (!std::exchange(pause, false)) return true;
+        entered.set_value();
+        return release.wait_for(5s) == std::future_status::ready;
+    });
+    auto record = Register(registry);
+    ASSERT_TRUE(record);
+    Poll(registry, kInitial);
+    ASSERT_EQ(State::SUSPECTED, record->state());
+
+    pause = true;
+    registry.Start();
+    ASSERT_EQ(std::future_status::ready, entered.get_future().wait_for(5s));
+    auto signal =
+        std::async(std::launch::async, [&] { registry.RequestStop(); });
+    EXPECT_EQ(std::future_status::ready, signal.wait_for(1s));
+    EXPECT_EQ(WaitResult::TimedOut, registry.WaitForExpiredUntil(Clock::now()));
+    resume.set_value();
+    signal.get();
+    registry.Stop();
+
+    EXPECT_EQ(WaitResult::Ready, registry.WaitForExpiredUntil(Clock::now()));
+    auto retired = registry.PopExpired();
+    ASSERT_TRUE(retired);
+    EXPECT_EQ(record, retired->incarnation);
+    EXPECT_EQ(State::OFFLINE, record->state());
+    EXPECT_EQ(WaitResult::Closed, registry.WaitForExpiredUntil(Clock::now()));
+    EXPECT_TRUE(registry.Remove(kClient, record));
 }
 
 TEST(ClientSessionExpiryTest, StopDrainsAllRetirementsFromFinalPass) {
@@ -216,9 +251,10 @@ TEST(ClientSessionExpiryTest, WorkerStopDropsRetirementsAwaitingDelivery) {
         return true;
     });
     auto queue_depth_is = [](int depth) {
-        return MasterMetricManager::instance().serialize_metrics().find(
-                   "\nmaster_client_offboarding_queue_depth " +
-                   std::to_string(depth) + "\n") != std::string::npos;
+        return store::metrics::Registry::Default()
+                   .SerializePrometheusText()
+                   .find("\nmaster_client_offboarding_queue_depth " +
+                         std::to_string(depth) + "\n") != std::string::npos;
     };
 
     Register(registry);

@@ -24,9 +24,11 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "allocator.h"
-#include "ha_metric_manager.h"
 #include "http_body_limit.h"
-#include "master_metric_manager.h"
+#include "metrics/ha_metrics.h"
+#include "metrics/master_metrics_summary.h"
+#include "metrics/registry.h"
+#include "metrics/storage_metrics.h"
 #include "rpc_service.h"
 #include "types.h"
 #include "version.h"
@@ -36,14 +38,6 @@ namespace mooncake {
 const uint64_t kMetricReportIntervalSeconds = 10;
 
 namespace {
-
-std::string AppendMetricSections(std::string primary, std::string secondary) {
-    if (!primary.empty() && primary.back() != '\n') {
-        primary.push_back('\n');
-    }
-    primary += secondary;
-    return primary;
-}
 
 struct HttpErrorResponse {
     bool success{false};
@@ -149,28 +143,6 @@ std::string EscapeJson(std::string_view input) {
                 break;
             case '\t':
                 escaped += "\\t";
-                break;
-            default:
-                escaped.push_back(ch);
-                break;
-        }
-    }
-    return escaped;
-}
-
-std::string EscapePrometheusLabel(std::string_view input) {
-    std::string escaped;
-    escaped.reserve(input.size());
-    for (char ch : input) {
-        switch (ch) {
-            case '\\':
-                escaped += "\\\\";
-                break;
-            case '"':
-                escaped += "\\\"";
-                break;
-            case '\n':
-                escaped += "\\n";
                 break;
             default:
                 escaped.push_back(ch);
@@ -303,12 +275,10 @@ bool MasterAdminServer::Start() {
                            << ", service_ready="
                            << (snapshot.service_available ? "true" : "false")
                            << ", master={"
-                           << MasterMetricManager::instance()
-                                  .get_summary_string_and_update_snapshot()
+                           << FormatMasterMetricsSummary(
+                                  /*update_snapshot=*/true)
                            << "}"
-                           << ", ha={"
-                           << HAMetricManager::instance().get_summary_string()
-                           << "}";
+                           << ", ha={" << FormatHaMetricsSummary() << "}";
                 if (snapshot.leader_view.has_value()) {
                     log_stream
                         << ", leader=" << snapshot.leader_view->leader_address
@@ -327,6 +297,7 @@ bool MasterAdminServer::Start() {
 }
 
 void MasterAdminServer::Stop() {
+    SetServiceDelegate(nullptr);
     if (started_.exchange(false)) {
         http_server_.stop();
     }
@@ -338,6 +309,13 @@ void MasterAdminServer::Stop() {
         prev_provider = std::move(runtime_state_provider_);
         runtime_state_provider_ = {};
     }
+    WaitForActiveServiceRequests();
+}
+
+void MasterAdminServer::WaitForActiveServiceRequests() {
+    std::unique_lock<std::mutex> lock(state_mutex_);
+    active_service_cv_.wait(lock,
+                            [this] { return active_service_users_ == 0; });
 }
 
 void MasterAdminServer::SetRuntimeState(ha::MasterRuntimeState state) {
@@ -379,7 +357,7 @@ void MasterAdminServer::SetServiceDelegate(
         clear_storage_metrics = !service_available_;
     }
     if (clear_storage_metrics) {
-        MasterMetricManager::instance().project_storage_usage({});
+        ProjectStorageUsage({});
     }
 }
 
@@ -392,7 +370,7 @@ void MasterAdminServer::SetServiceAvailable(bool available) {
         service_available = service_available_;
     }
     if (!service_available) {
-        MasterMetricManager::instance().project_storage_usage({});
+        ProjectStorageUsage({});
     }
 }
 
@@ -404,7 +382,6 @@ MasterAdminServer::RuntimeSnapshot MasterAdminServer::SnapshotState() const {
         snapshot = RuntimeSnapshot{
             .state = state_,
             .leader_view = leader_view_,
-            .service = service_,
             .service_available = service_available_,
         };
         state_provider = runtime_state_provider_;
@@ -416,89 +393,77 @@ MasterAdminServer::RuntimeSnapshot MasterAdminServer::SnapshotState() const {
 }
 
 std::string MasterAdminServer::BuildMetricsText() const {
+    EnsureMasterMetricsRegistered();
     RefreshStorageMetrics();
-    std::string metrics = AppendMetricSections(
-        MasterMetricManager::instance().serialize_metrics(),
-        HAMetricManager::instance().serialize_metrics());
-    auto tenant_metrics = BuildTenantQuotaMetricsText();
-    if (tenant_metrics.empty()) {
-        return metrics;
-    }
-    return AppendMetricSections(std::move(metrics), std::move(tenant_metrics));
+    return store::metrics::Registry::Default().SerializePrometheusText(
+        [this](store::metrics::MetricCollector& collector) {
+            CollectTenantQuotaMetrics(collector);
+        });
 }
 
-std::string MasterAdminServer::BuildTenantQuotaMetricsText() const {
-    auto service = GetActiveService();
-    if (!service) {
-        return "";
+void MasterAdminServer::CollectTenantQuotaMetrics(
+    store::metrics::MetricCollector& collector) const {
+    auto lease = AcquireActiveService();
+    if (!lease) {
+        return;
     }
-    auto snapshots_result = service->ListTenantQuotaSnapshots();
-    auto capacity_result = service->GetTenantQuotaAllocatableCapacityBytes();
+    auto snapshots_result = lease->ListTenantQuotaSnapshots();
+    auto capacity_result = lease->GetTenantQuotaAllocatableCapacityBytes();
     if (!snapshots_result || !capacity_result) {
-        return "";
+        return;
     }
 
     const auto& snapshots = snapshots_result.value();
     uint64_t requested_sum = 0;
     uint64_t effective_sum = 0;
-    std::ostringstream tenant_metrics;
-    tenant_metrics
-        << "# HELP mooncake_tenant_quota_requested_bytes Requested tenant "
-           "quota policy in bytes\n"
-        << "# TYPE mooncake_tenant_quota_requested_bytes gauge\n"
-        << "# HELP mooncake_tenant_quota_effective_bytes Effective tenant "
-           "quota in bytes\n"
-        << "# TYPE mooncake_tenant_quota_effective_bytes gauge\n"
-        << "# HELP mooncake_tenant_quota_charged_bytes Tenant quota charge in "
-           "bytes\n"
-        << "# TYPE mooncake_tenant_quota_charged_bytes gauge\n"
-        << "# HELP mooncake_tenant_quota_admission_closed Tenant quota "
-           "admission-closed flag\n"
-        << "# TYPE mooncake_tenant_quota_admission_closed gauge\n"
-        << "# HELP mooncake_tenant_quota_over_quota Tenant over-quota flag\n"
-        << "# TYPE mooncake_tenant_quota_over_quota gauge\n"
-        << "# HELP mooncake_tenant_quota_explicit_policy Tenant explicit "
-           "policy flag\n"
-        << "# TYPE mooncake_tenant_quota_explicit_policy gauge\n";
     for (const auto& snapshot : snapshots) {
         requested_sum += snapshot.requested_quota_bytes;
         effective_sum += snapshot.effective_quota_bytes;
-        const auto tenant = EscapePrometheusLabel(snapshot.tenant_id.value());
-        tenant_metrics << "mooncake_tenant_quota_requested_bytes{tenant_id=\""
-                       << tenant << "\"} " << snapshot.requested_quota_bytes
-                       << "\n";
-        tenant_metrics << "mooncake_tenant_quota_effective_bytes{tenant_id=\""
-                       << tenant << "\"} " << snapshot.effective_quota_bytes
-                       << "\n";
-        tenant_metrics << "mooncake_tenant_quota_charged_bytes{tenant_id=\""
-                       << tenant << "\"} " << snapshot.charged_bytes << "\n";
-        tenant_metrics << "mooncake_tenant_quota_admission_closed{tenant_id=\""
-                       << tenant << "\"} "
-                       << (snapshot.admission_closed ? 1 : 0) << "\n";
-        tenant_metrics << "mooncake_tenant_quota_over_quota{tenant_id=\""
-                       << tenant << "\"} " << (snapshot.over_quota ? 1 : 0)
-                       << "\n";
-        tenant_metrics << "mooncake_tenant_quota_explicit_policy{tenant_id=\""
-                       << tenant << "\"} "
-                       << (snapshot.has_explicit_policy ? 1 : 0) << "\n";
     }
-    tenant_metrics
-        << "# HELP mooncake_tenant_quota_allocatable_capacity_bytes Global "
-           "tenant quota allocatable capacity in bytes\n"
-        << "# TYPE mooncake_tenant_quota_allocatable_capacity_bytes gauge\n"
-        << "mooncake_tenant_quota_allocatable_capacity_bytes "
-        << capacity_result.value() << "\n"
-        << "# HELP mooncake_tenant_quota_requested_bytes_sum Global requested "
-           "tenant quota sum in bytes\n"
-        << "# TYPE mooncake_tenant_quota_requested_bytes_sum gauge\n"
-        << "mooncake_tenant_quota_requested_bytes_sum " << requested_sum << "\n"
-        << "# HELP mooncake_tenant_quota_effective_bytes_sum Global effective "
-           "tenant quota sum in bytes\n"
-        << "# TYPE mooncake_tenant_quota_effective_bytes_sum gauge\n"
-        << "mooncake_tenant_quota_effective_bytes_sum " << effective_sum
-        << "\n";
 
-    return tenant_metrics.str();
+    auto emit_per_tenant = [&](std::string_view name, std::string_view help,
+                               auto extractor) {
+        for (const auto& snapshot : snapshots) {
+            const store::metrics::LabelView labels[] = {
+                {"tenant_id", snapshot.tenant_id.value()}};
+            collector.EmitGauge(name, help, labels,
+                                static_cast<int64_t>(extractor(snapshot)));
+        }
+    };
+    emit_per_tenant(
+        "mooncake_tenant_quota_requested_bytes",
+        "Requested tenant quota policy in bytes",
+        [](const TenantQuotaSnapshot& s) { return s.requested_quota_bytes; });
+    emit_per_tenant(
+        "mooncake_tenant_quota_effective_bytes",
+        "Effective tenant quota in bytes",
+        [](const TenantQuotaSnapshot& s) { return s.effective_quota_bytes; });
+    emit_per_tenant(
+        "mooncake_tenant_quota_charged_bytes", "Tenant quota charge in bytes",
+        [](const TenantQuotaSnapshot& s) { return s.charged_bytes; });
+    emit_per_tenant("mooncake_tenant_quota_admission_closed",
+                    "Tenant quota admission-closed flag",
+                    [](const TenantQuotaSnapshot& s) {
+                        return s.admission_closed ? 1 : 0;
+                    });
+    emit_per_tenant(
+        "mooncake_tenant_quota_over_quota", "Tenant over-quota flag",
+        [](const TenantQuotaSnapshot& s) { return s.over_quota ? 1 : 0; });
+    emit_per_tenant("mooncake_tenant_quota_explicit_policy",
+                    "Tenant explicit policy flag",
+                    [](const TenantQuotaSnapshot& s) {
+                        return s.has_explicit_policy ? 1 : 0;
+                    });
+
+    collector.EmitGauge("mooncake_tenant_quota_allocatable_capacity_bytes",
+                        "Global tenant quota allocatable capacity in bytes", {},
+                        static_cast<int64_t>(capacity_result.value()));
+    collector.EmitGauge("mooncake_tenant_quota_requested_bytes_sum",
+                        "Global requested tenant quota sum in bytes", {},
+                        static_cast<int64_t>(requested_sum));
+    collector.EmitGauge("mooncake_tenant_quota_effective_bytes_sum",
+                        "Global effective tenant quota sum in bytes", {},
+                        static_cast<int64_t>(effective_sum));
 }
 
 std::string MasterAdminServer::BuildMetricsSummaryText() const {
@@ -508,8 +473,8 @@ std::string MasterAdminServer::BuildMetricsSummaryText() const {
     oss << "role=" << ha::MasterRuntimeRoleToString(snapshot.state)
         << ", state=" << ha::MasterRuntimeStateToString(snapshot.state)
         << ", service_ready=" << (snapshot.service_available ? "true" : "false")
-        << ", master={" << MasterMetricManager::instance().get_summary_string()
-        << "}, ha={" << HAMetricManager::instance().get_summary_string() << "}";
+        << ", master={" << FormatMasterMetricsSummary() << "}, ha={"
+        << FormatHaMetricsSummary() << "}";
     if (snapshot.leader_view.has_value()) {
         oss << ", leader=" << snapshot.leader_view->leader_address
             << ", view_version=" << snapshot.leader_view->view_version;
@@ -576,33 +541,56 @@ void MasterAdminServer::HandleLeader(coro_http::coro_http_request&,
     WriteJsonResponse(resp, coro_http::status_type::ok, payload);
 }
 
-std::shared_ptr<WrappedMasterService> MasterAdminServer::GetActiveService()
+std::shared_ptr<WrappedMasterService> MasterAdminServer::AcquireActiveService()
     const {
-    const auto snapshot = SnapshotState();
-    if (!snapshot.service_available) {
-        return nullptr;
+    std::shared_ptr<WrappedMasterService> service;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!service_available_ || !service_) {
+            return {};
+        }
+        service = service_;
+        ++active_service_users_;
     }
-    return snapshot.service;
+    // Per [util.smartptr.shared.const], if control-block allocation throws,
+    // the deleter is still invoked before propagating, keeping
+    // active_service_users_ balanced.
+    WrappedMasterService* raw = service.get();
+    return std::shared_ptr<WrappedMasterService>(
+        raw, [this, owner = std::move(service)](
+                 WrappedMasterService*) mutable noexcept {
+            owner.reset();
+            ReleaseActiveServiceUser();
+        });
+}
+
+void MasterAdminServer::ReleaseActiveServiceUser() const noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (active_service_users_ > 0) {
+        --active_service_users_;
+    }
+    if (active_service_users_ == 0) {
+        active_service_cv_.notify_all();
+    }
 }
 
 void MasterAdminServer::RefreshStorageMetrics() const {
     std::lock_guard<std::mutex> refresh_lock(storage_metrics_refresh_mutex_);
-    const auto runtime = SnapshotState();
-    const auto storage = runtime.service_available && runtime.service
-                             ? runtime.service->GetStorageUsageSnapshot()
-                             : TieredStorageUsageSnapshot{};
-    MasterMetricManager::instance().project_storage_usage(storage);
+    const auto service = AcquireActiveService();
+    const auto storage = service ? service->GetStorageUsageSnapshot()
+                                 : TieredStorageUsageSnapshot{};
+    ProjectStorageUsage(storage);
 }
 
 template <typename Handler>
 void MasterAdminServer::WithActiveService(coro_http::coro_http_response& resp,
                                           Handler&& handler) const {
-    auto service = GetActiveService();
+    auto service = AcquireActiveService();
     if (!service) {
         SetServiceUnavailable(resp, "service plane is not active");
         return;
     }
-    std::forward<Handler>(handler)(service);
+    std::forward<Handler>(handler)(std::move(service));
 }
 
 void MasterAdminServer::HandleMetrics(coro_http::coro_http_request&,
@@ -881,7 +869,7 @@ async_simple::coro::Lazy<void> MasterAdminServer::HandleExpandDfsShards(
         co_return;
     }
     const int shard_count = body["shard_count"].asInt();
-    auto service = GetActiveService();
+    auto service = AcquireActiveService();
     if (!service) {
         SetServiceUnavailable(resp, "Master service is not available");
         co_return;
@@ -903,15 +891,16 @@ async_simple::coro::Lazy<void> MasterAdminServer::HandleExpandDfsShards(
     const auto io_executor =
         req.get_conn()->get_executor()->get_asio_executor();
     auto work = asio::make_work_guard(io_executor);
-    // Keep the owning callable and pending operation in the coroutine frame.
+    // Keep the leased service alive until the blocking worker and post-hop
+    // resume finish.
     auto expand = [service, shard_count]() {
         return service->ExpandDfsShards(shard_count);
     };
-    auto pending = coro_io::post(expand);
-    auto completion = co_await std::move(pending);
+    auto completion = co_await coro_io::post(std::move(expand));
     // post() resumes on the worker. Response/socket handling must return to
     // the connection's executor before releasing its outstanding work.
     co_await coro_io::dispatch(io_executor);
+    service.reset();
     if (completion.hasError()) {
         WriteErrorResponse(resp, coro_http::status_type::internal_server_error,
                            ErrorCode::INTERNAL_ERROR);

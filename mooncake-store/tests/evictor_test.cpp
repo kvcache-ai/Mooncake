@@ -17,8 +17,8 @@
 #include "allocator.h"
 #include "eviction/offloading_reclaimer.h"
 #include "eviction/report_observers.h"
-#include "master_metric_manager.h"
 #include "metadata/namespace_table.h"
+#include "metrics/master_domain_metrics.h"
 
 namespace mooncake {
 namespace {
@@ -1129,8 +1129,7 @@ TEST_F(QueuedOffloadTest, AnOffloadingRunStaysSerialWithWorkers) {
 TEST_F(EvictorTest, MetricsLeaveAPoolRunToItsCaller) {
     Publish("a", "k1", seconds(10));
     Publish("b", "k2", seconds(8));
-    auto& metrics = MasterMetricManager::instance();
-    const int64_t attempts = metrics.get_mem_eviction_attempts();
+    const int64_t attempts = master_attempted_evictions_mem.Value();
 
     eviction::MetricsObserver observer;
     eviction::Evictor evictor(namespaces_, policy_, reclaimer_, {&observer});
@@ -1138,7 +1137,7 @@ TEST_F(EvictorTest, MetricsLeaveAPoolRunToItsCaller) {
         Scope::All(), ObjectGoal{.target_ratio = 1.0, .min_ratio = 1.0});
 
     EXPECT_EQ(report.evicted_objects, 2u);
-    EXPECT_EQ(metrics.get_mem_eviction_attempts(), attempts);
+    EXPECT_EQ(master_attempted_evictions_mem.Value(), attempts);
 }
 
 }  // namespace

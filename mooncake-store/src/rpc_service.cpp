@@ -11,9 +11,10 @@
 #include <ylt/util/type_traits.h>
 #include <ylt/util/utils.hpp>
 
-#include "master_metric_manager.h"
 #include "master_rpc_contract.h"
 #include "master_service.h"
+#include "metrics/master_metrics_summary.h"
+#include "metrics/rpc_metrics.h"
 #include "ha/oplog/oplog_test_failpoint.h"
 #include "rpc_worker_pool.h"
 #include "rpc_helper.h"
@@ -22,6 +23,312 @@
 #include "version.h"
 
 namespace mooncake {
+
+// Single-key & control RPC counters.
+MC_DEFINE_COUNTER(master_put_start_requests_total,
+                  "master_put_start_requests_total",
+                  "Total number of PutStart requests received");
+MC_DEFINE_COUNTER(master_put_start_failures_total,
+                  "master_put_start_failures_total",
+                  "Total number of failed PutStart requests");
+MC_DEFINE_COUNTER(master_put_start_object_already_exists_total,
+                  "master_put_start_object_already_exists_total",
+                  "Total PutStart requests returning OBJECT_ALREADY_EXISTS");
+MC_DEFINE_COUNTER(master_put_end_requests_total,
+                  "master_put_end_requests_total",
+                  "Total number of PutEnd requests received");
+MC_DEFINE_COUNTER(master_put_end_failures_total,
+                  "master_put_end_failures_total",
+                  "Total number of failed PutEnd requests");
+MC_DEFINE_COUNTER(master_put_revoke_requests_total,
+                  "master_put_revoke_requests_total",
+                  "Total number of PutRevoke requests received");
+MC_DEFINE_COUNTER(master_put_revoke_failures_total,
+                  "master_put_revoke_failures_total",
+                  "Total number of failed PutRevoke requests");
+MC_DEFINE_COUNTER(master_get_replica_list_requests_total,
+                  "master_get_replica_list_requests_total",
+                  "Total number of GetReplicaList requests received");
+MC_DEFINE_COUNTER(master_get_replica_list_failures_total,
+                  "master_get_replica_list_failures_total",
+                  "Total number of failed GetReplicaList requests");
+MC_DEFINE_COUNTER(master_get_replica_list_by_regex_requests_total,
+                  "master_get_replica_list_by_regex_requests_total",
+                  "Total number of GetReplicaListByRegex requests received");
+MC_DEFINE_COUNTER(master_get_replica_list_by_regex_failures_total,
+                  "master_get_replica_list_by_regex_failures_total",
+                  "Total number of failed GetReplicaListByRegex requests");
+MC_DEFINE_COUNTER(master_exist_key_requests_total,
+                  "master_exist_key_requests_total",
+                  "Total number of ExistKey requests received");
+MC_DEFINE_COUNTER(master_exist_key_failures_total,
+                  "master_exist_key_failures_total",
+                  "Total number of failed ExistKey requests");
+MC_DEFINE_COUNTER(master_remove_requests_total, "master_remove_requests_total",
+                  "Total number of Remove requests received");
+MC_DEFINE_COUNTER(master_remove_failures_total, "master_remove_failures_total",
+                  "Total number of failed Remove requests");
+MC_DEFINE_COUNTER(master_remove_by_prefixes_requests_total,
+                  "master_remove_by_prefixes_requests_total",
+                  "Total number of RemoveByPrefixes requests received");
+MC_DEFINE_COUNTER(master_remove_by_prefixes_failures_total,
+                  "master_remove_by_prefixes_failures_total",
+                  "Total number of failed RemoveByPrefixes requests");
+MC_DEFINE_COUNTER(master_remove_by_regex_requests_total,
+                  "master_remove_by_regex_requests_total",
+                  "Total number of RemoveByRegex requests received");
+MC_DEFINE_COUNTER(master_remove_by_regex_failures_total,
+                  "master_remove_by_regex_failures_total",
+                  "Total number of failed RemoveByRegex requests");
+MC_DEFINE_COUNTER(master_remove_all_requests_total,
+                  "master_remove_all_requests_total",
+                  "Total number of Remove all requests received");
+MC_DEFINE_COUNTER(master_remove_all_failures_total,
+                  "master_remove_all_failures_total",
+                  "Total number of failed Remove all requests");
+
+MC_DEFINE_COUNTER(master_mount_segment_requests_total,
+                  "master_mount_segment_requests_total",
+                  "Total number of MountSegment requests received");
+MC_DEFINE_COUNTER(master_mount_segment_failures_total,
+                  "master_mount_segment_failures_total",
+                  "Total number of failed MountSegment requests");
+MC_DEFINE_COUNTER(master_unmount_segment_requests_total,
+                  "master_unmount_segment_requests_total",
+                  "Total number of UnmountSegment requests received");
+MC_DEFINE_COUNTER(master_unmount_segment_failures_total,
+                  "master_unmount_segment_failures_total",
+                  "Total number of failed UnmountSegment requests");
+MC_DEFINE_COUNTER(master_remount_segment_requests_total,
+                  "master_remount_segment_requests_total",
+                  "Total number of RemountSegment requests received");
+MC_DEFINE_COUNTER(master_remount_segment_failures_total,
+                  "master_remount_segment_failures_total",
+                  "Total number of failed RemountSegment requests");
+MC_DEFINE_COUNTER(master_mount_nof_segment_requests_total,
+                  "master_mount_nof_segment_requests_total",
+                  "Total number of MountNoFSegment requests received");
+MC_DEFINE_COUNTER(master_mount_nof_segment_failures_total,
+                  "master_mount_nof_segment_failures_total",
+                  "Total number of failed MountNoFSegment requests");
+MC_DEFINE_COUNTER(master_unmount_nof_segment_requests_total,
+                  "master_unmount_nof_segment_requests_total",
+                  "Total number of UnmountNoFSegment requests received");
+MC_DEFINE_COUNTER(master_unmount_nof_segment_failures_total,
+                  "master_unmount_nof_segment_failures_total",
+                  "Total number of failed UnmountNoFSegment requests");
+MC_DEFINE_COUNTER(master_remount_nof_segment_requests_total,
+                  "master_remount_nof_segment_requests_total",
+                  "Total number of RemountNoFSegment requests received");
+MC_DEFINE_COUNTER(master_remount_nof_segment_failures_total,
+                  "master_remount_nof_segment_failures_total",
+                  "Total number of failed RemountNoFSegment requests");
+MC_DEFINE_COUNTER(master_ping_requests_total, "master_ping_requests_total",
+                  "Total number of ping requests received");
+MC_DEFINE_COUNTER(master_ping_failures_total, "master_ping_failures_total",
+                  "Total number of failed ping requests");
+
+// Batch RPC counters.
+MC_DEFINE_COUNTER(master_batch_exist_key_requests_total,
+                  "master_batch_exist_key_requests_total",
+                  "Total number of BatchExistKey requests received");
+MC_DEFINE_COUNTER(master_batch_exist_key_failures_total,
+                  "master_batch_exist_key_failures_total",
+                  "Total number of failed BatchExistKey requests");
+MC_DEFINE_COUNTER(master_batch_exist_key_partial_successes_total,
+                  "master_batch_exist_key_partial_successes_total",
+                  "Total number of partially successful BatchExistKey "
+                  "requests");
+MC_DEFINE_COUNTER(master_batch_exist_key_items_total,
+                  "master_batch_exist_key_items_total",
+                  "Total number of items processed in BatchExistKey requests");
+MC_DEFINE_COUNTER(master_batch_exist_key_failed_items_total,
+                  "master_batch_exist_key_failed_items_total",
+                  "Total number of failed items in BatchExistKey requests");
+
+MC_DEFINE_COUNTER(master_batch_query_ip_requests_total,
+                  "master_batch_query_ip_requests_total",
+                  "Total number of BatchQueryIp requests received");
+MC_DEFINE_COUNTER(master_batch_query_ip_failures_total,
+                  "master_batch_query_ip_failures_total",
+                  "Total number of failed BatchQueryIp requests");
+MC_DEFINE_COUNTER(master_batch_query_ip_partial_successes_total,
+                  "master_batch_query_ip_partial_successes_total",
+                  "Total number of partially successful BatchQueryIp requests");
+MC_DEFINE_COUNTER(master_batch_query_ip_items_total,
+                  "master_batch_query_ip_items_total",
+                  "Total number of items processed in BatchQueryIp requests");
+MC_DEFINE_COUNTER(master_batch_query_ip_failed_items_total,
+                  "master_batch_query_ip_failed_items_total",
+                  "Total number of failed items in BatchQueryIp requests");
+
+MC_DEFINE_COUNTER(master_batch_replica_clear_requests_total,
+                  "master_batch_replica_clear_requests_total",
+                  "Total number of BatchReplicaClear requests received");
+MC_DEFINE_COUNTER(master_batch_replica_clear_failures_total,
+                  "master_batch_replica_clear_failures_total",
+                  "Total number of failed BatchReplicaClear requests");
+MC_DEFINE_COUNTER(
+    master_batch_replica_clear_partial_successes_total,
+    "master_batch_replica_clear_partial_successes_total",
+    "Total number of partially successful BatchReplicaClear requests");
+MC_DEFINE_COUNTER(
+    master_batch_replica_clear_items_total,
+    "master_batch_replica_clear_items_total",
+    "Total number of items processed in BatchReplicaClear requests");
+MC_DEFINE_COUNTER(master_batch_replica_clear_failed_items_total,
+                  "master_batch_replica_clear_failed_items_total",
+                  "Total number of failed items in BatchReplicaClear requests");
+
+MC_DEFINE_COUNTER(master_batch_get_replica_list_requests_total,
+                  "master_batch_get_replica_list_requests_total",
+                  "Total number of BatchGetReplicaList requests received");
+MC_DEFINE_COUNTER(master_batch_get_replica_list_failures_total,
+                  "master_batch_get_replica_list_failures_total",
+                  "Total number of failed BatchGetReplicaList requests");
+MC_DEFINE_COUNTER(
+    master_batch_get_replica_list_partial_successes_total,
+    "master_batch_get_replica_list_partial_successes_total",
+    "Total number of partially successful BatchGetReplicaList requests");
+MC_DEFINE_COUNTER(
+    master_batch_get_replica_list_items_total,
+    "master_batch_get_replica_list_items_total",
+    "Total number of items processed in BatchGetReplicaList requests");
+MC_DEFINE_COUNTER(
+    master_batch_get_replica_list_failed_items_total,
+    "master_batch_get_replica_list_failed_items_total",
+    "Total number of failed items in BatchGetReplicaList requests");
+
+MC_DEFINE_COUNTER(master_batch_put_start_requests_total,
+                  "master_batch_put_start_requests_total",
+                  "Total number of BatchPutStart requests received");
+MC_DEFINE_COUNTER(master_batch_put_start_failures_total,
+                  "master_batch_put_start_failures_total",
+                  "Total number of failed BatchPutStart requests");
+MC_DEFINE_COUNTER(
+    master_batch_put_start_object_already_exists_total,
+    "master_batch_put_start_object_already_exists_total",
+    "Total BatchPutStart response items with OBJECT_ALREADY_EXISTS");
+MC_DEFINE_COUNTER(
+    master_batch_put_start_partial_successes_total,
+    "master_batch_put_start_partial_successes_total",
+    "Total number of partially successful BatchPutStart requests");
+MC_DEFINE_COUNTER(master_batch_put_start_items_total,
+                  "master_batch_put_start_items_total",
+                  "Total number of items processed in BatchPutStart requests");
+MC_DEFINE_COUNTER(master_batch_put_start_failed_items_total,
+                  "master_batch_put_start_failed_items_total",
+                  "Total number of failed items in BatchPutStart requests");
+
+MC_DEFINE_COUNTER(master_batch_put_end_requests_total,
+                  "master_batch_put_end_requests_total",
+                  "Total number of BatchPutEnd requests received");
+MC_DEFINE_COUNTER(master_batch_put_end_failures_total,
+                  "master_batch_put_end_failures_total",
+                  "Total number of failed BatchPutEnd requests");
+MC_DEFINE_COUNTER(master_batch_put_end_partial_successes_total,
+                  "master_batch_put_end_partial_successes_total",
+                  "Total number of partially successful BatchPutEnd requests");
+MC_DEFINE_COUNTER(master_batch_put_end_items_total,
+                  "master_batch_put_end_items_total",
+                  "Total number of items processed in BatchPutEnd requests");
+MC_DEFINE_COUNTER(master_batch_put_end_failed_items_total,
+                  "master_batch_put_end_failed_items_total",
+                  "Total number of failed items in BatchPutEnd requests");
+
+MC_DEFINE_COUNTER(master_batch_put_revoke_requests_total,
+                  "master_batch_put_revoke_requests_total",
+                  "Total number of BatchPutRevoke requests received");
+MC_DEFINE_COUNTER(master_batch_put_revoke_failures_total,
+                  "master_batch_put_revoke_failures_total",
+                  "Total number of failed BatchPutRevoke requests");
+MC_DEFINE_COUNTER(
+    master_batch_put_revoke_partial_successes_total,
+    "master_batch_put_revoke_partial_successes_total",
+    "Total number of partially successful BatchPutRevoke requests");
+MC_DEFINE_COUNTER(master_batch_put_revoke_items_total,
+                  "master_batch_put_revoke_items_total",
+                  "Total number of items processed in BatchPutRevoke requests");
+MC_DEFINE_COUNTER(master_batch_put_revoke_failed_items_total,
+                  "master_batch_put_revoke_failed_items_total",
+                  "Total number of failed items in BatchPutRevoke requests");
+
+// Copy/Move/EvictDiskReplica RPC counters.
+MC_DEFINE_COUNTER(master_copy_start_requests_total,
+                  "master_copy_start_requests_total",
+                  "Total number of CopyStart requests received");
+MC_DEFINE_COUNTER(master_copy_start_failures_total,
+                  "master_copy_start_failures_total",
+                  "Total number of failed CopyStart requests");
+MC_DEFINE_COUNTER(master_copy_end_requests_total,
+                  "master_copy_end_requests_total",
+                  "Total number of CopyEnd requests received");
+MC_DEFINE_COUNTER(master_copy_end_failures_total,
+                  "master_copy_end_failures_total",
+                  "Total number of failed CopyEnd requests");
+MC_DEFINE_COUNTER(master_copy_revoke_requests_total,
+                  "master_copy_revoke_requests_total",
+                  "Total number of CopyRevoke requests received");
+MC_DEFINE_COUNTER(master_copy_revoke_failures_total,
+                  "master_copy_revoke_failures_total",
+                  "Total number of failed CopyRevoke requests");
+MC_DEFINE_COUNTER(master_move_start_requests_total,
+                  "master_move_start_requests_total",
+                  "Total number of MoveStart requests received");
+MC_DEFINE_COUNTER(master_move_start_failures_total,
+                  "master_move_start_failures_total",
+                  "Total number of failed MoveStart requests");
+MC_DEFINE_COUNTER(master_move_end_requests_total,
+                  "master_move_end_requests_total",
+                  "Total number of MoveEnd requests received");
+MC_DEFINE_COUNTER(master_move_end_failures_total,
+                  "master_move_end_failures_total",
+                  "Total number of failed MoveEnd requests");
+MC_DEFINE_COUNTER(master_move_revoke_requests_total,
+                  "master_move_revoke_requests_total",
+                  "Total number of MoveRevoke requests received");
+MC_DEFINE_COUNTER(master_move_revoke_failures_total,
+                  "master_move_revoke_failures_total",
+                  "Total number of failed MoveRevoke requests");
+MC_DEFINE_COUNTER(master_evict_disk_replica_requests_total,
+                  "master_evict_disk_replica_requests_total",
+                  "Total number of EvictDiskReplica requests received");
+MC_DEFINE_COUNTER(master_evict_disk_replica_failures_total,
+                  "master_evict_disk_replica_failures_total",
+                  "Total number of failed EvictDiskReplica requests");
+
+// Task RPC counters.
+MC_DEFINE_COUNTER(master_create_copy_task_requests_total,
+                  "master_create_copy_task_requests_total",
+                  "Total number of Copy requests received");
+MC_DEFINE_COUNTER(master_create_copy_task_failures_total,
+                  "master_create_copy_task_failures_total",
+                  "Total number of failed Copy requests");
+MC_DEFINE_COUNTER(master_create_move_task_requests_total,
+                  "master_create_move_task_requests_total",
+                  "Total number of Move requests received");
+MC_DEFINE_COUNTER(master_create_move_task_failures_total,
+                  "master_create_move_task_failures_total",
+                  "Total number of failed Move requests");
+MC_DEFINE_COUNTER(master_query_task_requests_total,
+                  "master_query_task_requests_total",
+                  "Total number of QueryTask requests received");
+MC_DEFINE_COUNTER(master_query_task_failures_total,
+                  "master_query_task_failures_total",
+                  "Total number of failed QueryTask requests");
+MC_DEFINE_COUNTER(master_fetch_tasks_requests_total,
+                  "master_fetch_tasks_requests_total",
+                  "Total number of FetchTasks requests received");
+MC_DEFINE_COUNTER(master_fetch_tasks_failures_total,
+                  "master_fetch_tasks_failures_total",
+                  "Total number of failed FetchTasks requests");
+MC_DEFINE_COUNTER(master_update_task_requests_total,
+                  "master_update_task_requests_total",
+                  "Total number of MarkTaskToComplete requests received");
+MC_DEFINE_COUNTER(master_update_task_failures_total,
+                  "master_update_task_failures_total",
+                  "Total number of failed MarkTaskToComplete requests");
+
 namespace {
 
 tl::expected<TenantId, ErrorCode> ResolveRequestTenantId(std::string_view raw) {
@@ -182,44 +489,28 @@ void WrappedMasterService::SetBatchOpLogTerminalCallback(
     master_service_.SetBatchOpLogTerminalCallback(std::move(callback));
 }
 
-ErrorCode WrappedMasterService::StartBatchOpLogPruningWorker(
-    uint64_t chunk_batch_count, uint64_t max_batches_per_second) {
-    return master_service_.StartBatchOpLogPruningWorker(chunk_batch_count,
-                                                        max_batches_per_second);
+ErrorCode WrappedMasterService::Start(ErrorCode* kv_event_error) {
+    return master_service_.Start(kv_event_error);
 }
 
-void WrappedMasterService::RequestStopBatchOpLogPruningWorker() {
-    master_service_.RequestStopBatchOpLogPruningWorker();
+void WrappedMasterService::RequestStop(MasterService::StopMode mode) {
+    master_service_.RequestStop(mode);
 }
 
-void WrappedMasterService::StopBatchOpLogPruningWorker() {
-    master_service_.StopBatchOpLogPruningWorker();
+void WrappedMasterService::Stop() { master_service_.Stop(); }
+
+bool WrappedMasterService::IsStarted() const noexcept {
+    return master_service_.IsStarted();
 }
 
-void WrappedMasterService::StopBatchOpLogWriter() {
-    master_service_.StopBatchOpLogWriter();
+MasterService::LifecycleState WrappedMasterService::GetLifecycleState()
+    const noexcept {
+    return master_service_.GetLifecycleState();
 }
 
-void WrappedMasterService::StopHttpMetadataCleanup() {
-    master_service_.StopHttpMetadataCleanup();
-}
-
-void WrappedMasterService::MarkReadyForServing() {
-    master_service_.MarkReadyForServing();
-}
-
-void WrappedMasterService::ActivateServing() {
-    master_service_.ActivateServing();
-}
-
-MasterService::RestoreLifecycleState
-WrappedMasterService::GetRestoreLifecycleState() const {
-    return master_service_.GetRestoreLifecycleState();
-}
-
-tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
+tl::expected<CacheHitStatDict, ErrorCode>
 WrappedMasterService::CalcCacheStats() {
-    return MasterMetricManager::instance().calculate_cache_stats();
+    return CalculateCacheStats();
 }
 
 tl::expected<bool, ErrorCode> WrappedMasterService::ExistKey(
@@ -236,8 +527,8 @@ tl::expected<bool, ErrorCode> WrappedMasterService::ExistKey(
                                      });
         },
         [&](auto& timer) { timer.LogRequest("key=", key); },
-        [] { MasterMetricManager::instance().inc_exist_key_requests(); },
-        [] { MasterMetricManager::instance().inc_exist_key_failures(); });
+        [] { master_exist_key_requests_total.Increment(1); },
+        [] { master_exist_key_failures_total.Increment(1); });
 }
 
 std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchExistKey(
@@ -245,7 +536,9 @@ std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchExistKey(
     ScopedVLogTimer timer(1, "BatchExistKey");
     const size_t total_keys = keys.size();
     timer.LogRequest("keys_count=", total_keys);
-    MasterMetricManager::instance().inc_batch_exist_key_requests(total_keys);
+    RecordBatchRequest(master_batch_exist_key_requests_total,
+                       master_batch_exist_key_items_total,
+                       static_cast<int64_t>(total_keys));
 
     auto result = WithRequestTenantBatch(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
@@ -265,11 +558,14 @@ std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchExistKey(
     }
 
     if (failure_count == total_keys) {
-        MasterMetricManager::instance().inc_batch_exist_key_failures(
-            failure_count);
+        RecordBatchFailure(master_batch_exist_key_failures_total,
+                           master_batch_exist_key_failed_items_total,
+                           static_cast<int64_t>(failure_count));
     } else if (failure_count != 0) {
-        MasterMetricManager::instance().inc_batch_exist_key_partial_success(
-            failure_count);
+        RecordBatchPartialSuccess(
+            master_batch_exist_key_partial_successes_total,
+            master_batch_exist_key_failed_items_total,
+            static_cast<int64_t>(failure_count));
     }
 
     timer.LogResponse("total=", result.size(),
@@ -316,8 +612,9 @@ WrappedMasterService::BatchQueryIp(const std::vector<UUID>& client_ids) {
     ScopedVLogTimer timer(1, "BatchQueryIp");
     const size_t total_client_ids = client_ids.size();
     timer.LogRequest("client_ids_count=", total_client_ids);
-    MasterMetricManager::instance().inc_batch_query_ip_requests(
-        total_client_ids);
+    RecordBatchRequest(master_batch_query_ip_requests_total,
+                       master_batch_query_ip_items_total,
+                       static_cast<int64_t>(total_client_ids));
 
     auto result = master_service_.BatchQueryIp(client_ids);
 
@@ -336,11 +633,13 @@ WrappedMasterService::BatchQueryIp(const std::vector<UUID>& client_ids) {
     }
 
     if (failure_count == total_client_ids) {
-        MasterMetricManager::instance().inc_batch_query_ip_failures(
-            failure_count);
+        RecordBatchFailure(master_batch_query_ip_failures_total,
+                           master_batch_query_ip_failed_items_total,
+                           static_cast<int64_t>(failure_count));
     } else if (failure_count != 0) {
-        MasterMetricManager::instance().inc_batch_query_ip_partial_success(
-            failure_count);
+        RecordBatchPartialSuccess(master_batch_query_ip_partial_successes_total,
+                                  master_batch_query_ip_failed_items_total,
+                                  static_cast<int64_t>(failure_count));
     }
 
     timer.LogResponse("total=", total_client_ids,
@@ -358,8 +657,9 @@ WrappedMasterService::BatchReplicaClear(
     timer.LogRequest("object_keys_count=", total_keys,
                      ", client_id=", client_id, ", segment_name=", segment_name,
                      ", tenant_id=", tenant_id);
-    MasterMetricManager::instance().inc_batch_replica_clear_requests(
-        total_keys);
+    RecordBatchRequest(master_batch_replica_clear_requests_total,
+                       master_batch_replica_clear_items_total,
+                       static_cast<int64_t>(total_keys));
 
     auto result = WithRequestTenant(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
@@ -383,11 +683,14 @@ WrappedMasterService::BatchReplicaClear(
     }
 
     if (failure_count == total_keys) {
-        MasterMetricManager::instance().inc_batch_replica_clear_failures(
-            failure_count);
+        RecordBatchFailure(master_batch_replica_clear_failures_total,
+                           master_batch_replica_clear_failed_items_total,
+                           static_cast<int64_t>(failure_count));
     } else if (failure_count != 0) {
-        MasterMetricManager::instance().inc_batch_replica_clear_partial_success(
-            failure_count);
+        RecordBatchPartialSuccess(
+            master_batch_replica_clear_partial_successes_total,
+            master_batch_replica_clear_failed_items_total,
+            static_cast<int64_t>(failure_count));
     }
 
     timer.LogResponseExpected(result);
@@ -411,14 +714,8 @@ WrappedMasterService::GetReplicaListByRegex(const std::string& str,
                 });
         },
         [&](auto& timer) { timer.LogRequest("Regex=", str); },
-        [] {
-            MasterMetricManager::instance()
-                .inc_get_replica_list_by_regex_requests();
-        },
-        [] {
-            MasterMetricManager::instance()
-                .inc_get_replica_list_by_regex_failures();
-        });
+        [] { master_get_replica_list_by_regex_requests_total.Increment(1); },
+        [] { master_get_replica_list_by_regex_failures_total.Increment(1); });
 }
 
 tl::expected<GetReplicaListResponse, ErrorCode>
@@ -445,10 +742,8 @@ WrappedMasterService::GetReplicaList(const std::string& key,
                 });
         },
         [&](auto& timer) { timer.LogRequest("key=", key); },
-        [] { MasterMetricManager::instance().inc_get_replica_list_requests(); },
-        [] {
-            MasterMetricManager::instance().inc_get_replica_list_failures();
-        });
+        [] { master_get_replica_list_requests_total.Increment(1); },
+        [] { master_get_replica_list_failures_total.Increment(1); });
 }
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
@@ -457,8 +752,9 @@ WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
     ScopedVLogTimer timer(1, "BatchGetReplicaList");
     const size_t total_keys = keys.size();
     timer.LogRequest("keys_count=", total_keys);
-    MasterMetricManager::instance().inc_batch_get_replica_list_requests(
-        total_keys);
+    RecordBatchRequest(master_batch_get_replica_list_requests_total,
+                       master_batch_get_replica_list_items_total,
+                       static_cast<int64_t>(total_keys));
 
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>> results;
     results.reserve(keys.size());
@@ -494,11 +790,14 @@ WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
     }
 
     if (failure_count == total_keys) {
-        MasterMetricManager::instance().inc_batch_get_replica_list_failures(
-            failure_count);
+        RecordBatchFailure(master_batch_get_replica_list_failures_total,
+                           master_batch_get_replica_list_failed_items_total,
+                           static_cast<int64_t>(failure_count));
     } else if (failure_count != 0) {
-        MasterMetricManager::instance()
-            .inc_batch_get_replica_list_partial_success(failure_count);
+        RecordBatchPartialSuccess(
+            master_batch_get_replica_list_partial_successes_total,
+            master_batch_get_replica_list_failed_items_total,
+            static_cast<int64_t>(failure_count));
     }
 
     timer.LogResponse("total=", results.size(),
@@ -575,17 +874,21 @@ WrappedMasterService::BatchPiecePutStart(
     }
 
     if (total_items > 0) {
-        auto& metrics = MasterMetricManager::instance();
-        metrics.inc_batch_put_start_requests(static_cast<int64_t>(total_items));
+        RecordBatchRequest(master_batch_put_start_requests_total,
+                           master_batch_put_start_items_total,
+                           static_cast<int64_t>(total_items));
         if (already_exists_count > 0) {
-            metrics.inc_batch_put_start_object_already_exists(
+            master_batch_put_start_object_already_exists_total.Increment(
                 static_cast<int64_t>(already_exists_count));
         }
         if (failure_count == total_items) {
-            metrics.inc_batch_put_start_failures(
-                static_cast<int64_t>(failure_count));
+            RecordBatchFailure(master_batch_put_start_failures_total,
+                               master_batch_put_start_failed_items_total,
+                               static_cast<int64_t>(failure_count));
         } else if (failure_count != 0) {
-            metrics.inc_batch_put_start_partial_success(
+            RecordBatchPartialSuccess(
+                master_batch_put_start_partial_successes_total,
+                master_batch_put_start_failed_items_total,
                 static_cast<int64_t>(failure_count));
         }
     }
@@ -643,25 +946,33 @@ WrappedMasterService::BatchPiecePutFinish(
                               items[i].commit ? "commit" : "abort");
         }
     }
-    auto& metrics = MasterMetricManager::instance();
     if (commit_items > 0) {
-        metrics.inc_batch_put_end_requests(static_cast<int64_t>(commit_items));
+        RecordBatchRequest(master_batch_put_end_requests_total,
+                           master_batch_put_end_items_total,
+                           static_cast<int64_t>(commit_items));
         if (commit_failed == commit_items) {
-            metrics.inc_batch_put_end_failures(
-                static_cast<int64_t>(commit_failed));
+            RecordBatchFailure(master_batch_put_end_failures_total,
+                               master_batch_put_end_failed_items_total,
+                               static_cast<int64_t>(commit_failed));
         } else if (commit_failed != 0) {
-            metrics.inc_batch_put_end_partial_success(
+            RecordBatchPartialSuccess(
+                master_batch_put_end_partial_successes_total,
+                master_batch_put_end_failed_items_total,
                 static_cast<int64_t>(commit_failed));
         }
     }
     if (abort_items > 0) {
-        metrics.inc_batch_put_revoke_requests(
-            static_cast<int64_t>(abort_items));
+        RecordBatchRequest(master_batch_put_revoke_requests_total,
+                           master_batch_put_revoke_items_total,
+                           static_cast<int64_t>(abort_items));
         if (abort_failed == abort_items) {
-            metrics.inc_batch_put_revoke_failures(
-                static_cast<int64_t>(abort_failed));
+            RecordBatchFailure(master_batch_put_revoke_failures_total,
+                               master_batch_put_revoke_failed_items_total,
+                               static_cast<int64_t>(abort_failed));
         } else if (abort_failed != 0) {
-            metrics.inc_batch_put_revoke_partial_success(
+            RecordBatchPartialSuccess(
+                master_batch_put_revoke_partial_successes_total,
+                master_batch_put_revoke_failed_items_total,
                 static_cast<int64_t>(abort_failed));
         }
     }
@@ -694,10 +1005,10 @@ WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
             timer.LogRequest("client_id=", client_id, ", key=", key,
                              ", slice_length=", slice_length);
         },
-        [&] { MasterMetricManager::instance().inc_put_start_requests(); },
-        [] { MasterMetricManager::instance().inc_put_start_failures(); });
+        [] { master_put_start_requests_total.Increment(1); },
+        [] { master_put_start_failures_total.Increment(1); });
     if (!result && result.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
-        MasterMetricManager::instance().inc_put_start_object_already_exists();
+        master_put_start_object_already_exists_total.Increment(1);
     }
     return result;
 }
@@ -736,8 +1047,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::PutEnd(
             timer.LogRequest("client_id=", client_id, ", key=", object_meta.key,
                              ", replica_type=", replica_type);
         },
-        [] { MasterMetricManager::instance().inc_put_end_requests(); },
-        [] { MasterMetricManager::instance().inc_put_end_failures(); });
+        [] { master_put_end_requests_total.Increment(1); },
+        [] { master_put_end_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::PutRevoke(
@@ -759,8 +1070,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::PutRevoke(
             timer.LogRequest("client_id=", client_id, ", key=", key,
                              ", replica_type=", replica_type);
         },
-        [] { MasterMetricManager::instance().inc_put_revoke_requests(); },
-        [] { MasterMetricManager::instance().inc_put_revoke_failures(); });
+        [] { master_put_revoke_requests_total.Increment(1); },
+        [] { master_put_revoke_failures_total.Increment(1); });
 }
 
 std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
@@ -772,7 +1083,9 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
     ScopedVLogTimer timer(1, "BatchPutStart");
     const size_t total_keys = keys.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
-    MasterMetricManager::instance().inc_batch_put_start_requests(total_keys);
+    RecordBatchRequest(master_batch_put_start_requests_total,
+                       master_batch_put_start_items_total,
+                       static_cast<int64_t>(total_keys));
 
     std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
         results;
@@ -847,8 +1160,8 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
         }
     }
 
-    MasterMetricManager::instance().inc_batch_put_start_object_already_exists(
-        already_exists_count);
+    master_batch_put_start_object_already_exists_total.Increment(
+        static_cast<int64_t>(already_exists_count));
 
     if (no_available_handle_count > 0) {
         LOG(WARNING) << "BatchPutStart failed for " << no_available_handle_count
@@ -856,11 +1169,14 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
     }
 
     if (failure_count == total_keys) {
-        MasterMetricManager::instance().inc_batch_put_start_failures(
-            failure_count);
+        RecordBatchFailure(master_batch_put_start_failures_total,
+                           master_batch_put_start_failed_items_total,
+                           static_cast<int64_t>(failure_count));
     } else if (failure_count != 0) {
-        MasterMetricManager::instance().inc_batch_put_start_partial_success(
-            failure_count);
+        RecordBatchPartialSuccess(
+            master_batch_put_start_partial_successes_total,
+            master_batch_put_start_failed_items_total,
+            static_cast<int64_t>(failure_count));
     }
 
     timer.LogResponse("total=", results.size(),
@@ -875,7 +1191,9 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutEnd(
     ScopedVLogTimer timer(1, "BatchPutEnd");
     const size_t total_keys = object_metas.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
-    MasterMetricManager::instance().inc_batch_put_end_requests(total_keys);
+    RecordBatchRequest(master_batch_put_end_requests_total,
+                       master_batch_put_end_items_total,
+                       static_cast<int64_t>(total_keys));
 
     auto results = WithRequestTenantBatch(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
@@ -896,11 +1214,13 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutEnd(
     }
 
     if (failure_count == total_keys) {
-        MasterMetricManager::instance().inc_batch_put_end_failures(
-            failure_count);
+        RecordBatchFailure(master_batch_put_end_failures_total,
+                           master_batch_put_end_failed_items_total,
+                           static_cast<int64_t>(failure_count));
     } else if (failure_count != 0) {
-        MasterMetricManager::instance().inc_batch_put_end_partial_success(
-            failure_count);
+        RecordBatchPartialSuccess(master_batch_put_end_partial_successes_total,
+                                  master_batch_put_end_failed_items_total,
+                                  static_cast<int64_t>(failure_count));
     }
 
     timer.LogResponse("total=", results.size(),
@@ -915,7 +1235,9 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutRevoke(
     ScopedVLogTimer timer(1, "BatchPutRevoke");
     const size_t total_keys = keys.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
-    MasterMetricManager::instance().inc_batch_put_revoke_requests(total_keys);
+    RecordBatchRequest(master_batch_put_revoke_requests_total,
+                       master_batch_put_revoke_items_total,
+                       static_cast<int64_t>(total_keys));
 
     auto results = WithRequestTenantBatch(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
@@ -941,11 +1263,14 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutRevoke(
     }
 
     if (failure_count == total_keys) {
-        MasterMetricManager::instance().inc_batch_put_revoke_failures(
-            failure_count);
+        RecordBatchFailure(master_batch_put_revoke_failures_total,
+                           master_batch_put_revoke_failed_items_total,
+                           static_cast<int64_t>(failure_count));
     } else if (failure_count != 0) {
-        MasterMetricManager::instance().inc_batch_put_revoke_partial_success(
-            failure_count);
+        RecordBatchPartialSuccess(
+            master_batch_put_revoke_partial_successes_total,
+            master_batch_put_revoke_failed_items_total,
+            static_cast<int64_t>(failure_count));
     }
 
     timer.LogResponse("total=", results.size(),
@@ -974,8 +1299,8 @@ WrappedMasterService::UpsertStart(const UUID& client_id, const std::string& key,
             timer.LogRequest("client_id=", client_id, ", key=", key,
                              ", slice_length=", slice_length);
         },
-        [&] { MasterMetricManager::instance().inc_put_start_requests(); },
-        [] { MasterMetricManager::instance().inc_put_start_failures(); });
+        [] { master_put_start_requests_total.Increment(1); },
+        [] { master_put_start_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::UpsertEnd(
@@ -997,8 +1322,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::UpsertEnd(
             timer.LogRequest("client_id=", client_id, ", key=", object_meta.key,
                              ", replica_type=", replica_type);
         },
-        [] { MasterMetricManager::instance().inc_put_end_requests(); },
-        [] { MasterMetricManager::instance().inc_put_end_failures(); });
+        [] { master_put_end_requests_total.Increment(1); },
+        [] { master_put_end_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::UpsertRevoke(
@@ -1020,8 +1345,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::UpsertRevoke(
             timer.LogRequest("client_id=", client_id, ", key=", key,
                              ", replica_type=", replica_type);
         },
-        [] { MasterMetricManager::instance().inc_put_revoke_requests(); },
-        [] { MasterMetricManager::instance().inc_put_revoke_failures(); });
+        [] { master_put_revoke_requests_total.Increment(1); },
+        [] { master_put_revoke_failures_total.Increment(1); });
 }
 
 std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
@@ -1032,7 +1357,9 @@ WrappedMasterService::BatchUpsertStart(
     ScopedVLogTimer timer(1, "BatchUpsertStart");
     const size_t total_keys = keys.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
-    MasterMetricManager::instance().inc_batch_put_start_requests(total_keys);
+    RecordBatchRequest(master_batch_put_start_requests_total,
+                       master_batch_put_start_items_total,
+                       static_cast<int64_t>(total_keys));
 
     std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
         results;
@@ -1070,11 +1397,14 @@ WrappedMasterService::BatchUpsertStart(
     }
 
     if (failure_count == total_keys) {
-        MasterMetricManager::instance().inc_batch_put_start_failures(
-            failure_count);
+        RecordBatchFailure(master_batch_put_start_failures_total,
+                           master_batch_put_start_failed_items_total,
+                           static_cast<int64_t>(failure_count));
     } else if (failure_count != 0) {
-        MasterMetricManager::instance().inc_batch_put_start_partial_success(
-            failure_count);
+        RecordBatchPartialSuccess(
+            master_batch_put_start_partial_successes_total,
+            master_batch_put_start_failed_items_total,
+            static_cast<int64_t>(failure_count));
     }
 
     timer.LogResponse("total=", results.size(),
@@ -1089,7 +1419,9 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchUpsertEnd(
     ScopedVLogTimer timer(1, "BatchUpsertEnd");
     const size_t total_keys = object_metas.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
-    MasterMetricManager::instance().inc_batch_put_end_requests(total_keys);
+    RecordBatchRequest(master_batch_put_end_requests_total,
+                       master_batch_put_end_items_total,
+                       static_cast<int64_t>(total_keys));
 
     auto results = WithRequestTenantBatch(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
@@ -1110,11 +1442,13 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchUpsertEnd(
     }
 
     if (failure_count == total_keys) {
-        MasterMetricManager::instance().inc_batch_put_end_failures(
-            failure_count);
+        RecordBatchFailure(master_batch_put_end_failures_total,
+                           master_batch_put_end_failed_items_total,
+                           static_cast<int64_t>(failure_count));
     } else if (failure_count != 0) {
-        MasterMetricManager::instance().inc_batch_put_end_partial_success(
-            failure_count);
+        RecordBatchPartialSuccess(master_batch_put_end_partial_successes_total,
+                                  master_batch_put_end_failed_items_total,
+                                  static_cast<int64_t>(failure_count));
     }
 
     timer.LogResponse("total=", results.size(),
@@ -1130,7 +1464,9 @@ WrappedMasterService::BatchUpsertRevoke(const UUID& client_id,
     ScopedVLogTimer timer(1, "BatchUpsertRevoke");
     const size_t total_keys = keys.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
-    MasterMetricManager::instance().inc_batch_put_revoke_requests(total_keys);
+    RecordBatchRequest(master_batch_put_revoke_requests_total,
+                       master_batch_put_revoke_items_total,
+                       static_cast<int64_t>(total_keys));
 
     auto results = WithRequestTenantBatch(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
@@ -1151,11 +1487,14 @@ WrappedMasterService::BatchUpsertRevoke(const UUID& client_id,
     }
 
     if (failure_count == total_keys) {
-        MasterMetricManager::instance().inc_batch_put_revoke_failures(
-            failure_count);
+        RecordBatchFailure(master_batch_put_revoke_failures_total,
+                           master_batch_put_revoke_failed_items_total,
+                           static_cast<int64_t>(failure_count));
     } else if (failure_count != 0) {
-        MasterMetricManager::instance().inc_batch_put_revoke_partial_success(
-            failure_count);
+        RecordBatchPartialSuccess(
+            master_batch_put_revoke_partial_successes_total,
+            master_batch_put_revoke_failed_items_total,
+            static_cast<int64_t>(failure_count));
     }
 
     timer.LogResponse("total=", results.size(),
@@ -1178,8 +1517,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::Remove(
                                      });
         },
         [&](auto& timer) { timer.LogRequest("key=", key, ", force=", force); },
-        [] { MasterMetricManager::instance().inc_remove_requests(); },
-        [] { MasterMetricManager::instance().inc_remove_failures(); });
+        [] { master_remove_requests_total.Increment(1); },
+        [] { master_remove_failures_total.Increment(1); });
 }
 
 tl::expected<long, ErrorCode> WrappedMasterService::RemoveByPrefixes(
@@ -1201,12 +1540,8 @@ tl::expected<long, ErrorCode> WrappedMasterService::RemoveByPrefixes(
             timer.LogRequest("prefix_count=", prefixes.size(),
                              ", force=", force);
         },
-        [] {
-            MasterMetricManager::instance().inc_remove_by_prefixes_requests();
-        },
-        [] {
-            MasterMetricManager::instance().inc_remove_by_prefixes_failures();
-        });
+        [] { master_remove_by_prefixes_requests_total.Increment(1); },
+        [] { master_remove_by_prefixes_failures_total.Increment(1); });
 }
 
 tl::expected<long, ErrorCode> WrappedMasterService::RemoveByRegex(
@@ -1225,15 +1560,15 @@ tl::expected<long, ErrorCode> WrappedMasterService::RemoveByRegex(
         [&](auto& timer) {
             timer.LogRequest("regex=", str, ", force=", force);
         },
-        [] { MasterMetricManager::instance().inc_remove_by_regex_requests(); },
-        [] { MasterMetricManager::instance().inc_remove_by_regex_failures(); });
+        [] { master_remove_by_regex_requests_total.Increment(1); },
+        [] { master_remove_by_regex_failures_total.Increment(1); });
 }
 
 long WrappedMasterService::RemoveAll(bool force, const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "RemoveAll");
     timer.LogRequest("action=remove_all_objects, force=", force,
                      ", tenant_id=", tenant_id);
-    MasterMetricManager::instance().inc_remove_all_requests();
+    master_remove_all_requests_total.Increment(1);
     // Empty tenant_id => clear ALL tenants (broadcast SSD signal to every
     // client, overlapping with metadata deletion). A specific tenant_id =>
     // scoped clear (only signal clients owning that tenant's disk replicas).
@@ -1276,7 +1611,7 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchRemove(
     ScopedVLogTimer timer(1, "BatchRemove");
     const size_t total_keys = keys.size();
     timer.LogRequest("keys_count=", total_keys, ", force=", force);
-    MasterMetricManager::instance().inc_remove_requests(total_keys);
+    master_remove_requests_total.Increment(static_cast<int64_t>(total_keys));
 
     auto results = WithRequestTenantBatch(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
@@ -1292,7 +1627,8 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchRemove(
         }
     }
     if (failure_count > 0) {
-        MasterMetricManager::instance().inc_remove_failures(failure_count);
+        master_remove_failures_total.Increment(
+            static_cast<int64_t>(failure_count));
     }
 
     timer.LogResponse("total=", total_keys, ", failures=", failure_count);
@@ -1310,8 +1646,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::MountSegment(
                              ", segment_name=", segment.name,
                              ", id=", segment.id);
         },
-        [] { MasterMetricManager::instance().inc_mount_segment_requests(); },
-        [] { MasterMetricManager::instance().inc_mount_segment_failures(); });
+        [] { master_mount_segment_requests_total.Increment(1); },
+        [] { master_mount_segment_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::MountNoFSegment(
@@ -1325,12 +1661,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::MountNoFSegment(
                              ", segment_name=", segment.name,
                              ", id=", segment.id);
         },
-        [] {
-            MasterMetricManager::instance().inc_mount_nof_segment_requests();
-        },
-        [] {
-            MasterMetricManager::instance().inc_mount_nof_segment_failures();
-        });
+        [] { master_mount_nof_segment_requests_total.Increment(1); },
+        [] { master_mount_nof_segment_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::ReMountSegment(
@@ -1342,8 +1674,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::ReMountSegment(
             timer.LogRequest("segments_count=", segments.size(),
                              ", client_id=", client_id);
         },
-        [] { MasterMetricManager::instance().inc_remount_segment_requests(); },
-        [] { MasterMetricManager::instance().inc_remount_segment_failures(); });
+        [] { master_remount_segment_requests_total.Increment(1); },
+        [] { master_remount_segment_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::ReMountNoFSegment(
@@ -1355,12 +1687,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::ReMountNoFSegment(
             timer.LogRequest("NoF segment remount: ", "segments_count=",
                              segments.size(), ", client_id=", client_id);
         },
-        [] {
-            MasterMetricManager::instance().inc_remount_nof_segment_requests();
-        },
-        [] {
-            MasterMetricManager::instance().inc_remount_nof_segment_failures();
-        });
+        [] { master_remount_nof_segment_requests_total.Increment(1); },
+        [] { master_remount_nof_segment_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::UnmountSegment(
@@ -1372,8 +1700,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::UnmountSegment(
             timer.LogRequest("segment_id=", segment_id,
                              ", client_id=", client_id);
         },
-        [] { MasterMetricManager::instance().inc_unmount_segment_requests(); },
-        [] { MasterMetricManager::instance().inc_unmount_segment_failures(); });
+        [] { master_unmount_segment_requests_total.Increment(1); },
+        [] { master_unmount_segment_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::GracefulUnmountSegment(
@@ -1390,12 +1718,12 @@ tl::expected<void, ErrorCode> WrappedMasterService::GracefulUnmountSegment(
                              ", grace_period_ms=", grace_period_ms);
         },
         [] {
-            MasterMetricManager::instance()
-                .inc_unmount_segment_requests();  // reuse metric or add new
+            master_unmount_segment_requests_total.Increment(
+                1);  // reuse metric or add new
         },
         [] {
-            MasterMetricManager::instance()
-                .inc_unmount_segment_failures();  // reuse metric or add new
+            master_unmount_segment_failures_total.Increment(
+                1);  // reuse metric or add new
         });
 }
 
@@ -1410,12 +1738,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::UnmountNoFSegment(
             timer.LogRequest("NoF segment unmount: ", "segment_id=", segment_id,
                              ", client_id=", client_id);
         },
-        [] {
-            MasterMetricManager::instance().inc_unmount_nof_segment_requests();
-        },
-        [] {
-            MasterMetricManager::instance().inc_unmount_nof_segment_failures();
-        });
+        [] { master_unmount_nof_segment_requests_total.Increment(1); },
+        [] { master_unmount_nof_segment_failures_total.Increment(1); });
 }
 
 tl::expected<std::vector<NoFSegment>, ErrorCode>
@@ -1457,8 +1781,8 @@ tl::expected<CopyStartResponse, ErrorCode> WrappedMasterService::CopyStart(
                              ", src_segment=", src_segment,
                              ", tgt_segments_count=", tgt_segments.size());
         },
-        [] { MasterMetricManager::instance().inc_copy_start_requests(); },
-        [] { MasterMetricManager::instance().inc_copy_start_failures(); });
+        [] { master_copy_start_requests_total.Increment(1); },
+        [] { master_copy_start_failures_total.Increment(1); });
 }
 
 tl::expected<CopyStartResponse, ErrorCode>
@@ -1486,8 +1810,8 @@ WrappedMasterService::DynamicReplicaCopyStart(
                              ", src_segment=", src_segment,
                              ", tgt_segments_count=", tgt_segments.size());
         },
-        [] { MasterMetricManager::instance().inc_copy_start_requests(); },
-        [] { MasterMetricManager::instance().inc_copy_start_failures(); });
+        [] { master_copy_start_requests_total.Increment(1); },
+        [] { master_copy_start_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::CopyEnd(
@@ -1509,8 +1833,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::CopyEnd(
             timer.LogRequest("client_id=", client_id, ", key=", key,
                              ", tenant_id=", tenant_id);
         },
-        [] { MasterMetricManager::instance().inc_copy_end_requests(); },
-        [] { MasterMetricManager::instance().inc_copy_end_failures(); });
+        [] { master_copy_end_requests_total.Increment(1); },
+        [] { master_copy_end_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::DynamicReplicaCopyEnd(
@@ -1534,8 +1858,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::DynamicReplicaCopyEnd(
             timer.LogRequest("client_id=", client_id, ", key=", key,
                              ", tenant_id=", tenant_id);
         },
-        [] { MasterMetricManager::instance().inc_copy_end_requests(); },
-        [] { MasterMetricManager::instance().inc_copy_end_failures(); });
+        [] { master_copy_end_requests_total.Increment(1); },
+        [] { master_copy_end_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::CopyRevoke(
@@ -1557,8 +1881,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::CopyRevoke(
             timer.LogRequest("client_id=", client_id, ", key=", key,
                              ", tenant_id=", tenant_id);
         },
-        [] { MasterMetricManager::instance().inc_copy_revoke_requests(); },
-        [] { MasterMetricManager::instance().inc_copy_revoke_failures(); });
+        [] { master_copy_revoke_requests_total.Increment(1); },
+        [] { master_copy_revoke_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::DynamicReplicaCopyRevoke(
@@ -1582,8 +1906,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::DynamicReplicaCopyRevoke(
             timer.LogRequest("client_id=", client_id, ", key=", key,
                              ", tenant_id=", tenant_id);
         },
-        [] { MasterMetricManager::instance().inc_copy_revoke_requests(); },
-        [] { MasterMetricManager::instance().inc_copy_revoke_failures(); });
+        [] { master_copy_revoke_requests_total.Increment(1); },
+        [] { master_copy_revoke_failures_total.Increment(1); });
 }
 
 tl::expected<MoveStartResponse, ErrorCode> WrappedMasterService::MoveStart(
@@ -1606,8 +1930,8 @@ tl::expected<MoveStartResponse, ErrorCode> WrappedMasterService::MoveStart(
                              ", src_segment=", src_segment,
                              ", tgt_segment=", tgt_segment);
         },
-        [] { MasterMetricManager::instance().inc_move_start_requests(); },
-        [] { MasterMetricManager::instance().inc_move_start_failures(); });
+        [] { master_move_start_requests_total.Increment(1); },
+        [] { master_move_start_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::MoveEnd(
@@ -1629,8 +1953,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::MoveEnd(
             timer.LogRequest("client_id=", client_id, ", key=", key,
                              ", tenant_id=", tenant_id);
         },
-        [] { MasterMetricManager::instance().inc_move_end_requests(); },
-        [] { MasterMetricManager::instance().inc_move_end_failures(); });
+        [] { master_move_end_requests_total.Increment(1); },
+        [] { master_move_end_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::MoveRevoke(
@@ -1652,8 +1976,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::MoveRevoke(
             timer.LogRequest("client_id=", client_id, ", key=", key,
                              ", tenant_id=", tenant_id);
         },
-        [] { MasterMetricManager::instance().inc_move_revoke_requests(); },
-        [] { MasterMetricManager::instance().inc_move_revoke_failures(); });
+        [] { master_move_revoke_requests_total.Increment(1); },
+        [] { master_move_revoke_failures_total.Increment(1); });
 }
 
 std::vector<tl::expected<void, ErrorCode>>
@@ -1661,8 +1985,9 @@ WrappedMasterService::BatchRevokeSharedKv(
     const UUID& client_id, const std::vector<SharedKvObjectRef>& objects,
     ReplicaType replica_type, const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "BatchRevokeSharedKv");
-    MasterMetricManager::instance().inc_batch_put_revoke_requests(
-        objects.size());
+    RecordBatchRequest(master_batch_put_revoke_requests_total,
+                       master_batch_put_revoke_items_total,
+                       static_cast<int64_t>(objects.size()));
     timer.LogRequest("client_id=", client_id,
                      ", objects_count=", objects.size());
     auto results = WithRequestTenantBatch(
@@ -1674,8 +1999,9 @@ WrappedMasterService::BatchRevokeSharedKv(
                     client_id, object.key, tenant, replica_type,
                     object.allocation_id));
                 if (!results.back())
-                    MasterMetricManager::instance()
-                        .inc_batch_put_revoke_failures(1);
+                    RecordBatchFailure(
+                        master_batch_put_revoke_failures_total,
+                        master_batch_put_revoke_failed_items_total, 1);
             }
             return results;
         });
@@ -1722,12 +2048,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::EvictDiskReplica(
                              ", tenant_id=", tenant_id,
                              ", replica_type=", replica_type);
         },
-        [] {
-            MasterMetricManager::instance().inc_evict_disk_replica_requests();
-        },
-        [] {
-            MasterMetricManager::instance().inc_evict_disk_replica_failures();
-        });
+        [] { master_evict_disk_replica_requests_total.Increment(1); },
+        [] { master_evict_disk_replica_failures_total.Increment(1); });
 }
 
 tl::expected<bool, ErrorCode> WrappedMasterService::EvictDiskReplicaIfCurrent(
@@ -1752,12 +2074,8 @@ tl::expected<bool, ErrorCode> WrappedMasterService::EvictDiskReplicaIfCurrent(
                              ", replica_type=", replica_type,
                              ", expected_replica_id=", expected_replica_id);
         },
-        [] {
-            MasterMetricManager::instance().inc_evict_disk_replica_requests();
-        },
-        [] {
-            MasterMetricManager::instance().inc_evict_disk_replica_failures();
-        });
+        [] { master_evict_disk_replica_requests_total.Increment(1); },
+        [] { master_evict_disk_replica_failures_total.Increment(1); });
 }
 
 std::vector<tl::expected<void, ErrorCode>>
@@ -1769,7 +2087,7 @@ WrappedMasterService::BatchEvictDiskReplica(
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys,
                      ", tenant_id=", tenant_id,
                      ", replica_type=", replica_type);
-    MasterMetricManager::instance().inc_evict_disk_replica_requests();
+    master_evict_disk_replica_requests_total.Increment(1);
 
     auto results = WithRequestTenantBatch(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
@@ -1789,7 +2107,7 @@ WrappedMasterService::BatchEvictDiskReplica(
         }
     }
     if (failure_count > 0) {
-        MasterMetricManager::instance().inc_evict_disk_replica_failures();
+        master_evict_disk_replica_failures_total.Increment(1);
     }
 
     timer.LogResponse("total=", results.size(),
@@ -1802,14 +2120,13 @@ std::vector<tl::expected<void, ErrorCode>>
 WrappedMasterService::BatchEvictLocalDiskBuckets(
     const UUID& client_id, const std::vector<std::string>& scoped_keys,
     const std::vector<uint32_t>& bucket_ends) {
-    auto& metrics = MasterMetricManager::instance();
-    metrics.inc_evict_disk_replica_requests();
+    master_evict_disk_replica_requests_total.Increment(1);
     auto results = master_service_.BatchEvictLocalDiskBuckets(
         client_id, scoped_keys, bucket_ends);
     for (const auto& result : results) {
         if (!result && result.error() != ErrorCode::OBJECT_HAS_LEASE &&
             result.error() != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
-            metrics.inc_evict_disk_replica_failures();
+            master_evict_disk_replica_failures_total.Increment(1);
             break;
         }
     }
@@ -1833,10 +2150,8 @@ tl::expected<UUID, ErrorCode> WrappedMasterService::CreateCopyTask(
             timer.LogRequest("key=", key, ", tenant_id=", tenant_id,
                              ", targets_size=", targets.size());
         },
-        [] { MasterMetricManager::instance().inc_create_copy_task_requests(); },
-        [] {
-            MasterMetricManager::instance().inc_create_copy_task_failures();
-        });
+        [] { master_create_copy_task_requests_total.Increment(1); },
+        [] { master_create_copy_task_failures_total.Increment(1); });
 }
 
 tl::expected<UUID, ErrorCode> WrappedMasterService::CreateMoveTask(
@@ -1856,10 +2171,8 @@ tl::expected<UUID, ErrorCode> WrappedMasterService::CreateMoveTask(
             timer.LogRequest("key=", key, ", tenant_id=", tenant_id,
                              ", source=", source, ", target=", target);
         },
-        [] { MasterMetricManager::instance().inc_create_move_task_requests(); },
-        [] {
-            MasterMetricManager::instance().inc_create_move_task_failures();
-        });
+        [] { master_create_move_task_requests_total.Increment(1); },
+        [] { master_create_move_task_failures_total.Increment(1); });
 }
 
 tl::expected<QueryTaskResponse, ErrorCode> WrappedMasterService::QueryTask(
@@ -1867,8 +2180,8 @@ tl::expected<QueryTaskResponse, ErrorCode> WrappedMasterService::QueryTask(
     return execute_rpc(
         "QueryTask", [&] { return master_service_.QueryTask(task_id); },
         [&](auto& timer) { timer.LogRequest("task_id=", task_id); },
-        [] { MasterMetricManager::instance().inc_query_task_requests(); },
-        [] { MasterMetricManager::instance().inc_query_task_failures(); });
+        [] { master_query_task_requests_total.Increment(1); },
+        [] { master_query_task_failures_total.Increment(1); });
 }
 
 tl::expected<ListTasksResponse, ErrorCode> WrappedMasterService::ListTasks(
@@ -1889,8 +2202,8 @@ WrappedMasterService::FetchTasks(const UUID& client_id, size_t batch_size) {
             timer.LogRequest("client_id=", client_id,
                              ", batch_size=", batch_size);
         },
-        [] { MasterMetricManager::instance().inc_fetch_tasks_requests(); },
-        [] { MasterMetricManager::instance().inc_fetch_tasks_failures(); });
+        [] { master_fetch_tasks_requests_total.Increment(1); },
+        [] { master_fetch_tasks_failures_total.Increment(1); });
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::MarkTaskToComplete(
@@ -1901,8 +2214,8 @@ tl::expected<void, ErrorCode> WrappedMasterService::MarkTaskToComplete(
         [&](auto& timer) {
             timer.LogRequest("client_id=", client_id, ", task_id=", request.id);
         },
-        [] { MasterMetricManager::instance().inc_update_task_requests(); },
-        [] { MasterMetricManager::instance().inc_update_task_failures(); });
+        [] { master_update_task_requests_total.Increment(1); },
+        [] { master_update_task_failures_total.Increment(1); });
 }
 
 tl::expected<ListDrainJobsResponse, ErrorCode>
@@ -1951,7 +2264,7 @@ tl::expected<PingResponse, ErrorCode> WrappedMasterService::Ping(
     ScopedVLogTimer timer(1, "Ping");
     timer.LogRequest("client_id=", client_id);
 
-    MasterMetricManager::instance().inc_ping_requests();
+    master_ping_requests_total.Increment(1);
 
     auto result = master_service_.Ping(client_id);
 

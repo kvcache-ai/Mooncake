@@ -19,7 +19,7 @@
 #include "ha/snapshot/batch_oplog/metadata.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
 
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
 
 namespace mooncake {
 namespace {
@@ -158,8 +158,7 @@ AttemptResult ReplaySuffix(
     std::chrono::milliseconds no_progress_timeout,
     const std::function<bool()>& cancelled,
     const BatchOpLogSnapshotProvider::CancellationWait& wait_cancelled) {
-    HAMetricManager::SnapshotOperationTimer metric_timer(
-        HAMetricManager::SnapshotOperation::Replay);
+    SnapshotOperationTimer metric_timer(SnapshotOperation::Replay);
     OpLogBatchStandbyReader reader(cluster_id, backend, applier);
     const DurablePrefix start =
         baseline == nullptr ? DurablePrefix{} : *baseline;
@@ -167,8 +166,7 @@ AttemptResult ReplaySuffix(
         return Invalid(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
     }
 
-    HAMetricManager::instance().update_snapshot_runtime(
-        [](auto& metrics) { metrics.suffix_batches = 0; });
+    UpdateSnapshotRuntime([](auto& metrics) { metrics.suffix_batches = 0; });
     // Partial progress and full pages do not resolve a pending suffix wait.
     // Preserve its age so strong revalidation can finish across pages.
     std::optional<std::chrono::steady_clock::time_point> suffix_wait_since;
@@ -186,7 +184,7 @@ AttemptResult ReplaySuffix(
         if (cancelled && cancelled()) {
             return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
         }
-        HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+        UpdateSnapshotRuntime([&](auto& metrics) {
             metrics.suffix_batches += poll.applied_batches;
             if (poll.durable_prefix_present)
                 metrics.durable_batch = std::max(metrics.durable_batch,
@@ -422,7 +420,7 @@ AttemptResult RestorePointer(
     uint64_t chunk_bytes = 0;
     for (const auto& chunk : manifest.object_chunks)
         chunk_bytes += chunk.stored_size;
-    HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+    UpdateSnapshotRuntime([&](auto& metrics) {
         metrics.chunk_count = manifest.object_chunks.size();
         metrics.chunk_bytes = chunk_bytes;
         metrics.snapshot_bytes =
@@ -506,8 +504,7 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
                                             uint64_t minimum_snapshot_batch,
                                             std::function<bool()> cancelled,
                                             CancellationWait wait_cancelled) {
-    HAMetricManager::SnapshotOperationTimer metric_timer(
-        HAMetricManager::SnapshotOperation::Bootstrap);
+    SnapshotOperationTimer metric_timer(SnapshotOperation::Bootstrap);
     metadata.Clear();
     registry.Clear();
     if (!NormalizeAndValidateClusterId(cluster_id_) || cluster_id_.empty() ||
@@ -523,7 +520,7 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
     }
     if (floor_error == ErrorCode::OK) {
         minimum_snapshot_batch = std::max(minimum_snapshot_batch, floor);
-        HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+        UpdateSnapshotRuntime([&](auto& metrics) {
             metrics.compaction_floor =
                 std::max(metrics.compaction_floor, floor);
         });
@@ -540,13 +537,11 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
         const bool latest =
             pointer_key == ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_);
         if (pointer_error == ErrorCode::ETCD_KEY_NOT_EXIST) {
-            HAMetricManager::instance().update_snapshot_runtime(
-                [&](auto& metrics) {
-                    (latest ? metrics.latest_created_at_ms
-                            : metrics.fallback_created_at_ms) = std::nullopt;
-                    (latest ? metrics.latest_batch : metrics.fallback_batch) =
-                        0;
-                });
+            UpdateSnapshotRuntime([&](auto& metrics) {
+                (latest ? metrics.latest_created_at_ms
+                        : metrics.fallback_created_at_ms) = std::nullopt;
+                (latest ? metrics.latest_batch : metrics.fallback_batch) = 0;
+            });
             continue;
         }
         if (pointer_error != ErrorCode::OK) {
@@ -554,7 +549,7 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
         }
 
         auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(pointer_bytes);
-        HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+        UpdateSnapshotRuntime([&](auto& metrics) {
             (latest ? metrics.latest_created_at_ms
                     : metrics.fallback_created_at_ms) =
                 descriptor ? std::optional<int64_t>(descriptor->created_at_ms)

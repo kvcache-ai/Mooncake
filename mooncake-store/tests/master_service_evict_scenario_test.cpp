@@ -963,6 +963,7 @@ TEST_P(MasterServiceEvictScenarioTest,
     config.default_kv_lease_ttl = 0;
 
     MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     const UUID owner_id = generate_uuid();
     Segment seg;
     seg.id = generate_uuid();

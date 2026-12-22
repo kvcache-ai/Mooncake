@@ -416,7 +416,13 @@ TEST(KvcsManagerTest, StartAndStopPeriodicRefreshThread) {
     manager.Start();
     ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
+    // Stage one must return while the provider is still in GetCapacity().
+    auto signal =
+        std::async(std::launch::async, [&manager] { manager.RequestStop(); });
+    EXPECT_EQ(signal.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
     unblock_promise.set_value();
+    signal.get();
 
     auto stop_future =
         std::async(std::launch::async, [&manager] { manager.Stop(); });

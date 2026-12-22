@@ -1,4 +1,4 @@
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
 #include "ha/snapshot/batch_oplog/writer.h"
 
 #include <glog/logging.h>
@@ -506,7 +506,7 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
             std::make_unique<BatchOpLogSnapshotProvider>(
                 kClusterId, *backend_, capture_object_store_, "snapshots"));
         EXPECT_EQ(ErrorCode::OK, standby_->Start("", "", kClusterId));
-        HAMetricManager::instance().reset_snapshot_runtime(true);
+        ResetSnapshotRuntime(true);
         return DetachAsSource(*standby_);
     }
 
@@ -906,7 +906,7 @@ TEST_F(BatchOpLogSnapshotWriterTest, WritesAndVerifiesMultipleChunks) {
                       object.metadata.hard_pinned.value_or(false));
         }
     }
-    const auto metrics = HAMetricManager::instance().get_snapshot_runtime();
+    const auto metrics = GetSnapshotRuntime();
     EXPECT_EQ(2u, metrics.chunk_count);
     EXPECT_EQ(manifest->object_chunks[0].stored_size +
                   manifest->object_chunks[1].stored_size,
@@ -1632,10 +1632,7 @@ TEST_F(BatchOpLogSnapshotWriterTest, StageHonorsCancellationBetweenChunks) {
         std::atomic<bool> cancelled{false};
         size_t chunk_uploads = 0;
         const auto prev_errors =
-            HAMetricManager::instance()
-                .get_snapshot_operation(
-                    HAMetricManager::SnapshotOperation::Upload)
-                .errors;
+            GetSnapshotOperation(SnapshotOperation::Upload).errors;
         object_store.on_upload = [&](const std::string& key) {
             if (key.find("/objects/") != std::string::npos) {
                 ++chunk_uploads;
@@ -1656,10 +1653,7 @@ TEST_F(BatchOpLogSnapshotWriterTest, StageHonorsCancellationBetweenChunks) {
         // Cancelled after the first chunk; remaining chunks must not upload.
         EXPECT_EQ(1u, chunk_uploads);
         EXPECT_EQ(prev_errors,
-                  HAMetricManager::instance()
-                      .get_snapshot_operation(
-                          HAMetricManager::SnapshotOperation::Upload)
-                      .errors);
+                  GetSnapshotOperation(SnapshotOperation::Upload).errors);
         if (cleanup_on_failure) {
             EXPECT_EQ(0u, object_store.size());
         } else {

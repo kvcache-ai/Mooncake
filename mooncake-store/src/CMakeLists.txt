@@ -5,6 +5,7 @@ add_subdirectory(local_ssd)
 
 set(MOONCAKE_STORE_SHARED_SOURCES
     allocator_metric.cpp
+    metrics/registry.cpp
     types.cpp
     common/network.cpp
     thread_pool.cpp
@@ -44,7 +45,10 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     weight_store_manager.cpp
     weight_residency_planner.cpp
     shared_nvme_kv_id_allocator.cpp
-    master_metric_manager.cpp
+    kv_event/kv_event_publisher.cpp
+    metrics/object_metrics.cpp
+    metrics/storage_metrics.cpp
+    metrics/master_metrics_summary.cpp
     segment/region_driver.cpp
     placement/index.cpp
     placement/replica_allocator.cpp
@@ -104,8 +108,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha/oplog/oplog_applier.cpp
     hot_standby_service.cpp
     metadata_store.cpp
-    standby_state_machine.cpp
-    ha_metric_manager.cpp)
+    standby_state_machine.cpp)
 
 # Memory-heavy master TUs (large files and coro_rpc handlers) are compiled in a
 # separate object target so Ninja can throttle them via heavy_compile_pool on
@@ -334,12 +337,6 @@ if(HAVE_AWS_SDK)
     list(APPEND EXTRA_LIBS ${AWS_S3_LIB} ${AWS_CORE_LIB})
     add_definitions(-DHAVE_AWS_SDK)
   endif()
-endif()
-
-set(KV_EVENTS_ZMQ_FOUND FALSE)
-if(ENABLE_KV_EVENTS)
-  list(APPEND MOONCAKE_STORE_MASTER_SOURCES kv_event/kv_event_publisher.cpp)
-  set(KV_EVENTS_ZMQ_FOUND TRUE)
 endif()
 
 if(USE_3FS)
@@ -638,7 +635,7 @@ target_link_libraries(
           OpenSSL::Crypto
           asio_shared
           yalantinglibs::yalantinglibs)
-if(KV_EVENTS_ZMQ_FOUND)
+if(ENABLE_KV_EVENTS)
   target_compile_definitions(mooncake_store_master_objects
                              PRIVATE MOONCAKE_ENABLE_KV_EVENTS=1)
   target_link_libraries(mooncake_store_master_objects PRIVATE Mooncake::libzmq)
@@ -803,7 +800,7 @@ target_link_libraries(
           Mooncake::xxhash
           OpenSSL::Crypto
           $<$<PLATFORM_ID:Linux>:numa>)
-if(KV_EVENTS_ZMQ_FOUND)
+if(ENABLE_KV_EVENTS)
   target_link_libraries(mooncake_store_master PRIVATE Mooncake::libzmq)
 endif()
 if(STORE_USE_REDIS)
@@ -855,7 +852,7 @@ endif()
 if(MOONCAKE_KVCS_SDK_FOUND)
   target_link_libraries(mooncake_store PRIVATE PkgConfig::KVCS)
 endif()
-if(KV_EVENTS_ZMQ_FOUND)
+if(ENABLE_KV_EVENTS)
   target_link_libraries(mooncake_store PRIVATE Mooncake::libzmq)
 endif()
 if(STORE_USE_REDIS)

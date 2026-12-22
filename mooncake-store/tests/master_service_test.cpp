@@ -2,6 +2,10 @@
 #include "common/shrink_buckets.h"
 #include "config/replica_selection_config.h"
 #include "master_service/master_service_test_peer.h"
+#include "metrics/master_domain_metrics.h"
+#include "metrics/object_metrics.h"
+#include "metrics/rpc_metrics.h"
+#include "metrics/storage_metrics.h"
 #include "placement/replica_allocator.h"
 #include "rpc_service.h"
 #include "segment/pool.h"
@@ -191,6 +195,9 @@ TEST_F(MasterServiceTest,
     config.default_kv_lease_ttl = 0;
     config.default_kv_soft_pin_ttl = 0;
     MasterService service(config);
+    // Admit refreshes, but install the test provider only after Start() so
+    // the periodic refresh worker cannot race the explicit refreshes below.
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     const auto context = PrepareSimpleSegment(service);
     MasterServiceTestPeer peer(service);
     MasterServiceTestPeer::StopEvictionForTesting(service);
@@ -212,24 +219,24 @@ TEST_F(MasterServiceTest,
                                TenantId::Default(), ReplicaType::ALL));
 
     // Skip refresh when workers are disallowed at entry or mid-stat.
-    MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
-        service, MasterService::RestoreLifecycleState::kRecovering);
+    MasterServiceTestPeer::SetLifecycleStateForTesting(
+        service, MasterService::LifecycleState::kRestoring);
     peer.RefreshKvcsDfsUsageForTesting();
     EXPECT_EQ(driver_state->stat_calls, 0);
     EXPECT_TRUE(driver_state->deleted_keys.empty());
 
-    MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
-        service, MasterService::RestoreLifecycleState::kConstructed);
+    MasterServiceTestPeer::SetLifecycleStateForTesting(
+        service, MasterService::LifecycleState::kRunning);
     driver_state->on_get_stats = [&] {
-        MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
-            service, MasterService::RestoreLifecycleState::kFailed);
+        MasterServiceTestPeer::SetLifecycleStateForTesting(
+            service, MasterService::LifecycleState::kRestoreFailed);
     };
     peer.RefreshKvcsDfsUsageForTesting();
     EXPECT_EQ(driver_state->stat_calls, 1);
     EXPECT_TRUE(driver_state->deleted_keys.empty());
     driver_state->on_get_stats = nullptr;
-    MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
-        service, MasterService::RestoreLifecycleState::kConstructed);
+    MasterServiceTestPeer::SetLifecycleStateForTesting(
+        service, MasterService::LifecycleState::kRunning);
 
     driver_state->fail_delete = true;
     peer.RefreshKvcsDfsUsageForTesting();
@@ -363,12 +370,10 @@ TEST_F(MasterServiceTest,
     MasterServiceConfig config;
     config.default_kv_lease_ttl = 1;
     MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     const auto context = PrepareSimpleSegment(service);
     MasterServiceTestPeer peer(service);
-    peer.EvictionRunning(service).store(false, std::memory_order_relaxed);
-    if (peer.EvictionThread(service).joinable()) {
-        peer.EvictionThread(service).join();
-    }
+    MasterServiceTestPeer::StopEvictionForTesting(service);
     auto driver_state = std::make_shared<KvcsWatermarkDriverState>();
     peer.ConfigureKvcsCapacityForTesting(
         std::make_unique<KvcsCapacityProvider>(
@@ -406,6 +411,7 @@ TEST_F(MasterServiceTest,
     // DFS usage 95% is over the 90% watermark: a KVCS run walks the keys and
     // finds no DFS replica to delete.
     peer.RefreshKvcsDfsUsageForTesting();
+    EXPECT_EQ(driver_state->stat_calls, 1);
     EXPECT_TRUE(driver_state->deleted_keys.empty());
 
     // Memory eviction right after it still meets, and takes, every key.
@@ -1100,8 +1106,7 @@ TEST_F(MasterServiceTest, StandaloneSoftPinLifecycle) {
                                  ReplicateConfig{}));
     ASSERT_TRUE(service.PutEnd(client, {"pin-key", std::nullopt},
                                TenantId::Default(), ReplicaType::MEMORY));
-    const auto baseline =
-        MasterMetricManager::instance().get_soft_pin_key_count();
+    const auto baseline = master_soft_pin_key_count.Value();
     auto results = service.BatchUpdateSoftPin({"pin-key", "missing", ""},
                                               TenantId::Default(), 30000);
     ASSERT_EQ(results.size(), 3);
@@ -1110,8 +1115,7 @@ TEST_F(MasterServiceTest, StandaloneSoftPinLifecycle) {
     EXPECT_EQ(results[2].error(), ErrorCode::INVALID_PARAMS);
     auto first = GetSoftPinDeadline(service, "pin-key");
     ASSERT_TRUE(first);
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline + 1);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline + 1);
     ASSERT_TRUE(
         service.BatchUpdateSoftPin({"pin-key"}, TenantId::Default(), 60000)[0]);
     auto renewed = GetSoftPinDeadline(service, "pin-key");
@@ -1124,8 +1128,7 @@ TEST_F(MasterServiceTest, StandaloneSoftPinLifecycle) {
     ASSERT_LT(*shortened, *renewed);
     CleanupExpiredSoftPinsAt(service, *shortened);
     EXPECT_FALSE(GetSoftPinDeadline(service, "pin-key"));
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
     ASSERT_TRUE(
         service.BatchUpdateSoftPin({"pin-key"}, TenantId::Default(), 60000)[0]);
     ASSERT_TRUE(
@@ -1133,8 +1136,7 @@ TEST_F(MasterServiceTest, StandaloneSoftPinLifecycle) {
     ASSERT_TRUE(
         service.BatchUpdateSoftPin({"pin-key"}, TenantId::Default(), 0)[0]);
     EXPECT_FALSE(GetSoftPinDeadline(service, "pin-key"));
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
     EXPECT_TRUE(service.ExistKey("pin-key", TenantId::Default()).value());
 }
 
@@ -1212,8 +1214,7 @@ TEST_F(MasterServiceTest, SoftPinZeroTtlSkipsSoftPinRegistration) {
     const UUID client_id = generate_uuid();
 
     ReplicateConfig config;
-    const int64_t baseline =
-        MasterMetricManager::instance().get_soft_pin_key_count();
+    const int64_t baseline = master_soft_pin_key_count.Value();
     config.soft_pin_action = SoftPinAction::ENABLE;
     config.soft_pin_ttl_ms = 0;
     ASSERT_TRUE(
@@ -1225,8 +1226,7 @@ TEST_F(MasterServiceTest, SoftPinZeroTtlSkipsSoftPinRegistration) {
                              ReplicaType::MEMORY)
                     .has_value());
     EXPECT_FALSE(GetSoftPinDeadline(*service, "zero_ttl").has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
 }
 
 TEST_F(MasterServiceTest, SoftPinMasterConfigRejectsDefaultAboveMaximum) {
@@ -1362,8 +1362,7 @@ TEST_F(MasterServiceTest, PartialRevokePreservesPendingSoftPin) {
     const UUID client_id = generate_uuid();
     ASSERT_TRUE(service->MountNoFSegment(nof_segment, client_id).has_value());
 
-    const int64_t baseline =
-        MasterMetricManager::instance().get_soft_pin_key_count();
+    const int64_t baseline = master_soft_pin_key_count.Value();
     ReplicateConfig config;
     config.replica_num = 1;
     config.nof_replica_num = 1;
@@ -1376,15 +1375,13 @@ TEST_F(MasterServiceTest, PartialRevokePreservesPendingSoftPin) {
                     ->PutRevoke(client_id, "partial_revoke_soft_pin",
                                 TenantId::Default(), ReplicaType::MEMORY)
                     .has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
 
     ASSERT_TRUE(service
                     ->PutEnd(client_id, "partial_revoke_soft_pin",
                              TenantId::Default(), ReplicaType::NOF_SSD)
                     .has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline + 1);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline + 1);
     EXPECT_TRUE(
         GetSoftPinDeadline(*service, "partial_revoke_soft_pin").has_value());
 }
@@ -1740,6 +1737,7 @@ TEST_F(MasterServiceTest, DfsBucketUpsertRestoresEvictedReplica) {
 
     {
         MasterService service;
+        ASSERT_EQ(ErrorCode::OK, service.Start());
         MasterServiceTestPeer::StopEvictionForTesting(service);
         const auto context = PrepareSimpleSegment(service);
         ReplicateConfig config;
@@ -1848,6 +1846,7 @@ TEST_F(MasterServiceTest, DfsBucketEvictionKeepsBucketWithLeasedMember) {
 
     {
         MasterService service;
+        ASSERT_EQ(ErrorCode::OK, service.Start());
         MasterServiceTestPeer::StopEvictionForTesting(service);
         const auto context = PrepareSimpleSegment(service);
         ReplicateConfig config;
@@ -1906,6 +1905,7 @@ TEST_F(MasterServiceTest,
 
     {
         MasterService service;
+        ASSERT_EQ(ErrorCode::OK, service.Start());
         MasterServiceTestPeer::StopEvictionForTesting(service);
         const auto context = PrepareSimpleSegment(service);
         ReplicateConfig config;
@@ -3148,6 +3148,7 @@ TEST_F(MasterServiceTest, StaleCleanupUsesLocalDiskSessionState) {
 
 TEST_F(MasterServiceTest, UnmountSegmentHidesReplicasBeforeAsyncCleanup) {
     std::unique_ptr<MasterService> service_(new MasterService());
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
 
     // Mount two segments for testing
     constexpr size_t buffer1 = 0x300000000;
@@ -3586,8 +3587,8 @@ TEST_F(MasterServiceTest, PutStartPartialAllocationIsObservable) {
     ASSERT_TRUE(service_->MountSegment(segment1, client_id).has_value());
     ASSERT_TRUE(service_->MountSegment(segment2, client_id).has_value());
 
-    auto& metrics = MasterMetricManager::instance();
-    const int64_t partial_before = metrics.get_put_start_partial_allocations();
+    const int64_t partial_before =
+        master_put_start_partial_allocations_total.Value();
 
     // Request more replicas than available segments: best-effort keeps the
     // put successful but the degradation must be recorded.
@@ -3597,7 +3598,8 @@ TEST_F(MasterServiceTest, PutStartPartialAllocationIsObservable) {
         client_id, "partial_alloc_key", TenantId::Default(), 1024, config);
     ASSERT_TRUE(put_start_result.has_value());
     ASSERT_EQ(2u, put_start_result->size());
-    ASSERT_EQ(metrics.get_put_start_partial_allocations(), partial_before + 1);
+    ASSERT_EQ(master_put_start_partial_allocations_total.Value(),
+              partial_before + 1);
 
     // A fully satisfied allocation must not be counted as partial.
     ReplicateConfig full_config;
@@ -3606,11 +3608,13 @@ TEST_F(MasterServiceTest, PutStartPartialAllocationIsObservable) {
         client_id, "full_alloc_key", TenantId::Default(), 1024, full_config);
     ASSERT_TRUE(full_result.has_value());
     ASSERT_EQ(2u, full_result->size());
-    ASSERT_EQ(metrics.get_put_start_partial_allocations(), partial_before + 1);
+    ASSERT_EQ(master_put_start_partial_allocations_total.Value(),
+              partial_before + 1);
 }
 
 TEST_F(MasterServiceTest, UnmountSegmentPerformance) {
     std::unique_ptr<MasterService> service_(new MasterService());
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
     constexpr size_t kBufferAddress = 0x300000000;
     constexpr size_t kSegmentSize = 1024 * 1024 * 256;  // 256MB
     std::string segment_name = "perf_test_segment";
@@ -3779,18 +3783,17 @@ TEST_F(MasterServiceTest, BatchEvictCountsARoundOnlyWhenItHadSomethingToDo) {
         service
             ->PutEnd(client_id, "key", TenantId::Default(), ReplicaType::MEMORY)
             .has_value());
-    auto& metrics = MasterMetricManager::instance();
-    const int64_t successes = metrics.get_mem_eviction_success();
-    const int64_t attempts = metrics.get_mem_eviction_attempts();
+    const int64_t successes = master_successful_evictions_mem.Value();
+    const int64_t attempts = master_attempted_evictions_mem.Value();
 
     MasterServiceTestPeer(*service).RunBatchEvictForTesting(1.0, 1.0);
-    EXPECT_EQ(metrics.get_mem_eviction_success(), successes + 1);
-    EXPECT_EQ(metrics.get_mem_eviction_attempts(), attempts + 1);
+    EXPECT_EQ(master_successful_evictions_mem.Value(), successes + 1);
+    EXPECT_EQ(master_attempted_evictions_mem.Value(), attempts + 1);
 
     // Nothing left filed and nothing discarded: neither a success nor a
     // failure.
     MasterServiceTestPeer(*service).RunBatchEvictForTesting(1.0, 1.0);
-    EXPECT_EQ(metrics.get_mem_eviction_attempts(), attempts + 1);
+    EXPECT_EQ(master_attempted_evictions_mem.Value(), attempts + 1);
 }
 
 TEST_F(MasterServiceTest, ClearStaleHandlesShrinksSparseMetadataMaps) {
@@ -3950,8 +3953,7 @@ TEST_F(MasterServiceTest, SoftPinActionsCommitOnFirstReadableUpsert) {
     std::unique_ptr<MasterService> service(new MasterService(service_config));
     [[maybe_unused]] const auto context = PrepareSimpleSegment(*service);
     const UUID client_id = generate_uuid();
-    const int64_t baseline =
-        MasterMetricManager::instance().get_soft_pin_key_count();
+    const int64_t baseline = master_soft_pin_key_count.Value();
 
     ReplicateConfig enable;
     enable.soft_pin_action = SoftPinAction::ENABLE;
@@ -3960,8 +3962,7 @@ TEST_F(MasterServiceTest, SoftPinActionsCommitOnFirstReadableUpsert) {
                     ->PutStart(client_id, "action_key", TenantId::Default(),
                                1024, enable)
                     .has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
     const auto before_first_completion = std::chrono::system_clock::now();
     ASSERT_TRUE(service
                     ->PutEnd(client_id, "action_key", TenantId::Default(),
@@ -3974,8 +3975,7 @@ TEST_F(MasterServiceTest, SoftPinActionsCommitOnFirstReadableUpsert) {
               before_first_completion + std::chrono::milliseconds(5000));
     EXPECT_LE(*initial_deadline,
               after_first_completion + std::chrono::milliseconds(5000));
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline + 1);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline + 1);
 
     ReplicateConfig preserve;
     ASSERT_TRUE(service
@@ -3996,15 +3996,13 @@ TEST_F(MasterServiceTest, SoftPinActionsCommitOnFirstReadableUpsert) {
                                   2048, disable)
                     .has_value());
     EXPECT_TRUE(GetSoftPinDeadline(*service, "action_key").has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline + 1);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline + 1);
     ASSERT_TRUE(service
                     ->UpsertEnd(client_id, "action_key", TenantId::Default(),
                                 ReplicaType::MEMORY)
                     .has_value());
     EXPECT_FALSE(GetSoftPinDeadline(*service, "action_key").has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
 
     ReplicateConfig enable_again;
     enable_again.soft_pin_action = SoftPinAction::ENABLE;
@@ -4027,16 +4025,14 @@ TEST_F(MasterServiceTest, SoftPinActionsCommitOnFirstReadableUpsert) {
               before_enable_again + std::chrono::milliseconds(3000));
     EXPECT_LE(*enabled_again_deadline,
               after_enable_again + std::chrono::milliseconds(3000));
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline + 1);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline + 1);
 }
 
 TEST_F(MasterServiceTest, SoftPinDeadlineIndexExpiresOnlyDueEntries) {
     std::unique_ptr<MasterService> service(new MasterService());
     [[maybe_unused]] const auto context = PrepareSimpleSegment(*service);
     const UUID client_id = generate_uuid();
-    const int64_t baseline =
-        MasterMetricManager::instance().get_soft_pin_key_count();
+    const int64_t baseline = master_soft_pin_key_count.Value();
 
     ReplicateConfig config;
     config.soft_pin_action = SoftPinAction::ENABLE;
@@ -4061,15 +4057,13 @@ TEST_F(MasterServiceTest, SoftPinDeadlineIndexExpiresOnlyDueEntries) {
     EXPECT_EQ(GetSoftPinDeadline(*service, "grouped_deadline_key"),
               second_deadline);
     EXPECT_EQ(SoftPinRegistrationCount(*service), 1u);
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline + 1);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline + 1);
 
     CleanupExpiredSoftPinsAt(*service, second_deadline);
     EXPECT_FALSE(
         GetSoftPinDeadline(*service, "grouped_deadline_key").has_value());
     EXPECT_EQ(SoftPinRegistrationCount(*service), 0u);
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
 }
 
 TEST_F(MasterServiceTest, SoftPinTtlUpdateInvalidatesOldHeapEntry) {
@@ -4079,8 +4073,7 @@ TEST_F(MasterServiceTest, SoftPinTtlUpdateInvalidatesOldHeapEntry) {
     std::unique_ptr<MasterService> service(new MasterService(service_config));
     [[maybe_unused]] const auto context = PrepareSimpleSegment(*service);
     const UUID client_id = generate_uuid();
-    const int64_t baseline =
-        MasterMetricManager::instance().get_soft_pin_key_count();
+    const int64_t baseline = master_soft_pin_key_count.Value();
 
     ReplicateConfig enable;
     enable.soft_pin_action = SoftPinAction::ENABLE;
@@ -4103,18 +4096,15 @@ TEST_F(MasterServiceTest, SoftPinTtlUpdateInvalidatesOldHeapEntry) {
     EXPECT_GT(*updated_deadline, *first_deadline);
     EXPECT_EQ(SoftPinRegistrationCount(*service), 1u);
     EXPECT_GE(SoftPinDeadlineHeapSize(*service), 2u);
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline + 1);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline + 1);
 
     CleanupExpiredSoftPinsAt(*service, *first_deadline);
     EXPECT_EQ(GetSoftPinDeadline(*service, "ttl_update_key"), updated_deadline);
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline + 1);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline + 1);
 
     CleanupExpiredSoftPinsAt(*service, *updated_deadline);
     EXPECT_FALSE(GetSoftPinDeadline(*service, "ttl_update_key").has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
 }
 
 TEST_F(MasterServiceTest,
@@ -4122,8 +4112,7 @@ TEST_F(MasterServiceTest,
     std::unique_ptr<MasterService> service(new MasterService());
     [[maybe_unused]] const auto context = PrepareSimpleSegment(*service);
     const UUID client_id = generate_uuid();
-    const int64_t baseline =
-        MasterMetricManager::instance().get_soft_pin_key_count();
+    const int64_t baseline = master_soft_pin_key_count.Value();
 
     ReplicateConfig enable;
     enable.soft_pin_action = SoftPinAction::ENABLE;
@@ -4143,8 +4132,7 @@ TEST_F(MasterServiceTest,
 
     CleanupExpiredSoftPinsAt(*service, inherited_deadline);
     EXPECT_FALSE(GetSoftPinDeadline(*service, "resize_pending").has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
 
     ASSERT_TRUE(service
                     ->UpsertEnd(client_id, "resize_pending",
@@ -4180,8 +4168,7 @@ TEST_F(MasterServiceTest,
     [[maybe_unused]] const auto context = PrepareSimpleSegment(*service);
     const UUID client_a = generate_uuid();
     const UUID client_b = generate_uuid();
-    const int64_t baseline =
-        MasterMetricManager::instance().get_soft_pin_key_count();
+    const int64_t baseline = master_soft_pin_key_count.Value();
 
     ReplicateConfig enable;
     enable.soft_pin_action = SoftPinAction::ENABLE;
@@ -4208,8 +4195,7 @@ TEST_F(MasterServiceTest,
                                   1024, preserve)
                     .has_value());
     EXPECT_FALSE(GetSoftPinDeadline(*service, "preempted").has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
 
     ASSERT_TRUE(
         service
@@ -4227,8 +4213,7 @@ TEST_F(MasterServiceTest,
                                   2048, preserve)
                     .has_value());
     EXPECT_FALSE(GetSoftPinDeadline(*service, "resized").has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
 }
 
 TEST_F(MasterServiceTest, RepeatedPutEndDoesNotRefreshSoftPin) {
@@ -4273,34 +4258,29 @@ TEST_F(MasterServiceTest, SoftPinExpiresAndGetDoesNotReactivate) {
     [[maybe_unused]] const auto context =
         PrepareSimpleSegment(*service_, "test_segment", buffer, segment_size);
 
-    const int64_t baseline =
-        MasterMetricManager::instance().get_soft_pin_key_count();
+    const int64_t baseline = master_soft_pin_key_count.Value();
     ReplicateConfig config;
     config.soft_pin_action = SoftPinAction::ENABLE;
     ASSERT_TRUE(service_
                     ->PutStart(client_id, "pin_key", TenantId::Default(),
                                value_size, config)
                     .has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
     ASSERT_TRUE(service_
                     ->PutEnd(client_id, "pin_key", TenantId::Default(),
                              ReplicaType::MEMORY)
                     .has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline + 1);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline + 1);
 
     const auto deadline = GetSoftPinDeadline(*service_, "pin_key");
     ASSERT_TRUE(deadline.has_value());
     CleanupExpiredSoftPinsAt(*service_, *deadline);
     ASSERT_TRUE(
         service_->GetReplicaList("pin_key", TenantId::Default()).has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
 
     ASSERT_TRUE(service_->ExistKey("pin_key", TenantId::Default()).value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
     service_->RemoveAll();
 }
 
@@ -4322,8 +4302,7 @@ TEST_F(MasterServiceTest,
     [[maybe_unused]] const auto context =
         PrepareSimpleSegment(*service, "test_segment", buffer, segment_size);
 
-    const int64_t baseline =
-        MasterMetricManager::instance().get_soft_pin_key_count();
+    const int64_t baseline = master_soft_pin_key_count.Value();
     ReplicateConfig config;
     config.soft_pin_action = SoftPinAction::ENABLE;
 
@@ -4335,8 +4314,7 @@ TEST_F(MasterServiceTest,
                     ->PutEnd(client_id, "pin_expire", requested_tenant,
                              ReplicaType::MEMORY)
                     .has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline + 1);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline + 1);
     EXPECT_EQ(SoftPinRegistrationCount(*service), 1u);
 
     // With multi-tenancy disabled, the object lives in the default namespace;
@@ -4347,8 +4325,7 @@ TEST_F(MasterServiceTest,
     CleanupExpiredSoftPinsAt(*service, *deadline);
     EXPECT_FALSE(GetSoftPinDeadline(*service, "pin_expire").has_value());
     EXPECT_EQ(SoftPinRegistrationCount(*service), 0u);
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
 
     // Erasing a soft-pinned object must also remove its deadline registration
     // under the normalized tenant.
@@ -4364,8 +4341,7 @@ TEST_F(MasterServiceTest,
     ASSERT_TRUE(
         service->Remove("pin_remove", requested_tenant, /*force=*/true));
     EXPECT_EQ(SoftPinRegistrationCount(*service), 0u);
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
 
     service->RemoveAll();
 }
@@ -4517,12 +4493,13 @@ TEST_F(MasterServiceTest, WrappedBatchExistKeyUsesTenantAwareBatchPath) {
                             ReplicaType::MEMORY)
                     .has_value());
 
-    auto& metrics = MasterMetricManager::instance();
-    const auto base_requests = metrics.get_batch_exist_key_requests();
-    const auto base_items = metrics.get_batch_exist_key_items();
-    const auto base_failures = metrics.get_batch_exist_key_failures();
-    const auto base_partial = metrics.get_batch_exist_key_partial_successes();
-    const auto base_failed_items = metrics.get_batch_exist_key_failed_items();
+    const auto base_requests = master_batch_exist_key_requests_total.Value();
+    const auto base_items = master_batch_exist_key_items_total.Value();
+    const auto base_failures = master_batch_exist_key_failures_total.Value();
+    const auto base_partial =
+        master_batch_exist_key_partial_successes_total.Value();
+    const auto base_failed_items =
+        master_batch_exist_key_failed_items_total.Value();
 
     std::vector<std::string> lookup_keys = {tenant_key_a, default_only_key,
                                             missing_key, tenant_key_b};
@@ -4533,12 +4510,14 @@ TEST_F(MasterServiceTest, WrappedBatchExistKeyUsesTenantAwareBatchPath) {
     EXPECT_FALSE(resp[2].value());
     EXPECT_TRUE(resp[3].value());
 
-    EXPECT_EQ(base_requests + 1, metrics.get_batch_exist_key_requests());
+    EXPECT_EQ(base_requests + 1, master_batch_exist_key_requests_total.Value());
     EXPECT_EQ(base_items + lookup_keys.size(),
-              metrics.get_batch_exist_key_items());
-    EXPECT_EQ(base_failures, metrics.get_batch_exist_key_failures());
-    EXPECT_EQ(base_partial, metrics.get_batch_exist_key_partial_successes());
-    EXPECT_EQ(base_failed_items, metrics.get_batch_exist_key_failed_items());
+              master_batch_exist_key_items_total.Value());
+    EXPECT_EQ(base_failures, master_batch_exist_key_failures_total.Value());
+    EXPECT_EQ(base_partial,
+              master_batch_exist_key_partial_successes_total.Value());
+    EXPECT_EQ(base_failed_items,
+              master_batch_exist_key_failed_items_total.Value());
 }
 
 TEST_F(MasterServiceTest, WrappedWriteBoundaryRejectsInvalidTenantIds) {
@@ -4614,8 +4593,8 @@ TEST_F(MasterServiceTest, WrappedRequestBoundaryPreservesTenantNormalization) {
 
 TEST_F(MasterServiceTest, PutStartExpiringTest) {
     // Reset storage space metrics.
-    MasterMetricManager::instance().reset_allocated_mem_size();
-    MasterMetricManager::instance().reset_total_mem_capacity();
+    master_allocated_bytes.Set(0);
+    master_total_capacity_bytes.Set(0);
 
     MasterServiceConfig master_config;
     master_config.default_kv_lease_ttl = 60000;
@@ -4623,6 +4602,7 @@ TEST_F(MasterServiceTest, PutStartExpiringTest) {
     master_config.put_start_discard_timeout_sec = 30;
     master_config.put_start_release_timeout_sec = 60;
     std::unique_ptr<MasterService> service_(new MasterService(master_config));
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
     MasterServiceTestPeer peer(*service_);
     // Drive setup deterministically without background eviction races; restart
     // the eviction thread below for the async allocation-pressure trigger
@@ -4745,7 +4725,7 @@ TEST_F(MasterServiceTest, PutStartExpiringTest) {
     // PutStart could race a completed BatchEvict and wait for a second one
     // that never comes.
     const int64_t eviction_attempts_before =
-        MasterMetricManager::instance().get_mem_eviction_attempts();
+        master_attempted_evictions_mem.Value();
     put_start_result = service_->PutStart(client_id, key_2, TenantId::Default(),
                                           slice_length, config);
     EXPECT_FALSE(put_start_result.has_value());
@@ -4756,7 +4736,7 @@ TEST_F(MasterServiceTest, PutStartExpiringTest) {
     // cannot distinguish that path from the periodic fallback, whereas the
     // periodic path never touches the attempt counter.
     WaitUntil([&] {
-        return MasterMetricManager::instance().get_mem_eviction_attempts() >
+        return master_attempted_evictions_mem.Value() >
                eviction_attempts_before;
     });
     put_start_result = service_->PutStart(client_id, key_2, TenantId::Default(),
@@ -4943,6 +4923,7 @@ TEST_F(MasterServiceTest, DrainJobMovesHardPinnedObjectAndConvergesToDrained) {
     auto service_config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     auto service_ = std::make_unique<MasterService>(service_config);
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
 
     const auto ctx0 = PrepareSimpleSegment(*service_, "segment_0", 0x300000000,
                                            kDefaultSegmentSize);
@@ -5046,14 +5027,9 @@ TEST_F(MasterServiceTest, FailedMoveKeepsTheSourceAndSerializesUpsert) {
     ASSERT_TRUE(after);
     ASSERT_EQ(after->replicas.size(), 1u);
     EXPECT_EQ(after->replicas.front().id, source_id);
-    MasterMetricManager::instance().project_storage_usage(
-        service->GetStorageUsageSnapshot());
-    EXPECT_GT(MasterMetricManager::instance().get_segment_allocated_mem_size(
-                  "move_source"),
-              0);
-    EXPECT_EQ(MasterMetricManager::instance().get_segment_allocated_mem_size(
-                  "move_target"),
-              0);
+    ProjectStorageUsage(service->GetStorageUsageSnapshot());
+    EXPECT_GT(GetSegmentAllocatedMemSize("move_source"), 0);
+    EXPECT_EQ(GetSegmentAllocatedMemSize("move_target"), 0);
 }
 
 TEST_F(MasterServiceTest, DrainJobRechecksCandidatesAndDiscoversLateReplica) {
@@ -5130,6 +5106,7 @@ TEST_F(MasterServiceTest, DrainJobRetriesCandidateAfterPutEnd) {
     auto config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     MasterServiceTestPeer::StopDrainDispatchForTesting(service);
     const auto source = PrepareSimpleSegment(service, "source", 0x300000000);
     PrepareSimpleSegment(service, "target", 0x400000000);
@@ -5518,6 +5495,7 @@ TEST_F(MasterServiceTest, DrainJobMovesObjectsOfEveryTenant) {
         MakeStrictTenantConfig({tenant_a.value(), tenant_b.value()});
     service_config.default_kv_lease_ttl = 0;
     auto service_ = std::make_unique<MasterService>(service_config);
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
 
     const auto ctx0 = PrepareSimpleSegment(*service_, "segment_0", 0x300000000,
                                            kDefaultSegmentSize);
@@ -5574,6 +5552,7 @@ TEST_F(MasterServiceTest, MnnvlDrainSelectsOnlySameFabricAndConverges) {
         service_config.memory_allocator = BufferAllocatorType::OFFSET;
         service_config.default_kv_lease_ttl = 0;
         MasterService service(service_config);
+        ASSERT_EQ(ErrorCode::OK, service.Start());
         const auto client_id = generate_uuid();
         size_t index = 0;
         auto mount = [&](const std::string& name, const std::string& domain,
@@ -5700,6 +5679,7 @@ TEST_F(MasterServiceTest, DrainJobTimeoutWaitsForMoveAndCanResume) {
     auto config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     auto service_ = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
     MasterServiceTestPeer::StopDrainDispatchForTesting(*service_);
     const auto source = PrepareSimpleSegment(*service_, "segment_0",
                                              0x300000000, kDefaultSegmentSize);
@@ -5801,6 +5781,7 @@ TEST_F(MasterServiceTest, DrainJobTimeoutPreservesPartiallyDrainedSources) {
     auto config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     auto service_ = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
     MasterServiceTestPeer::StopDrainDispatchForTesting(*service_);
     [[maybe_unused]] const auto source_a = PrepareSimpleSegment(
         *service_, "segment_0", 0x300000000, kDefaultSegmentSize);
@@ -5837,6 +5818,7 @@ TEST_F(MasterServiceTest, DrainJobUserCancelBeforeDeadlineRemainsCanceled) {
     auto config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     auto service_ = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
     MasterServiceTestPeer::StopDrainDispatchForTesting(*service_);
     const auto source = PrepareSimpleSegment(*service_, "segment_0",
                                              0x300000000, kDefaultSegmentSize);
@@ -5870,6 +5852,7 @@ TEST_F(MasterServiceTest, DrainJobDeadlineDoesNotWaitForAnotherJobLock) {
     auto config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     auto service_ = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
     [[maybe_unused]] const auto source_a = PrepareSimpleSegment(
         *service_, "segment_0", 0x300000000, kDefaultSegmentSize);
     [[maybe_unused]] const auto source_b = PrepareSimpleSegment(
@@ -5919,6 +5902,7 @@ TEST_F(MasterServiceTest, DrainJobDeadlineDoesNotWaitForAnotherJobLock) {
 
 TEST_F(MasterServiceTest, DrainJobDeadlineDoesNotOverwriteSuccess) {
     auto service_ = std::make_unique<MasterService>();
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
     MasterServiceTestPeer::StopDrainDispatchForTesting(*service_);
     [[maybe_unused]] const auto source = PrepareSimpleSegment(
         *service_, "segment_0", 0x300000000, kDefaultSegmentSize);
@@ -5958,6 +5942,7 @@ TEST_F(MasterServiceTest, CancelDrainJobCancelsPendingTasks) {
     auto service_config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     auto service_ = std::make_unique<MasterService>(service_config);
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
     const auto source = PrepareSimpleSegment(*service_, "segment_0",
                                              0x300000000, kDefaultSegmentSize);
     [[maybe_unused]] const auto target = PrepareSimpleSegment(
@@ -6003,6 +5988,7 @@ TEST_F(MasterServiceTest, CancelDrainJobCancelsTasksAcrossTenants) {
         MakeStrictTenantConfig({tenant_a.value(), tenant_b.value()});
     service_config.default_kv_lease_ttl = 0;
     auto service_ = std::make_unique<MasterService>(service_config);
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
     const auto source = PrepareSimpleSegment(*service_, "segment_0",
                                              0x300000000, kDefaultSegmentSize);
     [[maybe_unused]] const auto target = PrepareSimpleSegment(
@@ -6136,6 +6122,7 @@ TEST_F(MasterServiceTest, CancelDrainJobKeepsMoveCommittedDuringCancellation) {
     auto service_config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     auto service_ = std::make_unique<MasterService>(service_config);
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
     const auto source = PrepareSimpleSegment(*service_, "segment_0",
                                              0x300000000, kDefaultSegmentSize);
     [[maybe_unused]] const auto target = PrepareSimpleSegment(
@@ -6234,6 +6221,7 @@ TEST_F(MasterServiceTest, DrainJobFailsAfterRetryBudgetExhausted) {
     auto service_config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     auto service_ = std::make_unique<MasterService>(service_config);
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
 
     const auto ctx0 = PrepareSimpleSegment(*service_, "segment_0", 0x300000000,
                                            kDefaultSegmentSize);
@@ -6774,6 +6762,17 @@ TEST_F(MasterServiceTest,
     EXPECT_FALSE(FindClientLivenessForTest(service, client_id));
 }
 
+TEST_F(MasterServiceTest, StopWakesIdleWorkersBeforeNextCleanupSweep) {
+    MasterService service;
+    ASSERT_EQ(ErrorCode::OK, service.Start());
+    // Stop can race the cleanup worker entering its first 30-second wait.
+    auto stopped = std::async(std::launch::async, [&] { service.Stop(); });
+    EXPECT_EQ(std::future_status::ready,
+              stopped.wait_for(std::chrono::seconds(5)));
+    stopped.get();
+    EXPECT_FALSE(service.IsStarted());
+}
+
 TEST_F(MasterServiceTest, SessionManagerOwnsOffboardingShutdown) {
     for (bool finish_cleanup : {false, true}) {
         SCOPED_TRACE(finish_cleanup);
@@ -6781,6 +6780,7 @@ TEST_F(MasterServiceTest, SessionManagerOwnsOffboardingShutdown) {
         config.client_active_ttl_sec = 1;
         config.client_suspicion_ttl_sec = 1;
         MasterService service(config);
+        ASSERT_EQ(ErrorCode::OK, service.Start());
         const UUID client_id = generate_uuid();
         auto segment = MakeSegment("session_shutdown_segment");
         ASSERT_TRUE(service.MountSegment(segment, client_id).has_value());
@@ -6961,6 +6961,7 @@ TEST_F(MasterServiceTest, StopHttpMetadataCleanupWaitsForInFlightDelete) {
 
     MasterService service;
     service.setHttpMetadataRemoteUrl(server.Url());
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     MasterServiceTestPeer peer(service);
 
     std::thread stop_thread;
@@ -7001,8 +7002,7 @@ TEST_F(MasterServiceTest, StopHttpMetadataCleanupWaitsForInFlightDelete) {
     // more than 150 ms after the queue clear is the only residual window;
     // the queue gate above is bounded at 5 s, and a stall past the HTTP
     // client's request timeout can make a correct run finish early.
-    std::packaged_task<void()> stop_task(
-        [&] { service.StopHttpMetadataCleanup(); });
+    std::packaged_task<void()> stop_task([&] { service.Stop(); });
     auto stop_done = stop_task.get_future();
     stop_thread = std::thread(std::move(stop_task));
 
@@ -7047,14 +7047,45 @@ TEST_F(MasterServiceTest, StopHttpMetadataCleanupWaitsForInFlightDelete) {
         << "a DELETE arrived after StopHttpMetadataCleanup returned";
 }
 
+TEST_F(MasterServiceTest, RequestStopSignalsHttpMetadataCleanupBeforeStop) {
+    RecordingDeleteServer server;
+    server.HoldRequest(1);
+
+    MasterService service;
+    service.setHttpMetadataRemoteUrl(server.Url());
+    ASSERT_EQ(ErrorCode::OK, service.Start());
+    MasterServiceTestPeer peer(service);
+
+    peer.CleanupHttpMetadataForTesting("segment_a");
+    ASSERT_TRUE(server.WaitForDeleteCount(1, std::chrono::seconds(5)));
+    peer.CleanupHttpMetadataForTesting("segment_b");
+    ASSERT_EQ(1u, peer.HttpMetadataCleanupQueueSizeForTesting());
+
+    // RequestStop() must immediately drop queued segments and block further
+    // enqueues without blocking on the in-flight DELETE.
+    const auto before = std::chrono::steady_clock::now();
+    service.RequestStop();
+    EXPECT_LT(std::chrono::steady_clock::now() - before,
+              std::chrono::milliseconds(500));
+    EXPECT_EQ(0u, peer.HttpMetadataCleanupQueueSizeForTesting());
+    peer.CleanupHttpMetadataForTesting("segment_c");
+    EXPECT_EQ(0u, peer.HttpMetadataCleanupQueueSizeForTesting());
+
+    // Releasing the single in-flight DELETE skips segment_a's rpc key and the
+    // dropped segments; Stop() then joins cleanly.
+    server.ReleaseRequest(1);
+    service.Stop();
+    EXPECT_EQ(1u, server.DeleteCount());
+}
+
 TEST_F(MasterServiceTest, StopHttpMetadataCleanupIsNoOpWhenNeverStarted) {
     MasterService service;
-    service.StopHttpMetadataCleanup();
-    service.StopHttpMetadataCleanup();
+    service.Stop();
+    service.Stop();
 
     // Cleanup stays disabled: neither a co-located server nor a remote URL.
     MasterServiceTestPeer(service).CleanupHttpMetadataForTesting("segment_a");
-    service.StopHttpMetadataCleanup();
+    service.Stop();
 }
 
 TEST_F(MasterServiceTest,

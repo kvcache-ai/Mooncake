@@ -3,7 +3,7 @@
 #include <unordered_set>
 #include <utility>
 
-#include "master_metric_manager.h"
+#include "metrics/storage_metrics.h"
 #include "segment/pool_read_access.h"
 #include "segment/pool_write_access.h"
 
@@ -141,27 +141,26 @@ void SegmentPool::ReleaseCapacityMetrics() noexcept {
 void SegmentPool::ReleaseCapacityMetricsLocked() noexcept {
     std::unordered_set<std::string> mem_segment_names;
     std::unordered_set<std::string> nof_segment_names;
-    auto& metrics = MasterMetricManager::instance();
     for (const auto& id : capacity_accounted_region_ids_) {
         const auto* mounted = catalog_.Find(id);
         if (mounted == nullptr) {
             continue;
         }
         if (mounted->kind == RegionKind::NOF) {
-            metrics.dec_total_nof_capacity(mounted->segment.name,
-                                           mounted->segment.size);
+            DecTotalNofCapacity(mounted->segment.name,
+                                static_cast<int64_t>(mounted->segment.size));
             nof_segment_names.insert(mounted->segment.name);
         } else if (mounted->kind == RegionKind::HOST_MEMORY) {
-            metrics.dec_total_mem_capacity(mounted->segment.name,
-                                           mounted->segment.size);
+            DecTotalMemCapacity(mounted->segment.name,
+                                static_cast<int64_t>(mounted->segment.size));
             mem_segment_names.insert(mounted->segment.name);
         }
     }
     for (const auto& name : mem_segment_names) {
-        metrics.remove_segment_metrics(name);
+        RemoveSegmentMetrics(name);
     }
     for (const auto& name : nof_segment_names) {
-        metrics.remove_nof_segment_metrics(name);
+        RemoveNofSegmentMetrics(name);
     }
     capacity_accounted_region_ids_.clear();
 }

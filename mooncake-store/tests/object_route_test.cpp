@@ -1,5 +1,7 @@
 #include "metadata/namespace.h"
 #include "metadata/object_route.h"
+#include "metrics/object_metrics.h"
+#include "metrics/registry.h"
 #include "object_test_helpers.h"
 
 #include <algorithm>
@@ -1332,12 +1334,10 @@ TEST(ObjectRouteTest, ChurnKeepsTheRouteAndTheGroupConsistent) {
 }
 
 TEST(ObjectRouteTest, PublishClassifiesKeyGroupFromSlotKey) {
-    auto& metrics = MasterMetricManager::instance();
-    metrics.configure_key_groups("kv:suffix:_k,state:prefix:st_");
+    ConfigureKeyGroups("kv:suffix:_k,state:prefix:st_");
     struct ResetKeyGroups {
-        MasterMetricManager& m;
-        ~ResetKeyGroups() { m.configure_key_groups(""); }
-    } reset{metrics};
+        ~ResetKeyGroups() { ConfigureKeyGroups(""); }
+    } reset;
 
     ObjectRoute route;
     ASSERT_NE(PublishObject(route, "blk_k"), 0u);
@@ -1348,17 +1348,18 @@ TEST(ObjectRouteTest, PublishClassifiesKeyGroupFromSlotKey) {
         auto kv_guard = route.Read("blk_k");
         ASSERT_TRUE(kv_guard.has_value());
         EXPECT_EQ(kv_guard->metadata().key_group,
-                  metrics.classify_key_group("blk_k"));
+                  ClassifyKeyGroupFast("blk_k"));
 
         auto st_guard = route.Read("st_one");
         ASSERT_TRUE(st_guard.has_value());
         EXPECT_EQ(st_guard->metadata().key_group,
-                  metrics.classify_key_group("st_one"));
+                  ClassifyKeyGroupFast("st_one"));
         EXPECT_NE(kv_guard->metadata().key_group,
                   st_guard->metadata().key_group);
     }
 
-    const std::string before = metrics.serialize_metrics();
+    const std::string before =
+        store::metrics::Registry::Default().SerializePrometheusText();
     EXPECT_NE(before.find("master_key_count_by_group{group=\"kv\"} 1"),
               std::string::npos);
     EXPECT_NE(before.find("master_value_bytes_by_group{group=\"kv\"} 128"),
@@ -1372,7 +1373,8 @@ TEST(ObjectRouteTest, PublishClassifiesKeyGroupFromSlotKey) {
     EXPECT_TRUE(TearDownKey(route, "st_one"));
     EXPECT_TRUE(TearDownKey(route, "plain"));
 
-    const std::string after = metrics.serialize_metrics();
+    const std::string after =
+        store::metrics::Registry::Default().SerializePrometheusText();
     EXPECT_NE(after.find("master_key_count_by_group{group=\"kv\"} 0"),
               std::string::npos);
     EXPECT_NE(after.find("master_value_bytes_by_group{group=\"kv\"} 0"),

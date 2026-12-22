@@ -7,9 +7,51 @@
 #include <limits>
 #include <string>
 
-#include "master_metric_manager.h"
+#include "metrics/master_domain_metrics.h"
 
 namespace mooncake {
+
+MC_DEFINE_COUNTER(master_successful_evictions_total,
+                  "master_successful_evictions_total",
+                  "Total number of successful eviction operations");
+MC_DEFINE_COUNTER(master_attempted_evictions_total,
+                  "master_attempted_evictions_total",
+                  "Total number of attempted eviction operations");
+MC_DEFINE_COUNTER(master_evicted_key_count, "master_evicted_key_count",
+                  "Total number of keys evicted");
+MC_DEFINE_COUNTER(master_evicted_size_bytes, "master_evicted_size_bytes",
+                  "Total bytes of evicted objects");
+
+MC_DEFINE_COUNTER(master_successful_evictions_mem,
+                  "master_successful_evictions_mem",
+                  "Total number of successful eviction operations in mem");
+MC_DEFINE_COUNTER(master_attempted_evictions_mem,
+                  "master_attempted_evictions_mem",
+                  "Total number of attempted eviction operations in mem");
+MC_DEFINE_COUNTER(master_evicted_key_count_mem, "master_evicted_key_count_mem",
+                  "Total number of keys evicted in mem");
+MC_DEFINE_COUNTER(master_evicted_size_bytes_mem,
+                  "master_evicted_size_bytes_mem",
+                  "Total bytes of evicted objects in mem");
+
+MC_DEFINE_COUNTER(master_successful_evictions_nof,
+                  "master_successful_evictions_nof",
+                  "Total number of successful eviction operations in nof");
+MC_DEFINE_COUNTER(master_attempted_evictions_nof,
+                  "master_attempted_evictions_nof",
+                  "Total number of attempted eviction operations in nof");
+MC_DEFINE_COUNTER(master_evicted_key_count_nof, "master_evicted_key_count_nof",
+                  "Total number of keys evicted in nof");
+MC_DEFINE_COUNTER(master_evicted_size_bytes_nof,
+                  "master_evicted_size_bytes_nof",
+                  "Total bytes of evicted objects in nof");
+
+MC_DEFINE_FAMILY(mooncake_tenant_evict_bytes_total,
+                 ::mooncake::store::metrics::Counter,
+                 "mooncake_tenant_evict_bytes_total",
+                 "Total bytes evicted by tenant-scoped quota eviction",
+                 "tenant_id");
+
 namespace eviction {
 namespace {
 
@@ -23,8 +65,8 @@ int64_t Saturated(uint64_t value) {
 void MetricsObserver::OnRunEnd(const Scope& scope, const Report& report) {
     const TenantId* tenant_id = scope.tenant_id();
     if (tenant_id != nullptr && report.released_bytes > 0) {
-        MasterMetricManager::instance().inc_tenant_evict_bytes(
-            tenant_id->value(), Saturated(report.released_bytes));
+        mooncake_tenant_evict_bytes_total.Add({tenant_id->value()})
+            .Increment(Saturated(report.released_bytes));
     }
 }
 

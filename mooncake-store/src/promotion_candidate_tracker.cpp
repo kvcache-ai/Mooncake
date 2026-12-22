@@ -5,9 +5,36 @@
 
 #include <algorithm>
 
-#include "master_metric_manager.h"
+#include "metrics/master_domain_metrics.h"
 
 namespace mooncake {
+
+MC_DEFINE_COUNTER(master_promotion_candidate_recorded_total,
+                  "master_promotion_candidate_recorded_total",
+                  "New promotion retry candidate entries created");
+MC_DEFINE_COUNTER(
+    master_promotion_candidate_admitted_total,
+    "master_promotion_candidate_admitted_total",
+    "Promotion retry candidates successfully queued on background retry");
+MC_DEFINE_COUNTER(
+    master_promotion_candidate_admission_rejected_total,
+    "master_promotion_candidate_admission_rejected_total",
+    "Promotion retry candidates that hit a gate again during retry scan");
+MC_DEFINE_COUNTER(
+    master_promotion_candidate_expired_evaluated_total,
+    "master_promotion_candidate_expired_evaluated_total",
+    "Promotion retry candidates expired or exhausted during a retry scan");
+MC_DEFINE_COUNTER(
+    master_promotion_candidate_expired_unevaluated_total,
+    "master_promotion_candidate_expired_unevaluated_total",
+    "Promotion retry candidates that aged out before the background "
+    "scheduler ever evaluated them (scan budget too small to reach "
+    "their shard within the TTL window)");
+MC_DEFINE_COUNTER(
+    master_promotion_candidate_dropped_limit_total,
+    "master_promotion_candidate_dropped_limit_total",
+    "Promotion retry candidates dropped at record time because the "
+    "global candidate count limit was reached");
 
 bool PromotionCandidateTracker::Empty() const {
     return count_.load(std::memory_order_relaxed) == 0;
@@ -71,7 +98,7 @@ void PromotionCandidateTracker::RecordLocked(const TenantId& tenant_id,
     if (count >= kLimit) {
         VLOG(1) << "promotion_candidate_dropped key=" << key
                 << " reason=global_limit";
-        MasterMetricManager::instance().inc_promotion_candidate_dropped_limit();
+        master_promotion_candidate_dropped_limit_total.Increment(1);
         return;
     }
 
@@ -95,7 +122,7 @@ void PromotionCandidateTracker::RecordLocked(const TenantId& tenant_id,
             DecrementCount();
         }
     }
-    MasterMetricManager::instance().inc_promotion_candidate_recorded();
+    master_promotion_candidate_recorded_total.Increment(1);
     VLOG(1) << "promotion_candidate_recorded key=" << key;
 }
 
@@ -138,11 +165,9 @@ bool PromotionCandidateTracker::DueLocked(const TenantId& tenant_id,
         // so the per-round batch was too small. retry_count > 0: it gave up
         // after retries.
         if (candidate.retry_count == 0) {
-            MasterMetricManager::instance()
-                .inc_promotion_candidate_expired_unevaluated();
+            master_promotion_candidate_expired_unevaluated_total.Increment(1);
         } else {
-            MasterMetricManager::instance()
-                .inc_promotion_candidate_expired_evaluated();
+            master_promotion_candidate_expired_evaluated_total.Increment(1);
         }
         EraseLocked(tenant_id, key, state);
         return false;
@@ -175,8 +200,7 @@ void PromotionCandidateTracker::BackoffLocked(const TenantId& tenant_id,
         VLOG(1) << "promotion_candidate_gave_up key=" << key
                 << " retries=" << candidate.retry_count;
         EraseLocked(tenant_id, key, state);
-        MasterMetricManager::instance()
-            .inc_promotion_candidate_expired_evaluated();
+        master_promotion_candidate_expired_evaluated_total.Increment(1);
     } else {
         candidate.retry_after = now + Backoff(candidate.retry_count);
         File(tenant_id, key, candidate.retry_after);

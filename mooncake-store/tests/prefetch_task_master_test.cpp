@@ -429,6 +429,7 @@ TEST_F(PrefetchTaskMasterTest,
     constexpr size_t kWarm = kDefaultSegmentSize / 4;
     constexpr size_t kCold = kDefaultSegmentSize / 2;
     auto service = MakeOffloadService(/*hwm=*/0.90, /*evict=*/0.50);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
     UUID holder = PrepareHolderClient(*service, "seg_af");
 
     for (int i = 0; i < 3; ++i) {
@@ -472,6 +473,7 @@ TEST_F(PrefetchTaskMasterTest,
        PromotionCrossingHighWatermarkWakesEvictionAndKeepsLeasedKey) {
     constexpr size_t kUnit = kDefaultSegmentSize / 32;
     auto service = MakeOffloadService(/*hwm=*/0.75, /*evict=*/0.15);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
     UUID holder = PrepareHolderClient(*service, "seg_hwm");
 
     std::vector<std::string> warm_keys, promoted_keys;

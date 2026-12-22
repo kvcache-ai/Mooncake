@@ -19,7 +19,13 @@
 #include "rpc_service.h"
 #include "types.h"
 #include "master_config.h"
-#include "master_metric_manager.h"
+#include "metrics/client_session_metrics.h"
+#include "metrics/master_domain_metrics.h"
+#include "metrics/master_metrics_summary.h"
+#include "metrics/object_metrics.h"
+#include "metrics/registry.h"
+#include "metrics/rpc_metrics.h"
+#include "metrics/storage_metrics.h"
 #include "version.h"
 
 namespace mooncake::test {
@@ -34,11 +40,17 @@ class MasterMetricsTest : public ::testing::Test {
     void SetUp() override {
         google::InitGoogleLogging("MasterMetricsTest");
         FLAGS_logtostderr = true;
+        EnsureMasterMetricsRegistered();
     }
 
     std::vector<Replica::Descriptor> replica_list;
 
     void TearDown() override { google::ShutdownGoogleLogging(); }
+
+    std::string SerializeMetrics() {
+        EnsureMasterMetricsRegistered();
+        return store::metrics::Registry::Default().SerializePrometheusText();
+    }
 
     HttpResponse FetchUrl(int port, const std::string& path) {
         coro_http::coro_http_client client;
@@ -49,107 +61,104 @@ class MasterMetricsTest : public ::testing::Test {
 };
 
 TEST_F(MasterMetricsTest, InitialStatusTest) {
-    auto& metrics = MasterMetricManager::instance();
-
     // Mem Storage Metrics
-    ASSERT_EQ(metrics.get_allocated_mem_size(), 0);
-    ASSERT_EQ(metrics.get_total_mem_capacity(), 0);
+    ASSERT_EQ(master_allocated_bytes.Value(), 0);
+    ASSERT_EQ(master_total_capacity_bytes.Value(), 0);
 
     // File Storage Metrics
-    ASSERT_EQ(metrics.get_allocated_file_size(), 0);
-    ASSERT_EQ(metrics.get_total_file_capacity(), 0);
-    ASSERT_DOUBLE_EQ(metrics.get_global_file_used_ratio(), 0.0);
+    ASSERT_EQ(master_allocated_file_size_bytes.Value(), 0);
+    ASSERT_EQ(GetTotalFileCapacity(), 0);
+    ASSERT_DOUBLE_EQ(GetGlobalFileUsedRatio(), 0.0);
 
     // Key/Value Metrics
-    ASSERT_EQ(metrics.get_key_count(), 0);
+    ASSERT_EQ(master_key_count.Value(), 0);
 
     // Operation Statistics
-    ASSERT_EQ(metrics.get_put_start_requests(), 0);
-    ASSERT_EQ(metrics.get_put_start_object_already_exists(), 0);
-    EXPECT_NE(metrics.serialize_metrics().find(
+    ASSERT_EQ(master_put_start_requests_total.Value(), 0);
+    ASSERT_EQ(master_put_start_object_already_exists_total.Value(), 0);
+    EXPECT_NE(SerializeMetrics().find(
                   "master_put_start_object_already_exists_total 0\n"),
               std::string::npos);
-    ASSERT_EQ(metrics.get_put_start_failures(), 0);
-    ASSERT_EQ(metrics.get_put_start_alloc_failures(), 0);
-    ASSERT_EQ(metrics.get_put_start_partial_allocations(), 0);
-    ASSERT_EQ(metrics.get_put_end_requests(), 0);
-    ASSERT_EQ(metrics.get_put_end_failures(), 0);
-    ASSERT_EQ(metrics.get_put_revoke_requests(), 0);
-    ASSERT_EQ(metrics.get_put_revoke_failures(), 0);
-    ASSERT_EQ(metrics.get_get_replica_list_requests(), 0);
-    ASSERT_EQ(metrics.get_get_replica_list_failures(), 0);
-    ASSERT_EQ(metrics.get_exist_key_requests(), 0);
-    ASSERT_EQ(metrics.get_exist_key_failures(), 0);
-    ASSERT_EQ(metrics.get_remove_requests(), 0);
-    ASSERT_EQ(metrics.get_remove_failures(), 0);
-    ASSERT_EQ(metrics.get_remove_all_requests(), 0);
-    ASSERT_EQ(metrics.get_remove_all_failures(), 0);
-    ASSERT_EQ(metrics.get_mount_segment_requests(), 0);
-    ASSERT_EQ(metrics.get_mount_segment_failures(), 0);
-    ASSERT_EQ(metrics.get_unmount_segment_requests(), 0);
-    ASSERT_EQ(metrics.get_unmount_segment_failures(), 0);
+    ASSERT_EQ(master_put_start_failures_total.Value(), 0);
+    ASSERT_EQ(master_put_start_alloc_failures_total.Value(), 0);
+    ASSERT_EQ(master_put_start_partial_allocations_total.Value(), 0);
+    ASSERT_EQ(master_put_end_requests_total.Value(), 0);
+    ASSERT_EQ(master_put_end_failures_total.Value(), 0);
+    ASSERT_EQ(master_put_revoke_requests_total.Value(), 0);
+    ASSERT_EQ(master_put_revoke_failures_total.Value(), 0);
+    ASSERT_EQ(master_get_replica_list_requests_total.Value(), 0);
+    ASSERT_EQ(master_get_replica_list_failures_total.Value(), 0);
+    ASSERT_EQ(master_exist_key_requests_total.Value(), 0);
+    ASSERT_EQ(master_exist_key_failures_total.Value(), 0);
+    ASSERT_EQ(master_remove_requests_total.Value(), 0);
+    ASSERT_EQ(master_remove_failures_total.Value(), 0);
+    ASSERT_EQ(master_remove_all_requests_total.Value(), 0);
+    ASSERT_EQ(master_remove_all_failures_total.Value(), 0);
+    ASSERT_EQ(master_mount_segment_requests_total.Value(), 0);
+    ASSERT_EQ(master_mount_segment_failures_total.Value(), 0);
+    ASSERT_EQ(master_unmount_segment_requests_total.Value(), 0);
+    ASSERT_EQ(master_unmount_segment_failures_total.Value(), 0);
 
     // CopyStart, CopyEnd, CopyRevoke, MoveStart, MoveEnd, MoveRevoke Metrics
-    ASSERT_EQ(metrics.get_copy_start_requests(), 0);
-    ASSERT_EQ(metrics.get_copy_start_failures(), 0);
-    ASSERT_EQ(metrics.get_copy_end_requests(), 0);
-    ASSERT_EQ(metrics.get_copy_end_failures(), 0);
-    ASSERT_EQ(metrics.get_copy_revoke_requests(), 0);
-    ASSERT_EQ(metrics.get_copy_revoke_failures(), 0);
-    ASSERT_EQ(metrics.get_move_start_requests(), 0);
-    ASSERT_EQ(metrics.get_move_start_failures(), 0);
-    ASSERT_EQ(metrics.get_move_end_requests(), 0);
-    ASSERT_EQ(metrics.get_move_end_failures(), 0);
-    ASSERT_EQ(metrics.get_move_revoke_requests(), 0);
-    ASSERT_EQ(metrics.get_move_revoke_failures(), 0);
+    ASSERT_EQ(master_copy_start_requests_total.Value(), 0);
+    ASSERT_EQ(master_copy_start_failures_total.Value(), 0);
+    ASSERT_EQ(master_copy_end_requests_total.Value(), 0);
+    ASSERT_EQ(master_copy_end_failures_total.Value(), 0);
+    ASSERT_EQ(master_copy_revoke_requests_total.Value(), 0);
+    ASSERT_EQ(master_copy_revoke_failures_total.Value(), 0);
+    ASSERT_EQ(master_move_start_requests_total.Value(), 0);
+    ASSERT_EQ(master_move_start_failures_total.Value(), 0);
+    ASSERT_EQ(master_move_end_requests_total.Value(), 0);
+    ASSERT_EQ(master_move_end_failures_total.Value(), 0);
+    ASSERT_EQ(master_move_revoke_requests_total.Value(), 0);
+    ASSERT_EQ(master_move_revoke_failures_total.Value(), 0);
 
     // Eviction Metrics
-    ASSERT_EQ(metrics.get_eviction_success(), 0);
-    ASSERT_EQ(metrics.get_eviction_attempts(), 0);
-    ASSERT_EQ(metrics.get_evicted_key_count(), 0);
-    ASSERT_EQ(metrics.get_evicted_size(), 0);
+    ASSERT_EQ(master_successful_evictions_total.Value(), 0);
+    ASSERT_EQ(master_attempted_evictions_total.Value(), 0);
+    ASSERT_EQ(master_evicted_key_count.Value(), 0);
+    ASSERT_EQ(master_evicted_size_bytes.Value(), 0);
 
     // Batch RPC Metrics
-    ASSERT_EQ(metrics.get_batch_exist_key_requests(), 0);
-    ASSERT_EQ(metrics.get_batch_exist_key_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_exist_key_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_exist_key_items(), 0);
-    ASSERT_EQ(metrics.get_batch_exist_key_failed_items(), 0);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), 0);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_items(), 0);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_failed_items(), 0);
-    ASSERT_EQ(metrics.get_batch_put_start_requests(), 0);
-    ASSERT_EQ(metrics.get_batch_put_start_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_put_start_object_already_exists(), 0);
-    EXPECT_NE(metrics.serialize_metrics().find(
+    ASSERT_EQ(master_batch_exist_key_requests_total.Value(), 0);
+    ASSERT_EQ(master_batch_exist_key_failures_total.Value(), 0);
+    ASSERT_EQ(master_batch_exist_key_partial_successes_total.Value(), 0);
+    ASSERT_EQ(master_batch_exist_key_items_total.Value(), 0);
+    ASSERT_EQ(master_batch_exist_key_failed_items_total.Value(), 0);
+    ASSERT_EQ(master_batch_get_replica_list_requests_total.Value(), 0);
+    ASSERT_EQ(master_batch_get_replica_list_failures_total.Value(), 0);
+    ASSERT_EQ(master_batch_get_replica_list_partial_successes_total.Value(), 0);
+    ASSERT_EQ(master_batch_get_replica_list_items_total.Value(), 0);
+    ASSERT_EQ(master_batch_get_replica_list_failed_items_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_start_requests_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_start_failures_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_start_object_already_exists_total.Value(), 0);
+    EXPECT_NE(SerializeMetrics().find(
                   "master_batch_put_start_object_already_exists_total 0\n"),
               std::string::npos);
-    ASSERT_EQ(metrics.get_batch_put_start_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_put_start_items(), 0);
-    ASSERT_EQ(metrics.get_batch_put_start_failed_items(), 0);
-    ASSERT_EQ(metrics.get_batch_put_end_requests(), 0);
-    ASSERT_EQ(metrics.get_batch_put_end_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_put_end_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_put_end_items(), 0);
-    ASSERT_EQ(metrics.get_batch_put_end_failed_items(), 0);
-    ASSERT_EQ(metrics.get_batch_put_revoke_requests(), 0);
-    ASSERT_EQ(metrics.get_batch_put_revoke_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_put_revoke_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_put_revoke_items(), 0);
-    ASSERT_EQ(metrics.get_batch_put_revoke_failed_items(), 0);
+    ASSERT_EQ(master_batch_put_start_partial_successes_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_start_items_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_start_failed_items_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_end_requests_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_end_failures_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_end_partial_successes_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_end_items_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_end_failed_items_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_revoke_requests_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_revoke_failures_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_revoke_partial_successes_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_revoke_items_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_revoke_failed_items_total.Value(), 0);
 
     // PutStart Discard Metrics
-    ASSERT_EQ(metrics.get_put_start_discard_cnt(), 0);
-    ASSERT_EQ(metrics.get_put_start_release_cnt(), 0);
-    ASSERT_EQ(metrics.get_put_start_discarded_staging_size(), 0);
+    ASSERT_EQ(master_put_start_discard_cnt.Value(), 0);
+    ASSERT_EQ(master_put_start_release_cnt.Value(), 0);
+    ASSERT_EQ(master_put_start_discarded_staging_size.Value(), 0);
 }
 
 TEST_F(MasterMetricsTest, ClientOffboardingMetricsAreExported) {
-    auto& metrics = MasterMetricManager::instance();
-    metrics.inc_client_offboarding_alert();
-    const auto serialized = metrics.serialize_metrics();
+    master_client_offboarding_alerts_total.Increment(1);
+    const auto serialized = SerializeMetrics();
 
     EXPECT_NE(serialized.find("master_client_liveness_active_clients"),
               std::string::npos);
@@ -163,12 +172,12 @@ TEST_F(MasterMetricsTest, ClientOffboardingMetricsAreExported) {
 
 TEST_F(MasterMetricsTest, BasicRequestTest) {
     const uint64_t default_kv_lease_ttl = 100;
-    auto& metrics = MasterMetricManager::instance();
-    // Use a wrapped master service to test the metrics manager
+    // Use a wrapped master service to test declarative master metrics.
     WrappedMasterServiceConfig service_config;
     service_config.default_kv_lease_ttl = default_kv_lease_ttl;
     service_config.enable_metric_reporting = true;
     WrappedMasterService service_(service_config);
+    ASSERT_EQ(ErrorCode::OK, service_.Start());
 
     constexpr size_t kBufferAddress = 0x300000000;
     constexpr size_t kSegmentSize = 1024 * 1024 * 16;
@@ -189,87 +198,83 @@ TEST_F(MasterMetricsTest, BasicRequestTest) {
     // Allocation gauges are an observability projection, so refresh them from
     // the authoritative service snapshot before every storage assertion.
     auto refresh_storage = [&] {
-        metrics.project_storage_usage(service_.GetStorageUsageSnapshot());
+        ProjectStorageUsage(service_.GetStorageUsageSnapshot());
     };
 
     // Test MountSegment request
     auto mount_result = service_.MountSegment(segment, client_id);
     ASSERT_TRUE(mount_result.has_value());
     refresh_storage();
-    ASSERT_EQ(metrics.get_allocated_mem_size(), 0);
-    ASSERT_EQ(metrics.get_total_mem_capacity(), kSegmentSize);
-    ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name), 0);
-    ASSERT_EQ(metrics.get_segment_total_mem_capacity(segment.name),
-              kSegmentSize);
-    ASSERT_EQ(metrics.get_mount_segment_requests(), 1);
-    ASSERT_EQ(metrics.get_mount_segment_failures(), 0);
+    ASSERT_EQ(master_allocated_bytes.Value(), 0);
+    ASSERT_EQ(master_total_capacity_bytes.Value(), kSegmentSize);
+    ASSERT_EQ(GetSegmentAllocatedMemSize(segment.name), 0);
+    ASSERT_EQ(GetSegmentTotalMemCapacity(segment.name), kSegmentSize);
+    ASSERT_EQ(master_mount_segment_requests_total.Value(), 1);
+    ASSERT_EQ(master_mount_segment_failures_total.Value(), 0);
 
     // Test PutStart and PutRevoke request
     auto put_start_result1 =
         service_.PutStart(client_id, key, value_length, config);
     ASSERT_TRUE(put_start_result1.has_value());
-    ASSERT_EQ(metrics.get_key_count(), 1);
+    ASSERT_EQ(master_key_count.Value(), 1);
     refresh_storage();
-    ASSERT_EQ(metrics.get_allocated_mem_size(), value_length);
-    ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name),
-              value_length);
-    ASSERT_EQ(metrics.get_put_start_requests(), 1);
-    ASSERT_EQ(metrics.get_put_start_failures(), 0);
+    ASSERT_EQ(master_allocated_bytes.Value(), value_length);
+    ASSERT_EQ(GetSegmentAllocatedMemSize(segment.name), value_length);
+    ASSERT_EQ(master_put_start_requests_total.Value(), 1);
+    ASSERT_EQ(master_put_start_failures_total.Value(), 0);
     auto put_revoke_result =
         service_.PutRevoke(client_id, key, ReplicaType::MEMORY);
     ASSERT_TRUE(put_revoke_result.has_value());
-    ASSERT_EQ(metrics.get_key_count(), 0);
+    ASSERT_EQ(master_key_count.Value(), 0);
     refresh_storage();
-    ASSERT_EQ(metrics.get_allocated_mem_size(), 0);
-    ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name), 0);
-    ASSERT_EQ(metrics.get_put_revoke_requests(), 1);
-    ASSERT_EQ(metrics.get_put_revoke_failures(), 0);
+    ASSERT_EQ(master_allocated_bytes.Value(), 0);
+    ASSERT_EQ(GetSegmentAllocatedMemSize(segment.name), 0);
+    ASSERT_EQ(master_put_revoke_requests_total.Value(), 1);
+    ASSERT_EQ(master_put_revoke_failures_total.Value(), 0);
 
     // Test PutStart and PutEnd request
     auto put_start_result2 =
         service_.PutStart(client_id, key, value_length, config);
     ASSERT_TRUE(put_start_result2.has_value());
-    ASSERT_EQ(metrics.get_key_count(), 1);
+    ASSERT_EQ(master_key_count.Value(), 1);
     refresh_storage();
-    ASSERT_EQ(metrics.get_allocated_mem_size(), value_length);
-    ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name),
-              value_length);
-    ASSERT_EQ(metrics.get_put_start_requests(), 2);
-    ASSERT_EQ(metrics.get_put_start_failures(), 0);
+    ASSERT_EQ(master_allocated_bytes.Value(), value_length);
+    ASSERT_EQ(GetSegmentAllocatedMemSize(segment.name), value_length);
+    ASSERT_EQ(master_put_start_requests_total.Value(), 2);
+    ASSERT_EQ(master_put_start_failures_total.Value(), 0);
     auto put_end_result = service_.PutEnd(
         client_id, ObjectMeta{key, std::nullopt}, ReplicaType::MEMORY);
     ASSERT_TRUE(put_end_result.has_value());
-    ASSERT_EQ(metrics.get_key_count(), 1);
+    ASSERT_EQ(master_key_count.Value(), 1);
     refresh_storage();
-    ASSERT_EQ(metrics.get_allocated_mem_size(), value_length);
-    ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name),
-              value_length);
-    ASSERT_EQ(metrics.get_put_end_requests(), 1);
-    ASSERT_EQ(metrics.get_put_end_failures(), 0);
+    ASSERT_EQ(master_allocated_bytes.Value(), value_length);
+    ASSERT_EQ(GetSegmentAllocatedMemSize(segment.name), value_length);
+    ASSERT_EQ(master_put_end_requests_total.Value(), 1);
+    ASSERT_EQ(master_put_end_failures_total.Value(), 0);
 
     // Test ExistKey request
     auto exist_result = service_.ExistKey(key, "default");
     ASSERT_TRUE(exist_result.has_value() && exist_result.value());
-    ASSERT_EQ(metrics.get_exist_key_requests(), 1);
-    ASSERT_EQ(metrics.get_exist_key_failures(), 0);
+    ASSERT_EQ(master_exist_key_requests_total.Value(), 1);
+    ASSERT_EQ(master_exist_key_failures_total.Value(), 0);
 
     // Test GetReplicaList request
     auto get_replica_result = service_.GetReplicaList(key, "default");
     ASSERT_TRUE(get_replica_result.has_value());
-    ASSERT_EQ(metrics.get_get_replica_list_requests(), 1);
-    ASSERT_EQ(metrics.get_get_replica_list_failures(), 0);
+    ASSERT_EQ(master_get_replica_list_requests_total.Value(), 1);
+    ASSERT_EQ(master_get_replica_list_failures_total.Value(), 0);
 
     // Test Remove request
     std::this_thread::sleep_for(
         std::chrono::milliseconds(default_kv_lease_ttl));
     auto remove_result = service_.Remove(key, "default");
     ASSERT_TRUE(remove_result.has_value());
-    ASSERT_EQ(metrics.get_remove_requests(), 1);
-    ASSERT_EQ(metrics.get_remove_failures(), 0);
-    ASSERT_EQ(metrics.get_key_count(), 0);
+    ASSERT_EQ(master_remove_requests_total.Value(), 1);
+    ASSERT_EQ(master_remove_failures_total.Value(), 0);
+    ASSERT_EQ(master_key_count.Value(), 0);
     refresh_storage();
-    ASSERT_EQ(metrics.get_allocated_mem_size(), 0);
-    ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name), 0);
+    ASSERT_EQ(master_allocated_bytes.Value(), 0);
+    ASSERT_EQ(GetSegmentAllocatedMemSize(segment.name), 0);
 
     // Test RemoveAll request
     auto put_start_result3 =
@@ -278,14 +283,14 @@ TEST_F(MasterMetricsTest, BasicRequestTest) {
     auto put_end_result2 = service_.PutEnd(
         client_id, ObjectMeta{key, std::nullopt}, ReplicaType::MEMORY);
     ASSERT_TRUE(put_end_result2.has_value());
-    ASSERT_EQ(metrics.get_key_count(), 1);
+    ASSERT_EQ(master_key_count.Value(), 1);
     ASSERT_EQ(1, service_.RemoveAll());
-    ASSERT_EQ(metrics.get_remove_all_requests(), 1);
-    ASSERT_EQ(metrics.get_remove_all_failures(), 0);
-    ASSERT_EQ(metrics.get_key_count(), 0);
+    ASSERT_EQ(master_remove_all_requests_total.Value(), 1);
+    ASSERT_EQ(master_remove_all_failures_total.Value(), 0);
+    ASSERT_EQ(master_key_count.Value(), 0);
     refresh_storage();
-    ASSERT_EQ(metrics.get_allocated_mem_size(), 0);
-    ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name), 0);
+    ASSERT_EQ(master_allocated_bytes.Value(), 0);
+    ASSERT_EQ(GetSegmentAllocatedMemSize(segment.name), 0);
 
     // Test UnmountSegment request
     auto put_start_result4 =
@@ -296,29 +301,28 @@ TEST_F(MasterMetricsTest, BasicRequestTest) {
     ASSERT_TRUE(put_end_result3.has_value());
     auto unmount_result = service_.UnmountSegment(segment_id, client_id);
     ASSERT_TRUE(unmount_result.has_value());
-    ASSERT_EQ(metrics.get_unmount_segment_requests(), 1);
-    ASSERT_EQ(metrics.get_unmount_segment_failures(), 0);
-    ASSERT_EQ(metrics.get_total_mem_capacity(), 0);
-    ASSERT_EQ(metrics.get_segment_total_mem_capacity(segment.name), 0);
+    ASSERT_EQ(master_unmount_segment_requests_total.Value(), 1);
+    ASSERT_EQ(master_unmount_segment_failures_total.Value(), 0);
+    ASSERT_EQ(master_total_capacity_bytes.Value(), 0);
+    ASSERT_EQ(GetSegmentTotalMemCapacity(segment.name), 0);
 
     // Unmount removes the segment from the projection immediately; the
     // background cleanup worker still has to drop the invalid replica
     // metadata.
     const auto cleanup_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (metrics.get_key_count() != 0 &&
+    while (master_key_count.Value() != 0 &&
            std::chrono::steady_clock::now() < cleanup_deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    ASSERT_EQ(metrics.get_key_count(), 0);
+    ASSERT_EQ(master_key_count.Value(), 0);
     refresh_storage();
-    ASSERT_EQ(metrics.get_allocated_mem_size(), 0);
-    ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name), 0);
+    ASSERT_EQ(master_allocated_bytes.Value(), 0);
+    ASSERT_EQ(GetSegmentAllocatedMemSize(segment.name), 0);
 }
 
 TEST_F(MasterMetricsTest, ServiceTeardownReleasesSegmentCapacity) {
-    auto& metrics = MasterMetricManager::instance();
-    const int64_t capacity_before = metrics.get_total_mem_capacity();
+    const int64_t capacity_before = master_total_capacity_bytes.Value();
 
     Segment segment;
     segment.id = generate_uuid();
@@ -333,23 +337,21 @@ TEST_F(MasterMetricsTest, ServiceTeardownReleasesSegmentCapacity) {
         service_config.enable_metric_reporting = false;
         WrappedMasterService service(service_config);
         ASSERT_TRUE(service.MountSegment(segment, client_id).has_value());
-        ASSERT_EQ(metrics.get_total_mem_capacity(),
+        ASSERT_EQ(master_total_capacity_bytes.Value(),
                   capacity_before + static_cast<int64_t>(segment.size));
-        ASSERT_EQ(metrics.get_segment_total_mem_capacity(segment.name),
+        ASSERT_EQ(GetSegmentTotalMemCapacity(segment.name),
                   static_cast<int64_t>(segment.size));
     }
 
     // Destroying the service while the segment is still mounted (as happens
     // when a master loses leadership) must release the segment's capacity
-    // contribution; MasterMetricManager outlives the service instance.
-    ASSERT_EQ(metrics.get_total_mem_capacity(), capacity_before);
-    ASSERT_EQ(metrics.get_segment_total_mem_capacity(segment.name), 0);
+    // contribution; process-wide storage gauges outlive the service instance.
+    ASSERT_EQ(master_total_capacity_bytes.Value(), capacity_before);
+    ASSERT_EQ(GetSegmentTotalMemCapacity(segment.name), 0);
 }
 
 TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
     const uint64_t default_kv_lease_ttl = 100;
-    auto& metrics = MasterMetricManager::instance();
-    using CacheHitStat = MasterMetricManager::CacheHitStat;
 
     // These values are part of the RPC/API contract. New enum entries should
     // be appended instead of renumbering existing values.
@@ -368,24 +370,21 @@ TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
     auto expected_ratio = [&round_to_2](double hits, double total) {
         return total > 0.0 ? round_to_2(hits / total) : 0.0;
     };
-    auto expect_aliases =
-        [](const MasterMetricManager::CacheHitStatDict& stats) {
-            ASSERT_EQ(stats.at(CacheHitStat::MEMORY_CURRENT_CACHED_OBJECTS),
-                      stats.at(CacheHitStat::MEMORY_TOTAL));
-            ASSERT_EQ(stats.at(CacheHitStat::SSD_CURRENT_CACHED_OBJECTS),
-                      stats.at(CacheHitStat::SSD_TOTAL));
-            ASSERT_EQ(
-                stats.at(CacheHitStat::MEMORY_HITS_PER_CURRENT_CACHED_OBJECT),
-                stats.at(CacheHitStat::MEMORY_HIT_RATE));
-            ASSERT_EQ(
-                stats.at(CacheHitStat::SSD_HITS_PER_CURRENT_CACHED_OBJECT),
-                stats.at(CacheHitStat::SSD_HIT_RATE));
-            ASSERT_EQ(
-                stats.at(CacheHitStat::OVERALL_HITS_PER_CURRENT_CACHED_OBJECT),
-                stats.at(CacheHitStat::OVERALL_HIT_RATE));
-        };
+    auto expect_aliases = [](const CacheHitStatDict& stats) {
+        ASSERT_EQ(stats.at(CacheHitStat::MEMORY_CURRENT_CACHED_OBJECTS),
+                  stats.at(CacheHitStat::MEMORY_TOTAL));
+        ASSERT_EQ(stats.at(CacheHitStat::SSD_CURRENT_CACHED_OBJECTS),
+                  stats.at(CacheHitStat::SSD_TOTAL));
+        ASSERT_EQ(stats.at(CacheHitStat::MEMORY_HITS_PER_CURRENT_CACHED_OBJECT),
+                  stats.at(CacheHitStat::MEMORY_HIT_RATE));
+        ASSERT_EQ(stats.at(CacheHitStat::SSD_HITS_PER_CURRENT_CACHED_OBJECT),
+                  stats.at(CacheHitStat::SSD_HIT_RATE));
+        ASSERT_EQ(
+            stats.at(CacheHitStat::OVERALL_HITS_PER_CURRENT_CACHED_OBJECT),
+            stats.at(CacheHitStat::OVERALL_HIT_RATE));
+    };
     auto expect_reuse_ratios =
-        [&expected_ratio](const MasterMetricManager::CacheHitStatDict& stats) {
+        [&expected_ratio](const CacheHitStatDict& stats) {
             const double memory_hits = stats.at(CacheHitStat::MEMORY_HITS);
             const double ssd_hits = stats.at(CacheHitStat::SSD_HITS);
             const double memory_total = stats.at(CacheHitStat::MEMORY_TOTAL);
@@ -398,11 +397,12 @@ TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
                       expected_ratio(memory_hits + ssd_hits,
                                      memory_total + ssd_total));
         };
-    // Use a wrapped master service to test the metrics manager
+    // Use a wrapped master service to test cache reuse metrics.
     WrappedMasterServiceConfig service_config;
     service_config.default_kv_lease_ttl = default_kv_lease_ttl;
     service_config.enable_metric_reporting = true;
     WrappedMasterService service_(service_config);
+    ASSERT_EQ(ErrorCode::OK, service_.Start());
 
     constexpr size_t kBufferAddress = 0x300000000;
     constexpr size_t kSegmentSize = 1024 * 1024 * 16;
@@ -420,9 +420,9 @@ TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
     ReplicateConfig config;
     config.replica_num = 1;
 
-    // MasterMetricManager is a process-wide singleton and these counters do
-    // not have reset APIs, so assert deltas from the current baseline.
-    const auto base_stats = metrics.calculate_cache_stats();
+    // Counters are process-wide and monotonic without reset APIs, so assert
+    // deltas from the current baseline.
+    const auto base_stats = CalculateCacheStats();
     expect_aliases(base_stats);
     expect_reuse_ratios(base_stats);
 
@@ -439,7 +439,7 @@ TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
     auto put_end_result1 = service_.PutEnd(
         client_id, ObjectMeta{key, std::nullopt}, ReplicaType::MEMORY);
     ASSERT_TRUE(put_end_result1.has_value());
-    auto stats_dict = metrics.calculate_cache_stats();
+    auto stats_dict = CalculateCacheStats();
 
     expect_aliases(stats_dict);
     expect_reuse_ratios(stats_dict);
@@ -448,7 +448,7 @@ TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
 
     auto get_replica_result = service_.GetReplicaList(key, "default");
     ASSERT_TRUE(get_replica_result.has_value());
-    stats_dict = metrics.calculate_cache_stats();
+    stats_dict = CalculateCacheStats();
     expect_aliases(stats_dict);
     expect_reuse_ratios(stats_dict);
     ASSERT_EQ(stats_dict[CacheHitStat::MEMORY_HITS], base_memory_hits + 1);
@@ -467,7 +467,7 @@ TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
         get_replica_result = service_.GetReplicaList(key, "default");
         ASSERT_TRUE(get_replica_result.has_value());
     }
-    stats_dict = metrics.calculate_cache_stats();
+    stats_dict = CalculateCacheStats();
     expect_aliases(stats_dict);
     expect_reuse_ratios(stats_dict);
     ASSERT_GT(stats_dict[CacheHitStat::MEMORY_HITS_PER_CURRENT_CACHED_OBJECT],
@@ -484,9 +484,8 @@ TEST_F(MasterMetricsTest, AdminServerExposesStandbyStateWithoutService) {
     stale_storage.memory.used_bytes = 4096;
     stale_storage.memory.capacity_bytes = 8192;
     stale_storage.memory.segments["stale_leader_segment"] = {4096, 8192};
-    auto& metrics = MasterMetricManager::instance();
-    metrics.project_storage_usage(stale_storage);
-    ASSERT_EQ(metrics.get_allocated_mem_size(), 4096);
+    ProjectStorageUsage(stale_storage);
+    ASSERT_EQ(master_allocated_bytes.Value(), 4096);
 
     const int http_port = getFreeTcpPort();
     MasterAdminServer admin_server(static_cast<uint16_t>(http_port),
@@ -508,12 +507,10 @@ TEST_F(MasterMetricsTest, AdminServerExposesStandbyStateWithoutService) {
 
     auto metrics_resp = FetchUrl(http_port, "/metrics");
     EXPECT_EQ(metrics_resp.http_status, 200);
-    EXPECT_EQ(metrics.get_allocated_mem_size(), 0);
-    EXPECT_EQ(metrics.get_total_mem_capacity(), 0);
-    EXPECT_EQ(metrics.get_segment_allocated_mem_size("stale_leader_segment"),
-              0);
-    EXPECT_EQ(metrics.get_segment_total_mem_capacity("stale_leader_segment"),
-              0);
+    EXPECT_EQ(master_allocated_bytes.Value(), 0);
+    EXPECT_EQ(master_total_capacity_bytes.Value(), 0);
+    EXPECT_EQ(GetSegmentAllocatedMemSize("stale_leader_segment"), 0);
+    EXPECT_EQ(GetSegmentTotalMemCapacity("stale_leader_segment"), 0);
     EXPECT_EQ(metrics_resp.body.find("stale_leader_segment"),
               std::string::npos);
 
@@ -537,7 +534,6 @@ TEST_F(MasterMetricsTest, AdminServerExposesStandbyStateWithoutService) {
 }
 
 TEST_F(MasterMetricsTest, ProjectStorageUsageRemovesAbsentSegmentLabels) {
-    auto& metrics = MasterMetricManager::instance();
     const std::string mem_segment = "projected_removed_mem_segment";
     const std::string nof_segment = "projected_removed_nof_segment";
 
@@ -548,49 +544,47 @@ TEST_F(MasterMetricsTest, ProjectStorageUsageRemovesAbsentSegmentLabels) {
     snapshot.nof.used_bytes = 1024;
     snapshot.nof.capacity_bytes = 4096;
     snapshot.nof.segments[nof_segment] = {1024, 4096};
-    metrics.project_storage_usage(snapshot);
+    ProjectStorageUsage(snapshot);
 
-    const std::string with_labels = metrics.serialize_metrics();
+    const std::string with_labels = SerializeMetrics();
     EXPECT_NE(with_labels.find("segment=\"" + mem_segment + "\""),
               std::string::npos);
     EXPECT_NE(with_labels.find("segment=\"" + nof_segment + "\""),
               std::string::npos);
 
-    metrics.project_storage_usage({});
-    const std::string after = metrics.serialize_metrics();
+    ProjectStorageUsage({});
+    const std::string after = SerializeMetrics();
     EXPECT_EQ(after.find("segment=\"" + mem_segment + "\""), std::string::npos);
     EXPECT_EQ(after.find("segment=\"" + nof_segment + "\""), std::string::npos);
-    EXPECT_EQ(metrics.get_allocated_mem_size(), 0);
-    EXPECT_EQ(metrics.get_total_mem_capacity(), 0);
-    EXPECT_EQ(metrics.get_allocated_nof_size(), 0);
-    EXPECT_EQ(metrics.get_total_nof_capacity(), 0);
+    EXPECT_EQ(master_allocated_bytes.Value(), 0);
+    EXPECT_EQ(master_total_capacity_bytes.Value(), 0);
+    EXPECT_EQ(master_nof_allocated_bytes.Value(), 0);
+    EXPECT_EQ(master_total_nof_capacity_bytes.Value(), 0);
 }
 
 TEST_F(MasterMetricsTest, ProjectStorageUsageExposesDfsAllocatorGauges) {
-    auto& metrics = MasterMetricManager::instance();
-
     TieredStorageUsageSnapshot snapshot;
     snapshot.dfs.enabled = true;
     snapshot.dfs.used_bytes = 12288;
     snapshot.dfs.capacity_bytes = 65536;
     snapshot.dfs.file_count = 4;
-    metrics.project_storage_usage(snapshot);
+    ProjectStorageUsage(snapshot);
 
-    EXPECT_EQ(metrics.get_dfs_allocated_bytes(), 12288);
-    EXPECT_EQ(metrics.get_dfs_total_capacity(), 65536);
-    EXPECT_EQ(metrics.get_dfs_file_count(), 4);
+    EXPECT_EQ(master_dfs_allocated_bytes.Value(), 12288);
+    EXPECT_EQ(master_dfs_total_capacity_bytes.Value(), 65536);
+    EXPECT_EQ(master_dfs_file_count.Value(), 4);
 
-    const std::string serialized = metrics.serialize_metrics();
+    const std::string serialized = SerializeMetrics();
     EXPECT_NE(serialized.find("master_dfs_allocated_bytes"), std::string::npos);
     EXPECT_NE(serialized.find("master_dfs_total_capacity_bytes"),
               std::string::npos);
     EXPECT_NE(serialized.find("master_dfs_file_count"), std::string::npos);
 
     // An empty snapshot (DFS disabled) resets the gauges to zero.
-    metrics.project_storage_usage({});
-    EXPECT_EQ(metrics.get_dfs_allocated_bytes(), 0);
-    EXPECT_EQ(metrics.get_dfs_total_capacity(), 0);
-    EXPECT_EQ(metrics.get_dfs_file_count(), 0);
+    ProjectStorageUsage({});
+    EXPECT_EQ(master_dfs_allocated_bytes.Value(), 0);
+    EXPECT_EQ(master_dfs_total_capacity_bytes.Value(), 0);
+    EXPECT_EQ(master_dfs_file_count.Value(), 0);
 }
 
 TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
@@ -622,13 +616,12 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
     admin_server.SetServiceDelegate(service);
     admin_server.SetServiceAvailable(true);
 
-    auto& metrics = MasterMetricManager::instance();
-    metrics.reset_allocated_mem_size();
-    metrics.reset_total_mem_capacity();
-    metrics.reset_segment_allocated_mem_size(segment.name);
-    metrics.reset_segment_total_mem_capacity(segment.name);
-    ASSERT_EQ(metrics.get_allocated_mem_size(), 0);
-    ASSERT_EQ(metrics.get_total_mem_capacity(), 0);
+    master_allocated_bytes.Set(0);
+    master_total_capacity_bytes.Set(0);
+    master_segment_allocated_bytes.Add({segment.name}).Set(0);
+    master_segment_total_capacity_bytes.Add({segment.name}).Set(0);
+    ASSERT_EQ(master_allocated_bytes.Value(), 0);
+    ASSERT_EQ(master_total_capacity_bytes.Value(), 0);
 
     auto metrics_resp = FetchUrl(http_port, "/metrics");
     EXPECT_EQ(metrics_resp.http_status, 200);
@@ -636,26 +629,24 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
               std::string::npos);
     EXPECT_NE(metrics_resp.body.find("master_total_capacity_bytes 8388608"),
               std::string::npos);
-    EXPECT_EQ(metrics.get_allocated_mem_size(), kAllocationSize);
-    EXPECT_EQ(metrics.get_total_mem_capacity(), segment.size);
-    EXPECT_EQ(metrics.get_segment_allocated_mem_size(segment.name),
-              kAllocationSize);
-    EXPECT_EQ(metrics.get_segment_total_mem_capacity(segment.name),
-              segment.size);
+    EXPECT_EQ(master_allocated_bytes.Value(), kAllocationSize);
+    EXPECT_EQ(master_total_capacity_bytes.Value(), segment.size);
+    EXPECT_EQ(GetSegmentAllocatedMemSize(segment.name), kAllocationSize);
+    EXPECT_EQ(GetSegmentTotalMemCapacity(segment.name), segment.size);
 
     // Losing service availability must clear the old leader projection even
     // while the delegate remains installed. A concurrent refresh is
     // serialized with this transition and cannot restore stale values.
     admin_server.SetServiceAvailable(false);
-    EXPECT_EQ(metrics.get_allocated_mem_size(), 0);
-    EXPECT_EQ(metrics.get_total_mem_capacity(), 0);
+    EXPECT_EQ(master_allocated_bytes.Value(), 0);
+    EXPECT_EQ(master_total_capacity_bytes.Value(), 0);
     {
-        const std::string serialized = metrics.serialize_metrics();
+        const std::string serialized = SerializeMetrics();
         EXPECT_EQ(serialized.find("segment=\"" + segment.name + "\""),
                   std::string::npos);
     }
-    EXPECT_EQ(metrics.get_segment_allocated_mem_size(segment.name), 0);
-    EXPECT_EQ(metrics.get_segment_total_mem_capacity(segment.name), 0);
+    EXPECT_EQ(GetSegmentAllocatedMemSize(segment.name), 0);
+    EXPECT_EQ(GetSegmentTotalMemCapacity(segment.name), 0);
 
     metrics_resp = FetchUrl(http_port, "/metrics");
     EXPECT_EQ(metrics_resp.http_status, 200);
@@ -668,8 +659,8 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
     admin_server.SetServiceAvailable(true);
     metrics_resp = FetchUrl(http_port, "/metrics");
     EXPECT_EQ(metrics_resp.http_status, 200);
-    EXPECT_EQ(metrics.get_allocated_mem_size(), kAllocationSize);
-    EXPECT_EQ(metrics.get_total_mem_capacity(), segment.size);
+    EXPECT_EQ(master_allocated_bytes.Value(), kAllocationSize);
+    EXPECT_EQ(master_total_capacity_bytes.Value(), segment.size);
 
     auto segments_resp = FetchUrl(http_port, "/get_all_segments");
     EXPECT_EQ(segments_resp.http_status, 200);
@@ -702,7 +693,6 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
 
 TEST_F(MasterMetricsTest, BatchRequestTest) {
     const uint64_t default_kv_lease_ttl = 100;
-    auto& metrics = MasterMetricManager::instance();
     WrappedMasterServiceConfig service_config;
     service_config.default_kv_lease_ttl = default_kv_lease_ttl;
     WrappedMasterService service_(service_config);
@@ -730,30 +720,30 @@ TEST_F(MasterMetricsTest, BatchRequestTest) {
     // Test BatchExistKey request (should all return false initially)
     auto batch_exist_result = service_.BatchExistKey(keys, "default");
     ASSERT_EQ(batch_exist_result.size(), 3);
-    ASSERT_EQ(metrics.get_batch_exist_key_requests(), 1);
-    ASSERT_EQ(metrics.get_batch_exist_key_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_exist_key_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_exist_key_items(), 3);
-    ASSERT_EQ(metrics.get_batch_exist_key_failed_items(), 0);
+    ASSERT_EQ(master_batch_exist_key_requests_total.Value(), 1);
+    ASSERT_EQ(master_batch_exist_key_partial_successes_total.Value(), 0);
+    ASSERT_EQ(master_batch_exist_key_failures_total.Value(), 0);
+    ASSERT_EQ(master_batch_exist_key_items_total.Value(), 3);
+    ASSERT_EQ(master_batch_exist_key_failed_items_total.Value(), 0);
 
     // Test BatchPutStart request
     auto batch_put_start_result =
         service_.BatchPutStart(client_id, keys, value_lengths, config);
     ASSERT_EQ(batch_put_start_result.size(), 3);
-    ASSERT_EQ(metrics.get_batch_put_start_requests(), 1);
-    ASSERT_EQ(metrics.get_batch_put_start_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_put_start_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_put_start_items(), 3);
-    ASSERT_EQ(metrics.get_batch_put_start_failed_items(), 0);
+    ASSERT_EQ(master_batch_put_start_requests_total.Value(), 1);
+    ASSERT_EQ(master_batch_put_start_partial_successes_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_start_failures_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_start_items_total.Value(), 3);
+    ASSERT_EQ(master_batch_put_start_failed_items_total.Value(), 0);
 
     // Test BatchGetReplicaList request (should all fail)
     auto batch_get_replica_result = service_.BatchGetReplicaList(keys);
     ASSERT_EQ(batch_get_replica_result.size(), 3);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), 1);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_failures(), 1);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_items(), 3);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_failed_items(), 3);
+    ASSERT_EQ(master_batch_get_replica_list_requests_total.Value(), 1);
+    ASSERT_EQ(master_batch_get_replica_list_partial_successes_total.Value(), 0);
+    ASSERT_EQ(master_batch_get_replica_list_failures_total.Value(), 1);
+    ASSERT_EQ(master_batch_get_replica_list_items_total.Value(), 3);
+    ASSERT_EQ(master_batch_get_replica_list_failed_items_total.Value(), 3);
 
     // Test BatchPutEnd request
     std::vector<ObjectMeta> object_metas;
@@ -763,58 +753,58 @@ TEST_F(MasterMetricsTest, BatchRequestTest) {
     }
     auto batch_put_end_result = service_.BatchPutEnd(client_id, object_metas);
     ASSERT_EQ(batch_put_end_result.size(), 3);
-    ASSERT_EQ(metrics.get_batch_put_end_requests(), 1);
-    ASSERT_EQ(metrics.get_batch_put_end_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_put_end_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_put_end_items(), 3);
-    ASSERT_EQ(metrics.get_batch_put_end_failed_items(), 0);
+    ASSERT_EQ(master_batch_put_end_requests_total.Value(), 1);
+    ASSERT_EQ(master_batch_put_end_partial_successes_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_end_failures_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_end_items_total.Value(), 3);
+    ASSERT_EQ(master_batch_put_end_failed_items_total.Value(), 0);
 
     // Test BatchExistKey again (should all return true now)
     auto batch_exist_result2 = service_.BatchExistKey(keys, "default");
     ASSERT_EQ(batch_exist_result2.size(), 3);
-    ASSERT_EQ(metrics.get_batch_exist_key_requests(), 2);
-    ASSERT_EQ(metrics.get_batch_exist_key_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_exist_key_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_exist_key_items(), 6);
-    ASSERT_EQ(metrics.get_batch_exist_key_failed_items(), 0);
+    ASSERT_EQ(master_batch_exist_key_requests_total.Value(), 2);
+    ASSERT_EQ(master_batch_exist_key_partial_successes_total.Value(), 0);
+    ASSERT_EQ(master_batch_exist_key_failures_total.Value(), 0);
+    ASSERT_EQ(master_batch_exist_key_items_total.Value(), 6);
+    ASSERT_EQ(master_batch_exist_key_failed_items_total.Value(), 0);
 
     // Test BatchGetReplicaList again (should all succeed now)
     auto batch_get_replica_result2 = service_.BatchGetReplicaList(keys);
     ASSERT_EQ(batch_get_replica_result2.size(), 3);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), 2);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_failures(), 1);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_items(), 6);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_failed_items(), 3);
+    ASSERT_EQ(master_batch_get_replica_list_requests_total.Value(), 2);
+    ASSERT_EQ(master_batch_get_replica_list_partial_successes_total.Value(), 0);
+    ASSERT_EQ(master_batch_get_replica_list_failures_total.Value(), 1);
+    ASSERT_EQ(master_batch_get_replica_list_items_total.Value(), 6);
+    ASSERT_EQ(master_batch_get_replica_list_failed_items_total.Value(), 3);
 
     // Test BatchPutRevoke request (should all fail)
     auto batch_put_revoke_result = service_.BatchPutRevoke(client_id, keys);
     ASSERT_EQ(batch_put_revoke_result.size(), 3);
-    ASSERT_EQ(metrics.get_batch_put_revoke_requests(), 1);
-    ASSERT_EQ(metrics.get_batch_put_revoke_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_put_revoke_failures(), 1);
-    ASSERT_EQ(metrics.get_batch_put_revoke_items(), 3);
-    ASSERT_EQ(metrics.get_batch_put_revoke_failed_items(), 3);
+    ASSERT_EQ(master_batch_put_revoke_requests_total.Value(), 1);
+    ASSERT_EQ(master_batch_put_revoke_partial_successes_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_revoke_failures_total.Value(), 1);
+    ASSERT_EQ(master_batch_put_revoke_items_total.Value(), 3);
+    ASSERT_EQ(master_batch_put_revoke_failed_items_total.Value(), 3);
 
     // Test partial success
     keys.push_back("test_key4");
     value_lengths.push_back(512);
     auto batch_get_replica_result3 = service_.BatchGetReplicaList(keys);
     ASSERT_EQ(batch_get_replica_result3.size(), 4);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), 3);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(), 1);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_failures(), 1);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_items(), 10);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_failed_items(), 4);
+    ASSERT_EQ(master_batch_get_replica_list_requests_total.Value(), 3);
+    ASSERT_EQ(master_batch_get_replica_list_partial_successes_total.Value(), 1);
+    ASSERT_EQ(master_batch_get_replica_list_failures_total.Value(), 1);
+    ASSERT_EQ(master_batch_get_replica_list_items_total.Value(), 10);
+    ASSERT_EQ(master_batch_get_replica_list_failed_items_total.Value(), 4);
 
     auto batch_put_start_result2 =
         service_.BatchPutStart(client_id, keys, value_lengths, config);
     ASSERT_EQ(batch_put_start_result2.size(), 4);
-    ASSERT_EQ(metrics.get_batch_put_start_requests(), 2);
-    ASSERT_EQ(metrics.get_batch_put_start_partial_successes(), 1);
-    ASSERT_EQ(metrics.get_batch_put_start_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_put_start_items(), 7);
-    ASSERT_EQ(metrics.get_batch_put_start_failed_items(), 3);
+    ASSERT_EQ(master_batch_put_start_requests_total.Value(), 2);
+    ASSERT_EQ(master_batch_put_start_partial_successes_total.Value(), 1);
+    ASSERT_EQ(master_batch_put_start_failures_total.Value(), 0);
+    ASSERT_EQ(master_batch_put_start_items_total.Value(), 7);
+    ASSERT_EQ(master_batch_put_start_failed_items_total.Value(), 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -848,7 +838,6 @@ static std::string PutKeyAndOffload(MasterService& svc, const UUID& client_id,
 // Verify that creating a LocalDiskReplica (via NotifyOffloadSuccess) increments
 // file_allocated_size, and that removing the key decrements it back to zero.
 TEST_F(MasterMetricsTest, LocalDiskReplicaAllocatedSize) {
-    auto& metrics = MasterMetricManager::instance();
     MasterServiceConfig config;
     config.offload_config.enable_offload = true;
     MasterService svc(config);
@@ -868,23 +857,22 @@ TEST_F(MasterMetricsTest, LocalDiskReplicaAllocatedSize) {
     ASSERT_TRUE(svc.MountSegment(seg, client_id).has_value());
     ASSERT_TRUE(svc.MountLocalDiskSegment(client_id, true).has_value());
 
-    const int64_t baseline = metrics.get_allocated_file_size();
+    const int64_t baseline = master_allocated_file_size_bytes.Value();
 
     // After NotifyOffloadSuccess, a LocalDiskReplica is created.
     std::string key = PutKeyAndOffload(svc, client_id, seg.name, kValueSize,
                                        "ssd_alloc_test_key");
     ASSERT_FALSE(key.empty());
-    EXPECT_EQ(metrics.get_allocated_file_size(), baseline + kValueSize);
+    EXPECT_EQ(master_allocated_file_size_bytes.Value(), baseline + kValueSize);
 
     // After removing the key the LocalDiskReplica is destroyed; gauge resets.
     ASSERT_TRUE(svc.Remove(key, TenantId::Default()).has_value());
-    EXPECT_EQ(metrics.get_allocated_file_size(), baseline);
+    EXPECT_EQ(master_allocated_file_size_bytes.Value(), baseline);
 }
 
 // Verify that OffloadObjectHeartbeat updates total_file_capacity correctly,
 // including when a client reports a changed capacity on a subsequent heartbeat.
 TEST_F(MasterMetricsTest, LocalDiskSegmentCapacityHeartbeat) {
-    auto& metrics = MasterMetricManager::instance();
     MasterServiceConfig config;
     config.offload_config.enable_offload = true;
     MasterService svc(config);
@@ -905,32 +893,32 @@ TEST_F(MasterMetricsTest, LocalDiskSegmentCapacityHeartbeat) {
     ASSERT_TRUE(svc.MountSegment(seg, client_id).has_value());
     ASSERT_TRUE(svc.MountLocalDiskSegment(client_id, true).has_value());
 
-    const int64_t baseline = metrics.get_total_file_capacity();
+    const int64_t baseline = GetTotalFileCapacity();
 
     // ReportSsdCapacity: client reports 800 GB.
     ASSERT_TRUE(svc.ReportSsdCapacity(client_id, kCap1).has_value());
-    EXPECT_EQ(metrics.get_total_file_capacity(), baseline + kCap1);
+    EXPECT_EQ(GetTotalFileCapacity(), baseline + kCap1);
 
     // Client reports 400 GB (e.g. config changed).
     // Gauge must be updated to reflect the new value, not double-counted.
     ASSERT_TRUE(svc.ReportSsdCapacity(client_id, kCap2).has_value());
-    EXPECT_EQ(metrics.get_total_file_capacity(), baseline + kCap2);
+    EXPECT_EQ(GetTotalFileCapacity(), baseline + kCap2);
 
     // Idempotent: same capacity reported again — gauge must not change.
     ASSERT_TRUE(svc.ReportSsdCapacity(client_id, kCap2).has_value());
-    EXPECT_EQ(metrics.get_total_file_capacity(), baseline + kCap2);
+    EXPECT_EQ(GetTotalFileCapacity(), baseline + kCap2);
 }
 
 TEST_F(MasterMetricsTest, PutStartReplicaAllocationFailureMetric) {
     const uint64_t default_kv_lease_ttl = 100;
-    auto& metrics = MasterMetricManager::instance();
     WrappedMasterServiceConfig service_config;
     service_config.default_kv_lease_ttl = default_kv_lease_ttl;
     WrappedMasterService service_(service_config);
 
     const int64_t allocation_failures_before =
-        metrics.get_put_start_alloc_failures();
-    const int64_t put_start_failures_before = metrics.get_put_start_failures();
+        master_put_start_alloc_failures_total.Value();
+    const int64_t put_start_failures_before =
+        master_put_start_failures_total.Value();
 
     ReplicateConfig config;
     config.replica_num = 1;
@@ -939,33 +927,33 @@ TEST_F(MasterMetricsTest, PutStartReplicaAllocationFailureMetric) {
 
     ASSERT_FALSE(put_start_result.has_value());
     ASSERT_EQ(put_start_result.error(), ErrorCode::NO_AVAILABLE_HANDLE);
-    ASSERT_EQ(metrics.get_put_start_alloc_failures(),
+    ASSERT_EQ(master_put_start_alloc_failures_total.Value(),
               allocation_failures_before + 1);
-    ASSERT_EQ(metrics.get_put_start_failures(), put_start_failures_before + 1);
+    ASSERT_EQ(master_put_start_failures_total.Value(),
+              put_start_failures_before + 1);
 }
 
 TEST_F(MasterMetricsTest, SummaryUsesWindowRatesAndCumulativeEviction) {
-    auto& metrics = MasterMetricManager::instance();
-
-    const std::string baseline_summary =
-        metrics.get_summary_string_and_update_snapshot();
+    const std::string baseline_summary = FormatMasterMetricsSummary(true);
     EXPECT_NE(baseline_summary.find("Requests (Success/Total per sec):"),
               std::string::npos);
     EXPECT_NE(baseline_summary.find("PutStart=0.00/0.00"), std::string::npos);
 
-    metrics.inc_put_start_requests(4);
-    metrics.inc_put_start_failures(1);
-    metrics.inc_batch_put_start_requests(5);
-    metrics.inc_batch_put_start_partial_success(2);
-    metrics.inc_eviction_success(3, 4096);
-    metrics.inc_eviction_fail();
-    metrics.inc_mem_eviction_success(3, 4096);
-    metrics.inc_mem_eviction_fail();
-    metrics.inc_nof_eviction_success(1, 2048);
-    metrics.inc_nof_eviction_fail();
+    master_put_start_requests_total.Increment(4);
+    master_put_start_failures_total.Increment(1);
+    RecordBatchRequest(master_batch_put_start_requests_total,
+                       master_batch_put_start_items_total, 5);
+    RecordBatchPartialSuccess(master_batch_put_start_partial_successes_total,
+                              master_batch_put_start_failed_items_total, 2);
+    RecordEvictionSuccess(3, 4096);
+    RecordEvictionFail();
+    RecordMemEvictionSuccess(3, 4096);
+    RecordMemEvictionFail();
+    RecordNofEvictionSuccess(1, 2048);
+    RecordNofEvictionFail();
 
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    const std::string window_summary = metrics.get_summary_string();
+    const std::string window_summary = FormatMasterMetricsSummary(false);
     EXPECT_NE(window_summary.find("Requests (Success/Total per sec):"),
               std::string::npos);
     EXPECT_NE(window_summary.find("PutStart="), std::string::npos);
@@ -984,16 +972,14 @@ TEST_F(MasterMetricsTest, SummaryUsesWindowRatesAndCumulativeEviction) {
                                   "keys=1, size=2.00 KB"),
               std::string::npos);
 
-    const std::string reported_summary =
-        metrics.get_summary_string_and_update_snapshot();
+    const std::string reported_summary = FormatMasterMetricsSummary(true);
     EXPECT_NE(
         reported_summary.find("Eviction: Success/Attempts=1/2, AllocFail=0, "
                               "PartialAlloc=0, keys=3, size=4.00 KB"),
         std::string::npos);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    const std::string idle_summary =
-        metrics.get_summary_string_and_update_snapshot();
+    const std::string idle_summary = FormatMasterMetricsSummary(true);
     EXPECT_NE(idle_summary.find("PutStart=0.00/0.00"), std::string::npos);
     EXPECT_NE(idle_summary.find("Eviction: Success/Attempts=1/2, "
                                 "AllocFail=0, PartialAlloc=0, keys=3, "
@@ -1010,14 +996,12 @@ TEST_F(MasterMetricsTest, SummaryUsesWindowRatesAndCumulativeEviction) {
 // Verify that the SSD Offload path (LOCAL_DISK replicas) is tracked
 // consistently by both cache-total accounting and hit counters.
 TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
-    auto& metrics = MasterMetricManager::instance();
-    using CacheHitStat = MasterMetricManager::CacheHitStat;
-
     WrappedMasterServiceConfig service_config;
     service_config.default_kv_lease_ttl = 100;
     service_config.enable_offload = true;
     service_config.enable_metric_reporting = true;
     WrappedMasterService service_(service_config);
+    ASSERT_EQ(ErrorCode::OK, service_.Start());
 
     constexpr size_t kBufferAddress = 0x300000000;
     constexpr size_t kSegmentSize = 1024 * 1024 * 16;
@@ -1035,8 +1019,8 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
     ReplicateConfig config;
     config.replica_num = 1;
 
-    // Record baselines (singleton counters are not reset between tests).
-    const auto base_stats = metrics.calculate_cache_stats();
+    // Record baselines (process-wide counters are not reset between tests).
+    const auto base_stats = CalculateCacheStats();
     const int64_t base_mem_hit_nums =
         static_cast<int64_t>(base_stats.at(CacheHitStat::MEMORY_HITS));
     const int64_t base_ssd_hit_nums =
@@ -1045,10 +1029,10 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
         static_cast<int64_t>(base_stats.at(CacheHitStat::MEMORY_TOTAL));
     const int64_t base_ssd_total =
         static_cast<int64_t>(base_stats.at(CacheHitStat::SSD_TOTAL));
-    const int64_t base_mem_hit_bytes = metrics.get_mem_cache_hit_bytes();
-    const int64_t base_file_hit_bytes = metrics.get_file_cache_hit_bytes();
-    const int64_t base_mem_cache_nums = metrics.get_mem_cache_nums();
-    const int64_t base_file_cache_nums = metrics.get_file_cache_nums();
+    const int64_t base_mem_hit_bytes = mem_cache_hit_bytes_total.Value();
+    const int64_t base_file_hit_bytes = file_cache_hit_bytes_total.Value();
+    const int64_t base_mem_cache_nums = mem_cache_nums.Value();
+    const int64_t base_file_cache_nums = file_cache_nums.Value();
 
     // Step 1: Mount segment and create a completed MEMORY replica.
     auto mount_result = service_.MountSegment(segment, client_id);
@@ -1061,13 +1045,13 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
     ASSERT_TRUE(put_end_result.has_value());
 
     // After PutEnd: MEMORY_TOTAL should increment by 1.
-    auto stats = metrics.calculate_cache_stats();
+    auto stats = CalculateCacheStats();
     ASSERT_EQ(static_cast<int64_t>(stats.at(CacheHitStat::MEMORY_TOTAL)),
               base_mem_total + 1);
     ASSERT_EQ(static_cast<int64_t>(stats.at(CacheHitStat::SSD_TOTAL)),
               base_ssd_total);
-    ASSERT_EQ(metrics.get_mem_cache_nums(), base_mem_cache_nums + 1);
-    ASSERT_EQ(metrics.get_file_cache_nums(), base_file_cache_nums);
+    ASSERT_EQ(mem_cache_nums.Value(), base_mem_cache_nums + 1);
+    ASSERT_EQ(file_cache_nums.Value(), base_file_cache_nums);
 
     // Step 2: Mount local disk segment and add LOCAL_DISK replica via
     // NotifyOffloadSuccess.
@@ -1089,13 +1073,13 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
     ASSERT_TRUE(offload_result.has_value());
 
     // After offload: SSD_TOTAL should increment by 1, MEMORY_TOTAL unchanged.
-    stats = metrics.calculate_cache_stats();
+    stats = CalculateCacheStats();
     ASSERT_EQ(static_cast<int64_t>(stats.at(CacheHitStat::MEMORY_TOTAL)),
               base_mem_total + 1);
     ASSERT_EQ(static_cast<int64_t>(stats.at(CacheHitStat::SSD_TOTAL)),
               base_ssd_total + 1);
-    ASSERT_EQ(metrics.get_mem_cache_nums(), base_mem_cache_nums + 1);
-    ASSERT_EQ(metrics.get_file_cache_nums(), base_file_cache_nums + 1);
+    ASSERT_EQ(mem_cache_nums.Value(), base_mem_cache_nums + 1);
+    ASSERT_EQ(file_cache_nums.Value(), base_file_cache_nums + 1);
 
     // Step 3: Remove the object (removes both MEMORY and LOCAL_DISK replicas).
     // Wait for lease expiry so Remove succeeds.
@@ -1104,13 +1088,13 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
     ASSERT_TRUE(evict_result.has_value());
 
     // After Remove: both totals should return to baseline.
-    stats = metrics.calculate_cache_stats();
+    stats = CalculateCacheStats();
     ASSERT_EQ(static_cast<int64_t>(stats.at(CacheHitStat::MEMORY_TOTAL)),
               base_mem_total);
     ASSERT_EQ(static_cast<int64_t>(stats.at(CacheHitStat::SSD_TOTAL)),
               base_ssd_total);
-    ASSERT_EQ(metrics.get_mem_cache_nums(), base_mem_cache_nums);
-    ASSERT_EQ(metrics.get_file_cache_nums(), base_file_cache_nums);
+    ASSERT_EQ(mem_cache_nums.Value(), base_mem_cache_nums);
+    ASSERT_EQ(file_cache_nums.Value(), base_file_cache_nums);
 
     // Step 4: Test SSD hit path by creating an object with only a LOCAL_DISK
     // replica. Use NotifyOffloadSuccess with a key that has no existing
@@ -1130,7 +1114,7 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
     ASSERT_TRUE(offload_result2.has_value());
 
     // Verify SSD_TOTAL incremented for the new key.
-    stats = metrics.calculate_cache_stats();
+    stats = CalculateCacheStats();
     ASSERT_EQ(static_cast<int64_t>(stats.at(CacheHitStat::SSD_TOTAL)),
               base_ssd_total + 1);
 
@@ -1138,13 +1122,13 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
     auto get_result = service_.GetReplicaList(ssd_only_key, "default");
     ASSERT_TRUE(get_result.has_value());
 
-    stats = metrics.calculate_cache_stats();
+    stats = CalculateCacheStats();
     ASSERT_EQ(static_cast<int64_t>(stats.at(CacheHitStat::MEMORY_HITS)),
               base_mem_hit_nums);
     ASSERT_EQ(static_cast<int64_t>(stats.at(CacheHitStat::SSD_HITS)),
               base_ssd_hit_nums + 1);
-    ASSERT_EQ(metrics.get_mem_cache_hit_bytes(), base_mem_hit_bytes);
-    ASSERT_EQ(metrics.get_file_cache_hit_bytes(),
+    ASSERT_EQ(mem_cache_hit_bytes_total.Value(), base_mem_hit_bytes);
+    ASSERT_EQ(file_cache_hit_bytes_total.Value(),
               base_file_hit_bytes + value_length);
 
     // Clean up.
@@ -1156,9 +1140,7 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
 // strings are carried by labels, so serialization must emit a single series
 // containing both version labels.
 TEST_F(MasterMetricsTest, BuildInfoMetricIsSerialized) {
-    auto& metrics = MasterMetricManager::instance();
-
-    const std::string serialized = metrics.serialize_metrics();
+    const std::string serialized = SerializeMetrics();
 
     ASSERT_NE(serialized.find("mooncake_build_info"), std::string::npos)
         << "build info metric missing from serialized output";
@@ -1189,22 +1171,20 @@ TEST_F(MasterMetricsTest, BuildInfoMetricIsSerialized) {
 }
 
 // Verify the five SSD offload lifecycle counters increment per client_id
-// label. MasterMetricManager is a process-wide singleton without reset APIs,
-// so the test uses unique client_id labels whose values are determined solely
-// by this test, independent of cumulative singleton state from other tests.
+// label. Process-wide counters do not have reset APIs, so the test uses unique
+// client_id labels whose values are determined solely by this test.
 TEST_F(MasterMetricsTest, OffloadCountersIncrementByClient) {
-    auto& mm = MasterMetricManager::instance();
     const std::string cid_a = "offload-metric-test-a";
     const std::string cid_b = "offload-metric-test-b";
 
-    mm.inc_offload_enqueued(cid_a, 10);
-    mm.inc_offload_enqueued(cid_b, 5);
-    mm.inc_offload_completed(cid_a, 7);
-    mm.inc_offload_failed(cid_a, 2);
-    mm.inc_offload_cancelled(cid_a, 1);
-    mm.inc_offload_enqueue_rejected(cid_b, 3);
+    master_offload_enqueued_total.Add({cid_a}).Increment(10);
+    master_offload_enqueued_total.Add({cid_b}).Increment(5);
+    master_offload_completed_total.Add({cid_a}).Increment(7);
+    master_offload_failed_total.Add({cid_a}).Increment(2);
+    master_offload_cancelled_total.Add({cid_a}).Increment(1);
+    master_offload_enqueue_rejected_total.Add({cid_b}).Increment(3);
 
-    const std::string out = mm.serialize_metrics();
+    const std::string out = SerializeMetrics();
     EXPECT_NE(out.find("master_offload_enqueued_total{client_id=\"offload-"
                        "metric-test-a\"} 10"),
               std::string::npos);
@@ -1256,7 +1236,6 @@ class DuplicatePutLogSink : public google::LogSink {
 };
 
 TEST_F(MasterMetricsTest, DuplicatePutResponsesCountItemsWithoutPerKeyLogs) {
-    auto& metrics = MasterMetricManager::instance();
     DuplicatePutLogSink sink;
     // Cover both verbosity levels and both batch placement paths.
     for (int verbosity : {0, 1}) {
@@ -1279,19 +1258,22 @@ TEST_F(MasterMetricsTest, DuplicatePutResponsesCountItemsWithoutPerKeyLogs) {
             config.replica_num = 1;
             config.prefer_alloc_in_same_node = same_node;
             const auto single_baseline =
-                metrics.get_put_start_object_already_exists();
+                master_put_start_object_already_exists_total.Value();
             const auto batch_baseline =
-                metrics.get_batch_put_start_object_already_exists();
+                master_batch_put_start_object_already_exists_total.Value();
             auto expect_duplicates = [&](int64_t single, int64_t batch) {
-                EXPECT_EQ(metrics.get_put_start_object_already_exists(),
+                EXPECT_EQ(master_put_start_object_already_exists_total.Value(),
                           single_baseline + single);
-                EXPECT_EQ(metrics.get_batch_put_start_object_already_exists(),
-                          batch_baseline + batch);
+                EXPECT_EQ(
+                    master_batch_put_start_object_already_exists_total.Value(),
+                    batch_baseline + batch);
             };
-            const auto single_failures = metrics.get_put_start_failures();
-            const auto batch_failures = metrics.get_batch_put_start_failures();
+            const auto single_failures =
+                master_put_start_failures_total.Value();
+            const auto batch_failures =
+                master_batch_put_start_failures_total.Value();
             const auto partial =
-                metrics.get_batch_put_start_partial_successes();
+                master_batch_put_start_partial_successes_total.Value();
 
             ASSERT_TRUE(service.PutStart(client_id, "existing", 1024, config));
             ASSERT_TRUE(service.PutEnd(client_id,
@@ -1303,7 +1285,8 @@ TEST_F(MasterMetricsTest, DuplicatePutResponsesCountItemsWithoutPerKeyLogs) {
             ASSERT_FALSE(duplicate);
             EXPECT_EQ(duplicate.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
             expect_duplicates(1, 0);
-            EXPECT_EQ(metrics.get_put_start_failures(), single_failures + 1);
+            EXPECT_EQ(master_put_start_failures_total.Value(),
+                      single_failures + 1);
 
             auto all = service.BatchPutStart(
                 client_id, {"existing", "existing"}, {1024, 1024}, config);
@@ -1313,7 +1296,7 @@ TEST_F(MasterMetricsTest, DuplicatePutResponsesCountItemsWithoutPerKeyLogs) {
                 EXPECT_EQ(result.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
             }
             expect_duplicates(1, 2);
-            EXPECT_EQ(metrics.get_batch_put_start_failures(),
+            EXPECT_EQ(master_batch_put_start_failures_total.Value(),
                       batch_failures + 1);
 
             auto mixed = service.BatchPutStart(client_id, {"existing", "new"},
@@ -1323,7 +1306,7 @@ TEST_F(MasterMetricsTest, DuplicatePutResponsesCountItemsWithoutPerKeyLogs) {
             EXPECT_EQ(mixed[0].error(), ErrorCode::OBJECT_ALREADY_EXISTS);
             EXPECT_TRUE(mixed[1]);
             expect_duplicates(1, 3);
-            EXPECT_EQ(metrics.get_batch_put_start_partial_successes(),
+            EXPECT_EQ(master_batch_put_start_partial_successes_total.Value(),
                       partial + 1);
 
             // Also count an unfinished duplicate and another attempt at the
@@ -1347,12 +1330,14 @@ TEST_F(MasterMetricsTest, DuplicatePutResponsesCountItemsWithoutPerKeyLogs) {
 
     const std::string sample =
         "master_put_start_object_already_exists_total " +
-        std::to_string(metrics.get_put_start_object_already_exists()) + "\n";
+        std::to_string(master_put_start_object_already_exists_total.Value()) +
+        "\n";
     const std::string batch_sample =
         "master_batch_put_start_object_already_exists_total " +
-        std::to_string(metrics.get_batch_put_start_object_already_exists()) +
+        std::to_string(
+            master_batch_put_start_object_already_exists_total.Value()) +
         "\n";
-    const auto serialized = metrics.serialize_metrics();
+    const auto serialized = SerializeMetrics();
     EXPECT_NE(serialized.find(batch_sample), std::string::npos);
     EXPECT_NE(serialized.find(
                   "# TYPE master_batch_put_start_object_already_exists_total "
@@ -1374,8 +1359,7 @@ TEST_F(MasterMetricsTest, DuplicatePutResponsesCountItemsWithoutPerKeyLogs) {
 }
 
 TEST_F(MasterMetricsTest, KeyGroupMetrics) {
-    auto& metrics = MasterMetricManager::instance();
-    metrics.configure_key_groups("state:suffix:_state,kv:suffix:_k");
+    ConfigureKeyGroups("state:suffix:_state,kv:suffix:_k");
     WrappedMasterServiceConfig service_config;
     service_config.default_kv_lease_ttl = 100;
     WrappedMasterService service_(service_config);
@@ -1401,7 +1385,7 @@ TEST_F(MasterMetricsTest, KeyGroupMetrics) {
                         .has_value());
     }
 
-    std::string serialized = metrics.serialize_metrics();
+    std::string serialized = SerializeMetrics();
     EXPECT_NE(serialized.find("master_key_count_by_group{group=\"kv\"} 2"),
               std::string::npos);
     EXPECT_NE(
@@ -1412,11 +1396,11 @@ TEST_F(MasterMetricsTest, KeyGroupMetrics) {
         std::string::npos);
 
     ASSERT_EQ(4, service_.RemoveAll());
-    serialized = metrics.serialize_metrics();
+    serialized = SerializeMetrics();
     EXPECT_NE(serialized.find("master_value_bytes_by_group{group=\"kv\"} 0"),
               std::string::npos);
 
-    metrics.configure_key_groups("");
+    ConfigureKeyGroups("");
 }
 
 }  // namespace mooncake::test

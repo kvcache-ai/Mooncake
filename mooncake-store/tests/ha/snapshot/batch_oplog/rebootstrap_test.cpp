@@ -1,4 +1,4 @@
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
 #include "hot_standby_service.h"
 
 #include <gtest/gtest.h>
@@ -260,8 +260,7 @@ class RebootstrapTest : public ::testing::Test {
             return service_->GetLatestAppliedSequenceId() == 4 &&
                    !service_->GetSyncStatus().is_recovering;
         }));
-        EXPECT_EQ(4,
-                  HAMetricManager::instance().get_oplog_applied_sequence_id());
+        EXPECT_EQ(4, ha_oplog_applied_sequence_id.Value());
         EXPECT_TRUE(service_->IsReadyForPromotion());
         auto handoff = service_->PromoteAndDetachBatchOpLogStore();
         ASSERT_TRUE(handoff);
@@ -292,10 +291,8 @@ class RebootstrapTest : public ::testing::Test {
 TEST_F(RebootstrapTest, SnapshotBootstrapWithoutSuffixSetsAppliedMetric) {
     // SetUp publishes a snapshot covering seq 1 with no OpLog suffix beyond it.
     service_->Stop();
-    auto& metrics = HAMetricManager::instance();
-    metrics.set_oplog_applied_sequence_id(0);
-    metrics.update_snapshot_runtime(
-        [](auto& runtime) { runtime.applied_batch = 0; });
+    ha_oplog_applied_sequence_id.Set(0);
+    UpdateSnapshotRuntime([](auto& runtime) { runtime.applied_batch = 0; });
     HotStandbyConfig config;
     config.enable_snapshot_bootstrap = true;
     config.enable_verification = false;
@@ -309,24 +306,23 @@ TEST_F(RebootstrapTest, SnapshotBootstrapWithoutSuffixSetsAppliedMetric) {
     const auto status = service_->GetSyncStatus();
     EXPECT_EQ(1u, status.applied_seq_id);
     EXPECT_EQ(0u, status.lag_entries);
-    EXPECT_EQ(1, metrics.get_oplog_applied_sequence_id());
-    EXPECT_EQ(1u, metrics.get_snapshot_runtime().applied_batch);
+    EXPECT_EQ(1, ha_oplog_applied_sequence_id.Value());
+    EXPECT_EQ(1u, GetSnapshotRuntime().applied_batch);
 }
 
 TEST_F(RebootstrapTest, RebootstrapWithoutSuffixSetsAppliedMetric) {
     // The snapshot covers batch 4, so the swap installs it with no suffix to
     // replay and ApplyOpLogEntry never runs on the candidate.
-    auto& metrics = HAMetricManager::instance();
     Publish(4, "new", false);
-    metrics.set_oplog_applied_sequence_id(0);
+    ha_oplog_applied_sequence_id.Set(0);
     Compact();
     ASSERT_TRUE(WaitUntil([&] {
         return service_->GetLatestAppliedSequenceId() == 4 &&
                !service_->GetSyncStatus().is_recovering;
     }));
-    EXPECT_EQ(0u, metrics.get_snapshot_runtime().suffix_batches);
-    EXPECT_EQ(4u, metrics.get_snapshot_runtime().applied_batch);
-    EXPECT_EQ(4, metrics.get_oplog_applied_sequence_id());
+    EXPECT_EQ(0u, GetSnapshotRuntime().suffix_batches);
+    EXPECT_EQ(4u, GetSnapshotRuntime().applied_batch);
+    EXPECT_EQ(4, ha_oplog_applied_sequence_id.Value());
     EXPECT_EQ(4u, service_->GetSyncStatus().applied_seq_id);
     EXPECT_TRUE(service_->IsReadyForPromotion());
     auto handoff = service_->PromoteAndDetachBatchOpLogStore();
@@ -337,26 +333,19 @@ TEST_F(RebootstrapTest, RebootstrapWithoutSuffixSetsAppliedMetric) {
 }
 
 TEST_F(RebootstrapTest, CorruptLatestUsesFallbackAndReplaysSuffix) {
-    auto& metrics = HAMetricManager::instance();
-    const auto before = metrics.get_snapshot_operation(
-        HAMetricManager::SnapshotOperation::Rebootstrap);
+    const auto before = GetSnapshotOperation(SnapshotOperation::Rebootstrap);
     Publish(3, "new", true);
     backend_->Put(ha::BuildBatchOpLogSnapshotLatestKey("n09"), "{}");
     Compact();
     ExpectRecovered();
     ASSERT_TRUE(WaitUntil([&] {
-        return metrics
-                   .get_snapshot_operation(
-                       HAMetricManager::SnapshotOperation::Rebootstrap)
-                   .total > before.total;
+        return GetSnapshotOperation(SnapshotOperation::Rebootstrap).total >
+               before.total;
     }));
     EXPECT_EQ(before.errors,
-              metrics
-                  .get_snapshot_operation(
-                      HAMetricManager::SnapshotOperation::Rebootstrap)
-                  .errors);
-    EXPECT_EQ(1u, metrics.get_snapshot_runtime().suffix_batches);
-    EXPECT_EQ(3u, metrics.get_snapshot_runtime().compaction_floor);
+              GetSnapshotOperation(SnapshotOperation::Rebootstrap).errors);
+    EXPECT_EQ(1u, GetSnapshotRuntime().suffix_batches);
+    EXPECT_EQ(3u, GetSnapshotRuntime().compaction_floor);
 }
 
 TEST_F(RebootstrapTest, WaitsBetweenPagesWhileSerializableRangeLags) {
@@ -436,11 +425,8 @@ TEST_F(RebootstrapTest, PromotionDuringSwapFailsClosedThenSucceeds) {
                                        "/standby_rebootstrap_before_swap.hit");
     }));
     ExpectOldState();
-    EXPECT_EQ(1u,
-              HAMetricManager::instance().get_snapshot_runtime().applied_batch);
-    EXPECT_EQ(
-        3u,
-        HAMetricManager::instance().get_snapshot_runtime().compaction_floor);
+    EXPECT_EQ(1u, GetSnapshotRuntime().applied_batch);
+    EXPECT_EQ(3u, GetSnapshotRuntime().compaction_floor);
     ReleaseSwap();
     ExpectRecovered();
 }
@@ -461,8 +447,7 @@ TEST_F(RebootstrapTest, StopDuringSwapDoesNotDeadlockOrInstallCandidate) {
               stopped.wait_for(std::chrono::seconds(5)));
     EXPECT_EQ(1u, service_->GetLatestAppliedSequenceId());
     EXPECT_EQ(2u, service_->GetMetadataCount());
-    EXPECT_EQ(1u,
-              HAMetricManager::instance().get_snapshot_runtime().applied_batch);
+    EXPECT_EQ(1u, GetSnapshotRuntime().applied_batch);
 }
 
 TEST_F(RebootstrapTest, FloorAdvancingBeforeSwapRejectsCandidate) {
@@ -498,10 +483,10 @@ TEST_F(RebootstrapTest, RestartResumesPreservedPromotionCursor) {
                                  std::move(metadata), cursor,
                                  /*producer_view_version=*/7, {}));
     Prefix(50);
-    HAMetricManager::instance().set_oplog_applied_sequence_id(0);
+    ha_oplog_applied_sequence_id.Set(0);
     ASSERT_EQ(ErrorCode::OK, service_->Start("", "", "n09"));
     EXPECT_EQ(50u, service_->GetLatestAppliedSequenceId());
-    EXPECT_EQ(50, HAMetricManager::instance().get_oplog_applied_sequence_id());
+    EXPECT_EQ(50, ha_oplog_applied_sequence_id.Value());
     EXPECT_EQ(1u, service_->GetMetadataCount());
     EXPECT_EQ(50u, service_->GetSyncStatus().applied_seq_id);
 }
@@ -525,19 +510,13 @@ TEST_F(RebootstrapTest,
     // background Rebootstrap.
     Publish(3, "new", false);
     const auto rebootstrap_before =
-        HAMetricManager::instance()
-            .get_snapshot_operation(
-                HAMetricManager::SnapshotOperation::Rebootstrap)
-            .total;
+        GetSnapshotOperation(SnapshotOperation::Rebootstrap).total;
     ASSERT_EQ(ErrorCode::OK, service_->Start("", "", "n09"));
     EXPECT_EQ(4u, service_->GetLatestAppliedSequenceId());
     EXPECT_FALSE(service_->GetSyncStatus().is_recovering);
     ExpectRecovered();
     EXPECT_EQ(rebootstrap_before,
-              HAMetricManager::instance()
-                  .get_snapshot_operation(
-                      HAMetricManager::SnapshotOperation::Rebootstrap)
-                  .total);
+              GetSnapshotOperation(SnapshotOperation::Rebootstrap).total);
 }
 
 }  // namespace

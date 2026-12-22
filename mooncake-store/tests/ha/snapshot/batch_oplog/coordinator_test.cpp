@@ -20,7 +20,7 @@
 #include "ha/snapshot/batch_oplog/metadata.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
 #include "ha/snapshot/snapshot_maintenance_lease.h"
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
 #include "metadata_store.h"
 
 namespace mooncake::test {
@@ -291,19 +291,13 @@ TEST(BatchOpLogSnapshotCoordinatorTest, EmptyStandbySkipsWithoutLease) {
     EXPECT_EQ(0u, lease_factory_calls);
     EXPECT_FALSE(coordinator.IsAttemptInFlight());
     EXPECT_EQ(0u, coordinator.GetStatus().attempts);
-    EXPECT_EQ(HAMetricManager::SnapshotSkipReason::NoNewBatch,
-              HAMetricManager::instance().get_snapshot_runtime().skip_reason);
+    EXPECT_EQ(SnapshotSkipReason::NoNewBatch, GetSnapshotRuntime().skip_reason);
 
-    auto& metrics = HAMetricManager::instance();
-    const auto before = metrics.get_snapshot_operation(
-        HAMetricManager::SnapshotOperation::Schedule);
+    const auto before = GetSnapshotOperation(SnapshotOperation::Schedule);
     backend.get_error = ErrorCode::ETCD_OPERATION_ERROR;
     EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, coordinator.RunOnce(empty_view));
     EXPECT_EQ(before.errors + 1,
-              metrics
-                  .get_snapshot_operation(
-                      HAMetricManager::SnapshotOperation::Schedule)
-                  .errors);
+              GetSnapshotOperation(SnapshotOperation::Schedule).errors);
     EXPECT_EQ(0u, lease_factory_calls);
     backend.get_error = ErrorCode::OK;
     coordinator.Start();
@@ -347,21 +341,20 @@ TEST(BatchOpLogSnapshotCoordinatorTest,
             active_lease = lease.get();
             return lease;
         });
-    auto& metrics = HAMetricManager::instance();
-    using Operation = HAMetricManager::SnapshotOperation;
-    const auto before = metrics.get_snapshot_operation(Operation::Publish);
-    const auto lost = metrics.get_snapshot_runtime().lease_lost_total;
+    using Operation = SnapshotOperation;
+    const auto before = GetSnapshotOperation(Operation::Publish);
+    const auto lost = GetSnapshotRuntime().lease_lost_total;
     objects.on_upload = [] {
         throw std::runtime_error("upload failed with held lease");
     };
     EXPECT_EQ(ErrorCode::INTERNAL_ERROR, coordinator.RunOnce(make_view(1)));
-    EXPECT_EQ(lost, metrics.get_snapshot_runtime().lease_lost_total);
+    EXPECT_EQ(lost, GetSnapshotRuntime().lease_lost_total);
     objects.on_upload = [&] {
         active_lease->Release();
         throw std::runtime_error("upload failed after lease loss");
     };
     EXPECT_EQ(ErrorCode::INTERNAL_ERROR, coordinator.RunOnce(make_view(1)));
-    EXPECT_EQ(lost + 1, metrics.get_snapshot_runtime().lease_lost_total);
+    EXPECT_EQ(lost + 1, GetSnapshotRuntime().lease_lost_total);
 
     objects.on_upload = [&] {
         add_batch(2);
@@ -369,25 +362,22 @@ TEST(BatchOpLogSnapshotCoordinatorTest,
     };
     EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL,
               coordinator.RunOnce(make_view(1)));
-    EXPECT_EQ(lost + 2, metrics.get_snapshot_runtime().lease_lost_total);
+    EXPECT_EQ(lost + 2, GetSnapshotRuntime().lease_lost_total);
     EXPECT_EQ(before.errors + 1,
-              metrics.get_snapshot_operation(Operation::Publish).errors);
-    EXPECT_EQ(2u, metrics.get_snapshot_runtime().catch_up_target_batch);
+              GetSnapshotOperation(Operation::Publish).errors);
+    EXPECT_EQ(2u, GetSnapshotRuntime().catch_up_target_batch);
     EXPECT_FALSE(
         backend.Contains(ha::BuildBatchOpLogSnapshotLatestKey("cluster")));
     EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce(make_view(1)));
-    EXPECT_EQ(HAMetricManager::SnapshotSkipReason::CatchUp,
-              metrics.get_snapshot_runtime().skip_reason);
-    EXPECT_EQ(before.total + 1,
-              metrics.get_snapshot_operation(Operation::Publish).total);
+    EXPECT_EQ(SnapshotSkipReason::CatchUp, GetSnapshotRuntime().skip_reason);
+    EXPECT_EQ(before.total + 1, GetSnapshotOperation(Operation::Publish).total);
     objects.on_upload = {};
     EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce(make_view(2)));
     EXPECT_TRUE(
         backend.Contains(ha::BuildBatchOpLogSnapshotLatestKey("cluster")));
-    EXPECT_EQ(before.total + 2,
-              metrics.get_snapshot_operation(Operation::Publish).total);
+    EXPECT_EQ(before.total + 2, GetSnapshotOperation(Operation::Publish).total);
     EXPECT_EQ(before.errors + 1,
-              metrics.get_snapshot_operation(Operation::Publish).errors);
+              GetSnapshotOperation(Operation::Publish).errors);
 }
 
 class SnapshotMaintenanceTest : public ::testing::TestWithParam<int> {};
@@ -426,17 +416,14 @@ TEST_P(SnapshotMaintenanceTest, PublishesFloorAndAdvancesDespiteGcFailure) {
                               : SnapshotMaintenanceLease::MakeForTesting(
                                     "cluster", "101", 4);
         });
-    auto& metrics = HAMetricManager::instance();
-    using Operation = HAMetricManager::SnapshotOperation;
-    const auto gc_before = metrics.get_snapshot_operation(Operation::Gc);
-    const auto publish_before =
-        metrics.get_snapshot_operation(Operation::Publish);
-    const auto prune_before = metrics.get_snapshot_operation(Operation::Prune);
+    using Operation = SnapshotOperation;
+    const auto gc_before = GetSnapshotOperation(Operation::Gc);
+    const auto publish_before = GetSnapshotOperation(Operation::Publish);
+    const auto prune_before = GetSnapshotOperation(Operation::Prune);
     EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce(make_view(1)));
-    EXPECT_EQ(HAMetricManager::SnapshotSkipReason::LeaseBusy,
-              metrics.get_snapshot_runtime().skip_reason);
+    EXPECT_EQ(SnapshotSkipReason::LeaseBusy, GetSnapshotRuntime().skip_reason);
     EXPECT_EQ(publish_before.total,
-              metrics.get_snapshot_operation(Operation::Publish).total);
+              GetSnapshotOperation(Operation::Publish).total);
     lease_busy = false;
 
     EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce(make_view(1)));
@@ -455,22 +442,21 @@ TEST_P(SnapshotMaintenanceTest, PublishesFloorAndAdvancesDespiteGcFailure) {
     ASSERT_EQ(ErrorCode::OK, coordinator.RunOnce(make_view(2)));
     EXPECT_EQ(2u, coordinator.GetStatus().attempts);
     EXPECT_EQ(0u, backend.delete_count);
-    const auto runtime = metrics.get_snapshot_runtime();
+    const auto runtime = GetSnapshotRuntime();
     EXPECT_TRUE(runtime.latest_created_at_ms.has_value());
     EXPECT_TRUE(runtime.fallback_created_at_ms.has_value());
     EXPECT_EQ(1u, runtime.compaction_floor);
     EXPECT_EQ(1u, runtime.candidate_floor);
     EXPECT_GT(runtime.snapshot_bytes, 0u);
     EXPECT_EQ(publish_before.total + 2,
-              metrics.get_snapshot_operation(Operation::Publish).total);
+              GetSnapshotOperation(Operation::Publish).total);
     EXPECT_EQ(publish_before.errors,
-              metrics.get_snapshot_operation(Operation::Publish).errors);
-    EXPECT_EQ(gc_before.total + 2,
-              metrics.get_snapshot_operation(Operation::Gc).total);
+              GetSnapshotOperation(Operation::Publish).errors);
+    EXPECT_EQ(gc_before.total + 2, GetSnapshotOperation(Operation::Gc).total);
     EXPECT_EQ(gc_before.errors + (GetParam() == 0 ? 0 : 2),
-              metrics.get_snapshot_operation(Operation::Gc).errors);
+              GetSnapshotOperation(Operation::Gc).errors);
     EXPECT_EQ(prune_before.errors,
-              metrics.get_snapshot_operation(Operation::Prune).errors);
+              GetSnapshotOperation(Operation::Prune).errors);
     EXPECT_TRUE(backend.Contains(BuildBatchRecordKey("cluster", 1)));
     EXPECT_TRUE(backend.Contains(BuildBatchRecordKey("cluster", 2)));
 }
@@ -510,10 +496,8 @@ TEST(BatchOpLogSnapshotCoordinatorTest,
         .segment_registry = segments,
     };
 
-    auto& metrics = HAMetricManager::instance();
-    using Operation = HAMetricManager::SnapshotOperation;
-    const auto sched_before =
-        metrics.get_snapshot_operation(Operation::Schedule);
+    using Operation = SnapshotOperation;
+    const auto sched_before = GetSnapshotOperation(Operation::Schedule);
 
     coordinator.Start();
     std::atomic<bool> cancelled{false};
@@ -522,9 +506,9 @@ TEST(BatchOpLogSnapshotCoordinatorTest,
                   coordinator.MaybeTakeSnapshot(view, cancelled));
     }
     EXPECT_EQ(sched_before.total,
-              metrics.get_snapshot_operation(Operation::Schedule).total);
+              GetSnapshotOperation(Operation::Schedule).total);
     EXPECT_EQ(sched_before.errors,
-              metrics.get_snapshot_operation(Operation::Schedule).errors);
+              GetSnapshotOperation(Operation::Schedule).errors);
 
     fake_now += std::chrono::seconds(61);
     EXPECT_EQ(ErrorCode::OK, coordinator.MaybeTakeSnapshot(view, cancelled));
@@ -547,12 +531,10 @@ TEST(BatchOpLogSnapshotCoordinatorTest,
     EXPECT_TRUE(
         backend.Contains(ha::BuildBatchOpLogSnapshotLatestKey("cluster")));
     EXPECT_EQ(1u, coordinator.GetStatus().attempts);
-    const auto sched_after =
-        metrics.get_snapshot_operation(Operation::Schedule);
+    const auto sched_after = GetSnapshotOperation(Operation::Schedule);
     EXPECT_EQ(sched_before.total + 1, sched_after.total);
     EXPECT_EQ(sched_before.errors, sched_after.errors);
-    EXPECT_EQ(HAMetricManager::SnapshotSkipReason::NoFallback,
-              metrics.get_snapshot_runtime().skip_reason);
+    EXPECT_EQ(SnapshotSkipReason::NoFallback, GetSnapshotRuntime().skip_reason);
 }
 
 }  // namespace mooncake::test

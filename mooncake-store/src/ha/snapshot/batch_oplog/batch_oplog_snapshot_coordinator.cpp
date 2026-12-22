@@ -1,8 +1,10 @@
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_coordinator.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <exception>
+#include <mutex>
 #include <utility>
 
 #include <glog/logging.h>
@@ -18,12 +20,211 @@
 #include "ha/snapshot/snapshot_maintenance_lease.h"
 #include "ha/standby_metadata_store.h"
 #include "metadata_store.h"
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
+#include "standby_state_machine.h"
 
 namespace mooncake {
 namespace {
 
-using Skip = HAMetricManager::SnapshotSkipReason;
+using Skip = SnapshotSkipReason;
+
+// Protects snapshot runtime state, operation stats, and skip counters.
+std::mutex g_snapshot_runtime_mutex;
+SnapshotRuntime g_snapshot_runtime;
+std::array<SnapshotOperationStats,
+           static_cast<size_t>(SnapshotOperation::Count)>
+    g_snapshot_operations{};
+std::array<uint64_t, static_cast<size_t>(SnapshotSkipReason::Count)>
+    g_snapshot_skips{};
+
+void CollectSnapshotRuntime(store::metrics::MetricCollector& collector) {
+    SnapshotRuntime snapshot;
+    std::array<SnapshotOperationStats,
+               static_cast<size_t>(SnapshotOperation::Count)>
+        operation_stats{};
+    std::array<uint64_t, static_cast<size_t>(SnapshotSkipReason::Count)>
+        skips{};
+    {
+        std::lock_guard<std::mutex> lock(g_snapshot_runtime_mutex);
+        snapshot = g_snapshot_runtime;
+        operation_stats = g_snapshot_operations;
+        skips = g_snapshot_skips;
+    }
+
+    auto emit_gauge = [&collector](std::string_view name, int64_t value) {
+        collector.EmitGauge(name, "", {}, value);
+    };
+    emit_gauge("ha_snapshot_enabled", snapshot.enabled ? 1 : 0);
+    const auto state = static_cast<StandbyState>(ha_standby_state.Value());
+    const bool active =
+        state == StandbyState::CONNECTING || state == StandbyState::SYNCING ||
+        state == StandbyState::WATCHING || state == StandbyState::RECOVERING ||
+        state == StandbyState::RECONNECTING;
+    emit_gauge("ha_snapshot_active", snapshot.enabled && active ? 1 : 0);
+
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const auto age = [now_ms](std::optional<int64_t> created) -> int64_t {
+        return created && now_ms > *created ? (now_ms - *created) / 1000 : 0;
+    };
+    emit_gauge("ha_snapshot_latest_present",
+               snapshot.latest_created_at_ms.has_value() ? 1 : 0);
+    emit_gauge("ha_snapshot_fallback_present",
+               snapshot.fallback_created_at_ms.has_value() ? 1 : 0);
+    emit_gauge("ha_snapshot_latest_age_seconds",
+               age(snapshot.latest_created_at_ms));
+    emit_gauge("ha_snapshot_fallback_age_seconds",
+               age(snapshot.fallback_created_at_ms));
+    emit_gauge("ha_snapshot_count",
+               (snapshot.latest_created_at_ms.has_value() ? 1 : 0) +
+                   (snapshot.fallback_created_at_ms.has_value() ? 1 : 0));
+    emit_gauge("ha_snapshot_candidate_floor",
+               static_cast<int64_t>(snapshot.candidate_floor));
+    collector.EmitCounter("ha_snapshot_floor_advances_total", "", {},
+                          static_cast<int64_t>(snapshot.floor_advances_total));
+    emit_gauge("ha_snapshot_bytes",
+               static_cast<int64_t>(snapshot.snapshot_bytes));
+    emit_gauge("ha_snapshot_chunk_bytes",
+               static_cast<int64_t>(snapshot.chunk_bytes));
+    emit_gauge("ha_snapshot_chunk_count",
+               static_cast<int64_t>(snapshot.chunk_count));
+    emit_gauge("ha_snapshot_capture_pause_us",
+               static_cast<int64_t>(snapshot.capture_pause_us));
+    emit_gauge("ha_snapshot_suffix_batches",
+               static_cast<int64_t>(snapshot.suffix_batches));
+    emit_gauge("ha_snapshot_catch_up_target_batch",
+               static_cast<int64_t>(snapshot.catch_up_target_batch));
+    emit_gauge("ha_snapshot_catch_up_target_sequence",
+               static_cast<int64_t>(snapshot.catch_up_target_sequence));
+    emit_gauge("ha_snapshot_durable_batch",
+               static_cast<int64_t>(snapshot.durable_batch));
+    emit_gauge("ha_snapshot_applied_batch",
+               static_cast<int64_t>(snapshot.applied_batch));
+    emit_gauge("ha_snapshot_latest_batch",
+               static_cast<int64_t>(snapshot.latest_batch));
+    emit_gauge("ha_snapshot_fallback_batch",
+               static_cast<int64_t>(snapshot.fallback_batch));
+    emit_gauge("ha_snapshot_compaction_floor",
+               static_cast<int64_t>(snapshot.compaction_floor));
+    emit_gauge("ha_snapshot_gc_orphan_prefixes",
+               static_cast<int64_t>(snapshot.gc_orphan_prefixes));
+    emit_gauge("ha_snapshot_gc_deleted_prefixes",
+               static_cast<int64_t>(snapshot.gc_deleted_prefixes));
+    emit_gauge("ha_snapshot_uncompacted_batches",
+               static_cast<int64_t>(
+                   snapshot.durable_batch > snapshot.compaction_floor
+                       ? snapshot.durable_batch - snapshot.compaction_floor
+                       : 0));
+    collector.EmitCounter("ha_snapshot_lease_lost_total", "", {},
+                          static_cast<int64_t>(snapshot.lease_lost_total));
+
+    static constexpr const char* kReasons[] = {
+        "none",         "disabled",
+        "interval",     "in_flight",
+        "stopped",      "promotion",
+        "no_new_batch", "catch_up",
+        "lease_busy",   "capture_unavailable",
+        "no_fallback",  "invalid_pair",
+        "floor_ahead"};
+    static_assert(std::size(kReasons) ==
+                  static_cast<size_t>(SnapshotSkipReason::Count));
+    for (size_t i = 0; i < std::size(kReasons); ++i) {
+        const store::metrics::LabelView labels[] = {{"reason", kReasons[i]}};
+        collector.EmitGauge(
+            "ha_snapshot_skip_reason", "", labels,
+            static_cast<size_t>(snapshot.skip_reason) == i ? 1 : 0);
+    }
+    for (size_t i = 0; i < std::size(kReasons); ++i) {
+        const store::metrics::LabelView labels[] = {{"reason", kReasons[i]}};
+        collector.EmitCounter("ha_snapshot_skips_total", "", labels,
+                              static_cast<int64_t>(skips[i]));
+    }
+
+    static constexpr const char* kOperations[] = {
+        "schedule", "upload", "bootstrap", "replay",
+        "publish",  "gc",     "prune",     "rebootstrap"};
+    static_assert(std::size(kOperations) ==
+                  static_cast<size_t>(SnapshotOperation::Count));
+    for (size_t i = 0; i < std::size(kOperations); ++i) {
+        const store::metrics::LabelView labels[] = {
+            {"operation", kOperations[i]}};
+        collector.EmitCounter("ha_snapshot_operations_total", "", labels,
+                              static_cast<int64_t>(operation_stats[i].total));
+    }
+    for (size_t i = 0; i < std::size(kOperations); ++i) {
+        const store::metrics::LabelView labels[] = {
+            {"operation", kOperations[i]}};
+        collector.EmitCounter("ha_snapshot_errors_total", "", labels,
+                              static_cast<int64_t>(operation_stats[i].errors));
+    }
+    for (size_t i = 0; i < std::size(kOperations); ++i) {
+        const store::metrics::LabelView labels[] = {
+            {"operation", kOperations[i]}};
+        collector.EmitCounter(
+            "ha_snapshot_duration_us_total", "", labels,
+            static_cast<int64_t>(operation_stats[i].elapsed_us));
+    }
+}
+
+store::metrics::CallbackCollectable g_snapshot_runtime_collectable(
+    store::metrics::Registry::Default(), CollectSnapshotRuntime);
+
+}  // namespace
+
+void ResetSnapshotRuntime(bool enabled) {
+    std::lock_guard<std::mutex> lock(g_snapshot_runtime_mutex);
+    const auto lease_lost = g_snapshot_runtime.lease_lost_total;
+    const auto floor_advances = g_snapshot_runtime.floor_advances_total;
+    g_snapshot_runtime = {};
+    g_snapshot_runtime.lease_lost_total = lease_lost;
+    g_snapshot_runtime.floor_advances_total = floor_advances;
+    g_snapshot_runtime.enabled = enabled;
+    g_snapshot_runtime.skip_reason =
+        enabled ? SnapshotSkipReason::None : SnapshotSkipReason::Disabled;
+    // Event counters survive service replacement, like writer retry counters.
+}
+
+SnapshotRuntime GetSnapshotRuntime() {
+    std::lock_guard<std::mutex> lock(g_snapshot_runtime_mutex);
+    return g_snapshot_runtime;
+}
+
+SnapshotOperationStats GetSnapshotOperation(SnapshotOperation operation) {
+    std::lock_guard<std::mutex> lock(g_snapshot_runtime_mutex);
+    return g_snapshot_operations[static_cast<size_t>(operation)];
+}
+
+void RecordSnapshotSkip(SnapshotSkipReason reason) {
+    std::lock_guard<std::mutex> lock(g_snapshot_runtime_mutex);
+    if (!g_snapshot_runtime.enabled) return;
+    g_snapshot_runtime.skip_reason = reason;
+    if (reason != SnapshotSkipReason::None) {
+        ++g_snapshot_skips[static_cast<size_t>(reason)];
+    }
+}
+
+void RecordSnapshotOperation(SnapshotOperation operation, int64_t error,
+                             std::chrono::steady_clock::time_point start) {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+    std::lock_guard<std::mutex> lock(g_snapshot_runtime_mutex);
+    if (!g_snapshot_runtime.enabled) return;
+    auto& stats = g_snapshot_operations[static_cast<size_t>(operation)];
+    ++stats.total;
+    stats.errors += error != 0;
+    stats.elapsed_us += elapsed;
+}
+
+void UpdateSnapshotRuntimeImpl(void (*fn)(void*, SnapshotRuntime&), void* ctx) {
+    std::lock_guard<std::mutex> lock(g_snapshot_runtime_mutex);
+    if (g_snapshot_runtime.enabled) {
+        fn(ctx, g_snapshot_runtime);
+    }
+}
+
+namespace {
 
 int64_t CurrentTimeMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -42,7 +243,7 @@ void ObserveAndReleaseLease(SnapshotMaintenanceLease* held) noexcept {
     }
     try {
         if (!held->IsHeld()) {
-            HAMetricManager::instance().update_snapshot_runtime(
+            UpdateSnapshotRuntime(
                 [](auto& metrics) { ++metrics.lease_lost_total; });
         }
     } catch (...) {
@@ -62,7 +263,7 @@ BatchOpLogSnapshotCoordinator::BatchOpLogSnapshotCoordinator(
       cluster_id_(std::move(cluster_id)),
       config_(std::move(config)),
       lease_factory_(std::move(lease_factory)) {
-    HAMetricManager::instance().reset_snapshot_runtime(true);
+    ResetSnapshotRuntime(true);
     if (!config_.clock) {
         config_.clock = [] { return Clock::now(); };
     }
@@ -171,7 +372,7 @@ void BatchOpLogSnapshotCoordinator::UpdateCatchUpTarget(
     } else {
         catch_up_target_ = staged_cursor;
     }
-    HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+    UpdateSnapshotRuntime([&](auto& metrics) {
         metrics.catch_up_target_batch =
             catch_up_target_ ? catch_up_target_->batch_id : 0;
         metrics.catch_up_target_sequence =
@@ -195,13 +396,11 @@ std::optional<uint64_t> BatchOpLogSnapshotCoordinator::ReadLatestBatchId(
         const bool latest =
             key == ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_);
         if (get_error == ErrorCode::ETCD_KEY_NOT_EXIST) {
-            HAMetricManager::instance().update_snapshot_runtime(
-                [&](auto& metrics) {
-                    (latest ? metrics.latest_created_at_ms
-                            : metrics.fallback_created_at_ms) = std::nullopt;
-                    (latest ? metrics.latest_batch : metrics.fallback_batch) =
-                        0;
-                });
+            UpdateSnapshotRuntime([&](auto& metrics) {
+                (latest ? metrics.latest_created_at_ms
+                        : metrics.fallback_created_at_ms) = std::nullopt;
+                (latest ? metrics.latest_batch : metrics.fallback_batch) = 0;
+            });
             continue;
         }
         if (get_error != ErrorCode::OK) {
@@ -209,7 +408,7 @@ std::optional<uint64_t> BatchOpLogSnapshotCoordinator::ReadLatestBatchId(
             return std::nullopt;
         }
         auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(value);
-        HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+        UpdateSnapshotRuntime([&](auto& metrics) {
             (latest ? metrics.latest_created_at_ms
                     : metrics.fallback_created_at_ms) =
                 descriptor ? std::optional<int64_t>(descriptor->created_at_ms)
@@ -233,8 +432,7 @@ void BatchOpLogSnapshotCoordinator::RecordCancelSkip() const {
         std::lock_guard<std::mutex> lock(mutex_);
         promoting = promotion_requested_;
     }
-    HAMetricManager::instance().record_snapshot_skip(promoting ? Skip::Promotion
-                                                               : Skip::Stopped);
+    RecordSnapshotSkip(promoting ? Skip::Promotion : Skip::Stopped);
 }
 
 void BatchOpLogSnapshotCoordinator::FinishAttempt(ErrorCode error,
@@ -269,28 +467,27 @@ ErrorCode BatchOpLogSnapshotCoordinator::MaybeTakeSnapshot(
             now + std::chrono::seconds(config_.snapshot_interval_seconds);
         if (catch_up_target_) {
             if (!IsAtOrAfter(view.applied_prefix, *catch_up_target_)) {
-                HAMetricManager::instance().record_snapshot_skip(Skip::CatchUp);
+                RecordSnapshotSkip(Skip::CatchUp);
                 return ErrorCode::OK;
             }
             catch_up_target_.reset();
-            HAMetricManager::instance().update_snapshot_runtime(
-                [](auto& metrics) {
-                    metrics.catch_up_target_batch = 0;
-                    metrics.catch_up_target_sequence = 0;
-                });
+            UpdateSnapshotRuntime([](auto& metrics) {
+                metrics.catch_up_target_batch = 0;
+                metrics.catch_up_target_sequence = 0;
+            });
         }
         attempt_in_flight_ = true;
     }
 
-    HAMetricManager::instance().record_snapshot_skip(Skip::None);
+    RecordSnapshotSkip(Skip::None);
     const auto schedule_started_at = Clock::now();
     ErrorCode immediate_result = ErrorCode::OK;
     auto job =
         RunPhase2Stage(view, &cancelled, schedule_started_at, immediate_result);
     if (!job) {
-        HAMetricManager::instance().record_snapshot_operation(
-            HAMetricManager::SnapshotOperation::Schedule,
-            static_cast<int64_t>(immediate_result), schedule_started_at);
+        RecordSnapshotOperation(SnapshotOperation::Schedule,
+                                static_cast<int64_t>(immediate_result),
+                                schedule_started_at);
         return immediate_result;
     }
 
@@ -303,7 +500,7 @@ ErrorCode BatchOpLogSnapshotCoordinator::MaybeTakeSnapshot(
         if (job->staged &&
             (cancelled.load(std::memory_order_acquire) || stop_requested_) &&
             !promotion_requested_) {
-            HAMetricManager::instance().record_snapshot_skip(Skip::Stopped);
+            RecordSnapshotSkip(Skip::Stopped);
             job->cleanup_prefix = job->staged->artifact_prefix;
             job->staged.reset();
             job->stage_error = ErrorCode::OK;
@@ -326,45 +523,44 @@ ErrorCode BatchOpLogSnapshotCoordinator::RunOnce(
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (attempt_in_flight_) {
-            HAMetricManager::instance().record_snapshot_skip(Skip::InFlight);
+            RecordSnapshotSkip(Skip::InFlight);
             return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         }
         if (stop_requested_) {
-            HAMetricManager::instance().record_snapshot_skip(Skip::Stopped);
+            RecordSnapshotSkip(Skip::Stopped);
             return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         }
         if (next_eligible_check_ && Now() < *next_eligible_check_) {
-            HAMetricManager::instance().record_snapshot_skip(Skip::Interval);
+            RecordSnapshotSkip(Skip::Interval);
             return ErrorCode::OK;
         }
         if (promotion_requested_) {
-            HAMetricManager::instance().record_snapshot_skip(Skip::Promotion);
+            RecordSnapshotSkip(Skip::Promotion);
             return ErrorCode::OK;
         }
         if (catch_up_target_) {
             if (!IsAtOrAfter(view.applied_prefix, *catch_up_target_)) {
-                HAMetricManager::instance().record_snapshot_skip(Skip::CatchUp);
+                RecordSnapshotSkip(Skip::CatchUp);
                 return ErrorCode::OK;
             }
             catch_up_target_.reset();
-            HAMetricManager::instance().update_snapshot_runtime(
-                [](auto& metrics) {
-                    metrics.catch_up_target_batch = 0;
-                    metrics.catch_up_target_sequence = 0;
-                });
+            UpdateSnapshotRuntime([](auto& metrics) {
+                metrics.catch_up_target_batch = 0;
+                metrics.catch_up_target_sequence = 0;
+            });
         }
         attempt_in_flight_ = true;
     }
 
-    HAMetricManager::instance().record_snapshot_skip(Skip::None);
+    RecordSnapshotSkip(Skip::None);
     const auto schedule_started_at = Clock::now();
     ErrorCode immediate_result = ErrorCode::OK;
     auto job = RunPhase2Stage(view, /*cancelled=*/nullptr, schedule_started_at,
                               immediate_result);
     if (!job) {
-        HAMetricManager::instance().record_snapshot_operation(
-            HAMetricManager::SnapshotOperation::Schedule,
-            static_cast<int64_t>(immediate_result), schedule_started_at);
+        RecordSnapshotOperation(SnapshotOperation::Schedule,
+                                static_cast<int64_t>(immediate_result),
+                                schedule_started_at);
         return immediate_result;
     }
     return ExecutePhase3(std::move(*job));
@@ -399,7 +595,7 @@ BatchOpLogSnapshotCoordinator::RunPhase2Stage(
             return std::nullopt;
         }
         if (view.applied_prefix.batch_id <= *latest_batch_id) {
-            HAMetricManager::instance().record_snapshot_skip(Skip::NoNewBatch);
+            RecordSnapshotSkip(Skip::NoNewBatch);
             FinishAttempt(ErrorCode::OK, false);
             return std::nullopt;
         }
@@ -411,7 +607,7 @@ BatchOpLogSnapshotCoordinator::RunPhase2Stage(
 
         auto lease = lease_factory_();
         if (!lease) {
-            HAMetricManager::instance().record_snapshot_skip(Skip::LeaseBusy);
+            RecordSnapshotSkip(Skip::LeaseBusy);
             FinishAttempt(ErrorCode::OK, false);
             return std::nullopt;
         }
@@ -419,8 +615,7 @@ BatchOpLogSnapshotCoordinator::RunPhase2Stage(
             lease->IsHeld() ? ErrorCode::OK : lease->Acquire();
         if (lease_error != ErrorCode::OK) {
             if (lease_error == ErrorCode::ETCD_TRANSACTION_FAIL) {
-                HAMetricManager::instance().record_snapshot_skip(
-                    Skip::LeaseBusy);
+                RecordSnapshotSkip(Skip::LeaseBusy);
             }
             const ErrorCode result =
                 lease_error == ErrorCode::ETCD_TRANSACTION_FAIL ? ErrorCode::OK
@@ -453,8 +648,7 @@ BatchOpLogSnapshotCoordinator::RunPhase2Stage(
         const auto reread_latest = ReadLatestBatchId(read_error);
         if (!reread_latest || view.applied_prefix.batch_id <= *reread_latest) {
             if (read_error == ErrorCode::OK) {
-                HAMetricManager::instance().record_snapshot_skip(
-                    Skip::NoNewBatch);
+                RecordSnapshotSkip(Skip::NoNewBatch);
             }
             const ErrorCode result =
                 read_error == ErrorCode::OK ? ErrorCode::OK : read_error;
@@ -498,7 +692,7 @@ BatchOpLogSnapshotCoordinator::RunPhase2Stage(
                          config_.chunk_object_count, CurrentTimeMs(),
                          BatchOpLogStageOptions{.is_cancelled = is_cancelled,
                                                 .cleanup_on_failure = false});
-        HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+        UpdateSnapshotRuntime([&](auto& metrics) {
             metrics.capture_pause_us =
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - stage_start)
@@ -561,9 +755,8 @@ ErrorCode BatchOpLogSnapshotCoordinator::ExecutePhase3(PendingPhase3Job job) {
         Clock::time_point started_at;
         int64_t error{static_cast<int64_t>(ErrorCode::INTERNAL_ERROR)};
         ~ScheduleMetricGuard() {
-            HAMetricManager::instance().record_snapshot_operation(
-                HAMetricManager::SnapshotOperation::Schedule, error,
-                started_at);
+            RecordSnapshotOperation(SnapshotOperation::Schedule, error,
+                                    started_at);
         }
     } schedule_metric{job.schedule_started_at};
 
@@ -603,7 +796,7 @@ ErrorCode BatchOpLogSnapshotCoordinator::ExecutePhase3(PendingPhase3Job job) {
                     return false;
                 }
             }
-            HAMetricManager::instance().record_snapshot_skip(Skip::Stopped);
+            RecordSnapshotSkip(Skip::Stopped);
             cleanup_prefix(job.staged->artifact_prefix,
                            "snapshot candidate after stop");
             (void)finish(ErrorCode::OK, false);
@@ -627,8 +820,7 @@ ErrorCode BatchOpLogSnapshotCoordinator::ExecutePhase3(PendingPhase3Job job) {
         std::optional<std::string> expected_fallback;
         ErrorCode publish_error = ErrorCode::OK;
         {
-            HAMetricManager::SnapshotOperationTimer timer(
-                HAMetricManager::SnapshotOperation::Publish);
+            SnapshotOperationTimer timer(SnapshotOperation::Publish);
             publish_error =
                 publisher.Publish(*job.lease, *descriptor, &expected_fallback);
             timer.error = static_cast<int64_t>(publish_error);
@@ -642,7 +834,7 @@ ErrorCode BatchOpLogSnapshotCoordinator::ExecutePhase3(PendingPhase3Job job) {
                 ha::DecodeBatchOpLogSnapshotDescriptor(*descriptor);
             const auto fallback = ha::DecodeBatchOpLogSnapshotDescriptor(
                 expected_fallback.value_or(""));
-            HAMetricManager::instance().update_snapshot_runtime(
+            UpdateSnapshotRuntime(
                 [&](auto& metrics) {
                     metrics.latest_batch =
                         latest ? latest->last_included_batch_id : 0;

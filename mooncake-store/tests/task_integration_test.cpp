@@ -17,7 +17,7 @@
 
 #include "client_service.h"
 #include "master_client.h"
-#include "master_metric_manager.h"
+#include "metrics/storage_metrics.h"
 #include "task_manager.h"
 #include "types.h"
 #include "common/client_buffer_allocation.h"
@@ -237,8 +237,7 @@ class TaskExecutorIntegrationTest : public ::testing::Test {
     void ProjectStorageMetrics() {
         auto service = master_.service();
         ASSERT_NE(service, nullptr);
-        MasterMetricManager::instance().project_storage_usage(
-            service->GetStorageUsageSnapshot());
+        ProjectStorageUsage(service->GetStorageUsageSnapshot());
     }
 
     // Wait for task to complete by polling task status
@@ -728,8 +727,7 @@ TEST_F(TaskExecutorIntegrationTest, DrainCompletesWhileGroupedKeyStaysHot) {
                 ASSERT_TRUE(client2_->Get(key, *source_query, destination, 0));
                 EXPECT_EQ(output, value);
                 ProjectStorageMetrics();
-                EXPECT_GE(MasterMetricManager::instance()
-                              .get_segment_allocated_mem_size(kClient1Endpoint),
+                EXPECT_GE(GetSegmentAllocatedMemSize(kClient1Endpoint),
                           static_cast<int64_t>(value.size()));
                 const auto status = QuerySegmentStatusViaHttp(kClient1Endpoint);
                 ASSERT_TRUE(status && status->success);
@@ -755,9 +753,7 @@ TEST_F(TaskExecutorIntegrationTest, DrainCompletesWhileGroupedKeyStaysHot) {
     ASSERT_TRUE(switched);
     ASSERT_TRUE(drained);
     ProjectStorageMetrics();
-    EXPECT_EQ(MasterMetricManager::instance().get_segment_allocated_mem_size(
-                  kClient1Endpoint),
-              0);
+    EXPECT_EQ(GetSegmentAllocatedMemSize(kClient1Endpoint), 0);
     const auto expired = client2_->Get(key, *source_query, destination);
     ASSERT_FALSE(expired);
     EXPECT_EQ(expired.error(), ErrorCode::LEASE_EXPIRED);

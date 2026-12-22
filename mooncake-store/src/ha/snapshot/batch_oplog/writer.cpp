@@ -9,7 +9,7 @@
 #include "ha/snapshot/batch_oplog/codec.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
 
 namespace mooncake {
 
@@ -93,8 +93,8 @@ BatchOpLogSnapshotWriter::Stage(const BatchOpLogSnapshotSource& source,
                 CleanupCandidatePrefix(store, prefix);
             }
             if (!was_cancelled) {
-                HAMetricManager::instance().record_snapshot_operation(
-                    HAMetricManager::SnapshotOperation::Upload, -1, started_at);
+                RecordSnapshotOperation(SnapshotOperation::Upload, -1,
+                                        started_at);
             }
         }
     } stage_guard{object_store_, prefix,    candidate_touched,
@@ -288,8 +288,8 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Commit(
             if (error != 0 && !prefix.empty()) {
                 CleanupCandidatePrefix(store, prefix);
             }
-            HAMetricManager::instance().record_snapshot_operation(
-                HAMetricManager::SnapshotOperation::Upload, error, started_at);
+            RecordSnapshotOperation(SnapshotOperation::Upload, error,
+                                    started_at);
         }
     } metric_guard{object_store_, staged.artifact_prefix, staged.started_at};
     auto fail =
@@ -372,7 +372,7 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Commit(
     uint64_t chunk_bytes = 0;
     for (const auto& chunk : manifest.object_chunks)
         chunk_bytes += chunk.stored_size;
-    HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+    UpdateSnapshotRuntime([&](auto& metrics) {
         metrics.chunk_count = manifest.object_chunks.size();
         metrics.chunk_bytes = chunk_bytes;
         metrics.snapshot_bytes =

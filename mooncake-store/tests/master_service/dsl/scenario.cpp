@@ -2153,6 +2153,12 @@ bool MasterScenario::EnsureService() {
             return false;
         }
     }
+    if (const ErrorCode start_err = service_->Start();
+        start_err != ErrorCode::OK) {
+        Fail("failed to start MasterService: " + toString(start_err));
+        service_.reset();
+        return false;
+    }
     for (const auto& node : nodes_) {
         Segment segment;
         segment.id = StableUuid("segment", node.name);

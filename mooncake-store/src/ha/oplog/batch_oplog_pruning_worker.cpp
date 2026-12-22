@@ -6,7 +6,7 @@
 #include <glog/logging.h>
 
 #include "ha/oplog/oplog_test_failpoint.h"
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
 
 namespace mooncake {
 namespace {
@@ -15,7 +15,76 @@ using Clock = std::chrono::steady_clock;
 constexpr auto kIdlePollInterval = std::chrono::seconds(10);
 constexpr auto kErrorRetryInterval = std::chrono::seconds(1);
 
+// Protects g_pruner_runtime.
+std::mutex g_pruner_runtime_mutex;
+BatchOpLogPrunerRuntime g_pruner_runtime;
+
+void CollectBatchOpLogPrunerRuntime(
+    store::metrics::MetricCollector& collector) {
+    const auto pruner = GetBatchOpLogPrunerRuntime();
+    const uint64_t floor_lag =
+        pruner.observed_floor_batch_id > pruner.cursor_batch_id
+            ? pruner.observed_floor_batch_id - pruner.cursor_batch_id
+            : 0;
+    collector.EmitGauge("mooncake_ha_batch_oplog_pruner_active",
+                        "Whether the batch OpLog pruner worker is active", {},
+                        pruner.active ? 1 : 0);
+    collector.EmitGauge("mooncake_ha_batch_oplog_pruner_cursor_batch_id",
+                        "Latest batch OpLog batch ID pruned by the worker", {},
+                        static_cast<int64_t>(pruner.cursor_batch_id));
+    collector.EmitGauge(
+        "mooncake_ha_batch_oplog_pruner_floor_lag_batch_ids",
+        "Batch IDs between the observed compaction floor and pruner cursor", {},
+        static_cast<int64_t>(floor_lag));
+    collector.EmitCounter("mooncake_ha_batch_oplog_pruner_chunks_deleted_total",
+                          "Total batch OpLog pruning chunks deleted", {},
+                          static_cast<int64_t>(pruner.chunks_deleted_total));
+    collector.EmitCounter(
+        "mooncake_ha_batch_oplog_pruner_batch_ids_advanced_total",
+        "Total batch OpLog batch IDs pruned", {},
+        static_cast<int64_t>(pruner.batch_ids_advanced_total));
+    collector.EmitCounter("mooncake_ha_batch_oplog_pruner_errors_total",
+                          "Total batch OpLog pruner errors", {},
+                          static_cast<int64_t>(pruner.errors_total));
+}
+
+store::metrics::CallbackCollectable g_pruner_runtime_collectable(
+    store::metrics::Registry::Default(), CollectBatchOpLogPrunerRuntime);
+
 }  // namespace
+
+void ResetBatchOpLogPrunerRuntime() {
+    std::lock_guard<std::mutex> lock(g_pruner_runtime_mutex);
+    g_pruner_runtime = {};
+}
+
+void UpdateBatchOpLogPrunerState(bool active, uint64_t cursor_batch_id,
+                                 uint64_t observed_floor_batch_id) {
+    std::lock_guard<std::mutex> lock(g_pruner_runtime_mutex);
+    g_pruner_runtime.active = active;
+    g_pruner_runtime.cursor_batch_id = cursor_batch_id;
+    g_pruner_runtime.observed_floor_batch_id = observed_floor_batch_id;
+}
+
+void IncBatchOpLogPrunerChunksDeleted(uint64_t count) {
+    std::lock_guard<std::mutex> lock(g_pruner_runtime_mutex);
+    g_pruner_runtime.chunks_deleted_total += count;
+}
+
+void IncBatchOpLogPrunerBatchIdsAdvanced(uint64_t count) {
+    std::lock_guard<std::mutex> lock(g_pruner_runtime_mutex);
+    g_pruner_runtime.batch_ids_advanced_total += count;
+}
+
+void IncBatchOpLogPrunerErrors(uint64_t count) {
+    std::lock_guard<std::mutex> lock(g_pruner_runtime_mutex);
+    g_pruner_runtime.errors_total += count;
+}
+
+BatchOpLogPrunerRuntime GetBatchOpLogPrunerRuntime() {
+    std::lock_guard<std::mutex> lock(g_pruner_runtime_mutex);
+    return g_pruner_runtime;
+}
 
 BatchOpLogPruningWorker::BatchOpLogPruningWorker(
     OpLogBatchStorage& storage, uint64_t chunk_batch_count,
@@ -33,16 +102,14 @@ ErrorCode BatchOpLogPruningWorker::Start() {
     std::lock_guard lifecycle_lock(lifecycle_mutex_);
     if (worker_thread_.joinable()) return ErrorCode::OK;
     stop_requested_.store(false);
-    HAMetricManager::instance().reset_batch_oplog_pruner_runtime();
+    ResetBatchOpLogPrunerRuntime();
     std::lock_guard cycle_lock(cycle_mutex_);
-    HAMetricManager::instance().update_batch_oplog_pruner_state(
-        true, cursor_, target_floor_.value_or(0));
+    UpdateBatchOpLogPrunerState(true, cursor_, target_floor_.value_or(0));
     try {
         worker_thread_ =
             std::thread(&BatchOpLogPruningWorker::WorkerLoop, this);
     } catch (const std::exception&) {
-        HAMetricManager::instance().update_batch_oplog_pruner_state(
-            false, cursor_, target_floor_.value_or(0));
+        UpdateBatchOpLogPrunerState(false, cursor_, target_floor_.value_or(0));
         stop_requested_.store(true);
         return ErrorCode::INTERNAL_ERROR;
     }
@@ -72,8 +139,7 @@ void BatchOpLogPruningWorker::Stop() {
     std::lock_guard lifecycle_lock(lifecycle_mutex_);
     if (worker_thread_.joinable()) worker_thread_.join();
     std::lock_guard cycle_lock(cycle_mutex_);
-    HAMetricManager::instance().update_batch_oplog_pruner_state(
-        false, cursor_, target_floor_.value_or(0));
+    UpdateBatchOpLogPrunerState(false, cursor_, target_floor_.value_or(0));
 }
 
 Clock::duration BatchOpLogPruningWorker::ComputePacingDelay(
@@ -121,17 +187,15 @@ ErrorCode BatchOpLogPruningWorker::RunOneChunkLocked(
     const ErrorCode error = storage_.DeleteBatchesInRange(first_id, last_id);
     delete_duration = Clock::now() - started;
     if (error != ErrorCode::OK) {
-        HAMetricManager::instance().inc_batch_oplog_pruner_errors();
+        IncBatchOpLogPrunerErrors();
         return error;
     }
 
     cursor_ = last_id;
     batches_advanced = count;
-    HAMetricManager::instance().inc_batch_oplog_pruner_chunks_deleted();
-    HAMetricManager::instance().inc_batch_oplog_pruner_batch_ids_advanced(
-        count);
-    HAMetricManager::instance().update_batch_oplog_pruner_state(
-        true, cursor_, target_floor_.value_or(0));
+    IncBatchOpLogPrunerChunksDeleted();
+    IncBatchOpLogPrunerBatchIdsAdvanced(count);
+    UpdateBatchOpLogPrunerState(true, cursor_, target_floor_.value_or(0));
     if (cursor_ == *target_floor_ && !stop_requested_.load()) {
         return RefreshFloor();
     }
@@ -148,20 +212,18 @@ ErrorCode BatchOpLogPruningWorker::RefreshFloor() {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
     if (error == ErrorCode::ETCD_KEY_NOT_EXIST) {
-        HAMetricManager::instance().update_batch_oplog_pruner_state(
-            true, cursor_, target_floor_.value_or(0));
+        UpdateBatchOpLogPrunerState(true, cursor_, target_floor_.value_or(0));
         return ErrorCode::OK;
     }
     if (error != ErrorCode::OK) {
-        HAMetricManager::instance().inc_batch_oplog_pruner_errors();
+        IncBatchOpLogPrunerErrors();
         return error;
     }
     if (!cursor_initialized_) return RecoverCursor(floor);
     if (!target_floor_.has_value() || floor > *target_floor_) {
         target_floor_ = floor;
     }
-    HAMetricManager::instance().update_batch_oplog_pruner_state(
-        true, cursor_, target_floor_.value_or(0));
+    UpdateBatchOpLogPrunerState(true, cursor_, target_floor_.value_or(0));
     return ErrorCode::OK;
 }
 
@@ -175,13 +237,13 @@ ErrorCode BatchOpLogPruningWorker::RecoverCursor(uint64_t floor) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
     if (error != ErrorCode::OK) {
-        HAMetricManager::instance().inc_batch_oplog_pruner_errors();
+        IncBatchOpLogPrunerErrors();
         return error;
     }
     uint64_t recovered_cursor = floor;
     if (oldest_batch_id.has_value()) {
         if (*oldest_batch_id == 0) {
-            HAMetricManager::instance().inc_batch_oplog_pruner_errors();
+            IncBatchOpLogPrunerErrors();
             return ErrorCode::INTERNAL_ERROR;
         }
         if (*oldest_batch_id <= floor) recovered_cursor = *oldest_batch_id - 1;
@@ -189,8 +251,7 @@ ErrorCode BatchOpLogPruningWorker::RecoverCursor(uint64_t floor) {
     cursor_ = recovered_cursor;
     target_floor_ = floor;
     cursor_initialized_ = true;
-    HAMetricManager::instance().update_batch_oplog_pruner_state(true, cursor_,
-                                                                floor);
+    UpdateBatchOpLogPrunerState(true, cursor_, floor);
     return ErrorCode::OK;
 }
 
