@@ -2552,95 +2552,91 @@ MergeResult mergeRequests(const std::vector<Request>& requests,
         return makePassThroughMergeResult(requests);
     }
 
-    struct Item {
-        Request req;
-        RequestBoundaryInfo boundary;
-        size_t orig_idx;
-    };
-
-    std::vector<Item> items;
-    items.reserve(requests.size());
-    for (size_t i = 0; i < requests.size(); ++i) {
-        items.push_back({requests[i], boundaries[i], i});
-    }
-
-    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
-        if (a.req.opcode != b.req.opcode) return a.req.opcode < b.req.opcode;
-        if (a.req.target_id != b.req.target_id)
-            return a.req.target_id < b.req.target_id;
-        if (a.req.transport_hint != b.req.transport_hint)
-            return a.req.transport_hint < b.req.transport_hint;
-        if (a.req.target_offset != b.req.target_offset)
-            return a.req.target_offset < b.req.target_offset;
-        return requestSourceAddr(a.req) < requestSourceAddr(b.req);
+    // Sort indices, not copies: a Request with its boundary is well over a
+    // hundred bytes, and a large fragmented batch has tens of thousands of
+    // them. Ties keep the input order, so the result is deterministic.
+    std::vector<size_t> order(requests.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t lhs, size_t rhs) {
+        const Request& a = requests[lhs];
+        const Request& b = requests[rhs];
+        if (a.opcode != b.opcode) return a.opcode < b.opcode;
+        if (a.target_id != b.target_id) return a.target_id < b.target_id;
+        if (a.transport_hint != b.transport_hint)
+            return a.transport_hint < b.transport_hint;
+        if (a.target_offset != b.target_offset)
+            return a.target_offset < b.target_offset;
+        const uint64_t a_source = requestSourceAddr(a);
+        const uint64_t b_source = requestSourceAddr(b);
+        if (a_source != b_source) return a_source < b_source;
+        return lhs < rhs;
     });
 
-    auto can_merge = [](const Item& last, const Item& curr) {
-        if (last.req.opcode != curr.req.opcode ||
-            last.req.target_id != curr.req.target_id) {
+    // `last` is the merged request so far; `last_boundary` is the boundary of
+    // its first input, which every later input of the group matches.
+    auto can_merge = [](const Request& last,
+                        const RequestBoundaryInfo& last_boundary,
+                        const Request& curr,
+                        const RequestBoundaryInfo& curr_boundary) {
+        if (last.opcode != curr.opcode || last.target_id != curr.target_id) {
             return false;
         }
         // Mixed transport_hint inside one batch must not be merged.
-        if (last.req.transport_hint != curr.req.transport_hint) {
+        if (last.transport_hint != curr.transport_hint) {
             return false;
         }
         // These fields affect transport selection. Merging
         // requests with different values would silently apply the first
         // request's policy to the whole combined transfer.
-        if (last.req.priority != curr.req.priority ||
-            last.req.policy_name != curr.req.policy_name ||
-            last.req.intent_type != curr.req.intent_type) {
+        if (last.priority != curr.priority ||
+            last.policy_name != curr.policy_name ||
+            last.intent_type != curr.intent_type) {
             return false;
         }
         // A merged request carries one producer dependency; mixing events
         // would drop the ordering of the other half.
-        if (last.req.producer_event != curr.req.producer_event) return false;
-        if (!last.boundary.source_key || !curr.boundary.source_key ||
-            !last.boundary.target_key || !curr.boundary.target_key) {
+        if (last.producer_event != curr.producer_event) return false;
+        if (!last_boundary.source_key || !curr_boundary.source_key ||
+            !last_boundary.target_key || !curr_boundary.target_key) {
             return false;
         }
-        if (last.boundary.source_key != curr.boundary.source_key ||
-            last.boundary.target_key != curr.boundary.target_key) {
+        if (last_boundary.source_key != curr_boundary.source_key ||
+            last_boundary.target_key != curr_boundary.target_key) {
             return false;
         }
-        if (curr.req.length >
-            std::numeric_limits<size_t>::max() - last.req.length) {
+        if (curr.length > std::numeric_limits<size_t>::max() - last.length) {
             return false;
         }
         // Requests to the same peer share the resolved transfer-size limit.
-        if (last.req.length + curr.req.length > last.boundary.max_merge_bytes) {
+        if (last.length + curr.length > last_boundary.max_merge_bytes) {
             return false;
         }
 
         uint64_t last_source_end = 0;
         uint64_t last_target_end = 0;
-        if (!tryAddUint64(requestSourceAddr(last.req), last.req.length,
+        if (!tryAddUint64(requestSourceAddr(last), last.length,
                           last_source_end) ||
-            !tryAddUint64(last.req.target_offset, last.req.length,
-                          last_target_end)) {
+            !tryAddUint64(last.target_offset, last.length, last_target_end)) {
             return false;
         }
-        return last_source_end == requestSourceAddr(curr.req) &&
-               last_target_end == curr.req.target_offset;
+        return last_source_end == requestSourceAddr(curr) &&
+               last_target_end == curr.target_offset;
     };
-
-    std::vector<Item> merged_items;
-    merged_items.reserve(items.size());
 
     MergeResult result;
     result.task_lookup.resize(requests.size());
-    for (const auto& item : items) {
-        if (merged_items.empty() || !can_merge(merged_items.back(), item)) {
-            merged_items.push_back(item);
+    result.request_list.reserve(requests.size());
+    size_t group_head = 0;
+    for (const size_t idx : order) {
+        if (result.request_list.empty() ||
+            !can_merge(result.request_list.back(), boundaries[group_head],
+                       requests[idx], boundaries[idx])) {
+            result.request_list.push_back(requests[idx]);
+            group_head = idx;
         } else {
-            merged_items.back().req.length += item.req.length;
+            result.request_list.back().length += requests[idx].length;
         }
-        result.task_lookup[item.orig_idx] = merged_items.size() - 1;
-    }
-
-    result.request_list.reserve(merged_items.size());
-    for (const auto& item : merged_items) {
-        result.request_list.push_back(item.req);
+        result.task_lookup[idx] = result.request_list.size() - 1;
     }
     return result;
 }
