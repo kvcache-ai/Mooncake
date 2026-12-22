@@ -408,3 +408,28 @@ def test_single_rank_extra_positional_arg_syncs():
     assert isinstance(err1, mod.SharedSegmentError)
     assert "positional" in str(err0)
     assert str(err0) == str(err1)
+
+
+def test_detached_host_view_keeps_segment_alive():
+    import gc
+    import weakref
+
+    torch = pytest.importorskip("torch")
+    mod, stub = _load_shared_segment_module()
+    blocks = {"k": {"count": 2, "shape": (4, 4), "dtype": torch.float32}}
+    backing = bytearray(4096)
+    base = ctypes.addressof((ctypes.c_char * len(backing)).from_buffer(backing))
+
+    seg = mod.create_shared_segment("seg", blocks, world_size=1, rank_id=0)
+    seg._segment._base = base
+    assert isinstance(seg._segment, stub)
+    views = seg.tensors("k")
+    detached = views[0].detach()
+    seg_ref = weakref.ref(seg)
+    del views, seg
+    gc.collect()
+    assert seg_ref() is not None
+    assert detached.shape == (4, 4)
+    del detached
+    gc.collect()
+    assert seg_ref() is None
