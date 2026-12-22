@@ -73,6 +73,32 @@ if(USE_MLU)
     add_test(NAME ${mlu_test} COMMAND ${mlu_test})
   endforeach()
 endif()
+if(USE_TPU)
+  # Runs against the built-in TPU adapter and mock buffer provider, so it needs
+  # no TPU hardware and can enforce provider device-offset alignment.
+  add_store_test(tpu_store_test tpu_store_test.cpp)
+  add_dependencies(tpu_store_test tent_tpu_pjrt_adapter
+                   mock_tpu_buffer_provider)
+  target_include_directories(
+    tpu_store_test
+    PRIVATE ${CMAKE_SOURCE_DIR}/mooncake-transfer-engine/tent/tests/tpu)
+  target_link_libraries(tpu_store_test PRIVATE ${CMAKE_DL_LIBS})
+  target_compile_definitions(
+    tpu_store_test
+    PRIVATE
+      TPU_PJRT_ADAPTER_LIB="$<TARGET_FILE:tent_tpu_pjrt_adapter>"
+      MOCK_TPU_BUFFER_PROVIDER_LIB="$<TARGET_FILE:mock_tpu_buffer_provider>")
+  # MOONCAKE_STORE_CHECKSUM is cached on first Client use, so run the
+  # checksum-enabled TPU cases in their own process.
+  add_test(
+    NAME tpu_store_checksum_test
+    COMMAND
+      tpu_store_test
+      "--gtest_filter=TpuStoreTest.StrictAlignmentLargePutFrom:TpuStoreTest.LocalDiskMemcpyWithPinnedArenaFallback:TpuStoreTest.LocalDiskMultiBufferRoundTripAndDuplicateFanOut"
+  )
+  set_tests_properties(tpu_store_checksum_test
+                       PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
+endif()
 add_store_test(real_client_shutdown_test real_client_shutdown_test.cpp)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
   target_compile_definitions(real_client_shutdown_test

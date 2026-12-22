@@ -21,6 +21,10 @@
 #include "sunrise_allocator.h"
 #endif
 
+#if defined(USE_TPU)
+#include "device/accelerator_registry.h"
+#endif
+
 namespace mooncake {
 
 std::shared_ptr<ClientBufferAllocator> ClientBufferAllocator::create(
@@ -214,12 +218,30 @@ std::vector<Slice> split_into_slices(BufferHandle& handle) {
 }
 
 std::vector<Slice> split_into_slices(void* buffer, size_t length) {
+    size_t max_stride = kMaxSliceSize;
+#if defined(USE_TPU)
+    if (buffer != nullptr && length > kMaxSliceSize) {
+        const auto* device = device::GetAcceleratorRegistry()
+                                 .RuntimeAccelerators()
+                                 .FindDeviceForPointer(buffer);
+        if (device && device->Vendor() == device::AcceleratorVendor::kTpu) {
+            // kMaxSliceSize (16 MiB - 16) is 16 mod 32, breaking TPU providers'
+            // 32-byte device-offset (and 64-byte host DMA) alignment on
+            // interior slices. Keep kMaxSliceSize unchanged for CACHELIB master
+            // compatibility.
+            constexpr size_t kTpuSliceAlignment = 4096;
+            max_stride = kMaxSliceSize & ~(kTpuSliceAlignment - 1);
+        }
+    }
+#endif
     std::vector<Slice> slices;
     auto base = static_cast<uint8_t*>(buffer);
     size_t offset = 0;
 
     while (offset < length) {
-        size_t chunk_size = std::min(length - offset, kMaxSliceSize);
+        const size_t remaining = length - offset;
+        const size_t chunk_size =
+            remaining <= kMaxSliceSize ? remaining : max_stride;
         slices.push_back({base + offset, chunk_size});
         offset += chunk_size;
     }
