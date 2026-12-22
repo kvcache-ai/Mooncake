@@ -201,6 +201,10 @@ impl LocalRouteTable {
         }
     }
 
+    pub fn route_count(&self) -> usize {
+        self.routes.len()
+    }
+
     pub fn gauge_snapshot(&self) -> &RouteGaugeSnapshot {
         &self.gauges
     }
@@ -235,6 +239,13 @@ impl LocalRouteTable {
 
     pub fn get_records(&self, keys: &[ObjectKey]) -> Vec<RouteAuthorityRecord> {
         keys.iter().map(|key| self.get_record(key)).collect()
+    }
+
+    pub fn entry_presence(&self, key: &ObjectKey) -> RouteAuthorityPresence {
+        RouteAuthorityPresence {
+            live_version: self.routes.get(key.0.as_str()).map(|route| route.version),
+            delete_version: self.delete_marker(key),
+        }
     }
 
     pub(crate) fn get_presence(&self, key: &ObjectKey) -> RouteAuthorityPresence {

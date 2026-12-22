@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 fn fixture(namespace: &str) -> (ClientStableId, LocalRouteAuthority, Vec<ObjectKey>) {
     let authority = ClientStableId::new("shared-read-authority");
-    register_local_authority(namespace, &authority, 1024);
+    register_local_authority(namespace, &authority, 1024, None);
     let keys = vec![ObjectKey::new("first"), ObjectKey::new("second")];
     for key in &keys {
         let route = ObjectRoute {

@@ -49,6 +49,7 @@ use mooncake_store_authority::DEFAULT_DELETE_MARKER_BUDGET_BYTES;
 pub(crate) fn build_embedded_wrh_route_directory(
     route_topk: usize,
     delete_marker_budget_bytes: usize,
+    max_route_entries: Option<usize>,
     metadata: Arc<dyn MetadataBackend>,
     lease: &ClientLease,
     control_transport: Arc<dyn RouteControlTransport>,
@@ -57,6 +58,7 @@ pub(crate) fn build_embedded_wrh_route_directory(
     Arc::new(EmbeddedWrhRouteDirectory::new_with_delete_marker_budget(
         route_topk,
         delete_marker_budget_bytes,
+        max_route_entries,
         metadata,
         lease,
         Arc::new(RouteControlAuthorityClient::new(control_transport)),
@@ -279,6 +281,7 @@ impl EmbeddedWrhRouteDirectory {
         Self::new_with_delete_marker_budget(
             route_topk,
             DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            None,
             metadata,
             lease,
             authority_client,
@@ -289,6 +292,7 @@ impl EmbeddedWrhRouteDirectory {
     fn new_with_delete_marker_budget(
         route_topk: usize,
         delete_marker_budget_bytes: usize,
+        max_route_entries: Option<usize>,
         metadata: Arc<dyn MetadataBackend>,
         lease: &ClientLease,
         authority_client: Arc<dyn RouteAuthorityClient>,
@@ -299,6 +303,7 @@ impl EmbeddedWrhRouteDirectory {
             &namespace,
             &lease.runtime.stable_id,
             delete_marker_budget_bytes,
+            max_route_entries,
         );
         let async_mirror = AsyncRouteMirrorWorker::spawn(
             namespace.clone(),
@@ -1383,6 +1388,10 @@ impl EmbeddedWrhRouteDirectory {
             .take(requests.len())
             .collect::<Vec<Option<StoreError>>>();
 
+        // A later rejection cannot rule out a commit whose reply was lost.
+        let rejected = |previous: &mut Option<StoreError>, error: &StoreError| {
+            Some(Err(previous.take().unwrap_or_else(|| error.clone())))
+        };
         for rank in 0..self.route_topk {
             let mut groups = BTreeMap::<String, (ClientLease, Vec<usize>)>::new();
             for (index, selection) in selections.iter().enumerate() {
@@ -1421,6 +1430,9 @@ impl EmbeddedWrhRouteDirectory {
                                     resolved[index] = Some(Ok(result));
                                     resolved_authorities[index] = Some(authority.clone());
                                 }
+                                Err(error @ StoreError::Backpressure(_)) => {
+                                    resolved[index] = rejected(&mut last_errors[index], &error);
+                                }
                                 Err(error) => {
                                     self.maybe_mark_authority_suspect(
                                         &authority,
@@ -1443,6 +1455,11 @@ impl EmbeddedWrhRouteDirectory {
                                 for (index, result) in indices.into_iter().zip(results) {
                                     resolved[index] = Some(Ok(result));
                                     resolved_authorities[index] = Some(authority.clone());
+                                }
+                            }
+                            Err(error @ StoreError::Backpressure(_)) => {
+                                for index in indices {
+                                    resolved[index] = rejected(&mut last_errors[index], &error);
                                 }
                             }
                             Err(error) => {
@@ -1489,6 +1506,9 @@ impl EmbeddedWrhRouteDirectory {
                                     );
                                     resolved[index] = Some(Err(error));
                                 }
+                                Err(error @ StoreError::Backpressure(_)) => {
+                                    resolved[index] = rejected(&mut last_errors[index], &error);
+                                }
                                 Err(error) => {
                                     self.maybe_mark_authority_suspect(
                                         &authority,
@@ -1514,6 +1534,11 @@ impl EmbeddedWrhRouteDirectory {
                         );
                         for index in indices {
                             resolved[index] = Some(Err(error.clone()));
+                        }
+                    }
+                    Err(error @ StoreError::Backpressure(_)) => {
+                        for index in indices {
+                            resolved[index] = rejected(&mut last_errors[index], &error);
                         }
                     }
                     Err(error) => {
@@ -2419,6 +2444,14 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
                 let retry_attempt =
                     self.compare_and_swap_route_selections(&retry_selections, &retry_requests);
                 for (retry_pos, index) in retry_indices.into_iter().enumerate() {
+                    if attempt.last_errors[index].is_some()
+                        && matches!(
+                            retry_attempt.resolved[retry_pos],
+                            Some(Err(StoreError::Backpressure(_)))
+                        )
+                    {
+                        continue;
+                    }
                     selections[index] = retry_selections[retry_pos].clone();
                     attempt.resolved[index] = retry_attempt.resolved[retry_pos].clone();
                     attempt.resolved_authorities[index] =
@@ -3716,6 +3749,7 @@ mod owner_page_contract_tests {
         let directory = build_embedded_wrh_route_directory(
             2,
             DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            None,
             Arc::new(InMemoryMetadataBackend::new()),
             &observer,
             transport.clone(),
@@ -3747,6 +3781,7 @@ mod owner_page_contract_tests {
         let directory = build_embedded_wrh_route_directory(
             2,
             DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            None,
             Arc::new(InMemoryMetadataBackend::new()),
             &observer,
             transport,
@@ -3806,6 +3841,7 @@ mod owner_page_contract_tests {
         let directory = build_embedded_wrh_route_directory(
             2,
             DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            None,
             Arc::new(InMemoryMetadataBackend::new()),
             &observer,
             transport.clone(),
@@ -3891,11 +3927,60 @@ mod owner_page_contract_tests {
     }
 
     #[test]
+    fn route_entry_limit_does_not_fail_over_to_an_empty_mirror() {
+        let observer = test_lease("limit-primary");
+        let peer = test_lease("limit-mirror");
+        let candidates = vec![observer.clone(), peer.clone()];
+        let directory = EmbeddedWrhRouteDirectory::new_with_delete_marker_budget(
+            2,
+            DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            Some(1),
+            Arc::new(InMemoryMetadataBackend::new()),
+            &observer,
+            Arc::new(ConfirmationClient {
+                routes: BTreeMap::new(),
+                allocation_references: BTreeMap::new(),
+            }),
+            Arc::new(TestMembership {
+                leases: candidates.clone(),
+            }),
+        );
+        register_local_authority(
+            &directory.namespace,
+            &peer.runtime.stable_id,
+            DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            Some(1),
+        );
+        let key = ObjectKey::new("over-limit");
+        let ranked = ranked_top_authorities(&directory.namespace, &candidates, &key, 2);
+        let primary = crate::LocalRouteAuthority::new(
+            &directory.namespace,
+            ranked[0].runtime.stable_id.clone(),
+        );
+        let existing = test_route("existing", &observer.runtime);
+        primary
+            .replace_route(&existing.key, Some(&existing))
+            .unwrap();
+        let next = test_route(&key.0, &observer.runtime);
+        assert!(matches!(
+            directory.compare_and_swap_object_route(&observer, &key, None, Some(&next)),
+            Err(StoreError::Backpressure(_))
+        ));
+        for lease in ranked {
+            let authority =
+                crate::LocalRouteAuthority::new(&directory.namespace, lease.runtime.stable_id);
+            assert!(authority.get_route(&key).unwrap().is_none());
+        }
+        unregister_local_authority(&directory.namespace, &peer.runtime.stable_id);
+    }
+
+    #[test]
     fn public_route_cas_respects_configured_delete_marker_budget() {
         let observer = test_lease("budget-authority");
         let directory = EmbeddedWrhRouteDirectory::new_with_delete_marker_budget(
             1,
             256,
+            None,
             Arc::new(InMemoryMetadataBackend::new()),
             &observer,
             Arc::new(ConfirmationClient {
@@ -3946,6 +4031,7 @@ mod owner_page_contract_tests {
             &directory.namespace,
             &peer.runtime.stable_id,
             DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            None,
         );
         let key = ObjectKey::new("version-floor-merge");
         let ranked = ranked_top_authorities(&directory.namespace, &candidates, &key, 2);
@@ -3995,6 +4081,7 @@ mod owner_page_contract_tests {
             &directory.namespace,
             &peer.runtime.stable_id,
             DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            None,
         );
         let ranked = ranked_top_authorities(&directory.namespace, &candidates, &key, 2);
         let mut stale = test_route(&key.0, &observer.runtime);
@@ -5571,6 +5658,7 @@ mod owner_page_contract_tests {
             &directory.namespace,
             &peer.runtime.stable_id,
             DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            None,
         );
 
         let ranked = ranked_top_authorities(&directory.namespace, &candidates, &key, 2);
