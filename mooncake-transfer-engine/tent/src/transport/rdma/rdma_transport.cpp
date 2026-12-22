@@ -528,15 +528,18 @@ Status RdmaTransport::freeSubBatch(SubBatchRef& batch) {
             task->deref();
     }
     rdma_batch->task_list.clear();
-    // A slice still owed a completion cannot go back to the slab: its
-    // address is a live work-request id, and the next transfer would get
-    // that storage, so the stale completion would resolve somebody else's
-    // slice and report bytes that never moved. The batch being terminal
-    // does not rule this out -- a timeout resolves a slice while its work
-    // request is live. Hand those over; the batch itself is freed now.
+    // A slice still owed a completion or still referenced by a worker's
+    // inflight_slice_set cannot go back to the slab: its address is either a
+    // live work-request id or still held by a worker lane's timeout/reclaim
+    // path, so reusing the storage would corrupt or resolve a subsequent
+    // transfer. The batch being terminal does not rule this out -- a timeout
+    // resolves a slice while its work request is live, and a cross-lane
+    // completion leaves the posting lane's set entry pending reclaim. Hand
+    // those over; the batch itself is freed now.
     std::vector<OrphanSlice> orphans;
     auto release_slice = [&](RdmaSlice* slice) {
-        if (slice->completions_owed.load(std::memory_order_acquire) > 0) {
+        if (slice->completions_owed.load(std::memory_order_acquire) > 0 ||
+            slice->inflight_set_refs.load(std::memory_order_acquire) > 0) {
             slice->next = nullptr;  // it leaves the chain behind
             orphans.push_back({slice, 0});
         } else {
@@ -783,20 +786,26 @@ void RdmaTransport::reapOrphanSlices(bool on_tick) {
         // safe way to be wrong.
         const int owed =
             slice->completions_owed.load(std::memory_order_acquire);
-        if (owed == 0 || slice->ep_weak_ptr.expired()) {
+        const int set_refs =
+            slice->inflight_set_refs.load(std::memory_order_acquire);
+        const bool completion_settled =
+            owed == 0 || slice->ep_weak_ptr.expired();
+        if (completion_settled && set_refs == 0) {
             RdmaSliceStorage::Get().deallocate(slice);
             continue;
         }
-        // Still held, so its endpoint is still alive: a queue pair the
-        // teardown has not destroyed. Say so once, then keep holding -- an
-        // age cap would free a slice the completion queue may yet name.
+        // Still held: either a completion is still owed on a live endpoint or
+        // a worker lane's inflight_slice_set still holds a pointer to this
+        // slice. Say so once, then keep holding -- an age cap would free a
+        // slice that a CQ or worker timeout sweep may yet dereference.
         if (on_tick && ++orphan.passes == orphan_warn_after_passes_) {
             ++warned;
             LOG(WARNING) << "Orphaned slice " << slice << " still owes " << owed
-                         << " completion(s) after " << orphan.passes
-                         << " reap passes and its endpoint is still alive; "
-                            "held until the queue pair is destroyed -- see "
-                            "the endpoint teardown log for why it is not";
+                         << " completion(s) and has " << set_refs
+                         << " inflight set reference(s) after " << orphan.passes
+                         << " reap passes; held until settled -- see the "
+                            "endpoint teardown log if the queue pair is not "
+                            "being destroyed";
         }
         taken[kept++] = orphan;
     }

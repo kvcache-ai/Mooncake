@@ -328,6 +328,15 @@ Status Workers::stop() {
         worker.thread.join();
     }
     monitor_.join();
+    for (size_t id = 0; id < num_workers_; ++id) {
+        auto& worker = worker_context_[id];
+        for (auto* slice : worker.inflight_slice_set) {
+            slice->inflight_set_refs.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        worker.inflight_slice_set.clear();
+        worker.reclaimed.clear();
+        worker.reclaim_pending.store(false, std::memory_order_relaxed);
+    }
     delete[] worker_context_;
     worker_context_ = nullptr;
     return Status::OK();
@@ -644,8 +653,17 @@ bool Workers::routeSetRemoval(WorkerContext& self, RdmaSlice* slice) {
     const bool mine = self.inflight_slice_set.count(slice) > 0;
     auto* owner = ownerContext(slice);
     if (owner && owner != &self) {
-        std::lock_guard<std::mutex> lock(owner->reclaim_mutex);
-        owner->reclaimed.push_back(slice);
+        bool should_notify = false;
+        {
+            std::lock_guard<std::mutex> lock(owner->reclaim_mutex);
+            should_notify = owner->reclaimed.empty();
+            owner->reclaimed.push_back(slice);
+            owner->reclaim_pending.store(true, std::memory_order_release);
+        }
+        if (should_notify) {
+            std::lock_guard<std::mutex> lock(owner->mutex);
+            if (owner->in_suspend) owner->cv.notify_all();
+        }
     }
     return mine || !owner || owner == &self;
 }
@@ -668,7 +686,7 @@ void Workers::retireSweptSlice(WorkerContext& self, RdmaSlice* slice,
     if (deferred)
         deferred->push_back(slice);
     else
-        self.inflight_slice_set.erase(slice);
+        eraseInflightSet(self, slice);
 }
 
 void Workers::discountFromOwner(WorkerContext& self, RdmaSlice* slice) {
@@ -684,14 +702,27 @@ void Workers::discountFromOwner(WorkerContext& self, RdmaSlice* slice) {
     (known ? worker_context_[lane] : self).inflight_slices.fetch_sub(1);
 }
 
+void Workers::insertInflightSet(WorkerContext& worker, RdmaSlice* slice) {
+    if (worker.inflight_slice_set.insert(slice)) {
+        slice->inflight_set_refs.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void Workers::eraseInflightSet(WorkerContext& worker, RdmaSlice* slice) {
+    if (worker.inflight_slice_set.erase(slice) > 0) {
+        slice->inflight_set_refs.fetch_sub(1, std::memory_order_acq_rel);
+    }
+}
+
 void Workers::drainReclaimed(WorkerContext& worker) {
     std::vector<RdmaSlice*> taken;
     {
         std::lock_guard<std::mutex> lock(worker.reclaim_mutex);
+        worker.reclaim_pending.store(false, std::memory_order_release);
         if (worker.reclaimed.empty()) return;
         taken.swap(worker.reclaimed);
     }
-    for (auto* slice : taken) worker.inflight_slice_set.erase(slice);
+    for (auto* slice : taken) eraseInflightSet(worker, slice);
 }
 
 void Workers::notePostedSlice(RdmaSlice* slice) {
@@ -719,7 +750,7 @@ void Workers::markPosted(WorkerContext& worker, RdmaSlice* slice,
     } else {
         notePostedSlice(slice);
     }
-    worker.inflight_slice_set.insert(slice);
+    insertInflightSet(worker, slice);
 }
 
 void Workers::flushPostCharge(WorkerContext& worker) {
@@ -808,6 +839,10 @@ void Workers::disableEndpoint(RdmaSlice* slice) {
 
 void Workers::asyncPostSend() {
     auto& worker = worker_context_[tl_wid];
+    // Drain stale cross-lane handovers before posting any new or retried
+    // slices, so a later drainReclaimed() in asyncPollCq() cannot erase a
+    // freshly posted slice that reused the same pointer (ABA).
+    drainReclaimed(worker);
     std::vector<RdmaSliceList> result;
     const size_t slice_budget = transport_->params_->endpoint.max_qp_wr;
     size_t new_slices = 0;
@@ -1027,7 +1062,7 @@ void Workers::asyncPostSend() {
             if (!slice->failed) continue;
             // Rejected by the hardware: it never went on the wire, so take
             // back what the hook put in place.
-            worker.inflight_slice_set.erase(slice);
+            eraseInflightSet(worker, slice);
             releaseSliceQuota(slice, post_ts);
             if (slice->task->cancel_requested.load(std::memory_order_acquire)) {
                 // Canceled after admit() armed a probe/trial and HW rejected
@@ -1193,7 +1228,7 @@ void Workers::expireTimedOutSlices(WorkerContext& worker, uint64_t now_ns) {
             }
         }
     }
-    for (auto& slice : slice_to_remove) worker.inflight_slice_set.erase(slice);
+    for (auto& slice : slice_to_remove) eraseInflightSet(worker, slice);
 }
 
 void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
@@ -1226,7 +1261,7 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
     } sweep{this, &worker, static_cast<uint64_t>(poll_ts)};
     // The lane that enqueued this slice owns its set entry; with a
     // shared queue pair that is not necessarily this one.
-    if (routeSetRemoval(worker, slice)) worker.inflight_slice_set.erase(slice);
+    if (routeSetRemoval(worker, slice)) eraseInflightSet(worker, slice);
     auto ep = slice->ep_weak_ptr.lock();
     double enqueue_lat = (slice->submit_ts - slice->enqueue_ts) / 1000.0;
     double inflight_lat = (poll_ts - slice->submit_ts) / 1000.0;
@@ -1564,7 +1599,7 @@ void Workers::asyncPollCq() {
                         run_qp = qp_idx;
 
                         if (routeSetRemoval(worker, slice)) {
-                            worker.inflight_slice_set.erase(slice);
+                            eraseInflightSet(worker, slice);
                         }
                         const double sample_lat_sec =
                             (poll_ts - slice->submit_ts) / 1e9;
@@ -1679,6 +1714,7 @@ void Workers::workerThread(int thread_id) {
         auto inflight_slices =
             worker.inflight_slices.load(std::memory_order_relaxed);
         if (inflight_slices ||
+            worker.reclaim_pending.load(std::memory_order_acquire) ||
             current_ts - grace_ts <
                 transport_->params_->workers.grace_period_ns) {
             asyncPostSend();
@@ -1691,13 +1727,18 @@ void Workers::workerThread(int thread_id) {
                 last_perf_logging_ts = current_ts;
             }
         } else {
+            drainReclaimed(worker);
             std::unique_lock<std::mutex> lock(worker.mutex);
             worker.in_suspend = true;
             worker.cv.wait(lock, [&]() -> bool {
-                return !running_ || worker.inflight_slices.load(
-                                        std::memory_order_acquire) > 0;
+                return !running_ ||
+                       worker.inflight_slices.load(std::memory_order_acquire) >
+                           0 ||
+                       worker.reclaim_pending.load(std::memory_order_acquire);
             });
             worker.in_suspend = false;
+            lock.unlock();
+            drainReclaimed(worker);
         }
     }
 }

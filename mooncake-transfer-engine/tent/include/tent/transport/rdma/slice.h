@@ -188,6 +188,12 @@ struct RdmaSlice {
     // can still be reading the slice, so the storage must outlive the
     // batch: see RdmaTransport::freeSubBatch() and Workers::handleCompletion().
     std::atomic<int> completions_owed{0};
+    // Number of worker inflight_slice_set instances currently holding this
+    // slice. While nonzero, at least one worker lane still has a raw pointer
+    // to this slice in its set (and possibly in its reclaimed queue), so the
+    // storage must outlive the batch in orphan_slices_ rather than returning
+    // to the slab.
+    std::atomic<int> inflight_set_refs{0};
     TransferStatusEnum word = TransferStatusEnum::INITIAL;
     int qp_index = 0;
     // Worker lane that enqueued this slice: the one whose inflight_slice_set
