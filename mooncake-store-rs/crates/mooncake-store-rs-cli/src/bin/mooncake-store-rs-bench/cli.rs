@@ -51,6 +51,10 @@ pub struct GlobalArgs {
     pub max_pending_publications: Option<usize>,
     #[arg(long, env = "MC_STORE_RS_MAX_PENDING_PUBLICATION_BYTES")]
     pub max_pending_publication_bytes: Option<u64>,
+    #[arg(long, env = "MC_STORE_RS_METADATA_MEMORY_BUDGET_BYTES")]
+    pub metadata_memory_budget_bytes: Option<usize>,
+    #[arg(long, env = "MC_STORE_RS_MAX_ROUTE_ENTRIES")]
+    pub max_route_entries: Option<usize>,
     #[arg(long, default_value = "bench", env = "MC_STORE_RS_TENANT")]
     pub tenant: String,
     #[arg(long, env = "MC_STORE_RS_TRACE_FILTER")]
