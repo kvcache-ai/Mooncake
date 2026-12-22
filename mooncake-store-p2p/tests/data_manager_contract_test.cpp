@@ -1015,6 +1015,7 @@ TEST_F(DataManagerContractTest, ObservesLocalAndDirectTransferWritesOnce) {
     std::vector<bool> observed_host;
     dm().SetWriteInputObserver(
         [&](std::string_view key, std::span<const Slice> slices, bool host) {
+            EXPECT_TRUE(dm().Exist(std::string(key)));
             observed_keys.emplace_back(key);
             auto& payload = observed_payloads.emplace_back();
             for (const auto& slice : slices) {
@@ -1024,6 +1025,10 @@ TEST_F(DataManagerContractTest, ObservesLocalAndDirectTransferWritesOnce) {
         });
 
     ASSERT_TRUE(Put("observed_local", local_payload).has_value());
+    EXPECT_EQ(observed_keys, (std::vector<std::string>{"observed_local"}));
+    const auto duplicate = Put("observed_local", MakePayload(256, 'x'));
+    ASSERT_FALSE(duplicate);
+    EXPECT_EQ(duplicate.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
     EXPECT_EQ(observed_keys, (std::vector<std::string>{"observed_local"}));
 
     auto pre = dm().PreWrite("observed_remote", remote_payload.size());

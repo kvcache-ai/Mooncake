@@ -1315,10 +1315,9 @@ void DataManager::NotifyRemoveReplica(const std::string& key,
     }
 }
 
-tl::expected<void, ErrorCode> DataManager::CommitBlock(const std::string& key,
-                                                       TilerManager& tiler,
-                                                       CompletedBlock&& block,
-                                                       size_t size_bytes) {
+tl::expected<void, ErrorCode> DataManager::CommitBlock(
+    const std::string& key, TilerManager& tiler, CompletedBlock&& block,
+    size_t size_bytes, std::span<const Slice> source) {
     CompletedBlock owned = std::move(block);
 
     for (uint32_t attempt = 0; attempt < config_.max_registration_retry;
@@ -1328,7 +1327,8 @@ tl::expected<void, ErrorCode> DataManager::CommitBlock(const std::string& key,
             return tl::make_unexpected(registration.error());
         }
         const BlockRegistrationHandle handle = registration.value();
-        BlockId block_id;
+        // Pin the payload until the observer has copied it, even after detach.
+        ImmutableBlock committed;
 
         {
             auto guard = handle.LockMutation();
@@ -1346,7 +1346,7 @@ tl::expected<void, ErrorCode> DataManager::CommitBlock(const std::string& key,
             if (!registered) {
                 return tl::make_unexpected(registered.error());
             }
-            block_id = registered->Id();
+            committed = std::move(*registered);
         }
         // Everything below runs with the mutation guard released. Publishing
         // under it would push into an event queue -- and, on a full queue, run
@@ -1362,11 +1362,23 @@ tl::expected<void, ErrorCode> DataManager::CommitBlock(const std::string& key,
         // hot-key reporting without inflating the read heat that triggers
         // promotion from a slower tier.
         frequency_tracker_->OnCommit(handle.Id(), key);
-        tiler.NotifyRegistered(handle, block_id, size_bytes);
+        tiler.NotifyRegistered(handle, committed.Id(), size_bytes);
         // A commit of a key rectify recently asked Master to drop means that
         // miss was a false positive.
         NoteCommitForRectifyWitness(key);
         NotifyAddReplica(key, tiler.Id(), size_bytes);
+        if (write_input_observer_) {
+            if (!source.empty()) {
+                NotifyWriteInput(key, source);
+            } else if (auto* data = committed.DataHandleForCopy();
+                       data && data->DirectCpuAccess()) {
+                if (const auto address = committed.GetTransferAddress()) {
+                    NotifyWriteInput(key,
+                                     reinterpret_cast<void*>(address->addr),
+                                     size_bytes);
+                }
+            }
+        }
         return {};
     }
 
@@ -1447,8 +1459,6 @@ tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> DataManager::Put(
 
     auto guard = lifecycle_->Acquire();
     if (!guard) return tl::make_unexpected(guard.error());
-
-    NotifyWriteInput(key, slices);
 
     // Claim the key before allocating anything: N concurrent writers of the
     // same key then produce exactly one allocation.
@@ -1538,7 +1548,7 @@ tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> DataManager::Put(
         if (!completed) return tl::make_unexpected(completed.error());
 
         return CommitBlock(owned_key, *tiler, std::move(completed.value()),
-                           size_bytes);
+                           size_bytes, slices);
     };
     return DispatchLocalTask(CallableTaskHandle<void>::Create(std::move(task)));
 }
@@ -2020,14 +2030,6 @@ tl::expected<void, ErrorCode> DataManager::WriteCommit(
         completed = std::move(std::get<CompletedBlock>(detached->transaction));
     } else {
         auto& block = std::get<MutableBlock>(detached->transaction);
-        auto* data = block.DataHandleForCopy();
-        if (data && data->DirectCpuAccess()) {
-            if (const auto address = block.GetTransferAddress(); address) {
-                NotifyWriteInput(owned_key,
-                                 reinterpret_cast<void*>(address->addr),
-                                 block.Size());
-            }
-        }
         auto finished = std::move(block).Complete(owned_key);
         if (!finished) return tl::make_unexpected(finished.error());
         completed = std::move(finished.value());

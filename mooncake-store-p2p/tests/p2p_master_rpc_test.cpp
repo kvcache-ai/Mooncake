@@ -179,11 +179,46 @@ TEST_F(P2PMasterRpcTest, KvcsMetadataRoundTripLeavesOrdinaryRoutesUnchanged) {
     EXPECT_EQ(routes[2].error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
-TEST_F(P2PMasterRpcTest, KvcsProbeRpcAndMasterHttpSwitch) {
+TEST_F(P2PMasterRpcTest, MetadataQueriesFallBackToLegacyMaster) {
+    ASSERT_TRUE(Publish("ordinary", first_.id, 64));
+    coro_rpc::coro_rpc_server legacy(2, 0, "127.0.0.1");
+    legacy.register_handler<&P2PMasterRpcService::ServiceReady,
+                            &P2PMasterRpcService::HeartbeatServiceReady,
+                            &P2PMasterRpcService::BatchExistKey,
+                            &P2PMasterRpcService::GetReadRoute>(service_.get());
+    auto started = legacy.async_start();
+    ASSERT_FALSE(started.hasResult());
+    P2PMasterClient client(generate_uuid());
+    ASSERT_EQ(client.Connect("127.0.0.1:" + std::to_string(legacy.port())),
+              ErrorCode::OK);
+
+    const std::vector<std::string_view> keys{"ordinary", "missing", "ordinary"};
+    const auto exists =
+        client.BatchQueryMetadata({keys, P2PMetadataQuery::EXISTS});
+    ASSERT_EQ(exists.size(), keys.size());
+    ASSERT_TRUE(exists[0]);
+    ASSERT_TRUE(exists[1]);
+    ASSERT_TRUE(exists[2]);
+    EXPECT_EQ(*exists[0], 1u);
+    EXPECT_EQ(*exists[1], 0u);
+    EXPECT_EQ(*exists[2], 1u);
+
+    const auto sizes =
+        client.BatchQueryMetadata({keys, P2PMetadataQuery::OBJECT_SIZE});
+    ASSERT_EQ(sizes.size(), keys.size());
+    ASSERT_TRUE(sizes[0]);
+    ASSERT_FALSE(sizes[1]);
+    ASSERT_TRUE(sizes[2]);
+    EXPECT_EQ(*sizes[0], 64u);
+    EXPECT_EQ(sizes[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_EQ(*sizes[2], 64u);
+}
+
+TEST_F(P2PMasterRpcTest, KvcsProbeRpcAndStartupOnlyConfig) {
     ASSERT_TRUE(service_->init());
     const auto config_url =
         "http://127.0.0.1:" + std::to_string(service_->GetHttpPort()) +
-        "/kvcs/config?enabled=";
+        "/kvcs/config?enabled=false";
     ASSERT_TRUE(Publish("cold", first_.id, 64));
     const P2PKvcsLayout layout{128, 32, {1, 2}};
     const auto registered =
@@ -197,17 +232,9 @@ TEST_F(P2PMasterRpcTest, KvcsProbeRpcAndMasterHttpSwitch) {
     ASSERT_EQ(first->size(), 1u);
     EXPECT_EQ(first->front().key, "cold");
     EXPECT_EQ(first->front().layout, layout);
-    EXPECT_EQ(HttpPostForTest(config_url + "invalid").status, 400);
-    const auto off = HttpPostForTest(config_url + "false");
-    ASSERT_EQ(off.status, 200);
-    EXPECT_EQ(off.body, "{\"enabled\":false}");
-    auto disabled = client_->PullKvcsProbeBatch();
-    ASSERT_FALSE(disabled);
-    EXPECT_EQ(disabled.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(HttpPostForTest(config_url).status, 404);
 
-    const auto on = HttpPostForTest(config_url + "true");
-    ASSERT_EQ(on.status, 200);
-    EXPECT_EQ(on.body, "{\"enabled\":true}");
+    // A rejected POST neither disables the index nor resets the probe cursor.
     auto next = client_->PullKvcsProbeBatch();
     ASSERT_TRUE(next);
     ASSERT_EQ(next->size(), 1u);

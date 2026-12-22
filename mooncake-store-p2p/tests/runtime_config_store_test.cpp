@@ -115,6 +115,19 @@ std::string RuntimeConfigTest::master_address_;
 std::shared_ptr<P2PClientService> RuntimeConfigTest::client_ = nullptr;
 std::string RuntimeConfigTest::http_base_url_;
 
+TEST_F(RuntimeConfigTest, KvcsEnablementIsStartupOnly) {
+    const auto before = HttpGet(Url("/kvcs/config"));
+    ASSERT_EQ(before.status, 200);
+    EXPECT_FALSE(ParseJson(before.body)["enabled"].asBool());
+    EXPECT_EQ(HttpPost(Url("/kvcs/config", "enabled=true")).status, 404);
+    EXPECT_EQ(
+        HttpPost(Url("/config/update"), R"({"kvcs_enabled":true})").status,
+        400);
+    const auto after = HttpGet(Url("/kvcs/config"));
+    ASSERT_EQ(after.status, 200);
+    EXPECT_EQ(after.body, before.body);
+}
+
 // ============================================================================
 // Store: construction defaults
 // ============================================================================

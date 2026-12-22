@@ -305,6 +305,11 @@ std::vector<tl::expected<bool, ErrorCode>> P2PMasterClient::BatchExistKey(
     auto result = invoke_batch_rpc<&P2PMasterRpcService::BatchExistKey, bool>(
         object_keys.size(), object_keys);
     timer.LogResponse("result=", result.size(), " keys");
+    if (result.size() != object_keys.size()) {
+        LOG(ERROR) << "BatchExistKey RPC returned inconsistent result";
+        result.assign(object_keys.size(),
+                      tl::make_unexpected(ErrorCode::RPC_FAIL));
+    }
     return result;
 }
 
@@ -339,12 +344,43 @@ std::vector<tl::expected<uint64_t, ErrorCode>>
 P2PMasterClient::BatchQueryMetadata(const P2PBatchQueryMetadataRequest& req) {
     if (req.keys.empty()) return {};
     auto results =
-        invoke_batch_rpc<&P2PMasterRpcService::BatchQueryMetadata, uint64_t>(
-            req.keys.size(), req);
+        invoke_batch_rpc<&P2PMasterRpcService::BatchQueryMetadata, uint64_t,
+                         /*OptionalHandler=*/true>(req.keys.size(), req);
     if (results.size() != req.keys.size()) {
         LOG(ERROR) << "BatchQueryMetadata RPC returned inconsistent result";
         return std::vector<tl::expected<uint64_t, ErrorCode>>(
             req.keys.size(), tl::make_unexpected(ErrorCode::RPC_FAIL));
+    }
+    if (results.front() ||
+        results.front().error() != ErrorCode::NOT_IMPLEMENTED) {
+        return results;
+    }
+
+    // Older Masters have only ordinary replica metadata.
+    if (req.query == P2PMetadataQuery::EXISTS) {
+        const auto exists = BatchExistKey(req.keys);
+        for (size_t i = 0; i < exists.size(); ++i) {
+            if (exists[i]) {
+                results[i] = static_cast<uint64_t>(*exists[i]);
+            } else {
+                results[i] = tl::make_unexpected(exists[i].error());
+            }
+        }
+    } else if (req.query == P2PMetadataQuery::OBJECT_SIZE) {
+        for (size_t i = 0; i < req.keys.size(); ++i) {
+            const auto routes = GetReadRoute(req.keys[i], {});
+            if (!routes) {
+                results[i] = tl::make_unexpected(routes.error());
+            } else if (routes->empty()) {
+                LOG(ERROR) << "Empty read route, key=" << req.keys[i];
+                results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            } else {
+                results[i] = routes->front().object_size;
+            }
+        }
+    } else {
+        results.assign(req.keys.size(),
+                       tl::make_unexpected(ErrorCode::INVALID_PARAMS));
     }
     return results;
 }

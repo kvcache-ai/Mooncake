@@ -223,7 +223,8 @@ class P2PMasterClient final {
             client_accessor_, std::forward<Args>(args)...);
     }
 
-    template <auto ServiceMethod, typename ResultType, typename... Args>
+    template <auto ServiceMethod, typename ResultType,
+              bool OptionalHandler = false, typename... Args>
     [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
     invoke_batch_rpc(size_t input_size, Args&&... args) {
         auto pool = client_accessor_.GetClientPool();
@@ -256,6 +257,15 @@ class P2PMasterClient final {
                 }
                 auto result = co_await std::move(ret.value());
                 if (!result) {
+                    if constexpr (OptionalHandler) {
+                        if (result.error().code ==
+                            coro_rpc::errc::function_not_registered) {
+                            co_return std::vector<
+                                tl::expected<ResultType, ErrorCode>>(
+                                input_size, tl::make_unexpected(
+                                                ErrorCode::NOT_IMPLEMENTED));
+                        }
+                    }
                     LOG(ERROR)
                         << "Batch RPC call failed: " << result.error().msg;
                     std::vector<tl::expected<ResultType, ErrorCode>>

@@ -572,7 +572,6 @@ ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
     }
     const bool enable_kvcs =
         has_kvcs_config && runtime_config["kvcs_enabled"].asBool();
-    host_only_transport_ = config.protocol == "tcp" || config.protocol == "shm";
 
     // 1. Initialize transfer engine (local operation, no master dependency)
     auto err = InitTransferEngine(config);
@@ -1065,7 +1064,6 @@ tl::expected<void, ErrorCode> P2PClientService::RegisterSharedHostBuffer(
 }
 
 bool P2PClientService::IsHostMemory(std::span<const Slice> slices) const {
-    if (host_only_transport_) return true;
     std::lock_guard lock(host_buffers_mutex_);
     auto contains = [](const Slice& slice, uintptr_t base, size_t length) {
         const auto addr = reinterpret_cast<uintptr_t>(slice.ptr);
@@ -2563,7 +2561,7 @@ P2PClientService::BatchGet(const std::vector<std::string>& keys,
         if (!buffer) return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         std::vector<Slice> slices{{buffer->ptr(), size}};
         if (!IsHostMemory(slices)) {
-            return tl::make_unexpected(ErrorCode::NOT_IMPLEMENTED);
+            return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
         handle.read_buf = std::make_shared<BufferHandle>(std::move(*buffer));
         return slices;
@@ -2628,7 +2626,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> P2PClientService::BatchGet(
         }
         if (remaining) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         if (!IsHostMemory(slices)) {
-            return tl::make_unexpected(ErrorCode::NOT_IMPLEMENTED);
+            return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
         return slices;
     };
@@ -3458,24 +3456,7 @@ P2PClientService::AsyncResolveRoutesFromMaster(
 
 tl::expected<bool, ErrorCode> P2PClientService::IsExist(
     const std::string& key) {
-    auto guard = AcquireInflightGuard();
-    if (!guard.is_valid()) {
-        LOG(ERROR) << "client is shutting down";
-        return tl::unexpected(ErrorCode::SHUTTING_DOWN);
-    }
-
-    // Check local first
-    if (data_manager_ != nullptr && data_manager_->Exist(key)) {
-        return true;
-    }
-
-    // DEGRADED: skip Master fallback, return local-only result
-    if (IsLocalService()) {
-        return false;
-    }
-
-    // Fallback to master
-    return master_client_.ExistKey(key);
+    return BatchIsExist({key}).front();
 }
 
 std::vector<tl::expected<bool, ErrorCode>> P2PClientService::BatchIsExist(
@@ -4274,32 +4255,6 @@ void P2PClientService::RegisterRuntimeConfigHttpMethods() {
             status["enabled"] = kvcs_peer_->IsEnabled();
             respond_json(resp, status);
         });
-    http_server_->set_http_handler<POST>(
-        "/kvcs/config",
-        [this, respond_json](coro_http_request& req, coro_http_response& resp) {
-            const auto value = req.get_query_value("enabled");
-            if (value != "true" && value != "false") {
-                resp.set_status_and_content(status_type::bad_request,
-                                            "enabled must be true or false");
-                return;
-            }
-            auto guard = AcquireInflightGuard();
-            if (!guard.is_valid()) {
-                resp.set_status_and_content(status_type::service_unavailable,
-                                            "Client is shutting down");
-                return;
-            }
-            const bool enabled = value == "true";
-            const auto result = kvcs_peer_->SetEnabled(enabled);
-            if (result != ErrorCode::OK) {
-                resp.set_status_and_content(status_type::service_unavailable,
-                                            toString(result));
-                return;
-            }
-            Json::Value status;
-            status["enabled"] = enabled;
-            respond_json(resp, status);
-        });
 
     // GET /config — all config
     http_server_->set_http_handler<GET>(
@@ -4334,7 +4289,8 @@ void P2PClientService::RegisterRuntimeConfigHttpMethods() {
             if (json.isObject() && json.isMember("kvcs_enabled")) {
                 resp.set_status_and_content(
                     status_type::bad_request,
-                    "Use POST /kvcs/config?enabled=true or false");
+                    "kvcs_enabled is startup-only; update the startup config "
+                    "and restart");
                 return;
             }
             if (!runtime_config_store_->loadFromJson(json)) {

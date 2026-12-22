@@ -461,18 +461,32 @@ TEST_F(P2PRealClientTest, ColdMetadataRequiresPeerOptIn) {
 
     const std::vector<std::string> keys{"cold", "ready_0", "missing", "cold"};
     EXPECT_EQ(clients_[0]->batchIsExist(keys), (std::vector<int>{1, 1, 0, 1}));
+    EXPECT_EQ(clients_[0]->isExist("cold"), 1);
     EXPECT_EQ(clients_[0]->getSize("cold"), 128);
     EXPECT_TRUE(clients_[0]->get_replica_desc("cold").empty());
 
     EXPECT_EQ(clients_[1]->batchIsExist(keys), (std::vector<int>{0, 1, 0, 0}));
+    EXPECT_EQ(clients_[1]->isExist("cold"), 0);
     EXPECT_EQ(clients_[1]->getSize("ready_0"), 5);
     EXPECT_EQ(clients_[1]->getSize("cold"), toInt(ErrorCode::OBJECT_NOT_FOUND));
     ExpectValue(clients_[0]->get_buffer("cold"), std::string(128, 'k'));
-    std::string into(144, '\0');
-    EXPECT_EQ(
-        clients_[0]->batch_get_into({"cold"}, {into.data()}, {into.size()}),
-        (std::vector<int64_t>{128}));
-    EXPECT_EQ(into, std::string(128, 'k') + std::string(16, '\0'));
+
+    std::string unknown(144, '\0');
+    const auto not_found = toInt(ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_EQ(clients_[0]->get_into("cold", unknown.data(), unknown.size()),
+              not_found);
+    EXPECT_EQ(clients_[0]->batch_get_into({"cold"}, {unknown.data()},
+                                          {unknown.size()}),
+              (std::vector<int64_t>{not_found}));
+    EXPECT_EQ(unknown, std::string(144, '\0'));
+
+    auto known = service->local_buffer_allocator_->allocate(144);
+    ASSERT_TRUE(known);
+    std::memset(known->ptr(), 0, 144);
+    EXPECT_EQ(clients_[0]->batch_get_into({"cold"}, {known->ptr()}, {144}),
+              (std::vector<int64_t>{128}));
+    EXPECT_EQ(std::string_view(static_cast<const char*>(known->ptr()), 144),
+              std::string(128, 'k') + std::string(16, '\0'));
     ASSERT_EQ(service->kvcs_peer_->SetEnabled(false), ErrorCode::OK);
     EXPECT_EQ(clients_[0]->getSize("cold"), toInt(ErrorCode::OBJECT_NOT_FOUND));
     EXPECT_EQ(clients_[0]->getSize("ready_0"), 5);
@@ -534,6 +548,32 @@ TEST_F(P2PRealClientTest, ForwardTcpReceiverRecordsColdWrite) {
 
 TEST_F(P2PRealClientTest, ReverseTcpReceiverRecordsColdWrite) {
     CheckReceiverColdWrite(TransferDirectionMode::REVERSE);
+}
+
+TEST_F(P2PRealClientTest, RejectedDuplicateCannotPopulateColdTier) {
+    ASSERT_NO_FATAL_FAILURE(StartClients(1, "127.0.0.1", 0,
+                                         TransferDirectionMode::REVERSE,
+                                         LocalTransferMode::TE,
+                                         /*enable_kvcs_on_master=*/true));
+    auto storage = std::make_shared<FakeColdStorage>();
+    ASSERT_NO_FATAL_FAILURE(EnableFakeColdPeer(0, storage));
+    P2PMasterClient observer(generate_uuid());
+    ASSERT_EQ(observer.Connect(master_.master_address()), ErrorCode::OK);
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+
+    const std::string key = "ready_0";
+    const std::string rejected = "duplicate";
+    // Public PUT acknowledges duplicates without replacing the ordinary value.
+    ASSERT_EQ(clients_[0]->put(key, rejected, local), 0);
+    const std::string marker = "marker";
+    ASSERT_EQ(clients_[0]->put("duplicate_test_marker", marker, local), 0);
+    ASSERT_TRUE(
+        WaitForColdLayout(observer, "duplicate_test_marker", marker.size()));
+    ExpectValue(clients_[0]->get_buffer(key), "ready");
+    ASSERT_EQ(clients_[0]->remove(key), 0);
+    ASSERT_TRUE(WaitForOrdinaryRemoval(observer, key));
+    EXPECT_EQ(clients_[0]->get_buffer(key), nullptr);
 }
 
 TEST_F(P2PRealClientTest, FailedColdWriteLeavesOrdinaryReplicaReadable) {

@@ -13,6 +13,7 @@
 #include <cstring>
 #include <exception>
 #include <future>
+#include <limits>
 #include <mutex>
 #include <queue>
 #include <span>
@@ -41,7 +42,7 @@ constexpr std::string_view kPartSuffix = ".part_";
 constexpr int kMaxBatchKeys = 64;
 constexpr int kMaxWorkers = 128;
 constexpr size_t kPutIovLimit = 32;
-constexpr auto kProbeTimePerItem = std::chrono::microseconds(100);
+constexpr int kMaxProbeItemsPerSec = std::numeric_limits<int>::max();
 
 struct OperationTuning {
     int batch_keys;
@@ -54,6 +55,8 @@ struct KvcsTuning {
     OperationTuning read;
     OperationTuning write;
     OperationTuning query;
+    int probe_min_items_per_sec;
+    int probe_max_items_per_sec;
 };
 
 // In the pinned SDK, a positive deadline can return from PUT before the ring
@@ -271,7 +274,8 @@ class BatchExecutor {
                 std::lock_guard lock(mutex_);
                 --in_flight_;
             }
-            room_.notify_one();
+            // A waiter whose deadline just expired cannot take this slot.
+            room_.notify_all();
         }
     }
 
@@ -299,21 +303,17 @@ struct PendingBatches {
 
 class ProbeBudget {
    public:
+    ProbeBudget(int min_rate, int max_rate)
+        : min_rate_(min_rate), max_rate_(max_rate) {}
+
     class ForegroundRead {
        public:
         explicit ForegroundRead(ProbeBudget& budget) : budget_(budget) {
-            std::lock_guard lock(budget_.mutex_);
-            ++budget_.readers_;
+            budget_.ChangeReaders(true);
         }
         ForegroundRead(const ForegroundRead&) = delete;
         ForegroundRead& operator=(const ForegroundRead&) = delete;
-        ~ForegroundRead() {
-            {
-                std::lock_guard lock(budget_.mutex_);
-                if (--budget_.readers_ != 0) return;
-            }
-            budget_.changed_.notify_all();
-        }
+        ~ForegroundRead() { budget_.ChangeReaders(false); }
 
        private:
         ProbeBudget& budget_;
@@ -324,24 +324,64 @@ class ProbeBudget {
         for (;;) {
             const auto now = Clock::now();
             if (now >= deadline) return false;
-            if (readers_ != 0) {
-                changed_.wait_until(lock, deadline,
-                                    [this] { return readers_ == 0; });
-            } else if (now < next_) {
-                changed_.wait_until(lock, std::min(deadline, next_));
-            } else {
-                next_ = now + std::chrono::ceil<Clock::duration>(
-                                  kProbeTimePerItem * count);
+            const auto ready = ReadyAt(Rate());
+            if (now >= ready) {
+                // Charge only the admitted batch. Idle time cannot buy a burst.
+                charge_ = count * kUnitsPerItem;
+                charged_at_ = now;
                 return true;
             }
+            changed_.wait_until(lock, std::min(deadline, ready));
         }
     }
 
    private:
-    std::mutex mutex_;  // Protects readers_ and next_.
+    // One item costs 1e9 units so a rate in items/sec pays that many units
+    // per nanosecond. Only one batch's charge can be outstanding.
+    static constexpr int64_t kUnitsPerItem = 1'000'000'000;
+
+    int Rate() const { return readers_ == 0 ? max_rate_ : min_rate_; }
+
+    Deadline ReadyAt(int rate) const {
+        const auto delay =
+            std::chrono::nanoseconds((charge_ + rate - 1) / rate);
+        return charged_at_ + std::chrono::ceil<Clock::duration>(delay);
+    }
+
+    void ChangeReaders(bool entering) {
+        {
+            std::lock_guard lock(mutex_);
+            const int old_rate = Rate();
+            if (entering) {
+                ++readers_;
+            } else {
+                --readers_;
+            }
+            if (old_rate == Rate()) return;
+
+            // Apply the new rate only to the unpaid charge. Check for full
+            // payment first so elapsed * old_rate is bounded by the charge.
+            const auto now = Clock::now();
+            if (now >= ReadyAt(old_rate)) {
+                charge_ = 0;
+            } else {
+                const auto elapsed =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        now - charged_at_);
+                charge_ -= elapsed.count() * old_rate;
+            }
+            charged_at_ = now;
+        }
+        changed_.notify_all();
+    }
+
+    const int min_rate_;
+    const int max_rate_;
+    std::mutex mutex_;  // Protects readers_, charge_ and charged_at_.
     std::condition_variable changed_;
     size_t readers_ = 0;
-    Deadline next_ = Deadline::min();
+    int64_t charge_ = 0;
+    Deadline charged_at_ = Deadline::min();
 };
 
 using Scratch = std::unique_ptr<std::byte[]>;
@@ -402,6 +442,8 @@ class NativeDriver final : public P2PKvcsDriver {
           data_(std::move(data)),
           probe_(std::move(probe)),
           opts_{.mountpoint_index = mountpoint_index},
+          budget_(tuning.probe_min_items_per_sec,
+                  tuning.probe_max_items_per_sec),
           tuning_(tuning),
           reads_(tuning.read.window),
           writes_(tuning.write.window),
@@ -656,8 +698,22 @@ tl::expected<KvcsTuning, ErrorCode> ReadTuning() {
                           kMaxBatchKeys),
                   Setting("MOONCAKE_KVCS_QUERY_WORKERS", 128, kMaxWorkers),
                   Setting("MOONCAKE_KVCS_SIMPLE_WORKERS", 32, kMaxWorkers)},
+        .probe_min_items_per_sec =
+            Setting("MOONCAKE_KVCS_PROBE_MIN_ITEMS_PER_SEC", 2500,
+                    kMaxProbeItemsPerSec),
+        .probe_max_items_per_sec =
+            Setting("MOONCAKE_KVCS_PROBE_MAX_ITEMS_PER_SEC", 10000,
+                    kMaxProbeItemsPerSec),
     };
-    if (tuning.max_batch_keys == 0) {
+    if (tuning.max_batch_keys == 0 || tuning.probe_min_items_per_sec == 0 ||
+        tuning.probe_max_items_per_sec == 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (tuning.probe_min_items_per_sec > tuning.probe_max_items_per_sec) {
+        LOG(ERROR) << "MOONCAKE_KVCS_PROBE_MIN_ITEMS_PER_SEC="
+                   << tuning.probe_min_items_per_sec
+                   << " exceeds MOONCAKE_KVCS_PROBE_MAX_ITEMS_PER_SEC="
+                   << tuning.probe_max_items_per_sec;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     for (const auto* operation : {&tuning.read, &tuning.write, &tuning.query}) {

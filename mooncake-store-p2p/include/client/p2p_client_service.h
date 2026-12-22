@@ -735,7 +735,6 @@ class P2PClientService final {
     int metric_sync_heartbeat_count_ = 0;
     P2PMasterClient master_client_;
     std::unique_ptr<P2PKvcsPeer> kvcs_peer_;
-    bool host_only_transport_ = false;
     mutable std::mutex host_buffers_mutex_;
     std::map<uintptr_t, size_t> shared_host_buffers_;
     uint16_t client_rpc_port_ = 0;

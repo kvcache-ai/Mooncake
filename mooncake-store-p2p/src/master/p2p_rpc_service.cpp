@@ -154,30 +154,6 @@ void P2PMasterRpcService::RegisterHttpHandlers() {
                 status_type::ok, std::to_string(master_service_.GetKeyCount()));
         });
 
-    // Process-local control on the same trusted management surface as stepdown.
-    http_server_.set_http_handler<
-        POST>("/kvcs/config", [this](coro_http_request& req,
-                                     coro_http_response& resp) {
-        resp.add_header("Content-Type", "application/json; charset=utf-8");
-        const auto value = req.get_query_value("enabled");
-        if (value != "true" && value != "false") {
-            resp.set_status_and_content(
-                status_type::bad_request,
-                "{\"error\":\"enabled must be true or false\"}");
-            return;
-        }
-        const bool enabled = value == "true";
-        if (!master_service_.SetKvcsEnabled(enabled)) {
-            resp.set_status_and_content(
-                status_type::bad_request,
-                "{\"error\":\"enablement requires kvcs_index_max_bytes > 0\"}");
-            return;
-        }
-        resp.set_status_and_content(
-            status_type::ok,
-            enabled ? "{\"enabled\":true}" : "{\"enabled\":false}");
-    });
-
     http_server_.set_http_handler<
         POST>("/ha/stepdown", [this](coro_http_request& req,
                                      coro_http_response& resp) {

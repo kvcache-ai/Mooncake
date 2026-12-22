@@ -274,10 +274,9 @@ The Master and Dummy-only processes do not load the SDK.
   `default`, at most 64 bytes). `MOONCAKE_KVCS_EFC_SOCKET` defaults to
   `/var/run/kvcs/efc-grpc.sock`; `MOONCAKE_KVCS_MOUNTPOINT_INDEX` defaults to
   `1` and accepts a `uint32` index.
-- Use `POST /kvcs/config?enabled=true` (or `false`) on each process's
-  management HTTP endpoint to toggle admission without restarting. Disabling
-  the Master preserves its index and probe cursor; disabling a Peer drops
-  queued cold work and waits for submitted work to drain.
+- `kvcs_enabled` is startup-only on both Master and Real Peer. Edit the
+  startup configuration and restart the corresponding process to change it.
+  The Real Peer's `GET /kvcs/config` reports the effective state.
 
 Real Peers read the following environment variables when creating the KVCS
 backend. An unset or empty value uses the default. Set a positive decimal
@@ -296,6 +295,15 @@ preventing ordinary P2P service.
 | `MOONCAKE_KVCS_GET_WORKERS` | 64 | 1–128 | SDK GET workers in the shared GET/PUT client |
 | `MOONCAKE_KVCS_SET_WORKERS` | 32 | 1–128 | SDK SET workers in the shared GET/PUT client |
 | `MOONCAKE_KVCS_SIMPLE_WORKERS` | 32 | 1–128 | SDK SIMPLE workers in the Query client |
+| `MOONCAKE_KVCS_PROBE_MIN_ITEMS_PER_SEC` | 2500 | 1–2147483647 | Probe submission rate while foreground KVCS reads are active |
+| `MOONCAKE_KVCS_PROBE_MAX_ITEMS_PER_SEC` | 10000 | 1–2147483647 | Probe submission rate while no foreground KVCS read is active |
+
+Set the minimum rate no higher than the maximum. All probe workers in one Real
+Peer share a budget measured in physical KVCS items (including object parts),
+not logical keys. The budget paces submissions, not SDK completions. The Peer
+also retains the existing 10,000 logical keys/sec limit on Master scan batches.
+On a one-part workload, raising the idle budget above that limit cannot increase
+the scan rate; the limit does not cap the number of physical parts per second.
 
 The three application windows are independent. The GET/PUT client always
 allocates `MAX_KEYS_PER_BATCH` slots per ring, even if it submits smaller
@@ -306,9 +314,13 @@ fit smaller budgets.
 
 Ordinary replicas take precedence. Only a definitive ordinary miss can use a
 cold layout; replica descriptions and ordinary removal do not include the cold
-tier. Cold writes are asynchronous and require CPU-accessible input; the Peer
-skips writes when it cannot establish that memory is host-accessible or when
-its queue is full. All parts must succeed before the cold layout is registered.
+tier. If an older Master with the same Store protocol version does not expose
+`BatchQueryMetadata`, Exists and GetSize use ordinary metadata only. Cold
+writes are asynchronous, begin only after the ordinary write commits, and
+are skipped on a full queue. Cold reads and writes use only known
+CPU-accessible buffers, such as Real Peer allocations and mapped Dummy shared
+memory; a caller's transport protocol does not establish memory type. All
+parts must succeed before the cold layout is registered.
 
 Before enabling the cold tier, verify that the configured mountpoint can read
 and write the shared backend. SDK 1.0.2 can report some backend errors as missing,
@@ -317,4 +329,4 @@ On a ready mountpoint the cold tier uses the SDK's per-key miss status for
 reads and reconciliation. Reported errors and timeouts do not remove entries.
 An application deadline stops new submissions and discards late results; it does
 not cancel SDK calls. In-flight calls are drained before releasing buffers or
-completing a disable request.
+shutting down the Real Peer.

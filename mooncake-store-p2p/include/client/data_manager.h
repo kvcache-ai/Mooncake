@@ -350,7 +350,8 @@ class DataManager final {
     using WriteInputObserver = std::function<void(
         std::string_view, std::span<const Slice>, bool known_host)>;
 
-    // Install before publication; consume borrowed bytes synchronously.
+    // Install before publication; consume borrowed bytes of successful writes
+    // synchronously.
     void SetWriteInputObserver(WriteInputObserver observer) {
         write_input_observer_ = std::move(observer);
     }
@@ -404,10 +405,9 @@ class DataManager final {
         std::string_view key) const;
 
     /** Commit a completed block under a fresh canonical registration. */
-    tl::expected<void, ErrorCode> CommitBlock(const std::string& key,
-                                              TilerManager& tiler,
-                                              CompletedBlock&& block,
-                                              size_t size_bytes);
+    tl::expected<void, ErrorCode> CommitBlock(
+        const std::string& key, TilerManager& tiler, CompletedBlock&& block,
+        size_t size_bytes, std::span<const Slice> source = {});
 
     /**
      * @brief Resolve the tiler a forward write should land on.
