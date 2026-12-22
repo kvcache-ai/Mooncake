@@ -1683,6 +1683,43 @@ WrappedMasterService::BatchRevokeSharedKv(
     return results;
 }
 
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchFinishLocalDiskPut(
+    const UUID& client_id, const std::vector<LocalDiskObjectRef>& objects,
+    bool commit, const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "BatchFinishLocalDiskPut");
+    const size_t total = objects.size();
+    auto& metrics = MasterMetricManager::instance();
+    commit ? metrics.inc_batch_put_end_requests(total)
+           : metrics.inc_batch_put_revoke_requests(total);
+    timer.LogRequest("client_id=", client_id, ", keys_count=", total,
+                     ", commit=", commit);
+    const auto req_tenant = master_service_.IsTenantQuotaEnabled()
+                                ? std::string_view(tenant_id)
+                                : TenantId::kDefaultValue;
+    auto results = WithRequestTenantBatch(
+        req_tenant, total, [&](const TenantId& resolved) {
+            return master_service_.BatchFinishLocalDiskPut(client_id, objects,
+                                                           commit, resolved);
+        });
+    size_t failures = 0;
+    for (const auto& r : results) {
+        if (!r.has_value()) ++failures;
+    }
+    if (failures > 0) {
+        if (failures == total) {
+            commit ? metrics.inc_batch_put_end_failures(failures)
+                   : metrics.inc_batch_put_revoke_failures(failures);
+        } else {
+            commit ? metrics.inc_batch_put_end_partial_success(failures)
+                   : metrics.inc_batch_put_revoke_partial_success(failures);
+        }
+    }
+    timer.LogResponse("result=", results.size(),
+                      " operations, failures=", failures);
+    return results;
+}
+
 tl::expected<void, ErrorCode> WrappedMasterService::InvalidateSharedKv(
     const std::string& key, const std::string& tenant_id,
     uint64_t expected_allocation_id) {
@@ -2541,6 +2578,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(MoveEnd);
     MOONCAKE_REGISTER_POOLED_RPC(MoveRevoke);
     MOONCAKE_REGISTER_POOLED_RPC(BatchRevokeSharedKv);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchFinishLocalDiskPut);
     MOONCAKE_REGISTER_POOLED_RPC(InvalidateSharedKv);
     MOONCAKE_REGISTER_POOLED_RPC(EvictDiskReplica);
     MOONCAKE_REGISTER_POOLED_RPC(EvictDiskReplicaIfCurrent);

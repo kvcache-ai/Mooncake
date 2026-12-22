@@ -395,20 +395,22 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityUsageAndWriteEndpoints) {
     LocalSsdManager manager;
     UUID client{1, 2};
     UUID no_endpoint_client{3, 4};
-    EXPECT_TRUE(manager.RegisterClient(client) == ErrorCode::OK);
+    EXPECT_FALSE(manager.RegisterClient(client).has_value());
     EXPECT_TRUE(manager.HasClient(client));
     EXPECT_FALSE(manager.GetWriteEndpoint(client).has_value());
-    EXPECT_TRUE(manager.RegisterClient(client, "ep-1:9000") ==
-                ErrorCode::SEGMENT_ALREADY_EXISTS);
+    EXPECT_FALSE(manager.RegisterClient(client, "ep-1:9000").has_value());
     EXPECT_EQ(manager.GetWriteEndpoint(client), "ep-1:9000");
-    EXPECT_TRUE(manager.RegisterClient(client) ==
-                ErrorCode::SEGMENT_ALREADY_EXISTS);
+    EXPECT_FALSE(manager.RegisterClient(client).has_value());
     EXPECT_EQ(manager.GetWriteEndpoint(client), "ep-1:9000");
-    EXPECT_TRUE(manager.RegisterClient(no_endpoint_client) == ErrorCode::OK);
+    EXPECT_FALSE(manager.RegisterClient(no_endpoint_client).has_value());
 
+    constexpr auto kStrict = LocalDiskCapacityPolicy::kStrictFree;
+    constexpr auto kEvict = LocalDiskCapacityPolicy::kAllowEviction;
+    constexpr auto kWriter = LocalDiskOwnerScope::kWriterOnly;
     EXPECT_EQ(manager.GetWriteEndpointClients(), std::vector<UUID>{client});
     ASSERT_TRUE(manager.ReportCapacity(no_endpoint_client, 1024));
-    EXPECT_FALSE(manager.TryReserveColdWrite(no_endpoint_client, 1));
+    EXPECT_FALSE(manager.Reserve(no_endpoint_client, 1, kStrict, kWriter));
+    EXPECT_FALSE(manager.Reserve(client, 1, kEvict, kWriter));
     const auto unchanged = manager.GetUsage(no_endpoint_client);
     ASSERT_TRUE(unchanged.has_value());
     EXPECT_EQ(unchanged->used_bytes, 0);
@@ -417,8 +419,12 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityUsageAndWriteEndpoints) {
     ASSERT_TRUE(change.has_value());
     EXPECT_EQ(change->previous_bytes, 0);
     EXPECT_EQ(change->current_bytes, 1024);
-    EXPECT_EQ(manager.TryReserveColdWrite(client, 600), "ep-1:9000");
-    EXPECT_FALSE(manager.TryReserveColdWrite(client, 500));
+    auto res = manager.Reserve(client, 600, kStrict, kWriter);
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->write_endpoint, "ep-1:9000");
+    auto held_mount = res->mount;
+    res->Disarm();
+    EXPECT_FALSE(manager.Reserve(client, 500, kStrict, kWriter));
     EXPECT_TRUE(manager.AdjustUsedBytes(client, -300));
     auto usage = manager.GetUsage(client);
     ASSERT_TRUE(usage.has_value());
@@ -428,18 +434,81 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityUsageAndWriteEndpoints) {
     auto reported_capacity = manager.UnregisterClient(client);
     ASSERT_TRUE(reported_capacity.has_value());
     EXPECT_EQ(*reported_capacity, 1024);
+    EXPECT_FALSE(held_mount->valid.load(std::memory_order_acquire));
     EXPECT_FALSE(manager.HasClient(client));
     EXPECT_FALSE(manager.GetUsage(client).has_value());
     EXPECT_FALSE(manager.GetWriteEndpoint(client).has_value());
     EXPECT_FALSE(manager.AdjustUsedBytes(client, 1));
-    EXPECT_FALSE(manager.TryReserveColdWrite(client, 1));
+    EXPECT_FALSE(manager.Reserve(client, 1, kStrict, kWriter));
     EXPECT_TRUE(manager.GetWriteEndpointClients().empty());
+}
+
+TEST(LocalSsdManagerTest, ReservePoliciesLivenessAndMountIsolation) {
+    constexpr auto kStrict = LocalDiskCapacityPolicy::kStrictFree;
+    constexpr auto kEvict = LocalDiskCapacityPolicy::kAllowEviction;
+    constexpr auto kWriter = LocalDiskOwnerScope::kWriterOnly;
+    constexpr auto kAny = LocalDiskOwnerScope::kAnyEligible;
+    LocalSsdManager manager;
+    UUID writer{10, 1}, peer{10, 2};
+    const auto now = ClientLivenessRecord::Clock::now();
+    auto w_sess = std::make_shared<ClientLivenessRecord>(writer, now);
+    auto p_sess = std::make_shared<ClientLivenessRecord>(peer, now);
+    EXPECT_FALSE(
+        manager.RegisterClient(writer, "ep-w:9000", w_sess).has_value());
+    EXPECT_FALSE(manager.RegisterClient(peer, "ep-p:9000", p_sess).has_value());
+    ASSERT_TRUE(manager.ReportCapacity(writer, 1024));
+    ASSERT_TRUE(manager.ReportCapacity(peer, 4096));
+
+    // Discarded LocalDiskReservation releases used_bytes via RAII.
+    {
+        auto transient = manager.Reserve(writer, 800, kStrict, kWriter);
+        ASSERT_TRUE(transient);
+        EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 800);
+    }
+    EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 0);
+
+    {
+        auto hold1 = manager.Reserve(writer, 800, kStrict, kWriter);
+        ASSERT_TRUE(hold1);
+        EXPECT_FALSE(manager.Reserve(writer, 500, kStrict, kWriter));
+        auto fallback = manager.Reserve(writer, 500, kStrict, kAny);
+        ASSERT_TRUE(fallback && fallback->owner == peer);
+        auto overcommit = manager.Reserve(writer, 600, kEvict, kWriter);
+        ASSERT_TRUE(overcommit && overcommit->owner == writer);
+        EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 1400);
+        EXPECT_FALSE(manager.Reserve(writer, 1025, kEvict, kWriter));
+
+        // SUSPECTED writer retains resources but is rejected for new writes.
+        ASSERT_EQ(
+            w_sess->Evaluate(now + std::chrono::seconds(10),
+                             std::chrono::seconds(1), std::chrono::hours(1)),
+            ClientLivenessTransition::BECAME_SUSPECTED);
+        EXPECT_TRUE(w_sess->ShouldRetainResources());
+        EXPECT_FALSE(manager.GetMountState(writer)->IsServing());
+        EXPECT_FALSE(manager.Reserve(writer, 64, kEvict, kWriter));
+        auto skip = manager.Reserve(writer, 64, kStrict, kAny);
+        ASSERT_TRUE(skip && skip->owner == peer);
+
+        // Session replacement clears stale endpoint, returns prior capacity,
+        // and isolates the old mount.
+        auto w_sess2 = std::make_shared<ClientLivenessRecord>(writer, now);
+        EXPECT_EQ(manager.RegisterClient(writer, "", w_sess2), 1024);
+        EXPECT_FALSE(manager.GetWriteEndpoint(writer).has_value());
+        EXPECT_FALSE(
+            manager.RegisterClient(writer, "ep-w:9001", w_sess2).has_value());
+        EXPECT_EQ(manager.GetWriteEndpoint(writer), "ep-w:9001");
+        EXPECT_EQ(manager.GetUsage(writer)->total_capacity_bytes, 0);
+        ASSERT_TRUE(manager.ReportCapacity(writer, 1024));
+        EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 0);
+    }
+    // Dropping old-mount reservations never underflows the replacement mount.
+    EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 0);
 }
 
 TEST(LocalSsdManagerTest, UnregisterSerializesWithConcurrentOperations) {
     LocalSsdManager manager;
     UUID client{3, 4};
-    ASSERT_TRUE(manager.RegisterClient(client, "ep-2:9000") == ErrorCode::OK);
+    EXPECT_FALSE(manager.RegisterClient(client, "ep-2:9000").has_value());
     std::atomic<bool> stop{false};
     std::thread worker([&] {
         while (!stop.load(std::memory_order_relaxed)) {

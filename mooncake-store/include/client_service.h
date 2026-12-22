@@ -43,6 +43,29 @@ class PutOperation;
 class DistributedStorageBackend;
 class RealClient;
 
+class LocalDiskWriteLease {
+   public:
+    using Span = std::span<const std::string>;
+    using Fn = std::function<void(Span, Span)>;
+    LocalDiskWriteLease() noexcept = default;
+    explicit LocalDiskWriteLease(Fn fn) noexcept : fn_(std::move(fn)) {}
+    ~LocalDiskWriteLease() { Settle({}, {}); }
+    LocalDiskWriteLease(LocalDiskWriteLease&& o) noexcept
+        : fn_(std::exchange(o.fn_, nullptr)) {}
+    LocalDiskWriteLease& operator=(LocalDiskWriteLease&& o) noexcept {
+        if (this != &o) Settle({}, {}), fn_ = std::exchange(o.fn_, nullptr);
+        return *this;
+    }
+
+    explicit operator bool() const noexcept { return bool(fn_); }
+    void Settle(Span ok, Span rb) {
+        if (auto f = std::exchange(fn_, nullptr)) f(ok, rb);
+    }
+
+   private:
+    Fn fn_;
+};
+
 std::optional<size_t> GetTransportRegistrationLimit(
     const std::string& protocol);
 
@@ -124,11 +147,26 @@ class Client {
     ErrorCode ReadColdStagingChunk(const std::string& endpoint,
                                    uint64_t address, void* destination,
                                    size_t size);
-    using ColdWriteHandler = std::function<tl::expected<void, ErrorCode>(
-        const std::string&, const Replica::Descriptor&,
-        const std::vector<Slice>&, std::optional<uint64_t>)>;
-    void SetColdWriteHandler(ColdWriteHandler handler) {
-        cold_write_handler_ = std::move(handler);
+    struct LocalDiskWriteRequest {
+        std::string key;
+        Replica::Descriptor replica;
+        std::vector<Slice> slices;
+        std::optional<uint64_t> checksum;
+        bool is_cold_weight{false};
+    };
+    struct LocalDiskWriteOutcome {
+        std::vector<tl::expected<void, ErrorCode>> results;
+        LocalDiskWriteLease lease;
+    };
+    using LocalDiskWriteHandler = std::function<LocalDiskWriteOutcome(
+        const std::vector<LocalDiskWriteRequest>&)>;
+    void SetLocalDiskWriteHandler(LocalDiskWriteHandler h) {
+        std::lock_guard lk(local_disk_write_handler_mutex_);
+        local_disk_write_handler_ = std::move(h);
+    }
+    std::vector<tl::expected<void, ErrorCode>> BatchFinishLocalDiskPut(
+        const std::vector<LocalDiskObjectRef>& objs, bool commit = true) {
+        return master_client_.BatchFinishLocalDiskPut(objs, commit);
     }
     tl::expected<std::string, ErrorCode> ValidateColdWrite(
         const ColdWriteRequest& request) {
@@ -1262,7 +1300,8 @@ class Client {
     void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
     void WaitForTransfers(std::vector<PutOperation>& ops);
     void SubmitDfsWrites(std::vector<PutOperation>& ops);
-    void FinalizeBatchPut(std::vector<PutOperation>& ops);
+    void FinalizeBatchPut(std::vector<PutOperation>& ops,
+                          LocalDiskWriteLease* disk_lease = nullptr);
     void StartBatchUpsert(std::vector<PutOperation>& ops,
                           const ReplicateConfig& config);
     void FinalizeBatchUpsert(std::vector<PutOperation>& ops);
@@ -1294,6 +1333,20 @@ class Client {
 
     void SubmitSharedKvWrites(std::vector<PutOperation>& ops);
 
+    struct LocalDiskSettlementItem {
+        std::string key;
+        ReplicaID reservation{0};
+        std::optional<uint64_t> checksum;
+        tl::expected<void, ErrorCode> write_result;
+    };
+    LocalDiskWriteOutcome DispatchLocalDiskWrites(
+        const std::vector<LocalDiskWriteRequest>& reqs, bool& has_hdl);
+    LocalDiskWriteLease SubmitLocalDiskWrites(
+        std::vector<PutOperation>& ops, const ReplicateConfig& cfg,
+        const std::function<void()>& run_non_disk = {});
+    std::vector<tl::expected<void, ErrorCode>> SettleLocalDiskWrites(
+        std::span<const LocalDiskSettlementItem> items, LocalDiskWriteLease*);
+
     std::vector<tl::expected<void, ErrorCode>> ReadSharedKvReplicas(
         const std::vector<SharedKvIORequest>& requests);
 
@@ -1322,7 +1375,8 @@ class Client {
     std::unordered_map<std::string, std::shared_ptr<GatherPeer>>
         gather_clients_;
     MasterClient master_client_;
-    ColdWriteHandler cold_write_handler_;
+    mutable std::mutex local_disk_write_handler_mutex_;
+    LocalDiskWriteHandler local_disk_write_handler_;
     std::unique_ptr<TransferSubmitter> transfer_submitter_;
     // NoF initiator injected by RealClient; nullptr when NoF is unavailable.
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;

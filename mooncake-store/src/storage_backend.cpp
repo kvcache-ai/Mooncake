@@ -64,6 +64,37 @@ std::string ErrnoSuffix(int err) {
     if (err == 0) return "";
     return ", errno=" + std::to_string(err) + " (" + strerror(err) + ")";
 }
+
+bool WriteFileAtomic(const std::string& p, std::string_view data,
+                     const std::function<void(int, const char*)>& err) {
+    std::string tmp = p + ".tmp";
+    auto fail = [&](const char* op, bool rm) {
+        int e = errno;
+        if (rm) ::unlink(tmp.c_str());
+        if (err && e) err(e, op);
+        LOG(ERROR) << "WriteFileAtomic " << p << " " << op << ErrnoSuffix(e);
+        return false;
+    };
+    {
+        FdGuard fd(::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+                          0644));
+        if (fd.get() < 0) return fail("open", false);
+        for (size_t o = 0; o < data.size();) {
+            errno = 0;
+            ssize_t n = ::write(fd.get(), data.data() + o, data.size() - o);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return fail("write", true);
+            o += size_t(n);
+        }
+        if (::fsync(fd.get()) != 0) return fail("fsync", true);
+    }
+    if (::rename(tmp.c_str(), p.c_str()) != 0) return fail("rename", true);
+    auto d = std::filesystem::path(p).parent_path();
+    FdGuard dfd(::open(d.empty() ? "." : d.c_str(),
+                       O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    return (dfd.get() >= 0 && ::fsync(dfd.get()) == 0) ||
+           fail(dfd.get() < 0 ? "open" : "fsync", false);
+}
 }  // namespace
 
 #include "storage/distributed/distributed_storage_backend.h"
@@ -367,6 +398,9 @@ tl::expected<std::vector<std::string>, ErrorCode> StorageBackend::StoreObject(
     auto write_result =
         WriteSlicesToFile(file_result.value(), path, slices, reserved_size);
     if (!write_result) {
+        file_result.value().reset();
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
         return tl::make_unexpected(write_result.error());
     }
 
@@ -424,6 +458,9 @@ tl::expected<std::vector<std::string>, ErrorCode> StorageBackend::StoreObject(
     auto write_result =
         WriteDataToFile(file_result.value(), path, data, reserved_size);
     if (!write_result) {
+        file_result.value().reset();
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
         return tl::make_unexpected(write_result.error());
     }
 
@@ -1553,18 +1590,7 @@ tl::expected<int64_t, ErrorCode> StorageBackendAdaptor::BatchOffloadImpl(
         auto error_code = complete_handler(keys, metadatas);
         if (error_code != ErrorCode::OK) {
             if (writer && !StreamCompletionUnknown(error_code)) {
-                for (const auto& key : keys) {
-                    auto path = FileUtil::ResolvePathFromKey(
-                        key, file_storage_config_.storage_filepath,
-                        file_per_key_config_.fsdir);
-                    std::error_code ec;
-                    auto bytes = std::filesystem::file_size(path, ec);
-                    auto removed = storage_backend_->RemoveFile(path);
-                    if (!removed) continue;
-                    MutexLocker lock(&mutex_);
-                    --total_keys;
-                    if (!ec) total_size -= bytes;
-                }
+                RemoveKeys(keys);
                 return tl::make_unexpected(error_code);
             }
 
@@ -1748,6 +1774,21 @@ void StorageBackendAdaptor::RemoveAll() {
     MutexLocker lock(&mutex_);
     total_keys = 0;
     total_size = 0;
+}
+
+void StorageBackendAdaptor::RemoveKeys(const std::vector<std::string>& keys) {
+    if (!storage_backend_) return;
+    for (const auto& k : keys) {
+        auto p = FileUtil::ResolvePathFromKey(
+            k, file_storage_config_.storage_filepath,
+            file_per_key_config_.fsdir);
+        std::error_code ec;
+        auto sz = std::filesystem::file_size(p, ec);
+        if (ec || !storage_backend_->RemoveFile(p)) continue;
+        MutexLocker lk(&mutex_);
+        total_keys = std::max<int64_t>(0, total_keys - 1);
+        total_size = std::max<int64_t>(0, total_size - int64_t(sz));
+    }
 }
 
 BucketIdGenerator::BucketIdGenerator(int64_t start) {
@@ -1964,10 +2005,83 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::OffloadStream(
                             std::move(eviction_handler), &writer);
 }
 
+int64_t BucketStorageBackend::UnmapAndRestoreLocked(
+    int64_t bid, const std::vector<std::string>& keys,
+    const std::vector<RollbackSource>& srcs,
+    const std::unordered_set<std::string_view>* flt) {
+    int64_t sum = 0;
+    auto want = [&](std::string_view k) { return !flt || flt->contains(k); };
+    for (const auto& k : keys)
+        if (want(k))
+            object_bucket_map_.erase_if(k, [&](const auto& m) {
+                return m.bucket_id == bid &&
+                       ((sum += m.data_size + m.key_size), true);
+            });
+    for (const auto& s : srcs)
+        if (s.key_index < keys.size() && want(keys[s.key_index]) &&
+            buckets_.contains(s.metadata.bucket_id) &&
+            object_bucket_map_.insert(keys[s.key_index], s.metadata))
+            disks_[buckets_[s.metadata.bucket_id]->disk_index].total_size +=
+                s.metadata.data_size + s.metadata.key_size;
+    return sum;
+}
+
+void BucketStorageBackend::SettleDeferredBucket(
+    PendingBucketCommit&& c, std::span<const std::string> rkeys) {
+    if (c.bucket_id < 0 || c.committed_keys.empty()) return;
+    std::unordered_set<std::string_view> rb(rkeys.begin(), rkeys.end());
+    BucketMetadata u{};
+    int d = c.disk_index;
+    {
+        SharedMutexLocker lk(&mutex_);
+        auto it = buckets_.find(c.bucket_id);
+        if (it == buckets_.end()) return;
+        auto& b = *it->second;
+        if (rb.empty()) return void(b.offload_notification_pending_ = false);
+        d = b.disk_index, u.data_size = b.data_size;
+        size_t n = std::min(b.keys.size(), b.metadatas.size()), live = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const auto* m = object_bucket_map_.find(b.keys[i]);
+            if (!m || m->bucket_id != c.bucket_id) continue;
+            ++live;
+            if (!rb.contains(b.keys[i]))
+                u.keys.push_back(b.keys[i]),
+                    u.metadatas.push_back(b.metadatas[i]);
+        }
+        if (u.keys.size() == live)
+            return void(b.offload_notification_pending_ = false);
+    }
+    if (u.keys.empty())
+        return RollbackCommittedBucket(c.bucket_id, c.committed_keys, d,
+                                       c.rollback_sources),
+               InvalidatePhysicalUsage(d);
+    std::string meta;
+    auto mp = GetBucketMetadataPath(c.bucket_id, d);
+    if (mp) struct_pb::to_pb(u, meta);
+    bool ok = mp && WriteFileAtomic(*mp, meta, [this](int e, const char* o) {
+                  NotifyDiskError(e, o);
+              });
+    {
+        SharedMutexLocker lk(&mutex_);
+        if (auto it = buckets_.find(c.bucket_id); it != buckets_.end()) {
+            auto& b = *it->second;
+            b.dead_data_size += UnmapAndRestoreLocked(
+                c.bucket_id, c.committed_keys, c.rollback_sources, &rb);
+            if (ok)
+                disks_[d].total_size +=
+                    int64_t(meta.size()) -
+                    std::exchange(b.meta_size, int64_t(meta.size()));
+            b.keys = std::move(u.keys), b.metadatas = std::move(u.metadatas);
+            b.offload_notification_pending_ = false;
+        }
+    }
+    InvalidatePhysicalUsage(d);
+}
+
 tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
     CompleteHandler complete_handler, EvictionHandler eviction_handler,
-    const StreamWriter* writer) {
+    const StreamWriter* writer, PendingBucketCommit* deferred_out) {
     if (!initialized_.load(std::memory_order_acquire)) {
         LOG(ERROR)
             << "Storage backend is not initialized. Call Init() before use.";
@@ -2122,9 +2236,10 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             return bucket_id;
         }
 
+        const bool pin_bucket = complete_handler || deferred_out;
         int64_t committed_data_size = bucket->meta_size;
         for (size_t i : committed_indices) {
-            if (complete_handler && !evicting_objects_.empty()) {
+            if (pin_bucket && !evicting_objects_.empty()) {
                 auto old = evicting_objects_.find(bucket_keys[i]);
                 if (old != evicting_objects_.end()) {
                     rollback_sources.push_back(
@@ -2150,13 +2265,19 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             ts = std::chrono::steady_clock::now().time_since_epoch().count();
             bucket->last_access_ns_.store(ts, std::memory_order_relaxed);
         }
-        bucket->offload_notification_pending_ = complete_handler != nullptr;
+        bucket->offload_notification_pending_ = pin_bucket;
         buckets_.emplace(bucket_id, std::move(bucket));
         disk.fifo_index.insert(bucket_id);
         disk.lru_index.emplace(ts, bucket_id);
     }
     // Lock released. From this point forward, concurrent BatchLoad
     // can find the keys and read from the committed bucket files.
+
+    if (deferred_out) {
+        *deferred_out = {bucket_id, disk_index, std::move(committed_keys),
+                         std::move(rollback_sources)};
+        return bucket_id;
+    }
 
     // Notify Master AFTER local index is committed.
     // metadatas[i].transport_endpoint is empty here (it gets populated by
@@ -2181,6 +2302,9 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             // (removes index entries + waits for inflight reads + deletes
             // on-disk files).
             if (writer && StreamCompletionUnknown(error_code)) {
+                SharedMutexLocker lock(&mutex_);
+                if (auto it = buckets_.find(bucket_id); it != buckets_.end())
+                    it->second->offload_notification_pending_ = false;
                 return tl::make_unexpected(error_code);
             }
             RollbackCommittedBucket(bucket_id, committed_keys, disk_index,
@@ -2773,7 +2897,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
                 disk.total_size += meta.data_size + meta.meta_size;
                 disk.fifo_index.insert(bucket_id);
                 disk.lru_index.emplace(0LL, bucket_id);
+                int64_t live = 0;
                 for (size_t i = 0; i < meta.keys.size(); i++) {
+                    live += meta.metadatas[i].data_size +
+                            meta.metadatas[i].key_size;
                     const StorageObjectMetadata object_metadata{
                         bucket_id, meta.metadatas[i].offset,
                         meta.metadatas[i].key_size, meta.metadatas[i].data_size,
@@ -2786,6 +2913,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
                                                             object_metadata);
                     }
                 }
+                metadata->dead_data_size =
+                    std::max<int64_t>(0, meta.data_size - live);
                 buckets_.emplace(bucket_id, std::move(metadata));
             }
         }
@@ -2803,6 +2932,11 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
                     continue;
                 }
 
+                if (std::error_code ec;
+                    entry.path().filename().string().ends_with(".meta.tmp")) {
+                    fs::remove(entry.path(), ec);
+                    continue;
+                }
                 std::string extension = entry.path().extension().string();
 
                 // Only process .bucket files
@@ -3111,9 +3245,10 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BucketScan(
     // calls. The first bucket is always visited so that the scan advances.
     int64_t listed_total = 0;
     for (auto bucket_it = first_it; bucket_it != buckets_.end(); ++bucket_it) {
+        if (bucket_it->second->offload_notification_pending_) continue;
         const auto listed =
             static_cast<int64_t>(bucket_it->second->keys.size());
-        if (bucket_it != first_it && listed_total + listed > limit) {
+        if (listed_total > 0 && listed_total + listed > limit) {
             return bucket_it->first;
         }
         listed_total += listed;
@@ -3678,7 +3813,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
                          << error.what();
             char* dest = static_cast<char*>(write_buffer);
             for (const auto& iov : iovs) {
-                memcpy(dest, iov.iov_base, iov.iov_len);
+                if (iov.iov_len > 0) memcpy(dest, iov.iov_base, iov.iov_len);
                 dest += iov.iov_len;
             }
         }
@@ -3835,30 +3970,10 @@ void BucketStorageBackend::RollbackCommittedBucket(
         // Save a reference for inflight-read waiting
         bucket_meta = bucket_it->second;
         auto& disk = disks_[bucket_meta->disk_index];
-
-        // Remove all keys from object_bucket_map_
-        for (const auto& key : keys) {
-            object_bucket_map_.erase_if(key, [&](const auto& metadata) {
-                if (metadata.bucket_id != bucket_id) return false;
-                disk.total_size -= metadata.data_size + metadata.key_size;
-                return true;
-            });
-        }
-
-        // A deferred eviction may have restored the old bucket while this
-        // write owned the key. Never revive an approved or pending eviction.
-        for (const auto& source : sources) {
-            const auto& old = source.metadata;
-            auto it = buckets_.find(old.bucket_id);
-            if (it != buckets_.end() &&
-                object_bucket_map_.insert(keys[source.key_index], old)) {
-                disks_[it->second->disk_index].total_size +=
-                    old.data_size + old.key_size;
-            }
-        }
-
-        // Remove bucket metadata
-        disk.total_size -= bucket_meta->meta_size;
+        // Remove bucket metadata and unmapped live bytes
+        disk.total_size -= bucket_meta->meta_size +
+                           bucket_meta->dead_data_size +
+                           UnmapAndRestoreLocked(bucket_id, keys, sources);
         disk.fifo_index.erase(bucket_id);
         disk.lru_index.erase(
             {bucket_meta->last_access_ns_.load(std::memory_order_relaxed),
@@ -4317,7 +4432,8 @@ BucketStorageBackend::PrepareEvictionOnDiskLocked(
             {evict_meta->last_access_ns_.load(std::memory_order_relaxed),
              evict_id});
 
-        int64_t evicted_size = evict_meta->meta_size;
+        int64_t evicted_size =
+            evict_meta->meta_size + evict_meta->dead_data_size;
         // Remove all keys belonging to this bucket from the object map, and
         // report ONLY those to the master: a key skipped as a duplicate at
         // commit time keeps pointing at its authoritative bucket, so
@@ -4340,7 +4456,7 @@ BucketStorageBackend::PrepareEvictionOnDiskLocked(
                 result.keys.push_back(key);
             }
         }
-        disk.total_size -= evict_meta->meta_size;
+        disk.total_size -= evict_meta->meta_size + evict_meta->dead_data_size;
         result.evicted_size += evicted_size;
 
         accumulated_freed_space +=
@@ -4520,7 +4636,7 @@ void BucketStorageBackend::RestorePreparedEvictionLocked(
         if (!bucket_meta || buckets_.find(bucket_id) != buckets_.end()) {
             continue;
         }
-        disk.total_size += bucket_meta->meta_size;
+        disk.total_size += bucket_meta->meta_size + bucket_meta->dead_data_size;
         // Both indexes must be restored. Forgetting fifo_index would leave the
         // bucket invisible to FIFO eviction for the rest of the process's life,
         // permanently holding quota that can never be reclaimed.
@@ -4824,7 +4940,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
         }
 
         // Subtract metadata size
-        disk.total_size -= bucket_metadata->meta_size;
+        disk.total_size -=
+            bucket_metadata->meta_size + bucket_metadata->dead_data_size;
     }
     // Lock released - new readers can't find this bucket anymore
 
@@ -4900,6 +5017,7 @@ BucketStorageBackend::GetReclaimCandidates(int64_t after_bucket_id,
             it = buckets_.begin();
         }
         const auto& [bucket_id, bucket] = *it;
+        if (bucket->offload_notification_pending_) continue;
         std::vector<std::string> mapped_keys;
         for (const auto& key : bucket->keys) {
             const auto* mapped = object_bucket_map_.find(key);
@@ -4920,7 +5038,10 @@ BucketStorageBackend::GetMappedBuckets(
     SharedMutexLocker lock(&mutex_, shared_lock);
     for (const auto& [key, size] : keys) {
         if (const auto* object = object_bucket_map_.find(key)) {
-            mapped.emplace_back(object->bucket_id, key);
+            auto b = buckets_.find(object->bucket_id);
+            if (b != buckets_.end() &&
+                !b->second->offload_notification_pending_)
+                mapped.emplace_back(object->bucket_id, key);
         }
     }
     return mapped;
@@ -4934,7 +5055,8 @@ size_t BucketStorageBackend::RemoveDeadBuckets(
         SharedMutexLocker lock(&mutex_, shared_lock);
         for (const auto& [bucket_id, dead_keys] : dead_keys_by_bucket) {
             auto bucket_it = buckets_.find(bucket_id);
-            if (bucket_it == buckets_.end()) {
+            if (bucket_it == buckets_.end() ||
+                bucket_it->second->offload_notification_pending_) {
                 continue;
             }
             const std::unordered_set<std::string> dead(dead_keys.begin(),
@@ -5321,14 +5443,12 @@ OffsetAllocatorStorageBackend::~OffsetAllocatorStorageBackend() {
             return;
         }
 
-        auto save_res = SaveMetadata(all_evicted_this_batch_);
+        auto save_res = SaveMetadata();
         if (!save_res) {
             LOG(ERROR) << "Final checkpoint SaveMetadata failed: "
                        << static_cast<int>(save_res.error());
             return;
         }
-
-        all_evicted_this_batch_.clear();
         LOG(INFO) << "Final persistence checkpoint completed on shutdown";
     } catch (const std::exception& e) {
         LOG(ERROR) << "Final checkpoint threw: " << e.what();
@@ -5641,14 +5761,17 @@ bool OffsetAllocatorStorageBackend::ShouldPersistNow() const {
 // SaveMetadata
 //-----------------------------------------------------------------------------
 
-tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::SaveMetadata(
-    const std::unordered_set<std::string>& evicted_keys_this_batch) {
+tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::SaveMetadata() {
     namespace fs = std::filesystem;
-
-    if (!metadata_dirty_.exchange(false, std::memory_order_relaxed) &&
-        evicted_keys_this_batch.empty()) {
-        return {};
+    MutexLocker persist_lock(&persist_mutex_);
+    std::unordered_set<std::string> evicted_keys_this_batch;
+    {
+        MutexLocker ev(&eviction_mutex_);
+        evicted_keys_this_batch = all_evicted_this_batch_;
     }
+    if (!metadata_dirty_.exchange(false, std::memory_order_relaxed) &&
+        evicted_keys_this_batch.empty())
+        return {};
 
     int step = test_metadata_write_failure_step_.exchange(
         0, std::memory_order_relaxed);
@@ -5776,6 +5899,11 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::SaveMetadata(
         }
 
         dirty_guard.disarm();
+        if (!evicted_keys_this_batch.empty()) {
+            MutexLocker ev(&eviction_mutex_);
+            for (const auto& k : evicted_keys_this_batch)
+                all_evicted_this_batch_.erase(k);
+        }
 
         last_save_metadata_cost_us_.store(
             std::chrono::duration_cast<std::chrono::microseconds>(
@@ -6499,6 +6627,7 @@ void OffsetAllocatorStorageBackend::RestorePreparedEviction(
 void OffsetAllocatorStorageBackend::RecordEvictionTombstones(
     const PendingEviction& pending) {
     if (cfg_.persist_mode == OffsetPersistMode::kDisabled) return;
+    MutexLocker ev_lock(&eviction_mutex_);
     for (const auto& [key, _] : pending.objects) {
         all_evicted_this_batch_.insert(key);
     }
@@ -6583,36 +6712,69 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::OffloadStream(
     return result;
 }
 
-tl::expected<void, ErrorCode>
-OffsetAllocatorStorageBackend::RollbackStreamWrite(const std::string& key) {
+tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::RemoveKeysImpl(
+    std::span<const std::string> keys) {
+    constexpr auto kRel = std::memory_order_relaxed;
+    if (keys.empty() || !initialized_.load(std::memory_order_acquire))
+        return {};
+    bool pers = cfg_.persist_mode != OffsetPersistMode::kDisabled;
+    bool fifo = cfg_.eviction_policy != OffsetEvictionPolicy::NONE;
+    std::vector<std::pair<std::string, ObjectEntry>> rm;
     {
-        MutexLocker ev_lock(&eviction_mutex_);
-        auto& shard = shards_[ShardForKey(key)];
-        SharedMutexLocker lock(&shard.mutex);
-        auto it = shard.map.find(key);
-        if (it == shard.map.end()) return {};
-        // Invalidate the durable record before releasing its extent.
-        // Even an older checkpoint then rejects this cancelled write.
-        FdGuard fd(open(data_file_path_.c_str(), O_RDWR));
-        const uint32_t invalid_key_len = UINT32_MAX;
-        if (pwrite(fd.get(), &invalid_key_len, sizeof(invalid_key_len),
-                   it->second.offset) != sizeof(invalid_key_len) ||
-            fdatasync(fd.get()) != 0) {
-            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        MutexLocker ev(&eviction_mutex_);
+        int64_t sz = 0;
+        for (const auto& k : keys) {
+            auto& sh = shards_[ShardForKey(k)];
+            SharedMutexLocker lk(&sh.mutex);
+            auto it = sh.map.find(k);
+            if (it == sh.map.end()) continue;
+            sz += it->second.total_size;
+            if (fifo) fifo_index_.erase(it->second.fifo_seq);
+            if (pers) all_evicted_this_batch_.insert(k);
+            rm.emplace_back(k, std::move(it->second)), sh.map.erase(it);
         }
-        total_size_.fetch_sub(it->second.total_size, std::memory_order_relaxed);
-        total_keys_.fetch_sub(1, std::memory_order_relaxed);
-        fifo_index_.erase(it->second.fifo_seq);
-        shard.map.erase(it);
-        all_evicted_this_batch_.insert(key);
-        metadata_dirty_.store(true, std::memory_order_relaxed);
+        if (rm.empty()) return {};
+        total_size_.fetch_sub(sz, kRel), total_keys_.fetch_sub(rm.size(), kRel);
+        if (pers) metadata_dirty_.store(true, kRel);
     }
-    if (cfg_.persist_mode == OffsetPersistMode::kRelaxed ||
-        cfg_.persist_mode == OffsetPersistMode::kStrict) {
-        auto saved = SaveMetadata(all_evicted_this_batch_);
-        if (!saved) return tl::make_unexpected(saved.error());
-    }
-    return {};
+    auto fail = [&](size_t from, bool pin) {
+        MutexLocker ev(&eviction_mutex_);
+        int64_t sz = 0, cnt = 0;
+        for (size_t i = 0; pin && i < from; ++i)
+            if (rm[i].second.allocation)
+                pinned_unsynced_allocations_.push_back(
+                    std::move(rm[i].second.allocation));
+        for (size_t i = from; i < rm.size(); ++i) {
+            auto& [k, e] = rm[i];
+            auto& sh = shards_[ShardForKey(k)];
+            SharedMutexLocker lk(&sh.mutex);
+            if (sh.map.contains(k)) continue;
+            sz += e.total_size, ++cnt;
+            if (fifo) fifo_index_.emplace(e.fifo_seq, k);
+            if (pers) all_evicted_this_batch_.erase(k);
+            sh.map.emplace(k, std::move(e));
+        }
+        total_size_.fetch_add(sz, kRel), total_keys_.fetch_add(cnt, kRel);
+        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+    };
+    auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    read_drain_waiters_.fetch_add(1, std::memory_order_seq_cst);
+    bool ok = std::all_of(rm.begin(), rm.end(), [&](const auto& p) {
+        if (p.second.allocation.use_count() <= 1) return true;
+        std::unique_lock lk(read_drain_mutex_);
+        return read_drain_cv_.wait_until(
+            lk, dl, [&] { return p.second.allocation.use_count() <= 1; });
+    });
+    read_drain_waiters_.fetch_sub(1, std::memory_order_release);
+    FdGuard fd(ok ? ::open(data_file_path_.c_str(), O_RDWR | O_CLOEXEC) : -1);
+    if (fd.get() < 0) return fail(0, false);
+    size_t inv = 0;
+    for (uint32_t bad = UINT32_MAX; inv < rm.size(); ++inv)
+        if (::pwrite(fd.get(), &bad, 4, rm[inv].second.offset) != 4) break;
+    if (inv > 0 && ::fdatasync(fd.get()) != 0) return fail(inv, true);
+    if (inv < rm.size()) return fail(inv, false);
+    rm.clear();
+    return pers ? SaveMetadata() : tl::expected<void, ErrorCode>{};
 }
 
 tl::expected<int64_t, ErrorCode>
@@ -6999,9 +7161,9 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
     // its tombstone in all_evicted_this_batch_.  The NEXT checkpoint
     // would then write the stale tombstone to meta, causing Phase C
     // to delete the valid re-written key on recovery.
-    if (persist_enabled && !all_evicted_this_batch_.empty() &&
-        !successfully_written_keys_set.empty()) {
+    if (persist_enabled && !successfully_written_keys_set.empty()) {
         size_t removed = 0;
+        MutexLocker ev_lock(&eviction_mutex_);
         for (const auto& k : successfully_written_keys_set) {
             removed += all_evicted_this_batch_.erase(k);
         }
@@ -7031,7 +7193,7 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
             }
             // kRelaxed: skip this checkpoint, retry next interval
         } else {
-            auto save_res = SaveMetadata(all_evicted_this_batch_);
+            auto save_res = SaveMetadata();
             if (!save_res) {
                 auto fails = metadata_consecutive_failures_.fetch_add(
                                  1, std::memory_order_relaxed) +
@@ -7052,7 +7214,6 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
             } else {
                 metadata_consecutive_failures_.store(0,
                                                      std::memory_order_relaxed);
-                all_evicted_this_batch_.clear();
                 last_persist_time_us_.store(
                     std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now().time_since_epoch())
@@ -7348,6 +7509,15 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadOffsetValues(
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
+    struct ReadDrain {
+        OffsetAllocatorStorageBackend* s;
+        ~ReadDrain() {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (!s->read_drain_waiters_.load(std::memory_order_relaxed)) return;
+            std::lock_guard lk(s->read_drain_mutex_);
+            s->read_drain_cv_.notify_all();
+        }
+    } drain{this};
     // Step 1: Build read plan by copying metadata under shard locks
     // No locks held during actual disk I/O
     std::vector<ReadPlan> read_plans;
@@ -7580,12 +7750,9 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ScanMeta(
 }
 
 void OffsetAllocatorStorageBackend::RemoveAll() {
-    // Acquire exclusive locks on all shards to safely clear the maps and
-    // reset counters. The single-arg SharedMutexLocker constructor takes
-    // exclusive mode (see mutex.h), so map.clear() is safe. The shard locks
-    // also serialize RemoveAll vs RemoveAll (initiator sync + heartbeat
-    // backstop) and vs metadata updates; concurrent readers/writers keep the
-    // old data_file_ alive via shared_ptr pinning (see BatchLoad/BatchStore).
+    MutexLocker pl(&persist_mutex_), ev(&eviction_mutex_);
+    fifo_index_.clear(), all_evicted_this_batch_.clear();
+    pinned_unsynced_allocations_.clear();
     std::vector<std::unique_ptr<SharedMutexLocker>> shard_locks;
     shard_locks.reserve(kNumShards);
     for (size_t i = 0; i < kNumShards; ++i) {

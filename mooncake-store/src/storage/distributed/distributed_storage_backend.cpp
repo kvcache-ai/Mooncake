@@ -1239,6 +1239,15 @@ ObjectStorageIoResults DistributedStorageBackend::BatchDeleteObjects(
     return object_storage_adapter_->DeleteBatch(logical_keys);
 }
 
+void DistributedStorageBackend::RemoveKeys(
+    const std::vector<std::string>& keys) {
+    if (!UsesObjectStorage() || keys.empty()) return;
+    auto res = BatchDeleteObjects(keys);
+    for (size_t i = 0; i < std::min(res.size(), keys.size()); ++i)
+        if (!res[i] && res[i].error() != ErrorCode::OBJECT_NOT_FOUND)
+            LOG(WARNING) << "RemoveKeys " << keys[i] << ": " << res[i].error();
+}
+
 tl::expected<void, ErrorCode> DistributedStorageBackend::BatchLoad(
     std::unordered_map<std::string, Slice>& batched_slices) {
     if (!UsesObjectStorage()) {

@@ -92,6 +92,13 @@ struct PiecePutFinishRequest {
 };
 YLT_REFL(PiecePutFinishRequest, token, commit);
 
+struct LocalDiskObjectRef {
+    std::string key;
+    ReplicaID reservation{0};
+    std::optional<uint64_t> checksum{};
+};
+YLT_REFL(LocalDiskObjectRef, key, reservation, checksum);
+
 enum class ReplicaActionType {
     ADD = 0,
 };

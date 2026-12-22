@@ -9224,6 +9224,223 @@ TEST_F(MasterServiceHATest,
     }
 }
 
+TEST_F(MasterServiceHATest,
+       UnmountProcessingLocalDiskSkipsOpLogAndPreservesStatusOnFail) {
+    MasterService service(
+        MasterServiceConfig::builder()
+            .set_enable_ha(true)
+            .set_enable_oplog(true)
+            .set_weight_management_oplog_capability_confirmed(true)
+            .set_enable_offload(true)
+            .set_cluster_id("proc_unmount_oplog")
+            .set_oplog_batch_max_entries(16)
+            .build());
+    auto* writer = InstallRejectingWriter(
+        service, std::make_shared<FakeBatchHaKvBackend>());
+    const UUID owner = generate_uuid();
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "cold-ep:9000"));
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 4096));
+
+    // 1. PROCESSING-only LOCAL_DISK skips OpLog on EvictDiskReplica & Unmount.
+    const std::vector<WeightAffinityMappingEntry> layout{{"cold_k", 400, "a"}};
+    auto imp = service.BeginWeightImport({
+        .identity = {"default", "t", "m", "r", 1},
+        .payload_group_id = {},
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 400,
+        .policy = WeightStoragePolicy{WeightResidencyState::COLD},
+        .affinity_summary = {1, ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(imp);
+    ReplicateConfig wcfg;
+    wcfg.data_type = ObjectDataType::WEIGHT;
+    wcfg.group_ids = std::vector<std::string>{imp->manifest.payload_group_id};
+    wcfg.residency_affinity_ids = std::vector<std::string>{"a"};
+    ASSERT_TRUE(service.PutStart(owner, "cold_k", kDefaultTenant, 400, wcfg));
+
+    writer->RejectCommitsWith(ErrorCode::PERSISTENT_FAIL);
+    ASSERT_TRUE(service.UnmountLocalDiskSegment(owner));
+    EXPECT_EQ(writer->rejected_commits(), 0u);
+    EXPECT_FALSE(service.ExistKey("cold_k", kDefaultTenant).value_or(true));
+
+    // 2. Failed OpLog append leaves COMPLETE MEMORY and PROCESSING LOCAL_DISK
+    //    untouched (mark_removed runs only after queue succeeds).
+    writer->RejectCommitsWith(ErrorCode::OK);
+    auto src = PrepareSimpleSegment(service, "mix_mem_src");
+    PutObjectOnSegment(service, src.client_id, "mix_k", "mix_mem_src");
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "cold-ep:9001"));
+    auto m =
+        MasterServiceTestPeer::LocalSsdManager(service).GetMountState(owner);
+    ASSERT_TRUE(m);
+    if (auto wg = MasterServiceTestPeer::WriteObject(
+            service, {kDefaultTenant, "mix_k"})) {
+        std::vector<Replica> extra;
+        extra.emplace_back(owner, 1024, "cold-ep:9001",
+                           ReplicaStatus::PROCESSING, nullptr, m, false);
+        wg->metadata().AddReplicas(std::move(extra));
+    }
+    // EvictDiskReplica skips PROCESSING LOCAL_DISK without logging OpLog.
+    writer->RejectCommitsWith(ErrorCode::PERSISTENT_FAIL);
+    EXPECT_TRUE(service.EvictDiskReplica(owner, "mix_k", kDefaultTenant,
+                                         ReplicaType::LOCAL_DISK));
+    EXPECT_EQ(writer->rejected_commits(), 0u);
+
+    PrepareUnmountSegmentForTesting(service, src.segment_id);
+    MasterServiceTestPeer(service).UnregisterLocalSsdClient(owner);
+    MasterServiceTestPeer(service).ClearInvalidHandles();
+    EXPECT_GE(writer->rejected_commits(), 1u);
+
+    auto rg =
+        MasterServiceTestPeer::ReadObject(service, {kDefaultTenant, "mix_k"});
+    ASSERT_TRUE(rg);
+    bool saw_local_disk = false, saw_memory = false;
+    for (const auto& r : rg->metadata().GetAllReplicas()) {
+        if (r.is_local_disk_replica()) {
+            saw_local_disk = true;
+            EXPECT_EQ(r.status(), ReplicaStatus::PROCESSING);
+        } else if (r.is_memory_replica()) {
+            saw_memory = true;
+            EXPECT_EQ(r.status(), ReplicaStatus::COMPLETE);
+        }
+    }
+    EXPECT_TRUE(saw_local_disk && saw_memory);
+}
+
+TEST_F(MasterServiceHATest,
+       InFlightRemovedUnmountedLocalDiskSurvivesResweepUntilDurable) {
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_enable_offload(true)
+                              .set_cluster_id("removed_local_disk_guard")
+                              .set_oplog_batch_max_entries(1)
+                              .build());
+    auto* writer = InstallGatedWriter(service, backend);
+    struct ReleaseOnExit {
+        BlockingBatchHaKvBackend& backend;
+        GatedOrderedOpLogWriter& writer;
+        ~ReleaseOnExit() {
+            backend.AllowTxn();
+            writer.ResumeCallbacks();
+        }
+    } release{*backend, *writer};
+
+    auto src = PrepareSimpleSegment(service, "ha_mem_src");
+    const UUID owner = generate_uuid();
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "ha-ssd-ep:9000"));
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 4096));
+    StorageObjectMetadata md{};
+    md.data_size = 1024;
+    md.transport_endpoint = "ha-ssd-ep:9000";
+    OffloadTaskItem item{};
+    item.tenant_id = kDefaultTenant.value();
+    item.key = "ha_removed_key";
+    item.size = 1024;
+    ASSERT_TRUE(service.NotifyOffloadSuccess(owner, {item}, {md}));
+    ASSERT_TRUE(writer->PauseCallbacksAfter(2));
+    writer->ResumeCallbacks();
+
+    // Block OpLog durability during unmount so the REMOVED replica stays in
+    // flight while mount->valid == false.
+    backend->BlockTxn();
+    ASSERT_TRUE(service.UnmountLocalDiskSegment(owner));
+    ASSERT_TRUE(backend->WaitForBlockedTxn());
+
+    // Re-sweeps and PutStart must NOT erase the in-flight REMOVED replica.
+    MasterServiceTestPeer(service).ClearInvalidHandles();
+    MasterServiceTestPeer(service).ClearLocalDiskHandlesOwnedBy(owner);
+    auto put_err = service.PutStart(src.client_id, "ha_removed_key",
+                                    kDefaultTenant, 1024, ReplicateConfig{});
+    ASSERT_FALSE(put_err);
+    EXPECT_EQ(put_err.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+
+    auto rg = MasterServiceTestPeer::ReadObject(
+        service, {kDefaultTenant, "ha_removed_key"});
+    ASSERT_TRUE(rg);
+    ASSERT_EQ(rg->metadata().CountReplicas(), 1u);
+    EXPECT_EQ(rg->metadata().GetAllReplicas()[0].status(),
+              ReplicaStatus::REMOVED);
+    rg.reset();
+
+    backend->AllowTxn();
+    ASSERT_TRUE(writer->PauseCallbacksAfter(3));
+    writer->ResumeCallbacks();
+    EXPECT_FALSE(MasterServiceTestPeer::ReadObject(
+                     service, {kDefaultTenant, "ha_removed_key"})
+                     .has_value());
+}
+
+TEST_F(MasterServiceHATest,
+       RemovedLocalDiskWithStalePeerInvalidatesWithRemoveOpLog) {
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    const std::string cluster_id = "ha_removed_peer_invalidate";
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_enable_offload(true)
+                              .set_cluster_id(cluster_id)
+                              .set_oplog_batch_max_entries(1)
+                              .build());
+    auto* writer = InstallGatedWriter(service, backend);
+    OpLogBatchStorage storage(cluster_id, *backend);
+    struct ReleaseOnExit {
+        BlockingBatchHaKvBackend& backend;
+        GatedOrderedOpLogWriter& writer;
+        ~ReleaseOnExit() {
+            backend.AllowTxn();
+            writer.ResumeCallbacks();
+        }
+    } release{*backend, *writer};
+
+    auto src = PrepareSimpleSegment(service, "ha_two_rep_src");
+    PutObjectOnSegment(service, src.client_id, "ha_two_rep_key",
+                       "ha_two_rep_src");
+    const UUID owner = generate_uuid();
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "ha-peer-ep:9000"));
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 4096));
+    StorageObjectMetadata md{};
+    md.data_size = 1024;
+    md.transport_endpoint = "ha-peer-ep:9000";
+    OffloadTaskItem item{};
+    item.tenant_id = kDefaultTenant.value();
+    item.key = "ha_two_rep_key";
+    item.size = 1024;
+    ASSERT_TRUE(service.NotifyOffloadSuccess(owner, {item}, {md}));
+    ASSERT_TRUE(writer->PauseCallbacksAfter(3));
+    writer->ResumeCallbacks();
+
+    // Unmount LOCAL_DISK while OpLog commits are blocked so Replica A stays in
+    // ReplicaStatus::REMOVED alongside live COMPLETE Replica B (MEMORY).
+    backend->BlockTxn();
+    ASSERT_TRUE(service.UnmountLocalDiskSegment(owner));
+    ASSERT_TRUE(backend->WaitForBlockedTxn());
+
+    // Now invalidate Replica B (MEMORY): BuildStaleHandleCleanupPlan must
+    // ignore the REMOVED LOCAL_DISK replica, set would_invalidate == true, and
+    // emit OpType::REMOVE rather than OpType::PUT_END.
+    PrepareUnmountSegmentForTesting(service, src.segment_id);
+    MasterServiceTestPeer(service).ClearInvalidHandles();
+
+    backend->AllowTxn();
+    OpLogBatchRecord batch4, batch5;
+    ReadBatchEventually(storage, 4, batch4);
+    ReadBatchEventually(storage, 5, batch5);
+    ASSERT_EQ(batch4.entries.size(), 1u);
+    EXPECT_EQ(batch4.entries[0].object_key, "ha_two_rep_key");
+    EXPECT_EQ(batch4.entries[0].op_type, OpType::PUT_END);
+    ASSERT_EQ(batch5.entries.size(), 1u);
+    EXPECT_EQ(batch5.entries[0].object_key, "ha_two_rep_key");
+    EXPECT_EQ(batch5.entries[0].op_type, OpType::REMOVE);
+
+    ASSERT_TRUE(writer->PauseCallbacksAfter(5));
+    writer->ResumeCallbacks();
+    EXPECT_FALSE(MasterServiceTestPeer::ReadObject(
+                     service, {kDefaultTenant, "ha_two_rep_key"})
+                     .has_value());
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

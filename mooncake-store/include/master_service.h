@@ -505,7 +505,8 @@ class MasterService {
      */
     auto PutRevoke(const UUID& client_id, const std::string& key,
                    const TenantId& tenant_id, ReplicaType replica_type,
-                   uint64_t expected_shared_allocation_id = 0)
+                   uint64_t expected_shared_allocation_id = 0,
+                   std::optional<ReplicaID> cold_reservation = std::nullopt)
         -> tl::expected<void, ErrorCode>;
 
     /**
@@ -525,6 +526,10 @@ class MasterService {
     std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const UUID& client_id, const std::vector<std::string>& keys,
         const TenantId& tenant_id, ReplicaType replica_type = ReplicaType::ALL);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchFinishLocalDiskPut(
+        const UUID& client_id, const std::vector<LocalDiskObjectRef>& objects,
+        bool commit, const TenantId& tenant_id);
 
     /**
      * @brief Start an upsert operation. If the key does not exist, behaves
@@ -1487,6 +1492,7 @@ class MasterService {
     struct StaleHandleCleanupPlan {
         std::vector<ReplicaID> removed_ids;
         bool would_invalidate{false};
+        bool has_removed_complete{false};
     };
     StaleHandleCleanupPlan BuildStaleHandleCleanupPlan(
         const ObjectMetadata& metadata) const;
@@ -1598,6 +1604,24 @@ class MasterService {
                             committed_soft_pin_timeout = std::nullopt)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
 
+    // What PutStart and UpsertStart settle before they take the key.
+    struct WriteStartPlan {
+        struct LocalDiskAllocSpec {
+            LocalDiskCapacityPolicy capacity_policy{
+                LocalDiskCapacityPolicy::kAllowEviction};
+            LocalDiskOwnerScope owner_scope{LocalDiskOwnerScope::kWriterOnly};
+            bool fallback_to_memory{false};
+        };
+
+        ResolvedSoftPinRequest soft_pin_request;
+        // The writer's host, for same-node placement; empty when unused.
+        std::string writer_host_id;
+        std::string group_id;
+        std::string residency_affinity_id;
+        std::optional<LocalDiskAllocSpec> local_disk_alloc;
+        bool reject_unready_duplicate{false};
+    };
+
     // Helper: allocate replicas, publish the object under the key `accessor`
     // holds, which must hold none, and return descriptor list.  Shared by
     // PutStart and UpsertStart.
@@ -1609,17 +1633,18 @@ class MasterService {
         const std::chrono::system_clock::time_point& now,
         const ResolvedSoftPinRequest& soft_pin_request,
         std::optional<std::chrono::system_clock::time_point>
-            committed_soft_pin_timeout = std::nullopt)
+            committed_soft_pin_timeout = std::nullopt,
+        std::optional<WriteStartPlan::LocalDiskAllocSpec> local_disk_alloc =
+            std::nullopt)
         -> tl::expected<std::vector<Replica::Descriptor>, AllocationError>;
 
-    // What PutStart and UpsertStart settle before they take the key.
-    struct WriteStartPlan {
-        ResolvedSoftPinRequest soft_pin_request;
-        // The writer's host, for same-node placement; empty when unused.
-        std::string writer_host_id;
-        std::string group_id;
-        std::string residency_affinity_id;
-    };
+    tl::expected<void, ErrorCode> PopulateWriteSpecs(
+        const ReplicateConfig& config, WeightResidencyState member_tier,
+        WriteStartPlan& plan) const;
+    auto UpsertLocalDiskReplicaLocked(MetadataAccessorRW& accessor,
+                                      const UUID& client_id, Replica& replica,
+                                      bool persist_for_ha)
+        -> tl::expected<bool, ErrorCode>;
 
     // PiecePut write lifecycle helpers. Active assembly state lives in
     // ObjectState::piece_write under the key write guard while
@@ -1770,7 +1795,8 @@ class MasterService {
     // registers/unregisters a client across LocalSsdManager and
     // LocalSsdTaskDispatcher under local_ssd_mount_lock_.LockExclusive.
     void RegisterLocalSsdClient(const UUID& client_id, bool enable_offloading,
-                                const std::string& write_endpoint);
+                                const std::string& write_endpoint,
+                                ClientSessionSharedPtr owner_session);
     std::optional<LocalSsdUnregisterResult> UnregisterLocalSsdClient(
         const UUID& client_id);
     TimerScheduler::Duration RunNofHeartbeatTick();
@@ -2332,6 +2358,7 @@ class MasterService {
 
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
+    bool direct_ssd_mode_{false};
     SegmentPool segment_pool_;
     LocalSsdMountLock local_ssd_mount_lock_;
     LocalSsdManager local_ssd_manager_;
