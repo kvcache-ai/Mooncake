@@ -362,7 +362,11 @@ class SpdkInitiator::Impl {
             // Connect OUTSIDE the mutex: spdk_nvme_probe may block for
             // seconds and would stall first-time opens of other endpoints.
             auto new_info = std::make_unique<ctrlr_info>();
-            if (ConnectController(&tr.trid, new_info.get()) != 0) {
+            // spdk_nvme_probe() returns 0 even when the controller fails to
+            // initialize (e.g. the target rejects CONNECT): attach_cb is then
+            // never called and ctrlr stays null.
+            if (ConnectController(&tr.trid, new_info.get()) != 0 ||
+                new_info->ctrlr == nullptr) {
                 return nullptr;
             }
             bool detach_duplicate = false;
