@@ -814,7 +814,7 @@ bool RdmaTransport::warmupMemory(void* addr, size_t length) {
     // Warm-up is a plain ibv_reg_mr; device memory has no host pages.
     const auto memory_type = Platform::getLoader().getMemoryType(addr);
     if (memory_type == MTYPE_XPU || memory_type == MTYPE_MLU ||
-        memory_type == MTYPE_CUDA)
+        memory_type == MTYPE_CUDA || memory_type == MTYPE_TPU)
         return false;
     unsigned hwc = std::thread::hardware_concurrency();
     if (hwc < 4) return false;
