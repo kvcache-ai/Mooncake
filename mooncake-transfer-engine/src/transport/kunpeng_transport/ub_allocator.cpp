@@ -28,7 +28,7 @@ namespace {
 
 // Memory handed out from the local exported OBMM device when UbTransport runs
 // the OBMM backend: peers reach only memory inside that device, so the Store
-// segments (and client buffers) allocated for protocol "ub" must live there.
+// segments allocated for protocol "ub" must live there.
 // The device belongs to the deployment; its mapping stays until process exit,
 // so a pointer handed out is never invalidated by a later remap.
 class ObmmDevicePool {
@@ -191,8 +191,7 @@ void* obmm_allocate_memory(size_t alignment, size_t total_size) {
         // No fallback to DRAM: peers could not reach a segment placed there.
         LOG(ERROR) << "UB: OBMM device " << path << " (" << pool->size()
                    << " bytes) has no free range of " << total_size
-                   << " bytes; it must hold the Store's local buffer and "
-                      "global segment";
+                   << " bytes; it must hold the Store's global segment";
         return nullptr;
     }
     LOG(INFO) << "UB: allocated " << total_size << " bytes from OBMM device "
@@ -233,10 +232,8 @@ size_t remove_store_memory_range(void* ptr) {
     return sz;
 }
 
-void* ub_allocate_memory(size_t alignment, size_t total_size) {
-    void* ptr = obmm::backendSelected()
-                    ? obmm_allocate_memory(alignment, total_size)
-                    : numa_alloc_local(total_size);
+static void* record_store_memory(void* ptr, size_t alignment,
+                                 size_t total_size) {
     if (!ptr) {
         LOG(ERROR) << "failed for UB protocol, size=" << total_size
                    << ", alignment : " << alignment;
@@ -249,6 +246,18 @@ void* ub_allocate_memory(size_t alignment, size_t total_size) {
     g_ub_store_mem_ranges.push_back({ptr, total_size});
 
     return ptr;
+}
+
+void* ub_allocate_memory(size_t alignment, size_t total_size) {
+    void* ptr = obmm::backendSelected()
+                    ? obmm_allocate_memory(alignment, total_size)
+                    : numa_alloc_local(total_size);
+    return record_store_memory(ptr, alignment, total_size);
+}
+
+void* ub_allocate_local_memory(size_t alignment, size_t total_size) {
+    return record_store_memory(numa_alloc_local(total_size), alignment,
+                               total_size);
 }
 
 void ub_free_memory(void* ptr) {

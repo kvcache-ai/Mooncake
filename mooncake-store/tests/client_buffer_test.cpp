@@ -17,6 +17,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "common/client_buffer_allocation.h"
@@ -262,6 +263,42 @@ TEST_F(ClientBufferTest, RdmaExternalBufferRetainsCallerOwnership) {
     EXPECT_EQ(storage.front(), 0xa5);
     EXPECT_EQ(storage.back(), 0xa5);
 }
+
+#ifdef USE_UB
+// The local buffer is not reachable by peers, so the OBMM backend must not
+// take it from the exported device. No device is configured here: allocating
+// from one would fail.
+TEST_F(ClientBufferTest, UbLocalBufferDoesNotUseTheObmmDevice) {
+    const char* names[] = {"MC_UB_BACKEND", "MC_UB_OBMM_DEV_PATH"};
+    std::vector<std::pair<bool, std::string>> saved;
+    for (const char* name : names) {
+        const char* value = std::getenv(name);
+        saved.emplace_back(value != nullptr, value ? value : "");
+    }
+    setenv("MC_UB_BACKEND", "obmm", 1);
+    unsetenv("MC_UB_OBMM_DEV_PATH");
+
+    constexpr size_t kSize = 1 << 20;
+    EXPECT_EQ(allocate_buffer_allocator_memory(kSize, "ub", 4096), nullptr);
+    std::shared_ptr<ClientBufferAllocator> allocator;
+    EXPECT_NO_THROW(allocator = ClientBufferAllocator::create(kSize, "ub"));
+    if (allocator) {
+        VerifyAlignment(allocator->getBase());
+        auto handle = allocator->allocate(4096);
+        EXPECT_TRUE(handle.has_value());
+        if (handle) VerifyBufferHandle(*handle, 4096);
+        handle.reset();
+        allocator.reset();
+    }
+
+    for (size_t i = 0; i < saved.size(); ++i) {
+        if (saved[i].first)
+            setenv(names[i], saved[i].second.c_str(), 1);
+        else
+            unsetenv(names[i]);
+    }
+}
+#endif
 
 // Test multiple allocations
 TEST_F(ClientBufferTest, MultipleAllocations) {

@@ -20,6 +20,9 @@
 #if defined(USE_SUNRISE)
 #include "sunrise_allocator.h"
 #endif
+#if defined(USE_UB)
+#include "ub_allocator.h"
+#endif
 
 namespace mooncake {
 
@@ -90,6 +93,14 @@ ClientBufferAllocator::ClientBufferAllocator(
 #if defined(USE_SUNRISE)
         if (protocol == "sunrise_link") {
             buffer_ = sunrise_allocate_memory(size, alignment, false);
+        } else
+#endif
+#if defined(USE_UB)
+            if (protocol == "ub") {
+            // Peers never access this buffer, so it stays in DRAM even
+            // when the UB backend places segments in an exported device.
+            // free_memory() releases it through ub_free_memory().
+            buffer_ = ub_allocate_local_memory(alignment, size);
         } else
 #endif
         {
