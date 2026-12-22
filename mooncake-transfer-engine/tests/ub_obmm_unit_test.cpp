@@ -1864,11 +1864,11 @@ class SigBusProbe {
 // read(): only that frame is skipped.
 struct TruncatedFilePage {
     TruncatedFilePage() : dev(4096) {
+        // A constructor cannot use ASSERT_*; the tests check `page`.
         int fd = open(dev.path().c_str(), O_RDWR);
-        ASSERT_GE(fd, 0);
+        if (fd < 0) return;
         page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         close(fd);
-        ASSERT_NE(page, MAP_FAILED);
         dev.truncate(0);
     }
     ~TruncatedFilePage() {
@@ -1928,6 +1928,7 @@ TEST_F(UbObmmTest, SigBusOutsideAGuardReachesThePreviousHandler) {
 
     // Synchronous, but on a mapping no guard covers.
     TruncatedFilePage fault;
+    ASSERT_NE(fault.page, MAP_FAILED);
     if (sigsetjmp(SigBusProbe::leave, 1) == 0) fault.read();
     EXPECT_EQ(SigBusProbe::hits.load(), 2);
 
@@ -1943,6 +1944,7 @@ TEST_F(UbObmmTest, SigBusOutsideAGuardEndsTheProcessByDefault) {
     ASSERT_GE(child, 0);
     if (child == 0) {
         TruncatedFilePage fault;
+        if (fault.page == MAP_FAILED) _exit(1);
         fault.read();
         _exit(0);
     }
