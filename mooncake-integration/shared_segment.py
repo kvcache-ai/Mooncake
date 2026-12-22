@@ -569,6 +569,7 @@ def _tensor_from_device_ptr(
     storage = torch_npu._C._construct_storage_from_data_pointer(
         int(device_ptr), device, int(nbytes)
     )
+    storage._mooncake_segment = holder
     view = torch.empty(0, dtype=dtype, device=device)
     view.set_(storage, 0, shape, _contiguous_strides(shape))
     view._mooncake_segment = holder
@@ -580,5 +581,8 @@ def _tensor_from_host_addr(
 ) -> torch.Tensor:
     buffer = (ctypes.c_int8 * nbytes).from_address(host_addr)
     view = torch.frombuffer(buffer, dtype=dtype).view(shape)
+    # Keep the segment alive through the shared storage so detached views and
+    # other derived tensors cannot outlive the mapping.
+    view.untyped_storage()._mooncake_segment = holder
     view._mooncake_segment = holder
     return view
