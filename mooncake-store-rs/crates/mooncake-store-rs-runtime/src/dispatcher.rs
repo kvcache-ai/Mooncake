@@ -7,8 +7,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mooncake_store_client::{
-    record_heartbeat_health, register_debug_evict_all, stable_phase_spread_ms, DebugEvictAllResult,
-    GetRequest, HealthChannel, HealthUpdate, MooncakeCompatibilityFacade, MultiBufferGetRequest,
+    record_heartbeat_health, register_debug_evict_all, DebugEvictAllResult, GetRequest,
+    HealthChannel, HealthUpdate, MooncakeCompatibilityFacade, MultiBufferGetRequest,
     MultiBufferPutRequest, ObjectRef, OperationTracker, PutRequest, ReadQueryResultCache,
     ReplicationPolicy, ScratchReservation, StoreClient,
 };
@@ -18,7 +18,7 @@ use mooncake_store_core::{
 };
 use parking_lot::Mutex;
 use tokio::runtime::Runtime;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::config::CompatTimeoutConfig;
 use crate::dummy_service::pb;
@@ -139,12 +139,6 @@ fn apply_scope_to_multi_buffer_get_request<'a>(
     request
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct HeartbeatHealthState {
-    consecutive_failures: u64,
-    last_success_ms: u64,
-}
-
 struct HeartbeatLoopHandle {
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -159,7 +153,7 @@ struct HealthPublisher {
     health_timeout: Duration,
     runtime: String,
     executor: Arc<Runtime>,
-    heartbeat_health: Arc<Mutex<HeartbeatHealthState>>,
+    heartbeat_health: Arc<mooncake_store_lifecycle::HeartbeatRecovery>,
 }
 
 // Workers share a StoreClient, but each has its own SHM region. Fan out
@@ -245,7 +239,7 @@ pub struct StoreDispatcher {
     health_timeout: Duration,
     runtime: String,
     executor: Arc<Runtime>,
-    heartbeat_health: Arc<Mutex<HeartbeatHealthState>>,
+    heartbeat_health: Arc<mooncake_store_lifecycle::HeartbeatRecovery>,
     hot_cache: Option<Arc<LocalHotCache>>,
     cache_group: Arc<HotCacheGroup>,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -373,7 +367,7 @@ impl StoreDispatcher {
             health_timeout: timeouts.heartbeat_timeout.max(Duration::from_millis(1)),
             runtime,
             executor,
-            heartbeat_health: Arc::new(Mutex::new(HeartbeatHealthState::default())),
+            heartbeat_health: Arc::default(),
             hot_cache,
             cache_group,
             compat_scope,
@@ -391,12 +385,11 @@ impl StoreDispatcher {
             return Ok(());
         }
 
-        let lease_ttl_ms = lease_ttl_ms.max(1);
-        let interval_ms = effective_heartbeat_interval(
+        let schedule = mooncake_store_lifecycle::HeartbeatSchedule::new(
+            &self.runtime,
             requested_interval_ms.unwrap_or(DEFAULT_HEARTBEAT_INTERVAL_MS),
             lease_ttl_ms,
         );
-        let initial_delay_ms = initial_heartbeat_delay_ms(&self.runtime, interval_ms);
         let stop = Arc::new(AtomicBool::new(false));
         let publisher = self.health_publisher();
         let thread_stop = stop.clone();
@@ -404,12 +397,11 @@ impl StoreDispatcher {
         let thread = thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                run_heartbeat_loop(
-                    publisher,
-                    thread_stop,
-                    lease_ttl_ms,
-                    interval_ms,
-                    initial_delay_ms,
+                schedule.run(
+                    &publisher.runtime,
+                    &thread_stop,
+                    &publisher.closed,
+                    |expiry| publisher.heartbeat(expiry),
                 );
             })
             .map_err(|error| {
@@ -582,6 +574,20 @@ impl StoreDispatcher {
         F: FnOnce(&StoreClient) -> Result<T, StoreError> + Send + 'static,
     {
         self.executor.block_on(self.run_async(f))
+    }
+
+    /// Run a synchronous operation while allowing it to borrow its caller's buffers.
+    ///
+    /// The regular `run` path uses a timed blocking task. A timeout returns before that
+    /// task necessarily stops, so it cannot safely carry a borrowed buffer. This path
+    /// executes the closure before returning and is reserved for synchronous callers
+    /// that keep such buffers alive for the duration of the call.
+    pub fn run_borrowed<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&StoreClient) -> Result<T, StoreError>,
+    {
+        self.ensure_open()?;
+        f(self.client.as_ref())
     }
 
     pub(crate) fn run_with_timeout<T, F>(
@@ -1126,54 +1132,28 @@ fn expect_exactly_one<T>(mut items: Vec<T>, operation: &str) -> Result<T, StoreE
 
 impl HealthPublisher {
     fn heartbeat(&self, expires_at_ms: u64) -> Result<(), StoreError> {
-        let heartbeat = self.health.prepare_heartbeat(expires_at_ms);
-        let recovered_from_failures = {
-            let heartbeat = self.heartbeat_health.lock();
-            heartbeat.consecutive_failures > 0
-        };
-        let result = run_health_update(
-            self.closed.as_ref(),
-            self.health_inflight.clone(),
-            self.health_timeout,
-            "heartbeat publish",
-            heartbeat,
-            self.executor.clone(),
-        );
-        match result {
-            Ok(()) => {
-                if recovered_from_failures {
-                    if let Err(error) = self.client.repair_local_metadata_after_heartbeat_recovery()
-                    {
-                        self.record_heartbeat_failure();
-                        return Err(error);
-                    }
-                }
-                self.record_heartbeat_success();
-                Ok(())
-            }
-            Err(error) => {
-                self.record_heartbeat_failure();
-                Err(error)
-            }
-        }
-    }
-
-    fn record_heartbeat_success(&self) {
-        let now_ms = current_time_ms();
-        let mut heartbeat = self.heartbeat_health.lock();
-        heartbeat.consecutive_failures = 0;
-        heartbeat.last_success_ms = now_ms;
-        record_heartbeat_health(&self.runtime, 0, now_ms);
-    }
-
-    fn record_heartbeat_failure(&self) {
-        let mut heartbeat = self.heartbeat_health.lock();
-        heartbeat.consecutive_failures = heartbeat.consecutive_failures.saturating_add(1);
-        record_heartbeat_health(
-            &self.runtime,
-            heartbeat.consecutive_failures,
-            heartbeat.last_success_ms,
-        );
+        let update = self.health.prepare_heartbeat(expires_at_ms);
+        self.heartbeat_health.renew(
+            || {
+                run_health_update(
+                    self.closed.as_ref(),
+                    self.health_inflight.clone(),
+                    self.health_timeout,
+                    "heartbeat publish",
+                    update,
+                    self.executor.clone(),
+                )
+            },
+            || self.client.repair_local_metadata_after_heartbeat_recovery(),
+            current_time_ms,
+            |health| {
+                record_heartbeat_health(
+                    &self.runtime,
+                    health.consecutive_failures,
+                    health.last_success_ms,
+                );
+            },
+        )
     }
 }
 
@@ -1937,84 +1917,6 @@ fn dispatcher_metric_scope(context: &'static str) -> &'static str {
     }
 }
 
-fn effective_heartbeat_interval(requested_ms: u64, lease_ttl_ms: u64) -> u64 {
-    let interval_ms = if requested_ms == 0 || requested_ms >= lease_ttl_ms {
-        (lease_ttl_ms / 3).max(1_000)
-    } else {
-        requested_ms
-    };
-    interval_ms.min(lease_ttl_ms.saturating_sub(1).max(1))
-}
-
-fn initial_heartbeat_delay_ms(runtime: &str, heartbeat_interval_ms: u64) -> u64 {
-    stable_phase_spread_ms(runtime, heartbeat_interval_ms, "heartbeat")
-}
-
-fn heartbeat_retry_delay_ms(heartbeat_interval_ms: u64) -> u64 {
-    heartbeat_interval_ms.clamp(500, 1_000)
-}
-
-fn run_heartbeat_loop(
-    publisher: HealthPublisher,
-    stop: Arc<AtomicBool>,
-    lease_ttl_ms: u64,
-    heartbeat_interval_ms: u64,
-    initial_delay_ms: u64,
-) {
-    let runtime = publisher.runtime.clone();
-    let mut next_heartbeat = current_time_ms().saturating_add(initial_delay_ms);
-    let mut consecutive_failures: u64 = 0;
-    let mut last_success_ms = current_time_ms();
-    while !stop.load(Ordering::SeqCst) && !publisher.closed.load(Ordering::SeqCst) {
-        let now_ms = current_time_ms();
-        if now_ms >= next_heartbeat {
-            match publisher.heartbeat(now_ms.saturating_add(lease_ttl_ms)) {
-                Ok(()) => {
-                    if consecutive_failures > 0 {
-                        eprintln!(
-                            "[mooncake-store] [{runtime}] heartbeat recovered after {consecutive_failures} consecutive failures"
-                        );
-                    }
-                    consecutive_failures = 0;
-                    last_success_ms = now_ms;
-                    next_heartbeat = now_ms.saturating_add(heartbeat_interval_ms);
-                }
-                Err(error) => {
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    let retry_after_ms = heartbeat_retry_delay_ms(heartbeat_interval_ms);
-                    warn!(
-                        runtime,
-                        retry_after_ms,
-                        error = %error,
-                        "store dispatcher heartbeat failed"
-                    );
-                    let since_last_success_ms = now_ms.saturating_sub(last_success_ms);
-                    if since_last_success_ms >= lease_ttl_ms {
-                        eprintln!(
-                            "[mooncake-store] [{runtime}] CRITICAL: heartbeat failing for {since_last_success_ms}ms \
-                             (>= lease TTL {lease_ttl_ms}ms), lease may have expired. \
-                             failures={consecutive_failures}, last error: {error}"
-                        );
-                    } else if consecutive_failures == 3
-                        || (consecutive_failures > 3
-                            && matches!(consecutive_failures.checked_rem(10), Some(0)))
-                    {
-                        eprintln!(
-                            "[mooncake-store] [{runtime}] WARNING: heartbeat failed {consecutive_failures} times \
-                             ({since_last_success_ms}ms since last success), error: {error}"
-                        );
-                    }
-                    next_heartbeat = now_ms.saturating_add(retry_after_ms);
-                }
-            }
-            continue;
-        }
-        let sleep_ms = next_heartbeat.saturating_sub(now_ms).clamp(1, 100);
-        thread::sleep(Duration::from_millis(sleep_ms));
-    }
-    info!(runtime, "store dispatcher heartbeat loop stopped");
-}
-
 fn current_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2028,6 +1930,11 @@ fn proto_policy(policy: &Option<pb::ReplicationPolicy>) -> Option<ReplicationPol
         .prefer_local(policy.prefer_local)
         .prefer_alloc_in_same_node(policy.prefer_alloc_in_same_node)
         .with_soft_pin(policy.with_soft_pin)
+        .storage_policy(mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: policy.with_hard_pin,
+            group_ids: policy.group_ids.clone(),
+            data_type: policy.data_type.clone(),
+        })
         .replica_count(policy.replica_count.max(1) as usize);
     if !policy.preferred_segments.is_empty() {
         resolved = resolved.preferred_segments(policy.preferred_segments.clone());

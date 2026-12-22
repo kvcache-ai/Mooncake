@@ -353,12 +353,12 @@ void MooncakeWorker::putTaskCuda(
     const bool is_capturing =
         issue_capture.value() != cudaStreamCaptureStatusNone ||
         enq_capture.value() != cudaStreamCaptureStatusNone;
-    if (is_capturing || (meta->pipelineCallerStream &&
-                         *meta->pipelineCallerStream != issueStream)) {
-        meta->pipelineDisabled = true;
-    } else {
-        meta->pipelineCallerStream = issueStream;
+    auto& state = meta->pipeline;
+    if (is_capturing || (state.caller && *state.caller != issueStream)) {
+        state.disabled = true;
     }
+    state.caller = issueStream;
+    const bool overlap = pipeline && !state.disabled && tensorSize > chunkSize;
 
     // Resolve the peer copies once so that every chunk of this collective
     // uses the same mappings.
@@ -422,75 +422,59 @@ void MooncakeWorker::putTaskCuda(
         }
 #endif
     };
-    const auto pack = [&](const CollectiveChunk& chunk,
-                          const GpuStream& stream) {
-        copyToSendBuffer(
-            (void*)meta->segmentInfos[meta->rank].send_buffer[chunk.half],
-            chunk.offset, chunk.size, stream.get());
+    // In eager mode the caller stream orders consecutive calls until a
+    // switch. After a switch keep chaining the communicator's completion,
+    // including serial fallbacks on either worker slot. Captured work must
+    // be ordered by the graph launcher and cannot publish an eager event.
+    if (!is_capturing && state.disabled && state.released) {
+        PG_ASSERT_OK(enq_stream.waitEvent(*state.released));
+    }
+    auto& copy_slot = copy_streams_[cudaTaskSlot];
+    if (overlap && !copy_slot) {
+        auto result = GpuStream::createNonBlocking(cuda_device_index_);
+        PG_ASSERT(result.has_value(), "create all-gather copy stream failed: ",
+                  result.error().message);
+        copy_slot.emplace(std::move(result).value());
+    }
+    const auto& copy_stream = overlap ? *copy_slot : enq_stream;
+    const auto create_event = [&] {
+        auto result = GpuEvent::create(cuda_device_index_);
+        PG_ASSERT(result.has_value(), "create all-gather stage event failed: ",
+                  result.error().message);
+        return std::move(result).value();
     };
-    const auto copy_out = [&](const CollectiveChunk& chunk,
-                              const GpuStream& stream) {
-        copyFromRecvBuffer(
-            (void*)meta->segmentInfos[meta->rank].recv_buffer[chunk.half],
-            chunk.offset, chunk.size, stream.get());
-        launchReadDoneKernel(meta->halfReadsDevice + chunk.half, stream.get());
-        ++meta->taskCount;
-    };
-
-    if (pipeline && !meta->pipelineDisabled && tensorSize > chunkSize) {
-        auto& copy_slot = copy_streams_[cudaTaskSlot];
-        if (!copy_slot) {
-            auto result = GpuStream::createNonBlocking(cuda_device_index_);
-            PG_ASSERT(result.has_value(),
-                      "create all-gather copy stream failed: ",
-                      result.error().message);
-            copy_slot.emplace(std::move(result).value());
-        }
-        const auto& copy_stream = *copy_slot;
-        const auto create_event = [&] {
-            auto result = GpuEvent::create(cuda_device_index_);
-            PG_ASSERT(result.has_value(),
-                      "create all-gather stage event failed: ",
-                      result.error().message);
-            return std::move(result).value();
-        };
-        // Stream waits capture an event's current recording. By the time a
-        // half is visited again, both waits for its earlier run are enqueued.
-        auto packed = std::array{create_event(), create_event()};
-        auto received = std::array{create_event(), create_event()};
-        auto copied = create_event();
+    // Waits capture the current recording before either event is re-recorded.
+    std::optional<GpuEvent> packed, received;
+    if (overlap) {
+        packed.emplace(create_event());
+        received.emplace(create_event());
         PG_ASSERT_OK(copy_stream.waitEvent(event_start));
-        enqueueTwoHalfPipeline(
-            tensorSize, chunkSize, meta->taskCount % 2,
-            [&](const CollectiveChunk& chunk) {
-                pack(chunk, copy_stream);
-                PG_ASSERT_OK(packed[chunk.half].record(copy_stream));
-            },
-            [&](const CollectiveChunk& chunk) {
-                PG_ASSERT_OK(enq_stream.waitEvent(packed[chunk.half]));
-                submit(chunk);
-                // The stored marker for remote peer copies must also precede
-                // copy-out.
-                PG_ASSERT_OK(received[chunk.half].record(enq_stream));
-            },
-            [&](const CollectiveChunk& chunk) {
-                PG_ASSERT_OK(copy_stream.waitEvent(received[chunk.half]));
-                copy_out(chunk, copy_stream);
-            });
-        // Join the copy stream back to the task stream before another
-        // collective can use this slot or the caller observes completion.
-        PG_ASSERT_OK(copied.record(copy_stream));
-        PG_ASSERT_OK(enq_stream.waitEvent(copied));
-    } else {
-        for (size_t pos = 0; pos < tensorSize;) {
-            const CollectiveChunk chunk{pos,
-                                        std::min(chunkSize, tensorSize - pos),
-                                        meta->taskCount % 2};
-            pack(chunk, enq_stream);
+    }
+    enqueueCollectiveChunks(
+        tensorSize, chunkSize, meta->taskCount, overlap,
+        [&](const CollectiveChunk& chunk) {
+            copyToSendBuffer(
+                (void*)meta->segmentInfos[meta->rank].send_buffer[chunk.half],
+                chunk.offset, chunk.size, copy_stream.get());
+            if (overlap) PG_ASSERT_OK(packed->record(copy_stream));
+        },
+        [&](const CollectiveChunk& chunk) {
+            if (overlap) PG_ASSERT_OK(enq_stream.waitEvent(*packed));
             submit(chunk);
-            copy_out(chunk, enq_stream);
-            pos += chunk.size;
-        }
+            // Includes the stored marker for remote peer copies.
+            if (overlap) PG_ASSERT_OK(received->record(enq_stream));
+        },
+        [&](const CollectiveChunk& chunk) {
+            if (overlap) PG_ASSERT_OK(copy_stream.waitEvent(*received));
+            copyFromRecvBuffer(
+                (void*)meta->segmentInfos[meta->rank].recv_buffer[chunk.half],
+                chunk.offset, chunk.size, copy_stream.get());
+            launchReadDoneKernel(meta->halfReadsDevice + chunk.half,
+                                 copy_stream.get());
+        });
+    if (overlap) {
+        PG_ASSERT_OK(received->record(copy_stream));
+        PG_ASSERT_OK(enq_stream.waitEvent(*received));
     }
 
     // Each CUDA task slot is paired with a dedicated enqueue stream. All chunks
@@ -512,6 +496,10 @@ void MooncakeWorker::putTaskCuda(
     auto event_end = std::move(event_end_result).value();
     PG_ASSERT_OK(event_end.record(enq_stream));
     PG_ASSERT_OK(issue_stream.waitEvent(event_end));
+    if (!is_capturing && (overlap || state.released)) {
+        // Both halves have retired at this point in the GPU timeline.
+        state.released.emplace(std::move(event_end));
+    }
 }
 
 }  // namespace mooncake

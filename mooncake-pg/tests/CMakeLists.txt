@@ -47,6 +47,26 @@ target_link_libraries(pg_all_gather_pipeline_test PRIVATE gtest_main)
 gtest_discover_tests(pg_all_gather_pipeline_test)
 
 if(NOT MOONCAKE_PG_HOST_TESTS_ONLY AND USE_CUDA)
+  # Link the actual submission path against a gated transport in place of
+  # mooncake_worker_thread.cpp. The device kernels are unchanged.
+  add_executable(
+    pg_all_gather_worker_test
+    all_gather_worker_test.cpp ../src/mooncake_worker_host.cpp
+    ../src/gpu_runtime.cpp)
+  target_compile_features(pg_all_gather_worker_test PRIVATE cxx_std_20)
+  target_include_directories(
+    pg_all_gather_worker_test
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-transfer-engine/include)
+  target_link_libraries(
+    pg_all_gather_worker_test
+    PRIVATE mooncake_pg_device gtest_main transfer_engine
+            yalantinglibs::yalantinglibs CUDA::cudart)
+  gtest_discover_tests(
+    pg_all_gather_worker_test
+    PROPERTIES
+    TIMEOUT 30)
+
   add_executable(pg_tree_runtime_host_test tree_coordinator_test.cpp
                                            gpu_stream_capture_test.cpp)
   target_compile_features(pg_tree_runtime_host_test PRIVATE cxx_std_20)
@@ -57,6 +77,6 @@ if(NOT MOONCAKE_PG_HOST_TESTS_ONLY AND USE_CUDA)
   target_link_libraries(
     pg_tree_runtime_host_test
     PRIVATE mooncake_pg gtest_main asio_shared yalantinglibs::yalantinglibs
-            CUDA::cudart CUDA::cuda_driver)
+            CUDA::cudart ${CMAKE_DL_LIBS})
   gtest_discover_tests(pg_tree_runtime_host_test)
 endif()

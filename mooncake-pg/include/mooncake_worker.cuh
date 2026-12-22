@@ -233,10 +233,15 @@ struct TransferGroupMeta {
     int maxGroupSize;
     // Highest active InGroupRank plus one.
     std::atomic<int> activeSize{0};
-    int taskCount;
-    // The experimental pipeline is restricted to one eager caller stream.
-    std::optional<cudaStream_t> pipelineCallerStream;
-    bool pipelineDisabled = false;
+    // Accessed by the communicator's ordered submitter, never the polling
+    // thread. Only a GPU completion event can release a reservation to a
+    // different stream. A host submission acknowledgement is insufficient.
+    unsigned taskCount = 0;
+    struct {
+        std::optional<cudaStream_t> caller;
+        bool disabled = false;
+        std::optional<GpuEvent> released;
+    } pipeline;
     // Runs of each buffer half so far, counted by the host worker. A half has
     // two sets of sync flags and a run uses the set of its count's parity; its
     // flags carry the count as the run's number (see syncFlagTag), so ranks

@@ -10,6 +10,8 @@ struct PutObjectCurrentOptions<'a> {
     policy: Option<&'a ReplicationPolicy>,
     current: Option<&'a ObjectRoute>,
     reclaim_mode: ReclaimMode,
+    create_only: bool,
+    protected_keys: &'a [ObjectKey],
 }
 
 impl StoreClient {
@@ -128,6 +130,7 @@ impl StoreClient {
         scoped_key: &ObjectKey,
         current: Option<&ObjectRoute>,
         value_len: usize,
+        protected_keys: &[ObjectKey],
     ) -> Result<Option<TenantQuotaReservationRequest>> {
         let Some(limit) = self.tenant_quota_policy_for_object(object_id)? else {
             return Ok(None);
@@ -179,6 +182,7 @@ impl StoreClient {
                         scoped_key,
                         &mut eviction_candidates,
                         &mut attempted_victims,
+                        protected_keys,
                     )? {
                         registry::record_tenant_local_eviction("miss");
                         return Err(StoreError::QuotaExceeded { kind, message });
@@ -201,6 +205,7 @@ impl StoreClient {
                         scoped_key,
                         &mut eviction_candidates,
                         &mut attempted_victims,
+                        protected_keys,
                     )? {
                         registry::record_tenant_local_eviction("miss");
                         return Err(StoreError::Conflict(message));
@@ -242,6 +247,7 @@ impl StoreClient {
         scoped_key: &ObjectKey,
         eviction_candidates: &mut VecDeque<(ObjectKey, LogicalObjectId)>,
         attempted_victims: &mut BTreeSet<ObjectKey>,
+        protected_keys: &[ObjectKey],
     ) -> Result<bool> {
         loop {
             if eviction_candidates.is_empty() {
@@ -252,6 +258,7 @@ impl StoreClient {
                     TENANT_LOCAL_EVICTION_CANDIDATE_BATCH_SIZE,
                 )? {
                     if candidate.key == *scoped_key
+                        || protected_keys.contains(&candidate.key)
                         || candidate.state != TenantObjectAccountingState::Active
                         || attempted_victims.contains(&candidate.key)
                     {
@@ -422,8 +429,6 @@ impl StoreClient {
         value: &[u8],
         options: PutObjectCurrentOptions<'_>,
     ) -> Result<ObjectRoute> {
-        self.ensure_local_memory()?;
-        self.flush_due_reclaims_best_effort();
         let tenant = object_id.scope.tenant.as_str();
         let key = object_id.logical_key.as_str();
         let scoped_key = mooncake_store_core::ObjectKey::from_logical_id(object_id);
@@ -432,7 +437,19 @@ impl StoreClient {
             policy,
             current,
             reclaim_mode,
+            create_only,
+            protected_keys,
         } = options;
+        if create_only
+            && current.is_some()
+            && !policy.is_some_and(|policy| policy.storage_policy.with_hard_pin)
+        {
+            return Err(StoreError::Conflict(format!(
+                "object already exists for key {key}"
+            )));
+        }
+        self.ensure_local_memory()?;
+        self.flush_due_reclaims_best_effort();
         if current.is_some_and(|route| route.state == RouteState::Deleting) {
             return Err(StoreError::Conflict(format!(
                 "object deletion is still in progress for key {key}"
@@ -460,6 +477,18 @@ impl StoreClient {
         let mut current = current.cloned();
         let mut attempt = 0usize;
         loop {
+            if let Some(route) = current.as_ref() {
+                if create_only
+                    && self.existing_snapshot_matches(route, &policy.storage_policy, value.len())
+                {
+                    return Ok(route.clone());
+                }
+                if route.is_hard_pinned() || policy.storage_policy.with_hard_pin {
+                    return Err(StoreError::Conflict(format!(
+                        "immutable snapshot object already exists for key {key}"
+                    )));
+                }
+            }
             attempt = attempt.saturating_add(1);
             self.flush_due_reclaims_best_effort();
             let quota_reservation = self.reserve_tenant_quota_for_put(
@@ -467,13 +496,19 @@ impl StoreClient {
                 &scoped_key,
                 current.as_ref(),
                 value.len(),
+                protected_keys,
             )?;
             let reserve_tracker = OperationTracker::new("put_stage_reserve")
                 .attribute_str("mooncake.tenant", tenant)
                 .attribute_u64("mooncake.item_count", 1)
                 .attribute_u64("mooncake.replica_count", policy.replica_count as u64)
                 .input_bytes(value.len() as u64);
-            let reserve_result = self.reserve_replica_targets(&object_ref, value.len(), &policy);
+            let reserve_result = self.reserve_replica_targets_with_protected_keys(
+                &object_ref,
+                value.len(),
+                &policy,
+                protected_keys,
+            );
             reserve_tracker.finish(&reserve_result, 0);
             let (targets, reservations) = match reserve_result {
                 Ok(reserved) => reserved,
@@ -568,6 +603,8 @@ impl StoreClient {
                 .unwrap_or(RouteVersion(1));
             let checksum = payload_checksum(value);
             let mut route = ObjectRoute {
+                storage_policy: (!policy.storage_policy.is_default())
+                    .then(|| Box::new(policy.storage_policy.clone())),
                 key: scoped_key.clone(),
                 namespace: Some(mooncake_store_core::NamespaceScope::with_defaults(
                     Some(tenant),
@@ -693,7 +730,13 @@ impl StoreClient {
                     quota_reservation.as_ref(),
                     "route_compare_and_swap_conflict",
                 );
-                if attempt < max_write_attempts {
+                if !create_only
+                    && attempt < max_write_attempts
+                    && !cas
+                        .current
+                        .as_ref()
+                        .is_some_and(|route| route.state == RouteState::Deleting)
+                {
                     current = cas.current;
                     continue;
                 }
@@ -733,6 +776,27 @@ impl StoreClient {
         value: &[u8],
         policy: Option<&ReplicationPolicy>,
     ) -> Result<ObjectRoute> {
+        self.put_object_with_mode(object, value, policy, true)
+    }
+
+    fn put_object_with_mode(
+        &self,
+        object: &ObjectRef<'_>,
+        value: &[u8],
+        policy: Option<&ReplicationPolicy>,
+        create_only: bool,
+    ) -> Result<ObjectRoute> {
+        self.put_object_with_mode_protected(object, value, policy, create_only, &[])
+    }
+
+    fn put_object_with_mode_protected(
+        &self,
+        object: &ObjectRef<'_>,
+        value: &[u8],
+        policy: Option<&ReplicationPolicy>,
+        create_only: bool,
+        protected_keys: &[ObjectKey],
+    ) -> Result<ObjectRoute> {
         let tenant = object.tenant.unwrap_or(self.default_tenant());
         self.ensure_control_plane_tenant(tenant)?;
         let object_id = LogicalObjectId::new(
@@ -756,6 +820,8 @@ impl StoreClient {
                 policy,
                 current: current.as_ref(),
                 reclaim_mode: ReclaimMode::Scheduled,
+                create_only,
+                protected_keys,
             },
         )
     }
@@ -766,6 +832,17 @@ impl StoreClient {
         buffer: *mut c_void,
         size: usize,
         policy: Option<&ReplicationPolicy>,
+    ) -> Result<ObjectRoute> {
+        self.put_object_from_registered_protected(object, buffer, size, policy, &[])
+    }
+
+    fn put_object_from_registered_protected(
+        &self,
+        object: &ObjectRef<'_>,
+        buffer: *mut c_void,
+        size: usize,
+        policy: Option<&ReplicationPolicy>,
+        protected_keys: &[ObjectKey],
     ) -> Result<ObjectRoute> {
         let tenant = object.tenant.unwrap_or(self.default_tenant());
         self.ensure_control_plane_tenant(tenant)?;
@@ -781,15 +858,6 @@ impl StoreClient {
             .load_route(&mooncake_store_core::ObjectKey::from_logical_id(&object_id));
         load_tracker.finish(&current_result, 0);
         let current = current_result?;
-        if current.as_ref().is_some_and(|route| {
-            matches!(route.state, RouteState::Active | RouteState::Deleting)
-        })
-        {
-            return Err(StoreError::Conflict(format!(
-                "object already exists for key {}",
-                object.key
-            )));
-        }
         let value = unsafe { slice::from_raw_parts(buffer.cast::<u8>(), size) };
         self.put_object_with_policy_current(
             &object_id,
@@ -800,6 +868,8 @@ impl StoreClient {
                 policy,
                 current: current.as_ref(),
                 reclaim_mode: ReclaimMode::Scheduled,
+                create_only: true,
+                protected_keys,
             },
         )
     }
@@ -1609,6 +1679,8 @@ impl StoreClient {
                     policy: Some(&policy),
                     current: Some(&confirmed),
                     reclaim_mode: ReclaimMode::Deferred,
+                    create_only: false,
+                    protected_keys: &[],
                 },
             ) {
                 Ok(next) => {
@@ -1726,6 +1798,8 @@ impl StoreClient {
                     policy: Some(&policy),
                     current: Some(&confirmed),
                     reclaim_mode: ReclaimMode::Deferred,
+                    create_only: false,
+                    protected_keys: &[],
                 },
             ) {
                 Ok(next) => {
@@ -4787,39 +4861,35 @@ impl StoreClient {
         lengths: &[usize],
         start: usize,
     ) -> Result<Option<(usize, ScratchReservation)>> {
-        let mut chunk_lengths = Vec::new();
-        let mut best = None;
-        for end in start..remote_indices.len() {
-            chunk_lengths.push(lengths[remote_indices[end]]);
-            let planned = {
-                let state = self.state.lock();
-                state.memory_ref()?.plan_scratch(&chunk_lengths)
-            };
-            match planned {
-                Ok(scratch) => best = Some((end + 1, scratch)),
-                Err(StoreError::Allocator(_)) if best.is_some() => break,
-                Err(StoreError::Allocator(_)) => {
-                    debug!(
-                        runtime = %self.lease.runtime,
-                        remote_index = remote_indices[start],
-                        requested_bytes = lengths[remote_indices[start]],
-                        "remote get request exceeds scratch window; falling back to direct path"
-                    );
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
-            }
+        if start >= remote_indices.len() {
+            return Ok(None);
         }
-        if let Some((end, _)) = best.as_ref() {
+        let planned = {
+            let state = self.state.lock();
+            state.memory_ref()?.plan_scratch_prefix(
+                remote_indices[start..]
+                    .iter()
+                    .map(|&index| lengths[index]),
+            )?
+        };
+        let Some(scratch) = planned else {
             debug!(
                 runtime = %self.lease.runtime,
-                start,
-                end = *end,
-                items = end.saturating_sub(start),
-                "planned remote batch get scratch window"
+                remote_index = remote_indices[start],
+                requested_bytes = lengths[remote_indices[start]],
+                "remote get request exceeds scratch window; falling back to direct path"
             );
-        }
-        Ok(best)
+            return Ok(None);
+        };
+        let end = start + scratch.len();
+        debug!(
+            runtime = %self.lease.runtime,
+            start,
+            end,
+            items = scratch.len(),
+            "planned remote batch get scratch window"
+        );
+        Ok(Some((end, scratch)))
     }
 
     fn segment_info_covers_target(info: &SegmentInfo, target_offset: u64, length: u64) -> bool {

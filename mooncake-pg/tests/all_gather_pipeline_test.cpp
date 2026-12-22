@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -86,8 +87,9 @@ TEST(AllGatherPipelineTest, OverlapsOppositeHalvesAndWaitsForSlowPeer) {
     for (size_t i = 0; i < streams.input.size(); ++i) {
         streams.input[i] = static_cast<uint8_t>(i + 1);
     }
-    enqueueTwoHalfPipeline(
-        kBytesPerRank, kChunkBytes, 1,
+    unsigned cursor = 1;
+    enqueueCollectiveChunks(
+        kBytesPerRank, kChunkBytes, cursor, true,
         [&](CollectiveChunk chunk) {
             streams.copies.push_back({chunk, PipelineStreams::Stage::Pack});
         },
@@ -96,6 +98,7 @@ TEST(AllGatherPipelineTest, OverlapsOppositeHalvesAndWaitsForSlowPeer) {
             streams.copies.push_back({chunk, PipelineStreams::Stage::CopyOut});
         });
 
+    EXPECT_EQ(cursor, 5u);
     // Stop transfer 0. The copy stream can pack chunk 1, then waits for 0.
     EXPECT_FALSE(streams.stepTransfer());
     ASSERT_TRUE(streams.stepCopy());
@@ -128,6 +131,24 @@ TEST(AllGatherPipelineTest, OverlapsOppositeHalvesAndWaitsForSlowPeer) {
     EXPECT_TRUE(streams.copies.empty());
     EXPECT_TRUE(streams.transfers.empty());
     EXPECT_EQ(streams.output, streams.input);
+}
+
+TEST(AllGatherPipelineTest, SerialFallbackContinuesReservationsAcrossWrap) {
+    unsigned cursor = ~0u;
+    std::vector<int> order;
+    const auto run = [&](size_t bytes, bool overlap) {
+        enqueueCollectiveChunks(
+            bytes, 4, cursor, overlap,
+            [&](CollectiveChunk c) { order.push_back(10 + c.half); },
+            [&](CollectiveChunk c) { order.push_back(20 + c.half); },
+            [&](CollectiveChunk c) { order.push_back(30 + c.half); });
+    };
+    run(0, true);
+    run(5, true);
+    run(5, false);
+    EXPECT_EQ(cursor, 3u);
+    EXPECT_EQ(order, (std::vector<int>{11, 21, 10, 31, 20, 30, 11, 21, 31, 10,
+                                       20, 30}));
 }
 
 }  // namespace

@@ -64,6 +64,16 @@ issue its collectives on one caller stream. Multi-chunk, out-of-place
 all-gather can overlap its local copies with the worker's transfer. Single-chunk
 calls and aliased input/output follow the serial schedule. Switching caller
 streams or using CUDA Graph capture disables pipelining for that communicator.
+After pipelining, eager fallback on a different stream waits for the previous
+copy-out and read completion, even across worker slots. Issue calls sequentially
+on the host. The caller must still order graph launches against eager calls
+and other replays, and protect its own input and output buffers.
+
+With CUDA and unit tests enabled, build and run `pg_all_gather_worker_test`
+on one GPU. It holds the first copy-out while a second stream issues a serial
+call. A simulated host transport completes the first transfer normally or
+reports failure after the next pack. The worker streams, enqueue kernels and
+read counters are real. This test does not require a network or peer GPU.
 
 ## Environment Variables
 
