@@ -358,7 +358,9 @@ fn main() {
         println!("cargo:rustc-link-lib=cudart");
         println!("cargo:rustc-link-lib=rt");
     }
-    if (link_tent || link_cuda) && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+    if (static_tent || shared_tent || link_cuda)
+        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+    {
         println!("cargo:rustc-link-lib=dl");
     }
 
