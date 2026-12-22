@@ -563,6 +563,77 @@ TEST(EngineFailoverE2E, HpTcpStaleMetadataRetriesSameTransportOnce) {
     releaseHpTcpRecoveryBatch(engine, batch);
 }
 
+// freeBatch() frees without polling only a batch whose last poll found every
+// one of its current tasks terminal. After a pending poll, or after more
+// tasks joined the batch, it polls again first.
+TEST(EngineFailoverE2E, FreeBatchPollsAgainUnlessLastPollFoundAllTerminal) {
+    auto config = makeMinimalP2PConfig();
+    TransferEngineImpl engine(config);
+    ASSERT_TRUE(engine.available());
+    // Each task reads pending on its first poll and completed after that.
+    auto transport = std::make_shared<FakeTransport>(
+        TCP, FakeTransport::StatusFactory{},
+        [](const Request& request, int polls) -> TransferStatus {
+            if (polls <= 1) return {TransferStatusEnum::PENDING, 0};
+            return {TransferStatusEnum::COMPLETED, request.length};
+        });
+    std::string segment_name = engine.getSegmentName();
+    ASSERT_TRUE(transport->install(segment_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(TCP, transport);
+
+    std::vector<uint8_t> buffer(8 * 1024, 0);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    // No two of these can merge.
+    auto request_at = [&](size_t i) {
+        Request request;
+        request.opcode = Request::WRITE;
+        request.source = buffer.data() + 2 * i * 1024;
+        request.target_id = LOCAL_SEGMENT_ID;
+        request.target_offset =
+            reinterpret_cast<uint64_t>(buffer.data() + (2 * i + 1) * 1024);
+        request.length = 1024;
+        return request;
+    };
+    const std::vector<Request> first = {request_at(0), request_at(1)};
+    const std::vector<Request> second = {request_at(2), request_at(3)};
+    TransferStatus overall{};
+
+    // Last poll terminal: freed inline.
+    const auto terminal = engine.allocateBatch(4);
+    ASSERT_TRUE(engine.submitTransfer(terminal, first).ok());
+    ASSERT_TRUE(engine.getTransferStatus(terminal, overall).ok());
+    EXPECT_EQ(overall.s, PENDING);
+    ASSERT_TRUE(engine.getTransferStatus(terminal, overall).ok());
+    ASSERT_EQ(overall.s, COMPLETED);
+    EXPECT_TRUE(engine.freeBatch(terminal).ok());
+    EXPECT_FALSE(engine.getTransferStatus(terminal, overall).ok());
+
+    // Last poll pending: polled again, which finds it done, then freed.
+    const auto pending = engine.allocateBatch(4);
+    ASSERT_TRUE(engine.submitTransfer(pending, first).ok());
+    ASSERT_TRUE(engine.getTransferStatus(pending, overall).ok());
+    EXPECT_EQ(overall.s, PENDING);
+    int calls = transport->status_calls.load();
+    EXPECT_TRUE(engine.freeBatch(pending).ok());
+    EXPECT_GT(transport->status_calls.load(), calls);
+    EXPECT_FALSE(engine.getTransferStatus(pending, overall).ok());
+
+    // Terminal, then more tasks: polled again, as the new tasks were never
+    // polled.
+    const auto grown = engine.allocateBatch(4);
+    ASSERT_TRUE(engine.submitTransfer(grown, first).ok());
+    ASSERT_TRUE(engine.getTransferStatus(grown, overall).ok());
+    ASSERT_TRUE(engine.getTransferStatus(grown, overall).ok());
+    ASSERT_EQ(overall.s, COMPLETED);
+    ASSERT_TRUE(engine.submitTransfer(grown, second).ok());
+    calls = transport->status_calls.load();
+    EXPECT_TRUE(engine.freeBatch(grown).ok());
+    EXPECT_GT(transport->status_calls.load(), calls);
+
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
 TEST(EngineFailoverE2E,
      PostSubmitCancellationRequirementRejectsUnsupportedTransport) {
     auto config = makeMinimalP2PConfig();

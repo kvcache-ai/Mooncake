@@ -48,37 +48,28 @@ void SyncTransferExecutor::finalize() {
 
 TransferExecutorBase::ExecuteResult SyncTransferExecutor::execute(
     size_t local_engine_idx, const std::string& target_adxl_engine_name,
-    adxl::TransferOp operation,
+    hixl::TransferOp operation,
     const std::vector<Transport::Slice*>& slice_list) {
     if (local_engine_idx >= adxl_engines_.size()) {
         LOG(ERROR) << "Invalid local_engine_idx: " << local_engine_idx;
-        return {.ret = -1, .status = adxl::FAILED, .retryable = false};
+        return {.ret = -1, .status = hixl::FAILED, .retryable = false};
     }
 
     auto* engine = adxl_engines_[local_engine_idx].get();
     if (!params_.auto_connect) {
         int ret = checkAndConnect(local_engine_idx, target_adxl_engine_name);
         if (ret != 0) {
-            return {.ret = -1, .status = adxl::FAILED, .retryable = true};
+            return {.ret = -1, .status = hixl::FAILED, .retryable = true};
         }
     }
 
-    std::vector<adxl::TransferOpDesc> op_descs;
-    op_descs.reserve(slice_list.size());
-    for (const auto* slice : slice_list) {
-        adxl::TransferOpDesc op_desc{};
-        op_desc.local_addr = reinterpret_cast<uintptr_t>(slice->source_addr);
-        op_desc.remote_addr =
-            reinterpret_cast<uintptr_t>(slice->ascend_direct.dest_addr);
-        op_desc.len = slice->length;
-        op_descs.emplace_back(op_desc);
-    }
+    auto op_descs = buildMergedOpDescs(slice_list);
 
     auto status =
         engine->TransferSync(target_adxl_engine_name.c_str(), operation,
                              op_descs, params_.transfer_timeout);
 
-    if (status != adxl::SUCCESS) {
+    if (status != hixl::SUCCESS) {
         if (!params_.auto_connect) {
             disconnect(local_engine_idx, target_adxl_engine_name,
                        kDefaultDisconnectTime);
@@ -92,9 +83,7 @@ TransferExecutorBase::ExecuteResult SyncTransferExecutor::execute(
         disconnect(local_engine_idx, target_adxl_engine_name,
                    params_.connect_timeout);
     }
-    for (auto* slice : slice_list) {
-        slice->markSuccess();
-    }
+    Transport::Slice::markSuccessBatch(slice_list);
     return {.ret = 0, .status = status, .retryable = false};
 }
 

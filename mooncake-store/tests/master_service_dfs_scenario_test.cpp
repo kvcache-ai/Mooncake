@@ -200,8 +200,7 @@ TEST_P(KVCacheKindDfsEvictionTest, ReclaimsOrdinaryThenDeferredLastReplicas) {
             .set_default_kv_lease_ttl(0)
             .set_kv_cache_kind_evict("MAMBA=PROTECT,SWA=DEFER")
             .build());
-    MasterServiceTestPeer::EvictionRunning(service) = false;
-    MasterServiceTestPeer::EvictionThread(service).join();
+    MasterServiceTestPeer::StopEvictionForTesting(service);
     const auto tenant = TenantId::Default();
     const UUID client = generate_uuid();
     auto put_key = [&](const std::string& key, KVCacheKind kind) {
@@ -266,8 +265,7 @@ TEST(KVCacheKindBucketEviction, KindHoldContinuesAndDefers) {
             .set_default_kv_lease_ttl(0)
             .set_kv_cache_kind_evict("MAMBA=PROTECT,SWA=DEFER")
             .build());
-    MasterServiceTestPeer::EvictionRunning(service) = false;
-    MasterServiceTestPeer::EvictionThread(service).join();
+    MasterServiceTestPeer::StopEvictionForTesting(service);
     const auto tenant = TenantId::Default();
     const UUID client = generate_uuid();
     auto put = [&](const std::string& key, KVCacheKind kind,
