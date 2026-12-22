@@ -1092,7 +1092,7 @@ impl ControlPlaneClient {
         owner: &ClientRuntimeId,
         length_bytes: &[u64],
     ) -> Result<Vec<Result<SegmentReservation>>> {
-        self.batch_reserve_any_inner(lease, owner, length_bytes, false)
+        self.batch_reserve_any_for_create(lease, owner, length_bytes, false, &[])
     }
 
     pub fn batch_reserve_any_with_pending_publication(
@@ -1101,15 +1101,16 @@ impl ControlPlaneClient {
         owner: &ClientRuntimeId,
         length_bytes: &[u64],
     ) -> Result<Vec<Result<SegmentReservation>>> {
-        self.batch_reserve_any_inner(lease, owner, length_bytes, true)
+        self.batch_reserve_any_for_create(lease, owner, length_bytes, true, &[])
     }
 
-    fn batch_reserve_any_inner(
+    pub fn batch_reserve_any_for_create(
         &self,
         lease: &ClientLease,
         owner: &ClientRuntimeId,
         length_bytes: &[u64],
         pending_publication: bool,
+        protected_keys: &[ObjectKey],
     ) -> Result<Vec<Result<SegmentReservation>>> {
         let tracker = OperationTracker::new("control_allocator_batch_reserve_any");
         let result = (|| {
@@ -1120,6 +1121,7 @@ impl ControlPlaneClient {
                 owner: Some(pb_runtime_id(owner)),
                 length_bytes: length_bytes.to_vec(),
                 pending_publication,
+                protected_keys: protected_keys.iter().map(|key| key.0.clone()).collect(),
             };
             match self.stream_request(lease, |request_id| pb::ControlStreamRequest {
                 request_id,
@@ -1241,7 +1243,7 @@ impl ControlPlaneClient {
         owner: &ClientRuntimeId,
         requests: &[ReserveSpecificOp],
     ) -> Result<Vec<Result<SegmentReservation>>> {
-        self.batch_reserve_specific_inner(lease, owner, requests, false)
+        self.batch_reserve_specific_for_create(lease, owner, requests, false, &[])
     }
 
     pub fn batch_reserve_specific_with_pending_publication(
@@ -1250,15 +1252,16 @@ impl ControlPlaneClient {
         owner: &ClientRuntimeId,
         requests: &[ReserveSpecificOp],
     ) -> Result<Vec<Result<SegmentReservation>>> {
-        self.batch_reserve_specific_inner(lease, owner, requests, true)
+        self.batch_reserve_specific_for_create(lease, owner, requests, true, &[])
     }
 
-    fn batch_reserve_specific_inner(
+    pub fn batch_reserve_specific_for_create(
         &self,
         lease: &ClientLease,
         owner: &ClientRuntimeId,
         requests: &[ReserveSpecificOp],
         pending_publication: bool,
+        protected_keys: &[ObjectKey],
     ) -> Result<Vec<Result<SegmentReservation>>> {
         let tracker = OperationTracker::new("control_allocator_batch_reserve_specific");
         let result = (|| {
@@ -1275,6 +1278,7 @@ impl ControlPlaneClient {
                     })
                     .collect(),
                 pending_publication,
+                protected_keys: protected_keys.iter().map(|key| key.0.clone()).collect(),
             };
             match self.stream_request(lease, |request_id| pb::ControlStreamRequest {
                 request_id,

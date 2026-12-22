@@ -19,11 +19,13 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 
@@ -88,6 +90,10 @@ struct Batch {
     // it for deconstruct(), which reclaims the freelist unconditionally.
     size_t reclaim_failures{0};
     bool reclaim_abandoned{false};
+    // Number of tasks the last finished getBatchStatus() found all terminal,
+    // 0 if it found any pending or a poll is under way. freeBatch() trusts
+    // it only while the task list still has that many tasks.
+    size_t all_terminal_tasks{0};
 
     struct SubmitHook {
         size_t start_task_id{0};
@@ -441,6 +447,7 @@ Status TransferEngineImpl::construct() {
     CHECK_STATUS(getRpcServerThreadsFromConfig(*conf_, rpc_threads_default,
                                                rpc_server_threads));
     merge_requests_ = conf_->get("merge_requests", true);
+    submit_segment_size_ = conf_->get("submit_segment_size", 1024UL);
     notify_rpc_fallback_ = conf_->get("notification/rpc_fallback", true);
     enable_progress_worker_ = conf_->get("enable_progress_worker", false);
     runtime_queue_config_.enabled = conf_->get("enable_runtime_queue", false);
@@ -580,7 +587,15 @@ Status TransferEngineImpl::construct() {
         }
     }
 
-    staging_proxy_ = std::make_unique<ProxyManager>(this);
+    // A staging worker overlaps the chunks of one request only, and a TPU
+    // KV-cache batch holds a small request per layer and shard. TPU engines
+    // get more workers, and stage buffers for them; others keep the defaults.
+    if (transport_list_[TPU])
+        staging_proxy_ = std::make_unique<ProxyManager>(this, 4 * 1024 * 1024,
+                                                        /*chunk_count=*/256,
+                                                        /*worker_count=*/32);
+    else
+        staging_proxy_ = std::make_unique<ProxyManager>(this);
 
     if (runtime_queue_config_.limits.deadline_aware &&
         runtime_queue_config_.limits.mlu_local_threshold > 0.0) {
@@ -926,13 +941,6 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
     const auto location_type = LocationParser(options.location).type();
     const bool host_location =
         options.location == kWildcardLocation || location_type == "cpu";
-    // XPU memory reaches RDMA only when the NIC accepts its dma-buf, and
-    // otherwise relies on XPU IPC or host staging. When the caller left the
-    // transport unspecified, the allocator picked here must not limit later
-    // registration of the buffer to that transport.
-    const bool unspecified_xpu =
-        selected_type == UNSPEC &&
-        (options.location == "xpu" || location_type == "xpu");
     if (selected_type == UNSPEC) {
         if (mnnvl_config_.require_fabric &&
             (location_type == "cuda" ||
@@ -973,19 +981,30 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
     if (options.global_address && !transport->supportsGlobalAddressing())
         return Status::NotImplemented(
             "Transport has no global-address allocator" LOC_MARK);
+    const bool transport_owned =
+        selected_type == SHM || selected_type == MNNVL ||
+        selected_type == NVLINK || selected_type == MEMFABRIC;
     const bool default_shm =
         selected_type == SHM && options.location == kWildcardLocation;
-    if (default_shm) options.location = "cpu:0";
-    auto status = transport->allocateLocalMemory(addr, size, options);
-    // Keep wildcard registration based on the actual memory-location probe.
-    if (default_shm) options.location = kWildcardLocation;
+    MemoryOptions alloc_options = options;
+    alloc_options.type = selected_type;
+    if (default_shm) alloc_options.location = "cpu:0";
+    auto status = transport->allocateLocalMemory(addr, size, alloc_options);
     if (!status.ok()) return status;
+    // Keep wildcard registration based on the actual memory-location probe.
+    if (default_shm) alloc_options.location = kWildcardLocation;
+    alloc_options.type = selected_type;
     AllocatedMemory entry{.addr = *addr,
                           .size = size,
                           .transport = transport.get(),
-                          .options = options};
-    entry.options.type = selected_type;
-    if (!unspecified_xpu) options.type = selected_type;
+                          .options = alloc_options};
+    const TransportType caller_type = options.type;
+    options = std::move(alloc_options);
+    // Only transport-owned allocators tie the buffer or its MemoryOptions
+    // metadata to that transport; generic Platform::allocate-backed transports
+    // leave an unspecified caller type as UNSPEC so registerLocalMemory()
+    // registers across all enabled transports.
+    options.type = transport_owned ? selected_type : caller_type;
     std::lock_guard<std::mutex> lock(mutex_);
     allocated_memory_.push_back(entry);
     return Status::OK();
@@ -1517,7 +1536,21 @@ Status TransferEngineImpl::freeBatch(BatchID batch_id) {
             // failing freeBatch(): the lazy sweep retries, rate-limits and
             // eventually quarantines a permanently stuck batch.
             TransferStatus overall_status;
-            auto status = getTransferStatus(batch_id, overall_status);
+            // The caller's last poll usually found every task terminal
+            // already; a terminal task stays terminal, so polling all of
+            // them again would find the same. A poll also sends again a
+            // notification that an earlier one could not deliver, so poll
+            // while one is owed.
+            const bool known_terminal =
+                !batch->task_list.empty() &&
+                batch->all_terminal_tasks == batch->task_list.size() &&
+                std::all_of(
+                    batch->submit_hooks.begin(), batch->submit_hooks.end(),
+                    [](const Batch::SubmitHook& hook) { return hook.fired; });
+            auto status = known_terminal
+                              ? Status::OK()
+                              : getTransferStatus(batch_id, overall_status);
+            if (known_terminal) overall_status.s = COMPLETED;
             if (status.ok() && overall_status.s != PENDING) {
                 for (size_t type = 0; type < kSupportedTransportTypes; ++type) {
                     auto& transport = transport_list_[type];
@@ -2343,11 +2376,13 @@ class CachedBufferLookup {
 
 // Small stack-local 4-way set-associative LRU cache (8 sets x 4 ways = 32
 // slots, zero heap allocation) for direct (non-staged) route selection inside
-// one prepareSubmit() call.
+// one submit, including all its segments.
 //
 // Design trade-offs for 8 sets x 4 ways (vs 32x1 direct-mapped or 1x32 scan):
-// - Indexing by `target_id & (kSets - 1)` locates one set in O(1) and probes
-//   at most 4 ways (1 comparison in the common single-buffer hit case).
+// - Indexing mixes `target_id` with `target_key->addr` so requests targeting
+//   multiple remote buffers under the same `target_id` (e.g., multi-device
+//   standalone holders) spread across all 8 sets instead of colliding in one
+//   4-way set, while single-buffer peers remain O(1) with 1 comparison on hit.
 // - Even when no size-constrained policy is configured (key_by_length_ ==
 //   false), kWays = 4 prevents thrashing when one target_id accesses multiple
 //   separately registered local/remote buffers (distinct source_key/target_key)
@@ -2392,8 +2427,18 @@ struct DirectRouteCache {
     std::optional<BufferKey> last_source_key;
     MemoryType last_source_mtype = MTYPE_UNKNOWN;
 
-    static size_t setFor(SegmentID target_id) {
-        return static_cast<size_t>(target_id) & (kSets - 1);
+    static size_t setFor(SegmentID target_id,
+                         const std::optional<BufferKey>& target_key) {
+        size_t h = static_cast<size_t>(target_id);
+        if (target_key.has_value()) {
+            // Hash the raw address bytes rather than std::hash<uint64_t> (which
+            // is identity on libstdc++), so upper bits of MiB/GiB-aligned
+            // remote buffers spread across sets.
+            const uint64_t addr = target_key->addr;
+            h ^= std::hash<std::string_view>{}(std::string_view(
+                reinterpret_cast<const char*>(&addr), sizeof(addr)));
+        }
+        return h & (kSets - 1);
     }
 
     void clear() {
@@ -2423,7 +2468,7 @@ struct DirectRouteCache {
             return false;
         }
         const size_t key_len = key_by_length_ ? req.length : 0;
-        auto& set = sets[setFor(req.target_id)];
+        auto& set = sets[setFor(req.target_id, boundary.target_key)];
         for (size_t w = 0; w < kWays; ++w) {
             auto& e = set.ways[w];
             if (!e.valid || e.target_id != req.target_id ||
@@ -2463,7 +2508,7 @@ struct DirectRouteCache {
             last_source_mtype = mtype;
         }
         const size_t key_len = key_by_length_ ? req.length : 0;
-        auto& set = sets[setFor(req.target_id)];
+        auto& set = sets[setFor(req.target_id, boundary.target_key)];
         size_t slot = 0;
         uint64_t oldest_use = std::numeric_limits<uint64_t>::max();
         for (size_t w = 0; w < kWays; ++w) {
@@ -2507,95 +2552,91 @@ MergeResult mergeRequests(const std::vector<Request>& requests,
         return makePassThroughMergeResult(requests);
     }
 
-    struct Item {
-        Request req;
-        RequestBoundaryInfo boundary;
-        size_t orig_idx;
-    };
-
-    std::vector<Item> items;
-    items.reserve(requests.size());
-    for (size_t i = 0; i < requests.size(); ++i) {
-        items.push_back({requests[i], boundaries[i], i});
-    }
-
-    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
-        if (a.req.opcode != b.req.opcode) return a.req.opcode < b.req.opcode;
-        if (a.req.target_id != b.req.target_id)
-            return a.req.target_id < b.req.target_id;
-        if (a.req.transport_hint != b.req.transport_hint)
-            return a.req.transport_hint < b.req.transport_hint;
-        if (a.req.target_offset != b.req.target_offset)
-            return a.req.target_offset < b.req.target_offset;
-        return requestSourceAddr(a.req) < requestSourceAddr(b.req);
+    // Sort indices, not copies: a Request with its boundary is well over a
+    // hundred bytes, and a large fragmented batch has tens of thousands of
+    // them. Ties keep the input order, so the result is deterministic.
+    std::vector<size_t> order(requests.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t lhs, size_t rhs) {
+        const Request& a = requests[lhs];
+        const Request& b = requests[rhs];
+        if (a.opcode != b.opcode) return a.opcode < b.opcode;
+        if (a.target_id != b.target_id) return a.target_id < b.target_id;
+        if (a.transport_hint != b.transport_hint)
+            return a.transport_hint < b.transport_hint;
+        if (a.target_offset != b.target_offset)
+            return a.target_offset < b.target_offset;
+        const uint64_t a_source = requestSourceAddr(a);
+        const uint64_t b_source = requestSourceAddr(b);
+        if (a_source != b_source) return a_source < b_source;
+        return lhs < rhs;
     });
 
-    auto can_merge = [](const Item& last, const Item& curr) {
-        if (last.req.opcode != curr.req.opcode ||
-            last.req.target_id != curr.req.target_id) {
+    // `last` is the merged request so far; `last_boundary` is the boundary of
+    // its first input, which every later input of the group matches.
+    auto can_merge = [](const Request& last,
+                        const RequestBoundaryInfo& last_boundary,
+                        const Request& curr,
+                        const RequestBoundaryInfo& curr_boundary) {
+        if (last.opcode != curr.opcode || last.target_id != curr.target_id) {
             return false;
         }
         // Mixed transport_hint inside one batch must not be merged.
-        if (last.req.transport_hint != curr.req.transport_hint) {
+        if (last.transport_hint != curr.transport_hint) {
             return false;
         }
         // These fields affect transport selection. Merging
         // requests with different values would silently apply the first
         // request's policy to the whole combined transfer.
-        if (last.req.priority != curr.req.priority ||
-            last.req.policy_name != curr.req.policy_name ||
-            last.req.intent_type != curr.req.intent_type) {
+        if (last.priority != curr.priority ||
+            last.policy_name != curr.policy_name ||
+            last.intent_type != curr.intent_type) {
             return false;
         }
         // A merged request carries one producer dependency; mixing events
         // would drop the ordering of the other half.
-        if (last.req.producer_event != curr.req.producer_event) return false;
-        if (!last.boundary.source_key || !curr.boundary.source_key ||
-            !last.boundary.target_key || !curr.boundary.target_key) {
+        if (last.producer_event != curr.producer_event) return false;
+        if (!last_boundary.source_key || !curr_boundary.source_key ||
+            !last_boundary.target_key || !curr_boundary.target_key) {
             return false;
         }
-        if (last.boundary.source_key != curr.boundary.source_key ||
-            last.boundary.target_key != curr.boundary.target_key) {
+        if (last_boundary.source_key != curr_boundary.source_key ||
+            last_boundary.target_key != curr_boundary.target_key) {
             return false;
         }
-        if (curr.req.length >
-            std::numeric_limits<size_t>::max() - last.req.length) {
+        if (curr.length > std::numeric_limits<size_t>::max() - last.length) {
             return false;
         }
         // Requests to the same peer share the resolved transfer-size limit.
-        if (last.req.length + curr.req.length > last.boundary.max_merge_bytes) {
+        if (last.length + curr.length > last_boundary.max_merge_bytes) {
             return false;
         }
 
         uint64_t last_source_end = 0;
         uint64_t last_target_end = 0;
-        if (!tryAddUint64(requestSourceAddr(last.req), last.req.length,
+        if (!tryAddUint64(requestSourceAddr(last), last.length,
                           last_source_end) ||
-            !tryAddUint64(last.req.target_offset, last.req.length,
-                          last_target_end)) {
+            !tryAddUint64(last.target_offset, last.length, last_target_end)) {
             return false;
         }
-        return last_source_end == requestSourceAddr(curr.req) &&
-               last_target_end == curr.req.target_offset;
+        return last_source_end == requestSourceAddr(curr) &&
+               last_target_end == curr.target_offset;
     };
-
-    std::vector<Item> merged_items;
-    merged_items.reserve(items.size());
 
     MergeResult result;
     result.task_lookup.resize(requests.size());
-    for (const auto& item : items) {
-        if (merged_items.empty() || !can_merge(merged_items.back(), item)) {
-            merged_items.push_back(item);
+    result.request_list.reserve(requests.size());
+    size_t group_head = 0;
+    for (const size_t idx : order) {
+        if (result.request_list.empty() ||
+            !can_merge(result.request_list.back(), boundaries[group_head],
+                       requests[idx], boundaries[idx])) {
+            result.request_list.push_back(requests[idx]);
+            group_head = idx;
         } else {
-            merged_items.back().req.length += item.req.length;
+            result.request_list.back().length += requests[idx].length;
         }
-        result.task_lookup[item.orig_idx] = merged_items.size() - 1;
-    }
-
-    result.request_list.reserve(merged_items.size());
-    for (const auto& item : merged_items) {
-        result.request_list.push_back(item.req);
+        result.task_lookup[idx] = result.request_list.size() - 1;
     }
     return result;
 }
@@ -3027,17 +3068,8 @@ std::shared_ptr<const StagedRoute> TransferEngineImpl::hopRoute(
         StagedRoute{request, std::move(hop)});
 }
 
-Status TransferEngineImpl::prepareSubmit(
-    Batch* batch, const std::vector<Request>& request_list,
-    PreparedSubmit& prepared, const std::unordered_set<SegmentID>& unreachable,
-    bool require_post_submit_cancellation,
-    std::shared_ptr<const StagedRoute> staged_route) {
-    if (!batch) return Status::InvalidArgument("Invalid batch" LOC_MARK);
-    for (size_t i = 0; i < request_list.size(); ++i) {
-        auto st = validateTransportHint(request_list[i], i);
-        if (!st.ok()) return st;
-    }
-
+void TransferEngineImpl::startPreparedSubmit(
+    PreparedSubmit& prepared, bool require_post_submit_cancellation) {
     prepared = PreparedSubmit{};
     prepared.require_post_submit_cancellation =
         require_post_submit_cancellation;
@@ -3052,9 +3084,27 @@ Status TransferEngineImpl::prepareSubmit(
         prepared.runtime_policy.max_failover_attempts = 0;
         prepared.runtime_policy.enable_auto_failover_on_poll = false;
     }
-    const size_t start_task_id = batch->task_list.size();
     prepared.submit_time = std::chrono::steady_clock::now();
-    auto merge_boundaries =
+}
+
+// Keep the boundary keys and their cache together for the whole submit.
+// Clearing the segment's owners must not re-enable a cache invalidated by
+// an earlier segment.
+struct TransferEngineImpl::SubmitRoutes {
+    explicit SubmitRoutes(const TransportSelector* selector)
+        : cache(selector && selector->hasSizeConstraint()) {}
+
+    std::vector<RequestBoundaryInfo> boundaries;
+    DirectRouteCache cache;
+    bool disabled{false};
+};
+
+bool TransferEngineImpl::mergeForSubmit(
+    const std::vector<Request>& request_list,
+    const std::unordered_set<SegmentID>& unreachable, MergeResult& merged,
+    SubmitRoutes& routes) {
+    auto& merge_boundaries = routes.boundaries;
+    merge_boundaries =
         merge_requests_
             ? resolveRequestBoundaries(metadata_.get(), request_list,
                                        hp_tcp_transport_config_, unreachable)
@@ -3063,11 +3113,8 @@ Status TransferEngineImpl::prepareSubmit(
     const bool pass_through =
         !merge_requests_ || merge_boundaries.size() != request_list.size() ||
         (!runtime_queue_config_.enabled && !hasMergeablePair(merge_boundaries));
-    prepared.identity_requests = pass_through;
-    MergeResult merged;
-    if (!pass_through) {
-        merged = mergeRequests(request_list, merge_boundaries, true);
-    }
+    if (pass_through) return true;
+    merged = mergeRequests(request_list, merge_boundaries, true);
 
     // Limit only oversized merges that would use standard TCP. In
     // particular, an UNSPEC request selected for RDMA/HP TCP keeps its own
@@ -3075,7 +3122,7 @@ Status TransferEngineImpl::prepareSubmit(
     // or allocation here, and a too-large single request remains independent.
     // This bounds initial TCP selection only. A later route change/failover
     // to TCP can still reject an oversized owner; it is not split on retry.
-    if (!pass_through && merged.request_list.size() < request_list.size()) {
+    if (merged.request_list.size() < request_list.size()) {
         std::vector<bool> tcp_limited;
         for (size_t i = 0; i < merged.request_list.size(); ++i) {
             const auto& request = merged.request_list[i];
@@ -3103,11 +3150,100 @@ Status TransferEngineImpl::prepareSubmit(
             merged = mergeRequests(request_list, merge_boundaries, true);
         }
     }
+    return false;
+}
+
+Status TransferEngineImpl::addPreparedOwner(
+    PreparedSubmit& prepared, const Request& request,
+    const std::unordered_set<SegmentID>& unreachable, SubmitRoutes& routes,
+    size_t public_idx, const std::shared_ptr<const StagedRoute>& staged_route) {
+    PreparedSubmit::Owner owner;
+    owner.request = request;
+    owner.unreachable = unreachable.count(request.target_id) != 0;
+    owner.staged_route = staged_route;
+    // A staged hop routes with its staged request, not through the cache.
+    const auto* boundary = !staged_route && !routes.disabled &&
+                                   public_idx < routes.boundaries.size()
+                               ? &routes.boundaries[public_idx]
+                               : nullptr;
+    bool route_cache_hit = false;
+    MemoryType cached_local_mtype = MTYPE_UNKNOWN;
+    if (!owner.unreachable && boundary != nullptr) {
+        route_cache_hit = routes.cache.tryGet(request, *boundary,
+                                              cached_local_mtype, owner.route);
+    }
+    if (!owner.unreachable && !route_cache_hit) {
+        bool invalidated = false;
+        owner.route =
+            resolveRoute(request, staged_route.get(), 0, &invalidated);
+        if (invalidated) {
+            // Remote segment metadata was refreshed; disable the batch
+            // route cache because pre-computed merge_boundaries may refer
+            // to the stale snapshot.
+            routes.cache.clear();
+            routes.disabled = true;
+        }
+    }
+    if (prepared.require_post_submit_cancellation) {
+        const auto type = owner.route.transport;
+        if (type == UNSPEC || type < 0 ||
+            type >= static_cast<TransportType>(kSupportedTransportTypes) ||
+            !transport_list_[type] ||
+            !transport_list_[type]->supportsCancellation()) {
+            return Status::NotImplemented(
+                "scatter transfer requires a cancellable "
+                "transport" LOC_MARK);
+        }
+    }
+    owner.staging_params = owner.route.staging_params;
+    if (!staged_route && !route_cache_hit &&
+        request.target_id != LOCAL_SEGMENT_ID && owner.staging_params.empty() &&
+        (owner.route.transport == TCP || owner.route.transport == HP_TCP)) {
+        findStagingPolicy(request, owner.staging_params);
+    }
+    owner.staging = !owner.staging_params.empty() && staging_proxy_;
+    if (!owner.unreachable && !route_cache_hit && !routes.disabled &&
+        boundary != nullptr) {
+        routes.cache.store(request, *boundary, cached_local_mtype, owner.route,
+                           owner.staging, owner.staging_params);
+    }
+    if (prepared.require_post_submit_cancellation && owner.staging) {
+        return Status::NotImplemented(
+            "scatter transfer does not support staged TENT "
+            "routes" LOC_MARK);
+    }
+    if (owner.route.transport != UNSPEC &&
+        !producerEventHonored(request, owner.route.transport, owner.staging)) {
+        return Status::InvalidArgument(
+            "producer_event is not supported by the selected "
+            "transport route" LOC_MARK);
+    }
+    prepared.owners.push_back(std::move(owner));
+    return Status::OK();
+}
+
+Status TransferEngineImpl::prepareSubmit(
+    Batch* batch, const std::vector<Request>& request_list,
+    PreparedSubmit& prepared, const std::unordered_set<SegmentID>& unreachable,
+    bool require_post_submit_cancellation,
+    std::shared_ptr<const StagedRoute> staged_route) {
+    if (!batch) return Status::InvalidArgument("Invalid batch" LOC_MARK);
+    for (size_t i = 0; i < request_list.size(); ++i) {
+        auto st = validateTransportHint(request_list[i], i);
+        if (!st.ok()) return st;
+    }
+
+    startPreparedSubmit(prepared, require_post_submit_cancellation);
+    const size_t start_task_id = batch->task_list.size();
+    MergeResult merged;
+    SubmitRoutes routes(transport_selector_.get());
+    const bool pass_through =
+        mergeForSubmit(request_list, unreachable, merged, routes);
+    prepared.identity_requests = pass_through;
 
     const auto& requests = pass_through ? request_list : merged.request_list;
-    const bool has_boundaries = merge_boundaries.size() == request_list.size();
     std::vector<size_t> owner_sample_public_idx;
-    if (has_boundaries && !pass_through) {
+    if (!pass_through) {
         owner_sample_public_idx.assign(requests.size(), request_list.size());
         for (size_t public_idx = 0; public_idx < merged.task_lookup.size();
              ++public_idx) {
@@ -3118,80 +3254,13 @@ Status TransferEngineImpl::prepareSubmit(
             }
         }
     }
-    const bool key_by_length =
-        transport_selector_ && transport_selector_->hasSizeConstraint();
-    DirectRouteCache route_cache(key_by_length);
-    bool route_cache_disabled = false;
     prepared.owners.reserve(requests.size());
     for (size_t owner_idx = 0; owner_idx < requests.size(); ++owner_idx) {
-        const auto& request = requests[owner_idx];
-        PreparedSubmit::Owner owner;
-        owner.request = request;
-        owner.unreachable = unreachable.count(owner.request.target_id) != 0;
-        owner.staged_route = staged_route;
-        const RequestBoundaryInfo* boundary = nullptr;
-        if (!staged_route && has_boundaries && !route_cache_disabled) {
-            const size_t pub_idx =
-                pass_through ? owner_idx : owner_sample_public_idx[owner_idx];
-            if (pub_idx < merge_boundaries.size()) {
-                boundary = &merge_boundaries[pub_idx];
-            }
-        }
-        bool route_cache_hit = false;
-        MemoryType cached_local_mtype = MTYPE_UNKNOWN;
-        if (!owner.unreachable && !staged_route && boundary != nullptr) {
-            route_cache_hit = route_cache.tryGet(
-                owner.request, *boundary, cached_local_mtype, owner.route);
-        }
-        if (!owner.unreachable && !route_cache_hit) {
-            bool invalidated = false;
-            owner.route = resolveRoute(owner.request, staged_route.get(), 0,
-                                       &invalidated);
-            if (invalidated) {
-                // Remote segment metadata was refreshed; disable the batch
-                // route cache because pre-computed merge_boundaries may refer
-                // to the stale snapshot.
-                route_cache.clear();
-                route_cache_disabled = true;
-            }
-        }
-        if (require_post_submit_cancellation) {
-            const auto type = owner.route.transport;
-            if (type == UNSPEC || type < 0 ||
-                type >= static_cast<TransportType>(kSupportedTransportTypes) ||
-                !transport_list_[type] ||
-                !transport_list_[type]->supportsCancellation()) {
-                return Status::NotImplemented(
-                    "scatter transfer requires a cancellable "
-                    "transport" LOC_MARK);
-            }
-        }
-        owner.staging_params = owner.route.staging_params;
-        if (!staged_route && !route_cache_hit &&
-            owner.request.target_id != LOCAL_SEGMENT_ID &&
-            owner.staging_params.empty() &&
-            (owner.route.transport == TCP || owner.route.transport == HP_TCP)) {
-            findStagingPolicy(owner.request, owner.staging_params);
-        }
-        owner.staging = !owner.staging_params.empty() && staging_proxy_;
-        if (!owner.unreachable && !staged_route && !route_cache_hit &&
-            !route_cache_disabled && boundary != nullptr) {
-            route_cache.store(owner.request, *boundary, cached_local_mtype,
-                              owner.route, owner.staging, owner.staging_params);
-        }
-        if (require_post_submit_cancellation && owner.staging) {
-            return Status::NotImplemented(
-                "scatter transfer does not support staged TENT "
-                "routes" LOC_MARK);
-        }
-        if (owner.route.transport != UNSPEC &&
-            !producerEventHonored(owner.request, owner.route.transport,
-                                  owner.staging)) {
-            return Status::InvalidArgument(
-                "producer_event is not supported by the selected "
-                "transport route" LOC_MARK);
-        }
-        prepared.owners.push_back(std::move(owner));
+        const size_t public_idx =
+            pass_through ? owner_idx : owner_sample_public_idx[owner_idx];
+        CHECK_STATUS(addPreparedOwner(prepared, requests[owner_idx],
+                                      unreachable, routes, public_idx,
+                                      staged_route));
     }
 
     const size_t public_count = request_list.size();
@@ -3458,6 +3527,110 @@ Status TransferEngineImpl::commitPreparedSubmit(
         }
     }
 
+    return Status::OK();
+}
+
+// A submit prepares its whole request list and books every task before its
+// first request reaches a transport, so for a large list the NIC idles until
+// all of that is done. A segmented submit validates and merges the whole list
+// as before, then resolves routes, books tasks and posts one segment at a
+// time, so the workers post a segment while the next is booked.
+//
+// A segment ends only where no merged request continues past it: it holds
+// every public task of each merged request it touches, so requests merge
+// exactly as in a single submit. A list whose merged requests span it whole
+// is submitted in one segment.
+//
+// A submit that fails must still publish nothing. Up front, the segmented
+// path makes the checks a single submit could fail on later: transport hints
+// and batch capacity. It is used only where nothing after those can fail:
+// with no post-submit cancellation (which needs cancellable, unstaged routes)
+// and no producer_event (which needs a route that honors it). The runtime
+// queue admits each prepared submit as a whole and is left as is.
+bool TransferEngineImpl::shouldSubmitInSegments(
+    const std::vector<Request>& request_list, QueueOwnerKind owner_kind,
+    bool require_post_submit_cancellation) const {
+    if (submit_segment_size_ == 0 ||
+        request_list.size() <= submit_segment_size_)
+        return false;
+    if (require_post_submit_cancellation || runtime_queue_config_.enabled ||
+        owner_kind != QueueOwnerKind::User)
+        return false;
+    return std::none_of(
+        request_list.begin(), request_list.end(),
+        [](const Request& request) { return request.producer_event; });
+}
+
+Status TransferEngineImpl::submitInSegments(
+    Batch* batch, const std::vector<Request>& request_list,
+    const std::unordered_set<SegmentID>& unreachable,
+    QueueOwnerKind owner_kind) {
+    if (!batch) return Status::InvalidArgument("Invalid batch" LOC_MARK);
+    for (size_t i = 0; i < request_list.size(); ++i)
+        CHECK_STATUS(validateTransportHint(request_list[i], i));
+    if (batch->task_list.size() > batch->max_size ||
+        request_list.size() > batch->max_size - batch->task_list.size()) {
+        return Status::TooManyRequests(
+            "batch public task capacity exceeded" LOC_MARK);
+    }
+
+    PreparedSubmit segment;
+    startPreparedSubmit(segment, false);
+    const size_t start_task_id = batch->task_list.size();
+    MergeResult merged;
+    // Passed through unmerged, public task i is its own merged request.
+    SubmitRoutes routes(transport_selector_.get());
+    const bool pass_through =
+        mergeForSubmit(request_list, unreachable, merged, routes);
+    const auto& merged_requests =
+        pass_through ? request_list : merged.request_list;
+    auto merged_index_of = [&](size_t i) {
+        return pass_through ? i : merged.task_lookup[i];
+    };
+    const size_t public_count = request_list.size();
+
+    // First and last public task of each merged request, and its index in
+    // the owners of the segment being built.
+    constexpr size_t kNone = std::numeric_limits<size_t>::max();
+    std::vector<size_t> first(merged_requests.size(), kNone);
+    std::vector<size_t> last(merged_requests.size());
+    std::vector<size_t> owner_index(merged_requests.size());
+    for (size_t i = 0; i < public_count; ++i) {
+        const size_t merged_index = merged_index_of(i);
+        if (first[merged_index] == kNone) first[merged_index] = i;
+        last[merged_index] = i;
+    }
+
+    size_t begin = 0;
+    size_t reach = 0;
+    for (size_t end = 0; end < public_count; ++end) {
+        reach = std::max(reach, last[merged_index_of(end)]);
+        const bool full = end + 1 - begin >= submit_segment_size_;
+        if (reach != end || (!full && end + 1 < public_count)) continue;
+
+        segment.owners.clear();
+        segment.tasks.clear();
+        for (size_t i = begin; i <= end; ++i) {
+            const size_t merged_index = merged_index_of(i);
+            const size_t task_id = start_task_id + i;
+            if (first[merged_index] == i) {
+                owner_index[merged_index] = segment.owners.size();
+                // Cannot fail: no producer_event and no cancellation.
+                CHECK_STATUS(addPreparedOwner(segment,
+                                              merged_requests[merged_index],
+                                              unreachable, routes, i));
+                segment.owners.back().owner_task_id = task_id;
+                segment.owners.back().has_owner_task_id = true;
+            } else {
+                segment.owners[owner_index[merged_index]]
+                    .derived_task_ids.push_back(task_id);
+            }
+            segment.tasks.push_back(
+                {owner_index[merged_index], task_id, request_list[i].length});
+        }
+        CHECK_STATUS(commitPreparedSubmit(batch, segment, owner_kind));
+        begin = end + 1;
+    }
     return Status::OK();
 }
 
@@ -3924,24 +4097,30 @@ Status TransferEngineImpl::submitTransfer(
         // Queue mode uses the global progress lock; direct mode uses its shard.
         std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
         const size_t start_task_id = batch_ref.get()->task_list.size();
-        PreparedSubmit prepared;
-        CHECK_STATUS(prepareSubmit(
-            batch_ref.get(), request_list, prepared, unreachable,
-            require_post_submit_cancellation, std::move(staged_route)));
-
-        if (shouldQueueSubmit(prepared, owner_kind)) {
-            CHECK_STATUS(
-                enqueuePreparedSubmit(batch_ref.get(), prepared, owner_kind));
-            auto dispatch_status = refillDispatchWindow();
-            if (!dispatch_status.ok()) {
-                LOG(WARNING)
-                    << "runtime queue dispatch failed after admission: "
-                    << dispatch_status.ToString();
-            }
-            notifyRuntimeQueueReady();
+        if (shouldSubmitInSegments(request_list, owner_kind,
+                                   require_post_submit_cancellation)) {
+            CHECK_STATUS(submitInSegments(batch_ref.get(), request_list,
+                                          unreachable, owner_kind));
         } else {
-            CHECK_STATUS(commitPreparedSubmit(batch_ref.get(), prepared,
-                                              owner_kind, &request_list));
+            PreparedSubmit prepared;
+            CHECK_STATUS(prepareSubmit(
+                batch_ref.get(), request_list, prepared, unreachable,
+                require_post_submit_cancellation, std::move(staged_route)));
+
+            if (shouldQueueSubmit(prepared, owner_kind)) {
+                CHECK_STATUS(enqueuePreparedSubmit(batch_ref.get(), prepared,
+                                                   owner_kind));
+                auto dispatch_status = refillDispatchWindow();
+                if (!dispatch_status.ok()) {
+                    LOG(WARNING)
+                        << "runtime queue dispatch failed after admission: "
+                        << dispatch_status.ToString();
+                }
+                notifyRuntimeQueueReady();
+            } else {
+                CHECK_STATUS(commitPreparedSubmit(batch_ref.get(), prepared,
+                                                  owner_kind, &request_list));
+            }
         }
 
         if (notifi) {
@@ -4676,6 +4855,9 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
         return Status::InvalidArgument("Batch is not alive" LOC_MARK);
     CHECK_STATUS(refillDispatchWindow());
     Batch* batch = (Batch*)(batch_id);
+    // A poll can resubmit a task through failover and still return early;
+    // until it reaches the end, nothing is known to be terminal.
+    batch->all_terminal_tasks = 0;
     overall_status.s = PENDING;
     overall_status.transferred_bytes = 0;
     size_t success_tasks = 0;
@@ -4771,6 +4953,8 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
         overall_status.s = worst_failure;
     }
     // else: some tasks still PENDING → overall_status.s stays PENDING
+    if (overall_status.s != PENDING)
+        batch->all_terminal_tasks = batch->task_list.size();
     // A hook belongs to its own submit interval. Other intervals can still
     // be pending or failed without withholding this interval's notification.
     CHECK_STATUS(maybeFireSubmitHooks(batch));
@@ -4947,7 +5131,9 @@ Status TransferEngineImpl::waitTransferCompletion(BatchID batch_id) {
 uint64_t TransferEngineImpl::lockStageBuffer(const std::string& location) {
     uint64_t addr = 0;
     auto status = staging_proxy_->pinStageBuffer(location, addr);
-    if (!status.ok()) LOG(ERROR) << status.ToString();
+    // A full pool is transient: a peer pinning remotely backs off and retries.
+    if (!status.ok() && !status.IsTooManyRequests())
+        LOG(ERROR) << status.ToString();
     return addr;
 }
 
