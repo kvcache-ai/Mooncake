@@ -4432,7 +4432,9 @@ class _BundleManifestStore:
                 "bytes": total_bytes,
                 "chunks": [{"key": key, "bytes": total_bytes}],
             }, [key]
-        native_tensor = self._transport._backend.supports_native_tensor(value.tensor)
+        native_tensor = self._transport._backend.supports_native_tensor(
+            value.tensor
+        ) and _native_dtype_supported(value.tensor)
         if transfer_policy.copy_mode == "zero_copy":
             raise ValueError(
                 "zero-copy structured tensor fields require a BufferPool tensor-object buffer"
@@ -7000,6 +7002,31 @@ def _object_array_from_decoded_values(values: list[Any]) -> np.ndarray:
     result = array.view(_OwnerBackedObjectArray)
     result._mooncake_pool_owner = owner
     return result
+
+
+_NATIVE_TENSOR_DTYPES = frozenset(
+    {
+        "torch.float32",
+        "torch.float64",
+        "torch.int8",
+        "torch.uint8",
+        "torch.int16",
+        "torch.uint16",
+        "torch.int32",
+        "torch.uint32",
+        "torch.int64",
+        "torch.uint64",
+        "torch.bool",
+        "torch.float16",
+        "torch.bfloat16",
+        "torch.float8_e4m3fn",
+        "torch.float8_e5m2",
+    }
+)
+
+
+def _native_dtype_supported(tensor: Any) -> bool:
+    return str(getattr(tensor, "dtype", "")) in _NATIVE_TENSOR_DTYPES
 
 
 def _has_tensor_codec_helpers() -> bool:
