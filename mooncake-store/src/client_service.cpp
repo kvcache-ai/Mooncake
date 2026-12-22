@@ -5870,9 +5870,10 @@ struct Client::PiecePutPipeline {
         const bool legacy_tcp_proto_forced = IsLegacyTcpProtoForced();
         std::unordered_map<std::string, std::optional<int>> tcp_proto_cache;
         auto lookup_tcp_proto_version =
-            [metadata = client.transfer_engine_.hasClassicEngine()
-                            ? client.transfer_engine_.classicEngine()->getMetadata()
-                            : nullptr,
+            [metadata =
+                 client.transfer_engine_.hasClassicEngine()
+                     ? client.transfer_engine_.classicEngine()->getMetadata()
+                     : nullptr,
              &tcp_proto_cache](
                 const std::string& endpoint) -> std::optional<int> {
             if (!metadata) {
@@ -6025,7 +6026,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     const detail::PiecePutClientCaps client_caps{
         .has_transfer_engine = transfer_engine_.valid(),
         .protocol = protocol_,
-        .is_using_tent = transfer_engine_.valid() && transfer_engine_.isUsingTent(),
+        .is_using_tent =
+            transfer_engine_.valid() && transfer_engine_.isUsingTent(),
         .uses_kvcs = dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs(),
         .object_checksum_enabled = object_checksum_enabled_,
         .legacy_tcp_proto_forced = IsLegacyTcpProtoForced(),
