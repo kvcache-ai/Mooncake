@@ -11,8 +11,8 @@
 :maxdepth: 1
 :hidden:
 
-store-rs
-mooncake-store
-transfer-engine
-conductor
+Store-RS <store-rs>
+Mooncake Store <mooncake-store>
+Transfer Engine <transfer-engine>
+Conductor <conductor>
 ```

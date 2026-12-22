@@ -128,6 +128,13 @@ Compatibility mode still requires every server-local buffer to have a current
 TCP registration and holds its lease for the full copy; it relaxes wire
 identity only, not unregister lifetime safety.
 
+### TPU Worker Configuration
+
+For TPU staging copies, `transports/tpu/max_concurrent_tasks` controls the
+worker thread count of `TpuTransport`'s local HBM ↔ host DRAM copy pool
+(default `4`, valid range `> 0`). A zero or negative value makes `TpuTransport`
+installation return `InvalidArgument`.
+
 ### NVLink CUDA IPC Compatibility
 
 TENT `NVLinkTransport` encodes CUDA IPC segment metadata (`base_ptr`,
