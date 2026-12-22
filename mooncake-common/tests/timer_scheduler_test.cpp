@@ -245,6 +245,22 @@ TEST(TimerSchedulerTest, ClampSecondsHandlesLargeValues) {
     EXPECT_EQ(max_clamped, std::chrono::hours(24 * 365));
 }
 
+TEST(TimerSchedulerTest, StopFromCallbackLeavesOwnerInControl) {
+    TimerScheduler scheduler;
+    std::promise<void> returned;
+    auto timer = scheduler.CreateTimer([&] {
+        scheduler.Stop();
+        returned.set_value();
+    });
+    timer->Enable();
+    scheduler.Start();
+
+    EXPECT_EQ(returned.get_future().wait_for(5s), std::future_status::ready);
+    EXPECT_TRUE(scheduler.IsRunning());
+    scheduler.Stop();
+    EXPECT_FALSE(scheduler.IsRunning());
+}
+
 TEST(TimerSchedulerTest, StartFromCallbackDuringStopDoesNotDeadlock) {
     TimerScheduler scheduler;
     std::promise<void> entered;

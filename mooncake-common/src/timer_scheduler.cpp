@@ -422,6 +422,13 @@ void TimerScheduler::Start() {
 }
 
 void TimerScheduler::Stop() {
+    // A worker cannot join itself or wait for an owner already joining it.
+    // Reject before taking lifecycle_mutex or changing any timer state.
+    if (current_scheduler_impl == impl_.get()) {
+        std::fprintf(stderr,
+                     "TimerScheduler::Stop ignored on its own worker\n");
+        return;
+    }
     std::lock_guard<std::mutex> lifecycle_lock(impl_->lifecycle_mutex);
     impl_->StopLocked(/*permanent=*/false);
 }

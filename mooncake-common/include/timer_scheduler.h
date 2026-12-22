@@ -81,6 +81,7 @@ class TimerScheduler {
     // threads. Existing timers remain reusable across Stop()/Start() and are
     // permanently closed on ~Timer() or ~TimerScheduler(). Idempotent and safe
     // even if Start() was never called.
+    // A call from this scheduler's own worker is ignored. Stop from the owner.
     void Stop();
 
     bool IsRunning() const;
