@@ -1849,8 +1849,8 @@ TEST_F(LocalHotCacheTest, CountMinSketchZeroDimensions) {
 }
 
 TEST_F(LocalHotCacheTest, CountMinSketchPowerOfTwoAndArbitraryWidths) {
-    for (size_t width : {size_t{1}, size_t{5}, size_t{8}, size_t{13},
-                         size_t{64}}) {
+    for (size_t width :
+         {size_t{1}, size_t{5}, size_t{8}, size_t{13}, size_t{64}}) {
         CountMinSketch sketch(width, 4);
         EXPECT_EQ(sketch.count("alpha"), 0) << "width=" << width;
         EXPECT_EQ(sketch.increment("alpha"), 1) << "width=" << width;
