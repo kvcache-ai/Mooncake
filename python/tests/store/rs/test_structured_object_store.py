@@ -406,3 +406,12 @@ def test_get_tensor_keeps_destination_alive_for_derived_views(rs_store) -> None:
     del view
     gc.collect()
     assert owner() is None
+
+
+def test_tensor_api_rejects_more_than_eight_dimensions(rs_store) -> None:
+    torch = pytest.importorskip("torch")
+    tensor = torch.zeros((1,) * 8 + (2,), dtype=torch.float32)
+    for put in (rs_store.put_tensor, rs_store.put_tensor_from):
+        with pytest.raises(ValueError, match="more than 8 dimensions"):
+            put("too-many-dims", tensor)
+    assert rs_store.is_exist("too-many-dims") == 0
