@@ -189,6 +189,11 @@ struct ObjectMetadata {
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
+    // True once a PUT_END for this object has been queued to the OpLog or the
+    // object was restored from a standby snapshot/OpLog. Survives in-place
+    // UpsertStart (Case B) flipping COMPLETE replicas to PROCESSING so expiry
+    // and replacement paths still write a durable REMOVE before freeing memory.
+    bool ever_published_to_oplog{false};
     // Occupies the existing 1-byte padding slot immediately before the 16-byte
     // lease union so the tag and `inline_lease_` share one cache line with zero
     // sizeof(ObjectMetadata) growth relative to a standalone shared_ptr<Lease>.

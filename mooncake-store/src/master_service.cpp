@@ -2218,6 +2218,8 @@ void MasterService::FinalizeExpiredProcessingReplicasAfterDurable(
     auto& metadata = accessor.Get();
     auto replicas = PopReplicasWithCacheTotalAccounting(
         metadata, &Replica::fn_is_processing);
+    metadata.ClearPendingSoftPinIfNoViableReplica();
+    metadata.ClearSessionTagIfNoViableReplica();
     if (!replicas.empty()) {
         ReleaseLocalDiskUsage(replicas);
         dfs_manager_.FreeReplicas(accessor.GetKey(), replicas);
@@ -2387,6 +2389,69 @@ tl::expected<void, ErrorCode> MasterService::PersistStaleHandleCleanupForHA(
                      << ": stale cleanup OpLog queue failed for key=" << key
                      << ", err=" << static_cast<int>(result.error());
         return tl::make_unexpected(result.error());
+    }
+    return {};
+}
+
+tl::expected<void, ErrorCode>
+MasterService::PersistRemoveAndDeferReplicaDiscard(
+    const TenantId& tenant_id, const std::string& key,
+    const std::chrono::system_clock::time_point& release_at,
+    const std::function<std::vector<Replica>()>& pop_replicas) {
+    struct DeferredDiscardState {
+        std::mutex mutex;
+        bool ready{false};
+        bool durable{false};
+        std::vector<Replica> replicas;
+    };
+
+    auto reservation = ReserveBatchOpLogSlot();
+    if (!reservation) {
+        return tl::make_unexpected(reservation.error());
+    }
+    auto deferred = std::make_shared<DeferredDiscardState>();
+    auto persist_result = AppendReservedOpLogWithDurableFinalize(
+        std::move(reservation.value()), OpType::REMOVE, tenant_id.value(), key,
+        {}, [this, key, release_at, deferred](const OpLogEntry&) {
+            std::vector<Replica> to_discard;
+            {
+                std::lock_guard guard(deferred->mutex);
+                deferred->durable = true;
+                if (deferred->ready) {
+                    to_discard = std::move(deferred->replicas);
+                }
+            }
+            if (!to_discard.empty()) {
+                std::shared_lock<std::shared_mutex> shared_lock(
+                    master_state_mutex_);
+                ReleaseLocalDiskUsage(to_discard);
+                dfs_manager_.FreeReplicas(key, to_discard);
+                std::lock_guard lock(discarded_replicas_mutex_);
+                discarded_replicas_.emplace_back(std::move(to_discard),
+                                                 release_at);
+            }
+        });
+    if (!persist_result) {
+        return tl::make_unexpected(persist_result.error());
+    }
+
+    auto old_replicas = pop_replicas();
+    std::vector<Replica> immediate_discard;
+    {
+        std::lock_guard guard(deferred->mutex);
+        if (deferred->durable) {
+            immediate_discard = std::move(old_replicas);
+        } else {
+            deferred->replicas = std::move(old_replicas);
+            deferred->ready = true;
+        }
+    }
+    if (!immediate_discard.empty()) {
+        ReleaseLocalDiskUsage(immediate_discard);
+        dfs_manager_.FreeReplicas(key, immediate_discard);
+        std::lock_guard lock(discarded_replicas_mutex_);
+        discarded_replicas_.emplace_back(std::move(immediate_discard),
+                                         release_at);
     }
     return {};
 }
@@ -3948,6 +4013,7 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
             standby_meta.residency_affinity_id.value_or(""),
             standby_meta.kv_cache_kind.value_or(KVCacheKind::UNSPECIFIED));
         auto& metadata = accessor.Get();
+        metadata.ever_published_to_oplog = true;
         metadata.MutablePart(0).SetChecksum(standby_meta.object_checksum);
         metadata.session_id = standby_meta.session_id.value_or("");
         const uint8_t live_media = KvMediaMasksForMetadata(metadata).live;
@@ -6498,6 +6564,7 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
             OpType::PUT_END, tenant.value(), request.key,
             SerializeMetadataForOpLogFromReplicaDescriptors(metadata, post));
         if (!persisted) return tl::make_unexpected(persisted.error());
+        metadata.ever_published_to_oplog = true;
     }
     auto removed = PopReplicasWithCacheTotalAccounting(
         metadata, &Replica::fn_is_local_disk_replica);
@@ -6668,7 +6735,9 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         std::string payload = SerializeMetadataForOpLog(metadata);
         auto result = AppendOpLogVisibleBeforeDurable(
             OpType::PUT_END, object_id.tenant_id.value(), key, payload);
-        if (!result) {
+        if (result) {
+            metadata.ever_published_to_oplog = true;
+        } else {
             LOG(WARNING) << "PutEnd: OpLog queue failed for key=" << key
                          << ", err=" << static_cast<int>(result.error());
         }
@@ -6827,6 +6896,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         if (!persist_result) {
             return tl::make_unexpected(persist_result.error());
         }
+        metadata.ever_published_to_oplog = true;
     }
 
     if (!replacing_existing) {
@@ -7226,12 +7296,36 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // PutStart (which only preempts after a timeout), UpsertStart
                 // preempts immediately.
                 if (state.is_processing) {
-                    if (accessor.GetPieceWrite() != nullptr) {
-                        RecordAbortedPieceWriteLocked(
-                            accessor, ErrorCode::INVALID_VERSION, now);
+                    const bool has_complete_replica =
+                        metadata.HasReplica(&Replica::fn_is_completed);
+                    const auto preempt_release_at =
+                        now + put_start_release_timeout_sec_;
+                    if (!has_complete_replica &&
+                        metadata.ever_published_to_oplog &&
+                        ha_journal_.IsActive()) {
+                        auto persist_result =
+                            PersistRemoveAndDeferReplicaDiscard(
+                                object_id.tenant_id, key, preempt_release_at,
+                                [&]() {
+                                    if (accessor.GetPieceWrite() != nullptr) {
+                                        RecordAbortedPieceWriteLocked(
+                                            accessor,
+                                            ErrorCode::INVALID_VERSION, now);
+                                    }
+                                    return PopReplicasWithCacheTotalAccounting(
+                                        metadata, &Replica::fn_is_processing);
+                                });
+                        if (!persist_result) {
+                            return tl::make_unexpected(persist_result.error());
+                        }
+                    } else {
+                        if (accessor.GetPieceWrite() != nullptr) {
+                            RecordAbortedPieceWriteLocked(
+                                accessor, ErrorCode::INVALID_VERSION, now);
+                        }
+                        DiscardProcessingReplicasLocked(accessor,
+                                                        preempt_release_at);
                     }
-                    DiscardProcessingReplicasLocked(
-                        accessor, now + put_start_release_timeout_sec_);
                     metadata.ClearPendingSoftPinAction();
                     metadata.pending_session_tag.reset();
                     accessor.EraseFromProcessing();
@@ -7432,16 +7526,34 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         std::chrono::milliseconds(default_kv_lease_ttl_),
                         std::chrono::duration_cast<std::chrono::milliseconds>(
                             put_start_release_timeout_sec_));
-                // What the old object charges stays on the key until the
-                // replacement's write settles.
-                accessor.BeforeReplace();
-                auto old_replicas =
-                    PopReplicasWithCacheTotalAccounting(metadata);
-                if (!old_replicas.empty()) {
-                    dfs_manager_.FreeReplicas(key, old_replicas);
-                    std::lock_guard lock(discarded_replicas_mutex_);
-                    discarded_replicas_.emplace_back(std::move(old_replicas),
-                                                     release_at);
+                const bool old_was_published =
+                    metadata.HasReplica(&Replica::fn_is_completed) ||
+                    metadata.ever_published_to_oplog;
+                if (ha_journal_.IsActive() && old_was_published) {
+                    auto persist_result = PersistRemoveAndDeferReplicaDiscard(
+                        object_id.tenant_id, key, release_at, [&]() {
+                            // What the old object charges stays on the key
+                            // until the replacement's write settles.
+                            accessor.BeforeReplace();
+                            return PopReplicasWithCacheTotalAccounting(
+                                metadata);
+                        });
+                    if (!persist_result) {
+                        return tl::make_unexpected(persist_result.error());
+                    }
+                } else {
+                    // What the old object charges stays on the key until the
+                    // replacement's write settles.
+                    accessor.BeforeReplace();
+                    auto old_replicas =
+                        PopReplicasWithCacheTotalAccounting(metadata);
+                    if (!old_replicas.empty()) {
+                        ReleaseLocalDiskUsage(old_replicas);
+                        dfs_manager_.FreeReplicas(key, old_replicas);
+                        std::lock_guard lock(discarded_replicas_mutex_);
+                        discarded_replicas_.emplace_back(
+                            std::move(old_replicas), release_at);
+                    }
                 }
                 // The replacement is published under this same lock, so no
                 // reader or writer finds the key between the two objects.
@@ -8198,7 +8310,9 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
             auto persist_result = AppendReservedOpLogWithDurableFinalize(
                 std::move(*batch_reservation), OpType::PUT_END,
                 tenant_id.value(), key, payload, nullptr);
-            if (!persist_result) {
+            if (persist_result) {
+                metadata.ever_published_to_oplog = true;
+            } else {
                 LOG(WARNING)
                     << "CopyEnd: PUT_END persist failed for key=" << key
                     << ", err=" << static_cast<int>(persist_result.error());
@@ -8206,7 +8320,9 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
         } else {
             auto persist_result = AppendOpLogVisibleBeforeDurable(
                 OpType::PUT_END, tenant_id.value(), key, payload);
-            if (!persist_result) {
+            if (persist_result) {
+                metadata.ever_published_to_oplog = true;
+            } else {
                 LOG(WARNING)
                     << "CopyEnd: PUT_END persist failed for key=" << key
                     << ", err=" << static_cast<int>(persist_result.error());
@@ -8558,6 +8674,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
         if (!persist_result) {
             return tl::make_unexpected(persist_result.error());
         }
+        metadata.ever_published_to_oplog = true;
         source->mark_removed();
     }
 
@@ -10462,7 +10579,9 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
                 auto persist_result = AppendReservedOpLogWithDurableFinalize(
                     std::move(*batch_reservation), OpType::PUT_END,
                     tenant_id.value(), key, payload, nullptr);
-                if (!persist_result) {
+                if (persist_result) {
+                    metadata.ever_published_to_oplog = true;
+                } else {
                     LOG(WARNING)
                         << "NotifyPromotionSuccess: PUT_END persist failed "
                         << "for key=" << key
@@ -10471,7 +10590,9 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
             } else {
                 auto persist_result = AppendOpLogVisibleBeforeDurable(
                     OpType::PUT_END, tenant_id.value(), key, payload);
-                if (!persist_result) {
+                if (persist_result) {
+                    metadata.ever_published_to_oplog = true;
+                } else {
                     LOG(WARNING)
                         << "NotifyPromotionSuccess: PUT_END persist failed "
                         << "for key=" << key
@@ -10779,7 +10900,8 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
                 metadata, &Replica::fn_is_processing);
             const bool would_invalidate = post_descriptors.empty();
 
-            if (had_complete_replica && ha_journal_.IsActive()) {
+            if ((had_complete_replica || metadata.ever_published_to_oplog) &&
+                ha_journal_.IsActive()) {
                 // The discard is applied once it is durable.
                 auto persist_result = AppendOpLogWithDurableFinalize(
                     would_invalidate ? OpType::REMOVE : OpType::PUT_END,
@@ -10853,7 +10975,8 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             BuildRemainingReplicaDescriptors(metadata, target_pred);
         const bool would_invalidate = post_descriptors.empty();
 
-        if (had_complete_replica && ha_journal_.IsActive()) {
+        if ((had_complete_replica || metadata.ever_published_to_oplog) &&
+            ha_journal_.IsActive()) {
             // The discard is applied once it is durable.
             task->durable_cleanup_pending = true;
             auto persist_result = AppendOpLogWithDurableFinalize(

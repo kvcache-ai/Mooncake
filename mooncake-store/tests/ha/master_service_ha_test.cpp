@@ -9224,6 +9224,187 @@ TEST_F(MasterServiceHATest,
     }
 }
 
+TEST_F(MasterServiceHATest,
+       UpsertCaseBExpiryWritesRemoveAndAllowsStandbyPromotion) {
+    const std::string cluster_id = "upsert_case_b_expiry_ha";
+    const std::string seg_name = "upsert_case_b_expiry_segment";
+    constexpr size_t kLargeSize = 12 * 1024 * 1024;
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_default_kv_lease_ttl(0)
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .set_put_start_discard_timeout_sec(1)
+                      .set_put_start_release_timeout_sec(1)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer(service).StopEvictionThreadForTesting();
+    auto* writer = InstallGatedWriter(service, backend);
+    ASSERT_NE(nullptr, writer);
+
+    const auto mounted = PrepareSimpleSegment(service, seg_name);
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+
+    const std::string key1 = "upsert_case_b_key1";
+    const std::string key2 = "upsert_case_b_key2";
+    PutObjectOnSegment(service, mounted.client_id, key1, seg_name, kLargeSize);
+    ReadBatchEventually(storage, 2, batch);
+
+    // Case B in-place upsert flips all COMPLETE replicas to PROCESSING.
+    ReplicateConfig rep_config;
+    rep_config.replica_num = 1;
+    rep_config.preferred_segments = {seg_name};
+    auto upsert_start = service.UpsertStart(
+        mounted.client_id, key1, kDefaultTenant, kLargeSize, rep_config);
+    ASSERT_TRUE(upsert_start.has_value()) << toString(upsert_start.error());
+
+    // Expiring the abandoned Case B upsert must still persist REMOVE because
+    // key1 was previously published to the OpLog.
+    const auto expired_now =
+        std::chrono::system_clock::now() + std::chrono::hours(1);
+    MasterServiceTestPeer(service).DiscardExpiredProcessingReplicas(
+        kDefaultTenant, expired_now);
+    ReadBatchEventually(storage, 3, batch);
+    ASSERT_EQ(1u, batch.entries.size());
+    EXPECT_EQ(OpType::REMOVE, batch.entries[0].op_type);
+    EXPECT_EQ(kDefaultTenant.value(), batch.entries[0].tenant_id);
+    EXPECT_EQ(key1, batch.entries[0].object_key);
+    ASSERT_TRUE(writer->RunCallbacksThrough(batch.last_seq));
+
+    // Release the expired buffer and reuse the same segment space for key2.
+    MasterServiceTestPeer(service).DiscardExpiredForTesting(
+        expired_now + std::chrono::hours(1));
+    PutObjectOnSegment(service, mounted.client_id, key2, seg_name, kLargeSize);
+    ReadBatchEventually(storage, 4, batch);
+    ASSERT_TRUE(writer->RunCallbacksThrough(batch.last_seq));
+    service.StopBatchOpLogWriter();
+
+    auto standby = std::make_unique<StandbyMetadataStore>();
+    OpLogApplier applier(standby.get(), cluster_id);
+    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    const auto replayed = reader.PollOnce();
+    ASSERT_EQ(ErrorCode::OK, replayed.error);
+    ASSERT_TRUE(replayed.durable_prefix_present);
+    EXPECT_FALSE(standby->Exists(kDefaultTenant.value(), key1));
+    EXPECT_TRUE(standby->Exists(kDefaultTenant.value(), key2));
+
+    ReplicaID max_replica_id = 0;
+    ASSERT_TRUE(standby->ValidateReplicaIds(max_replica_id));
+    BatchOpLogPromotionHandoff handoff;
+    handoff.metadata_store = std::move(standby);
+    handoff.segments = {MakeStandbyMemorySegment(seg_name)};
+    handoff.applied_cursor = replayed.durable_prefix;
+    handoff.max_replica_id = max_replica_id;
+
+    MasterService promoted(
+        MasterServiceConfig::builder().set_enable_ha(false).build());
+    auto restored = promoted.RestoreFromBatchOpLogPromotion(handoff, 1);
+    ASSERT_TRUE(restored.has_value()) << toString(restored.error());
+    EXPECT_FALSE(HasMetadataEntryForTesting(promoted, kDefaultTenant, key1));
+    EXPECT_TRUE(HasMetadataEntryForTesting(promoted, kDefaultTenant, key2));
+}
+
+TEST_F(MasterServiceHATest,
+       UpsertCaseCFailedReallocWritesDurableRemoveBeforeMemoryReuse) {
+    const std::string cluster_id = "upsert_case_c_realloc_ha";
+    const std::string seg_name = "upsert_case_c_realloc_segment";
+    constexpr size_t kLargeSize = 12 * 1024 * 1024;
+    constexpr size_t kOversizedRealloc = 14 * 1024 * 1024;
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_default_kv_lease_ttl(0)
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .set_put_start_discard_timeout_sec(1)
+                      .set_put_start_release_timeout_sec(1)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer(service).StopEvictionThreadForTesting();
+    auto* writer = InstallGatedWriter(service, backend);
+    ASSERT_NE(nullptr, writer);
+    struct ResumeOnExit {
+        GatedOrderedOpLogWriter* writer;
+        ~ResumeOnExit() { writer->ResumeCallbacks(); }
+    } resume{writer};
+
+    const auto mounted = PrepareSimpleSegment(service, seg_name);
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+
+    const std::string key1 = "upsert_case_c_key1";
+    const std::string key2 = "upsert_case_c_key2";
+    PutObjectOnSegment(service, mounted.client_id, key1, seg_name, kLargeSize);
+    ReadBatchEventually(storage, 2, batch);
+    ASSERT_TRUE(writer->PauseCallbacksAfter(batch.last_seq));
+
+    // Size-changing upsert (Case C) fails allocation while old_replicas remain
+    // pinned awaiting durable REMOVE; it must still emit REMOVE and withhold
+    // memory release until the durable callback runs.
+    ReplicateConfig rep_config;
+    rep_config.replica_num = 1;
+    rep_config.preferred_segments = {seg_name};
+    auto upsert_start = service.UpsertStart(
+        mounted.client_id, key1, kDefaultTenant, kOversizedRealloc, rep_config);
+    ASSERT_FALSE(upsert_start.has_value());
+    EXPECT_EQ(ErrorCode::NO_AVAILABLE_HANDLE, upsert_start.error());
+
+    ReadBatchEventually(storage, 3, batch);
+    ASSERT_EQ(1u, batch.entries.size());
+    EXPECT_EQ(OpType::REMOVE, batch.entries[0].op_type);
+    EXPECT_EQ(kDefaultTenant.value(), batch.entries[0].tenant_id);
+    EXPECT_EQ(key1, batch.entries[0].object_key);
+
+    // Before the REMOVE durable callback completes, old buffers must remain
+    // pinned out of discarded_replicas_ so another key cannot reuse them.
+    const auto far_future =
+        std::chrono::system_clock::now() + std::chrono::hours(2);
+    MasterServiceTestPeer(service).DiscardExpiredForTesting(far_future);
+    auto premature_put = service.PutStart(
+        mounted.client_id, key2, kDefaultTenant, kLargeSize, rep_config);
+    EXPECT_FALSE(premature_put.has_value());
+    EXPECT_EQ(ErrorCode::NO_AVAILABLE_HANDLE, premature_put.error());
+
+    // Once REMOVE's durable callback runs, old buffers enter discarded_replicas
+    // and can be safely released and reused by key2.
+    ASSERT_TRUE(writer->RunCallbacksThrough(batch.last_seq));
+    MasterServiceTestPeer(service).DiscardExpiredForTesting(far_future);
+    PutObjectOnSegment(service, mounted.client_id, key2, seg_name, kLargeSize);
+    ReadBatchEventually(storage, 4, batch);
+    ASSERT_TRUE(writer->RunCallbacksThrough(batch.last_seq));
+    service.StopBatchOpLogWriter();
+
+    auto standby = std::make_unique<StandbyMetadataStore>();
+    OpLogApplier applier(standby.get(), cluster_id);
+    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    const auto replayed = reader.PollOnce();
+    ASSERT_EQ(ErrorCode::OK, replayed.error);
+    ASSERT_TRUE(replayed.durable_prefix_present);
+    EXPECT_FALSE(standby->Exists(kDefaultTenant.value(), key1));
+    EXPECT_TRUE(standby->Exists(kDefaultTenant.value(), key2));
+
+    ReplicaID max_replica_id = 0;
+    ASSERT_TRUE(standby->ValidateReplicaIds(max_replica_id));
+    BatchOpLogPromotionHandoff handoff;
+    handoff.metadata_store = std::move(standby);
+    handoff.segments = {MakeStandbyMemorySegment(seg_name)};
+    handoff.applied_cursor = replayed.durable_prefix;
+    handoff.max_replica_id = max_replica_id;
+
+    MasterService promoted(
+        MasterServiceConfig::builder().set_enable_ha(false).build());
+    auto restored = promoted.RestoreFromBatchOpLogPromotion(handoff, 1);
+    ASSERT_TRUE(restored.has_value()) << toString(restored.error());
+    EXPECT_FALSE(HasMetadataEntryForTesting(promoted, kDefaultTenant, key1));
+    EXPECT_TRUE(HasMetadataEntryForTesting(promoted, kDefaultTenant, key2));
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

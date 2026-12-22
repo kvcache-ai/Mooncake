@@ -1497,6 +1497,10 @@ class MasterService {
         const std::string& why, const TenantId& tenant_id,
         const std::string& key, ObjectMetadata& metadata,
         const StaleHandleCleanupPlan& plan);
+    tl::expected<void, ErrorCode> PersistRemoveAndDeferReplicaDiscard(
+        const TenantId& tenant_id, const std::string& key,
+        const std::chrono::system_clock::time_point& release_at,
+        const std::function<std::vector<Replica>()>& pop_replicas);
     // Removes the object under HA with the oplog on: marks its completed
     // replicas removed and queues a REMOVE whose durable callback drops them,
     // and the object with them.
