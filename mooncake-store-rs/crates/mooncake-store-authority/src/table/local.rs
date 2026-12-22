@@ -1271,7 +1271,8 @@ mod tests {
         cold.replicas[0].cold_tier_id.reserve(10_000);
         cold.replicas[0].object_locator.reserve(10_000);
         let dynamic_bytes = suspect_route_bytes(&key, &route);
-        assert!(dynamic_bytes >= baseline + 60_000);
+        // suspect_route_bytes() rounds up to 64 bytes, so both sides can differ by up to 63.
+        assert!(dynamic_bytes >= baseline + 60_000 - 63);
         let cold = route.cold_backing.as_mut().unwrap();
         let old_capacity = cold.replicas.capacity();
         cold.replicas.reserve(100);

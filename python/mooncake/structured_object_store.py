@@ -5,10 +5,11 @@ import ctypes
 import io
 import json
 import sys
+import threading
 import uuid
 from bisect import bisect_right
 from collections.abc import MutableMapping
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import (
@@ -4619,32 +4620,76 @@ class _BundleManifestStore:
             for idx in range(num_chunks)
         ]
 
+        attempted_keys: set[str] = set()
+        attempted_lock = threading.Lock()
+        stop_event = threading.Event()
+        cleanup_started = threading.Event()
+
         def _put_chunk_batch(keys, batches):
-            for ck, (start, count, size) in zip(keys, batches):
-                lease = transport._try_acquire_pool_lease(pool, size)
-                if lease is None:
-                    buf = memoryview(
-                        np.concatenate(
-                            [
-                                a.ravel().view(np.uint8)
-                                for a in arrays[start : start + count]
-                            ]
-                        ).data
-                    ).cast("B")
-                    transport._put_chunks_direct([ck], [buf], config)
-                    continue
-                try:
-                    copied = _concat_arrays_into(arrays, lease.ptr, size, start, count)
-                    if copied != size:
-                        raise RuntimeError(
-                            f"native fast-copy wrote {copied} bytes, expected {size}"
+            local_attempted: list[str] = []
+
+            def record_attempt(chunk_key: str) -> None:
+                local_attempted.append(chunk_key)
+                with attempted_lock:
+                    attempted_keys.add(chunk_key)
+
+            try:
+                for ck, (start, count, size) in zip(keys, batches):
+                    if stop_event.is_set():
+                        return
+                    lease = transport._try_acquire_pool_lease(pool, size)
+                    if lease is None:
+                        if stop_event.is_set():
+                            return
+                        buf = memoryview(
+                            np.concatenate(
+                                [
+                                    a.ravel().view(np.uint8)
+                                    for a in arrays[start : start + count]
+                                ]
+                            ).data
+                        ).cast("B")
+                        if stop_event.is_set():
+                            return
+                        transport._put_chunks_direct(
+                            [ck],
+                            [buf],
+                            config,
+                            on_chunk_attempt=record_attempt,
+                            cleanup_on_error=False,
                         )
-                    results = _batch_put_from_with_optional_config(
-                        batch_put_from, [ck], [lease.ptr], [size], config
-                    )
-                    transport._check_batch_put_results(results, [ck], "batch_put_from")
-                finally:
-                    lease.release()
+                        continue
+                    try:
+                        if stop_event.is_set():
+                            return
+                        copied = _concat_arrays_into(
+                            arrays, lease.ptr, size, start, count
+                        )
+                        if copied != size:
+                            raise RuntimeError(
+                                f"native fast-copy wrote {copied} bytes, expected {size}"
+                            )
+                        if stop_event.is_set():
+                            return
+                        results = _batch_put_from_with_optional_config(
+                            batch_put_from,
+                            [ck],
+                            [lease.ptr],
+                            [size],
+                            config,
+                            before_write=lambda key=ck: record_attempt(key),
+                        )
+                        transport._check_batch_put_results(
+                            results, [ck], "batch_put_from"
+                        )
+                    finally:
+                        lease.release()
+            except BaseException:
+                stop_event.set()
+                raise
+            finally:
+                if cleanup_started.is_set() and local_attempted:
+                    _cleanup_keys(self._store, local_attempted, strict=False)
 
         max_inflight = transfer_policy.max_inflight_put
         use_parallel = (
@@ -4665,15 +4710,32 @@ class _BundleManifestStore:
                     for s in range(0, num_chunks, group_size)
                 ]
                 with ThreadPoolExecutor(max_workers=len(groups)) as executor:
-                    futures = [
-                        executor.submit(_put_chunk_batch, gk, gb) for gk, gb in groups
-                    ]
-                    for f in as_completed(futures):
-                        f.result()
-        except Exception:
+                    try:
+                        for gk, gb in groups:
+                            futures.append(executor.submit(_put_chunk_batch, gk, gb))
+                        for f in as_completed(futures):
+                            f.result()
+                    except BaseException:
+                        stop_event.set()
+                        for f in futures:
+                            f.cancel()
+                        raise
+        except BaseException:
+            stop_event.set()
             for f in futures:
                 f.cancel()
-            _cleanup_keys(self._store, chunk_keys, strict=False)
+            try:
+                for f in futures:
+                    if not f.cancelled():
+                        try:
+                            f.exception()
+                        except CancelledError:
+                            pass
+            finally:
+                cleanup_started.set()
+                with attempted_lock:
+                    keys_to_cleanup = [ck for ck in chunk_keys if ck in attempted_keys]
+                _cleanup_keys(self._store, keys_to_cleanup, strict=False)
             raise
         payload_spec = {
             "key": key,
@@ -4877,11 +4939,11 @@ class _MooncakePayloadTransport:
             raise RuntimeError("zero-copy put requires tensor-object buffers")
         put_mode = self._resolve_buffer_group_put_mode(chunk_groups, transfer_policy)
         if not registered_put:
-            if transfer_policy.copy_mode != "copy":
-                self._ensure_buffer_pool()
             if transfer_policy.copy_mode == "copy":
-                chunks = [memoryview(b"".join(group)) for group in chunk_groups]
+                chunks = [_flatten_buffer_group(group) for group in chunk_groups]
                 return self._put_chunks_direct(chunk_keys, chunks, config)
+            if callable(self._batch_put_from):
+                self._ensure_buffer_pool()
         if put_mode == "parallel" and len(chunk_keys) > 1:
             return self._put_buffer_groups_parallel(
                 list(chunk_keys),
@@ -5204,7 +5266,30 @@ class _MooncakePayloadTransport:
         config: Any = None,
         pre_registered: bool = False,
     ) -> None:
-        if not chunk_keys:
+        written_keys: list[str] = []
+        try:
+            self._put_buffer_groups_from_pool(
+                chunk_keys,
+                chunk_groups,
+                config=config,
+                pre_registered=pre_registered,
+                on_chunk_attempt=written_keys.append,
+            )
+        except BaseException:
+            _cleanup_keys(self._store, written_keys, strict=False)
+            raise
+
+    def _put_buffer_groups_from_pool(
+        self,
+        chunk_keys: Sequence[str],
+        chunk_groups: Sequence[Sequence[memoryview]],
+        config: Any = None,
+        pre_registered: bool = False,
+        *,
+        on_chunk_attempt: Callable[[str], None] | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        if not chunk_keys or (stop_event is not None and stop_event.is_set()):
             return
         batch_put_from = self._batch_put_from
         registered_put = pre_registered or (
@@ -5228,57 +5313,113 @@ class _MooncakePayloadTransport:
             # Keep copied readonly sources alive until every synchronous write completes.
             ptrs = [item[1] for item in prepared]
             sizes = [item[2] for item in prepared]
-            try:
-                with self._registered_buffers(
-                    ptrs, sizes, "bundle source", pre_registered
-                ):
-                    if callable(batch_put_from):
-                        results = _batch_put_from_with_optional_config(
-                            batch_put_from, chunk_keys, ptrs, sizes, config
-                        )
-                        self._check_batch_put_results(
-                            results, chunk_keys, "batch_put_from"
-                        )
-                    else:
-                        for key, ptr, size in zip(chunk_keys, ptrs, sizes):
-                            _check_status(
-                                _put_from_with_optional_config(
-                                    self._backend, key, ptr, size, config
-                                ),
-                                "put_from",
-                                key,
-                            )
-            except Exception:
-                _cleanup_keys(self._store, chunk_keys, strict=False)
-                raise
-            return
-        if not callable(batch_put_from) or self._buffer_pool is None:
-            self._put_chunks_direct(
-                chunk_keys,
-                [memoryview(b"".join(group)) for group in chunk_groups],
-                config,
-            )
-            return
-        try:
-            for key, group in zip(chunk_keys, chunk_groups):
-                size = _buffer_group_nbytes(group)
-                lease = self._try_acquire_pool_lease(self._buffer_pool, size)
-                if lease is None:
-                    self._put_chunks_direct(
-                        [key], [memoryview(b"".join(group))], config
-                    )
-                    continue
-                try:
-                    _copy_memoryviews_to_lease(group, lease)
+            if stop_event is not None and stop_event.is_set():
+                return
+            with self._registered_buffers(ptrs, sizes, "bundle source", pre_registered):
+                if stop_event is not None and stop_event.is_set():
+                    return
+                if callable(batch_put_from):
+
+                    def record_batch_attempts() -> None:
+                        if on_chunk_attempt is not None:
+                            for key in chunk_keys:
+                                on_chunk_attempt(key)
+
                     results = _batch_put_from_with_optional_config(
-                        batch_put_from, [key], [lease.ptr], [size], config
+                        batch_put_from,
+                        chunk_keys,
+                        ptrs,
+                        sizes,
+                        config,
+                        before_write=record_batch_attempts,
                     )
-                    self._check_batch_put_results(results, [key], "batch_put_from")
-                finally:
-                    lease.release()
-        except Exception:
-            _cleanup_keys(self._store, chunk_keys, strict=False)
-            raise
+                    self._check_batch_put_results(results, chunk_keys, "batch_put_from")
+                else:
+                    for key, ptr, size in zip(chunk_keys, ptrs, sizes):
+                        if stop_event is not None and stop_event.is_set():
+                            return
+                        _check_status(
+                            _put_from_with_optional_config(
+                                self._backend,
+                                key,
+                                ptr,
+                                size,
+                                config,
+                                before_write=(
+                                    None
+                                    if on_chunk_attempt is None
+                                    else lambda chunk_key=key: on_chunk_attempt(
+                                        chunk_key
+                                    )
+                                ),
+                            ),
+                            "put_from",
+                            key,
+                        )
+            return
+
+        def put_chunk_direct(chunk_key: str, group: Sequence[memoryview]) -> None:
+            if stop_event is not None and stop_event.is_set():
+                return
+            chunk = _flatten_buffer_group(group)
+            if stop_event is not None and stop_event.is_set():
+                return
+            _check_status(
+                _put_with_optional_config(
+                    self._store,
+                    chunk_key,
+                    chunk,
+                    config,
+                    before_write=(
+                        None
+                        if on_chunk_attempt is None
+                        else lambda key=chunk_key: on_chunk_attempt(key)
+                    ),
+                ),
+                "put",
+                chunk_key,
+            )
+
+        pool = self._ensure_buffer_pool() if callable(batch_put_from) else None
+        if not callable(batch_put_from) or pool is None:
+            for chunk_key, group in zip(chunk_keys, chunk_groups):
+                if stop_event is not None and stop_event.is_set():
+                    return
+                put_chunk_direct(chunk_key, group)
+            return
+        sizes = [_buffer_group_nbytes(group) for group in chunk_groups]
+        # Stream one chunk at a time: acquire -> memcpy -> put -> release.
+        # This keeps pool pressure minimal and allows RDMA transfers to pipeline.
+        for chunk_key, group, size in zip(chunk_keys, chunk_groups, sizes):
+            if stop_event is not None and stop_event.is_set():
+                return
+            # Each pool lease maps to one physical key, so a single logical group id
+            # stays length-1 for each batch_put_from call in this path.
+            lease = self._try_acquire_pool_lease(pool, size)
+            if lease is None:
+                put_chunk_direct(chunk_key, group)
+                continue
+            try:
+                if stop_event is not None and stop_event.is_set():
+                    return
+                _copy_memoryviews_to_lease(group, lease)
+                if stop_event is not None and stop_event.is_set():
+                    return
+                results = _batch_put_from_with_optional_config(
+                    batch_put_from,
+                    [chunk_key],
+                    [lease.ptr],
+                    [size],
+                    config,
+                    before_write=(
+                        None
+                        if on_chunk_attempt is None
+                        else lambda key=chunk_key: on_chunk_attempt(key)
+                    ),
+                )
+                self._check_batch_put_results(results, [chunk_key], "batch_put_from")
+            finally:
+                lease.release()
 
     @staticmethod
     def _check_batch_put_results(
@@ -5296,18 +5437,33 @@ class _MooncakePayloadTransport:
         chunk_keys: Sequence[str],
         chunks: Sequence[memoryview],
         config: Any = None,
+        *,
+        on_chunk_attempt: Callable[[str], None] | None = None,
+        cleanup_on_error: bool = True,
     ) -> list[str]:
         written_keys: list[str] = []
+
+        def record_attempt(chunk_key: str) -> None:
+            written_keys.append(chunk_key)
+            if on_chunk_attempt is not None:
+                on_chunk_attempt(chunk_key)
+
         try:
             for chunk_key, chunk in zip(chunk_keys, chunks):
                 _check_status(
-                    _put_with_optional_config(self._store, chunk_key, chunk, config),
+                    _put_with_optional_config(
+                        self._store,
+                        chunk_key,
+                        chunk,
+                        config,
+                        before_write=lambda key=chunk_key: record_attempt(key),
+                    ),
                     "put",
                     chunk_key,
                 )
-                written_keys.append(chunk_key)
-        except Exception:
-            _cleanup_keys(self._store, written_keys, strict=False)
+        except BaseException:
+            if cleanup_on_error:
+                _cleanup_keys(self._store, written_keys, strict=False)
             raise
         return list(chunk_keys)
 
@@ -5322,33 +5478,77 @@ class _MooncakePayloadTransport:
         groups = self._group_buffer_group_ranges(
             chunk_keys, chunk_groups, max_inflight_put
         )
+        if not groups:
+            return []
         futures: list[Future[None]] = []
+        stop_event = threading.Event()
+        cleanup_started = threading.Event()
+        attempted_keys: set[str] = set()
+        attempted_lock = threading.Lock()
+
+        def run_group(
+            group_keys: list[str],
+            group_chunks: list[Sequence[memoryview]],
+        ) -> None:
+            local_attempted: list[str] = []
+
+            def record_attempted_key(chunk_key: str) -> None:
+                local_attempted.append(chunk_key)
+                with attempted_lock:
+                    attempted_keys.add(chunk_key)
+
+            try:
+                self._put_buffer_groups_from_pool(
+                    group_keys,
+                    group_chunks,
+                    config,
+                    pre_registered,
+                    on_chunk_attempt=record_attempted_key,
+                    stop_event=stop_event,
+                )
+            except BaseException:
+                stop_event.set()
+                raise
+            finally:
+                if cleanup_started.is_set() and local_attempted:
+                    _cleanup_keys(self._store, local_attempted, strict=False)
+
         try:
             with ThreadPoolExecutor(
                 max_workers=min(max_inflight_put, len(groups))
             ) as executor:
-                futures = [
-                    executor.submit(
-                        self.batch_put_buffer_groups_from,
-                        group_keys,
-                        group_chunks,
-                        config,
-                        pre_registered,
-                    )
-                    for group_keys, group_chunks in groups
-                ]
-                for future in as_completed(futures):
-                    future.result()
-        except Exception:
+                try:
+                    for group_keys, group_chunks in groups:
+                        futures.append(
+                            executor.submit(run_group, group_keys, group_chunks)
+                        )
+                    for future in as_completed(futures):
+                        future.result()
+                except BaseException:
+                    stop_event.set()
+                    for future in futures:
+                        future.cancel()
+                    raise
+        except BaseException:
+            stop_event.set()
             for future in futures:
                 future.cancel()
-            for future in futures:
-                if future.done() and not future.cancelled():
-                    try:
-                        future.result()
-                    except Exception:
-                        pass
-            _cleanup_keys(self._store, chunk_keys, strict=False)
+            try:
+                for future in futures:
+                    if not future.cancelled():
+                        try:
+                            future.exception()
+                        except CancelledError:
+                            pass
+            finally:
+                cleanup_started.set()
+                with attempted_lock:
+                    keys_to_cleanup = [
+                        chunk_key
+                        for chunk_key in chunk_keys
+                        if chunk_key in attempted_keys
+                    ]
+                _cleanup_keys(self._store, keys_to_cleanup, strict=False)
             raise
         return chunk_keys
 
@@ -5711,7 +5911,7 @@ class _MooncakePayloadTransport:
                     continue
                 if not _is_duplicate_buffer_registration(register_status):
                     _check_status(register_status, "register_buffer", label)
-        except Exception:
+        except BaseException:
             self._unregister_buffers(registered_ptrs, label)
             raise
         return registered_ptrs
@@ -6038,6 +6238,10 @@ def _split_multi_buffer_payload(
 
 def _buffer_group_nbytes(buffers: Sequence[memoryview]) -> int:
     return sum(len(buffer) for buffer in buffers)
+
+
+def _flatten_buffer_group(buffers: Sequence[memoryview]) -> memoryview:
+    return buffers[0] if len(buffers) == 1 else memoryview(b"".join(buffers))
 
 
 def _copy_memoryviews(buffers: Sequence[memoryview], destination: memoryview) -> None:
@@ -7112,20 +7316,36 @@ def _config_with_group_id(config: Any, group_id: str) -> Any:
 
 
 def _put_with_optional_config(
-    store: BundleStore, key: str, value: Any, config: Any = None
+    store: BundleStore,
+    key: str,
+    value: Any,
+    config: Any = None,
+    *,
+    before_write: Callable[[], None] | None = None,
 ) -> int:
-    return _call_write_with_optional_config(
-        store.put, key, value, config=_config_for_grouped_keys(config, 1)
-    )
+    write_config = _config_for_grouped_keys(config, 1)
+    if before_write is not None:
+        before_write()
+    return _call_write_with_optional_config(store.put, key, value, config=write_config)
 
 
 def _put_from_with_optional_config(
-    backend: StructuredStoreBackend, key: str, ptr: int, size: int, config: Any = None
+    backend: StructuredStoreBackend,
+    key: str,
+    ptr: int,
+    size: int,
+    config: Any = None,
+    *,
+    before_write: Callable[[], None] | None = None,
 ) -> int:
-    config = _config_for_grouped_keys(config, 1)
-    put_from = backend.pointer_put(config)
+    write_config = _config_for_grouped_keys(config, 1)
+    put_from = backend.pointer_put(write_config)
     if callable(put_from):
-        return _call_write_with_optional_config(put_from, key, ptr, size, config=config)
+        if before_write is not None:
+            before_write()
+        return _call_write_with_optional_config(
+            put_from, key, ptr, size, config=write_config
+        )
     raise RuntimeError("put_from is unavailable")
 
 
@@ -7135,13 +7355,21 @@ def _batch_put_from_with_optional_config(
     ptrs: Sequence[int],
     sizes: Sequence[int],
     config: Any = None,
+    *,
+    before_write: Callable[[], None] | None = None,
 ) -> Sequence[int]:
+    key_list = list(keys)
+    ptr_list = list(ptrs)
+    size_list = list(sizes)
+    write_config = _config_for_grouped_keys(config, len(key_list))
+    if before_write is not None:
+        before_write()
     return _call_write_with_optional_config(
         batch_put_from,
-        list(keys),
-        list(ptrs),
-        list(sizes),
-        config=_config_for_grouped_keys(config, len(keys)),
+        key_list,
+        ptr_list,
+        size_list,
+        config=write_config,
     )
 
 

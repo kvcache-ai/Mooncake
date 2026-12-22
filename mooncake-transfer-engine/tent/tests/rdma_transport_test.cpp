@@ -94,6 +94,20 @@ class RdmaTransportTestPeer {
         return status;
     }
 
+    // Lane 0's route memo, opened and closed the way asyncPostSend does
+    // around a posting round of more than one slice.
+    static void beginRouteRound(Workers& workers) {
+        workers.worker_context_[0].route_memo.active = true;
+    }
+    static void endRouteRound(Workers& workers) {
+        auto& memo = workers.worker_context_[0].route_memo;
+        memo.active = false;
+        if (memo.valid) memo.clear();
+    }
+    static bool routeMemoValid(Workers& workers) {
+        return workers.worker_context_[0].route_memo.valid;
+    }
+
     // The worker's form: reports `pending` instead of waiting on the peer.
     static Status generatePostPathNoWait(Workers& workers, RdmaSlice* slice,
                                          bool& pending) {
@@ -807,6 +821,182 @@ TEST_F(RdmaMluSliceMetadataLifetimeTest,
     RdmaTransportTestPeer::releaseSliceQuota(*workers_, &next, 0, 0);
 }
 
+// Points `slice` at `length` bytes of `request`, `offset` in on both sides.
+static void setRouteTestSlice(RdmaSlice& slice, RdmaTask& task,
+                              const Request& request, uint64_t offset,
+                              uint64_t length) {
+    slice.task = &task;
+    slice.source_addr = static_cast<char*>(request.source) + offset;
+    slice.target_addr = request.target_offset + offset;
+    slice.length = length;
+}
+
+TEST_F(RdmaSliceMetadataLifetimeTest, RouteMemoServesSlicesOfTheSameBuffers) {
+    RdmaTask task;
+    task.request = request_;
+    const uint64_t half = request_.length / 2;
+    RdmaSlice first;
+    setRouteTestSlice(first, task, request_, 0, half);
+    RdmaSlice second;
+    setRouteTestSlice(second, task, request_, half, half);
+
+    RdmaTransportTestPeer::beginRouteRound(*workers_);
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &first).ok());
+    EXPECT_TRUE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &second).ok());
+    RdmaTransportTestPeer::endRouteRound(*workers_);
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+
+    // The second slice was served from the memo; it must carry what a fresh
+    // resolution of the same buffers gives.
+    for (auto* slice : {&first, &second}) {
+        ASSERT_GE(slice->source_dev_id, 0);
+        ASSERT_GE(slice->target_dev_id, 0);
+        EXPECT_EQ(slice->source_lkey, 101u + slice->source_dev_id);
+        EXPECT_EQ(slice->target_rkey, 201u + slice->target_dev_id);
+        EXPECT_EQ(slice->source_gpu_ordinal, 0);
+        EXPECT_EQ(slice->target_gpu_ordinal, 0);
+        EXPECT_EQ(slice->target_machine_id, "different-machine");
+        EXPECT_NE(slice->rail_monitor, nullptr);
+    }
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &first, 0, 0);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &second, 0, 0);
+}
+
+TEST_F(RdmaSliceMetadataLifetimeTest, RouteMemoIsIdleOutsideARound) {
+    RdmaTask task;
+    task.request = request_;
+    RdmaSlice slice;
+    setRouteTestSlice(slice, task, request_, 0, request_.length);
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &slice).ok());
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &slice, 0, 0);
+}
+
+// With an overlapping local buffer listed first, a range inside it resolves
+// to that buffer; the memo must not hand it the outer buffer's keys.
+TEST_F(RdmaSliceMetadataLifetimeTest, RouteMemoSkipsOverlappingBuffers) {
+    const uint64_t half = request_.length / 2;
+    ASSERT_TRUE(metadata_->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) {
+                        auto& memory =
+                            std::get<MemorySegmentDesc>(segment.detail);
+                        BufferDesc inner = memory.buffers[0];
+                        inner.length = half;
+                        inner.lkey = {111, 112};
+                        memory.buffers.insert(memory.buffers.begin(), inner);
+                        return Status::OK();
+                    })
+                    .ok());
+    RdmaTask task;
+    task.request = request_;
+    RdmaSlice outer;
+    setRouteTestSlice(outer, task, request_, half, half);
+    RdmaSlice inner;
+    setRouteTestSlice(inner, task, request_, 0, half);
+
+    RdmaTransportTestPeer::beginRouteRound(*workers_);
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &outer).ok());
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &inner).ok());
+    RdmaTransportTestPeer::endRouteRound(*workers_);
+
+    EXPECT_EQ(outer.source_lkey, 101u + outer.source_dev_id);
+    EXPECT_EQ(inner.source_lkey, 111u + inner.source_dev_id);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &outer, 0, 0);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &inner, 0, 0);
+}
+
+// A buffer split into regions resolves its location per slice; the memo
+// must stay out of the way.
+TEST_F(RdmaSliceMetadataLifetimeTest, RouteMemoSkipsBuffersWithRegions) {
+    const uint64_t half = request_.length / 2;
+    ASSERT_TRUE(
+        metadata_->segmentManager()
+            .updateLocal([&](SegmentDesc& segment) {
+                auto& buffer =
+                    std::get<MemorySegmentDesc>(segment.detail).buffers[0];
+                buffer.regions = {{half, gpuLocation()},
+                                  {request_.length - half, gpuLocation()}};
+                return Status::OK();
+            })
+            .ok());
+    RdmaTask task;
+    task.request = request_;
+    RdmaSlice first;
+    setRouteTestSlice(first, task, request_, 0, half);
+    RdmaSlice second;
+    setRouteTestSlice(second, task, request_, half, half);
+
+    RdmaTransportTestPeer::beginRouteRound(*workers_);
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &first).ok());
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &second).ok());
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    RdmaTransportTestPeer::endRouteRound(*workers_);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &first, 0, 0);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &second, 0, 0);
+}
+
+// A slice whose buffers the memo cannot serve drops the memo, so a later
+// slice of the earlier buffers is resolved again instead of reusing hints
+// from before that lookup.
+TEST_F(RdmaSliceMetadataLifetimeTest, RouteMemoIsDroppedByAnUncachedLookup) {
+    std::vector<char> other(4096);
+    const uint64_t other_half = other.size() / 2;
+    ASSERT_TRUE(
+        metadata_->segmentManager()
+            .updateLocal([&](SegmentDesc& segment) {
+                auto& memory = std::get<MemorySegmentDesc>(segment.detail);
+                BufferDesc buffer = memory.buffers[0];
+                buffer.addr = reinterpret_cast<uint64_t>(other.data());
+                buffer.length = other.size();
+                buffer.lkey = {121, 122};
+                buffer.regions = {{other_half, gpuLocation()},
+                                  {other.size() - other_half, gpuLocation()}};
+                memory.buffers.push_back(buffer);
+                return Status::OK();
+            })
+            .ok());
+    RdmaTask task;
+    task.request = request_;
+    const uint64_t half = request_.length / 2;
+    RdmaSlice first;
+    setRouteTestSlice(first, task, request_, 0, half);
+    RdmaSlice uncached;
+    uncached.task = &task;
+    uncached.source_addr = other.data();
+    uncached.target_addr = request_.target_offset;
+    uncached.length = other_half;
+    RdmaSlice again;
+    setRouteTestSlice(again, task, request_, half, half);
+
+    RdmaTransportTestPeer::beginRouteRound(*workers_);
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &first).ok());
+    EXPECT_TRUE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &uncached).ok());
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &again).ok());
+    EXPECT_TRUE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    RdmaTransportTestPeer::endRouteRound(*workers_);
+
+    EXPECT_EQ(first.source_lkey, 101u + first.source_dev_id);
+    EXPECT_EQ(uncached.source_lkey, 121u + uncached.source_dev_id);
+    EXPECT_EQ(again.source_lkey, 101u + again.source_dev_id);
+    for (auto* slice : {&first, &uncached, &again})
+        RdmaTransportTestPeer::releaseSliceQuota(*workers_, slice, 0, 0);
+}
+
 TEST_F(RdmaSliceMetadataLifetimeTest, AffinityRetryRechargesPinnedNic) {
     RdmaTransportTestPeer::setDestDeviceAffinity(*workers_, true);
     workers_->getDeviceSelector()->setSmartSelection(true);
@@ -917,6 +1107,52 @@ TEST_F(RdmaSliceMetadataLifetimeTest,
     EXPECT_FALSE(pending);
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(stuck.charged_dev.load(), -1);
+}
+
+// The same inside a posting round, whose slices share one route lookup: a
+// slice whose peer is not cached yet reports pending instead of waiting and
+// drops the shared route, and the next slice of the first peer resolves again.
+TEST_F(RdmaSliceMetadataLifetimeTest, PendingLookupInARoundDropsTheRouteMemo) {
+    // Nothing listens there; only the first, always pending, lookup matters.
+    SegmentID uncached_id = 0;
+    ASSERT_TRUE(metadata_->segmentManager()
+                    .openRemote(uncached_id, "127.0.0.1:1")
+                    .ok());
+    RdmaTask task;
+    task.request = request_;
+    RdmaTask other_task;
+    other_task.request = request_;
+    other_task.request.target_id = uncached_id;
+    const uint64_t half = request_.length / 2;
+    RdmaSlice first;
+    setRouteTestSlice(first, task, request_, 0, half);
+    RdmaSlice uncached;
+    setRouteTestSlice(uncached, other_task, other_task.request, 0, half);
+    RdmaSlice again;
+    setRouteTestSlice(again, task, request_, half, half);
+
+    RdmaTransportTestPeer::beginRouteRound(*workers_);
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &first).ok());
+    EXPECT_TRUE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+
+    bool pending = false;
+    RdmaTransportTestPeer::generatePostPathNoWait(*workers_, &uncached,
+                                                  pending);
+    EXPECT_TRUE(pending);
+    EXPECT_EQ(uncached.charged_dev.load(), -1);
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+
+    auto status = RdmaTransportTestPeer::generatePostPathNoWait(
+        *workers_, &again, pending);
+    EXPECT_FALSE(pending);
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    EXPECT_TRUE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    RdmaTransportTestPeer::endRouteRound(*workers_);
+
+    EXPECT_EQ(again.target_rkey, 201u + again.target_dev_id);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &first, 0, 0);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &again, 0, 0);
 }
 
 // A failed endpoint setup is held, and no new setup starts until the hold
