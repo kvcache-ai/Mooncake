@@ -459,8 +459,21 @@ TEST(LocalMemoryLifecycle,
         ASSERT_EQ(remaining.size(), 1u);
         EXPECT_EQ(remaining[0].transports, std::vector<TransportType>{MLU});
         EXPECT_FALSE(remaining[0].transport_attrs.count(BAREX));
+        ASSERT_TRUE(remaining[0].cleanup_pending);
+        EXPECT_EQ(barex->quarantined, partial);
         EXPECT_FALSE(
             engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+
+        // MLU still needs cleanup even when BareX released its entire MR.
+        auto* subrange = buffer.data() + 64;
+        EXPECT_TRUE(engine.registerLocalMemory(subrange, 32).IsRdmaError());
+        const auto after = TransferEngineImplTestPeer::localBuffers(engine);
+        ASSERT_EQ(after.size(), 1u);
+        EXPECT_EQ(after[0].addr, remaining[0].addr);
+        EXPECT_EQ(after[0].length, remaining[0].length);
+        EXPECT_EQ(after[0].ref_count, 1);
+        EXPECT_TRUE(after[0].cleanup_pending);
+
         ASSERT_TRUE(engine
                         .unregisterLocalMemory(
                             std::vector<void*>{buffer.data()}, {buffer.size()})
@@ -470,6 +483,8 @@ TEST(LocalMemoryLifecycle,
         EXPECT_EQ(rdma->remove_calls, 1);
         EXPECT_EQ(mlu->remove_calls, 2);
         EXPECT_FALSE(barex->quarantined);
+        ASSERT_TRUE(engine.registerLocalMemory(subrange, 32).ok());
+        EXPECT_TRUE(engine.unregisterLocalMemory(subrange).ok());
     }
 }
 

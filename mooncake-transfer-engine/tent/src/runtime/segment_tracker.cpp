@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <ranges>
 #include <set>
+#include <span>
 #include <unordered_map>
 #include <utility>
 
@@ -56,8 +57,23 @@ auto findRange(const std::vector<BufferDesc>& buffers, uint64_t addr,
                                     rangeLess, bufferRange);
 }
 
-bool containsBuffer(const SegmentDesc& desc, uint64_t base, size_t length) {
-    return !findRange(desc.getMemory().buffers, base, length).empty();
+Status checkPendingCleanup(const std::vector<BufferDesc>& buffers,
+                           std::span<const BufferDesc> requests) {
+    // Scan the snapshot once per batch. A transport may have released its
+    // keys already while another still needs cleanup for the same range.
+    for (const auto& buffer : buffers) {
+        if (!buffer.cleanup_pending) continue;
+        for (const auto& request : requests) {
+            const bool overlaps =
+                buffer.addr < request.addr
+                    ? request.addr - buffer.addr < buffer.length
+                    : buffer.addr - request.addr < request.length;
+            if (overlaps)
+                return Status::RdmaError(
+                    "Registration cleanup is pending" LOC_MARK);
+        }
+    }
+    return Status::OK();
 }
 
 struct BufferRangeHash {
@@ -134,18 +150,25 @@ void ApplyCleanupProgress(const BufferDesc& original_front,
 Status SegmentTracker::add(uint64_t base, size_t length,
                            std::function<Status(BufferDesc&)> callback) {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
+    BufferDesc new_desc;
+    new_desc.addr = base;
+    new_desc.length = length;
     // Skip the ref-count publication when the current snapshot has no match.
     // The tracker mutex serializes registration and removal across callbacks.
-    if (containsBuffer(*manager_.getLocal(), base, length)) {
+    bool duplicate;
+    {
+        auto snapshot = manager_.getLocal();
+        const auto& buffers = snapshot->getMemory().buffers;
+        CHECK_STATUS(checkPendingCleanup(buffers, {&new_desc, 1}));
+        duplicate = !findRange(buffers, base, length).empty();
+    }
+    if (duplicate) {
         bool found = false;
         CHECK_STATUS(manager_.updateLocal([&](SegmentDesc& desc) -> Status {
             assert(desc.type == SegmentType::Memory);
             auto& detail = std::get<MemorySegmentDesc>(desc.detail);
             auto matches = MatchRange(detail.buffers, base, length);
             if (!matches.empty()) {
-                if (detail.buffers[matches.front()].cleanup_pending)
-                    return Status::RdmaError(
-                        "Registration cleanup is pending" LOC_MARK);
                 BumpRange(detail.buffers, matches);
                 found = true;
             }
@@ -153,9 +176,6 @@ Status SegmentTracker::add(uint64_t base, size_t length,
         }));
         if (found) return Status::OK();
     }
-    BufferDesc new_desc;
-    new_desc.addr = base;
-    new_desc.length = length;
     auto entries = Platform::getLoader().getLocation((void*)base, length);
     if (entries.empty())
         return Status::InternalError("Unable to determine buffer location");
@@ -202,13 +222,11 @@ Status SegmentTracker::addInBatch(
     bool any_dup = false;
     {
         auto snapshot = manager_.getLocal();
+        const auto& buffers = snapshot->getMemory().buffers;
+        CHECK_STATUS(checkPendingCleanup(buffers, desc_list));
         for (const auto& entry : desc_list) {
-            const auto matches = findRange(snapshot->getMemory().buffers,
-                                           entry.addr, entry.length);
+            const auto matches = findRange(buffers, entry.addr, entry.length);
             const auto* existing = matches.empty() ? nullptr : &matches.front();
-            if (existing && existing->cleanup_pending)
-                return Status::RdmaError(
-                    "Registration cleanup is pending" LOC_MARK);
             if (validate) CHECK_STATUS(validate(entry, existing));
             any_dup |= existing != nullptr;
         }
