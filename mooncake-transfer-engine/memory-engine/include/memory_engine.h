@@ -40,8 +40,9 @@ struct MemoryEngineCopyEntry {
 
 class MemoryEngine {
    public:
-    // One instance per process. Create allocates the local contribution and
-    // obtains a rank from the external ConfigStore.
+    // Create allocates the local contribution and obtains a rank from the
+    // external ConfigStore. For now, callers must limit each process to one
+    // MemoryEngine instance. Support for multiple instances is planned.
     static Status Create(const MemoryEngineConfig &config,
                          std::unique_ptr<MemoryEngine> &engine);
     virtual ~MemoryEngine() = default;

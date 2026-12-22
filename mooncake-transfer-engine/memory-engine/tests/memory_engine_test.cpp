@@ -239,12 +239,11 @@ TEST_F(MemoryEngineTest, PassesConfiguredWindowsAndContributionsToBm) {
     EXPECT_EQ(gMf.options.maxHbmSize, mConfig.maxDeviceMemSizeGiB * GIB);
     EXPECT_EQ(gMf.options.localDRAMSize, mConfig.hostMemSizeGiB * GIB);
     EXPECT_EQ(gMf.options.localHBMSize, mConfig.deviceMemSizeGiB * GIB);
+    EXPECT_FALSE(gMf.options.enable56BitsGva);
     EXPECT_EQ(gMf.options.deploymentMode, BmDeploymentMode::IN_PROCESS);
 }
 
-TEST_F(MemoryEngineTest, ZeroContributionUsesReservedWindowsForGvaWidth) {
-    constexpr uint32_t THRESHOLD_GIB = 32 * 1024;
-    mConfig.maxHostMemSizeGiB = THRESHOLD_GIB / WORLD_SIZE;
+TEST_F(MemoryEngineTest, ZeroContributionPreservesReservedWindows) {
     mConfig.maxDeviceMemSizeGiB = 0;
     ASSERT_TRUE(Create().ok());
     EXPECT_EQ(gMf.options.dataOpType, BmDataOpType::SDMA);
@@ -253,23 +252,15 @@ TEST_F(MemoryEngineTest, ZeroContributionUsesReservedWindowsForGvaWidth) {
     EXPECT_EQ(gMf.options.maxDramSize, mConfig.maxHostMemSizeGiB * GIB);
     EXPECT_EQ(gMf.options.maxHbmSize, 0U);
     EXPECT_FALSE(gMf.options.enable56BitsGva);
-    mEngine.reset();
+}
 
-    mConfig.maxDeviceMemSizeGiB = 1;
+TEST_F(MemoryEngineTest, UrmaKeepsDefaultGvaWidth) {
+    mConfig.worldSize = 4;
     mConfig.transport = MemoryEngineTransport::DEVICE_URMA;
     ASSERT_TRUE(Create().ok());
     EXPECT_EQ(gMf.options.dataOpType, BmDataOpType::DEVICE_URMA);
     EXPECT_TRUE(gMf.hcomUrl.empty());
-    EXPECT_TRUE(gMf.options.enable56BitsGva);
-}
-
-TEST_F(MemoryEngineTest, GvaWidthHandlesLargeWindowsWithoutOverflow) {
-    // The combined window size in bytes would wrap to zero in uint64_t.
-    mConfig.worldSize = 8;
-    mConfig.maxHostMemSizeGiB = 1U << 31;
-    mConfig.maxDeviceMemSizeGiB = 0;
-    ASSERT_TRUE(Create().ok());
-    EXPECT_TRUE(gMf.options.enable56BitsGva);
+    EXPECT_FALSE(gMf.options.enable56BitsGva);
 }
 
 TEST_F(MemoryEngineTest, FailedCreateReleasesRuntimeForRetry) {

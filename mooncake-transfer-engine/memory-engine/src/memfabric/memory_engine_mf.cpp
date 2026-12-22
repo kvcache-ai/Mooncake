@@ -15,7 +15,6 @@ namespace mooncake::mf {
 namespace {
 
 constexpr uint64_t GIB = 1ULL << 30;
-constexpr uint64_t GVA_56_BIT_THRESHOLD = 32ULL << 40;
 constexpr uint32_t BM_ID = 0;
 
 // BM uninitialization tears down every handle in the process.
@@ -58,9 +57,6 @@ Status BuildOptions(const MemoryEngineConfig &config,
         static_cast<uint64_t>(config.maxDeviceMemSizeGiB) * GIB;
     options.localDRAMSize = static_cast<uint64_t>(config.hostMemSizeGiB) * GIB;
     options.localHBMSize = static_cast<uint64_t>(config.deviceMemSizeGiB) * GIB;
-    const auto perRankSize = options.maxDramSize + options.maxHbmSize;
-    options.enable56BitsGva =
-        perRankSize > GVA_56_BIT_THRESHOLD / config.worldSize;
     options.dramShmFd = -1;
     options.deploymentMode = BmDeploymentMode::IN_PROCESS;
     return SetTransport(config.transport, options.dataOpType);
