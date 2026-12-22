@@ -125,6 +125,11 @@ impl StoreClient {
         if matches!(error, StoreError::RouteCasUnknown(_)) {
             return;
         }
+        if matches!(error, StoreError::Backpressure(_)) {
+            self.release_reservations_or_enqueue(reservations, "route_publish_rejected");
+            let _ = self.abort_tenant_quota_reservation(quota, "route_publish_rejected");
+            return;
+        }
         let mut legacy = Vec::new();
         for reservation in reservations {
             match self.allocation_lifecycle_owner_mode(&reservation.owner) {
