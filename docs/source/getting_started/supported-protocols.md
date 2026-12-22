@@ -569,6 +569,9 @@ planned as a follow-up.
 - TPU memory is reported as a distinct memory type (`tpu:N` locations); the
   staging policy routes the local HBM ↔ host copy to the TPU device-copy
   transport and the cross-node hop to RDMA/TCP.
+- `TpuTransport` runs local HBM ↔ host copies on a background thread pool
+  configured by `transports/tpu/max_concurrent_tasks` (default `4`, valid range
+  `> 0`; non-positive values fail installation with `InvalidArgument`).
 - DMA-mapped (pinned) staging buffers for true async device DMA are a planned
   performance follow-up.
 
@@ -822,14 +825,14 @@ If a protocol fails to initialize:
 :maxdepth: 1
 :hidden:
 
-../design/transfer-engine/transport/efa_transport
-../design/transfer-engine/transport/ascend_direct_transport
-../design/transfer-engine/transport/ascend_transport
-../design/transfer-engine/transport/heterogeneous_ascend
-../design/transfer-engine/transport/kunpeng_ub_transport
-../design/transfer-engine/transport/sunrise_link_transport
-../design/transfer-engine/transport/flagcx_transport
-../design/transfer-engine/transport/mpcomm_transport
-../design/transfer-engine/transport/memfabric_transport
-../design/transfer-engine/transport/mnnvl_transport
+AWS EFA <../design/transfer-engine/transport/efa_transport>
+Ascend Direct <../design/transfer-engine/transport/ascend_direct_transport>
+Ascend <../design/transfer-engine/transport/ascend_transport>
+Heterogeneous Ascend <../design/transfer-engine/transport/heterogeneous_ascend>
+Kunpeng UB <../design/transfer-engine/transport/kunpeng_ub_transport>
+Sunrise Link <../design/transfer-engine/transport/sunrise_link_transport>
+FlagCX <../design/transfer-engine/transport/flagcx_transport>
+MPComm <../design/transfer-engine/transport/mpcomm_transport>
+MemFabric <../design/transfer-engine/transport/memfabric_transport>
+MNNVL <../design/transfer-engine/transport/mnnvl_transport>
 :::

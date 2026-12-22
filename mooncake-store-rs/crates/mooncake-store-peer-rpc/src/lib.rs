@@ -86,6 +86,30 @@ pub trait AllocatorService: Send + Sync {
             .collect()
     }
 
+    fn batch_reserve_any_for_create(
+        &self,
+        owner: &ClientRuntimeId,
+        length_bytes: &[u64],
+        pending_publication: bool,
+        protected_keys: &[ObjectKey],
+    ) -> Vec<Result<SegmentReservation>> {
+        if !protected_keys.is_empty() {
+            return length_bytes
+                .iter()
+                .map(|_| {
+                    Err(StoreError::Unsupported(
+                        "allocator does not support protected create reservations".to_string(),
+                    ))
+                })
+                .collect();
+        }
+        if pending_publication {
+            self.batch_reserve_any_with_pending_publication(owner, length_bytes)
+        } else {
+            self.batch_reserve_any(owner, length_bytes)
+        }
+    }
+
     fn batch_reserve_specific(
         &self,
         owner: &ClientRuntimeId,
@@ -112,6 +136,30 @@ pub trait AllocatorService: Send + Sync {
                 ))
             })
             .collect()
+    }
+
+    fn batch_reserve_specific_for_create(
+        &self,
+        owner: &ClientRuntimeId,
+        requests: &[ReserveSpecificOp],
+        pending_publication: bool,
+        protected_keys: &[ObjectKey],
+    ) -> Vec<Result<SegmentReservation>> {
+        if !protected_keys.is_empty() {
+            return requests
+                .iter()
+                .map(|_| {
+                    Err(StoreError::Unsupported(
+                        "allocator does not support protected create reservations".to_string(),
+                    ))
+                })
+                .collect();
+        }
+        if pending_publication {
+            self.batch_reserve_specific_with_pending_publication(owner, requests)
+        } else {
+            self.batch_reserve_specific(owner, requests)
+        }
     }
 
     fn batch_release(&self, owner: &ClientRuntimeId, requests: &[ReleaseOp]) -> Vec<Result<()>> {
