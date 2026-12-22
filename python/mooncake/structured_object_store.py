@@ -4085,6 +4085,10 @@ class _StructuredObjectLayer:
                 payload_spec,
                 destination_view,
                 read_plan.byte_offset,
+                destination_pre_registered=(
+                    isinstance(destination, _RawDestinationBuffer)
+                    and destination.pre_registered
+                ),
             )
             return target
         temp_shape = (read_plan.cover_row_count, *read_plan.full_shape[1:])
@@ -5419,7 +5423,10 @@ class _MooncakePayloadTransport:
         byte_length: int,
         destination_pre_registered: bool,
     ) -> bool:
-        if not self._has_buffer_registration_support():
+        if (
+            not destination_pre_registered
+            and not self._has_buffer_registration_support()
+        ):
             return False
         with self._registered_buffer(
             destination,
