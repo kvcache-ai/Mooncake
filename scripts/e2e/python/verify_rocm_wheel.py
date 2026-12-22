@@ -2,6 +2,7 @@
 
 """Verify ROCm wheel provenance and required compiled capabilities."""
 
+import ast
 import base64
 import ctypes
 import hashlib
@@ -63,12 +64,26 @@ def verify_multi_protocol_support(engine_module: object, engine_path: Path) -> N
     )
 
 
+def pg_jit_files(pg_module: Path) -> list[str]:
+    """List the adapter sources and headers that mooncake/pg.py builds from."""
+    # mooncake.pg needs torch and builds on import, so its two lists are parsed.
+    lists = {
+        ast.unparse(node.targets[0]): node.value
+        for node in ast.parse(pg_module.read_bytes()).body
+        if isinstance(node, ast.Assign)
+    }
+    names = (lists["_SOURCE_NAMES"], lists["_HEADER_NAMES"])
+    return [f"mooncake/_pg_jit/{n}" for v in names for n in ast.literal_eval(v)]
+
+
 def verify_pg_payload(records: dict[str, object], package_dir: Path) -> None:
     """Check that a wheel built with Mooncake PG ships all of its files."""
     missing = [name for name in PG_FILES if name not in records]
     # Older tags ship mooncake/pg.py without a PG build, so pg.py is no marker.
     if len(missing) == len(PG_FILES):
         return
+    files = {*PG_FILES, *pg_jit_files(package_dir / "pg.py")}
+    missing = sorted(files - records.keys())
     if missing:
         raise RuntimeError(f"ROCm wheel ships Mooncake PG without {missing}")
     # Loading the core resolves the device library and the HIP runtime.

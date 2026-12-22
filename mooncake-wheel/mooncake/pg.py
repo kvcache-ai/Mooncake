@@ -237,7 +237,7 @@ def _cache_directory(source_dir: Path, core_path: Path, is_musa: bool) -> Path:
     elif _using_maca():
         backend = "maca"
     elif _using_hip():
-        backend = "hip"
+        backend = f"hip:{torch.version.hip}"
     elif _using_xpu():
         backend = "xpu"
     else:
