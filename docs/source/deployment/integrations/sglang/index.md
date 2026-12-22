@@ -48,7 +48,7 @@ HiCache extends SGLang's RadixAttention with three memory tiers, using Mooncake 
 :maxdepth: 1
 :hidden:
 
-pd-disaggregation
-hicache-quick-start
-hicache-integration-v1
+PD Disaggregation <pd-disaggregation>
+HiCache Quick Start <hicache-quick-start>
+HiCache Deployment <hicache-integration-v1>
 ::::
