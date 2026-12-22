@@ -500,11 +500,17 @@ class OffloadManager final : public eviction::OffloadQueue {
         return (hash >> 8) & (kClientStripes - 1);
     }
 
+    struct ExtractedEntry {
+        std::shared_ptr<OffloadTask> task;
+        boost::container::small_vector<ReplicaPin, 2> pins;
+        DetachedSource detached_source;
+    };
+
     std::optional<ClientAccess> FindClient(const UUID& client_id) const;
     std::vector<ClientAccess> SnapshotClients() const;
     void UpdateShardCountLocked(ObjectShard& shard) REQUIRES(shard.mutex);
-    std::shared_ptr<OffloadTask> ExtractShardEntryLocked(ObjectShard& shard,
-                                                         TaskSet::iterator it)
+    ExtractedEntry ExtractShardEntryLocked(ObjectShard& shard,
+                                           TaskSet::iterator it)
         REQUIRES(shard.mutex);
     std::vector<EndedKey> FinalizeEndedPendingTasks(
         std::vector<std::shared_ptr<OffloadTask>> candidates);
