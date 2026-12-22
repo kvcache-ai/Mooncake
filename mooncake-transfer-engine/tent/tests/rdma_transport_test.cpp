@@ -615,8 +615,9 @@ class RdmaSliceMetadataLifetimeTest : public ::testing::Test {
         topology_ = topologyWithRdmaNics(2);
         Topology::MemEntry gpu_memory;
         gpu_memory.name = gpuLocation();
-        gpu_memory.type =
-            gpu_memory.name == "mlu:0" ? Topology::MEM_MLU : Topology::MEM_CUDA;
+        gpu_memory.type = gpu_memory.name == "mlu:0"
+                              ? Topology::MEM_MLU
+                              : memTypeFromLocation(gpu_memory.name);
         gpu_memory.numa_node = 0;
         gpu_memory.device_list[0] = {0, 1};
         topology_->mem_list_.push_back(std::move(gpu_memory));
@@ -718,6 +719,49 @@ class RdmaMluSliceMetadataLifetimeTest : public RdmaSliceMetadataLifetimeTest {
     }
 };
 
+// Only GPU sides are reported to GdrReachability, so a slice copies the
+// identifiers it would report only for those, and every slice to one peer
+// shares a single copy of that peer's machine id.
+TEST_F(RdmaSliceMetadataLifetimeTest, GpuSlicesShareOneMachineIdCopy) {
+    ASSERT_TRUE(transport_.submitTransferTasks(batch_, {request_}).ok());
+    auto* first = static_cast<RdmaSubBatch*>(batch_)->slice_chain[0];
+    ASSERT_NE(first, nullptr);
+    ASSERT_TRUE(RdmaTransportTestPeer::generatePostPath(*workers_, first).ok());
+    ASSERT_NE(first->target_machine_id, nullptr);
+    EXPECT_EQ(*first->target_machine_id, "different-machine");
+    EXPECT_FALSE(first->source_nic_name.empty());
+    EXPECT_FALSE(first->target_nic_name.empty());
+
+    RdmaTask task;
+    task.request = request_;
+    RdmaSlice second;
+    second.task = &task;
+    second.source_addr = request_.source;
+    second.target_addr = request_.target_offset;
+    second.length = request_.length;
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &second).ok());
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &second, 0, 0);
+    EXPECT_EQ(second.target_machine_id, first->target_machine_id);
+}
+
+class RdmaHostSliceMetadataTest : public RdmaSliceMetadataLifetimeTest {
+   protected:
+    const char* gpuLocation() const override { return "cpu:0"; }
+};
+
+TEST_F(RdmaHostSliceMetadataTest, HostSlicesCopyNoGdrIdentifiers) {
+    ASSERT_TRUE(transport_.submitTransferTasks(batch_, {request_}).ok());
+    auto* first = static_cast<RdmaSubBatch*>(batch_)->slice_chain[0];
+    ASSERT_NE(first, nullptr);
+    ASSERT_TRUE(RdmaTransportTestPeer::generatePostPath(*workers_, first).ok());
+    EXPECT_EQ(first->source_gpu_ordinal, -1);
+    EXPECT_EQ(first->target_gpu_ordinal, -1);
+    EXPECT_TRUE(first->source_nic_name.empty());
+    EXPECT_TRUE(first->target_nic_name.empty());
+    EXPECT_EQ(first->target_machine_id, nullptr);
+}
+
 TEST_F(RdmaMluSliceMetadataLifetimeTest,
        FailedRailIsExcludedFromAllocationAndRetry) {
     batch_->device_mask = 1ULL << 0;
@@ -735,7 +779,8 @@ TEST_F(RdmaMluSliceMetadataLifetimeTest,
     for (int i = 0; i < kGdrFailureThreshold; ++i) {
         gdr.reportLocalFailure(first->source_nic_name,
                                first->source_gpu_ordinal);
-        gdr.reportRemoteFailure(first->target_machine_id,
+        ASSERT_NE(first->target_machine_id, nullptr);
+        gdr.reportRemoteFailure(*first->target_machine_id,
                                 first->target_nic_name,
                                 first->target_gpu_ordinal);
     }
@@ -815,7 +860,8 @@ TEST_F(RdmaSliceMetadataLifetimeTest, RouteMemoServesSlicesOfTheSameBuffers) {
         EXPECT_EQ(slice->target_rkey, 201u + slice->target_dev_id);
         EXPECT_EQ(slice->source_gpu_ordinal, 0);
         EXPECT_EQ(slice->target_gpu_ordinal, 0);
-        EXPECT_EQ(slice->target_machine_id, "different-machine");
+        ASSERT_NE(slice->target_machine_id, nullptr);
+        EXPECT_EQ(*slice->target_machine_id, "different-machine");
         EXPECT_NE(slice->rail_monitor, nullptr);
     }
     RdmaTransportTestPeer::releaseSliceQuota(*workers_, &first, 0, 0);
@@ -1504,7 +1550,8 @@ TEST_F(RdmaSliceMetadataLifetimeTest,
     EXPECT_TRUE(old_remote.expired());
     EXPECT_EQ(first->source_nic_name, expected_nic_name);
     EXPECT_EQ(first->target_nic_name, expected_nic_name);
-    EXPECT_EQ(first->target_machine_id, expected_machine_id);
+    ASSERT_NE(first->target_machine_id, nullptr);
+    EXPECT_EQ(*first->target_machine_id, expected_machine_id);
 
     auto& gdr = GdrReachability::instance();
     const int source_gpu = first->source_gpu_ordinal;

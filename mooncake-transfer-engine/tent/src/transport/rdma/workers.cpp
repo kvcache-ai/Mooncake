@@ -23,9 +23,11 @@
 #include <cerrno>
 #include <chrono>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
 
 #include "tent/transport/rdma/bw_arbitration.h"
 #include "tent/transport/rdma/endpoint_store.h"
@@ -81,6 +83,22 @@ bool soleBuffer(const SegmentDesc* segment, const BufferDesc* buffer) {
         if (entry.addr < end && begin < entry.addr + entry.length) return false;
     }
     return true;
+}
+
+// A machine id is boot id plus machine id, about 70 characters, so a copy per
+// slice is a heap allocation in the worker and a free wherever the batch is
+// released. Peers are few: keep one copy per id for the life of the process
+// and hand slices a pointer to it. Each worker remembers the last id it saw,
+// which is nearly always the next one asked for.
+const std::string* internMachineId(const std::string& machine_id) {
+    thread_local const std::string* last = nullptr;
+    if (last && *last == machine_id) return last;
+    static std::mutex mutex;
+    // Never destroyed: completions may still read it during exit.
+    static auto* interned = new std::unordered_set<std::string>();
+    std::lock_guard<std::mutex> lock(mutex);
+    last = &*interned->insert(machine_id).first;
+    return last;
 }
 
 void cancelSliceProbe(RdmaSlice* slice) {
@@ -1242,9 +1260,10 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
             GdrReachability::instance().reportLocalFailure(
                 slice->source_nic_name, slice->source_gpu_ordinal);
         } else if (remote_gdr_err && slice->target_gpu_ordinal >= 0 &&
-                   !slice->target_nic_name.empty()) {
+                   !slice->target_nic_name.empty() &&
+                   slice->target_machine_id) {
             GdrReachability::instance().reportRemoteFailure(
-                slice->target_machine_id, slice->target_nic_name,
+                *slice->target_machine_id, slice->target_nic_name,
                 slice->target_gpu_ordinal);
         }
         slice->retry_count++;
@@ -1303,8 +1322,8 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
                 gdr.reportLocalSuccess(slice->source_nic_name,
                                        slice->source_gpu_ordinal);
             if (slice->target_gpu_ordinal >= 0 &&
-                !slice->target_nic_name.empty())
-                gdr.reportRemoteSuccess(slice->target_machine_id,
+                !slice->target_nic_name.empty() && slice->target_machine_id)
+                gdr.reportRemoteSuccess(*slice->target_machine_id,
                                         slice->target_nic_name,
                                         slice->target_gpu_ordinal);
         }
@@ -1403,8 +1422,9 @@ void Workers::asyncPollCq() {
                                 gdr.reportLocalSuccess(s->source_nic_name,
                                                        s->source_gpu_ordinal);
                             if (s->target_gpu_ordinal >= 0 &&
-                                !s->target_nic_name.empty())
-                                gdr.reportRemoteSuccess(s->target_machine_id,
+                                !s->target_nic_name.empty() &&
+                                s->target_machine_id)
+                                gdr.reportRemoteSuccess(*s->target_machine_id,
                                                         s->target_nic_name,
                                                         s->target_gpu_ordinal);
                         }
@@ -2345,11 +2365,17 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
             slice->source_gpu_ordinal = gdrOrdinal(s);
             slice->target_gpu_ordinal = gdrOrdinal(d);
         }
-        const auto* lnic = source.topo->getNicEntry(slice->source_dev_id);
-        const auto* rnic = target.topo->getNicEntry(slice->target_dev_id);
-        slice->source_nic_name = lnic ? lnic->name : "";
-        slice->target_nic_name = rnic ? rnic->name : "";
-        slice->target_machine_id = target.segment->machine_id;
+        // Only GPU sides are ever reported, so host memory copies nothing.
+        if (slice->source_gpu_ordinal >= 0) {
+            const auto* lnic = source.topo->getNicEntry(slice->source_dev_id);
+            slice->source_nic_name = lnic ? lnic->name : "";
+        }
+        if (slice->target_gpu_ordinal >= 0) {
+            const auto* rnic = target.topo->getNicEntry(slice->target_dev_id);
+            slice->target_nic_name = rnic ? rnic->name : "";
+            slice->target_machine_id =
+                internMachineId(target.segment->machine_id);
+        }
     }
     if (transport_->params_->log_slice_affinity) {
         const auto* local_nic = source.topo->getNicEntry(slice->source_dev_id);
