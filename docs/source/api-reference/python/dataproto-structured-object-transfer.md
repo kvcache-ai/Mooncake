@@ -168,7 +168,7 @@ One driver may call the transfer from several threads; catalog calls are seriali
 
 Appends only take effect through the catalog that indexes the fragment: a writer that appends on its own handle gets a new handle the driver never sees. Likewise, after handing a handle to a managed registration, the writer should not clean it up itself.
 
-Pass the keys to `DataProtoCatalogTransfer.append()` in fragment row order. If any key no longer refers to its row when the append is published, the catalog rejects the entire append and the transfer cleans up the unpublished fields. Resolve the current fragment before retrying.
+Pass the keys to `DataProtoCatalogTransfer.append()` in fragment row order. The append resolves existing field locations before writing. At publication, the catalog rejects the entire append if any key no longer refers to its row, a resolved field location changed, or a target key already has a field with the same name. The transfer cleans up the unpublished fields. Check the current fragment and fields before retrying.
 
 ## Tensor and ndarray behavior
 
