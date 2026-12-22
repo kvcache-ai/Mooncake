@@ -890,6 +890,17 @@ std::shared_ptr<const ObmmContext::ResolvedSegment> ObmmContext::resolveSegment(
         return nullptr;
     }
     lock.lock();
+    // The mapping may have been dropped while the buffers were built outside
+    // the lock; an entry that refers to it would fail every submit from the
+    // cache. Treat it as a failed resolve.
+    for (const auto& entry : segment->buffers) {
+        if (entry.mapping->failed) {
+            error = "the memory behind " + entry.mapping->path +
+                    " of segment " + std::to_string(target_id) + " is gone";
+            resolve_failed_[target_id] = {segment->source, now, error};
+            return nullptr;
+        }
+    }
     resolve_failed_.erase(target_id);
     segment->last_used_ns.store(now_ns, std::memory_order_relaxed);
     std::shared_ptr<const ResolvedSegment> cached = std::move(segment);
@@ -979,6 +990,10 @@ bool ObmmContext::mappingsIntact(const ResolvedSegment& target,
             LOG(ERROR) << "ObmmContext: the memory behind "
                        << entry.mapping->path << " of segment " << target_id
                        << " is gone";
+            // The entry was resolved while another thread dropped the
+            // mapping; forget it like any other resolved buffer of a device
+            // that is gone, so that the next submit maps the device again.
+            invalidateResolved(target_id);
             return false;
         }
         obmm::DeviceHeader header{};

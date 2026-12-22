@@ -1373,6 +1373,7 @@ TEST_F(UbObmmTest, SubmitsFailUntilTheRestartedExporterPublishes) {
 
     uint64_t buffer_addr = 0;
     Json::Value stale;
+    std::optional<std::string> key;
     {
         Node b(store_, network_, "10.0.0.2:12001", dev_b.path());
         ASSERT_EQ(b.install_rc, 0);
@@ -1395,12 +1396,14 @@ TEST_F(UbObmmTest, SubmitsFailUntilTheRestartedExporterPublishes) {
     // The restarted exporter has not published: metadata still holds the
     // descriptor of its earlier run, and the reader's cache holds it too.
     ASSERT_TRUE(store_->set(*key, stale));
+    // What the exporter wrote before it restarted, at the stale offset.
+    const std::vector<char> before(payload.begin(), payload.begin() + 4096);
     std::fill(payload.begin(), payload.end(), 'y');
     auto target = a.transport->getSegmentID("10.0.0.2:12001");
     TransferStatus status;
     int submits = 0;
     // Submits spread over several refresh cooldowns; the loop ends by time,
-    // not by a fixed sleep.
+    // not by a fixed sleep, and paces the submits to keep the logs down.
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
     while (std::chrono::steady_clock::now() < deadline) {
@@ -1408,11 +1411,12 @@ TEST_F(UbObmmTest, SubmitsFailUntilTheRestartedExporterPublishes) {
                    payload.size(), &status);
         EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
         ++submits;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     ASSERT_GE(submits, 2);
     std::vector<char> bytes(4096);
     dev_b.read(obmm::kDeviceHeaderSize, bytes.data(), bytes.size());
-    EXPECT_EQ(bytes, payload) << "the stale offset was overwritten";
+    EXPECT_EQ(bytes, before) << "the stale offset was overwritten";
     dev_b.read(4 << 20, bytes.data(), bytes.size());
     EXPECT_EQ(bytes, std::vector<char>(4096, 0));
 
@@ -1428,9 +1432,10 @@ TEST_F(UbObmmTest, SubmitsFailUntilTheRestartedExporterPublishes) {
     }
     EXPECT_TRUE(completed);
     dev_b.read(4 << 20, bytes.data(), bytes.size());
-    EXPECT_EQ(bytes, payload);
+    EXPECT_EQ(bytes,
+              std::vector<char>(payload.begin(), payload.begin() + 4096));
     dev_b.read(obmm::kDeviceHeaderSize, bytes.data(), bytes.size());
-    EXPECT_NE(bytes, payload);
+    EXPECT_EQ(bytes, before);
 }
 
 // A mirror of another device of the same size passes the size check of the
@@ -1853,20 +1858,33 @@ class SigBusProbe {
     }
 };
 
-// Reads a page of a file that was truncated after it was mapped: a
-// synchronous SIGBUS whose address lies in that mapping.
-void faultOnTruncatedFile() {
-    TempDevice dev(4096);
-    int fd = open(dev.path().c_str(), O_RDWR);
-    ASSERT_GE(fd, 0);
-    void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    ASSERT_NE(page, MAP_FAILED);
-    dev.truncate(0);
-    volatile char byte = *static_cast<const volatile char*>(page);
-    (void)byte;
-    munmap(page, 4096);
-}
+// A page of a file that was truncated after it was mapped. Reading the page
+// raises a synchronous SIGBUS whose address lies in that mapping. The file
+// and the mapping belong to the object, so that a handler may longjmp out of
+// read(): only that frame is skipped.
+struct TruncatedFilePage {
+    TruncatedFilePage() : dev(4096) {
+        int fd = open(dev.path().c_str(), O_RDWR);
+        ASSERT_GE(fd, 0);
+        page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        ASSERT_NE(page, MAP_FAILED);
+        dev.truncate(0);
+    }
+    ~TruncatedFilePage() {
+        if (page != MAP_FAILED) munmap(page, 4096);
+    }
+    TruncatedFilePage(const TruncatedFilePage&) = delete;
+    TruncatedFilePage& operator=(const TruncatedFilePage&) = delete;
+
+    void read() {
+        volatile char byte = *static_cast<const volatile char*>(page);
+        (void)byte;
+    }
+
+    TempDevice dev;
+    void* page = MAP_FAILED;
+};
 
 // One copy through a mirror, which installs the SIGBUS handler of the
 // backend in front of whatever is installed at the time.
@@ -1909,7 +1927,8 @@ TEST_F(UbObmmTest, SigBusOutsideAGuardReachesThePreviousHandler) {
     EXPECT_EQ(SigBusProbe::hits.load(), 1);
 
     // Synchronous, but on a mapping no guard covers.
-    if (sigsetjmp(SigBusProbe::leave, 1) == 0) faultOnTruncatedFile();
+    TruncatedFilePage fault;
+    if (sigsetjmp(SigBusProbe::leave, 1) == 0) fault.read();
     EXPECT_EQ(SigBusProbe::hits.load(), 2);
 
     resetObmmBusHandlerForTest();
@@ -1923,7 +1942,8 @@ TEST_F(UbObmmTest, SigBusOutsideAGuardEndsTheProcessByDefault) {
     const pid_t child = fork();
     ASSERT_GE(child, 0);
     if (child == 0) {
-        faultOnTruncatedFile();
+        TruncatedFilePage fault;
+        fault.read();
         _exit(0);
     }
     int status = 0;

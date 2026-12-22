@@ -280,7 +280,7 @@ class ObmmContext : public UbContext {
     // sets `error` when the peer rejects, reports another run, cannot be
     // reached, or the mirror differs.
     bool verifyMirror(const std::string& server_name, const std::string& device,
-                      const ObmmMapping& mirror, uint64_t& boot_id,
+                      const ObmmMapping& mirror, uint64_t boot_id,
                       std::string& error);
     static std::string hostOf(const std::string& server_name);
 
