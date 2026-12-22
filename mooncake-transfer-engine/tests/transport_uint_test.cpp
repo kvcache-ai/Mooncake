@@ -2013,14 +2013,14 @@ class RetryTerminalTransport : public BatchResultTransport {
 TEST_F(TransportTest, PartialUnregisterConvergesOnRetry) {
     TransferEngineImpl engine(false);
     ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto a = std::make_shared<RetryTerminalTransport>(0,
-                                                      ERR_ADDRESS_NOT_REGISTERED);
+    auto a =
+        std::make_shared<RetryTerminalTransport>(0, ERR_ADDRESS_NOT_REGISTERED);
     auto b = std::make_shared<RetryTerminalTransport>(ERR_MEMORY, 0);
-    TransferEngineImplTestPeer::replaceTransports(
-        engine, {{"a", a}, {"b", b}});
+    TransferEngineImplTestPeer::replaceTransports(engine, {{"a", a}, {"b", b}});
 
     std::array<char, 1> buffer{};
-    ASSERT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"), 0);
+    ASSERT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
+              0);
     EXPECT_TRUE(engine.checkOverlap(buffer.data(), buffer.size()));
 
     // First attempt: A unregisters, B transiently fails -> region retained.
@@ -2031,7 +2031,8 @@ TEST_F(TransportTest, PartialUnregisterConvergesOnRetry) {
     // the address instead of blocking it forever (#4240).
     EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
     EXPECT_FALSE(engine.checkOverlap(buffer.data(), buffer.size()));
-    EXPECT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"), 0);
+    EXPECT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
+              0);
     EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
 }
 
@@ -2042,8 +2043,7 @@ TEST_F(TransportTest, NeverRegisteredAddressStillReportsNotRegistered) {
         ERR_ADDRESS_NOT_REGISTERED, ERR_ADDRESS_NOT_REGISTERED);
     auto b = std::make_shared<RetryTerminalTransport>(
         ERR_ADDRESS_NOT_REGISTERED, ERR_ADDRESS_NOT_REGISTERED);
-    TransferEngineImplTestPeer::replaceTransports(
-        engine, {{"a", a}, {"b", b}});
+    TransferEngineImplTestPeer::replaceTransports(engine, {{"a", a}, {"b", b}});
 
     std::array<char, 1> buffer{};
     // Fail-closed: all transports saying "not registered" for an address
