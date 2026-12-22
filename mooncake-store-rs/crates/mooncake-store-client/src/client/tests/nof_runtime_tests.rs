@@ -669,7 +669,7 @@ fn physical_nof_watermark_uses_provider_capacity_and_existing_gc() {
             mooncake_store_core::ColdBackingState::Materialized
         );
     }
-    assert!(client.storage_owner.hot_replicas.eviction_budget() > 0);
+    assert!(client.storage_owner.hot_replicas.candidate_budget() > 0);
     let health = client
         .storage_owner
         .cold_tier_devices
@@ -1750,7 +1750,7 @@ fn logical_object_nof_runtime_keeps_provider_owned_replication() {
 
     let updated_payload = b"provider-owned-object-v2";
     let updated_route = client
-        .put("object-nof-key", updated_payload)
+        .put_object_with_mode(&ObjectRef::new("object-nof-key"), updated_payload, None, false)
         .expect("object NoF overwrite should succeed");
     assert!(
         updated_route.version > route.version,

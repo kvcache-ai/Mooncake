@@ -291,9 +291,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     verify_batch_put_get(&target_a, &reader, value_size)?;
     verify_batch_put_from_get_into(&target_a, &reader, value_size)?;
     verify_multi_buffer_batch_ops(&target_a, &reader, value_size)?;
-    verify_overwrite_reclaims_capacity(&reclaim_writer, &reader, value_size)?;
     verify_request_replication_policy(&target_a, &target_b, &reader, &planner, value_size)?;
-    verify_delete_reclaim_parity(&reclaim_writer, value_size)?;
+    verify_duplicate_put_rejection_and_delete_reclaim(&reclaim_writer, &reader, value_size)?;
     verify_embedded_route_directory_offloads_metadata(
         metadata.as_ref(),
         &router,
@@ -381,7 +380,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     verify_true_client_shrink(&mut target_b, &router, &reader, value_size)?;
 
     println!(
-        "e2e ok: single put/get, strict tenant quota, batch put/get, request-level replication policy, true delete reclaim, routed remote write, multi-replica publish, registered-buffer path, overwrite reclaim, multi-tenant, scale-out, elastic expand-shrink, true client shrink, hot-upgrade, rdma bandwidth isolation"
+        "e2e ok: single put/get, strict tenant quota, batch put/get, request-level replication policy, duplicate put rejection, delete reclaim, routed remote write, multi-replica publish, registered-buffer path, multi-tenant, scale-out, elastic expand-shrink, true client shrink, hot-upgrade, rdma bandwidth isolation"
     );
     if env::var("MC_STORE_RS_PRINT_METRICS")
         .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
@@ -987,22 +986,6 @@ fn verify_multi_buffer_batch_ops(
     Ok(())
 }
 
-fn verify_overwrite_reclaims_capacity(
-    writer: &StoreClient,
-    reader: &StoreClient,
-    value_size: usize,
-) -> Result<()> {
-    let mut expected = Vec::new();
-    for round in 0..64usize {
-        let value = payload(&format!("overwrite-{round}"), value_size);
-        writer.put("overwrite-key", &value)?;
-        expected = value;
-    }
-    let actual = reader.get("overwrite-key")?;
-    ensure_payload("overwrite reclaim", &expected, &actual)?;
-    Ok(())
-}
-
 fn wait_for_placement_candidate_count(
     planner: &PlacementPlanner,
     observer: &StoreClient,
@@ -1100,13 +1083,49 @@ fn verify_request_replication_policy(
     Ok(())
 }
 
-fn verify_delete_reclaim_parity(writer: &StoreClient, value_size: usize) -> Result<()> {
+fn verify_duplicate_put_rejection_and_delete_reclaim(
+    writer: &StoreClient,
+    reader: &StoreClient,
+    value_size: usize,
+) -> Result<()> {
+    let segment = SegmentName::new("target-reclaim-segment");
+    let policy = ReplicationPolicy::new().preferred_segment(segment.0.clone());
     let deleted = payload("delete-reclaim-a", value_size);
-    writer.put("delete-key-a", &deleted)?;
+    writer.put_with_policy("delete-key-a", &deleted, &policy)?;
     let first_route = writer
         .query_route("delete-key-a")?
         .ok_or_else(|| StoreError::NotFound("delete-key-a".to_string()))?;
-    let first_offset = first_route.replicas[0].segment_offset;
+    let mut offsets = std::collections::BTreeSet::from([first_route.replicas[0].segment_offset]);
+    if first_route.replicas[0].owner != *writer.runtime_id()
+        || first_route.replicas[0].segment_name != segment
+    {
+        return Err(StoreError::InvalidState(
+            "delete reclaim fixture did not use the reclaim writer's segment".to_string(),
+        ));
+    }
+    let duplicate = deleted.iter().map(|byte| !byte).collect::<Vec<_>>();
+    match writer.put("delete-key-a", &duplicate) {
+        Err(StoreError::Conflict(_)) => {}
+        Err(error) => return Err(error),
+        Ok(route) => {
+            return Err(StoreError::InvalidState(format!(
+                "duplicate put succeeded for delete-key-a: {route:?}"
+            )));
+        }
+    }
+    let surviving_route = writer
+        .query_route("delete-key-a")?
+        .ok_or_else(|| StoreError::NotFound("delete-key-a".to_string()))?;
+    if surviving_route != first_route {
+        return Err(StoreError::InvalidState(format!(
+            "duplicate put changed the original route: before={first_route:?} after={surviving_route:?}"
+        )));
+    }
+    ensure_payload(
+        "after duplicate rejection",
+        &deleted,
+        &reader.get("delete-key-a")?,
+    )?;
 
     writer.remove("delete-key-a", true)?;
     if writer.is_exist("delete-key-a")? {
@@ -1125,16 +1144,29 @@ fn verify_delete_reclaim_parity(writer: &StoreClient, value_size: usize) -> Resu
         ));
     }
 
-    let replacement = payload("delete-reclaim-b", value_size);
-    writer.put("delete-key-b", &replacement)?;
-    let second_route = writer
-        .query_route("delete-key-b")?
-        .ok_or_else(|| StoreError::NotFound("delete-key-b".to_string()))?;
-    if second_route.replicas[0].segment_offset != first_offset {
-        return Err(StoreError::InvalidState(format!(
-            "delete reclaim did not reuse freed space: old={} new={}",
-            first_offset, second_route.replicas[0].segment_offset
-        )));
+    for round in 1..64 {
+        let key = format!("delete-reclaim-{round}");
+        let replacement = payload(&key, value_size);
+        let route = writer.put_with_policy(&key, &replacement, &policy)?;
+        let replica = &route.replicas[0];
+        if replica.owner != *writer.runtime_id() || replica.segment_name != segment {
+            return Err(StoreError::InvalidState(format!(
+                "delete reclaim moved {key} away from the reclaim writer's segment: {replica:?}"
+            )));
+        }
+        offsets.insert(replica.segment_offset);
+        if offsets.len() > 2 {
+            return Err(StoreError::InvalidState(format!(
+                "delete reclaim did not reuse the two available slots: {offsets:?}"
+            )));
+        }
+        ensure_payload("after slot reuse", &replacement, &reader.get(&key)?)?;
+        writer.remove(&key, true)?;
+        if writer.query_route(&key)?.is_some() {
+            return Err(StoreError::InvalidState(format!(
+                "deleted key still has a published route: {key}"
+            )));
+        }
     }
     Ok(())
 }
@@ -1165,22 +1197,34 @@ fn verify_dynamic_expand_and_soft_shrink(
     let expanded = target.expand_local_memory(value_size * 4)?;
     target.drain_segment(&primary)?;
 
-    let second = payload("elastic-updated", value_size);
+    let second_key = "elastic-expanded-key";
+    let second = payload(second_key, value_size);
     router.put_with_policy(
-        "elastic-key",
+        second_key,
         &second,
         &ReplicationPolicy::new().prefer_local(false),
     )?;
     let second_route = router
-        .query_route("elastic-key")?
-        .ok_or_else(|| StoreError::NotFound("elastic-key".to_string()))?;
+        .query_route(second_key)?
+        .ok_or_else(|| StoreError::NotFound(second_key.to_string()))?;
     if second_route.replicas[0].segment_name != expanded.segment_name {
         return Err(StoreError::InvalidState(format!(
-            "elastic overwrite did not move to expanded segment: {}",
+            "elastic write did not use expanded segment: {}",
             second_route.replicas[0].segment_name.0
         )));
     }
 
+    ensure_payload(
+        "elastic draining segment",
+        &first,
+        &reader.get("elastic-key")?,
+    )?;
+    router.remove("elastic-key", true)?;
+    if router.query_route("elastic-key")?.is_some() {
+        return Err(StoreError::InvalidState(
+            "elastic deleted key still has a published route".to_string(),
+        ));
+    }
     let reclaim_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let segments = target.list_segments()?;
@@ -1219,7 +1263,7 @@ fn verify_dynamic_expand_and_soft_shrink(
             "elastic primary segment still published after retire".to_string(),
         ));
     }
-    let actual = reader.get("elastic-key")?;
+    let actual = reader.get(second_key)?;
     ensure_payload("elastic expand+shrink", &second, &actual)?;
     Ok(())
 }

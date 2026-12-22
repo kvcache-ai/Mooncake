@@ -574,6 +574,44 @@ def _collective_payload(
             torch.cuda.synchronize(device)
         return {"value": int(tensor.cpu().item())}
 
+    if case_name == "peer_slice_odd_widths":
+        peers = range(world_size)
+        for width in (1, 3, 17, 63, 257):
+            offsets = torch.arange(width, device=device)
+
+            def payload(base, stride):
+                return (base + offsets % stride).to(torch.uint8)
+
+            ag = torch.empty((world_size, width), dtype=torch.uint8, device=device)
+            dist.all_gather_into_tensor(ag.view(-1), payload((rank + 1) * 7, 13))
+            expected = torch.stack([payload((p + 1) * 7, 13) for p in peers])
+            assert torch.equal(ag, expected), f"all_gather width={width}"
+
+            rs = torch.empty_like(ag[0])
+            chunks = [torch.full_like(rs, p + 1) for p in peers]
+            dist.reduce_scatter_tensor(rs, torch.cat(chunks), op=dist.ReduceOp.SUM)
+            expected_rs = torch.full_like(rs, (rank + 1) * world_size)
+            assert torch.equal(rs, expected_rs), f"reduce_scatter {width=}"
+
+            received = [torch.empty_like(rs) for _ in peers]
+            dist.all_to_all(received, [payload(rank * 16 + p + 1, 11) for p in peers])
+            for p in peers:
+                expected = payload(p * 16 + rank + 1, 11)
+                assert torch.equal(received[p], expected), f"all_to_all {width=} {p=}"
+
+            gathered = [torch.empty_like(rs) for _ in peers] if rank == 0 else None
+            dist.gather(payload((rank + 1) * 11, 7), gathered, dst=0)
+            if rank == 0:
+                for p in peers:
+                    expected = payload((p + 1) * 11, 7)
+                    assert torch.equal(gathered[p], expected), f"gather {width=} {p=}"
+
+            values = [payload((p + 1) * 13, 5) for p in peers] if rank == 0 else None
+            out = torch.empty_like(rs)
+            dist.scatter(out, values, src=0)
+            assert torch.equal(out, payload((rank + 1) * 13, 5)), f"scatter {width=}"
+        return {"value": "ok"}
+
     raise ValueError(f"unsupported collective case_name: {case_name}")
 
 
@@ -1114,6 +1152,14 @@ class _CollectiveTestMixin:
         expected = sum(range(1, self.world_size + 1))
         for row in rows:
             self.assertEqual(row["value"], expected)
+
+    def test_peer_slice_odd_widths(self) -> None:
+        rows = self.spawn_backend_and_collect(
+            _collective_worker, "peer_slice_odd_widths"
+        )
+        self.assert_all_ok(rows)
+        for row in rows:
+            self.assertEqual(row["value"], "ok")
 
 
 class _GpuStreamTestMixin:
