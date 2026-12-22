@@ -246,6 +246,7 @@ struct MasterConfig {
     // KV Events publisher (RFC #1527) for cache-aware indexers.
     bool enable_kv_events = false;
     std::string kv_events_bind_endpoint;
+    std::string kv_events_topic_bind_endpoint;
     std::string kv_events_model_name;
     std::string kv_events_backend_id;
     std::string kv_events_tenant_id = "default";
@@ -365,6 +366,7 @@ class MasterServiceSupervisorConfig {
     size_t dynamic_replication_max_memory_replicas = 2;
     bool enable_kv_events = false;
     std::string kv_events_bind_endpoint;
+    std::string kv_events_topic_bind_endpoint;
     std::string kv_events_model_name;
     std::string kv_events_backend_id;
     std::string kv_events_tenant_id = "default";
@@ -438,6 +440,7 @@ class MasterServiceSupervisorConfig {
             config.dynamic_replication_max_memory_replicas;
         enable_kv_events = config.enable_kv_events;
         kv_events_bind_endpoint = config.kv_events_bind_endpoint;
+        kv_events_topic_bind_endpoint = config.kv_events_topic_bind_endpoint;
         kv_events_model_name = config.kv_events_model_name;
         kv_events_backend_id = config.kv_events_backend_id;
         kv_events_tenant_id = config.kv_events_tenant_id;
@@ -662,6 +665,7 @@ class WrappedMasterServiceConfig {
     size_t dynamic_replication_max_memory_replicas = 2;
     bool enable_kv_events = false;
     std::string kv_events_bind_endpoint;
+    std::string kv_events_topic_bind_endpoint;
     std::string kv_events_model_name;
     std::string kv_events_backend_id;
     std::string kv_events_tenant_id = "default";
@@ -773,6 +777,7 @@ class WrappedMasterServiceConfig {
             config.dynamic_replication_max_memory_replicas;
         enable_kv_events = config.enable_kv_events;
         kv_events_bind_endpoint = config.kv_events_bind_endpoint;
+        kv_events_topic_bind_endpoint = config.kv_events_topic_bind_endpoint;
         kv_events_model_name = config.kv_events_model_name;
         kv_events_backend_id = config.kv_events_backend_id;
         kv_events_tenant_id = config.kv_events_tenant_id;
@@ -916,6 +921,7 @@ class WrappedMasterServiceConfig {
             config.dynamic_replication_max_memory_replicas;
         enable_kv_events = config.enable_kv_events;
         kv_events_bind_endpoint = config.kv_events_bind_endpoint;
+        kv_events_topic_bind_endpoint = config.kv_events_topic_bind_endpoint;
         kv_events_model_name = config.kv_events_model_name;
         kv_events_backend_id = config.kv_events_backend_id;
         kv_events_tenant_id = config.kv_events_tenant_id;
@@ -1433,6 +1439,7 @@ class MasterServiceConfig {
     size_t dynamic_replication_max_memory_replicas = 2;
     bool enable_kv_events = false;
     std::string kv_events_bind_endpoint;
+    std::string kv_events_topic_bind_endpoint;
     std::string kv_events_model_name;
     std::string kv_events_backend_id;
     std::string kv_events_tenant_id = "default";
@@ -1544,6 +1551,7 @@ class MasterServiceConfig {
             config.dynamic_replication_max_memory_replicas;
         enable_kv_events = config.enable_kv_events;
         kv_events_bind_endpoint = config.kv_events_bind_endpoint;
+        kv_events_topic_bind_endpoint = config.kv_events_topic_bind_endpoint;
         kv_events_model_name = config.kv_events_model_name;
         kv_events_backend_id = config.kv_events_backend_id;
         kv_events_tenant_id = config.kv_events_tenant_id;

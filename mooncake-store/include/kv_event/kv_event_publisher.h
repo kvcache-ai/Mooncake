@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -15,14 +16,25 @@
 
 namespace mooncake {
 
-#if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
-
 // Publishes standardized KV cache events (RFC #1527) over ZMQ for indexers.
 class KvEventPublisher {
    public:
     static constexpr uint8_t kMediumCpu = 1u << 0;
     static constexpr uint8_t kMediumDisk = 1u << 1;
 
+    struct Stats {
+        uint64_t published_batches{0};
+        uint64_t published_events{0};
+        uint64_t dropped_events{0};
+        uint64_t skipped_keyless_events{0};
+        bool topics_enabled{false};
+        uint64_t topic_published_batches{0};
+        uint64_t topic_send_errors{0};
+        uint64_t active_topics{0};
+        uint64_t topic_evictions{0};
+    };
+
+#if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
     explicit KvEventPublisher(KvEventConfig config);
     ~KvEventPublisher();
 
@@ -49,15 +61,11 @@ class KvEventPublisher {
                                    const std::atomic<uint64_t>& epoch,
                                    uint64_t expected_epoch);
 
-    struct Stats {
-        uint64_t published_batches{0};
-        uint64_t published_events{0};
-        uint64_t dropped_events{0};
-        uint64_t skipped_keyless_events{0};
-    };
     Stats GetStats() const;
 
    private:
+    friend class KvEventPublisherTestPeer;
+    struct TopicPublisher;
     enum class EventKind { kStored, kRemoved, kCleared };
 
     struct PendingEvent {
@@ -70,6 +78,7 @@ class KvEventPublisher {
     };
 
     void PushEventLocked(PendingEvent&& event);
+    void TakeBatchLocked(std::vector<PendingEvent>& batch);
     void WorkerLoop();
     void PublishBatch(const std::vector<PendingEvent>& batch);
     void DrainRemainingQueue(std::vector<PendingEvent>& batch);
@@ -77,6 +86,7 @@ class KvEventPublisher {
     KvEventConfig config_;
     void* zmq_context_{nullptr};
     void* zmq_socket_{nullptr};
+    std::unique_ptr<TopicPublisher> topics_;
 
     mutable std::mutex queue_mutex_;
     std::deque<PendingEvent> queue_;
@@ -84,23 +94,16 @@ class KvEventPublisher {
     std::thread worker_;
     std::atomic<bool> stop_{false};
 
-    std::atomic<uint64_t> next_event_id_{1};
-    std::atomic<uint64_t> next_zmq_sequence_{1};
+    uint64_t next_event_id_{1};      // Worker only.
+    uint64_t next_zmq_sequence_{1};  // Worker only.
+    uint64_t pending_drops_{0};      // Protected by queue_mutex_.
 
     std::atomic<uint64_t> published_batches_{0};
     std::atomic<uint64_t> published_events_{0};
     std::atomic<uint64_t> dropped_events_{0};
     std::atomic<uint64_t> skipped_keyless_events_{0};
-};
-
 #else
-
-// Stub when mooncake_store is built without libzmq (ENABLE_KV_EVENTS=OFF).
-class KvEventPublisher {
-   public:
-    static constexpr uint8_t kMediumCpu = 1u << 0;
-    static constexpr uint8_t kMediumDisk = 1u << 1;
-
+    // Stub for builds without libzmq (ENABLE_KV_EVENTS=OFF).
     explicit KvEventPublisher(KvEventConfig config)
         : config_(std::move(config)) {}
 
@@ -115,18 +118,11 @@ class KvEventPublisher {
         return epoch.load(std::memory_order_acquire) == expected_epoch;
     }
 
-    struct Stats {
-        uint64_t published_batches{0};
-        uint64_t published_events{0};
-        uint64_t dropped_events{0};
-        uint64_t skipped_keyless_events{0};
-    };
     Stats GetStats() const { return {}; }
 
    private:
     KvEventConfig config_;
-};
-
 #endif
+};
 
 }  // namespace mooncake

@@ -12804,6 +12804,7 @@ KvEventConfig MasterService::BuildKvEventConfig(
     KvEventConfig kv_config;
     kv_config.enabled = config.enable_kv_events;
     kv_config.bind_endpoint = config.kv_events_bind_endpoint;
+    kv_config.topic_bind_endpoint = config.kv_events_topic_bind_endpoint;
     kv_config.model_name = config.kv_events_model_name;
     kv_config.backend_id = config.kv_events_backend_id;
     kv_config.tenant_id = config.kv_events_tenant_id;
