@@ -2701,6 +2701,30 @@ TEST_F(RdmaContextEnableTest, OpenDeviceFallsBackToTheEncodedRate) {
     EXPECT_DOUBLE_EQ(context_->linkSpeedGbps(), 400.0);  // NDR 4x encoded
 }
 
+#ifdef USE_CUDA
+struct ScopedEnvVar {
+    std::string name;
+    bool had_prev = false;
+    std::string prev_val;
+
+    ScopedEnvVar(const char* var_name, const char* value) : name(var_name) {
+        if (const char* cur = std::getenv(var_name)) {
+            had_prev = true;
+            prev_val = cur;
+        }
+        ::setenv(var_name, value, 1);
+    }
+
+    ~ScopedEnvVar() {
+        if (had_prev) {
+            ::setenv(name.c_str(), prev_val.c_str(), 1);
+        } else {
+            ::unsetenv(name.c_str());
+        }
+    }
+};
+#endif
+
 // Keep these stand-ins separate from the multi-NIC registration test helpers.
 namespace dmabuf_registration {
 
@@ -3010,30 +3034,6 @@ TEST_F(RdmaContextDmabufTest, SharedExportWithoutDmabufVerbsFails) {
 }
 
 #ifdef USE_CUDA
-namespace {
-struct ScopedEnvVar {
-    std::string name;
-    bool had_prev = false;
-    std::string prev_val;
-
-    ScopedEnvVar(const char* var_name, const char* value) : name(var_name) {
-        if (const char* cur = std::getenv(var_name)) {
-            had_prev = true;
-            prev_val = cur;
-        }
-        ::setenv(var_name, value, 1);
-    }
-
-    ~ScopedEnvVar() {
-        if (had_prev) {
-            ::setenv(name.c_str(), prev_val.c_str(), 1);
-        } else {
-            ::unsetenv(name.c_str());
-        }
-    }
-};
-}  // namespace
-
 TEST_F(RdmaContextDmabufTest, CudaPeermemSuccessSkipsDmabufAndRestoresContext) {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) GTEST_SKIP();
