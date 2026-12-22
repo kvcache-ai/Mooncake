@@ -51,6 +51,7 @@ from mooncake._structured_ranges import (
     bind_prepared as _bind_prepared_ranges,
     execute_ranges as _execute_member_ranges,
     prepare_ranges as _prepare_member_ranges,
+    _nonoverlap as _reject_overlapping_destinations,
 )
 import msgpack as _msgpack
 
@@ -813,6 +814,19 @@ class MooncakeBundleTransfer:
         return self._structured_store.materialize_ranges_into(
             spec, ranges, destinations
         )
+
+    def materialize_ranges_batch(
+        self,
+        requests: Sequence[
+            tuple[
+                StructuredObjectReadSpec,
+                Sequence[StructuredMemberRange],
+                Mapping[str, _RawDestinationBuffer],
+            ]
+        ],
+    ) -> list[StructuredObjectResult]:
+        """Read ranges from many structured objects, sharing transfer calls."""
+        return self._structured_store.materialize_ranges_batch(requests)
 
     def prepare_member_ranges(
         self,
@@ -3724,24 +3738,97 @@ class _StructuredObjectLayer:
         ranges: Sequence[StructuredMemberRange],
         destinations: Mapping[str, _RawDestinationBuffer],
     ) -> StructuredObjectResult:
-        metadata, buffers, selected = self._range_read_inputs(spec, destinations)
-        plans = _prepare_member_ranges(
-            metadata, buffers, selected, tuple(ranges), destinations
-        )
-        requests = [
-            (
-                destinations[name],
-                _bind_prepared_ranges(
-                    metadata, buffers, selected, plan, destinations[name]
-                ),
-                plan,
+        return self.materialize_ranges_batch([(spec, ranges, destinations)])[0]
+
+    def materialize_ranges_batch(
+        self,
+        requests: Sequence[
+            tuple[
+                StructuredObjectReadSpec,
+                Sequence[StructuredMemberRange],
+                Mapping[str, _RawDestinationBuffer],
+            ]
+        ],
+    ) -> list[StructuredObjectResult]:
+        """Read ranges from many objects, resolving each object once.
+
+        Each item is the (spec, ranges, destinations) triple accepted by
+        materialize_ranges_into. Each object is resolved once. Prepared ranges
+        share get_into_ranges calls and split only at the structured range
+        budget. An empty list does not transfer.
+        """
+
+        resolved = []
+        results: list[StructuredObjectResult] = []
+        occupied: list[tuple[int, int]] = []
+        for spec, ranges, destinations in requests:
+            ranged = tuple(ranges)
+            metadata, buffers, selected = self._range_read_inputs(spec, destinations)
+            # Validate the complete request before any transfer. The range
+            # budget below only limits execution and must not weaken checks.
+            _prepare_member_ranges(
+                metadata,
+                buffers,
+                selected,
+                ranged,
+                destinations,
+                seen_intervals=occupied,
             )
-            for name, plan in plans.items()
-        ]
-        _execute_member_ranges(self._bundle_store._transport._get_into_ranges, requests)
-        return StructuredObjectResult(
-            metadata=dict(metadata), objects=dict(destinations)
-        )
+            resolved.append((metadata, buffers, selected, ranged, destinations))
+            results.append(
+                StructuredObjectResult(
+                    metadata=dict(metadata), objects=dict(destinations)
+                )
+            )
+        _reject_overlapping_destinations(occupied)
+        prepared: list[tuple[Any, list[str], PreparedStructuredMemberRanges]] = []
+        pending = 0
+
+        def flush() -> None:
+            nonlocal pending
+            if not prepared:
+                return
+            _execute_member_ranges(
+                self._bundle_store._transport._get_into_ranges, prepared
+            )
+            prepared.clear()
+            pending = 0
+
+        for metadata, buffers, selected, ranged, destinations in resolved:
+            offset = 0
+            total = len(ranged)
+            while offset < total:
+                count = min(MAX_MATRIX_RANGES - pending, total - offset)
+                chunk = ranged[offset : offset + count]
+                members = {span.member_name for span in chunk}
+                plans = _prepare_member_ranges(
+                    metadata,
+                    buffers,
+                    selected,
+                    chunk,
+                    {name: destinations[name] for name in members},
+                    seen_intervals=[],
+                )
+                for name, plan in plans.items():
+                    prepared.append(
+                        (
+                            destinations[name],
+                            _bind_prepared_ranges(
+                                metadata,
+                                buffers,
+                                selected,
+                                plan,
+                                destinations[name],
+                            ),
+                            plan,
+                        )
+                    )
+                offset += count
+                pending += count
+                if pending == MAX_MATRIX_RANGES:
+                    flush()
+        flush()
+        return results
 
     def prepare_member_ranges(
         self,
@@ -4283,9 +4370,6 @@ class _BundleManifestStore:
             for name, value in buffers.items():
                 _validate_key_segment(name, "buffer name")
                 payload_key = f"{base_key}/buffer/{name}"
-                # A failed return may follow a committed single-object write.
-                # This root belongs to the new bundle, never a borrowed buffer.
-                written_keys.append(payload_key)
                 if isinstance(value, (_TensorPayload, _TensorObjectBufferPayload)):
                     payload_spec, payload_keys = self._put_tensor_payload(
                         payload_key,
@@ -4591,9 +4675,7 @@ class _BundleManifestStore:
             # Host byte chunks need a CPU snapshot for device sources. Retain
             # the codec owner, including any contiguous copy, through the PUT.
             # This bounds storage objects without concatenating the tensor.
-            metadata, data_ptr, tensor_nbytes, owner = _tensor_payload_parts(
-                value, host_access=True
-            )
+            metadata, data_ptr, tensor_nbytes, owner = _host_tensor_payload_parts(value)
             data = (ctypes.c_ubyte * tensor_nbytes).from_address(data_ptr)
             payload_spec, payload_keys = self._put_multi_buffer_payload(
                 key,
@@ -4616,18 +4698,15 @@ class _BundleManifestStore:
             tensor_spec = self._transport.put_tensor_payload_direct(key, value, config)
             if tensor_spec is not None:
                 return tensor_spec, [key]
-            try:
-                total_bytes, metadata_bytes = (
-                    self._transport.put_tensor_payload_from_pool(key, value, config)
-                )
+            staged = self._transport.put_tensor_payload_from_pool(key, value, config)
+            if staged is not None:
+                total_bytes, metadata_bytes = staged
                 return {
                     "key": key,
                     "bytes": total_bytes,
                     "metadata_bytes": metadata_bytes,
                     "chunks": [{"key": key, "bytes": total_bytes}],
                 }, [key]
-            except RuntimeError:
-                pass
         if (
             not native_tensor
             or not _has_tensor_codec_helpers()
@@ -5072,7 +5151,6 @@ class _MooncakePayloadTransport:
         self._backend = structured_store_backend(store)
         self._buffer_pool = buffer_pool
         self._batch_put_from = getattr(store, "batch_put_from", None)
-        self._put_tensor_from = self._backend.pointer_put()
         self._batch_get_into = getattr(store, "batch_get_into", None)
         self._get_into = getattr(store, "get_into", None)
         self._get_into_ranges = self._backend.get_into_ranges
@@ -5347,23 +5425,36 @@ class _MooncakePayloadTransport:
         finally:
             lease.release()
 
+    @contextmanager
+    def _track_tensor_writes(self) -> Iterator[Callable[[str], None]]:
+        # A failed PUT may have committed. Record each physical key just
+        # before submission, and keep it covered through lease release.
+        attempted: list[str] = []
+        try:
+            yield attempted.append
+        except BaseException:
+            _cleanup_keys(self._store, attempted, strict=False)
+            raise
+
     def put_tensor_object_buffer(
         self,
         key: str,
         value: _TensorObjectBufferPayload,
         config: Any = None,
     ) -> int:
-        put_tensor_from = self._put_tensor_from
-        put_from = getattr(self._store, "put_from", None)
-        if not callable(put_tensor_from) and not callable(put_from):
-            raise RuntimeError("put_from is unavailable")
-        _check_status(
-            _put_from_with_optional_config(
-                self._backend, key, value.ptr, value.size, config
-            ),
-            "put_from",
-            key,
-        )
+        with self._track_tensor_writes() as record:
+            _check_status(
+                _put_from_with_optional_config(
+                    self._backend,
+                    key,
+                    value.ptr,
+                    value.size,
+                    config,
+                    before_write=lambda: record(key),
+                ),
+                "put_from",
+                key,
+            )
         _ = value.owner
         return value.size
 
@@ -5395,19 +5486,23 @@ class _MooncakePayloadTransport:
         options = {"require_direct": True}
         if config is not None:
             options["config"] = _config_for_grouped_keys(config, 1)
-        try:
-            self._put_chunks_direct(keys[: len(headers)], headers, config)
+        with self._track_tensor_writes() as record:
+            self._put_chunks_direct(
+                keys[: len(headers)],
+                headers,
+                config,
+                on_chunk_attempt=record,
+                cleanup_on_error=False,
+            )
             offset = 0
             for chunk_key, size in zip(keys[len(headers) :], sizes[len(headers) :]):
+                record(chunk_key)
                 _check_status(
                     put_from(chunk_key, ptr + offset, size, **options),
                     "put_from(require_direct=True)",
                     chunk_key,
                 )
                 offset += size
-        except BaseException:
-            _cleanup_keys(self._store, keys, strict=False)
-            raise
         # The native strict call drains on success and failure. Registration
         # remains the caller's; keep the actual codec owner through all calls.
         _ = owner
@@ -5431,16 +5526,16 @@ class _MooncakePayloadTransport:
         nbytes = int(getattr(tensor, "nbytes", 0))
         metadata_bytes = self._backend.tensor_metadata_size()
         total_bytes = metadata_bytes + nbytes
-        _check_status(
-            _call_write_with_optional_config(
-                put_tensor,
+        write_config = _config_for_grouped_keys(config, 1)
+        with self._track_tensor_writes() as record:
+            record(key)
+            _check_status(
+                _call_write_with_optional_config(
+                    put_tensor, key, tensor, config=write_config
+                ),
+                "put_tensor",
                 key,
-                tensor,
-                config=_config_for_grouped_keys(config, 1),
-            ),
-            "put_tensor",
-            key,
-        )
+            )
         return {
             "key": key,
             "kind": "tensor",
@@ -5456,41 +5551,45 @@ class _MooncakePayloadTransport:
         key: str,
         value: _TensorPayload,
         config: Any = None,
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int] | None:
+        # Only fall back before submission. A failed PUT may have committed.
         if self._buffer_pool is None:
-            raise RuntimeError("structured tensor zero-copy requires a BufferPool")
-        put_tensor_from = self._put_tensor_from
-        put_from = getattr(self._store, "put_from", None)
-        if not callable(put_tensor_from) and not callable(put_from):
-            raise RuntimeError("put_from is unavailable")
-        metadata, data_ptr, tensor_nbytes, owner = _tensor_payload_parts(
-            value, host_access=True
-        )
-        total_bytes = len(metadata) + tensor_nbytes
-        lease = self._buffer_pool.acquire(total_bytes, block=False)
-        if lease is None:
-            raise RuntimeError("structured tensor staging pool is unavailable")
-        view = None
+            return None
+        put_from = self._backend.pointer_put(config)
+        if not callable(put_from):
+            return None
         try:
-            view = lease.buffer
-            view[: len(metadata)] = metadata
-            if tensor_nbytes:
-                ctypes.memmove(lease.ptr + len(metadata), data_ptr, tensor_nbytes)
-            view.release()
-            view = None
-            _check_status(
-                _put_from_with_optional_config(
-                    self._backend, key, lease.ptr, total_bytes, config
-                ),
-                "put_from",
-                key,
-            )
-            _ = owner
-            return total_bytes, len(metadata)
-        finally:
-            if view is not None:
-                view.release()
-            lease.release()
+            metadata, data_ptr, tensor_nbytes, owner = _host_tensor_payload_parts(value)
+        except RuntimeError:
+            return None
+        total_bytes = len(metadata) + tensor_nbytes
+        lease = self._try_acquire_pool_lease(self._buffer_pool, total_bytes)
+        if lease is None:
+            return None
+        with self._track_tensor_writes() as record:
+            try:
+                with lease.buffer as view:
+                    view[: len(metadata)] = metadata
+                    if tensor_nbytes:
+                        ctypes.memmove(
+                            lease.ptr + len(metadata), data_ptr, tensor_nbytes
+                        )
+                _check_status(
+                    _put_from_with_optional_config(
+                        self._backend,
+                        key,
+                        lease.ptr,
+                        total_bytes,
+                        config,
+                        before_write=lambda: record(key),
+                    ),
+                    "put_from",
+                    key,
+                )
+                _ = owner
+                return total_bytes, len(metadata)
+            finally:
+                lease.release()
 
     def batch_put_buffer_groups_from(
         self,
@@ -6699,18 +6798,18 @@ def _encode_torch_tensor_field(value: Any) -> tuple[dict[str, Any], Any]:
     }, _TensorPayload(tensor=value)
 
 
-def _tensor_payload_parts(
-    value: _TensorPayload, *, host_access: bool = False
-) -> tuple[bytes, int, int, Any]:
-    tensor = value.tensor
-    if host_access and tensor.device.type != "cpu":
-        # Host memcpy/string_at cannot dereference a CUDA device address.
-        # Only copy fallbacks request this snapshot; native tensor PUT keeps
-        # the original device tensor and its existing transport path.
-        tensor = tensor.cpu()
+def _host_tensor_payload_parts(value: _TensorPayload) -> tuple[bytes, int, int, Any]:
+    # Host memcpy/string_at cannot dereference a device pointer. Native PUT
+    # keeps the original tensor and bypasses this snapshot.
+    if value.tensor.device.type != "cpu":
+        value = _TensorPayload(value.tensor.cpu(), value.direct_alignment)
+    return _tensor_payload_parts(value)
+
+
+def _tensor_payload_parts(value: _TensorPayload) -> tuple[bytes, int, int, Any]:
     metadata, data_ptr, tensor_nbytes, owner = _tensor_codec_helper(
         "_serialize_tensor"
-    )(tensor)
+    )(value.tensor)
     return bytes(metadata), int(data_ptr), int(tensor_nbytes), owner
 
 
@@ -7415,27 +7514,8 @@ def _plan_tensor_rows(shape, element_size, metadata_bytes, rows):
     return output_shape, nbytes, ranges
 
 
-def _slice_tensor_metadata(
-    metadata: bytes, shape: Sequence[int], data_bytes: int
-) -> bytes:
-    patched = bytearray(metadata)
-    ctypes.c_uint64.from_buffer(patched, 32).value = int(data_bytes)
-    global_shape_offset = 40
-    local_shape_offset = global_shape_offset + 8 * 8
-    for index, dim in enumerate(shape):
-        ctypes.c_int64.from_buffer(
-            patched, global_shape_offset + index * 8
-        ).value = int(dim)
-        ctypes.c_int64.from_buffer(patched, local_shape_offset + index * 8).value = int(
-            dim
-        )
-    return bytes(patched)
-
-
 def _tensor_payload_bytes(value: _TensorPayload) -> tuple[bytes, int]:
-    metadata, data_ptr, tensor_nbytes, _owner = _tensor_payload_parts(
-        value, host_access=True
-    )
+    metadata, data_ptr, tensor_nbytes, _owner = _host_tensor_payload_parts(value)
     if tensor_nbytes == 0:
         return metadata, len(metadata)
     return metadata + ctypes.string_at(data_ptr, tensor_nbytes), len(metadata)

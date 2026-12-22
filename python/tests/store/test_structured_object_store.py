@@ -24,6 +24,7 @@ from mooncake.structured_object_store import (
     import_dataproto_ref,
     import_ref,
     is_dataproto_ref_handle,
+    StructuredMemberRange,
     raw_destination,
     tensor_object_buffer,
 )
@@ -2732,6 +2733,89 @@ def test_dataproto_post_commit_failure_removes_attempted_keys(mode, point):
     assert store.failed
     assert store.objects == {}
     assert store.tensor_objects == {}
+
+
+@pytest.mark.parametrize("failure", ["put", "release"])
+def test_pooled_tensor_put_failure_does_not_retry_after_submission(
+    monkeypatch, failure
+):
+    torch = pytest.importorskip("torch")
+
+    class Store(NoTensorFastPathStore):
+        def put_tensor_from(self, key, ptr, size):
+            self.put_tensor_from_calls += 1
+            self.objects[key] = ctypes.string_at(ptr, size)
+            return -9876 if failure == "put" else 0
+
+    class Lease(FakeLease):
+        @property
+        def buffer(self):
+            return memoryview(self._buffer).cast("B")
+
+        def release(self):
+            super().release()
+            if failure == "release":
+                raise RuntimeError("lease release failed")
+
+    class Pool(FakeBufferPool):
+        def acquire(self, size, block=None):
+            self.acquire_count += 1
+            return Lease(self, size)
+
+    pool = Pool()
+    store, transfer = make_transfer(Store(), buffer_pool=pool)
+    source = torch.arange(8, dtype=torch.int32)
+    monkeypatch.setattr(
+        sos,
+        "_tensor_payload_parts",
+        lambda value: (b"header", source.data_ptr(), source.nbytes, source),
+    )
+    error = "-9876" if failure == "put" else "lease release failed"
+    with pytest.raises(RuntimeError, match=error):
+        transfer.put_structured_object(structured_payload(value=source))
+
+    assert store.put_tensor_from_calls == 1
+    assert store.batch_put_from_calls == 0
+    assert not store.objects
+    assert pool.acquire_count == pool.release_count == 1
+
+
+@pytest.mark.parametrize("failed_chunk", [0, 2])
+def test_registered_device_put_cleans_only_attempted_chunks(monkeypatch, failed_chunk):
+    torch = pytest.importorskip("torch")
+    store, transfer = make_transfer()
+    source = torch.arange(6, dtype=torch.int32)
+    attempted = []
+
+    class Stream:
+        def synchronize(self):
+            pass
+
+    def put(key, data, config=None):
+        attempted.append(key)
+        store.objects[key] = bytes(data)
+        return -9876 if key == f"value/chunk/{failed_chunk}" else 0
+
+    def put_from(key, ptr, size, *, require_direct):
+        assert require_direct
+        return put(key, ctypes.string_at(ptr, size))
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: Stream())
+    monkeypatch.setattr(
+        sos,
+        "_tensor_payload_parts",
+        lambda value: (b"header", source.data_ptr(), source.nbytes, source),
+    )
+    monkeypatch.setattr(store, "put", put)
+    monkeypatch.setattr(store, "put_from", put_from, raising=False)
+    with pytest.raises(RuntimeError, match="-9876"):
+        transfer._transport.put_registered_device_tensor(
+            "value", sos._TensorPayload(source), chunk_bytes=8
+        )
+
+    assert attempted == [f"value/chunk/{i}" for i in range(failed_chunk + 1)]
+    assert store.removed_keys == attempted
+    assert store.objects == {}
 
 
 def test_new_manifest_post_commit_failure_preserves_borrowed_buffers():
@@ -6407,9 +6491,211 @@ def test_shared_cleanup_does_not_suppress_corrupt_present_manifest(
         MooncakeBundleTransfer(store).remove_bundle({"manifest_key": key})
     assert native.objects[key] == b"not-json"
 
+
 def test_bundle_buffer_pool_exposes_existing_transport_pool_readonly():
     sentinel = object()
     transfer = MooncakeBundleTransfer(object(), buffer_pool=sentinel)
     assert transfer.buffer_pool is sentinel
     with pytest.raises(AttributeError):
         transfer.buffer_pool = None
+
+
+def test_materialize_ranges_batch_shares_one_transfer() -> None:
+    store, transfer = make_transfer()
+    left = bytes(range(64))
+    right = bytes(range(64, 128))
+    left_ref = transfer.put_structured_object(structured_payload(payload=left))
+    right_ref = transfer.put_structured_object(structured_payload(payload=right))
+    left_buf = ctypes.create_string_buffer(16)
+    right_buf = ctypes.create_string_buffer(16)
+    before = store.get_into_ranges_calls
+
+    assert transfer.materialize_ranges_batch([]) == []
+    assert store.get_into_ranges_calls == before
+
+    results = transfer.materialize_ranges_batch(
+        [
+            (
+                transfer.read_spec(left_ref),
+                [StructuredMemberRange("payload", 8, 16, 0)],
+                {
+                    "payload": raw_destination(
+                        ctypes.addressof(left_buf),
+                        16,
+                        left_buf,
+                        pre_registered=True,
+                    )
+                },
+            ),
+            (
+                transfer.read_spec(right_ref),
+                [StructuredMemberRange("payload", 4, 16, 0)],
+                {
+                    "payload": raw_destination(
+                        ctypes.addressof(right_buf),
+                        16,
+                        right_buf,
+                        pre_registered=True,
+                    )
+                },
+            ),
+        ]
+    )
+
+    assert store.get_into_ranges_calls == before + 1
+    assert bytes(left_buf.raw) == left[8:24]
+    assert bytes(right_buf.raw) == right[4:20]
+    assert len(results) == 2
+    assert results[0].objects["payload"].ptr == ctypes.addressof(left_buf)
+
+
+def test_materialize_ranges_batch_splits_at_range_budget(monkeypatch) -> None:
+    monkeypatch.setattr(sos, "MAX_MATRIX_RANGES", 2)
+    store, transfer = make_transfer()
+    payload = bytes(range(8))
+    ref = transfer.put_structured_object(structured_payload(payload=payload))
+    buf = ctypes.create_string_buffer(3)
+    before = store.get_into_ranges_calls
+
+    transfer.materialize_ranges_batch(
+        [
+            (
+                transfer.read_spec(ref),
+                [
+                    StructuredMemberRange("payload", 0, 1, 0),
+                    StructuredMemberRange("payload", 2, 1, 1),
+                    StructuredMemberRange("payload", 4, 1, 2),
+                ],
+                {
+                    "payload": raw_destination(
+                        ctypes.addressof(buf), 3, buf, pre_registered=True
+                    )
+                },
+            )
+        ]
+    )
+
+    assert store.get_into_ranges_calls == before + 2
+    assert bytes(buf.raw) == bytes([payload[0], payload[2], payload[4]])
+
+
+def test_materialize_ranges_into_still_rejects_empty_ranges() -> None:
+    _store, transfer = make_transfer()
+    ref = transfer.put_structured_object(structured_payload(payload=b"abcd"))
+    buf = ctypes.create_string_buffer(4)
+    with pytest.raises(ValueError, match="requires ranges"):
+        transfer.materialize_ranges_into(
+            transfer.read_spec(ref),
+            [],
+            {
+                "payload": raw_destination(
+                    ctypes.addressof(buf), 4, buf, pre_registered=True
+                )
+            },
+        )
+
+
+def test_materialize_ranges_into_rejects_overlap_across_the_range_budget(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(sos, "MAX_MATRIX_RANGES", 2)
+    store, transfer = make_transfer()
+    payload = bytes(range(8))
+    ref = transfer.put_structured_object(structured_payload(payload=payload))
+    buf = ctypes.create_string_buffer(4)
+    before = store.get_into_ranges_calls
+    destination = raw_destination(ctypes.addressof(buf), 4, buf, pre_registered=True)
+
+    with pytest.raises(ValueError, match="destinations overlap"):
+        transfer.materialize_ranges_into(
+            transfer.read_spec(ref),
+            [
+                StructuredMemberRange("payload", 0, 1, 0),
+                StructuredMemberRange("payload", 1, 1, 1),
+                StructuredMemberRange("payload", 2, 1, 0),
+            ],
+            {"payload": destination},
+        )
+
+    assert store.get_into_ranges_calls == before
+    assert bytes(buf.raw) == bytes(4)
+
+
+def test_materialize_ranges_into_rejects_bounds_before_any_transfer(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(sos, "MAX_MATRIX_RANGES", 2)
+    store, transfer = make_transfer()
+    payload = bytes(range(8))
+    ref = transfer.put_structured_object(structured_payload(payload=payload))
+    buf = ctypes.create_string_buffer(2)
+    before = store.get_into_ranges_calls
+
+    with pytest.raises(ValueError, match="exceeds source or destination bounds"):
+        transfer.materialize_ranges_into(
+            transfer.read_spec(ref),
+            [
+                StructuredMemberRange("payload", 0, 1, 0),
+                StructuredMemberRange("payload", 1, 1, 1),
+                StructuredMemberRange("payload", 2, 1, 2),
+            ],
+            {
+                "payload": raw_destination(
+                    ctypes.addressof(buf), 2, buf, pre_registered=True
+                )
+            },
+        )
+
+    assert store.get_into_ranges_calls == before
+    assert bytes(buf.raw) == bytes(2)
+
+
+def test_materialize_ranges_into_rejects_an_unrequested_destination() -> None:
+    _store, transfer = make_transfer()
+    ref = transfer.put_structured_object(structured_payload(payload=b"abcd"))
+    requested = ctypes.create_string_buffer(1)
+    extra = ctypes.create_string_buffer(1)
+
+    with pytest.raises(ValueError, match="destinations must match range members"):
+        transfer.materialize_ranges_into(
+            transfer.read_spec(ref),
+            [StructuredMemberRange("payload", 0, 1, 0)],
+            {
+                "payload": raw_destination(
+                    ctypes.addressof(requested), 1, requested, pre_registered=True
+                ),
+                "unused": raw_destination(
+                    ctypes.addressof(extra), 1, extra, pre_registered=True
+                ),
+            },
+        )
+
+
+def test_materialize_ranges_batch_rejects_overlap_across_objects() -> None:
+    store, transfer = make_transfer()
+    left = transfer.put_structured_object(structured_payload(payload=bytes(range(8))))
+    right = transfer.put_structured_object(
+        structured_payload(payload=bytes(range(8, 16)))
+    )
+    buf = ctypes.create_string_buffer(4)
+    destination = raw_destination(ctypes.addressof(buf), 4, buf, pre_registered=True)
+    before = store.get_into_ranges_calls
+
+    with pytest.raises(ValueError, match="destinations overlap"):
+        transfer.materialize_ranges_batch(
+            [
+                (
+                    transfer.read_spec(left),
+                    [StructuredMemberRange("payload", 0, 2, 0)],
+                    {"payload": destination},
+                ),
+                (
+                    transfer.read_spec(right),
+                    [StructuredMemberRange("payload", 0, 2, 1)],
+                    {"payload": destination},
+                ),
+            ]
+        )
+
+    assert store.get_into_ranges_calls == before
+    assert bytes(buf.raw) == bytes(4)
