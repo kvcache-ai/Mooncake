@@ -80,6 +80,7 @@ namespace mooncake {
 namespace eviction {
 class EvictionCoordinator;
 class Evictor;
+class LocalDiskUnitPolicy;
 }  // namespace eviction
 
 // Forward declarations
@@ -1216,6 +1217,8 @@ class MasterService {
                               ReplicaType replica_type,
                               const ReplicaID* expected_replica_id)
         -> tl::expected<bool, ErrorCode>;
+    eviction::LocalDiskUnitPolicy MakeLocalDiskUnitPolicy(
+        const UUID& client_id, ReplicaType replica_type) const;
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKeyImpl(
         const std::vector<std::string>& keys, const TenantId& tenant_id,
         bool grant_lease);
