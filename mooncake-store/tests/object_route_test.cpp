@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <future>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -15,6 +17,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -748,8 +751,9 @@ TEST(ObjectRouteTest, AStripeGivesItsBucketsBackAsItsSlotsGo) {
     // Keys that all land in one stripe, enough to grow its map past the shrink
     // floor.
     const size_t stripe = ObjectRouteTestPeer::StripeIndex("shrink_0");
+    constexpr size_t kHighWaterKeys = 2048;
     std::vector<std::string> keys;
-    for (size_t i = 0; keys.size() < 2 * kShrinkMinBucketCount; ++i) {
+    for (size_t i = 0; keys.size() < kHighWaterKeys; ++i) {
         std::string key = "shrink_" + std::to_string(i);
         if (ObjectRouteTestPeer::StripeIndex(key) == stripe) {
             keys.push_back(std::move(key));
@@ -760,7 +764,7 @@ TEST(ObjectRouteTest, AStripeGivesItsBucketsBackAsItsSlotsGo) {
     }
     const size_t high_water =
         ObjectRouteTestPeer::StripeBucketCount(route, stripe);
-    ASSERT_GT(high_water, kShrinkMinBucketCount);
+    ASSERT_GT(high_water, route::SlotMap::kDefaultMinShrinkBuckets * 2);
 
     // Tearing the objects down is all it takes, whichever path does it: no
     // caller has to ask for the shrink.
@@ -1644,6 +1648,195 @@ TEST(ObjectRouteTest, BatchReadNotifiesObserverWhenReportReadsEnabled) {
     route.BatchRead(keys, [&](size_t, const ObjectMetadata&) { ++hits; });
     EXPECT_EQ(hits, 3);
     EXPECT_EQ(observer.read_releases.load(), 3);
+}
+
+std::vector<std::string> CollectKeysInStripe(size_t stripe,
+                                             std::string_view prefix,
+                                             size_t count) {
+    std::vector<std::string> keys;
+    keys.reserve(count);
+    for (size_t i = 0; keys.size() < count; ++i) {
+        std::string key = std::string(prefix) + std::to_string(i);
+        if (ObjectRouteTestPeer::StripeIndex(key) == stripe) {
+            keys.push_back(std::move(key));
+        }
+    }
+    return keys;
+}
+
+TEST(ObjectRouteTest,
+     IncrementalLinearHashingPreservesSlotAddressesAndReclaimsBuckets) {
+    ObjectRoute route;
+    const size_t stripe = ObjectRouteTestPeer::StripeIndex("linear_0");
+    constexpr size_t kKeys = 3200;
+    const auto keys = CollectKeysInStripe(stripe, "linear_", kKeys);
+
+    std::unordered_map<std::string,
+                       std::pair<const route::KeySlot*, const std::string*>>
+        recorded_addrs;
+    for (const auto& k : keys) {
+        ASSERT_NE(PublishObject(route, k), 0u);
+        auto guard = route.Read(k);
+        ASSERT_TRUE(guard.has_value());
+        recorded_addrs.emplace(k,
+                               std::make_pair(&guard->slot(), &guard->key()));
+    }
+    EXPECT_GE(ObjectRouteTestPeer::StripeBucketCount(route, stripe), 4096u);
+
+    // Every published slot must retain its exact KeySlot* and key* addresses
+    // across incremental splits and backing bucket-array swaps.
+    for (const auto& k : keys) {
+        auto guard = route.Read(k);
+        ASSERT_TRUE(guard.has_value());
+        EXPECT_EQ(&guard->slot(), recorded_addrs.at(k).first);
+        EXPECT_EQ(&guard->key(), recorded_addrs.at(k).second);
+    }
+
+    // Draining all keys reclaims the stripe's backing buckets back to 0.
+    for (const auto& k : keys) {
+        ASSERT_TRUE(TearDownKey(route, k));
+    }
+    EXPECT_EQ(route.ObjectCount(), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, stripe), 0u);
+}
+
+TEST(ObjectRouteTest,
+     ConcurrentGrowShrinkReadsAndCursorsAcrossIncrementalLinearHashing) {
+    ObjectRoute route;
+    const size_t target_stripe = ObjectRouteTestPeer::StripeIndex("conc_lin_0");
+    constexpr size_t kKeys = 2800;
+    const auto keys = CollectKeysInStripe(target_stripe, "conc_lin_", kKeys);
+
+    // Publish an anchor key and record its stable slot/key addresses.
+    ASSERT_NE(PublishObject(route, keys[0]), 0u);
+    const route::KeySlot* anchor_slot = nullptr;
+    const std::string* anchor_key_ptr = nullptr;
+    {
+        auto g = route.Read(keys[0]);
+        ASSERT_TRUE(g.has_value());
+        anchor_slot = &g->slot();
+        anchor_key_ptr = &g->key();
+    }
+
+    std::vector<std::string> direct_keys(keys.begin(), keys.begin() + 8);
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> reader_passes{0};
+    std::atomic<size_t> scanner_passes{0};
+    std::latch bg_ready(2);
+
+    std::thread reader([&]() {
+        bg_ready.count_down();
+        size_t iter = 0;
+        do {
+            const auto& batch = (iter++ & 1u) == 0 ? keys : direct_keys;
+            size_t hits = 0;
+            bool saw_anchor = false;
+            route.BatchRead(batch, [&](size_t idx, const ObjectMetadata&) {
+                ++hits;
+                if (idx == 0) {
+                    saw_anchor = true;
+                }
+            });
+            EXPECT_TRUE(saw_anchor);
+            EXPECT_LE(hits, batch.size());
+            reader_passes.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        } while (!stop.load(std::memory_order_acquire));
+    });
+
+    std::thread scanner([&]() {
+        bg_ready.count_down();
+        size_t iter = 0;
+        do {
+            std::unordered_set<std::string> seen;
+            if ((iter++ & 1u) == 0) {
+                for (auto object : route.ReadCursor()) {
+                    EXPECT_TRUE(seen.insert(object.key()).second)
+                        << "duplicate key visited by ReadCursor: "
+                        << object.key();
+                }
+            } else {
+                for (auto object : route.WriteCursor()) {
+                    EXPECT_TRUE(seen.insert(object.key()).second)
+                        << "duplicate key visited by WriteCursor: "
+                        << object.key();
+                }
+            }
+            EXPECT_TRUE(seen.contains(keys[0]));
+            scanner_passes.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        } while (!stop.load(std::memory_order_acquire));
+    });
+
+    bg_ready.wait();
+    std::barrier phase(2);
+    size_t concurrent_shrink_rounds = 0;
+    std::vector<std::thread> workers;
+    for (int c = 0; c < 2; ++c) {
+        workers.emplace_back([&, c]() {
+            for (int round = 0; round < 3; ++round) {
+                for (size_t i = 1 + static_cast<size_t>(c); i < keys.size();
+                     i += 2) {
+                    (void)PublishObject(route, keys[i]);
+                }
+                phase.arrive_and_wait();
+                size_t peak_buckets = 0;
+                if (c == 0) {
+                    peak_buckets = ObjectRouteTestPeer::StripeBucketCount(
+                        route, target_stripe);
+                    EXPECT_GE(peak_buckets, 2048u);
+                }
+                phase.arrive_and_wait();
+
+                for (size_t i = 1 + static_cast<size_t>(c); i < keys.size();
+                     i += 2) {
+                    (void)TearDownKey(route, keys[i]);
+                }
+                phase.arrive_and_wait();
+                if (c == 0) {
+                    const size_t low_buckets =
+                        ObjectRouteTestPeer::StripeBucketCount(route,
+                                                               target_stripe);
+                    EXPECT_LT(low_buckets, peak_buckets / 2);
+                    if (low_buckets < peak_buckets / 2) {
+                        ++concurrent_shrink_rounds;
+                    }
+                }
+                phase.arrive_and_wait();
+            }
+        });
+    }
+
+    for (auto& t : workers) {
+        t.join();
+    }
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    scanner.join();
+
+    EXPECT_EQ(concurrent_shrink_rounds, 3u);
+    EXPECT_GT(reader_passes.load(std::memory_order_relaxed), 0u);
+    EXPECT_GT(scanner_passes.load(std::memory_order_relaxed), 0u);
+
+    {
+        auto g = route.Read(keys[0]);
+        ASSERT_TRUE(g.has_value());
+        EXPECT_EQ(&g->slot(), anchor_slot);
+        EXPECT_EQ(&g->key(), anchor_key_ptr);
+    }
+
+    for (const auto& k : keys) {
+        (void)PublishObject(route, k);
+    }
+    EXPECT_EQ(route.ObjectCount(), keys.size());
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), keys.size());
+    for (const auto& k : keys) {
+        ASSERT_TRUE(TearDownKey(route, k));
+    }
+    EXPECT_EQ(route.ObjectCount(), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, target_stripe), 0u);
 }
 
 }  // namespace

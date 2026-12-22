@@ -206,7 +206,8 @@ class XpuEngineTest : public ::testing::TestWithParam<Params> {
         opts.location = location;
         ASSERT_TRUE(engine.allocateLocalMemory(out, kLength, opts).ok());
         ASSERT_NE(*out, nullptr);
-        opts.type = registration;
+        EXPECT_EQ(opts.type, UNSPEC);
+        if (registration != UNSPEC) opts.type = registration;
         ASSERT_TRUE(engine.registerLocalMemory({*out}, {kLength}, opts).ok());
         EXPECT_EQ(TransferEngineImplTestPeer::hasXpuTag(engine, *out),
                   &engine != a_.get() || local_xpu_);
@@ -286,6 +287,31 @@ TEST_P(XpuEngineTest, DefaultRegistrationSelectsLocalXpuCopy) {
     auto route = TransferEngineImplTestPeer::route(*a_, request);
     EXPECT_EQ(route.transport, XPU);
     EXPECT_TRUE(route.staging_params.empty());
+}
+
+// The generic allocator chosen for an unspecified host or XPU allocation does
+// not limit its registration (or mutate opts.type on failure): both buffers
+// still carry XpuTransport for copies and staging.
+TEST_P(XpuEngineTest, DefaultAllocationRegistersEveryTransport) {
+    MemoryOptions bad_opts;
+    bad_opts.location = "xpu:invalid";
+    void* bad_device = nullptr;
+    EXPECT_FALSE(a_->allocateLocalMemory(&bad_device, kLength, bad_opts).ok());
+    EXPECT_EQ(bad_opts.type, UNSPEC);
+
+    for (const char* location : {"cpu:0", "xpu:0"}) {
+        SCOPED_TRACE(location);
+        MemoryOptions opts;
+        opts.location = location;
+        void* buffer = nullptr;
+        ASSERT_TRUE(a_->allocateLocalMemory(&buffer, kLength, opts).ok());
+        EXPECT_EQ(opts.type, UNSPEC);
+        ASSERT_TRUE(a_->registerLocalMemory({buffer}, {kLength}, opts).ok());
+        EXPECT_EQ(TransferEngineImplTestPeer::hasXpuTag(*a_, buffer),
+                  local_xpu_);
+        EXPECT_TRUE(a_->unregisterLocalMemory(buffer, kLength).ok());
+        EXPECT_TRUE(a_->freeLocalMemory(buffer).ok());
+    }
 }
 
 // A process-local VRAM->VRAM request routes to XpuTransport (gpu_to_gpu) with
@@ -534,9 +560,7 @@ class XpuIpcEngineTest
         opts.location = location;
         ASSERT_TRUE(engine.allocateLocalMemory(out, kLength, opts).ok());
         ASSERT_NE(*out, nullptr);
-        // allocateLocalMemory picks a concrete transport in opts.type; register
-        // with every transport so the buffer carries the XPU tag and handle.
-        opts.type = UNSPEC;
+        EXPECT_EQ(opts.type, UNSPEC);
         ASSERT_TRUE(engine.registerLocalMemory({*out}, {kLength}, opts).ok());
         EXPECT_TRUE(TransferEngineImplTestPeer::hasXpuTag(engine, *out));
     }

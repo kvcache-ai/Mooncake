@@ -10,7 +10,7 @@
 :maxdepth: 1
 :hidden:
 
-http-service
-conductor-indexer
-store-rs-admin
+Mooncake Store <http-service>
+Conductor Indexer <conductor-indexer>
+Store-RS Admin <store-rs-admin>
 :::

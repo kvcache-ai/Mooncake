@@ -518,11 +518,45 @@ struct ObjectMetadata {
     static std::chrono::system_clock::time_point ComputeSoftPinDeadline(
         const std::chrono::system_clock::time_point& now,
         std::chrono::milliseconds ttl) {
+        if (ttl <= std::chrono::milliseconds::zero()) {
+            return now;
+        }
         const auto max_time = std::chrono::system_clock::time_point::max();
-        const auto headroom = max_time - now;
+        const auto epoch = std::chrono::system_clock::time_point{};
+        if (now >= epoch) {
+            const auto headroom = max_time - now;
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(headroom);
+            return ttl > remaining ? max_time : now + ttl;
+        }
+        // For pre-epoch `now`, `max_time - now` would overflow rep. Step
+        // toward `epoch` by at most `max_span` first so every subtraction stays
+        // within representable range.
+        const auto max_span =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                max_time.time_since_epoch());
+        if (ttl <= max_span) {
+            return now + ttl;
+        }
+        const auto advanced = now + max_span;
+        const auto past_span = ttl - max_span;
+        if (advanced >= epoch) {
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(max_time -
+                                                                      advanced);
+            return past_span > remaining ? max_time : advanced + past_span;
+        }
+        // `advanced` can remain below `epoch` only by < 1ms when `now` is
+        // within 1ms of `time_point::min()`.
+        if (past_span <= std::chrono::milliseconds(1)) {
+            return advanced + past_span;
+        }
+        const auto crossed = advanced + std::chrono::milliseconds(1);
+        const auto rest = past_span - std::chrono::milliseconds(1);
         const auto remaining =
-            std::chrono::duration_cast<std::chrono::milliseconds>(headroom);
-        return ttl > remaining ? max_time : now + ttl;
+            std::chrono::duration_cast<std::chrono::milliseconds>(max_time -
+                                                                  crossed);
+        return rest > remaining ? max_time : crossed + rest;
     }
 
     std::optional<std::chrono::system_clock::time_point>

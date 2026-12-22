@@ -133,6 +133,27 @@ Intel DPC++ compiler (`CXX=icpx`). In this build,
 `--backend=tent --seg_type=VRAM` allocates XPU device memory. `--local_gpu_id`
 works as in Section 3.4.
 
+For XPU-to-XPU runs between two processes:
+
+```bash
+source /opt/intel/oneapi/setvars.sh
+
+# Target on GPU 1
+./tebench --backend=tent --seg_type=VRAM --local_gpu_id=1
+
+# Initiator on GPU 0, using the printed segment name
+./tebench --backend=tent --seg_type=VRAM --local_gpu_id=0 \
+  --target_seg_name=<SEG_NAME_FROM_TARGET> --op_type=read --duration=5
+```
+
+Leave `--xport_type` empty so the engine chooses the path per request.
+The engine then registers XPU buffers with every enabled transport: XPU IPC
+between processes on one node, dma-buf RDMA when the NIC accepts XPU memory,
+or host staging otherwise (see the XPU notes in the build guide). An explicit
+`--xport_type` registers the buffer with that transport only and fails when
+it cannot register XPU memory. `--seg_type_mix=dram,vram` also works with XPU
+memory; the NVLink example in Section 5.8 requires CUDA.
+
 A `file://<path>` target segment name makes the initiator transfer to and from
 a local file, so no target process is needed. Create the file first; it must
 cover `--target_offset` plus `max_num_threads * max_block_size *
@@ -295,7 +316,7 @@ dropping targets from the result.
 phases, pass `--split_output_jsonl=<path>` on the **initiator**. Default is
 empty: the transfer loop is unchanged, with no extra clocks or I/O.
 
-When set, each completed transfer appends one JSON line:
+With split logging enabled, each completed non-parallel batch appends one JSON line:
 
 ```json
 {"block_size":4096,"batch_size":1,"warmup":false,"submit_us":2.613,"wait_us":10.874,"polls":901}
@@ -309,11 +330,17 @@ When set, each completed transfer appends one JSON line:
 | `wait_us` | Time from submit return until the batch reports COMPLETED, in microseconds with ns precision |
 | `polls` | Number of status polls in that wait |
 
-The file is opened once as `std::ofstream` and written with stream buffering.
-Filter on `warmup` when summarizing; warmup includes one-time costs such as
-connection setup. This log is for
-control-path analysis. Do not treat `wait_us` or table `BW` as a substitute
-for an application poll interval.
+For ordinary batches, Classic and TENT start timing after batch allocation and
+request construction and record completion before logging or releasing the
+batch. To reproduce Tx percentiles, exclude warmup rows and compute percentiles
+of the per-row sums of `submit_us + wait_us`. Buffered log writes can still
+delay the next batch, increasing `Avg Lat` and reducing `BW`.
+
+Batches accepted for parallel submission use one timer for the entire parallel
+call, including sub-batch setup and cleanup. Their submit and wait phases can
+overlap, so they emit no split row. Batches below the parallel threshold use
+ordinary timing. Neither `wait_us` nor table `BW` measures an application's
+poll interval.
 
 ```bash
 ./tebench \
@@ -321,6 +348,43 @@ for an application poll interval.
   --backend=classic \
   --op_type=read \
   --split_output_jsonl=submit-wait.jsonl
+```
+
+### 4.5 Cold Path
+
+The table reports steady state only. `--cold_path` instead measures the
+one-off costs of a process once and prints them as a single `[cold]` line:
+
+```text
+[cold] role=initiator engine_init_us=... alloc_us=... register_us=... open_segment_us=... first_us=... second_us=... steady_batches=... steady_p50_us=... first_minus_steady_us=... unregister_us=... free_us=...
+```
+
+| Field | Meaning |
+| ----- | ------- |
+| `engine_init_us` | Creating and initializing the transfer engine |
+| `alloc_us`, `register_us` | Allocating the buffers and registering them, summed over buffers. DRAM pages are first touched on their NUMA node during allocation, so registration does not include page faults |
+| `open_segment_us` | Opening the target segments and reading their buffer lists |
+| `first_us`, `second_us` | The first and second transfer to the target |
+| `steady_batches`, `steady_p50_us` | Transfers and their median after `--warmup_ms`, over `--duration` seconds |
+| `first_minus_steady_us` | `first_us` minus `steady_p50_us`, the one-off cost of the first transfer |
+| `unregister_us`, `free_us` | Unregistering and freeing the buffers when the process exits. With Classic TE shared-memory buffers, `freeSharedMemory` does both, so `unregister_us` is 0 and `free_us` includes unregistration |
+
+The initiator uses one thread and `--start_block_size` and
+`--start_batch_size`, and requires `--op_type=read` or `write` and a positive
+`--duration`. It rejects `--check_consistency`, `--target_access=random`, QoS
+and workload classes, `--deadline_us`, `--deadline_tight_threads`,
+`--request_interval_us`, `--tent_intent_type`, `--result_output_jsonl` and
+`--qos_output_jsonl`. The target
+prints its setup and teardown phases as one `role=target` line when it exits.
+A run that fails prints no `[cold]` line. Start a new target for every run to
+measure the first transfer to a new peer. Combine with
+`--split_output_jsonl` to split each transfer, including the first, into
+submit and wait.
+
+```bash
+./tebench --backend=tent --total_buffer_size=1073741824 --cold_path
+./tebench --target_seg_name=<SEG> --backend=tent --op_type=write \
+  --total_buffer_size=1073741824 --cold_path
 ```
 
 ## 5. Runtime Configuration
