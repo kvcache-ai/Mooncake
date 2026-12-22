@@ -1125,7 +1125,8 @@ class Client {
         const std::string& master_server_entry,
         const std::shared_ptr<TransferEngine>& transfer_engine,
         std::map<std::string, std::string> labels, const std::string& tenant_id,
-        std::shared_ptr<NVMeoFInitiator> nof_initiator);
+        std::shared_ptr<NVMeoFInitiator> nof_initiator,
+        std::optional<size_t> global_segment_size = std::nullopt);
 
     /**
      * @brief Internal helper functions for initialization and data transfer

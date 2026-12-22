@@ -17,6 +17,10 @@
 #include <string>
 #include <thread>
 
+#ifdef USE_MEMFABRIC
+#include "config.h"
+#include "transfer_engine.h"
+#endif
 #include "test_server_helpers.h"
 #include "error.h"
 #ifdef STORE_USE_ETCD
@@ -307,6 +311,35 @@ class ScopedEnvVar {
     std::string previous_;
     bool had_previous_ = false;
 };
+
+#ifdef USE_MEMFABRIC
+TEST(RealClientAutoPortRetryTest, MemFabricCapacityConflictIsNotRetryable) {
+    ScopedEnvVar tent_mode("MC_USE_TENT", "1");
+    if (!TransferEngine().isUsingTent()) GTEST_SKIP() << "Requires TENT";
+    ScopedEnvVar config("MC_TENT_CONF", R"({"transports":{
+        "memfabric":{"enable":true,"standalone":true},
+        "ascend_direct":{"enable":false}}})");
+    InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+
+    for (const char* name : {"device_rdma", "device_sdma", "device_urma"}) {
+        SCOPED_TRACE(name);
+        ScopedEnvVar protocol("MF_STORE_PROTOCOL", name);
+        for (const bool provider : {false, true}) {
+            auto client = RealClient::create();
+            auto& identity = globalConfig().memfabric_provider;
+            const bool previous = identity;
+            identity = provider;
+            auto result = client->setup_internal("127.0.0.1", P2PHANDSHAKE,
+                                                 provider ? 0 : 4096, 0, "ascend",
+                                                 "", master.master_address());
+            identity = previous;
+            ASSERT_FALSE(result.has_value());
+            EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+        }
+    }
+}
+#endif
 
 TEST(RealClientAutoPortRetryTest,
      MetadataWriteFailureDoesNotRetryWithAnotherStorePort) {

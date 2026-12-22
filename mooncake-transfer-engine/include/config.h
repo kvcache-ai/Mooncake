@@ -289,6 +289,7 @@ struct GlobalConfig {
     bool use_rdma_dc = false;
     size_t rdma_dc_num_dci = 4;  // valid range [1, 64]
     RdmaDcDciSelection rdma_dc_dci_selection = RdmaDcDciSelection::PEER_HASH;
+    bool memfabric_provider = false;  // Set only by the mooncake_client entry.
 };
 
 struct RpcCommunicatorConfig {

@@ -13,6 +13,9 @@
 // limitations under the License.
 
 #include "tent/transfer_engine.h"
+#ifdef USE_MEMFABRIC
+#include "tent/transport/memfabric/memfabric_transport.h"
+#endif
 #include "tent/common/config.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/runtime/topology.h"
@@ -266,6 +269,16 @@ Status TransferEngine::transferSyncArrays(
 }
 
 bool TransferEngine::available() const { return impl_->available(); }
+
+TransferEngine::MemFabricRole TransferEngine::memFabricRole() const {
+#ifdef USE_MEMFABRIC
+    const auto* transport = dynamic_cast<const MemFabricTransport*>(
+        impl_->transport_list_[MEMFABRIC].get());
+    if (transport && transport->isProvider()) return MemFabricRole::Provider;
+    if (transport && transport->isProxy()) return MemFabricRole::Proxy;
+#endif
+    return MemFabricRole::Normal;
+}
 
 const std::string TransferEngine::getSegmentName() const {
     return impl_->getSegmentName();

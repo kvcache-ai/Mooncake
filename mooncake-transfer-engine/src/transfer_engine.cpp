@@ -791,6 +791,10 @@ int TransferEngine::init(const std::string& metadata_conn_string,
         }
 #endif
 #ifdef USE_MEMFABRIC
+        const bool provider = globalConfig().memfabric_provider;
+        config->set("transports/memfabric/provider", provider);
+        // Leave standalone absent on embedded clients so MC_TENT_CONF wins.
+        if (provider) config->set("transports/memfabric/standalone", true);
         config->set("transports/memfabric/store_te_init",
                     globalConfig().ascend_store_te_init);
 #endif

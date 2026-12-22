@@ -18,6 +18,8 @@ namespace mooncake {
 namespace tent {
 
 namespace {
+constexpr uint32_t kProviderFlag = 1U << 28;
+constexpr uint32_t kProxyFlag = 1U << 29;
 
 // Must match SMEM Trans's NPU page alignment. All native registration
 // boundaries are multiples of this size, including ranges on remote peers.
@@ -210,6 +212,14 @@ Status MemFabricTransport::loadConfig(const std::shared_ptr<Config>& conf) {
     const bool store =
         conf && conf->get("transports/memfabric/store_te_init", false);
     const auto protocol = memfabric_get_protocol(store);
+    deployment_flags_ = 0;
+    if (store && conf->get("transports/memfabric/standalone", false) &&
+        (protocol == "device_rdma" || protocol == "device_sdma" ||
+         protocol == "device_urma") &&
+        !conf->get("transports/memfabric/gva/enabled", false)) {
+        const bool provider = conf->get("transports/memfabric/provider", false);
+        deployment_flags_ = provider ? kProviderFlag : kProxyFlag;
+    }
     if (protocol.empty()) {
         return Status::InvalidArgument(
             store ? "MF_STORE_PROTOCOL or MF_PROTOCOL must be set" LOC_MARK
@@ -366,7 +376,25 @@ Status MemFabricTransport::finishInstall() {
     return Status::OK();
 }
 
+bool MemFabricTransport::isProxy() const {
+    return deployment_flags_ == kProxyFlag;
+}
+
+bool MemFabricTransport::isProvider() const {
+    return deployment_flags_ == kProviderFlag;
+}
+
+uint32_t MemFabricTransport::transFlags() const {
+    // SDMA keeps ordinary Trans entities for shared memory on both Store roles.
+    return config_.data_op_type == SMEMB_DATA_OP_SDMA ? 0U : deployment_flags_;
+}
+
+bool MemFabricTransport::useProviderService() const {
+    return transFlags() == kProviderFlag;
+}
+
 Status MemFabricTransport::bindDevice() const {
+    if (useProviderService()) return Status::OK();
     if (config_.device_id < 0 ||
         aclrtSetDevice(config_.device_id) != ACL_ERROR_NONE)
         return Status::InternalError(
@@ -382,15 +410,17 @@ Status MemFabricTransport::initializeLocked() {
         return Status::InternalError("MemFabric is not available" LOC_MARK);
     if (handle_) return bindDevice();
 
-    // Registration runs on the caller's device-bound thread, unlike the
-    // framework's initialization timeout thread. Do not guess a device here.
-    int32_t device_id = -1;
-    if (aclrtGetDevice(&device_id) != ACL_ERROR_NONE || device_id < 0) {
+    // Only a provider delegates device selection to the multi-device server.
+    int32_t device_id = 0;
+    if (!useProviderService() &&
+        (aclrtGetDevice(&device_id) != ACL_ERROR_NONE || device_id < 0)) {
         LOG(ERROR) << "aclrtGetDevice failed, device may be not set";
         return Status::InternalError(
             "aclrtGetDevice failed, device may be not set" LOC_MARK);
     }
-    LOG(INFO) << "aclrtGetDevice: device_id=" << device_id;
+    const uint32_t flags = transFlags();
+    LOG(INFO) << "MemFabric provider=" << isProvider()
+              << " device=" << device_id;
 
     {
         std::lock_guard<std::mutex> lock(g_init_mutex_);
@@ -407,7 +437,7 @@ Status MemFabricTransport::initializeLocked() {
         MemFabricUnderApi::SmemSetLogLevel(config_.log_level);
 
         if (g_init_ref_.load() == 0) {
-            auto ret = MemFabricUnderApi::SmemTransInit(device_id, 0);
+            auto ret = MemFabricUnderApi::SmemTransInit(device_id, flags);
             LOG(INFO) << "smem_trans_init: ret=" << ret
                       << ", ref=" << g_init_ref_.load();
             if (ret != 0) {
@@ -430,6 +460,7 @@ Status MemFabricTransport::initializeLocked() {
         return Status::InternalError("smem_trans_config_init failed" LOC_MARK);
     }
     cfg.role = SMEM_TRANS_BOTH;
+    cfg.flags = flags;
     cfg.deviceId = device_id;
     cfg.dataOpType = config_.data_op_type.value();
 
@@ -971,7 +1002,8 @@ Status MemFabricTransport::addMemoryBuffer(std::vector<BufferDesc>& desc_list,
 
     const bool local_sdma = config_.data_op_type == SMEMB_DATA_OP_SDMA &&
                             options.perm == kLocalReadWrite;
-    if (local_sdma) {
+    if (local_sdma ||
+        (useProviderService() && options.perm == kLocalReadWrite)) {
         for (auto& desc : desc_list) {
             if (std::find(desc.transports.begin(), desc.transports.end(),
                           MEMFABRIC) == desc.transports.end())
@@ -981,6 +1013,11 @@ Status MemFabricTransport::addMemoryBuffer(std::vector<BufferDesc>& desc_list,
         return Status::OK();
     }
 
+    if (useProviderService()) {
+        for (const auto& desc : desc_list)
+            if (desc.location.rfind("npu", 0) == 0)
+                return Status::InvalidArgument("Provider requires host memory");
+    }
     std::vector<std::pair<uint64_t, uint64_t>> ranges(desc_list.size());
     for (size_t i = 0; i < desc_list.size(); ++i)
         CHECK_STATUS(alignedBufferRange(desc_list[i], ranges[i].first,
@@ -999,6 +1036,17 @@ Status MemFabricTransport::addMemoryBuffer(std::vector<BufferDesc>& desc_list,
         }
     }
     ranges.resize(merged_count);
+    if (useProviderService()) {
+        const auto initial = registered_ranges_.begin();
+        if (initial == registered_ranges_.end()
+                ? ranges.size() != 1
+                : ranges.front().first < initial->first ||
+                      ranges.back().second > initial->second) {
+            return Status::InvalidArgument(
+                "MemFabric provider supports one registered host range per "
+                "Trans handle" LOC_MARK);
+        }
+    }
 
     size_t registered_gaps = 0;
     for (size_t range_index = 0; range_index < ranges.size(); ++range_index) {
@@ -1051,7 +1099,7 @@ Status MemFabricTransport::removeMemoryBuffer(BufferDesc& desc) {
         return gva_->unpublish(reinterpret_cast<void*>(desc.addr), desc.length);
     }
     if (!handle_) return Status::OK();
-    if (config_.data_op_type == SMEMB_DATA_OP_SDMA &&
+    if ((config_.data_op_type == SMEMB_DATA_OP_SDMA || useProviderService()) &&
         desc.permission == kLocalReadWrite)
         return Status::OK();
     CHECK_STATUS(bindDevice());

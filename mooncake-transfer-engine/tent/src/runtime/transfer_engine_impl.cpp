@@ -43,6 +43,9 @@
 #include "tent/metrics/tent_metrics.h"
 #include "tent/metrics/config_loader.h"
 #include "tent/transport/hp_tcp/hp_tcp_protocol.h"
+#ifdef USE_MEMFABRIC
+#include "tent/transport/memfabric/memfabric_transport.h"
+#endif
 #ifdef USE_XPU
 #include "tent/transport/xpu/xpu_transport.h"
 #endif
@@ -116,6 +119,8 @@ struct PreservedTentConfigOverrides {
     std::optional<bool> ascend_store_te_init;
     std::optional<bool> ascend_fabric_mem;
     std::optional<bool> ascend_standalone_pairwise;
+    std::optional<bool> memfabric_standalone;
+    std::optional<bool> memfabric_provider;
     std::optional<bool> memfabric_store_te_init;
 };
 
@@ -256,6 +261,10 @@ PreservedTentConfigOverrides captureExplicitTransferEngineConfig(
         config, "transports/ascend_direct/fabric_mem", false);
     preserved.ascend_standalone_pairwise = captureExplicitConfigValue(
         config, "transports/ascend_direct/standalone_pairwise", false);
+    preserved.memfabric_standalone = captureExplicitConfigValue(
+        config, "transports/memfabric/standalone", false);
+    preserved.memfabric_provider = captureExplicitConfigValue(
+        config, "transports/memfabric/provider", false);
     preserved.memfabric_store_te_init = captureExplicitConfigValue(
         config, "transports/memfabric/store_te_init", false);
     return preserved;
@@ -305,6 +314,10 @@ void restoreExplicitTransferEngineConfig(
     restoreExplicitConfigValue(config,
                                "transports/ascend_direct/standalone_pairwise",
                                preserved.ascend_standalone_pairwise);
+    restoreExplicitConfigValue(config, "transports/memfabric/standalone",
+                               preserved.memfabric_standalone);
+    restoreExplicitConfigValue(config, "transports/memfabric/provider",
+                               preserved.memfabric_provider);
     restoreExplicitConfigValue(config, "transports/memfabric/store_te_init",
                                preserved.memfabric_store_te_init);
 }
@@ -543,6 +556,11 @@ Status TransferEngineImpl::construct() {
                                              topology_, conf_);
             if (!status.ok()) {
                 const bool required =
+#ifdef USE_MEMFABRIC
+                    (transport_index == static_cast<size_t>(MEMFABRIC) &&
+                     conf_->get("transports/memfabric/store_te_init", false) &&
+                     conf_->get("transports/memfabric/standalone", false)) ||
+#endif
                     (mnnvl_config_.require_fabric &&
                      transport_index == static_cast<size_t>(MNNVL)) ||
                     (hp_tcp_transport_config_.enabled &&
@@ -1321,6 +1339,16 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                         }
                         return s;
                     }
+#ifdef USE_MEMFABRIC
+                    if (type == MEMFABRIC) {
+                        auto* mf = dynamic_cast<MemFabricTransport*>(
+                            transport_list_[type].get());
+                        if (mf && mf->isProvider()) {
+                            rollbackRegisteredTransports();
+                            return s;
+                        }
+                    }
+#endif
                     if (type == HP_TCP && hp_tcp_required) return s;
                     if (type == FABRIC && fabric_required) {
                         rollbackRegisteredTransports();

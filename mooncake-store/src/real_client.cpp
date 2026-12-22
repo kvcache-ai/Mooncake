@@ -1187,7 +1187,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         auto client_result = mooncake::Client::CreateWithError(
             this->local_hostname, resolved_metadata_server, protocol,
             device_name, resolved_master_server_addr, transfer_engine,
-            {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator);
+            {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator,
+            global_segment_size);
         if (!client_result) {
             const auto failure = client_result.error();
             LOG(ERROR) << "Failed to create client: error="
@@ -1223,7 +1224,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             auto client_result = mooncake::Client::CreateWithError(
                 this->local_hostname, resolved_metadata_server, protocol,
                 device_name, resolved_master_server_addr, transfer_engine,
-                {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator);
+                {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator,
+                global_segment_size);
             if (client_result) {
                 client_ = std::move(client_result.value());
                 success = true;
