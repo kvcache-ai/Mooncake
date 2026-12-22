@@ -10,6 +10,7 @@ from .errors import FormatMismatchError
 MC_CODEC_PREFIX = "__mc_codec__"
 DEFLATE_RAW_FORMAT_ID = "deflate-raw-v1"
 KV_CODEC_FORMAT_ID = "kv-codec-v1"
+CPU_INT4_G64_FORMAT_ID = "cpu-int4-g64-v1"
 
 COMPONENT_K = 0
 COMPONENT_V = 1

@@ -33,6 +33,7 @@ from .errors import (
 from .formats import (
     COMPONENT_K,
     COMPONENT_V,
+    CPU_INT4_G64_FORMAT_ID,
     DEFLATE_RAW_FORMAT_ID,
     KV_CODEC_FORMAT_ID,
     MANIFEST_HEADER_BYTES,
@@ -75,6 +76,7 @@ __all__ = [
     "BufferSpan",
     "COMPONENT_K",
     "COMPONENT_V",
+    "CPU_INT4_G64_FORMAT_ID",
     "CapacityExceededError",
     "CodecCapabilities",
     "CodecRegistry",

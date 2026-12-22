@@ -422,6 +422,7 @@ cleanup_migrated_python_staging() {
     rm -rf "${RESHARD_STAGING_DIR}"
     rm -rf "${MIGRATED_PYTHON_STAGING_DIR}/_engram"
     rm -f "${MIGRATED_PYTHON_STAGING_DIR}"/_engram_cuda.*.so
+    rm -f "${MIGRATED_PYTHON_STAGING_DIR}"/_cpu_int4.*.so
 }
 trap 'cleanup_migrated_python_staging; cleanup_conductor_smoke' EXIT
 cleanup_migrated_python_staging
@@ -439,6 +440,9 @@ cp -R "${STORE_FACADE_SOURCE_DIR}" "${STORE_FACADE_STAGING_DIR}"
 cp -R "${COMPRESSION_SOURCE_DIR}" "${COMPRESSION_STAGING_DIR}"
 cp -R "${RESHARD_SOURCE_DIR}" "${RESHARD_STAGING_DIR}"
 stage_engram_backend "$BUILD_ROOT" "$BUILD_DIR_ABS" "$MIGRATED_PYTHON_STAGING_DIR"
+if compgen -G "${BUILD_DIR_ABS}/mooncake-integration/_cpu_int4.*.so" >/dev/null; then
+    cp "${BUILD_DIR_ABS}/mooncake-integration"/_cpu_int4.*.so "${MIGRATED_PYTHON_STAGING_DIR}/"
+fi
 
 # CI only: remove build/ to free disk before python -m build.
 # FREE_BUILD_DIR=1 enables local cleanup; 0 preserves build dependencies and tests.
