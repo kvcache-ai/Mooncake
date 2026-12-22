@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -1270,6 +1271,18 @@ PGResult<void> MooncakeCommunicator::allGatherGpu(
     PG_TRY(
         initializeFailedRanksHint(failed_ranks_hint, failed_ranks_hint_count));
     const int active_size = getSize();
+    char* direct_output = nullptr;
+#if defined(USE_CUDA)
+    // The input spans one slice and the output spans two. Compare distances
+    // without forming end pointers or doubling send_bytes.
+    if (initial_size_ == 2 && max_group_size_ == 2 && active_size == 2) {
+        const auto src = reinterpret_cast<uintptr_t>(send_buffer);
+        const auto dst = reinterpret_cast<uintptr_t>(recv_buffer);
+        const bool disjoint =
+            src < dst ? dst - src >= send_bytes : (src - dst) / 2 >= send_bytes;
+        if (disjoint) direct_output = static_cast<char*>(recv_buffer);
+    }
+#endif
     worker_->putTaskCuda(
         OpType::AllGather, send_bytes, 0, meta_, stream, failed_ranks_hint,
         [=](void* dst, size_t pos, size_t size, cudaStream_t enqueue_stream) {
@@ -1281,7 +1294,8 @@ PGResult<void> MooncakeCommunicator::allGatherGpu(
             copyPeerSlicesDevice(static_cast<char*>(recv_buffer) + pos,
                                  send_bytes, src, size, size, active_size,
                                  meta_->activeRanks, enqueue_stream);
-        });
+        },
+        direct_output);
     return {};
 }
 
