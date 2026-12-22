@@ -360,33 +360,32 @@ tl::expected<bool, ErrorCode> WarmupLeadership(
     }
 }
 
-void SetRuntimeState(MasterAdminServer& admin_server,
-                     MasterRuntimeState state) {
-    admin_server.SetRuntimeState(state);
+void SetRuntimeState(AdminRuntime& admin_runtime, MasterRuntimeState state) {
+    admin_runtime.SetRuntimeState(state);
     LOG(INFO) << "Master runtime state -> " << MasterRuntimeStateToString(state)
               << ", role=" << MasterRuntimeRoleToString(state);
 }
 
 std::future<void> ActivateServingState(
-    MasterAdminServer& admin_server,
+    AdminRuntime& admin_runtime,
     const std::shared_ptr<WrappedMasterService>& service,
     LeaderLabelReconciler& label_reconciler) {
     // RFC #4700 slice 1: the promotion restore already moved the service
     // Constructed -> Recovering -> Ready; this is the Ready -> Serving
     // edge, taken only after readiness is published.
     service->ActivateServing();
-    auto drained = admin_server.SetServiceDelegate(
+    auto drained = admin_runtime.SetServiceDelegate(
         WrappedMasterService::MakeAdminServicePort(service));
-    admin_server.SetServiceAvailable(true);
-    SetRuntimeState(admin_server, MasterRuntimeState::kServing);
+    admin_runtime.SetServiceAvailable(true);
+    SetRuntimeState(admin_runtime, MasterRuntimeState::kServing);
     label_reconciler.SetLeader(true);
     return drained;
 }
 
-void DeactivateServingState(MasterAdminServer& admin_server,
+void DeactivateServingState(AdminRuntime& admin_runtime,
                             LeaderLabelReconciler& label_reconciler) {
-    admin_server.SetServiceAvailable(false);
-    admin_server.SetServiceDelegate(nullptr);
+    admin_runtime.SetServiceAvailable(false);
+    admin_runtime.SetServiceDelegate(nullptr);
     label_reconciler.SetLeader(false);
 }
 
@@ -398,21 +397,21 @@ void StopLeadershipMonitor(std::unique_ptr<LeadershipMonitorHandle>& monitor) {
     monitor.reset();
 }
 
-void UpdateObservedLeader(MasterAdminServer& admin_server,
+void UpdateObservedLeader(AdminRuntime& admin_runtime,
                           StandbyController& standby_controller,
                           const std::optional<MasterView>& leader_view) {
-    admin_server.SetObservedLeader(leader_view);
+    admin_runtime.SetObservedLeader(leader_view);
     standby_controller.UpdateObservedLeader(leader_view);
 }
 
-void ApplyCurrentView(MasterAdminServer& admin_server,
+void ApplyCurrentView(AdminRuntime& admin_runtime,
                       StandbyController& standby_controller,
                       const ViewChangeResult& wait_result) {
     if (!wait_result.current_view.has_value() &&
         (wait_result.changed || wait_result.timed_out)) {
         return;
     }
-    UpdateObservedLeader(admin_server, standby_controller,
+    UpdateObservedLeader(admin_runtime, standby_controller,
                          wait_result.current_view);
 }
 
@@ -440,34 +439,35 @@ ErrorCode ClaimProducerViewForServing(
     return storage.ClaimProducerView(view_version);
 }
 
-void EnterStandbyMode(MasterAdminServer& admin_server,
+void EnterStandbyMode(AdminRuntime& admin_runtime,
                       StandbyController& standby_controller,
                       const std::optional<MasterView>& leader_view) {
-    UpdateObservedLeader(admin_server, standby_controller, leader_view);
+    UpdateObservedLeader(admin_runtime, standby_controller, leader_view);
 
     auto err = standby_controller.StartStandby(leader_view);
     if (err != ErrorCode::OK) {
         LOG(WARNING) << "Failed to start standby replication: "
                      << toString(err);
-        SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
+        SetRuntimeState(admin_runtime, MasterRuntimeState::kStandby);
         return;
     }
 
-    SetRuntimeState(admin_server, standby_controller.GetStandbyRuntimeState());
-    admin_server.SetRuntimeStateProvider([&standby_controller] {
+    SetRuntimeState(admin_runtime, standby_controller.GetStandbyRuntimeState());
+    admin_runtime.SetRuntimeStateProvider([&standby_controller] {
         return standby_controller.GetStandbyRuntimeState();
     });
 }
 
 int RunSupervisorLoop(const HABackendSpec& spec,
                       const MasterServiceSupervisorConfig& config,
+                      AdminRuntime& admin_runtime,
                       MasterAdminServer& admin_server,
                       MetricsReporter& reporter,
                       StandbyController& standby_controller,
                       const std::function<bool()>& shutdown_requested) {
     auto label_reconciler = MakeLeaderLabelReconciler(config);
     label_reconciler.SetLeader(false);
-    SetRuntimeState(admin_server, MasterRuntimeState::kStarting);
+    SetRuntimeState(admin_runtime, MasterRuntimeState::kStarting);
 
     // Every supervisor-selected shutdown ends here without unwinding.
     // Returning would destroy the per-iteration coordinator, and the etcd
@@ -488,7 +488,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
     if (ShutdownObserved(shutdown_requested)) {
         return shutdown_exit("starting", ShutdownLease{});
     }
-    EnterStandbyMode(admin_server, standby_controller, std::nullopt);
+    EnterStandbyMode(admin_runtime, standby_controller, std::nullopt);
 
     while (true) {
         if (ShutdownObserved(shutdown_requested)) {
@@ -512,14 +512,14 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             if (ShutdownObserved(shutdown_requested)) {
                 return shutdown_exit("candidate", ShutdownLease{});
             }
-            SetRuntimeState(admin_server, MasterRuntimeState::kCandidate);
+            SetRuntimeState(admin_runtime, MasterRuntimeState::kCandidate);
 
             auto current_view = leader_coordinator.ReadCurrentView();
             if (ShutdownObserved(shutdown_requested)) {
                 return shutdown_exit("candidate", ShutdownLease{});
             }
             if (!current_view) {
-                EnterStandbyMode(admin_server, standby_controller,
+                EnterStandbyMode(admin_runtime, standby_controller,
                                  std::nullopt);
                 if (HandleSupervisorError("read current leader view",
                                           current_view.error(), spec.type)) {
@@ -528,7 +528,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 break;
             }
 
-            UpdateObservedLeader(admin_server, standby_controller,
+            UpdateObservedLeader(admin_runtime, standby_controller,
                                  current_view.value());
             if (!current_view.value().has_value()) {
                 if (ShutdownObserved(shutdown_requested)) {
@@ -540,7 +540,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     if (ShutdownObserved(shutdown_requested)) {
                         return shutdown_exit("candidate", ShutdownLease{});
                     }
-                    EnterStandbyMode(admin_server, standby_controller,
+                    EnterStandbyMode(admin_runtime, standby_controller,
                                      std::nullopt);
                     if (HandleSupervisorError("acquire leadership",
                                               acquire.error(), spec.type)) {
@@ -550,21 +550,21 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 }
 
                 if (acquire->observed_view.has_value()) {
-                    UpdateObservedLeader(admin_server, standby_controller,
+                    UpdateObservedLeader(admin_runtime, standby_controller,
                                          acquire->observed_view);
                 }
 
                 if (acquire->status == AcquireLeadershipStatus::ACQUIRED &&
                     acquire->session.has_value()) {
                     leadership_session = *acquire->session;
-                    admin_server.SetObservedLeader(leadership_session->view);
+                    admin_runtime.SetObservedLeader(leadership_session->view);
                     break;
                 }
 
                 if (ShutdownObserved(shutdown_requested)) {
                     return shutdown_exit("candidate", ShutdownLease{});
                 }
-                EnterStandbyMode(admin_server, standby_controller,
+                EnterStandbyMode(admin_runtime, standby_controller,
                                  acquire->observed_view);
                 std::optional<ViewVersionId> observed_version = std::nullopt;
                 if (acquire->observed_view.has_value()) {
@@ -579,11 +579,11 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     }
                     break;
                 }
-                ApplyCurrentView(admin_server, standby_controller, *wait);
+                ApplyCurrentView(admin_runtime, standby_controller, *wait);
                 continue;
             }
 
-            EnterStandbyMode(admin_server, standby_controller,
+            EnterStandbyMode(admin_runtime, standby_controller,
                              current_view.value());
             const auto& known_view = current_view.value().value();
             auto wait = leader_coordinator.WaitForViewChange(
@@ -595,7 +595,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 }
                 break;
             }
-            ApplyCurrentView(admin_server, standby_controller, *wait);
+            ApplyCurrentView(admin_runtime, standby_controller, *wait);
         }
 
         if (!leadership_session.has_value()) {
@@ -637,7 +637,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             return shutdown_exit("claim", term_lease);
         }
         if (claim_error != ErrorCode::OK) {
-            EnterStandbyMode(admin_server, standby_controller,
+            EnterStandbyMode(admin_runtime, standby_controller,
                              leadership_session->view);
             if (HandleLeadershipPhaseError(
                     "producer view claim failure", "claim producer view",
@@ -647,13 +647,13 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             continue;
         }
 
-        admin_server.SetRuntimeStateProvider({});
+        admin_runtime.SetRuntimeStateProvider({});
         auto promotion_ctx = standby_controller.PromoteStandbyAndExport();
         if (ShutdownObserved(shutdown_requested)) {
             return shutdown_exit("promotion", term_lease);
         }
         if (!promotion_ctx) {
-            EnterStandbyMode(admin_server, standby_controller,
+            EnterStandbyMode(admin_runtime, standby_controller,
                              leadership_session->view);
             if (HandleLeadershipPhaseError("standby promotion failure",
                                            "promote standby for serve",
@@ -686,7 +686,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                   << "applied_seq=" << applied_seq;
                     }
                 }
-                EnterStandbyMode(admin_server, standby_controller, leader_view);
+                EnterStandbyMode(admin_runtime, standby_controller,
+                                 leader_view);
             };
 
         if (renewal.Lost()) {
@@ -696,12 +697,12 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             return_to_standby(std::nullopt);
             LogLeadershipReleaseWarning("catch-up lease loss",
                                         release_term("catch_up_loss"));
-            admin_server.SetObservedLeader(std::nullopt);
+            admin_runtime.SetObservedLeader(std::nullopt);
             continue;
         }
 
         LOG(INFO) << "Entering warmup phase...";
-        SetRuntimeState(admin_server, MasterRuntimeState::kLeaderWarmup);
+        SetRuntimeState(admin_runtime, MasterRuntimeState::kLeaderWarmup);
         auto warmup_result = WarmupLeadership(
             leader_coordinator, *leadership_session, shutdown_requested);
         if (ShutdownObserved(shutdown_requested)) {
@@ -721,7 +722,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             LogLeadershipReleaseWarning("warmup expiration",
                                         release_term("warmup_expiry"));
             LOG(WARNING) << "Leadership expired during warmup phase";
-            admin_server.SetObservedLeader(std::nullopt);
+            admin_runtime.SetObservedLeader(std::nullopt);
             continue;
         }
 
@@ -768,13 +769,13 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 // captures wrapped_master_service by reference.
                 serving_state.RequestShutdown([] {});
                 reporter.RequestStop();
-                admin_server.SetServiceAvailable(false);
+                admin_runtime.SetServiceAvailable(false);
                 wrapped_master_service->RequestStopBatchOpLogPruningWorker();
                 worker_pool.reset();
                 StopLeadershipMonitor(monitor);
                 wrapped_master_service->StopBatchOpLogPruningWorker();
                 wrapped_master_service->StopBatchOpLogWriter();
-                DeactivateServingState(admin_server, label_reconciler);
+                DeactivateServingState(admin_runtime, label_reconciler);
                 if (admin_drained.valid()) admin_drained.wait();
                 // Local cleanup requests finish or time out before the lease
                 // release; a server that accepted a request whose reply was
@@ -802,8 +803,9 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 serving_state.RequestShutdown([&]() {
                     LOG(ERROR) << "Batch OpLog writer terminal: "
                                << toString(state.error);
-                    DeactivateServingState(admin_server, label_reconciler);
-                    SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
+                    DeactivateServingState(admin_runtime, label_reconciler);
+                    SetRuntimeState(admin_runtime,
+                                    MasterRuntimeState::kStandby);
                     wrapped_master_service
                         ->RequestStopBatchOpLogPruningWorker();
                     server.stop();
@@ -814,7 +816,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // service until the complete promotion context has been applied.
         // Keep the handoff until serving is established so restore failure
         // or a later lease loss can still resume from the applied cursor.
-        SetRuntimeState(admin_server, MasterRuntimeState::kRecovering);
+        SetRuntimeState(admin_runtime, MasterRuntimeState::kRecovering);
         // This review unit can replay and snapshot obligations but cannot yet
         // resume their Master lifecycle. Never serve after dropping that state.
         auto restore_result =
@@ -839,9 +841,9 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             LOG(ERROR) << "Standby restore failed: "
                        << toString(restore_result.error());
             release_service();
-            DeactivateServingState(admin_server, label_reconciler);
+            DeactivateServingState(admin_runtime, label_reconciler);
             return_to_standby(leadership_session->view);
-            SetRuntimeState(admin_server, MasterRuntimeState::kRecovering);
+            SetRuntimeState(admin_runtime, MasterRuntimeState::kRecovering);
             if (HandleLeadershipPhaseError("standby restore failure",
                                            "restore standby state",
                                            release_term("restore"),
@@ -858,15 +860,15 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             LOG(WARNING) << "Leadership expired during restore, applied_seq="
                          << promotion_ctx->applied_cursor.last_seq;
             release_service();
-            DeactivateServingState(admin_server, label_reconciler);
+            DeactivateServingState(admin_runtime, label_reconciler);
             return_to_standby(std::nullopt);
             LogLeadershipReleaseWarning("restore lease loss",
                                         release_term("restore_loss"));
-            admin_server.SetObservedLeader(std::nullopt);
+            admin_runtime.SetObservedLeader(std::nullopt);
             continue;
         }
 
-        SetRuntimeState(admin_server, MasterRuntimeState::kLeaderWarmup);
+        SetRuntimeState(admin_runtime, MasterRuntimeState::kLeaderWarmup);
 
         auto serve_preflight =
             leader_coordinator.RenewLeadership(*leadership_session);
@@ -877,7 +879,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         }
         if (!serve_preflight) {
             release_service();
-            DeactivateServingState(admin_server, label_reconciler);
+            DeactivateServingState(admin_runtime, label_reconciler);
             return_to_standby(leadership_session->view);
             if (HandleLeadershipPhaseError("serve preflight failure",
                                            "validate leadership before serving",
@@ -890,12 +892,12 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         }
         if (!serve_preflight.value()) {
             release_service();
-            DeactivateServingState(admin_server, label_reconciler);
+            DeactivateServingState(admin_runtime, label_reconciler);
             return_to_standby(std::nullopt);
             LogLeadershipReleaseWarning("serve preflight expiration",
                                         release_term("preflight_expiry"));
             LOG(WARNING) << "Leadership expired before entering serve phase";
-            admin_server.SetObservedLeader(std::nullopt);
+            admin_runtime.SetObservedLeader(std::nullopt);
             continue;
         }
 
@@ -909,7 +911,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                            << toString(pruning_error);
                 wrapped_master_service->StopBatchOpLogPruningWorker();
                 release_service();
-                DeactivateServingState(admin_server, label_reconciler);
+                DeactivateServingState(admin_runtime, label_reconciler);
                 return_to_standby(leadership_session->view);
                 if (HandleLeadershipPhaseError(
                         "batch OpLog pruning worker startup failure",
@@ -937,12 +939,13 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         auto leadership_monitor = leader_coordinator.StartLeadershipMonitor(
             *leadership_session,
-            [&server, &admin_server, &serving_state, &label_reconciler,
+            [&server, &admin_runtime, &serving_state, &label_reconciler,
              &wrapped_master_service](auto reason) {
                 serving_state.RequestShutdown([&]() {
-                    admin_server.SetServiceAvailable(false);
+                    admin_runtime.SetServiceAvailable(false);
                     label_reconciler.SetLeader(false);
-                    SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
+                    SetRuntimeState(admin_runtime,
+                                    MasterRuntimeState::kStandby);
                     LOG(INFO) << "Trying to stop server, reason="
                               << LeadershipLossReasonToString(reason);
                     wrapped_master_service
@@ -960,7 +963,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         }
         if (!leadership_monitor) {
             release_service();
-            DeactivateServingState(admin_server, label_reconciler);
+            DeactivateServingState(admin_runtime, label_reconciler);
             return_to_standby(leadership_session->view);
             if (HandleLeadershipPhaseError(
                     "serve monitor startup failure", "start leadership monitor",
@@ -975,9 +978,9 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         ServingShutdownTrigger shutdown_trigger(shutdown_requested, [&]() {
             reporter.RequestStop();
             serving_state.RequestShutdown([&]() {
-                admin_server.SetServiceAvailable(false);
+                admin_runtime.SetServiceAvailable(false);
                 label_reconciler.SetLeader(false);
-                SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
+                SetRuntimeState(admin_runtime, MasterRuntimeState::kStandby);
                 LOG(INFO) << "Trying to stop server, reason=shutdown requested";
                 wrapped_master_service->RequestStopBatchOpLogPruningWorker();
                 server.stop();
@@ -999,7 +1002,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             }
             StopLeadershipMonitor(leadership_monitor_handle);
             release_service();
-            DeactivateServingState(admin_server, label_reconciler);
+            DeactivateServingState(admin_runtime, label_reconciler);
             return_to_standby(std::nullopt);
             LogLeadershipReleaseWarning("serve startup cancellation",
                                         release_term("serve_start_cancel"));
@@ -1015,7 +1018,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             }
             StopLeadershipMonitor(leadership_monitor_handle);
             release_service();
-            DeactivateServingState(admin_server, label_reconciler);
+            DeactivateServingState(admin_runtime, label_reconciler);
             return_to_standby(leadership_session->view);
             auto err = release_term("serve_start_failure");
             if (err != ErrorCode::OK) {
@@ -1037,8 +1040,9 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     if (ShutdownObserved(shutdown_requested)) {
                         return;
                     }
-                    admin_drained = ActivateServingState(
-                        admin_server, wrapped_master_service, label_reconciler);
+                    admin_drained = ActivateServingState(admin_runtime,
+                                                         wrapped_master_service,
+                                                         label_reconciler);
                     // Serving owns the restored index now; drop the handoff
                     // so the standby copy is not held for the whole term.
                     promotion_ctx->metadata_store.reset();
@@ -1047,7 +1051,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 });
             } else {
                 serving_state.RequestShutdown([&]() {
-                    DeactivateServingState(admin_server, label_reconciler);
+                    DeactivateServingState(admin_runtime, label_reconciler);
                     server.stop();
                 });
             }
@@ -1088,7 +1092,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         StopLeadershipMonitor(leadership_monitor_handle);
         wrapped_master_service->StopBatchOpLogPruningWorker();
         wrapped_master_service->StopBatchOpLogWriter();
-        DeactivateServingState(admin_server, label_reconciler);
+        DeactivateServingState(admin_runtime, label_reconciler);
         if (admin_drained.valid()) admin_drained.wait();
         wrapped_master_service->StopHttpMetadataCleanup();
         auto err = release_term("serving");
@@ -1104,10 +1108,10 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             return_to_standby(current_view ? current_view.value()
                                            : std::nullopt);
         } else if (current_view) {
-            EnterStandbyMode(admin_server, standby_controller,
+            EnterStandbyMode(admin_runtime, standby_controller,
                              current_view.value());
         } else {
-            EnterStandbyMode(admin_server, standby_controller, std::nullopt);
+            EnterStandbyMode(admin_runtime, standby_controller, std::nullopt);
         }
     }
 
@@ -1154,7 +1158,7 @@ int MasterServiceSupervisor::Start() {
     }
     if (metrics.enabled) reporter.Start();
     const int result =
-        RunSupervisorLoop(*spec, config_, admin_server, reporter,
+        RunSupervisorLoop(*spec, config_, admin_runtime, admin_server, reporter,
                           *standby_controller, shutdown_requested_);
     reporter.RequestStop();
     admin_server.Stop();

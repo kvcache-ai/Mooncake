@@ -158,10 +158,10 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         // not have to special-case.
         wrapped_->MarkReadyForServing();
         wrapped_->ActivateServing();
-        admin_server_->SetRuntimeState(ha::MasterRuntimeState::kServing);
-        admin_server_->SetServiceDelegate(
+        admin_runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+        admin_runtime_.SetServiceDelegate(
             WrappedMasterService::MakeAdminServicePort(wrapped_));
-        admin_server_->SetServiceAvailable(true);
+        admin_runtime_.SetServiceAvailable(true);
 
         sibling_services_ = std::make_unique<SiblingRpcServices>();
         RegisterRpcService(*server_, *wrapped_);

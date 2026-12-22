@@ -486,10 +486,7 @@ WrappedMasterService::BatchGetReplicaListForAdmin(
 tl::expected<GetReplicaListResponse, ErrorCode>
 WrappedMasterService::GetReplicaListForAdmin(const std::string& key,
                                              const std::string& tenant_id) {
-    return execute_rpc(
-        "GetReplicaListForAdmin",
-        [&] { return admin_adapter_.GetReplicaListForAdmin(key, tenant_id); },
-        [&](auto& timer) { timer.LogRequest("key=", key); }, [] {}, [] {});
+    return admin_adapter_.GetReplicaListForAdmin(key, tenant_id);
 }
 
 std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>

@@ -2,12 +2,8 @@
 
 #include <atomic>
 #include <cstdint>
-#include <functional>
-#include <future>
 #include <memory>
-#include <optional>
 #include <string>
-#include <utility>
 
 #include <ylt/coro_http/coro_http_server.hpp>
 
@@ -30,24 +26,6 @@ class MasterAdminServer {
     bool Start();
 
     void Stop();
-
-    void SetRuntimeState(ha::MasterRuntimeState state) {
-        runtime_.SetRuntimeState(state);
-    }
-    void SetRuntimeStateProvider(
-        std::function<ha::MasterRuntimeState()> provider) {
-        runtime_.SetRuntimeStateProvider(std::move(provider));
-    }
-    void SetObservedLeader(const std::optional<ha::MasterView>& leader_view) {
-        runtime_.SetObservedLeader(leader_view);
-    }
-    std::future<void> SetServiceDelegate(
-        std::shared_ptr<AdminServicePort> service) {
-        return runtime_.SetServiceDelegate(std::move(service));
-    }
-    void SetServiceAvailable(bool available) {
-        runtime_.SetServiceAvailable(available);
-    }
 
    private:
     std::string BuildMetricsText() const;

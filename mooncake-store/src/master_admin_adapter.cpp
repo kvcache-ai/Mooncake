@@ -10,13 +10,17 @@ namespace mooncake {
 tl::expected<GetReplicaListResponse, ErrorCode>
 MasterAdminAdapter::GetReplicaListForAdmin(const std::string& key,
                                            const std::string& tenant_id) {
-    return WithRequestTenant(master_service_.IsTenantQuotaEnabled()
-                                 ? std::string_view(tenant_id)
-                                 : TenantId::kDefaultValue,
-                             [&](const TenantId& resolved_tenant_id) {
-                                 return master_service_.GetReplicaListForAdmin(
-                                     key, resolved_tenant_id);
-                             });
+    ScopedVLogTimer timer(1, "GetReplicaListForAdmin");
+    timer.LogRequest("key=", key);
+    auto result = WithRequestTenant(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        [&](const TenantId& resolved_tenant_id) {
+            return master_service_.GetReplicaListForAdmin(key,
+                                                          resolved_tenant_id);
+        });
+    timer.LogResponseExpected(result);
+    return result;
 }
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>

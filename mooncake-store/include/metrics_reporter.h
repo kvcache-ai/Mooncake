@@ -20,6 +20,8 @@ class MetricsReporter {
     void RefreshOnce() const;
     [[nodiscard]] std::string BuildSummaryText() const;
     // The runtime serializes Start and Join. RequestStop may race a tick.
+    // Start is idempotent while running. After RequestStop, call Join before
+    // starting again. Start has no effect until Join completes.
     void Start(std::chrono::milliseconds interval =
                    std::chrono::seconds(kMetricReportIntervalSeconds));
     void RequestStop();

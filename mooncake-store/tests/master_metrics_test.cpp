@@ -42,7 +42,8 @@ class MasterMetricsTest : public ::testing::Test {
     std::vector<Replica::Descriptor> replica_list;
 
     void TearDown() override {
-        if (runtime_.GetActiveService()) runtime_.SetServiceDelegate(nullptr);
+        reporter_.Stop();
+        runtime_.SetServiceDelegate(nullptr);
         google::ShutdownGoogleLogging();
     }
 
@@ -498,8 +499,8 @@ TEST_F(MasterMetricsTest, AdminServerExposesStandbyStateWithoutService) {
     MasterAdminServer admin_server(static_cast<uint16_t>(http_port), runtime_,
                                    reporter_);
     ASSERT_TRUE(admin_server.Start());
-    admin_server.SetRuntimeState(ha::MasterRuntimeState::kStandby);
-    admin_server.SetObservedLeader(ha::MasterView{
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kStandby);
+    runtime_.SetObservedLeader(ha::MasterView{
         .leader_address = "127.0.0.1:19000",
         .view_version = 7,
     });
@@ -624,10 +625,10 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
     MasterAdminServer admin_server(static_cast<uint16_t>(http_port), runtime_,
                                    reporter_);
     ASSERT_TRUE(admin_server.Start());
-    admin_server.SetRuntimeState(ha::MasterRuntimeState::kServing);
-    admin_server.SetServiceDelegate(
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetServiceDelegate(
         WrappedMasterService::MakeAdminServicePort(service));
-    admin_server.SetServiceAvailable(true);
+    runtime_.SetServiceAvailable(true);
 
     auto& metrics = MasterMetricManager::instance();
     metrics.reset_allocated_mem_size();
@@ -653,7 +654,7 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
     // Losing service availability must clear the old leader projection even
     // while the delegate remains installed. A concurrent refresh is
     // serialized with this transition and cannot restore stale values.
-    admin_server.SetServiceAvailable(false);
+    runtime_.SetServiceAvailable(false);
     EXPECT_EQ(metrics.get_allocated_mem_size(), 0);
     EXPECT_EQ(metrics.get_total_mem_capacity(), 0);
     {
@@ -672,7 +673,7 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
               std::string::npos);
     EXPECT_EQ(metrics_resp.body.find("segment=\"" + segment.name + "\""),
               std::string::npos);
-    admin_server.SetServiceAvailable(true);
+    runtime_.SetServiceAvailable(true);
     metrics_resp = FetchUrl(http_port, "/metrics");
     EXPECT_EQ(metrics_resp.http_status, 200);
     EXPECT_EQ(metrics.get_allocated_mem_size(), kAllocationSize);
