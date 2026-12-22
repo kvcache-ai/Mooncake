@@ -2086,6 +2086,19 @@ TransferMetadata::getSegmentDescByName(const std::string &segment_name,
 }
 
 std::shared_ptr<TransferMetadata::SegmentDesc>
+TransferMetadata::getSegmentDescForHandshake(const std::string &segment_name,
+                                             const std::string &nic_name,
+                                             bool allow_forced_refresh) {
+    auto segment_desc = getSegmentDescByName(segment_name);
+    if (!segment_desc) return nullptr;
+    for (const auto &nic : segment_desc->devices) {
+        if (nic.name == nic_name) return segment_desc;
+    }
+    if (!allow_forced_refresh) return segment_desc;
+    return getSegmentDescByName(segment_name, /*force_update=*/true);
+}
+
+std::shared_ptr<TransferMetadata::SegmentDesc>
 TransferMetadata::getSegmentDescByID(SegmentID segment_id, bool force_update) {
     std::string name;
     {

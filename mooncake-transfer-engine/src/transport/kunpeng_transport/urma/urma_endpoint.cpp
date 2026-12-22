@@ -856,8 +856,9 @@ int UrmaEndpoint::setupConnectionsByActive() {
         return ERR_REJECT_HANDSHAKE;
     }
 
-    auto segment_desc =
-        context_->engine().meta()->getSegmentDescByName(peer_server_name);
+    auto meta = context_->engine().meta();
+    auto segment_desc = meta->getSegmentDescForHandshake(
+        peer_server_name, peer_nic_name, /*allow_forced_refresh=*/true);
     if (segment_desc) {
         for (auto& nic : segment_desc->devices) {
             if (nic.name == peer_nic_name) {
@@ -943,8 +944,10 @@ int UrmaEndpoint::setupConnectionsByPassive(const HandShakeDesc& peer_desc,
     local_desc.peer_nic_path = peer_nic_path_;
     local_desc.jetty_num = JettyNum();
 
-    auto segment_desc =
-        context_->engine().meta()->getSegmentDescByName(peer_server_name);
+    auto meta = context_->engine().meta();
+    auto segment_desc = meta->getSegmentDescForHandshake(
+        peer_server_name, peer_nic_name,
+        /*allow_forced_refresh=*/!meta->isP2PHandshakeMode());
     if (segment_desc) {
         for (auto& nic : segment_desc->devices)
             if (nic.name == peer_nic_name)
