@@ -6380,3 +6380,104 @@ def test_materialize_ranges_into_still_rejects_empty_ranges() -> None:
                 )
             },
         )
+
+
+
+def test_materialize_ranges_into_rejects_overlap_across_the_range_budget(monkeypatch) -> None:
+    monkeypatch.setattr(sos, "MAX_MATRIX_RANGES", 2)
+    store, transfer = make_transfer()
+    payload = bytes(range(8))
+    ref = transfer.put_structured_object(structured_payload(payload=payload))
+    buf = ctypes.create_string_buffer(4)
+    before = store.get_into_ranges_calls
+    destination = raw_destination(ctypes.addressof(buf), 4, buf, pre_registered=True)
+
+    with pytest.raises(ValueError, match="destinations overlap"):
+        transfer.materialize_ranges_into(
+            transfer.read_spec(ref),
+            [
+                StructuredMemberRange("payload", 0, 1, 0),
+                StructuredMemberRange("payload", 1, 1, 1),
+                StructuredMemberRange("payload", 2, 1, 0),
+            ],
+            {"payload": destination},
+        )
+
+    assert store.get_into_ranges_calls == before
+    assert bytes(buf.raw) == bytes(4)
+
+
+def test_materialize_ranges_into_rejects_bounds_before_any_transfer(monkeypatch) -> None:
+    monkeypatch.setattr(sos, "MAX_MATRIX_RANGES", 2)
+    store, transfer = make_transfer()
+    payload = bytes(range(8))
+    ref = transfer.put_structured_object(structured_payload(payload=payload))
+    buf = ctypes.create_string_buffer(2)
+    before = store.get_into_ranges_calls
+
+    with pytest.raises(ValueError, match="exceeds source or destination bounds"):
+        transfer.materialize_ranges_into(
+            transfer.read_spec(ref),
+            [
+                StructuredMemberRange("payload", 0, 1, 0),
+                StructuredMemberRange("payload", 1, 1, 1),
+                StructuredMemberRange("payload", 2, 1, 2),
+            ],
+            {
+                "payload": raw_destination(
+                    ctypes.addressof(buf), 2, buf, pre_registered=True
+                )
+            },
+        )
+
+    assert store.get_into_ranges_calls == before
+    assert bytes(buf.raw) == bytes(2)
+
+
+def test_materialize_ranges_into_rejects_an_unrequested_destination() -> None:
+    _store, transfer = make_transfer()
+    ref = transfer.put_structured_object(structured_payload(payload=b"abcd"))
+    requested = ctypes.create_string_buffer(1)
+    extra = ctypes.create_string_buffer(1)
+
+    with pytest.raises(ValueError, match="destinations must match range members"):
+        transfer.materialize_ranges_into(
+            transfer.read_spec(ref),
+            [StructuredMemberRange("payload", 0, 1, 0)],
+            {
+                "payload": raw_destination(
+                    ctypes.addressof(requested), 1, requested, pre_registered=True
+                ),
+                "unused": raw_destination(
+                    ctypes.addressof(extra), 1, extra, pre_registered=True
+                ),
+            },
+        )
+
+
+def test_materialize_ranges_batch_rejects_overlap_across_objects() -> None:
+    store, transfer = make_transfer()
+    left = transfer.put_structured_object(structured_payload(payload=bytes(range(8))))
+    right = transfer.put_structured_object(structured_payload(payload=bytes(range(8, 16))))
+    buf = ctypes.create_string_buffer(4)
+    destination = raw_destination(ctypes.addressof(buf), 4, buf, pre_registered=True)
+    before = store.get_into_ranges_calls
+
+    with pytest.raises(ValueError, match="destinations overlap"):
+        transfer.materialize_ranges_batch(
+            [
+                (
+                    transfer.read_spec(left),
+                    [StructuredMemberRange("payload", 0, 2, 0)],
+                    {"payload": destination},
+                ),
+                (
+                    transfer.read_spec(right),
+                    [StructuredMemberRange("payload", 0, 2, 1)],
+                    {"payload": destination},
+                ),
+            ]
+        )
+
+    assert store.get_into_ranges_calls == before
+    assert bytes(buf.raw) == bytes(4)

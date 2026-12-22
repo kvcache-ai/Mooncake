@@ -41,6 +41,7 @@ from mooncake._structured_ranges import (
     bind_prepared as _bind_prepared_ranges,
     execute_ranges as _execute_member_ranges,
     prepare_ranges as _prepare_member_ranges,
+    _nonoverlap as _reject_overlapping_destinations,
 )
 import msgpack as _msgpack
 
@@ -3699,19 +3700,27 @@ class _StructuredObjectLayer:
 
         resolved = []
         results: list[StructuredObjectResult] = []
+        occupied: list[tuple[int, int]] = []
         for spec, ranges, destinations in requests:
             ranged = tuple(ranges)
             metadata, buffers, selected = self._range_read_inputs(spec, destinations)
-            if not ranged:
-                _prepare_member_ranges(
-                    metadata, buffers, selected, ranged, destinations
-                )
+            # Validate the complete request before any transfer. The range
+            # budget below only limits execution and must not weaken checks.
+            _prepare_member_ranges(
+                metadata,
+                buffers,
+                selected,
+                ranged,
+                destinations,
+                seen_intervals=occupied,
+            )
             resolved.append((metadata, buffers, selected, ranged, destinations))
             results.append(
                 StructuredObjectResult(
                     metadata=dict(metadata), objects=dict(destinations)
                 )
             )
+        _reject_overlapping_destinations(occupied)
         prepared: list[tuple[Any, list[str], PreparedStructuredMemberRanges]] = []
         pending = 0
 
@@ -3738,6 +3747,7 @@ class _StructuredObjectLayer:
                     selected,
                     chunk,
                     {name: destinations[name] for name in members},
+                    seen_intervals=[],
                 )
                 for name, plan in plans.items():
                     prepared.append(
