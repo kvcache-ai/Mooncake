@@ -712,17 +712,23 @@ void OffsetAllocator::freeAllocation(const OffsetAllocation& allocation,
             << m_multiplier_bits;
         if (m_largest_free_region_tightened) {
             // Before free, the hint is an upper bound for every existing free
-            // region. Only the newly merged region can raise that bound.
+            // region, except when exiting metadata-node exhaustion (hint == 0),
+            // where pre-existing free regions become allocatable again.
             const uint64_t current_hint =
                 m_largest_free_region.load(std::memory_order_relaxed);
-            if (freed_region > current_hint) {
-                m_largest_free_region.store(freed_region,
-                                            std::memory_order_relaxed);
-            }
-            const uint64_t allocator_capacity =
-                static_cast<uint64_t>(m_allocator->m_size) << m_multiplier_bits;
-            if (freed_region >= allocator_capacity) {
-                m_largest_free_region_tightened = false;
+            if (current_hint == 0 && freed_region > 0) {
+                refreshLargestFreeRegion();
+            } else {
+                if (freed_region > current_hint) {
+                    m_largest_free_region.store(freed_region,
+                                                std::memory_order_relaxed);
+                }
+                const uint64_t allocator_capacity =
+                    static_cast<uint64_t>(m_allocator->m_size)
+                    << m_multiplier_bits;
+                if (freed_region >= allocator_capacity) {
+                    m_largest_free_region_tightened = false;
+                }
             }
         }
         // Update lightweight metrics.  Saturate instead of wrapping:
