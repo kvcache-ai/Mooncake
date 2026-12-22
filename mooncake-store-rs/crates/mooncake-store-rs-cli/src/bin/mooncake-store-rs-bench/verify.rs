@@ -1,8 +1,10 @@
 use mooncake_store_client::{
     GetRequest, MooncakeCompatibilityFacade, ObjectRef, PutFromRequest, PutRequest, StoreClient,
 };
+use mooncake_store_core::StoreError;
 use tracing::{error, info, warn};
 
+use crate::aligned_buffer::AlignedBuffer;
 use crate::cli::{GlobalArgs, ReadInterface, VerifyArgs, WriteInterface};
 use crate::datagen::{ensure_payload, make_key, make_seed, payload};
 use crate::setup::BenchCluster;
@@ -48,37 +50,76 @@ fn verify_write_width(interface: WriteInterface, batch_size: usize) -> usize {
 
 fn verify_read_width(interface: ReadInterface, batch_size: usize) -> usize {
     match interface {
-        ReadInterface::Get => 1,
-        ReadInterface::BatchGet | ReadInterface::BatchGetInto => batch_size,
+        ReadInterface::Get | ReadInterface::IsExist => 1,
+        ReadInterface::BatchGet | ReadInterface::BatchGetInto | ReadInterface::BatchIsExist => {
+            batch_size
+        }
     }
 }
 
-fn with_registered_buffer<T, F>(client: &StoreClient, size: usize, f: F) -> Result<T, String>
-where
-    F: FnOnce(&mut [u8]) -> Result<T, String>,
-{
-    let mut storage = vec![0u8; size];
-    client
-        .register_buffer(storage.as_mut_ptr().cast(), storage.len())
-        .map_err(|error| error.to_string())?;
-    let result = f(storage.as_mut_slice());
-    if let Err(error) = client.unregister_buffer(storage.as_mut_ptr().cast(), storage.len()) {
-        warn!("verify unregister_buffer failed during cleanup: {error}");
+/// All verify checks share one long-lived registered buffer. TENT/HIXL
+/// registration state does not reliably survive repeated register calls for
+/// new host buffers (the next transfer fails with "Client memory verification
+/// failed, memory is not registered"), so register once and carve slices.
+const VERIFY_SHARED_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
+struct SharedRegisteredBuffer {
+    buffer: AlignedBuffer,
+    client: usize,
+}
+
+fn shared_registered_buffer(
+    client: &StoreClient,
+) -> mooncake_store_core::Result<std::sync::MutexGuard<'static, SharedRegisteredBuffer>> {
+    static SHARED: std::sync::OnceLock<std::sync::Mutex<SharedRegisteredBuffer>> =
+        std::sync::OnceLock::new();
+    let shared = SHARED.get_or_init(|| {
+        let mut buffer = AlignedBuffer::zeroed(VERIFY_SHARED_BUFFER_BYTES);
+        client
+            .register_buffer(buffer.as_mut_ptr().cast(), buffer.len())
+            .expect("verify shared buffer registration must succeed");
+        std::sync::Mutex::new(SharedRegisteredBuffer {
+            buffer,
+            client: client as *const StoreClient as usize,
+        })
+    });
+    let guard = shared
+        .lock()
+        .map_err(|_| StoreError::InvalidState("verify shared buffer lock poisoned".to_string()))?;
+    if guard.client != client as *const StoreClient as usize {
+        return Err(StoreError::InvalidState(
+            "verify shared buffer was registered for a different client".to_string(),
+        ));
     }
-    result
+    Ok(guard)
+}
+
+fn with_registered_buffer<T, F>(
+    client: &StoreClient,
+    size: usize,
+    f: F,
+) -> mooncake_store_core::Result<T>
+where
+    F: FnOnce(&mut [u8]) -> mooncake_store_core::Result<T>,
+{
+    if size > VERIFY_SHARED_BUFFER_BYTES {
+        return Err(StoreError::InvalidState(format!(
+            "verify buffer request {size} exceeds shared buffer {VERIFY_SHARED_BUFFER_BYTES}"
+        )));
+    }
+    let mut shared = shared_registered_buffer(client)?;
+    f(&mut shared.buffer.as_mut_slice()[..size])
 }
 
 fn execute_verify_write(
     writer: &StoreClient,
     interface: WriteInterface,
     requests: &[VerifyPut<'_>],
-) -> Result<(), String> {
+) -> mooncake_store_core::Result<()> {
     match interface {
         WriteInterface::Put => {
             for request in requests {
-                writer
-                    .put_in_tenant(request.tenant, request.key, request.value)
-                    .map_err(|error| error.to_string())?;
+                writer.put_in_tenant(request.tenant, request.key, request.value)?;
             }
             Ok(())
         }
@@ -87,7 +128,7 @@ fn execute_verify_write(
                 .iter()
                 .map(|request| PutRequest::new(request.key, request.value).tenant(request.tenant))
                 .collect::<Vec<_>>();
-            writer.batch_put(&puts).map_err(|error| error.to_string())?;
+            writer.batch_put(&puts)?;
             Ok(())
         }
         WriteInterface::BatchPutFrom => {
@@ -109,9 +150,7 @@ fn execute_verify_write(
                         .tenant(request.tenant)
                     })
                     .collect::<Vec<_>>();
-                writer
-                    .batch_put_from(&puts)
-                    .map_err(|error| error.to_string())?;
+                writer.batch_put_from(&puts)?;
                 Ok(())
             })
         }
@@ -145,7 +184,7 @@ fn execute_verify_read(
         ReadInterface::BatchGetInto => {
             let mut buffers = requests
                 .iter()
-                .map(|_| vec![0u8; value_size])
+                .map(|_| AlignedBuffer::zeroed(value_size))
                 .collect::<Vec<_>>();
             let mut gets = requests
                 .iter()
@@ -157,6 +196,7 @@ fn execute_verify_read(
             let sizes = reader
                 .batch_get_into(&mut gets)
                 .map_err(|error| error.to_string())?;
+            let mut values = Vec::with_capacity(requests.len());
             for (request, (buffer, size)) in requests.iter().zip(buffers.iter_mut().zip(sizes)) {
                 if size != value_size {
                     return Err(format!(
@@ -164,9 +204,12 @@ fn execute_verify_read(
                         request.key
                     ));
                 }
-                buffer.truncate(size);
+                values.push(buffer.as_mut_slice()[..size].to_vec());
             }
-            Ok(buffers)
+            Ok(values)
+        }
+        ReadInterface::IsExist | ReadInterface::BatchIsExist => {
+            Err("existence interfaces are supported only by bench".to_string())
         }
     }
 }
@@ -179,7 +222,7 @@ fn write_verify_all(
 ) -> Result<(), String> {
     let width = verify_write_width(interface, batch_size);
     for chunk in requests.chunks(width) {
-        execute_verify_write(writer, interface, chunk)?;
+        execute_verify_write(writer, interface, chunk).map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -200,6 +243,12 @@ fn read_verify_all(
 }
 
 pub fn run_verify(global: GlobalArgs, args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if matches!(
+        args.read_interface,
+        ReadInterface::IsExist | ReadInterface::BatchIsExist
+    ) {
+        return Err("is-exist and batch-is-exist are supported only by bench".into());
+    }
     let mut cluster = BenchCluster::new(&global, 1, 1)?;
 
     // Convert to raw pointer addresses so closures can borrow `cluster` mutably
@@ -272,14 +321,16 @@ pub fn run_verify(global: GlobalArgs, args: VerifyArgs) -> Result<(), Box<dyn st
                     value: &value,
                 }],
             )?;
-            let mut buf = vec![0u8; value_size];
-            let size = reader.get_into(&key, &mut buf).map_err(|e| e.to_string())?;
+            let mut buf = AlignedBuffer::zeroed(value_size);
+            let size = reader
+                .get_into(&key, buf.as_mut_slice())
+                .map_err(|e| e.to_string())?;
             if size != value_size {
                 return Err(format!(
                     "get_into returned {size} bytes, expected {value_size}"
                 ));
             }
-            ensure_payload("get-into-buffer", &value, &buf)
+            ensure_payload("get-into-buffer", &value, buf.as_mut_slice())
         }));
     }
 
@@ -393,28 +444,36 @@ pub fn run_verify(global: GlobalArgs, args: VerifyArgs) -> Result<(), Box<dyn st
         }));
     }
 
-    // 6. Overwrite correctness (opt-in)
-    if args.verify_overwrite {
+    // 6. Duplicate put rejection (opt-in)
+    if args.verify_put_conflict {
         let writer = unsafe { &*(writer_addr as *const StoreClient) };
         let reader = unsafe { &*(reader_addr as *const StoreClient) };
         let tenant = tenant.clone();
-        results.push(run_check("overwrite-correctness", move || {
-            let key = make_key("verify-overwrite", 0, 0);
-            let mut last_value = Vec::new();
-            for gen in 0..64usize {
-                let s = make_seed(seed, &key, gen as u64);
-                let value = payload(&s, value_size);
-                write_verify_all(
-                    writer,
-                    write_interface,
-                    batch_size,
-                    &[VerifyPut {
-                        tenant: &tenant,
-                        key: &key,
-                        value: &value,
-                    }],
-                )?;
-                last_value = value;
+        results.push(run_check("put-conflict", move || {
+            let key = make_key("verify-put-conflict", 0, 0);
+            let first = payload(&make_seed(seed, &key, 0), value_size);
+            write_verify_all(
+                writer,
+                write_interface,
+                batch_size,
+                &[VerifyPut {
+                    tenant: &tenant,
+                    key: &key,
+                    value: &first,
+                }],
+            )?;
+            let second: Vec<_> = first.iter().map(|byte| !byte).collect();
+            let duplicate = [VerifyPut {
+                tenant: &tenant,
+                key: &key,
+                value: &second,
+            }];
+            match execute_verify_write(writer, write_interface, &duplicate) {
+                Err(StoreError::Conflict(_)) => {}
+                Err(error) => {
+                    return Err(format!("duplicate put returned {error}, expected Conflict"))
+                }
+                Ok(_) => return Err("duplicate put unexpectedly succeeded".to_string()),
             }
             let got = read_verify_all(
                 reader,
@@ -428,8 +487,8 @@ pub fn run_verify(global: GlobalArgs, args: VerifyArgs) -> Result<(), Box<dyn st
             )?
             .into_iter()
             .next()
-            .expect("overwrite read should return one value");
-            ensure_payload("overwrite", &last_value, &got)
+            .expect("put-conflict read should return one value");
+            ensure_payload("put-conflict", &first, &got)
         }));
     }
 

@@ -205,6 +205,37 @@ TEST(TransportSelectorTest, ForceTcpOverridesBufferTransportOrder) {
     EXPECT_EQ(selector.select(ctx, transports, 0, RDMA).transport, UNSPEC);
 }
 
+TEST(TransportSelectorTest, ForceFabricOverridesMemoryTransportPolicy) {
+    auto conf = std::make_shared<Config>();
+    ASSERT_TRUE(
+        conf->load(
+                R"({"policy":[{"name":"tcp-only","segment_type":"memory","transports":["tcp"]}]})")
+            .ok());
+    ConfigHelper::forceFabric(*conf, "efa");
+    TransportSelector selector(conf);
+
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    transports[TCP] = std::make_shared<FakeTransport>(TCP);
+    transports[FABRIC] = std::make_shared<FakeTransport>(FABRIC);
+    static_cast<FakeTransport*>(transports[TCP].get())->setDramToDram(true);
+    static_cast<FakeTransport*>(transports[FABRIC].get())->setDramToDram(true);
+
+    std::vector<TransportType> buffer_transports = {TCP, FABRIC};
+    SelectionContext ctx;
+    ctx.segment_type = SegmentType::Memory;
+    ctx.same_machine = false;
+    ctx.local_memory_type = MTYPE_CPU;
+    ctx.remote_memory_type = MTYPE_CPU;
+    ctx.transfer_size = 4096;
+    ctx.priority_level = 0;
+    ctx.buffer_transports = &buffer_transports;
+
+    EXPECT_EQ(selector.select(ctx, transports).transport, FABRIC);
+    EXPECT_EQ(selector.select(ctx, transports, 1).transport, UNSPEC);
+    EXPECT_EQ(selector.select(ctx, transports, 0, TCP).transport, UNSPEC);
+}
+
 TEST(TransportSelectorTest, ForceTcpDoesNotOverrideFileTransportPolicy) {
     auto conf = std::make_shared<Config>();
     ASSERT_TRUE(
@@ -229,6 +260,123 @@ TEST(TransportSelectorTest, ForceTcpDoesNotOverrideFileTransportPolicy) {
     ctx.buffer_transports = nullptr;
 
     EXPECT_EQ(selector.select(ctx, transports).transport, GDS);
+}
+
+// A local HBM<->host copy is not a network hop. TCP claims device
+// capabilities on a TPU platform, so it would otherwise carry the copy.
+TEST(TransportSelectorTest, ForceTcpKeepsLocalTpuCopiesOnTheTpuTransport) {
+    auto conf = std::make_shared<Config>();
+    conf->set("transports/force_tcp", true);
+    TransportSelector selector(conf);
+
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    for (auto type : {TPU, TCP}) {
+        transports[type] = std::make_shared<FakeTransport>(type);
+        auto* fake = static_cast<FakeTransport*>(transports[type].get());
+        fake->setGpuToDram(true);
+        fake->setDramToGpu(true);
+    }
+
+    // The buffer's own order does not matter: force_tcp ignores it.
+    std::vector<TransportType> buffer_transports = {TCP, TPU};
+    SelectionContext ctx;
+    ctx.segment_type = SegmentType::Memory;
+    ctx.same_machine = true;
+    ctx.local_segment = true;
+    ctx.local_memory_type = MTYPE_TPU;  // HBM -> host stage
+    ctx.remote_memory_type = MTYPE_CPU;
+    ctx.buffer_transports = &buffer_transports;
+    EXPECT_EQ(selector.select(ctx, transports).transport, TPU);
+    EXPECT_EQ(selector.select(ctx, transports, 1).transport, TCP);
+    EXPECT_EQ(selector.select(ctx, transports, 0, TCP).transport, TCP);
+
+    ctx.local_memory_type = MTYPE_CPU;  // host stage -> HBM
+    ctx.remote_memory_type = MTYPE_TPU;
+    EXPECT_EQ(selector.select(ctx, transports).transport, TPU);
+}
+
+TEST(TransportSelectorTest,
+     PolicyAndForceFabricKeepLocalTpuCopiesOnTheTpuTransport) {
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    for (auto type : {TPU, TCP, RDMA, FABRIC}) {
+        transports[type] = std::make_shared<FakeTransport>(type);
+        auto* fake = static_cast<FakeTransport*>(transports[type].get());
+        fake->setGpuToDram(true);
+        fake->setDramToGpu(true);
+    }
+
+    SelectionContext ctx;
+    ctx.segment_type = SegmentType::Memory;
+    ctx.same_machine = true;
+    ctx.local_segment = true;
+    ctx.local_memory_type = MTYPE_TPU;
+    ctx.remote_memory_type = MTYPE_CPU;
+
+    auto rdma_policy_conf = std::make_shared<Config>();
+    ASSERT_TRUE(
+        rdma_policy_conf
+            ->load(
+                R"({"policy":[{"name":"tpu_rdma","segment_type":"memory","transports":["rdma"]}]})")
+            .ok());
+    TransportSelector rdma_policy_selector(rdma_policy_conf);
+    EXPECT_EQ(rdma_policy_selector.select(ctx, transports).transport, TPU);
+    EXPECT_EQ(rdma_policy_selector.select(ctx, transports, 0, TCP).transport,
+              UNSPEC);
+    ctx.local_memory_type = MTYPE_CPU;
+    ctx.remote_memory_type = MTYPE_TPU;
+    EXPECT_EQ(rdma_policy_selector.select(ctx, transports).transport, TPU);
+
+    auto tcp_policy_conf = std::make_shared<Config>();
+    ASSERT_TRUE(
+        tcp_policy_conf
+            ->load(
+                R"({"policy":[{"name":"tpu_tcp","segment_type":"memory","transports":["tcp"]}]})")
+            .ok());
+    TransportSelector tcp_policy_selector(tcp_policy_conf);
+    ctx.local_memory_type = MTYPE_TPU;
+    ctx.remote_memory_type = MTYPE_CPU;
+    EXPECT_EQ(tcp_policy_selector.select(ctx, transports, 0).transport, TPU);
+    EXPECT_EQ(tcp_policy_selector.select(ctx, transports, 1).transport, TCP);
+    EXPECT_EQ(tcp_policy_selector.select(ctx, transports, 0, TCP).transport,
+              TCP);
+
+    auto fabric_conf = std::make_shared<Config>();
+    fabric_conf->set("transports/force_fabric", true);
+    TransportSelector fabric_selector(fabric_conf);
+    EXPECT_EQ(fabric_selector.select(ctx, transports).transport, TPU);
+    ctx.local_memory_type = MTYPE_CPU;
+    ctx.remote_memory_type = MTYPE_TPU;
+    EXPECT_EQ(fabric_selector.select(ctx, transports).transport, TPU);
+}
+
+TEST(TransportSelectorTest,
+     HostStagingRespectsBufferTransportsUnderExplicitPolicy) {
+    auto conf = std::make_shared<Config>();
+    ASSERT_TRUE(
+        conf->load(
+                R"({"policy":[{"name":"tpu_net","segment_type":"memory","transports":["rdma","tcp"]}]})")
+            .ok());
+    TransportSelector selector(conf);
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    for (auto type : {RDMA, TCP}) {
+        transports[type] = std::make_shared<FakeTransport>(type);
+        static_cast<FakeTransport*>(transports[type].get())
+            ->setDramToDram(true);
+    }
+
+    std::vector<TransportType> staged_transports = {TCP};
+    SelectionContext ctx;
+    ctx.segment_type = SegmentType::Memory;
+    ctx.host_staging = true;
+    ctx.local_memory_type = MTYPE_TPU;
+    ctx.remote_memory_type = MTYPE_TPU;
+    ctx.buffer_transports = &staged_transports;
+
+    EXPECT_EQ(selector.select(ctx, transports).transport, TCP);
+    EXPECT_EQ(selector.select(ctx, transports, 0, RDMA).transport, UNSPEC);
 }
 
 // ---------------------------------------------------------------------------
@@ -543,6 +691,13 @@ TEST(TransportSelectorTest, TransportCapabilityGpuToGpu) {
     auto result = selector.select(ctx, transports);
     EXPECT_EQ(result.transport, RDMA)
         << "RDMA should be available for CUDA-to-CUDA";
+
+    ctx.rdma_device_direct = false;
+    EXPECT_EQ(selector.select(ctx, transports).transport, UNSPEC);
+
+    rdma->setDramToDram(true);
+    ctx.host_staging = true;
+    EXPECT_EQ(selector.select(ctx, transports).transport, RDMA);
 }
 
 TEST(TransportSelectorTest, TransportCapabilityDramToGpu) {
@@ -782,6 +937,42 @@ TEST(TransportSelectorTest, XpuIpcKeepsNetworkFallbackStaged) {
     EXPECT_EQ(selector.select(ctx, transports, 1).transport, UNSPEC);
 }
 
+TEST(TransportSelectorTest, MluIpcKeepsNetworkFallbackStaged) {
+    auto conf = std::make_shared<Config>();
+    TransportSelector selector(conf);
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    transports[MLU] = std::make_shared<FakeTransport>(MLU);
+    transports[TCP] = std::make_shared<FakeTransport>(TCP);
+    static_cast<FakeTransport*>(transports[MLU].get())->setGpuToGpu(true);
+    static_cast<FakeTransport*>(transports[TCP].get())->setDramToDram(true);
+    std::vector<TransportType> candidates{MLU, TCP};
+
+    SelectionContext ctx;
+    ctx.segment_type = SegmentType::Memory;
+    ctx.same_machine = true;
+    ctx.local_segment = false;
+    ctx.mlu_ipc = true;
+    ctx.host_staging = true;
+    ctx.local_memory_type = MTYPE_MLU;
+    ctx.remote_memory_type = MTYPE_MLU;
+    ctx.buffer_transports = &candidates;
+    EXPECT_EQ(selector.select(ctx, transports, 0).transport, MLU);
+    EXPECT_EQ(selector.select(ctx, transports, 1).transport, TCP);
+
+    ctx.mlu_ipc = false;
+    EXPECT_EQ(selector.select(ctx, transports, 0).transport, TCP);
+    ctx.mlu_ipc = true;
+    ctx.same_machine = false;
+    EXPECT_EQ(selector.select(ctx, transports, 0).transport, TCP);
+
+    ctx.same_machine = true;
+    ctx.host_staging = false;
+    ctx.mlu_ipc_only = true;
+    EXPECT_EQ(selector.select(ctx, transports, 0).transport, MLU);
+    EXPECT_EQ(selector.select(ctx, transports, 1).transport, UNSPEC);
+}
+
 // Regression: a SelectionPolicy memory pattern of "xpu" must match XPU VRAM
 // (MTYPE_XPU). matchesMemoryPattern maps MTYPE_XPU -> "xpu"; without that arm
 // XPU fell through to "unknown" and no xpu-scoped policy could ever match.
@@ -967,6 +1158,35 @@ TEST(TransportSelectorTest, MluStagingUsesHostCapsWithoutBypassingPolicy) {
     ctx.local_memory_type = MTYPE_CPU;
     EXPECT_EQ(selector.select(ctx, transports).transport, UNSPEC)
         << "staging must not bypass the original memory policy";
+}
+
+TEST(TransportSelectorTest, LocalMluStagingRequiresBothCopyDirections) {
+    auto conf = std::make_shared<Config>();
+    TransportSelector selector(conf);
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    auto mlu = std::make_shared<FakeTransport>(MLU);
+    auto tcp = std::make_shared<FakeTransport>(TCP);
+    transports[MLU] = mlu;
+    transports[TCP] = tcp;
+    tcp->setGpuToGpu(true);
+    tcp->setDramToDram(true);
+    mlu->setGpuToDram(true);
+    std::vector<TransportType> candidates{TCP, MLU};
+    SelectionContext ctx{};
+    ctx.segment_type = SegmentType::Memory;
+    ctx.same_machine = ctx.local_segment = true;
+    ctx.local_memory_type = ctx.remote_memory_type = MTYPE_MLU;
+    ctx.buffer_transports = &candidates;
+    ctx.local_mlu_staging = true;
+    EXPECT_EQ(selector.select(ctx, transports).transport, UNSPEC);
+    mlu->setDramToGpu(true);
+    EXPECT_EQ(selector.select(ctx, transports).transport, MLU);
+    EXPECT_EQ(selector.select(ctx, transports, 0, MLU).transport, MLU);
+    EXPECT_EQ(selector.select(ctx, transports, 0, TCP).transport, UNSPEC);
+    EXPECT_EQ(selector.select(ctx, transports, 1).transport, UNSPEC);
+    ctx.local_segment = false;
+    EXPECT_EQ(selector.select(ctx, transports).transport, UNSPEC);
 }
 
 TEST(TransportSelectorTest, FileSegmentDramToFile) {
@@ -1224,6 +1444,41 @@ TEST(TransportSelectorTest, ConfigBasedPolicySelection) {
     ctx.buffer_transports = &buffer_transports;
 
     EXPECT_EQ(selector.select(ctx, transports).transport, HP_TCP);
+}
+
+TEST(TransportSelectorTest, MnnvlPreferenceRequiresExportedPeerBuffer) {
+    auto conf = std::make_shared<Config>();
+    ASSERT_TRUE(conf->load(R"({"policy":[{"name":"peer","segment_type":"memory",
+        "transports":["mnnvl","rdma"]}]})")
+                    .ok());
+    TransportSelector selector(conf);
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    for (auto type : {MNNVL, RDMA}) {
+        auto backend = std::make_shared<FakeTransport>(type);
+        backend->setGpuToGpu(true);
+        transports[type] = backend;
+    }
+    std::vector<TransportType> registered = {RDMA};
+    SelectionContext ctx{};
+    ctx.segment_type = SegmentType::Memory;
+    ctx.local_memory_type = ctx.remote_memory_type = MTYPE_CUDA;
+    ctx.buffer_transports = &registered;
+
+    EXPECT_EQ(selector.select(ctx, transports).transport, RDMA);
+    EXPECT_EQ(selector.select(ctx, transports, 0, MNNVL).transport, UNSPEC);
+    ctx.rdma_device_direct = false;
+    EXPECT_EQ(selector.select(ctx, transports).transport, UNSPEC);
+    ctx.rdma_device_direct = true;
+    ctx.same_machine = true;  // A peer process still needs an exported handle.
+    EXPECT_EQ(selector.select(ctx, transports).transport, RDMA);
+    ctx.local_segment = true;  // A process-local copy does not import a handle.
+    EXPECT_EQ(selector.select(ctx, transports).transport, MNNVL);
+
+    ctx.local_segment = ctx.same_machine = false;
+    registered.push_back(MNNVL);
+    EXPECT_EQ(selector.select(ctx, transports).transport, MNNVL);
+    EXPECT_EQ(selector.select(ctx, transports, 1).transport, RDMA);
 }
 
 TEST(TransportSelectorTest, PolicyCanPreferUb) {
@@ -1844,6 +2099,36 @@ TEST(TransportSelectorTest, DeviceMaskAllowsAllWithoutTopology) {
     TransportSelector selector(configWithDeviceList({"mlx5_0"}));
 
     EXPECT_EQ(selectDeviceMask(selector), ~0ULL);
+}
+
+TEST(TransportSelectorTest, HasSizeConstraintReflectsPolicyConfig) {
+    auto default_conf = std::make_shared<Config>();
+    TransportSelector default_selector(default_conf);
+    EXPECT_FALSE(default_selector.hasSizeConstraint());
+
+    auto unconstrained_conf = std::make_shared<Config>();
+    unconstrained_conf->set("policy",
+                            json::array({{{"name", "mem"},
+                                          {"segment_type", "memory"},
+                                          {"transports", {"rdma", "tcp"}}}}));
+    TransportSelector unconstrained_selector(unconstrained_conf);
+    EXPECT_FALSE(unconstrained_selector.hasSizeConstraint());
+
+    auto min_conf = std::make_shared<Config>();
+    min_conf->set("policy", json::array({{{"name", "large"},
+                                          {"segment_type", "memory"},
+                                          {"min_size", 4096},
+                                          {"transports", {"rdma"}}}}));
+    TransportSelector min_selector(min_conf);
+    EXPECT_TRUE(min_selector.hasSizeConstraint());
+
+    auto max_conf = std::make_shared<Config>();
+    max_conf->set("policy", json::array({{{"name", "small"},
+                                          {"segment_type", "memory"},
+                                          {"max_size", 256},
+                                          {"transports", {"tcp"}}}}));
+    TransportSelector max_selector(max_conf);
+    EXPECT_TRUE(max_selector.hasSizeConstraint());
 }
 
 }  // namespace

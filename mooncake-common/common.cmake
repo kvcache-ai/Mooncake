@@ -19,14 +19,87 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       "${CMAKE_CXX_FLAGS_RELEASE} -fno-tree-slp-vectorize")
 endif()
 
-set(CMAKE_C_FLAGS_RELEASE "-O3")
-set(CMAKE_CXX_FLAGS_RELEASE "-O3")
+set(MOONCAKE_RELEASE_OPT_LEVEL
+    "3"
+    CACHE STRING "Optimization level for Release builds (e.g., 2 or 3)")
+if(NOT MOONCAKE_RELEASE_OPT_LEVEL MATCHES "^(0|1|2|3|s|z|g|fast)$")
+  message(
+    FATAL_ERROR
+      "Invalid MOONCAKE_RELEASE_OPT_LEVEL='${MOONCAKE_RELEASE_OPT_LEVEL}'; expected one of 0, 1, 2, 3, s, z, g, fast"
+  )
+endif()
+set(CMAKE_C_FLAGS_RELEASE "-O${MOONCAKE_RELEASE_OPT_LEVEL}")
+set(CMAKE_CXX_FLAGS_RELEASE "-O${MOONCAKE_RELEASE_OPT_LEVEL}")
 
 set(CMAKE_C_FLAGS_DEBUG "-O0")
 set(CMAKE_CXX_FLAGS_DEBUG "-O0")
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror=thread-safety")
+endif()
+
+# Some libc++ toolchains (such as AppleClang in Xcode 16.x) gate C++20
+# std::jthread and std::stop_token behind -fexperimental-library. Probe once
+# and enable the flag only when the compiler needs and supports it.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  find_package(Threads REQUIRED)
+  set(_mooncake_jthread_probe
+      "
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <stop_token>
+#include <thread>
+int main() {
+  std::mutex mu;
+  std::condition_variable_any cv;
+  std::jthread t([&](std::stop_token stop) {
+    std::unique_lock<std::mutex> lock(mu);
+    cv.wait(lock, stop, [] { return false; });
+    cv.wait_until(lock, stop, std::chrono::steady_clock::now(),
+                  [] { return false; });
+  });
+  t.request_stop();
+  t.join();
+  return 0;
+}
+")
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_LIBRARIES Threads::Threads)
+  check_cxx_source_compiles("${_mooncake_jthread_probe}"
+                            MOONCAKE_HAVE_STD_JTHREAD)
+  if(NOT MOONCAKE_HAVE_STD_JTHREAD)
+    set(CMAKE_REQUIRED_FLAGS "-fexperimental-library")
+    check_cxx_source_compiles("${_mooncake_jthread_probe}"
+                              MOONCAKE_HAVE_STD_JTHREAD_EXPERIMENTAL)
+    if(NOT MOONCAKE_HAVE_STD_JTHREAD_EXPERIMENTAL)
+      unset(CMAKE_REQUIRED_FLAGS)
+      set(CMAKE_REQUIRED_DEFINITIONS "-fexperimental-library")
+      check_cxx_source_compiles(
+        "${_mooncake_jthread_probe}"
+        MOONCAKE_HAVE_STD_JTHREAD_EXPERIMENTAL_COMPILE_ONLY)
+    endif()
+  endif()
+  cmake_pop_check_state()
+  unset(_mooncake_jthread_probe)
+
+  if(NOT MOONCAKE_HAVE_STD_JTHREAD)
+    if(MOONCAKE_HAVE_STD_JTHREAD_EXPERIMENTAL)
+      message(
+        STATUS
+          "Enabling -fexperimental-library for C++20 std::jthread / std::stop_token"
+      )
+      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fexperimental-library")
+    elseif(MOONCAKE_HAVE_STD_JTHREAD_EXPERIMENTAL_COMPILE_ONLY)
+      message(
+        STATUS
+          "Enabling compile-only -fexperimental-library for C++20 std::jthread / std::stop_token"
+      )
+      add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fexperimental-library>)
+    endif()
+  endif()
 endif()
 
 option(ENABLE_ASAN "enable address sanitizer" OFF)
@@ -64,6 +137,7 @@ if(SCCACHE AND ENABLE_SCCACHE)
   message(STATUS "Building with SCCACHE enabled")
   set(CMAKE_C_COMPILER_LAUNCHER ${SCCACHE})
   set(CMAKE_CXX_COMPILER_LAUNCHER ${SCCACHE})
+  set(CMAKE_CUDA_COMPILER_LAUNCHER ${SCCACHE})
 endif()
 
 add_compile_definitions(GLOG_USE_GLOG_EXPORT)
@@ -113,8 +187,18 @@ option(USE_MNNVL "option for using Multi-Node NVLink transport" OFF)
 option(USE_CXL "option for using CXL protocol" OFF)
 option(USE_EFA "option for using AWS EFA transport" OFF)
 option(USE_UB "option for using UB protocol transport" OFF)
+option(
+  USE_UB_MOCK
+  "test-only: build TENT UB with an in-process loopback URMA adapter, enabled at runtime by MC_TENT_UB_MOCK=1; never use in production builds"
+  OFF)
+if(USE_UB_MOCK AND NOT USE_UB)
+  message(FATAL_ERROR "USE_UB_MOCK requires USE_UB=ON")
+endif()
 option(USE_SUNRISE
        "option for enabling gpu features for Sunrise GPU with Tang runtime" OFF)
+option(USE_ENFLAME
+       "option for enabling gpu features for Enflame GCU with TopsRider runtime"
+       OFF)
 option(
   USE_TPU
   "option for enabling TPU (PJRT) staging support in TENT; the PJRT adapter is loaded at runtime via dlopen, no build-time SDK required"
@@ -237,8 +321,10 @@ if(ENABLE_MULTI_PROTOCOL)
 endif()
 option(USE_LRU_MASTER "option for using LRU in master service" OFF)
 option(USE_INTRA_NVLINK "option for using IntraNode nvlink transport" OFF)
-option(USE_MLX5DV
-       "enable mlx5 direct verbs (libmlx5) for QP UDP source port override" OFF)
+option(
+  USE_MLX5DV
+  "enable mlx5 direct verbs (libmlx5) for QP UDP source port override, LAG port balance, and RDMA DC"
+  OFF)
 set(LRU_MAX_CAPACITY 1000)
 
 if(USE_LRU_MASTER)
@@ -281,11 +367,8 @@ if(USE_CUDA)
   add_compile_definitions(USE_CUDA)
   message(STATUS "CUDA support is enabled")
   include_directories(${CUDAToolkit_INCLUDE_DIRS})
-  # Include stubs directory so the linker can find libcuda.so on machines that
-  # have the CUDA toolkit but not a GPU driver (e.g. CI builders).  On
-  # production systems with a driver the real libcuda.so in the system library
-  # path takes precedence at both link and runtime.
-  link_directories(${CUDAToolkit_LIBRARY_DIR} ${CUDAToolkit_LIBRARY_DIR}/stubs)
+  # The Driver API is loaded at runtime; never link CUDA driver stubs.
+  link_directories(${CUDAToolkit_LIBRARY_DIR})
 endif()
 
 if(USE_NCCL_DEVICE OR USE_NCCL_HOST)
@@ -492,6 +575,27 @@ if(USE_SUNRISE)
   add_compile_definitions(USE_SUNRISE)
   message(STATUS "Sunrise (Tang runtime) support is enabled")
   include_directories(${MC_TANGRT_ROOT}/include)
+endif()
+
+if(NOT DEFINED MC_TOPS_PATH OR MC_TOPS_PATH STREQUAL "")
+  if(DEFINED ENV{TOPS_PATH} AND NOT "$ENV{TOPS_PATH}" STREQUAL "")
+    set(MC_TOPS_PATH
+        "$ENV{TOPS_PATH}"
+        CACHE PATH "Path to Enflame TopsRider SDK" FORCE)
+  else()
+    set(MC_TOPS_PATH
+        "/opt/tops"
+        CACHE PATH "Path to Enflame TopsRider SDK" FORCE)
+  endif()
+endif()
+
+if(USE_ENFLAME)
+  add_compile_definitions(USE_ENFLAME)
+  message(STATUS "Enflame GCU (TopsRider) support is enabled")
+  # tops_runtime_api.h / driver_types.h / efdrv.h 均平铺在 <tops>/include 下。
+  # Runtime libs: libtopsrt.so (tops*) + libefrt.so (efdrv*)。
+  include_directories(${MC_TOPS_PATH}/include)
+  link_directories(${MC_TOPS_PATH}/lib)
 endif()
 
 if(USE_MUSA)
@@ -784,11 +888,6 @@ endif()
 if(USE_3FS)
   add_compile_definitions(USE_3FS)
   message(STATUS "3FS storage backend is enabled")
-endif()
-
-if(EXISTS "/usr/include/boost1.78")
-  include_directories(SYSTEM "/usr/include/boost1.78")
-  link_directories("/usr/lib64/boost1.78")
 endif()
 
 set(GFLAGS_USE_TARGET_NAMESPACE "true")

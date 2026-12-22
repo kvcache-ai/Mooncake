@@ -18,6 +18,12 @@
 #include "transfer_metadata.h"
 
 namespace mooncake {
+enum class MetadataSetResult {
+    kSuccess,
+    kFailure,
+    kRpcMetaConflict,
+};
+
 struct MetadataStoragePlugin {
     static std::shared_ptr<MetadataStoragePlugin> Create(
         const std::string &conn_string);
@@ -40,6 +46,11 @@ struct MetadataStoragePlugin {
         return get(key, value) ? GetResult::kFound : GetResult::kUnavailable;
     }
     virtual bool set(const std::string &key, const Json::Value &value) = 0;
+    virtual MetadataSetResult setWithStatus(const std::string &key,
+                                            const Json::Value &value) {
+        return set(key, value) ? MetadataSetResult::kSuccess
+                               : MetadataSetResult::kFailure;
+    }
     virtual bool remove(const std::string &key) = 0;
 };
 
@@ -56,6 +67,8 @@ struct HandShakePlugin {
     using OnReceiveCallBack =
         std::function<int(const Json::Value &, Json::Value &)>;
 
+    // Consumes sockfd when nonnegative, including on failure or an already
+    // running daemon. Passing the daemon's existing listener keeps it open.
     virtual int startDaemon(uint16_t listen_port, int sockfd) = 0;
 
     // Connect to peer endpoint, and wait for receiving

@@ -18,6 +18,7 @@
 
 #include <acl/acl.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -80,6 +81,11 @@ class LocalCopyEngine {
     // from getTransferStatus(), matching the TENT local-copy engine, which has
     // no completion thread of its own.
     void Poll();
+
+    // True while a device copy submitted by Copy() has not been completed or
+    // failed by Poll(). Host-to-host copies finish inside Copy() and do not
+    // stay pending.
+    bool HasPending();
 
     // Issues the whole group and returns. Poll() marks every slice
     // success/failure when the streams finish (or the group times out).
@@ -153,6 +159,7 @@ class LocalCopyEngine {
     std::vector<aclrtStream> streams_;
     void* device_one_{nullptr};
     std::unordered_map<void*, std::unique_ptr<Group>> groups_;
+    std::atomic<bool> has_pending_{false};
     TaskRunner task_runner_;
     int32_t transfer_timeout_ = 10000;
     bool initialized_ = false;

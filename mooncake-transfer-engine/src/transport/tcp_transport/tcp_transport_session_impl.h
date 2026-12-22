@@ -99,9 +99,8 @@ static cudaError_t syncTcpCallerStream(int device) {
 }
 #endif
 
-// A private staging stream no longer inherits ordering from producer work on
-// the caller's stream. Establish that dependency on the submitting thread,
-// once per device and submission, before any network I/O starts.
+// The I/O worker cannot see the submitter's per-thread stream. Wait once
+// per device on the submitting thread before any network I/O starts.
 class TcpCallerStreamSync {
    public:
     Status sync(const TransferRequest& request) {
@@ -111,6 +110,11 @@ class TcpCallerStreamSync {
         (void)request;
         return Status::OK();
 #else
+#ifdef USE_CUDA
+        // The caller has already ordered the buffers. A stream wait here
+        // could block on the very transfer being submitted.
+        if (globalConfig().tcp_cuda_caller_ordered) return Status::OK();
+#endif
         const int device = getCudaDeviceId(request.source);
         if (device < 0 || !synced_devices_.insert(device).second) {
             return Status::OK();
@@ -176,10 +180,8 @@ class TcpStagingBuffer {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
-// cudaMemcpy on the legacy default stream waits behind every kernel the
-// process already queued, and the calling thread sits in it for the whole
-// wait. A private non-blocking stream keeps the copy off that lane; the sync
-// at the end preserves the copy's completion contract for the caller.
+// A private stream avoids unrelated legacy-stream work. Synchronize the
+// copy before reusing the staging buffer or reporting completion.
 static cudaError_t copyTcpCudaMemory(void* dst, const void* src, size_t size) {
 #ifdef USE_MLU
     // CNRT exposes neither the event/per-thread dependency API used above nor
@@ -187,6 +189,12 @@ static cudaError_t copyTcpCudaMemory(void* dst, const void* src, size_t size) {
     // does not trade producer ordering for a private queue.
     return cudaMemcpy(dst, src, size, cudaMemcpyDefault);
 #else
+#ifdef USE_CUDA
+    // The submitting thread cannot order a remote READ's GPU producer.
+    // Keep legacy-stream dependencies unless both peers order their buffers.
+    if (!globalConfig().tcp_cuda_caller_ordered)
+        return cudaMemcpy(dst, src, size, cudaMemcpyDefault);
+#endif
     cudaStream_t stream;
     cudaError_t status =
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
@@ -1087,36 +1095,53 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
 };
 
 struct TcpContext {
-    TcpContext(TcpIoPool& pool, short port, ValidateAddrFn validate_addr)
+    TcpContext(TcpIoPool& pool, uint16_t port, ValidateAddrFn validate_addr)
         : pool_(pool),
           io_context(pool.context(0)),
           acceptor(io_context),
           validate_addr_(std::move(validate_addr)) {
+        // The acceptor binds without SO_REUSEADDR. TcpTransport::install()
+        // finds a free port by binding candidates, and with the option a bind
+        // succeeds on a port that another socket has bound with the same
+        // option but does not listen on yet.
         std::error_code ec;
         asio::ip::tcp::endpoint endpoint(asio::ip::tcp::v6(), port);
 
         acceptor.open(endpoint.protocol(), ec);
         if (!ec) {
             acceptor.set_option(asio::ip::v6_only(false), ec);
-            if (!ec) {
-                acceptor.set_option(
-                    asio::ip::tcp::acceptor::reuse_address(true));
-                acceptor.bind(endpoint, ec);
-                if (!ec) {
-                    acceptor.listen();
-                    return;
-                }
-            }
-            acceptor.close();
+            if (!ec) acceptor.bind(endpoint, ec);
+            if (!ec)
+                acceptor.listen(asio::socket_base::max_listen_connections, ec);
+            if (!ec) return;
+            std::error_code close_ec;
+            acceptor.close(close_ec);
         }
-        LOG(ERROR) << "Failed to set up IPv6 dual-stack listener: "
-                   << ec.message() << " (error code: " << ec.value() << ")";
+        const std::error_code ipv6_error = ec;
+        // The IPv4 listener is for hosts without IPv6. A port that another
+        // socket holds over IPv6 is busy even when its IPv4 side is free.
+        if (ipv6_error == asio::error::address_in_use) {
+            listen_error_ = ipv6_error;
+            return;
+        }
         asio::ip::tcp::endpoint endpoint_v4(asio::ip::tcp::v4(), port);
-        acceptor.open(endpoint_v4.protocol());
-        acceptor.set_option(asio::ip::tcp::acceptor::reuse_address(true));
-        acceptor.bind(endpoint_v4);
-        acceptor.listen();
+        acceptor.open(endpoint_v4.protocol(), ec);
+        if (!ec) acceptor.bind(endpoint_v4, ec);
+        if (!ec) acceptor.listen(asio::socket_base::max_listen_connections, ec);
+        if (!ec) {
+            LOG(ERROR) << "Failed to set up IPv6 dual-stack listener: "
+                       << ipv6_error.message()
+                       << " (error code: " << ipv6_error.value() << ")";
+            return;
+        }
+        // Not logged here: the caller tries other ports and reports the last
+        // error if none of them can be used.
+        listen_error_ = ec;
+        acceptor.close(ec);
     }
+
+    // Empty when the acceptor listens on the port.
+    const std::error_code& listenError() const { return listen_error_; }
 
     void doAccept() {
         // Round-robin each accepted connection onto a shard so ServerSession
@@ -1145,4 +1170,5 @@ struct TcpContext {
     asio::io_context& io_context;
     asio::ip::tcp::acceptor acceptor;
     ValidateAddrFn validate_addr_;
+    std::error_code listen_error_;
 };

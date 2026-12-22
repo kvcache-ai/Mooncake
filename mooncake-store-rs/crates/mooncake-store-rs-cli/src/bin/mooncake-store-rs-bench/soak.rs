@@ -6,8 +6,10 @@ use std::time::{Duration, Instant};
 use mooncake_store_client::{
     GetRequest, MooncakeCompatibilityFacade, ObjectRef, PutFromRequest, PutRequest, StoreClient,
 };
+use mooncake_store_core::StoreError;
 use tracing::{debug, error, info, warn};
 
+use crate::aligned_buffer::AlignedBuffer;
 use crate::cli::{GlobalArgs, ReadInterface, SoakArgs, WriteInterface};
 use crate::datagen::{ensure_payload, make_key, make_seed, payload};
 use crate::fault::FaultInjector;
@@ -30,8 +32,10 @@ fn write_operation_width(interface: WriteInterface, batch_size: usize) -> usize 
 
 fn read_operation_width(interface: ReadInterface, batch_size: usize) -> usize {
     match interface {
-        ReadInterface::Get => 1,
-        ReadInterface::BatchGet | ReadInterface::BatchGetInto => batch_size,
+        ReadInterface::Get | ReadInterface::IsExist => 1,
+        ReadInterface::BatchGet | ReadInterface::BatchGetInto | ReadInterface::BatchIsExist => {
+            batch_size
+        }
     }
 }
 
@@ -44,7 +48,7 @@ fn soak_keys(start: usize, width: usize, key_space_size: usize) -> Vec<String> {
 
 struct RegisteredWriteBuffers {
     client: *const StoreClient,
-    storage: Vec<u8>,
+    storage: AlignedBuffer,
     slot_size: usize,
 }
 
@@ -55,7 +59,7 @@ impl RegisteredWriteBuffers {
         slot_size: usize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let total_bytes = slots.saturating_mul(slot_size);
-        let mut storage = vec![0u8; total_bytes];
+        let mut storage = AlignedBuffer::zeroed(total_bytes);
         client.register_buffer(storage.as_mut_ptr().cast(), storage.len())?;
         Ok(Self {
             client,
@@ -67,7 +71,7 @@ impl RegisteredWriteBuffers {
     fn fill_slot(&mut self, slot: usize, value: &[u8]) {
         let start = slot * self.slot_size;
         let end = start + self.slot_size;
-        self.storage[start..end].copy_from_slice(value);
+        self.storage.as_mut_slice()[start..end].copy_from_slice(value);
     }
 
     fn request<'b>(&'b self, slot: usize, key: &'b str, tenant: &'b str) -> PutFromRequest<'b> {
@@ -95,15 +99,15 @@ impl Drop for RegisteredWriteBuffers {
 }
 
 struct ReadBuffers {
-    slots: Vec<Vec<u8>>,
-    slot_size: usize,
+    slots: Vec<AlignedBuffer>,
 }
 
 impl ReadBuffers {
     fn new(slots: usize, slot_size: usize) -> Self {
         Self {
-            slots: (0..slots).map(|_| vec![0u8; slot_size]).collect(),
-            slot_size,
+            slots: (0..slots)
+                .map(|_| AlignedBuffer::zeroed(slot_size))
+                .collect(),
         }
     }
 
@@ -186,15 +190,15 @@ fn execute_soak_read(
                 .iter_mut()
                 .take(keys.len())
                 .zip(sizes)
-                .map(|(buffer, size)| {
-                    buffer.truncate(size);
-                    buffer.clone()
-                })
+                .map(|(buffer, size)| buffer.as_mut_slice()[..size].to_vec())
                 .collect::<Vec<_>>();
             for buffer in buffers.slots.iter_mut().take(keys.len()) {
-                buffer.resize(buffers.slot_size, 0);
+                buffer.as_mut_slice().fill(0);
             }
             Ok(values)
+        }
+        ReadInterface::IsExist | ReadInterface::BatchIsExist => {
+            Err("existence interfaces are supported only by bench".into())
         }
     }
 }
@@ -327,7 +331,7 @@ pub fn run_soak(
         } else {
             let keys = soak_keys(
                 key_index,
-                write_operation_width(write_interface, batch_size),
+                write_operation_width(write_interface, batch_size).min(key_space_size.max(1)),
                 key_space_size,
             );
             let generations = keys
@@ -347,19 +351,32 @@ pub fn run_soak(
                 .map(|(key, value)| (key.as_str(), value.as_slice()))
                 .collect::<Vec<_>>();
 
-            let t0 = Instant::now();
-            match execute_soak_write(
-                &cluster.writers[0].runtime.client,
-                write_interface,
-                &tenant,
-                &entries,
-                batch_put_from_buffers.as_mut(),
-            ) {
-                Ok(total_bytes) => {
+            let writer = &cluster.writers[0].runtime.client;
+            let result = (|| -> Result<_, Box<dyn std::error::Error>> {
+                for key in &keys {
+                    match writer.remove_in_tenant(&tenant, key, false) {
+                        Ok(()) | Err(StoreError::NotFound(_)) => {
+                            key_generations.remove(key);
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                let start = Instant::now();
+                let bytes = execute_soak_write(
+                    writer,
+                    write_interface,
+                    &tenant,
+                    &entries,
+                    batch_put_from_buffers.as_mut(),
+                )?;
+                Ok((start.elapsed(), bytes))
+            })();
+            match result {
+                Ok((elapsed, total_bytes)) => {
                     for (generation, key) in generations {
                         key_generations.insert(key, generation + 1);
                     }
-                    put_stats.record(t0.elapsed(), total_bytes)
+                    put_stats.record(elapsed, total_bytes)
                 }
                 Err(e) => {
                     debug!(
