@@ -447,7 +447,10 @@ class Transport {
                         __atomic_store_n(&t->completion_published, true,
                                          __ATOMIC_RELAXED);
 #ifdef USE_EVENT_DRIVEN_COMPLETION
-                        stampMetricsOutcome(t);
+                        stampMetricsOutcome(t, batch_desc.path_stats_enabled);
+#else
+                        if (batch_desc.path_stats_enabled)
+                            stampMetricsOutcome(t, true);
 #endif
                         ready[ready_count++] = t;
                     } else if (s != nullptr) {
@@ -530,12 +533,16 @@ class Transport {
         volatile int64_t ts;
 
        private:
-        // Stamp the completion time for metrics. No-op unless collection
-        // was enabled before submit (start_time is left at 0 otherwise).
-        // Does not set is_finished.
-        static inline void stampMetricsOutcome(TransferTask *task) {
+        // Stamp the completion time for metrics and path statistics. No-op
+        // unless the task's batch records path statistics or metrics
+        // collection was enabled before submit (start_time is left at 0
+        // otherwise). Does not set is_finished.
+        static inline void stampMetricsOutcome(TransferTask *task,
+                                               bool path_stats_enabled) {
 #ifdef WITH_METRICS
-            if (task->start_time.time_since_epoch().count() == 0) return;
+            if (!path_stats_enabled &&
+                task->start_time.time_since_epoch().count() == 0)
+                return;
             __atomic_store_n(
                 &task->end_ticks,
                 std::chrono::steady_clock::now().time_since_epoch().count(),
@@ -548,6 +555,7 @@ class Transport {
                              __ATOMIC_RELAXED);
 #else
             (void)task;
+            (void)path_stats_enabled;
 #endif
         }
 
@@ -576,14 +584,18 @@ class Transport {
             // The terminal notify is a separate wake. It does not settle
             // is_finished and does not require a status poll.
             // Metrics still need the callback time. A later free or status
-            // query would otherwise time the task until that call.
-            if (batch_desc.event_enabled) stampMetricsOutcome(task);
+            // query would otherwise time the task until that call. Path
+            // statistics need it in every build: a caller may observe a task
+            // long after it finished (Store polls the tasks of a batch in
+            // order), and that delay is not the path's latency.
+            if (batch_desc.event_enabled || batch_desc.path_stats_enabled)
+                stampMetricsOutcome(task, batch_desc.path_stats_enabled);
             batch_desc.finished_task_count.fetch_add(1,
                                                      std::memory_order_acq_rel);
             batch_desc.releaseCompletionLatchToken();
 #else
             // EDC waiters can freeBatchID after the CV without a walk.
-            stampMetricsOutcome(task);
+            stampMetricsOutcome(task, batch_desc.path_stats_enabled);
             __atomic_store_n(&task->is_finished, true, __ATOMIC_RELEASE);
 
             auto prev = batch_desc.finished_task_count.fetch_add(
@@ -755,18 +767,11 @@ class Transport {
         // make the task non-movable).
         volatile bool export_metrics_recorded = false;
         volatile bool log_metrics_recorded = false;
-        // Set by the event-driven completion callback when it finishes the
-        // task: steady_clock ticks (else 0) and COMPLETED or FAILED (else
-        // WAITING). Atomic: a poll may read them while the callback writes.
+        // Stamped by stampMetricsOutcome() when the task finishes: steady_clock
+        // ticks (else 0) and COMPLETED or FAILED (else WAITING). Atomic: a
+        // poll may read them while a completion callback writes them.
         volatile int64_t end_ticks = 0;
         volatile int end_status = WAITING;
-        // Set at submit while PathStatsRegistry is enabled and the task has
-        // a single target; the registry owns the entry. recordTaskEnd()
-        // releases it once, guarded by path_stats_recorded.
-        PathStatsEntry *path_stats = nullptr;
-        uint64_t path_stats_bytes = 0;
-        int64_t path_stats_start_ticks = 0;
-        volatile bool path_stats_recorded = false;
 #endif
 
         // record the origin request
@@ -780,6 +785,16 @@ class Transport {
         size_t request_count = 1;
         // record the slice list for freeing objects
         std::vector<Slice *> slice_list;
+#ifdef WITH_METRICS
+        // Last, so that adding them does not move the members above. Set at
+        // submit while path statistics are enabled and the task has a single
+        // target; the registry owns the entry. recordTaskEnd() releases it
+        // once, guarded by path_stats_recorded.
+        PathStatsEntry *path_stats = nullptr;
+        uint64_t path_stats_bytes = 0;
+        int64_t path_stats_start_ticks = 0;
+        volatile bool path_stats_recorded = false;
+#endif
         ~TransferTask() {
             for (auto &slice : slice_list)
                 Transport::getSliceCache().deallocate(slice);
@@ -845,6 +860,11 @@ class Transport {
 
         // Fills existing padding, keeping the legacy event fields in place.
         std::atomic<bool> cancelled{false};
+
+        // Set at allocation while path statistics are enabled (WITH_METRICS
+        // builds), so that completion callbacks stamp each task's completion
+        // time. Also fills existing padding.
+        bool path_stats_enabled = false;
 
         // Number of completion callbacks currently holding a pin on this
         // BatchDesc and therefore still allowed to read or update it and the

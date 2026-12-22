@@ -16,10 +16,27 @@
 
 #include <atomic>
 #include <memory>
+#include <shared_mutex>
 #include <thread>
 #include <vector>
 
+#include "config.h"
+
 namespace mooncake {
+
+class PathStatsRegistryTestPeer {
+   public:
+    // Keys that have a node in the lookup maps.
+    static size_t mappedKeys(const PathStatsRegistry& registry) {
+        size_t keys = 0;
+        for (const auto& shard : registry.shards_) {
+            std::shared_lock<std::shared_mutex> lock(shard.mutex);
+            keys += shard.paths.size();
+        }
+        return keys;
+    }
+};
+
 namespace {
 
 // Two distinct objects stand in for transport instances.
@@ -166,6 +183,55 @@ TEST_F(PathStatsRegistryTest, PathsBeyondTheLimitShareTheOverflowEntry) {
     EXPECT_EQ(registry->onStart(kRdma, "rdma", 2, 0), second);
 }
 
+TEST_F(PathStatsRegistryTest, OverflowedKeysAreNotMapped) {
+    // However many targets show up, only paths with statistics of their own
+    // take a map node.
+    for (size_t max_paths : {size_t{0}, size_t{1}}) {
+        auto registry = makeRegistry(max_paths);
+        for (uint64_t target = 0; target < 1000; ++target) {
+            auto* path = registry->onStart(kRdma, "rdma", target, 4096);
+            registry->onEnd(path, 4096, 1, true);
+        }
+        EXPECT_EQ(PathStatsRegistryTestPeer::mappedKeys(*registry), max_paths);
+        auto all = registry->list();
+        ASSERT_EQ(all.size(), max_paths + 1);
+        EXPECT_EQ(all.back().transport, "other");
+        EXPECT_EQ(totalCount(all.back()), 1000 - max_paths);
+        EXPECT_EQ(all.back().inflight_bytes, 0u);
+    }
+}
+
+TEST_F(PathStatsRegistryTest, WindowShorterThanItsSliceCountKeepsItsLength) {
+    PathStatsRegistry::Options options;
+    options.window_ms = 10;
+    options.slices = 600;
+    options.clock_ms = [this] { return now_ms_.load(); };
+    PathStatsRegistry registry(std::move(options));
+    EXPECT_EQ(registry.windowMs(), 10u);
+    EXPECT_EQ(registry.sliceCount(), 10u);
+
+    registry.onEnd(registry.onStart(kTcp, "tcp", 1, 4096), 4096, 7, true);
+    now_ms_ += 9;
+    EXPECT_EQ(totalCount(*registry.get({kTcp}, 1)), 1u);
+    now_ms_ += 1;
+    EXPECT_EQ(totalCount(*registry.get({kTcp}, 1)), 0u);
+}
+
+TEST_F(PathStatsRegistryTest, WindowIsRoundedUpToWholeSlices) {
+    for (const auto& [window_ms, slices, slice_count, effective_ms] :
+         std::vector<std::array<uint64_t, 4>>{{10000, 10, 10, 10000},
+                                              {1000, 600, 500, 1000},
+                                              {1001, 10, 10, 1010},
+                                              {1, 1, 1, 1}}) {
+        PathStatsRegistry::Options options;
+        options.window_ms = window_ms;
+        options.slices = static_cast<uint32_t>(slices);
+        PathStatsRegistry registry(std::move(options));
+        EXPECT_EQ(registry.sliceCount(), slice_count) << window_ms;
+        EXPECT_EQ(registry.windowMs(), effective_ms) << window_ms;
+    }
+}
+
 TEST_F(PathStatsRegistryTest, RetiredTransportStartsFreshButOldTasksFinish) {
     auto registry = makeRegistry();
     auto* old_path = registry->onStart(kRdma, "rdma", 9, 4096);
@@ -227,7 +293,7 @@ TEST_F(PathStatsRegistryTest, ConcurrentRecordingLosesNoSamples) {
 }
 
 TEST(PathStatsRegistryEnvTest, DisabledByDefault) {
-    if (std::getenv("MC_TE_PATH_STATS")) GTEST_SKIP() << "enabled by env";
+    if (globalConfig().enable_path_stats) GTEST_SKIP() << "enabled by env";
     EXPECT_EQ(PathStatsRegistry::instanceIfEnabled(), nullptr);
 }
 

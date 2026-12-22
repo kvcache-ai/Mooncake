@@ -15,10 +15,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <charconv>
-#include <cstdlib>
-#include <cstring>
 #include <limits>
+
+#include "config.h"
 
 namespace mooncake {
 namespace {
@@ -34,19 +33,16 @@ uint64_t steadyClockMs() {
             .count());
 }
 
-template <typename T>
-T envOr(const char* name, T fallback, T min_value, T max_value) {
-    const char* value = std::getenv(name);
-    if (!value) return fallback;
-    const char* end = value + std::strlen(value);
-    T parsed{};
-    const auto [ptr, ec] = std::from_chars(value, end, parsed);
-    if (ec == std::errc() && ptr == end && parsed >= min_value &&
-        parsed <= max_value)
-        return parsed;
-    LOG(WARNING) << "Invalid " << name << "=" << value << " (valid range ["
-                 << min_value << ", " << max_value << "]); using " << fallback;
-    return fallback;
+uint64_t windowMsOf(const PathStatsRegistry::Options& options) {
+    return std::max<uint64_t>(1, options.window_ms);
+}
+
+// The shortest whole-millisecond slice with which `slices` slices cover the
+// window. Rounding down instead would stretch a window shorter than `slices`
+// milliseconds to `slices` ms.
+uint64_t sliceMsOf(const PathStatsRegistry::Options& options) {
+    const uint64_t slices = std::max<uint32_t>(1, options.slices);
+    return (windowMsOf(options) + slices - 1) / slices;
 }
 
 void saturatingAdd(uint64_t& sum, uint64_t value) {
@@ -223,9 +219,10 @@ size_t PathStatsRegistry::KeyHash::operator()(const Key& key) const {
 
 PathStatsRegistry::PathStatsRegistry(Options options)
     : id_(next_registry_id.fetch_add(1, std::memory_order_relaxed)),
-      slice_ms_(std::max<uint64_t>(
-          1, options.window_ms / std::max<uint32_t>(1, options.slices))),
-      slice_count_(std::max<uint32_t>(1, options.slices)),
+      slice_ms_(sliceMsOf(options)),
+      // At most options.slices: slice_ms_ was rounded up.
+      slice_count_(static_cast<uint32_t>((windowMsOf(options) + slice_ms_ - 1) /
+                                         slice_ms_)),
       max_paths_(options.max_paths),
       clock_ms_(options.clock_ms ? std::move(options.clock_ms)
                                  : std::function<uint64_t()>(steadyClockMs)),
@@ -235,23 +232,23 @@ PathStatsRegistry::PathStatsRegistry(Options options)
 
 PathStatsRegistry::~PathStatsRegistry() = default;
 
-PathStatsRegistry* PathStatsRegistry::instanceIfEnabled() {
-    // Transports and stats readers may be destroyed in either order; keep
-    // the registry and its paths alive until process exit.
-    static PathStatsRegistry* const registry = []() -> PathStatsRegistry* {
-        const char* enabled = std::getenv("MC_TE_PATH_STATS");
-        if (!enabled || std::strcmp(enabled, "1") != 0) return nullptr;
+std::shared_ptr<PathStatsRegistry> PathStatsRegistry::instanceIfEnabled() {
+    // Only MultiTransport construction calls this; the hot path uses the
+    // reference that MultiTransport keeps.
+    static const std::shared_ptr<PathStatsRegistry> registry =
+        []() -> std::shared_ptr<PathStatsRegistry> {
+        const GlobalConfig& config = globalConfig();
+        if (!config.enable_path_stats) return nullptr;
         Options options;
-        options.window_ms = envOr<uint64_t>("MC_TE_PATH_STATS_WINDOW_MS",
-                                            options.window_ms, 1, 3600000);
-        options.slices =
-            envOr<uint32_t>("MC_TE_PATH_STATS_SLICES", options.slices, 1, 600);
-        options.max_paths = envOr<size_t>("MC_TE_PATH_STATS_MAX",
-                                          options.max_paths, 0, 1 << 20);
+        options.window_ms = config.path_stats_window_ms;
+        options.slices = config.path_stats_slices;
+        options.max_paths = config.path_stats_max_paths;
+        auto created = std::make_shared<PathStatsRegistry>(std::move(options));
         LOG(INFO) << "Transfer Engine path stats enabled: window "
-                  << options.window_ms << " ms in " << options.slices
-                  << " slices, at most " << options.max_paths << " paths";
-        return new PathStatsRegistry(std::move(options));
+                  << created->windowMs() << " ms in " << created->sliceCount()
+                  << " slices, at most " << config.path_stats_max_paths
+                  << " paths";
+        return created;
     }();
     return registry;
 }
@@ -282,37 +279,31 @@ PathStatsEntry* PathStatsRegistry::onStart(const void* transport,
 PathStatsEntry* PathStatsRegistry::findOrAddPath(const Key& key, size_t hash,
                                                  const char* transport_name) {
     Shard& shard = shards_[hash % kShards];
-    PathStatsEntry* path = nullptr;
     {
         std::shared_lock<std::shared_mutex> lock(shard.mutex);
         const auto it = shard.paths.find(key);
-        if (it != shard.paths.end()) path = it->second;
+        if (it != shard.paths.end()) return it->second;
     }
-    if (!path) {
-        std::unique_lock<std::shared_mutex> lock(shard.mutex);
-        const auto it = shard.paths.find(key);
-        if (it != shard.paths.end()) {
-            path = it->second;
-        } else {
-            std::lock_guard<std::mutex> owned_lock(owned_mutex_);
-            if (owned_.size() >= max_paths_) {
-                if (!overflow_used_.exchange(true, std::memory_order_relaxed))
-                    LOG(WARNING)
-                        << "Transfer Engine path stats reached " << max_paths_
-                        << " paths; further paths share the overflow "
-                           "entry (raise MC_TE_PATH_STATS_MAX)";
-                path = overflow_.get();
-            } else {
-                owned_.push_back(std::make_unique<PathStatsEntry>(
-                    key.transport, transport_name ? transport_name : "unknown",
-                    key.target, slice_count_));
-                path = owned_.back().get();
-            }
-            // Map overflow keys too, so later lookups take the shared lock
-            // only.
-            shard.paths.emplace(key, path);
-        }
+    // Paths past the limit share the overflow entry and are not mapped, so
+    // the maps stay bounded by max_paths_ however many targets show up. Once
+    // set, overflow_used_ stays set: owned_ never shrinks.
+    if (overflow_used_.load(std::memory_order_acquire)) return overflow_.get();
+    std::unique_lock<std::shared_mutex> lock(shard.mutex);
+    const auto it = shard.paths.find(key);
+    if (it != shard.paths.end()) return it->second;
+    std::lock_guard<std::mutex> owned_lock(owned_mutex_);
+    if (owned_.size() >= max_paths_) {
+        if (!overflow_used_.exchange(true, std::memory_order_acq_rel))
+            LOG(WARNING) << "Transfer Engine path stats reached " << max_paths_
+                         << " paths; further paths share the overflow "
+                            "entry (raise MC_TE_PATH_STATS_MAX)";
+        return overflow_.get();
     }
+    owned_.push_back(std::make_unique<PathStatsEntry>(
+        key.transport, transport_name ? transport_name : "unknown", key.target,
+        slice_count_));
+    PathStatsEntry* path = owned_.back().get();
+    shard.paths.emplace(key, path);
     return path;
 }
 
@@ -343,9 +334,8 @@ std::optional<PathStatsSnapshot> PathStatsRegistry::get(
         const Shard& shard = shards_[KeyHash{}(key) % kShards];
         std::shared_lock<std::shared_mutex> lock(shard.mutex);
         const auto it = shard.paths.find(key);
-        // An overflowed key has no statistics of its own.
-        if (it != shard.paths.end() && it->second != overflow_.get())
-            paths.push_back(it->second);
+        // An overflowed key is not mapped: it has no statistics of its own.
+        if (it != shard.paths.end()) paths.push_back(it->second);
     }
     if (paths.empty()) return std::nullopt;
     const uint64_t now_ms = nowMs();
@@ -401,8 +391,7 @@ void PathStatsRegistry::retireTransport(const void* transport) {
                 ++it;
                 continue;
             }
-            if (it->second != overflow_.get())
-                it->second->retired.store(true, std::memory_order_relaxed);
+            it->second->retired.store(true, std::memory_order_relaxed);
             it = shard.paths.erase(it);
         }
     }

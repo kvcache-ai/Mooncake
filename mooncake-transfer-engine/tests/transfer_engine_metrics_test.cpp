@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -44,7 +45,8 @@ class TransferEngineImplTestPeer {
     }
 
     // Append a task stamped as submitTransfer() would, with one slice.
-    static void addSubmittedTask(BatchID batch_id, Transport* transport,
+    static void addSubmittedTask(TransferEngineImpl& engine, BatchID batch_id,
+                                 Transport* transport,
                                  const Transport::TransferRequest& request) {
         auto& batch = Transport::toBatchDesc(batch_id);
         batch.task_list.emplace_back();
@@ -52,7 +54,7 @@ class TransferEngineImplTestPeer {
         task.batch_id = batch_id;
         task.transport_ = transport;
         task.request = &request;
-        MultiTransport::recordTaskStart(task, request);
+        engine.multi_transports_->recordTaskStart(task, request);
         task.slice_count = 1;
     }
 
@@ -161,6 +163,8 @@ class FakeTransport : public Transport {
     TransferStatusEnum status = TransferStatusEnum::COMPLETED;
     std::map<size_t, TransferStatusEnum> task_status;
     std::atomic<size_t> polls{0};
+    // Fail submitTransferTask() before creating any slice.
+    bool refuse_tasks = false;
 
     Status submitTransfer(BatchID,
                           const std::vector<TransferRequest>&) override {
@@ -169,6 +173,7 @@ class FakeTransport : public Transport {
 
     Status submitTransferTask(
         const std::vector<TransferTask*>& tasks) override {
+        if (refuse_tasks) return Status::InvalidArgument("refused");
         for (auto* task : tasks) __sync_fetch_and_add(&task->slice_count, 1);
         return Status::OK();
     }
@@ -396,6 +401,187 @@ TEST(PathStatsDeathTest, DisabledPathStatsReportNotImplemented) {
         ::testing::ExitedWithCode(0), "");
 }
 
+// Initializes `engine` with `transport` installed and segment 42 on it.
+void initWithFakeSegment(TransferEngineImpl& engine,
+                         std::shared_ptr<FakeTransport> transport) {
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
+    TransferEngineImplTestPeer::installTransport(engine, std::move(transport));
+    auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    desc->name = "fake-segment";
+    desc->protocol = "fake";
+    engine.getMetadata()->addLocalSegment(42, "fake-segment", std::move(desc));
+}
+
+// A task can finish without a status poll (event-driven completion, then
+// freeBatchID()). A free attempt records it, as it does for the metrics, even
+// while another task keeps the batch busy.
+TEST(PathStatsDeathTest, FreeBatchRecordsTasksFinishedWithoutAPoll) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ASSERT_EXIT(
+        {
+            unsetenv("MC_TE_METRIC");
+            setenv("MC_TE_PATH_STATS", "1", 1);
+            auto check = ([] {
+                ASSERT_FALSE(TransferEngineMetrics::isEnabled());
+                TransferEngineImpl engine(false);
+                auto transport = std::make_shared<FakeTransport>(4096);
+                transport->status = TransferStatusEnum::WAITING;
+                ASSERT_NO_FATAL_FAILURE(initWithFakeSegment(engine, transport));
+                auto request = makeRequest(TransferRequest::WRITE, 4096);
+                request.target_id = 42;
+                auto batch =
+                    TransferEngineImplTestPeer::allocateBatch(engine, 2);
+                for (int i = 0; i < 2; ++i) {
+                    TransferEngineImplTestPeer::addSubmittedTask(
+                        engine, batch, transport.get(), request);
+                }
+                // Task 0 is in flight; task 1 is as the completion callback
+                // leaves it.
+                auto& task = Transport::toBatchDesc(batch).task_list[1];
+                task.success_slice_count = 1;
+                task.transferred_bytes = 4096;
+                task.is_finished = true;
+
+                EXPECT_TRUE(
+                    TransferEngineImplTestPeer::tryFreeBatch(engine, batch)
+                        .IsBatchBusy());
+                PathStatsSnapshot stats;
+                ASSERT_TRUE(engine.getPathStats(42, stats).ok());
+                EXPECT_EQ(stats.inflight_bytes, 4096u);
+                EXPECT_EQ(stats.window[0].count, 1u);
+
+                transport->status = TransferStatusEnum::COMPLETED;
+                EXPECT_TRUE(
+                    TransferEngineImplTestPeer::freeBatch(engine, batch).ok());
+                ASSERT_TRUE(engine.getPathStats(42, stats).ok());
+                EXPECT_EQ(stats.inflight_bytes, 0u);
+                EXPECT_EQ(stats.window[0].count, 2u);
+                EXPECT_EQ(stats.window[0].bytes, 2u * 4096);
+            });
+            check();
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+// A task that its transport refuses has no slices and moves nothing. Freeing
+// its batch gives back the bytes that submit counted in flight, and records
+// no sample.
+TEST(PathStatsDeathTest, FreeBatchReleasesTasksRefusedAtSubmit) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ASSERT_EXIT(
+        {
+            unsetenv("MC_TE_METRIC");
+            setenv("MC_TE_PATH_STATS", "1", 1);
+            auto check = ([] {
+                TransferEngineImpl engine(false);
+                auto transport = std::make_shared<FakeTransport>(4096);
+                transport->refuse_tasks = true;
+                ASSERT_NO_FATAL_FAILURE(initWithFakeSegment(engine, transport));
+                auto request = makeRequest(TransferRequest::READ, 4096);
+                request.target_id = 42;
+                std::vector<TransferRequest> entries{request};
+                auto batch =
+                    TransferEngineImplTestPeer::allocateBatch(engine, 1);
+                EXPECT_FALSE(engine.submitTransfer(batch, entries).ok());
+                PathStatsSnapshot stats;
+                ASSERT_TRUE(engine.getPathStats(42, stats).ok());
+                EXPECT_EQ(stats.inflight_bytes, 4096u);
+
+                EXPECT_TRUE(
+                    TransferEngineImplTestPeer::freeBatch(engine, batch).ok());
+                ASSERT_TRUE(engine.getPathStats(42, stats).ok());
+                EXPECT_EQ(stats.inflight_bytes, 0u);
+                for (const auto& bucket : stats.window) {
+                    EXPECT_EQ(bucket.count, 0u);
+                    EXPECT_EQ(bucket.failures, 0u);
+                }
+            });
+            check();
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+// Latency ends when the last slice completes, not at the poll that observes
+// it: a caller that polls the tasks of a batch in order, as Store does, would
+// otherwise add its delay to later tasks. Task 0 completes through
+// markSuccess(), task 1 through markSuccessBatch().
+TEST(PathStatsDeathTest, LatencyEndsWhenTheLastSliceCompletes) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ASSERT_EXIT(
+        {
+            unsetenv("MC_TE_METRIC");
+            setenv("MC_TE_PATH_STATS", "1", 1);
+            auto check = ([] {
+                ASSERT_FALSE(TransferEngineMetrics::isEnabled());
+                TransferEngineImpl engine(false);
+                auto transport = std::make_shared<FakeTransport>(4096);
+                ASSERT_NO_FATAL_FAILURE(initWithFakeSegment(engine, transport));
+                auto request = makeRequest(TransferRequest::WRITE, 4096);
+                request.target_id = 42;
+                auto batch =
+                    TransferEngineImplTestPeer::allocateBatch(engine, 2);
+                for (int i = 0; i < 2; ++i) {
+                    TransferEngineImplTestPeer::addSubmittedTask(
+                        engine, batch, transport.get(), request);
+                }
+                auto& tasks = Transport::toBatchDesc(batch).task_list;
+                std::vector<Transport::Slice> slices(tasks.size());
+                for (size_t i = 0; i < tasks.size(); ++i) {
+                    slices[i].task = &tasks[i];
+                    slices[i].length = 4096;
+                }
+                slices[0].markSuccess();
+                Transport::Slice::markSuccessBatch({&slices[1]});
+
+                using Clock = std::chrono::steady_clock;
+                uint64_t expected_latency_us = 0;
+                for (const auto& task : tasks) {
+                    const int64_t end_ticks = task.end_ticks;
+                    ASSERT_NE(end_ticks, 0);
+                    expected_latency_us +=
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            Clock::duration(end_ticks -
+                                            task.path_stats_start_ticks))
+                            .count();
+                }
+                TransferStatus status;
+                for (size_t i = 0; i < tasks.size(); ++i) {
+                    EXPECT_TRUE(
+                        engine.getTransferStatus(batch, i, status).ok());
+                    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+                }
+                PathStatsSnapshot stats;
+                ASSERT_TRUE(engine.getPathStats(42, stats).ok());
+                EXPECT_EQ(stats.window[0].count, 2u);
+                EXPECT_EQ(stats.window[0].latency_us_sum, expected_latency_us);
+                EXPECT_TRUE(
+                    TransferEngineImplTestPeer::freeBatch(engine, batch).ok());
+            });
+            check();
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+// The path statistics fields follow the members that predate them, so code
+// built against the previous header finds `request`, `request_count` and
+// `slice_list` at the same offsets.
+TEST(PathStatsLayoutTest, TaskFieldsFollowThePreviousMembers) {
+    Transport::TransferTask task;
+    const auto address = [](const auto& member) {
+        return reinterpret_cast<uintptr_t>(&member);
+    };
+    for (const uintptr_t field :
+         {address(task.path_stats), address(task.path_stats_bytes),
+          address(task.path_stats_start_ticks),
+          address(task.path_stats_recorded)}) {
+        EXPECT_GT(field, address(task.slice_list));
+        EXPECT_GT(field, address(task.end_status));
+    }
+}
+
 class MetricsTestBase : public ::testing::Test {
    protected:
     void SetUp() override {
@@ -542,7 +728,7 @@ class EngineMetricsTest : public MetricsTestBase {
             TransferEngineImplTestPeer::allocateBatch(*engine_, task_count);
         for (size_t i = 0; i < task_count; ++i) {
             TransferEngineImplTestPeer::addSubmittedTask(
-                batch_, transport.get(), request_);
+                *engine_, batch_, transport.get(), request_);
         }
     }
 

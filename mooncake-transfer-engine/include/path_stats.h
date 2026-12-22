@@ -36,7 +36,7 @@ namespace mooncake {
 // Opt-in with MC_TE_PATH_STATS=1. MC_TE_PATH_STATS_WINDOW_MS (default 10000)
 // sets the window, split into MC_TE_PATH_STATS_SLICES (default 10) slices;
 // MC_TE_PATH_STATS_MAX (default 1024) bounds the number of paths, extra paths
-// share one overflow entry.
+// share one overflow entry. All four are read through GlobalConfig.
 
 inline constexpr size_t kPathStatsSizeClasses = 13;
 inline constexpr uint64_t kPathStatsMinClassBytes = 4096;
@@ -64,14 +64,20 @@ struct PathStatsSnapshot {
     uint64_t window_ms = 0;
 };
 
-// One path's counters. PathStatsRegistry owns it and never frees it before
-// process exit, so a pointer held by an in-flight task stays valid even after
+// One path's counters. PathStatsRegistry owns it for as long as the registry
+// lives, so a pointer held by an in-flight task stays valid even after
 // retireTransport() unlinks the path.
 class PathStatsEntry;
+
+class PathStatsRegistryTestPeer;
 
 class PathStatsRegistry {
    public:
     struct Options {
+        // Slices are window_ms / slices long, rounded up to a whole
+        // millisecond, and as many of them as cover window_ms are kept (at
+        // most `slices`). windowMs() is window_ms rounded up to a whole
+        // number of slices.
         uint64_t window_ms = 10000;
         uint32_t slices = 10;
         size_t max_paths = 1024;
@@ -84,9 +90,10 @@ class PathStatsRegistry {
     PathStatsRegistry(const PathStatsRegistry&) = delete;
     PathStatsRegistry& operator=(const PathStatsRegistry&) = delete;
 
-    // Process-wide registry, or nullptr unless MC_TE_PATH_STATS=1. Lives
-    // until process exit, like RailMetricsRegistry.
-    static PathStatsRegistry* instanceIfEnabled();
+    // The process-wide registry, created from GlobalConfig on first use, or
+    // nullptr unless MC_TE_PATH_STATS enables it. Each MultiTransport holds a
+    // reference, so the registry outlives the tasks that point into it.
+    static std::shared_ptr<PathStatsRegistry> instanceIfEnabled();
 
     // `transport` identifies the transport instance (it scopes `target`,
     // whose numbering is per engine); `transport_name` is copied when the
@@ -121,8 +128,11 @@ class PathStatsRegistry {
     void retireTransport(const void* transport);
 
     uint64_t windowMs() const { return slice_ms_ * slice_count_; }
+    uint32_t sliceCount() const { return slice_count_; }
 
    private:
+    friend class PathStatsRegistryTestPeer;
+
     struct Key {
         const void* transport;
         uint64_t target;
@@ -154,8 +164,11 @@ class PathStatsRegistry {
     const std::function<uint64_t()> clock_ms_;
 
     std::array<Shard, kShards> shards_;
-    // Owns every Path ever created; guarded by owned_mutex_. Lock order:
+    // Owns every path ever created; guarded by owned_mutex_. Lock order:
     // a shard mutex may be held when taking owned_mutex_, never the reverse.
+    // Never shrinks, since in-flight tasks may still point to a retired
+    // path: max_paths_ bounds the paths created over the registry's life,
+    // those of destroyed transports included.
     mutable std::mutex owned_mutex_;
     std::vector<std::unique_ptr<PathStatsEntry>> owned_;
     std::unique_ptr<PathStatsEntry> overflow_;

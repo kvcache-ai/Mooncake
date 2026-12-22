@@ -63,6 +63,23 @@ bool parseBoolConfigEnv(const char* value, const char* env_name, bool& output) {
     return false;
 }
 
+// A value that is not an integer in [min_value, max_value] keeps `output`.
+template <typename T>
+void parseRangedConfigEnv(const char* env_name, T min_value, T max_value,
+                          T& output) {
+    const char* value = std::getenv(env_name);
+    if (!value) return;
+    const auto parsed = TryParseInteger<T>(
+        value, {.trim_ascii_whitespace = true, .allow_leading_plus = true});
+    if (parsed && *parsed >= min_value && *parsed <= max_value) {
+        output = *parsed;
+        return;
+    }
+    LOG(WARNING) << "Invalid " << env_name << ": " << value
+                 << "; expected an integer in [" << min_value << ", "
+                 << max_value << "], keeping " << output;
+}
+
 // Parses an all|local NIC selection variable; an unset or invalid value
 // keeps the current setting.
 void parseNicSelectionEnv(const char* env_name, NicSelection& output) {
@@ -1078,6 +1095,16 @@ void loadGlobalConfig(GlobalConfig& config) {
                          << val;
         }
     }
+
+    if (const char* val = std::getenv("MC_TE_PATH_STATS")) {
+        parseBoolConfigEnv(val, "MC_TE_PATH_STATS", config.enable_path_stats);
+    }
+    parseRangedConfigEnv<uint64_t>("MC_TE_PATH_STATS_WINDOW_MS", 1, 3600000,
+                                   config.path_stats_window_ms);
+    parseRangedConfigEnv<uint32_t>("MC_TE_PATH_STATS_SLICES", 1, 600,
+                                   config.path_stats_slices);
+    parseRangedConfigEnv<size_t>("MC_TE_PATH_STATS_MAX", 0, size_t{1} << 20,
+                                 config.path_stats_max_paths);
 }
 
 std::string mtuLengthToString(ibv_mtu mtu) {
@@ -1195,6 +1222,10 @@ void dumpGlobalConfig() {
                           RdmaDcDciSelection::ROUND_ROBIN
                       ? "round_robin"
                       : "peer_hash");
+    LOG(INFO) << "enable_path_stats = " << config.enable_path_stats;
+    LOG(INFO) << "path_stats_window_ms = " << config.path_stats_window_ms;
+    LOG(INFO) << "path_stats_slices = " << config.path_stats_slices;
+    LOG(INFO) << "path_stats_max_paths = " << config.path_stats_max_paths;
 }
 
 GlobalConfig& globalConfig() {

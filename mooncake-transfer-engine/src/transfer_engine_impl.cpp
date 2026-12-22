@@ -872,7 +872,8 @@ Transport::SegmentHandle TransferEngineImpl::openSegment(
 Status TransferEngineImpl::getPathStats(SegmentID target,
                                         PathStatsSnapshot& stats) const {
 #ifdef WITH_METRICS
-    auto* registry = PathStatsRegistry::instanceIfEnabled();
+    PathStatsRegistry* registry =
+        multi_transports_ ? multi_transports_->path_stats_.get() : nullptr;
     if (!registry)
         return Status::NotImplemented(
             "path stats are disabled; set MC_TE_PATH_STATS=1");
@@ -906,7 +907,8 @@ Status TransferEngineImpl::getPathStats(const std::string& segment_name,
 
 std::vector<PathStatsSnapshot> TransferEngineImpl::listPathStats() const {
 #ifdef WITH_METRICS
-    auto* registry = PathStatsRegistry::instanceIfEnabled();
+    PathStatsRegistry* registry =
+        multi_transports_ ? multi_transports_->path_stats_.get() : nullptr;
     if (!registry) return {};
     std::vector<const void*> transports;
     for (auto* transport : multi_transports_->listTransports())
