@@ -10,6 +10,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <ylt/metric/counter.hpp>
 #include <ylt/metric/histogram.hpp>
@@ -340,7 +341,10 @@ struct TransferOperationMetric {
 
     explicit TransferOperationMetric(
         std::map<std::string, std::string> labels = {})
-        : read_op_count("mooncake_transfer_read_operation_count",
+        : read_op_inflight_count(
+              "mooncake_transfer_read_operation_inflight_count",
+              "Read operations currently in progress", labels, op_names),
+          read_op_count("mooncake_transfer_read_operation_count",
                         "Total read operations by interface type", labels,
                         op_names),
           read_op_bytes("mooncake_transfer_read_operation_bytes",
@@ -348,6 +352,9 @@ struct TransferOperationMetric {
           read_op_latency_us("mooncake_transfer_read_operation_latency",
                              "Read operation latency by interface type (us)",
                              kLatencyBucket, labels, op_names),
+          write_op_inflight_count(
+              "mooncake_transfer_write_operation_inflight_count",
+              "Write operations currently in progress", labels, op_names),
           write_op_count("mooncake_transfer_write_operation_count",
                          "Total write operations by interface type", labels,
                          op_names),
@@ -358,12 +365,22 @@ struct TransferOperationMetric {
                               "Write operation latency by interface type (us)",
                               kLatencyBucket, labels, op_names) {}
 
+    ylt::metric::hybrid_gauge_1t read_op_inflight_count;
     ylt::metric::hybrid_counter_1t read_op_count;
     ylt::metric::hybrid_counter_1t read_op_bytes;
     ylt::metric::hybrid_histogram_1t read_op_latency_us;
+    ylt::metric::hybrid_gauge_1t write_op_inflight_count;
     ylt::metric::hybrid_counter_1t write_op_count;
     ylt::metric::hybrid_counter_1t write_op_bytes;
     ylt::metric::hybrid_histogram_1t write_op_latency_us;
+
+    void UpdateInflight(TransferOperationKind kind, const char* op_name,
+                        int64_t delta) {
+        auto& gauge = kind == TransferOperationKind::kRead
+                          ? read_op_inflight_count
+                          : write_op_inflight_count;
+        gauge.inc({op_name}, delta);
+    }
 
     void Observe(TransferOperationKind kind, const std::string& op_name,
                  uint64_t bytes, uint64_t latency_us) {
@@ -389,9 +406,11 @@ struct TransferOperationMetric {
     }
 
     void serialize(std::string& str) {
+        read_op_inflight_count.serialize(str);
         read_op_count.serialize(str);
         read_op_bytes.serialize(str);
         read_op_latency_us.serialize(str);
+        write_op_inflight_count.serialize(str);
         write_op_count.serialize(str);
         write_op_bytes.serialize(str);
         write_op_latency_us.serialize(str);

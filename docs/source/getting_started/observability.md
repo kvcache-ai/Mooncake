@@ -285,7 +285,16 @@ Set `MC_STORE_CLIENT_METRIC=0` to disable client metric collection. If the
 client HTTP server remains enabled while metrics are disabled, `/metrics` and
 `/metrics/summary` return HTTP 503 with `metrics not available`.
 
-### Batch operations served by a standalone client
+### RealClient operations
+
+The `mooncake_transfer_read_operation_inflight_count` and
+`mooncake_transfer_write_operation_inflight_count` gauges report the number of
+active requests by `op_name`. Each instrumented embedded client call or
+standalone RPC handler increments its gauge on entry and decrements it on
+exit, including failures. A batch counts as one request regardless of the
+number of keys or buffers. A suspended handler still counts as active.
+
+#### Batch operations served by a standalone client
 
 The standalone RealClient reports the same operation metrics as the embedded
 client for shared-memory RPCs from DummyClient. The `op_name` label identifies
@@ -298,7 +307,7 @@ client for shared-memory RPCs from DummyClient. The `op_name` label identifies
 | `mooncake_transfer_{read,write}_operation_bytes` | Logical bytes for successful keys, summed across their buffers |
 | `mooncake_transfer_{read,write}_operation_latency` | Handler duration in microseconds, one histogram observation per batch |
 
-It excludes RPC transport and caller-side staging.
+Handler latency excludes RPC transport and caller-side staging.
 
 ### Master heartbeat observations
 
