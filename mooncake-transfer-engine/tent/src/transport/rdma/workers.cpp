@@ -415,6 +415,11 @@ Status Workers::submit(RdmaSliceList& slice_list, int worker_id) {
     return Status::OK();
 }
 
+int64_t Workers::inflightSlices(int worker_id) const {
+    return worker_context_[worker_id].inflight_slices.load(
+        std::memory_order_relaxed);
+}
+
 Status Workers::submit(RdmaSlice* slice) {
     RdmaSliceList slice_list;
     slice_list.first = slice;

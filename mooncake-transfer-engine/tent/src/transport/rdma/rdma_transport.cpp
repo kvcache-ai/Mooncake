@@ -574,6 +574,26 @@ Status RdmaTransport::freeSubBatch(SubBatchRef& batch) {
     return Status::OK();
 }
 
+static constexpr uint64_t kSmallSliceBytes = 64 * 1024;
+
+static int leastBusyWorker(const Workers& workers,
+                           const std::vector<RdmaSliceList>& unsent,
+                           int first_worker) {
+    const int num_workers = static_cast<int>(unsent.size());
+    int least_busy = 0;
+    int64_t fewest_slices = std::numeric_limits<int64_t>::max();
+    for (int i = 0; i < num_workers; ++i) {
+        const int worker = (first_worker + i) % num_workers;
+        const int64_t slices =
+            unsent[worker].num_slices + workers.inflightSlices(worker);
+        if (slices < fewest_slices) {
+            least_busy = worker;
+            fewest_slices = slices;
+        }
+    }
+    return least_busy;
+}
+
 Status RdmaTransport::submitTransferTasks(
     SubBatchRef batch, const std::vector<Request>& request_list) {
     auto rdma_batch = dynamic_cast<RdmaSubBatch*>(batch);
@@ -668,6 +688,12 @@ Status RdmaTransport::submitTransferTasks(
                     << "Device quota allocation failed: " << status.message();
             }
         }
+
+        const bool large_single_slice =
+            num_slices == 1 && request.length > kSmallSliceBytes;
+        if (large_single_slice)
+            next_worker_idx =
+                leastBusyWorker(*workers_, slice_lists, tl_caller_id);
 
         uint64_t offset = 0;
         for (uint64_t slice_idx = 0; slice_idx < num_slices; ++slice_idx) {
