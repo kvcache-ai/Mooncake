@@ -347,6 +347,44 @@ TEST_F(HipTransportAsyncTest, ManySmallCopiesAcrossDevices) {
     }
 }
 
+// More device-to-device copies than one hipMemcpyBatchAsync call takes, mixed
+// with copies from host memory, which go through hipMemcpyAsync, in one
+// submission.
+TEST_F(HipTransportAsyncTest, LargeSubmissionMixingHostAndDeviceSources) {
+    constexpr size_t kChunk = 4096, kChunks = 10000, kHostChunks = 16;
+    void* src = allocRegistered(kChunk * kChunks, 0, 0x21);
+    void* dst = allocRegistered(kChunk * kChunks, device_count_ - 1, 0);
+    void* host_dst = allocRegistered(kChunk * kHostChunks, 0, 0);
+    void* host_src = nullptr;
+    ASSERT_EQ(hipHostMalloc(&host_src, kChunk * kHostChunks), hipSuccess);
+    memset(host_src, 0x42, kChunk * kHostChunks);
+
+    std::vector<TransferRequest> entries;
+    size_t host_off = 0;
+    for (size_t i = 0; i < kChunks; ++i) {
+        if (i % (kChunks / kHostChunks) == 0) {
+            entries.push_back(request(TransferRequest::WRITE,
+                                      (char*)host_src + host_off,
+                                      (char*)host_dst + host_off, kChunk));
+            host_off += kChunk;
+        }
+        entries.push_back(request(TransferRequest::WRITE,
+                                  (char*)src + i * kChunk,
+                                  (char*)dst + i * kChunk, kChunk));
+    }
+    ASSERT_EQ(entries.size(), kChunks + kHostChunks);
+
+    auto batch_id = engine_->allocateBatchID(entries.size());
+    ASSERT_TRUE(engine_->submitTransfer(batch_id, entries).ok());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        ASSERT_EQ(wait(batch_id, i), TransferStatusEnum::COMPLETED) << i;
+    }
+    EXPECT_TRUE(engine_->freeBatchID(batch_id).ok());
+    EXPECT_TRUE(allEqual(dst, kChunk * kChunks, 0x21));
+    EXPECT_TRUE(allEqual(host_dst, kChunk * kHostChunks, 0x42));
+    (void)hipHostFree(host_src);
+}
+
 // An unresolvable target fails the whole submission before anything is
 // enqueued, and every task still reaches FAILED so the batch can be freed.
 // A second engine opens this one as a remote segment so the address is
@@ -711,6 +749,217 @@ TEST(HipIpcTest, SameProcessOwnersShareAllocation) {
     owner_a.unregisterLocalMemory(target_a);
     engine.unregisterLocalMemory(back);
     for (void* ptr : {block, back}) (void)cudaFree(ptr);
+}
+
+namespace {
+
+class ScopedEnv {
+   public:
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        const char* old = getenv(name);
+        if (old) old_ = old;
+        had_old_ = old != nullptr;
+        setenv(name, value, 1);
+    }
+    ~ScopedEnv() {
+        if (had_old_)
+            setenv(name_, old_.c_str(), 1);
+        else
+            unsetenv(name_);
+    }
+
+   private:
+    const char* name_;
+    std::string old_;
+    bool had_old_ = false;
+};
+
+// MC_USE_HIP_IPC=0 shares VMM memory through POSIX fds. Read when a
+// transport is constructed and by the pinned allocator. On UALink devices
+// the memory would be shared as fabric memory instead.
+class PosixFdMode {
+   private:
+    ScopedEnv posix_fd_{"MC_USE_HIP_IPC", "0"};
+    ScopedEnv no_fabric_{"MC_HIP_FABRIC_DISABLE", "1"};
+};
+
+void* allocVmm(size_t size, uint8_t fill) {
+    EXPECT_EQ(cudaSetDevice(0), cudaSuccess);
+    void* ptr = HipTransport::allocatePinnedLocalMemory(size);
+    EXPECT_NE(ptr, nullptr);
+    if (ptr) {
+        EXPECT_EQ(cudaMemset(ptr, fill, size), cudaSuccess);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    }
+    return ptr;
+}
+
+size_t freeDeviceMemory() {
+    EXPECT_EQ(cudaSetDevice(0), cudaSuccess);
+    size_t free_bytes = 0, total_bytes = 0;
+    EXPECT_EQ(hipMemGetInfo(&free_bytes, &total_bytes), hipSuccess);
+    return free_bytes;
+}
+
+// Allocations large enough that a leak stands out from other activity on
+// the device.
+constexpr size_t kLeakProbeLen = 1ull << 30;
+constexpr size_t kLeakSlack = 256ull << 20;
+
+}  // namespace
+
+// Two engines in one process sharing VMM memory over a POSIX fd: the fd is
+// imported and mapped like a peer process's would be.
+TEST(HipPosixFdTest, SameProcessCopies) {
+    if (getenv("MC_HIP_TEST_IPC_TARGET")) GTEST_SKIP();
+    int device_count = 0;
+    ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+    if (device_count < 1) GTEST_SKIP() << "Needs a GPU.";
+    PosixFdMode mode;
+
+    TransferEngine owner(false), engine(false);
+    ASSERT_EQ(owner.init(P2PHANDSHAKE, "127.0.0.1:17829", "127.0.0.1", 17829),
+              0);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:17830", "127.0.0.1", 17830),
+              0);
+    ASSERT_NE(owner.installTransport("hip", nullptr), nullptr);
+    ASSERT_NE(engine.installTransport("hip", nullptr), nullptr);
+
+    void* target = allocVmm(kIpcLen, 0x5A);
+    void* local = allocVmm(kIpcLen, 0x3C);
+    void* back = allocVmm(kIpcLen, 0);
+    ASSERT_TRUE(target && local && back);
+    ASSERT_EQ(owner.registerLocalMemory(target, kIpcLen, GPU_PREFIX + "0"), 0);
+    for (void* ptr : {local, back}) {
+        ASSERT_EQ(engine.registerLocalMemory(ptr, kIpcLen, GPU_PREFIX + "0"),
+                  0);
+    }
+    auto segment = engine.openSegment(owner.getLocalIpAndPort());
+    ASSERT_GE(segment, 0);
+
+    EXPECT_EQ(copyOnce(engine, TransferRequest::READ, back, segment, target),
+              TransferStatusEnum::COMPLETED);
+    EXPECT_TRUE(allBytes(back, 0x5A));
+    EXPECT_EQ(copyOnce(engine, TransferRequest::WRITE, local, segment, target),
+              TransferStatusEnum::COMPLETED);
+    EXPECT_TRUE(allBytes(target, 0x3C));
+
+    for (void* ptr : {local, back}) engine.unregisterLocalMemory(ptr);
+    owner.unregisterLocalMemory(target);
+    for (void* ptr : {target, local, back}) {
+        HipTransport::freePinnedLocalMemory(ptr);
+    }
+}
+
+// The handle kind decides how a buffer is opened, not the opener's mode: an
+// engine in IPC mode opens a POSIX fd export.
+TEST(HipPosixFdTest, OpenedByIpcModeEngine) {
+    if (getenv("MC_HIP_TEST_IPC_TARGET")) GTEST_SKIP();
+    int device_count = 0;
+    ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+    if (device_count < 1) GTEST_SKIP() << "Needs a GPU.";
+
+    TransferEngine owner(false), engine(false);
+    void* target = nullptr;
+    {
+        PosixFdMode mode;
+        ASSERT_EQ(
+            owner.init(P2PHANDSHAKE, "127.0.0.1:17833", "127.0.0.1", 17833), 0);
+        ASSERT_NE(owner.installTransport("hip", nullptr), nullptr);
+        target = allocVmm(kIpcLen, 0x5A);
+        ASSERT_NE(target, nullptr);
+        ASSERT_EQ(owner.registerLocalMemory(target, kIpcLen, GPU_PREFIX + "0"),
+                  0);
+    }
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:17834", "127.0.0.1", 17834),
+              0);
+    ASSERT_NE(engine.installTransport("hip", nullptr), nullptr);
+    void* local = allocOnDevice(kIpcLen, 0);
+    void* back = allocOnDevice(kIpcLen, 0);
+    ASSERT_EQ(cudaMemset(local, 0x3C, kIpcLen), cudaSuccess);
+    ASSERT_EQ(cudaMemset(back, 0, kIpcLen), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    for (void* ptr : {local, back}) {
+        ASSERT_EQ(engine.registerLocalMemory(ptr, kIpcLen, GPU_PREFIX + "0"),
+                  0);
+    }
+    auto segment = engine.openSegment(owner.getLocalIpAndPort());
+    ASSERT_GE(segment, 0);
+
+    EXPECT_EQ(copyOnce(engine, TransferRequest::READ, back, segment, target),
+              TransferStatusEnum::COMPLETED);
+    EXPECT_TRUE(allBytes(back, 0x5A));
+    EXPECT_EQ(copyOnce(engine, TransferRequest::WRITE, local, segment, target),
+              TransferStatusEnum::COMPLETED);
+    EXPECT_TRUE(allBytes(target, 0x3C));
+
+    for (void* ptr : {local, back}) {
+        engine.unregisterLocalMemory(ptr);
+        (void)cudaFree(ptr);
+    }
+    owner.unregisterLocalMemory(target);
+    HipTransport::freePinnedLocalMemory(target);
+}
+
+TEST(HipPosixFdTest, PinnedMemoryIsReleased) {
+    if (getenv("MC_HIP_TEST_IPC_TARGET")) GTEST_SKIP();
+    int device_count = 0;
+    ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+    if (device_count < 1) GTEST_SKIP() << "Needs a GPU.";
+    PosixFdMode mode;
+
+    const size_t before = freeDeviceMemory();
+    for (int i = 0; i < 4; ++i) {
+        void* ptr = allocVmm(kLeakProbeLen, 0);
+        ASSERT_NE(ptr, nullptr);
+        HipTransport::freePinnedLocalMemory(ptr);
+    }
+    EXPECT_GE(freeDeviceMemory() + kLeakSlack, before);
+}
+
+// Once the importer closes its mapping and the owner frees the buffer, the
+// device memory must come back: the import must not hold a reference of its
+// own.
+TEST(HipPosixFdTest, ImportedBufferIsReleased) {
+    if (getenv("MC_HIP_TEST_IPC_TARGET")) GTEST_SKIP();
+    int device_count = 0;
+    ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+    if (device_count < 1) GTEST_SKIP() << "Needs a GPU.";
+    PosixFdMode mode;
+
+    const size_t before = freeDeviceMemory();
+    for (int i = 0; i < 2; ++i) {
+        TransferEngine owner(false);
+        ASSERT_EQ(
+            owner.init(P2PHANDSHAKE, "127.0.0.1:17831", "127.0.0.1", 17831), 0);
+        ASSERT_NE(owner.installTransport("hip", nullptr), nullptr);
+        void* target = allocVmm(kLeakProbeLen, 0x5A);
+        void* back = allocVmm(kIpcLen, 0);
+        ASSERT_TRUE(target && back);
+        ASSERT_EQ(
+            owner.registerLocalMemory(target, kLeakProbeLen, GPU_PREFIX + "0"),
+            0);
+        {
+            TransferEngine engine(false);
+            ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:17832", "127.0.0.1",
+                                  17832),
+                      0);
+            ASSERT_NE(engine.installTransport("hip", nullptr), nullptr);
+            ASSERT_EQ(
+                engine.registerLocalMemory(back, kIpcLen, GPU_PREFIX + "0"), 0);
+            auto segment = engine.openSegment(owner.getLocalIpAndPort());
+            ASSERT_GE(segment, 0);
+            EXPECT_EQ(
+                copyOnce(engine, TransferRequest::READ, back, segment, target),
+                TransferStatusEnum::COMPLETED);
+            EXPECT_TRUE(allBytes(back, 0x5A));
+            engine.unregisterLocalMemory(back);
+        }
+        owner.unregisterLocalMemory(target);
+        HipTransport::freePinnedLocalMemory(target);
+        HipTransport::freePinnedLocalMemory(back);
+    }
+    EXPECT_GE(freeDeviceMemory() + kLeakSlack, before);
 }
 
 int main(int argc, char** argv) {
