@@ -4,10 +4,12 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -723,10 +725,13 @@ class FakeOffloadQueue final : public eviction::OffloadQueue {
 
     Pushed Push(const TenantId& tenant_id, const std::string& key,
                 Replica& source, Clock::time_point) override {
+        if (on_push) {
+            on_push(key);
+        }
         std::lock_guard lock(mu);
         ++attempts;
         Pushed result;
-        if (source.id() == rejected_source) {
+        if (source.id() == rejected_source || rejected_keys.contains(key)) {
             result.result = Pushed::Result::kRejected;
             return result;
         }
@@ -785,6 +790,8 @@ class FakeOffloadQueue final : public eviction::OffloadQueue {
     mutable std::mutex mu;
     size_t capacity = SIZE_MAX;
     std::optional<ReplicaID> rejected_source;
+    std::set<std::string> rejected_keys;
+    std::function<void(const std::string&)> on_push;
     Pushed::Result refused_as = Pushed::Result::kOwnerFull;
     bool report_all_full = false;
     uint64_t token = 0;
@@ -1205,9 +1212,10 @@ TEST_F(QueuedOffloadTest, SupportsParallelForwardsInnerReclaimer) {
     EXPECT_TRUE(parallel_reclaimer.SupportsParallel());
 }
 
-TEST_F(QueuedOffloadTest, ParallelOffloadingEnforcesExactCapAcrossWorkers) {
+TEST_F(QueuedOffloadTest, ParallelOffloadingEnforcesBoundedCapAcrossWorkers) {
     constexpr int kKeys = 200;
     constexpr long kCap = 25;
+    constexpr uint32_t kWorkers = 4;
     for (int i = 0; i < kKeys; ++i) {
         Publish("a", "k" + std::to_string(i), seconds(kKeys + 10 - i));
     }
@@ -1216,30 +1224,153 @@ TEST_F(QueuedOffloadTest, ParallelOffloadingEnforcesExactCapAcrossWorkers) {
     eviction::OffloadingReclaimer reclaimer(
         inner_, queue_, {.cap = kCap, .force_evict = false, .async = false});
     ASSERT_TRUE(reclaimer.SupportsParallel());
-    eviction::Evictor evictor(namespaces_, policy_, reclaimer, {}, 4);
+    eviction::Evictor evictor(namespaces_, policy_, reclaimer, {}, kWorkers);
 
     const auto report =
         evictor.Run(Scope::All(), ObjectGoal{.target_ratio = 1.0});
-    EXPECT_EQ(report.Count(Outcome::kOffloadQueued), static_cast<size_t>(kCap));
-    EXPECT_EQ(queue_.pushed.size(), static_cast<size_t>(kCap));
+    // Post-push confirmed cap counter: at least kCap queued, at most
+    // kWorkers - 1 concurrent in-flight overshoot (matching
+    // Evictor::RunRanges).
+    EXPECT_GE(report.Count(Outcome::kOffloadQueued), static_cast<size_t>(kCap));
+    EXPECT_LE(report.Count(Outcome::kOffloadQueued),
+              static_cast<size_t>(kCap + kWorkers - 1));
+    EXPECT_EQ(queue_.pushed.size(), report.Count(Outcome::kOffloadQueued));
     EXPECT_TRUE(report.exhausted);
     EXPECT_EQ(report.Count(Outcome::kDropped), 0u);
 }
 
-TEST_F(QueuedOffloadTest, SyncNonForcedRunStopsAfterConsecutiveRejections) {
+// A worker whose Push fails must not cause a concurrent worker to falsely drop
+// an offloadable object (force_evict=true) or prematurely exhaust the run
+// (force_evict=false) when cap=1.
+TEST_F(QueuedOffloadTest,
+       ParallelFailedPushDoesNotFalseDropOrPrematurelyAbort) {
+    for (const bool force_evict : {true, false}) {
+        SCOPED_TRACE(force_evict ? "force_evict=true" : "force_evict=false");
+        const std::string bad_key = force_evict ? "bad_f" : "bad_nf";
+        const std::string good_key = force_evict ? "good_f" : "good_nf";
+        Publish("a", bad_key, seconds(20));
+        Publish("a", good_key, seconds(10));
+
+        queue_.pushed.clear();
+        queue_.active.clear();
+        queue_.rejected_keys = {bad_key};
+
+        std::promise<void> bad_in_push;
+        std::promise<void> release_bad;
+        auto release_future = release_bad.get_future().share();
+        queue_.on_push = [&](const std::string& key) {
+            if (key == bad_key) {
+                bad_in_push.set_value();
+                release_future.wait();
+            }
+        };
+
+        eviction::OffloadingReclaimer reclaimer(
+            inner_, queue_,
+            {.cap = 1, .force_evict = force_evict, .async = false});
+        reclaimer.OnRunBegin();
+
+        metadata::Namespace& ns = namespaces_.GetOrCreate(TenantId("a"));
+        auto make_plan = [](const ObjectMetadata& meta) {
+            eviction::Plan plan;
+            for (const auto& r : meta.GetAllReplicas()) {
+                plan.release.push_back(r.id());
+            }
+            return plan;
+        };
+
+        tl::expected<eviction::Effect, ErrorCode> bad_effect;
+        std::thread worker_a([&] {
+            auto hold = ns.objects.Write(bad_key);
+            ASSERT_TRUE(hold);
+            bad_effect =
+                reclaimer.Apply(ns, *hold, make_plan(hold->metadata()), {});
+        });
+
+        // Wait until worker A is mid-Push on `bad_key`, then run worker B on
+        // `good_key`: with confirmed post-push cap counting, worker B must
+        // queue `good_key` rather than dropping or stopping early.
+        bad_in_push.get_future().wait();
+        tl::expected<eviction::Effect, ErrorCode> good_effect;
+        {
+            auto hold = ns.objects.Write(good_key);
+            ASSERT_TRUE(hold);
+            good_effect =
+                reclaimer.Apply(ns, *hold, make_plan(hold->metadata()), {});
+        }
+        release_bad.set_value();
+        worker_a.join();
+        queue_.on_push = nullptr;
+
+        ASSERT_TRUE(good_effect.has_value());
+        EXPECT_EQ(good_effect->outcome, Outcome::kOffloadQueued);
+        EXPECT_EQ(queue_.pushed, (std::vector<std::string>{good_key}));
+        if (!force_evict) {
+            EXPECT_TRUE(good_effect->exhausted);
+        }
+        ASSERT_TRUE(bad_effect.has_value());
+        if (force_evict) {
+            EXPECT_EQ(bad_effect->reason,
+                      eviction::DropReason::kOffloadRejected);
+        } else {
+            EXPECT_EQ(bad_effect->outcome, Outcome::kKept);
+        }
+    }
+}
+
+TEST_F(QueuedOffloadTest, SyncNonForcedRunStopsEarlyWhenAllDestinationsFull) {
     constexpr int kKeys = 320;
     for (int i = 0; i < kKeys; ++i) {
         Publish("a", "k" + std::to_string(i), seconds(kKeys + 10 - i));
     }
     queue_.capacity = 0;
+    queue_.report_all_full = true;
     queue_.refused_as = eviction::OffloadQueue::Pushed::Result::kOwnerFull;
 
     const auto report =
         RunOffloading(ObjectGoal{.target_ratio = 1.0},
                       {.cap = 1000, .force_evict = false, .async = false});
     EXPECT_TRUE(report.exhausted);
-    EXPECT_EQ(queue_.attempts, 256u);
+    EXPECT_EQ(queue_.attempts, 1u);
     EXPECT_EQ(report.Count(Outcome::kOffloadQueued), 0u);
+}
+
+// Under sync non-forced mode, rejected keys belonging to a host without SSD
+// must NOT abort the run while other destinations still have room or keys
+// behind them already have LOCAL_DISK replicas.
+TEST_F(QueuedOffloadTest, SyncNonForcedDoesNotStarveBehindHostWithoutSsd) {
+    constexpr int kRejected = 300;
+    constexpr int kOffloadable = 10;
+    constexpr int kOnDisk = 10;
+
+    for (int i = 0; i < kRejected; ++i) {
+        const std::string key = "no_ssd_" + std::to_string(i);
+        Publish("a", key, seconds(1000 - i));
+        queue_.rejected_keys.insert(key);
+    }
+    for (int i = 0; i < kOffloadable; ++i) {
+        Publish("a", "ok_" + std::to_string(i), seconds(500 - i));
+    }
+    for (int i = 0; i < kOnDisk; ++i) {
+        const std::string key = "disk_" + std::to_string(i);
+        Publish("a", key, seconds(200 - i));
+        auto hold = namespaces_.GetOrCreate(TenantId("a")).objects.Write(key);
+        ASSERT_TRUE(hold);
+        std::vector<Replica> disk;
+        disk.emplace_back(UUID{9, 9}, 64, "ssd://host",
+                          ReplicaStatus::COMPLETE);
+        hold->metadata().AddReplicas(std::move(disk));
+    }
+
+    // Other offload destinations still have room => AllFull() is false.
+    queue_.report_all_full = false;
+    const auto report =
+        RunOffloading(ObjectGoal{.target_ratio = 1.0},
+                      {.cap = 1000, .force_evict = false, .async = false});
+    EXPECT_FALSE(report.exhausted);
+    EXPECT_EQ(report.Count(Outcome::kOffloadQueued),
+              static_cast<size_t>(kOffloadable));
+    EXPECT_EQ(report.evicted_objects, static_cast<size_t>(kOnDisk));
 }
 
 // --- Report observers --------------------------------------------------------

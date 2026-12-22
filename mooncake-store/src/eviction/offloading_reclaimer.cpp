@@ -1,27 +1,10 @@
 #include "eviction/offloading_reclaimer.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace mooncake {
 namespace eviction {
-
-long OffloadingReclaimer::TryReserveCapSlot(const Report& so_far) {
-    if (options_.cap <= 0) {
-        return 0;
-    }
-    if (static_cast<long>(so_far.Count(Outcome::kOffloadQueued)) >=
-        options_.cap) {
-        return 0;
-    }
-    long cur = run_queued_.load(std::memory_order_relaxed);
-    while (cur < options_.cap) {
-        if (run_queued_.compare_exchange_weak(cur, cur + 1,
-                                              std::memory_order_relaxed)) {
-            return cur + 1;
-        }
-    }
-    return 0;
-}
 
 tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
     metadata::Namespace& ns, const route::WriteGuard& hold, const Plan& plan,
@@ -43,21 +26,20 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
         }
     }
     if (has_local_disk) {
-        consecutive_rejections_.store(0, std::memory_order_relaxed);
         return inner_.Apply(ns, hold, plan, so_far);
     }
     // The replica an offload in flight pinned keeps the data until it lands.
     if (has_pinned_memory && queue_.HasActiveOffload(ns.id(), hold.key())) {
-        consecutive_rejections_.store(0, std::memory_order_relaxed);
         return inner_.Apply(ns, hold, plan, so_far);
     }
 
     const bool enforce_sync_cap =
         !options_.async && (options_.force_evict || options_.cap > 0);
-    long reserved_slot = 0;
     if (enforce_sync_cap) {
-        reserved_slot = TryReserveCapSlot(so_far);
-        if (reserved_slot == 0) {
+        const long already_queued =
+            std::max(run_queued_.load(std::memory_order_relaxed),
+                     static_cast<long>(so_far.Count(Outcome::kOffloadQueued)));
+        if (already_queued >= options_.cap) {
             if (options_.force_evict) {
                 return WithoutOffload(ns, hold, plan, so_far,
                                       DropReason::kOffloadCap);
@@ -100,7 +82,8 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
                  : rejected) = true;
             continue;
         }
-        consecutive_rejections_.store(0, std::memory_order_relaxed);
+        const long queued_now =
+            run_queued_.fetch_add(1, std::memory_order_relaxed) + 1;
 
         Plan rest;
         for (const ReplicaID other : plan.release) {
@@ -115,15 +98,11 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
             effect->outcome = Outcome::kOffloadQueued;
             effect->offload_bytes = metadata.TotalLength();
             if (!options_.async && !options_.force_evict && options_.cap > 0 &&
-                reserved_slot >= options_.cap) {
+                queued_now >= options_.cap) {
                 effect->exhausted = true;
             }
         }
         return effect;
-    }
-
-    if (reserved_slot != 0) {
-        run_queued_.fetch_sub(1, std::memory_order_relaxed);
     }
 
     if (may_drop) {
@@ -142,11 +121,10 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
         // nothing later in this run can be queued.
         kept.exhausted = owner_full && !pressure && queue_.AllFull();
     } else {
-        const uint32_t streak =
-            consecutive_rejections_.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (streak >= kMaxConsecutiveRejections) {
-            kept.exhausted = true;
-        }
+        // Sync non-forced: stop early only when every offload destination is
+        // actually full or disabled, so keys on a host without SSD never
+        // starve reclaimable or already-on-disk keys behind them.
+        kept.exhausted = (owner_full || rejected) && queue_.AllFull();
     }
     return kept;
 }

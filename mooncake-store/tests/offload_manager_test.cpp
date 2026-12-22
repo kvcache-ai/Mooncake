@@ -707,5 +707,200 @@ TEST_F(OffloadManagerTest, ConcurrentLifecycleRacesStayConsistentAndLeakFree) {
     }
 }
 
+TEST_F(OffloadManagerTest, SyncAllFullReflectsQueueLimitAndEnabledState) {
+    auto c1 = AddClient(UUID{30, 1}, "seg-sync-1", 0x500000000ULL);
+    auto c2 = AddClient(UUID{30, 2}, "seg-sync-2", 0x510000000ULL);
+    auto mgr = MakeManager(/*ordered=*/false, {.async_enabled = false},
+                           std::chrono::seconds(60), /*queue_limit=*/1);
+
+    // No registered clients => no available offload destination.
+    EXPECT_TRUE(mgr.AllFull());
+
+    ASSERT_EQ(mgr.RegisterClient(c1.client_id, true), ErrorCode::OK);
+    ASSERT_EQ(mgr.RegisterClient(c2.client_id, false), ErrorCode::OK);
+    EXPECT_FALSE(mgr.AllFull());
+
+    // Fill c1 to pending_limit=1 while c2 is disabled => all full.
+    Replica r1 = MakeMemoryReplica(c1, 128);
+    Replica* p1 = &r1;
+    ASSERT_TRUE(mgr.Start(TenantId("t"), "k1",
+                          std::span<Replica* const>(&p1, 1), UntrackedOpts(1))
+                    .queued());
+    EXPECT_TRUE(mgr.AllFull());
+
+    // Enable c2 => room available again.
+    ASSERT_TRUE(mgr.HandleHeartbeat(c2.client_id, true).has_value());
+    EXPECT_FALSE(mgr.AllFull());
+
+    // Disable c2 again => back to all full.
+    ASSERT_TRUE(mgr.HandleHeartbeat(c2.client_id, false).has_value());
+    EXPECT_TRUE(mgr.AllFull());
+}
+
+TEST_F(OffloadManagerTest, ReapExpiredWatermarkDoesNotSkipConcurrentInserts) {
+    auto c = AddClient(UUID{31, 1}, "seg-reap-wm", 0x520000000ULL);
+    auto mgr = MakeManager(
+        /*ordered=*/false,
+        {.async_enabled = true,
+         .owner_room = 512,
+         .stall_window = std::chrono::milliseconds(30'000)},
+        std::chrono::seconds(60), /*queue_limit=*/512);
+    ASSERT_EQ(mgr.RegisterClient(c.client_id, true), ErrorCode::OK);
+
+    constexpr int kRounds = 40;
+    constexpr int kKeysPerRound = 16;
+    const auto t0 = Clock::time_point{std::chrono::seconds(1000)};
+
+    for (int round = 0; round < kRounds; ++round) {
+        const auto due_at = t0 + std::chrono::seconds(round * 1000);
+        const auto later_at = due_at + std::chrono::seconds(600);
+
+        std::vector<Replica> due_replicas;
+        std::vector<Replica> later_replicas;
+        due_replicas.reserve(kKeysPerRound);
+        later_replicas.reserve(kKeysPerRound);
+        for (int i = 0; i < kKeysPerRound; ++i) {
+            due_replicas.push_back(MakeMemoryReplica(c, 64));
+            later_replicas.push_back(MakeMemoryReplica(c, 64));
+        }
+
+        // Seed due tasks and due retries across shards so ReapExpired sweeps
+        // all 256 shards while concurrent Start / DelayRetry insert later ones.
+        for (int i = 0; i < kKeysPerRound; ++i) {
+            Replica* p = &due_replicas[i];
+            auto opts = TrackedOpts(512, {}, due_at);
+            ASSERT_TRUE(mgr.Start(TenantId("t"),
+                                  "due_" + std::to_string(round) + "_" +
+                                      std::to_string(i),
+                                  std::span<Replica* const>(&p, 1), opts,
+                                  due_at)
+                            .queued());
+            mgr.DelayRetry(
+                TenantId("t"),
+                "due_retry_" + std::to_string(round) + "_" + std::to_string(i),
+                due_at - std::chrono::seconds(2));
+        }
+
+        std::barrier gate(2);
+        std::thread reaper([&] {
+            gate.arrive_and_wait();
+            (void)mgr.ReapExpired(due_at);
+        });
+        std::thread inserter([&] {
+            gate.arrive_and_wait();
+            for (int i = 0; i < kKeysPerRound; ++i) {
+                Replica* p = &later_replicas[i];
+                auto opts = TrackedOpts(512, {}, later_at);
+                ASSERT_TRUE(mgr.Start(TenantId("t"),
+                                      "later_" + std::to_string(round) + "_" +
+                                          std::to_string(i),
+                                      std::span<Replica* const>(&p, 1), opts,
+                                      due_at)
+                                .queued());
+                mgr.DelayRetry(TenantId("t"),
+                               "later_retry_" + std::to_string(round) + "_" +
+                                   std::to_string(i),
+                               later_at - std::chrono::seconds(2));
+            }
+        });
+        reaper.join();
+        inserter.join();
+
+        // Advance past `later_at`: watermark must NOT have been clobbered to
+        // UINT32_MAX, so every `later_*` task and retry is reaped.
+        auto reaped = mgr.ReapExpired(later_at + std::chrono::seconds(10));
+        EXPECT_EQ(reaped.expired_count, static_cast<size_t>(kKeysPerRound))
+            << "round=" << round;
+        for (int i = 0; i < kKeysPerRound; ++i) {
+            const std::string key =
+                "later_" + std::to_string(round) + "_" + std::to_string(i);
+            EXPECT_FALSE(mgr.HasActiveOffload(TenantId("t"), key))
+                << "round=" << round << " key=" << key;
+            EXPECT_EQ(later_replicas[i].get_refcnt(), 0u);
+            EXPECT_TRUE(mgr.IsRetryDue(TenantId("t"),
+                                       "later_retry_" + std::to_string(round) +
+                                           "_" + std::to_string(i),
+                                       later_at + std::chrono::seconds(10)));
+        }
+        EXPECT_EQ(StateOf(mgr, c.client_id).objects(), 0u);
+    }
+}
+
+TEST_F(OffloadManagerTest,
+       ExtractedSourcePinsDropBeforeReturnUnderConcurrentHeartbeat) {
+    auto c = AddClient(UUID{32, 1}, "seg-pin-drop", 0x530000000ULL);
+    auto mgr = MakeManager(
+        /*ordered=*/false,
+        {.async_enabled = true,
+         .owner_room = 512,
+         .stall_window = std::chrono::milliseconds(30'000)},
+        std::chrono::seconds(60), /*queue_limit=*/512);
+    ASSERT_EQ(mgr.RegisterClient(c.client_id, true), ErrorCode::OK);
+
+    constexpr int kKeys = 128;
+    constexpr int kRounds = 40;
+    std::vector<Replica> replicas;
+    replicas.reserve(kKeys);
+    for (int i = 0; i < kKeys; ++i) {
+        replicas.push_back(MakeMemoryReplica(c, 64));
+    }
+
+    std::atomic<bool> stop{false};
+    std::thread hb_worker([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            (void)mgr.HandleHeartbeat(c.client_id, true);
+        }
+    });
+
+    for (int r = 0; r < kRounds; ++r) {
+        const auto now = Clock::now();
+        std::vector<uint64_t> tokens(kKeys, 0);
+        for (int i = 0; i < kKeys; ++i) {
+            Replica* p = &replicas[i];
+            auto opts = TrackedOpts(512, {}, now + std::chrono::seconds(1));
+            opts.enqueue.pending_limit = 512;
+            auto pushed =
+                mgr.Start(TenantId("t"), "kp_" + std::to_string(i),
+                          std::span<Replica* const>(&p, 1), opts, now);
+            EXPECT_TRUE(pushed.queued()) << "round=" << r << " i=" << i;
+            if (!pushed.queued()) {
+                break;
+            }
+            tokens[i] = pushed.token;
+        }
+        // Immediately cancel or complete each key while HandleHeartbeat may
+        // still hold a temporary shared_ptr<OffloadTask>: ReplicaPin MUST
+        // already be released before TryCancelPending / CompleteCopy /
+        // ReapExpired returns.
+        for (int i = 0; i < kKeys; ++i) {
+            if (tokens[i] == 0) {
+                continue;
+            }
+            const std::string key = "kp_" + std::to_string(i);
+            if (i % 3 == 0 && mgr.TryCancelPending(TenantId("t"), key)) {
+                EXPECT_EQ(replicas[i].get_refcnt(), 0u) << key;
+                continue;
+            }
+            if (i % 3 == 1) {
+                auto ack = mgr.CompleteCopy(c.client_id, TenantId("t"), key,
+                                            tokens[i], /*succeeded=*/true);
+                EXPECT_TRUE(ack.task_ended) << key;
+                EXPECT_EQ(replicas[i].get_refcnt(), 0u) << key;
+            }
+        }
+        auto reaped = mgr.ReapExpired(now + std::chrono::seconds(5));
+        for (const auto& ek : reaped.ended_keys) {
+            const int idx = std::stoi(ek.key.substr(3));
+            EXPECT_EQ(replicas[idx].get_refcnt(), 0u) << ek.key;
+        }
+        for (int i = 0; i < kKeys; ++i) {
+            EXPECT_EQ(replicas[i].get_refcnt(), 0u) << "round=" << r;
+        }
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    hb_worker.join();
+}
+
 }  // namespace
 }  // namespace mooncake

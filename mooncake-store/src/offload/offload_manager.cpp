@@ -366,18 +366,28 @@ void OffloadManager::UpdateShardCountLocked(ObjectShard& shard) {
         std::memory_order_release);
 }
 
-std::shared_ptr<OffloadManager::OffloadTask>
-OffloadManager::ExtractShardEntryLocked(ObjectShard& shard,
-                                        TaskSet::iterator it) {
+OffloadManager::ExtractedEntry OffloadManager::ExtractShardEntryLocked(
+    ObjectShard& shard, TaskSet::iterator it) {
     auto node = shard.tasks.extract(it);
+    auto task = std::move(node.value());
+    boost::container::small_vector<ReplicaPin, 2> pins;
+    if (task) {
+        // Steal source_pins under shard.mutex so they drop immediately once
+        // the caller unlocks shard.mutex, even if a concurrent HandleHeartbeat
+        // still holds a temporary shared_ptr<OffloadTask>.
+        pins = std::move(task->source_pins);
+        task->source_pins.clear();
+    }
     UpdateShardCountLocked(shard);
     active_count_.fetch_sub(1, std::memory_order_relaxed);
-    return std::move(node.value());
+    return ExtractedEntry{.task = std::move(task),
+                          .pins = std::move(pins),
+                          .detached_source = nullptr};
 }
 
 std::vector<OffloadManager::EndedKey> OffloadManager::FinalizeEndedPendingTasks(
     std::vector<std::shared_ptr<OffloadTask>> candidates) {
-    std::vector<std::shared_ptr<OffloadTask>> released;
+    std::vector<ExtractedEntry> released;
     std::vector<EndedKey> ended_keys;
     released.reserve(candidates.size());
 
@@ -400,7 +410,7 @@ std::vector<OffloadManager::EndedKey> OffloadManager::FinalizeEndedPendingTasks(
         ended_keys.push_back(EndedKey{task->tenant_id, task->key});
         released.push_back(ExtractShardEntryLocked(shard, it));
     }
-    // Drop tasks outside all locks, releasing ReplicaPin and DetachedSource.
+    // Drop stolen ReplicaPins and tasks outside all locks before returning.
     candidates.clear();
     released.clear();
     return ended_keys;
@@ -471,7 +481,7 @@ OffloadManager::UnregisterClient(const UUID& client_id) {
             if (shard.count.load(std::memory_order_acquire) == 0) {
                 continue;
             }
-            std::vector<std::shared_ptr<OffloadTask>> released;
+            std::vector<ExtractedEntry> released;
             {
                 MutexLocker lock(&shard.mutex);
                 for (auto it = shard.tasks.begin(); it != shard.tasks.end();) {
@@ -510,7 +520,12 @@ OffloadManager::UnregisterClient(const UUID& client_id) {
                     }
                     if (dtask.live_mirrors.load(std::memory_order_acquire) ==
                         0) {
-                        released.push_back(std::move(*dit));
+                        DetachedSource ds = std::move(dtask.detached_source);
+                        dtask.detached_source.reset();
+                        released.push_back(
+                            ExtractedEntry{.task = std::move(*dit),
+                                           .pins = {},
+                                           .detached_source = std::move(ds)});
                         dit = shard.detached_tasks.erase(dit);
                         active_count_.fetch_sub(1, std::memory_order_relaxed);
                     } else {
@@ -519,7 +534,7 @@ OffloadManager::UnregisterClient(const UUID& client_id) {
                 }
                 UpdateShardCountLocked(shard);
             }
-            // `released` drops outside shard lock.
+            // `released` drops stolen pins & detached sources outside lock.
         }
     }
 
@@ -610,17 +625,28 @@ eviction::OffloadQueue::Pushed OffloadManager::Push(const TenantId& tenant_id,
 }
 
 bool OffloadManager::AllFull() const {
+    std::shared_lock lock(clients_mutex_);
+    if (clients_.empty()) {
+        return true;
+    }
     if (!evict_config_.async_enabled) {
-        return false;
+        for (const auto& [_, record] : clients_) {
+            const auto& q = record->queue;
+            if (q.enable_offloading.load(std::memory_order_acquire) &&
+                q.pending_size.load(std::memory_order_acquire) <
+                    config_.offloading_queue_limit) {
+                return false;
+            }
+        }
+        return true;
     }
     const int64_t now_ns = SteadyNowNs();
     const int64_t window_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             evict_config_.stall_window)
             .count();
-    auto clients = SnapshotClients();
-    for (const auto& client : clients) {
-        const auto& q = client.record->queue;
+    for (const auto& [_, record] : clients_) {
+        const auto& q = record->queue;
         if (!q.enable_offloading.load(std::memory_order_acquire)) {
             continue;
         }
@@ -629,7 +655,9 @@ bool OffloadManager::AllFull() const {
             objects > 0 &&
             (now_ns - q.last_progress_ns.load(std::memory_order_acquire)) >
                 window_ns;
-        if (!stalled && objects < evict_config_.owner_room) {
+        if (!stalled && objects < evict_config_.owner_room &&
+            q.pending_size.load(std::memory_order_acquire) <
+                config_.offloading_queue_limit) {
             return false;
         }
     }
@@ -769,7 +797,7 @@ eviction::OffloadQueue::Pushed OffloadManager::Start(
     const size_t stripe_idx = StripeIndexForHash(hash);
     const ScopedKeyView view{&tenant_id, key};
 
-    std::shared_ptr<OffloadTask> replaced_dead;
+    ExtractedEntry replaced_dead;
     const auto expires_at = options.enqueue.expires_at != Clock::time_point{}
                                 ? options.enqueue.expires_at
                                 : (now + task_timeout_);
@@ -1004,7 +1032,7 @@ bool OffloadManager::TryCancelPending(const TenantId& tenant_id,
     }
     const ScopedKeyView view{&tenant_id, key};
 
-    std::shared_ptr<OffloadTask> released;
+    ExtractedEntry released;
     std::string cancelled_client_str;
 
     {
@@ -1039,7 +1067,8 @@ bool OffloadManager::TryCancelPending(const TenantId& tenant_id,
         released = ExtractShardEntryLocked(shard, it);
     }
 
-    released.reset();
+    released.pins.clear();
+    released.task.reset();
     if (!cancelled_client_str.empty()) {
         MasterMetricManager::instance().inc_offload_cancelled(
             cancelled_client_str);
@@ -1061,7 +1090,7 @@ bool OffloadManager::DetachOrCancel(
     }
     const ScopedKeyView view{&tenant_id, key};
 
-    std::shared_ptr<OffloadTask> released;
+    ExtractedEntry released;
     boost::container::small_vector<ReplicaPin, 2> dropped_pins;
     DetachedSource unused_source;
     std::string cancelled_client_str;
@@ -1136,7 +1165,7 @@ bool OffloadManager::DetachOrCancel(
 
         if (ended_pending == task->mirrors.size() && !task->mirrors.empty()) {
             cancelled_client_str = task->mirrors.front().client->client_id_str;
-            released = std::move(node.value());
+            released.task = std::move(node.value());
             UpdateShardCountLocked(shard);
             active_count_.fetch_sub(1, std::memory_order_relaxed);
         } else if (task->token != 0 && inflight_count > 0) {
@@ -1148,13 +1177,14 @@ bool OffloadManager::DetachOrCancel(
             UpdateShardCountLocked(shard);
             needs_detach = static_cast<bool>(pop_source);
         } else {
-            released = std::move(node.value());
+            released.task = std::move(node.value());
             UpdateShardCountLocked(shard);
             active_count_.fetch_sub(1, std::memory_order_relaxed);
         }
     }
 
     dropped_pins.clear();
+    released.pins.clear();
 
     uint32_t tightened_sec = kMaxExpirySec;
     if (needs_detach) {
@@ -1199,7 +1229,8 @@ bool OffloadManager::DetachOrCancel(
     task.reset();
     candidate.reset();
     unused_source.reset();
-    released.reset();
+    released.pins.clear();
+    released.task.reset();
 
     if (!cancelled_client_str.empty()) {
         MasterMetricManager::instance().inc_offload_cancelled(
@@ -1321,7 +1352,7 @@ OffloadManager::AckResult OffloadManager::CompleteCopy(
     }
     const ScopedKeyView view{&tenant_id, key};
 
-    boost::container::small_vector<std::shared_ptr<OffloadTask>, 2> released;
+    boost::container::small_vector<ExtractedEntry, 2> released;
     uint32_t recorded_retry_sec = 0;
     {
         MutexLocker shard_lock(&shard.mutex);
@@ -1430,7 +1461,15 @@ OffloadManager::AckResult OffloadManager::CompleteCopy(
                         }
                         if (dtask.live_mirrors.load(
                                 std::memory_order_acquire) == 0) {
-                            released.push_back(std::move(*dit));
+                            if (dtask.detached_source) {
+                                result.released_detached =
+                                    std::move(dtask.detached_source);
+                                dtask.detached_source.reset();
+                            }
+                            released.push_back(
+                                ExtractedEntry{.task = std::move(*dit),
+                                               .pins = {},
+                                               .detached_source = nullptr});
                             shard.detached_tasks.erase(dit);
                             UpdateShardCountLocked(shard);
                             active_count_.fetch_sub(1,
@@ -1479,6 +1518,18 @@ OffloadManager::ReapResult OffloadManager::ReapExpired(Clock::time_point now) {
         return result;
     }
 
+    // Reset watermarks BEFORE scanning shards 0..255, then RelaxMin with the
+    // observed minimums after the scan. Any Start / DelayRetry inserting into
+    // a shard after we scan it runs RelaxMin AFTER this exchange, so its
+    // deadline is never overwritten to kMaxExpirySec.
+    if (check_tasks) {
+        earliest_expiry_sec_.exchange(kMaxExpirySec, std::memory_order_acq_rel);
+    }
+    if (check_retries) {
+        earliest_retry_expiry_sec_.exchange(kMaxExpirySec,
+                                            std::memory_order_acq_rel);
+    }
+
     uint32_t next_expiry_min = kMaxExpirySec;
     uint32_t next_retry_min = kMaxExpirySec;
 
@@ -1491,7 +1542,7 @@ OffloadManager::ReapResult OffloadManager::ReapExpired(Clock::time_point now) {
         if (!shard_has_tasks && !shard_has_retries) {
             continue;
         }
-        std::vector<std::shared_ptr<OffloadTask>> released;
+        std::vector<ExtractedEntry> released;
         {
             MutexLocker lock(&shard.mutex);
             if (shard_has_tasks) {
@@ -1543,7 +1594,12 @@ OffloadManager::ReapResult OffloadManager::ReapExpired(Clock::time_point now) {
                             result.tracked_ended = true;
                             result.expired_count += ended_mirrors;
                         }
-                        released.push_back(std::move(*dit));
+                        DetachedSource ds = std::move(dtask.detached_source);
+                        dtask.detached_source.reset();
+                        released.push_back(
+                            ExtractedEntry{.task = std::move(*dit),
+                                           .pins = {},
+                                           .detached_source = std::move(ds)});
                         dit = shard.detached_tasks.erase(dit);
                         active_count_.fetch_sub(1, std::memory_order_relaxed);
                         continue;
@@ -1572,20 +1628,15 @@ OffloadManager::ReapResult OffloadManager::ReapExpired(Clock::time_point now) {
                     std::memory_order_release);
             }
         }
-        // `released` drops outside shard lock before callers refile keys.
+        // `released` drops stolen pins & detached sources outside shard lock
+        // before callers refile keys.
     }
 
-    if (check_tasks) {
-        uint32_t expected = prev_expiry_min;
-        earliest_expiry_sec_.compare_exchange_strong(expected, next_expiry_min,
-                                                     std::memory_order_acq_rel,
-                                                     std::memory_order_relaxed);
+    if (check_tasks && next_expiry_min < kMaxExpirySec) {
+        RelaxMin(earliest_expiry_sec_, next_expiry_min);
     }
-    if (check_retries) {
-        uint32_t expected = prev_retry_min;
-        earliest_retry_expiry_sec_.compare_exchange_strong(
-            expected, next_retry_min, std::memory_order_acq_rel,
-            std::memory_order_relaxed);
+    if (check_retries && next_retry_min < kMaxExpirySec) {
+        RelaxMin(earliest_retry_expiry_sec_, next_retry_min);
     }
 
     return result;

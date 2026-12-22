@@ -84,9 +84,6 @@ class OffloadingReclaimer final : public Reclaimer {
     // How long an object whose offload a destination refused (other than
     // for being full) waits before eviction asks again.
     static constexpr Clock::duration kRetryBackoff = std::chrono::seconds(1);
-    // Consecutive offload rejections before a sync non-forced run stops early
-    // to avoid O(N) full-table scans when queues are saturated.
-    static constexpr uint32_t kMaxConsecutiveRejections = 256;
 
     struct Options {
         // How many offloads one sync run may queue (0 = unlimited unless
@@ -106,7 +103,6 @@ class OffloadingReclaimer final : public Reclaimer {
     bool SupportsParallel() const override { return inner_.SupportsParallel(); }
     void OnRunBegin() override {
         run_queued_.store(0, std::memory_order_relaxed);
-        consecutive_rejections_.store(0, std::memory_order_relaxed);
     }
 
     tl::expected<Effect, ErrorCode> Apply(metadata::Namespace& ns,
@@ -151,10 +147,6 @@ class OffloadingReclaimer final : public Reclaimer {
     };
 
    private:
-    // Lock-free atomic slot reservation against `options_.cap`. Returns the
-    // 1-based slot index on success, or 0 if the cap is reached.
-    long TryReserveCapSlot(const Report& so_far);
-
     // The plan carried out by the inner reclaimer, without an offload.
     tl::expected<Effect, ErrorCode> WithoutOffload(
         metadata::Namespace& ns, const route::WriteGuard& hold,
@@ -165,8 +157,10 @@ class OffloadingReclaimer final : public Reclaimer {
     const Options options_;
     std::atomic<bool> pressure_{false};
     std::atomic<bool> queueing_{true};
+    // Confirmed offloads queued in the current run (incremented only after
+    // queue_.Push succeeds, avoiding speculative false drops / premature
+    // stops).
     std::atomic<long> run_queued_{0};
-    std::atomic<uint32_t> consecutive_rejections_{0};
 };
 
 }  // namespace eviction
