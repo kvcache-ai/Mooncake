@@ -368,6 +368,48 @@ TenantQuotaResult TenantQuotaTable::ApplyTenantPolicies(
     return {};
 }
 
+void TenantQuotaTable::StageTenantPolicies(
+    const TenantQuotaPolicyMap& policies,
+    const std::map<TenantId, uint64_t>& shard_quotas) {
+    for (auto& [tenant_id, account] : accounts_) {
+        if (!account->has_explicit_policy_ ||
+            shard_quotas.contains(tenant_id)) {
+            continue;
+        }
+        account->BeginPolicyUpdate();
+        account->requested_quota_bytes_ = 0;
+        account->has_explicit_policy_ = false;
+        account->ApplyEffectiveQuota(0);
+        account->EndPolicyUpdate();
+    }
+
+    for (const auto& [tenant_id, effective_quota_bytes] : shard_quotas) {
+        auto& account = GetOrCreateAccount(tenant_id);
+        // Only the control plane reads these fields, under the shard lock.
+        account.requested_quota_bytes_ = policies.at(tenant_id);
+        account.has_explicit_policy_ = true;
+        if (!account.AdmissionClosed() &&
+            effective_quota_bytes < account.EffectiveQuotaBytes()) {
+            account.BeginPolicyUpdate();
+            account.ApplyEffectiveQuota(effective_quota_bytes);
+            account.EndPolicyUpdate();
+        }
+    }
+}
+
+void TenantQuotaTable::PublishQuotaIncreases(
+    const std::map<TenantId, uint64_t>& shard_quotas) {
+    for (const auto& [tenant_id, effective_quota_bytes] : shard_quotas) {
+        auto& account = *accounts_.at(tenant_id);
+        if (account.AdmissionClosed() ||
+            effective_quota_bytes > account.EffectiveQuotaBytes()) {
+            account.BeginPolicyUpdate();
+            account.ApplyEffectiveQuota(effective_quota_bytes);
+            account.EndPolicyUpdate();
+        }
+    }
+}
+
 TenantQuotaPolicyMap TenantQuotaTable::GetTenantPolicies() const {
     TenantQuotaPolicyMap policies;
     for (const auto& [tenant_id, account] : accounts_) {

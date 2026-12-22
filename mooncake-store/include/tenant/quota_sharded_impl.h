@@ -45,21 +45,35 @@ TenantQuotaResult ShardedTenantQuotaTable<NumShards>::ApplyTenantPolicies(
     }
 
     std::lock_guard<std::mutex> recompute_lock(recompute_mutex_);
-    std::array<TenantQuotaPolicyMap, kNumShards> grouped_policies;
+    // Only incoming explicit policies participate in the allocation.
+    std::vector<TenantQuotaSnapshot> snapshots;
+    snapshots.reserve(policies.size());
     for (const auto& [tenant_id, requested_quota_bytes] : policies) {
-        grouped_policies[GetShardIndex(tenant_id)].emplace(
-            tenant_id, requested_quota_bytes);
+        snapshots.push_back({.tenant_id = tenant_id,
+                             .requested_quota_bytes = requested_quota_bytes,
+                             .has_explicit_policy = true});
+    }
+    const auto effective_quotas =
+        TenantQuotaTable::BuildEffectiveQuotaAssignments(
+            snapshots, allocatable_capacity_bytes);
+    std::array<std::map<TenantId, uint64_t>, kNumShards> grouped_quotas;
+    for (const auto& [tenant_id, effective_quota_bytes] : effective_quotas) {
+        grouped_quotas[GetShardIndex(tenant_id)].emplace(tenant_id,
+                                                         effective_quota_bytes);
     }
 
+    // Retire and reduce across all shards before any tenant can use the
+    // freed capacity. Writers read cached accounts without the shard lock.
     for (size_t i = 0; i < kNumShards; ++i) {
         auto& shard = shards_[i];
         std::lock_guard<std::mutex> lock(shard.mutex);
-        auto result = shard.table.ApplyTenantPolicies(grouped_policies[i]);
-        if (!result) {
-            return result;
-        }
+        shard.table.StageTenantPolicies(policies, grouped_quotas[i]);
     }
-    RecomputeEffectiveQuotasLocked(allocatable_capacity_bytes);
+    for (size_t i = 0; i < kNumShards; ++i) {
+        auto& shard = shards_[i];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        shard.table.PublishQuotaIncreases(grouped_quotas[i]);
+    }
     return {};
 }
 
