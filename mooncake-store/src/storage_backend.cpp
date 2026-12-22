@@ -4499,6 +4499,8 @@ BucketStorageBackend::ReserveAndEvict(
             if (disk_hint < 0 && disk_paths_.size() > 1) {
                 retry_disk = approved.disk_index;
             }
+        } else {
+            retry_disk = disk_hint;
         }
         if (failure != ErrorCode::OK) return tl::make_unexpected(failure);
 
