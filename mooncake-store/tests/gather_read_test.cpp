@@ -1356,15 +1356,15 @@ INSTANTIATE_TEST_SUITE_P(Transports, StoreGatherReadTest,
 // The reader budget is enforced before an owner-push request is submitted. In
 // strict mode a rejected admission must surface as a failed read, never as a
 // reader-initiated READ fallback.
-TEST(StoreGatherBudgetTest, StrictRejectsWhenOwnerWindowExceedsBudget) {
+TEST(StoreGatherBudgetTest, StrictRejectsWhenRequestExceedsBudget) {
     const char* device = std::getenv("MC_GATHER_TEST_DEVICE");
     if (!device) GTEST_SKIP() << "Set MC_GATHER_TEST_DEVICE for RDMA";
     ScopedGatherEnv memcpy("MC_STORE_MEMCPY", "0");
     ScopedGatherEnv write("MC_STORE_READ_VIA_WRITE", "1");
     ScopedGatherEnv strict("MC_STORE_READ_VIA_WRITE_STRICT", "1");
     ScopedGatherEnv gather("MC_STORE_GATHER_READ", "1");
-    // The owner's default window is 8 * 512KiB * 2 = 8MiB, well above this
-    // budget, so enforce mode must reject every owner-push request.
+    // The 1 MiB request reservation is above this 4 KiB reader budget, so
+    // enforce mode must reject it without falling back to READ.
     ScopedGatherEnv budget("MC_STORE_OWNER_PUSH_READER_BUDGET_BYTES", "4096");
     mooncake::testing::InProcMaster master;
     ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));

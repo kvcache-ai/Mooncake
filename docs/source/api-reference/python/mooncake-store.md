@@ -687,27 +687,36 @@ Set variables before starting the process. Timeouts accept 1–3600000 ms.
 Invalid timeouts and nonpositive sizes or counts use their defaults.
 Positive sizes and counts are clamped to the listed bounds.
 
-**Reader-side aggregate budget:** a reader can cap the total owner-push bytes
-it admits at once, for example when many owners push into one reader. Each
-active owner reserves `min(owner window, its in-flight request bytes)`, where
-the owner window is the owner's gather pipeline capacity (`workers × chunk_bytes
-× pipeline_depth`); concurrent requests to the same owner share that account.
-Configure the reader process with:
+**Reader-side aggregate budget:** a reader can bound owner-push fan-in when
+many owners push into one reader. Each active owner reserves
+`min(owner window, its in-flight request bytes)`, where the owner window is the
+owner's gather pipeline capacity (`workers × chunk_bytes × pipeline_depth`);
+concurrent requests to the same owner share that account. Configure the reader
+process with:
 
 - `MC_STORE_OWNER_PUSH_READER_BUDGET_BYTES` — maximum reserved bytes across all
-  active owners (0 disables this cap).
+  active owners (0 disables this cap). This is the actual admitted in-flight
+  byte budget and may be smaller than one owner window; a request whose
+  reservation alone exceeds the budget is rejected immediately in enforce
+  mode.
+- `MC_STORE_OWNER_PUSH_READER_MAX_INFLIGHT_OPS` — maximum concurrent
+  owner-push operations across all owners (0 disables this cap).
+- `MC_STORE_OWNER_PUSH_READER_MAX_INFLIGHT_PER_OWNER` — maximum concurrent
+  owner-push operations for one owner (0 disables this cap).
 - `MC_STORE_OWNER_PUSH_READER_MAX_OWNERS` — maximum owners with a reservation
-  (0 disables this cap).
+  (0 disables this cap). Prefer the in-flight limits for incast shaping.
 - `MC_STORE_OWNER_PUSH_BUDGET_WAIT_MS` — how long an admission waits for
   capacity before rejecting (default 5000 ms, 0 rejects immediately).
 - `MC_STORE_OWNER_PUSH_BUDGET_OBSERVE=1` — count over-budget admissions without
   blocking or rejecting them.
 
-The budget is per reader `Client` instance, not per host or cluster. In enforce
-mode `MC_STORE_OWNER_PUSH_READER_BUDGET_BYTES` must be at least one owner
-window, and owners that predate the gather info RPC are rejected. Rejected
-admissions follow the normal no-fallback rules, so strict owner-push mode
-returns `TRANSFER_FAIL` instead of reader-initiated READs.
+The budget is per reader `Client` instance, not per host or cluster. Admissions
+wait in arrival order while skipping owners blocked by their per-owner limit,
+so one owner does not stall requests for other owners; each granted waiter is
+woken directly instead of broadcasting to the whole queue. In enforce mode,
+owners that predate the gather info RPC are rejected. Rejected admissions
+follow the normal no-fallback rules, so strict owner-push mode returns
+`TRANSFER_FAIL` instead of reader-initiated READs.
 
 **Current limitation:** true ranged items currently require the selected source replica to be memory-backed. Whole-object reads still follow the normal full-read path, but partial reads through `get_into_ranges()` do not support non-memory replicas.
 

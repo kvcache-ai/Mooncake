@@ -11,16 +11,26 @@
 namespace mooncake::store {
 
 struct OwnerPushBudgetConfig {
-    // Maximum bytes reserved across all active owners. Zero disables this cap.
+    // Maximum reserved bytes across all active owners. Zero disables this cap.
     uint64_t max_bytes = 0;
-    // Maximum number of owners with reserved bytes. Zero disables this cap.
+    // Maximum number of owners with a reservation. Zero disables this cap.
+    // Prefer max_inflight_ops/max_inflight_per_owner for incast shaping.
     uint32_t max_active_owners = 0;
+    // Maximum concurrent owner-push operations across all owners. Zero
+    // disables this cap.
+    uint32_t max_inflight_ops = 0;
+    // Maximum concurrent owner-push operations for one owner. Zero disables
+    // this cap.
+    uint32_t max_inflight_per_owner = 0;
     // Maximum time an admission waits for capacity. Zero means non-blocking.
     std::chrono::milliseconds wait_timeout{5000};
     // Observe over-budget admissions without blocking them.
     bool observe_only = false;
 
-    bool enabled() const { return max_bytes > 0 || max_active_owners > 0; }
+    bool enabled() const {
+        return max_bytes > 0 || max_active_owners > 0 || max_inflight_ops > 0 ||
+               max_inflight_per_owner > 0;
+    }
 
     static OwnerPushBudgetConfig FromEnvironment();
 };
@@ -66,7 +76,10 @@ class OwnerPushBudget {
     struct Snapshot {
         uint64_t limit_bytes = 0;
         uint32_t limit_active_owners = 0;
+        uint32_t limit_inflight_ops = 0;
+        uint32_t limit_inflight_per_owner = 0;
         uint64_t reserved_bytes = 0;
+        uint64_t inflight_ops = 0;
         uint32_t active_owners = 0;
         uint32_t quarantined_owners = 0;
         uint64_t wait_calls = 0;
@@ -78,8 +91,11 @@ class OwnerPushBudget {
     static std::shared_ptr<OwnerPushBudget> FromEnvironment();
 
     // Reserves min(owner_window_bytes, current active requested bytes +
-    // request_bytes) for |owner|. Returns null when the budget is disabled,
-    // the owner window is invalid, or the admission wait times out.
+    // request_bytes) for |owner|. max_bytes limits the actual admitted bytes
+    // across owners and may be smaller than owner_window_bytes; the check is
+    // based on the bytes that can actually be in flight. Returns null when the
+    // budget is disabled, the owner window is invalid, the admission is
+    // rejected, or the admission wait times out.
     std::shared_ptr<OwnerPushBudgetLease> Acquire(const std::string& owner,
                                                   uint64_t owner_window_bytes,
                                                   uint64_t request_bytes);

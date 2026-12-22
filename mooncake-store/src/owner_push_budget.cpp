@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -39,6 +40,15 @@ struct OwnerPushBudgetState
         uint64_t reserved_bytes = 0;
     };
 
+    struct Waiter {
+        std::condition_variable cv;
+        bool granted = false;
+        std::string owner;
+        uint64_t owner_window_bytes = 0;
+        uint64_t request_bytes = 0;
+        std::shared_ptr<OwnerPushBudgetLease> lease;
+    };
+
     explicit OwnerPushBudgetState(OwnerPushBudgetConfig config_)
         : config(config_) {}
 
@@ -63,9 +73,14 @@ struct OwnerPushBudgetState
         uint64_t old_reserved = 0;
         uint64_t new_reserved = 0;
         bool owners_full = false;
+        bool inflight_full = false;
+        bool owner_inflight_full = false;
         bool bytes_full = false;
 
-        bool blocked() const { return owners_full || bytes_full; }
+        bool blocked() const {
+            return owners_full || inflight_full || owner_inflight_full ||
+                   bytes_full;
+        }
     };
 
     Admission Evaluate(const std::string& owner, uint64_t owner_window_bytes,
@@ -86,75 +101,25 @@ struct OwnerPushBudgetState
         const bool new_owner = account == nullptr;
         admission.owners_full = config.max_active_owners > 0 && new_owner &&
                                 accounts.size() >= config.max_active_owners;
-        admission.bytes_full =
+        admission.inflight_full = config.max_inflight_ops > 0 &&
+                                  total_active_ops >= config.max_inflight_ops;
+        admission.owner_inflight_full =
+            config.max_inflight_per_owner > 0 && account &&
+            account->active_ops >= config.max_inflight_per_owner;
+        const bool request_exceeds_budget =
             config.max_bytes > 0 &&
-            delta >
-                config.max_bytes - std::min(config.max_bytes, total_reserved);
+            std::min(window, request_bytes) > config.max_bytes;
+        admission.bytes_full =
+            request_exceeds_budget ||
+            (config.max_bytes > 0 &&
+             delta >
+                 config.max_bytes - std::min(config.max_bytes, total_reserved));
         return admission;
     }
 
-    std::shared_ptr<OwnerPushBudgetLease> Acquire(const std::string& owner,
-                                                  uint64_t owner_window_bytes,
-                                                  uint64_t request_bytes) {
-        if (owner.empty() || owner_window_bytes == 0 || request_bytes == 0)
-            return nullptr;
-        // Enforce mode never guesses a smaller window: admitting a request
-        // whose owner can write more than the whole reader budget could
-        // immediately overshoot the configured cap.
-        if (!config.observe_only && config.max_bytes > 0 &&
-            owner_window_bytes > config.max_bytes) {
-            LOG_FIRST_N(WARNING, 1)
-                << "Owner-push reader budget " << config.max_bytes
-                << " is smaller than owner window " << owner_window_bytes
-                << " for " << owner << "; admission will be rejected";
-            return nullptr;
-        }
-
-        std::unique_lock lock(mutex);
-        const auto deadline =
-            std::chrono::steady_clock::now() + config.wait_timeout;
-        bool waited = false;
-        for (;;) {
-            if (!Evaluate(owner, owner_window_bytes, request_bytes).blocked())
-                break;
-            if (config.observe_only) {
-                ++observe_over_budget;
-                LOG_FIRST_N(WARNING, 8)
-                    << "Owner-push reader budget observe-only: over budget for "
-                    << owner << " (reserved=" << total_reserved
-                    << ", limit=" << config.max_bytes
-                    << ", owners=" << accounts.size()
-                    << ", max_owners=" << config.max_active_owners << ")";
-                break;
-            }
-            if (config.wait_timeout <= std::chrono::milliseconds(0)) {
-                ++wait_timeouts;
-                LOG_FIRST_N(WARNING, 8)
-                    << "Owner-push reader budget rejected " << owner
-                    << " without waiting (reserved=" << total_reserved
-                    << ", limit=" << config.max_bytes << ")";
-                return nullptr;
-            }
-            if (!waited) {
-                ++wait_calls;
-                waited = true;
-            }
-            const bool admitted = cv.wait_until(lock, deadline, [&] {
-                return !Evaluate(owner, owner_window_bytes, request_bytes)
-                            .blocked();
-            });
-            if (!admitted) {
-                ++wait_timeouts;
-                LOG_FIRST_N(WARNING, 8)
-                    << "Owner-push reader budget wait timed out for " << owner
-                    << " after " << config.wait_timeout.count()
-                    << " ms (reserved=" << total_reserved
-                    << ", limit=" << config.max_bytes
-                    << ", owners=" << accounts.size() << ")";
-                return nullptr;
-            }
-        }
-
+    std::shared_ptr<OwnerPushBudgetLease> GrantLocked(
+        const std::string& owner, uint64_t owner_window_bytes,
+        uint64_t request_bytes) {
         const auto it = accounts.find(owner);
         Account& account =
             it == accounts.end()
@@ -166,23 +131,135 @@ struct OwnerPushBudgetState
         ++account.active_ops;
         account.active_requested =
             SaturatingAdd(account.active_requested, request_bytes);
+        ++total_active_ops;
         const uint64_t new_reserved =
             ReservedFor(account, account.window_bytes);
         ApplyReservedDelta(account, old_reserved, new_reserved);
-        cv.notify_all();
         // The lease constructor is private; std::make_shared cannot see it
         // even from a friend, so construct it directly here.
         return std::shared_ptr<OwnerPushBudgetLease>(new OwnerPushBudgetLease(
             shared_from_this(), owner, request_bytes, new_reserved));
     }
 
+    // Grant as many queued waiters as currently fit. Scanning in FIFO order
+    // skips a waiter blocked by its per-owner limit instead of blocking a
+    // different owner behind it. Each granted waiter is notified directly so a
+    // release does not wake the whole queue at once.
+    void DispatchLocked() {
+        for (auto it = waiters.begin(); it != waiters.end();) {
+            Waiter* waiter = *it;
+            if (Evaluate(waiter->owner, waiter->owner_window_bytes,
+                         waiter->request_bytes)
+                    .blocked()) {
+                ++it;
+                continue;
+            }
+            waiter->lease =
+                GrantLocked(waiter->owner, waiter->owner_window_bytes,
+                            waiter->request_bytes);
+            waiter->granted = true;
+            auto* cv = &waiter->cv;
+            it = waiters.erase(it);
+            cv->notify_one();
+        }
+    }
+
+    std::shared_ptr<OwnerPushBudgetLease> Acquire(const std::string& owner,
+                                                  uint64_t owner_window_bytes,
+                                                  uint64_t request_bytes) {
+        if (owner.empty() || owner_window_bytes == 0 || request_bytes == 0)
+            return nullptr;
+
+        std::unique_lock lock(mutex);
+        if (!config.observe_only && config.max_bytes > 0) {
+            const auto it = accounts.find(owner);
+            const uint64_t window =
+                it == accounts.end()
+                    ? owner_window_bytes
+                    : std::max(it->second.window_bytes, owner_window_bytes);
+            if (std::min(window, request_bytes) > config.max_bytes) {
+                LOG_FIRST_N(WARNING, 1)
+                    << "Owner-push reader budget " << config.max_bytes
+                    << " cannot admit request " << request_bytes << " for "
+                    << owner << " (owner window " << window << ")";
+                return nullptr;
+            }
+        }
+
+        if (config.observe_only) {
+            const Admission admission =
+                Evaluate(owner, owner_window_bytes, request_bytes);
+            if (admission.blocked()) {
+                ++observe_over_budget;
+                LOG_FIRST_N(WARNING, 8)
+                    << "Owner-push reader budget observe-only: over budget for "
+                    << owner << " (reserved=" << total_reserved
+                    << ", limit=" << config.max_bytes
+                    << ", inflight=" << total_active_ops
+                    << ", limit_inflight=" << config.max_inflight_ops
+                    << ", owners=" << accounts.size()
+                    << ", max_owners=" << config.max_active_owners << ")";
+            }
+            return GrantLocked(owner, owner_window_bytes, request_bytes);
+        }
+
+        Waiter waiter;
+        waiter.owner = owner;
+        waiter.owner_window_bytes = owner_window_bytes;
+        waiter.request_bytes = request_bytes;
+        waiters.push_back(&waiter);
+
+        const auto deadline =
+            std::chrono::steady_clock::now() + config.wait_timeout;
+        bool waited = false;
+        DispatchLocked();
+        while (!waiter.granted) {
+            if (config.wait_timeout <= std::chrono::milliseconds(0)) {
+                ++wait_timeouts;
+                LOG_FIRST_N(WARNING, 8)
+                    << "Owner-push reader budget rejected " << owner
+                    << " without waiting (reserved=" << total_reserved
+                    << ", limit=" << config.max_bytes
+                    << ", inflight=" << total_active_ops
+                    << ", limit_inflight=" << config.max_inflight_ops << ")";
+                break;
+            }
+            if (!waited) {
+                ++wait_calls;
+                waited = true;
+            }
+            const auto status = waiter.cv.wait_until(lock, deadline);
+            if (waiter.granted) break;
+            if (status == std::cv_status::timeout) {
+                ++wait_timeouts;
+                LOG_FIRST_N(WARNING, 8)
+                    << "Owner-push reader budget wait timed out for " << owner
+                    << " after " << config.wait_timeout.count()
+                    << " ms (reserved=" << total_reserved
+                    << ", limit=" << config.max_bytes
+                    << ", inflight=" << total_active_ops
+                    << ", limit_inflight=" << config.max_inflight_ops
+                    << ", owners=" << accounts.size() << ")";
+                break;
+            }
+        }
+        if (!waiter.granted) {
+            waiters.remove(&waiter);
+            return nullptr;
+        }
+        return std::move(waiter.lease);
+    }
+
     void Release(const std::string& owner, uint64_t request_bytes) {
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
         const auto it = accounts.find(owner);
         if (it == accounts.end()) return;
         Account& account = it->second;
         const uint64_t old_reserved = account.reserved_bytes;
-        if (account.active_ops > 0) --account.active_ops;
+        if (account.active_ops > 0) {
+            --account.active_ops;
+            total_active_ops = SaturatingSub(total_active_ops, 1);
+        }
         account.active_requested =
             SaturatingSub(account.active_requested, request_bytes);
         const uint64_t new_reserved =
@@ -190,16 +267,19 @@ struct OwnerPushBudgetState
         ApplyReservedDelta(account, old_reserved, new_reserved);
         if (account.active_ops == 0 && account.quarantined_bytes == 0)
             accounts.erase(it);
-        cv.notify_all();
+        DispatchLocked();
     }
 
     void Quarantine(const std::string& owner, uint64_t request_bytes) {
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
         const auto it = accounts.find(owner);
         if (it == accounts.end()) return;
         Account& account = it->second;
         const uint64_t old_reserved = account.reserved_bytes;
-        if (account.active_ops > 0) --account.active_ops;
+        if (account.active_ops > 0) {
+            --account.active_ops;
+            total_active_ops = SaturatingSub(total_active_ops, 1);
+        }
         account.active_requested =
             SaturatingSub(account.active_requested, request_bytes);
         account.quarantined_bytes =
@@ -209,7 +289,7 @@ struct OwnerPushBudgetState
         ApplyReservedDelta(account, old_reserved, new_reserved);
         // Keep the account and its reservation charged: fence timeout means
         // the owner may still have writes in flight.
-        cv.notify_all();
+        DispatchLocked();
     }
 
     OwnerPushBudget::Snapshot GetSnapshot() const {
@@ -217,7 +297,10 @@ struct OwnerPushBudgetState
         OwnerPushBudget::Snapshot snapshot;
         snapshot.limit_bytes = config.max_bytes;
         snapshot.limit_active_owners = config.max_active_owners;
+        snapshot.limit_inflight_ops = config.max_inflight_ops;
+        snapshot.limit_inflight_per_owner = config.max_inflight_per_owner;
         snapshot.reserved_bytes = total_reserved;
+        snapshot.inflight_ops = total_active_ops;
         snapshot.active_owners = static_cast<uint32_t>(accounts.size());
         for (const auto& [owner, account] : accounts) {
             (void)owner;
@@ -230,10 +313,11 @@ struct OwnerPushBudgetState
     }
 
     mutable std::mutex mutex;
-    std::condition_variable cv;
     OwnerPushBudgetConfig config;
     std::unordered_map<std::string, Account> accounts;
+    std::list<Waiter*> waiters;
     uint64_t total_reserved = 0;
+    uint64_t total_active_ops = 0;
     uint64_t wait_calls = 0;
     uint64_t wait_timeouts = 0;
     uint64_t observe_over_budget = 0;
@@ -249,6 +333,14 @@ OwnerPushBudgetConfig OwnerPushBudgetConfig::FromEnvironment() {
         Variables::MC_STORE_OWNER_PUSH_READER_MAX_OWNERS, uint32_t{0});
     config.max_active_owners =
         std::min<uint32_t>(config.max_active_owners, 4096);
+    config.max_inflight_ops = environ.GetTypedOr(
+        Variables::MC_STORE_OWNER_PUSH_READER_MAX_INFLIGHT_OPS, uint32_t{0});
+    config.max_inflight_ops = std::min<uint32_t>(config.max_inflight_ops, 4096);
+    config.max_inflight_per_owner = environ.GetTypedOr(
+        Variables::MC_STORE_OWNER_PUSH_READER_MAX_INFLIGHT_PER_OWNER,
+        uint32_t{0});
+    config.max_inflight_per_owner =
+        std::min<uint32_t>(config.max_inflight_per_owner, 4096);
     const int64_t wait_ms = environ.GetTypedOr(
         Variables::MC_STORE_OWNER_PUSH_BUDGET_WAIT_MS, int64_t{5000});
     config.wait_timeout = std::chrono::milliseconds(
