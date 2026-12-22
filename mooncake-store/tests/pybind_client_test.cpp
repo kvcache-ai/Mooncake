@@ -2233,6 +2233,102 @@ TEST_F(RealClientTest, RangedSnapshotDoesNotRefreshExpiredOrMissingEntries) {
                           {{toInt(ErrorCode::OBJECT_NOT_FOUND)}}}));
 }
 
+TEST_F(RealClientTest, HostGetIntoRangesUsesLocalMemcpy) {
+    struct ScopedVLog {
+        int previous;
+        explicit ScopedVLog(int level) : previous(FLAGS_v) { FLAGS_v = level; }
+        ~ScopedVLog() { FLAGS_v = previous; }
+    };
+
+    class StrategyCountSink : public google::LogSink {
+       public:
+        void send(google::LogSeverity, const char*, const char*, int,
+                  const struct ::tm*, const char* message,
+                  size_t message_len) override {
+            std::string_view msg(message, message_len);
+            if (msg.find("Using transfer strategy: LOCAL_MEMCPY") !=
+                std::string_view::npos) {
+                ++local_memcpy_count_;
+            } else if (msg.find("Using transfer strategy: TRANSFER_ENGINE") !=
+                       std::string_view::npos) {
+                ++transfer_engine_count_;
+            }
+        }
+
+        void Reset() {
+            local_memcpy_count_ = 0;
+            transfer_engine_count_ = 0;
+        }
+        int local_memcpy_count() const { return local_memcpy_count_; }
+        int transfer_engine_count() const { return transfer_engine_count_; }
+
+       private:
+        int local_memcpy_count_ = 0;
+        int transfer_engine_count_ = 0;
+    };
+
+    ScopedEnvVar local_memcpy("MC_STORE_MEMCPY", "1");
+    ScopedVLog vlog_guard(1);
+    StartMasterAndSetupClient();
+
+    const std::string key = "host_get_into_ranges_local_memcpy";
+    const std::string data = "0123456789abcdefghijklmnopqrstuvwxyz";
+    ASSERT_EQ(py_client_->put(key, std::span<const char>(data)), 0);
+
+    constexpr size_t kBufSize = 32;
+    std::vector<char> destination(kBufSize, '_');
+    ASSERT_EQ(py_client_->register_buffer(destination.data(), kBufSize), 0);
+    auto* dst = destination.data();
+
+    StrategyCountSink sink;
+    google::AddLogSink(&sink);
+
+    // Ordinary get_into_ranges into a host buffer: two valid ranges, one
+    // zero-length range at capacity, one out-of-bounds destination range, and
+    // one out-of-bounds source range.
+    const auto results = py_client_->get_into_ranges(
+        {dst}, {{key}}, {{{2, 16, kBufSize, kBufSize, 0}}},
+        {{{4, 20, 0, 0, data.size()}}}, {{{6, 8, 0, 1, 1}}});
+    ASSERT_EQ(results.size(), 1);
+    ASSERT_EQ(results[0].size(), 1);
+    ASSERT_EQ(results[0][0].size(), 5);
+    EXPECT_EQ(results[0][0][0], 6);
+    EXPECT_EQ(results[0][0][1], 8);
+    EXPECT_EQ(results[0][0][2], 0);
+    EXPECT_LT(results[0][0][3], 0);
+    EXPECT_LT(results[0][0][4], 0);
+    EXPECT_EQ(std::string(dst + 2, 6), data.substr(4, 6));
+    EXPECT_EQ(std::string(dst + 16, 8), data.substr(20, 8));
+    EXPECT_EQ(dst[0], '_');
+    EXPECT_EQ(dst[10], '_');
+    EXPECT_GE(sink.local_memcpy_count(), 2);
+    EXPECT_EQ(sink.transfer_engine_count(), 0);
+
+    // Snapshot ranged read into a host buffer must also use LOCAL_MEMCPY.
+    auto queries = py_client_->batch_query({key});
+    ASSERT_EQ(queries.size(), 1);
+    ASSERT_TRUE(queries[0].has_value());
+    PyClient::QueryResultCache snapshot;
+    snapshot.emplace(key, std::move(*queries[0]));
+
+    std::fill(destination.begin(), destination.end(), '_');
+    sink.Reset();
+    const auto snap_results = py_client_->get_into_ranges_from_snapshot(
+        {dst}, {{key}}, {{{4, 18, kBufSize}}}, {{{1, 12, 0}}}, {{{5, 7, 0}}},
+        snapshot);
+    google::RemoveLogSink(&sink);
+
+    ASSERT_EQ(snap_results.size(), 1);
+    ASSERT_EQ(snap_results[0].size(), 1);
+    EXPECT_EQ(snap_results[0][0], (std::vector<int64_t>{5, 7, 0}));
+    EXPECT_EQ(std::string(dst + 4, 5), data.substr(1, 5));
+    EXPECT_EQ(std::string(dst + 18, 7), data.substr(12, 7));
+    EXPECT_GE(sink.local_memcpy_count(), 2);
+    EXPECT_EQ(sink.transfer_engine_count(), 0);
+
+    ASSERT_EQ(py_client_->unregister_buffer(dst), 0);
+}
+
 // Test Get Operation will fail if the lease has expired.
 // Set the lease time to 1ms and use large data size to ensure the lease will
 // expire.
