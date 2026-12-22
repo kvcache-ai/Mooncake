@@ -213,6 +213,23 @@ jobs:
           fi
           $SUDO env "MOONCAKE_GO_PATH_FILE=$GITHUB_PATH" bash -x dependencies.sh -y
 
+      - name: Install NCCL for CUDA wheels
+        if: ${{ inputs.variant == 'cuda' || inputs.variant == 'cuda13' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$BUILD_VARIANT" in
+            cuda) nccl_package=nvidia-nccl-cu12 ;;
+            cuda13) nccl_package=nvidia-nccl-cu13 ;;
+          esac
+          nccl_target="$RUNNER_TEMP/mooncake-nccl"
+          python3 -m pip install --no-deps --target "$nccl_target" "${nccl_package}==2.30.7"
+          nccl_root="$nccl_target/nvidia/nccl"
+          test -f "$nccl_root/include/nccl.h"
+          test -f "$nccl_root/include/nccl_device.h"
+          test -f "$nccl_root/lib/libnccl.so.2"
+          echo "CMAKE_ARGS=$CMAKE_ARGS -DUSE_NCCL_HOST=ON -DUSE_NCCL_DEVICE=ON -DCMAKE_DISABLE_FIND_PACKAGE_NCCL=TRUE -DNCCL_DEVICE_INCLUDE_DIR=$nccl_root/include -DNCCL_DEVICE_LIBRARY=$nccl_root/lib/libnccl.so.2" >> "$GITHUB_ENV"
+
       - name: Configure project
         run: |
           mkdir -p build && cd build
@@ -332,6 +349,10 @@ jobs:
           fi
           "$smoke_venv/bin/python" -c \
             'from mooncake import engine; assert engine.SUPPORT_EFA, "EFA support missing"'
+          if [ "$BUILD_VARIANT" = cuda ] || [ "$BUILD_VARIANT" = cuda13 ]; then
+            "$smoke_venv/bin/python" -c \
+              'from mooncake import engine; assert engine.SUPPORT_NCCL_HOST, "NCCL host support missing"'
+          fi
 
           if [ "${{ inputs.use-tent }}" = "true" ]; then
             # Resolve TENT from the wheel, not the build install under /usr/local/lib.
