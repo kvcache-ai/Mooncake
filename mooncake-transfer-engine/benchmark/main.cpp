@@ -20,10 +20,12 @@
 #include "bench_runner.h"
 #include "qos_metrics_adapter.h"
 #include "target_metrics.h"
-#include "te_backend.h"
 #include "workload_config.h"
+#ifndef TEBENCH_NO_MAIN
+#include "te_backend.h"
 #ifdef USE_TENT
 #include "tent_backend.h"
+#endif
 #endif
 
 #include <atomic>
@@ -49,12 +51,33 @@ uint64_t pickTargetSlot(std::mt19937_64& rng, uint64_t slots, uint64_t prev) {
     return slot >= prev ? slot + 1 : slot;
 }
 
-// Returns 0 on success, 1 if the sweep point is skipped because the buffer
-// layout does not fit, and -1 on failure.
-int processBatchSizes(
+// The previous READ (including warmup) may have left exactly the expected
+// bytes. Invalidate every payload run before submitting each verified READ.
+static void prepareVerifiedRead(uint64_t base, uint64_t block_size,
+                                const AddressLayout& layout, uint8_t seed) {
+    fillOrVerifyLayoutRuns(base, block_size, layout, seed ^ 0xFF, false);
+    // A device memset may return before the fill completes. An RDMA write to
+    // this buffer does not participate in default-stream ordering. Wait once
+    // for the whole layout, outside the transfer timer.
+#if defined(USE_CUDA) || defined(USE_SUNRISE)
+    if (isCudaMemory(reinterpret_cast<void*>(base))) {
+        auto err = cudaStreamSynchronize(nullptr);
+        LOG_ASSERT(err == cudaSuccess)
+            << "cudaStreamSynchronize failed: " << cudaGetErrorString(err);
+    }
+#elif defined(USE_HIP)
+    if (isHipMemory(reinterpret_cast<void*>(base))) {
+        auto err = hipStreamSynchronize(nullptr);
+        LOG_ASSERT(err == hipSuccess)
+            << "hipStreamSynchronize failed: " << hipGetErrorString(err);
+    }
+#endif
+}
+
+int mooncake::tent::processBatchSizes(
     BenchRunner& runner, size_t block_size, size_t batch_size, int num_threads,
     const OpMode& op_mode, const std::vector<QosClassConfig>& qos_classes,
-    const std::vector<WorkloadClassConfig>& workload_classes = {}) {
+    const std::vector<WorkloadClassConfig>& workload_classes) {
     const bool mixed_opcode = op_mode.mixed_opcode;
     const bool write_seed = op_mode.write_seed;
     const bool read_verify = op_mode.read_verify;
@@ -261,12 +284,18 @@ int processBatchSizes(
                 transfer_duration.push_back(val);
             }
         } else {
+            const bool seeded = write_seed || read_verify;
+            const uint8_t seed = seeded ? stableDataSeed(target_addr) : 0;
             while (timer.lap_us(false) <
                    XferBenchConfig::duration * 1000000ull) {
-                if (write_seed) {
-                    fillOrVerifyLayoutRuns(local_addr, thread_block_size,
-                                           layout, stableDataSeed(target_addr),
-                                           false);
+                if (seeded) {
+                    if (read_verify) {
+                        prepareVerifiedRead(local_addr, thread_block_size,
+                                            layout, seed);
+                    } else {
+                        fillOrVerifyLayoutRuns(local_addr, thread_block_size,
+                                               layout, seed, false);
+                    }
                 }
                 paceRequest();
                 auto val = runner.runSingleTransfer(
@@ -277,8 +306,7 @@ int processBatchSizes(
                 thread_instant_bandwidth.push_back(gbPerSecond(op_bytes, val));
                 if (read_verify) {
                     fillOrVerifyLayoutRuns(local_addr, thread_block_size,
-                                           layout, stableDataSeed(target_addr),
-                                           true);
+                                           layout, seed, true);
                 }
                 transfer_duration.push_back(val);
             }
@@ -426,6 +454,7 @@ int runColdInitiator(BenchRunner& runner, const OpMode& op_mode) {
     return rc;
 }
 
+#ifndef TEBENCH_NO_MAIN
 int main(int argc, char* argv[]) {
     gflags::SetUsageMessage(
         "Mooncake Transfer Engine Benchmarking Tool\n"
@@ -536,3 +565,4 @@ int main(int argc, char* argv[]) {
     }
     return sweepExitStatus(interrupted, ran_any);
 }
+#endif  // TEBENCH_NO_MAIN

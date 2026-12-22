@@ -93,6 +93,15 @@ struct BenchConfig {
     std::vector<WorkloadClassConfig> workload_classes;
 };
 
+class BenchRunner;
+
+// Returns 0 on success, 1 if the sweep point is skipped because the buffer
+// layout does not fit, and -1 on failure.
+int processBatchSizes(
+    BenchRunner& runner, size_t block_size, size_t batch_size, int num_threads,
+    const OpMode& op_mode, const std::vector<QosClassConfig>& qos_classes,
+    const std::vector<WorkloadClassConfig>& workload_classes = {});
+
 // Largest per-thread span of any batch in the block/batch sweep.
 uint64_t sweepSpanBytes();
 
