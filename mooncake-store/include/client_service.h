@@ -900,6 +900,14 @@ class Client {
         return master_client_.CalcCacheStats();
     }
 
+    void UpdateTransferInflightOperation(TransferOperationKind kind,
+                                         const char* op_name, int64_t delta) {
+        if (metrics_ != nullptr) {
+            metrics_->transfer_operation_metric.UpdateInflight(kind, op_name,
+                                                               delta);
+        }
+    }
+
     void ObserveTransferOperation(TransferOperationKind kind,
                                   const std::string& op_name, uint64_t bytes,
                                   uint64_t latency_us) {

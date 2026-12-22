@@ -96,6 +96,7 @@ DEFINE_int32(http_port, 9300,
 namespace mooncake {
 namespace {
 constexpr std::chrono::seconds kIpcRequestRecvTimeout{5};
+constexpr uint64_t kSlowDummyRequestThresholdUs = 1'000'000;
 
 size_t DivideRoundUp(size_t value, size_t divisor) {
     return value / divisor + (value % divisor != 0);
@@ -399,6 +400,32 @@ void *AllocateMemFabricStoreSegment(size_t segment_size,
 }
 #endif
 
+// The caller must keep the client alive until the operation exits.
+class InflightOperationGuard {
+   public:
+    InflightOperationGuard(Client *client, TransferOperationKind kind,
+                           const char *op_name)
+        : client_(client), kind_(kind), op_name_(op_name) {
+        Update(1);
+    }
+
+    ~InflightOperationGuard() { Update(-1); }
+
+    InflightOperationGuard(const InflightOperationGuard &) = delete;
+    InflightOperationGuard &operator=(const InflightOperationGuard &) = delete;
+
+   private:
+    void Update(int64_t delta) {
+        if (client_) {
+            client_->UpdateTransferInflightOperation(kind_, op_name_, delta);
+        }
+    }
+
+    Client *client_;
+    TransferOperationKind kind_;
+    const char *op_name_;
+};
+
 size_t sum_value_sizes(const std::vector<std::span<const char>> &values) {
     size_t total = 0;
     for (const auto &value : values) {
@@ -415,11 +442,12 @@ size_t sum_sizes(const std::vector<size_t> &sizes) {
     return total;
 }
 
-size_t sum_successful_sizes(const std::vector<int> &results,
-                            const std::vector<size_t> &sizes) {
+size_t sum_successful_sizes(
+    const std::vector<tl::expected<void, ErrorCode>> &results,
+    const std::vector<size_t> &sizes) {
     size_t total = 0;
     for (size_t i = 0; i < results.size() && i < sizes.size(); ++i) {
-        if (results[i] == 0) {
+        if (results[i].has_value()) {
             total += sizes[i];
         }
     }
@@ -427,11 +455,11 @@ size_t sum_successful_sizes(const std::vector<int> &results,
 }
 
 size_t sum_successful_nested_sizes(
-    const std::vector<int> &results,
+    const std::vector<tl::expected<void, ErrorCode>> &results,
     const std::vector<std::vector<size_t>> &nested_sizes) {
     size_t total = 0;
     for (size_t i = 0; i < results.size() && i < nested_sizes.size(); ++i) {
-        if (results[i] == 0) {
+        if (results[i].has_value()) {
             total += sum_sizes(nested_sizes[i]);
         }
     }
@@ -462,16 +490,6 @@ size_t sum_positive_results(
 size_t sum_positive_results(const std::vector<int64_t> &results) {
     size_t total = 0;
     for (int64_t result : results) {
-        if (result > 0) {
-            total += static_cast<size_t>(result);
-        }
-    }
-    return total;
-}
-
-size_t sum_positive_results(const std::vector<int> &results) {
-    size_t total = 0;
-    for (int result : results) {
         if (result > 0) {
             total += static_cast<size_t>(result);
         }
@@ -2964,14 +2982,16 @@ tl::expected<void, ErrorCode> RealClient::put_dummy_helper(
 
 int RealClient::put(const std::string &key, std::span<const char> value,
                     const ReplicateConfig &config) {
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "put";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
         [&]() {
             return put_internal(key, value, config, client_buffer_allocator_);
         },
         [](const auto &ret) { return ret.has_value(); },
         [&](uint64_t latency_us, const auto &) {
-            client_->ObserveTransferOperation(TransferOperationKind::kWrite,
-                                              "put", value.size_bytes(),
+            client_->ObserveTransferOperation(kind, op_name, value.size_bytes(),
                                               latency_us);
         });
     return to_py_ret(result);
@@ -3090,6 +3110,9 @@ tl::expected<void, ErrorCode> RealClient::put_batch_dummy_helper(
 int RealClient::put_batch(const std::vector<std::string> &keys,
                           const std::vector<std::span<const char>> &values,
                           const ReplicateConfig &config) {
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "put_batch";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
         [&]() {
             return put_batch_internal(keys, values, config,
@@ -3098,8 +3121,7 @@ int RealClient::put_batch(const std::vector<std::string> &keys,
         [](const auto &ret) { return ret.has_value(); },
         [&](uint64_t latency_us, const auto &) {
             client_->ObserveTransferOperation(
-                TransferOperationKind::kWrite, "put_batch",
-                sum_value_sizes(values), latency_us);
+                kind, op_name, sum_value_sizes(values), latency_us);
         });
     return to_py_ret(result);
 }
@@ -3193,6 +3215,9 @@ tl::expected<void, ErrorCode> RealClient::put_parts_dummy_helper(
 int RealClient::put_parts(const std::string &key,
                           std::vector<std::span<const char>> values,
                           const ReplicateConfig &config) {
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "put_parts";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
         [&]() {
             return put_parts_internal(key, values, config,
@@ -3201,8 +3226,7 @@ int RealClient::put_parts(const std::string &key,
         [](const auto &ret) { return ret.has_value(); },
         [&](uint64_t latency_us, const auto &) {
             client_->ObserveTransferOperation(
-                TransferOperationKind::kWrite, "put_parts",
-                sum_value_sizes(values), latency_us);
+                kind, op_name, sum_value_sizes(values), latency_us);
         });
     return to_py_ret(result);
 }
@@ -4396,12 +4420,14 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
 
 // Implementation of get_buffer method
 std::shared_ptr<BufferHandle> RealClient::get_buffer(const std::string &key) {
+    constexpr auto kind = TransferOperationKind::kRead;
+    constexpr auto op_name = "get_buffer";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     return execute_timed_operation<std::shared_ptr<BufferHandle>>(
         [&]() { return get_buffer_internal(key, client_buffer_allocator_); },
         [](const auto &buffer) { return buffer != nullptr; },
         [&](uint64_t latency_us, const auto &buffer) {
-            client_->ObserveTransferOperation(TransferOperationKind::kRead,
-                                              "get_buffer", buffer->size(),
+            client_->ObserveTransferOperation(kind, op_name, buffer->size(),
                                               latency_us);
         });
 }
@@ -5049,13 +5075,15 @@ RealClient::batch_get_buffer_internal(
 // Implementation of batch_get_buffer method
 std::vector<std::shared_ptr<BufferHandle>> RealClient::batch_get_buffer(
     const std::vector<std::string> &keys) {
+    constexpr auto kind = TransferOperationKind::kRead;
+    constexpr auto op_name = "batch_get_buffer";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     return execute_timed_operation<std::vector<std::shared_ptr<BufferHandle>>>(
         [&]() { return batch_get_buffer_internal(keys); },
         [this](const auto &) { return client_ != nullptr; },
         [&](uint64_t latency_us, const auto &buffers) {
             client_->ObserveTransferOperation(
-                TransferOperationKind::kRead, "batch_get_buffer",
-                sum_buffer_handle_sizes(buffers), latency_us);
+                kind, op_name, sum_buffer_handle_sizes(buffers), latency_us);
         });
 }
 
@@ -5623,6 +5651,9 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_internal(
 
 int64_t RealClient::get_into(const std::string &key, void *buffer,
                              size_t size) {
+    constexpr auto kind = TransferOperationKind::kRead;
+    constexpr auto op_name = "get_into";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto result = execute_timed_operation<tl::expected<int64_t, ErrorCode>>(
         [&]() {
             return get_into_range_internal(key, buffer, 0, 0, size, true, true);
@@ -5630,8 +5661,7 @@ int64_t RealClient::get_into(const std::string &key, void *buffer,
         [](const auto &ret) { return ret.has_value(); },
         [&](uint64_t latency_us, const auto &ret) {
             client_->ObserveTransferOperation(
-                TransferOperationKind::kRead, "get_into",
-                static_cast<uint64_t>(ret.value()), latency_us);
+                kind, op_name, static_cast<uint64_t>(ret.value()), latency_us);
         });
     return to_py_ret(result);
 }
@@ -6136,6 +6166,9 @@ std::vector<std::vector<std::vector<int64_t>>> RealClient::get_into_ranges(
     const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
     const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
     const QueryResultCache *query_result_cache) {
+    constexpr auto kind = TransferOperationKind::kRead;
+    constexpr auto op_name = "get_into_ranges";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto results =
         execute_timed_operation<std::vector<std::vector<std::vector<int64_t>>>>(
             [&]() {
@@ -6146,8 +6179,7 @@ std::vector<std::vector<std::vector<int64_t>>> RealClient::get_into_ranges(
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
                 client_->ObserveTransferOperation(
-                    TransferOperationKind::kRead, "get_into_ranges",
-                    sum_positive_ranges(ret), latency_us);
+                    kind, op_name, sum_positive_ranges(ret), latency_us);
             });
     return results;
 }
@@ -6200,6 +6232,9 @@ std::string RealClient::get_hostname() const { return local_hostname; }
 std::vector<int> RealClient::batch_put_from(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config) {
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "batch_put_from";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() {
@@ -6207,23 +6242,11 @@ std::vector<int> RealClient::batch_put_from(
             },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
-                std::vector<int> py_results;
-                py_results.reserve(ret.size());
-                for (const auto &item : ret) {
-                    py_results.push_back(to_py_ret(item));
-                }
                 client_->ObserveTransferOperation(
-                    TransferOperationKind::kWrite, "batch_put_from",
-                    sum_successful_sizes(py_results, sizes), latency_us);
+                    kind, op_name, sum_successful_sizes(ret, sizes),
+                    latency_us);
             });
-    std::vector<int> results;
-    results.reserve(internal_results.size());
-
-    for (const auto &result : internal_results) {
-        results.push_back(to_py_ret(result));
-    }
-
-    return results;
+    return ToPyResults(internal_results);
 }
 
 std::vector<tl::expected<void, ErrorCode>>
@@ -6232,6 +6255,9 @@ RealClient::batch_put_from_dummy_helper(
     const std::vector<uint64_t> &dummy_buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config,
     int32_t device_id, const UUID &client_id) {
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "batch_put_from";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     return execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
         [&]() {
     // Set the device context for the current thread
@@ -6266,13 +6292,12 @@ RealClient::batch_put_from_dummy_helper(
         },
         [this](const auto &) { return client_ != nullptr; },
         [&](uint64_t latency_us, const auto &results) {
-            size_t bytes = 0;
-            for (size_t i = 0; i < results.size() && i < sizes.size(); ++i) {
-                if (results[i]) bytes += sizes[i];
-            }
-            client_->ObserveTransferOperation(TransferOperationKind::kWrite,
-                                              "batch_put_from", bytes,
-                                              latency_us);
+            LOG_IF(WARNING, latency_us > kSlowDummyRequestThresholdUs)
+                << "Slow RealClient request op_name=" << op_name
+                << " latency_us=" << latency_us << " key_count=" << keys.size();
+            client_->ObserveTransferOperation(
+                kind, op_name, sum_successful_sizes(results, sizes),
+                latency_us);
         });
 }
 
@@ -6356,12 +6381,14 @@ tl::expected<void, ErrorCode> RealClient::put_from_internal(
 
 int RealClient::put_from(const std::string &key, void *buffer, size_t size,
                          const ReplicateConfig &config) {
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "put_from";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
         [&]() { return put_from_internal(key, buffer, size, config); },
         [](const auto &ret) { return ret.has_value(); },
         [&](uint64_t latency_us, const auto &) {
-            client_->ObserveTransferOperation(TransferOperationKind::kWrite,
-                                              "put_from", size, latency_us);
+            client_->ObserveTransferOperation(kind, op_name, size, latency_us);
         });
     return to_py_ret(result);
 }
@@ -6408,6 +6435,9 @@ tl::expected<void, ErrorCode> RealClient::upsert_internal(
 
 int RealClient::upsert(const std::string &key, std::span<const char> value,
                        const ReplicateConfig &config) {
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "upsert";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
         [&]() {
             return upsert_internal(key, value, config,
@@ -6415,8 +6445,7 @@ int RealClient::upsert(const std::string &key, std::span<const char> value,
         },
         [](const auto &ret) { return ret.has_value(); },
         [&](uint64_t latency_us, const auto &) {
-            client_->ObserveTransferOperation(TransferOperationKind::kWrite,
-                                              "upsert", value.size_bytes(),
+            client_->ObserveTransferOperation(kind, op_name, value.size_bytes(),
                                               latency_us);
         });
     return to_py_ret(result);
@@ -6462,12 +6491,14 @@ tl::expected<void, ErrorCode> RealClient::upsert_from_internal(
 
 int RealClient::upsert_from(const std::string &key, void *buffer, size_t size,
                             const ReplicateConfig &config) {
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "upsert_from";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
         [&]() { return upsert_from_internal(key, buffer, size, config); },
         [](const auto &ret) { return ret.has_value(); },
         [&](uint64_t latency_us, const auto &) {
-            client_->ObserveTransferOperation(TransferOperationKind::kWrite,
-                                              "upsert_from", size, latency_us);
+            client_->ObserveTransferOperation(kind, op_name, size, latency_us);
         });
     return to_py_ret(result);
 }
@@ -6507,6 +6538,9 @@ RealClient::batch_upsert_from_internal(const std::vector<std::string> &keys,
 std::vector<int> RealClient::batch_upsert_from(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config) {
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "batch_upsert_from";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() {
@@ -6514,21 +6548,11 @@ std::vector<int> RealClient::batch_upsert_from(
             },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
-                std::vector<int> py_results;
-                py_results.reserve(ret.size());
-                for (const auto &item : ret) {
-                    py_results.push_back(to_py_ret(item));
-                }
                 client_->ObserveTransferOperation(
-                    TransferOperationKind::kWrite, "batch_upsert_from",
-                    sum_successful_sizes(py_results, sizes), latency_us);
+                    kind, op_name, sum_successful_sizes(ret, sizes),
+                    latency_us);
             });
-    std::vector<int> results;
-    results.reserve(internal_results.size());
-    for (const auto &result : internal_results) {
-        results.push_back(to_py_ret(result));
-    }
-    return results;
+    return ToPyResults(internal_results);
 }
 
 tl::expected<void, ErrorCode> RealClient::upsert_from_dummy_helper(
@@ -6650,6 +6674,9 @@ tl::expected<void, ErrorCode> RealClient::upsert_parts_internal(
 int RealClient::upsert_parts(const std::string &key,
                              std::vector<std::span<const char>> values,
                              const ReplicateConfig &config) {
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "upsert_parts";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
         [&]() {
             return upsert_parts_internal(key, values, config,
@@ -6658,8 +6685,7 @@ int RealClient::upsert_parts(const std::string &key,
         [](const auto &ret) { return ret.has_value(); },
         [&](uint64_t latency_us, const auto &) {
             client_->ObserveTransferOperation(
-                TransferOperationKind::kWrite, "upsert_parts",
-                sum_value_sizes(values), latency_us);
+                kind, op_name, sum_value_sizes(values), latency_us);
         });
     return to_py_ret(result);
 }
@@ -6769,6 +6795,9 @@ tl::expected<void, ErrorCode> RealClient::upsert_batch_dummy_helper(
 int RealClient::upsert_batch(const std::vector<std::string> &keys,
                              const std::vector<std::span<const char>> &values,
                              const ReplicateConfig &config) {
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "upsert_batch";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
         [&]() {
             return upsert_batch_internal(keys, values, config,
@@ -6777,8 +6806,7 @@ int RealClient::upsert_batch(const std::vector<std::string> &keys,
         [](const auto &ret) { return ret.has_value(); },
         [&](uint64_t latency_us, const auto &) {
             client_->ObserveTransferOperation(
-                TransferOperationKind::kWrite, "upsert_batch",
-                sum_value_sizes(values), latency_us);
+                kind, op_name, sum_value_sizes(values), latency_us);
         });
     return to_py_ret(result);
 }
@@ -6788,19 +6816,16 @@ int RealClient::upsert_batch(const std::vector<std::string> &keys,
 std::vector<int64_t> RealClient::batch_get_into(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes) {
+    constexpr auto kind = TransferOperationKind::kRead;
+    constexpr auto op_name = "batch_get_into";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
             [&]() { return batch_get_into_internal(keys, buffers, sizes); },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
-                std::vector<int64_t> py_results;
-                py_results.reserve(ret.size());
-                for (const auto &item : ret) {
-                    py_results.push_back(to_py_ret(item));
-                }
                 client_->ObserveTransferOperation(
-                    TransferOperationKind::kRead, "batch_get_into",
-                    sum_positive_results(py_results), latency_us);
+                    kind, op_name, sum_positive_results(ret), latency_us);
             });
     std::vector<int64_t> results;
     results.reserve(internal_results.size());
@@ -6818,6 +6843,9 @@ RealClient::batch_get_into_dummy_helper(
     const std::vector<uint64_t> &dummy_buffers,
     const std::vector<size_t> &sizes, int32_t device_id,
     const UUID &client_id) {
+    constexpr auto kind = TransferOperationKind::kRead;
+    constexpr auto op_name = "batch_get_into";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     const auto start = std::chrono::steady_clock::now();
     // Hold shared_lock for the entire operation to prevent SHM from being
     // unmapped while batch_get_into_internal is using the translated buffers.
@@ -6827,9 +6855,11 @@ RealClient::batch_get_into_dummy_helper(
     // Observe each return path explicitly.
     auto observe = [&](size_t bytes) {
         if (client_) {
-            client_->ObserveTransferOperation(TransferOperationKind::kRead,
-                                              "batch_get_into", bytes,
-                                              elapsed_us_since(start));
+            const auto latency_us = elapsed_us_since(start);
+            LOG_IF(WARNING, latency_us > kSlowDummyRequestThresholdUs)
+                << "Slow RealClient request op_name=" << op_name
+                << " latency_us=" << latency_us << " key_count=" << keys.size();
+            client_->ObserveTransferOperation(kind, op_name, bytes, latency_us);
         }
     };
     auto it = shm_contexts_.find(client_id);
@@ -6934,6 +6964,9 @@ RealClient::batch_put_from_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "batch_put_from_multi_buffers";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     return execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
         [&]() {
             return WithMappedDummyMultiBuffers<void>(
@@ -6945,14 +6978,12 @@ RealClient::batch_put_from_multi_buffers_dummy_helper(
         },
         [this](const auto &) { return client_ != nullptr; },
         [&](uint64_t latency_us, const auto &results) {
-            size_t bytes = 0;
-            for (size_t i = 0; i < results.size() && i < all_sizes.size();
-                 ++i) {
-                if (results[i]) bytes += sum_sizes(all_sizes[i]);
-            }
-            client_->ObserveTransferOperation(TransferOperationKind::kWrite,
-                                              "batch_put_from_multi_buffers",
-                                              bytes, latency_us);
+            LOG_IF(WARNING, latency_us > kSlowDummyRequestThresholdUs)
+                << "Slow RealClient request op_name=" << op_name
+                << " latency_us=" << latency_us << " key_count=" << keys.size();
+            client_->ObserveTransferOperation(
+                kind, op_name, sum_successful_nested_sizes(results, all_sizes),
+                latency_us);
         });
 }
 
@@ -7135,6 +7166,9 @@ RealClient::batch_get_into_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node, int32_t device_id, const UUID &client_id) {
+    constexpr auto kind = TransferOperationKind::kRead;
+    constexpr auto op_name = "batch_get_into_multi_buffers";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     return execute_timed_operation<
         std::vector<tl::expected<int64_t, ErrorCode>>>(
         [&]() {
@@ -7148,10 +7182,11 @@ RealClient::batch_get_into_multi_buffers_dummy_helper(
         },
         [this](const auto &) { return client_ != nullptr; },
         [&](uint64_t latency_us, const auto &results) {
-            const size_t bytes = sum_positive_results(results);
-            client_->ObserveTransferOperation(TransferOperationKind::kRead,
-                                              "batch_get_into_multi_buffers",
-                                              bytes, latency_us);
+            LOG_IF(WARNING, latency_us > kSlowDummyRequestThresholdUs)
+                << "Slow RealClient request op_name=" << op_name
+                << " latency_us=" << latency_us << " key_count=" << keys.size();
+            client_->ObserveTransferOperation(
+                kind, op_name, sum_positive_results(results), latency_us);
         });
 }
 
@@ -7755,39 +7790,46 @@ int RealClient::put_from_with_metadata(const std::string &key, void *buffer,
                                        void *metadata_buffer, size_t size,
                                        size_t metadata_size,
                                        const ReplicateConfig &config) {
-    const auto start_time = std::chrono::steady_clock::now();
-    // NOTE: The buffer address must resolve to Store-managed registered
-    // memory for zero-copy RDMA operations to work correctly
-    if (config.prefer_alloc_in_same_node) {
-        LOG(ERROR) << "prefer_alloc_in_same_node is not supported.";
-        return -1;
-    }
-    if (!client_) {
-        LOG(ERROR) << "Client is not initialized";
-        return -1;
-    }
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "put_from_with_metadata";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
+    return execute_timed_operation<int>(
+        [&]() {
+            // NOTE: The buffer address must resolve to Store-managed registered
+            // memory for zero-copy RDMA operations to work correctly
+            if (config.prefer_alloc_in_same_node) {
+                LOG(ERROR) << "prefer_alloc_in_same_node is not supported.";
+                return -1;
+            }
+            if (!client_) {
+                LOG(ERROR) << "Client is not initialized";
+                return -1;
+            }
+            if (size == 0 && metadata_size == 0) {
+                LOG(WARNING) << "Attempting to put empty data for key: " << key;
+                return 0;
+            }
 
-    if (size == 0 && metadata_size == 0) {
-        LOG(WARNING) << "Attempting to put empty data for key: " << key;
-        return 0;
-    }
-
-    // Create slices directly from the user buffer
-    std::vector<mooncake::Slice> slices =
-        split_into_slices(metadata_buffer, metadata_size);
-    auto data_slices = split_into_slices(buffer, size);
-    slices.insert(slices.end(), data_slices.begin(), data_slices.end());
-    auto put_result = client_->Put(key, slices, config);
-    if (!put_result) {
-        LOG(ERROR) << "Put operation failed with error: "
-                   << toString(put_result.error());
-        return -toInt(put_result.error());
-    }
-
-    client_->ObserveTransferOperation(
-        TransferOperationKind::kWrite, "put_from_with_metadata",
-        size + metadata_size, elapsed_us_since(start_time));
-    return 0;
+            // Create slices directly from the user buffer
+            std::vector<mooncake::Slice> slices =
+                split_into_slices(metadata_buffer, metadata_size);
+            auto data_slices = split_into_slices(buffer, size);
+            slices.insert(slices.end(), data_slices.begin(), data_slices.end());
+            auto put_result = client_->Put(key, slices, config);
+            if (!put_result) {
+                LOG(ERROR) << "Put operation failed with error: "
+                           << toString(put_result.error());
+                return -toInt(put_result.error());
+            }
+            return 0;
+        },
+        [this](const auto &) { return client_ != nullptr; },
+        [&](uint64_t latency_us, int ret) {
+            if (ret == 0 && (size != 0 || metadata_size != 0)) {
+                client_->ObserveTransferOperation(
+                    kind, op_name, size + metadata_size, latency_us);
+            }
+        });
 }
 
 std::vector<int> RealClient::batch_put_from_multi_buffers(
@@ -7804,6 +7846,9 @@ std::vector<int> RealClient::batch_put_from_multi_buffers(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &sizes,
     const ReplicateConfig &config, bool stage_nonlocal) {
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "batch_put_from_multi_buffers";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() {
@@ -7812,39 +7857,39 @@ std::vector<int> RealClient::batch_put_from_multi_buffers(
             },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
-                std::vector<int> py_results;
-                py_results.reserve(ret.size());
-                for (const auto &item : ret) {
-                    py_results.push_back(to_py_ret(item));
-                }
                 client_->ObserveTransferOperation(
-                    TransferOperationKind::kWrite,
-                    "batch_put_from_multi_buffers",
-                    sum_successful_nested_sizes(py_results, sizes), latency_us);
+                    kind, op_name, sum_successful_nested_sizes(ret, sizes),
+                    latency_us);
             });
     return ToPyResults(internal_results);
 }
 
 std::vector<int> RealClient::batch_put(std::span<const Client::PutItem> items,
                                        const ReplicateConfig &config) {
-    if (items.empty()) {
-        return {};
-    }
-    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    if (!client_) {
-        LOG(ERROR) << "Client is not initialized";
-        return std::vector<int>(
-            items.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    }
-    auto internal_results =
-        execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
-            [&]() { return client_->BatchPut(items, config); },
-            [this](const auto &) { return client_ != nullptr; },
-            [&](uint64_t latency_us, const auto &ret) {
+    using Results = std::vector<tl::expected<void, ErrorCode>>;
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "batch_put";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
+    auto internal_results = execute_timed_operation<Results>(
+        [&]() -> Results {
+            if (items.empty()) return {};
+
+            std::shared_lock lock(dummy_client_mutex_);
+            if (!client_) {
+                LOG(ERROR) << "Client is not initialized";
+                return Results(items.size(),
+                               tl::unexpected(ErrorCode::INVALID_PARAMS));
+            }
+            return client_->BatchPut(items, config);
+        },
+        [this](const auto &) { return client_ != nullptr; },
+        [&](uint64_t latency_us, const auto &ret) {
+            if (!items.empty()) {
                 client_->ObserveTransferOperation(
-                    TransferOperationKind::kWrite, "batch_put",
-                    sum_successful_item_sizes(ret, items), latency_us);
-            });
+                    kind, op_name, sum_successful_item_sizes(ret, items),
+                    latency_us);
+            }
+        });
     return ToPyResults(internal_results);
 }
 
@@ -9302,6 +9347,9 @@ std::vector<int> RealClient::batch_upsert_from_multi_buffers(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &sizes,
     const ReplicateConfig &config, bool stage_nonlocal) {
+    constexpr auto kind = TransferOperationKind::kWrite;
+    constexpr auto op_name = "batch_upsert_from_multi_buffers";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() {
@@ -9310,11 +9358,9 @@ std::vector<int> RealClient::batch_upsert_from_multi_buffers(
             },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
-                auto py_results = ToPyResults(ret);
                 client_->ObserveTransferOperation(
-                    TransferOperationKind::kWrite,
-                    "batch_upsert_from_multi_buffers",
-                    sum_successful_nested_sizes(py_results, sizes), latency_us);
+                    kind, op_name, sum_successful_nested_sizes(ret, sizes),
+                    latency_us);
             });
     return ToPyResults(internal_results);
 }
@@ -9346,6 +9392,9 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node) {
+    constexpr auto kind = TransferOperationKind::kRead;
+    constexpr auto op_name = "batch_get_into_multi_buffers";
+    InflightOperationGuard inflight(client_.get(), kind, op_name);
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
             [&]() {
@@ -9354,23 +9403,10 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
             },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
-                std::vector<int> py_results;
-                py_results.reserve(ret.size());
-                for (const auto &item : ret) {
-                    py_results.push_back(to_py_ret(item));
-                }
                 client_->ObserveTransferOperation(
-                    TransferOperationKind::kRead,
-                    "batch_get_into_multi_buffers",
-                    sum_positive_results(py_results), latency_us);
+                    kind, op_name, sum_positive_results(ret), latency_us);
             });
-    std::vector<int> results;
-    results.reserve(internal_results.size());
-
-    for (const auto &result : internal_results) {
-        results.push_back(to_py_ret(result));
-    }
-    return results;
+    return ToPyResults(internal_results);
 }
 
 void RealClient::KickPrefetchForDiskHeadedKeys(
