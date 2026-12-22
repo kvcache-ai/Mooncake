@@ -1120,14 +1120,15 @@ TEST_F(RdmaSliceMetadataLifetimeTest, PendingLookupInARoundDropsTheRouteMemo) {
                     .ok());
     RdmaTask task;
     task.request = request_;
+    Request uncached_request = request_;
+    uncached_request.target_id = uncached_id;
     RdmaTask other_task;
-    other_task.request = request_;
-    other_task.request.target_id = uncached_id;
+    other_task.request = uncached_request;
     const uint64_t half = request_.length / 2;
     RdmaSlice first;
     setRouteTestSlice(first, task, request_, 0, half);
     RdmaSlice uncached;
-    setRouteTestSlice(uncached, other_task, other_task.request, 0, half);
+    setRouteTestSlice(uncached, other_task, uncached_request, 0, half);
     RdmaSlice again;
     setRouteTestSlice(again, task, request_, half, half);
 
