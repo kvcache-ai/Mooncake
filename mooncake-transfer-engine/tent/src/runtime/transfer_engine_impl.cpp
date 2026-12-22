@@ -2878,6 +2878,17 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
         return;
     }
 
+    const bool has_network_transport =
+        transport_list_[RDMA] || transport_list_[FABRIC] ||
+        transport_list_[TCP] || transport_list_[HP_TCP];
+    const bool has_rdma_nvlink =
+        transport_list_[RDMA] && transport_list_[NVLINK];
+    const bool has_mnnvl_nvlink =
+        transport_list_[MNNVL] && transport_list_[NVLINK];
+    if (!has_rdma_nvlink && !has_mnnvl_nvlink && !has_network_transport) {
+        return;
+    }
+
     SegmentDesc* desc = nullptr;
     BufferDesc* entry = nullptr;
     // Owning reference: `entry` is used after the lambda returns.
@@ -2893,17 +2904,36 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
         });
 
     if (!status.ok()) return;
-    policy.clear();
+    const auto& remote = entry->location;
+    const auto remote_mtype = getTypeEnum(LocationParser(remote).type());
+    // Avoid Platform::getLocation() (which prefaults host pages and invokes
+    // numa_move_pages()) unless an installed transport or remote TPU/MLU/XPU
+    // buffer can actually match one of the staging rules below.
+    const bool remote_needs_host_staging =
+        remote_mtype == MTYPE_TPU || remote_mtype == MTYPE_MLU ||
+        (transport_list_[XPU] && remote_mtype == MTYPE_XPU);
+    const bool has_local_host_staging_transport =
+        transport_list_[TPU] || transport_list_[XPU] || transport_list_[MLU];
+    const bool host_staging_possible =
+        has_network_transport &&
+        (remote_needs_host_staging || has_local_host_staging_transport);
+    if (!has_rdma_nvlink && !has_mnnvl_nvlink && !host_staging_possible) {
+        return;
+    }
+    if (!has_mnnvl_nvlink && !host_staging_possible &&
+        remote_mtype != MTYPE_CUDA) {
+        if (Platform::getLoader().getMemoryType(request.source) != MTYPE_CUDA) {
+            return;
+        }
+    }
+
     auto locations = Platform::getLoader().getLocation(request.source, 1);
     if (locations.empty()) return;
     auto local = locations[0].location;
-    auto remote = entry->location;
     auto local_mtype = getTypeEnum(LocationParser(local).type());
-    auto remote_mtype = getTypeEnum(LocationParser(remote).type());
     auto server_addr = desc->rpc_server_addr;
-    policy.clear();
     // case 1: rdma without gpu direct
-    if (transport_list_[RDMA] && transport_list_[NVLINK] &&
+    if (has_rdma_nvlink &&
         !(allow_device_direct &&
           deviceDirectRdmaReady(request, entry, local_mtype, remote_mtype))) {
         if (local_mtype == MTYPE_CUDA && remote_mtype == MTYPE_CUDA) {
@@ -2921,7 +2951,7 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
         }
     }
     // case 2: pure mnnvl
-    if (transport_list_[MNNVL] && transport_list_[NVLINK]) {
+    if (has_mnnvl_nvlink) {
         auto& xport = transport_list_[MNNVL];
         auto& caps = xport->capabilities();
         // A remote host buffer is directly addressable only when the peer
@@ -2962,8 +2992,7 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
         (local_mtype != MTYPE_XPU || transport_list_[XPU]) &&
         (local_mtype != MTYPE_MLU || transport_list_[MLU]);
     if (wants_host_staging && has_local_copy_transport &&
-        (transport_list_[RDMA] || transport_list_[FABRIC] ||
-         transport_list_[TCP] || transport_list_[HP_TCP])) {
+        has_network_transport) {
         std::string local_stage, remote_stage;
         if (isGpuType(local_mtype)) {
             local_stage = topology_->findNearMem(local);

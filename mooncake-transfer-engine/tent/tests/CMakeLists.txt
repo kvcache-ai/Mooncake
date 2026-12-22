@@ -689,6 +689,31 @@ target_include_directories(tent_transport_hint_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME tent_transport_hint_test COMMAND tent_transport_hint_test)
 
+# Staging policy short-circuit test: verifies findStagingPolicy() skips
+# Platform::getLocation() when no staging rule can match while preserving
+# TPU/MLU host-only delegation, RDMA+NVLink, and MNNVL+NVLink contracts.
+add_executable(tent_staging_policy_test staging_policy_test.cpp)
+target_link_libraries(tent_staging_policy_test PRIVATE gtest gtest_main
+                                                       tent_link_group)
+if(TARGET asio_shared)
+  target_link_libraries(tent_staging_policy_test PRIVATE asio_shared)
+endif()
+target_include_directories(tent_staging_policy_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL
+                                                "Clang"))
+  set(staging_policy_platform_loader
+      "_ZN8mooncake4tent8Platform9getLoaderESt10shared_ptrINS0_6ConfigEE")
+  target_compile_definitions(
+    tent_staging_policy_test
+    PRIVATE
+      TENT_TEST_STAGING_PLATFORM_LOADER="${staging_policy_platform_loader}")
+  target_link_options(tent_staging_policy_test PRIVATE
+                      "-Wl,--wrap=${staging_policy_platform_loader}")
+endif()
+add_test(NAME tent_staging_policy_test COMMAND tent_staging_policy_test)
+
 # ProgressWorker skeleton test: covers default-off behavior, event-driven
 # progress without poll-failover, and freeBatch races (issue #2116).
 add_executable(tent_progress_worker_test progress_worker_test.cpp)
