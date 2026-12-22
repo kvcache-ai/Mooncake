@@ -90,6 +90,20 @@ TEST(BenchConfigTest, RejectsInvalidSpecs) {
                                     &error));
 }
 
+TEST(BenchConfigTest, ReadVerifyChecksSingleByteAndUnalignedRuns) {
+    constexpr uint8_t kSeed = 0xFE;
+    std::vector<uint8_t> data(35, kSeed);
+    auto* run = data.data() + 1;
+    verifyData(run, 0, kSeed);
+    verifyData(run, 1, kSeed);
+    EXPECT_DEATH_IF_SUPPORTED(verifyData(run, 1, 0),
+                              "Inconsistent data detected");
+    verifyData(run, 33, kSeed);
+    run[16] ^= 1;
+    EXPECT_DEATH_IF_SUPPORTED(verifyData(run, 33, kSeed),
+                              "Inconsistent data detected");
+}
+
 TEST(BenchConfigTest, HpTcpDiscreteGapConsistency) {
     const auto saved_transport = XferBenchConfig::xport_type;
     const bool saved_check = XferBenchConfig::check_consistency;
