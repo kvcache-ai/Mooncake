@@ -3294,12 +3294,16 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
 
 auto MasterService::ExistKey(const std::string& key, const TenantId& tenant_id)
     -> tl::expected<bool, ErrorCode> {
-    return ExistKeyImpl(key, tenant_id, /*grant_lease=*/true);
+    auto result = ExistKeyImpl(key, tenant_id, /*grant_lease=*/true);
+    PublishKvLookup(key, tenant_id, result);
+    return result;
 }
 
 auto MasterService::ProbeKey(const std::string& key, const TenantId& tenant_id)
     -> tl::expected<bool, ErrorCode> {
-    return ExistKeyImpl(key, tenant_id, /*grant_lease=*/false);
+    auto result = ExistKeyImpl(key, tenant_id, /*grant_lease=*/false);
+    PublishKvLookup(key, tenant_id, result);
+    return result;
 }
 
 auto MasterService::ExistKeyImpl(const std::string& key,
@@ -3342,7 +3346,11 @@ bool MasterService::ReadExistence(
 
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKey(
     const std::vector<std::string>& keys, const TenantId& tenant_id) {
-    return BatchExistKeyImpl(keys, tenant_id, /*grant_lease=*/true);
+    auto results = BatchExistKeyImpl(keys, tenant_id, /*grant_lease=*/true);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        PublishKvLookup(keys[i], tenant_id, results[i]);
+    }
+    return results;
 }
 
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
@@ -3370,7 +3378,16 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
     }
 
     auto results = BatchExistKeyImpl(keys, tenant_id, /*grant_lease=*/false);
-    if (policy.lease_mode == ProbeLeaseMode::None) return results;
+    // One lookup per key with its final answer, after any lease re-check.
+    const auto publish_lookups = [&] {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            PublishKvLookup(keys[i], tenant_id, results[i]);
+        }
+    };
+    if (policy.lease_mode == ProbeLeaseMode::None) {
+        publish_lookups();
+        return results;
+    }
 
     const auto is_readable = [](const auto& result) {
         return result.has_value() && result.value();
@@ -3394,6 +3411,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
             break;
         }
     }
+    publish_lookups();
     return results;
 }
 
@@ -5138,6 +5156,20 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
     MasterMetricManager::instance().inc_valid_get_nums();
     // Grant the lease while the key still protects the advertised replicas.
     metadata.GrantReadLease(std::chrono::milliseconds(default_kv_lease_ttl_));
+    if (kv_event_publisher_->access_events_enabled()) {
+        // Published under the key's lock, so it is ordered against the key's
+        // stored/removed events. "cpu" when any memory replica is offered.
+        const bool from_memory =
+            std::any_of(replica_list.begin(), replica_list.end(),
+                        [](const auto& descriptor) {
+                            return descriptor.is_memory_replica();
+                        });
+        kv_event_publisher_->PublishAccessed(
+            key, tenant_id.value(), metadata.group_id, metadata.session_id,
+            from_memory ? KvEventPublisher::kMediumCpu
+                        : KvEventPublisher::kMediumDisk,
+            metadata.TotalLength());
+    }
 
     // Promotion-on-hit eligibility: only when no MEMORY replica is
     // present but at least one LOCAL_DISK replica is. Decided here while
@@ -12813,6 +12845,7 @@ KvEventConfig MasterService::BuildKvEventConfig(
     kv_config.dp_rank = config.kv_events_dp_rank;
     kv_config.emit_legacy_compat_fields = config.kv_events_emit_legacy_compat;
     kv_config.emit_object_key = config.kv_events_emit_object_key;
+    kv_config.emit_access_events = config.kv_events_emit_access_events;
     kv_config.queue_capacity = config.kv_events_queue_capacity;
     return kv_config;
 }
@@ -12905,7 +12938,7 @@ void MasterService::OnKvWriteRelease(const TenantId& tenant_id,
     if (kv_events_enabled_) {
         kv_event_publisher_->PublishTransition(
             guard.key(), tenant_id.value(), metadata.group_id,
-            metadata.session_id, removed, stored);
+            metadata.session_id, removed, stored, metadata.TotalLength());
     }
 }
 
@@ -12914,6 +12947,16 @@ void MasterService::PublishKvCleared(const TenantId& tenant_id) {
         return;
     }
     kv_event_publisher_->PublishCleared(tenant_id.value());
+}
+
+void MasterService::PublishKvLookup(
+    const std::string& key, const TenantId& tenant_id,
+    const tl::expected<bool, ErrorCode>& result) {
+    if (!result.has_value() || !kv_event_publisher_->access_events_enabled()) {
+        return;
+    }
+    kv_event_publisher_->PublishLookup(
+        key, ResolveRequestTenantId(tenant_id).value(), result.value());
 }
 
 void MasterService::PublishKvClearedIfEpochUnchanged(const TenantId& tenant_id,

@@ -30,15 +30,30 @@ class KvEventPublisher {
     KvEventPublisher& operator=(const KvEventPublisher&) = delete;
 
     bool enabled() const { return config_.enabled; }
+    bool access_events_enabled() const {
+        return config_.enabled && config_.emit_access_events;
+    }
 
     // Enqueues removed tiers ("cpu", "disk") followed by stored tiers directly
     // from route-tracked bitmasks, into a bounded queue that drops the oldest
-    // entry when full.
+    // entry when full. `size_bytes` is published on `stored` only when
+    // emit_access_events is set.
     void PublishTransition(std::string_view object_key,
                            std::string_view tenant_id,
                            std::string_view group_id,
                            std::string_view session_id, uint8_t removed_mask,
-                           uint8_t stored_mask);
+                           uint8_t stored_mask, uint64_t size_bytes = 0);
+
+    // No-ops unless emit_access_events is set. `accessed`: a client read was
+    // given the object's replicas, served from `medium` (kMediumCpu or
+    // kMediumDisk). `lookup`: an existence query and whether it found a
+    // readable object.
+    void PublishAccessed(std::string_view object_key,
+                         std::string_view tenant_id, std::string_view group_id,
+                         std::string_view session_id, uint8_t medium,
+                         uint64_t size_bytes);
+    void PublishLookup(std::string_view object_key, std::string_view tenant_id,
+                       bool hit);
 
     void PublishCleared(std::string_view tenant_id = "");
 
@@ -58,7 +73,7 @@ class KvEventPublisher {
     Stats GetStats() const;
 
    private:
-    enum class EventKind { kStored, kRemoved, kCleared };
+    enum class EventKind { kStored, kRemoved, kCleared, kAccessed, kLookup };
 
     struct PendingEvent {
         EventKind kind;
@@ -67,6 +82,8 @@ class KvEventPublisher {
         std::string tenant_id;
         std::string group_id;
         std::string session_id{};
+        uint64_t size_bytes{0};
+        bool hit{false};
     };
 
     void PushEventLocked(PendingEvent&& event);
@@ -105,9 +122,13 @@ class KvEventPublisher {
         : config_(std::move(config)) {}
 
     bool enabled() const { return false; }
+    bool access_events_enabled() const { return false; }
 
     void PublishTransition(std::string_view, std::string_view, std::string_view,
-                           std::string_view, uint8_t, uint8_t) {}
+                           std::string_view, uint8_t, uint8_t, uint64_t = 0) {}
+    void PublishAccessed(std::string_view, std::string_view, std::string_view,
+                         std::string_view, uint8_t, uint64_t) {}
+    void PublishLookup(std::string_view, std::string_view, bool) {}
     void PublishCleared(std::string_view = "") {}
     bool PublishClearedIfUnchanged(std::string_view,
                                    const std::atomic<uint64_t>& epoch,

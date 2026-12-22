@@ -188,6 +188,96 @@ struct ScopedSubscriber {
     }
 };
 
+// Every event received until the stream goes quiet, re-encoded with its
+// timestamp zeroed so a test can compare exact bytes regardless of batching.
+std::vector<std::string> DrainEvents(void* socket) {
+    int timeout_ms = 300;
+    zmq_setsockopt(socket, ZMQ_RCVTIMEO, &timeout_ms, sizeof(timeout_ms));
+    std::vector<std::string> events;
+    msgpack::object_handle payload;
+    while (ReceivePayload(socket, &payload)) {
+        for (uint32_t i = 0; i < EventCount(payload); ++i) {
+            msgpack::object event = EventAt(payload, i);
+            for (uint32_t k = 0; k < event.via.map.size; ++k) {
+                if (MsgpackString(event.via.map.ptr[k].key) == "timestamp") {
+                    event.via.map.ptr[k].val = msgpack::object(0);
+                }
+            }
+            msgpack::sbuffer buffer;
+            msgpack::pack(buffer, event);
+            events.emplace_back(buffer.data(), buffer.size());
+        }
+    }
+    timeout_ms = 2000;
+    zmq_setsockopt(socket, ZMQ_RCVTIMEO, &timeout_ms, sizeof(timeout_ms));
+    return events;
+}
+
+std::string Hex(const std::string& bytes) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string hex;
+    for (const unsigned char c : bytes) {
+        hex += kDigits[c >> 4];
+        hex += kDigits[c & 0xf];
+    }
+    return hex;
+}
+
+// The event's map keys in wire order, which pins its exact shape.
+std::vector<std::string> EventKeys(const std::string& event_bytes) {
+    const auto handle = msgpack::unpack(event_bytes.data(), event_bytes.size());
+    std::vector<std::string> keys;
+    for (uint32_t i = 0; i < handle.get().via.map.size; ++i) {
+        keys.push_back(MsgpackString(handle.get().via.map.ptr[i].key));
+    }
+    return keys;
+}
+
+// "event_type medium object_key size_bytes-or-hit", with "-" for nil/absent.
+std::string DescribeEvent(const std::string& event_bytes) {
+    const auto handle = msgpack::unpack(event_bytes.data(), event_bytes.size());
+    const auto field = [&](const char* name) -> std::string {
+        const auto* value = FindMapValue(handle.get(), name);
+        if (value == nullptr || value->type == msgpack::type::NIL) return "-";
+        if (value->type == msgpack::type::STR) return MsgpackString(*value);
+        if (value->type == msgpack::type::BOOLEAN)
+            return value->via.boolean ? "hit" : "miss";
+        return std::to_string(value->as<uint64_t>());
+    };
+    const std::string last =
+        field("hit") != "-" ? field("hit") : field("size_bytes");
+    return field("event_type") + " " + field("medium") + " " +
+           field("object_key") + " " + last;
+}
+
+UUID MountTestSegment(MasterService& service, const std::string& name) {
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = name;
+    segment.te_endpoint = name;
+    segment.base = 0x300000000;
+    segment.size = 16 * 1024 * 1024;
+    const UUID client = generate_uuid();
+    EXPECT_TRUE(service.MountSegment(segment, client));
+    return client;
+}
+
+// Calls every client read and lookup entry point for `key` and a missing key,
+// plus the admin reads, which are not client reads.
+void CallReadPaths(MasterService& service, const std::string& key) {
+    const auto tenant = TenantId::Default();
+    EXPECT_TRUE(service.GetReplicaList(key, tenant).has_value());
+    EXPECT_TRUE(service.GetReplicaListForAdmin(key, tenant).has_value());
+    service.BatchGetReplicaList({key, "missing"}, tenant);
+    service.BatchGetReplicaListForAdmin({key}, tenant);
+    EXPECT_TRUE(service.ExistKey(key, tenant).value());
+    service.BatchExistKey({key, "missing"}, tenant);
+    EXPECT_TRUE(service.ProbeKey(key, tenant).value());
+    service.BatchProbeKey(GrantLeasePolicy{}, {key, "missing"}, tenant);
+    service.BatchProbeKey(GrantLeasePolicy{ProbeLeaseMode::LastHitOnly, 1},
+                          {key, "missing"}, tenant);
+}
+
 }  // namespace
 
 TEST(KvEventPublisherTest, SessionTagIsStoredAttributionOnly) {
@@ -1110,6 +1200,203 @@ TEST(KvEventPublisherTest, EmptyTransitionProducesNoEvent) {
 
     publisher.PublishTransition("object-a", "tenant-a", "group-a", "", 0, 0);
     EXPECT_TRUE(ExpectNoMessage(subscriber.sub));
+}
+
+// With emit_access_events at its default (off), reads and lookups publish
+// nothing and stored/removed keep the bytes the encoder produced before access
+// events existed (timestamps zeroed).
+TEST(KvEventPublisherTest, AccessEventsOffKeepsFramesUnchanged) {
+    const std::string endpoint = MakeIpcEndpoint();
+    MasterServiceConfig config;
+    config.enable_kv_events = true;
+    config.kv_events_bind_endpoint = endpoint;
+    config.kv_events_backend_id = "access-off-test";
+    config.default_kv_lease_ttl = 0;
+    MasterService service(config);
+    ScopedSubscriber subscriber;
+    ASSERT_TRUE(subscriber.Connect(endpoint));
+
+    const UUID client = MountTestSegment(service, "access_off_segment");
+    const std::string key = "access_off_key";
+    const auto tenant = TenantId::Default();
+    ASSERT_TRUE(service.PutStart(client, key, tenant, 1024, ReplicateConfig{}));
+    ASSERT_TRUE(service.PutEnd(client, key, tenant, ReplicaType::MEMORY));
+    CallReadPaths(service, key);
+    ASSERT_TRUE(service.Remove(key, tenant, true).has_value());
+
+    const auto events = DrainEvents(subscriber.sub);
+    ASSERT_EQ(events.size(), 2u);
+    // The stored (21 keys) and removed (17 keys) maps as encoded before
+    // access events existed, legacy aliases on (the default).
+    EXPECT_EQ(Hex(events[0]),
+              "de0015a86576656e745f696401a974696d657374616d7000aa6576656e745f74"
+              "797065a673746f726564a474797065ab426c6f636b53746f726564aa6d6f6465"
+              "6c5f6e616d65c0aa626c6f636b5f73697a65c0af6164646974696f6e616c5f73"
+              "616c74c0a96c6f72615f6e616d65c0a974656e616e745f6964a764656661756c"
+              "74aa6261636b656e645f6964af6163636573732d6f66662d74657374a66d6564"
+              "69756da3637075a764705f72616e6b00a867726f75705f6964c0aa6f626a6563"
+              "745f6b6579ae6163636573735f6f66665f6b6579aa7365715f68617368657390"
+              "ac626c6f636b5f68617368657390aa73657373696f6e5f6964c0ae626173655f"
+              "626c6f636b5f696478c0ab706172656e745f68617368c0a9746f6b656e5f6964"
+              "73c0b1706172656e745f626c6f636b5f68617368c0");
+    EXPECT_EQ(
+        Hex(events[1]),
+        "de0011a86576656e745f696402a974696d657374616d7000aa6576656e745f74"
+        "797065a772656d6f766564a474797065ac426c6f636b52656d6f766564aa6d6f"
+        "64656c5f6e616d65c0aa626c6f636b5f73697a65c0af6164646974696f6e616c"
+        "5f73616c74c0a96c6f72615f6e616d65c0a974656e616e745f6964a764656661"
+        "756c74aa6261636b656e645f6964af6163636573732d6f66662d74657374a66d"
+        "656469756da3637075a764705f72616e6b00a867726f75705f6964c0aa6f626a"
+        "6563745f6b6579ae6163636573735f6f66665f6b6579aa7365715f6861736865"
+        "7390ac626c6f636b5f68617368657390ae626173655f626c6f636b5f696478c0");
+}
+
+TEST(KvEventPublisherTest, AccessEventsOffPublishNothing) {
+    const std::string endpoint = MakeIpcEndpoint();
+    KvEventPublisher publisher(MakeEnabledConfig(endpoint));
+    ASSERT_FALSE(publisher.access_events_enabled());
+    ScopedSubscriber subscriber;
+    ASSERT_TRUE(subscriber.Connect(endpoint));
+
+    publisher.PublishAccessed("k", "", "", "", KvEventPublisher::kMediumCpu,
+                              4096);
+    publisher.PublishLookup("k", "", true);
+    publisher.PublishTransition("k", "", "", "", 0,
+                                KvEventPublisher::kMediumCpu, 4096);
+    const auto events = DrainEvents(subscriber.sub);
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(DescribeEvent(events[0]), "stored cpu k -");
+}
+
+// accessed/lookup share the queue and event_id sequence, have an exact map
+// size, and never carry the legacy `type` (it has no vLLM equivalent).
+TEST(KvEventPublisherTest, AccessEventShapes) {
+    for (bool legacy : {false, true}) {
+        SCOPED_TRACE(legacy);
+        const std::string endpoint = MakeIpcEndpoint();
+        KvEventConfig config = MakeEnabledConfig(endpoint);
+        config.emit_legacy_compat_fields = legacy;
+        config.emit_access_events = true;
+        KvEventPublisher publisher(config);
+        ASSERT_TRUE(publisher.access_events_enabled());
+        ScopedSubscriber subscriber;
+        ASSERT_TRUE(subscriber.Connect(endpoint));
+
+        publisher.PublishTransition("k", "tenant-a", "group-a", "session-a", 0,
+                                    KvEventPublisher::kMediumCpu, 4096);
+        publisher.PublishAccessed("k", "tenant-a", "group-a", "session-a",
+                                  KvEventPublisher::kMediumDisk, 4096);
+        publisher.PublishLookup("missing", "", false);
+        const auto events = DrainEvents(subscriber.sub);
+        ASSERT_EQ(events.size(), 3u);
+
+        const std::vector<std::string> envelope = {
+            "event_id",   "timestamp",       "event_type", "model_name",
+            "block_size", "additional_salt", "lora_name",  "tenant_id",
+            "backend_id", "medium",          "dp_rank"};
+        std::vector<std::string> stored = envelope;
+        if (legacy) stored.insert(stored.begin() + 3, "type");
+        stored.insert(stored.end(), {"group_id", "object_key", "seq_hashes"});
+        if (legacy) stored.push_back("block_hashes");
+        stored.insert(stored.end(), {"session_id", "base_block_idx",
+                                     "parent_hash", "token_ids"});
+        if (legacy) stored.push_back("parent_block_hash");
+        stored.push_back("size_bytes");
+        std::vector<std::string> accessed = envelope;
+        accessed.insert(accessed.end(),
+                        {"group_id", "object_key", "session_id", "size_bytes"});
+        std::vector<std::string> lookup = envelope;
+        lookup.insert(lookup.end(), {"object_key", "hit"});
+        ASSERT_EQ(EventKeys(events[0]), stored);
+        ASSERT_EQ(EventKeys(events[1]), accessed);
+        ASSERT_EQ(EventKeys(events[2]), lookup);
+
+        EXPECT_EQ(DescribeEvent(events[0]), "stored cpu k 4096");
+        EXPECT_EQ(DescribeEvent(events[1]), "accessed disk k 4096");
+        EXPECT_EQ(DescribeEvent(events[2]), "lookup - missing miss");
+        for (uint64_t i = 0; i < events.size(); ++i) {
+            const auto event =
+                msgpack::unpack(events[i].data(), events[i].size());
+            EXPECT_EQ(FindMapValue(event.get(), "event_id")->as<uint64_t>(),
+                      i + 1);
+        }
+        const auto accessed_event =
+            msgpack::unpack(events[1].data(), events[1].size());
+        EXPECT_EQ(
+            MsgpackString(*FindMapValue(accessed_event.get(), "group_id")),
+            "group-a");
+        EXPECT_EQ(
+            MsgpackString(*FindMapValue(accessed_event.get(), "session_id")),
+            "session-a");
+        EXPECT_EQ(
+            MsgpackString(*FindMapValue(accessed_event.get(), "tenant_id")),
+            "tenant-a");
+        const auto lookup_event =
+            msgpack::unpack(events[2].data(), events[2].size());
+        EXPECT_EQ(MsgpackString(*FindMapValue(lookup_event.get(), "tenant_id")),
+                  "default");
+    }
+}
+
+// Client reads publish `accessed` with the offered tier and the object size,
+// existence queries publish one `lookup` per key, and admin reads publish
+// nothing.
+TEST(KvEventPublisherTest, MasterPublishesAccessAndLookupEvents) {
+    const std::string endpoint = MakeIpcEndpoint();
+    MasterServiceConfig config;
+    config.enable_kv_events = true;
+    config.kv_events_bind_endpoint = endpoint;
+    config.kv_events_backend_id = "access-on-test";
+    config.kv_events_emit_access_events = true;
+    config.default_kv_lease_ttl = 0;
+    MasterService service(config);
+    test::MasterServiceTestPeer peer(service);
+    ScopedSubscriber subscriber;
+    ASSERT_TRUE(subscriber.Connect(endpoint));
+
+    const UUID client = MountTestSegment(service, "access_on_segment");
+    const std::string key = "access_on_key";
+    const auto tenant = TenantId::Default();
+    ASSERT_TRUE(service.PutStart(client, key, tenant, 1024, ReplicateConfig{}));
+    auto nof_allocator =
+        std::make_shared<DummyBufferAllocator>("live-nof", "live-nof");
+    using Accessor = test::MasterServiceTestPeer::MetadataAccessorRW;
+    {
+        Accessor accessor(&service, {tenant, key}, Accessor::AsIs{});
+        ASSERT_TRUE(accessor.IsPublished());
+        std::vector<Replica> replicas;
+        replicas.emplace_back(
+            std::make_unique<AllocatedBuffer>(nof_allocator, nullptr, 1024),
+            ReplicaStatus::PROCESSING, ReplicaType::NOF_SSD);
+        accessor.Get().AddReplicas(std::move(replicas));
+    }
+    ASSERT_TRUE(service.PutEnd(client, key, tenant, ReplicaType::ALL));
+    CallReadPaths(service, key);
+    // Evicting the memory replica leaves only disk to offer.
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    ASSERT_TRUE(service.GetReplicaList(key, tenant).has_value());
+
+    std::vector<std::string> described;
+    for (const auto& event : DrainEvents(subscriber.sub)) {
+        described.push_back(DescribeEvent(event));
+    }
+    const std::vector<std::string> expected = {
+        "stored cpu access_on_key 1024",
+        "stored disk access_on_key 1024",
+        "accessed cpu access_on_key 1024",  // GetReplicaList
+        "accessed cpu access_on_key 1024",  // BatchGetReplicaList
+        "lookup - access_on_key hit",       // ExistKey
+        "lookup - access_on_key hit",       // BatchExistKey
+        "lookup - missing miss",
+        "lookup - access_on_key hit",  // ProbeKey
+        "lookup - access_on_key hit",  // BatchProbeKey, no lease
+        "lookup - missing miss",
+        "lookup - access_on_key hit",  // BatchProbeKey, LastHitOnly
+        "lookup - missing miss",
+        "removed cpu access_on_key -",
+        "accessed disk access_on_key 1024",
+    };
+    EXPECT_EQ(described, expected);
 }
 
 #endif  // MOONCAKE_ENABLE_KV_EVENTS

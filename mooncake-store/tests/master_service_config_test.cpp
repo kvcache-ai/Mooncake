@@ -311,6 +311,24 @@ TEST(MasterServiceConfigTest, EvictionWorkerThreadsPropagates) {
     EXPECT_EQ(8u, MasterServiceConfig(from_supervisor).eviction_worker_threads);
 }
 
+TEST(MasterServiceConfigTest, KvEventsEmitAccessEventsPropagates) {
+    EXPECT_FALSE(MasterConfig{}.kv_events_emit_access_events);
+    EXPECT_FALSE(MasterServiceConfig{}.kv_events_emit_access_events);
+
+    MasterConfig master_config{};
+    master_config.kv_events_emit_access_events = true;
+    const WrappedMasterServiceConfig from_master(master_config, 1);
+    const MasterServiceSupervisorConfig supervisor_config(master_config);
+    const WrappedMasterServiceConfig from_supervisor(supervisor_config, 1);
+
+    EXPECT_TRUE(supervisor_config.kv_events_emit_access_events);
+    EXPECT_TRUE(from_master.kv_events_emit_access_events);
+    EXPECT_TRUE(from_supervisor.kv_events_emit_access_events);
+    EXPECT_TRUE(MasterServiceConfig(from_master).kv_events_emit_access_events);
+    EXPECT_TRUE(
+        MasterServiceConfig(from_supervisor).kv_events_emit_access_events);
+}
+
 TEST(MasterServiceConfigTest, OffloadOrderedBucketsPropagates) {
     EXPECT_FALSE(MasterConfig{}.offload_ordered_buckets);
     EXPECT_FALSE(MasterServiceConfig{}.offload_config.offload_ordered_buckets);
