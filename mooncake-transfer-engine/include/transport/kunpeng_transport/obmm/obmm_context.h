@@ -15,6 +15,8 @@
 #ifndef OBMM_CONTEXT_H
 #define OBMM_CONTEXT_H
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <map>
@@ -27,6 +29,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "transport/kunpeng_transport/obmm/obmm_device.h"
 #include "transport/kunpeng_transport/ub_context.h"
 #include "transport/kunpeng_transport/ub_endpoint.h"
 
@@ -34,7 +37,7 @@ namespace mooncake {
 
 // One mmap of an OBMM shared-memory device (/dev/obmm_shmdev*). Mappings are
 // shared so a slice that is copying keeps its mapping alive even if the
-// resolve cache replaces it after the exporter re-exports.
+// resolve cache replaces or drops it after the exporter re-exports.
 struct ObmmMapping {
     // Identifies the device node behind a path, so a node the deployment
     // replaced at the same path is not mistaken for the mapped one.
@@ -54,6 +57,9 @@ struct ObmmMapping {
     const Identity identity;
     void* const base;
     const size_t size;
+    // Set when an access through this mapping raised SIGBUS: the memory
+    // behind it is gone, and no further copy uses the mapping.
+    std::atomic<bool> failed{false};
 };
 
 // Remote-access token published in BufferDesc::tseg for a buffer that lies
@@ -94,9 +100,14 @@ class ObmmCopyPool {
     ~ObmmCopyPool();
 
     size_t threads() const { return workers_.size() + 1; }
+    // Number of copies split across the threads so far.
+    size_t jobs() const { return jobs_.load(std::memory_order_relaxed); }
     // Splits [src, src+len) into one part per thread; the caller copies one
-    // part and waits for the rest.
-    void copy(void* dst, const void* src, size_t len);
+    // part and waits for the rest. [device, device+device_len) is the device
+    // mapping one of the two buffers lies in. A SIGBUS on an access inside
+    // it fails the copy, which returns false, instead of the process.
+    bool copy(void* dst, const void* src, size_t len, const char* device,
+              size_t device_len);
 
    private:
     struct Job {
@@ -104,10 +115,14 @@ class ObmmCopyPool {
         const char* src;
         size_t len;
         size_t parts;
+        const char* device;
+        const char* device_end;
         size_t next_part = 1;
         size_t pending = 0;
+        std::atomic<bool> failed{false};
     };
-    static void copyPart(const Job& job, size_t part);
+    // Copies one part; false when it faulted on the device mapping.
+    static bool copyPart(const Job& job, size_t part);
     void worker();
 
     std::mutex mutex_;
@@ -116,14 +131,20 @@ class ObmmCopyPool {
     std::mutex submit_mutex_;
     Job* job_ = nullptr;
     bool stop_ = false;
+    std::atomic<size_t> jobs_{0};
     std::vector<std::thread> workers_;
 };
 
 // UbContext for the OBMM load/store backend. Exported memory is reached with
-// CPU copies: a device of the same host is mapped directly and a peer device
-// through the local mirror device the deployment imported. Copies complete
-// inside submitPostSend(), so no completion queue or worker pool is involved.
+// CPU copies: a peer device is reached through the local mirror device the
+// deployment imported, and a device of the same host through the path the
+// peer map names for it (the device itself). The local exported device
+// belongs to this process alone; see obmm::acquireDeviceLock(). Copies
+// complete inside submitPostSend(), so no completion queue or worker pool is
+// involved.
 class ObmmContext : public UbContext {
+    friend class UbObmmTestPeer;
+
    public:
     using SegmentID = Transport::SegmentID;
 
@@ -182,6 +203,9 @@ class ObmmContext : public UbContext {
     };
     struct Resolved {
         std::shared_ptr<ObmmMapping> mapping;
+        // What the exporter named in the handshake for the device behind
+        // `mapping`; the device header must still show it around every copy.
+        uint64_t boot_id;
         uint64_t buffer_addr;
         uint64_t device_offset;
         uint64_t length;
@@ -191,6 +215,11 @@ class ObmmContext : public UbContext {
     struct ResolvedSegment {
         std::shared_ptr<const UbTransport::SegmentDesc> source;
         std::vector<Resolved> buffers;
+    };
+    // A target whose last resolve failed, and why.
+    struct ResolveFailure {
+        std::chrono::steady_clock::time_point at;
+        std::string error;
     };
 
     // Where [va, va+length) lies in the exported device, found from the
@@ -207,18 +236,46 @@ class ObmmContext : public UbContext {
     std::shared_ptr<const ResolvedSegment> resolveSegment(SegmentID target_id,
                                                           bool force,
                                                           std::string& error);
-    // Copies one slice against a resolved target (nullptr for the local
-    // segment); returns 0 or an ERR_* code. Caller holds region_mutex_.
-    int copySliceLocked(Transport::Slice* slice, const ResolvedSegment* target);
+    // Copies slices[0, count) as one buffer: they are consecutive slices of
+    // one task, so their source and target ranges are contiguous. Returns 0
+    // or an ERR_* code. No lock is held while the bytes move.
+    int copyRun(Transport::Slice* const* slices, size_t count,
+                const ResolvedSegment* target);
+    // Copies each slice on its own, for a run that crosses from one
+    // registered buffer into the next.
+    int copySlices(Transport::Slice* const* slices, size_t count,
+                   const ResolvedSegment* target);
+    // Reads the header of the device behind `mapping`; false when the access
+    // faulted, in which case the mapping is dropped.
+    bool readHeader(const ObmmMapping& mapping, obmm::DeviceHeader& header);
+    // True when every device `target` reaches still shows, in its header,
+    // the exporter run it was resolved for. Otherwise forgets what was
+    // resolved for `target_id` and returns false.
+    bool mappingsIntact(const ResolvedSegment& target, SegmentID target_id);
+    // Forgets the target's resolved buffers, so the next submit resolves it
+    // again, and fetches its descriptor from metadata if the target's
+    // refresh cooldown allows.
+    void invalidateResolved(SegmentID target_id);
+    // Marks `mapping` as unusable and forgets every resolved buffer and cache
+    // entry that references it. Copies that still hold it keep it mapped.
+    void invalidateMapping(const ObmmMapping& mapping);
+    // Drops the resolved buffers of targets that were not used for
+    // mapping_idle_; a mirror no mapping refers to is unmapped, which lets
+    // the deployment unimport the device.
+    void sweepIdleResolved();
     std::optional<ResolvedSegment> buildResolved(
         std::shared_ptr<UbTransport::SegmentDesc> desc, std::string& error);
     // Asks the exporter of `device` whether it still exports it and checks
-    // that `mirror` has that device's size. Returns false and sets `error`
-    // when the peer rejects, cannot be reached, or the sizes differ.
+    // that `mirror` shows that device: same size, and a header whose boot ID
+    // equals the one the exporter reports. Returns false and sets `error`
+    // when the peer rejects, cannot be reached, or the mirror differs.
     bool verifyMirror(const std::string& server_name, const std::string& device,
-                      const ObmmMapping& mirror, std::string& error);
+                      const ObmmMapping& mirror, uint64_t& boot_id,
+                      std::string& error);
     static std::string hostOf(const std::string& server_name);
 
+    // The exclusive lock on the exported device, held until deconstruct().
+    std::shared_ptr<obmm::DeviceLock> device_lock_;
     std::shared_ptr<ObmmMapping> own_;
     // Full size of the exported device, which a mirror of it also has;
     // own_->size may be smaller when MC_UB_OBMM_DEV_SIZE caps it.
@@ -226,6 +283,8 @@ class ObmmContext : public UbContext {
     std::optional<ObmmPeerMap> peer_map_;
     std::unique_ptr<ObmmCopyPool> copy_pool_;
     size_t parallel_threshold_ = 0;
+    std::chrono::steady_clock::duration mapping_idle_{};
+    std::chrono::steady_clock::time_point last_sweep_{};
     std::string local_host_;
 
     mutable std::shared_mutex region_mutex_;
@@ -235,9 +294,13 @@ class ObmmContext : public UbContext {
     std::mutex mapping_mutex_;
     std::unordered_map<std::string, std::weak_ptr<ObmmMapping>> mappings_;
 
-    std::shared_mutex resolve_mutex_;
+    // Guarded by resolve_mutex_.
     std::unordered_map<SegmentID, std::shared_ptr<const ResolvedSegment>>
         resolved_;
+    std::unordered_map<SegmentID, std::chrono::steady_clock::time_point>
+        resolved_used_;
+    std::unordered_map<SegmentID, ResolveFailure> resolve_failed_;
+    std::shared_mutex resolve_mutex_;
 
     int outstanding_ = 0;
 };

@@ -20,8 +20,10 @@
 
 #include <fcntl.h>
 #include <glog/logging.h>
+#include <sys/file.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -29,8 +31,13 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <random>
 #include <string>
+#include <type_traits>
 
 namespace mooncake {
 namespace obmm {
@@ -45,6 +52,46 @@ inline bool backendSelected() {
 inline std::string exportedDevicePath() {
     const char* path = std::getenv("MC_UB_OBMM_DEV_PATH");
     return path ? std::string(path) : std::string();
+}
+
+// The first bytes of every exported device hold a header that says which
+// exporter run owns the device. The allocator never hands out that range, and
+// a reader reaches it through its mirror to check that the memory it is about
+// to copy still belongs to the process it asked about.
+constexpr uint32_t kDeviceHeaderMagic = 0x4f424d4d;  // "OBMM"
+constexpr uint16_t kDeviceHeaderVersion = 1;
+constexpr size_t kDeviceHeaderSize = 4096;
+
+struct DeviceHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t reserved;
+    // Random, and new for every start of the exporting process.
+    uint64_t boot_id;
+    int32_t pid;
+    uint32_t pad;
+};
+static_assert(std::is_trivially_copyable<DeviceHeader>::value,
+              "DeviceHeader is read from device memory");
+
+inline bool validDeviceHeader(const DeviceHeader& header) {
+    return header.magic == kDeviceHeaderMagic &&
+           header.version == kDeviceHeaderVersion && header.boot_id != 0;
+}
+
+// Stores magic last, so a reader that races with the writer sees either no
+// header or a complete one. The caller owns the device (see
+// acquireDeviceLock()) and maps its first page.
+inline void writeDeviceHeader(void* base, uint64_t boot_id, int32_t pid) {
+    auto* header = static_cast<DeviceHeader*>(base);
+    header->boot_id = boot_id;
+    header->pid = pid;
+    header->version = kDeviceHeaderVersion;
+    header->reserved = 0;
+    header->pad = 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    header->magic = kDeviceHeaderMagic;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 inline std::optional<uint64_t> parseUnsigned(const std::string& text,
@@ -105,6 +152,83 @@ inline uint64_t probeDeviceSize(const std::string& path, int fd,
 // access.
 inline int openDevice(const std::string& path) {
     return open(path.c_str(), O_RDWR | O_CLOEXEC | O_SYNC);
+}
+
+// The exclusive owner of an exported device: holds an flock() on an open file
+// description until the last reference is dropped, which is when the device
+// is released. Closing the descriptor releases the lock.
+struct DeviceLock {
+    DeviceLock(std::string device_path, int descriptor)
+        : path(std::move(device_path)), fd(descriptor) {}
+    ~DeviceLock() {
+        if (fd >= 0) close(fd);
+    }
+    DeviceLock(const DeviceLock&) = delete;
+    DeviceLock& operator=(const DeviceLock&) = delete;
+
+    const std::string path;
+    const int fd;
+    // The process that took the lock; a forked child shares the lock but
+    // does not own the device.
+    const pid_t pid = getpid();
+    // What the header of the device says, so that this process can answer a
+    // handshake without reading device memory.
+    const uint64_t boot_id = randomBootId();
+    // False until this process has written the header through one of its
+    // mappings of the device. The allocator and the transport map the device
+    // separately; writing the same header twice is harmless.
+    bool header_written = false;
+
+   private:
+    static uint64_t randomBootId() {
+        std::random_device random;
+        const uint64_t id = (static_cast<uint64_t>(random()) << 32) | random();
+        return id ? id : 1;
+    }
+};
+
+inline std::mutex& deviceLockMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+// Guarded by deviceLockMutex().
+inline std::map<std::string, std::weak_ptr<DeviceLock>>& deviceLocks() {
+    static std::map<std::string, std::weak_ptr<DeviceLock>> locks;
+    return locks;
+}
+
+// A device belongs to one process. Returns the lock this process already
+// holds on `path`, or takes it; returns nullptr and sets `error` when another
+// process holds it or the device cannot be opened. The allocator and the
+// transport of one process share one lock, although each opens the device
+// itself.
+inline std::shared_ptr<DeviceLock> acquireDeviceLock(const std::string& path,
+                                                     std::string& error) {
+    std::lock_guard<std::mutex> lock(deviceLockMutex());
+    auto& locks = deviceLocks();
+    auto it = locks.find(path);
+    if (it != locks.end()) {
+        auto held = it->second.lock();
+        if (held && held->pid == getpid()) return held;
+        // A forked child inherits the entry, but the lock belongs to its
+        // parent: take the lock anew below.
+        locks.erase(it);
+    }
+    const int fd = openDevice(path);
+    if (fd < 0) {
+        error = std::string("cannot open it: ") + std::strerror(errno);
+        return nullptr;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB)) {
+        const int saved = errno;
+        close(fd);
+        error = saved == EWOULDBLOCK ? "another process exports it"
+                                     : std::strerror(saved);
+        return nullptr;
+    }
+    auto device_lock = std::make_shared<DeviceLock>(path, fd);
+    locks[path] = device_lock;
+    return device_lock;
 }
 
 }  // namespace obmm

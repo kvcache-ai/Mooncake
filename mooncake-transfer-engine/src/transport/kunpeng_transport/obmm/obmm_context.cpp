@@ -17,7 +17,9 @@
 #include <fcntl.h>
 #include <glog/logging.h>
 #include <json/json.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <setjmp.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -25,12 +27,15 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <sstream>
+#include <vector>
 
 #include "buffer_range_index.h"
 #include "common.h"
@@ -44,6 +49,14 @@ namespace {
 constexpr char kTokenPrefix[] = "obmm:";
 constexpr size_t kDefaultParallelThreshold = 1 << 20;
 constexpr size_t kDefaultCopyThreads = 4;
+// A mirror that no transfer used for this long is unmapped.
+constexpr uint64_t kDefaultMappingIdleSeconds = 60;
+// A target whose buffers could not be resolved (its exporter rejected the
+// handshake or could not be reached) is not resolved again before this much
+// time has passed. It matches the target refresh cooldown of UbTransport, so
+// a dead peer costs at most one handshake and one metadata fetch per target
+// and interval.
+constexpr auto kResolveRetryCooldown = std::chrono::milliseconds(100);
 
 constexpr char kBackendKey[] = "ub_backend";
 constexpr char kBackendName[] = "obmm";
@@ -51,6 +64,85 @@ constexpr char kBackendName[] = "obmm";
 using obmm::envSize;
 using obmm::parseUnsigned;
 using obmm::probeDeviceSize;
+
+// SIGBUS containment. The memory behind a device mapping can disappear while
+// it is copied from or to: an exporter that is killed, unexports or is powered
+// off leaves a reader whose next access to the mirror raises SIGBUS, which
+// would end the reader. Every access to a device mapping therefore runs
+// inside a FaultGuard, and the handler turns a fault inside the guarded range
+// into a failed copy. A fault anywhere else is not ours: it goes to the
+// handler that was installed before this one, or to the default action.
+
+struct FaultGuard {
+    const char* begin;
+    const char* end;
+    sigjmp_buf resume;
+};
+
+// The access the interrupted thread is running, if any.
+thread_local FaultGuard* t_active_guard = nullptr;
+struct sigaction g_previous_bus_handler{};
+bool g_previous_bus_handler_valid = false;
+
+void onSigBus(int, siginfo_t* info, void* context) {
+    FaultGuard* guard = t_active_guard;
+    const auto* address = static_cast<const char*>(info->si_addr);
+    if (guard && address >= guard->begin && address < guard->end) {
+        // Resumes guardedCopy() below with the signal mask it had before the
+        // fault; the mask is restored because sigsetjmp() saved it.
+        siglongjmp(guard->resume, 1);
+    }
+    if (g_previous_bus_handler_valid) {
+        const struct sigaction& previous = g_previous_bus_handler;
+        if ((previous.sa_flags & SA_SIGINFO) && previous.sa_sigaction) {
+            previous.sa_sigaction(SIGBUS, info, context);
+            return;
+        }
+        if (!(previous.sa_flags & SA_SIGINFO) && previous.sa_handler &&
+            previous.sa_handler != SIG_IGN) {
+            previous.sa_handler(SIGBUS);
+            return;
+        }
+    }
+    // No handler before ours: restore the default action and return, so the
+    // access that faulted runs again and terminates the process as it would
+    // have without this handler.
+    struct sigaction action{};
+    action.sa_handler = SIG_DFL;
+    sigaction(SIGBUS, &action, nullptr);
+}
+
+void installBusHandler() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        struct sigaction action{};
+        action.sa_sigaction = onSigBus;
+        action.sa_flags = SA_SIGINFO;
+        g_previous_bus_handler_valid =
+            sigaction(SIGBUS, &action, &g_previous_bus_handler) == 0;
+    });
+}
+
+// Copies [src, src+len) and returns false when an access to [device,
+// device_end) raised SIGBUS. Must stay out of line: after a fault, execution
+// resumes in this frame, skipping everything memcpy() owned, so nothing that
+// holds a lock or has a destructor may run between sigsetjmp() and the
+// return.
+__attribute__((noinline)) bool guardedCopy(void* dst, const void* src,
+                                           size_t len, const char* device,
+                                           const char* device_end) {
+    installBusHandler();
+    FaultGuard guard{device, device_end, {}};
+    FaultGuard* previous = t_active_guard;
+    t_active_guard = &guard;
+    if (sigsetjmp(guard.resume, 1) == 0) {
+        memcpy(dst, src, len);
+        t_active_guard = previous;
+        return true;
+    }
+    t_active_guard = previous;
+    return false;
+}
 
 std::optional<Json::Value> parsePayload(const std::string& text) {
     if (text.empty()) return std::nullopt;
@@ -204,33 +296,40 @@ ObmmCopyPool::~ObmmCopyPool() {
     for (auto& thread : workers_) thread.join();
 }
 
-void ObmmCopyPool::copyPart(const Job& job, size_t part) {
+bool ObmmCopyPool::copyPart(const Job& job, size_t part) {
     const size_t chunk = (job.len + job.parts - 1) / job.parts;
     const size_t begin = part * chunk;
-    if (begin >= job.len) return;
-    memcpy(job.dst + begin, job.src + begin, std::min(chunk, job.len - begin));
+    if (begin >= job.len) return true;
+    return guardedCopy(job.dst + begin, job.src + begin,
+                       std::min(chunk, job.len - begin), job.device,
+                       job.device_end);
 }
 
-void ObmmCopyPool::copy(void* dst, const void* src, size_t len) {
-    if (workers_.empty()) {
-        memcpy(dst, src, len);
-        return;
-    }
+bool ObmmCopyPool::copy(void* dst, const void* src, size_t len,
+                        const char* device, size_t device_len) {
+    jobs_.fetch_add(1, std::memory_order_relaxed);
     // One job at a time keeps the pool's threads from being oversubscribed
     // by concurrent submitters; the others wait instead of spinning.
     std::lock_guard<std::mutex> submit(submit_mutex_);
-    Job job{static_cast<char*>(dst), static_cast<const char*>(src), len,
-            threads()};
+    Job job{static_cast<char*>(dst),
+            static_cast<const char*>(src),
+            len,
+            threads(),
+            device,
+            device + device_len,
+            /*next_part=*/1,
+            0};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         job.pending = job.parts - 1;
         job_ = &job;
     }
     work_cv_.notify_all();
-    copyPart(job, 0);
+    const bool mine = copyPart(job, 0);
     std::unique_lock<std::mutex> lock(mutex_);
     done_cv_.wait(lock, [&] { return job.pending == 0; });
     job_ = nullptr;
+    return mine && !job.failed.load();
 }
 
 void ObmmCopyPool::worker() {
@@ -243,7 +342,7 @@ void ObmmCopyPool::worker() {
         Job* job = job_;
         const size_t part = job->next_part++;
         lock.unlock();
-        copyPart(*job, part);
+        if (!copyPart(*job, part)) job->failed.store(true);
         lock.lock();
         if (--job->pending == 0) done_cv_.notify_all();
     }
@@ -308,8 +407,26 @@ std::shared_ptr<ObmmMapping> ObmmContext::sharedMapping(
 }
 
 int ObmmContext::construct(GlobalConfig&) {
+    // The exported device belongs to this process alone. The lock is taken
+    // before anything is written to the device, so a process that lost the
+    // race leaves the header of the owner's device untouched.
+    std::string error;
+    device_lock_ = obmm::acquireDeviceLock(device_name_, error);
+    if (!device_lock_) {
+        LOG(ERROR) << "ObmmContext: cannot export " << device_name_ << ": "
+                   << error;
+        return ERR_CONTEXT;
+    }
     own_ = mapDevice(device_name_, envSize("MC_UB_OBMM_DEV_SIZE", 0));
-    if (!own_) return ERR_DEVICE_NOT_FOUND;
+    if (!own_) {
+        device_lock_.reset();
+        return ERR_DEVICE_NOT_FOUND;
+    }
+    if (!device_lock_->header_written) {
+        obmm::writeDeviceHeader(own_->base, device_lock_->boot_id,
+                                device_lock_->pid);
+        device_lock_->header_written = true;
+    }
     exported_size_ = own_->size;
     if (int fd = open(device_name_.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
         if (uint64_t full = probeDeviceSize(device_name_, fd, 0)) {
@@ -322,12 +439,15 @@ int ObmmContext::construct(GlobalConfig&) {
     if (!peer_map_) return ERR_INVALID_ARGUMENT;
     parallel_threshold_ =
         envSize("MC_UB_OBMM_PARALLEL_THRESHOLD", kDefaultParallelThreshold);
+    mapping_idle_ = std::chrono::seconds(
+        envSize("MC_UB_OBMM_MAPPING_IDLE_SECONDS", kDefaultMappingIdleSeconds));
     const size_t threads =
         envSize("MC_UB_OBMM_COPY_THREADS", kDefaultCopyThreads);
     if (threads > 1) copy_pool_ = std::make_unique<ObmmCopyPool>(threads);
     LOG(INFO) << "ObmmContext: " << peer_map_->size()
               << " mirror entries, copy threads "
-              << std::max<size_t>(threads, 1);
+              << std::max<size_t>(threads, 1) << ", mirrors idle for "
+              << mapping_idle_.count() << " s are released";
     return 0;
 }
 
@@ -336,10 +456,14 @@ int ObmmContext::deconstruct() {
     {
         std::unique_lock<std::shared_mutex> lock(resolve_mutex_);
         resolved_.clear();
+        resolved_used_.clear();
+        resolve_failed_.clear();
     }
     std::lock_guard<std::mutex> lock(mapping_mutex_);
     mappings_.clear();
     own_.reset();
+    // Released last: the device is this process's until its mapping is gone.
+    device_lock_.reset();
     return 0;
 }
 
@@ -492,13 +616,28 @@ int ObmmContext::onHandshake(const TransferMetadata::HandShakeDesc& peer_desc,
     Json::Value payload;
     payload[kBackendKey] = kBackendName;
     payload["device_size"] = Json::UInt64(exported_size_);
+    // What the reader must find in the header of the device it mapped.
+    payload["boot_id"] = Json::UInt64(device_lock_->boot_id);
     local_desc.payload = writePayload(payload);
     return 0;
 }
 
+bool ObmmContext::readHeader(const ObmmMapping& mapping,
+                             obmm::DeviceHeader& header) {
+    const auto* base = static_cast<const char*>(mapping.base);
+    if (guardedCopy(&header, base, sizeof(header), base, base + mapping.size)) {
+        return true;
+    }
+    LOG(ERROR) << "ObmmContext: cannot read the header of " << mapping.path
+               << "; dropping the mapping";
+    invalidateMapping(mapping);
+    return false;
+}
+
 bool ObmmContext::verifyMirror(const std::string& server_name,
                                const std::string& device,
-                               const ObmmMapping& mirror, std::string& error) {
+                               const ObmmMapping& mirror, uint64_t& boot_id,
+                               std::string& error) {
     TransferMetadata::HandShakeDesc local_desc, peer_desc;
     Json::Value request;
     request[kBackendKey] = kBackendName;
@@ -521,11 +660,32 @@ bool ObmmContext::verifyMirror(const std::string& server_name,
         error = what + ": reply carries no device size";
         return false;
     }
+    if (!(*payload)["boot_id"].isUInt64()) {
+        error = what + ": reply carries no boot ID";
+        return false;
+    }
     const uint64_t peer_size = (*payload)["device_size"].asUInt64();
     if (peer_size != mirror.size) {
         error = what + ": peer device is " + std::to_string(peer_size) +
                 " bytes, mirror is " + std::to_string(mirror.size) +
                 " bytes (check MC_UB_OBMM_PEER_MAP)";
+        return false;
+    }
+    // The size of a mirror says nothing about which device it maps. The
+    // header of the exported device carries a random ID that is new for
+    // every start of its exporter, and that only its exporter knows.
+    boot_id = (*payload)["boot_id"].asUInt64();
+    obmm::DeviceHeader header{};
+    if (!readHeader(mirror, header)) {
+        error = what + ": cannot read the exported device through the mirror";
+        return false;
+    }
+    if (!obmm::validDeviceHeader(header) || header.boot_id != boot_id) {
+        error = what +
+                ": the mirror does not show the exported device "
+                "(header boot ID " +
+                std::to_string(header.boot_id) + ", exporter reports " +
+                std::to_string(boot_id) + "; check MC_UB_OBMM_PEER_MAP)";
         return false;
     }
     return true;
@@ -534,45 +694,62 @@ bool ObmmContext::verifyMirror(const std::string& server_name,
 // Maps every exported buffer of `desc` that this host is configured to reach.
 // Descriptors come from peers, so the device path they name is never opened
 // directly: a peer device is reached only through the mirror the deployment
-// listed for it, and a same-host device only if it is this transport's own
-// device or one the deployment listed for this host. Other buffers are
-// skipped, so a transfer into them fails instead of reaching other memory.
+// listed for it. That includes a device another process of this host exports,
+// which the peer map names as its own mirror. The only device opened without
+// a peer map entry is the one this process exports, for its own segment;
+// a device is owned by one process (see obmm::acquireDeviceLock()). Other
+// buffers are skipped, so a transfer into them fails instead of reaching
+// other memory.
 std::optional<ObmmContext::ResolvedSegment> ObmmContext::buildResolved(
     std::shared_ptr<UbTransport::SegmentDesc> desc, std::string& error) {
     if (!isObmmSegment(*desc)) {
         error = "segment " + desc->name + " is not served by the OBMM backend";
         return std::nullopt;
     }
-    const std::string host = hostOf(desc->name);
-    const bool remote = host != local_host_;
     // Another process's device is checked with its exporter once per
     // descriptor, so a wrong or stale mirror fails here instead of copying
     // into other memory.
     const bool other_process = desc->name != engine_.localServerName();
-    std::set<std::string> verified;
+    std::map<std::pair<std::string, std::string>, uint64_t> verified;
     ResolvedSegment result;
     for (const auto& buffer : desc->buffers) {
         if (buffer.tseg.empty()) continue;
         auto token = ObmmSegmentToken::parse(buffer.tseg.front());
         if (!token) continue;
         std::string path;
-        if (auto mirror = peer_map_->mirrorFor(host, token->device)) {
+        if (auto mirror =
+                peer_map_->mirrorFor(hostOf(desc->name), token->device)) {
             path = *mirror;
-        } else if (!remote && token->device == device_name_) {
+        } else if (!other_process && token->device == device_name_) {
             path = device_name_;
         } else {
             continue;
         }
+        if (token->offset < obmm::kDeviceHeaderSize) {
+            error = "buffer at " + std::to_string(buffer.addr) + " of " +
+                    desc->name + " overlaps the header of device " +
+                    token->device;
+            return std::nullopt;
+        }
         auto mapping = sharedMapping(path);
-        if (!mapping) {
+        if (!mapping || mapping->failed) {
             error = "cannot map OBMM device " + path;
             return std::nullopt;
         }
-        if (other_process && !verified.count(token->device)) {
-            if (!verifyMirror(desc->name, token->device, *mapping, error)) {
-                return std::nullopt;
+        uint64_t boot_id = 0;
+        if (!other_process && path == device_name_) {
+            boot_id = device_lock_->boot_id;
+        } else {
+            const auto key = std::make_pair(path, token->device);
+            auto it = verified.find(key);
+            if (it == verified.end()) {
+                if (!verifyMirror(desc->name, token->device, *mapping, boot_id,
+                                  error)) {
+                    return std::nullopt;
+                }
+                it = verified.emplace(key, boot_id).first;
             }
-            verified.insert(token->device);
+            boot_id = it->second;
         }
         if (token->offset > mapping->size ||
             buffer.length > mapping->size - token->offset) {
@@ -580,38 +757,148 @@ std::optional<ObmmContext::ResolvedSegment> ObmmContext::buildResolved(
                     desc->name + " exceeds device " + path;
             return std::nullopt;
         }
-        result.buffers.push_back(
-            {std::move(mapping), buffer.addr, token->offset, buffer.length});
+        result.buffers.push_back({std::move(mapping), boot_id, buffer.addr,
+                                  token->offset, buffer.length});
     }
     result.source = std::move(desc);
     return result;
 }
 
 // The metadata cache returns a new descriptor once a peer republishes (for
-// example after re-exporting), which replaces the entry here.
+// example after re-exporting), which replaces the entry here. A failed
+// resolve leaves no entry behind, and is not repeated before
+// kResolveRetryCooldown; a forced refresh (a metadata fetch) shares the
+// per-target cooldown of the transport whether or not it helps.
 std::shared_ptr<const ObmmContext::ResolvedSegment> ObmmContext::resolveSegment(
     SegmentID target_id, bool force, std::string& error) {
-    auto desc = engine_.meta()->getSegmentDescByID(target_id, force);
+    const bool refresh = force && engine_.tryBeginTargetRefresh(target_id);
+    auto desc = engine_.meta()->getSegmentDescByID(target_id, refresh);
+    const auto now = std::chrono::steady_clock::now();
+    std::unique_lock<std::shared_mutex> lock(resolve_mutex_);
     if (!desc) {
         // Do not keep the mappings of a segment metadata has dropped.
-        std::unique_lock<std::shared_mutex> lock(resolve_mutex_);
         resolved_.erase(target_id);
+        resolved_used_.erase(target_id);
+        resolve_failed_.erase(target_id);
         error = "unknown target segment " + std::to_string(target_id);
         return nullptr;
     }
-    {
-        std::shared_lock<std::shared_mutex> lock(resolve_mutex_);
-        auto it = resolved_.find(target_id);
-        if (it != resolved_.end() && it->second->source == desc) {
-            return it->second;
+    auto entry = resolved_.find(target_id);
+    if (entry != resolved_.end() && entry->second->source == desc) {
+        resolved_used_[target_id] = now;
+        return entry->second;
+    }
+    if (!refresh) {
+        auto failed = resolve_failed_.find(target_id);
+        if (failed != resolve_failed_.end() &&
+            now - failed->second.at < kResolveRetryCooldown) {
+            error = failed->second.error;
+            return nullptr;
         }
     }
+    lock.unlock();
     auto built = buildResolved(std::move(desc), error);
-    if (!built) return nullptr;
+    lock.lock();
+    if (!built) {
+        // The exporter rejected the handshake or cannot be reached: release
+        // the buffers resolved earlier, and the mappings only they held.
+        resolved_.erase(target_id);
+        resolved_used_.erase(target_id);
+        resolve_failed_[target_id] = {now, error};
+        return nullptr;
+    }
+    resolve_failed_.erase(target_id);
     auto segment = std::make_shared<const ResolvedSegment>(std::move(*built));
-    std::unique_lock<std::shared_mutex> lock(resolve_mutex_);
     resolved_[target_id] = segment;
+    resolved_used_[target_id] = now;
     return segment;
+}
+
+void ObmmContext::invalidateResolved(SegmentID target_id) {
+    {
+        std::unique_lock<std::shared_mutex> lock(resolve_mutex_);
+        resolved_.erase(target_id);
+        resolved_used_.erase(target_id);
+        resolve_failed_.erase(target_id);
+    }
+    // The descriptor in the metadata cache may be the stale one; fetch it
+    // when the target's refresh cooldown allows, so that a later submit
+    // resolves the target against what the exporter publishes now.
+    if (engine_.tryBeginTargetRefresh(target_id)) {
+        engine_.meta()->getSegmentDescByID(target_id, /*force_update=*/true);
+    }
+}
+
+void ObmmContext::invalidateMapping(const ObmmMapping& mapping) {
+    mapping.failed.store(true);
+    std::unique_lock<std::shared_mutex> lock(resolve_mutex_);
+    for (auto it = resolved_.begin(); it != resolved_.end();) {
+        const auto& buffers = it->second->buffers;
+        if (std::any_of(buffers.begin(), buffers.end(),
+                        [&](const Resolved& entry) {
+                            return entry.mapping.get() == &mapping;
+                        })) {
+            resolved_used_.erase(it->first);
+            it = resolved_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    std::lock_guard<std::mutex> mappings_lock(mapping_mutex_);
+    for (auto it = mappings_.begin(); it != mappings_.end(); ++it) {
+        if (it->second.lock().get() == &mapping) {
+            mappings_.erase(it);
+            break;
+        }
+    }
+}
+
+void ObmmContext::sweepIdleResolved() {
+    if (mapping_idle_ == mapping_idle_.zero()) return;
+    const auto now = std::chrono::steady_clock::now();
+    std::unique_lock<std::shared_mutex> lock(resolve_mutex_);
+    if (now - last_sweep_ < mapping_idle_) return;
+    last_sweep_ = now;
+    for (auto it = resolved_used_.begin(); it != resolved_used_.end();) {
+        if (now - it->second >= mapping_idle_) {
+            resolved_.erase(it->first);
+            resolve_failed_.erase(it->first);
+            it = resolved_used_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool ObmmContext::mappingsIntact(const ResolvedSegment& target,
+                                 SegmentID target_id) {
+    std::vector<const ObmmMapping*> checked;
+    for (const auto& entry : target.buffers) {
+        if (std::find(checked.begin(), checked.end(), entry.mapping.get()) !=
+            checked.end()) {
+            continue;
+        }
+        checked.push_back(entry.mapping.get());
+        obmm::DeviceHeader header{};
+        if (entry.mapping->failed) {
+            LOG(ERROR) << "ObmmContext: the memory behind "
+                       << entry.mapping->path << " of segment " << target_id
+                       << " is gone";
+            return false;
+        }
+        if (!readHeader(*entry.mapping, header)) return false;
+        if (!obmm::validDeviceHeader(header) ||
+            header.boot_id != entry.boot_id) {
+            LOG(ERROR) << "ObmmContext: " << entry.mapping->path
+                       << " no longer shows the device exported by segment "
+                       << target_id << " (header boot ID " << header.boot_id
+                       << ", resolved for " << entry.boot_id
+                       << "); resolving the segment again";
+            invalidateResolved(target_id);
+            return false;
+        }
+    }
+    return true;
 }
 
 bool ObmmContext::isRegisteredLocked(uint64_t addr, size_t length) const {
@@ -623,55 +910,102 @@ bool ObmmContext::isRegisteredLocked(uint64_t addr, size_t length) const {
     return false;
 }
 
-int ObmmContext::copySliceLocked(Transport::Slice* slice,
-                                 const ResolvedSegment* target) {
-    const uint64_t dest = slice->ub.dest_addr;
-    const size_t length = slice->length;
-    void* remote = nullptr;
-    if (!isRegisteredLocked(reinterpret_cast<uint64_t>(slice->source_addr),
-                            length)) {
-        LOG(ERROR) << "ObmmContext: local buffer "
-                   << static_cast<void*>(slice->source_addr) << "+" << length
-                   << " is not registered";
-        return ERR_ADDRESS_NOT_REGISTERED;
+// Copies each slice on its own and returns the first error after all of
+// them were attempted.
+int ObmmContext::copySlices(Transport::Slice* const* slices, size_t count,
+                            const ResolvedSegment* target) {
+    int result = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (int rc = copyRun(slices + i, 1, target); rc && !result) {
+            result = rc;
+        }
     }
+    return result;
+}
 
-    if (!target) {
-        if (!isRegisteredLocked(dest, length)) {
+int ObmmContext::copyRun(Transport::Slice* const* slices, size_t count,
+                         const ResolvedSegment* target) {
+    const Transport::Slice* first = slices[0];
+    size_t length = 0;
+    for (size_t i = 0; i < count; ++i) length += slices[i]->length;
+    const uint64_t dest = first->ub.dest_addr;
+    void* remote = nullptr;
+    const ObmmMapping* mapping = nullptr;
+    {
+        // Registration is only checked here. The lock is released before any
+        // byte moves, so registering memory is not held up by copies in
+        // progress; unregistering memory that a copy still uses is the
+        // caller's error, as with the other transports.
+        std::shared_lock<std::shared_mutex> registered(region_mutex_);
+        const bool source_registered = isRegisteredLocked(
+            reinterpret_cast<uint64_t>(first->source_addr), length);
+        const bool dest_registered = target || isRegisteredLocked(dest, length);
+        if (count > 1 && (!source_registered || !dest_registered)) {
+            // Slices are cut where a registration ends, but a run of slices
+            // may still cross from one registered buffer into the next; such
+            // a run is copied slice by slice.
+            return copySlices(slices, count, target);
+        }
+        if (!source_registered) {
+            LOG(ERROR) << "ObmmContext: local buffer " << first->source_addr
+                       << "+" << length << " is not registered";
+            return ERR_ADDRESS_NOT_REGISTERED;
+        }
+        if (!dest_registered) {
             LOG(ERROR) << "ObmmContext: local target " << dest << "+" << length
                        << " is not registered";
             return ERR_ADDRESS_NOT_REGISTERED;
         }
-        remote = reinterpret_cast<void*>(dest);
-    } else {
+        if (!target) remote = reinterpret_cast<void*>(dest);
+    }
+    if (target) {
+        // The resolved buffers are immutable, and their mappings stay mapped
+        // for as long as this submit holds the target.
         for (const auto& entry : target->buffers) {
             if (bufferCoversRange(entry.buffer_addr, entry.length, dest,
                                   length)) {
-                remote = static_cast<char*>(entry.mapping->base) +
+                mapping = entry.mapping.get();
+                remote = static_cast<char*>(mapping->base) +
                          entry.device_offset + (dest - entry.buffer_addr);
                 break;
             }
         }
         if (!remote) {
+            if (count > 1) return copySlices(slices, count, target);
             LOG(ERROR) << "ObmmContext: address " << dest << "+" << length
                        << " is not in an OBMM buffer of segment "
-                       << slice->target_id
+                       << first->target_id
                        << " reachable from this host (check "
                           "MC_UB_OBMM_PEER_MAP)";
             return ERR_ADDRESS_NOT_REGISTERED;
         }
     }
 
-    void* dst = slice->opcode == Transport::TransferRequest::WRITE
+    void* dst = first->opcode == Transport::TransferRequest::WRITE
                     ? remote
-                    : slice->source_addr;
-    const void* src = slice->opcode == Transport::TransferRequest::WRITE
-                          ? slice->source_addr
+                    : first->source_addr;
+    const void* src = first->opcode == Transport::TransferRequest::WRITE
+                          ? first->source_addr
                           : remote;
-    if (copy_pool_ && length >= parallel_threshold_) {
-        copy_pool_->copy(dst, src, length);
+    // A copy that touches a device mapping runs under the SIGBUS guard: the
+    // exporter may have reclaimed the memory behind it.
+    bool copied;
+    if (mapping && copy_pool_ && length >= parallel_threshold_) {
+        const auto* base = static_cast<const char*>(mapping->base);
+        copied = copy_pool_->copy(dst, src, length, base, mapping->size);
+    } else if (mapping) {
+        const auto* base = static_cast<const char*>(mapping->base);
+        copied = guardedCopy(dst, src, length, base, base + mapping->size);
     } else {
         memcpy(dst, src, length);
+        copied = true;
+    }
+    if (!copied) {
+        LOG(ERROR) << "ObmmContext: copy of " << length << " bytes to segment "
+                   << first->target_id << " faulted on device " << mapping->path
+                   << "; the memory behind the mapping is gone";
+        invalidateMapping(*mapping);
+        return ERR_CONTEXT;
     }
     // Writes through a mirror are visible to the exporter only once they
     // leave this core; publish them before the slice reports success.
@@ -679,12 +1013,18 @@ int ObmmContext::copySliceLocked(Transport::Slice* slice,
     return 0;
 }
 
-// Each target is resolved once for the whole call, so every slice of a
-// request copies against the same descriptor and mappings even if the peer
-// republishes meanwhile. A target that no slice can reach is refreshed once
-// from metadata before its slices fail.
+// Slices are handled per target, in the order of the target's first
+// appearance. Slices that continue one another in the source and the target
+// (the pieces of one request, cut at slice_size) are copied as one buffer, so
+// a request of at least MC_UB_OBMM_PARALLEL_THRESHOLD is split across the
+// copy threads. The mirrors of a target are checked once before and once
+// after its copies: an exporter that restarted meanwhile changes the header
+// of its device, and the copies of that target fail instead of reporting
+// data that was read from, or written to, memory the descriptor no longer
+// describes.
 int ObmmContext::submitPostSend(
     const std::vector<Transport::Slice*>& slice_list) {
+    sweepIdleResolved();
     std::unordered_map<SegmentID, std::shared_ptr<const ResolvedSegment>>
         targets;
     std::unordered_map<SegmentID, std::string> errors;
@@ -704,35 +1044,76 @@ int ObmmContext::submitPostSend(
         }
         return false;
     };
-    for (auto* slice : slice_list) {
-        if (slice->target_id == LOCAL_SEGMENT_ID ||
-            targets.count(slice->target_id)) {
-            continue;
-        }
-        target_of(slice, /*force=*/false);
-        const auto& segment = targets[slice->target_id];
-        if (segment && !covers(*segment, slice->ub.dest_addr, slice->length)) {
-            target_of(slice, /*force=*/true);
-        }
-    }
+    // Both slices belong to one task and one target, and the second starts
+    // where the first ends on both sides.
+    auto continues = [](const Transport::Slice* previous,
+                        const Transport::Slice* next) {
+        return previous->task.load() == next->task.load() &&
+               previous->opcode == next->opcode &&
+               static_cast<const char*>(next->source_addr) ==
+                   static_cast<const char*>(previous->source_addr) +
+                       previous->length &&
+               next->ub.dest_addr == previous->ub.dest_addr + previous->length;
+    };
 
-    // Both local ranges must stay registered until the copies finish;
-    // unregistering takes this lock exclusively.
-    std::shared_lock<std::shared_mutex> registered(region_mutex_);
+    std::vector<SegmentID> order;
+    std::unordered_map<SegmentID, std::vector<Transport::Slice*>> slices_of;
     for (auto* slice : slice_list) {
-        const ResolvedSegment* target = nullptr;
-        if (slice->target_id != LOCAL_SEGMENT_ID) {
-            target = targets[slice->target_id].get();
-            if (!target) {
-                LOG(ERROR) << "ObmmContext: " << errors[slice->target_id];
-                slice->markFailed();
-                continue;
+        if (slice->target_id != LOCAL_SEGMENT_ID &&
+            !targets.count(slice->target_id)) {
+            target_of(slice, /*force=*/false);
+            const auto& segment = targets[slice->target_id];
+            if (segment &&
+                !covers(*segment, slice->ub.dest_addr, slice->length)) {
+                // A target that no slice can reach is refreshed from
+                // metadata once per cooldown before its slices fail.
+                target_of(slice, /*force=*/true);
             }
         }
-        if (copySliceLocked(slice, target) == 0) {
-            slice->markSuccess();
-        } else {
-            slice->markFailed();
+        auto& slices = slices_of[slice->target_id];
+        if (slices.empty()) order.push_back(slice->target_id);
+        slices.push_back(slice);
+    }
+
+    for (SegmentID target_id : order) {
+        auto& slices = slices_of[target_id];
+        const ResolvedSegment* target =
+            target_id == LOCAL_SEGMENT_ID ? nullptr : targets[target_id].get();
+        auto fail_all = [&](const std::string& reason) {
+            if (!reason.empty()) LOG(ERROR) << "ObmmContext: " << reason;
+            for (auto* slice : slices) slice->markFailed();
+        };
+        if (target_id != LOCAL_SEGMENT_ID && !target) {
+            fail_all(errors[target_id]);
+            continue;
+        }
+        if (target && !mappingsIntact(*target, target_id)) {
+            fail_all(std::string());
+            continue;
+        }
+        std::vector<int> results(slices.size(), 0);
+        for (size_t i = 0; i < slices.size();) {
+            size_t end = i + 1;
+            while (end < slices.size() &&
+                   continues(slices[end - 1], slices[end])) {
+                ++end;
+            }
+            results[i] = copyRun(slices.data() + i, end - i, target);
+            for (size_t k = i + 1; k < end; ++k) results[k] = results[i];
+            i = end;
+        }
+        // Nothing is reported before this check, so a target whose exporter
+        // changed under the batch fails as a whole.
+        if (target && !mappingsIntact(*target, target_id)) {
+            fail_all(std::string());
+            continue;
+        }
+        for (size_t i = 0; i < slices.size(); ++i) {
+            if (results[i] == 0) {
+                slices[i]->markSuccess();
+            } else {
+                slices[i]->markFailed();
+            }
         }
     }
     return 0;

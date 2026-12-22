@@ -34,13 +34,16 @@ namespace {
 class ObmmDevicePool {
    public:
     ObmmDevicePool(std::string path, dev_t dev, ino_t ino, char* base,
-                   size_t size)
+                   size_t size, std::shared_ptr<obmm::DeviceLock> device_lock)
         : path_(std::move(path)),
           dev_(dev),
           ino_(ino),
           base_(base),
-          size_(size) {
-        free_[0] = size;
+          size_(size),
+          device_lock_(std::move(device_lock)) {
+        // The first bytes of the device carry its header (see
+        // obmm::DeviceHeader) and are never allocated.
+        free_[obmm::kDeviceHeaderSize] = size - obmm::kDeviceHeaderSize;
     }
 
     const std::string& path() const { return path_; }
@@ -105,6 +108,8 @@ class ObmmDevicePool {
     const ino_t ino_;
     char* const base_;
     const size_t size_;
+    // Keeps the device owned by this process for as long as the pool lives.
+    const std::shared_ptr<obmm::DeviceLock> device_lock_;
     std::map<size_t, size_t> free_;            // offset -> length
     std::unordered_map<size_t, size_t> used_;  // offset -> length
 };
@@ -116,6 +121,17 @@ std::mutex g_obmm_pool_mutex;
 std::vector<std::unique_ptr<ObmmDevicePool>> g_obmm_pools;
 
 ObmmDevicePool* obmm_pool_locked(const std::string& path) {
+    // One device belongs to one process: a second process that names the same
+    // device in MC_UB_OBMM_DEV_PATH fails here instead of allocating over the
+    // first one's memory. The lock comes first, so that no header is written
+    // into a device another process owns.
+    std::string error;
+    auto device_lock = obmm::acquireDeviceLock(path, error);
+    if (!device_lock) {
+        LOG(ERROR) << "UB: cannot allocate from OBMM device " << path << ": "
+                   << error;
+        return nullptr;
+    }
     const int fd = obmm::openDevice(path);
     if (fd < 0) {
         PLOG(ERROR) << "UB: cannot open OBMM device " << path;
@@ -135,10 +151,11 @@ ObmmDevicePool* obmm_pool_locked(const std::string& path) {
     }
     const uint64_t size = obmm::probeDeviceSize(
         path, fd, obmm::envSize("MC_UB_OBMM_DEV_SIZE", 0));
-    if (size == 0) {
+    if (size <= obmm::kDeviceHeaderSize) {
         close(fd);
-        LOG(ERROR) << "UB: cannot determine the size of " << path
-                   << " (set MC_UB_OBMM_DEV_SIZE)";
+        LOG(ERROR) << "UB: OBMM device " << path << " has " << size
+                   << " bytes, too few for its header and a buffer (check "
+                      "MC_UB_OBMM_DEV_SIZE)";
         return nullptr;
     }
     void* base = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -148,9 +165,14 @@ ObmmDevicePool* obmm_pool_locked(const std::string& path) {
                     << " bytes) failed";
         return nullptr;
     }
+    if (!device_lock->header_written) {
+        obmm::writeDeviceHeader(base, device_lock->boot_id, device_lock->pid);
+        device_lock->header_written = true;
+    }
     LOG(INFO) << "UB: allocating from OBMM device " << path << " size=" << size;
     g_obmm_pools.push_back(std::make_unique<ObmmDevicePool>(
-        path, st.st_dev, st.st_ino, static_cast<char*>(base), size));
+        path, st.st_dev, st.st_ino, static_cast<char*>(base), size,
+        std::move(device_lock)));
     return g_obmm_pools.back().get();
 }
 

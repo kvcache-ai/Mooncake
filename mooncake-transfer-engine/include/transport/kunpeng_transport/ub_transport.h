@@ -106,13 +106,14 @@ class UbTransport : public Transport {
     int unregisterLocalMemoryInternal(void* addr, bool update_metadata,
                                       bool defer_publish);
 
-    // Rate-limits forced SegmentDesc refreshes issued from submit paths; see
-    // kTargetRefreshCooldown.
-    bool tryBeginTargetRefresh(SegmentID target_id);
-
    public:
     // A segment published by the other UB backend cannot be reached.
     bool backendMatches(const SegmentDesc* desc) const;
+
+    // Rate-limits forced SegmentDesc refreshes issued from submit paths (one
+    // per target per kTargetRefreshCooldown); the OBMM backend also uses it
+    // for the metadata fetches a stale or unreachable target triggers.
+    bool tryBeginTargetRefresh(SegmentID target_id);
 
    private:
    public:
