@@ -41,6 +41,7 @@ from mooncake._structured_ranges import (
     bind_prepared as _bind_prepared_ranges,
     execute_ranges as _execute_member_ranges,
     prepare_ranges as _prepare_member_ranges,
+    _nonoverlap as _reject_overlapping_destinations,
 )
 import msgpack as _msgpack
 
@@ -780,6 +781,19 @@ class MooncakeBundleTransfer:
         return self._structured_store.materialize_ranges_into(
             spec, ranges, destinations
         )
+
+    def materialize_ranges_batch(
+        self,
+        requests: Sequence[
+            tuple[
+                StructuredObjectReadSpec,
+                Sequence[StructuredMemberRange],
+                Mapping[str, _RawDestinationBuffer],
+            ]
+        ],
+    ) -> list[StructuredObjectResult]:
+        """Read ranges from many structured objects, sharing transfer calls."""
+        return self._structured_store.materialize_ranges_batch(requests)
 
     def prepare_member_ranges(
         self,
@@ -3664,24 +3678,97 @@ class _StructuredObjectLayer:
         ranges: Sequence[StructuredMemberRange],
         destinations: Mapping[str, _RawDestinationBuffer],
     ) -> StructuredObjectResult:
-        metadata, buffers, selected = self._range_read_inputs(spec, destinations)
-        plans = _prepare_member_ranges(
-            metadata, buffers, selected, tuple(ranges), destinations
-        )
-        requests = [
-            (
-                destinations[name],
-                _bind_prepared_ranges(
-                    metadata, buffers, selected, plan, destinations[name]
-                ),
-                plan,
+        return self.materialize_ranges_batch([(spec, ranges, destinations)])[0]
+
+    def materialize_ranges_batch(
+        self,
+        requests: Sequence[
+            tuple[
+                StructuredObjectReadSpec,
+                Sequence[StructuredMemberRange],
+                Mapping[str, _RawDestinationBuffer],
+            ]
+        ],
+    ) -> list[StructuredObjectResult]:
+        """Read ranges from many objects, resolving each object once.
+
+        Each item is the (spec, ranges, destinations) triple accepted by
+        materialize_ranges_into. Each object is resolved once. Prepared ranges
+        share get_into_ranges calls and split only at the structured range
+        budget. An empty list does not transfer.
+        """
+
+        resolved = []
+        results: list[StructuredObjectResult] = []
+        occupied: list[tuple[int, int]] = []
+        for spec, ranges, destinations in requests:
+            ranged = tuple(ranges)
+            metadata, buffers, selected = self._range_read_inputs(spec, destinations)
+            # Validate the complete request before any transfer. The range
+            # budget below only limits execution and must not weaken checks.
+            _prepare_member_ranges(
+                metadata,
+                buffers,
+                selected,
+                ranged,
+                destinations,
+                seen_intervals=occupied,
             )
-            for name, plan in plans.items()
-        ]
-        _execute_member_ranges(self._bundle_store._transport._get_into_ranges, requests)
-        return StructuredObjectResult(
-            metadata=dict(metadata), objects=dict(destinations)
-        )
+            resolved.append((metadata, buffers, selected, ranged, destinations))
+            results.append(
+                StructuredObjectResult(
+                    metadata=dict(metadata), objects=dict(destinations)
+                )
+            )
+        _reject_overlapping_destinations(occupied)
+        prepared: list[tuple[Any, list[str], PreparedStructuredMemberRanges]] = []
+        pending = 0
+
+        def flush() -> None:
+            nonlocal pending
+            if not prepared:
+                return
+            _execute_member_ranges(
+                self._bundle_store._transport._get_into_ranges, prepared
+            )
+            prepared.clear()
+            pending = 0
+
+        for metadata, buffers, selected, ranged, destinations in resolved:
+            offset = 0
+            total = len(ranged)
+            while offset < total:
+                count = min(MAX_MATRIX_RANGES - pending, total - offset)
+                chunk = ranged[offset : offset + count]
+                members = {span.member_name for span in chunk}
+                plans = _prepare_member_ranges(
+                    metadata,
+                    buffers,
+                    selected,
+                    chunk,
+                    {name: destinations[name] for name in members},
+                    seen_intervals=[],
+                )
+                for name, plan in plans.items():
+                    prepared.append(
+                        (
+                            destinations[name],
+                            _bind_prepared_ranges(
+                                metadata,
+                                buffers,
+                                selected,
+                                plan,
+                                destinations[name],
+                            ),
+                            plan,
+                        )
+                    )
+                offset += count
+                pending += count
+                if pending == MAX_MATRIX_RANGES:
+                    flush()
+        flush()
+        return results
 
     def prepare_member_ranges(
         self,
