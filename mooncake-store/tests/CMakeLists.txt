@@ -88,6 +88,19 @@ if(USE_TPU)
     PRIVATE
       TPU_PJRT_ADAPTER_LIB="$<TARGET_FILE:tent_tpu_pjrt_adapter>"
       MOCK_TPU_BUFFER_PROVIDER_LIB="$<TARGET_FILE:mock_tpu_buffer_provider>")
+  # Hot cache normally stages device reads in the client buffer. A TPU read
+  # larger than that buffer must still work via TENT. Checksums disable caching.
+  add_test(
+    NAME tpu_store_hot_cache_test
+    COMMAND
+      tpu_store_test
+      "--gtest_filter=TpuStoreTest.RemoteReadLargerThanLocalBuffer:TpuStoreTest.UnregisteredTargetGetIntoThroughTent"
+  )
+  set_tests_properties(
+    tpu_store_hot_cache_test
+    PROPERTIES
+      ENVIRONMENT
+      "MC_STORE_LOCAL_HOT_CACHE_SIZE=33554432;MOONCAKE_STORE_CHECKSUM=0")
   # MOONCAKE_STORE_CHECKSUM is cached on first Client use, so run the
   # checksum-enabled TPU cases in their own process.
   add_test(NAME tpu_store_checksum_test

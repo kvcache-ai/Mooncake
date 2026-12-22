@@ -5411,8 +5411,12 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
         auto runtime_accelerator =
             device::GetAcceleratorRegistry().RuntimeAccelerators();
         void *dst = static_cast<char *>(buffer) + dst_offset;
-        if (!replica.is_shared_kv_replica() &&
-            runtime_accelerator.FindDeviceForPointer(dst) &&
+        const auto *dst_device =
+            replica.is_shared_kv_replica()
+                ? nullptr
+                : runtime_accelerator.FindDeviceForPointer(dst);
+        std::optional<BufferHandle> staging;
+        if (dst_device &&
             ((!client_->CanUseLocalMemcpy(replica) &&
               !can_use_direct_memory_read(replica, dst, total_size)) ||
              client_->IsHotCacheEnabled())) {
@@ -5420,35 +5424,26 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
                 LOG(ERROR) << "Client buffer allocator is not provided";
                 return tl::unexpected(ErrorCode::INVALID_PARAMS);
             }
-            auto alloc_result = client_buffer_allocator_->allocate(total_size);
-            if (!alloc_result) {
+            staging = client_buffer_allocator_->allocate(total_size);
+            // TENT can still deliver to TPU in chunks if the optional host
+            // copy for hot-cache admission does not fit. ProcessSlicesAsync
+            // skips writeback for device destinations.
+            bool optional_staging = false;
+#ifdef USE_TPU
+            optional_staging =
+                replica.is_memory_replica() &&
+                dst_device->Vendor() == device::AcceleratorVendor::kTpu &&
+                client_->IsUsingTent();
+#endif
+            if (!staging && !optional_staging) {
                 LOG(ERROR) << "Failed to allocate temp buffer for GPU memory "
                            << "read, key: " << key << ", size: " << total_size;
                 return tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
             }
-            BufferHandle tmp_handle(std::move(*alloc_result));
-            std::vector<mooncake::Slice> tmp_slices;
-            allocateSlices(tmp_slices, replica, tmp_handle.ptr());
-
-            auto filtered_qr =
-                FilterQueryResult(query_result, replica, verify_checksum);
-            auto get_result = client_->Get(key, filtered_qr, tmp_slices);
-            if (!get_result) {
-                LOG(ERROR) << "Get failed for key: " << key
-                           << " with error: " << toString(get_result.error());
-                return tl::unexpected(get_result.error());
-            }
-            if (auto r = scatter_host_to_maybe_device(
-                    dst, tmp_handle.ptr(), total_size,
-                    "MEMORY full read, key: " + key);
-                !r) {
-                return tl::unexpected(r.error());
-            }
-            return static_cast<int64_t>(total_size);
         }
 
         std::vector<mooncake::Slice> slices;
-        allocateSlices(slices, replica, dst);
+        allocateSlices(slices, replica, staging ? staging->ptr() : dst);
 
         auto filtered_qr =
             FilterQueryResult(query_result, replica, verify_checksum);
@@ -5457,6 +5452,14 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
             LOG(ERROR) << "Get failed for key: " << key
                        << " with error: " << toString(get_result.error());
             return tl::unexpected(get_result.error());
+        }
+        if (staging) {
+            if (auto r = scatter_host_to_maybe_device(
+                    dst, staging->ptr(), total_size,
+                    "MEMORY full read, key: " + key);
+                !r) {
+                return tl::unexpected(r.error());
+            }
         }
         return static_cast<int64_t>(total_size);
     }

@@ -37,6 +37,25 @@ TpuPjrtShim &TpuPjrtShim::instance() {
     return g_instance;
 }
 
+bool TpuPjrtShim::readyForPointerProbe() {
+    // The framework loads the adapter to register its buffers. A host-only
+    // Store operation can run before that, even before MC_TPU_PJRT_LIB is set.
+    void *handle = dlopen(adapterLibraryPath(), RTLD_LAZY | RTLD_NOLOAD);
+    if (!handle) return false;
+
+    // Only the built-in adapter has a pre-init registry. Its init rejects
+    // an empty topology. Other adapters discover devices during init.
+    bool ready = true;
+    if (dlsym(handle, "mc_tpu_adapter_register")) {
+        auto count = reinterpret_cast<int (*)()>(
+            dlsym(handle, "mc_tpu_pjrt_device_count"));
+        ready = count && count() > 0;
+    }
+    const bool available = ready && instance().available();
+    dlclose(handle);
+    return available;
+}
+
 TpuPjrtShim::TpuPjrtShim() { load(); }
 
 TpuPjrtShim::~TpuPjrtShim() {

@@ -576,11 +576,16 @@ planned as a follow-up.
   performance follow-up.
 
 **Mooncake Store client:**
+- With the built-in adapter, register TPU buffers with the adapter before
+  starting TENT so it can discover the devices. Earlier CPU-only Store copies
+  do not require TPU buffers to be registered.
 - Set `MC_USE_TENT=1` at runtime and pass a host network protocol (`tcp` or
   `rdma`) to Store setup. Under TENT, `get_into`, `batch_get_into`,
   `batch_get_into_multi_buffers`, `put_from`, and `batch_put_from_multi_buffers`
-  accept TPU buffer addresses directly (including `get_into` reads larger than
-  `local_buffer_size` or into unregistered TPU targets).
+  accept TPU buffer addresses directly. For `MEMORY` replicas, `get_into` can
+  read more than `local_buffer_size` or target a TPU buffer not registered with
+  the Store. If the local hot cache is enabled but the client cannot stage the
+  full object, TENT reads into the TPU buffer without populating the hot cache.
 - With the classic engine (`MC_USE_TENT=0`), only `get_into` for `MEMORY`,
   `DISK`, and `DFS` replicas (and partial `LOCAL_DISK` range reads) stages
   through the client's `local_buffer_size` host buffer before copying to TPU.

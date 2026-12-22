@@ -48,7 +48,7 @@ class TpuAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
     }
 
     bool ProbeAvailable() const override {
-        return tent::TpuPjrtShim::instance().available();
+        return tent::TpuPjrtShim::readyForPointerProbe();
     }
 
     PointerInfo QueryPointer(const void* ptr) const override {

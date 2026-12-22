@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "client_buffer.h"
+#include "default_config.h"
 #include "device/accelerator_registry.h"
 #include "mock_tpu_env.h"
 #include "real_client.h"
@@ -57,13 +58,41 @@ constexpr size_t kLocalBufferSize = 32 * 1024 * 1024;
 // tpu-sync rejects device offsets that are not multiples of 32 bytes.
 constexpr size_t kTpuSyncAlignment = 32;
 
+// Exercise the first Store pointer lookup before the fixture registers any
+// buffers. A host copy must not disable TPU detection for the whole process.
+TEST(TpuStoreStartupTest, HostCopyBeforeTpuRegistration) {
+    auto& env = tent::MockTpuEnv::instance();
+    std::string error;
+    ASSERT_TRUE(
+        env.load(TPU_PJRT_ADAPTER_LIB, MOCK_TPU_BUFFER_PROVIDER_LIB, &error))
+        << error;
+    const auto& registry = device::GetAcceleratorRegistry();
+    std::array<char, 32> src{42}, dst{};
+    ASSERT_TRUE(registry.RuntimeAccelerators().CopyToHost(
+        dst.data(), src.data(), src.size()));
+    ASSERT_EQ(dst, src);
+
+    auto buffer = env.create(src.size(), /*device=*/0);
+    ASSERT_TRUE(buffer);
+    auto runtime = registry.RuntimeAccelerators();
+    // Do not attempt a host memcpy on a PROT_NONE address if detection fails.
+    const auto* device = runtime.FindDeviceForPointer(buffer.addr());
+    EXPECT_NE(device, nullptr);
+    if (device) {
+        EXPECT_TRUE(
+            runtime.CopyFromHost(buffer.addr(), src.data(), src.size()));
+        EXPECT_EQ(std::memcmp(buffer.data, src.data(), src.size()), 0);
+    }
+    EXPECT_TRUE(env.unregister(buffer));
+}
+
 class TpuStoreTest : public ::testing::Test {
    protected:
     static void SetUpTestSuite() {
         google::InitGoogleLogging("tpu_store_test");
         FLAGS_logtostderr = 1;
-        // TpuPjrtShim loads the adapter once, on first use: load the built-in
-        // adapter and mock provider before any Store call classifies a pointer.
+        // Initialize the logger before the embedded master's RPC threads log.
+        init_ylt_log_level();
         auto& env = tent::MockTpuEnv::instance();
         std::string error;
         ASSERT_TRUE(env.load(TPU_PJRT_ADAPTER_LIB, MOCK_TPU_BUFFER_PROVIDER_LIB,
