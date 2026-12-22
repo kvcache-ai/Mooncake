@@ -260,17 +260,8 @@ static Status convertConfToRdmaParams(std::shared_ptr<Config> conf,
 
     SET_WORKERS(max_retry_count, params->workers.max_retry_count);
     SET_WORKERS(block_size, params->workers.block_size);
-    SET_WORKERS(single_nic_block_size, params->workers.single_nic_block_size);
     SET_WORKERS(grace_period_ns, params->workers.grace_period_ns);
     SET_WORKERS(rail_topo_path, params->workers.rail_topo_path);
-
-    if (params->workers.single_nic_block_size < 0) {
-        std::stringstream ss;
-        ss << "Invalid RDMA workers.single_nic_block_size: "
-           << params->workers.single_nic_block_size
-           << ", expected 0 to disable or a positive size";
-        return Status::InvalidArgument(ss.str() + LOC_MARK);
-    }
 
     params->verbose = conf->get("verbose", false);
     params->log_slice_affinity =
@@ -403,8 +394,7 @@ Status RdmaTransport::install(std::string& local_segment_name,
     }
 
     local_buffer_manager_.setTopology(local_topology);
-    rdma_device_count_ = initializeContexts();
-    const bool context_empty = rdma_device_count_ == 0;
+    const bool context_empty = initializeContexts() == 0;
     const bool topology_empty = local_topology_->empty();
     if (context_empty || topology_empty) {
         const char* error_message = "No RDMA device initialized successfully";
@@ -490,7 +480,6 @@ Status RdmaTransport::uninstall() {
         local_buffer_manager_.clear();
         context_set_.clear();
         context_name_lookup_.clear();
-        rdma_device_count_ = 0;
         installed_ = false;
     }
     return Status::OK();
@@ -550,6 +539,26 @@ Status RdmaTransport::freeSubBatch(SubBatchRef& batch) {
     return Status::OK();
 }
 
+static constexpr uint64_t kSmallSliceBytes = 64 * 1024;
+
+static int leastBusyWorker(const Workers& workers,
+                           const std::vector<RdmaSliceList>& unsent,
+                           int first_worker) {
+    const int num_workers = static_cast<int>(unsent.size());
+    int least_busy = 0;
+    int64_t fewest_slices = std::numeric_limits<int64_t>::max();
+    for (int i = 0; i < num_workers; ++i) {
+        const int worker = (first_worker + i) % num_workers;
+        const int64_t slices =
+            unsent[worker].num_slices + workers.inflightSlices(worker);
+        if (slices < fewest_slices) {
+            least_busy = worker;
+            fewest_slices = slices;
+        }
+    }
+    return least_busy;
+}
+
 Status RdmaTransport::submitTransferTasks(
     SubBatchRef batch, const std::vector<Request>& request_list) {
     auto rdma_batch = dynamic_cast<RdmaSubBatch*>(batch);
@@ -559,9 +568,7 @@ Status RdmaTransport::submitTransferTasks(
         rdma_batch->max_size)
         return Status::TooManyRequests("Exceed batch capacity" LOC_MARK);
 
-    const uint64_t default_block_size = params_->workers.block_size;
-    const uint64_t single_nic_block_size =
-        params_->workers.single_nic_block_size;
+    const size_t default_block_size = params_->workers.block_size;
     const int num_workers = params_->workers.num_workers;
     const size_t steady_watermark = params_->endpoint.max_qp_wr;
     // Lower first-flush watermark to reduce worker first-post latency
@@ -600,19 +607,7 @@ Status RdmaTransport::submitTransferTasks(
     // Distribute starting worker across threads to avoid contention
     static std::atomic<int> g_caller_threads(0);
     thread_local int tl_caller_id = g_caller_threads.fetch_add(1);
-    thread_local int tl_last_worker = tl_caller_id;
-    auto worker_is_idle = [&](int worker) {
-        return slice_lists[worker].num_slices == 0 &&
-               workers_->inflightSlices(worker) == 0;
-    };
-    auto pick_worker = [&] {
-        const int last = tl_last_worker % num_workers;
-        for (int step = 0; step < num_workers; ++step) {
-            const int worker = (last + step) % num_workers;
-            if (worker_is_idle(worker)) return worker;
-        }
-        return (last + 1) % num_workers;
-    };
+    int next_worker_idx = tl_caller_id;
     for (auto& request : request_list) {
         bool flush_ready = false;
         auto opcode = request.opcode;
@@ -634,15 +629,8 @@ Status RdmaTransport::submitTransferTasks(
         task->cancel_requested.store(false, std::memory_order_relaxed);
         task->ref();  // Batch holds a reference to the task
 
-        const bool large_request_on_single_nic =
-            rdma_device_count_ == 1 &&
-            single_nic_block_size > default_block_size &&
-            request.length > default_block_size;
         const auto plan =
-            planRdmaSlices(request.length,
-                           large_request_on_single_nic ? single_nic_block_size
-                                                       : default_block_size,
-                           max_slice_count);
+            planRdmaSlices(request.length, default_block_size, max_slice_count);
         const uint64_t block_size = plan.block_size;
         const uint64_t num_slices = plan.count;
 
@@ -657,6 +645,12 @@ Status RdmaTransport::submitTransferTasks(
                     << "Device quota allocation failed: " << status.message();
             }
         }
+
+        const bool large_single_slice =
+            num_slices == 1 && request.length > kSmallSliceBytes;
+        if (large_single_slice)
+            next_worker_idx =
+                leastBusyWorker(*workers_, slice_lists, tl_caller_id);
 
         uint64_t offset = 0;
         for (uint64_t slice_idx = 0; slice_idx < num_slices; ++slice_idx) {
@@ -688,13 +682,13 @@ Status RdmaTransport::submitTransferTasks(
                 slice->charged_dev = slice->source_dev_id;
             }
             offset += length;
-            tl_last_worker = pick_worker();
-            const int part_id = tl_last_worker;
+            int part_id = next_worker_idx % num_workers;
             auto& list = slice_lists[part_id];
             auto& tail = slice_tails[part_id];
             list.num_slices++;
             if (static_cast<size_t>(list.num_slices) >= watermarks[part_id])
                 flush_ready = true;
+            next_worker_idx++;
             if (list.first) {
                 tail->next = slice;
                 tail = slice;

@@ -165,10 +165,6 @@ class RdmaTransportTestPeer {
         return transport.context_set_;
     }
 
-    static void setRdmaDeviceCount(RdmaTransport& transport, size_t count) {
-        transport.rdma_device_count_ = count;
-    }
-
     static void setNumWorkers(RdmaTransport& transport, int num_workers) {
         transport.params_->workers.num_workers = num_workers;
     }
@@ -768,39 +764,90 @@ TEST_F(RdmaMluSliceMetadataLifetimeTest,
     RdmaTransportTestPeer::releaseSliceQuota(*workers_, &next, 0, 0);
 }
 
-class RdmaSingleNicSliceTest : public RdmaSliceMetadataLifetimeTest,
-                               public ::testing::WithParamInterface<size_t> {};
+class RdmaWorkerChoiceTest : public RdmaSliceMetadataLifetimeTest {
+   protected:
+    static constexpr size_t kSmall = 4096;
+    static constexpr size_t kLarge = 256 * 1024;
 
-TEST_P(RdmaSingleNicSliceTest, OnlyOneNicCutsLargeRequestsIntoFewerSlices) {
-    const size_t nics = GetParam();
-    auto& params = RdmaTransportTestPeer::params(transport_)->workers;
-    params.block_size = 1024;
-    params.single_nic_block_size = 4096;
-    RdmaTransportTestPeer::setRdmaDeviceCount(transport_, nics);
-    ASSERT_TRUE(transport_.submitTransferTasks(batch_, {request_}).ok());
-    const auto* task = static_cast<RdmaSubBatch*>(batch_)->task_list.back();
-    EXPECT_EQ(task->num_slices, nics == 1 ? 1 : 4);
+    void SetUp() override {
+        RdmaSliceMetadataLifetimeTest::SetUp();
+        ASSERT_TRUE(transport_.freeSubBatch(batch_).ok());
+        RdmaTransportTestPeer::params(transport_)->workers.block_size = 1 << 20;
+        useWorkers(2);
+        ASSERT_TRUE(transport_.allocateSubBatch(batch_, 8).ok());
+    }
+
+    void useWorkers(int count) {
+        RdmaTransportTestPeer::destroyWorkerContexts(*workers_);
+        RdmaTransportTestPeer::params(transport_)->workers.num_workers = count;
+        RdmaTransportTestPeer::makeWorkerContexts(*workers_, count, true);
+    }
+
+    int submitAndGetFirstWorker(const std::vector<size_t>& lengths) {
+        std::vector<Request> requests;
+        for (size_t length : lengths) {
+            requests.push_back(request_);
+            requests.back().length = length;
+        }
+        auto* batch = static_cast<RdmaSubBatch*>(batch_);
+        const size_t first_task = batch->task_list.size();
+        EXPECT_TRUE(transport_.submitTransferTasks(batch_, requests).ok());
+        return firstWorkerOf(batch->task_list[first_task]);
+    }
+
+    int firstWorkerOf(const RdmaTask* task) {
+        for (auto* first : static_cast<RdmaSubBatch*>(batch_)->slice_chain)
+            for (auto* slice = first; slice; slice = slice->next)
+                if (slice->task == task &&
+                    slice->source_addr == task->request.source)
+                    return slice->owner_worker.load();
+        return -1;
+    }
+
+    void finishOneSliceOn(int worker) {
+        RdmaTransportTestPeer::addInflight(*workers_, worker, -1);
+    }
+};
+
+TEST_F(RdmaWorkerChoiceTest, LargeSliceReusesAnIdleWorkerAndLeavesABusyOne) {
+    const int first = submitAndGetFirstWorker({kLarge});
+    finishOneSliceOn(first);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), first);
+    EXPECT_NE(submitAndGetFirstWorker({kLarge}), first);
 }
 
-INSTANTIATE_TEST_SUITE_P(NicCounts, RdmaSingleNicSliceTest,
-                         ::testing::Values(1, 2, 8));
+TEST_F(RdmaWorkerChoiceTest, LargeSlicesUseOneWorkerPerSliceInFlight) {
+    useWorkers(6);
+    const int first = submitAndGetFirstWorker({kLarge});
+    const int second = submitAndGetFirstWorker({kLarge});
+    EXPECT_NE(second, first);
+    finishOneSliceOn(first);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), first);
+    finishOneSliceOn(second);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), second);
+}
 
-TEST_F(RdmaSliceMetadataLifetimeTest, ReusesAnIdleWorkerAndMovesOffABusyOne) {
-    ASSERT_TRUE(transport_.freeSubBatch(batch_).ok());
-    RdmaTransportTestPeer::destroyWorkerContexts(*workers_);
-    RdmaTransportTestPeer::params(transport_)->workers.num_workers = 2;
-    RdmaTransportTestPeer::makeWorkerContexts(*workers_, 2, true);
-    ASSERT_TRUE(transport_.allocateSubBatch(batch_, 4).ok());
-    auto submitAndGetWorker = [&] {
-        EXPECT_TRUE(transport_.submitTransferTasks(batch_, {request_}).ok());
-        return static_cast<RdmaSubBatch*>(batch_)
-            ->slice_chain.back()
-            ->owner_worker.load();
-    };
-    const int first = submitAndGetWorker();
-    RdmaTransportTestPeer::addInflight(*workers_, first, -1);
-    EXPECT_EQ(submitAndGetWorker(), first);
-    EXPECT_NE(submitAndGetWorker(), first);
+TEST_F(RdmaWorkerChoiceTest, SmallSlicesStayOnTheCallersWorker) {
+    const int home = submitAndGetFirstWorker({kSmall});
+    EXPECT_EQ(submitAndGetFirstWorker({kSmall}), home);
+    EXPECT_NE(submitAndGetFirstWorker({kLarge}), home);
+    EXPECT_EQ(submitAndGetFirstWorker({kSmall}), home);
+}
+
+TEST_F(RdmaWorkerChoiceTest, SeveralSlicesStartAtTheCallersWorker) {
+    const int home = submitAndGetFirstWorker({kSmall});
+    RdmaTransportTestPeer::params(transport_)->workers.block_size = 128 * 1024;
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), home);
+}
+
+TEST_F(RdmaWorkerChoiceTest, SmallSliceFollowsALargeOneToTheNextWorker) {
+    const int home = submitAndGetFirstWorker({kSmall});
+    finishOneSliceOn(home);
+    RdmaTransportTestPeer::addInflight(*workers_, 1 - home, 1);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge, kSmall}), home);
+    EXPECT_EQ(
+        firstWorkerOf(static_cast<RdmaSubBatch*>(batch_)->task_list.back()),
+        1 - home);
 }
 
 TEST_F(RdmaSliceMetadataLifetimeTest, AffinityRetryRechargesPinnedNic) {
@@ -2173,30 +2220,6 @@ TEST(RdmaSlicePlanTest, DegenerateInputsStayInRange) {
     EXPECT_GT(no_block.count, 0u);
     EXPECT_LE(no_block.count, 64u);
     EXPECT_EQ(walkPlan(no_block, 4096).size(), no_block.count);
-}
-
-TEST(RdmaSlicePlanTest, InstallRejectsNegativeSingleNicBlockSize) {
-    if (!IbvLoader::Instance().available()) {
-        GTEST_SKIP() << "libibverbs not loadable";
-    }
-    auto topology = std::make_shared<Topology>();
-    ASSERT_TRUE(topology
-                    ->parse(R"({"nics":[
-                    {"name":"mc-absent-rnic-0","type":0,"numa_node":0}]})")
-                    .ok());
-    for (int value : {-1, 0, 1 << 20}) {
-        auto conf = std::make_shared<Config>();
-        conf->set("transports/rdma/workers/single_nic_block_size", value);
-        RdmaTransport transport;
-        std::string segment_name = "single-nic-config";
-        const auto status =
-            transport.install(segment_name, nullptr, topology, conf);
-        const bool rejected = status.message().find("single_nic_block_size") !=
-                              std::string_view::npos;
-        EXPECT_EQ(rejected, value < 0) << value << ": " << status.ToString();
-        if (value < 0) EXPECT_TRUE(status.IsInvalidArgument());
-        if (status.ok()) transport.uninstall();
-    }
 }
 
 // ibv_query_port_speed() exists only in rdma-core >= 62. It must be resolved
