@@ -1310,7 +1310,8 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         }
 
         struct timeval timeout;
-        timeout.tv_sec = invalidation ? 0 : globalConfig().handshake_recv_timeout;
+        timeout.tv_sec =
+            invalidation ? 0 : globalConfig().handshake_recv_timeout;
         timeout.tv_usec = invalidation ? 250000 : 0;
         if (setsockopt(conn_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
                        sizeof(timeout)) ||
