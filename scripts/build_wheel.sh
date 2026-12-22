@@ -375,6 +375,7 @@ MIGRATED_PYTHON_MODULES=(
     engine.pyi
     engram.py
     structured_object_store.py
+    _structured_backend.py
     _structured_ranges.py
     _fast_copy.c
     http_metadata_server.py

@@ -1,7 +1,3 @@
----
-orphan: true
----
-
 # Shared NVMe KV Backend Design
 
 ## Overview
