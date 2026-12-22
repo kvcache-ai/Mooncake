@@ -1493,7 +1493,10 @@ int RdmaEndPoint::submitPostSend(
     return 0;
 }
 
-size_t RdmaEndPoint::getQPNumber() const { return qp_list_.size(); }
+size_t RdmaEndPoint::getQPNumber() const {
+    RWSpinlock::ReadGuard guard(lock_);
+    return qp_list_.size();
+}
 
 std::vector<uint32_t> RdmaEndPoint::qpNum() const {
     std::vector<uint32_t> ret;

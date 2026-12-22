@@ -102,11 +102,26 @@ class FIFOEndpointStore : public EndpointStore {
     }
 
     void testOnlyInsertWaiting(std::shared_ptr<RdmaEndPoint> ep) override;
+    // Test-only: push a pre-constructed endpoint into the active map so
+    // pointer-identity lookup/delete paths can be exercised without standing up
+    // an RDMA device.
+    void testOnlyInsertEndpoint(const std::string &peer_nic_path,
+                                std::shared_ptr<RdmaEndPoint> ep);
 
    private:
+    // Caller must hold write lock on endpoint_map_lock_. Removes one victim
+    // from active containers, moves it to waiting_list_, and returns it so the
+    // caller can invoke beginDestroy() outside the lock.
+    std::shared_ptr<RdmaEndPoint> evictEndpointLocked(
+        std::string *evicted_path = nullptr);
+
     RWSpinlock endpoint_map_lock_;
     std::unordered_map<std::string, std::shared_ptr<RdmaEndPoint>>
         endpoint_map_;
+    // Reverse index from raw pointer identity to peer_nic_path for active
+    // entries in endpoint_map_. Protected by endpoint_map_lock_. Never
+    // dereference the key pointer.
+    std::unordered_map<const RdmaEndPoint *, std::string> ptr_to_path_;
     std::unordered_map<std::string, std::list<std::string>::iterator> fifo_map_;
     std::list<std::string> fifo_list_;
 
@@ -152,11 +167,21 @@ class SIEVEEndpointStore : public EndpointStore {
                                 std::shared_ptr<RdmaEndPoint> ep);
 
    private:
+    // Caller must hold write lock on endpoint_map_lock_. Removes one victim
+    // from active containers, moves it to waiting_list_, and returns it so the
+    // caller can invoke beginDestroy() outside the lock.
+    std::shared_ptr<RdmaEndPoint> evictEndpointLocked(
+        std::string *evicted_path = nullptr);
+
     RWSpinlock endpoint_map_lock_;
     // The bool represents visited
     std::unordered_map<
         std::string, std::pair<std::shared_ptr<RdmaEndPoint>, std::atomic_bool>>
         endpoint_map_;
+    // Reverse index from raw pointer identity to peer_nic_path for active
+    // entries in endpoint_map_. Protected by endpoint_map_lock_. Never
+    // dereference the key pointer.
+    std::unordered_map<const RdmaEndPoint *, std::string> ptr_to_path_;
     std::unordered_map<std::string, std::list<std::string>::iterator> fifo_map_;
     std::list<std::string> fifo_list_;
 
