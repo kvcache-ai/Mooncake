@@ -1002,6 +1002,11 @@ class BucketStorageBackend : public StorageBackendInterface {
         size_t count, const std::function<bool(size_t)>& process) override;
     void StopOffloadWorkers() override;
 
+    // Executes independent per-disk I/O tasks using the backend's bounded
+    // worker pool, or runs inline when tasks.size() <= 1 or on single-disk
+    // configurations.
+    void RunDiskTasks(std::vector<std::function<void()>> tasks);
+
     tl::expected<int64_t, ErrorCode> OffloadStream(
         const std::string& key, uint64_t size, const StreamWriter& writer,
         CompleteHandler complete_handler,
@@ -1561,6 +1566,10 @@ class BucketStorageBackend : public StorageBackendInterface {
     void ReleaseDiskOwnerLocks();
 
     std::unique_ptr<ThreadPool> offload_write_pool_;
+    // Bounded multi-disk I/O pool (created in Init() when disk_paths_.size() >
+    // 1). Kept separate from offload_write_pool_ so background offload writes
+    // cannot head-of-line block foreground reads or deadlock nested calls.
+    std::unique_ptr<ThreadPool> disk_io_pool_;
     std::atomic<bool> test_datasync_failure_{false};
     std::atomic<size_t> last_aligned_copy_bytes_{0};
     std::atomic<bool> test_direct_io_unavailable_{false};

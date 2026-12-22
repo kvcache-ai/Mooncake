@@ -1,7 +1,3 @@
----
-orphan: true
----
-
 # Adaptive Congestion Control: Shared Core and Startup Configuration
 
 Classic TE RDMA connects the shared pressure/window controller to worker

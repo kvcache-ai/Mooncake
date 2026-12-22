@@ -58,6 +58,7 @@ std::optional<smem_bm_data_op_type> parseDataOpType(const std::string& str) {
     if (str == "device_sdma") return SMEMB_DATA_OP_SDMA;
     if (str == "device_rdma") return SMEMB_DATA_OP_DEVICE_RDMA;
     if (str == "host_rdma") return SMEMB_DATA_OP_HOST_RDMA;
+    if (str == "host_urma") return SMEMB_DATA_OP_HOST_URMA;
     if (str == "device_urma") return SMEMB_DATA_OP_DEVICE_URMA;
     if (str == "device_uboe") return SMEMB_DATA_OP_DEVICE_UBOE;
     return std::nullopt;

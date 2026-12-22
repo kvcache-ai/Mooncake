@@ -96,9 +96,33 @@ struct RdmaTask;
 using RdmaSliceStorage = Slab<RdmaSlice>;
 using RdmaTaskStorage = Slab<RdmaTask>;
 
+// The part of a Request the RDMA path reads once the task is submitted. A
+// whole Request is more than twice the size, and a task is written for every
+// request of a submit.
+struct RdmaTaskRequest {
+    Request::OpCode opcode{Request::READ};
+    int priority{PRIO_HIGH};
+    void* source{nullptr};
+    SegmentID target_id{0};
+    uint64_t target_offset{0};
+    size_t length{0};
+    uint64_t deadline_ns{0};
+
+    RdmaTaskRequest& operator=(const Request& request) {
+        opcode = request.opcode;
+        priority = request.priority;
+        source = request.source;
+        target_id = request.target_id;
+        target_offset = request.target_offset;
+        length = request.length;
+        deadline_ns = request.deadline_ns;
+        return *this;
+    }
+};
+
 struct RdmaTask {
     int num_slices;
-    Request request;
+    RdmaTaskRequest request;
     // Resolved by TransportSelector and copied from RdmaSubBatch. The
     // per-slice path runs later on worker threads, so it must carry the same
     // device policy as the aggregate allocation path.
