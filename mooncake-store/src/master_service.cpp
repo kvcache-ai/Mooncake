@@ -3568,6 +3568,36 @@ std::pair<TenantId, std::string> ResolveStandbyObject(
     return std::make_pair(std::move(tenant_id), std::move(user_key));
 }
 
+bool IsInvalidMemoryDescriptor(const Replica::Descriptor& desc,
+                               uint64_t object_size) {
+    if (!desc.is_memory_replica()) {
+        return false;
+    }
+    const auto& buffer = desc.get_memory_descriptor().buffer_descriptor;
+    return buffer.size_ != object_size || buffer.size_ == 0 ||
+           buffer.buffer_address_ >
+               std::numeric_limits<uintptr_t>::max() - buffer.size_;
+}
+
+bool HasOtherPotentiallyRecoverableReplica(const StandbyObjectEntry& entry,
+                                           size_t excluded_idx) {
+    for (size_t i = 0; i < entry.metadata.replicas.size(); ++i) {
+        if (i == excluded_idx) {
+            continue;
+        }
+        const auto& replica = entry.metadata.replicas[i];
+        if (replica.status == ReplicaStatus::REMOVED ||
+            replica.status == ReplicaStatus::FAILED) {
+            continue;
+        }
+        if (IsInvalidMemoryDescriptor(replica, entry.metadata.size)) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 struct MasterService::PreparedObject {
@@ -3629,13 +3659,18 @@ void MasterService::NoteLegacyStandbyRejection(LegacyRestoreContext& ctx,
 
 tl::expected<void, ErrorCode> MasterService::ValidateLegacyStandbyEntries(
     LegacyRestoreContext& ctx) {
+    std::unordered_set<std::string> duplicate_object_ids;
+    std::vector<std::pair<TenantId, std::string>> invalid_memory_remove_keys;
     for (const auto& entry : ctx.objects) {
         auto [tenant_id, user_key] = ResolveStandbyObject(entry);
         if (!tenant_id.IsValid()) {
             NoteLegacyStandbyRejection(ctx, entry, "invalid_tenant_id");
             continue;
         }
-        if (!ctx.object_ids.insert(tenant_id.MakeScopedKey(user_key)).second) {
+        const auto [object_id, inserted] =
+            ctx.object_ids.insert(tenant_id.MakeScopedKey(user_key));
+        if (!inserted) {
+            duplicate_object_ids.insert(*object_id);
             NoteLegacyStandbyRejection(ctx, entry, "duplicate_object");
             continue;
         }
@@ -3666,11 +3701,18 @@ tl::expected<void, ErrorCode> MasterService::ValidateLegacyStandbyEntries(
                 valid = false;
                 break;
             }
-            if (buffer.size_ != entry.metadata.size || buffer.size_ == 0 ||
-                buffer.buffer_address_ >
-                    std::numeric_limits<uintptr_t>::max() - buffer.size_) {
+            if (IsInvalidMemoryDescriptor(desc, entry.metadata.size)) {
                 NoteLegacyStandbyRejection(ctx, entry,
                                            "invalid_memory_descriptor");
+                // Only persist a key-level REMOVE when no other replica on
+                // this object could still be recovered, and when HaJournal
+                // writes under the entry's own tenant instead of collapsing a
+                // foreign tenant onto default.
+                if (!HasOtherPotentiallyRecoverableReplica(entry, desc_idx) &&
+                    (enable_multi_tenants_ || tenant_id.IsDefault())) {
+                    invalid_memory_remove_keys.emplace_back(tenant_id,
+                                                            user_key);
+                }
                 valid = false;
                 break;
             }
@@ -3691,6 +3733,16 @@ tl::expected<void, ErrorCode> MasterService::ValidateLegacyStandbyEntries(
             ctx.pending_ranges[segment].emplace_back(addr, size, owner,
                                                      desc_idx);
         }
+    }
+
+    // Another entry for the same key may be valid. A structural rejection
+    // alone cannot justify a key-level REMOVE for an ambiguous identity.
+    std::erase_if(invalid_memory_remove_keys, [&](const auto& key) {
+        return duplicate_object_ids.contains(
+            key.first.MakeScopedKey(key.second));
+    });
+    for (auto& key : invalid_memory_remove_keys) {
+        ctx.repair_remove_keys.push_back(std::move(key));
     }
 
     // Overlap is ambiguity, not recency: the promotion context carries no
@@ -4297,7 +4349,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // Objects skipped because the live index already holds them are not
     // losses: their state is present, just not from this snapshot.
     size_t already_existing_count = 0;
-    // Conflict-derived discards become durable repair records after the index
+    // Permanent discards become durable repair records after the index
     // installs, so a later promotion cannot replay them: full drops as
     // key-level REMOVE, partial discards as a canonical PUT_END carrying only
     // the survivors.
@@ -4582,7 +4634,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    // Durable repair for conflict-derived discards: a later promotion must
+    // Durable repair for permanent discards: a later promotion must
     // not replay what this one dropped. The whole repair set goes out as one
     // indivisible batch record (REMOVE for full drops, canonical PUT_END
     // carrying only the survivors for partial ones), and the restore fails
@@ -4597,7 +4649,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // unrepaired, so the restore fails explicitly instead.
     if ((!repair_remove_keys.empty() || !repair_canonical_keys.empty()) &&
         ha_journal_.IsEnabled() && !ha_journal_.IsActive()) {
-        LOG(ERROR) << "RestoreFromStandbySnapshot: conflict discards need "
+        LOG(ERROR) << "RestoreFromStandbySnapshot: permanent discards need "
                       "durable repair but no OpLog writer is available; "
                       "failing the restore";
         rollback_restored_state();
