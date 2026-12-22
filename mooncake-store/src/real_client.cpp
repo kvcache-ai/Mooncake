@@ -1190,7 +1190,6 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     const std::string &hostname = local_hostname;
     bool user_specified_port = hasExplicitPort(hostname);
 
-    std::shared_ptr<Client> created_client;
     if (user_specified_port) {
         // User specified port, no retry needed
         this->local_hostname = local_hostname;
@@ -1206,12 +1205,14 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                        << toString(failure.code);
             return tl::unexpected(failure.code);
         }
-        created_client = std::move(client_result.value());
+        std::unique_lock lifetime_lock(teardown_mutex_);
+        client_ = std::move(client_result.value());
     } else {
         // Retry when no local port can be reserved or the metadata service
         // rejects a duplicate rpc_meta key. Other setup errors are not fixed
         // by selecting another Store endpoint.
         const auto auto_port_config = ClientAutoPortConfig::FromEnvironment();
+        bool success = false;
         ErrorCode last_error = ErrorCode::INTERNAL_ERROR;
 
         for (int retry = 0; retry < auto_port_config.max_retries; ++retry) {
@@ -1236,7 +1237,11 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 device_name, resolved_master_server_addr, transfer_engine,
                 {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator);
             if (client_result) {
-                created_client = std::move(client_result.value());
+                {
+                    std::unique_lock lifetime_lock(teardown_mutex_);
+                    client_ = std::move(client_result.value());
+                }
+                success = true;
                 LOG(INFO) << "Successfully created client on port " << port
                           << " after " << (retry + 1) << " attempt(s)";
                 break;
@@ -1261,17 +1266,12 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
-        if (!created_client) {
+        if (!success) {
             LOG(ERROR) << "Failed to create client after "
                        << auto_port_config.max_retries
                        << " retries: error=" << toString(last_error);
             return tl::unexpected(last_error);
         }
-    }
-
-    {
-        std::unique_lock lifetime_lock(teardown_mutex_);
-        client_ = std::move(created_client);
     }
 
     if (egm_config.enabled && !client_->HasClassicTransport("nvlink")) {
