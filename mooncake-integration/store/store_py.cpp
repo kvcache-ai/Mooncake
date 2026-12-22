@@ -53,16 +53,8 @@ namespace py = nanobind;
 namespace mooncake {
 namespace {
 #ifdef MOONCAKE_STORE_COMPRESSION
-compression::Backend compression_backend(const std::string &name) {
-    if (name == "cpu") return compression::Backend::Cpu;
-    if (name == "qat") return compression::Backend::Qat;
-    throw std::invalid_argument("KV backend must be 'cpu' or 'qat'");
-}
-
-std::string compressed_storage_key(const std::string &key) {
-    if (key.empty()) throw std::invalid_argument("KV key must be nonempty");
-    return "__mc_codec__/deflate-raw-v1/" + key;
-}
+using compression::compressed_storage_key;
+using compression::compression_backend;
 
 std::string compression_result(compression::Result result,
                                std::optional<size_t> index = std::nullopt) {
@@ -3632,6 +3624,37 @@ NB_MODULE(_store, m) {
                 return decode_compressed(handle, engine, max_output);
             },
             py::arg("key"), py::arg("max_output"), py::arg("backend") = "cpu")
+        .def(
+            "get_compressed_into",
+            [](MooncakeStorePyWrapper &self, const std::string &key,
+               uintptr_t buffer_ptr, size_t capacity,
+               const std::string &backend) {
+                MooncakeStorePyWrapper::KvOperation op(self);
+                py::gil_scoped_release release;
+                return op.client->get_compressed_into(
+                    key, reinterpret_cast<void *>(buffer_ptr), capacity,
+                    backend);
+            },
+            py::arg("key"), py::arg("buffer_ptr"), py::arg("capacity"),
+            py::arg("backend") = "cpu")
+        .def(
+            "batch_get_compressed_into",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys,
+               const std::vector<uintptr_t> &buffer_ptrs,
+               const std::vector<size_t> &capacities,
+               const std::string &backend) {
+                MooncakeStorePyWrapper::KvOperation op(self);
+                py::gil_scoped_release release;
+                std::vector<void *> buffers;
+                buffers.reserve(buffer_ptrs.size());
+                for (auto ptr : buffer_ptrs)
+                    buffers.push_back(reinterpret_cast<void *>(ptr));
+                return op.client->batch_get_compressed_into(
+                    keys, buffers, capacities, backend);
+            },
+            py::arg("keys"), py::arg("buffer_ptrs"), py::arg("capacities"),
+            py::arg("backend") = "cpu")
         .def(
             "put_compressed_batch",
             [](MooncakeStorePyWrapper &self, std::vector<std::string> keys,

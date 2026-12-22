@@ -189,6 +189,43 @@ def check_batch_error(store, prefix):
             assert store.remove(store.compressed_storage_key(key), True) == 0
 
 
+def check_compressed_into(store, prefix, backend):
+    key = prefix + "into"
+    bad = prefix + "bad-crc"
+    value = bytes(32768 * 9) + b"tail"
+    size = len(value)
+    assert store.put_compressed(key, value, "cpu") == 0
+    frame = bytearray(store.get(store.compressed_storage_key(key)))
+    frame[12] ^= 1
+    assert store.put(store.compressed_storage_key(bad), bytes(frame)) == 0
+    try:
+        targets = [ctypes.create_string_buffer(size + 2) for _ in range(5)]
+        pointers = [ctypes.addressof(target) + 1 for target in targets]
+        assert store.get_compressed_into(key, pointers[0], size, backend) == size
+        assert targets[0].raw == b"\0" + value + b"\0"
+        assert store.get_compressed_into(key, 0, size, backend) < 0
+        assert store.batch_get_compressed_into([], [], [], backend) == []
+        results = store.batch_get_compressed_into(
+            [key, prefix + "absent", key, bad, key],
+            pointers,
+            [size, size, size - 1, size, size + 1],
+            backend,
+        )
+        assert results[0] == results[4] == size, results
+        assert all(code < 0 for code in results[1:4]), results
+        assert targets[1].raw == targets[2].raw == bytes(size + 2)
+        assert targets[4].raw == b"\0" + value + b"\0"
+        try:
+            store.batch_get_compressed_into([key], [], [size], backend)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted mismatched output arrays")
+    finally:
+        for name in (key, bad):
+            assert store.remove(store.compressed_storage_key(name), True) == 0
+
+
 def check_active_close(store, prefix):
     if sys.version_info < (3, 12):
         return
@@ -366,6 +403,9 @@ def main():
     try:
         check_mutable_inputs(store, prefix)
         check_batch_error(store, prefix)
+        for backend in args.backends:
+            if backend != "raw":
+                check_compressed_into(store, prefix, backend)
         check_active_close(store, prefix)
         if args.threads:
             concurrent_matrix(store, args)

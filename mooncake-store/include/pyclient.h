@@ -382,6 +382,15 @@ class PyClient {
     virtual int64_t get_into(const std::string &key, void *buffer,
                              size_t size) = 0;
 
+    int64_t get_compressed_into(const std::string &key, void *buffer,
+                                size_t capacity,
+                                const std::string &backend = "cpu");
+    std::vector<int64_t> batch_get_compressed_into(
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers,
+        const std::vector<size_t> &capacities,
+        const std::string &backend = "cpu");
+
     // query_result_cache is optional and is only used to reuse fresh
     // batch_query() results for this read; callers still do not provide any
     // replica-selection or ranged-read metadata directly.

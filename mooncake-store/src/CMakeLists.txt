@@ -831,6 +831,11 @@ add_library(
   $<TARGET_OBJECTS:mooncake_store_client_objects>
   $<TARGET_OBJECTS:mooncake_store_client_heavy_objects>)
 target_include_directories(mooncake_store PUBLIC ${MOONCAKE_STORE_INCLUDE_DIRS})
+target_sources(mooncake_store PRIVATE compression/client.cpp)
+if(TARGET mooncake_compression)
+  target_compile_definitions(mooncake_store PRIVATE MOONCAKE_STORE_COMPRESSION)
+  target_link_libraries(mooncake_store PRIVATE mooncake_compression)
+endif()
 target_link_libraries(
   mooncake_store
   PUBLIC Mooncake::boost

@@ -11,13 +11,15 @@ record.
 Build with `-DWITH_STORE=ON` and `-DSTORE_USE_COMPRESSION=ON` (zlib only) or
 `-DSTORE_USE_QAT=ON` (zlib plus qatlib). Both are off by default. QAT needs a
 provisioned DC-capable VF, qatlib headers, `libqat` and `libusdm`. A failed QAT
-operation raises; there is no silent software retry.
+operation reports an error; there is no silent software retry.
 
 The C++ API in `compression/block_codec.h` accepts arbitrary byte strings.
 `mooncake::compression::Encode` and `Decode` return
 `tl::expected<std::string, ErrorCode>`. Check the result before accessing it.
 In particular, an oversized output returns `BUFFER_OVERFLOW` and a CRC mismatch
-returns `CHECKSUM_MISMATCH`. The Python bindings translate errors to exceptions.
+returns `CHECKSUM_MISMATCH`. `DecodeInto` uses a caller-owned host destination
+and returns `tl::expected<size_t, ErrorCode>`. Python reads returning bytes
+translate codec errors to exceptions; direct reads return per-object codes.
 The codec does not infer tensor layout, dtype, or quantization parameters.
 
 ## Namespace
@@ -71,8 +73,8 @@ length, decides how the reader handles it.
   Synchronize native writers that can modify the buffer without the GIL.
 - One batch may mix raw and deflate chunks and objects. Each object is decoded
   independently.
-- Out of scope for v1: range reads, zero-copy descriptors, `get_into` into caller
-  buffers, device buffers and P/D transfer. `get_compressed` reads the whole stored
+- Out of scope for v1: range reads, zero-copy descriptors, transparent decoding
+  by raw `get_into`, device buffers and P/D transfer. `get_compressed` reads the whole stored
   object through `get_buffer`, which also covers objects evicted to DISK,
   LOCAL_DISK or DFS. Do not use range or descriptor APIs on the physical key;
   they return stored bytes.
@@ -94,7 +96,31 @@ mismatch or output limit violation, the batch raises instead of returning a
 partial list. The exception identifies the zero-based position in `keys`, e.g.
 `get_compressed_batch: item[2]: compressed object checksum mismatch`.
 
-While any of the four compressed read/write calls is active, `close()` raises
+For preallocated host memory, `PyClient` and the Python bindings also expose:
+
+```python
+import ctypes
+
+target = ctypes.create_string_buffer(len(payload))
+address = ctypes.addressof(target)
+assert store.get_compressed_into("block-42", address, len(target)) == len(payload)
+assert store.batch_get_compressed_into(
+  ["block-42"], [address], [len(target)], backend="qat"
+) == [len(payload)]
+```
+
+Pass writable, non-overlapping contiguous host addresses and byte capacities.
+Keep them valid and exclusively owned until return. Both methods default to
+`cpu`. Each result is the logical byte count (including zero for an empty
+object) or a negative Store error. A missing handle maps to `OBJECT_NOT_FOUND`.
+Batch results follow input order; one failed decode does not stop later items.
+Invalid backend names, empty keys and unequal array lengths raise `ValueError`
+in Python. Insufficient capacity fails before writing. A later failure such as
+a CRC mismatch may leave modified bytes: publish only successful results.
+The encoded record still uses a Store buffer and QAT uses DMA staging, but no
+full decoded string or Python `bytes` is constructed by these reads.
+
+While any compressed read/write call is active, `close()` raises
 `RuntimeError` without tearing down the client. Retry after all calls return.
 This guard does not cover ordinary `put`/`get` or other Store methods. Callers
 must coordinate those operations with shutdown and initialization themselves.
