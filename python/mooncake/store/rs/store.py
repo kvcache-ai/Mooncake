@@ -1116,6 +1116,8 @@ def _tensor_from_read_result(result, *, owner):
     if dtype_str is None:
         raise ValueError(f"unsupported dtype code: {result.dtype}")
     torch_dtype = getattr(torch, dtype_str)
+    if result.data_bytes == 0:
+        return torch.empty(result.shape, dtype=torch_dtype)
     numel = 1
     for d in result.shape:
         numel *= d
