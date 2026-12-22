@@ -173,9 +173,8 @@ class PrefixCacheTable {
 
     std::shared_ptr<ContextState> LoadContextState(
         const ContextKey& context) const;
-    std::string StoreSharedWithState(
-        const std::shared_ptr<ContextState>& state,
-        const SharedMutation& mutation);
+    std::string StoreSharedWithState(const std::shared_ptr<ContextState>& state,
+                                     const SharedMutation& mutation);
 
     mutable std::shared_mutex context_map_mutex_;
     std::unordered_map<ContextKey, std::shared_ptr<ContextState>> contexts_;
