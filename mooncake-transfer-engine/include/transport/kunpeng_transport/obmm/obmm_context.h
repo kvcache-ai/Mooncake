@@ -41,12 +41,7 @@ namespace mooncake {
 struct ObmmMapping {
     // Identifies the device node behind a path, so a node the deployment
     // replaced at the same path is not mistaken for the mapped one.
-    struct Identity {
-        uint64_t dev = 0;
-        uint64_t ino = 0;
-        uint64_t rdev = 0;
-        bool operator==(const Identity&) const = default;
-    };
+    using Identity = obmm::NodeIdentity;
 
     ObmmMapping(std::string path, Identity identity, void* base, size_t size);
     ~ObmmMapping();
@@ -59,16 +54,21 @@ struct ObmmMapping {
     const size_t size;
     // Set when an access through this mapping raised SIGBUS: the memory
     // behind it is gone, and no further copy uses the mapping.
-    std::atomic<bool> failed{false};
+    mutable std::atomic<bool> failed{false};
 };
 
 // Remote-access token published in BufferDesc::tseg for a buffer that lies
-// inside a local OBMM device mapping: "obmm:<device path>:<offset in device>".
+// inside a local OBMM device mapping:
+// "obmm:<device path>:<offset in device>:<boot ID>". The boot ID is the one
+// in the header of the exporting device when the buffer is published, so a
+// descriptor cannot be mistaken for one of an earlier run of the exporter.
 struct ObmmSegmentToken {
     std::string device;
     uint64_t offset = 0;
+    uint64_t boot_id = 0;
 
     std::string encode() const;
+    // A token without a boot ID is not accepted.
     static std::optional<ObmmSegmentToken> parse(const std::string& token);
 };
 
@@ -203,8 +203,10 @@ class ObmmContext : public UbContext {
     };
     struct Resolved {
         std::shared_ptr<ObmmMapping> mapping;
-        // What the exporter named in the handshake for the device behind
-        // `mapping`; the device header must still show it around every copy.
+        // The boot ID the descriptor of `source` names for the device behind
+        // `mapping`, which the exporter confirmed and the device header
+        // showed when the buffer was resolved; the header must still show
+        // it around every copy.
         uint64_t boot_id;
         uint64_t buffer_addr;
         uint64_t device_offset;
@@ -215,9 +217,12 @@ class ObmmContext : public UbContext {
     struct ResolvedSegment {
         std::shared_ptr<const UbTransport::SegmentDesc> source;
         std::vector<Resolved> buffers;
+        // Steady clock nanoseconds of the last submit that used the buffers.
+        mutable std::atomic<int64_t> last_used_ns{0};
     };
-    // A target whose last resolve failed, and why.
+    // A target whose last resolve of `source` failed, and why.
     struct ResolveFailure {
+        std::shared_ptr<const UbTransport::SegmentDesc> source;
         std::chrono::steady_clock::time_point at;
         std::string error;
     };
@@ -263,12 +268,17 @@ class ObmmContext : public UbContext {
     // mapping_idle_; a mirror no mapping refers to is unmapped, which lets
     // the deployment unimport the device.
     void sweepIdleResolved();
-    std::optional<ResolvedSegment> buildResolved(
-        std::shared_ptr<UbTransport::SegmentDesc> desc, std::string& error);
+    // Fills the resolved buffers of `desc`; false and sets `error` when one
+    // of them cannot be resolved. Fills `out` in place, since ResolvedSegment
+    // cannot be moved.
+    bool buildResolved(std::shared_ptr<UbTransport::SegmentDesc> desc,
+                       ResolvedSegment& out, std::string& error);
     // Asks the exporter of `device` whether it still exports it and checks
-    // that `mirror` shows that device: same size, and a header whose boot ID
-    // equals the one the exporter reports. Returns false and sets `error`
-    // when the peer rejects, cannot be reached, or the mirror differs.
+    // that `mirror` shows the device the exporter describes: same size, and
+    // a header with the boot ID `boot_id`, which the descriptor of the buffer
+    // names and which the exporter must report as well. Returns false and
+    // sets `error` when the peer rejects, reports another run, cannot be
+    // reached, or the mirror differs.
     bool verifyMirror(const std::string& server_name, const std::string& device,
                       const ObmmMapping& mirror, uint64_t& boot_id,
                       std::string& error);
@@ -284,7 +294,9 @@ class ObmmContext : public UbContext {
     std::unique_ptr<ObmmCopyPool> copy_pool_;
     size_t parallel_threshold_ = 0;
     std::chrono::steady_clock::duration mapping_idle_{};
-    std::chrono::steady_clock::time_point last_sweep_{};
+    // Steady clock nanoseconds of the last idle sweep; compare-and-swap
+    // decides which submit runs the next one.
+    std::atomic<int64_t> last_sweep_ns_{0};
     std::string local_host_;
 
     mutable std::shared_mutex region_mutex_;
@@ -294,16 +306,20 @@ class ObmmContext : public UbContext {
     std::mutex mapping_mutex_;
     std::unordered_map<std::string, std::weak_ptr<ObmmMapping>> mappings_;
 
-    // Guarded by resolve_mutex_.
+    // Guarded by resolve_mutex_: resolved_ is read under the shared lock, and
+    // the other two maps only under the exclusive one.
     std::unordered_map<SegmentID, std::shared_ptr<const ResolvedSegment>>
         resolved_;
-    std::unordered_map<SegmentID, std::chrono::steady_clock::time_point>
-        resolved_used_;
     std::unordered_map<SegmentID, ResolveFailure> resolve_failed_;
     std::shared_mutex resolve_mutex_;
 
     int outstanding_ = 0;
 };
+
+// For tests only: removes the SIGBUS handler of the backend until the next
+// copy through a device mapping installs it again, so that a test can
+// install a handler of its own and see the backend's handler chain to it.
+void resetObmmBusHandlerForTest();
 
 // Connectionless: an OBMM transfer is a CPU copy and has no queue pair.
 class ObmmEndPoint : public UbEndPoint {

@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <glog/logging.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -80,10 +81,14 @@ inline bool validDeviceHeader(const DeviceHeader& header) {
 }
 
 // Stores magic last, so a reader that races with the writer sees either no
-// header or a complete one. The caller owns the device (see
-// acquireDeviceLock()) and maps its first page.
+// header or a complete one; magic is cleared first, so that a header left by
+// an earlier owner is not taken for the new one while it is being replaced.
+// The caller owns the device (see acquireDeviceLock()) and maps its first
+// page.
 inline void writeDeviceHeader(void* base, uint64_t boot_id, int32_t pid) {
     auto* header = static_cast<DeviceHeader*>(base);
+    header->magic = 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     header->boot_id = boot_id;
     header->pid = pid;
     header->version = kDeviceHeaderVersion;
@@ -154,12 +159,29 @@ inline int openDevice(const std::string& path) {
     return open(path.c_str(), O_RDWR | O_CLOEXEC | O_SYNC);
 }
 
-// The exclusive owner of an exported device: holds an flock() on an open file
-// description until the last reference is dropped, which is when the device
-// is released. Closing the descriptor releases the lock.
+// Identifies the device node behind a path, so that a node the deployment
+// replaced at the same path is not mistaken for the mapped or locked one.
+struct NodeIdentity {
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    uint64_t rdev = 0;
+    bool operator==(const NodeIdentity&) const = default;
+};
+
+inline NodeIdentity identityOf(const struct stat& st) {
+    return NodeIdentity{static_cast<uint64_t>(st.st_dev),
+                        static_cast<uint64_t>(st.st_ino),
+                        static_cast<uint64_t>(st.st_rdev)};
+}
+
+// The exclusive owner of an exported device node: holds an flock() on an open
+// file description until the last reference is dropped, which is when the
+// device is released. Closing the descriptor releases the lock. A forked
+// child inherits the descriptor, so the device stays locked until the child
+// exits as well.
 struct DeviceLock {
-    DeviceLock(std::string device_path, int descriptor)
-        : path(std::move(device_path)), fd(descriptor) {}
+    DeviceLock(std::string device_path, int descriptor, NodeIdentity node)
+        : path(std::move(device_path)), fd(descriptor), identity(node) {}
     ~DeviceLock() {
         if (fd >= 0) close(fd);
     }
@@ -168,6 +190,7 @@ struct DeviceLock {
 
     const std::string path;
     const int fd;
+    const NodeIdentity identity;
     // The process that took the lock; a forked child shares the lock but
     // does not own the device.
     const pid_t pid = getpid();
@@ -198,26 +221,36 @@ inline std::map<std::string, std::weak_ptr<DeviceLock>>& deviceLocks() {
 }
 
 // A device belongs to one process. Returns the lock this process already
-// holds on `path`, or takes it; returns nullptr and sets `error` when another
-// process holds it or the device cannot be opened. The allocator and the
-// transport of one process share one lock, although each opens the device
-// itself.
+// holds on the node behind `path`, or takes it; returns nullptr and sets
+// `error` when another process holds it or the device cannot be opened. The
+// allocator and the transport of one process share one lock, although each
+// opens the device itself. The lock is matched by node, not by path: when a
+// path names a new node, that node is locked and gets its own header.
 inline std::shared_ptr<DeviceLock> acquireDeviceLock(const std::string& path,
                                                      std::string& error) {
     std::lock_guard<std::mutex> lock(deviceLockMutex());
     auto& locks = deviceLocks();
-    auto it = locks.find(path);
-    if (it != locks.end()) {
-        auto held = it->second.lock();
-        if (held && held->pid == getpid()) return held;
-        // A forked child inherits the entry, but the lock belongs to its
-        // parent: take the lock anew below.
-        locks.erase(it);
-    }
     const int fd = openDevice(path);
     if (fd < 0) {
         error = std::string("cannot open it: ") + std::strerror(errno);
         return nullptr;
+    }
+    struct stat st{};
+    if (fstat(fd, &st)) {
+        error = std::string("cannot stat it: ") + std::strerror(errno);
+        close(fd);
+        return nullptr;
+    }
+    auto it = locks.find(path);
+    if (it != locks.end()) {
+        auto held = it->second.lock();
+        // A forked child inherits the entry, but the lock belongs to its
+        // parent: take the lock anew below.
+        if (held && held->pid == getpid() && held->identity == identityOf(st)) {
+            close(fd);
+            return held;
+        }
+        locks.erase(it);
     }
     if (flock(fd, LOCK_EX | LOCK_NB)) {
         const int saved = errno;
@@ -226,7 +259,7 @@ inline std::shared_ptr<DeviceLock> acquireDeviceLock(const std::string& path,
                                      : std::strerror(saved);
         return nullptr;
     }
-    auto device_lock = std::make_shared<DeviceLock>(path, fd);
+    auto device_lock = std::make_shared<DeviceLock>(path, fd, identityOf(st));
     locks[path] = device_lock;
     return device_lock;
 }

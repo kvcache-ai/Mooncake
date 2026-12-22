@@ -35,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -82,6 +83,10 @@ class UbObmmTestPeer {
         auto* pool = context(transport)->copy_pool_.get();
         return pool ? pool->jobs() : 0;
     }
+    // The boot ID the transport's exporter run writes into its tokens.
+    static uint64_t bootId(UbTransport& transport) {
+        return context(transport)->device_lock_->boot_id;
+    }
 };
 
 namespace {
@@ -110,6 +115,17 @@ class SharedStore : public MetadataStoragePlugin {
         std::lock_guard<std::mutex> lock(mutex_);
         store_.erase(key);
         return true;
+    }
+    // The key of the stored value whose JSON mentions `segment_name`.
+    std::optional<std::string> keyHolding(const std::string& segment_name) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& entry : store_) {
+            if (entry.second.isObject() && entry.second["name"].isString() &&
+                entry.second["name"].asString() == segment_name) {
+                return entry.first;
+            }
+        }
+        return std::nullopt;
     }
 
    private:
@@ -198,6 +214,8 @@ class ScopedEnv {
 
 class TempDevice {
    public:
+    // Takes over a file the test created at `path`.
+    explicit TempDevice(const std::string& path) : path_(path) {}
     explicit TempDevice(size_t size = kDeviceSize) {
         char path[] = "/tmp/obmm_shmdev_testXXXXXX";
         int fd = mkstemp(path);
@@ -286,6 +304,7 @@ struct Node {
     char* at(size_t device_offset) const {
         return pool_ + device_offset - obmm::kDeviceHeaderSize;
     }
+    uint64_t boot_id() const { return UbObmmTestPeer::bootId(*transport); }
 
     int registerBuffer(void* addr, size_t len) {
         return transport->registerLocalMemory(addr, len, "cpu:0", true);
@@ -367,15 +386,19 @@ class UbObmmTest : public ::testing::Test {
 };
 
 TEST(ObmmSegmentTokenTest, RoundTripsAndRejectsMalformedTokens) {
-    ObmmSegmentToken token{"/dev/obmm_shmdev12", 6291456};
+    ObmmSegmentToken token{"/dev/obmm_shmdev12", 6291456, 0x1234'5678};
     auto parsed = ObmmSegmentToken::parse(token.encode());
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed->device, "/dev/obmm_shmdev12");
     EXPECT_EQ(parsed->offset, 6291456u);
+    EXPECT_EQ(parsed->boot_id, 0x1234'5678u);
 
-    for (const char* bad :
-         {"", "local", "obmm:", "obmm::12", "obmm:/dev/x",
-          "obmm:/dev/x:", "obmm:/dev/x:12a", "urma:/dev/x:1"}) {
+    // A token without a boot ID is not accepted: it cannot be tied to one
+    // run of the exporter.
+    for (const char* bad : {"", "local", "obmm:", "obmm::12", "obmm:/dev/x",
+                            "obmm:/dev/x:", "obmm:/dev/x:12", "obmm:/dev/x:12a",
+                            "obmm:/dev/x:12:", "obmm:/dev/x:12:0",
+                            "obmm:/dev/x::12", "urma:/dev/x:1"}) {
         SCOPED_TRACE(bad);
         EXPECT_FALSE(ObmmSegmentToken::parse(bad).has_value());
     }
@@ -711,7 +734,8 @@ TEST_F(UbObmmTest, FollowsRepublishedSegment) {
     moved.name = "cpu:0";
     moved.addr = buffer_addr;
     moved.length = 1 << 20;
-    moved.tseg.push_back(ObmmSegmentToken{dev_b.path(), 4 << 20}.encode());
+    moved.tseg.push_back(
+        ObmmSegmentToken{dev_b.path(), 4 << 20, b.boot_id()}.encode());
     desc->buffers = {moved};
     desc->rebuildBufferRangeIndex();
     ASSERT_EQ(b.metadata->addLocalSegment(LOCAL_SEGMENT_ID, "10.0.0.2:12001",
@@ -815,7 +839,8 @@ TEST_F(UbObmmTest, IgnoresDevicesThePeerMapDoesNotList) {
     // B republishes its buffer as living in a device it does not own.
     auto desc = std::make_shared<TransferMetadata::SegmentDesc>(
         *b.metadata->getSegmentDescByID(LOCAL_SEGMENT_ID));
-    desc->buffers.at(0).tseg = {ObmmSegmentToken{victim.path(), 0}.encode()};
+    desc->buffers.at(0).tseg = {
+        ObmmSegmentToken{victim.path(), 0, b.boot_id()}.encode()};
     desc->rebuildBufferRangeIndex();
     ASSERT_EQ(b.metadata->addLocalSegment(LOCAL_SEGMENT_ID, "10.0.0.1:12002",
                                           std::move(desc)),
@@ -1204,11 +1229,32 @@ TEST_F(UbObmmTest, SecondProcessCannotExportTheDevice) {
     ub_free_memory(allocation);
 }
 
+// The restarted exporter (10.0.0.2) publishes the buffer that lived at
+// `buffer_addr` as living at device offset 4 MiB of `dev`, with the boot ID
+// of its own run.
+void publishMovedBuffer(Node& b, const TempDevice& dev, uint64_t buffer_addr) {
+    auto desc = std::make_shared<TransferMetadata::SegmentDesc>(
+        *b.metadata->getSegmentDescByID(LOCAL_SEGMENT_ID));
+    TransferMetadata::BufferDesc moved;
+    moved.name = "cpu:0";
+    moved.addr = buffer_addr;
+    moved.length = 1 << 20;
+    moved.tseg.push_back(
+        ObmmSegmentToken{dev.path(), 4 << 20, b.boot_id()}.encode());
+    desc->buffers = {moved};
+    desc->rebuildBufferRangeIndex();
+    ASSERT_EQ(b.metadata->addLocalSegment(LOCAL_SEGMENT_ID, "10.0.0.2:12001",
+                                          std::move(desc)),
+              0);
+    ASSERT_EQ(b.metadata->updateLocalSegmentDesc(), 0);
+}
+
 // After the exporter restarts, a reader that still holds the old descriptor
-// must not read or write the memory it names: the device header tells that
-// the exporter changed, the copies fail, and the next transfer follows the
-// descriptor the restarted exporter published, without a forced refresh.
-TEST_F(UbObmmTest, StaleDescriptorFailsAfterExporterRestart) {
+// must not write the memory it names: the tokens of the descriptor name the
+// boot ID of the earlier run, so the exporter's answer no longer matches,
+// the copy fails, and the next transfer follows the descriptor the restarted
+// exporter published, without a forced refresh.
+TEST_F(UbObmmTest, StaleWriteFailsAfterExporterRestart) {
     TempDevice dev_a, dev_b;
     ScopedEnv peer_map("MC_UB_OBMM_PEER_MAP",
                        "10.0.0.2:" + dev_b.path() + "=" + dev_b.path());
@@ -1232,23 +1278,9 @@ TEST_F(UbObmmTest, StaleDescriptorFailsAfterExporterRestart) {
         ASSERT_EQ(status.s, TransferStatusEnum::COMPLETED);
     }
 
-    // The restarted exporter publishes the same address range, now backed
-    // by the device at offset 4 MiB.
     Node b(store_, network_, "10.0.0.2:12001", dev_b.path());
     ASSERT_EQ(b.install_rc, 0);
-    auto desc = std::make_shared<TransferMetadata::SegmentDesc>(
-        *b.metadata->getSegmentDescByID(LOCAL_SEGMENT_ID));
-    TransferMetadata::BufferDesc moved;
-    moved.name = "cpu:0";
-    moved.addr = buffer_addr;
-    moved.length = 1 << 20;
-    moved.tseg.push_back(ObmmSegmentToken{dev_b.path(), 4 << 20}.encode());
-    desc->buffers = {moved};
-    desc->rebuildBufferRangeIndex();
-    ASSERT_EQ(b.metadata->addLocalSegment(LOCAL_SEGMENT_ID, "10.0.0.2:12001",
-                                          std::move(desc)),
-              0);
-    ASSERT_EQ(b.metadata->updateLocalSegmentDesc(), 0);
+    publishMovedBuffer(b, dev_b, buffer_addr);
     auto target = a.transport->getSegmentID("10.0.0.2:12001");
     const size_t kOldOffset = obmm::kDeviceHeaderSize;
 
@@ -1264,23 +1296,7 @@ TEST_F(UbObmmTest, StaleDescriptorFailsAfterExporterRestart) {
     dev_b.read(4 << 20, bytes.data(), bytes.size());
     EXPECT_EQ(bytes, std::vector<char>(4096, 0));
 
-    // READ through the stale descriptor: fails and leaves the buffer alone.
-    std::vector<char> back(payload.size(), 'r');
-    ASSERT_EQ(a.registerBuffer(back.data(), back.size()), 0);
-    a.transfer(TransferRequest::READ, back.data(), target, buffer_addr,
-               back.size(), &status);
-    EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
-    EXPECT_EQ(back, std::vector<char>(payload.size(), 'r'));
-
-    // The transfers after that follow the republished descriptor.
-    auto fresh = pattern(64 << 10, 2);
-    std::memcpy(b.at(4 << 20), fresh.data(), fresh.size());
-    ASSERT_EQ(a.transfer(TransferRequest::READ, back.data(), target,
-                         buffer_addr, back.size(), &status),
-              Status::OK());
-    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
-    EXPECT_EQ(back, fresh);
-
+    // The transfer after that follows the republished descriptor.
     ASSERT_EQ(a.transfer(TransferRequest::WRITE, payload.data(), target,
                          buffer_addr, payload.size(), &status),
               Status::OK());
@@ -1289,6 +1305,132 @@ TEST_F(UbObmmTest, StaleDescriptorFailsAfterExporterRestart) {
     EXPECT_EQ(bytes, std::vector<char>(4096, 'y'));
     dev_b.read(kOldOffset, bytes.data(), bytes.size());
     EXPECT_EQ(bytes, std::vector<char>(4096, 'x'));
+}
+
+// The same for READ: a reader with the stale descriptor must not return the
+// data of the restarted exporter that happens to live at the old offset.
+TEST_F(UbObmmTest, StaleReadFailsAfterExporterRestart) {
+    TempDevice dev_a, dev_b;
+    ScopedEnv peer_map("MC_UB_OBMM_PEER_MAP",
+                       "10.0.0.2:" + dev_b.path() + "=" + dev_b.path());
+    Node a(store_, network_, "10.0.0.1:12001", dev_a.path());
+    ASSERT_EQ(a.install_rc, 0);
+    auto payload = pattern(64 << 10, 1);
+    ASSERT_EQ(a.registerBuffer(payload.data(), payload.size()), 0);
+
+    uint64_t buffer_addr = 0;
+    {
+        Node b(store_, network_, "10.0.0.2:12001", dev_b.path());
+        ASSERT_EQ(b.install_rc, 0);
+        buffer_addr = reinterpret_cast<uint64_t>(b.pool());
+        ASSERT_EQ(b.registerBuffer(b.pool(), 1 << 20), 0);
+        std::memset(b.pool(), 'o', 4096);
+        auto target = a.transport->getSegmentID("10.0.0.2:12001");
+        TransferStatus status;
+        ASSERT_EQ(a.transfer(TransferRequest::READ, payload.data(), target,
+                             buffer_addr, payload.size(), &status),
+                  Status::OK());
+        ASSERT_EQ(status.s, TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(payload[0], 'o');
+    }
+
+    Node b(store_, network_, "10.0.0.2:12001", dev_b.path());
+    ASSERT_EQ(b.install_rc, 0);
+    publishMovedBuffer(b, dev_b, buffer_addr);
+    // Data of the restarted exporter at the offset the stale descriptor
+    // names; a READ through that descriptor must not return it.
+    std::memset(b.pool(), 'n', 4096);
+    std::memset(b.at(4 << 20), 'f', 4096);
+    auto target = a.transport->getSegmentID("10.0.0.2:12001");
+
+    std::fill(payload.begin(), payload.end(), 'r');
+    TransferStatus status;
+    a.transfer(TransferRequest::READ, payload.data(), target, buffer_addr,
+               payload.size(), &status);
+    EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
+    EXPECT_EQ(payload, std::vector<char>(payload.size(), 'r'));
+
+    ASSERT_EQ(a.transfer(TransferRequest::READ, payload.data(), target,
+                         buffer_addr, payload.size(), &status),
+              Status::OK());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(payload[0], 'f');
+}
+
+// The exporter restarted but has not published anything yet, so metadata
+// still serves the descriptor of its earlier run. Every submit of the reader
+// fails, across the refresh cooldown, and touches neither the memory the old
+// descriptor names nor the new exporter's; once the exporter publishes, the
+// reader recovers without a forced refresh.
+TEST_F(UbObmmTest, SubmitsFailUntilTheRestartedExporterPublishes) {
+    TempDevice dev_a, dev_b;
+    ScopedEnv peer_map("MC_UB_OBMM_PEER_MAP",
+                       "10.0.0.2:" + dev_b.path() + "=" + dev_b.path());
+    Node a(store_, network_, "10.0.0.1:12001", dev_a.path());
+    ASSERT_EQ(a.install_rc, 0);
+    auto payload = pattern(64 << 10, 5);
+    ASSERT_EQ(a.registerBuffer(payload.data(), payload.size()), 0);
+
+    uint64_t buffer_addr = 0;
+    Json::Value stale;
+    {
+        Node b(store_, network_, "10.0.0.2:12001", dev_b.path());
+        ASSERT_EQ(b.install_rc, 0);
+        buffer_addr = reinterpret_cast<uint64_t>(b.pool());
+        ASSERT_EQ(b.registerBuffer(b.pool(), 1 << 20), 0);
+        auto target = a.transport->getSegmentID("10.0.0.2:12001");
+        TransferStatus status;
+        ASSERT_EQ(a.transfer(TransferRequest::WRITE, payload.data(), target,
+                             buffer_addr, payload.size(), &status),
+                  Status::OK());
+        ASSERT_EQ(status.s, TransferStatusEnum::COMPLETED);
+        // What the exporter published, to put back once it restarted.
+        const auto key = store_->keyHolding("10.0.0.2:12001");
+        ASSERT_TRUE(key.has_value());
+        ASSERT_TRUE(store_->get(*key, stale));
+    }
+
+    Node b(store_, network_, "10.0.0.2:12001", dev_b.path());
+    ASSERT_EQ(b.install_rc, 0);
+    // The restarted exporter has not published: metadata still holds the
+    // descriptor of its earlier run, and the reader's cache holds it too.
+    ASSERT_TRUE(store_->set(*key, stale));
+    std::fill(payload.begin(), payload.end(), 'y');
+    auto target = a.transport->getSegmentID("10.0.0.2:12001");
+    TransferStatus status;
+    int submits = 0;
+    // Submits spread over several refresh cooldowns; the loop ends by time,
+    // not by a fixed sleep.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (std::chrono::steady_clock::now() < deadline) {
+        a.transfer(TransferRequest::WRITE, payload.data(), target, buffer_addr,
+                   payload.size(), &status);
+        EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
+        ++submits;
+    }
+    ASSERT_GE(submits, 2);
+    std::vector<char> bytes(4096);
+    dev_b.read(obmm::kDeviceHeaderSize, bytes.data(), bytes.size());
+    EXPECT_EQ(bytes, payload) << "the stale offset was overwritten";
+    dev_b.read(4 << 20, bytes.data(), bytes.size());
+    EXPECT_EQ(bytes, std::vector<char>(4096, 0));
+
+    // The exporter publishes; the reader follows on its own.
+    publishMovedBuffer(b, dev_b, buffer_addr);
+    bool completed = false;
+    const auto recover_by =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!completed && std::chrono::steady_clock::now() < recover_by) {
+        a.transfer(TransferRequest::WRITE, payload.data(), target, buffer_addr,
+                   payload.size(), &status);
+        completed = status.s == TransferStatusEnum::COMPLETED;
+    }
+    EXPECT_TRUE(completed);
+    dev_b.read(4 << 20, bytes.data(), bytes.size());
+    EXPECT_EQ(bytes, payload);
+    dev_b.read(obmm::kDeviceHeaderSize, bytes.data(), bytes.size());
+    EXPECT_NE(bytes, payload);
 }
 
 // A mirror of another device of the same size passes the size check of the
@@ -1411,33 +1553,48 @@ TEST_F(UbObmmTest, RegistrationIsNotHeldUpByCopies) {
     }
     std::atomic<bool> stop{false};
     std::atomic<int> failures{0};
+    std::vector<std::atomic<int>> rounds(kThreads);
     std::vector<std::thread> threads;
     // Bounded, so that a registration that waits for the traffic (what the
     // copy lock used to cause) ends the test with a failure, not a hang.
-    constexpr int kRounds = 4000;
+    constexpr int kMaxRounds = 20000;
     for (int i = 0; i < kThreads; ++i) {
         threads.emplace_back([&, i] {
-            for (int round = 0; round < kRounds; ++round) {
+            for (int round = 0; round < kMaxRounds; ++round) {
                 if (stop.load(std::memory_order_relaxed)) return;
                 TransferStatus status;
                 a.transfer(TransferRequest::WRITE, payloads[i].data(), target,
                            reinterpret_cast<uint64_t>(b.pool()) + i * kChunk,
                            kChunk, &status);
                 if (status.s != TransferStatusEnum::COMPLETED) ++failures;
+                rounds[i].fetch_add(1, std::memory_order_release);
             }
         });
     }
-    std::vector<char> late(4096);
-    const auto begin = std::chrono::steady_clock::now();
-    ASSERT_EQ(a.registerBuffer(late.data(), late.size()), 0);
-    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    // Register while every thread is known to be copying: wait until each
+    // has finished a round, and copy continuously from there on.
+    const auto copying_by =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (int i = 0; i < kThreads; ++i) {
+        while (rounds[i].load(std::memory_order_acquire) == 0 &&
+               std::chrono::steady_clock::now() < copying_by) {
+        }
+        EXPECT_GT(rounds[i].load(std::memory_order_acquire), 0);
+    }
+    std::vector<std::vector<char>> late(20, std::vector<char>(4096));
+    std::chrono::steady_clock::duration slowest{0};
+    for (auto& buffer : late) {
+        const auto begin = std::chrono::steady_clock::now();
+        ASSERT_EQ(a.registerBuffer(buffer.data(), buffer.size()), 0);
+        slowest = std::max(slowest, std::chrono::steady_clock::now() - begin);
+    }
     stop.store(true, std::memory_order_relaxed);
     for (auto& thread : threads) thread.join();
     EXPECT_EQ(failures.load(), 0);
     // With the lock held for the whole copy this waited for the traffic to
     // end, around ten seconds.
-    EXPECT_LT(elapsed, std::chrono::seconds(2))
-        << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed)
+    EXPECT_LT(slowest, std::chrono::seconds(2))
+        << std::chrono::duration_cast<std::chrono::milliseconds>(slowest)
                .count()
         << " ms";
 }
@@ -1596,6 +1753,210 @@ TEST_F(UbObmmTest, ReleasesMirrorsThatStayIdle) {
               Status::OK());
     EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
     EXPECT_EQ(mappingCount(dev_b.path()), before + 1);
+}
+
+// A registered range may not cover the header page of the exported device:
+// the exporter rejects it when the memory is registered, instead of every
+// reader rejecting the segment.
+TEST_F(UbObmmTest, RegistrationOverlappingTheHeaderIsRejected) {
+    TempDevice dev;
+    Node node(store_, network_, "10.0.0.1:12001", dev.path());
+    ASSERT_EQ(node.install_rc, 0);
+    EXPECT_NE(node.registerBuffer(node.pool() - obmm::kDeviceHeaderSize, 8192),
+              0);
+    EXPECT_EQ(node.registerBuffer(node.pool(), 8192), 0);
+    StoreBackedMetadata reader(store_);
+    auto desc = reader.getSegmentDesc("10.0.0.1:12001");
+    ASSERT_NE(desc, nullptr);
+    ASSERT_EQ(desc->buffers.size(), 1u);
+    auto token = ObmmSegmentToken::parse(desc->buffers[0].tseg.at(0));
+    ASSERT_TRUE(token.has_value());
+    EXPECT_EQ(token->offset, obmm::kDeviceHeaderSize);
+}
+
+// A request whose contiguous slices cross from one registered buffer into
+// the next is copied slice by slice, with no lock held during the copies.
+TEST_F(UbObmmTest, CopiesSlicesThatCrossARegistrationBoundary) {
+    TempDevice dev_a, dev_b;
+    ScopedEnv peer_map("MC_UB_OBMM_PEER_MAP",
+                       "10.0.0.2:" + dev_b.path() + "=" + dev_b.path());
+    Node a(store_, network_, "10.0.0.1:12001", dev_a.path());
+    Node b(store_, network_, "10.0.0.2:12001", dev_b.path());
+    ASSERT_EQ(a.install_rc, 0);
+    ASSERT_EQ(b.install_rc, 0);
+    // The exporter's device is registered as two buffers that touch.
+    const size_t kSplit = 4 << 20;
+    ASSERT_EQ(b.registerBuffer(b.pool(), kSplit), 0);
+    ASSERT_EQ(b.registerBuffer(b.pool() + kSplit, b.pool_size() - kSplit), 0);
+    auto target = a.transport->getSegmentID("10.0.0.2:12001");
+
+    // The target range crosses the boundary between the two buffers.
+    const size_t kLength = 2 << 20;  // 32 slices of the default size
+    auto payload = pattern(kLength, 11);
+    ASSERT_EQ(a.registerBuffer(payload.data(), payload.size()), 0);
+    TransferStatus status;
+    ASSERT_EQ(
+        a.transfer(TransferRequest::WRITE, payload.data(), target,
+                   reinterpret_cast<uint64_t>(b.pool()) + kSplit - (1 << 20),
+                   payload.size(), &status),
+        Status::OK());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(std::memcmp(b.pool() + kSplit - (1 << 20), payload.data(),
+                          payload.size()),
+              0);
+
+    // The local source crosses a boundary as well.
+    std::vector<char> source(payload.size() + 4096);
+    std::memcpy(source.data() + 4096, payload.data(), payload.size());
+    ASSERT_EQ(a.registerBuffer(source.data(), (1 << 20) + 4096), 0);
+    ASSERT_EQ(a.registerBuffer(source.data() + (1 << 20) + 4096,
+                               payload.size() - (1 << 20)),
+              0);
+    ASSERT_EQ(
+        a.transfer(TransferRequest::WRITE, source.data() + 4096, target,
+                   reinterpret_cast<uint64_t>(b.pool()) + kSplit + (1 << 20),
+                   payload.size(), &status),
+        Status::OK());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(std::memcmp(b.pool() + kSplit + (1 << 20), payload.data(),
+                          payload.size()),
+              0);
+
+    // And the local target of a transfer to the local segment.
+    std::vector<char> received(payload.size() + 4096, 0);
+    ASSERT_EQ(a.registerBuffer(received.data(), (1 << 20) + 4096), 0);
+    ASSERT_EQ(a.registerBuffer(received.data() + (1 << 20) + 4096,
+                               payload.size() - (1 << 20)),
+              0);
+    ASSERT_EQ(a.transfer(TransferRequest::WRITE, source.data() + 4096,
+                         LOCAL_SEGMENT_ID,
+                         reinterpret_cast<uint64_t>(received.data() + 4096),
+                         payload.size(), &status),
+              Status::OK());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(
+        std::memcmp(received.data() + 4096, payload.data(), payload.size()), 0);
+}
+
+// A SIGBUS that does not come from a guarded copy reaches the handler that
+// was installed before the backend's: one sent to the process, and a
+// synchronous fault on a mapping no guard covers.
+class SigBusProbe {
+   public:
+    static inline std::atomic<int> hits{0};
+    static inline sigjmp_buf leave;
+    static void handler(int, siginfo_t* info, void*) {
+        hits.fetch_add(1, std::memory_order_relaxed);
+        // A synchronous fault would raise again on return; leave the access
+        // behind instead.
+        if (info->si_code > 0) siglongjmp(leave, 1);
+    }
+};
+
+// Reads a page of a file that was truncated after it was mapped: a
+// synchronous SIGBUS whose address lies in that mapping.
+void faultOnTruncatedFile() {
+    TempDevice dev(4096);
+    int fd = open(dev.path().c_str(), O_RDWR);
+    ASSERT_GE(fd, 0);
+    void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    ASSERT_NE(page, MAP_FAILED);
+    dev.truncate(0);
+    volatile char byte = *static_cast<const volatile char*>(page);
+    (void)byte;
+    munmap(page, 4096);
+}
+
+// One copy through a mirror, which installs the SIGBUS handler of the
+// backend in front of whatever is installed at the time.
+void copyThroughMirror(std::shared_ptr<SharedStore> store,
+                       std::shared_ptr<HandshakeNetwork> network) {
+    TempDevice dev_a, dev_b;
+    ScopedEnv peer_map("MC_UB_OBMM_PEER_MAP",
+                       "10.0.0.2:" + dev_b.path() + "=" + dev_b.path());
+    Node a(store, network, "10.0.0.1:12001", dev_a.path());
+    Node b(store, network, "10.0.0.2:12001", dev_b.path());
+    ASSERT_EQ(a.install_rc, 0);
+    ASSERT_EQ(b.install_rc, 0);
+    ASSERT_EQ(b.registerBuffer(b.pool(), 1 << 20), 0);
+    std::vector<char> payload(4096, 1);
+    ASSERT_EQ(a.registerBuffer(payload.data(), payload.size()), 0);
+    auto target = a.transport->getSegmentID("10.0.0.2:12001");
+    TransferStatus status;
+    ASSERT_EQ(a.transfer(TransferRequest::WRITE, payload.data(), target,
+                         reinterpret_cast<uint64_t>(b.pool()), payload.size(),
+                         &status),
+              Status::OK());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+}
+
+TEST_F(UbObmmTest, SigBusOutsideAGuardReachesThePreviousHandler) {
+    resetObmmBusHandlerForTest();
+    struct sigaction saved{};
+    ASSERT_EQ(sigaction(SIGBUS, nullptr, &saved), 0);
+    struct sigaction probe{};
+    probe.sa_sigaction = SigBusProbe::handler;
+    probe.sa_flags = SA_SIGINFO;
+    ASSERT_EQ(sigaction(SIGBUS, &probe, nullptr), 0);
+    SigBusProbe::hits.store(0);
+
+    copyThroughMirror(store_, network_);
+    ASSERT_EQ(SigBusProbe::hits.load(), 0);
+
+    // Sent to the process: not synchronous, so not ours.
+    raise(SIGBUS);
+    EXPECT_EQ(SigBusProbe::hits.load(), 1);
+
+    // Synchronous, but on a mapping no guard covers.
+    if (sigsetjmp(SigBusProbe::leave, 1) == 0) faultOnTruncatedFile();
+    EXPECT_EQ(SigBusProbe::hits.load(), 2);
+
+    resetObmmBusHandlerForTest();
+    ASSERT_EQ(sigaction(SIGBUS, &saved, nullptr), 0);
+}
+
+// A synchronous SIGBUS outside every guard ends the process when no handler
+// came before the backend's, as it would have without the backend.
+TEST_F(UbObmmTest, SigBusOutsideAGuardEndsTheProcessByDefault) {
+    copyThroughMirror(store_, network_);
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        faultOnTruncatedFile();
+        _exit(0);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    EXPECT_TRUE(WIFSIGNALED(status)) << status;
+    EXPECT_EQ(WTERMSIG(status), SIGBUS);
+}
+
+// A device node that replaces the one behind a path is locked and gets a
+// header of its own; the lock of the earlier node is not reused for it.
+TEST(UbAllocatorObmmTest, LockFollowsTheDeviceNodeBehindThePath) {
+    TempDevice dev;
+    ScopedEnv backend("MC_UB_BACKEND", "obmm");
+    ScopedEnv dev_path("MC_UB_OBMM_DEV_PATH", dev.path());
+    void* first = ub_allocate_memory(4096, 1 << 20);
+    ASSERT_NE(first, nullptr);
+
+    const std::string path = dev.path();
+    ASSERT_EQ(unlink(path.c_str()), 0);
+    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(ftruncate(fd, kDeviceSize), 0);
+    close(fd);
+    TempDevice replacement(path);
+
+    void* second = ub_allocate_memory(4096, 1 << 20);
+    ASSERT_NE(second, nullptr);
+    obmm::DeviceHeader header{};
+    replacement.read(0, &header, sizeof(header));
+    EXPECT_TRUE(obmm::validDeviceHeader(header));
+    EXPECT_EQ(header.pid, getpid());
+    ub_free_memory(first);
+    ub_free_memory(second);
 }
 
 }  // namespace
