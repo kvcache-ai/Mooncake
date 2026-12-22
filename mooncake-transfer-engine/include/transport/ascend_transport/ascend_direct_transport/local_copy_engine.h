@@ -24,12 +24,12 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 #include "transfer_engine.h"
 #include "transfer_metadata.h"
 #include "transport/transport.h"
+#include "ubdma_copy.h"
 
 namespace mooncake {
 using Slice = Transport::Slice;
@@ -73,9 +73,9 @@ class LocalCopyEngine {
     // serves, so creating six streams for every engine at install would leave
     // most of them unused.
     int Initialize(aclrtContext context, int32_t transfer_timeout,
-                   size_t local_engine_count);
+                   size_t local_engine_count, int32_t device_id = -1);
     void Finalize();
-    void SetTaskRunner(TaskRunner runner);
+    void SetTaskRunner(TaskRunner runner, size_t worker_concurrency = 0);
 
     // Advances completion of every pending group. The transport calls this
     // from getTransferStatus(), matching the TENT local-copy engine, which has
@@ -104,6 +104,8 @@ class LocalCopyEngine {
         // never land their completion write in the same cache line.
         void* host_flags = nullptr;
         size_t stream_count = 0;
+        bool use_ubdma = false;
+        std::vector<UbDmaSlotTarget> ubdma_targets;
         std::vector<Slice*> slices;
         std::chrono::steady_clock::time_point deadline;
     };
@@ -123,6 +125,7 @@ class LocalCopyEngine {
 
        private:
         aclrtContext saved_{nullptr};
+        bool changed_{false};
         bool ok_{false};
     };
 
@@ -143,6 +146,8 @@ class LocalCopyEngine {
     // touch ACL state. Stream creation/destruction requires that no Copy() is
     // in progress, which mutex_ guarantees because Copy() holds it from the
     // first stream call to the last.
+    std::unique_ptr<Group> AcquireGroupLocked();
+    void RecycleGroupLocked(std::unique_ptr<Group> group);
     bool CreateStreamsLocked();
     void DestroyStreamsLocked();
     // Aborts and destroys the streams, recreates them, and fails every pending
@@ -151,16 +156,22 @@ class LocalCopyEngine {
     void FailAndRecreateLocked();
     bool IssueGroupLocked(size_t stream_count,
                           const std::function<bool(size_t)>& issue_stream);
-    void ReleaseGroupLocked(void* handle, bool success);
     void FailAllGroupsLocked();
 
     std::mutex mutex_;
-    aclrtContext context_{nullptr};
+    std::atomic<aclrtContext> context_{nullptr};
+    int32_t device_id_{-1};
     std::vector<aclrtStream> streams_;
+    std::unique_ptr<UbDmaCopyEngine> ubdma_engine_;
+    bool ubdma_probed_{false};
     void* device_one_{nullptr};
-    std::unordered_map<void*, std::unique_ptr<Group>> groups_;
+    std::vector<std::unique_ptr<Group>> active_groups_;
+    std::vector<std::unique_ptr<Group>> free_groups_;
     std::atomic<bool> has_pending_{false};
+    std::atomic<int64_t> last_poll_ns_{0};
+    std::atomic<int64_t> last_submit_ns_{0};
     TaskRunner task_runner_;
+    size_t task_runner_concurrency_{0};
     int32_t transfer_timeout_ = 10000;
     bool initialized_ = false;
 };
