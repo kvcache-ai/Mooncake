@@ -350,6 +350,51 @@ TEST_F(RedisLeaderPolicyTest, PersistentStartupFailureNeverWritesLease) {
     }
 }
 
+TEST_F(RedisLeaderPolicyTest, NewSessionRenewJoinsExitedPreviousRenewThread) {
+    ASSERT_EQ(0, ::setenv("MC_REDIS_REPLICATION_ACK_TIMEOUT_MS", "200", 1));
+    // 1) Acquire session 1 (EVAL + WAIT)
+    // 2) Initial RenewLeadership(session 1) (EVAL + WAIT)
+    // 3) Background renew loses leadership (EVAL returns 0 + WAIT) -> thread
+    //    sets renew_stopped_ = true and exits while still joinable
+    // 4) Acquire session 2 without calling ReleaseLeadership(session 1)
+    // 5) RenewLeadership(session 2) must join and clear the exited thread first
+    // 6) ReleaseLeadership(session 2)
+    ScriptedRedisPeer peer({"*2\r\n:1\r\n:7\r\n", ":1\r\n", ":1\r\n", ":1\r\n",
+                            ":0\r\n", ":1\r\n", "*2\r\n:1\r\n:8\r\n", ":1\r\n",
+                            ":1\r\n", ":1\r\n", ":1\r\n", ":1\r\n"});
+    auto spec = MakeRedisBackendSpec(peer.endpoint(), "rejoin-stopped");
+    spec.leader_lease_ttl_sec = 3;
+    Coordinator coordinator(spec);
+    ASSERT_EQ(ErrorCode::OK, coordinator.Connect());
+
+    const auto first = coordinator.TryAcquireLeadership("leader-1");
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(first->session);
+    auto first_renew = coordinator.RenewLeadership(*first->session);
+    ASSERT_TRUE(first_renew);
+    ASSERT_TRUE(first_renew.value());
+
+    std::promise<ha::LeadershipLossReason> lost;
+    auto lost_future = lost.get_future();
+    auto monitor = coordinator.StartLeadershipMonitor(
+        *first->session,
+        [&lost](ha::LeadershipLossReason reason) { lost.set_value(reason); });
+    ASSERT_TRUE(monitor);
+    ASSERT_EQ(std::future_status::ready,
+              lost_future.wait_for(std::chrono::seconds(4)));
+    EXPECT_EQ(ha::LeadershipLossReason::kLostLeadership, lost_future.get());
+
+    const auto second = coordinator.TryAcquireLeadership("leader-2");
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(second->session);
+    auto second_renew = coordinator.RenewLeadership(*second->session);
+    ASSERT_TRUE(second_renew);
+    EXPECT_TRUE(second_renew.value());
+
+    EXPECT_EQ(ErrorCode::OK, coordinator.ReleaseLeadership(*second->session));
+    peer.Join();
+}
+
 }  // namespace
 
 TEST_F(HighAvailabilityTest, RedisBasicMasterViewOperations) {
@@ -515,6 +560,52 @@ TEST_F(HighAvailabilityTest, RedisCanRestartRenewAfterExplicitRelease) {
 
     ASSERT_EQ(ErrorCode::OK,
               coordinator->ReleaseLeadership(*second_acquire->session));
+}
+
+TEST_F(HighAvailabilityTest,
+       RedisConcurrentRenewDuringReleaseDoesNotRestartRenewThread) {
+    if (FLAGS_redis_endpoint.empty()) {
+        GTEST_SKIP() << "Redis endpoint is not configured";
+    }
+
+    const auto cluster_namespace =
+        MakeRedisTestClusterNamespace("concurrent-release");
+    auto coordinator =
+        CreateRedisCoordinatorOrNull(FLAGS_redis_endpoint, cluster_namespace);
+    ASSERT_NE(coordinator, nullptr);
+
+    for (int iter = 0; iter < 5; ++iter) {
+        auto acquire = coordinator->TryAcquireLeadership("127.0.0.1:9955");
+        ASSERT_TRUE(acquire.has_value());
+        ASSERT_EQ(ha::AcquireLeadershipStatus::ACQUIRED, acquire->status);
+        ASSERT_TRUE(acquire->session.has_value());
+        const auto session = *acquire->session;
+
+        auto renew = coordinator->RenewLeadership(session);
+        ASSERT_TRUE(renew.has_value());
+        ASSERT_TRUE(renew.value());
+
+        std::atomic<bool> stop_polling{false};
+        std::promise<void> poller_started;
+        auto poller_ready = poller_started.get_future();
+        std::thread poller([&]() {
+            poller_started.set_value();
+            while (!stop_polling.load(std::memory_order_acquire)) {
+                (void)coordinator->RenewLeadership(session);
+                std::this_thread::yield();
+            }
+        });
+
+        poller_ready.wait();
+        const ErrorCode release_err = coordinator->ReleaseLeadership(session);
+        stop_polling.store(true, std::memory_order_release);
+        poller.join();
+        ASSERT_EQ(ErrorCode::OK, release_err);
+
+        auto view = coordinator->ReadCurrentView();
+        ASSERT_TRUE(view.has_value());
+        EXPECT_FALSE(view->has_value());
+    }
 }
 
 }  // namespace testing
