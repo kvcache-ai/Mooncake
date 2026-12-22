@@ -591,9 +591,9 @@ TEST(Registration, DiscardUnusedContextRejectsDetachedStoreShared) {
     EXPECT_EQ(table.GetGlobalView().context_count, 0);
 
     const auto mutation = Shared({Prefix(42)}, StorageTier::kCpuShare);
-    EXPECT_EQ(PrefixCacheTableTestPeer::StoreSharedWithState(table, state,
-                                                            mutation),
-              "ContextKey is not registered");
+    EXPECT_EQ(
+        PrefixCacheTableTestPeer::StoreSharedWithState(table, state, mutation),
+        "ContextKey is not registered");
     EXPECT_EQ(table.StoreShared(mutation), "ContextKey is not registered");
 }
 
