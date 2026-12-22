@@ -2151,8 +2151,10 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             bucket->last_access_ns_.store(ts, std::memory_order_relaxed);
         }
         bucket->offload_notification_pending_ = complete_handler != nullptr;
+        const uint64_t fifo_seq = ++disk.next_fifo_seq;
+        bucket->fifo_seq_ = fifo_seq;
         buckets_.emplace(bucket_id, std::move(bucket));
-        disk.fifo_index.insert(bucket_id);
+        disk.fifo_index.emplace(fifo_seq, bucket_id);
         disk.lru_index.emplace(ts, bucket_id);
     }
     // Lock released. From this point forward, concurrent BatchLoad
@@ -2582,6 +2584,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
             disk.pending_eviction_size = 0;
             disk.pending_physical_writes.clear();
             disk.fifo_index.clear();
+            disk.next_fifo_seq = 0;
             disk.lru_index.clear();
             disk.cached_disk_bytes = -1;
         }
@@ -2771,7 +2774,11 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
                     max_bucket_id = bucket_id;
                 }
                 disk.total_size += meta.data_size + meta.meta_size;
-                disk.fifo_index.insert(bucket_id);
+                const uint64_t fifo_seq =
+                    bucket_id > 0 ? static_cast<uint64_t>(bucket_id) : 0ULL;
+                metadata->fifo_seq_ = fifo_seq;
+                disk.next_fifo_seq = std::max(disk.next_fifo_seq, fifo_seq);
+                disk.fifo_index.emplace(fifo_seq, bucket_id);
                 disk.lru_index.emplace(0LL, bucket_id);
                 for (size_t i = 0; i < meta.keys.size(); i++) {
                     const StorageObjectMetadata object_metadata{
@@ -3859,7 +3866,7 @@ void BucketStorageBackend::RollbackCommittedBucket(
 
         // Remove bucket metadata
         disk.total_size -= bucket_meta->meta_size;
-        disk.fifo_index.erase(bucket_id);
+        disk.fifo_index.erase({bucket_meta->fifo_seq_, bucket_id});
         disk.lru_index.erase(
             {bucket_meta->last_access_ns_.load(std::memory_order_relaxed),
              bucket_id});
@@ -3927,18 +3934,19 @@ BucketStorageBackend::SelectEvictionCandidate(
     auto& disk = disks_[disk_index];
     switch (bucket_backend_config_.eviction_policy) {
         case BucketEvictionPolicy::FIFO: {
-            // fifo_index holds this disk's bucket ids, and bucket ids increase
-            // monotonically, so the front is the oldest bucket on this disk.
-            // buckets_.begin() cannot be used any more: it may well point at a
-            // bucket on a different disk.
-            // Pop-and-retry rather than a single lookup: a stale id would
+            // fifo_index holds {fifo_seq, bucket_id} pairs on this disk, so
+            // the front is the oldest unrotated bucket (or least-recently
+            // rotated protected bucket) on this disk.
+            // Pop-and-retry rather than a single lookup: a stale entry would
             // otherwise make this return buckets_.end() forever, which the
             // caller reads as "nothing to evict" and turns into a permanent
             // write rejection for this disk. LRU below self-heals the same way.
             auto pos = disk.fifo_index.begin();
             while (pos != disk.fifo_index.end()) {
-                auto bucket_it = buckets_.find(*pos);
-                if (bucket_it == buckets_.end()) {
+                const auto [seq, id] = *pos;
+                auto bucket_it = buckets_.find(id);
+                if (bucket_it == buckets_.end() ||
+                    bucket_it->second->fifo_seq_ != seq) {
                     pos = disk.fifo_index.erase(pos);
                     continue;
                 }
@@ -3946,14 +3954,14 @@ BucketStorageBackend::SelectEvictionCandidate(
                 // pending, or while a scan batch has copied it but not yet
                 // registered its keys with the master (scan_pins_).
                 if (bucket_it->second->offload_notification_pending_ ||
-                    excluded.count(*pos)) {
+                    excluded.count(id)) {
                     ++pos;
                     continue;
                 }
                 if (bucket_it->second->scan_pins_.load(
                         std::memory_order_relaxed) > 0) {
                     VLOG(1) << "SelectEvictionCandidate: skipping scan-pinned "
-                            << "bucket_id=" << bucket_it->first;
+                            << "bucket_id=" << id;
                     ++pos;
                     continue;
                 }
@@ -4312,7 +4320,7 @@ BucketStorageBackend::PrepareEvictionOnDiskLocked(
         std::shared_ptr<BucketMetadata> evict_meta =
             std::move(evict_it->second);
         buckets_.erase(evict_it);
-        disk.fifo_index.erase(evict_id);
+        disk.fifo_index.erase({evict_meta->fifo_seq_, evict_id});
         disk.lru_index.erase(
             {evict_meta->last_access_ns_.load(std::memory_order_relaxed),
              evict_id});
@@ -4464,6 +4472,7 @@ BucketStorageBackend::ReserveAndEvict(
                            error == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
                     auto& [id, meta] = pending.buckets[i];
                     excluded.insert(id);
+                    retained.rotated_buckets.insert(id);
                     const auto now = std::chrono::steady_clock::now();
                     meta->last_access_ns_.store(now.time_since_epoch().count(),
                                                 std::memory_order_relaxed);
@@ -4521,10 +4530,13 @@ void BucketStorageBackend::RestorePreparedEvictionLocked(
             continue;
         }
         disk.total_size += bucket_meta->meta_size;
+        if (pending.rotated_buckets.count(bucket_id) > 0) {
+            bucket_meta->fifo_seq_ = ++disk.next_fifo_seq;
+        }
         // Both indexes must be restored. Forgetting fifo_index would leave the
         // bucket invisible to FIFO eviction for the rest of the process's life,
         // permanently holding quota that can never be reclaimed.
-        disk.fifo_index.insert(bucket_id);
+        disk.fifo_index.emplace(bucket_meta->fifo_seq_, bucket_id);
         disk.lru_index.emplace(
             bucket_meta->last_access_ns_.load(std::memory_order_relaxed),
             bucket_id);
@@ -4807,7 +4819,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
         // Move the shared_ptr out - we now own it
         bucket_metadata = std::move(bucket_it->second);
         auto& disk = disks_[bucket_metadata->disk_index];
-        disk.fifo_index.erase(bucket_id);
+        disk.fifo_index.erase({bucket_metadata->fifo_seq_, bucket_id});
         disk.lru_index.erase(
             {bucket_metadata->last_access_ns_.load(std::memory_order_relaxed),
              bucket_id});

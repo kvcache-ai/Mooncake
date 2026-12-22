@@ -983,8 +983,8 @@ struct SessionOpenStall {
 TEST(StoreGatherDirectTest, StrictReadsBypassOwnerGatherStaging) {
     const char* device = std::getenv("MC_GATHER_TEST_DEVICE");
     if (!device) GTEST_SKIP() << "Set MC_GATHER_TEST_DEVICE for RDMA";
-    setenv("MC_STORE_MEMCPY", "0", 1);
-    setenv("MC_STORE_GATHER_READ", "1", 1);
+    ScopedGatherEnv no_memcpy("MC_STORE_MEMCPY", "0");
+    ScopedGatherEnv gather("MC_STORE_GATHER_READ", "1");
     mooncake::testing::InProcMaster master;
     ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
     auto owner = RealClient::create(), reader = RealClient::create();
@@ -1001,12 +1001,12 @@ TEST(StoreGatherDirectTest, StrictReadsBypassOwnerGatherStaging) {
     ASSERT_EQ(replicas.size(), 1);
     MasterClient discovery(generate_uuid());
     ASSERT_EQ(discovery.Connect(master.master_address()), ErrorCode::OK);
-    DelayedGatherEndpoint delayed;
-    ASSERT_TRUE(discovery.PublishGatherEndpoint(
+    auto endpoint = discovery.ResolveGatherEndpoint(
         replicas[0]
             .get_memory_descriptor()
-            .buffer_descriptor.transport_endpoint_,
-        delayed.endpoint, false));
+            .buffer_descriptor.transport_endpoint_);
+    ASSERT_TRUE(endpoint.has_value());
+    ASSERT_FALSE(endpoint->empty());
     ASSERT_EQ(reader->register_buffer(output.data(), output.size()), 0);
     std::vector<std::vector<std::vector<size_t>>> dst{{{}}}, src{{{}}},
         sizes{{{}}};
@@ -1026,15 +1026,18 @@ TEST(StoreGatherDirectTest, StrictReadsBypassOwnerGatherStaging) {
                 0);
         }
     };
+    // Observe the real owner's session opens without delaying the RPC or
+    // racing the owner's heartbeat by replacing its published endpoint.
+    SessionOpenStall probe{std::chrono::milliseconds::zero()};
     verify(reader->get_into_ranges_direct({output.data()}, {{"direct-gather"}},
                                           dst, src, sizes));
-    EXPECT_FALSE(delayed.received);
+    EXPECT_FALSE(probe.stalled.load(std::memory_order_acquire));
     std::fill(output.begin(), output.end(), 0);
     verify(reader->get_into_ranges({output.data()}, {{"direct-gather"}}, dst,
                                    src, sizes));
     // The identical ordinary read must actually attempt gather, proving that
     // strict success above did not merely use an ineligible scatter plan.
-    EXPECT_TRUE(delayed.received);
+    EXPECT_TRUE(probe.stalled.load(std::memory_order_acquire));
     EXPECT_EQ(reader->unregister_buffer(output.data()), 0);
     reader->tearDownAll();
     owner->tearDownAll();
