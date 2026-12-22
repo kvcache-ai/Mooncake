@@ -1217,6 +1217,10 @@ endif()
 target_include_directories(tent_peer_health_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME tent_peer_health_test COMMAND tent_peer_health_test)
+# Both tests stop an RPC server and restart it on the same port. Another
+# parallel TENT test could claim the port in between.
+set_tests_properties(tent_rpc_timeout_test tent_peer_health_test
+                     PROPERTIES RUN_SERIAL TRUE)
 
 # Exercise the C translation unit against the production shared library.
 enable_language(C)
