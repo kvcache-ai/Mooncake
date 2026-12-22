@@ -29,9 +29,11 @@
 #include <thread>
 #include <vector>
 
+#include "aligned_client_buffer.h"
 #include "allocator.h"
 #include "client_metric.h"
 #include "common/network.h"
+#include "config.h"
 #include "file_storage.h"
 #include "storage_backend.h"
 #include "tenant_id.h"
@@ -3109,6 +3111,155 @@ TEST_F(FileStorageTest, StagingHugepageNeedsStoreHugepage) {
     EXPECT_FALSE(vma.hugetlb);
     EXPECT_NE(logs.find("MC_STORE_USE_HUGEPAGE is not set"), std::string::npos)
         << logs;
+}
+
+#if defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM) || \
+    !defined(USE_MEMFABRIC)
+TEST_F(FileStorageTest, AscendStagingHugepagePolicyRespectsFabricMem) {
+    const bool prev_fabric = globalConfig().ascend_use_fabric_mem;
+    struct FabricGuard {
+        bool prev;
+        ~FabricGuard() { globalConfig().ascend_use_fabric_mem = prev; }
+    } guard{prev_fabric};
+    globalConfig().ascend_use_fabric_mem = false;
+
+    EXPECT_FALSE(AlignedClientBufferAllocator::uses_protocol_allocator("tcp"));
+    EXPECT_FALSE(AlignedClientBufferAllocator::uses_protocol_allocator("rdma"));
+    EXPECT_FALSE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ascend"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ubshmem"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("sunrise_link"));
+
+    globalConfig().ascend_use_fabric_mem = true;
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ascend"));
+}
+
+TEST_F(FileStorageTest, AscendStagingUsesHugetlbWhenNonFabric) {
+    constexpr size_t kPageSize = SZ_2MB;
+    constexpr long kPages = 2;
+    const long available = AvailableHugepages(kPageSize);
+    if (available < kPages) {
+        GTEST_SKIP() << "Needs " << kPages << " free 2MB hugepages, have "
+                     << available
+                     << " (/sys/kernel/mm/hugepages/hugepages-2048kB)";
+    }
+    const bool prev_fabric = globalConfig().ascend_use_fabric_mem;
+    struct FabricGuard {
+        bool prev;
+        ~FabricGuard() { globalConfig().ascend_use_fabric_mem = prev; }
+    } guard{prev_fabric};
+    globalConfig().ascend_use_fabric_mem = false;
+
+    ScopedEnv arena("MC_MMAP_ARENA_POOL_SIZE", nullptr);
+    ScopedEnv store_hugepage("MC_STORE_USE_HUGEPAGE", "1");
+    ScopedEnv page_size("MC_STORE_HUGEPAGE_SIZE", "2MB");
+
+    auto allocator = AlignedClientBufferAllocator::create(
+        kPages * kPageSize, "ascend", /*use_hugepage=*/true);
+    ASSERT_NE(allocator, nullptr);
+    const VmaInfo vma = FindVma(allocator->getBase());
+    EXPECT_TRUE(vma.hugetlb);
+    EXPECT_EQ(vma.kernel_page_kib, kPageSize / 1024);
+}
+#else
+TEST_F(FileStorageTest, AscendStagingHugepagePolicyRespectsMemFabricMode) {
+    ScopedEnv mf_store_proto("MF_STORE_PROTOCOL", nullptr);
+    ScopedEnv mf_proto("MF_PROTOCOL", nullptr);
+
+    EXPECT_FALSE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ascend"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ubshmem"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("sunrise_link"));
+
+    ScopedEnv sdma_proto("MF_STORE_PROTOCOL", "device_sdma");
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ascend"));
+}
+#endif
+
+TEST_F(FileStorageTest, DirectIOMemoryPolicyFollowsEnvAndUringSupport) {
+    auto uring_supported = [] { return true; };
+    auto uring_unsupported = [] { return false; };
+
+    // Baseline: neither aligned direct write nor io_uring is enabled.
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          nullptr);
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", nullptr);
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", nullptr);
+        const auto config = FileStorageConfig::FromEnvironment();
+        EXPECT_FALSE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+        EXPECT_FALSE(
+            FileStorage::NeedsDirectIOMemory(config, uring_unsupported));
+    }
+
+    // Bucket aligned direct write requests direct-IO-pinnable memory even
+    // without io_uring support, while non-aligned values or non-bucket
+    // backends do not.
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "bucket_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE",
+                               "aligned");
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "false");
+        const auto config = FileStorageConfig::FromEnvironment();
+        EXPECT_TRUE(
+            FileStorage::NeedsDirectIOMemory(config, uring_unsupported));
+    }
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "bucket_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", "0");
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "false");
+        const auto config = FileStorageConfig::FromEnvironment();
+        EXPECT_FALSE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+    }
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "file_per_key_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE",
+                               "aligned");
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "false");
+        const auto config = FileStorageConfig::FromEnvironment();
+        EXPECT_FALSE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+    }
+
+    // MOONCAKE_OFFLOAD_USE_URING=true only triggers direct-IO memory when
+    // USE_URING is compiled in AND the kernel supports io_uring.
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "bucket_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", nullptr);
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "true");
+        const auto config = FileStorageConfig::FromEnvironment();
+        ASSERT_TRUE(config.use_uring);
+        EXPECT_FALSE(
+            FileStorage::NeedsDirectIOMemory(config, uring_unsupported));
+#ifdef USE_URING
+        EXPECT_TRUE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+#else
+        EXPECT_FALSE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+#endif
+    }
+
+    // When io_uring falls back to POSIX on an unsupported kernel, bucket
+    // aligned direct writes still require direct-IO-pinnable memory.
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "bucket_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE",
+                               "aligned");
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "true");
+        const auto config = FileStorageConfig::FromEnvironment();
+        ASSERT_TRUE(config.use_uring);
+        EXPECT_TRUE(
+            FileStorage::NeedsDirectIOMemory(config, uring_unsupported));
+    }
 }
 
 #ifdef USE_URING

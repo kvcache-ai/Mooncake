@@ -19,11 +19,13 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 
@@ -88,6 +90,10 @@ struct Batch {
     // it for deconstruct(), which reclaims the freelist unconditionally.
     size_t reclaim_failures{0};
     bool reclaim_abandoned{false};
+    // Number of tasks the last finished getBatchStatus() found all terminal,
+    // 0 if it found any pending or a poll is under way. freeBatch() trusts
+    // it only while the task list still has that many tasks.
+    size_t all_terminal_tasks{0};
 
     struct SubmitHook {
         size_t start_task_id{0};
@@ -581,7 +587,15 @@ Status TransferEngineImpl::construct() {
         }
     }
 
-    staging_proxy_ = std::make_unique<ProxyManager>(this);
+    // A staging worker overlaps the chunks of one request only, and a TPU
+    // KV-cache batch holds a small request per layer and shard. TPU engines
+    // get more workers, and stage buffers for them; others keep the defaults.
+    if (transport_list_[TPU])
+        staging_proxy_ = std::make_unique<ProxyManager>(this, 4 * 1024 * 1024,
+                                                        /*chunk_count=*/256,
+                                                        /*worker_count=*/32);
+    else
+        staging_proxy_ = std::make_unique<ProxyManager>(this);
 
     if (runtime_queue_config_.limits.deadline_aware &&
         runtime_queue_config_.limits.mlu_local_threshold > 0.0) {
@@ -1522,7 +1536,21 @@ Status TransferEngineImpl::freeBatch(BatchID batch_id) {
             // failing freeBatch(): the lazy sweep retries, rate-limits and
             // eventually quarantines a permanently stuck batch.
             TransferStatus overall_status;
-            auto status = getTransferStatus(batch_id, overall_status);
+            // The caller's last poll usually found every task terminal
+            // already; a terminal task stays terminal, so polling all of
+            // them again would find the same. A poll also sends again a
+            // notification that an earlier one could not deliver, so poll
+            // while one is owed.
+            const bool known_terminal =
+                !batch->task_list.empty() &&
+                batch->all_terminal_tasks == batch->task_list.size() &&
+                std::all_of(
+                    batch->submit_hooks.begin(), batch->submit_hooks.end(),
+                    [](const Batch::SubmitHook& hook) { return hook.fired; });
+            auto status = known_terminal
+                              ? Status::OK()
+                              : getTransferStatus(batch_id, overall_status);
+            if (known_terminal) overall_status.s = COMPLETED;
             if (status.ok() && overall_status.s != PENDING) {
                 for (size_t type = 0; type < kSupportedTransportTypes; ++type) {
                     auto& transport = transport_list_[type];
@@ -2351,8 +2379,10 @@ class CachedBufferLookup {
 // one submit, including all its segments.
 //
 // Design trade-offs for 8 sets x 4 ways (vs 32x1 direct-mapped or 1x32 scan):
-// - Indexing by `target_id & (kSets - 1)` locates one set in O(1) and probes
-//   at most 4 ways (1 comparison in the common single-buffer hit case).
+// - Indexing mixes `target_id` with `target_key->addr` so requests targeting
+//   multiple remote buffers under the same `target_id` (e.g., multi-device
+//   standalone holders) spread across all 8 sets instead of colliding in one
+//   4-way set, while single-buffer peers remain O(1) with 1 comparison on hit.
 // - Even when no size-constrained policy is configured (key_by_length_ ==
 //   false), kWays = 4 prevents thrashing when one target_id accesses multiple
 //   separately registered local/remote buffers (distinct source_key/target_key)
@@ -2397,8 +2427,18 @@ struct DirectRouteCache {
     std::optional<BufferKey> last_source_key;
     MemoryType last_source_mtype = MTYPE_UNKNOWN;
 
-    static size_t setFor(SegmentID target_id) {
-        return static_cast<size_t>(target_id) & (kSets - 1);
+    static size_t setFor(SegmentID target_id,
+                         const std::optional<BufferKey>& target_key) {
+        size_t h = static_cast<size_t>(target_id);
+        if (target_key.has_value()) {
+            // Hash the raw address bytes rather than std::hash<uint64_t> (which
+            // is identity on libstdc++), so upper bits of MiB/GiB-aligned
+            // remote buffers spread across sets.
+            const uint64_t addr = target_key->addr;
+            h ^= std::hash<std::string_view>{}(std::string_view(
+                reinterpret_cast<const char*>(&addr), sizeof(addr)));
+        }
+        return h & (kSets - 1);
     }
 
     void clear() {
@@ -2428,7 +2468,7 @@ struct DirectRouteCache {
             return false;
         }
         const size_t key_len = key_by_length_ ? req.length : 0;
-        auto& set = sets[setFor(req.target_id)];
+        auto& set = sets[setFor(req.target_id, boundary.target_key)];
         for (size_t w = 0; w < kWays; ++w) {
             auto& e = set.ways[w];
             if (!e.valid || e.target_id != req.target_id ||
@@ -2468,7 +2508,7 @@ struct DirectRouteCache {
             last_source_mtype = mtype;
         }
         const size_t key_len = key_by_length_ ? req.length : 0;
-        auto& set = sets[setFor(req.target_id)];
+        auto& set = sets[setFor(req.target_id, boundary.target_key)];
         size_t slot = 0;
         uint64_t oldest_use = std::numeric_limits<uint64_t>::max();
         for (size_t w = 0; w < kWays; ++w) {
@@ -2502,23 +2542,26 @@ uint64_t requestSourceAddr(const Request& request) {
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(request.source));
 }
 
-// The order mergeRequests() sorts in.
-bool mergeOrderLess(const Request& a, const Request& b) {
-    if (a.opcode != b.opcode) return a.opcode < b.opcode;
-    if (a.target_id != b.target_id) return a.target_id < b.target_id;
+// The order mergeRequests() sorts in: negative if `a` comes before `b`,
+// positive if after, 0 if their keys are equal.
+int compareMergeOrder(const Request& a, const Request& b) {
+    if (a.opcode != b.opcode) return a.opcode < b.opcode ? -1 : 1;
+    if (a.target_id != b.target_id) return a.target_id < b.target_id ? -1 : 1;
     if (a.transport_hint != b.transport_hint)
-        return a.transport_hint < b.transport_hint;
+        return a.transport_hint < b.transport_hint ? -1 : 1;
     if (a.target_offset != b.target_offset)
-        return a.target_offset < b.target_offset;
-    return requestSourceAddr(a) < requestSourceAddr(b);
+        return a.target_offset < b.target_offset ? -1 : 1;
+    const uint64_t a_source = requestSourceAddr(a);
+    const uint64_t b_source = requestSourceAddr(b);
+    if (a_source != b_source) return a_source < b_source ? -1 : 1;
+    return 0;
 }
 
 // Whether the requests already come in that order, as a sequential layout
-// does. Sorting them would then change nothing but the order of requests
-// with equal keys, which cannot join one another.
+// does. Sorting them would then change nothing.
 bool inMergeOrder(const Request* requests, size_t count) {
     for (size_t i = 1; i < count; ++i)
-        if (mergeOrderLess(requests[i], requests[i - 1])) return false;
+        if (compareMergeOrder(requests[i], requests[i - 1]) < 0) return false;
     return true;
 }
 
@@ -2582,46 +2625,35 @@ MergeResult mergeRequests(const std::vector<Request>& requests,
         return makePassThroughMergeResult(requests);
     }
 
-    struct Item {
-        Request req;
-        RequestBoundaryInfo boundary;
-        size_t orig_idx;
-    };
-
-    std::vector<Item> items;
-    items.reserve(requests.size());
-    for (size_t i = 0; i < requests.size(); ++i) {
-        items.push_back({requests[i], boundaries[i], i});
-    }
-
-    // A list already in merge order needs no sort.
+    // Sort indices, not copies: a Request with its boundary is well over a
+    // hundred bytes, and a large fragmented batch has tens of thousands of
+    // them. Ties keep the input order, so the result is deterministic. A list
+    // already in merge order needs no sort.
+    std::vector<size_t> order(requests.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     if (!inMergeOrder(requests.data(), requests.size())) {
-        std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
-            return mergeOrderLess(a.req, b.req);
+        std::sort(order.begin(), order.end(), [&](size_t lhs, size_t rhs) {
+            const int by_key = compareMergeOrder(requests[lhs], requests[rhs]);
+            return by_key != 0 ? by_key < 0 : lhs < rhs;
         });
     }
 
-    std::vector<Item> merged_items;
-    merged_items.reserve(items.size());
-
     MergeResult result;
     result.task_lookup.resize(requests.size());
-    for (const auto& item : items) {
-        // The boundary kept with a merged item is its first input's, which
-        // every later input of the group matches.
-        if (merged_items.empty() || !canJoinMerged(merged_items.back().req,
-                                                   merged_items.back().boundary,
-                                                   item.req, item.boundary)) {
-            merged_items.push_back(item);
+    result.request_list.reserve(requests.size());
+    // The input that opened the last merged request: its boundary is the one
+    // every later input of the group matches.
+    size_t group_head = 0;
+    for (const size_t idx : order) {
+        if (result.request_list.empty() ||
+            !canJoinMerged(result.request_list.back(), boundaries[group_head],
+                           requests[idx], boundaries[idx])) {
+            result.request_list.push_back(requests[idx]);
+            group_head = idx;
         } else {
-            merged_items.back().req.length += item.req.length;
+            result.request_list.back().length += requests[idx].length;
         }
-        result.task_lookup[item.orig_idx] = merged_items.size() - 1;
-    }
-
-    result.request_list.reserve(merged_items.size());
-    for (const auto& item : merged_items) {
-        result.request_list.push_back(item.req);
+        result.task_lookup[idx] = result.request_list.size() - 1;
     }
     return result;
 }
@@ -4964,6 +4996,9 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
         return Status::InvalidArgument("Batch is not alive" LOC_MARK);
     CHECK_STATUS(refillDispatchWindow());
     Batch* batch = (Batch*)(batch_id);
+    // A poll can resubmit a task through failover and still return early;
+    // until it reaches the end, nothing is known to be terminal.
+    batch->all_terminal_tasks = 0;
     overall_status.s = PENDING;
     overall_status.transferred_bytes = 0;
     size_t success_tasks = 0;
@@ -5059,6 +5094,8 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
         overall_status.s = worst_failure;
     }
     // else: some tasks still PENDING → overall_status.s stays PENDING
+    if (overall_status.s != PENDING)
+        batch->all_terminal_tasks = batch->task_list.size();
     // A hook belongs to its own submit interval. Other intervals can still
     // be pending or failed without withholding this interval's notification.
     CHECK_STATUS(maybeFireSubmitHooks(batch));
@@ -5235,7 +5272,9 @@ Status TransferEngineImpl::waitTransferCompletion(BatchID batch_id) {
 uint64_t TransferEngineImpl::lockStageBuffer(const std::string& location) {
     uint64_t addr = 0;
     auto status = staging_proxy_->pinStageBuffer(location, addr);
-    if (!status.ok()) LOG(ERROR) << status.ToString();
+    // A full pool is transient: a peer pinning remotely backs off and retries.
+    if (!status.ok() && !status.IsTooManyRequests())
+        LOG(ERROR) << status.ToString();
     return addr;
 }
 

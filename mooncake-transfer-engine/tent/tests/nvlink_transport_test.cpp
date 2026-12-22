@@ -64,7 +64,7 @@ class NVLinkTransportTestPeer {
     // Number of distinct peer buffer addresses with at least one open mapping.
     static size_t mappingCount(NVLinkTransport& transport,
                                SegmentID target_id) {
-        RWSpinlock::ReadGuard guard(transport.relocate_lock_);
+        std::lock_guard<std::mutex> guard(transport.relocate_lock_);
         auto it = transport.relocate_map_.find(target_id);
         return it == transport.relocate_map_.end() ? 0 : it->second.size();
     }
@@ -74,7 +74,7 @@ class NVLinkTransportTestPeer {
     // peer buffer from two different source devices must yield two entries.
     static size_t deviceMappingCount(NVLinkTransport& transport,
                                      SegmentID target_id) {
-        RWSpinlock::ReadGuard guard(transport.relocate_lock_);
+        std::lock_guard<std::mutex> guard(transport.relocate_lock_);
         auto it = transport.relocate_map_.find(target_id);
         if (it == transport.relocate_map_.end()) return 0;
         size_t total = 0;
@@ -613,7 +613,6 @@ TEST(NVLinkTransportTest, FreeSubBatchWaitsForPendingCudaWork) {
     ASSERT_NE(nv_batch, nullptr);
     nv_batch->stream_device_id = 0;
     nv_batch->async_stream = std::move(stream);
-
     struct CallbackBarrier {
         std::mutex mutex;
         std::condition_variable cv;

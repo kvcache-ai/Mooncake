@@ -1,7 +1,11 @@
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <random>
+#include <set>
+#include <tuple>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -46,6 +50,120 @@ Request makeWriteRequest(char* base, size_t source_offset,
 
 BufferKey makeBufferKey(uint64_t addr, uint64_t length) {
     return BufferKey{addr, length};
+}
+
+bool tryAddUint64(uint64_t lhs, uint64_t rhs, uint64_t& out) {
+    if (rhs > std::numeric_limits<uint64_t>::max() - lhs) return false;
+    out = lhs + rhs;
+    return true;
+}
+
+uint64_t requestSourceAddr(const Request& request) {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(request.source));
+}
+
+// The merge as it was before mergeRequests() sorted indices instead of
+// request copies, kept as the reference for the randomized test below.
+// Pass-through inputs are handed to the current implementation.
+MergeResult legacyMergeRequests(
+    const std::vector<Request>& requests,
+    const std::vector<RequestBoundaryInfo>& boundaries, bool do_merge) {
+    if (requests.empty()) return {};
+    if (!do_merge || boundaries.size() != requests.size()) {
+        return mergeRequests(requests, boundaries, do_merge);
+    }
+
+    struct Item {
+        Request req;
+        RequestBoundaryInfo boundary;
+        size_t orig_idx;
+    };
+
+    std::vector<Item> items;
+    items.reserve(requests.size());
+    for (size_t i = 0; i < requests.size(); ++i) {
+        items.push_back({requests[i], boundaries[i], i});
+    }
+
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+        if (a.req.opcode != b.req.opcode) return a.req.opcode < b.req.opcode;
+        if (a.req.target_id != b.req.target_id)
+            return a.req.target_id < b.req.target_id;
+        if (a.req.transport_hint != b.req.transport_hint)
+            return a.req.transport_hint < b.req.transport_hint;
+        if (a.req.target_offset != b.req.target_offset)
+            return a.req.target_offset < b.req.target_offset;
+        return requestSourceAddr(a.req) < requestSourceAddr(b.req);
+    });
+
+    auto can_merge = [](const Item& last, const Item& curr) {
+        if (last.req.opcode != curr.req.opcode ||
+            last.req.target_id != curr.req.target_id) {
+            return false;
+        }
+        // Mixed transport_hint inside one batch must not be merged.
+        if (last.req.transport_hint != curr.req.transport_hint) {
+            return false;
+        }
+        // These fields affect transport selection. Merging
+        // requests with different values would silently apply the first
+        // request's policy to the whole combined transfer.
+        if (last.req.priority != curr.req.priority ||
+            last.req.policy_name != curr.req.policy_name ||
+            last.req.intent_type != curr.req.intent_type) {
+            return false;
+        }
+        // A merged request carries one producer dependency; mixing events
+        // would drop the ordering of the other half.
+        if (last.req.producer_event != curr.req.producer_event) return false;
+        if (!last.boundary.source_key || !curr.boundary.source_key ||
+            !last.boundary.target_key || !curr.boundary.target_key) {
+            return false;
+        }
+        if (last.boundary.source_key != curr.boundary.source_key ||
+            last.boundary.target_key != curr.boundary.target_key) {
+            return false;
+        }
+        if (curr.req.length >
+            std::numeric_limits<size_t>::max() - last.req.length) {
+            return false;
+        }
+        // Requests to the same peer share the resolved transfer-size limit.
+        if (last.req.length + curr.req.length > last.boundary.max_merge_bytes) {
+            return false;
+        }
+
+        uint64_t last_source_end = 0;
+        uint64_t last_target_end = 0;
+        if (!tryAddUint64(requestSourceAddr(last.req), last.req.length,
+                          last_source_end) ||
+            !tryAddUint64(last.req.target_offset, last.req.length,
+                          last_target_end)) {
+            return false;
+        }
+        return last_source_end == requestSourceAddr(curr.req) &&
+               last_target_end == curr.req.target_offset;
+    };
+
+    std::vector<Item> merged_items;
+    merged_items.reserve(items.size());
+
+    MergeResult result;
+    result.task_lookup.resize(requests.size());
+    for (const auto& item : items) {
+        if (merged_items.empty() || !can_merge(merged_items.back(), item)) {
+            merged_items.push_back(item);
+        } else {
+            merged_items.back().req.length += item.req.length;
+        }
+        result.task_lookup[item.orig_idx] = merged_items.size() - 1;
+    }
+
+    result.request_list.reserve(merged_items.size());
+    for (const auto& item : merged_items) {
+        result.request_list.push_back(item.req);
+    }
+    return result;
 }
 
 TEST(RequestMergeTest, KeepsRequestsSplitAcrossRegisteredBufferBoundaries) {
@@ -349,6 +467,89 @@ TEST(RequestMergeTest, ShuffledRequestsMapBackToOriginalIndices) {
     const std::array<size_t, 4> owners{1, 0, 1, 0};
     for (size_t i = 0; i < owners.size(); ++i)
         EXPECT_EQ(result.task_lookup.at(i), owners[i]);
+}
+
+// Random batches over a small address grid, so that many requests are
+// adjacent and the selection attributes, buffer keys and size limits all
+// decide some merges. Every (opcode, target, hint, target offset, source)
+// tuple is unique, so the reference's unstable sort has a single answer.
+TEST(RequestMergeTest, MatchesReferenceMergeOnRandomBatches) {
+    std::array<char, 48 * 16> source{};
+    const uint64_t source_base = reinterpret_cast<uintptr_t>(source.data());
+    std::mt19937 rng(20261207);
+    auto pick = [&](int n) {
+        return static_cast<int>(rng() % static_cast<uint32_t>(n));
+    };
+    const std::array<uint64_t, 3> limits{32, 48, 64};
+    for (int round = 0; round < 500; ++round) {
+        const int count = 1 + pick(120);
+        std::vector<Request> requests;
+        std::vector<RequestBoundaryInfo> boundaries;
+        std::set<std::tuple<int, SegmentID, int, uint64_t, uint64_t>> seen;
+        // A merge group takes the size limit of its first input, so every
+        // input to one target shares a limit, as resolveRequestBoundaries()
+        // gives one peer.
+        const uint64_t target1_limit =
+            round % 2 == 0 ? std::numeric_limits<uint64_t>::max()
+                           : limits[pick(3)];
+        while (static_cast<int>(requests.size()) < count) {
+            Request request{};
+            request.opcode = pick(5) == 0 ? Request::READ : Request::WRITE;
+            request.target_id = 1 + pick(2);
+            request.transport_hint = pick(6) == 0 ? RDMA : UNSPEC;
+            const uint64_t source_block = pick(47);
+            const uint64_t target_block = pick(47);
+            request.source = source.data() + 16 * source_block;
+            request.target_offset = 4096 + 16 * target_block;
+            request.length = 16 * (1 + pick(2));
+            if (pick(10) == 0) request.priority = PRIO_LOW;
+            if (pick(12) == 0) request.policy_name = "policy";
+            if (pick(15) == 0)
+                request.intent_type = IntentType::BACKGROUND_PREFETCH;
+            if (pick(20) == 0)
+                request.producer_event = reinterpret_cast<void*>(0x10);
+            auto key = std::make_tuple(
+                static_cast<int>(request.opcode), request.target_id,
+                static_cast<int>(request.transport_hint), request.target_offset,
+                requestSourceAddr(request));
+            if (!seen.insert(key).second) continue;
+
+            // Two buffers per side, each covering half of the grid; now and
+            // then a side has no buffer at all.
+            RequestBoundaryInfo boundary;
+            if (pick(25) != 0)
+                boundary.source_key = makeBufferKey(
+                    source_base + (source_block < 24 ? 0 : 24 * 16), 24 * 16);
+            if (pick(25) != 0)
+                boundary.target_key = makeBufferKey(
+                    4096 + (target_block < 24 ? 0 : 24 * 16), 24 * 16);
+            if (request.target_id == 1)
+                boundary.max_merge_bytes = target1_limit;
+            requests.push_back(request);
+            boundaries.push_back(boundary);
+        }
+
+        const auto expected = legacyMergeRequests(requests, boundaries, true);
+        const auto actual = mergeRequests(requests, boundaries, true);
+        ASSERT_EQ(actual.task_lookup, expected.task_lookup)
+            << "round " << round;
+        ASSERT_EQ(actual.request_list.size(), expected.request_list.size())
+            << "round " << round;
+        for (size_t i = 0; i < actual.request_list.size(); ++i) {
+            const auto& a = actual.request_list[i];
+            const auto& e = expected.request_list[i];
+            EXPECT_EQ(a.opcode, e.opcode) << "round " << round;
+            EXPECT_EQ(a.source, e.source) << "round " << round;
+            EXPECT_EQ(a.target_id, e.target_id) << "round " << round;
+            EXPECT_EQ(a.target_offset, e.target_offset) << "round " << round;
+            EXPECT_EQ(a.length, e.length) << "round " << round;
+            EXPECT_EQ(a.priority, e.priority) << "round " << round;
+            EXPECT_EQ(a.policy_name, e.policy_name) << "round " << round;
+            EXPECT_EQ(a.transport_hint, e.transport_hint) << "round " << round;
+            EXPECT_EQ(a.intent_type, e.intent_type) << "round " << round;
+            EXPECT_EQ(a.producer_event, e.producer_event) << "round " << round;
+        }
+    }
 }
 
 // The same requests already in merge order are merged without the sort, into

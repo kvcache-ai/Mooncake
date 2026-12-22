@@ -18,12 +18,14 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "mock_tpu_env.h"
@@ -52,6 +54,35 @@ class TransferEngineImplTestPeer {
     }
     static tent::Status stopStaging(tent::TransferEngineImpl& engine) {
         return engine.staging_proxy_->deconstruct();
+    }
+    static std::pair<size_t, size_t> stagingWorkersAndChunks(
+        tent::TransferEngineImpl& engine) {
+        return {engine.staging_proxy_->worker_count_,
+                engine.staging_proxy_->chunk_count_};
+    }
+    static void setReserveWaitTimeout(tent::TransferEngineImpl& engine,
+                                      std::chrono::milliseconds timeout) {
+        engine.staging_proxy_->reserve_wait_timeout_ms_.store(
+            timeout.count(), std::memory_order_release);
+    }
+    static bool hasActiveStagingWorker(tent::TransferEngineImpl& engine) {
+        auto& proxy = *engine.staging_proxy_;
+        size_t total_pending = 0;
+        for (size_t i = 0; i < proxy.worker_count_; ++i) {
+            std::lock_guard<std::mutex> lk(proxy.shards_[i].mu);
+            if (!proxy.shards_[i].queue.empty()) return false;
+            total_pending +=
+                proxy.shards_[i].pending.load(std::memory_order_acquire);
+        }
+        return total_pending > 0;
+    }
+    static uint64_t stagingSubmitCount(tent::TransferEngineImpl& engine) {
+        return engine.staging_proxy_->submitted_count_.load(
+            std::memory_order_acquire);
+    }
+    static bool batchSuppressesFailover(tent::TransferEngineImpl& engine,
+                                        tent::BatchID batch_id) {
+        return engine.batchSuppressesFailover(batch_id);
     }
     static tent::Status sweep(tent::TransferEngineImpl& engine) {
         return engine.lazyFreeBatch();
@@ -192,36 +223,48 @@ class TpuAdapterEngineTest : public ::testing::TestWithParam<Params> {
         return {address, static_cast<uint8_t*>(address), size};
     }
 
-    Request request(Request::OpCode opcode, const Side& local, size_t local_off,
-                    const Side& peer, size_t peer_off, size_t length) {
+    Request requestTo(SegmentID target_id, Request::OpCode opcode,
+                      const Side& local, size_t local_off, const Side& peer,
+                      size_t peer_off, size_t length) {
         Request r{};
         r.opcode = opcode;
         r.source = static_cast<uint8_t*>(local.addr) + local_off;
-        r.target_id = peer_;
+        r.target_id = target_id;
         r.target_offset = reinterpret_cast<uint64_t>(peer.addr) + peer_off;
         r.length = length;
         return r;
     }
 
-    TransferStatus run(const std::vector<Request>& requests) {
+    Request request(Request::OpCode opcode, const Side& local, size_t local_off,
+                    const Side& peer, size_t peer_off, size_t length) {
+        return requestTo(peer_, opcode, local, local_off, peer, peer_off,
+                         length);
+    }
+
+    TransferStatus runOn(TransferEngineImpl& engine,
+                         const std::vector<Request>& requests) {
         TransferStatus status{};
-        auto batch = a_->allocateBatch(requests.size());
+        auto batch = engine.allocateBatch(requests.size());
         EXPECT_NE(batch, 0u);
         if (!batch) return status;
-        auto submitted = a_->submitTransfer(batch, requests);
+        auto submitted = engine.submitTransfer(batch, requests);
         EXPECT_TRUE(submitted.ok()) << submitted.ToString();
         auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(15);
         while (submitted.ok()) {
-            auto s = a_->progressBatch(batch, status);
+            auto s = engine.progressBatch(batch, status);
             EXPECT_TRUE(s.ok()) << s.ToString();
             if (!s.ok() || status.s != PENDING ||
                 std::chrono::steady_clock::now() > deadline)
                 break;
             std::this_thread::yield();
         }
-        EXPECT_TRUE(a_->freeBatch(batch).ok());
+        EXPECT_TRUE(engine.freeBatch(batch).ok());
         return status;
+    }
+
+    TransferStatus run(const std::vector<Request>& requests) {
+        return runOn(*a_, requests);
     }
 
     // Copies one range and checks that no other destination byte changed.
@@ -447,6 +490,207 @@ TEST_P(TpuAdapterEngineTest, BatchOfRequestsAcrossManyBuffers) {
             }
         }
     }
+}
+
+// Each request needs every pool slot; concurrent ones wait instead of failing.
+TEST_P(TpuAdapterEngineTest, BatchLargerThanTheStagePoolWaitsForBuffers) {
+    constexpr int kRequests = 3;
+    std::vector<Side> local, peer;
+    for (int i = 0; i < kRequests; ++i) {
+        local.push_back(tpu(*a_, kLength));
+        peer.push_back(tpu(*b_, kLength));
+    }
+    for (auto op : {Request::WRITE, Request::READ}) {
+        SCOPED_TRACE(op == Request::WRITE ? "WRITE" : "READ");
+        auto& src = op == Request::WRITE ? local : peer;
+        auto& dst = op == Request::WRITE ? peer : local;
+        std::vector<Request> requests;
+        std::vector<std::vector<uint8_t>> expected;
+        for (int i = 0; i < kRequests; ++i) {
+            expected.push_back(pattern(kLength, ++seed_));
+            std::memcpy(src[i].bytes, expected.back().data(), kLength);
+            std::memset(dst[i].bytes, kGuard, kLength);
+            requests.push_back(request(op, local[i], 0, peer[i], 0, kLength));
+        }
+        auto status = run(requests);
+        ASSERT_EQ(status.s, COMPLETED);
+        EXPECT_EQ(status.transferred_bytes, kRequests * kLength);
+        for (int i = 0; i < kRequests; ++i) {
+            EXPECT_EQ(0, std::memcmp(dst[i].bytes, expected[i].data(), kLength))
+                << "request " << i;
+        }
+    }
+    expectIdle();
+}
+
+// Symmetric engines concurrently reserving the whole 4-slot pool on both sides
+// must back off with jitter and finish without deadlock or livelock.
+TEST_P(TpuAdapterEngineTest, BidirectionalConcurrentStagingAvoidsDeadlock) {
+    SegmentID a_id = LOCAL_SEGMENT_ID;
+    ASSERT_TRUE(b_->openSegment(a_id, a_->getSegmentName()).ok());
+    ASSERT_NE(a_id, LOCAL_SEGMENT_ID);
+    constexpr int kRequests = 3;
+    std::vector<Side> a_to_b_local, a_to_b_peer, b_to_a_local, b_to_a_peer;
+    for (int i = 0; i < kRequests; ++i) {
+        a_to_b_local.push_back(tpu(*a_, kLength));
+        a_to_b_peer.push_back(tpu(*b_, kLength));
+        b_to_a_local.push_back(tpu(*b_, kLength));
+        b_to_a_peer.push_back(tpu(*a_, kLength));
+    }
+    for (auto op : {Request::WRITE, Request::READ}) {
+        SCOPED_TRACE(op == Request::WRITE ? "WRITE" : "READ");
+        auto& a_src = op == Request::WRITE ? a_to_b_local : a_to_b_peer;
+        auto& a_dst = op == Request::WRITE ? a_to_b_peer : a_to_b_local;
+        auto& b_src = op == Request::WRITE ? b_to_a_local : b_to_a_peer;
+        auto& b_dst = op == Request::WRITE ? b_to_a_peer : b_to_a_local;
+        std::vector<Request> reqs_a_to_b, reqs_b_to_a;
+        std::vector<std::vector<uint8_t>> exp_a_to_b, exp_b_to_a;
+        for (int i = 0; i < kRequests; ++i) {
+            exp_a_to_b.push_back(pattern(kLength, ++seed_));
+            std::memcpy(a_src[i].bytes, exp_a_to_b.back().data(), kLength);
+            std::memset(a_dst[i].bytes, kGuard, kLength);
+            reqs_a_to_b.push_back(requestTo(peer_, op, a_to_b_local[i], 0,
+                                            a_to_b_peer[i], 0, kLength));
+
+            exp_b_to_a.push_back(pattern(kLength, ++seed_));
+            std::memcpy(b_src[i].bytes, exp_b_to_a.back().data(), kLength);
+            std::memset(b_dst[i].bytes, kGuard, kLength);
+            reqs_b_to_a.push_back(requestTo(a_id, op, b_to_a_local[i], 0,
+                                            b_to_a_peer[i], 0, kLength));
+        }
+        std::atomic<bool> go{false};
+        TransferStatus status_a_to_b{}, status_b_to_a{};
+        std::thread t_a_to_b([&] {
+            while (!go.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            status_a_to_b = runOn(*a_, reqs_a_to_b);
+        });
+        std::thread t_b_to_a([&] {
+            while (!go.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            status_b_to_a = runOn(*b_, reqs_b_to_a);
+        });
+        go.store(true, std::memory_order_release);
+        t_a_to_b.join();
+        t_b_to_a.join();
+        ASSERT_EQ(status_a_to_b.s, COMPLETED);
+        ASSERT_EQ(status_b_to_a.s, COMPLETED);
+        EXPECT_EQ(status_a_to_b.transferred_bytes, kRequests * kLength);
+        EXPECT_EQ(status_b_to_a.transferred_bytes, kRequests * kLength);
+        for (int i = 0; i < kRequests; ++i) {
+            EXPECT_EQ(
+                0, std::memcmp(a_dst[i].bytes, exp_a_to_b[i].data(), kLength))
+                << "A->B request " << i;
+            EXPECT_EQ(
+                0, std::memcmp(b_dst[i].bytes, exp_b_to_a[i].data(), kLength))
+                << "B->A request " << i;
+        }
+    }
+    expectIdle();
+}
+
+// Stopping staging while a worker waits for peer stage buffers must abort
+// promptly without waiting for the 30 s reservation deadline.
+TEST_P(TpuAdapterEngineTest, ShutdownInterruptsWaitingStageReservation) {
+    auto location = b_->getLocalTopology()->findNearMem("tpu:0");
+    std::vector<uint64_t> pins;
+    for (int i = 0; i < 4; ++i) {
+        uint64_t pin = b_->lockStageBuffer(location);
+        ASSERT_NE(pin, 0u);
+        pins.push_back(pin);
+    }
+    Side local = tpu(*a_, kLength);
+    Side peer = tpu(*b_, kLength);
+    std::memset(peer.bytes, kGuard, kLength);
+
+    auto batch = a_->allocateBatch(1);
+    ASSERT_NE(batch, 0u);
+    auto req = request(Request::WRITE, local, 0, peer, 0, kLength);
+    ASSERT_TRUE(a_->submitTransfer(batch, {req}).ok());
+    const auto wait_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool worker_active = false;
+    while (std::chrono::steady_clock::now() < wait_deadline) {
+        if (TransferEngineImplTestPeer::hasActiveStagingWorker(*a_)) {
+            worker_active = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    ASSERT_TRUE(worker_active);
+
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_TRUE(TransferEngineImplTestPeer::stopStaging(*a_).ok());
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(elapsed, std::chrono::seconds(2));
+
+    TransferStatus status{};
+    ASSERT_TRUE(a_->progressBatch(batch, status).ok());
+    EXPECT_EQ(status.s, FAILED);
+    EXPECT_TRUE(a_->freeBatch(batch).ok());
+    EXPECT_TRUE(TransferEngineImplTestPeer::sweep(*a_).ok());
+    for (size_t i = 0; i < kLength; ++i)
+        ASSERT_EQ(peer.bytes[i], kGuard) << "byte " << i;
+    for (auto pin : pins) EXPECT_TRUE(b_->unlockStageBuffer(pin).ok());
+}
+
+// Expiring the stage-buffer reservation wait must fail once rather than
+// triggering a failover restage that stalls for a second full wait window.
+TEST_P(TpuAdapterEngineTest, StageBufferReservationTimeoutSuppressesRestage) {
+    TransferEngineImplTestPeer::setReserveWaitTimeout(
+        *a_, std::chrono::milliseconds(50));
+    auto location = b_->getLocalTopology()->findNearMem("tpu:0");
+    std::vector<uint64_t> pins;
+    for (int i = 0; i < 4; ++i) {
+        uint64_t pin = b_->lockStageBuffer(location);
+        ASSERT_NE(pin, 0u);
+        pins.push_back(pin);
+    }
+    Side local = tpu(*a_, kLength);
+    Side peer = tpu(*b_, kLength);
+    std::memset(peer.bytes, kGuard, kLength);
+
+    auto batch = a_->allocateBatch(1);
+    ASSERT_NE(batch, 0u);
+    const uint64_t submits_before =
+        TransferEngineImplTestPeer::stagingSubmitCount(*a_);
+    auto req = request(Request::WRITE, local, 0, peer, 0, kLength);
+    ASSERT_TRUE(a_->submitTransfer(batch, {req}).ok());
+
+    TransferStatus status{};
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do {
+        ASSERT_TRUE(a_->progressBatch(batch, status).ok());
+        if (status.s != PENDING) break;
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+
+    EXPECT_EQ(status.s, FAILED);
+    EXPECT_EQ(
+        TransferEngineImplTestPeer::stagingSubmitCount(*a_) - submits_before,
+        1u);
+    EXPECT_TRUE(
+        TransferEngineImplTestPeer::batchSuppressesFailover(*a_, batch));
+
+    EXPECT_TRUE(a_->freeBatch(batch).ok());
+    EXPECT_TRUE(TransferEngineImplTestPeer::sweep(*a_).ok());
+    for (size_t i = 0; i < kLength; ++i)
+        ASSERT_EQ(peer.bytes[i], kGuard) << "byte " << i;
+    for (auto pin : pins) EXPECT_TRUE(b_->unlockStageBuffer(pin).ok());
+    expectIdle();
+}
+
+TEST_P(TpuAdapterEngineTest, OnlyEnginesWithTpuTransportGetMoreStaging) {
+    auto host_config = config();
+    host_config->set("transports/tpu/enable", false);
+    TransferEngineImpl tpu_engine(config()), host_engine(host_config);
+    ASSERT_TRUE(tpu_engine.available());
+    ASSERT_TRUE(host_engine.available());
+    EXPECT_EQ(TransferEngineImplTestPeer::stagingWorkersAndChunks(tpu_engine),
+              std::make_pair(size_t{32}, size_t{256}));
+    EXPECT_EQ(TransferEngineImplTestPeer::stagingWorkersAndChunks(host_engine),
+              std::make_pair(size_t{8}, size_t{64}));
 }
 
 TEST_P(TpuAdapterEngineTest, ProviderCopyFailureFailsThenRecovers) {
