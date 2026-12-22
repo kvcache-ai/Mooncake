@@ -6382,8 +6382,9 @@ def test_materialize_ranges_into_still_rejects_empty_ranges() -> None:
         )
 
 
-
-def test_materialize_ranges_into_rejects_overlap_across_the_range_budget(monkeypatch) -> None:
+def test_materialize_ranges_into_rejects_overlap_across_the_range_budget(
+    monkeypatch,
+) -> None:
     monkeypatch.setattr(sos, "MAX_MATRIX_RANGES", 2)
     store, transfer = make_transfer()
     payload = bytes(range(8))
@@ -6407,7 +6408,9 @@ def test_materialize_ranges_into_rejects_overlap_across_the_range_budget(monkeyp
     assert bytes(buf.raw) == bytes(4)
 
 
-def test_materialize_ranges_into_rejects_bounds_before_any_transfer(monkeypatch) -> None:
+def test_materialize_ranges_into_rejects_bounds_before_any_transfer(
+    monkeypatch,
+) -> None:
     monkeypatch.setattr(sos, "MAX_MATRIX_RANGES", 2)
     store, transfer = make_transfer()
     payload = bytes(range(8))
@@ -6458,7 +6461,9 @@ def test_materialize_ranges_into_rejects_an_unrequested_destination() -> None:
 def test_materialize_ranges_batch_rejects_overlap_across_objects() -> None:
     store, transfer = make_transfer()
     left = transfer.put_structured_object(structured_payload(payload=bytes(range(8))))
-    right = transfer.put_structured_object(structured_payload(payload=bytes(range(8, 16))))
+    right = transfer.put_structured_object(
+        structured_payload(payload=bytes(range(8, 16)))
+    )
     buf = ctypes.create_string_buffer(4)
     destination = raw_destination(ctypes.addressof(buf), 4, buf, pre_registered=True)
     before = store.get_into_ranges_calls
