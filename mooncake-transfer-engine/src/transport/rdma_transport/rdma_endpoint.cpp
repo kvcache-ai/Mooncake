@@ -949,7 +949,7 @@ int RdmaEndPoint::setupConnectionsByActive() {
                 } else {
                     auto segment_desc =
                         context_.engine().meta()->getSegmentDescByName(
-                            peer_server_name);
+                            peer_server_name, /*force_update=*/true);
                     if (segment_desc) {
                         for (auto &nic : segment_desc->devices) {
                             if (nic.name == peer_nic_name) {
@@ -1205,8 +1205,8 @@ int RdmaEndPoint::setupConnectionsByPassive(const HandShakeDesc &peer_desc,
         return attempt_setup_with_peer(peer_desc.local_gid,
                                        peer_desc.local_lid);
     } else {
-        auto segment_desc =
-            context_.engine().meta()->getSegmentDescByName(peer_server_name);
+        auto segment_desc = context_.engine().meta()->getSegmentDescByName(
+            peer_server_name, /*force_update=*/true);
         if (segment_desc) {
             for (auto &nic : segment_desc->devices) {
                 if (nic.name == peer_nic_name) {

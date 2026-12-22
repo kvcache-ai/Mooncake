@@ -1810,6 +1810,79 @@ TEST_F(RdmaEndPointStateTest, ActiveAdvisoryAdvancesOnceAndBindsSelectedGid) {
     EXPECT_EQ(context_->gid(), initial.selection.gid);
 }
 
+// A peer can republish its SegmentDesc under the same server name with a
+// different device set (peer restart or process recycling the same
+// host:port). The active handshake must look up the fresh descriptor, not
+// the cached one, or the valid device is rejected with ERR_DEVICE_NOT_FOUND.
+TEST_F(RdmaEndPointStateTest, ActiveHandshakeUsesFreshPeerDescriptor) {
+    int sockfd = -1;
+    const uint16_t port = findAvailableTcpPort(sockfd);
+    ASSERT_NE(port, 0);
+    const std::string host = globalConfig().use_ipv6 ? "::1" : "127.0.0.1";
+    const std::string peer_server_name =
+        maybeWrapIpV6(host) + ":" + std::to_string(port);
+    const std::string peer_nic = "peer-nic";
+    auto make_desc = [&](const std::string &name, const std::string &nic) {
+        auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+        desc->name = name;
+        desc->protocol = "rdma";
+        TransferMetadata::DeviceDesc dev;
+        dev.name = nic;
+        dev.gid = "01:02:03:04:05:06:07:08:09:0a:0b:0c:0d:0e:0f:10";
+        dev.lid = 1;
+        desc->devices.push_back(dev);
+        return desc;
+    };
+
+    TransferMetadata server_metadata(P2PHANDSHAKE);
+    ASSERT_EQ(server_metadata.addLocalSegment(
+                  LOCAL_SEGMENT_ID, peer_server_name,
+                  make_desc(peer_server_name, "stale-nic")),
+              0);
+    TransferMetadata::RpcMetaDesc rpc{};
+    rpc.ip_or_host_name = host;
+    rpc.rpc_port = port;
+    rpc.sockfd = sockfd;
+    ASSERT_EQ(server_metadata.addRpcMetaEntry(peer_server_name, rpc), 0);
+    ASSERT_EQ(server_metadata.startHandshakeDaemon(
+                  [](const RdmaEndPoint::HandShakeDesc &peer_desc,
+                     RdmaEndPoint::HandShakeDesc &local_desc) {
+                      local_desc.local_nic_path = peer_desc.peer_nic_path;
+                      local_desc.peer_nic_path = peer_desc.local_nic_path;
+                      local_desc.local_gid.clear();
+                      local_desc.qp_num.clear();
+                      local_desc.ready_ack_supported = false;
+                      return 0;
+                  },
+                  port, sockfd),
+              0);
+
+    auto client_metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+    ASSERT_EQ(client_metadata->addLocalSegment(
+                  LOCAL_SEGMENT_ID, "rdma-endpoint-state-client",
+                  make_desc("rdma-endpoint-state-client", "client-nic")),
+              0);
+    RdmaTransportTestPeer::bindMetadata(*transport_, client_metadata,
+                                        "rdma-endpoint-state-client");
+    ibv_cq fake_cq = {};
+    RdmaContextTestPeer::bindCompletionQueue(*context_, &fake_cq);
+    ASSERT_EQ(endpoint_->construct(&fake_cq, 0), 0);
+    ibv_context fake_verbs = {};
+    RdmaContextTestPeer::enableAutoRecovery(*context_, &fake_verbs);
+
+    // Prime the metacache with the stale descriptor (device "stale-nic").
+    ASSERT_NE(client_metadata->getSegmentDescByName(peer_server_name), nullptr);
+
+    // The peer republishes the same server name with a different device.
+    ASSERT_EQ(
+        server_metadata.addLocalSegment(LOCAL_SEGMENT_ID, peer_server_name,
+                                        make_desc(peer_server_name, peer_nic)),
+        0);
+    endpoint_->setPeerNicPath(peer_server_name + "@" + peer_nic);
+    EXPECT_EQ(endpoint_->setupConnectionsByActive(), 0);
+    EXPECT_TRUE(endpoint_->connected());
+}
+
 }  // namespace
 
 #undef ibv_query_port

@@ -860,7 +860,8 @@ int UrmaEndpoint::setupConnectionsByActive() {
     }
 
     auto segment_desc =
-        context_->engine().meta()->getSegmentDescByName(peer_server_name);
+        context_->engine().meta()->getSegmentDescByName(peer_server_name,
+                                                        /*force_update=*/true);
     if (segment_desc) {
         for (auto& nic : segment_desc->devices) {
             if (nic.name == peer_nic_name) {
@@ -947,7 +948,8 @@ int UrmaEndpoint::setupConnectionsByPassive(const HandShakeDesc& peer_desc,
     local_desc.jetty_num = JettyNum();
 
     auto segment_desc =
-        context_->engine().meta()->getSegmentDescByName(peer_server_name);
+        context_->engine().meta()->getSegmentDescByName(peer_server_name,
+                                                        /*force_update=*/true);
     if (segment_desc) {
         for (auto& nic : segment_desc->devices)
             if (nic.name == peer_nic_name)
