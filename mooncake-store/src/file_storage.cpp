@@ -26,6 +26,7 @@
 #include "storage/distributed/distributed_storage_backend.h"
 #include "client_metric.h"
 #include "common/client_buffer_allocation.h"
+#include "config/bucket_backend_config.h"
 #include "config/hugepage_config.h"
 #include "device/accelerator_registry.h"
 #ifdef USE_URING
@@ -105,7 +106,8 @@ std::vector<OffloadTaskItem> BuildOffloadTasksFromStorageKeys(
 // an explicit request never falls back to base pages. When the switch is
 // ignored, the allocation is the same as without it.
 std::shared_ptr<AlignedClientBufferAllocator> CreateStagingBufferAllocator(
-    const FileStorageConfig& config, const std::string& protocol) {
+    const FileStorageConfig& config, const std::string& protocol,
+    bool (*uring_supported)()) {
     bool use_hugepage = config.staging_use_hugepage;
     if (use_hugepage && !HugepageConfig::IsEnabledFromEnvironment()) {
         LOG(WARNING) << "Ignoring MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE: "
@@ -121,8 +123,9 @@ std::shared_ptr<AlignedClientBufferAllocator> CreateStagingBufferAllocator(
         use_hugepage = false;
     }
     if (!use_hugepage) {
-        return AlignedClientBufferAllocator::create(config.local_buffer_size,
-                                                    protocol);
+        return AlignedClientBufferAllocator::create(
+            config.local_buffer_size, protocol, /*use_hugepage=*/false,
+            FileStorage::NeedsDirectIOMemory(config, uring_supported));
     }
     if (config.local_buffer_size <= 0) {
         const std::string message =
@@ -200,6 +203,28 @@ FileStorageHeartbeatSchedule::NextPoll(Clock::time_point now, bool productive,
     return next_maintenance_;
 }
 
+bool FileStorage::NeedsDirectIOMemory(const FileStorageConfig& config,
+                                      bool (*uring_supported)()) {
+#ifdef USE_URING
+    if (config.use_uring) {
+        const bool supported =
+            uring_supported ? uring_supported() : UringFile::is_supported();
+        if (supported) {
+            return true;
+        }
+    }
+#else
+    (void)uring_supported;
+#endif
+    if (config.storage_backend_type == StorageBackendType::kBucket) {
+        const auto bucket_config = BucketBackendConfig::FromEnvironment();
+        if (bucket_config.has_value() && bucket_config->aligned_direct_write) {
+            return true;
+        }
+    }
+    return false;
+}
+
 FileStorage::DiskErrorAction FileStorage::ClassifyDiskErrno(int err) {
     switch (err) {
         case ENODEV:
@@ -241,7 +266,13 @@ FileStorage::FileStorage(const FileStorageConfig& config,
       local_rpc_addr_(local_rpc_addr),
       pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()),
       client_buffer_allocator_(CreateStagingBufferAllocator(
-          config, client ? client->GetProtocol() : "")) {
+          config, client ? client->GetProtocol() : "",
+#ifdef USE_URING
+          uring_supported
+#else
+          nullptr
+#endif
+          )) {
     if (!config_.Validate()) {
         throw std::invalid_argument("Invalid FileStorage configuration");
     }
