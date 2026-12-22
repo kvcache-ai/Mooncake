@@ -272,6 +272,26 @@ std::string SerializeWeightUpsert(
     });
 }
 
+WeightMetadataUpsertOp MakeMigratingWeightUpsert() {
+    auto metadata = MakeWeightMetadata(2);
+    metadata.operation_id = 9;
+    return {
+        .metadata = metadata,
+        .operation =
+            WeightResidencyOperation{
+                .operation_id = *metadata.operation_id,
+                .identity = metadata.identity,
+                .kind = WeightOperationKind::MIGRATING,
+                .target_residency = WeightResidencyState::COLD,
+                .fenced_metadata_generation = metadata.metadata_generation,
+                .started_at_ms = metadata.updated_at_ms,
+                .updated_at_ms = metadata.updated_at_ms,
+                .total_units = metadata.affinity_count,
+                .total_bytes = metadata.manifest.logical_bytes,
+            },
+    };
+}
+
 class OpLogApplierTest : public ::testing::Test {
    protected:
     void SetUp() override {
@@ -284,6 +304,24 @@ class OpLogApplierTest : public ::testing::Test {
     }
 
     void TearDown() override { google::ShutdownGoogleLogging(); }
+
+    bool ApplyWeightUpsert(uint64_t sequence,
+                           const WeightMetadataUpsertOp& upsert) {
+        return applier_->ApplyOpLogEntry(
+            MakeEntry(sequence, OpType::WEIGHT_METADATA_UPSERT,
+                      MakeWeightRevisionMetadataKey(upsert.metadata.identity),
+                      SerializePayload(upsert)));
+    }
+
+    void ExpectWeightState(const WeightMetadataUpsertOp& expected) {
+        EXPECT_EQ(expected.metadata, mock_metadata_store_->GetWeightMetadata(
+                                         expected.metadata.identity));
+        if (expected.operation) {
+            EXPECT_EQ(expected.operation,
+                      mock_metadata_store_->GetWeightOperation(
+                          expected.operation->operation_id));
+        }
+    }
 
     std::unique_ptr<MockMetadataStore> mock_metadata_store_;
     std::unique_ptr<OpLogApplier> applier_;
@@ -407,6 +445,149 @@ TEST_F(OpLogApplierTest, WeightMetadataDuplicateReplayIsIdempotent) {
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
     EXPECT_EQ(metadata,
               mock_metadata_store_->GetWeightMetadata(metadata.identity));
+}
+
+TEST_F(OpLogApplierTest, ReplaysWeightAccessWithOperationProgress) {
+    ASSERT_TRUE(ApplyWeightUpsert(1, {.metadata = MakeWeightMetadata(1)}));
+    auto upsert = MakeMigratingWeightUpsert();
+    ASSERT_TRUE(ApplyWeightUpsert(2, upsert));
+
+    auto& operation = *upsert.operation;
+    upsert.metadata.last_accessed_at_ms = 150;
+    operation.processed_units = 1;
+    operation.processed_bytes = 1024;
+    operation.cursor = "affinity-a";
+    operation.updated_at_ms = 200;
+    ASSERT_TRUE(ApplyWeightUpsert(3, upsert));
+    ExpectWeightState(upsert);
+
+    // Further progress can arrive before the next lease touch.
+    operation.processed_bytes = 1536;
+    ASSERT_TRUE(ApplyWeightUpsert(4, upsert));
+    ExpectWeightState(upsert);
+}
+
+TEST_F(OpLogApplierTest, ReplaysWeightAccessWithOperationError) {
+    ASSERT_TRUE(ApplyWeightUpsert(1, {.metadata = MakeWeightMetadata(1)}));
+    auto upsert = MakeMigratingWeightUpsert();
+    ASSERT_TRUE(ApplyWeightUpsert(2, upsert));
+
+    upsert.metadata.last_accessed_at_ms = 250;
+    upsert.operation->message = "cold replica write failed";
+    upsert.operation->updated_at_ms = 300;
+    ASSERT_TRUE(ApplyWeightUpsert(3, upsert));
+    ExpectWeightState(upsert);
+}
+
+TEST_F(OpLogApplierTest, PublishesWeightAccessWithoutOperationChanges) {
+    WeightMetadataUpsertOp idle{.metadata = MakeWeightMetadata(1)};
+    ASSERT_TRUE(ApplyWeightUpsert(1, idle));
+    idle.metadata.last_accessed_at_ms = 101;
+    ASSERT_TRUE(ApplyWeightUpsert(2, idle));
+    ExpectWeightState(idle);
+
+    auto active = MakeMigratingWeightUpsert();
+    active.metadata.last_accessed_at_ms = idle.metadata.last_accessed_at_ms;
+    ASSERT_TRUE(ApplyWeightUpsert(3, active));
+    active.metadata.last_accessed_at_ms = 150;
+    ASSERT_TRUE(ApplyWeightUpsert(4, active));
+    ExpectWeightState(active);
+    // A fresh sequence exercises metadata deduplication after sequence checks.
+    ASSERT_TRUE(ApplyWeightUpsert(5, active));
+    ExpectWeightState(active);
+}
+
+TEST_F(OpLogApplierTest, RejectsWeightAccessRegressionAcrossGenerations) {
+    WeightMetadataUpsertOp current{.metadata = MakeWeightMetadata(1)};
+    current.metadata.last_accessed_at_ms = 200;
+    ASSERT_TRUE(ApplyWeightUpsert(1, current));
+    auto next = current;
+    next.metadata.last_accessed_at_ms = 199;
+    EXPECT_FALSE(ApplyWeightUpsert(2, next));
+    EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
+    ExpectWeightState(current);
+    ++next.metadata.metadata_generation;
+    ++next.metadata.updated_at_ms;
+    EXPECT_FALSE(ApplyWeightUpsert(2, next));
+    EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
+    ExpectWeightState(current);
+    next.metadata.last_accessed_at_ms = 201;
+    EXPECT_TRUE(ApplyWeightUpsert(2, next));
+    ExpectWeightState(next);
+}
+
+TEST_F(OpLogApplierTest, RejectsConflictingSameGenerationWeightAccess) {
+    ASSERT_TRUE(ApplyWeightUpsert(1, {.metadata = MakeWeightMetadata(1)}));
+    auto current = MakeMigratingWeightUpsert();
+    current.operation->processed_units = 1;
+    current.operation->processed_bytes = 1024;
+    current.operation->cursor = "affinity-a";
+    ASSERT_TRUE(ApplyWeightUpsert(2, current));
+
+    const auto reject = [&](const char* field, auto mutate) {
+        SCOPED_TRACE(field);
+        auto next = current;
+        mutate(next);
+        for (const auto access : {100u, 200u}) {
+            SCOPED_TRACE(access);
+            next.metadata.last_accessed_at_ms = access;
+            EXPECT_FALSE(ApplyWeightUpsert(3, next));
+            EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
+            ExpectWeightState(current);
+        }
+    };
+    reject("metadata time", [](auto& next) { ++next.metadata.updated_at_ms; });
+    reject("policy",
+           [](auto& next) { next.metadata.policy.mixed_hot_ratio = 0.25; });
+    reject("missing operation", [](auto& next) { next.operation.reset(); });
+    reject("progress", [](auto& next) { --next.operation->processed_bytes; });
+    reject("regressed time", [](auto& next) {
+        --next.operation->updated_at_ms;
+        ++next.operation->processed_bytes;
+    });
+    reject("time only", [](auto& next) { ++next.operation->updated_at_ms; });
+    reject("invalid message",
+           [](auto& next) { next.operation->message = "\n"; });
+    reject("cursor without progress", [](auto& next) {
+        next.operation->cursor = "affinity-b";
+        next.operation->message = "cold replica write failed";
+    });
+    reject("fence",
+           [](auto& next) { ++next.operation->fenced_metadata_generation; });
+    reject("target", [](auto& next) {
+        next.operation->target_residency = WeightResidencyState::HOT;
+        ++next.operation->processed_bytes;
+    });
+    reject("completed", [](auto& next) {
+        next.operation->message = kWeightOperationCompletedMessage;
+    });
+    reject("cancelled", [](auto& next) {
+        next.operation->message = kWeightOperationCancelledMessage;
+    });
+}
+
+TEST_F(OpLogApplierTest, ReplaysWeightAccessOnlyWithMatchingCancellation) {
+    ASSERT_TRUE(ApplyWeightUpsert(1, {.metadata = MakeWeightMetadata(1)}));
+    auto upsert = MakeMigratingWeightUpsert();
+    ASSERT_TRUE(ApplyWeightUpsert(2, upsert));
+    auto& metadata = upsert.metadata;
+    metadata.metadata_generation = 3;
+    metadata.operation_id.reset();
+    metadata.availability = WeightAvailabilityState::DELETING;
+    metadata.last_accessed_at_ms = 150;
+    metadata.updated_at_ms = 200;
+    upsert.operation->message = kWeightOperationCancelledMessage;
+    upsert.operation->updated_at_ms = 200;
+    ASSERT_TRUE(ApplyWeightUpsert(3, upsert));
+
+    auto conflicting = upsert;
+    conflicting.metadata.last_accessed_at_ms = 175;
+    ++conflicting.operation->processed_units;
+    EXPECT_FALSE(ApplyWeightUpsert(4, conflicting));
+    ExpectWeightState(upsert);
+    metadata.last_accessed_at_ms = 175;
+    ASSERT_TRUE(ApplyWeightUpsert(4, upsert));
+    ExpectWeightState(upsert);
 }
 
 TEST_F(OpLogApplierTest, ReplaysWeightOperationStartAndCompletion) {

@@ -8620,6 +8620,164 @@ TEST_F(MasterServiceHATest, WeightLeaseShorterTtlRenewalReplaysThroughReader) {
     EXPECT_EQ(*renewed, *restored);
 }
 
+TEST_F(MasterServiceHATest,
+       WeightLeaseAccessAndMigrationProgressSurvivePromotion) {
+    const std::string cluster_id = "weight_lease_progress_replay";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_weight_management_oplog_capability_confirmed(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(16)
+                      .build();
+    MasterService service(config);
+    auto* writer = InstallGatedWriter(service, backend);
+    ASSERT_NE(nullptr, writer);
+    const auto segment = PrepareSimpleSegment(service);
+    ASSERT_TRUE(writer->RunCallbacksThrough(1));
+
+    const WeightRevisionIdentity identity{
+        .name_space = "production",
+        .resource_id = "lease-replay",
+        .revision = "step-100",
+        .weight_generation = 1,
+    };
+    const std::vector<WeightAffinityMappingEntry> layout{
+        {"payload-a", 1024, "affinity-a"}, {"payload-b", 1024, "affinity-b"}};
+    const auto importing = service.BeginWeightImport({
+        .identity = identity,
+        .expected_payload_count = 2,
+        .expected_logical_bytes = 2048,
+        .policy = WeightStoragePolicy{.preferred_residency =
+                                          WeightResidencyState::HOT},
+        .affinity_summary = {.affinity_count = 2,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+    });
+    ASSERT_TRUE(importing);
+    const auto manifest_key = MakeWeightManifestKey(identity);
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    replicate.with_hard_pin = true;
+    replicate.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    // Segment mount and import start precede the asynchronous PutEnd entries.
+    uint64_t put_sequence = 3;
+    const auto put = [&](const std::string& key, size_t size) {
+        ASSERT_TRUE(service.PutStart(segment.client_id, key, kDefaultTenant,
+                                     size, replicate));
+        ASSERT_TRUE(service.PutEnd(segment.client_id, key, kDefaultTenant,
+                                   ReplicaType::MEMORY));
+        ASSERT_TRUE(writer->RunCallbacksThrough(put_sequence++));
+    };
+    replicate.data_type = ObjectDataType::WEIGHT;
+    for (const auto& member : layout) {
+        replicate.residency_affinity_ids =
+            std::vector<std::string>{member.affinity_id};
+        ASSERT_NO_FATAL_FAILURE(put(member.key, member.size));
+    }
+    replicate.data_type = ObjectDataType::METADATA;
+    replicate.residency_affinity_ids.reset();
+    ASSERT_NO_FATAL_FAILURE(put(manifest_key, 128));
+    const auto ready = service.CommitWeightImport({
+        .identity = identity,
+        .expected_metadata_generation = importing->metadata_generation,
+        .manifest = {.manifest_key = manifest_key,
+                     .manifest_sha256 = std::string(64, 'a'),
+                     .payload_group_id = importing->manifest.payload_group_id,
+                     .payload_keys_sha256 = ComputeWeightPayloadKeysSha256(
+                         {layout[0].key, layout[1].key}),
+                     .payload_count = 2,
+                     .logical_bytes = 2048},
+    });
+    ASSERT_TRUE(ready);
+
+    // One affinity already satisfies the mixed target. Both stay in memory
+    // while leased, so progress leaves the metadata generation unchanged.
+    const auto active = service.StartWeightResidencyOperation({
+        .identity = identity,
+        .expected_metadata_generation = ready->metadata_generation,
+        .target_residency = WeightResidencyState::MIXED,
+        .mixed_hot_ratio = 0.5,
+    });
+    ASSERT_TRUE(active);
+    ASSERT_EQ(WeightOperationKind::MIGRATING, active->kind);
+    const auto acquired = service.AcquireWeightRevisionLease({
+        .identity = identity,
+        .expected_metadata_generation = active->fenced_metadata_generation,
+        .holder = "reader",
+        .ttl_ms = 60'000,
+    });
+    ASSERT_TRUE(acquired);
+    const auto leased = service.GetWeightRevision({.identity = identity});
+    ASSERT_TRUE(leased);
+    // Cross a millisecond boundary so even a renewal with unchanged expiry
+    // necessarily advances the primary's access time.
+    const auto acquired_at = leased->metadata.last_accessed_at_ms;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (std::chrono::system_clock::now().time_since_epoch() <
+               std::chrono::milliseconds(acquired_at + 1) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    const auto renewed = service.RenewWeightRevisionLease(
+        {.lease_id = acquired->lease_id, .ttl_ms = 1'000});
+    ASSERT_TRUE(renewed);
+    ASSERT_EQ(*acquired, *renewed);
+    const auto accessed = service.GetWeightRevision({.identity = identity});
+    ASSERT_TRUE(accessed);
+    ASSERT_GT(accessed->metadata.last_accessed_at_ms, acquired_at);
+
+    StandbyMetadataStore standby;
+    OpLogApplier applier(&standby, cluster_id);
+    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    ASSERT_EQ(ErrorCode::OK, reader.PollOnce().error);
+    ASSERT_EQ(*renewed, standby.GetWeightLease(renewed->lease_id));
+    const auto before = standby.GetWeightMetadata(identity);
+    ASSERT_TRUE(before);
+    ASSERT_EQ(ready->last_accessed_at_ms, before->last_accessed_at_ms);
+    ASSERT_EQ(active->fenced_metadata_generation, before->metadata_generation);
+    ASSERT_LT(before->last_accessed_at_ms,
+              accessed->metadata.last_accessed_at_ms);
+    ASSERT_EQ(*active, standby.GetWeightOperation(active->operation_id));
+
+    const auto progress =
+        service.ReconcileWeightRevision({.identity = identity});
+    ASSERT_TRUE(progress);
+    ASSERT_EQ(accessed->metadata, *progress);
+    ASSERT_EQ(before->metadata_generation, progress->metadata_generation);
+    const auto operation =
+        service.QueryWeightOperation({.operation_id = active->operation_id});
+    ASSERT_TRUE(operation);
+    ASSERT_EQ(1u, operation->processed_units);
+    ASSERT_EQ(1024u, operation->processed_bytes);
+    ASSERT_FALSE(operation->cursor.empty());
+    service.StopBatchOpLogWriter();
+
+    const auto replayed = reader.PollOnce();
+    ASSERT_EQ(ErrorCode::OK, replayed.error);
+    ASSERT_EQ(1u, replayed.applied_entries);
+    ASSERT_EQ(replayed.durable_prefix.last_seq + 1,
+              applier.GetExpectedSequenceId());
+    EXPECT_EQ(ExportWeightMetadata(service), standby.SnapshotWeightMetadata());
+
+    ReplicaID max_replica_id = 0;
+    ASSERT_TRUE(standby.ValidateReplicaIds(max_replica_id));
+    MasterService promoted;
+    ASSERT_TRUE(promoted.RestoreFromBatchOpLogPromotion(
+        standby, replayed.durable_prefix,
+        applier.GetSegmentRegistry().GetAllSegments(), max_replica_id));
+    const auto restored = promoted.GetWeightRevision({.identity = identity});
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(*progress, restored->metadata);
+    const auto resumed =
+        promoted.QueryWeightOperation({.operation_id = active->operation_id});
+    ASSERT_TRUE(resumed);
+    EXPECT_EQ(*operation, *resumed);
+}
+
 TEST_F(MasterServiceHATest, WeightLeaseRenewalRechecksExpiryAfterGroupWait) {
     auto backend = std::make_shared<FakeBatchHaKvBackend>();
     auto config = MasterServiceConfig::builder()
