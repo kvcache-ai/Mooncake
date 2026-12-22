@@ -15,6 +15,8 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <string>
+#include <utility>
 
 #include "tent/transport/rdma/context.h"
 #include "tent/transport/rdma/endpoint.h"
@@ -51,6 +53,46 @@ class EndpointStoreTestAccess {
         RWSpinlock::ReadGuard guard(store.endpoint_map_lock_);
         return store.waiting_list_.size();
     }
+
+    static void insertActive(FIFOEndpointStore& store, const std::string& key,
+                             std::shared_ptr<RdmaEndPoint> endpoint) {
+        RWSpinlock::WriteGuard guard(store.endpoint_map_lock_);
+        while (store.max_size_ > 0 && store.size() >= store.max_size_) {
+            const size_t before = store.size();
+            store.evictOne();
+            if (store.size() >= before) break;
+        }
+        store.endpoint_map_[key] = std::move(endpoint);
+        store.fifo_list_.push_back(key);
+        auto it = store.fifo_list_.end();
+        store.fifo_map_[key] = --it;
+    }
+
+    static void insertActive(SIEVEEndpointStore& store, const std::string& key,
+                             std::shared_ptr<RdmaEndPoint> endpoint) {
+        RWSpinlock::WriteGuard guard(store.endpoint_map_lock_);
+        while (store.max_size_ > 0 && store.size() >= store.max_size_) {
+            const size_t before = store.size();
+            store.evictOne();
+            if (store.size() >= before) break;
+        }
+        store.endpoint_map_[key] = std::make_pair(std::move(endpoint), false);
+        store.fifo_list_.push_front(key);
+        store.fifo_map_[key] = store.fifo_list_.begin();
+    }
+
+    static size_t maxSize(const FIFOEndpointStore& store) {
+        return store.max_size_;
+    }
+
+    static size_t maxSize(const SIEVEEndpointStore& store) {
+        return store.max_size_;
+    }
+
+    static bool hasHand(SIEVEEndpointStore& store) {
+        RWSpinlock::ReadGuard guard(store.endpoint_map_lock_);
+        return store.hand_.has_value();
+    }
 };
 
 namespace {
@@ -61,11 +103,33 @@ class EndpointStoreTest : public testing::TestWithParam<StoreType> {
    protected:
     EndpointStoreTest() : context_(transport_) {}
 
-    std::unique_ptr<EndpointStore> makeStore() {
+    std::unique_ptr<EndpointStore> makeStore(size_t max_size = 4) {
         if (GetParam() == StoreType::FIFO) {
-            return std::make_unique<FIFOEndpointStore>(context_, 4);
+            return std::make_unique<FIFOEndpointStore>(context_, max_size);
         }
-        return std::make_unique<SIEVEEndpointStore>(context_, 4);
+        return std::make_unique<SIEVEEndpointStore>(context_, max_size);
+    }
+
+    void insertActive(EndpointStore& store, const std::string& key,
+                      std::shared_ptr<RdmaEndPoint> endpoint) {
+        if (GetParam() == StoreType::FIFO) {
+            EndpointStoreTestAccess::insertActive(
+                static_cast<FIFOEndpointStore&>(store), key,
+                std::move(endpoint));
+        } else {
+            EndpointStoreTestAccess::insertActive(
+                static_cast<SIEVEEndpointStore&>(store), key,
+                std::move(endpoint));
+        }
+    }
+
+    size_t maxSize(const EndpointStore& store) {
+        if (GetParam() == StoreType::FIFO) {
+            return EndpointStoreTestAccess::maxSize(
+                static_cast<const FIFOEndpointStore&>(store));
+        }
+        return EndpointStoreTestAccess::maxSize(
+            static_cast<const SIEVEEndpointStore&>(store));
     }
 
     void insertWaiting(EndpointStore& store,
@@ -145,6 +209,107 @@ TEST_P(EndpointStoreTest, ClearDeconstructsExternallyOwnedWaitingEndpoint) {
     EXPECT_EQ(endpoint->status(), RdmaEndPoint::EP_DESTROYED);
     endpoint.reset();
     EXPECT_TRUE(weak.expired());
+}
+
+TEST_P(EndpointStoreTest, SingleCapacityRepeatedEvictionIsSafe) {
+    auto store = makeStore(1);
+    ASSERT_EQ(maxSize(*store), 1u);
+
+    constexpr size_t kInsertCount = 5;
+    std::string prev_key;
+    std::shared_ptr<RdmaEndPoint> prev_ep;
+    for (size_t i = 0; i < kInsertCount; ++i) {
+        const std::string key = "ep-" + std::to_string(i);
+        auto ep = std::make_shared<RdmaEndPoint>();
+        insertActive(*store, key, ep);
+
+        EXPECT_EQ(store->size(), 1u);
+        // Touch the active entry so SIEVE sets visited=true and exercises the
+        // wraparound scan before evicting the sole entry on the next insert.
+        EXPECT_EQ(store->get(key), ep);
+        if (!prev_key.empty()) {
+            EXPECT_EQ(store->get(prev_key), nullptr);
+            EXPECT_EQ(prev_ep->status(), RdmaEndPoint::EP_DESTROYING);
+        }
+        prev_key = key;
+        prev_ep = ep;
+    }
+
+    EXPECT_EQ(waitingListSize(*store), kInsertCount - 1);
+
+    store->evictOne();
+    EXPECT_EQ(store->size(), 0u);
+    EXPECT_EQ(waitingListSize(*store), kInsertCount);
+    if (GetParam() == StoreType::SIEVE) {
+        EXPECT_FALSE(EndpointStoreTestAccess::hasHand(
+            static_cast<SIEVEEndpointStore&>(*store)));
+    }
+
+    auto final_ep = std::make_shared<RdmaEndPoint>();
+    insertActive(*store, "ep-final", final_ep);
+    EXPECT_EQ(store->size(), 1u);
+    EXPECT_EQ(store->get("ep-final"), final_ep);
+
+    store->reclaim();
+    EXPECT_EQ(waitingListSize(*store), 0u);
+    EXPECT_EQ(store->clear(), 0);
+}
+
+TEST_P(EndpointStoreTest, ZeroMaxSizeClampsToOneAndDoesNotSpin) {
+    auto store = makeStore(0);
+    EXPECT_EQ(maxSize(*store), 1u);
+
+    store->evictOne();
+    EXPECT_EQ(store->size(), 0u);
+
+    constexpr size_t kInsertCount = 3;
+    for (size_t i = 0; i < kInsertCount; ++i) {
+        const std::string key = "zero-" + std::to_string(i);
+        auto ep = std::make_shared<RdmaEndPoint>();
+        insertActive(*store, key, ep);
+        EXPECT_EQ(store->size(), 1u);
+        EXPECT_EQ(store->get(key), ep);
+    }
+
+    EXPECT_EQ(waitingListSize(*store), kInsertCount - 1);
+    store->reclaim();
+    EXPECT_EQ(waitingListSize(*store), 0u);
+    EXPECT_EQ(store->clear(), 0);
+}
+
+TEST_P(EndpointStoreTest, EvictingHeadEntryLeavesHandValidForNextEviction) {
+    if (GetParam() != StoreType::SIEVE) {
+        GTEST_SKIP();
+    }
+
+    auto store = makeStore(2);
+    auto& sieve = static_cast<SIEVEEndpointStore&>(*store);
+
+    auto ep0 = std::make_shared<RdmaEndPoint>();
+    auto ep1 = std::make_shared<RdmaEndPoint>();
+    auto ep2 = std::make_shared<RdmaEndPoint>();
+    auto ep3 = std::make_shared<RdmaEndPoint>();
+
+    insertActive(*store, "k0", ep0);
+    EXPECT_EQ(store->get("k0"), ep0);  // Mark tail visited.
+    insertActive(*store, "k1", ep1);   // Head is unvisited: list is [k1, k0].
+
+    // Evicting k1 (fifo_list_.begin()) resets hand_ to std::nullopt.
+    insertActive(*store, "k2", ep2);
+    EXPECT_EQ(store->size(), 2u);
+    EXPECT_EQ(store->get("k1"), nullptr);
+    EXPECT_EQ(store->get("k2"), ep2);
+    EXPECT_NE(store->get("k0"), nullptr);
+    EXPECT_FALSE(EndpointStoreTestAccess::hasHand(sieve));
+
+    // Subsequent eviction restarts from tail cleanly without dangling hand_.
+    insertActive(*store, "k3", ep3);
+    EXPECT_EQ(store->size(), 2u);
+    EXPECT_EQ(store->get("k3"), ep3);
+
+    store->reclaim();
+    EXPECT_EQ(waitingListSize(*store), 0u);
+    EXPECT_EQ(store->clear(), 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(AllStoreTypes, EndpointStoreTest,

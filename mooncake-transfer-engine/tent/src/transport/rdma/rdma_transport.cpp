@@ -205,6 +205,14 @@ static Status convertConfToRdmaParams(std::shared_ptr<Config> conf,
     SET_ENDPOINT(send_rnr_count, params->endpoint.send_rnr_count);
     SET_ENDPOINT(max_rd_atomic, params->endpoint.max_rd_atomic);
 
+    if (params->endpoint.endpoint_store_cap <= 0) {
+        std::stringstream ss;
+        ss << "Invalid RDMA endpoint.endpoint_store_cap: "
+           << params->endpoint.endpoint_store_cap
+           << ", expected a positive integer";
+        return Status::InvalidArgument(ss.str() + LOC_MARK);
+    }
+
     if (params->endpoint.signal_interval <= 0) {
         std::stringstream ss;
         ss << "Invalid RDMA endpoint.signal_interval: "
