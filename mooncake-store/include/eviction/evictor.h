@@ -5,7 +5,7 @@
 //
 // Namespaces do not share their cache, so a run holds each to its own share of
 // the goal: it walks one namespace's EvictionIndex cursor at a time, objects
-// whose lease ran out first, until that namespace has given up its share, and
+// preferring older lease age bands, until it has given up its share, and
 // then comes back to the objects the policy deferred while the namespace is
 // short of its share of the minimum. What one namespace cannot give up is not
 // made up by another, so each namespace's outcome is told by its own objects
@@ -28,14 +28,26 @@
 // entry deferred together and asks whether the goal is met only between
 // entries, so it never stops halfway through a group's deferred members.
 //
-// Locks: the evictor holds at most one key lock at a time and no lock of its
-// own, and frees the replicas it took only once that key lock is let go. What
-// the caller holds across Run, it holds for the whole run.
+// Serial execution holds at most one key lock at a time. Range workers hold
+// one per worker; callbacks must support parallel execution. A run whose
+// callbacks support it walks the index's range cursor, which schedules the
+// due part of the index before it starts, on one worker or several; a serial
+// run walks the index's serial cursor, which reads the index only as far as
+// the walk goes. All
+// replicas are freed outside their key lock and workers join before fallback.
+// Parallel runs serialize access to their persistent pool. What the caller
+// holds across Run, it holds for the whole run.
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <memory>
+#include <mutex>
+
+namespace mooncake {
+class ThreadPool;
+}
 
 #include "eviction/observer.h"
 #include "eviction/policy.h"
@@ -59,40 +71,63 @@ struct ObjectGoal {
     // short of this share, and only once nothing else qualifies. A minimum
     // above the target is lowered to it.
     double min_ratio = 0;
+    // Count an object queued for offload (Outcome::kOffloadQueued) as freed:
+    // its memory goes once the copy lands, and a run that did not count it
+    // would walk on past its share and queue everything it meets. An object
+    // the reclaimer keeps (Outcome::kKept) keeps its rank, so the oldest
+    // objects stay first in line for the room that frees up next. A range
+    // walk counts them the same way, though the OffloadingReclaimer, the one
+    // that queues offloads, keeps its runs serial.
+    bool count_queued = false;
 };
 
 // How much a run in one namespace frees, in released bytes: from the objects
 // the policy takes outright, then from those it deferred.
 struct ByteGoal {
     uint64_t target_bytes = 0;
+    // As ObjectGoal::count_queued, in the bytes pinned for offload.
+    bool count_queued = false;
 };
 
 class Evictor {
    public:
     // Everything given outlives the evictor.
     Evictor(metadata::NamespaceTable& namespaces, const EvictionPolicy& policy,
-            Reclaimer& reclaimer, std::vector<EvictionObserver*> observers);
+            Reclaimer& reclaimer, std::vector<EvictionObserver*> observers,
+            uint32_t worker_threads = 0);
+    ~Evictor();
     Evictor(const Evictor&) = delete;
     Evictor& operator=(const Evictor&) = delete;
 
     // Evicts within `scope`, or in `tenant_id`'s namespace, until `goal` is
-    // met, nothing more qualifies, or an OpLog write fails. Namespaces created
+    // met, nothing more qualifies, an OpLog write fails, or the reclaimer can
+    // take nothing more (Report::exhausted). Namespaces created
     // during the run join the next one.
     Report Run(const Scope& scope, const ObjectGoal& goal);
     Report Run(const TenantId& tenant_id, const ByteGoal& goal);
 
    private:
     struct Aim;
+    struct NamespaceScan;
     class Pass;
 
     Report RunFor(const Scope& scope, const Aim& aim);
+    std::vector<metadata::Namespace*> CollectNamespaces(
+        const Scope& scope) const;
+    ThreadPool* EnsureWorkerPool(uint32_t worker_count, uint64_t filed_keys);
 
     metadata::NamespaceTable& namespaces_;
     const EvictionPolicy& policy_;
     Reclaimer& reclaimer_;
     const std::vector<EvictionObserver*> observers_;
+    const bool parallel_safe_;
     // Where the next run starts among the namespaces it visits.
     std::atomic<size_t> next_start_{0};
+    // 0 = ceil(filed keys / 16M), capped at 64. Explicit values aid local
+    // scaling tests. Policy/reclaimer/observers must permit parallel callbacks.
+    const uint32_t worker_threads_;
+    std::unique_ptr<ThreadPool> workers_;
+    std::mutex run_mutex_;
 };
 
 }  // namespace eviction

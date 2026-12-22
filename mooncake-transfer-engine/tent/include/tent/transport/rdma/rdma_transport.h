@@ -49,6 +49,9 @@ using RdmaContextSet = std::vector<std::shared_ptr<RdmaContext>>;
 struct RdmaSubBatch : public Transport::SubBatch {
     std::vector<RdmaTask*> task_list;
     std::vector<RdmaSlice*> slice_chain;
+    // Every slice submitTransferTasks() made for this sub-batch, in order,
+    // so freeSubBatch() can free them without following the chains.
+    std::vector<RdmaSlice*> slices;
     size_t max_size;
     virtual size_t size() const { return task_list.size(); }
 };
@@ -130,6 +133,8 @@ class RdmaTransport : public Transport {
                                   const std::string& gid);
 
     std::shared_ptr<Config> config() const { return conf_; }
+
+    bool supportsParallelBatchSubmit() const override { return true; }
 
    private:
     // Builds context_set_ with one slot per NicID; returns how many RNICs

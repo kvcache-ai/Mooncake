@@ -33,9 +33,11 @@
 
 #include "mooncake_te_build_config.h"
 #include "common/base/status.h"
+#include "error.h"
 #include "transfer_metadata.h"
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
 #include "adaptive_congestion_control.h"
+#include "task_congestion_observation.h"
 #endif
 
 namespace mooncake {
@@ -75,15 +77,21 @@ class Transport {
         int advise_retry_cnt = 0;
         // Per-request transport pin, TENT only.
         int transport_hint = 0;
+        // Runtime event (e.g. cudaEvent_t) the source must wait on before the
+        // copy, TENT only. Must stay valid, and must not be re-recorded, until
+        // the request reaches a terminal state: runtime-queue dispatch and
+        // transport failover may still read it after submitTransfer returns.
+        void *producer_event = nullptr;
         // Business intent for TENT scheduling (0 = unspecified).
         int intent_type = 0;
         // Adjacent requests in a group may be scheduled as one unit.
         uint64_t task_group_id = kNoTaskGroup;
         // TENT transport selection priority; ignored by classic TE.
         int priority = PRIO_MEDIUM;
-        // Optional local RNIC index for the classic RDMA transport. The index
-        // refers to Topology::getHcaList(); -1 keeps normal topology-based
-        // selection. The hint is advisory and only affects initial submission.
+        // Optional local RNIC index for the classic RDMA and barex transports.
+        // The index refers to Topology::getHcaList(); -1 keeps normal
+        // topology-based selection. The hint is advisory and only affects
+        // initial submission.
         int nic_hint = -1;
     };
 
@@ -163,9 +171,17 @@ class Transport {
     // minimize overhead on hot paths. The caller must ensure that
     // the underlying BatchDesc object remains alive and valid for
     // as long as the handle is in use.
+    static inline bool isValidBatchID(BatchID id) {
+        return id != 0 && id != UINT64_MAX &&
+               id != static_cast<BatchID>(ERR_MEMORY);
+    }
+
     static inline BatchDesc &toBatchDesc(BatchID id) {
         return *reinterpret_cast<BatchDesc *>(id);
     }
+
+    struct Slice;
+    static inline bool isSliceCancelled(const Slice *slice);
 
     // Slice must be allocated on heap, as it will delete self on markSuccess
     // or markFailed.
@@ -212,6 +228,10 @@ class Transport {
         CleanupCallback cleanup_callback = nullptr;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
         adaptive_congestion_control::Permit rdma_congestion_control_permit;
+        size_t rdma_congestion_control_slice_ordinal = 0;
+        std::atomic<bool> rdma_congestion_control_observed_blocked{false};
+        // Accessed only by the slice's current worker owner.
+        uint64_t rdma_congestion_control_window_episode = 0;
         void *rdma_congestion_control_route = nullptr;
         RdmaEndPoint *rdma_congestion_control_endpoint = nullptr;
         uint64_t rdma_congestion_control_endpoint_generation = 0;
@@ -228,6 +248,7 @@ class Transport {
                 uint32_t retry_cnt;
                 uint32_t max_retry_cnt;
                 RdmaEndPoint *endpoint;  // Endpoint used for this transfer
+                void *dc_target;  // Resolved DcPeerTarget* when DC mode is used
                 RdmaCompletionToken auto_gid_token;
                 int qp_index;
             } rdma;
@@ -245,6 +266,9 @@ class Transport {
                 void *cuda_stream;  // cudaStream_t, used by async NVLink
                                     // transport
                 int cuda_device;    // device that owns cuda_stream
+                void *mapping;      // NVLink peer mapping pinned by the copy
+                void *hip_event;    // completion event of the async HIP
+                                    // transport (see hip_transport.cpp)
             } local;
             struct {
                 void *event;  // cudaEvent_t
@@ -303,7 +327,176 @@ class Transport {
             // getTransferStatus; packing both into one word is a follow-up.
             const uint64_t state =
                 __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
-            finishIfComplete(t, state, false);
+            finishIfComplete(t, state);
+        }
+
+        // Batched fast path for transports that complete many single-slice
+        // tasks of the same BatchDesc together.
+        //
+        // Compared to calling slice->markSuccess() in a loop:
+        // 1. Pins BatchDesc and updates finished_task_count once per call
+        //    instead of 3 contended BatchDesc RMWs per slice.
+        // 2. Processes slices in fixed-size blocks using block-level acquire
+        //    and release fences rather than per-slice acquire/release ops.
+        //    On weakly ordered CPUs (e.g., ARMv8 where STLR->LDAR cannot be
+        //    reordered), per-slice release-then-acquire serializes DRAM misses
+        //    across scattered Slice/TransferTask objects; block-level fences
+        //    restore memory-level parallelism while preserving standard C++11
+        //    synchronizes-with edges ([atomics.fences]).
+        // 3. Iterates in reverse so a waiter polling from task 0 stays on task
+        //    0 until the rest of the batch is published.
+        //
+        // Any slice that does not match the single-slice, sealed, same-batch
+        // fast path falls back to markSuccess().
+        static void markSuccessBatch(const std::vector<Slice *> &slices) {
+            if (slices.empty()) return;
+            TransferTask *first_task =
+                slices[0] ? slices[0]->task.load(std::memory_order_acquire)
+                          : nullptr;
+            const BatchID batch_id = first_task ? first_task->batch_id : 0;
+            if (!batch_id) {
+                for (auto *s : slices) {
+                    if (s) s->markSuccess();
+                }
+                return;
+            }
+            auto &batch_desc = toBatchDesc(batch_id);
+            if (batch_desc.event_enabled) {
+                for (auto *s : slices) {
+                    if (s) s->markSuccess();
+                }
+                return;
+            }
+            batch_desc.active_completion_callbacks.fetch_add(
+                1, std::memory_order_acq_rel);
+
+            constexpr size_t kBlockSize = 64;
+            Slice *block_slices[kBlockSize];
+            TransferTask *block_tasks[kBlockSize];
+            size_t block_lengths[kBlockSize];
+            BatchID block_batch_ids[kBlockSize];
+            uint64_t block_states[kBlockSize];
+            TransferTask *ready[kBlockSize];
+
+            uint64_t batch_completed = 0;
+            size_t remaining = slices.size();
+            while (remaining > 0) {
+                const size_t n =
+                    remaining < kBlockSize ? remaining : kBlockSize;
+                const size_t base = remaining - n;
+
+                // Pass 1: Load Slice->task pointers in reverse order (relaxed)
+                // so the CPU overlaps DRAM misses across the block.
+                for (size_t k = 0; k < n; ++k) {
+                    Slice *s = slices[base + n - 1 - k];
+                    block_slices[k] = s;
+                    if (s != nullptr) {
+#if defined(__GNUC__) || defined(__clang__)
+                        __builtin_prefetch(&s->status, 1, 3);
+#endif
+                        block_tasks[k] =
+                            s->task.load(std::memory_order_relaxed);
+                        block_lengths[k] = s->length;
+                    } else {
+                        block_tasks[k] = nullptr;
+                        block_lengths[k] = 0;
+                    }
+                }
+                // Synchronizes-with Slice::task stores so TransferTask
+                // pointers are safe to dereference in Pass 2.
+                std::atomic_thread_fence(std::memory_order_acquire);
+
+                // Pass 2: Load completion_state and batch_id (relaxed) while
+                // prefetching each TransferTask cacheline for write.
+                for (size_t k = 0; k < n; ++k) {
+                    TransferTask *t = block_tasks[k];
+                    if (t != nullptr) {
+#if defined(__GNUC__) || defined(__clang__)
+                        __builtin_prefetch(t, 1, 3);
+#endif
+                        block_states[k] = __atomic_load_n(&t->completion_state,
+                                                          __ATOMIC_RELAXED);
+                        block_batch_ids[k] = t->batch_id;
+                    } else {
+                        block_states[k] = 0;
+                        block_batch_ids[k] = 0;
+                    }
+                }
+                // Synchronizes-with sealTaskSubmission() so slice_count and
+                // task metadata observed below are final.
+                std::atomic_thread_fence(std::memory_order_acquire);
+
+                // Pass 3: Prepare all eligible tasks with relaxed stores.
+                size_t ready_count = 0;
+                for (size_t k = 0; k < n; ++k) {
+                    Slice *s = block_slices[k];
+                    TransferTask *t = block_tasks[k];
+                    if (t != nullptr && block_batch_ids[k] == batch_id &&
+                        block_states[k] == kCompletionSealBit &&
+                        __atomic_load_n(&t->slice_count, __ATOMIC_RELAXED) ==
+                            1 &&
+                        !__atomic_load_n(&t->completion_published,
+                                         __ATOMIC_RELAXED)) {
+                        s->status = Slice::SUCCESS;
+                        __atomic_store_n(&t->transferred_bytes,
+                                         block_lengths[k], __ATOMIC_RELAXED);
+                        __atomic_store_n(&t->completion_state,
+                                         kCompletionSealBit | 1,
+                                         __ATOMIC_RELAXED);
+                        __atomic_store_n(&t->completion_published, true,
+                                         __ATOMIC_RELAXED);
+#ifdef USE_EVENT_DRIVEN_COMPLETION
+                        stampMetricsOutcome(t);
+#endif
+                        ready[ready_count++] = t;
+                    } else if (s != nullptr) {
+                        s->markSuccess();
+                    }
+                }
+
+                // Pass 4: Publish success_slice_count with a single release
+                // fence for the block, pairing with acquire loads in
+                // getTransferStatus().
+                if (ready_count > 0) {
+                    std::atomic_thread_fence(std::memory_order_release);
+                    for (size_t k = 0; k < ready_count; ++k) {
+                        __atomic_store_n(&ready[k]->success_slice_count, 1,
+                                         __ATOMIC_RELAXED);
+                    }
+#ifdef USE_EVENT_DRIVEN_COMPLETION
+                    std::atomic_thread_fence(std::memory_order_release);
+                    for (size_t k = 0; k < ready_count; ++k) {
+                        __atomic_store_n(&ready[k]->is_finished, true,
+                                         __ATOMIC_RELAXED);
+                    }
+#endif
+                    batch_completed += ready_count;
+                }
+
+                remaining = base;
+            }
+            if (batch_completed > 0) {
+#ifndef USE_EVENT_DRIVEN_COMPLETION
+                batch_desc.finished_task_count.fetch_add(
+                    batch_completed, std::memory_order_acq_rel);
+#else
+                const auto prev = batch_desc.finished_task_count.fetch_add(
+                    batch_completed, std::memory_order_acq_rel);
+                const uint64_t wake_at =
+                    static_cast<uint64_t>(batch_desc.batch_size);
+                if (prev < wake_at && prev + batch_completed >= wake_at) {
+                    {
+                        std::lock_guard<std::mutex> lock(
+                            batch_desc.completion_mutex);
+                        batch_desc.is_finished.store(true,
+                                                     std::memory_order_release);
+                    }
+                    batch_desc.completion_cv.notify_all();
+                }
+#endif
+            }
+            batch_desc.active_completion_callbacks.fetch_sub(
+                1, std::memory_order_acq_rel);
         }
 
         void markFailed() {
@@ -311,9 +504,15 @@ class Transport {
             status = Slice::FAILED;
             TransferTask *t = task.load(std::memory_order_acquire);
             __atomic_fetch_add(&t->failed_slice_count, 1, __ATOMIC_ACQ_REL);
+            // Another slice may publish the final event or wake an EDC
+            // waiter. Make failure visible before advancing the shared count.
+            if (t->batch_id) {
+                toBatchDesc(t->batch_id)
+                    .has_failure.store(true, std::memory_order_release);
+            }
             const uint64_t state =
                 __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
-            finishIfComplete(t, state, true);
+            finishIfComplete(t, state);
         }
 
         static void unsealTaskSubmission(TransferTask *task) {
@@ -324,23 +523,40 @@ class Transport {
             CompletionCallbackPin pin(task);
             const uint64_t state = __atomic_or_fetch(
                 &task->completion_state, kCompletionSealBit, __ATOMIC_ACQ_REL);
-            finishIfComplete(task, state, false);
+            finishIfComplete(task, state);
         }
 
         volatile int64_t ts;
 
        private:
-        static inline void finishIfComplete(TransferTask *task, uint64_t state,
-                                            bool is_failed) {
+        // Stamp the completion time for metrics. No-op unless collection
+        // was enabled before submit (start_time is left at 0 otherwise).
+        // Does not set is_finished.
+        static inline void stampMetricsOutcome(TransferTask *task) {
+#ifdef WITH_METRICS
+            if (task->start_time.time_since_epoch().count() == 0) return;
+            __atomic_store_n(
+                &task->end_ticks,
+                std::chrono::steady_clock::now().time_since_epoch().count(),
+                __ATOMIC_RELAXED);
+            const bool failed = __atomic_load_n(&task->failed_slice_count,
+                                                __ATOMIC_ACQUIRE) != 0;
+            __atomic_store_n(&task->end_status,
+                             failed ? TransferStatusEnum::FAILED
+                                    : TransferStatusEnum::COMPLETED,
+                             __ATOMIC_RELAXED);
+#else
+            (void)task;
+#endif
+        }
+
+        static inline void finishIfComplete(TransferTask *task,
+                                            uint64_t state) {
             // Handshake / dummy slices are not attached to a BatchDesc.
             if (!task->batch_id) return;
             // Callers hold a pin on this BatchDesc across the publish and
             // this callback; see CompletionCallbackPin.
             auto &batch_desc = toBatchDesc(task->batch_id);
-            if (is_failed) {
-                batch_desc.has_failure.store(true, std::memory_order_relaxed);
-            }
-
             const uint64_t done = state & kCompletionDoneMask;
             const uint64_t slice_count =
                 __atomic_load_n(&task->slice_count, __ATOMIC_ACQUIRE);
@@ -356,31 +572,32 @@ class Transport {
             // Non-EDC: is_finished stays with getTransferStatus on the
             // completion walk. The WAITING fast path never frees the batch;
             // COMPLETED always walks first, so CQ must not write is_finished.
+            // The terminal notify is a separate wake. It does not settle
+            // is_finished and does not require a status poll.
+            // Metrics still need the callback time. A later free or status
+            // query would otherwise time the task until that call.
+            if (batch_desc.event_enabled) stampMetricsOutcome(task);
             batch_desc.finished_task_count.fetch_add(1,
                                                      std::memory_order_acq_rel);
+            batch_desc.releaseCompletionLatchToken();
 #else
             // EDC waiters can freeBatchID after the CV without a walk.
-#ifdef WITH_METRICS
-            // Save the outcome only for tasks the metrics record.
-            if (task->start_time.time_since_epoch().count() != 0) {
-                __atomic_store_n(
-                    &task->end_ticks,
-                    std::chrono::steady_clock::now().time_since_epoch().count(),
-                    __ATOMIC_RELAXED);
-                const bool failed = __atomic_load_n(&task->failed_slice_count,
-                                                    __ATOMIC_ACQUIRE) != 0;
-                __atomic_store_n(&task->end_status,
-                                 failed ? TransferStatusEnum::FAILED
-                                        : TransferStatusEnum::COMPLETED,
-                                 __ATOMIC_RELAXED);
-            }
-#endif
+            stampMetricsOutcome(task);
             __atomic_store_n(&task->is_finished, true, __ATOMIC_RELEASE);
 
             auto prev = batch_desc.finished_task_count.fetch_add(
                 1, std::memory_order_acq_rel);
-            if (prev + 1 == batch_desc.batch_size) {
-                // Last task in the batch: wake up waiting thread directly.
+            // #5147 sync wait stays on allocated capacity. A legacy batch
+            // may submit again, so this thread must not read task_list.size()
+            // unless the batch opted into the eventfd path, which rejects a
+            // second submit and keeps that size stable. The eventfd latch
+            // is the only submitted-count boundary.
+            const uint64_t wake_at =
+                batch_desc.event_enabled
+                    ? static_cast<uint64_t>(batch_desc.task_list.size())
+                    : static_cast<uint64_t>(batch_desc.batch_size);
+            if (prev + 1 == wake_at) {
+                // Wake transferSync on the boundary chosen above.
                 // Publish completion under the same mutex used by the waiter
                 // to avoid lost notifications.
                 //
@@ -400,6 +617,7 @@ class Transport {
                 // only to block again on the mutex.
                 batch_desc.completion_cv.notify_all();
             }
+            batch_desc.releaseCompletionLatchToken();
 #endif
         }
 
@@ -474,6 +692,11 @@ class Transport {
             slice->rdma_congestion_control_route = nullptr;
             slice->rdma_congestion_control_endpoint = nullptr;
             slice->rdma_congestion_control_endpoint_generation = 0;
+            slice->rdma_congestion_control_window_episode = 0;
+            if (slice->rdma_congestion_control_observed_blocked.load(
+                    std::memory_order_relaxed))
+                slice->rdma_congestion_control_observed_blocked.store(
+                    false, std::memory_order_relaxed);
 #endif
 
             if (head_ - tail_ == kLazyDeleteSliceCapacity) {
@@ -484,7 +707,7 @@ class Transport {
             head_++;
         }
 
-        const static size_t kLazyDeleteSliceCapacity = 4096;
+        const static size_t kLazyDeleteSliceCapacity = 65536;
         std::vector<Slice *> lazy_delete_slices_;
         uint64_t head_, tail_;
     };
@@ -512,6 +735,15 @@ class Transport {
         // transport-specific completion polling (e.g., CUDA stream
         // query for NVLink async transfers) in getTransferStatus().
         Transport *transport_ = nullptr;
+
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+        // Allocated only when RDMA admission or feedback reports an anomaly.
+        std::shared_ptr<adaptive_congestion_control::TaskCongestionObservation>
+            congestion_observation;
+        // Captured once per logical task from its actual Classic RDMA workers.
+        TaskCongestionObserved<TaskCongestionControllerMode>
+            rdma_congestion_control_mode;
+#endif
 
 #ifdef WITH_METRICS
         // Stamped once at submit and never cleared; zero means not stamped.
@@ -546,6 +778,35 @@ class Transport {
         }
     };
 
+    // One heap node per published event batch. Freeing the BatchDesc does
+    // not unlink the queue.
+    struct CompletionRecord {
+        std::atomic<CompletionRecord *> next{nullptr};
+        BatchID batch_id = 0;
+        TransferStatus status{};
+        // Drain and batch teardown claim this once. Delivered copies the id
+        // out. Suppressed drops it. The loser does not touch the id.
+        static constexpr uint32_t kOpen = 0;
+        static constexpr uint32_t kDelivered = 1;
+        static constexpr uint32_t kSuppressed = 2;
+        std::atomic<uint32_t> claim{kOpen};
+        // The queue and the batch each own a reference.
+        std::atomic<uint32_t> refs{2};
+
+        void suppress() {
+            uint32_t expected = kOpen;
+            claim.compare_exchange_strong(expected, kSuppressed,
+                                          std::memory_order_acq_rel,
+                                          std::memory_order_acquire);
+        }
+
+        static void release(CompletionRecord *record) {
+            if (record->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                delete record;
+            }
+        }
+    };
+
     struct BatchDesc {
         BatchID id;
         size_t batch_size;
@@ -567,11 +828,124 @@ class Transport {
         // As with task_list, submission and polling must be serialized.
         bool counter_eligible = false;
 
+        // Opt-in for the engine-owned completion eventfd (RFC #5164 v1).
+        // Set by enableBatchCompletionNotification before the first submit.
+        // Only an event-enabled, counter-eligible batch installs
+        // terminal_notify and writes the fd. Legacy batches leave this false
+        // and keep today's submit/status path with no eventfd write.
+        bool event_enabled = false;
+
+        // Fills existing padding, keeping the legacy event fields in place.
+        std::atomic<bool> cancelled{false};
+
         // Number of completion callbacks currently holding a pin on this
         // BatchDesc and therefore still allowed to read or update it and the
         // TransferTask objects in task_list. freeBatchID() must not delete
         // this object while a pin is held.
         std::atomic<uint64_t> active_completion_callbacks{0};
+
+        // Installed once by enableBatchCompletionNotification. Null when
+        // this batch did not opt in. The callback must not throw and must
+        // not call getBatchTransferStatus.
+        using TerminalNotifyFn = void (*)(void *ctx, BatchID batch_id,
+                                          TransferStatus status);
+        TerminalNotifyFn terminal_notify = nullptr;
+        void *terminal_notify_ctx = nullptr;
+
+        // Event-batch publish state. The queue node is not stored here.
+        // Suppressed means freeBatchID won before publish, so the callback
+        // must not enqueue. After publish, free and drain claim the node's
+        // record. Drain does not need this object to drop a lost claim.
+        static constexpr uint32_t kCompletionIdle = 0;
+        static constexpr uint32_t kCompletionQueued = 1;
+        static constexpr uint32_t kCompletionSuppressed = 2;
+        std::atomic<uint32_t> completion_queue_state{kCompletionIdle};
+        std::atomic<CompletionRecord *> completion_record{nullptr};
+
+        // Event-batch completion latch (RFC #5164 v1). Separate from
+        // finished_task_count, which EDC and the status path still use.
+        //
+        // Invariants:
+        // - Armed to N+1 after rejection checks and before the first
+        //   submitTransferTask (N = submitted tasks). Non-opt-in batches
+        //   leave it at 0 and never touch it.
+        // - Each finished task releases one token from finishIfComplete.
+        //   Any future path that finishes a task (timeout, cancel) must
+        //   go through finishIfComplete so the latch still publishes.
+        // - The submit tail releases the extra token only on success.
+        //   Whoever drops the counter to 0 is the single publisher.
+        // - A failed submit never releases the extra token, so the latch
+        //   never reaches 0 and nothing is erased from the ready queue.
+        std::atomic<uint64_t> pending{0};
+
+        // Keep the normal RDMA post path off task and batch cache lines.
+        // `cancelled_batches` tracks active cancelled batches; `cancel_epoch`
+        // advances once per false->true transition so workers scan queued
+        // slices at most once per cancel event rather than on every post tick.
+        // The posting gate orders these updates with workers.
+        inline static std::atomic<size_t> cancelled_batches{0};
+        inline static std::atomic<uint64_t> cancel_epoch{0};
+
+        static uint64_t cancelEpoch() {
+            return cancel_epoch.load(std::memory_order_acquire);
+        }
+
+        void markCancelled() {
+            cancelled_batches.fetch_add(1, std::memory_order_relaxed);
+            if (cancelled.exchange(true, std::memory_order_release)) {
+                cancelled_batches.fetch_sub(1, std::memory_order_relaxed);
+                return;
+            }
+            cancel_epoch.fetch_add(1, std::memory_order_release);
+        }
+
+        ~BatchDesc() {
+            if (cancelled.load(std::memory_order_relaxed))
+                cancelled_batches.fetch_sub(1, std::memory_order_relaxed);
+            // Publishers must be quiescent before destruction. A consumer
+            // may still hold the queue reference.
+            if (auto *record = completion_record.exchange(
+                    nullptr, std::memory_order_acq_rel)) {
+                record->suppress();
+                CompletionRecord::release(record);
+            }
+        }
+
+        // Same accounting as a settled getBatchTransferStatus walk: a
+        // FAILED task contributes no bytes.
+        uint64_t settledTransferredBytes() const {
+            uint64_t bytes = 0;
+            for (const auto &task : task_list) {
+                if (__atomic_load_n(&task.failed_slice_count,
+                                    __ATOMIC_ACQUIRE) != 0)
+                    continue;
+                bytes +=
+                    __atomic_load_n(&task.transferred_bytes, __ATOMIC_RELAXED);
+            }
+            return bytes;
+        }
+
+        // Publish COMPLETED or FAILED onto the engine queue. v1 does not
+        // publish TIMEOUT or CANCELED. The notify target drops the event
+        // if freeBatchID already suppressed it.
+        void publishTerminalSnapshot() {
+            if (terminal_notify == nullptr) return;
+            TransferStatus status;
+            status.s = has_failure.load(std::memory_order_acquire)
+                           ? TransferStatusEnum::FAILED
+                           : TransferStatusEnum::COMPLETED;
+            status.transferred_bytes = settledTransferredBytes();
+            terminal_notify(terminal_notify_ctx, id, status);
+        }
+
+        // Release one latch token. No-op for non-event batches. Whoever
+        // observes the previous value as 1 publishes the terminal snapshot.
+        void releaseCompletionLatchToken() {
+            if (!event_enabled) return;
+            if (pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                publishTerminalSnapshot();
+            }
+        }
 
 #ifdef USE_EVENT_DRIVEN_COMPLETION
         // Synchronization primitives for direct notification
@@ -641,6 +1015,11 @@ class Transport {
     }
     virtual Status CheckStatus(SegmentID sid) { return Status::OK(); }
 
+    // Can an independent ordinary batch be submitted from a batch submit worker
+    // without losing caller-thread context or execution dependencies?
+    // This does not strengthen ordinary failure, timeout or cleanup semantics.
+    virtual bool supportsParallelBatchSubmit() const { return false; }
+
    protected:
     virtual int install(std::string &local_server_name,
                         std::shared_ptr<TransferMetadata> meta,
@@ -676,6 +1055,15 @@ class Transport {
 
     virtual const char *getName() const = 0;
 };
+
+inline bool Transport::isSliceCancelled(const Slice *slice) {
+    if (!slice) return false;
+    const TransferTask *task = slice->task.load(std::memory_order_acquire);
+    if (!task || !task->batch_id) return false;
+    return toBatchDesc(task->batch_id)
+        .cancelled.load(std::memory_order_acquire);
+}
+
 }  // namespace mooncake
 
 #endif  // TRANSPORT_H_

@@ -16,9 +16,12 @@
 #define WORKER_H
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,9 +29,9 @@
 
 #include "config.h"
 #include "rdma_context.h"
-
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
 #include "adaptive_congestion_control.h"
+#include "task_congestion_status.h"
 #endif
 
 namespace mooncake {
@@ -48,12 +51,18 @@ class ClassicRdmaCongestionControl {
     bool enabled() const {
         return mode_ != adaptive_congestion_control::Mode::kOff;
     }
+    adaptive_congestion_control::Mode mode() const { return mode_; }
     void prepare(Transport::Slice *slice, const std::string &peer_nic_path);
     void prepare(SliceList &slices, const std::string &peer_nic_path);
     void bindEndpoint(Transport::Slice *slice, RdmaEndPoint *endpoint);
     void retireEndpoint(const std::string &peer_nic_path,
                         RdmaEndPoint *endpoint);
     size_t gate(SliceList &queued);
+    void observeUnavailable(
+        Transport::Slice *slice, const std::string &peer_nic_path,
+        TaskCongestionFailureScope scope,
+        std::optional<uint64_t> retry_after_ns = std::nullopt,
+        TaskCongestionReason reason = TaskCongestionReason::kPathQuarantined);
     void complete(Transport::Slice *slice, ibv_wc_status status,
                   uint32_t vendor_error = 0);
     void releaseUnposted(Transport::Slice *slice);
@@ -64,6 +73,15 @@ class ClassicRdmaCongestionControl {
     struct RouteState;
 
     RouteState *route(const std::string &peer_nic_path);
+    void rebind(Transport::Slice *slice, RouteState *next_route) {
+        auto *current_route =
+            static_cast<RouteState *>(slice->rdma_congestion_control_route);
+        if (current_route != next_route) {
+            releaseUnposted(slice);
+            slice->rdma_congestion_control_window_episode = 0;
+        }
+        slice->rdma_congestion_control_route = next_route;
+    }
 
     adaptive_congestion_control::Config config_;
     adaptive_congestion_control::Mode mode_;
@@ -83,7 +101,8 @@ class WorkerPool {
     ~WorkerPool();
 
     // Add slices to queue, called by Transport
-    int submitPostSend(const std::vector<Transport::Slice *> &slice_list);
+    int submitPostSend(const std::vector<Transport::Slice *> &slice_list,
+                       LastPeerDevice *last_peer = nullptr);
 
     void trackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
                            size_t first, size_t count);
@@ -111,10 +130,15 @@ class WorkerPool {
     int performPollCq(int thread_id, bool defer_local_redispatch = false);
     void processCompletions(int thread_id, const std::vector<ibv_wc> &wc_list,
                             bool defer_local_redispatch = false);
+    void processCompletions(int thread_id, const ibv_wc *wc_arr,
+                            size_t wc_count,
+                            bool defer_local_redispatch = false);
 
     void redispatch(std::vector<Transport::Slice *> &slice_list, int thread_id,
                     bool handoff_to_local_worker = false,
-                    bool defer_local_redispatch = false);
+                    bool defer_local_redispatch = false,
+                    bool metadata_ready = false);
+    void performPendingRedispatch(int thread_id);
 
     void transferWorker(int thread_id);
 
@@ -132,12 +156,24 @@ class WorkerPool {
         uint64_t last_error_ns = 0;   // Timestamp (ns) of the last error
     };
 
+    struct RailHealthSnapshot {
+        bool paused = false;
+        uint64_t retry_after_ns = 0;
+    };
+
     void markRailFailed(const std::string &peer_nic_path,
                         bool immediate_pause = false);
-    bool isRailAvailable(const std::string &peer_nic_path);
+    // Optionally copy health evidence while the existing gate expires pauses.
+    bool isRailAvailable(const std::string &peer_nic_path,
+                         RailHealthSnapshot *health = nullptr);
 
     // Retry helper: increment retry count and return whether retry is allowed
     static bool shouldRetrySlice(Transport::Slice *slice);
+
+    size_t failCancelledSlices(SliceList &slice_list);
+    size_t failLeftoverCancelledSlices(
+        SliceList &slice_list, uint64_t worker_cancel_epoch,
+        std::unique_lock<std::mutex> *endpoint_lifecycle_lock = nullptr);
 
     void refreshPublishedLocalTopology();
     GidRefreshResult refreshPublishedLocalGid();
@@ -177,6 +213,10 @@ class WorkerPool {
     // Serialize breaker transitions with physical-event recovery so a late
     // completion cannot arm TTL recovery after a fatal event.
     void resetContextBreaker(bool context_active);
+    // Pause this context when local DCT recovery recreated a DCT whose
+    // metadata publication failed, and retry publication in monitorWorker().
+    void pauseContextForDctRecovery();
+    void maybeRecoverLocalDct(uint64_t now_ns);
 
    private:
     RdmaContext &context_;
@@ -205,8 +245,30 @@ class WorkerPool {
 
     std::vector<std::unordered_map<std::string, SliceList>>
         collective_slice_queue_;
+    // Last BatchDesc::cancel_epoch observed as clean for each worker's
+    // collective_slice_queue_.
+    std::vector<uint64_t> collective_slice_cancel_epoch_;
     std::vector<std::unordered_map<std::string, SliceList>> worker_slice_queue_;
     std::vector<std::mutex> worker_slice_queue_lock_;
+
+    // Each posting worker owns its pending handshakes; no task retains slices.
+    struct PendingEndpointSetup {
+        std::shared_ptr<RdmaEndPoint> endpoint;
+        std::future<int> result;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    std::vector<std::unordered_map<std::string, PendingEndpointSetup>>
+        pending_setups_;
+
+    // Metadata RPCs own only metadata; the posting worker retains the slices.
+    struct PendingRedispatch {
+        SliceList slices;
+        std::future<int> result;
+        std::chrono::steady_clock::time_point deadline;
+        uint64_t clean_cancel_epoch = 0;
+    };
+    std::vector<std::unordered_map<SegmentID, PendingRedispatch>>
+        pending_redispatch_;
 
     std::atomic<uint64_t> submitted_slice_count_, processed_slice_count_;
     std::atomic<uint64_t> recovery_activate_after_ns_{0};
@@ -236,6 +298,7 @@ class WorkerPool {
     std::mutex context_state_lock_;
     std::atomic<int> context_failure_count_{0};
     uint64_t breaker_reactivate_after_ns_{0};
+    std::atomic<bool> dct_recovery_pending_{false};
     static constexpr int kLocalCompletionFailureThreshold = 32;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
     ClassicRdmaCongestionControl adaptive_congestion_control_;

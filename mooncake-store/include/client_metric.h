@@ -18,6 +18,7 @@
 #include "hybrid_metric.h"
 #include "master_heartbeat_metric.h"
 #include "common/byte_size.h"
+#include "timer_scheduler.h"
 
 namespace mooncake {
 
@@ -529,6 +530,8 @@ struct SsdMetric {
           ssd_total_latency_summary("mooncake_ssd_total_latency_summary_us",
                                     "SSD total latency quantiles (us)",
                                     {0.5, 0.9, 0.99}, labels),
+          ssd_disk_fenced("mooncake_ssd_disk_fenced",
+                          "1 after a disk failure fenced the SSD tier", labels),
           start_time_(std::chrono::steady_clock::now()) {}
 
     ylt::metric::counter_t ssd_read_bytes;
@@ -543,6 +546,7 @@ struct SsdMetric {
     ylt::metric::summary_t ssd_read_latency_summary;
     ylt::metric::summary_t ssd_write_latency_summary;
     ylt::metric::summary_t ssd_total_latency_summary;
+    ylt::metric::gauge_t ssd_disk_fenced;
     std::chrono::steady_clock::time_point start_time_;
 
     // SSD prefetch (SSD->DRAM promotion on exist) observation. Counted on the
@@ -564,6 +568,7 @@ struct SsdMetric {
         ssd_read_latency_summary.serialize(str);
         ssd_write_latency_summary.serialize(str);
         ssd_total_latency_summary.serialize(str);
+        ssd_disk_fenced.serialize(str);
     }
 
     std::string summary_metrics() {
@@ -1023,9 +1028,9 @@ struct ClientMetric {
         std::chrono::steady_clock::time_point timestamp;
     };
 
-    // Metrics reporting thread management
-    std::jthread metrics_reporting_thread_;
-    std::atomic<bool> should_stop_metrics_thread_{false};
+    // Metrics reporting timer management
+    TimerScheduler metrics_reporting_scheduler_{1};
+    TimerScheduler::TimerPtr metrics_reporting_timer_;
     uint64_t metrics_interval_seconds_{0};
     bool bandwidth_reporting_enabled_{true};
     bool master_rpc_metrics_enabled_{true};

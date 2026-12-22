@@ -64,7 +64,32 @@ static int getCudaDeviceId(void* addr) {
     if (attributes.type == cudaMemoryTypeDevice) return attributes.device;
     return -1;
 }
+#endif
 
+#ifdef MOONCAKE_TCP_ASCEND
+static int getAscendDeviceId(void* addr) {
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+    recordStagingDeviceQueryForTest();
+#endif
+    aclrtPtrAttributes attributes{};
+    if (aclrtPointerGetAttributes(addr, &attributes) != ACL_SUCCESS ||
+        attributes.location.type != ACL_MEM_LOCATION_TYPE_DEVICE)
+        return -1;
+    // ACL returns a user device ID, as accepted by aclrtSetDevice.
+    return static_cast<int>(attributes.location.id);
+}
+
+static aclError copyTcpAscendMemory(void* dst, const void* src, size_t size,
+                                    int device, aclrtMemcpyKind kind) {
+    auto status = aclrtSetDevice(device);
+    if (status != ACL_SUCCESS) return status;
+    return aclrtMemcpy(dst, size, src, size, kind);
+}
+#endif
+
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+    defined(USE_COREX) || defined(USE_SUPA) || defined(MOONCAKE_TCP_ASCEND)
 class TcpStagingBuffer {
    public:
     char* ensure(size_t size) {
@@ -80,10 +105,9 @@ class TcpStagingBuffer {
    private:
     std::vector<char> buffer_;
 };
+#endif
 
-#if defined(USE_CUDA) || defined(USE_MACA)
-// A default-stream graph may wait for this transfer. Stage on an independent
-// stream so the copy does not wait behind the graph's completion barrier.
+#ifdef USE_MACA
 static cudaError_t copyTcpCudaMemory(void* dst, const void* src, size_t size) {
     cudaStream_t stream;
     cudaError_t status =
@@ -98,7 +122,6 @@ static cudaError_t copyTcpCudaMemory(void* dst, const void* src, size_t size) {
     cudaError_t destroy_status = cudaStreamDestroy(stream);
     return status == cudaSuccess ? destroy_status : status;
 }
-#endif
 #endif
 
 // Forward declaration
@@ -162,6 +185,13 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
     int cuda_device_ = -1;
+#endif
+#ifdef MOONCAKE_TCP_ASCEND
+    int ascend_device_ = -1;
+#endif
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+    defined(USE_COREX) || defined(USE_SUPA) || defined(MOONCAKE_TCP_ASCEND)
     TcpStagingBuffer staging_buffer_;
 #endif
 
@@ -223,6 +253,9 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
     defined(USE_COREX) || defined(USE_SUPA)
                 cuda_device_ = getCudaDeviceId(local_buffer_);
 #endif
+#ifdef MOONCAKE_TCP_ASCEND
+                ascend_device_ = getAscendDeviceId(local_buffer_);
+#endif
                 if (opcode == (uint8_t)TransferRequest::WRITE) {
                     readBody();
                 } else if (v2_) {
@@ -255,7 +288,7 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
         if (cuda_device_ >= 0) {
             dram_buffer = staging_buffer_.ensure(buffer_size);
             cudaSetDevice(cuda_device_);
-#if defined(USE_CUDA) || defined(USE_MACA)
+#ifdef USE_MACA
             cudaError_t cuda_status = copyTcpCudaMemory(
                 dram_buffer, addr + total_transferred_bytes_, buffer_size);
 #else
@@ -268,6 +301,19 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
                               "CUDA memory. "
                            << "Error: " << cudaGetErrorString(cuda_status);
                 return;  // Connection will be closed
+            }
+        }
+#endif
+
+#ifdef MOONCAKE_TCP_ASCEND
+        if (ascend_device_ >= 0) {
+            dram_buffer = staging_buffer_.ensure(buffer_size);
+            auto status = copyTcpAscendMemory(
+                dram_buffer, addr + total_transferred_bytes_, buffer_size,
+                ascend_device_, ACL_MEMCPY_DEVICE_TO_HOST);
+            if (status != ACL_SUCCESS) {
+                LOG(ERROR) << "TCP Ascend D2H copy failed: " << status;
+                return;
             }
         }
 #endif
@@ -320,6 +366,11 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
         }
 #endif
 
+#ifdef MOONCAKE_TCP_ASCEND
+        if (ascend_device_ >= 0)
+            dram_buffer = staging_buffer_.ensure(buffer_size);
+#endif
+
         asio::async_read(
             *socket_, asio::buffer(dram_buffer, buffer_size),
             [this, addr, dram_buffer, self](const asio::error_code& ec,
@@ -344,7 +395,7 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
     defined(USE_COREX) || defined(USE_SUPA)
                 if (cuda_device_ >= 0) {
                     cudaSetDevice(cuda_device_);
-#if defined(USE_CUDA) || defined(USE_MACA)
+#ifdef USE_MACA
                     cudaError_t cuda_status =
                         copyTcpCudaMemory(addr + total_transferred_bytes_,
                                           dram_buffer, transferred_bytes);
@@ -359,6 +410,18 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
                                "memory. "
                             << "Error: " << cudaGetErrorString(cuda_status);
                         return;  // Connection will be closed
+                    }
+                }
+#endif
+#ifdef MOONCAKE_TCP_ASCEND
+                if (ascend_device_ >= 0) {
+                    auto status = copyTcpAscendMemory(
+                        addr + total_transferred_bytes_, dram_buffer,
+                        transferred_bytes, ascend_device_,
+                        ACL_MEMCPY_HOST_TO_DEVICE);
+                    if (status != ACL_SUCCESS) {
+                        LOG(ERROR) << "TCP Ascend H2D copy failed: " << status;
+                        return;
                     }
                 }
 #endif
@@ -389,6 +452,13 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
     int cuda_device_ = -1;
+#endif
+#ifdef MOONCAKE_TCP_ASCEND
+    int ascend_device_ = -1;
+#endif
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+    defined(USE_COREX) || defined(USE_SUPA) || defined(MOONCAKE_TCP_ASCEND)
     TcpStagingBuffer staging_buffer_;
 #endif
     // v2 WRITE runs the body stream and the ack read concurrently (one
@@ -449,6 +519,9 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
         cuda_device_ = getCudaDeviceId(local_buffer_);
+#endif
+#ifdef MOONCAKE_TCP_ASCEND
+        ascend_device_ = getAscendDeviceId(local_buffer_);
 #endif
         header_.addr = htole64(dest_addr);
         header_.size = htole64(size);
@@ -775,6 +848,11 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         }
 #endif
 
+#ifdef MOONCAKE_TCP_ASCEND
+        if (ascend_device_ >= 0)
+            dram_buffer = staging_buffer_.ensure(buffer_size);
+#endif
+
         asio::async_read(
             *socket_, asio::buffer(dram_buffer, buffer_size),
             [this, addr, dram_buffer, self](const asio::error_code& ec,
@@ -809,7 +887,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     defined(USE_COREX) || defined(USE_SUPA)
                 if (cuda_device_ >= 0) {
                     cudaSetDevice(cuda_device_);
-#if defined(USE_CUDA) || defined(USE_MACA)
+#ifdef USE_MACA
                     cudaError_t cuda_status =
                         copyTcpCudaMemory(addr + total_transferred_bytes_,
                                           dram_buffer, transferred_bytes);
@@ -823,6 +901,19 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
                             << "ClientSession::readBody failed to copy to CUDA "
                                "memory. "
                             << "Error: " << cudaGetErrorString(cuda_status);
+                        finalize(TransferStatusEnum::FAILED, false);
+                        return;
+                    }
+                }
+#endif
+#ifdef MOONCAKE_TCP_ASCEND
+                if (ascend_device_ >= 0) {
+                    auto status = copyTcpAscendMemory(
+                        addr + total_transferred_bytes_, dram_buffer,
+                        transferred_bytes, ascend_device_,
+                        ACL_MEMCPY_HOST_TO_DEVICE);
+                    if (status != ACL_SUCCESS) {
+                        LOG(ERROR) << "TCP Ascend H2D copy failed: " << status;
                         finalize(TransferStatusEnum::FAILED, false);
                         return;
                     }
@@ -874,7 +965,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         if (cuda_device_ >= 0) {
             dram_buffer = staging_buffer_.ensure(buffer_size);
             cudaSetDevice(cuda_device_);
-#if defined(USE_CUDA) || defined(USE_MACA)
+#ifdef USE_MACA
             cudaError_t cuda_status = copyTcpCudaMemory(
                 dram_buffer, addr + total_transferred_bytes_, buffer_size);
 #else
@@ -886,6 +977,20 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
                 LOG(ERROR) << "ClientSession::writeBody failed to copy from "
                               "CUDA memory. "
                            << "Error: " << cudaGetErrorString(cuda_status);
+                abortWrite();
+                return;
+            }
+        }
+#endif
+
+#ifdef MOONCAKE_TCP_ASCEND
+        if (ascend_device_ >= 0) {
+            dram_buffer = staging_buffer_.ensure(buffer_size);
+            auto status = copyTcpAscendMemory(
+                dram_buffer, addr + total_transferred_bytes_, buffer_size,
+                ascend_device_, ACL_MEMCPY_DEVICE_TO_HOST);
+            if (status != ACL_SUCCESS) {
+                LOG(ERROR) << "TCP Ascend D2H copy failed: " << status;
                 abortWrite();
                 return;
             }
@@ -927,36 +1032,53 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
 };
 
 struct TcpContext {
-    TcpContext(TcpIoPool& pool, short port, ValidateAddrFn validate_addr)
+    TcpContext(TcpIoPool& pool, uint16_t port, ValidateAddrFn validate_addr)
         : pool_(pool),
           io_context(pool.context(0)),
           acceptor(io_context),
           validate_addr_(std::move(validate_addr)) {
+        // The acceptor binds without SO_REUSEADDR. TcpTransport::install()
+        // finds a free port by binding candidates, and with the option a bind
+        // succeeds on a port that another socket has bound with the same
+        // option but does not listen on yet.
         std::error_code ec;
         asio::ip::tcp::endpoint endpoint(asio::ip::tcp::v6(), port);
 
         acceptor.open(endpoint.protocol(), ec);
         if (!ec) {
             acceptor.set_option(asio::ip::v6_only(false), ec);
-            if (!ec) {
-                acceptor.set_option(
-                    asio::ip::tcp::acceptor::reuse_address(true));
-                acceptor.bind(endpoint, ec);
-                if (!ec) {
-                    acceptor.listen();
-                    return;
-                }
-            }
-            acceptor.close();
+            if (!ec) acceptor.bind(endpoint, ec);
+            if (!ec)
+                acceptor.listen(asio::socket_base::max_listen_connections, ec);
+            if (!ec) return;
+            std::error_code close_ec;
+            acceptor.close(close_ec);
         }
-        LOG(ERROR) << "Failed to set up IPv6 dual-stack listener: "
-                   << ec.message() << " (error code: " << ec.value() << ")";
+        const std::error_code ipv6_error = ec;
+        // The IPv4 listener is for hosts without IPv6. A port that another
+        // socket holds over IPv6 is busy even when its IPv4 side is free.
+        if (ipv6_error == asio::error::address_in_use) {
+            listen_error_ = ipv6_error;
+            return;
+        }
         asio::ip::tcp::endpoint endpoint_v4(asio::ip::tcp::v4(), port);
-        acceptor.open(endpoint_v4.protocol());
-        acceptor.set_option(asio::ip::tcp::acceptor::reuse_address(true));
-        acceptor.bind(endpoint_v4);
-        acceptor.listen();
+        acceptor.open(endpoint_v4.protocol(), ec);
+        if (!ec) acceptor.bind(endpoint_v4, ec);
+        if (!ec) acceptor.listen(asio::socket_base::max_listen_connections, ec);
+        if (!ec) {
+            LOG(ERROR) << "Failed to set up IPv6 dual-stack listener: "
+                       << ipv6_error.message()
+                       << " (error code: " << ipv6_error.value() << ")";
+            return;
+        }
+        // Not logged here: the caller tries other ports and reports the last
+        // error if none of them can be used.
+        listen_error_ = ec;
+        acceptor.close(ec);
     }
+
+    // Empty when the acceptor listens on the port.
+    const std::error_code& listenError() const { return listen_error_; }
 
     void doAccept() {
         // Round-robin each accepted connection onto a shard so ServerSession
@@ -985,4 +1107,5 @@ struct TcpContext {
     asio::io_context& io_context;
     asio::ip::tcp::acceptor acceptor;
     ValidateAddrFn validate_addr_;
+    std::error_code listen_error_;
 };

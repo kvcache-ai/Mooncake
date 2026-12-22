@@ -18,8 +18,79 @@ using WeightRpcResult =
 struct ObjectMeta {
     std::string key;
     std::optional<uint64_t> object_checksum;
+    uint64_t shared_kv_allocation_id = 0;
 };
-YLT_REFL(ObjectMeta, key, object_checksum);
+YLT_REFL(ObjectMeta, key, object_checksum, shared_kv_allocation_id);
+
+struct SharedKvObjectRef {
+    std::string key;
+    uint64_t allocation_id = 0;
+};
+YLT_REFL(SharedKvObjectRef, key, allocation_id);
+
+inline constexpr size_t kMaxPieceWriteIdLength = 256;
+
+// Contiguous multi-producer PiecePut target: the first producer allocates one
+// contiguous MEMORY object of `total_size` bytes; each producer writes a
+// disjoint piece `[offset, offset + size)` sharing `write_id`. Once every byte
+// is committed, the object becomes an ordinary single-part object.
+struct PieceTarget {
+    uint64_t offset{0};
+    uint64_t total_size{0};
+    std::string write_id;
+
+    [[nodiscard]] ErrorCode ValidateBounds(uint64_t length) const noexcept {
+        if (write_id.empty() || write_id.size() > kMaxPieceWriteIdLength ||
+            total_size == 0 || length == 0 || offset >= total_size ||
+            length > total_size - offset) {
+            return ErrorCode::INVALID_PARAMS;
+        }
+        return ErrorCode::OK;
+    }
+
+    bool operator==(const PieceTarget&) const = default;
+};
+YLT_REFL(PieceTarget, offset, total_size, write_id);
+
+// Write token minted by BatchPiecePutStart and returned verbatim to
+// BatchPiecePutFinish. Monotonic `replica_ids` and `view_version` scope
+// commit/abort to this exact allocation incarnation and master view epoch.
+// Future extensions (e.g., multi-part `part_index`/`part_count`) should be
+// appended via `struct_pack::compatible<..., N>` to preserve wire
+// compatibility without reordering fields or introducing a variant.
+struct WriteToken {
+    std::string key;
+    PieceTarget target;
+    std::vector<ReplicaID> replica_ids;
+    ViewVersionId view_version{0};
+
+    bool operator==(const WriteToken&) const = default;
+};
+YLT_REFL(WriteToken, key, target, replica_ids, view_version);
+
+// Per-item descriptor for BatchPiecePutStart. Batch-shared replication
+// settings and optional per-key hints (group_ids, session_ids,
+// residency_affinity_ids, per_key_preferred_hca_names) live in the single
+// ReplicateConfig passed alongside the item list. Future extensions should be
+// appended via `struct_pack::compatible<..., N>`.
+struct PiecePutStartItem {
+    std::string key;
+    uint64_t size{0};
+    PieceTarget target;
+};
+YLT_REFL(PiecePutStartItem, key, size, target);
+
+struct PiecePutStartResponse {
+    std::vector<Replica::Descriptor> replicas;
+    WriteToken token;
+};
+YLT_REFL(PiecePutStartResponse, replicas, token);
+
+struct PiecePutFinishRequest {
+    WriteToken token;
+    bool commit{true};  // true = commit piece, false = rollback piece
+};
+YLT_REFL(PiecePutFinishRequest, token, commit);
 
 enum class ReplicaActionType {
     ADD = 0,
@@ -196,6 +267,8 @@ enum class JobStatus {
     SUCCEEDED,
     FAILED,
     CANCELED,
+    CANCELING,
+    TIMED_OUT,
 };
 
 inline std::ostream& operator<<(std::ostream& os, const JobStatus& status) {
@@ -217,6 +290,12 @@ inline std::ostream& operator<<(std::ostream& os, const JobStatus& status) {
             break;
         case JobStatus::CANCELED:
             os << "CANCELED";
+            break;
+        case JobStatus::CANCELING:
+            os << "CANCELING";
+            break;
+        case JobStatus::TIMED_OUT:
+            os << "TIMED_OUT";
             break;
         default:
             os << "UNKNOWN_JOB_STATUS";
@@ -250,6 +329,20 @@ YLT_REFL(QueryJobResponse, id, type, status, created_at_ms_epoch,
          last_updated_at_ms_epoch, segments, succeeded_units, failed_units,
          blocked_units, active_units, migrated_bytes, message);
 
+struct DrainJobListRequest {
+    std::optional<JobStatus> status;
+    std::optional<std::string> segment;
+    std::string page_token;
+    uint32_t limit = 100;
+};
+YLT_REFL(DrainJobListRequest, status, segment, page_token, limit);
+
+struct ListDrainJobsResponse {
+    std::vector<QueryJobResponse> jobs;
+    std::string next_page_token;
+};
+YLT_REFL(ListDrainJobsResponse, jobs, next_page_token);
+
 /**
  * @brief Response structure for QueryTask operation
  */
@@ -281,6 +374,12 @@ struct QueryTaskResponse {
 YLT_REFL(QueryTaskResponse, id, type, status, created_at_ms_epoch,
          last_updated_at_ms_epoch, assigned_client, message);
 
+struct ListTasksResponse {
+    std::vector<QueryTaskResponse> tasks;
+    std::string next_page_token;
+};
+YLT_REFL(ListTasksResponse, tasks, next_page_token);
+
 /**
  * @brief Task execution structure
  */
@@ -290,6 +389,7 @@ struct TaskAssignment {
     std::string payload;
     int64_t created_at_ms_epoch;
     uint32_t max_retry_attempts;
+    struct_pack::compatible<bool, 1> retry_capacity_on_master;
 
     TaskAssignment() = default;
     TaskAssignment(const Task& task)
@@ -300,10 +400,14 @@ struct TaskAssignment {
               std::chrono::duration_cast<std::chrono::milliseconds>(
                   task.created_at.time_since_epoch())
                   .count())),
-          max_retry_attempts(task.max_retry_attempts) {}
+          max_retry_attempts(task.max_retry_attempts) {
+        if (task.retained_by_drain) {
+            retry_capacity_on_master = true;
+        }
+    }
 };
 YLT_REFL(TaskAssignment, id, type, payload, created_at_ms_epoch,
-         max_retry_attempts);
+         max_retry_attempts, retry_capacity_on_master);
 
 /**
  * @brief Task update structure
@@ -312,10 +416,11 @@ struct TaskCompleteRequest {
     UUID id;
     TaskStatus status;
     std::string message;
+    struct_pack::compatible<bool, 1> target_allocation_failed;
 
     TaskCompleteRequest() = default;
 };
-YLT_REFL(TaskCompleteRequest, id, status, message);
+YLT_REFL(TaskCompleteRequest, id, status, message, target_allocation_failed);
 
 struct BatchGetOffloadObjectResponse {
     uint64_t batch_id;

@@ -143,7 +143,7 @@ weights = np.frombuffer(store.get("weights"), dtype=np.float32).reshape(1000, 10
 
 print("Config OK:", config["model"])
 print("Weights OK, mean =", round(float(weights.mean()), 4))
-print("Cache exists?", bool(store.is_exist("cache")))
+print("Cache exists?", store.is_exist("cache") == 1)
 
 # 4. Close
 store.close()
@@ -620,6 +620,44 @@ In the example above:
 - Source overflow is checked against the source object's size.
 - Full-object `get_into()` and ranged `get_into_ranges()` are different APIs; use `get_into()` when you want the whole object into one buffer.
 
+Gather endpoints are discovered through a separate, expiring Store RPC directory.
+Owners refresh their entries on existing heartbeats; readers cache discoveries.
+This does not change segment/object descriptors, allocator metadata, or snapshots.
+Missing entries or unsupported directory RPCs fall back to scatter.
+
+**Automatic gather/scatter selection:** for remote CPU memory replicas on
+classic RDMA Store owners, the Store can pack many small source fragments
+into registered chunks and pipeline ordinary Transfer Engine WRITEs into a
+contiguous destination. The API and per-fragment results remain unchanged.
+
+Selection is per owner and destination buffer, including ranges from multiple
+keys ordered by destination offset. The initial policy requires at least 256
+source runs, fragments of at most 1 KiB, at least 64 KiB total payload, and a
+contiguous, non-overlapping destination. Requests are bounded to 131,072 ranges
+and 512 MiB per gather operation. Small requests, large fragments, destination
+gaps, local-copy/shared-memory proxy paths, TCP, TENT, mixed-protocol destinations,
+and owners without the capability use existing paths. TCP gathering is disabled
+because a failed sender cannot fence writes still pending at the receiver. Set `MC_STORE_GATHER_READ=0` on the reader to disable gather selection.
+This switch does not change buffer registration, allowing direct comparisons.
+
+Store output buffers registered on supported classic RDMA transports are published
+for remote access because gather uses owner-initiated WRITEs. Callers must keep
+buffers and registrations alive until the synchronous read returns, and must
+establish GPU visibility before consuming RDMA-written GPU data. Ordinary reads
+retain lease renewal during discovery, connection/session setup, and transfer
+completion across all owners; snapshot reads do not renew or change the selected
+snapshot. An owner rejection before any write can fall back to scatter. If a
+later chunk fails, fully completed fragments retain their successful results;
+fragments overlapping failed or unproven chunks return errors after all writes
+drain. Submitted data failures do not fall back or replay writes.
+Idle sessions may be retired when the owner's session table is full; retired
+sessions fall back safely, and readers replace retired connections. Fencing
+identifies the service instance so session retirement cannot hide an owner restart.
+After a control-connection failure, the reader fences the original operation
+before returning; it does not replay writes. If the original owner/session
+cannot be reached, the read remains pending rather than allowing unsafe buffer
+reuse. Automatic recovery from a lost owner process is not provided.
+
 **Current limitation:** true ranged items currently require the selected source replica to be memory-backed. Whole-object reads still follow the normal full-read path, but partial reads through `get_into_ranges()` do not support non-memory replicas.
 
 ---
@@ -710,7 +748,7 @@ therefore become ordinary cache after recovery or Standby promotion.
 #### with_hard_pin
 **Type:** `bool`
 **Default:** `False`
-**Description:** Enables hard pinning for the stored object. Hard pinned objects will not be evicted. This grants user to manually control the life time of stored objects.
+**Description:** Enables hard pinning for the stored object. Hard pinned objects will not be evicted. This grants user to manually control the life time of stored objects. An explicit drain job can move its replicas to other segments while preserving the hard pin.
 
 ```python
 config = ReplicateConfig()
@@ -890,12 +928,15 @@ for the configuration and execution boundaries.
 ## Model Weight Snapshot API
 
 Heterogeneous model-weight snapshots use the manifest-backed Reshard API.
+Set `MOONCAKE_STORE_BACKEND=cpp` or `rs` before importing `mooncake.store`.
+Both backends share Python snapshot orchestration; each uses its own native
+Store implementation through a backend adapter.
 The framework adapter owns model semantics and exports a complete source
 placement plus live runtime bindings. Mooncake Store persists the resulting
 payloads and the immutable stored manifest.
 
 ```python
-from mooncake.reshard.weight.store import WeightStore
+from mooncake.store import WeightStore
 
 weight_store = WeightStore(store)
 session = weight_store.begin_weight_snapshot(descriptor, adapter)
@@ -1227,13 +1268,23 @@ hosts with RDMA HCAs to select MNNVL instead of RDMA.
 Initialize the store with a dummy client for testing purposes.
 
 ```python
-def setup_dummy(self, mem_pool_size: int, local_buffer_size: int, server_address: str) -> int
+def setup_dummy(self, mem_pool_size: int, local_buffer_size: int, server_address: str,
+                ipc_socket_path: str = "") -> int
 ```
 
 **Parameters:**
 - `mem_pool_size` (int): Memory pool size in bytes
 - `local_buffer_size` (int): Local buffer size in bytes
 - `server_address` (str): Server address in format "hostname:port"
+- `ipc_socket_path` (str, optional): Unix socket shared with the real client
+  for fd passing. Empty falls back to `$MOONCAKE_IPC_SOCKET_PATH`, then
+  `@mooncake_client_<port>.sock`. A value starting with `/` is a filesystem
+  socket, which is required when the real client runs in another pod; mount
+  the same directory into both pods. Any other value is a Linux abstract
+  socket, visible only inside one network namespace. It must match the real
+  client's `--ipc_socket_path`. The real client creates a filesystem socket
+  with mode `0660`, so this process must run with the real client's uid or
+  in its group.
 
 **Returns:**
 - `int`: Status code (0 = success, non-zero = error code)
@@ -1538,6 +1589,9 @@ def remove_by_regex(self, regex: str) -> int
 **Returns:**
 - `int`: The number of objects removed, or a negative value on error.
 
+With HA OpLog enabled, the regex API returns the count of successful removals
+when an individual deletion fails to persist.
+
 **Example:**
 ```python
 # Remove all keys starting with "user_session_"
@@ -1545,6 +1599,37 @@ count = store.remove_by_regex("^user_session_.*")
 if count >= 0:
     print(f"Removed {count} objects")
 ```
+
+---
+
+#### remove_by_prefixes()
+
+Delete objects whose keys start with any of the supplied literal prefixes in
+the direct C++ Store client's tenant. For example, one call can remove the KV
+blocks of several completed sessions. The master scans the tenant once and
+counts each removed object once, including when prefixes overlap. It keeps one
+temporary object reference per removable match while it rechecks and deletes
+the candidates. A broad prefix can therefore use memory proportional to the
+number of matches.
+
+```python
+count = store.remove_by_prefixes(["session/17/", "session/23/"], force=False)
+```
+
+Each request accepts up to 4,096 prefixes and 1 MiB of prefix bytes in total,
+including duplicates. An empty list returns zero. An empty prefix or a request
+over either limit returns `INVALID_PARAMS` before deletion. `force=True`
+bypasses leases. Incomplete replicas and active replication tasks still
+protect their objects. The return value is the number removed or a negative
+error code. If an HA OpLog write fails, the call returns the first persistence
+error. Other matches may already have been deleted, so callers can retry the
+same prefixes.
+
+Prefix deletion requires the direct C++ backend and a compatible master.
+Dummy clients and KVCS return `NOT_SUPPORTED` for nonempty lists. Upgrade the
+master before enabling this RPC on clients. Existing clients can continue
+using their deletion APIs. Rebuild native C++ callers when replacing the
+client library because the layout of `QueryResult` has changed.
 
 ---
 
@@ -1768,6 +1853,57 @@ compatibility. `is_exist()`, `batch_is_exist()`, and `probe_key()` are unchanged
 
 ---
 
+#### create_key_prober()
+Prepare existence checks for keys built from block hashes, such as the
+per-block keys of a prefix-cache lookup. The keys are built in C++ with the
+GIL released, so a lookup of tens of thousands of keys does not create one
+Python string per key or hold the caller's GIL while doing so.
+
+```python
+def create_key_prober(self, groups: List[List[str]], hash_len: int) -> KeyProber
+```
+
+**Parameters:**
+- `groups` (List[List[str]]): Key templates per group. Each template contains
+  `{hash}` exactly once; it is replaced by the lowercase hex of a hash.
+- `hash_len` (int): Length in bytes of each hash.
+
+The prober reads the Store's client on each call: after `close()` its calls
+return -1 for every key.
+
+#### KeyProber.is_exist() / KeyProber.probe()
+
+```python
+def is_exist(self, hashes, indices=None, options=ExistOptions()) -> List[bytes]
+def probe(self, hashes, indices=None, policy="none", candidate_size=1) -> List[bytes]
+```
+
+**Parameters:**
+- `hashes` (buffer): `hash_len`-byte hashes back to back (e.g. `bytes`).
+- `indices` (optional): one 1-D int64 array or sequence of ints per group,
+  the hashes the group probes. `None` probes every hash in every group.
+- `options`: as for `batch_is_exist()`.
+- `policy`, `candidate_size`: as for `batch_probe_key()`, applied to all keys
+  in result order.
+
+**Returns:** one `bytes` object per group, one signed byte per key ordered by
+hash index, then template: 1=exists, 0=missing, -1=error. `is_exist()` has
+the semantics of `batch_is_exist()` and `probe()` those of `batch_probe_key()`.
+
+**Example:**
+```python
+prober = store.create_key_prober(
+    groups=[["model@g0@tp0@{hash}", "model@g0@tp1@{hash}"],
+            ["{hash}_0_k", "{hash}_0_v"]],
+    hash_len=32,
+)
+hashes = b"".join(block_hashes)
+g0, g1 = prober.is_exist(hashes, indices=[np.arange(8), np.array([6, 7])])
+g0 = np.frombuffer(g0, dtype=np.int8).reshape(-1, 2)  # one row per hash
+```
+
+---
+
 #### get_size()
 Get the size of a stored object in bytes.
 
@@ -1898,8 +2034,8 @@ def init_all(self, protocol: str, device_name: str, mount_segment_size: int = 16
 ---
 
 #### mount_segment()
-Mount a local file or shared-memory region as one or more Mooncake store
-segments.
+Mount a local file or shared-memory region, or a buffer the caller allocated,
+as one or more Mooncake store segments.
 
 ```python
 def mount_segment(
@@ -1910,13 +2046,26 @@ def mount_segment(
     protocol: str = "tcp",
     location: str = "",
 ) -> dict
+
+def mount_segment(
+    self,
+    buffer_ptr: int,
+    size: int,
+    protocol: str,
+    location: str = "",
+) -> dict
 ```
 
 **Parameters:**
 - `path` (str): File or shared-memory path to map and mount.
+- `buffer_ptr` (int): Address of a buffer the caller allocated and keeps
+  owning, such as device memory an inference engine lends to the pool. Keep it
+  allocated until `unmount_segment()` returns for every returned segment id.
 - `size` (int): Number of bytes to mount.
 - `offset` (int, optional): File offset in bytes. Defaults to `0`.
-- `protocol` (str, optional): Transfer protocol. Defaults to `"tcp"`.
+- `protocol` (str): Transfer protocol. Defaults to `"tcp"` for a path.
+  Protocols with a registration limit (`efa`, `cxi`) split the region into
+  several segments.
 - `location` (str, optional): Device or locality hint. Defaults to an empty
   string.
 
@@ -1964,7 +2113,9 @@ def unmount_segment(
 - `grace_period_seconds` (int, optional): Grace period before the segment is
   fully unmounted. Defaults to `0`, which keeps the existing immediate unmount
   behavior. During a positive grace period, the segment remains readable but no
-  longer accepts new allocations.
+  longer accepts new allocations. Segments mounted from a caller-owned buffer
+  reject a positive grace period, because the caller would free the buffer
+  while it can still be read.
 
 **Returns:**
 - `int`: Status code (0 = success, non-zero = error code)
@@ -2104,14 +2255,14 @@ for desc in descriptors:
 Get descriptors of replicas for a tuple of keys.
 
 ```python
-def batch_get_replica_desc(self, keys: List[str]) -> Dict[str, List[Replica::Descriptor]]
+def batch_get_replica_desc(self, keys: List[str]) -> Dict[str | bytes, List[Replica::Descriptor]]
 ```
 
 **Parameters:**
 - `keys` (List[str]): List of mooncake store keys
 
 **Returns:**
-- `Dict[str, List[Replica::Descriptor]]`: Dictionary mapping keys to their list of replica descriptors
+- `Dict[str | bytes, List[Replica::Descriptor]]`: Dictionary mapping keys to their list of replica descriptors. A key that is valid UTF-8 is `str`; any other key is `bytes`.
 
 **Example:**
 ```python
@@ -2284,6 +2435,34 @@ while tasks:
 print("All tasks completed")
 store.close()
 ```
+
+---
+
+(python-timed-drain-job)=
+#### create_drain_job()
+
+Start draining mounted memory segments using an initialized
+`MooncakeDistributedStore` with the C++ backend. A positive `timeout_ms`
+sets a deadline in milliseconds from job creation. The default of `0`
+creates a job with no deadline.
+
+The following example creates a job with a 30-second deadline.
+
+```python
+job_id, error_code = store.create_drain_job(
+    segments=["segment_0"],
+    target_segments=["segment_1"],
+    timeout_ms=30_000,
+)
+if error_code != 0:
+    raise RuntimeError(f"Failed to create drain job ({error_code})")
+```
+
+Poll `store.query_drain_job(job_id)` for `(job, error_code)`. When
+`error_code` is `0`, read `job.status`. A job that reaches its deadline
+enters `JobStatus.CANCELING` and reaches `JobStatus.TIMED_OUT` after in-flight
+tasks and their cleanup finish. Unfinished source segments stay `DRAINING`
+so a new job can resume draining them.
 
 ---
 

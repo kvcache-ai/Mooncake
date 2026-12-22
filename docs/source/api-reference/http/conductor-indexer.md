@@ -60,7 +60,7 @@ publisher's hashing:
 
 | `strategy` | `algorithm` | `index_projection` | `python_hash_seed` |
 |---|---|---|---|
-| `vllm_v1` | `sha256` or `sha256_cbor` | `low64_be` | Required. The publisher's `PYTHONHASHSEED` as decimal text in `0..4294967295`, or `"random"`. |
+| `vllm_v1` | `sha256` or `sha256_cbor` | `low64_be` | Required. The publisher's `PYTHONHASHSEED` as decimal text in `0..4294967295`, `"random"`, or `"vllm-none-hash"` when `PYTHONHASHSEED` is unset. |
 | `sglang` or `sglang_bigram` | `sha256_raw` | `first64_be` | Optional and ignored. |
 
 `vllm_v1` hashes complete blocks only. `sglang` also hashes the final partial
@@ -70,6 +70,12 @@ profile; it appears in read responses but is not accepted as input.
 
 All services registered for the same `(tenant_id, model_name, lora_name,
 block_size)` context must use the same hash profile.
+
+For vLLM 0.31.0rc3 and later, Conductor matches `cache_salt` hashes only when it
+detected the version of an engine in that context at startup. A service
+registered through `POST /register` uses its context's encoding, or the vLLM
+0.29 encoding in a new context. See the
+[architecture](../../design/conductor/conductor-architecture-design.md#hash-profiles).
 
 ## HTTP APIs
 

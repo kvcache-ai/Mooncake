@@ -1,5 +1,23 @@
 include_guard(GLOBAL)
 
+set(YLT_COMMIT de066540b0089818045c5434de9dfd2cef921196)
+set(_ylt_url
+    "${GH_MIRROR}https://github.com/alibaba/yalantinglibs/archive/${YLT_COMMIT}.tar.gz"
+)
+set(_ylt_hash
+    SHA256=c1e8c188394fa5e70930136174cfa032e49aae74e1401d61434141dd92b13821)
+
+# Docker runs this file in script mode to prefetch the same verified archive.
+if(CMAKE_SCRIPT_MODE_FILE)
+  file(
+    DOWNLOAD "${_ylt_url}" "${YLT_ARCHIVE}"
+    EXPECTED_HASH "${_ylt_hash}"
+    TLS_VERIFY ON
+    INACTIVITY_TIMEOUT 60
+    TIMEOUT 600)
+  return()
+endif()
+
 include(FetchContent)
 
 if(POLICY CMP0135)
@@ -25,12 +43,13 @@ else()
       CACHE BOOL "Enable yalantinglibs ibverbs support")
 endif()
 
-set(YLT_COMMIT 45c6463c0afbcc46262e373effa30635be3846a0)
+if(YLT_ARCHIVE)
+  set(_ylt_url "${YLT_ARCHIVE}")
+endif()
 FetchContent_Declare(
   yalantinglibs
-  URL ${GH_MIRROR}https://github.com/alibaba/yalantinglibs/archive/${YLT_COMMIT}.tar.gz
-  URL_HASH
-    SHA256=baa6b5c9ffcc0af8252742bba8f0fb9c6d37387c13b2ff5b26d29c6aaff6ee37)
+  URL ${_ylt_url}
+  URL_HASH "${_ylt_hash}")
 
 # Exclude from install for CMake before 3.28
 FetchContent_GetProperties(yalantinglibs)

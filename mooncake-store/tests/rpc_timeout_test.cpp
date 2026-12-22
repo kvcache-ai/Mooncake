@@ -363,6 +363,41 @@ TEST_F(RpcTimeoutEnvTest, TimeoutEnvOverridesAreOptIn) {
               std::chrono::seconds(30));
 }
 
+TEST_F(RpcTimeoutEnvTest, TcpMasterPoolConfigAvoidsPipeliningAndPreservesRdma) {
+    for (const bool ha_enabled : {false, true}) {
+        SCOPED_TRACE(ha_enabled);
+        ASSERT_EQ(::unsetenv("MC_RPC_PROTOCOL"), 0);
+        const auto tcp_default =
+            detail::MakeMasterRpcClientPoolConfig(ha_enabled);
+        EXPECT_EQ(tcp_default.max_connection,
+                  detail::kDefaultTcpMasterRpcMaxConnections);
+        EXPECT_EQ(tcp_default.reuse_limit,
+                  detail::kDefaultTcpMasterRpcReuseLimit);
+
+        ASSERT_EQ(::setenv("MC_RPC_PROTOCOL", "tcp", /*overwrite=*/1), 0);
+        const auto tcp_explicit =
+            detail::MakeMasterRpcClientPoolConfig(ha_enabled);
+        EXPECT_EQ(tcp_explicit.max_connection,
+                  detail::kDefaultTcpMasterRpcMaxConnections);
+        EXPECT_EQ(tcp_explicit.reuse_limit,
+                  detail::kDefaultTcpMasterRpcReuseLimit);
+
+        ASSERT_EQ(::setenv("MC_RPC_PROTOCOL", "rdma", /*overwrite=*/1), 0);
+        const auto rdma_config =
+            detail::MakeMasterRpcClientPoolConfig(ha_enabled);
+#ifdef YLT_ENABLE_IBV
+        const RpcClientPool::PoolConfig ylt_defaults;
+        EXPECT_EQ(rdma_config.max_connection, ylt_defaults.max_connection);
+        EXPECT_EQ(rdma_config.reuse_limit, ylt_defaults.reuse_limit);
+#else
+        EXPECT_EQ(rdma_config.max_connection,
+                  detail::kDefaultTcpMasterRpcMaxConnections);
+        EXPECT_EQ(rdma_config.reuse_limit,
+                  detail::kDefaultTcpMasterRpcReuseLimit);
+#endif
+    }
+}
+
 TEST_F(RpcTimeoutEnvTest, OverridesPreserveCallerPolicyAndUseResolvedValues) {
     struct StubClientConfig {
         std::chrono::milliseconds request_timeout_duration{7000};

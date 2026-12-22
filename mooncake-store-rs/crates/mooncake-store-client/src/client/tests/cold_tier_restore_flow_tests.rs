@@ -1,6 +1,15 @@
 #[allow(unused_imports)]
 use super::*;
 
+fn prometheus_counter_value(metrics: &str, name: &str, labels: &[&str]) -> u64 {
+    metrics
+        .lines()
+        .find(|line| line.starts_with(name) && labels.iter().all(|label| line.contains(label)))
+        .and_then(|line| line.split_whitespace().last())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_default()
+}
+
 #[test]
 fn embedded_client_restores_cold_only_route_without_configured_cold_tier_target() {
     let _cold_tier_env = enable_cold_tier_for_test();
@@ -237,6 +246,604 @@ fn configured_cold_tier_eviction_materializes_cold_backing() {
 }
 
 #[test]
+fn allocator_pressure_batches_pending_cold_victims() {
+    let _metrics_guard = metrics_test_lock().lock();
+    reset_metrics();
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let cold_root = cold_tier_test_root("background-eviction-batch-offload");
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let mut client = StoreClientBuilder::new(metadata, "background-eviction-batch-offload")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(Arc::new(TestTransport::new(
+            "background-eviction-batch-offload-segment",
+        )))
+        .local_memory(
+            storage_config_with_bytes(128).eviction_poll_interval(Duration::ZERO),
+        )
+        .cold_tier_target(cold_tier_test_config_with_root(
+            "background-eviction-batch-offload",
+            cold_root.clone(),
+        ))
+        .cold_tier_offload_mode(ColdTierOffloadMode::Passthrough)
+        .build(test_future_expiry_ms())
+        .expect("client build should succeed with cold tier target");
+    client
+        .register_local_memory()
+        .expect("local memory should register");
+    client.cold_tier.shutdown();
+
+    let keys = (0..4)
+        .map(|index| {
+            let key = format!("background-eviction-batch-{index}");
+            client
+                .put(&key, &[index as u8; 20])
+                .expect("put should succeed");
+            key
+        })
+        .collect::<Vec<_>>();
+
+    let _generic_materializer_guard = client
+        .storage_owner
+        .pending_offloads
+        .try_begin_materialization()
+        .expect("test should reserve the generic materializer guard");
+
+    assert!(
+        client
+            .storage_owner
+            .evict_one_for_reservation(None, &[])
+            .expect("allocator-pressure eviction should succeed")
+    );
+    for key in &keys {
+        let route = client
+            .query_route(key)
+            .expect("route query should succeed")
+            .expect("cold-backed route should remain after eviction");
+        assert!(route.replicas.is_empty());
+        assert!(route.cold_backing.as_ref().is_some_and(|backing| {
+            backing.state == mooncake_store_core::ColdBackingState::Materialized
+        }));
+    }
+
+    let metrics = render_prometheus_metrics();
+    let backend_batches = prometheus_counter_value(
+        &metrics,
+        "mooncake_store_operation_total{",
+        &[
+            "operation=\"cold_offload_backend_write_batch\"",
+            "status=\"ok\"",
+        ],
+    );
+    assert_eq!(backend_batches, 1, "pending victims should share one backend write batch");
+
+    let _ = std::fs::remove_dir_all(cold_root);
+}
+
+#[test]
+fn allocator_pressure_batches_hot_only_cold_victims() {
+    let _metrics_guard = metrics_test_lock().lock();
+    reset_metrics();
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let cold_root = cold_tier_test_root("background-eviction-hot-only-batch");
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let mut client = StoreClientBuilder::new(metadata, "background-eviction-hot-only-batch")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(Arc::new(TestTransport::new(
+            "background-eviction-hot-only-batch-segment",
+        )))
+        .local_memory(
+            storage_config_with_bytes(256).eviction_poll_interval(Duration::ZERO),
+        )
+        .cold_tier_target(cold_tier_test_config_with_root(
+            "background-eviction-hot-only-batch",
+            cold_root.clone(),
+        ))
+        .cold_tier_offload_mode(ColdTierOffloadMode::EvictTriggered)
+        .build(test_future_expiry_ms())
+        .expect("client build should succeed with cold tier target");
+    client
+        .register_local_memory()
+        .expect("local memory should register");
+    client.cold_tier.shutdown();
+
+    let keys = (0..8)
+        .map(|index| {
+            let key = format!("background-eviction-hot-only-{index}");
+            client
+                .put(&key, &[index as u8; 20])
+                .expect("put should succeed");
+            let route = client
+                .query_route(&key)
+                .expect("route query should succeed")
+                .expect("hot route should exist");
+            assert!(route.cold_backing.is_none());
+            key
+        })
+        .collect::<Vec<_>>();
+
+    assert!(
+        client
+            .storage_owner
+            .evict_one_for_reservation(None, &[])
+            .expect("allocator-pressure eviction should succeed")
+    );
+    for key in &keys {
+        let route = client
+            .query_route(key)
+            .expect("route query should succeed")
+            .expect("cold-backed route should remain after eviction");
+        assert!(route.replicas.is_empty());
+        assert!(route.cold_backing.as_ref().is_some_and(|backing| {
+            backing.state == mooncake_store_core::ColdBackingState::Materialized
+        }));
+    }
+
+    let metrics = render_prometheus_metrics();
+    let backend_batches = prometheus_counter_value(
+        &metrics,
+        "mooncake_store_operation_total{",
+        &[
+            "operation=\"cold_offload_backend_write_batch\"",
+            "status=\"ok\"",
+        ],
+    );
+    assert_eq!(
+        backend_batches, 2,
+        "hot-only victims should drain consecutive device-sized waves without admission backoff"
+    );
+
+    let _ = std::fs::remove_dir_all(cold_root);
+}
+
+#[test]
+fn background_materializer_drains_single_target_admission_waves() {
+    let _metrics_guard = metrics_test_lock().lock();
+    reset_metrics();
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let cold_root = cold_tier_test_root("background-single-target-admission-waves");
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let mut client = StoreClientBuilder::new(metadata, "background-single-target-admission-waves")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(Arc::new(TestTransport::new(
+            "background-single-target-admission-waves-segment",
+        )))
+        .local_memory(storage_config_with_bytes(256).eviction_poll_interval(Duration::ZERO))
+        .cold_tier_target(cold_tier_test_config_with_root(
+            "background-single-target-admission-waves",
+            cold_root.clone(),
+        ))
+        .cold_tier_offload_mode(ColdTierOffloadMode::Passthrough)
+        .build(test_future_expiry_ms())
+        .expect("client build should succeed with cold tier target");
+    client
+        .register_local_memory()
+        .expect("local memory should register");
+    client.cold_tier.shutdown();
+
+    for index in 0..8 {
+        client
+            .put(
+                &format!("background-single-target-admission-wave-{index}"),
+                &[index as u8; 20],
+            )
+            .expect("put should succeed");
+    }
+    assert_eq!(
+        client
+            .storage_owner
+            .materialize_pending_offloads_bounded(8)
+            .expect("bounded background materialization should succeed"),
+        8,
+        "one background pass should consume every requested single-target wave"
+    );
+
+    let metrics = render_prometheus_metrics();
+    let backend_batches = prometheus_counter_value(
+        &metrics,
+        "mooncake_store_operation_total{",
+        &[
+            "operation=\"cold_offload_backend_write_batch\"",
+            "status=\"ok\"",
+        ],
+    );
+    assert_eq!(backend_batches, 2, "eight writes should use two four-entry waves");
+    let admission_retries = prometheus_counter_value(
+        &metrics,
+        "mooncake_store_cold_tier_operation_total{",
+        &[
+            "operation=\"offload\"",
+            "result=\"retry\"",
+            "error_kind=\"admission\"",
+        ],
+    );
+    assert_eq!(
+        admission_retries, 1,
+        "a full device window should defer the remaining entries as one wave"
+    );
+
+    let _ = std::fs::remove_dir_all(cold_root);
+}
+
+#[test]
+fn stale_pending_entry_does_not_reoffload_materialized_route() {
+    let _metrics_guard = metrics_test_lock().lock();
+    reset_metrics();
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let cold_root = cold_tier_test_root("stale-pending-materialized-route");
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let mut client = StoreClientBuilder::new(metadata, "stale-pending-materialized-route")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(Arc::new(TestTransport::new(
+            "stale-pending-materialized-route-segment",
+        )))
+        .local_memory(
+            storage_config_with_bytes(128).eviction_poll_interval(Duration::ZERO),
+        )
+        .cold_tier_target(cold_tier_test_config_with_root(
+            "stale-pending-materialized-route",
+            cold_root.clone(),
+        ))
+        .cold_tier_offload_mode(ColdTierOffloadMode::Passthrough)
+        .build(test_future_expiry_ms())
+        .expect("client build should succeed with cold tier target");
+    client
+        .register_local_memory()
+        .expect("local memory should register");
+    client.cold_tier.shutdown();
+
+    client
+        .put("stale-pending-materialized-route", b"payload")
+        .expect("put should succeed");
+    assert_eq!(
+        client
+            .storage_owner
+            .materialize_pending_offloads()
+            .expect("initial materialization should succeed"),
+        1
+    );
+    let materialized = client
+        .query_route("stale-pending-materialized-route")
+        .expect("route query should succeed")
+        .expect("materialized route should exist");
+    let backing_before = materialized
+        .cold_backing
+        .as_ref()
+        .expect("materialized route should have cold backing")
+        .clone();
+    let length = materialized
+        .replicas
+        .first()
+        .expect("hot replica should remain")
+        .length;
+    assert!(client.storage_owner.pending_offloads.push(
+        materialized.key.clone(),
+        materialized.version,
+        Some(length),
+    ));
+
+    assert_eq!(
+        client
+            .storage_owner
+            .materialize_pending_offloads()
+            .expect("stale materialization pass should succeed"),
+        0,
+        "a stale queue entry must not write a new backing for an already materialized route"
+    );
+    let after = client
+        .query_route("stale-pending-materialized-route")
+        .expect("route query should succeed")
+        .expect("materialized route should remain");
+    assert_eq!(after.version, materialized.version);
+    assert_eq!(after.cold_backing.as_ref(), Some(&backing_before));
+    assert_eq!(
+        client.storage_owner.pending_offloads.len(),
+        0,
+        "the stale queue entry should be retired after observing materialized backing"
+    );
+
+    let metrics = render_prometheus_metrics();
+    let backend_outputs = prometheus_counter_value(
+        &metrics,
+        "mooncake_store_operation_bytes_out_total{",
+        &[
+            "operation=\"cold_offload_backend_write_batch\"",
+            "status=\"ok\"",
+        ],
+    );
+    assert_eq!(backend_outputs, 1, "the stale entry must not write again");
+
+    let _ = std::fs::remove_dir_all(cold_root);
+}
+
+#[test]
+fn forced_eviction_preserves_in_flight_offload_owner() {
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let cold_root = cold_tier_test_root("forced-eviction-in-flight-owner");
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let mut client = StoreClientBuilder::new(metadata, "forced-eviction-in-flight-owner")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(Arc::new(TestTransport::new(
+            "forced-eviction-in-flight-owner-segment",
+        )))
+        .local_memory(
+            storage_config_with_bytes(128).eviction_poll_interval(Duration::ZERO),
+        )
+        .cold_tier_target(cold_tier_test_config_with_root(
+            "forced-eviction-in-flight-owner",
+            cold_root.clone(),
+        ))
+        .cold_tier_offload_mode(ColdTierOffloadMode::Passthrough)
+        .build(test_future_expiry_ms())
+        .expect("client build should succeed with cold tier target");
+    client
+        .register_local_memory()
+        .expect("local memory should register");
+    client.cold_tier.shutdown();
+
+    client
+        .put("forced-eviction-in-flight-owner", b"payload")
+        .expect("put should succeed");
+    let route = client
+        .query_route("forced-eviction-in-flight-owner")
+        .expect("route query should succeed")
+        .expect("pending route should exist");
+    let claimed = client
+        .storage_owner
+        .pending_offloads
+        .claim(&route.key, route.version)
+        .expect("test should own the pending offload");
+
+    assert!(
+        !client
+            .storage_owner
+            .evict_one_blocking(None)
+            .expect("eviction should safely skip an in-flight offload"),
+        "forced eviction must not steal another materializer's in-flight key"
+    );
+    let pending = client
+        .query_route("forced-eviction-in-flight-owner")
+        .expect("route query should succeed")
+        .expect("pending route should remain hot");
+    assert_eq!(pending.replicas.len(), 1);
+    assert!(pending.cold_backing.as_ref().is_some_and(|backing| {
+        backing.state == mooncake_store_core::ColdBackingState::PendingOffload
+    }));
+
+    client.storage_owner.pending_offloads.retry(claimed);
+    assert!(
+        client
+            .storage_owner
+            .evict_one_blocking(None)
+            .expect("eviction should proceed after the owner releases the key")
+    );
+    let materialized = client
+        .query_route("forced-eviction-in-flight-owner")
+        .expect("route query should succeed")
+        .expect("cold-only route should remain");
+    assert!(materialized.replicas.is_empty());
+    assert!(materialized.cold_backing.as_ref().is_some_and(|backing| {
+        backing.state == mooncake_store_core::ColdBackingState::Materialized
+    }));
+
+    let _ = std::fs::remove_dir_all(cold_root);
+}
+
+#[test]
+fn mixed_route_cold_fallback_preserves_hot_replicas() {
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let cold_root = cold_tier_test_root("mixed-route-preserve-hot");
+    let transport = Arc::new(TestTransport::new("mixed-route-preserve-hot-owner"));
+    let owner = StoreClientBuilder::new(metadata.clone(), "mixed-route-preserve-hot-owner")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(transport.clone())
+        .transport_factory(transport.factory())
+        .local_memory(storage_config_with_bytes(256))
+        .cold_tier_target(cold_tier_test_config_with_root(
+            "mixed-route-preserve-hot",
+            cold_root.clone(),
+        ))
+        .build(test_future_expiry_ms())
+        .expect("owner build should succeed");
+    owner.register_local_memory().unwrap();
+    let reader = StoreClientBuilder::new(metadata, "mixed-route-preserve-hot-reader")
+        .state(ClientLifecycleState::Active)
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(Arc::new(transport.peer("mixed-route-preserve-hot-reader")))
+        .local_memory(storage_config_with_bytes(256))
+        .build(test_future_expiry_ms())
+        .expect("reader build should succeed");
+    reader.register_local_memory().unwrap();
+
+    for (client, key, batch) in [
+        (&owner, "mixed-route-local-single", false),
+        (&owner, "mixed-route-local-batch", true),
+        (&reader, "mixed-route-remote-single", false),
+        (&reader, "mixed-route-remote-batch", true),
+    ] {
+        let payload = b"mixed-route-cold-payload";
+        owner.put(key, payload).unwrap();
+        wait_for_materialized_cold_backing(&owner, key);
+        let route = owner.query_route(key).unwrap().unwrap();
+        assert_eq!(route.replicas.len(), 1);
+        let mut mixed = route.clone();
+        mixed.version = route.version.next();
+        // Keep the hot record but make its runtime unavailable without waiting for lease expiry.
+        mixed.replicas[0].owner.epoch = ClientEpoch(mixed.replicas[0].owner.epoch.0 + 1);
+        assert!(
+            owner
+                .cas_route(key, Some(route.version), Some(&mixed))
+                .unwrap()
+                .applied
+        );
+
+        if batch {
+            assert_eq!(
+                client.batch_get(&[ObjectRef::new(key)]).unwrap(),
+                vec![payload.to_vec()]
+            );
+        } else {
+            assert_eq!(client.get(key).unwrap(), payload);
+        }
+        client.wait_for_restore_promotions();
+        owner.wait_for_restore_promotions();
+        assert_eq!(
+            owner.query_route(key).unwrap().unwrap(),
+            mixed,
+            "cold fallback must preserve every route field, including version and hot replicas"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(cold_root);
+}
+
+fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool) {
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let key = if batch {
+        "recovered-hot-batch"
+    } else {
+        "recovered-hot-single"
+    };
+    let inner = Arc::new(InMemoryMetadataBackend::new());
+    let blocking = Arc::new(BlockingCasMetadataBackend::new(
+        inner.clone(),
+        &format!("default::{key}"),
+    ));
+    let root = cold_tier_test_root(key);
+    let transport = Arc::new(TestTransport::new("recovery-cas-cold-owner"));
+    let owner = StoreClientBuilder::new(blocking.clone(), "recovery-cas-cold-owner")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(transport.clone())
+        .transport_factory(transport.factory())
+        .local_memory(storage_config_with_bytes(256))
+        .cold_tier_target(cold_tier_test_config_with_root(key, root.clone()))
+        .build(test_future_expiry_ms())
+        .unwrap();
+    owner.register_local_memory().unwrap();
+    let recovered_owner = StoreClientBuilder::new(blocking.clone(), "recovery-cas-hot-owner")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(Arc::new(transport.peer("recovery-cas-hot-owner")))
+        .local_memory(storage_config_with_bytes(256))
+        .build(test_future_expiry_ms())
+        .unwrap();
+    recovered_owner.register_local_memory().unwrap();
+    let reader = Arc::new(
+        StoreClientBuilder::new(blocking.clone(), "recovery-cas-reader")
+            .state(ClientLifecycleState::Active)
+            .route_control(RouteControlMode::MetadataOnly)
+            .live_client_sync_interval(fast_live_client_sync_interval())
+            .transport(Arc::new(transport.peer("recovery-cas-reader")))
+            .local_memory(storage_config_with_bytes(256))
+            .build(test_future_expiry_ms())
+            .unwrap(),
+    );
+    reader.register_local_memory().unwrap();
+    wait_for_membership_convergence(&[&owner, &recovered_owner, &reader]);
+    let payload = b"recovered-hot-payload";
+    let donor = recovered_owner
+        .put_with_policy(
+            "recovery-donor",
+            payload,
+            &ReplicationPolicy::new().prefer_local(true),
+        )
+        .unwrap();
+    assert_eq!(donor.replicas[0].owner, *recovered_owner.runtime_id());
+    let used_before = owner.allocator.lock().usage_bytes().0;
+    owner
+        .put_with_policy(key, payload, &ReplicationPolicy::new().prefer_local(true))
+        .unwrap();
+    wait_for_materialized_cold_backing(&owner, key);
+    assert!(owner.storage_owner.evict_one_blocking(None).unwrap());
+    let cold = owner.query_route(key).unwrap().unwrap();
+    assert!(cold.replicas.is_empty());
+    // The offload worker can still pin the evicted replica after publishing the cold route.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while owner.allocator.lock().usage_bytes().0 != used_before {
+        assert!(Instant::now() < deadline, "evicted replica was not released");
+        sleep(Duration::from_millis(1));
+    }
+    let mut recovered = cold.clone();
+    recovered.version = cold.version.next();
+    // Reuse a real allocation on another active owner with identical bytes.
+    recovered.replicas = donor.replicas;
+
+    blocking.arm_blocked_cas();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let task_reader = reader.clone();
+    let read = std::thread::spawn(move || {
+        let result = if batch {
+            task_reader.batch_get(&[ObjectRef::new(key)])
+        } else {
+            task_reader.get(key).map(|bytes| vec![bytes])
+        };
+        sender.send(result).unwrap();
+    });
+    if !blocking.wait_until_blocked(Duration::from_secs(5)) {
+        blocking.release_blocked_cas();
+        panic!("cold-only promotion must reach its first CAS");
+    }
+    // The reader must finish before recovery wins the blocked promotion CAS.
+    let result = receiver.recv_timeout(Duration::from_secs(5));
+    if !matches!(&result, Ok(Ok(bytes)) if bytes == &vec![payload.to_vec()]) {
+        blocking.release_blocked_cas();
+        panic!("cold read did not return the original payload: {result:?}");
+    }
+    let reserved = owner.allocator.lock().usage_bytes().0 > used_before;
+    let published =
+        inner.compare_and_swap_object_route(&cold.key, Some(cold.version), Some(&recovered));
+    blocking.release_blocked_cas();
+    assert!(
+        reserved,
+        "promotion must reserve memory before its first CAS"
+    );
+    assert!(published.unwrap().applied);
+    read.join().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let current = inner.get_object_route(&cold.key).unwrap().unwrap();
+        assert_eq!(
+            current, recovered,
+            "promotion retry must retain the recovered route"
+        );
+        if owner.allocator.lock().usage_bytes().0 == used_before {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unpublished promotion reservation must be released"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(reader.get(key).unwrap(), payload);
+    assert_eq!(reader.query_route(key).unwrap().unwrap(), recovered);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn cold_restore_single_cas_conflict_preserves_recovered_hot_replica() {
+    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(false);
+}
+
+#[test]
+fn cold_restore_batch_cas_conflict_preserves_recovered_hot_replica() {
+    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(true);
+}
+
+#[test]
 fn embedded_client_remote_cold_only_read_promotes_on_owner() {
     let _cold_tier_env = enable_cold_tier_for_test();
     let metadata = Arc::new(InMemoryMetadataBackend::new());
@@ -310,7 +917,7 @@ fn put_and_batch_put_survive_cold_offload_and_memory_eviction() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let cold_root = cold_tier_test_root("put-batch-evict-restore");
     let transport = Arc::new(TestTransport::new("put-batch-evict-restore-segment"));
-    let client = StoreClientBuilder::new(metadata, "put-batch-evict-restore")
+    let mut client = StoreClientBuilder::new(metadata, "put-batch-evict-restore")
         .state(ClientLifecycleState::Active)
         .label("storage", "true")
         .transport(transport)
@@ -325,6 +932,12 @@ fn put_and_batch_put_survive_cold_offload_and_memory_eviction() {
     client
         .register_local_memory()
         .expect("local memory should register");
+    // This test explicitly drives the existing offload path after stopping
+    // the periodic worker. Background scheduling remains covered by the
+    // Other cold-tier integration tests retain background-worker coverage,
+    // while this flow stays independent of polling
+    // and queue-claim races.
+    client.cold_tier.shutdown();
 
     let single_payload = vec![1u8; 24];
     let batch_payload_a = vec![2u8; 24];
@@ -345,11 +958,27 @@ fn put_and_batch_put_survive_cold_offload_and_memory_eviction() {
         "evict-restore-batch-a",
         "evict-restore-batch-b",
     ];
+    assert_eq!(
+        client
+            .storage_owner
+            .materialize_pending_offloads()
+            .expect("synchronous cold offload should succeed"),
+        initial_keys.len()
+    );
     for key in initial_keys {
-        let cold_backing = wait_for_materialized_cold_backing(&client, key);
+        let route = client
+            .query_route(key)
+            .expect("route query should succeed")
+            .expect("route should exist");
+        let cold_backing = route.cold_backing.as_ref().unwrap_or_else(|| {
+            panic!(
+                "route should have a cold backing after synchronous offload: key={key} route={route:?}"
+            )
+        });
         assert_eq!(
             cold_backing.state,
-            mooncake_store_core::ColdBackingState::Materialized
+            mooncake_store_core::ColdBackingState::Materialized,
+            "cold backing did not materialize: key={key} backing={cold_backing:?} route={route:?}"
         );
     }
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -423,9 +1052,17 @@ fn batch_is_readable_uses_bounded_lookup_for_evicted_cold_only_entry() {
     let full_reads = Arc::new(AtomicUsize::new(0));
     client.route_directory = Arc::new(CountingRouteDirectory {
         inner: client.route_directory.clone(),
+        miss_bounded_reads: AtomicBool::new(false),
+        injected_routes: Mutex::new(BTreeMap::new()),
         get_object_routes_calls: AtomicUsize::new(0),
         bounded_reads: bounded_reads.clone(),
         full_reads: full_reads.clone(),
+        single_cas_calls: AtomicUsize::new(0),
+        batch_cas_calls: AtomicUsize::new(0),
+        max_cas_batch_size: AtomicUsize::new(0),
+        owner_list_scans: AtomicUsize::new(0),
+        allocation_reference_key_queries: AtomicUsize::new(0),
+        fail_allocation_reference_key_queries: AtomicBool::new(false),
     });
 
     let payload = vec![7u8; 24];

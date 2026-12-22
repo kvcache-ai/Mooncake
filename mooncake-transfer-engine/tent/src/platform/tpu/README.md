@@ -29,10 +29,16 @@ double-buffering, staging-buffer lifecycle, and async status tracking.
 |------|------|
 | `tpu_platform.cpp` (`TpuPlatform`) | Derives `CpuPlatform`. Host DRAM + NIC topology are inherited (RDMA NICs if present, otherwise just host NUMA nodes for TCP); only the TPU-device-aware paths are overridden (`copy`, `getMemoryType`, `getLocation`, and one `MemEntry` per device in `probe`). |
 | `tpu_pjrt_shim.cpp` (`TpuPjrtShim`) | Isolates all PJRT dependency. Resolves the device-copy adapter at runtime via `dlopen`. |
-| `../../transport/tpu/tpu_transport.cpp` (`TpuTransport`) | The local HBM↔host staging executor. Advertises only `gpu_to_dram` / `dram_to_gpu`; runs the copy via `Platform::copy` for `LOCAL_SEGMENT_ID` requests. |
+| `../../transport/tpu/tpu_transport.cpp` (`TpuTransport`) | The local HBM↔host staging executor. Advertises only `gpu_to_dram` / `dram_to_gpu`; runs the copy via `Platform::copy` for `LOCAL_SEGMENT_ID` requests, on a pool of `transports/tpu/max_concurrent_tasks` threads (default 4). |
 
-The staging policy that ties these together lives in
-`TransferEngineImpl::findStagingPolicy` (case "TPU").
+The staging policy that ties these together is planned in
+`TransferEngineImpl::getTransportType` (before transport selection) using the
+shared TPU/XPU/MLU case in `TransferEngineImpl::findStagingPolicy`.
+
+Each process copies only its own HBM. The initiator stages its local TPU side
+through its `TpuTransport` and delegates the peer's TPU side to the peer, so a
+host-only initiator, even one built without `USE_TPU`, can read and write a
+peer's TPU memory. A local TPU side without a local `TpuTransport` is refused.
 
 ## The device-copy adapter (runtime dependency)
 
@@ -60,14 +66,14 @@ int mc_tpu_pjrt_device_numa(int index);
   serving-engine integration registers with TENT for a TPU buffer (via a
   `tpu:N` location). The adapter owns the mapping from that token to the
   underlying PJRT buffer. The token is **not** the buffer's data and must never
-  be dereferenced — on real PJRT it is an internal handle that is
-  host-readable but reads as unrelated bytes.
+  be dereferenced — with the built-in adapter it is a `PROT_NONE` fake
+  address, so reading it faults.
 - **Interior pointers:** `ProxyManager` stages a transfer in `chunk_size`
   (4 MiB) pieces and passes `token + chunk_offset` for every chunk after the
   first. Classification and copy entrypoints must therefore resolve an address
   to the registered buffer whose range contains it. An adapter that only matches
-  base addresses makes TENT classify HBM as host memory, and — because the token
-  *is* readable — the staging copy degrades into a `memcpy` of unrelated bytes
+  base addresses makes TENT classify HBM as host memory, and — if the token
+  is readable — the staging copy degrades into a `memcpy` of unrelated bytes
   that reports success. `TpuTransport` defends against this by requiring exactly
   one TPU-device side per staging hop and failing loudly otherwise.
 
