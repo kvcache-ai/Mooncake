@@ -301,6 +301,33 @@ TEST(HttpMetaStoreTest, BufferedPutDoesNotRequest100Continue) {
 
 #endif
 
+TEST(TransferEngineConfigOverrideTest, BatchSubmitSettingsArePerEngine) {
+    EnvVarGuard tcp("MC_FORCE_TCP", "1");
+    EnvVarGuard host("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
+    EnvVarGuard conf("MC_TENT_CONF", nullptr);
+    EnvVarGuard threads("MC_BATCH_SUBMIT_THREADS", nullptr);
+    EnvVarGuard minimum("MC_BATCH_SUBMIT_MIN_SIZE", nullptr);
+    TempConfigFile file(
+        R"({"batch_submit":{"threads":2,"min_descriptors":4}})");
+
+    TransferEngine first(file.path());
+    ASSERT_TRUE(first.available());
+    EXPECT_FALSE(first.isBatchSubmitEligible(3));
+    EXPECT_TRUE(first.isBatchSubmitEligible(4));
+
+    EnvVarGuard threshold("MC_BATCH_SUBMIT_MIN_SIZE", "8");
+    TransferEngine second(file.path());
+    ASSERT_TRUE(second.available());
+    EXPECT_FALSE(second.isBatchSubmitEligible(7));
+    EXPECT_TRUE(second.isBatchSubmitEligible(8));
+    EXPECT_TRUE(first.isBatchSubmitEligible(4));
+
+    EnvVarGuard invalid("MC_BATCH_SUBMIT_THREADS", "bad");
+    TransferEngine disabled(file.path());
+    ASSERT_TRUE(disabled.available());
+    EXPECT_FALSE(disabled.isBatchSubmitEligible(8));
+}
+
 TEST(TransferEngineConfigOverrideTest,
      NullSharedConfigPreventsExplicitConstruction) {
     std::shared_ptr<Config> config;
@@ -581,11 +608,13 @@ TEST(TransferEngineConfigOverrideTest, LegacyBoolEnvAcceptsNumericValues) {
 
 TEST(TransferEngineConfigOverrideTest, InvalidConstructorFilePreventsStartup) {
     TempConfigFile file("{invalid-json");
+    EnvVarGuard threads("MC_BATCH_SUBMIT_THREADS", "2");
     EnvVarGuard conf_guard("MC_TENT_CONF", "");
     EnvVarGuard tcp_guard("MC_FORCE_TCP", "1");
     EnvVarGuard hostname_guard("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
     TransferEngine engine(file.path());
     EXPECT_FALSE(engine.available());
+    EXPECT_FALSE(engine.isBatchSubmitEligible(SIZE_MAX));
     EXPECT_EQ(engine.getRpcServerPort(), 0);
     EXPECT_EQ(engine.getLocalTopology(), nullptr);
 }

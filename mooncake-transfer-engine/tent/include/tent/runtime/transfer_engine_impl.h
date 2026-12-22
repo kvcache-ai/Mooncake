@@ -28,6 +28,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "batch_submit.h"
 #include "tent/common/config.h"
 #include "tent/common/config_lifecycle.h"
 #include "tent/common/status.h"
@@ -754,6 +755,7 @@ class TransferEngineImpl {
 
    private:
     std::shared_ptr<Config> conf_;
+    BatchSubmitExecutor::Config batch_submit_config_;
     HpTcpTransportConfig hp_tcp_transport_config_;
     MnnvlConfig mnnvl_config_;
     std::shared_ptr<ControlService> metadata_;

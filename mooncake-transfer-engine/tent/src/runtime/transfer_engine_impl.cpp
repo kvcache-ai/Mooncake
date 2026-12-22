@@ -313,21 +313,36 @@ void restoreExplicitTransferEngineConfig(
                                preserved.memfabric_store_te_init);
 }
 
-TransferEngineImpl::TransferEngineImpl()
-    : conf_(std::make_shared<Config>()),
-      available_(false),
-      port_(0),
-      ipv6_(false),
-      merge_requests_(true) {
-    auto status = ConfigHelper().loadFromEnv(*conf_);
-    if (status.ok()) status = construct();
-    if (!status.ok()) {
-        LOG(ERROR) << "Failed to construct Transfer Engine instance: "
-                   << status.ToString();
-    } else {
-        available_ = true;
+static size_t readBatchSubmitSetting(const BootstrapConfig& config,
+                                     const char* key, size_t fallback,
+                                     size_t low, size_t high) {
+    // get<size_t>() would silently truncate floats or wrap negative values.
+    const auto value = config.get<json>(key, nullptr);
+    if (value.is_null()) return fallback;
+    if (value.is_number_unsigned() ||
+        (value.is_number_integer() && value.get<int64_t>() >= 0)) {
+        const auto number = value.get<uint64_t>();
+        if (number >= low && number <= high) return static_cast<size_t>(number);
     }
+    LOG(WARNING) << "Invalid " << key << ", using default " << fallback;
+    return fallback;
 }
+
+static BatchSubmitExecutor::Config resolveBatchSubmitConfig(
+    const BootstrapConfig& config) {
+    BatchSubmitExecutor::Config settings;
+    settings.threads =
+        readBatchSubmitSetting(config, "batch_submit/threads", settings.threads,
+                               0, BatchSubmitExecutor::Config::kMaxThreads);
+    settings.min_descriptors =
+        readBatchSubmitSetting(config, "batch_submit/min_descriptors",
+                               settings.min_descriptors, 1, SIZE_MAX);
+    settings.applyEnvironmentOverrides();
+    return settings;
+}
+
+TransferEngineImpl::TransferEngineImpl()
+    : TransferEngineImpl(std::make_shared<Config>()) {}
 
 TransferEngineImpl::TransferEngineImpl(std::shared_ptr<Config> conf,
                                        bool config_loaded)
@@ -415,9 +430,10 @@ Status TransferEngineImpl::setupLocalSegment() {
 }
 
 Status TransferEngineImpl::construct() {
+    const auto bundle = buildTentConfigBundle(*conf_);
+    batch_submit_config_ = resolveBatchSubmitConfig(*bundle.bootstrap);
     // Publish the snapshot before any setup step can return an error.
-    std::atomic_store_explicit(&runtime_config_snapshot_,
-                               buildTentConfigBundle(*conf_).runtime,
+    std::atomic_store_explicit(&runtime_config_snapshot_, bundle.runtime,
                                std::memory_order_relaxed);
     CHECK_STATUS(parseMnnvlConfig(*conf_, mnnvl_config_));
 #ifndef USE_CUDA
