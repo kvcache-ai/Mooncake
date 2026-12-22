@@ -152,3 +152,17 @@ def test_empty_writer_and_known_source_world():
             with pytest.raises(ValueError, match="Missing source writers"):
                 control.acknowledge(1, "target")
     assert control.acknowledge(1, "target") == 1
+
+
+def test_header_reader_cannot_bypass_chunk_completion():
+    control = coordinator(chunks=1)
+    (header,) = control.get_headers(1, 1)
+    header.update(chunks=0, payload_bytes=0)
+
+    with pytest.raises(ValueError, match="precedes chunk CUDA completion"):
+        control.acknowledge(1, "target-a")
+    assert control.get_headers(1, 1)[0]["chunks"] == 1
+
+    publish(control, 0)
+    control.ack_chunk(1, 0, 0, "token-0", "target-a")
+    assert control.acknowledge(1, "target-a") == 1
