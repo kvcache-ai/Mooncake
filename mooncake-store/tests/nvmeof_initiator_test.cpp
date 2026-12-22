@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -224,6 +225,89 @@ TEST(NofWorkerPoolTest, SubIoStaysInsideOneRegisteredPage) {
         total += io.byte_len;
     }
     EXPECT_EQ(total, 2 * kChunk);
+}
+
+TEST(NofWorkerPoolTest, ReadAcrossDisjointSubBlockSlices) {
+    struct ReadInitiator : MockInitiator {
+        bool reject_after_first = false;
+        NofCapabilities GetCapabilities() const override {
+            NofCapabilities caps;
+            caps.requires_memory_registration = false;
+            return caps;
+        }
+        int SubmitIO(NofSegmentHandle* handle, void* ptr, uint64_t offset,
+                     uint64_t size, NofIOOp op,
+                     NofIOAdaptor* adaptor) override {
+            if (reject_after_first && offset != 0) return -1;
+            if (op != NofIOOp::kRead ||
+                reinterpret_cast<uintptr_t>(ptr) % 4096 || offset % 4096 ||
+                size % 4096)
+                return -1;
+            for (size_t i = 0; i < size; ++i) {
+                static_cast<uint8_t*>(ptr)[i] = (offset + i) % 251;
+            }
+            return MockInitiator::SubmitIO(handle, ptr, offset, size, op,
+                                           adaptor);
+        }
+    };
+    auto mock = std::make_shared<ReadInitiator>();
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0"), 0);
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort(),
+                                nullptr, 0, mock);
+    Replica::Descriptor replica;
+    std::vector<uint8_t> dst(4096 + 2, 0xa5);
+    std::vector<Slice> slices{{dst.data() + 3001, 1096}, {dst.data(), 3000}};
+    for (uint64_t offset : {4096, 8192}) {
+        replica.descriptor_variant =
+            NoFDescriptor{{4096, offset, "nvmeof", "mock"}};
+        auto f = submitter.submit(replica, slices, TransferRequest::READ);
+        ASSERT_TRUE(f);
+        ASSERT_EQ(f->get(), ErrorCode::OK);
+        size_t pos = offset;
+        for (auto slice : slices) {
+            for (size_t i = 0; i < slice.size; ++i) {
+                ASSERT_EQ(static_cast<uint8_t*>(slice.ptr)[i], pos++ % 251);
+            }
+        }
+        EXPECT_EQ(dst[3000], 0xa5);
+        EXPECT_EQ(dst.back(), 0xa5);
+    }
+    ASSERT_EQ(mock->submitted_.size(), 2u);
+    EXPECT_EQ(mock->submitted_[0].byte_off, 4096u);
+    EXPECT_EQ(mock->submitted_[1].byte_off, 8192u);
+    EXPECT_FALSE(submitter.submit(replica, slices, TransferRequest::WRITE));
+    --slices.back().size;
+    EXPECT_FALSE(submitter.submit(replica, slices, TransferRequest::READ));
+    ++slices.back().size;
+    EXPECT_EQ(mock->submitted_.size(), 2u);
+
+    std::fill(dst.begin(), dst.end(), 0xa5);
+    mock->fail_io_ = true;
+    auto failed = submitter.submit(replica, slices, TransferRequest::READ);
+    ASSERT_TRUE(failed);
+    EXPECT_EQ(failed->get(), ErrorCode::TRANSFER_FAIL);
+    EXPECT_EQ(dst, std::vector<uint8_t>(dst.size(), 0xa5));
+
+    // Rejecting a later chunk must not publish even the successful prefix.
+    constexpr size_t kBytes = (2ULL << 20) + 4096;
+    dst.assign(kBytes + 1, 0xa5);
+    slices = {{dst.data(), 1}, {dst.data() + 2, kBytes - 1}};
+    replica.descriptor_variant = NoFDescriptor{{kBytes, 0, "nvmeof", "mock"}};
+    mock->fail_io_ = false;
+    mock->reject_after_first = true;
+    auto rejected = submitter.submit(replica, slices, TransferRequest::READ);
+    ASSERT_TRUE(rejected);
+    EXPECT_EQ(rejected->get(), ErrorCode::TRANSFER_FAIL);
+    EXPECT_TRUE(
+        std::all_of(dst.begin(), dst.end(), [](auto v) { return v == 0xa5; }));
+}
+
+TEST(NofRuntimeTest, UnknownRegisteredBackendCannotUseSystemStaging) {
+    MockInitiator mock;
+    ASSERT_TRUE(mock.GetCapabilities().requires_memory_registration);
+    EXPECT_EQ(CreateNofReadAllocator(mock), nullptr);
 }
 
 TEST(NofRuntimeTest, NonNofBuildReturnsNullInitiator) {

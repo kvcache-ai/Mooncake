@@ -23,6 +23,7 @@
 #ifdef USE_TENT
 #include "tent/transfer_engine.h"
 #endif
+#include "nof/nof_runtime.h"
 #include "nof/nvmeof_initiator.h"
 
 namespace mooncake {
@@ -82,6 +83,15 @@ static int CountNofQueuedTasks(const mooncake::NofTask* head) {
     return count;
 }
 
+struct NofScatterRead {
+    struct Deleter {
+        std::shared_ptr<DmaBufferAllocator> allocator;
+        void operator()(void* ptr) const { allocator->Free(ptr); }
+    };
+    std::vector<Slice> targets;
+    std::unique_ptr<void, Deleter> buffer;
+};
+
 // Report into NofOperationState exactly once per NofTask, and destroy the task
 // at the same moment. While a task is on the QoS chain the worker still owns
 // it and pops it later, so reporting from the completion callback would take
@@ -94,6 +104,14 @@ static inline void NofTaskCompletion(mooncake::NofTask* task) {
     }
     if (task->remaining_bytes != 0 || task->outstanding_sub_io != 0) {
         return;
+    }
+    if (task->scatter && !task->failed) {
+        // Never publish a partial read, even if earlier chunks succeeded.
+        auto* src = static_cast<const char*>(task->ptr);
+        for (const auto& target : task->scatter->targets) {
+            std::memcpy(target.ptr, src, target.size);
+            src += target.size;
+        }
     }
     task->state->set_completed(task->failed ? mooncake::ErrorCode::TRANSFER_FAIL
                                             : mooncake::ErrorCode::OK,
@@ -479,6 +497,7 @@ void NofWorkerPool::workerThread(int work_idx) {
     std::map<NofSegmentHandle*, std::unique_ptr<NofQos>> seg_to_qos;
     std::stack<NofSubTask*> sub_task_pool;
     std::vector<NofSubTask*> sub_task_chunks;
+    std::shared_ptr<DmaBufferAllocator> read_allocator;
     auto& task_queue = task_queue_[work_idx];
     auto& queue_cv = queue_cv_[work_idx];
     auto& queue_mutex = queue_mutex_[work_idx];
@@ -573,6 +592,28 @@ void NofWorkerPool::workerThread(int work_idx) {
                                    nof_qos->inflight_blocks[i];
                 while (nof_qos->head[i] && avail_blocks > 0) {
                     NofTask* task = nof_qos->head[i];
+                    // Wait for I/O credit before consuming DMA memory.
+                    if (task->scatter && !task->ptr) {
+                        if (!read_allocator) {
+                            read_allocator =
+                                CreateNofReadAllocator(*initiator_);
+                        }
+                        if (read_allocator) {
+                            auto& buffer = task->scatter->buffer;
+                            buffer.get_deleter().allocator = read_allocator;
+                            buffer.reset(read_allocator->Alloc(
+                                task->byte_length, block_size,
+                                numa_socket_id_));
+                            task->ptr = buffer.get();
+                        }
+                        if (!task->ptr) {
+                            LOG(ERROR)
+                                << "NoF scatter read allocation failed, bytes="
+                                << task->byte_length;
+                            task->failed = true;
+                            task->remaining_bytes = 0;
+                        }
+                    }
                     NofSubTask* sub_task;
                     while (task->remaining_bytes > 0 && avail_blocks > 0) {
                         const uint64_t avail_bytes =
@@ -2142,7 +2183,7 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
     // block-aligned buffer is not itself block-aligned. Merge adjacent slices
     // into maximal runs first so those layouts still validate -- and as a side
     // effect submit fewer, larger DMAs.
-    const auto coalesced = CoalesceAdjacentSlices(slices);
+    auto coalesced = CoalesceAdjacentSlices(slices);
     if (!coalesced.has_value()) {
         LOG(ERROR) << "NoF request endpoint=" << handle.transport_endpoint_
                    << " has unusable slices, slices=" << slices.size();
@@ -2164,13 +2205,11 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
     }
 
     uint32_t block_size = nof_initiator_->GetBlockSize(seg_handle);
-    // Without SGL, ptr must be block-aligned; with SGL (supports_sgl) the
-    // requirement relaxes to dma_alignment. Each run is its own DMA, so the
-    // requirement applies to every run, not just to the first one.
+    // Direct runs each have to satisfy the initiator's pointer alignment.
     const auto caps = nof_initiator_->GetCapabilities();
     const uint64_t ptr_alignment =
         caps.supports_sgl ? caps.dma_alignment : block_size;
-    if (block_size == kInvalidBlockSize) {
+    if (!block_size || block_size == kInvalidBlockSize || !ptr_alignment) {
         LOG(ERROR) << "NoF segment reports an invalid block size, endpoint="
                    << handle.transport_endpoint_;
         return std::nullopt;
@@ -2184,11 +2223,18 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
     // Validate every run before submitting any of them: rejecting halfway
     // through would leave the earlier DMAs running against a state that
     // nothing is waiting for.
+    // A block shared by disjoint destinations cannot be read as separate DMAs.
+    const bool scatter = op_code == TransferRequest::READ && runs.size() > 1 &&
+                         std::any_of(runs.begin(), runs.end() - 1,
+                                     [block_size](const Slice& run) {
+                                         return run.size % block_size != 0;
+                                     });
     uint64_t total_size = 0;
     for (size_t i = 0; i < runs.size(); ++i) {
         const auto& run = runs[i];
-        if (run.ptr == nullptr || run.size % block_size != 0 ||
-            reinterpret_cast<std::uintptr_t>(run.ptr) % ptr_alignment != 0) {
+        if (!scatter &&
+            (run.size % block_size != 0 ||
+             reinterpret_cast<std::uintptr_t>(run.ptr) % ptr_alignment != 0)) {
             LOG(ERROR) << "NoF run " << i << "/" << runs.size()
                        << " ptr=" << run.ptr << ", size=" << run.size
                        << " is not aligned to block size " << block_size
@@ -2201,7 +2247,9 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
         }
         total_size += run.size;
     }
-    if (total_size == 0 || handle.size_ < total_size) {
+    if (total_size == 0 || handle.size_ < total_size ||
+        total_size >
+            std::numeric_limits<uint64_t>::max() - handle.buffer_address_) {
         LOG(ERROR) << "Invalid NoF request endpoint="
                    << handle.transport_endpoint_
                    << ", buffer_size=" << handle.size_
@@ -2212,6 +2260,30 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
     const NofIOOp op =
         (op_code == TransferRequest::READ) ? NofIOOp::kRead : NofIOOp::kWrite;
     auto state = std::make_shared<NofOperationState>();
+    if (scatter) {
+        // No padding or speculative reads outside the object. The worker
+        // splits the aligned staging buffer at registration page boundaries.
+        if (total_size % block_size || block_size < sizeof(void*) ||
+            kNofRegisterPageBytes % block_size || block_size % ptr_alignment) {
+            LOG(ERROR) << "Invalid NoF scatter read size=" << total_size
+                       << " block_size=" << block_size;
+            return std::nullopt;
+        }
+        auto devices = device::GetAcceleratorRegistry().RuntimeAccelerators();
+        for (const auto& run : runs) {
+            if (devices.FindDeviceForPointer(run.ptr)) {
+                LOG(ERROR) << "NoF scatter read requires host buffers";
+                return std::nullopt;
+            }
+        }
+        NofTask task(seg_handle, nullptr, handle.buffer_address_, total_size,
+                     op, state);
+        task.metric = nof_metric_;
+        task.scatter = std::make_shared<NofScatterRead>();
+        task.scatter->targets = std::move(*coalesced);
+        nof_pool_->submitTask(std::move(task));
+        return TransferFuture(state);
+    }
     state->set_pending_tasks(static_cast<int>(runs.size()));
 
     // Runs land back to back from buffer_address_, so run i goes to
