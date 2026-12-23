@@ -831,6 +831,9 @@ class Transport {
         // As with task_list, submission and polling must be serialized.
         bool counter_eligible = false;
         bool prepared = false;
+        // A failed TCP WRITE may have sent payload without receiving an ACK.
+        // A local drain permits release, but never another post on this plan.
+        std::atomic<bool> write_outcome_unknown{false};
 
         // Opt-in for the engine-owned completion eventfd (RFC #5164 v1).
         // Set by enableBatchCompletionNotification before the first submit.

@@ -2313,13 +2313,13 @@ Status RdmaTransport::buildTransferTasks(
             // Flush prepared slices so TE worker post can overlap with slice
             // preparation
             if constexpr (!prepare_only) {
-            if (++pending_slice_count >= kSubmitWatermark) {
-                // Picking a peer HCA again at every flush would advance the
-                // peer's round-robin counter several times per submission.
-                if (local_segment_desc->topology.isRoundRobin())
-                    last_peer_devices.resize(context_list_.size());
-                flush_pending_slices();
-            }
+                if (++pending_slice_count >= kSubmitWatermark) {
+                    // Picking a peer HCA again at every flush would advance the
+                    // peer's round-robin counter several times per submission.
+                    if (local_segment_desc->topology.isRoundRobin())
+                        last_peer_devices.resize(context_list_.size());
+                    flush_pending_slices();
+                }
             }
         }
     }

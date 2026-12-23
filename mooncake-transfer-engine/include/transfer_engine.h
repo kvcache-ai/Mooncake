@@ -227,11 +227,18 @@ class TransferEngine {
 
     Status prepareBatch(std::vector<TransferRequest> requests,
                         PreparedBatch& handle);
-    Status submitPreparedBatch(const PreparedBatch& handle);
+    // A failed submit may have posted a prefix. If supplied, needs_poll is
+    // true only for a failed submission with work still outstanding.
+    Status submitPreparedBatch(const PreparedBatch& handle,
+                               bool* needs_poll = nullptr);
     // 0 pending, 1 completed, -1 failed and drained (also invalid/never
     // submitted), -2 undrained. Poll again after -2, keeping buffers pinned.
     int checkPreparedBatchStatus(const PreparedBatch& handle);
     Status freePreparedBatch(const PreparedBatch& handle);
+    // Includes abandoned submissions whose native cleanup is still running.
+    bool hasPreparedBatches() const {
+        return prepared_lifetime_.use_count() > 1;
+    }
 
     using SubBatchRequestBuilder =
         std::function<std::vector<TransferRequest>(size_t begin, size_t end)>;
@@ -481,6 +488,9 @@ class TransferEngine {
         const std::string& local_server_name) const;
 
     std::shared_ptr<TransferEngineImpl> impl_;
+    struct PreparedLifetime {};
+    std::shared_ptr<PreparedLifetime> prepared_lifetime_ =
+        std::make_shared<PreparedLifetime>();
     std::shared_ptr<BatchSubmitExecutor> batch_submit_executor_;
     std::shared_ptr<mooncake::tent::TransferEngine> impl_tent_;
     std::unique_ptr<Transport> tent_compat_transport_;

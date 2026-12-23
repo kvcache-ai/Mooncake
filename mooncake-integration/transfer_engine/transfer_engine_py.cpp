@@ -405,12 +405,16 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
                                     const char* protocol,
                                     const char* device_name,
                                     const char* metadata_type) {
+    std::unique_lock lock(prepare_mutex_, std::try_to_lock);
+    if (!lock || (engine_ && engine_->hasPreparedBatches())) return -1;
     if (protocol != nullptr && strcmp(protocol, "xgmi") == 0) {
         LOG(ERROR) << "Protocol 'xgmi' is not exposed in the Python API. "
                    << "Use 'hip' instead.";
         return -1;
     }
     if (!initMemoryAllocator(protocol)) return -1;
+    // Segment IDs belong to the previous engine.
+    handle_map_.clear();
 
     std::string proto = protocol ? std::string(protocol) : "";
     std::string conn_string = buildConnString(metadata_type, metadata_server);
@@ -1320,6 +1324,7 @@ std::optional<TransferEnginePy::PreparedBatch> TransferEnginePy::prepareBatch(
     const std::vector<uintptr_t>& peer_buffer_addresses,
     const std::vector<size_t>& lengths, TransferOpcode opcode,
     const std::string& transport_hint, const std::string& nic_hint) {
+    std::shared_lock guard(prepare_mutex_);
     py::gil_scoped_release release;
     auto entries =
         buildBatchRequests(target_hostname, buffers, peer_buffer_addresses,
@@ -2076,7 +2081,8 @@ NB_MODULE(engine, m) {
         .value("COMPLETION_UNKNOWN",
                ScatterTransferCompletionStatus::COMPLETION_UNKNOWN);
 
-    py::class_<TransferEnginePy::PreparedBatch>(m, "PreparedBatch");
+    py::class_<TransferEnginePy::PreparedBatch>(m, "PreparedTransferBatch");
+    m.attr("PreparedBatch") = m.attr("PreparedTransferBatch");
 
     py::class_<ScatterTransferTicket>(
         m, "ScatterTransferTicket",
@@ -2239,30 +2245,37 @@ NB_MODULE(engine, m) {
                 [](TransferEnginePy& self,
                    const TransferEnginePy::PreparedBatch& handle) {
                     auto engine = self.getEngine();
-                    return engine && engine->submitPreparedBatch(handle).ok()
-                               ? 0
-                               : -1;
+                    if (!engine) return -1;
+                    py::gil_scoped_release release;
+                    bool needs_poll = false;
+                    auto status =
+                        engine->submitPreparedBatch(handle, &needs_poll);
+                    if (needs_poll) return -2;
+                    return status.ok() ? 0 : -1;
                 },
-                py::arg("handle"), py::call_guard<py::gil_scoped_release>())
+                py::arg("handle"))
             .def(
                 "check_prepared_batch_status",
                 [](TransferEnginePy& self,
                    const TransferEnginePy::PreparedBatch& handle) {
                     auto engine = self.getEngine();
+                    py::gil_scoped_release release;
                     return engine ? engine->checkPreparedBatchStatus(handle)
                                   : -1;
                 },
-                py::arg("handle"), py::call_guard<py::gil_scoped_release>())
+                py::arg("handle"))
             .def(
                 "free_prepared_batch",
                 [](TransferEnginePy& self,
                    const TransferEnginePy::PreparedBatch& handle) {
                     auto engine = self.getEngine();
-                    return engine && engine->freePreparedBatch(handle).ok()
-                               ? 0
-                               : -1;
+                    if (!engine) return -1;
+                    py::gil_scoped_release release;
+                    auto status = engine->freePreparedBatch(handle);
+                    if (status.IsBatchBusy()) return -2;
+                    return status.ok() ? 0 : -1;
                 },
-                py::arg("handle"), py::call_guard<py::gil_scoped_release>())
+                py::arg("handle"))
             .def("batch_transfer_async", &TransferEnginePy::batchTransferAsync,
                  py::arg("target_hostname"), py::arg("buffers"),
                  py::arg("peer_buffer_addresses"), py::arg("lengths"),

@@ -913,8 +913,32 @@ Status MultiTransport::submitTransfer(
     return overall_status;
 }
 
+void MultiTransport::closePreparedSegment(Transport::SegmentID id) {
+    std::lock_guard lock(prepared_peers_mutex_);
+    auto it = prepared_peers_.find(id);
+    if (it == prepared_peers_.end()) return;
+    if (auto flag = it->second.lock())
+        flag->store(true, std::memory_order_release);
+    prepared_peers_.erase(it);
+}
+
 Status MultiTransport::prepareBatch(BatchID id, PreparedTransfer& plan) {
     std::vector<Transport*> routes;
+    for (const auto& request : plan.requests) {
+        auto& peer = plan.peers[request.target_id];
+        if (peer.desc) continue;
+        {
+            std::lock_guard lock(prepared_peers_mutex_);
+            auto& slot = prepared_peers_[request.target_id];
+            peer.closed = slot.lock();
+            if (!peer.closed) {
+                peer.closed = std::make_shared<std::atomic<bool>>(false);
+                slot = peer.closed;
+            }
+        }
+        peer.desc = metadata_->getSegmentDescByID(request.target_id);
+        if (!peer.desc) return Status::InvalidArgument("Invalid prepared peer");
+    }
     auto status = selectTransports(plan.requests, routes);
     if (!status.ok()) return status;
 
@@ -950,6 +974,19 @@ Status MultiTransport::prepareBatch(BatchID id, PreparedTransfer& plan) {
 
 Status MultiTransport::submitPreparedBatch(BatchID id, PreparedTransfer& plan) {
     auto& batch = Transport::toBatchDesc(id);
+    // Validate each distinct endpoint before posting any group. A refresh
+    // may have replaced its descriptor since the plan was built.
+    for (const auto& [target, peer] : plan.peers) {
+        const auto current = metadata_->getSegmentDescByID(target);
+        if (peer.closed->load(std::memory_order_acquire) || !current ||
+            (current != peer.desc &&
+             (current->metadata_version != peer.desc->metadata_version ||
+              *current != *peer.desc))) {
+            plan.replayable = false;
+            return Status::InvalidArgument(
+                "Prepared peer changed; prepare a new batch");
+        }
+    }
     batch.finished_task_count.store(0, std::memory_order_relaxed);
     batch.finished_transfer_bytes.store(0, std::memory_order_relaxed);
     batch.status_cached.store(false, std::memory_order_relaxed);
@@ -1016,6 +1053,7 @@ Status MultiTransport::submitPreparedBatch(BatchID id, PreparedTransfer& plan) {
 int MultiTransport::pollPreparedBatch(BatchID id, PreparedTransfer& plan,
                                       bool failed) {
     auto& batch = Transport::toBatchDesc(id);
+    if (!plan.replayable) return -1;  // rejected before publication
     if (batch.counter_eligible && !failed &&
         globalConfig().slice_timeout <= 0 &&
         !batch.has_failure.load(std::memory_order_acquire) &&
@@ -1044,6 +1082,10 @@ int MultiTransport::pollPreparedBatch(BatchID id, PreparedTransfer& plan,
     if (pending ||
         batch.active_completion_callbacks.load(std::memory_order_acquire) != 0)
         return failed ? -2 : 0;
+    if (batch.write_outcome_unknown.load(std::memory_order_acquire)) {
+        plan.replayable = false;
+        return -1;
+    }
     return failed ? -1 : 1;
 }
 

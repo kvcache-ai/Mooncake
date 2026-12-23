@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iomanip>
 #include <memory>
+#include <shared_mutex>
 #include <stack>
 #include <string>
 #include <vector>
@@ -377,6 +378,8 @@ class TransferEnginePy {
     int doBuddyAllocate(int class_id);
 
    private:
+    // Held across preparation (which releases the GIL) and engine replacement.
+    std::shared_mutex prepare_mutex_;
     std::shared_ptr<TransferEngine> engine_;
     Transport *xport_;
 

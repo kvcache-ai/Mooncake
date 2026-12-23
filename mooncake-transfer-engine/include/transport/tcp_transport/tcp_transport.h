@@ -491,7 +491,9 @@ class TcpTransport : public Transport {
     static void handleLaneTerminal(
         const std::shared_ptr<PeerConnectionGroup> &group,
         const std::shared_ptr<ConnectionLane> &lane, uint64_t epoch,
-        TransferStatusEnum status, bool connection_clean) noexcept;
+        TransferStatusEnum status, bool connection_clean,
+        bool write_outcome_unknown = false) noexcept;
+    static void markWriteOutcomeUnknown(Slice *slice) noexcept;
     static void completeTerminalAction(TerminalAction action) noexcept;
     static void failWorkItem(
         TcpWorkItem work, WorkFailureReason reason,

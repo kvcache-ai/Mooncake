@@ -598,21 +598,32 @@ Status TcpTransport::submitTransfer(
 
 Status TcpTransport::prepareTransferTasks(
     const std::vector<TransferTask*>& tasks, PreparedPost& post) {
-    // Grouped C++ requests retain the normal ordered sequence dispatch.
-    for (auto* task : tasks)
-        if (task->request->task_group_id != TransferRequest::kNoTaskGroup)
-            return Status::OK();
+    // Check every entry before selecting the ordered group path. A single
+    // grouped entry must not bypass validation of a later WRITE.
+    bool grouped = false;
     std::unordered_map<SegmentID, std::shared_ptr<SegmentDesc>> peers;
+    for (auto* task : tasks) {
+        for (size_t i = 0; i < task->request_count; ++i) {
+            const auto& request = task->request[i];
+            grouped |= request.task_group_id != TransferRequest::kNoTaskGroup;
+            auto& peer = peers[request.target_id];
+            if (!peer) peer = metadata_->getSegmentDescByID(request.target_id);
+            if (!peer || peer->tcp_data_host.empty())
+                return Status::InvalidArgument(
+                    "Prepared TCP peer has no data endpoint");
+            if (request.opcode == TransferRequest::WRITE &&
+                (peer->tcp_proto_version < 2 || forceLegacyTcpProto()))
+                return Status::NotImplemented(
+                    "Prepared TCP WRITE requires acknowledged framing");
+        }
+    }
+    if (grouped) return Status::OK();
     std::vector<std::pair<Slice*, std::shared_ptr<SegmentDesc>>> slices;
     slices.reserve(tasks.size());
     for (auto* task : tasks) {
         const auto& request = *task->request;
-        auto& peer = peers[request.target_id];
-        if (!peer) peer = metadata_->getSegmentDescByID(request.target_id);
-        if (!peer || peer->tcp_data_host.empty())
-            return Status::InvalidArgument(
-                "Prepared TCP peer has no data endpoint");
-        slices.emplace_back(prepareTransfer(task, request), peer);
+        slices.emplace_back(prepareTransfer(task, request),
+                            peers.at(request.target_id));
     }
     post = [this, slices = std::move(slices)] {
         for (const auto& [slice, peer] : slices) {
@@ -820,6 +831,13 @@ void TcpTransport::startTransfer(
     const ConnectionKey key{desc->tcp_data_host,
                             static_cast<uint16_t>(desc->tcp_data_port)};
     const bool use_v2 = desc->tcp_proto_version >= 2 && !forceLegacyTcpProto();
+    if (!use_v2 && slice->opcode == TransferRequest::WRITE &&
+        isValidBatchID(slice->task->batch_id) &&
+        toBatchDesc(slice->task->batch_id).prepared) {
+        LOG(ERROR) << "Refusing unacknowledged prepared TCP WRITE";
+        finish(TransferStatusEnum::FAILED);
+        return;
+    }
     TcpWorkItem work(slice, use_v2, std::move(continuation));
 
     // Scatter task groups request reuse even when the general pool setting is
@@ -842,6 +860,13 @@ void TcpTransport::startTransfer(
     startTransferWithSocket(std::move(work), std::move(socket));
 }
 
+void TcpTransport::markWriteOutcomeUnknown(Slice* slice) noexcept {
+    const auto id = slice->task->batch_id;
+    if (isValidBatchID(id))
+        toBatchDesc(id).write_outcome_unknown.store(true,
+                                                    std::memory_order_release);
+}
+
 void TcpTransport::startTransferWithSocket(
     TcpWorkItem work, std::shared_ptr<asio::ip::tcp::socket> socket) noexcept {
     const Slice* slice = work.slice;
@@ -851,9 +876,12 @@ void TcpTransport::startTransferWithSocket(
             std::make_shared<std::optional<TcpWorkItem>>(std::move(work));
         auto session = std::make_shared<ClientSession>(
             socket, terminal_work->value().use_v2,
-            [terminal_work, socket](TransferStatusEnum status, bool) noexcept {
+            [terminal_work, socket](TransferStatusEnum status, bool,
+                                    bool unknown) noexcept {
                 closeSocketNoThrow(socket);
                 if (!terminal_work->has_value()) return;
+                if (unknown)
+                    markWriteOutcomeUnknown(terminal_work->value().slice);
                 auto completed = std::move(terminal_work->value());
                 terminal_work->reset();
                 completeTerminalAction(

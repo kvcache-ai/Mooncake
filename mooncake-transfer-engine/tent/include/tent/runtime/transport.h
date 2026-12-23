@@ -62,6 +62,11 @@ class Transport {
             return !uncertain_status;
         }
 
+        // A lost WRITE ACK prevents replay even after all local operations
+        // have retired. Only transports that can prove this may opt in.
+        // Consulted only after drainedForReuse returned false.
+        virtual bool drainedForRelease(bool) const { return false; }
+
         uint64_t device_mask;  // Device mask for transport selection
         // Named QP pool for this batch's transfers (RFC #2568 step 3). Empty =
         // no pool (default spray). Carried like device_mask, from the matched

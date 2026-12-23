@@ -1,4 +1,5 @@
 import ctypes
+import gc
 import os
 import time
 import unittest
@@ -47,6 +48,7 @@ class PreparedBatchTest(unittest.TestCase):
                     self.peer, local, peer, lengths, op, transport_hint=self.protocol
                 )
                 self.assertIsInstance(handle, engine.PreparedBatch)
+                self.assertIsInstance(handle, engine.PreparedTransferBatch)
                 self.assertEqual(self.local.raw, bytes([1]) * 32)
                 self.assertEqual(self.remote.raw, bytes([2]) * 32)
                 local.clear()
@@ -69,7 +71,7 @@ class PreparedBatchTest(unittest.TestCase):
                     expected[d : d + 3] = src.raw[b : b + 3]
                     self.assertEqual(self.source.submit_prepared_batch(handle), 0)
                     self.assertEqual(self.source.submit_prepared_batch(handle), -1)
-                    self.assertEqual(self.source.free_prepared_batch(handle), -1)
+                    self.assertEqual(self.source.free_prepared_batch(handle), -2)
                     self.wait(handle)
                     self.assertEqual(self.source.check_prepared_batch_status(handle), 1)
                     self.assertEqual(dst.raw, bytes(expected))
@@ -121,6 +123,56 @@ class PreparedBatchTest(unittest.TestCase):
         self.assertEqual(results.count(-1), 7)
         self.wait(handle)
         self.assertEqual(self.source.free_prepared_batch(handle), 0)
+
+    def test_reinitialize_with_live_handle(self):
+        handle = self.source.prepare_batch(
+            self.peer,
+            [ctypes.addressof(self.local)],
+            [ctypes.addressof(self.remote)],
+            [32],
+            engine.TransferOpcode.Write,
+        )
+        self.assertIsNotNone(handle)
+        host = os.environ.get("MC_TEST_LOCAL_IP", "127.0.0.1")
+        args = (
+            host,
+            "P2PHANDSHAKE",
+            self.protocol,
+            os.environ.get("MC_TEST_DEVICE_NAME", ""),
+        )
+        self.assertEqual(self.source.initialize(*args), -1)
+        self.assertEqual(self.source.submit_prepared_batch(handle), 0)
+        self.assertEqual(self.source.initialize_ext(*args, ""), -1)
+        self.wait(handle)
+        self.assertEqual(self.source.initialize(*args), -1)
+        self.assertEqual(self.source.free_prepared_batch(handle), 0)
+
+    def test_dropped_submission_drains_before_reinitialize(self):
+        host = os.environ.get("MC_TEST_LOCAL_IP", "127.0.0.1")
+        device = os.environ.get("MC_TEST_DEVICE_NAME", "")
+        args = (host, "P2PHANDSHAKE", self.protocol, device)
+        source = engine.TransferEngine()
+        self.assertEqual(source.initialize(*args), 0)
+        self.local.raw = bytes(range(32))
+        addr = ctypes.addressof(self.local)
+        self.assertEqual(source.register_memory(addr, 32), 0)
+        handle = source.prepare_batch(
+            self.peer,
+            [addr],
+            [ctypes.addressof(self.remote)],
+            [32],
+            engine.TransferOpcode.Write,
+        )
+        self.assertIsNotNone(handle)
+        self.assertEqual(source.submit_prepared_batch(handle), 0)
+        del handle
+        gc.collect()
+        deadline = time.monotonic() + 10
+        while source.initialize(*args) != 0:
+            if time.monotonic() >= deadline:
+                self.fail("abandoned prepared batch was never reclaimed")
+            time.sleep(0.001)
+        self.assertEqual(self.remote.raw, self.local.raw)
 
     def test_invalid_and_unsubmitted_batches(self):
         a, b = ctypes.addressof(self.local), ctypes.addressof(self.remote)

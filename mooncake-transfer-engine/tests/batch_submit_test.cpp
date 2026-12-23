@@ -842,6 +842,47 @@ TEST_F(ClassicBatchSubmit, PreparedBatchWaitsForCallbackBeforeReusingStorage) {
     EXPECT_TRUE(engine.freePreparedBatch(handle).ok());
 }
 
+TEST_F(ClassicBatchSubmit, PreparedSubmitPinsStateWhenCallbackDropsLastHandle) {
+    TransferEngine::PreparedBatch handle;
+    ASSERT_TRUE(engine.prepareBatch(requests(0, 1), handle).ok());
+    transport->on_submit = [&] {
+        handle = {};
+        EXPECT_TRUE(engine.hasPreparedBatches());
+    };
+    transport->on_batch_submit = [](BatchID, const TransferRequest* request) {
+        EXPECT_EQ(request->length, 16u);
+    };
+    EXPECT_TRUE(engine.submitPreparedBatch(handle).ok());
+    EXPECT_FALSE(engine.hasPreparedBatches());
+}
+
+TEST_F(ClassicBatchSubmit, ClosingPeerInvalidatesOnlyItsPreparedHandles) {
+    TransferEngine::PreparedBatch handle;
+    ASSERT_TRUE(engine.prepareBatch(requests(0, 1), handle).ok());
+    EXPECT_EQ(engine.closeSegment(2), 0);
+    ASSERT_TRUE(engine.submitPreparedBatch(handle).ok());
+    EXPECT_EQ(engine.checkPreparedBatchStatus(handle), 1);
+    EXPECT_EQ(engine.closeSegment(1), 0);
+    EXPECT_FALSE(engine.submitPreparedBatch(handle).ok());
+    EXPECT_EQ(transport->submits.load(), 1);
+    EXPECT_TRUE(engine.freePreparedBatch(handle).ok());
+}
+
+TEST_F(ClassicBatchSubmit, PreparedSubmitRejectsReplacedPeerBeforePosting) {
+    TransferEngine::PreparedBatch handle;
+    ASSERT_TRUE(engine.prepareBatch(requests(0, 1), handle).ok());
+    auto changed = std::make_shared<TransferMetadata::SegmentDesc>();
+    changed->name = "peer:1";
+    changed->protocol = "probe";
+    changed->tcp_data_port = 19023;
+    metadata->addLocalSegment(1, "peer:1", std::move(changed));
+    bool needs_poll = true;
+    EXPECT_FALSE(engine.submitPreparedBatch(handle, &needs_poll).ok());
+    EXPECT_FALSE(needs_poll);
+    EXPECT_EQ(transport->submits.load(), 0);
+    EXPECT_TRUE(engine.freePreparedBatch(handle).ok());
+}
+
 TEST_F(ClassicBatchSubmit, DroppedPreparedBatchRetainsRequestsAcrossPollError) {
     class RecoveringProbe : public BatchSubmitProbe {
        public:
@@ -866,7 +907,8 @@ TEST_F(ClassicBatchSubmit, DroppedPreparedBatchRetainsRequestsAcrossPollError) {
         ASSERT_TRUE(engine.submitPreparedBatch(handle).ok());
         ASSERT_EQ(engine.checkPreparedBatchStatus(handle), -2);
     }
-    ASSERT_TRUE(MultiTransportBatchTestPeer::deferred(*multi, id));
+    EXPECT_TRUE(engine.hasPreparedBatches());
+    EXPECT_TRUE(MultiTransportBatchTestPeer::deferred(*multi, id));
     probe->unreadable.store(false);
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (MultiTransportBatchTestPeer::deferred(*multi, id) &&
@@ -896,7 +938,9 @@ TEST_F(ClassicBatchSubmit, PreparedBatchDrainsPartialSubmitAndTimeout) {
     MultiTransportBatchTestPeer::install(*multi, "probe", probe);
     TransferEngine::PreparedBatch handle;
     ASSERT_TRUE(engine.prepareBatch(requests(0, 2), handle).ok());
-    EXPECT_FALSE(engine.submitPreparedBatch(handle).ok());
+    bool needs_poll = false;
+    EXPECT_FALSE(engine.submitPreparedBatch(handle, &needs_poll).ok());
+    EXPECT_TRUE(needs_poll);
     EXPECT_EQ(engine.checkPreparedBatchStatus(handle), -2);
     probe->second = Transport::PENDING;
     EXPECT_EQ(engine.checkPreparedBatchStatus(handle), -2);
@@ -1060,6 +1104,9 @@ TEST_F(ClassicBatchSubmit,
 #ifdef USE_TENT
 namespace tt = tent;
 struct ProbeSubBatch : tt::Transport::SubBatch {
+    bool unknown_write = false;
+    bool drainedForReuse(bool) const override { return !unknown_write; }
+    bool drainedForRelease(bool) const override { return true; }
     std::vector<tt::Request> requests;
     size_t size() const override { return requests.size(); }
 };
@@ -1076,6 +1123,8 @@ class TentBatchSubmitProbe : public tt::Transport {
     std::atomic<tt::TransferStatusEnum> terminal{tt::COMPLETED};
     std::atomic<int> submits{0}, releases{0};
     bool fail_submit = false;
+    bool fail_recycle = false;
+    bool unknown_write = false;
     bool cancel_supported = false;
     bool cancel_finishes = true;
     std::atomic<int> cancels{0};
@@ -1096,8 +1145,15 @@ class TentBatchSubmitProbe : public tt::Transport {
         return tt::Status::OK();
     }
     tt::Status allocateSubBatch(SubBatchRef& batch, size_t) override {
-        batch = new ProbeSubBatch;
+        auto probe = std::make_unique<ProbeSubBatch>();
+        probe->unknown_write = unknown_write;
+        batch = probe.release();
         return tt::Status::OK();
+    }
+    tt::Status recycleSubBatch(SubBatchRef& batch) override {
+        if (fail_recycle)
+            return tt::Status::InternalError("Injected recycle failure");
+        return freeSubBatch(batch);
     }
     tt::Status freeSubBatch(SubBatchRef& batch) override {
         ++releases;
@@ -1128,7 +1184,9 @@ class TentBatchSubmitProbe : public tt::Transport {
                 "Injected native poll API error");
         const auto& request =
             static_cast<ProbeSubBatch*>(batch)->requests.at(id);
-        status.s = task_status ? task_status(id) : on_poll ? on_poll(request) : terminal.load();
+        status.s = task_status ? task_status(id)
+                   : on_poll   ? on_poll(request)
+                               : terminal.load();
         status.transferred_bytes = request.length;
         return tt::Status::OK();
     }
@@ -1216,6 +1274,93 @@ class TentBatchSubmit : public ::testing::Test {
         return result;
     }
 };
+
+TEST_F(TentBatchSubmit, PreparedBatchRejectsClosedSegment) {
+    tt::SegmentID id = 0;
+    auto peer = remote(id);
+    TransferEngine facade(false);
+    TransferEngineImplTestPeer::facade(facade, engine);
+    TransferEngine::PreparedBatch handle;
+    auto entries = requests<TransferRequest>(0, 1, tt::TCP);
+    entries.front().target_id = id;
+    ASSERT_TRUE(facade.prepareBatch(std::move(entries), handle).ok());
+    ASSERT_TRUE(engine->closeSegment(id).ok());
+    EXPECT_FALSE(facade.submitPreparedBatch(handle).ok());
+    EXPECT_EQ(transport->submits.load(), 0);
+    EXPECT_EQ(facade.checkPreparedBatchStatus(handle), -1);
+    EXPECT_TRUE(facade.freePreparedBatch(handle).ok());
+    EXPECT_TRUE(peer->unregisterLocalMemory(bytes.data()).ok());
+}
+
+TEST_F(TentBatchSubmit, DroppedPreparedBatchFinishesWithoutProgressWorker) {
+    TransferEngine facade(false);
+    TransferEngineImplTestPeer::facade(facade, engine);
+    transport->terminal.store(tt::PENDING);
+    {
+        TransferEngine::PreparedBatch handle;
+        ASSERT_TRUE(
+            facade
+                .prepareBatch(requests<TransferRequest>(0, 1, tt::TCP), handle)
+                .ok());
+        ASSERT_TRUE(facade.submitPreparedBatch(handle).ok());
+        EXPECT_TRUE(facade.freePreparedBatch(handle).IsBatchBusy());
+    }
+    EXPECT_EQ(transport->releases.load(), 0);
+    EXPECT_TRUE(facade.hasPreparedBatches());
+    transport->terminal.store(tt::COMPLETED);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (facade.hasPreparedBatches() &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_FALSE(facade.hasPreparedBatches());
+    EXPECT_EQ(transport->releases.load(), 1);
+}
+
+TEST_F(TentBatchSubmit, PreparedBatchDistinguishesDrainedTimeoutFromLostAck) {
+    TransferEngine facade(false);
+    TransferEngineImplTestPeer::facade(facade, engine);
+    for (bool unknown : {false, true}) {
+        transport->unknown_write = unknown;
+        transport->terminal.store(unknown ? tt::FAILED : tt::TIMEOUT);
+        TransferEngine::PreparedBatch handle;
+        ASSERT_TRUE(
+            facade
+                .prepareBatch(requests<TransferRequest>(0, 1, tt::TCP), handle)
+                .ok());
+        ASSERT_TRUE(facade.submitPreparedBatch(handle).ok());
+        EXPECT_EQ(facade.checkPreparedBatchStatus(handle), -1);
+        transport->terminal.store(tt::COMPLETED);
+        EXPECT_EQ(facade.submitPreparedBatch(handle).ok(), !unknown);
+        EXPECT_EQ(facade.checkPreparedBatchStatus(handle), unknown ? -1 : 1);
+        EXPECT_TRUE(facade.freePreparedBatch(handle).ok());
+    }
+}
+
+TEST_F(TentBatchSubmit, PreparedBatchCanReleaseAfterPartialRecycle) {
+    TransferEngine facade(false);
+    TransferEngineImplTestPeer::facade(facade, engine);
+    auto rdma = std::make_shared<TentBatchSubmitProbe>(tt::RDMA);
+    auto& impl = TransferEngineImplTestPeer::impl(*engine);
+    ASSERT_TRUE(engine->unregisterLocalMemory(bytes.data()).ok());
+    impl.swapTransportForTest(tt::RDMA, rdma);
+    ASSERT_TRUE(engine->registerLocalMemory(bytes.data(), bytes.size()).ok());
+    auto& last = tt::TCP > tt::RDMA ? transport : rdma;
+    auto& first = tt::TCP > tt::RDMA ? rdma : transport;
+    last->fail_recycle = true;
+    TransferEngine::PreparedBatch handle;
+    auto entries = requests<TransferRequest>(0, 2, tt::TCP);
+    entries[0].length = 8;
+    entries[1].transport_hint = tt::RDMA;
+    ASSERT_TRUE(facade.prepareBatch(std::move(entries), handle).ok());
+    ASSERT_TRUE(facade.submitPreparedBatch(handle).ok());
+    EXPECT_EQ(facade.checkPreparedBatchStatus(handle), -1);
+    EXPECT_EQ(first->releases.load(), 1);
+    EXPECT_EQ(last->releases.load(), 0);
+    EXPECT_FALSE(facade.submitPreparedBatch(handle).ok());
+    EXPECT_TRUE(facade.freePreparedBatch(handle).ok());
+    EXPECT_EQ(first->releases.load(), 1);
+    EXPECT_EQ(last->releases.load(), 1);
+}
 
 TEST_F(TentBatchSubmit, PreparedBatchKeepsPendingSiblingPinnedAfterFailure) {
     TransferEngine facade(false);

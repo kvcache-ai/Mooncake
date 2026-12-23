@@ -23,9 +23,15 @@ bool HighPerformanceTcpTaskState::completeSlice(
 
     if (remote_status.has_value() &&
         *remote_status != HighPerformanceTcpStatus::kOk) {
-        HighPerformanceTcpStatus expected = HighPerformanceTcpStatus::kOk;
-        (void)remote_status_.compare_exchange_strong(expected, *remote_status,
-                                                     std::memory_order_relaxed);
+        // An unknown WRITE on any rail must survive another slice's
+        // retryable error, regardless of completion order.
+        if (*remote_status == HighPerformanceTcpStatus::kInternalError) {
+            remote_status_.store(*remote_status, std::memory_order_relaxed);
+        } else {
+            HighPerformanceTcpStatus expected = HighPerformanceTcpStatus::kOk;
+            (void)remote_status_.compare_exchange_strong(
+                expected, *remote_status, std::memory_order_relaxed);
+        }
     }
 
     if (remaining_slices_.fetch_sub(1, std::memory_order_acq_rel) != 1) {

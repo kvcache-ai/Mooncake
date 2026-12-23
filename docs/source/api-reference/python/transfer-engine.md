@@ -503,27 +503,28 @@ Submits a batch asynchronous transfer operation with specified opcode and return
 #### Repeating a prepared batch
 
 `prepare_batch(target_hostname, buffers, peer_buffer_addresses, lengths, opcode, transport_hint="", nic_hint="")`
-returns a `PreparedBatch` for the supplied addresses and byte lengths, or `None` on failure.
+returns a `PreparedTransferBatch` (also available as `PreparedBatch`) or `None` on failure.
 Preparation resolves the peer and copies the descriptors. It transfers no data.
-The lists may be discarded after preparation. Keep both engines, the segment, and all
+The lists may be discarded after preparation. Keep both engines, the segment and all
 referenced buffer registrations alive until release. Prepare a new handle after a
-peer restart, memory re-registration, or change of address.
+peer restart, memory re-registration or change of address.
 
-`submit_prepared_batch(handle)` returns 0 on acceptance and -1 on error.
-At most one submission may be outstanding. Poll that submission before reusing
-or releasing the handle, including after a submission error that may have posted
-some of the work. Each submission reads the current buffer contents.
+Use the engine that created the handle. Each submission reads the current buffer
+contents. At most one submission may be outstanding. `initialize` and `initialize_ext`
+return -1 while a prepared handle is live or its native cleanup is pending.
 
-| `check_prepared_batch_status(handle)` | Caller action |
-| --- | --- |
-| 0 | Transfer in progress. Poll again. |
-| 1 | Transfer completed. The handle may be submitted again or released. |
-| -1 | The submission failed and drained. The handle may be reused or released. This value also reports a never-submitted, released, or foreign handle. |
-| -2 | A timeout or error occurred and drainage is unconfirmed. Keep memory pinned and continue polling. |
+| Operation | 0 | 1 | -1 | -2 |
+| --- | --- | --- | --- | --- |
+| `submit_prepared_batch(handle)` | Accepted | — | Rejected or already drained on error | Failed with outstanding work. Poll until drained. |
+| `check_prepared_batch_status(handle)` | Pending | Completed | Locally drained failure, invalid handle or never submitted | Error with outstanding work. Keep polling. |
+| `free_prepared_batch(handle)` | Released | — | Invalid, foreign or released handle | Busy. Poll the outstanding submission. |
 
-`free_prepared_batch(handle)` returns 0 on release and -1 for an outstanding
-submission or invalid handle. A terminal poll can be repeated until the next submit.
-Use the prepared operations with the engine that created the handle.
+Terminal results can be polled repeatedly until the next submit. After a failure,
+release the handle. Classic TCP requires protocol v2 for prepared WRITEs. A lost
+WRITE acknowledgement prevents replay even after local work has drained.
+Coordinate with the peer before reusing the destination range. Garbage collection
+can reclaim a dropped handle asynchronously. It cannot keep raw buffer addresses
+valid, so poll and release explicitly before unregistering or freeing memory.
 
 ```python
 handle = engine.prepare_batch(peer, local_addrs, remote_addrs, lengths, TransferOpcode.Write)

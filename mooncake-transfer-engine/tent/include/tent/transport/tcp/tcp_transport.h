@@ -76,8 +76,13 @@ struct TcpSubBatch : public Transport::SubBatch {
     std::vector<TcpTask> task_list;
     size_t max_size;
     virtual size_t size() const { return task_list.size(); }
-    bool drainedForReuse(bool uncertain_status) const override {
-        if (uncertain_status) return false;
+    bool drainedForRelease(bool) const override {
+        for (const auto &task : task_list)
+            if (task.status_word.load(std::memory_order_acquire) == PENDING)
+                return false;
+        return true;
+    }
+    bool drainedForReuse(bool) const override {
         // A lost WRITE acknowledgement leaves the peer's use of its buffer
         // unknown.
         for (const auto &task : task_list)

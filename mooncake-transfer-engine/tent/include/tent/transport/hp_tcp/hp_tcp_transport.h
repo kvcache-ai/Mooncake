@@ -25,10 +25,17 @@ struct HighPerformanceTcpSubBatch : Transport::SubBatch {
     size_t max_size{0};
 
     size_t size() const override { return tasks.size(); }
-    bool drainedForReuse(bool uncertain_status) const override {
-        if (uncertain_status) return false;
+    bool drainedForRelease(bool) const override {
         for (const auto& task : tasks) {
-            if (task->snapshot().s == PENDING ||
+            auto status = task->snapshot().s;
+            if (status == INITIAL || status == PENDING) return false;
+        }
+        return true;
+    }
+    bool drainedForReuse(bool) const override {
+        for (const auto& task : tasks) {
+            const auto status = task->snapshot().s;
+            if (status == INITIAL || status == PENDING ||
                 task->remoteStatus() ==
                     HighPerformanceTcpStatus::kInternalError)
                 return false;  // Includes a WRITE with a lost acknowledgement.
@@ -52,6 +59,7 @@ class HighPerformanceTcpTransport final : public Transport {
 
     Status allocateSubBatch(SubBatchRef& batch, size_t max_size) override;
     Status freeSubBatch(SubBatchRef& batch) override;
+    Status recycleSubBatch(SubBatchRef& batch) override;
     Status submitTransferTasks(SubBatchRef batch,
                                const std::vector<Request>& requests) override;
     Status getTransferStatus(SubBatchRef batch, int task_id,

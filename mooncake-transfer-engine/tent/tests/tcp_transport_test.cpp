@@ -240,9 +240,12 @@ TEST(TcpTransportTest, PreparedBatchNeedsAnAcknowledgedWriteBeforeReuse) {
     EXPECT_FALSE(batch.drainedForReuse(false));
     task.status_word.store(COMPLETED);
     EXPECT_TRUE(batch.drainedForReuse(false));
+    task.status_word.store(TIMEOUT);
+    EXPECT_TRUE(batch.drainedForReuse(true));
     task.non_replayable_failure = true;
     task.status_word.store(FAILED);
     EXPECT_FALSE(batch.drainedForReuse(false));
+    EXPECT_TRUE(batch.drainedForRelease(false));
 }
 
 TEST(TcpTransportConfigTest, InstallWithoutConfigKeepsStructDefaults) {

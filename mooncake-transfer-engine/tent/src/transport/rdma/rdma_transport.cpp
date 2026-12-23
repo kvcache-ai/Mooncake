@@ -501,6 +501,14 @@ bool RdmaSubBatch::drainedForReuse(bool) const {
     for (auto* task : task_list)
         if (__atomic_load_n(&task->status_word, __ATOMIC_ACQUIRE) == PENDING)
             return false;
+    // Workers may have relinked the submission chains. Use the same
+    // ownership list as recycleSubBatch, including slices no longer linked.
+    if (!slices.empty()) {
+        for (auto* slice : slices)
+            if (slice->completions_owed.load(std::memory_order_acquire) != 0)
+                return false;
+        return true;
+    }
     for (auto* head : slice_chain)
         for (auto* slice = head; slice; slice = slice->next)
             if (slice->completions_owed.load(std::memory_order_acquire) != 0)
@@ -580,7 +588,6 @@ Status RdmaTransport::recycleSubBatch(SubBatchRef& batch) {
                               orphans.end());
         orphans_pending_.store(true, std::memory_order_release);
     }
-    rdma_batch->slice_chain.clear();
     return Status::OK();
 }
 

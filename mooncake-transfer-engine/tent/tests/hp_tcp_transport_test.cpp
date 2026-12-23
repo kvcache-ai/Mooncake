@@ -162,6 +162,33 @@ TEST(HighPerformanceTcpTransportTest,
     EXPECT_TRUE(transport.uninstall().ok());
 }
 
+TEST(HighPerformanceTcpTransportTest,
+     DrainedTimeoutAndLostAckHaveDifferentReuseRules) {
+    HighPerformanceTcpTransport transport(MakeParams());
+    Transport::SubBatchRef sub = nullptr;
+    ASSERT_TRUE(transport.allocateSubBatch(sub, 1).ok());
+    auto* batch = static_cast<HighPerformanceTcpSubBatch*>(sub);
+    auto task = std::make_shared<HighPerformanceTcpTaskState>(
+        0, 0, [](BatchID) {}, HighPerformanceTcpBufferRegistry::Lease{});
+    batch->tasks.push_back(task);
+    EXPECT_FALSE(sub->drainedForRelease(true));
+    ASSERT_TRUE(task->completeOnce(TIMEOUT, 0));
+    EXPECT_TRUE(sub->drainedForReuse(true));
+    ASSERT_TRUE(transport.recycleSubBatch(sub).ok());
+    ASSERT_EQ(sub, batch);
+    EXPECT_EQ(batch->size(), 0u);
+    task = std::make_shared<HighPerformanceTcpTaskState>(
+        0, 0, [](BatchID) {}, HighPerformanceTcpBufferRegistry::Lease{}, 2);
+    batch->tasks.push_back(task);
+    EXPECT_FALSE(
+        task->completeSlice(FAILED, HighPerformanceTcpStatus::kShuttingDown));
+    EXPECT_TRUE(
+        task->completeSlice(TIMEOUT, HighPerformanceTcpStatus::kInternalError));
+    EXPECT_FALSE(sub->drainedForReuse(true));
+    EXPECT_TRUE(sub->drainedForRelease(true));
+    EXPECT_TRUE(transport.freeSubBatch(sub).ok());
+}
+
 TEST(HighPerformanceTcpTransportTest, UnknownWriteOutcomeIsPermanent) {
     HighPerformanceTcpTransport transport(MakeParams());
     Transport::SubBatchRef batch = nullptr;

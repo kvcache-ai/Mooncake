@@ -2318,6 +2318,15 @@ struct TransferEngineImpl::PreparedSubmit {
     };
     using DirectPlans = std::array<DirectPlan, kSupportedTransportTypes>;
     std::unique_ptr<DirectPlans> direct;
+    // Rebuild only reusable plans when a cached descriptor is replaced.
+    // Keep the original ranges because new boundaries can change merging.
+    struct Routes {
+        bool refresh = false;
+        std::vector<Request> requests;
+        SegmentDescRef local;
+        std::unordered_map<SegmentID, SegmentDescRef> remote;
+    };
+    std::unique_ptr<Routes> routes;
 
     std::vector<Group> groupRequests(size_t type,
                                      std::vector<size_t>& ids) const {
@@ -2327,7 +2336,8 @@ struct TransferEngineImpl::PreparedSubmit {
         auto ownerFor = [&](size_t id) -> const Owner& {
             return owners[tasks[id - tasks.front().task_id].merged_task_index];
         };
-        if (type == RDMA || type == UB) {
+        // A single owner never needs a policy map on the ordinary submit path.
+        if (ids.size() > 1 && (type == RDMA || type == UB)) {
             std::map<std::pair<uint64_t, std::string>, size_t> by_policy;
             for (size_t id : ids) {
                 const auto& route = ownerFor(id).route;
@@ -4142,13 +4152,25 @@ Status TransferEngineImpl::postPreparedSubmit(Batch* batch,
 Status TransferEngineImpl::prepareReusableBatch(
     BatchID id, const std::vector<Request>& requests,
     std::shared_ptr<PreparedSubmit>& plan) {
-    auto unreachable = prefetchTargets(requests);
-    if (!unreachable.empty())
-        return Status::InvalidArgument("Unreachable prepared batch peer");
+    Batch* batch = nullptr;
+    CHECK_STATUS(retainBatch(id, batch));
+    BatchRef ref(*this, batch);
+    auto routes = std::make_unique<PreparedSubmit::Routes>();
+    routes->requests = requests;
+    auto& segments = metadata_->segmentManager();
+    routes->local = segments.getLocal();
+    for (const auto& req : requests) {
+        if (req.target_id == LOCAL_SEGMENT_ID) continue;
+        auto& peer = routes->remote[req.target_id];
+        if (!peer) CHECK_STATUS(segments.getRemoteCached(peer, req.target_id));
+    }
     std::lock_guard<std::recursive_mutex> lock(progressLockFor(id));
+    if (!batch->task_list.empty())
+        return Status::InvalidArgument("Prepared batch is not empty");
     plan = std::make_shared<PreparedSubmit>();
-    CHECK_STATUS(prepareSubmit(reinterpret_cast<Batch*>(id), requests, *plan,
-                               unreachable, false));
+    CHECK_STATUS(prepareSubmit(batch, requests, *plan, {}, false));
+    // prepareSubmit initializes the entire plan, including optional caches.
+    plan->routes = std::move(routes);
     std::array<std::vector<size_t>, kSupportedTransportTypes> ids;
     const bool queued = shouldQueueSubmit(*plan, QueueOwnerKind::User);
     for (const auto& task : plan->tasks) {
@@ -4174,7 +4196,9 @@ Status TransferEngineImpl::prepareReusableBatch(
                 auto& entries = cached.requests.emplace_back();
                 entries.reserve(group.size());
                 for (const auto id : group)
-                    entries.push_back(plan->owners[plan->tasks[id].merged_task_index].request);
+                    entries.push_back(
+                        plan->owners[plan->tasks[id].merged_task_index]
+                            .request);
             }
         }
     }
@@ -4183,46 +4207,81 @@ Status TransferEngineImpl::prepareReusableBatch(
 
 Status TransferEngineImpl::submitPreparedBatch(BatchID id,
                                                PreparedSubmit& plan) {
+    Batch* batch = nullptr;
+    CHECK_STATUS(retainBatch(id, batch));
+    BatchRef ref(*this, batch);
+    // A TTL miss can do network I/O. Validate outside the progress lock.
+    auto& segments = metadata_->segmentManager();
+    bool changed =
+        plan.routes->refresh || plan.routes->local != segments.getLocal();
+    for (const auto& [target, old] : plan.routes->remote) {
+        SegmentDescRef current;
+        CHECK_STATUS(segments.getRemoteCached(current, target));
+        changed |= current != old;
+    }
+    if (changed) {
+        std::shared_ptr<PreparedSubmit> fresh;
+        CHECK_STATUS(prepareReusableBatch(id, plan.routes->requests, fresh));
+        plan = std::move(*fresh);
+    }
     std::lock_guard<std::recursive_mutex> lock(progressLockFor(id));
+    // Cached task IDs are relative to an empty batch.
+    if (!batch->task_list.empty())
+        return Status::InvalidArgument("Prepared batch has outstanding tasks");
     plan.submit_time = std::chrono::steady_clock::now();
-    return postPreparedSubmit(reinterpret_cast<Batch*>(id), plan,
-                              QueueOwnerKind::User);
+    return postPreparedSubmit(batch, plan, QueueOwnerKind::User);
 }
 
-int TransferEngineImpl::pollPreparedBatch(BatchID id, bool failed) {
+int TransferEngineImpl::pollPreparedBatch(BatchID id, PreparedSubmit& plan,
+                                          bool failed, bool& replayable) {
+    Batch* batch = nullptr;
+    if (!retainBatch(id, batch).ok()) return -2;
+    BatchRef ref(*this, batch);
     std::lock_guard<std::recursive_mutex> lock(progressLockFor(id));
-    auto* batch = reinterpret_cast<Batch*>(id);
     TransferStatus status{};
     bool observed_failure = false;
     if (!getBatchStatus(id, status, false, &observed_failure).ok()) return -2;
-    if (status.s == PENDING) return (failed || observed_failure) ? -2 : 0;
-    std::array<bool, kSupportedTransportTypes> uncertain{};
-    if (observed_failure) {
-        for (const auto& task : batch->task_list) {
-            if (task.derived || task.status == COMPLETED ||
-                task.status == FAILED)
-                continue;
-            if (task.status == TIMEOUT && !failed) return -2;
-            // A queued owner canceled before dispatch never reached a
-            // transport.
-            if (task.status == CANCELED && task.type == UNSPEC && !task.staging)
-                continue;
-            if (task.type == UNSPEC || !batch->sub_batch[task.type]) return -2;
-            uncertain[task.type] = true;
-        }
-    }
     failed |= observed_failure;
-    if (batch->runtime_refs != 0) return failed ? -2 : 0;
+    // Only our own BatchRef may remain while recycling the task array.
+    if (status.s == PENDING || batch->runtime_refs != 1) return failed ? -2 : 0;
+    std::array<bool, kSupportedTransportTypes> uncertain{};
+    for (const auto& task : batch->task_list) {
+        if (task.derived) continue;
+        // A successful failover can change the route without replacing
+        // the segment. Resolve it again before the next post.
+        if (task.failover_count || task.metadata_refresh_retry_count)
+            plan.routes->refresh = true;
+        if (task.status == COMPLETED || task.status == FAILED) continue;
+        if (task.type == UNSPEC && !task.staging) continue;
+        if (task.staging || task.type == UNSPEC || !batch->sub_batch[task.type])
+            return -2;
+        uncertain[task.type] = true;
+    }
     for (size_t i = 0; i < kSupportedTransportTypes; ++i) {
         auto* sub = batch->sub_batch[i];
-        if (sub && !sub->drainedForReuse(uncertain[i])) return failed ? -2 : 0;
+        if (!sub || sub->drainedForReuse(uncertain[i])) continue;
+        if (!sub->drainedForRelease(uncertain[i])) return failed ? -2 : 0;
+        replayable = false;
+        failed = true;
     }
     if (batch->queue_token && !retireQueueForBatch(batch).ok()) return -2;
+
+    // All work has drained. Retire task IDs before a transport can release
+    // their storage. A partial recycle failure leaves a release-only batch;
+    // freeBatch owns any sub-batches that have not yet been released.
+    batch->task_list.clear();
+    batch->all_terminal_tasks = 0;
     for (size_t i = 0; i < kSupportedTransportTypes; ++i) {
         auto& sub = batch->sub_batch[i];
-        if (sub && !transport_list_[i]->recycleSubBatch(sub).ok()) return -2;
+        if (!sub) continue;
+        auto rc = transport_list_[i]->recycleSubBatch(sub);
+        if (!rc.ok()) {
+            LOG(ERROR) << "Prepared sub-batch recycle failed for transport "
+                       << i << ": " << rc.ToString();
+            replayable = false;
+            return -1;
+        }
     }
-    batch->task_list.clear();
     return failed ? -1 : 1;
 }
 

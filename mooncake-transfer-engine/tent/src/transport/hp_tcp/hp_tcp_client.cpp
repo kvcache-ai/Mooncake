@@ -430,7 +430,7 @@ class HighPerformanceTcpClient::Lane
         cancelTimer();
         if (!keep_stream) closeDirty();
         Operation operation = std::move(*current_);
-        if (terminal == FAILED && remote_write_outcome_unknown_ &&
+        if (terminal != COMPLETED && remote_write_outcome_unknown_ &&
             !remote_status.has_value()) {
             // A WRITE may have reached the peer without a valid ACK. Reuse the
             // existing terminal protocol classification so it cannot be

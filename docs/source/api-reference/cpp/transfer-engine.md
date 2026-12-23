@@ -125,7 +125,7 @@ Submits new `TransferRequest` tasks to `batch_id`. The task is asynchronously su
 ```cpp
 TransferEngine::PreparedBatch handle;
 Status prepareBatch(std::vector<TransferRequest> requests, PreparedBatch& handle);
-Status submitPreparedBatch(const PreparedBatch& handle);
+Status submitPreparedBatch(const PreparedBatch& handle, bool* needs_poll = nullptr);
 int checkPreparedBatchStatus(const PreparedBatch& handle);
 Status freePreparedBatch(const PreparedBatch& handle);
 ```
@@ -133,15 +133,26 @@ Status freePreparedBatch(const PreparedBatch& handle);
 Prepare the requests once after opening the target segments and registering the buffers.
 Each submit posts the same ranges and uses their current contents. Copies of the handle
 share its state. A second submit or a release while a submission is outstanding returns
-`BatchBusy`. Poll after a submission error as a transport may already have posted work.
+`BatchBusy`. A submit error can leave some work in flight. Pass `&needs_poll` to
+distinguish a partially posted failure (`true`) from a rejection or a drained failure
+(`false`). With no output argument, poll after any submit error.
 
-Polling returns 0 while pending, 1 on success, -1 on drained failure, and -2 while
-drainage after an error or timeout is unconfirmed. Keep polling on 0 or -2.
-Terminal results remain available until the next submit. Release idle handles before
-closing segments or changing registrations. Both endpoints use their existing wire
-protocol. Only the submitting engine needs the prepared-batch API. Rebuild
-out-of-tree C++ transports against the updated transport interfaces before using
-prepared batches with them.
+Polling returns 0 while pending, 1 on success, -1 on a locally drained failure
+(or an invalid or never-submitted handle), and -2 while work still needs to drain
+after an error. Keep polling on 0 or -2 and keep the buffers registered. Terminal
+results remain available until the next submit. Release idle handles before closing
+segments or changing registrations. Dropping the last copy schedules native cleanup
+but does not extend the lifetime of caller-owned memory.
+
+Classic TCP requires protocol v2 for prepared WRITEs. If a WRITE loses its
+acknowledgement, local completion cannot establish whether the peer applied the
+data. After local work drains, polling returns -1 and the handle can only be
+released. Coordinate with the peer before reusing that destination range.
+
+Classic rejects a closed or changed peer before posting. TENT re-resolves routes
+when cached descriptors change or a task has failed over. Prepare a new handle
+after a peer restart or a change to registered ranges. Only the submitting engine
+needs this API. Rebuild out-of-tree C++ transports against the updated interfaces.
 
 Classic TCP and RDMA retain the slice layout for ordinary ranges. Classic RDMA
 retains local memory keys and resolves peer keys and rail availability when posting.

@@ -362,7 +362,8 @@ class TransferEngineImpl {
                                 const std::vector<Request>& requests,
                                 std::shared_ptr<PreparedSubmit>& plan);
     Status submitPreparedBatch(BatchID id, PreparedSubmit& plan);
-    int pollPreparedBatch(BatchID id, bool failed);
+    int pollPreparedBatch(BatchID id, PreparedSubmit& plan, bool failed,
+                          bool& replayable);
 
     Status freeBatch(BatchID batch_id);
 

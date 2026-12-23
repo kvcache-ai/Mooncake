@@ -6309,6 +6309,19 @@ TEST_F(RdmaNotifySendSlotTest, AFailedPostDoesNotTakeASendSlot) {
     EXPECT_EQ(posted.back(), 255u);
 }
 
+TEST_F(RdmaSliceOrphanTest, PreparedBatchChecksSlicesDetachedFromChain) {
+    auto* slice = postSlice(/*lane=*/0, /*enqueue_ts=*/0);
+    Transport::SubBatchRef sub = nullptr;
+    ASSERT_TRUE(transport_.allocateSubBatch(sub, 1).ok());
+    auto* batch = static_cast<RdmaSubBatch*>(sub);
+    batch->slices.push_back(slice);
+    forgetSlice(slice);
+    EXPECT_FALSE(batch->drainedForReuse(false));
+    completeWith(slice, IBV_WC_SUCCESS);
+    EXPECT_TRUE(batch->drainedForReuse(false));
+    EXPECT_TRUE(transport_.freeSubBatch(sub).ok());
+}
+
 TEST_F(RdmaSliceOrphanTest,
        PreparedSubBatchWaitsForPhysicalCompletionBeforeReuse) {
     auto* slice = postSlice(/*lane=*/0, /*enqueue_ts=*/0);
