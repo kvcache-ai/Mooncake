@@ -7,7 +7,7 @@
 
 use std::borrow::Borrow;
 use std::collections::hash_map::RandomState;
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -57,18 +57,23 @@ impl<K: Eq + Hash, V> GrowingMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        self.current
-            .get(key)
-            .or_else(|| self.old.as_ref()?.get(key))
+        self.get_key_value(key).map(|(_, value)| value)
     }
 
     pub(super) fn get_key_value<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<(&K, &V)>
     where
         K: Borrow<Q>,
     {
+        let Some(old) = &self.old else {
+            return self.current.get_key_value(key);
+        };
+        // Resize::prepare clones the source's RandomState. Both probes can
+        // reuse the same hash while still comparing the full borrowed key.
+        let hash = self.current.hasher().hash_one(key);
         self.current
-            .get_key_value(key)
-            .or_else(|| self.old.as_ref()?.get_key_value(key))
+            .raw_entry()
+            .from_key_hashed_nocheck(hash, key)
+            .or_else(|| old.raw_entry().from_key_hashed_nocheck(hash, key))
     }
 
     pub(super) fn get_mut<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
@@ -316,7 +321,7 @@ where
     }
 
     fn prepare(&mut self) -> Result<(), ReserveFailure> {
-        // Preserve locality during a sequential scan. With a power-of-two
+        // Dual-table reads require identical hashers. With a power-of-two
         // doubling, nearby home buckets map into two nearby runs. Actual
         // placements may differ, so both maps still check the full key.
         let mut next = Box::new(Map::<K, V>::with_hasher(self.hasher.clone()));
@@ -384,11 +389,11 @@ impl Drop for WorkerPermit {
     }
 }
 
-// Both failures delay new work for this authority. Only allocation pressure
-// should stop workers that already hold a permit from preparing more maps.
+// Only allocation pressure stops workers that already hold a permit.
 #[derive(Default)]
 struct Backoff {
-    admission: OnceLock<Instant>,
+    saturated: OnceLock<&'static AtomicUsize>,
+    spawn: OnceLock<Instant>,
     allocation: OnceLock<Instant>,
 }
 
@@ -423,11 +428,19 @@ impl IndexGrowth {
     }
 
     fn backoff_active(&mut self) -> bool {
-        if let Some(at) = self
-            .backoff
-            .as_ref()
-            .and_then(|state| state.admission.get().max(state.allocation.get()))
+        let Some(state) = &self.backoff else {
+            return false;
+        };
+        // Saturation can clear long before RETRY_DELAY. This is only a
+        // scheduling hint. WorkerPermit::acquire still enforces the limit.
+        if state
+            .saturated
+            .get()
+            .is_some_and(|active| active.load(Ordering::Relaxed) >= MAX_WORKERS)
         {
+            return true;
+        }
+        if let Some(at) = state.spawn.get().max(state.allocation.get()) {
             if at.elapsed() < RETRY_DELAY {
                 return true;
             }
@@ -437,7 +450,7 @@ impl IndexGrowth {
     }
 
     /// Start a worker after releasing the foreground guard. Report only the
-    /// first saturation or spawn failure in each cooldown period for this authority.
+    /// first saturation per backoff state and first spawn failure per cooldown.
     /// Invoke the supplied operation once under the authority guard, or
     /// skip it if the authority is gone. Release the guard before returning.
     pub fn spawn(
@@ -454,16 +467,24 @@ impl IndexGrowth {
         with_table: impl FnMut(&mut dyn FnMut(&mut LocalRouteTable)) + Send + 'static,
     ) -> std::io::Result<()> {
         let backoff = self.backoff.clone();
-        let result = WorkerPermit::acquire(active).and_then(|permit| {
-            std::thread::Builder::new()
-                .name("route-growth".into())
-                .spawn(move || {
-                    let _permit = permit;
-                    self.run(with_table);
-                })
-        });
+        let permit = match WorkerPermit::acquire(active) {
+            Ok(permit) => permit,
+            Err(error) => {
+                return if backoff.is_none_or(|state| state.saturated.set(active).is_ok()) {
+                    Err(error)
+                } else {
+                    Ok(())
+                };
+            }
+        };
+        let result = std::thread::Builder::new()
+            .name("route-growth".into())
+            .spawn(move || {
+                let _permit = permit;
+                self.run(with_table);
+            });
         if let Err(error) = result {
-            if backoff.is_none_or(|state| state.admission.set(Instant::now()).is_ok()) {
+            if backoff.is_none_or(|state| state.spawn.set(Instant::now()).is_ok()) {
                 return Err(error);
             }
         }
@@ -524,12 +545,41 @@ mod tests {
             source.insert(k, k);
         }
         let map = GrowingMap {
-            current: Map::with_capacity_and_hasher(2 * n, RandomState::new()),
+            current: Map::with_capacity_and_hasher(2 * n, source.hasher().clone()),
             old: Some(Box::new(source)),
             cursor: 0,
             reservation: Arc::downgrade(&token),
         };
         (map, token)
+    }
+
+    #[test]
+    fn dual_table_reads_hash_once_and_compare_colliding_keys() {
+        use std::cell::Cell;
+
+        #[derive(Eq, PartialEq)]
+        struct Key(u8);
+        thread_local! { static HASHES: Cell<usize> = const { Cell::new(0) }; }
+        impl Hash for Key {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                HASHES.set(HASHES.get() + 1);
+                state.write_u8(0);
+            }
+        }
+        let mut map = GrowingMap::default();
+        map.insert(Key(1), 10);
+        let mut source = Map::with_hasher(map.current.hasher().clone());
+        source.insert(Key(2), 20);
+        map.old = Some(Box::new(source));
+        for (key, value) in [(1, Some(10)), (2, Some(20)), (3, None)] {
+            HASHES.set(0);
+            assert_eq!(map.get(&Key(key)).copied(), value);
+            assert_eq!(HASHES.get(), 1);
+            HASHES.set(0);
+            let pair = map.get_key_value(&Key(key)).map(|(k, v)| (k.0, *v));
+            assert_eq!(pair, value.map(|v| (key, v)));
+            assert_eq!(HASHES.get(), 1);
+        }
     }
 
     #[test]
@@ -638,6 +688,16 @@ mod tests {
                 expected.insert(k, k + 1);
             }
         }
+        // Churn can empty the source without exhausting headroom. Drive the
+        // remaining writes up to the promised retirement boundary, regardless
+        // of how many tombstones this hash seed left in the destination.
+        let threshold = GrowingMap::<usize, usize>::threshold(2 * n);
+        assert!(map.len() <= threshold);
+        for k in 2 * n..2 * n + (threshold - map.len()) {
+            map.insert(k, k);
+            expected.insert(k, k);
+        }
+        assert!(map.needs_growth());
         let retired = token.get().unwrap();
         assert!(retired.is_empty());
         assert_eq!(
@@ -654,6 +714,11 @@ mod tests {
             .map(|_| WorkerPermit::acquire(&ACTIVE).unwrap())
             .collect();
         let mut map = GrowingMap::<usize, usize>::default();
+        let trigger = GrowingMap::<usize, usize>::threshold(MIN_CAPACITY);
+        for k in 0..trigger {
+            map.insert(k, k);
+        }
+        assert!(map.needs_growth());
         let mut pending = IndexGrowth::default();
         map.schedule(&mut pending, |_| None);
         let result = pending
@@ -666,6 +731,30 @@ mod tests {
         drop(permits);
         assert_eq!(ACTIVE.load(Ordering::Relaxed), 0);
         assert!(WorkerPermit::acquire(&ACTIVE).is_ok());
+        // The next write must be able to schedule before synchronous growth,
+        // without waiting for the allocation/spawn failure cooldown.
+        map.insert(trigger, trigger);
+        assert!(map.needs_growth());
+        map.schedule(&mut pending, |_| None);
+        assert!(pending.take().is_some());
+        assert_eq!(map.current.capacity(), MIN_CAPACITY);
+    }
+
+    #[test]
+    fn free_permits_do_not_clear_spawn_or_allocation_backoff() {
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        for allocation in [false, true] {
+            let mut pending = IndexGrowth::default();
+            let state = pending.backoff.get_or_insert_default();
+            state.saturated.set(&ACTIVE).unwrap();
+            let failure = if allocation {
+                &state.allocation
+            } else {
+                &state.spawn
+            };
+            failure.set(Instant::now()).unwrap();
+            assert!(pending.backoff_active());
+        }
     }
 
     #[test]
@@ -772,8 +861,9 @@ mod tests {
         // Model elapsed time without sleeping.
         let expired = Instant::now() - RETRY_DELAY;
         pending.backoff = Some(Arc::new(Backoff {
-            admission: OnceLock::from(expired),
+            spawn: OnceLock::from(expired),
             allocation: OnceLock::from(expired),
+            ..Backoff::default()
         }));
         assert!(!pending.backoff_active());
         assert!(pending.backoff.is_none());
