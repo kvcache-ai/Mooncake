@@ -748,9 +748,9 @@ class WrappedMasterServiceConfig {
             LOG(WARNING) << "Unrecognized allocation_strategy value: '"
                          << config.allocation_strategy
                          << "'. Defaulting to 'random'. "
-                          << "Valid options are: random, free_ratio_first, cxl, "
-                             "ssd_free_ratio_first, local_first "
-                             "(case-sensitive)";
+                         << "Valid options are: random, free_ratio_first, cxl, "
+                            "ssd_free_ratio_first, local_first "
+                            "(case-sensitive)";
             allocation_strategy_type = AllocationStrategyType::RANDOM;
         }
 

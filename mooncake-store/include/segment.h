@@ -414,9 +414,9 @@ class SegmentManager {
     [[nodiscard]] StorageUsage GetMemoryUsage() const noexcept {
         const auto ram = ram_usage_tracker_->GetUsage();
         const auto cxl = cxl_usage_tracker_->GetUsage();
-        return StorageUsage{.used_bytes = ram.used_bytes + cxl.used_bytes,
-                            .capacity_bytes =
-                                ram.capacity_bytes + cxl.capacity_bytes};
+        return StorageUsage{
+            .used_bytes = ram.used_bytes + cxl.used_bytes,
+            .capacity_bytes = ram.capacity_bytes + cxl.capacity_bytes};
     }
 
     /**

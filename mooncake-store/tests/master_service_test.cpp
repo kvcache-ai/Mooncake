@@ -697,10 +697,9 @@ TEST(MasterFabricPlacementTest, CxlAllocationBypassesRamPhysicalPlacement) {
     ASSERT_TRUE(result) << toString(result.error());
     ASSERT_EQ(result->size(), 1u);
     EXPECT_EQ(result->front().get_storage_level(), StorageLevel::CXL);
-    EXPECT_EQ(result->front()
-                  .get_memory_descriptor()
-                  .buffer_descriptor.protocol_,
-              "cxl");
+    EXPECT_EQ(
+        result->front().get_memory_descriptor().buffer_descriptor.protocol_,
+        "cxl");
     EXPECT_EQ(result->front()
                   .get_memory_descriptor()
                   .buffer_descriptor.transport_endpoint_,
@@ -3448,13 +3447,13 @@ TEST_F(MasterServiceTest, BatchEvictOnlyRemovesTargetMemoryTier) {
             auto guard =
                 peer.GetOrCreateNamespace(tenant_id).objects.WriteKey(key);
             (void)guard.Publish(
-                client_id, std::chrono::system_clock::time_point{},
-                kObjectSize, std::move(replicas), std::nullopt, false,
+                client_id, std::chrono::system_clock::time_point{}, kObjectSize,
+                std::move(replicas), std::nullopt, false,
                 ObjectDataType::UNKNOWN, "", tenant_id, key);
         }
 
-        MasterServiceTestPeer(*service).RunBatchEvictForTesting(
-            1.0, 1.0, target_level);
+        MasterServiceTestPeer(*service).RunBatchEvictForTesting(1.0, 1.0,
+                                                                target_level);
 
         auto result = service->GetReplicaList(key, tenant_id);
         ASSERT_TRUE(result.has_value());

@@ -32,8 +32,8 @@ namespace mooncake {
         std::find(protocols.begin(), protocols.end(), "cxl") != protocols.end();
     const bool has_tcp =
         std::find(protocols.begin(), protocols.end(), "tcp") != protocols.end();
-    const bool has_rdma = std::find(protocols.begin(), protocols.end(), "rdma") !=
-                          protocols.end();
+    const bool has_rdma = std::find(protocols.begin(), protocols.end(),
+                                    "rdma") != protocols.end();
     return has_cxl && (has_tcp || has_rdma);
 }
 

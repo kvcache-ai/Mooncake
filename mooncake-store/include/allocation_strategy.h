@@ -479,9 +479,9 @@ class RandomAllocationStrategy : public AllocationStrategy {
                 continue;
             }
 
-            auto buffer = allocateSingle(allocator_manager, preferred_segment,
-                                         slice_length,
-                                         targetStorageLevel(replica_type));
+            auto buffer =
+                allocateSingle(allocator_manager, preferred_segment,
+                               slice_length, targetStorageLevel(replica_type));
             if (buffer) {
                 replicas.emplace_back(std::move(buffer),
                                       ReplicaStatus::PROCESSING, replica_type);
@@ -547,9 +547,8 @@ class RandomAllocationStrategy : public AllocationStrategy {
             return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
         }
 
-        auto buffer =
-            allocateSingle(allocator_manager, segment_name, slice_length,
-                           StorageLevel::RAM);
+        auto buffer = allocateSingle(allocator_manager, segment_name,
+                                     slice_length, StorageLevel::RAM);
         if (buffer == nullptr) {
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         }
@@ -592,9 +591,8 @@ class RandomAllocationStrategy : public AllocationStrategy {
                     continue;
                 }
                 if (!preferred_hca_names.empty()) {
-                    if (HcaAffinityTier(
-                            allocator->GetLocalityHandle().get(),
-                            preferred_hca_names) != tier) {
+                    if (HcaAffinityTier(allocator->GetLocalityHandle().get(),
+                                        preferred_hca_names) != tier) {
                         continue;
                     }
                 }
@@ -663,9 +661,9 @@ class RankedAllocationStrategy : public RandomAllocationStrategy {
                 used_segments.contains(preferred_segment)) {
                 continue;
             }
-            auto buffer = allocateSingle(allocator_manager, preferred_segment,
-                                         slice_length,
-                                         targetStorageLevel(replica_type));
+            auto buffer =
+                allocateSingle(allocator_manager, preferred_segment,
+                               slice_length, targetStorageLevel(replica_type));
             if (buffer) {
                 replicas.emplace_back(std::move(buffer),
                                       ReplicaStatus::PROCESSING, replica_type);
@@ -711,9 +709,8 @@ class RankedAllocationStrategy : public RandomAllocationStrategy {
                 break;
             }
             const auto& name = names[candidate.name_idx];
-            auto buffer =
-                allocateSingle(allocator_manager, name, slice_length,
-                               targetStorageLevel(replica_type));
+            auto buffer = allocateSingle(allocator_manager, name, slice_length,
+                                         targetStorageLevel(replica_type));
             if (buffer) {
                 replicas.emplace_back(std::move(buffer),
                                       ReplicaStatus::PROCESSING, replica_type);
@@ -739,9 +736,8 @@ class RankedAllocationStrategy : public RandomAllocationStrategy {
                 used_segments.contains(name)) {
                 continue;
             }
-            auto buffer =
-                allocateSingle(allocator_manager, name, slice_length,
-                               targetStorageLevel(replica_type));
+            auto buffer = allocateSingle(allocator_manager, name, slice_length,
+                                         targetStorageLevel(replica_type));
             if (buffer) {
                 replicas.emplace_back(std::move(buffer),
                                       ReplicaStatus::PROCESSING, replica_type);

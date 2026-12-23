@@ -192,8 +192,7 @@ tl::expected<std::shared_ptr<CachelibBufferAllocator>, ErrorCode>
 CachelibBufferAllocator::Create(std::string segment_name, size_t base,
                                 size_t size, std::string transport_endpoint,
                                 std::string transport_protocol,
-                                StorageLevel level,
-                                ReplicaType replica_type) {
+                                StorageLevel level, ReplicaType replica_type) {
     if (!IsValidCachelibLayout(base, size)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -210,8 +209,7 @@ tl::expected<std::shared_ptr<BufferAllocatorBase>, ErrorCode>
 CreateBufferAllocator(BufferAllocatorType allocator_type,
                       std::string segment_name, size_t base, size_t size,
                       std::string transport_endpoint,
-                      std::string transport_protocol,
-                      StorageLevel level,
+                      std::string transport_protocol, StorageLevel level,
                       ReplicaType replica_type) {
     switch (allocator_type) {
         case BufferAllocatorType::CACHELIB: {

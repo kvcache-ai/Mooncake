@@ -163,10 +163,10 @@ StorageUsageSnapshot SegmentManager::GetMemoryUsageSnapshot(
 
     auto add_if_matching =
         [&](const std::shared_ptr<BufferAllocatorBase>& allocator) {
-        if (allocator && allocator->getStorageLevel() == storage_level) {
-            AddAllocatorUsage(snapshot, allocator, counted_allocators);
-        }
-    };
+            if (allocator && allocator->getStorageLevel() == storage_level) {
+                AddAllocatorUsage(snapshot, allocator, counted_allocators);
+            }
+        };
 
     add_if_matching(cxl_global_allocator_);
     for (const auto& [segment_id, mounted_segment] : mounted_segments_) {
@@ -304,8 +304,7 @@ ErrorCode ScopedSegmentAccess::MountSegment(
 
         LOG(INFO) << "[CXL Segment Mounted Successfully] Segment name: "
                   << segment.name
-                  << ", Mount size: " << (size / 1024 / 1024 / 1024)
-                  << " GB";
+                  << ", Mount size: " << (size / 1024 / 1024 / 1024) << " GB";
         return ErrorCode::OK;
     }
     // Check if parameters are valid before allocating memory.
@@ -324,18 +323,17 @@ ErrorCode ScopedSegmentAccess::MountSegment(
         return ErrorCode::INVALID_PARAMS;
     }
 
-    auto created = CreateBufferAllocator(segment_manager_->memory_allocator_,
-                                         segment.name, buffer, size,
-                                         segment.te_endpoint, segment.protocol,
-                                         StorageLevel::RAM);
+    auto created = CreateBufferAllocator(
+        segment_manager_->memory_allocator_, segment.name, buffer, size,
+        segment.te_endpoint, segment.protocol, StorageLevel::RAM);
     if (!created) {
         return created.error();
     }
     auto allocator = std::move(*created);
     allocator->SetLocality(segment.locality);
 
-    allocator->AttachUsageTracker(segment_manager_->GetUsageTracker(
-        allocator->getStorageLevel()));
+    allocator->AttachUsageTracker(
+        segment_manager_->GetUsageTracker(allocator->getStorageLevel()));
     auto registration = segment_manager_->allocator_manager_.addAllocator(
         segment.name, allocator, std::move(owner_session));
     segment_manager_->allocator_manager_.SetSegmentMetadata(segment);
@@ -1004,8 +1002,7 @@ ErrorCode ScopedNoFSegmentAccess::MountSegment(const NoFSegment& segment,
 
     auto created = CreateBufferAllocator(
         nof_segment_manager_->memory_allocator_, segment.name, buffer, size,
-        segment.te_endpoint, "nvmeof", StorageLevel::SSD,
-        ReplicaType::NOF_SSD);
+        segment.te_endpoint, "nvmeof", StorageLevel::SSD, ReplicaType::NOF_SSD);
     if (!created) {
         return created.error();
     }

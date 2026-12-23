@@ -4718,12 +4718,12 @@ tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
     } else
 #endif
     {
-        const int rc = transfer_engine_->unregisterLocalMemory(
-            addr, update_metadata);
+        const int rc =
+            transfer_engine_->unregisterLocalMemory(addr, update_metadata);
         if (rc != 0) {
-        // Distinguish "not registered" from real failures so callers can
-        // tell an already-cleaned buffer apart from a live registration
-        // whose deregistration failed.
+            // Distinguish "not registered" from real failures so callers can
+            // tell an already-cleaned buffer apart from a live registration
+            // whose deregistration failed.
             return tl::unexpected(rc == ERR_ADDRESS_NOT_REGISTERED
                                       ? ErrorCode::NOT_REGISTERED
                                       : ErrorCode::INVALID_PARAMS);

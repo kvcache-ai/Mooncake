@@ -2105,8 +2105,8 @@ std::optional<TransferFuture> TransferSubmitter::submitRangeWrite(
             return std::nullopt;
         }
 
-        future = submitMemoryWriteOperation(handle, slices, dst_offset,
-                                            replica.get_storage_level(), intent);
+        future = submitMemoryWriteOperation(
+            handle, slices, dst_offset, replica.get_storage_level(), intent);
     } else if (replica.is_nof_replica()) {
         LOG(ERROR) << "Range write not supported for NoF replicas";
         return std::nullopt;

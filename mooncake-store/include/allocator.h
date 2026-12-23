@@ -260,17 +260,14 @@ class BufferAllocatorBase {
  */
 class DummyBufferAllocator final : public BufferAllocatorBase {
    public:
-    explicit DummyBufferAllocator(std::string segment_name,
-                                  std::string transport_endpoint,
-                                  StorageLevel storage_level =
-                                      StorageLevel::RAM)
+    explicit DummyBufferAllocator(
+        std::string segment_name, std::string transport_endpoint,
+        StorageLevel storage_level = StorageLevel::RAM)
         : segment_name_(std::move(segment_name)),
           transport_endpoint_(std::move(transport_endpoint)),
           storage_level_(storage_level) {}
 
-    StorageLevel getStorageLevel() const override {
-        return storage_level_;
-    }
+    StorageLevel getStorageLevel() const override { return storage_level_; }
     std::unique_ptr<AllocatedBuffer> allocate(size_t size) override {
         return nullptr;
     }
@@ -353,8 +350,7 @@ class CachelibBufferAllocator
    private:
     CachelibBufferAllocator(std::string segment_name, size_t base, size_t size,
                             std::string transport_endpoint,
-                            std::string transport_protocol,
-                            StorageLevel level,
+                            std::string transport_protocol, StorageLevel level,
                             ReplicaType replica_type);
 
     std::unique_ptr<AllocatedBuffer> adoptImportedBuffer(
@@ -382,8 +378,7 @@ class CachelibBufferAllocator
         std::string segment_name, size_t base, size_t size,
         std::string transport_endpoint, std::string transport_protocol,
         const std::vector<LiveAllocation>& allocations,
-        StorageLevel storage_level,
-        ReplicaType replica_type);
+        StorageLevel storage_level, ReplicaType replica_type);
 };
 
 struct RestoredCachelibBufferAllocator {

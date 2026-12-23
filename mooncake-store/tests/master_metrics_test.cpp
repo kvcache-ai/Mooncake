@@ -558,12 +558,9 @@ TEST_F(MasterMetricsTest, ProjectStorageUsageRemovesAbsentSegmentLabels) {
     metrics.project_storage_usage({});
     const std::string after = metrics.serialize_metrics();
     EXPECT_EQ(after.find("segment=\"" + mem_segment + "\""), std::string::npos);
-    EXPECT_EQ(after.find("segment=\"" + nof_segment + "\""),
-              std::string::npos);
-    EXPECT_EQ(after.find("segment=\"" + ram_segment + "\""),
-              std::string::npos);
-    EXPECT_EQ(after.find("segment=\"" + cxl_segment + "\""),
-              std::string::npos);
+    EXPECT_EQ(after.find("segment=\"" + nof_segment + "\""), std::string::npos);
+    EXPECT_EQ(after.find("segment=\"" + ram_segment + "\""), std::string::npos);
+    EXPECT_EQ(after.find("segment=\"" + cxl_segment + "\""), std::string::npos);
     EXPECT_EQ(metrics.get_allocated_mem_size(), 0);
     EXPECT_EQ(metrics.get_total_mem_capacity(), 0);
     EXPECT_EQ(metrics.get_allocated_nof_size(), 0);

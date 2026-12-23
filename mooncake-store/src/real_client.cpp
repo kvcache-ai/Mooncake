@@ -1312,10 +1312,9 @@ tl::expected<void, ErrorCode> RealClient::mp_setup_internal(
         }
     }
 
-    return start_auxiliary_services(enable_ssd_offload,
-                                    start_offload_rpc_server, ssd_offload_path,
-                                    tenant_id, enable_client_http_server,
-                                    client_http_port);
+    return start_auxiliary_services(
+        enable_ssd_offload, start_offload_rpc_server, ssd_offload_path,
+        tenant_id, enable_client_http_server, client_http_port);
 }
 #endif  // ENABLE_MULTI_PROTOCOL
 tl::expected<std::string, ErrorCode> RealClient::StartEmbeddedMaster(

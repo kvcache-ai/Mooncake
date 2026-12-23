@@ -2369,8 +2369,8 @@ class MasterService {
     bool IsReplicaReadable(const Replica& replica) const;
     bool HasReadableReplica(const ObjectMetadata& metadata) const;
     bool IsEvictableMemoryReplica(const Replica& replica) const;
-    bool IsEvictableMemoryReplicaAtLevel(
-        const Replica& replica, StorageLevel target_level) const;
+    bool IsEvictableMemoryReplicaAtLevel(const Replica& replica,
+                                         StorageLevel target_level) const;
 
     /**
      * Commits a segment event using capacity reserved before the local change.

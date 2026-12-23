@@ -390,8 +390,7 @@ TEST_F(AllocationStrategyTest, ServingNamesCanBeFilteredByStorageLevel) {
               std::vector<std::string>{"ram_segment"});
     EXPECT_EQ(allocator_manager.getServingNames(StorageLevel::CXL),
               std::vector<std::string>{"cxl_segment"});
-    EXPECT_TRUE(
-        allocator_manager.getServingNames(StorageLevel::SSD).empty());
+    EXPECT_TRUE(allocator_manager.getServingNames(StorageLevel::SSD).empty());
 }
 
 TEST_F(AllocationStrategyTest, NoFAllocationSelectsSsdAllocator) {
@@ -407,18 +406,18 @@ TEST_F(AllocationStrategyTest, NoFAllocationSelectsSsdAllocator) {
     allocator_manager.addAllocator("shared_segment", ram_allocator);
     allocator_manager.addAllocator("shared_segment", nof_allocator);
 
-    auto result = strategy_->Allocate(
-        allocator_manager, kSliceLength, 1, {"shared_segment"}, {},
-        ReplicaType::NOF_SSD);
+    auto result =
+        strategy_->Allocate(allocator_manager, kSliceLength, 1,
+                            {"shared_segment"}, {}, ReplicaType::NOF_SSD);
 
     ASSERT_TRUE(result.has_value());
     ASSERT_EQ(result->size(), 1u);
     const auto descriptor = result->front().get_descriptor();
     EXPECT_TRUE(descriptor.is_nof_replica());
     EXPECT_EQ(descriptor.get_storage_level(), StorageLevel::SSD);
-    EXPECT_EQ(descriptor.get_nof_descriptor()
-                  .buffer_descriptor.transport_endpoint_,
-              "nof_endpoint");
+    EXPECT_EQ(
+        descriptor.get_nof_descriptor().buffer_descriptor.transport_endpoint_,
+        "nof_endpoint");
     EXPECT_EQ(ram_allocator->size(), 0u);
     EXPECT_EQ(nof_allocator->size(), kSliceLength);
 }
@@ -462,8 +461,8 @@ TEST_F(AllocationStrategyTest, SuspectedRegistrationIsSkipped) {
     }
 
     auto suspected_cxl_allocator = std::make_shared<OffsetBufferAllocator>(
-        "shared-cxl", DEFAULT_CXL_BASE + 128 * MiB, 64 * MiB,
-        "suspected-cxl", "cxl", StorageLevel::CXL);
+        "shared-cxl", DEFAULT_CXL_BASE + 128 * MiB, 64 * MiB, "suspected-cxl",
+        "cxl", StorageLevel::CXL);
     auto active_cxl_allocator = std::make_shared<OffsetBufferAllocator>(
         "shared-cxl", DEFAULT_CXL_BASE + 192 * MiB, 64 * MiB, "active-cxl",
         "cxl", StorageLevel::CXL);
@@ -475,8 +474,8 @@ TEST_F(AllocationStrategyTest, SuspectedRegistrationIsSkipped) {
 
     auto cxl_strategy =
         CreateAllocationStrategy(AllocationStrategyType::CXL, local_ssd);
-    auto cxl_result = cxl_strategy->Allocate(
-        cxl_allocator_manager, 1024, 1, {"shared-cxl"}, {});
+    auto cxl_result = cxl_strategy->Allocate(cxl_allocator_manager, 1024, 1,
+                                             {"shared-cxl"}, {});
     ASSERT_TRUE(cxl_result.has_value());
     ASSERT_EQ(cxl_result->size(), 1);
     EXPECT_EQ(suspected_cxl_allocator->size(), 0u);

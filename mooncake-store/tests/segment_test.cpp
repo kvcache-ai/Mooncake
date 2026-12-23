@@ -400,8 +400,8 @@ class SegmentTest : public ::testing::Test {
         const std::shared_ptr<BufferAllocatorBase>& allocator,
         const std::vector<Segment>& segments) {
         if (segment_manager.cxl_global_allocator_ != allocator) {
-            allocator->AttachUsageTracker(segment_manager.GetUsageTracker(
-                allocator->getStorageLevel()));
+            allocator->AttachUsageTracker(
+                segment_manager.GetUsageTracker(allocator->getStorageLevel()));
             segment_manager.cxl_global_allocator_ = allocator;
         }
         for (const auto& segment : segments) {
@@ -969,9 +969,9 @@ TEST_F(SegmentTest, MemoryUsageSeparatesRamAndCxlTiers) {
     std::shared_ptr<BufferAllocatorBase> ram_allocator;
     {
         auto segment_access = segment_manager.getSegmentAccess();
-        ASSERT_EQ(segment_access.MountSegment(ram_segment,
-                                              SessionFor(ram_client_id)),
-                  ErrorCode::OK);
+        ASSERT_EQ(
+            segment_access.MountSegment(ram_segment, SessionFor(ram_client_id)),
+            ErrorCode::OK);
         ram_allocator = segment_access.GetAllocator(ram_segment.id);
     }
     ASSERT_NE(ram_allocator, nullptr);
@@ -986,10 +986,8 @@ TEST_F(SegmentTest, MemoryUsageSeparatesRamAndCxlTiers) {
     ASSERT_NE(ram_buffer, nullptr);
     ASSERT_NE(cxl_buffer, nullptr);
 
-    const auto ram_usage =
-        segment_manager.GetMemoryUsage(StorageLevel::RAM);
-    const auto cxl_usage =
-        segment_manager.GetMemoryUsage(StorageLevel::CXL);
+    const auto ram_usage = segment_manager.GetMemoryUsage(StorageLevel::RAM);
+    const auto cxl_usage = segment_manager.GetMemoryUsage(StorageLevel::CXL);
     const auto total_usage = segment_manager.GetMemoryUsage();
 
     EXPECT_EQ(ram_usage.used_bytes, kRamAllocation);
@@ -1004,8 +1002,8 @@ TEST_F(SegmentTest, MemoryUsageSeparatesRamAndCxlTiers) {
     {
         auto segment_access = segment_manager.getSegmentAccess();
         size_t metrics_dec_capacity = 0;
-        ASSERT_EQ(segment_access.PrepareUnmountSegment(
-                      ram_segment.id, metrics_dec_capacity),
+        ASSERT_EQ(segment_access.PrepareUnmountSegment(ram_segment.id,
+                                                       metrics_dec_capacity),
                   ErrorCode::OK);
         ASSERT_EQ(segment_access.CommitUnmountSegment(
                       ram_segment.id, ram_client_id, metrics_dec_capacity),

@@ -254,17 +254,13 @@ struct MasterService::MemoryEviction {
             }
             eviction::Plan plan;
             for (const Replica& replica : candidate.metadata.GetAllReplicas()) {
-                const bool evictable = kind_ == ReplicaKind::kMemory
-                                           ? target_level_.has_value()
-                                                 ? service_
-                                                       .IsEvictableMemoryReplicaAtLevel(
-                                                           replica,
-                                                           *target_level_)
-                                                 : service_
-                                                       .IsEvictableMemoryReplica(
-                                                           replica)
-                                           : replica.is_dfs_replica() &&
-                                                 replica.is_completed();
+                const bool evictable =
+                    kind_ == ReplicaKind::kMemory
+                        ? target_level_.has_value()
+                              ? service_.IsEvictableMemoryReplicaAtLevel(
+                                    replica, *target_level_)
+                              : service_.IsEvictableMemoryReplica(replica)
+                        : replica.is_dfs_replica() && replica.is_completed();
                 if (evictable) {
                     plan.release.push_back(replica.id());
                 }
@@ -736,14 +732,13 @@ MasterService::MasterService(const MasterServiceConfig& config)
                                                  config.offload_cap_ratio),
                         .force_evict = config.offload_force_evict}});
     cxl_memory_eviction_ = std::make_unique<MemoryEviction>(
-        *this,
-        MemoryEviction::Settings{
-            .worker_threads = config.eviction_worker_threads,
-            .through_oplog = enable_oplog_,
-            .allow_evict_soft_pinned = allow_evict_soft_pinned_objects_,
-            .offload_on_evict = false,
-            .target_level = StorageLevel::CXL,
-            .offload = {}});
+        *this, MemoryEviction::Settings{
+                   .worker_threads = config.eviction_worker_threads,
+                   .through_oplog = enable_oplog_,
+                   .allow_evict_soft_pinned = allow_evict_soft_pinned_objects_,
+                   .offload_on_evict = false,
+                   .target_level = StorageLevel::CXL,
+                   .offload = {}});
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY. Only meaningful when offload is enabled
     // (otherwise no LOCAL_DISK replicas exist in the first place).
@@ -1571,7 +1566,7 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                 DecStandbyMemoryMetrics(
                     restore.segment.name, restore.imported_size,
                     AccountedStorageLevel(standby_accounted_memory_levels_,
-                                           restore.segment.name));
+                                          restore.segment.name));
                 auto accounted =
                     standby_accounted_memory_bytes_.find(restore.segment.name);
                 accounted->second -= restore.imported_size;
@@ -4231,13 +4226,17 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     };
 
     if (legacy_objects) {
-        LegacyRestoreContext legacy_ctx{
-            *legacy_objects,     memory_segments_by_alias,
-            restored_allocators, restored_accounted_memory_bytes,
-            restored_accounted_memory_levels,
-            rejected_count,     already_existing_count,
-            repair_remove_keys, repair_canonical_keys,
-            installed,          restore};
+        LegacyRestoreContext legacy_ctx{*legacy_objects,
+                                        memory_segments_by_alias,
+                                        restored_allocators,
+                                        restored_accounted_memory_bytes,
+                                        restored_accounted_memory_levels,
+                                        rejected_count,
+                                        already_existing_count,
+                                        repair_remove_keys,
+                                        repair_canonical_keys,
+                                        installed,
+                                        restore};
         if (auto r = ValidateLegacyStandbyEntries(legacy_ctx); !r) {
             return tl::make_unexpected(r.error());
         }
@@ -4293,8 +4292,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
             }
         }
         standby_accounted_memory_bytes_ = prev_standby_accounted_memory_bytes;
-        standby_accounted_memory_levels_ =
-            prev_standby_accounted_memory_levels;
+        standby_accounted_memory_levels_ = prev_standby_accounted_memory_levels;
         standby_memory_segments_ = prev_standby_memory_segments;
         standby_allocator_keepalive_ = prev_standby_allocator_keepalive;
         invalid_replica_endpoints_ = prev_invalid_replica_endpoints;
@@ -4436,7 +4434,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         DecStandbyMemoryMetrics(
             segment, bytes,
             AccountedStorageLevel(prev_standby_accounted_memory_levels,
-                                   segment));
+                                  segment));
     }
     for (const auto& [segment, bytes] : standby_accounted_memory_bytes_) {
         IncStandbyMemoryMetrics(
@@ -5012,9 +5010,8 @@ auto MasterService::AllocateReplicas(const std::string& key,
     size_t allocated_nof_replicas = 0;
     bool has_enough_memory_segments = false;
     const StorageLevel memory_storage_level =
-        config.PreferredStorageLevel() == StorageLevel::CXL
-            ? StorageLevel::CXL
-            : StorageLevel::RAM;
+        config.PreferredStorageLevel() == StorageLevel::CXL ? StorageLevel::CXL
+                                                            : StorageLevel::RAM;
     auto request_memory_eviction = [this, memory_storage_level]() {
         auto& signal = memory_storage_level == StorageLevel::CXL
                            ? need_cxl_eviction_
@@ -5081,8 +5078,8 @@ auto MasterService::AllocateReplicas(const std::string& key,
                 config.preferred_hca_names.value_or(
                     std::vector<std::string>{}));
         }
-        auto allocation_result = [&]()
-            -> tl::expected<std::vector<Replica>, ErrorCode> {
+        auto allocation_result =
+            [&]() -> tl::expected<std::vector<Replica>, ErrorCode> {
             if (memory_storage_level == StorageLevel::CXL) {
                 if (!cxl_allocation_strategy_) {
                     return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -9735,41 +9732,40 @@ void MasterService::EvictionThreadFunc() {
         }
 
         const auto now = std::chrono::system_clock::now();
-        auto run_tier_eviction =
-            [&, this](StorageLevel storage_level, const char* tier,
-                      std::atomic<bool>& allocation_pressure) {
-                const double used_ratio =
-                    segment_manager_.GetMemoryUsage(storage_level).used_ratio();
-                if (used_ratio <= eviction_high_watermark_ratio_ &&
-                    (!allocation_pressure.load(std::memory_order_relaxed) ||
-                     eviction_ratio_ <= 0.0)) {
-                    return false;
-                }
-                LOG(INFO) << "[EVICT-TRIGGER] tier=" << tier
-                          << " memory_ratio=" << used_ratio
-                          << " high_watermark="
-                          << eviction_high_watermark_ratio_
-                          << " allocation_pressure="
-                          << allocation_pressure.load(
-                                 std::memory_order_relaxed)
-                          << " eviction_ratio=" << eviction_ratio_;
-                const double evict_ratio_target = std::max(
-                    eviction_ratio_, used_ratio - eviction_high_watermark_ratio_ +
-                                         eviction_ratio_);
-                const double evict_ratio_lowerbound =
-                    std::max(evict_ratio_target * 0.5,
-                             used_ratio - eviction_high_watermark_ratio_);
-                BatchEvict(evict_ratio_target, evict_ratio_lowerbound,
-                           storage_level);
-                LOG(INFO) << "[EVICT-DONE] tier=" << tier
-                          << " BatchEvict execution completed.";
-                return true;
-            };
+        auto run_tier_eviction = [&, this](
+                                     StorageLevel storage_level,
+                                     const char* tier,
+                                     std::atomic<bool>& allocation_pressure) {
+            const double used_ratio =
+                segment_manager_.GetMemoryUsage(storage_level).used_ratio();
+            if (used_ratio <= eviction_high_watermark_ratio_ &&
+                (!allocation_pressure.load(std::memory_order_relaxed) ||
+                 eviction_ratio_ <= 0.0)) {
+                return false;
+            }
+            LOG(INFO) << "[EVICT-TRIGGER] tier=" << tier
+                      << " memory_ratio=" << used_ratio
+                      << " high_watermark=" << eviction_high_watermark_ratio_
+                      << " allocation_pressure="
+                      << allocation_pressure.load(std::memory_order_relaxed)
+                      << " eviction_ratio=" << eviction_ratio_;
+            const double evict_ratio_target = std::max(
+                eviction_ratio_,
+                used_ratio - eviction_high_watermark_ratio_ + eviction_ratio_);
+            const double evict_ratio_lowerbound =
+                std::max(evict_ratio_target * 0.5,
+                         used_ratio - eviction_high_watermark_ratio_);
+            BatchEvict(evict_ratio_target, evict_ratio_lowerbound,
+                       storage_level);
+            LOG(INFO) << "[EVICT-DONE] tier=" << tier
+                      << " BatchEvict execution completed.";
+            return true;
+        };
 
-        const bool ram_evicted = run_tier_eviction(
-            StorageLevel::RAM, "RAM", need_ram_eviction_);
-        const bool cxl_evicted = run_tier_eviction(
-            StorageLevel::CXL, "CXL", need_cxl_eviction_);
+        const bool ram_evicted =
+            run_tier_eviction(StorageLevel::RAM, "RAM", need_ram_eviction_);
+        const bool cxl_evicted =
+            run_tier_eviction(StorageLevel::CXL, "CXL", need_cxl_eviction_);
         if (ram_evicted || cxl_evicted) {
             last_discard_time = now;
         } else if (now - last_discard_time > put_start_release_timeout_sec_) {
@@ -10111,11 +10107,11 @@ void MasterService::BatchEvict(double evict_ratio_target,
                                StorageLevel target_level) {
     // Consume the allocation-pressure signal before this round. A new failure
     // during the round remains visible to the next iteration.
-    auto& allocation_pressure_signal =
-        target_level == StorageLevel::CXL ? need_cxl_eviction_
-                                          : need_ram_eviction_;
-    const bool allocation_pressure = allocation_pressure_signal.exchange(
-        false, std::memory_order_relaxed);
+    auto& allocation_pressure_signal = target_level == StorageLevel::CXL
+                                           ? need_cxl_eviction_
+                                           : need_ram_eviction_;
+    const bool allocation_pressure =
+        allocation_pressure_signal.exchange(false, std::memory_order_relaxed);
 
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // Writes that expired before they finished, and replicas whose release
