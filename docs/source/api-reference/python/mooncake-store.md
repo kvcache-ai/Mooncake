@@ -110,6 +110,19 @@ store.close()
 
 ## Basic API Usage
 
+### Cancelling asynchronous buffer operations
+
+Keep the buffer and its registration alive until the task finishes, including
+after calling `task.cancel()`. This applies to `MooncakeDistributedStoreAsync`
+reads into caller buffers and writes from them (`async_get_into`, `async_put_from`,
+`async_upsert_from`, their tensor and batch variants, and Store-RS
+`async_get_tensor` with a destination tensor).
+
+If cancellation wins before the worker starts the call, the worker skips it.
+Otherwise the task waits for the synchronous method to finish before raising
+`CancelledError`. A timeout can therefore exceed its deadline. Cancellation does
+not undo a transfer or change the underlying method's completion guarantees.
+
 ### Simple Get/Put Operations
 
 <details>

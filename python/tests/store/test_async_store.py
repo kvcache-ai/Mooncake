@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 import importlib
 from pathlib import Path
 import sys
@@ -90,3 +91,78 @@ def test_async_wrapper_rejects_invalid_attributes(
         getattr(store, "async_missing")
     with pytest.raises(AttributeError, match="'non_callable' is not callable"):
         getattr(store, "async_non_callable")
+
+
+@pytest.mark.parametrize(
+    "method, fail",
+    [
+        ("get_into", False),
+        ("get_into", True),
+        ("get_into_ranges_from_snapshot", False),
+        ("batch_get_tensor_into_cuda", False),
+        ("get_tensor_with_tp_into", False),
+        ("get_tensor", False),
+        ("put_tensor_from", False),
+        ("batch_put_tensor_with_tp_from", False),
+        ("upsert_from", False),
+        ("batch_upsert_tensor_from", False),
+    ],
+)
+def test_cancel_waits_for_running_buffer_call(async_store_module, method, fail):
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def transfer(*args, **kwargs):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+            finished.set()
+            if fail:
+                raise RuntimeError("transfer failed")
+            return 3
+
+        store = async_store_module.MooncakeDistributedStoreAsync()
+        setattr(store, method, transfer)
+        call = getattr(store, "async_" + method)
+        kwargs = {"tensor": object()} if method == "get_tensor" else {}
+        task = asyncio.create_task(call("key", **kwargs))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError) as exc:
+            await task
+        if fail:
+            assert isinstance(exc.value.__cause__, RuntimeError)
+        assert finished.is_set()
+
+    asyncio.run(run())
+
+
+def test_cancel_skips_queued_buffer_write(async_store_module):
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        release = threading.Event()
+        blocker = loop.run_in_executor(None, release.wait, 5)
+        store = async_store_module.MooncakeDistributedStoreAsync()
+        store.put_from = lambda key, buffer, size: store.put(key, buffer[:size])
+        task = asyncio.create_task(store.async_put_from("key", b"value", 5))
+        try:
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not blocker.done()
+        finally:
+            release.set()
+        await loop.run_in_executor(None, lambda: None)
+        assert store.calls == []
+
+    asyncio.run(run())
