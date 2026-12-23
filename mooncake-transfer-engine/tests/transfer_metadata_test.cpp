@@ -715,6 +715,136 @@ TEST(TransferMetadataInvalidationTest,
 }
 
 TEST(TransferMetadataInvalidationTest,
+     P2PRepeatedStaleFetchInstallsStaleAndRefreshesNextLookup) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    TransferMetadata sender(P2PHANDSHAKE);
+    const auto [host, client_port] =
+        parseHostNameWithPort(startRdmaPeer(sender));
+    int fd = -1;
+    const auto port = findAvailableTcpPort(fd);
+    ASSERT_NE(port, 0);
+    const auto target = maybeWrapIpV6(host) + ":" + std::to_string(port);
+    std::atomic<int> fetches{0};
+    auto peer = HandShakePlugin::Create(P2PHANDSHAKE);
+    peer->registerOnMetadataCallBack([&](const Json::Value &request,
+                                         Json::Value &reply) {
+        const auto attempt = ++fetches;
+        // Invalidate across both the initial 3-attempt open and a subsequent
+        // 3-attempt refresh, then allow attempt 7 to land cleanly.
+        if (attempt <= 6) {
+            Json::Value invalidate, ack;
+            invalidate["invalidate_watch"].append(request["watch_token"]);
+            EXPECT_EQ(
+                peer->exchangeMetadata(host, client_port, invalidate, ack), 0);
+            EXPECT_EQ(ack["ack"], Json::Value(true));
+        }
+        reply = request;
+        reply["name"] = target;
+        reply["buffers"][0]["rkey"][0] = attempt;
+        return 0;
+    });
+    ASSERT_EQ(peer->startDaemon(port, fd), 0);
+
+    const auto id = sender.getSegmentID(target);
+    ASSERT_NE(id, static_cast<TransferMetadata::SegmentID>(-1));
+    EXPECT_EQ(fetches.load(), 3);
+    auto initial = sender.getCachedSegmentDescByID(id);
+    ASSERT_NE(initial, nullptr);
+    ASSERT_EQ(initial->buffers.size(), 1U);
+    EXPECT_EQ(initial->buffers[0].rkey[0], 3U);
+    EXPECT_TRUE(initial->stale());
+
+    auto refreshed_stale = sender.getSegmentDescByID(id);
+    ASSERT_NE(refreshed_stale, nullptr);
+    ASSERT_EQ(refreshed_stale->buffers.size(), 1U);
+    EXPECT_EQ(refreshed_stale->buffers[0].rkey[0], 6U);
+    EXPECT_TRUE(refreshed_stale->stale());
+    EXPECT_EQ(fetches.load(), 6);
+
+    auto fresh = sender.getSegmentDescByID(id);
+    ASSERT_NE(fresh, nullptr);
+    ASSERT_EQ(fresh->buffers.size(), 1U);
+    EXPECT_EQ(fresh->buffers[0].rkey[0], 7U);
+    EXPECT_FALSE(fresh->stale());
+    EXPECT_EQ(fetches.load(), 7);
+
+    EXPECT_EQ(sender.getSegmentDescByID(id), fresh);
+    EXPECT_EQ(fetches.load(), 7);
+}
+
+TEST(TransferMetadataInvalidationTest,
+     P2PMalformedInvalidateWatchDoesNotPartiallyInvalidate) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    TransferMetadata sender(P2PHANDSHAKE);
+    const auto [host, client_port] =
+        parseHostNameWithPort(startRdmaPeer(sender));
+    int fd = -1;
+    const auto port = findAvailableTcpPort(fd);
+    ASSERT_NE(port, 0);
+    const auto target = maybeWrapIpV6(host) + ":" + std::to_string(port);
+    std::atomic<int> fetches{0};
+    std::mutex token_mu;
+    std::vector<uint64_t> tokens;
+    auto peer = HandShakePlugin::Create(P2PHANDSHAKE);
+    peer->registerOnMetadataCallBack(
+        [&](const Json::Value &request, Json::Value &reply) {
+            const auto attempt = ++fetches;
+            if (request["watch_token"].isUInt64()) {
+                std::lock_guard<std::mutex> lock(token_mu);
+                tokens.push_back(request["watch_token"].asUInt64());
+            }
+            reply = request;
+            reply["name"] = target;
+            reply["buffers"][0]["rkey"][0] = attempt;
+            return 0;
+        });
+    ASSERT_EQ(peer->startDaemon(port, fd), 0);
+
+    const auto id = sender.getSegmentID(target);
+    ASSERT_NE(id, static_cast<TransferMetadata::SegmentID>(-1));
+    auto initial = sender.getSegmentDescByID(id);
+    ASSERT_NE(initial, nullptr);
+    EXPECT_EQ(fetches.load(), 1);
+
+    uint64_t watch_token = 0;
+    {
+        std::lock_guard<std::mutex> lock(token_mu);
+        ASSERT_EQ(tokens.size(), 1U);
+        watch_token = tokens[0];
+    }
+
+    // Malformed element after a valid token must reject the whole batch
+    // without invalidating the valid token.
+    Json::Value malformed, ack;
+    malformed["invalidate_watch"].append(Json::UInt64(watch_token));
+    malformed["invalidate_watch"].append("not-a-uint64");
+    ASSERT_EQ(peer->exchangeMetadata(host, client_port, malformed, ack), 0);
+    EXPECT_FALSE(ack.isObject() && ack["ack"] == Json::Value(true));
+
+    // Cache hit remains intact and force_update reuses the non-stale watch.
+    EXPECT_EQ(sender.getSegmentDescByID(id), initial);
+    EXPECT_EQ(fetches.load(), 1);
+    auto forced = sender.getSegmentDescByName(target, true);
+    ASSERT_NE(forced, nullptr);
+    EXPECT_EQ(fetches.load(), 2);
+    {
+        std::lock_guard<std::mutex> lock(token_mu);
+        ASSERT_EQ(tokens.size(), 2U);
+        EXPECT_EQ(tokens[1], watch_token);
+    }
+
+    // A well-formed invalidation for the same token still works.
+    Json::Value valid, valid_ack;
+    valid["invalidate_watch"].append(Json::UInt64(watch_token));
+    ASSERT_EQ(peer->exchangeMetadata(host, client_port, valid, valid_ack), 0);
+    EXPECT_EQ(valid_ack["ack"], Json::Value(true));
+    auto refreshed = sender.getSegmentDescByID(id);
+    ASSERT_NE(refreshed, nullptr);
+    EXPECT_EQ(refreshed->buffers[0].rkey[0], 3U);
+    EXPECT_EQ(fetches.load(), 3);
+}
+
+TEST(TransferMetadataInvalidationTest,
      RefetchesUpdatedPeerAndPreservesAuthoritativeDescriptor) {
     constexpr uint64_t kInitialAddr = 0x1000;
     constexpr uint64_t kUpdatedAddr = 0x2000;
