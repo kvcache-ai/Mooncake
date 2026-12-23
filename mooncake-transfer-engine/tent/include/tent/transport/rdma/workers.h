@@ -96,9 +96,11 @@ class Workers {
 
     void workerThread(int thread_id);
 
-    void asyncPostSend();
+    // One pass over the lane's send queue and one over its completion queues.
+    // Return whether the pass found anything to do.
+    bool asyncPostSend();
 
-    void asyncPollCq();
+    bool asyncPollCq();
 
     // Resolve one completion: give back what the slice's lane accounts for,
     // feed the transmit meter, and either finish, retry or fail it. Split

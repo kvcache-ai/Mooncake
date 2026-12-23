@@ -29,6 +29,7 @@
 
 #include "tent/transport/rdma/bw_arbitration.h"
 #include "tent/transport/rdma/endpoint_store.h"
+#include "tent/transport/rdma/idle_yield.h"
 #include "tent/transport/rdma/promotion_policy.h"
 #include "tent/transport/rdma/shared_quota.h"
 #include "tent/common/utils/ip.h"
@@ -737,7 +738,7 @@ void Workers::disableEndpoint(RdmaSlice* slice) {
     }
 }
 
-void Workers::asyncPostSend() {
+bool Workers::asyncPostSend() {
     auto& worker = worker_context_[tl_wid];
     std::vector<RdmaSliceList> result;
     const size_t slice_budget = transport_->params_->endpoint.max_qp_wr;
@@ -782,6 +783,7 @@ void Workers::asyncPostSend() {
         if (!result.empty()) break;
     }
 
+    bool found_work = !result.empty();
     bool has_last_path = false;
     PostPath last_path{};
     std::vector<RdmaSlice*>* last_path_vec = nullptr;
@@ -972,9 +974,11 @@ void Workers::asyncPostSend() {
         }
 
         if (num_submitted) {
+            found_work = true;
             slices.erase(slices.begin(), slices.begin() + num_submitted);
         }
     }
+    return found_work;
 }
 
 void Workers::promoteTimedOutRequests(WorkerContext& worker) {
@@ -1332,7 +1336,7 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
     }
 }
 
-void Workers::asyncPollCq() {
+bool Workers::asyncPollCq() {
     auto& worker = worker_context_[tl_wid];
     constexpr size_t kPollCount = 256;
     int num_contexts = (int)transport_->context_set_.size();
@@ -1343,6 +1347,7 @@ void Workers::asyncPollCq() {
     const bool use_prefix = transport_->params_->endpoint.signal_interval > 1;
     const bool show_lat = transport_->params_->workers.show_latency_info;
     const int self_lane = laneIndex(worker);
+    bool found_work = false;
 
     for (int index = 0; index < num_contexts; index++) {
         auto& context = transport_->context_set_[index];
@@ -1351,6 +1356,7 @@ void Workers::asyncPollCq() {
         ibv_wc wc[kPollCount];
         int nr_poll = cq->poll(kPollCount, wc);
         if (nr_poll <= 0) continue;
+        found_work = true;
         auto poll_ts = getCurrentTimeInNano();
 
         if (!use_prefix) {
@@ -1544,6 +1550,7 @@ void Workers::asyncPollCq() {
             }
         }
     }
+    return found_work;
 }
 
 void Workers::showLatencyInfo() {
@@ -1569,6 +1576,7 @@ void Workers::workerThread(int thread_id) {
 
     uint64_t grace_ts = 0;
     uint64_t last_perf_logging_ts = 0;
+    IdleYield idle_yield;
     while (running_) {
         auto current_ts = getCurrentTimeInNano();
         auto inflight_slices =
@@ -1576,9 +1584,13 @@ void Workers::workerThread(int thread_id) {
         if (inflight_slices ||
             current_ts - grace_ts <
                 transport_->params_->workers.grace_period_ns) {
-            asyncPostSend();
-            asyncPollCq();
+            const bool posted = asyncPostSend();
+            const bool completed = asyncPollCq();
             if (inflight_slices) grace_ts = current_ts;
+            if (posted || completed)
+                idle_yield.onProgress(current_ts);
+            else
+                idle_yield.onIdle(current_ts);
             const static uint64_t ONE_SECOND = 1000000000;
             if (transport_->params_->workers.show_latency_info &&
                 current_ts - last_perf_logging_ts > ONE_SECOND) {

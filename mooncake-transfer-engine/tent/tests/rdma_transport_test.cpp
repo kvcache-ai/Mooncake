@@ -54,6 +54,7 @@
 #include "tent/transport/rdma/endpoint_store.h"
 #include "tent/transport/rdma/ibv_loader.h"
 #include "tent/transport/rdma/gdr_reachability.h"
+#include "tent/transport/rdma/idle_yield.h"
 #include "tent/transport/rdma/params.h"
 #include "tent/transport/rdma/quota.h"
 #include "tent/transport/rdma/rdma_transport.h"
@@ -261,11 +262,12 @@ class RdmaTransportTestPeer {
         workers.notePostedSlice(slice);
     }
 
-    static void pollCompletions(Workers& workers, int worker_id) {
+    static bool pollCompletions(Workers& workers, int worker_id) {
         const int previous_worker_id = tl_wid;
         tl_wid = worker_id;
-        workers.asyncPollCq();
+        const bool found_work = workers.asyncPollCq();
         tl_wid = previous_worker_id;
+        return found_work;
     }
 
     static void handleCompletion(Workers& workers,
@@ -287,11 +289,12 @@ class RdmaTransportTestPeer {
             .push_back(slice);
     }
 
-    static void postSend(Workers& workers, int worker_id) {
+    static bool postSend(Workers& workers, int worker_id) {
         const int previous_worker_id = tl_wid;
         tl_wid = worker_id;
-        workers.asyncPostSend();
+        const bool found_work = workers.asyncPostSend();
         tl_wid = previous_worker_id;
+        return found_work;
     }
 
     static void markPosted(Workers& workers, Workers::WorkerContext& worker,
@@ -4938,6 +4941,68 @@ TEST_F(RdmaWorkersSharedQpTest,
            "not escalate the cooldown as a failed on-wire probe";
     EXPECT_NE(retry_token, probe_token);
     rail->cancelProbe(kDev, kDev, retry_token);
+}
+
+// A worker gives up its core after a pass that found nothing to do. A slice
+// that is only waiting for the wire is nothing to do.
+TEST_F(RdmaWorkersSharedQpTest, PassReportsWhetherItFoundWork) {
+    RdmaTransportTestPeer::setSliceTimeout(*workers_, UINT64_MAX);
+    EXPECT_FALSE(RdmaTransportTestPeer::postSend(*workers_, 0));
+    EXPECT_FALSE(RdmaTransportTestPeer::pollCompletions(*workers_, 0));
+
+    auto* posted = postSlice(/*lane=*/0, getCurrentTimeInNano());
+    EXPECT_FALSE(RdmaTransportTestPeer::postSend(*workers_, 0));
+    EXPECT_FALSE(RdmaTransportTestPeer::pollCompletions(*workers_, 0));
+
+    ibv_wc wc{};
+    wc.wr_id = reinterpret_cast<uint64_t>(posted);
+    wc.status = IBV_WC_SUCCESS;
+    cq_completions.push_back(wc);
+    EXPECT_TRUE(RdmaTransportTestPeer::pollCompletions(*workers_, 0));
+    EXPECT_EQ(posted->word, COMPLETED);
+    EXPECT_FALSE(RdmaTransportTestPeer::pollCompletions(*workers_, 0));
+
+    // Canceled before it was posted, so the pass drops it.
+    auto* queued = makeSlice();
+    queued->task->cancel_requested = true;
+    queued->counted_lane = 0;
+    auto& lane = RdmaTransportTestPeer::workerContext(*workers_, 0);
+    lane.inflight_slices.fetch_add(1);
+    RdmaSliceList list{queued, 1};
+    lane.queues[PRIO_HIGH].push(list);
+    EXPECT_TRUE(RdmaTransportTestPeer::postSend(*workers_, 0));
+    EXPECT_EQ(queued->word, CANCELED);
+    EXPECT_FALSE(RdmaTransportTestPeer::postSend(*workers_, 0));
+}
+
+TEST(IdleYieldTest, YieldsOnEveryIdlePassWhileTheCoreComesBackSoon) {
+    IdleYield idle_yield;
+    uint64_t now = 1'000'000'000;
+    idle_yield.onProgress(now);
+    for (int pass = 0; pass < 3; ++pass) {
+        EXPECT_TRUE(idle_yield.shouldYield(now));
+        idle_yield.onReturn(now, now + IdleYield::kLongAbsenceNs - 1);
+        now += IdleYield::kLongAbsenceNs;
+    }
+}
+
+TEST(IdleYieldTest, WaitsForAnIdleSpellAfterALongAbsence) {
+    IdleYield idle_yield;
+    const uint64_t back = 1'000'000'000;
+    idle_yield.onReturn(back - IdleYield::kLongAbsenceNs, back);
+    EXPECT_FALSE(idle_yield.shouldYield(back));
+    EXPECT_FALSE(idle_yield.shouldYield(back + IdleYield::kPatienceNs - 1));
+
+    // A completion in between starts the wait again.
+    const uint64_t progress = back + IdleYield::kPatienceNs - 1;
+    idle_yield.onProgress(progress);
+    EXPECT_FALSE(idle_yield.shouldYield(progress + IdleYield::kPatienceNs - 1));
+    EXPECT_TRUE(idle_yield.shouldYield(progress + IdleYield::kPatienceNs));
+
+    // The core came back soon this time: no more waiting.
+    const uint64_t left = progress + IdleYield::kPatienceNs;
+    idle_yield.onReturn(left, left + 1000);
+    EXPECT_TRUE(idle_yield.shouldYield(left + 1000));
 }
 
 TEST_F(RdmaWorkersSharedQpTest,
