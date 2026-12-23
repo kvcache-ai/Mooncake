@@ -2322,9 +2322,13 @@ tl::expected<void, ErrorCode> Client::Put(
     // Start put operation
     auto start_result = master_client_.PutStart(key, slice_lengths, client_cfg);
     if (!start_result &&
-        start_result.error() == ErrorCode::OBJECT_ALREADY_EXISTS &&
-        healDanglingLocalDiskReplica(key) == DiskReplicaHealResult::kEvicted) {
-        start_result = master_client_.PutStart(key, slice_lengths, client_cfg);
+        start_result.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
+        auto heal = healDanglingLocalDiskReplica(key);
+        if (!heal) return tl::unexpected(heal.error());
+        if (*heal == DiskReplicaHealResult::kEvicted) {
+            start_result =
+                master_client_.PutStart(key, slice_lengths, client_cfg);
+        }
     }
     if (!start_result) {
         ErrorCode err = start_result.error();
@@ -2516,8 +2520,8 @@ std::optional<ReplicaID> FindOnlyClientLocalDiskReplicaId(
 
 }  // namespace
 
-Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
-    const ObjectKey& key) {
+tl::expected<Client::DiskReplicaHealResult, ErrorCode>
+Client::healDanglingLocalDiskReplica(const ObjectKey& key) {
     // This lookup supports a write-path repair, not a client read. Do not
     // extend read leases or record read hits while inspecting the old replica.
     auto replicas = master_client_.GetReplicaListReadOnly(key);
@@ -2553,7 +2557,7 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
         }
         LOG(WARNING) << "Failed to evict dangling LOCAL_DISK replica for key="
                      << key << ": " << toString(evicted.error());
-        return DiskReplicaHealResult::kUnknown;
+        return tl::make_unexpected(evicted.error());
     }
     if (!*evicted) {
         return DiskReplicaHealResult::kNotDangling;

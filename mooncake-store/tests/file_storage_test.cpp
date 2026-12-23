@@ -4235,6 +4235,41 @@ TEST_F(FileStorageTest,
     RunBatchPutHealWipeScenario(data_path, config);
 }
 
+TEST_F(FileStorageTest, PutAfterPhysicalWipePropagatesHealFailure) {
+    testing::InProcMaster master;
+    auto master_config =
+        InProcMasterConfigBuilder().set_enable_offload(true).build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    const std::string key = "wiped_heal_failure";
+    StorageObjectMetadata metadata;
+    metadata.data_size = 64;
+    metadata.transport_endpoint = local_rpc_addr;
+    ASSERT_TRUE(
+        client.value()->NotifyOffloadSuccess({key}, {metadata}).has_value());
+
+    size_t probe_calls = 0;
+    client.value()->SetLocalDiskProbe(
+        [&](const std::string&) -> std::optional<bool> {
+            ++probe_calls;
+            master.Stop();
+            return true;
+        });
+    std::string payload(64, 'z');
+    std::vector<Slice> slices{{payload.data(), payload.size()}};
+    auto put = client.value()->Put(key, slices, {});
+    ASSERT_FALSE(put);
+    EXPECT_EQ(put.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(probe_calls, 1u);
+}
+
 TEST_F(FileStorageTest,
        BatchPutAfterPhysicalWipePreservesReplacementAndReportsUnhealed) {
     testing::InProcMaster master;
