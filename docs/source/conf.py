@@ -83,10 +83,9 @@ html_theme_options = {
     "repository_url": "https://github.com/kvcache-ai/Mooncake",
     "use_repository_button": True,
     "use_edit_page_button": True,
-    # Prevents the full API being added to the left sidebar of every page.
-    # Reduces build time by 2.5x and reduces build size from ~225MB to ~95MB.
-    "collapse_navbar": True,
-    "show_navbar_depth": 2,
+    # Keep every branch expandable, opening only the path to the current page.
+    "collapse_navbar": False,
+    "show_navbar_depth": 1,
     # Makes API visible in the right sidebar on API reference pages.
     "show_toc_level": 3,
 }

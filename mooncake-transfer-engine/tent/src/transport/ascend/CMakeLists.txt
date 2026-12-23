@@ -25,10 +25,13 @@ if(USE_ASCEND OR USE_ASCEND_DIRECT)
       PRIVATE
         ${TENT_REPOSITORY_ROOT}/mooncake-transfer-engine/allocator/ascend_allocator/ascend_affinity.cpp
         ${TENT_REPOSITORY_ROOT}/mooncake-transfer-engine/allocator/ascend_allocator/allocation_affinity_pools.cpp
+        ${TENT_REPOSITORY_ROOT}/mooncake-transfer-engine/allocator/ascend_allocator/ubdma_copy.cpp
+        ${TENT_REPOSITORY_ROOT}/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/host_memory_pin.cpp
     )
     target_include_directories(
       tent_xport_ascend_direct PRIVATE
       ${TENT_REPOSITORY_ROOT}/mooncake-transfer-engine/include)
+    target_link_libraries(tent_xport_ascend_direct PRIVATE ${CMAKE_DL_LIBS})
   endif()
   #
   # The direct-VMM classification for HIXL exports is compiled only when the
