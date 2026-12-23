@@ -15,10 +15,12 @@
 #include "tent/transport/tpu/tpu_transport.h"
 
 #include <glog/logging.h>
+#include <unistd.h>
 
 #include <cstdint>
 #include <exception>
 #include <string>
+#include <utility>
 
 #include "tent/common/status.h"
 #include "tent/platform/tpu_pjrt_shim.h"
@@ -75,7 +77,23 @@ Status TpuTransport::uninstall() {
         metadata_.reset();
         installed_ = false;
     }
-    return Status::OK();
+    Status first_error = Status::OK();
+    std::lock_guard<std::mutex> lock(dma_mutex_);
+    for (auto it = dma_mapped_.begin(); it != dma_mapped_.end();) {
+        void *host = reinterpret_cast<void *>(it->first);
+        const size_t length = it->second;
+        auto status = TpuPjrtShim::instance().dmaUnmap(host);
+        if (!status.ok()) {
+            LOG(WARNING) << "TpuTransport: cannot DMA-unmap the " << length
+                         << "-byte host staging buffer at " << host << ": "
+                         << status;
+            if (first_error.ok()) first_error = status;
+            ++it;
+            continue;
+        }
+        it = dma_mapped_.erase(it);
+    }
+    return first_error;
 }
 
 Status TpuTransport::quiesce() {
@@ -254,10 +272,52 @@ Status TpuTransport::addMemoryBuffer(BufferDesc &desc,
         return Status::OK();  // Not our buffer; leave it untagged.
     }
     desc.transports.push_back(TransportType::TPU);
+    // Only TENT's own staging pools: other host memory is not ours to map, and
+    // its owner may have mapped it already (PJRT keys mappings by address).
+    if (!desc.internal || location.type() == "tpu") return Status::OK();
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (desc.addr == 0 || desc.length == 0 || page_size <= 0 ||
+        desc.addr % static_cast<uint64_t>(page_size) != 0 ||
+        desc.length % static_cast<size_t>(page_size) != 0) {
+        LOG(WARNING) << "TpuTransport: skipping DMA-map for unaligned "
+                     << desc.length << "-byte internal host buffer at "
+                     << reinterpret_cast<void *>(desc.addr);
+        return Status::OK();
+    }
+    std::lock_guard<std::mutex> lock(dma_mutex_);
+    if (shutting_down_.load(std::memory_order_acquire) ||
+        dma_mapped_.count(desc.addr)) {
+        return Status::OK();
+    }
+    void *host = reinterpret_cast<void *>(desc.addr);
+    auto status = TpuPjrtShim::instance().dmaMap(host, desc.length);
+    if (!status.ok()) {
+        // Unmapped memory still works, only with slower copies.
+        LOG(WARNING) << "TpuTransport: cannot DMA-map the " << desc.length
+                     << "-byte host staging buffer at " << host
+                     << "; TPU copies through it will be slower: " << status;
+        return Status::OK();
+    }
+    dma_mapped_.emplace(desc.addr, desc.length);
     return Status::OK();
 }
 
 Status TpuTransport::removeMemoryBuffer(BufferDesc &desc) {
+    if (!desc.internal) return Status::OK();
+    std::lock_guard<std::mutex> lock(dma_mutex_);
+    auto it = dma_mapped_.find(desc.addr);
+    if (it == dma_mapped_.end() || it->second != desc.length) {
+        return Status::OK();
+    }
+    void *host = reinterpret_cast<void *>(desc.addr);
+    auto status = TpuPjrtShim::instance().dmaUnmap(host);
+    if (!status.ok()) {
+        LOG(WARNING) << "TpuTransport: cannot DMA-unmap the host staging "
+                        "buffer at "
+                     << host << ": " << status;
+        return status;
+    }
+    dma_mapped_.erase(it);
     return Status::OK();
 }
 

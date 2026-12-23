@@ -690,7 +690,9 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
     // when dma-buf verbs or export are unavailable. The engine may still use a
     // separate host stage buffer.
     const auto memory_type = Platform::getLoader().getMemoryType(addr);
-    if (memory_type == MTYPE_MLU || memory_type == MTYPE_CUDA) return nullptr;
+    if (memory_type == MTYPE_MLU || memory_type == MTYPE_CUDA ||
+        memory_type == MTYPE_TPU)
+        return nullptr;
 
     // Standard CPU memory registration
     ibv_mr* entry = verbs_.ibv_reg_mr_default(native_pd_, addr, length, access);
