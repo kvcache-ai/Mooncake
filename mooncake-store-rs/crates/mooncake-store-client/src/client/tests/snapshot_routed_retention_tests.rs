@@ -1,4 +1,3 @@
-use super::super::{BatchPutItem, BatchPutRouteConflictPolicy};
 use super::*;
 
 fn routed_snapshot_client(name: &str) -> StoreClient {
@@ -46,33 +45,22 @@ fn routed_mixed_batch_keeps_status_order_and_protected_route() {
     let client = routed_snapshot_client("snapshot-hardpin-mixed");
     let original = protect_snapshot(&client);
     client.put("ordinary", b"old").unwrap();
+    let original_ordinary = client.query_route("ordinary").unwrap();
     let requests = [
         PutRequest::new("ordinary", b"updated"),
         PutRequest::new("snapshot", b"modified"),
         PutRequest::new("new", b"created"),
     ];
-    let items = requests
-        .iter()
-        .map(BatchPutItem::from_put_request)
-        .collect::<Vec<_>>();
-    let statuses = client
-        .batch_put_scoped_routed_with_route_conflicts_statuses(
-            &items,
-            None,
-            BatchPutRouteConflictPolicy::Strict,
-        )
-        .unwrap();
+    let statuses = client.batch_put_statuses(&requests);
     assert_eq!(statuses.len(), 3);
-    assert_eq!(
-        statuses[0].as_ref().unwrap().logical_key.as_deref(),
-        Some("ordinary")
-    );
+    assert!(matches!(&statuses[0], Err(StoreError::Conflict(_))));
     assert!(matches!(&statuses[1], Err(StoreError::Conflict(_))));
     assert_eq!(
         statuses[2].as_ref().unwrap().logical_key.as_deref(),
         Some("new")
     );
-    assert_eq!(client.get("ordinary").unwrap(), b"updated");
+    assert_eq!(client.get("ordinary").unwrap(), b"old");
+    assert_eq!(client.query_route("ordinary").unwrap(), original_ordinary);
     assert_eq!(client.get("new").unwrap(), b"created");
     assert_eq!(client.get("snapshot").unwrap(), b"original");
     assert_eq!(client.query_route("snapshot").unwrap(), Some(original));
@@ -105,18 +93,14 @@ fn routed_registered_batch_preserves_existing_hardpin() {
 fn routed_accept_existing_rejects_unrelated_hardpin() {
     let client = routed_snapshot_client("snapshot-hardpin-accept");
     let original = protect_snapshot(&client);
-    let requests = [PutRequest::new("snapshot", b"modified")];
-    let items = requests
-        .iter()
-        .map(BatchPutItem::from_put_request)
-        .collect::<Vec<_>>();
-    let statuses = client
-        .batch_put_scoped_routed_with_route_conflicts_statuses(
-            &items,
-            None,
-            BatchPutRouteConflictPolicy::AcceptExistingActiveRoute,
-        )
-        .unwrap();
+    let mismatched_policy =
+        ReplicationPolicy::new().storage_policy(mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: true,
+            group_ids: vec!["snapshot/other".to_string()],
+            data_type: "activation".to_string(),
+        });
+    let requests = [PutRequest::new("snapshot", b"modified").replication(mismatched_policy)];
+    let statuses = client.batch_put_statuses(&requests);
     assert!(matches!(&statuses[0], Err(StoreError::Conflict(_))));
     assert_eq!(client.get("snapshot").unwrap(), b"original");
     assert_eq!(client.query_route("snapshot").unwrap(), Some(original));

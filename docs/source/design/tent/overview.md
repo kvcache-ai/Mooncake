@@ -82,7 +82,7 @@ The design favors predictable behavior and operational simplicity over manual tu
 :::{toctree}
 :maxdepth: 1
 
-metrics
+Metrics <metrics>
 :::
 
 ## TENT Transport Selection
@@ -90,7 +90,7 @@ metrics
 :::{toctree}
 :maxdepth: 1
 
-transport-selector
+Transport Selection <transport-selector>
 :::
 
 ## TENT High-Performance TCP
@@ -98,7 +98,7 @@ transport-selector
 :::{toctree}
 :maxdepth: 1
 
-hp-tcp
+High-Performance TCP <hp-tcp>
 :::
 
 ## TENT Quality of Service
@@ -106,7 +106,7 @@ hp-tcp
 :::{toctree}
 :maxdepth: 1
 
-qos
+Quality of Service <qos>
 :::
 
 ## TENT Slice Spraying
@@ -114,7 +114,7 @@ qos
 :::{toctree}
 :maxdepth: 1
 
-slice-spraying
+Slice Spraying <slice-spraying>
 :::
 
 ## TENT Deadline Scheduling
@@ -122,7 +122,7 @@ slice-spraying
 :::{toctree}
 :maxdepth: 1
 
-deadline-scheduling
+Deadline Scheduling <deadline-scheduling>
 :::
 
 ## TENT Failover
@@ -130,7 +130,7 @@ deadline-scheduling
 :::{toctree}
 :maxdepth: 1
 
-failover
+Failover <failover>
 :::
 
 ## TENT Testing
@@ -138,5 +138,5 @@ failover
 :::{toctree}
 :maxdepth: 1
 
-testing
+Testing <testing>
 :::

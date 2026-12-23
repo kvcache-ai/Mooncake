@@ -98,11 +98,6 @@ const LEGACY_TRANSFER_TIMEOUT_ENV: &str = "MC_STORE_RS_TRANSFER_TIMEOUT_MS";
 const REQUEST_TIMEOUT_ENV: &str = "MC_STORE_RS_REQUEST_TIMEOUT_MS";
 
 type SharedLifecycleState = Arc<NodeLifecycle>;
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BatchPutRouteConflictPolicy {
-    Strict,
-    AcceptExistingActiveRoute,
-}
 
 #[derive(Clone, Debug)]
 struct TenantQuotaPolicyCacheEntry {

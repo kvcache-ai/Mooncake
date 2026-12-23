@@ -219,10 +219,10 @@ A single pre-allocated file (`kv_cache.data`) is shared by all objects. Space wi
 
 | Policy | Candidate selection (per disk) |
 |--------|--------------------------------|
-| `FIFO` | `disk.fifo_index.begin()` — oldest bucket ID on that disk |
+| `FIFO` | `disk.fifo_index.begin()`, ordered by `{fifo_seq_, bucket_id}` on that disk |
 | `LRU` (default) | `disk.lru_index`, ordered by `{last_access_ns_, bucket_id}` on that disk |
 
-`last_access_ns_` is an atomic `int64_t` initialized to `steady_clock::now()` when a new bucket is committed and updated on every `BatchLoad` with relaxed ordering. Buckets recovered from disk on startup start with `last_access_ns_ == 0`, so unread recovered buckets are evicted before newly written or recently read buckets under LRU.
+`last_access_ns_` is an atomic `int64_t` initialized to `steady_clock::now()` when a new bucket is committed and updated on every `BatchLoad` with relaxed ordering. Buckets recovered from disk on startup start with `last_access_ns_ == 0`, so unread recovered buckets are evicted before newly written or recently read buckets under LRU. `fifo_seq_` is a monotonic per-disk counter seeded from `bucket_id` on startup recovery, incremented on new bucket commits, and advanced on restore when the master refuses eviction of a protected or busy bucket (`OBJECT_HAS_LEASE` or `UNAVAILABLE_IN_CURRENT_STATUS`).
 
 - **Physical disk cap (`MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES`)**: A disk's `total_size_` is a *logical* per-instance byte counter (incremented on bucket write, decremented by the bucket's logical size on whole-bucket eviction), so it ignores filesystem block rounding. `MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES` (default `0` = disabled) adds a hard cap on real on-disk usage per disk directory, measured by `ActualDiskBytesUsedLocked()`:
   - Scans the disk's `storage_path` with `std::filesystem::recursive_directory_iterator` and sums `stat.st_blocks * 512` (matching `du` and Kubernetes `emptyDir` `sizeLimit`, including block rounding and excluding sparse holes). Because `BucketStorageBackend` enforces one live client per directory via `flock`, each rank uses its own directory (or disk) and the physical cap bounds that rank's footprint.
@@ -262,11 +262,11 @@ Eviction is split into two phases so the master is notified before files are del
 
 `FileStorage` sends the matched tenant-scoped keys and exclusive bucket ends in one `BatchEvictLocalDiskBuckets` RPC per selection. The master holds the target keys while checking eligibility and removing replicas. A promotion or prefetch pin protects its SSD source even when another copy is readable. A live read lease, a hard pin, or a `PROTECT` policy protects the last readable copy. An active soft pin does the same when soft-pin eviction is disabled. One protected or busy key defers its entire bucket without blocking independent buckets. Pending keys remain readable and visible to local file and size probes until the decision arrives.
 
-The backend restores deferred buckets and skips protected or busy buckets when selecting replacements in the same pass. It releases the write reservation before retrying and never resubmits approved buckets. A write can try another disk. Watermark eviction stays on the disk that triggered it.
+The backend restores deferred buckets, rotates protected or busy buckets (`OBJECT_HAS_LEASE` or `UNAVAILABLE_IN_CURRENT_STATUS`) to the tail of `lru_index` and `fifo_index`, and skips them when selecting replacements in the same pass. It releases the write reservation before retrying and never resubmits approved buckets. A write can try another disk. Watermark eviction stays on the disk that triggered it.
 
 With HA operation logging enabled, the master reserves one journal entry per distinct matching key and commits each bucket as a single group. Keep `MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT` (default 500) at or below `--oplog_batch_max_entries` (default 1024). Lowering the bucket limit only affects new files. An existing bucket with more matching keys than the journal limit cannot be evicted until the group fits.
 
-Journal backpressure leaves LRU timestamps unchanged. If an earlier bucket with keys was approved in the same RPC, its reservation may have filled the journal. Later throttled buckets remain eligible for the next round. Otherwise, the backend skips throttled buckets for the rest of the pass. After two consecutive rounds in which the journal rejects every candidate for lack of space, the backend stops retrying. Watermark eviction continues on the next disk.
+Journal backpressure leaves LRU timestamps and FIFO sequence numbers unchanged. If an earlier bucket with keys was approved in the same RPC, its reservation may have filled the journal. Later throttled buckets remain eligible for the next round. Otherwise, the backend skips throttled buckets for the rest of the pass. After two consecutive rounds in which the journal rejects every candidate for lack of space, the backend stops retrying. Watermark eviction continues on the next disk.
 
 Upgrade the master first. An older master cannot approve the new RPC, so the new store restores pending buckets and can run out of write space. Older stores continue to use the per-key RPC and do not gain lease protection.
 

@@ -155,6 +155,8 @@ int RdmaEndPoint::construct(RdmaContext* context, EndPointParams* params,
         slice_queue_.emplace_back(params_->max_qp_wr);
     }
 
+    if (!params_->enable_notifications) return 0;
+
     auto notify_cq = context_->notifyCq()->cq();
     ibv_qp_init_attr notify_attr;
     memset(&notify_attr, 0, sizeof(notify_attr));

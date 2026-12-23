@@ -2025,7 +2025,7 @@ WrappedMasterService::DeleteTenantQuotaPolicy(const std::string& tenant_id) {
     if (!resolved_tenant_id.IsValid()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return quota->DeletePolicy(resolved_tenant_id);
+    return master_service_.DeleteTenantQuotaPolicy(resolved_tenant_id);
 }
 
 tl::expected<uint64_t, ErrorCode>

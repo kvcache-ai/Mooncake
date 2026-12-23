@@ -631,6 +631,7 @@ struct StorageOwnerState {
     pending_offloads: ColdTierOffloadManager,
     cold_tier_cleanup: ColdTierCleanupManager,
     initial_cold_backing_repair_at_ms: AtomicU64,
+    extent_orphan_sweep_at_ms: AtomicU64,
     pending_evictions: Mutex<BTreeMap<AllocationIdentity, PendingEviction>>,
     pending_deletes: Mutex<PendingDeleteQueue>,
     pending_cold_deletes: Mutex<PendingColdDeleteQueue>,
@@ -2198,8 +2199,6 @@ struct AllocationReleaseRequest {
 
 struct PendingRoutePublish {
     key: ObjectKey,
-    expected_version: Option<RouteVersion>,
-    previous: Option<ObjectRoute>,
     quota_reservation: Option<mooncake_store_core::TenantQuotaReservationRequest>,
     route: ObjectRoute,
 }

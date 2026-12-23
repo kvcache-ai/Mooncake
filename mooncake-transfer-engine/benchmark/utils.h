@@ -95,6 +95,7 @@ struct XferBenchConfig {
     static size_t max_batch_size;
     static int duration;
     static int warmup_ms;
+    static bool cold_path;
     static int max_num_threads;
     static int start_num_threads;
     static size_t target_offset;
@@ -230,6 +231,12 @@ class XferBenchTimer {
 
     uint64_t start_ts_;
 };
+
+void recordColdPhase(const std::string& name, double us);
+void recordColdPhaseNs(const std::string& name, uint64_t ns);
+void recordColdCount(const std::string& name, uint64_t count);
+void clearColdPhases();
+std::string coldPhaseLine(const std::string& role);
 
 void printStatsHeader();
 

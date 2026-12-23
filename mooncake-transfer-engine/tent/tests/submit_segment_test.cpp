@@ -1,0 +1,380 @@
+// Copyright 2026 KVCache.AI
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// A direct-mode submit larger than "submit_segment_size" reaches the transport
+// segment by segment. These tests check what the caller can observe: the
+// transport sees the segments in order, every public task completes, requests
+// merge exactly as in a single submit, and a list that a single submit would
+// reject is still rejected whole, before any segment is published.
+
+#include <gtest/gtest.h>
+
+#include <cstdlib>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "tent/common/config.h"
+#include "tent/common/types.h"
+#include "tent/runtime/transfer_engine_impl.h"
+#include "tent/runtime/transport.h"
+
+namespace mooncake {
+namespace tent {
+namespace {
+
+class RecordingSubBatch : public Transport::SubBatch {
+   public:
+    size_t size() const override { return statuses.size(); }
+
+    std::vector<TransferStatus> statuses;
+};
+
+// Completes every request at submit and records each submitTransferTasks()
+// call, so a test can see how a submit reached the transport.
+class RecordingTransport : public Transport {
+   public:
+    RecordingTransport() { caps.dram_to_dram = true; }
+
+    Status install(std::string&, std::shared_ptr<ControlService>,
+                   std::shared_ptr<Topology>,
+                   std::shared_ptr<Config>) override {
+        return Status::OK();
+    }
+
+    Status allocateSubBatch(SubBatchRef& batch, size_t) override {
+        batch = new RecordingSubBatch();
+        return Status::OK();
+    }
+
+    Status freeSubBatch(SubBatchRef& batch) override {
+        delete static_cast<RecordingSubBatch*>(batch);
+        batch = nullptr;
+        return Status::OK();
+    }
+
+    Status submitTransferTasks(SubBatchRef batch,
+                               const std::vector<Request>& requests) override {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            calls_.push_back(requests);
+        }
+        auto* sub = static_cast<RecordingSubBatch*>(batch);
+        for (const auto& request : requests)
+            sub->statuses.push_back({COMPLETED, request.length});
+        batch->notifyProgress();
+        return Status::OK();
+    }
+
+    Status getTransferStatus(SubBatchRef batch, int task_id,
+                             TransferStatus& status) override {
+        auto* sub = static_cast<RecordingSubBatch*>(batch);
+        if (task_id < 0 || task_id >= (int)sub->statuses.size())
+            return Status::InvalidArgument("bad task_id" LOC_MARK);
+        status = sub->statuses[task_id];
+        return Status::OK();
+    }
+
+    Status addMemoryBuffer(BufferDesc& desc, const MemoryOptions&) override {
+        desc.transports.push_back(RDMA);
+        return Status::OK();
+    }
+
+    Status addMemoryBuffer(std::vector<BufferDesc>& desc_list,
+                           const MemoryOptions& options) override {
+        for (auto& desc : desc_list) {
+            auto s = addMemoryBuffer(desc, options);
+            if (!s.ok()) return s;
+        }
+        return Status::OK();
+    }
+
+    Status removeMemoryBuffer(BufferDesc&) override { return Status::OK(); }
+
+    Status allocateLocalMemory(void** addr, size_t size,
+                               MemoryOptions&) override {
+        *addr = std::malloc(size);
+        return *addr ? Status::OK()
+                     : Status::InternalError("malloc failed" LOC_MARK);
+    }
+
+    Status freeLocalMemory(void* addr, size_t) override {
+        std::free(addr);
+        return Status::OK();
+    }
+
+    bool warmupMemory(void*, size_t) override { return false; }
+
+    const char* getName() const override { return "<recording>"; }
+
+    std::vector<std::vector<Request>> calls() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return calls_;
+    }
+
+   private:
+    std::mutex mu_;
+    std::vector<std::vector<Request>> calls_;
+};
+
+constexpr size_t kLen = 4096;
+
+std::shared_ptr<Config> makeConfig(size_t segment_size, bool merge) {
+    auto cfg = std::make_shared<Config>();
+    cfg->set("metadata_type", "p2p");
+    cfg->set("metadata_servers", "");
+    cfg->set("rpc_server_hostname", "127.0.0.1");
+    cfg->set("rpc_server_port", "0");
+    cfg->set("log_level", "warning");
+    cfg->set("merge_requests", merge);
+    cfg->set("submit_segment_size", segment_size);
+    cfg->set("transports/tcp/enable", false);
+    cfg->set("transports/shm/enable", false);
+    cfg->set("transports/rdma/enable", false);
+    cfg->set("transports/io_uring/enable", false);
+    cfg->set("transports/nvlink/enable", false);
+    cfg->set("transports/mnnvl/enable", false);
+    cfg->set("transports/gds/enable", false);
+    cfg->set("transports/ascend_direct/enable", false);
+    return cfg;
+}
+
+class SubmitSegmentTest : public ::testing::Test {
+   protected:
+    void start(size_t segment_size, bool merge = true) {
+        engine_ = std::make_unique<TransferEngineImpl>(
+            makeConfig(segment_size, merge));
+        ASSERT_TRUE(engine_->available());
+        xport_ = std::make_shared<RecordingTransport>();
+        std::string name = engine_->getSegmentName();
+        ASSERT_TRUE(xport_->install(name, nullptr, nullptr, nullptr).ok());
+        engine_->swapTransportForTest(RDMA, xport_);
+        buf_.assign(64 * kLen, 0);
+        ASSERT_TRUE(
+            engine_->registerLocalMemory(buf_.data(), buf_.size()).ok());
+    }
+
+    // Local write from offset src to offset dst of the registered buffer.
+    Request write(size_t src, size_t dst) {
+        Request request;
+        request.opcode = Request::WRITE;
+        request.source = buf_.data() + src;
+        request.target_id = LOCAL_SEGMENT_ID;
+        request.target_offset = reinterpret_cast<uint64_t>(buf_.data() + dst);
+        request.length = kLen;
+        request.transport_hint = RDMA;
+        return request;
+    }
+
+    // No two requests are contiguous on both sides, so none can merge.
+    std::vector<Request> fragmented(size_t count) {
+        std::vector<Request> list;
+        for (size_t i = 0; i < count; ++i)
+            list.push_back(write(2 * i * kLen, (2 * i + 1) * kLen));
+        return list;
+    }
+
+    // Each request continues the previous one on both sides.
+    std::vector<Request> contiguous(size_t count) {
+        std::vector<Request> list;
+        for (size_t i = 0; i < count; ++i)
+            list.push_back(write(i * kLen, (count + i) * kLen));
+        return list;
+    }
+
+    // count pairs of requests; each pair merges, no two pairs do.
+    std::vector<Request> pairs(size_t count) {
+        std::vector<Request> list;
+        for (size_t p = 0; p < count; ++p) {
+            list.push_back(write(4 * p * kLen, (4 * p + 2) * kLen));
+            list.push_back(write((4 * p + 1) * kLen, (4 * p + 3) * kLen));
+        }
+        return list;
+    }
+
+    std::vector<size_t> callSizes() {
+        std::vector<size_t> sizes;
+        for (const auto& call : xport_->calls()) sizes.push_back(call.size());
+        return sizes;
+    }
+
+    void expectAllCompleted(BatchID batch, size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+            TransferStatus status{};
+            ASSERT_TRUE(engine_->getTransferStatus(batch, i, status).ok())
+                << "task " << i;
+            EXPECT_EQ(status.s, COMPLETED) << "task " << i;
+        }
+        TransferStatus overall{};
+        ASSERT_TRUE(engine_->getTransferStatus(batch, overall).ok());
+        EXPECT_EQ(overall.s, COMPLETED);
+    }
+
+    std::unique_ptr<TransferEngineImpl> engine_;
+    std::shared_ptr<RecordingTransport> xport_;
+    std::vector<uint8_t> buf_;
+};
+
+TEST_F(SubmitSegmentTest, SplitsALargeSubmitInOrder) {
+    start(4);
+    auto list = fragmented(10);
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_NE(batch, (BatchID)0);
+    ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
+
+    EXPECT_EQ(callSizes(), (std::vector<size_t>{4, 4, 2}));
+    size_t next = 0;
+    for (const auto& call : xport_->calls()) {
+        for (const auto& request : call) {
+            ASSERT_LT(next, list.size());
+            EXPECT_EQ(request.source, list[next].source) << "request " << next;
+            ++next;
+        }
+    }
+    EXPECT_EQ(next, list.size());
+    expectAllCompleted(batch, list.size());
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+TEST_F(SubmitSegmentTest, LeavesAListOfOneSegmentWhole) {
+    start(4);
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_TRUE(engine_->submitTransfer(batch, fragmented(4)).ok());
+    EXPECT_EQ(callSizes(), (std::vector<size_t>{4}));
+    expectAllCompleted(batch, 4);
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+TEST_F(SubmitSegmentTest, ZeroDisablesSplitting) {
+    start(0);
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_TRUE(engine_->submitTransfer(batch, fragmented(10)).ok());
+    EXPECT_EQ(callSizes(), (std::vector<size_t>{10}));
+    expectAllCompleted(batch, 10);
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+TEST_F(SubmitSegmentTest, KeepsAMergeLongerThanASegment) {
+    start(4);
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_TRUE(engine_->submitTransfer(batch, contiguous(8)).ok());
+    ASSERT_EQ(callSizes(), (std::vector<size_t>{1}));
+    EXPECT_EQ(xport_->calls().front().front().length, 8 * kLen);
+    expectAllCompleted(batch, 8);
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+TEST_F(SubmitSegmentTest, MergesAShuffledListAsASingleSubmitDoes) {
+    for (size_t segment_size : {0, 2}) {
+        start(segment_size);
+        auto ordered = contiguous(8);
+        std::vector<Request> list;
+        for (size_t i : {3, 0, 6, 1, 7, 2, 5, 4}) list.push_back(ordered[i]);
+        BatchID batch = engine_->allocateBatch(16);
+        ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
+        ASSERT_EQ(callSizes(), (std::vector<size_t>{1}))
+            << "segment size " << segment_size;
+        EXPECT_EQ(xport_->calls().front().front().length, 8 * kLen);
+        expectAllCompleted(batch, 8);
+        EXPECT_TRUE(engine_->freeBatch(batch).ok());
+    }
+}
+
+TEST_F(SubmitSegmentTest, EndsSegmentsBetweenMergedRequests) {
+    start(3);
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_TRUE(engine_->submitTransfer(batch, pairs(5)).ok());
+    EXPECT_EQ(callSizes(), (std::vector<size_t>{2, 2, 1}));
+    for (const auto& call : xport_->calls())
+        for (const auto& request : call) EXPECT_EQ(request.length, 2 * kLen);
+    expectAllCompleted(batch, 10);
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+TEST_F(SubmitSegmentTest, KeepsInterleavedMergedRequestsTogether) {
+    start(1);
+    auto merged = pairs(2);
+    // A0 B0 A1 B1 C D: A and B overlap in the list, C and D merge with
+    // nothing.
+    std::vector<Request> list = {merged[0],
+                                 merged[2],
+                                 merged[1],
+                                 merged[3],
+                                 write(40 * kLen, 42 * kLen),
+                                 write(44 * kLen, 46 * kLen)};
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
+    ASSERT_EQ(callSizes(), (std::vector<size_t>{2, 1, 1}));
+    const auto first = xport_->calls().front();
+    EXPECT_EQ(first[0].source, list[0].source);
+    EXPECT_EQ(first[1].source, list[1].source);
+    expectAllCompleted(batch, list.size());
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+TEST_F(SubmitSegmentTest, LeavesAListWithAProducerEventWhole) {
+    start(4);
+    auto list = fragmented(10);
+    int event = 0;
+    // The recording transport cannot honor a producer_event, so a single
+    // submit rejects the list; no earlier segment may reach the transport.
+    list.back().producer_event = &event;
+    BatchID batch = engine_->allocateBatch(16);
+    EXPECT_FALSE(engine_->submitTransfer(batch, list).ok());
+    EXPECT_TRUE(xport_->calls().empty());
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+TEST_F(SubmitSegmentTest, RejectsAnInvalidLaterRequestBeforeAnySegment) {
+    start(4);
+    auto list = fragmented(10);
+    list.back().transport_hint = TCP;  // TCP is not enabled
+    BatchID batch = engine_->allocateBatch(16);
+    EXPECT_FALSE(engine_->submitTransfer(batch, list).ok());
+    EXPECT_TRUE(xport_->calls().empty());
+    TransferStatus status{};
+    EXPECT_FALSE(engine_->getTransferStatus(batch, 0, status).ok());
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+TEST_F(SubmitSegmentTest, ChecksCapacityForTheWholeList) {
+    start(4);
+    BatchID batch = engine_->allocateBatch(8);
+    EXPECT_FALSE(engine_->submitTransfer(batch, fragmented(10)).ok());
+    EXPECT_TRUE(xport_->calls().empty());
+    TransferStatus status{};
+    EXPECT_FALSE(engine_->getTransferStatus(batch, 0, status).ok());
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+TEST_F(SubmitSegmentTest, KeepsTaskIdsContiguousAcrossSubmits) {
+    start(4);
+    auto list = fragmented(12);
+    BatchID batch = engine_->allocateBatch(16);
+    std::vector<Request> first(list.begin(), list.begin() + 6);
+    std::vector<Request> second(list.begin() + 6, list.end());
+    ASSERT_TRUE(engine_->submitTransfer(batch, first).ok());
+    ASSERT_TRUE(engine_->submitTransfer(batch, second).ok());
+    EXPECT_EQ(callSizes(), (std::vector<size_t>{4, 2, 4, 2}));
+    expectAllCompleted(batch, 12);
+    TransferStatus status{};
+    EXPECT_FALSE(engine_->getTransferStatus(batch, 12, status).ok());
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+}  // namespace
+}  // namespace tent
+}  // namespace mooncake
