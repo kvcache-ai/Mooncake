@@ -8,7 +8,7 @@
 use std::borrow::Borrow;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -392,9 +392,17 @@ impl Drop for WorkerPermit {
 // Only allocation pressure stops workers that already hold a permit.
 #[derive(Default)]
 struct Backoff {
-    saturated: OnceLock<&'static AtomicUsize>,
+    workers: OnceLock<&'static AtomicUsize>,
+    saturation_reported: AtomicBool,
     spawn: OnceLock<Instant>,
     allocation: OnceLock<Instant>,
+}
+
+impl Backoff {
+    fn report_saturation(&self, active: &'static AtomicUsize) -> bool {
+        self.workers.get_or_init(|| active);
+        !self.saturation_reported.swap(true, Ordering::Release)
+    }
 }
 
 /// Work detached from an authority write. Each visit takes a fresh exclusive
@@ -433,12 +441,17 @@ impl IndexGrowth {
         };
         // Saturation can clear long before RETRY_DELAY. This is only a
         // scheduling hint. WorkerPermit::acquire still enforces the limit.
-        if state
-            .saturated
-            .get()
-            .is_some_and(|active| active.load(Ordering::Relaxed) >= MAX_WORKERS)
-        {
-            return true;
+        if state.saturation_reported.load(Ordering::Acquire) {
+            if state
+                .workers
+                .get()
+                .is_some_and(|active| active.load(Ordering::Relaxed) >= MAX_WORKERS)
+            {
+                return true;
+            }
+            // Re-arm only the warning. Other batches still share the
+            // spawn and allocation cooldowns on this authority.
+            state.saturation_reported.store(false, Ordering::Relaxed);
         }
         if let Some(at) = state.spawn.get().max(state.allocation.get()) {
             if at.elapsed() < RETRY_DELAY {
@@ -450,7 +463,7 @@ impl IndexGrowth {
     }
 
     /// Start a worker after releasing the foreground guard. Report only the
-    /// first saturation per backoff state and first spawn failure per cooldown.
+    /// first saturation after observed recovery and first spawn failure per cooldown.
     /// Invoke the supplied operation once under the authority guard, or
     /// skip it if the authority is gone. Release the guard before returning.
     pub fn spawn(
@@ -470,7 +483,7 @@ impl IndexGrowth {
         let permit = match WorkerPermit::acquire(active) {
             Ok(permit) => permit,
             Err(error) => {
-                return if backoff.is_none_or(|state| state.saturated.set(active).is_ok()) {
+                return if backoff.is_none_or(|state| state.report_saturation(active)) {
                     Err(error)
                 } else {
                     Ok(())
@@ -741,12 +754,42 @@ mod tests {
     }
 
     #[test]
+    fn saturation_reports_once_per_episode_on_the_same_authority() {
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        let mut pending = IndexGrowth::default();
+        let mut map = GrowingMap::<usize, usize>::default();
+        for _ in 0..2 {
+            let permits: Vec<_> = (0..MAX_WORKERS)
+                .map(|_| WorkerPermit::acquire(&ACTIVE).unwrap())
+                .collect();
+            map.schedule(&mut pending, |_| None);
+            let work = pending.take().expect("each episode must reach admission");
+            // A second batch can already be detached before the first fails.
+            let mut other = GrowingMap::<usize, usize>::default();
+            other.schedule(&mut pending, |_| None);
+            let duplicate = pending.take().unwrap();
+            let error = work
+                .spawn_with_counter(&ACTIVE, |_| panic!("worker limit exceeded"))
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            duplicate
+                .spawn_with_counter(&ACTIVE, |_| panic!("worker limit exceeded"))
+                .expect("only the first rejection should warn");
+            map.schedule(&mut pending, |_| None);
+            assert!(pending.take().is_none(), "still saturated");
+            drop(permits);
+            map.schedule(&mut pending, |_| None);
+            assert!(pending.take().is_some(), "retry on a free permit");
+        }
+    }
+
+    #[test]
     fn free_permits_do_not_clear_spawn_or_allocation_backoff() {
         static ACTIVE: AtomicUsize = AtomicUsize::new(0);
         for allocation in [false, true] {
             let mut pending = IndexGrowth::default();
             let state = pending.backoff.get_or_insert_default();
-            state.saturated.set(&ACTIVE).unwrap();
+            assert!(state.report_saturation(&ACTIVE));
             let failure = if allocation {
                 &state.allocation
             } else {
