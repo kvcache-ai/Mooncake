@@ -373,7 +373,18 @@ impl StoredRoute {
         intern: &Interner,
         readable: &ReadableOwners,
     ) -> bool {
+        if self.state != RouteState::Active {
+            return false;
+        }
         if self.has_readable_owner(intern, readable) {
+            return true;
+        }
+        // Materialized NoF backings are readable independent of the descriptor owner's lease.
+        if self
+            .nof
+            .as_ref()
+            .is_some_and(|nof| nof.state == ColdBackingState::Materialized)
+        {
             return true;
         }
         let Some(cold) = self.cold.as_ref() else {

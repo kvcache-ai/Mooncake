@@ -61,7 +61,7 @@ Main capabilities:
 Read and write behavior
 
 - when a `batch_get_into` destination range is already registered, the runtime issues direct remote batch reads into that buffer instead of staging through local scratch first
-- unregistered destination buffers still use the existing scratch-window planner and direct single-object fallback path when needed
+- unregistered destinations use the full scratch window when uncontended. With other reservations or waiters, the planner targets half the remaining free bytes per chunk, rounding up to a whole object. If no object fits temporarily, reads wait for a release within the original request deadline. Objects too large for any single scratch region still use direct single-object reads
 - `put_from` and `batch_put_from` use registered host buffers directly for remote writes.
 - For CUDA sources, Store-RS copies directly into local DRAM replicas. Remote writes pass the registered address to Classic TE or TENT. The transport selects a route and handles any internal staging. Store-RS does not retry failed registrations or transfers through host scratch.
 - Registration records the address range and device ID. Neither `register_buffer` nor the synchronous device-to-host copy waits for independent producer streams. Callers must complete all writes to each source range before `put_from` or `batch_put_from` and keep the range registered, allocated, and unchanged until the copy completes.
