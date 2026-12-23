@@ -6,6 +6,8 @@
 // first (OffloadingReclaimer, layered over one of the others). What came of it
 // is the Effect it returns.
 
+#include <chrono>
+
 #include <ylt/util/tl/expected.hpp>
 
 #include "eviction/policy.h"
@@ -23,10 +25,16 @@ class Reclaimer {
     // depend on the run-wide so_far report (offload caps/OpLog stay serial).
     virtual bool SupportsParallel() const { return false; }
 
+    // Called without the key lock after Apply fails. True asks the evictor to
+    // reacquire the same publication and rebuild its plan before retrying.
+    virtual bool WaitForRetry(ErrorCode, std::chrono::milliseconds) {
+        return false;
+    }
+
     // Takes `plan`'s replicas off the object `hold` holds, under that write
     // lock, which it neither lets go nor uses to reach the route. `so_far` is
-    // what the run has done before this object. An error, from an OpLog
-    // write, means nothing was taken and the run stops.
+    // what the run has done before this object. An error means nothing was
+    // taken; WaitForRetry decides whether the run stops or retries.
     [[nodiscard]] virtual tl::expected<Effect, ErrorCode> Apply(
         metadata::Namespace& ns, const route::WriteGuard& hold,
         const Plan& plan, const Report& so_far) = 0;

@@ -227,6 +227,7 @@ struct OrderedOpLogWriter::Impl {
 #endif
         open_waiting_slots -= count;
         batch_busy = true;
+        slot_cv.notify_all();
     }
 
     // Called with mutex held. Extracting nodes avoids allocating while
@@ -316,6 +317,7 @@ struct OrderedOpLogWriter::Impl {
             waiters = TakeAllWaiters();
         }
         cv.notify_all();
+        slot_cv.notify_all();
         CompleteWaiters(std::move(waiters), error);
         if (callback) {
             callback(*state);
@@ -328,6 +330,7 @@ struct OrderedOpLogWriter::Impl {
     std::optional<OrderedOpLogWriterTerminalState> terminal_state;
     mutable std::mutex mutex;
     std::condition_variable cv;
+    std::condition_variable slot_cv;
     bool accepting{true};
     bool running{false};
     bool stop_requested{false};
@@ -472,6 +475,7 @@ OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
     auto reject_reservation =
         [&](ErrorCode error) -> tl::expected<PendingHandle, ErrorCode> {
         impl_->open_waiting_slots -= reservation.slots_;
+        impl_->slot_cv.notify_all();
         reservation.writer_ = nullptr;
         reservation.id_ = 0;
         reservation.slots_ = 0;
@@ -527,6 +531,7 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
     auto reject_reservation = [&](ErrorCode error)
         -> tl::expected<std::vector<PendingHandle>, ErrorCode> {
         impl_->open_waiting_slots -= reservation.slots_;
+        impl_->slot_cv.notify_all();
         reservation.writer_ = nullptr;
         reservation.id_ = 0;
         reservation.slots_ = 0;
@@ -583,11 +588,22 @@ void OrderedOpLogWriter::Abort(Reservation&& reservation) {
     if (reservation.writer_ == this &&
         impl_->active_reservations.erase(reservation.id_) != 0) {
         impl_->open_waiting_slots -= reservation.slots_;
+        impl_->slot_cv.notify_all();
     }
     reservation.writer_ = nullptr;
     reservation.id_ = 0;
     reservation.slots_ = 0;
     impl_->PublishRuntime();
+}
+
+bool OrderedOpLogWriter::WaitForAvailableSlot(
+    std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(impl_->mutex);
+    return impl_->slot_cv.wait_for(lock, timeout, [this] {
+        return impl_->terminal_state.has_value() || impl_->stop_requested ||
+               !impl_->accepting ||
+               impl_->open_waiting_slots < impl_->config.max_entries_per_batch;
+    });
 }
 
 async_simple::Future<ErrorCode> OrderedOpLogWriter::AwaitDurable(
@@ -869,6 +885,7 @@ void OrderedOpLogWriter::Start() {
                         impl_->PublishRuntime();
                     }
                     impl_->cv.notify_all();
+                    impl_->slot_cv.notify_all();
                     Impl::CompleteWaiters(std::move(waiters), ErrorCode::OK);
                     break;
                 }
@@ -895,6 +912,7 @@ void OrderedOpLogWriter::Start() {
                     impl_->accepting = false;
                     impl_->retry_delay_ms = retry_delay.count();
                     impl_->PublishRuntime();
+                    impl_->slot_cv.notify_all();
                     if (!retry_deadline.has_value() &&
                         impl_->config.retry_timeout.count() > 0) {
                         retry_deadline = std::chrono::steady_clock::now() +
@@ -948,6 +966,7 @@ void OrderedOpLogWriter::Stop() {
                            : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
     impl_->cv.notify_all();
+    impl_->slot_cv.notify_all();
     Impl::CompleteWaiters(std::move(waiters), waiter_error);
     if (worker) return;
     if (pool_to_stop) {

@@ -113,6 +113,7 @@ class HaJournal {
     void Stop();
 
     tl::expected<Reservation, ErrorCode> Reserve(size_t count = 1);
+    bool WaitForAvailableSlot(std::chrono::milliseconds timeout);
     tl::expected<uint64_t, ErrorCode> Append(
         OpLogEntry entry, DurableCallback on_durable = nullptr);
 

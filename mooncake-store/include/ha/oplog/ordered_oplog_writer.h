@@ -97,6 +97,9 @@ class OrderedOpLogWriter {
         Reservation&& reservation, std::vector<OpLogEntry> entries,
         DurableCallback callback);
     void Abort(Reservation&& reservation);
+    // True reports a capacity or lifecycle change, not a reserved slot; the
+    // caller must still Reserve and handle losing a race for capacity.
+    bool WaitForAvailableSlot(std::chrono::milliseconds timeout);
 
     // Return a future for durability, independently of callback completion,
     // without blocking the calling thread. An already-covered sequence is

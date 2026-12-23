@@ -250,6 +250,35 @@ OpLogEntry MakeEntry(std::string key = "key", std::string payload = "value") {
     return entry;
 }
 
+std::unique_ptr<OrderedOpLogWriter> MakeSlotTestWriter(FakeBatchWriter& storage,
+                                                       size_t max_entries) {
+    return std::make_unique<OrderedOpLogWriter>(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = max_entries},
+        [&storage](const OpLogBatchRecord& batch,
+                   const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+}
+
+std::future<bool> WaitForSlot(OrderedOpLogWriter& writer) {
+    return std::async(std::launch::async, [&writer] {
+        return writer.WaitForAvailableSlot(std::chrono::seconds(5));
+    });
+}
+
+void CommitTwoBlockedBatches(OrderedOpLogWriter& writer,
+                             FakeBatchWriter& storage) {
+    for (int i = 0; i < 2; ++i) {
+        auto reservation = writer.Reserve();
+        ASSERT_TRUE(reservation.has_value());
+        ASSERT_TRUE(writer
+                        .Commit(std::move(*reservation),
+                                MakeEntry(std::to_string(i)), {})
+                        .has_value());
+        if (i == 0) ASSERT_TRUE(storage.WaitForBlockedWrite());
+    }
+}
+
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
 bool WaitForMetric(const std::function<bool()>& predicate) {
     for (int i = 0; i < 100; ++i) {
@@ -774,6 +803,95 @@ TEST(OrderedOpLogWriterMetricsTest,
     EXPECT_EQ(metrics.get_writer_runtime().durable_sequence, 20);
     replacement.Stop();
     EXPECT_FALSE(metrics.get_writer_runtime().accepting);
+}
+
+TEST(OrderedOpLogWriterSlotWaitTest, CapacityReleaseEventsWakeWaiters) {
+    {
+        FakeBatchWriter storage;
+        auto writer = MakeSlotTestWriter(storage, 1);
+        auto held = writer->Reserve();
+        ASSERT_TRUE(held.has_value());
+        EXPECT_FALSE(
+            writer->WaitForAvailableSlot(std::chrono::milliseconds(1)));
+        auto waiter = WaitForSlot(*writer);
+        writer->Abort(std::move(*held));
+        EXPECT_TRUE(waiter.get());
+        {
+            auto reservation = writer->Reserve();
+            ASSERT_TRUE(reservation.has_value());
+            waiter = WaitForSlot(*writer);
+        }
+        EXPECT_TRUE(waiter.get());
+
+        held = writer->Reserve();
+        ASSERT_TRUE(held.has_value());
+        waiter = WaitForSlot(*writer);
+        writer->Stop();
+        EXPECT_TRUE(waiter.get());
+    }
+    {
+        FakeBatchWriter storage;
+        auto writer = MakeSlotTestWriter(storage, 2);
+        auto held = writer->ReserveBatch(2);
+        ASSERT_TRUE(held.has_value());
+        auto waiter = WaitForSlot(*writer);
+        EXPECT_EQ(writer->Commit(std::move(*held), MakeEntry(), {}).error(),
+                  ErrorCode::INVALID_PARAMS);
+        EXPECT_TRUE(waiter.get());
+    }
+}
+
+TEST(OrderedOpLogWriterSlotWaitTest, SealingNextBatchWakesWaiter) {
+    FakeBatchWriter storage;
+    storage.BlockWrites();
+    auto writer = MakeSlotTestWriter(storage, 1);
+    writer->Start();
+    CommitTwoBlockedBatches(*writer, storage);
+    auto waiter = WaitForSlot(*writer);
+    storage.UnblockWrites();
+    EXPECT_TRUE(waiter.get());
+    writer->Stop();
+}
+
+TEST(OrderedOpLogWriterSlotWaitTest, WriterStateChangesWakeWaiters) {
+    for (const auto& [error, failures] : {
+             std::pair{ErrorCode::ETCD_TRANSACTION_FAIL, 1},
+             std::pair{ErrorCode::INVALID_PARAMS, 1},
+             std::pair{ErrorCode::PERSISTENT_FAIL, 100000},
+             std::pair{ErrorCode::PERSISTENT_FAIL, 1},
+         }) {
+        const bool recovery =
+            error == ErrorCode::PERSISTENT_FAIL && failures == 1;
+        FakeBatchWriter storage;
+        storage.BlockWrites();
+        storage.FailNextWrites(failures, error);
+        auto writer = MakeSlotTestWriter(storage, 1);
+        writer->Start();
+        CommitTwoBlockedBatches(*writer, storage);
+        auto waiter = WaitForSlot(*writer);
+        storage.UnblockWrites();
+        if (recovery) {
+            ASSERT_TRUE(storage.WaitForWrites(1));
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!writer->IsAccepting() &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            EXPECT_TRUE(writer->IsAccepting());
+            EXPECT_EQ(writer->LastError(), ErrorCode::OK);
+            EXPECT_FALSE(writer->GetTerminalState().has_value());
+        }
+        EXPECT_TRUE(waiter.get());
+        if (error != ErrorCode::PERSISTENT_FAIL) {
+            ASSERT_TRUE(writer->GetTerminalState().has_value());
+            EXPECT_EQ(writer->GetTerminalState()->error, error);
+        } else if (!recovery) {
+            EXPECT_FALSE(writer->IsAccepting());
+            EXPECT_EQ(writer->LastError(), ErrorCode::PERSISTENT_FAIL);
+        }
+        writer->Stop();
+    }
 }
 
 TEST(OrderedOpLogWriterAdmissionTest, AbortLeavesNoSequenceGap) {

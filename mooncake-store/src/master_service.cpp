@@ -309,6 +309,14 @@ struct MasterService::MemoryEviction {
        public:
         explicit OpLogReclaimer(MasterService& service) : service_(service) {}
 
+        bool WaitForRetry(ErrorCode error,
+                          std::chrono::milliseconds timeout) override {
+            if (error != ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
+                return false;
+            }
+            return service_.ha_journal_.WaitForAvailableSlot(timeout);
+        }
+
         tl::expected<eviction::Effect, ErrorCode> Apply(
             metadata::Namespace& ns, const route::WriteGuard& hold,
             const eviction::Plan& plan, const eviction::Report&) override {
@@ -324,11 +332,23 @@ struct MasterService::MemoryEviction {
             // consumed reservation cannot strand REMOVED replicas.
             auto reservation = service_.ReserveBatchOpLogSlot();
             if (!reservation) {
-                LOG(WARNING)
-                    << "Eviction: OpLog reservation failed for key=" << key
-                    << ", err=" << static_cast<int>(reservation.error())
-                    << ", stopping eviction scan";
-                return tl::make_unexpected(reservation.error());
+                const ErrorCode error = reservation.error();
+                if (error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
+                    LOG_EVERY_N(WARNING, 100)
+                        << "Eviction: OpLog queue full for key="
+                        << hold.ref().key << ", err=" << static_cast<int>(error)
+                        << ", waiting for capacity";
+                    VLOG(1)
+                        << "Eviction: OpLog queue full for key="
+                        << hold.ref().key << ", err=" << static_cast<int>(error)
+                        << ", waiting for capacity";
+                } else {
+                    LOG(WARNING)
+                        << "Eviction: OpLog reservation failed for key=" << key
+                        << ", err=" << static_cast<int>(error)
+                        << ", stopping eviction scan";
+                }
+                return tl::make_unexpected(error);
             }
             std::vector<ReplicaID> removed_ids;
             metadata.VisitReplicas(in_plan, [&removed_ids](Replica& replica) {

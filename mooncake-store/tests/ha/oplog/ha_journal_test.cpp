@@ -174,6 +174,7 @@ TEST(HaJournalTest, StandaloneDisabledIsNoOp) {
     EXPECT_EQ(fut.value(), ErrorCode::OK);
 
     EXPECT_EQ(journal.Reserve().error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_FALSE(journal.WaitForAvailableSlot(std::chrono::milliseconds(0)));
     EXPECT_EQ(
         journal.Append(MakeEntry(OpType::PUT_END, "default", "k1")).error(),
         ErrorCode::INVALID_PARAMS);
@@ -194,6 +195,7 @@ TEST(HaJournalTest, EnabledWithoutBackendFailsClosed) {
     EXPECT_FALSE(journal.IsActive());
 
     EXPECT_EQ(journal.Reserve().error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_FALSE(journal.WaitForAvailableSlot(std::chrono::milliseconds(0)));
     EXPECT_EQ(
         journal.Append(MakeEntry(OpType::PUT_END, "default", "k1")).error(),
         ErrorCode::INTERNAL_ERROR);
@@ -342,6 +344,41 @@ TEST(HaJournalTest, ReservationSlotCountMismatchReleasesSlots) {
               std::future_status::ready);
     EXPECT_EQ(durable_future.get(), ErrorCode::OK);
 
+    journal.Stop();
+}
+
+TEST(HaJournalTest, WaitForAvailableSlotForwardsTimeoutWakeAndStop) {
+    auto backend = std::make_shared<InMemoryHaKvBackend>();
+    HaJournalConfig cfg;
+    cfg.enabled = true;
+    cfg.cluster_id = "test_cluster";
+    cfg.max_entries_per_batch = 1;
+    HaJournal journal(cfg);
+    ASSERT_EQ(journal.Initialize(backend), ErrorCode::OK);
+
+    std::future<bool> waiter;
+    {
+        auto held = journal.Reserve();
+        ASSERT_TRUE(held.has_value());
+        EXPECT_FALSE(
+            journal.WaitForAvailableSlot(std::chrono::milliseconds(1)));
+        waiter = std::async(std::launch::async, [&journal] {
+            return journal.WaitForAvailableSlot(std::chrono::seconds(5));
+        });
+    }
+    ASSERT_EQ(waiter.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_TRUE(waiter.get());
+
+    auto held = journal.Reserve();
+    ASSERT_TRUE(held.has_value());
+    waiter = std::async(std::launch::async, [&journal] {
+        return journal.WaitForAvailableSlot(std::chrono::seconds(5));
+    });
+    journal.Stop();
+    ASSERT_EQ(waiter.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_TRUE(waiter.get());
     journal.Stop();
 }
 

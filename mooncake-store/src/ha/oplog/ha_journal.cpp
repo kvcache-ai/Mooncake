@@ -291,6 +291,13 @@ tl::expected<HaJournal::Reservation, ErrorCode> HaJournal::Reserve(
     return Reservation(this, std::move(inner.value()), count);
 }
 
+bool HaJournal::WaitForAvailableSlot(std::chrono::milliseconds timeout) {
+    if (!config_.enabled || !ordered_oplog_writer_) {
+        return false;
+    }
+    return ordered_oplog_writer_->WaitForAvailableSlot(timeout);
+}
+
 tl::expected<uint64_t, ErrorCode> HaJournal::Append(
     OpLogEntry entry, DurableCallback on_durable) {
     if (!config_.enabled) {
