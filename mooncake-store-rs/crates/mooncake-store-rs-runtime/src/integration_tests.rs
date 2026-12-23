@@ -642,7 +642,7 @@ fn dummy_rpc_returns_timeout_instead_of_hanging() {
 
 #[test]
 fn dummy_failed_unregister_keeps_region_for_retry() {
-    fn run(label: &str, stop_grpc: bool) -> (usize, usize, usize) {
+    fn run(label: &str, stop_grpc: bool) -> (usize, usize, usize, usize) {
         let size = 4096;
         let transport = Arc::new(TestTransport::new(&format!("{label}-segment")));
         let dispatcher = Arc::new(
@@ -672,6 +672,7 @@ fn dummy_failed_unregister_keeps_region_for_retry() {
         let counts = |server: &DummyStoreServerHandle| {
             (
                 session.registered_region_count_for_test(),
+                session.pending_unregister_count_for_test(),
                 server.region_count_for_test(),
                 transport.registered_memory_count() - base,
             )
@@ -681,9 +682,9 @@ fn dummy_failed_unregister_keeps_region_for_retry() {
         session
             .register_buffer(ptr, size)
             .expect("shared region should register");
-        assert_eq!(counts(&server), (1, 1, 1));
+        assert_eq!(counts(&server), (1, 0, 1, 1));
 
-        // Size mismatch must not drop the region from the client ledger.
+        // Size mismatch must not drop the active region from the client ledger.
         let mismatch = session
             .unregister_buffer(ptr, Some(size * 2))
             .expect_err("size mismatch should return an error");
@@ -693,7 +694,7 @@ fn dummy_failed_unregister_keeps_region_for_retry() {
         );
         assert_eq!(
             counts(&server),
-            (1, 1, 1),
+            (1, 0, 1, 1),
             "size mismatch should keep region registered"
         );
 
@@ -706,6 +707,24 @@ fn dummy_failed_unregister_keeps_region_for_retry() {
             assert!(
                 matches!(first, Err(StoreError::Transport(_))),
                 "expected transport error when gRPC listener is stopped, got {first:?}"
+            );
+            // The buffer must immediately stop being visible to active operations.
+            let write = session.batch_put_from(&[("k".to_string(), ptr, size)], None, None);
+            assert!(
+                matches!(write, Err(StoreError::Allocator(_))),
+                "unregistered buffer should immediately be invisible, got {write:?}"
+            );
+            let retry_mismatch = session
+                .unregister_buffer(ptr, Some(size * 2))
+                .expect_err("size mismatch on retry should return an error");
+            assert!(
+                matches!(retry_mismatch, StoreError::Allocator(_)),
+                "unexpected retry mismatch error: {retry_mismatch}"
+            );
+            assert_eq!(
+                counts(&server),
+                (0, 1, 1, 1),
+                "size mismatch on retry should keep pending region alive"
             );
             let retry = session.unregister_buffer(ptr, Some(size));
             assert!(
@@ -722,8 +741,89 @@ fn dummy_failed_unregister_keeps_region_for_retry() {
         after_unregister
     }
 
-    assert_eq!(run("control-grpc-up", false), (0, 0, 0));
-    assert_eq!(run("fault-grpc-down", true), (1, 1, 1));
+    assert_eq!(run("control-grpc-up", false), (0, 0, 0, 0));
+    assert_eq!(run("fault-grpc-down", true), (0, 1, 1, 1));
+}
+
+#[test]
+fn dummy_pending_unregister_retry_and_close_release_cleanly() {
+    let size = 4096;
+    let label = "pending-unregister-recovery";
+    let transport = Arc::new(TestTransport::new(&format!("{label}-segment")));
+    let dispatcher = Arc::new(
+        StoreDispatcher::spawn(
+            build_client_with_metadata_and_transport(
+                label,
+                Arc::new(InMemoryMetadataBackend::new()),
+                transport.clone(),
+                ClientLifecycleState::Active,
+            ),
+            label,
+        )
+        .expect("dispatcher should spawn"),
+    );
+    dispatcher
+        .register_local_memory()
+        .expect("local memory should register");
+    let server = start_dummy_store_server(dispatcher, &bind_addr(), label)
+        .expect("dummy server should start");
+    let session =
+        DummySession::connect_with_rpc_timeout(server.address(), label, Duration::from_millis(250))
+            .expect("dummy session should connect");
+    let base = transport.registered_memory_count();
+    let counts = || {
+        (
+            session.registered_region_count_for_test(),
+            session.pending_unregister_count_for_test(),
+            server.region_count_for_test(),
+            transport.registered_memory_count() - base,
+        )
+    };
+
+    let ptr = crate::allocate_shared_region(size).expect("shared region should allocate");
+    session
+        .register_buffer(ptr, size)
+        .expect("shared region should register");
+    assert_eq!(counts(), (1, 0, 1, 1));
+
+    // First two unregister RPCs fail; region is immediately removed from active
+    // visibility while its pending lifetime survives across retries.
+    server.fail_next_unregister_for_test(2);
+    let first = session.unregister_buffer(ptr, Some(size));
+    assert!(matches!(first, Err(StoreError::Transport(_))));
+    assert_eq!(counts(), (0, 1, 1, 1));
+    let write = session.batch_put_from(&[("k".to_string(), ptr, size)], None, None);
+    assert!(
+        matches!(write, Err(StoreError::Allocator(_))),
+        "buffer must be invisible immediately after unregister starts, got {write:?}"
+    );
+    let second = session.unregister_buffer(ptr, Some(size));
+    assert!(matches!(second, Err(StoreError::Transport(_))));
+    assert_eq!(counts(), (0, 1, 1, 1));
+
+    // Third attempt succeeds and drops the pending region cleanly.
+    assert_eq!(
+        session
+            .unregister_buffer(ptr, Some(size))
+            .expect("retry unregister should succeed"),
+        0
+    );
+    assert_eq!(counts(), (0, 0, 0, 0));
+
+    // close() also retries pending unregisters left behind by a failed RPC.
+    session
+        .register_buffer(ptr, size)
+        .expect("shared region should re-register");
+    assert_eq!(counts(), (1, 0, 1, 1));
+    server.fail_next_unregister_for_test(1);
+    let failed = session.unregister_buffer(ptr, Some(size));
+    assert!(matches!(failed, Err(StoreError::Transport(_))));
+    assert_eq!(counts(), (0, 1, 1, 1));
+    session.close();
+    assert_eq!(counts(), (0, 0, 0, 0));
+
+    crate::free_shared_region(ptr).expect("client mapping should free");
+    server.shutdown().expect("dummy server should stop");
 }
 
 #[test]

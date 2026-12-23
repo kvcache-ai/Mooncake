@@ -27,7 +27,7 @@ pub struct DummySession {
     hot_cache_socket_path: PathBuf,
     client_id: DummyClientId,
     rpc_timeout: Duration,
-    registered_regions: Mutex<BTreeMap<usize, RegisteredRegion>>,
+    registered_regions: Mutex<RegionLedger>,
     hot_cache_region: Mutex<Option<OwnedMappedRegion>>,
 }
 
@@ -63,6 +63,62 @@ impl<F: FnOnce() -> Result<()>> Drop for HotCachePins<F> {
 struct RegisteredRegion {
     region_id: u64,
     requested_len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PendingUnregister {
+    buffer_ptr: usize,
+    region: RegisteredRegion,
+    generation: u64,
+}
+
+/// Tracks active registrations separately from regions pending unregister RPCs.
+/// Removing a buffer from `active` immediately makes it invisible to operations,
+/// while `pending_unregisters` keeps the region metadata alive for retries and
+/// `close()` until the server responds.
+#[derive(Default)]
+struct RegionLedger {
+    active: BTreeMap<usize, RegisteredRegion>,
+    pending_unregisters: BTreeMap<u64, PendingUnregister>,
+    next_pending_generation: u64,
+}
+
+impl RegionLedger {
+    fn insert_pending(&mut self, buffer_ptr: usize, region: RegisteredRegion) -> u64 {
+        let generation = self.next_pending_generation;
+        self.next_pending_generation = self.next_pending_generation.wrapping_add(1);
+        self.pending_unregisters.insert(
+            region.region_id,
+            PendingUnregister {
+                buffer_ptr,
+                region,
+                generation,
+            },
+        );
+        generation
+    }
+
+    fn remove_pending_if_matching(&mut self, region_id: u64, generation: u64) {
+        if self
+            .pending_unregisters
+            .get(&region_id)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            self.pending_unregisters.remove(&region_id);
+        }
+    }
+}
+
+fn validate_unregister_size(region: RegisteredRegion, size: Option<usize>) -> Result<()> {
+    if let Some(size) = size {
+        if size != region.requested_len {
+            return Err(StoreError::Allocator(format!(
+                "registered buffer size mismatch: requested={size} actual={}",
+                region.requested_len
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl DummySession {
@@ -115,7 +171,7 @@ impl DummySession {
             hot_cache_socket_path: hot_cache_ipc_socket_path(server_addr, &worker_scope),
             client_id: DummyClientId::new(),
             rpc_timeout,
-            registered_regions: Mutex::new(BTreeMap::new()),
+            registered_regions: Mutex::new(RegionLedger::default()),
             hot_cache_region: Mutex::new(None),
         };
         session.try_map_hot_cache();
@@ -127,14 +183,22 @@ impl DummySession {
     }
 
     pub fn close(&self) {
-        let pointers = self
-            .registered_regions
-            .lock()
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
-        for pointer in pointers {
-            let _ = self.unregister_buffer(pointer, None);
+        let pending = {
+            let mut regions = self.registered_regions.lock();
+            // Immediately remove all active regions so they stop being visible
+            // before sending unregister RPCs.
+            let active = std::mem::take(&mut regions.active);
+            for (buffer_ptr, region) in active {
+                regions.insert_pending(buffer_ptr, region);
+            }
+            regions
+                .pending_unregisters
+                .values()
+                .map(|entry| (entry.region, entry.generation))
+                .collect::<Vec<_>>()
+        };
+        for (region, generation) in pending {
+            let _ = self.send_unregister_region(region, generation);
         }
         let _ = self.hot_cache_region.lock().take();
     }
@@ -256,7 +320,7 @@ impl DummySession {
 
         let mut regions = self.registered_regions.lock();
         use std::collections::btree_map::Entry;
-        match regions.entry(buffer_ptr) {
+        match regions.active.entry(buffer_ptr) {
             Entry::Occupied(_) => Err(StoreError::Allocator(format!(
                 "buffer {buffer_ptr:#x} is already registered"
             ))),
@@ -265,28 +329,41 @@ impl DummySession {
                     region_id: registration.region_id,
                     requested_len: registration.requested_len,
                 });
+                // Clear any stale pending unregister for this same region_id now
+                // that the server has installed the replacement mapping.
+                regions.pending_unregisters.remove(&registration.region_id);
                 Ok(0)
             }
         }
     }
 
     pub fn unregister_buffer(&self, buffer_ptr: usize, size: Option<usize>) -> Result<i32> {
-        let region = self
-            .registered_regions
-            .lock()
-            .get(&buffer_ptr)
-            .copied()
-            .ok_or_else(|| {
-                StoreError::NotFound(format!("buffer {buffer_ptr:#x} is not registered"))
-            })?;
-        if let Some(size) = size {
-            if size != region.requested_len {
-                return Err(StoreError::Allocator(format!(
-                    "registered buffer size mismatch: requested={size} actual={}",
-                    region.requested_len
+        let (region, generation) = {
+            let mut regions = self.registered_regions.lock();
+            if let Some(&active) = regions.active.get(&buffer_ptr) {
+                validate_unregister_size(active, size)?;
+                // Remove from active immediately so the buffer stops being visible,
+                // while keeping its lifetime separate for subsequent RPC retries.
+                regions.active.remove(&buffer_ptr);
+                let generation = regions.insert_pending(buffer_ptr, active);
+                (active, generation)
+            } else if let Some(&pending) = regions
+                .pending_unregisters
+                .values()
+                .find(|entry| entry.buffer_ptr == buffer_ptr)
+            {
+                validate_unregister_size(pending.region, size)?;
+                (pending.region, pending.generation)
+            } else {
+                return Err(StoreError::NotFound(format!(
+                    "buffer {buffer_ptr:#x} is not registered"
                 )));
             }
-        }
+        };
+        self.send_unregister_region(region, generation)
+    }
+
+    fn send_unregister_region(&self, region: RegisteredRegion, generation: u64) -> Result<i32> {
         let request = pb::UnregisterRegionRequest {
             client_id_hi: self.client_id.high,
             client_id_lo: self.client_id.low,
@@ -296,15 +373,9 @@ impl DummySession {
             .rpc(|mut client| async move { client.unregister_region(request).await })?
             .into_inner()
             .status;
-        // Remove the entry only after the server has answered and only if it still
-        // refers to the unregistered region, so failed RPCs remain retryable.
-        let mut regions = self.registered_regions.lock();
-        if regions
-            .get(&buffer_ptr)
-            .is_some_and(|current| current.region_id == region.region_id)
-        {
-            regions.remove(&buffer_ptr);
-        }
+        self.registered_regions
+            .lock()
+            .remove_pending_if_matching(region.region_id, generation);
         Ok(status)
     }
 
@@ -668,7 +739,12 @@ impl DummySession {
 
     #[cfg(test)]
     pub(crate) fn registered_region_count_for_test(&self) -> usize {
-        self.registered_regions.lock().len()
+        self.registered_regions.lock().active.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_unregister_count_for_test(&self) -> usize {
+        self.registered_regions.lock().pending_unregisters.len()
     }
 
     fn try_map_hot_cache(&self) {
@@ -886,7 +962,12 @@ impl DummySession {
     }
 
     fn ensure_region_registered(&self, base_ptr: usize) -> Result<()> {
-        if self.registered_regions.lock().contains_key(&base_ptr) {
+        if self
+            .registered_regions
+            .lock()
+            .active
+            .contains_key(&base_ptr)
+        {
             return Ok(());
         }
         Err(StoreError::Allocator(format!(

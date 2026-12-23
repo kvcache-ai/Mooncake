@@ -3,6 +3,8 @@ use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -38,6 +40,8 @@ pub struct DummyStoreServerHandle {
     hot_cache_threads: Vec<JoinHandle<()>>,
     #[cfg(test)]
     test_dispatcher: Arc<StoreDispatcher>,
+    #[cfg(test)]
+    test_fail_unregister: Arc<AtomicUsize>,
 }
 
 impl DummyStoreServerHandle {
@@ -62,6 +66,11 @@ impl DummyStoreServerHandle {
     #[cfg(test)]
     pub(crate) fn region_count_for_test(&self) -> usize {
         self.test_dispatcher.region_count_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_unregister_for_test(&self, count: usize) {
+        self.test_fail_unregister.store(count, Ordering::SeqCst);
     }
 
     pub fn shutdown(mut self) -> Result<(), StoreError> {
@@ -283,7 +292,13 @@ pub fn start_dummy_store_server(
 ) -> Result<DummyStoreServerHandle, StoreError> {
     let client = Arc::new(client.fork_with_scope(worker_scope.to_string())?);
     let shutdown_flag = Arc::new(AtomicBool::new(false));
-    let context = Arc::new(DummyStoreContext { client });
+    #[cfg(test)]
+    let test_fail_unregister = Arc::new(AtomicUsize::new(0));
+    let context = Arc::new(DummyStoreContext {
+        client,
+        #[cfg(test)]
+        fail_unregister: test_fail_unregister.clone(),
+    });
     let advertised_host = context.client.run(|client| client.get_hostname()).ok();
     let socket_addr_aliases = socket_addr_aliases(bind_addr, advertised_host.as_deref());
 
@@ -407,11 +422,15 @@ pub fn start_dummy_store_server(
         hot_cache_threads,
         #[cfg(test)]
         test_dispatcher: context.client.clone(),
+        #[cfg(test)]
+        test_fail_unregister,
     })
 }
 
 struct DummyStoreContext {
     client: Arc<StoreDispatcher>,
+    #[cfg(test)]
+    fail_unregister: Arc<AtomicUsize>,
 }
 
 impl DummyStoreContext {
@@ -641,6 +660,17 @@ impl pb::dummy_store_service_server::DummyStoreService for GrpcDummyStoreService
         &self,
         request: Request<pb::UnregisterRegionRequest>,
     ) -> Result<Response<pb::StatusReply>, Status> {
+        #[cfg(test)]
+        if self
+            .context
+            .fail_unregister
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(Status::unavailable("injected unregister failure"));
+        }
         let request = request.into_inner();
         let client_id = request_client_id(request.client_id_hi, request.client_id_lo);
         let status = match self
