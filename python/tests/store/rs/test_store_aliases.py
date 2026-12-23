@@ -8,6 +8,21 @@ import types
 import pytest
 
 
+@pytest.mark.parametrize("statuses, code", [([0, 0], 0), ([0, -1], -1)])
+def test_batch_put_from_status_comparisons(store_module, statuses, code):
+    store = object.__new__(store_module.MooncakeDistributedStore)
+    store._invoke = lambda *args, **kwargs: statuses
+
+    result = store.batch_put_from([("a", 10, 3), ("b", 20, 4)])
+
+    assert result == statuses
+    assert result != [1, 1]
+    assert result == code
+    assert not (result != code)
+    assert not (code != result)
+    assert (result != 0) == (code != 0)
+
+
 def test_snapshot_backend_keeps_strict_io_and_per_key_groups(store_module):
     from mooncake.store.rs.weight.backend import StoreBackend, _SnapshotWriteConfig
     from mooncake.reshard.weight.store import WeightStoreError

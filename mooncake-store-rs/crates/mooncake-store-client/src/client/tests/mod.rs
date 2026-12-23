@@ -11222,6 +11222,7 @@ fn batch_get_into_small_scratch_uses_full_window_and_falls_back_on_oversized() {
         .build(test_future_expiry_ms())
         .expect("writer build should succeed");
     let reader = StoreClientBuilder::new(metadata, "reader-get-chunk-size")
+        .request_timeout(Duration::from_millis(250))
         .state(ClientLifecycleState::Active)
         .label("pool", "pool-a")
         .label("storage", "false")
@@ -11284,6 +11285,27 @@ fn batch_get_into_small_scratch_uses_full_window_and_falls_back_on_oversized() {
     assert_eq!(m0, p0);
     assert_eq!(m_big, p_big);
     assert_eq!(m2, p2);
+
+    // Temporary exhaustion must not register each destination as a fallback.
+    let held = reader
+        .state
+        .lock()
+        .memory_ref()
+        .unwrap()
+        .plan_scratch(&[128])
+        .unwrap();
+    let before = reader_transport.submitted_batch_sizes();
+    let error = reader
+        .batch_get_into(&mut [GetRequest::new("g-0", &mut b0)])
+        .unwrap_err();
+    assert!(error.to_string().contains("scratch"));
+    assert_eq!(reader_transport.submitted_batch_sizes(), before);
+    drop(held);
+    b0.fill(0);
+    reader
+        .batch_get_into(&mut [GetRequest::new("g-0", &mut b0)])
+        .unwrap();
+    assert_eq!(b0, p0);
 }
 
 #[test]
@@ -21523,7 +21545,7 @@ fn batch_put_from_rejects_stale_route_when_readable_filter_excludes_replica_owne
 }
 
 #[test]
-fn embedded_wrh_is_exist_evicts_stale_route_before_batch_put_from_recreate() {
+fn embedded_wrh_is_exist_preserves_suspect_route_until_explicit_remove() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let dead_transport = Arc::new(TestTransport::new("embedded-evict-dead-segment"));
     let writer_transport = Arc::new(dead_transport.peer("embedded-evict-writer-segment"));
@@ -21555,15 +21577,16 @@ fn embedded_wrh_is_exist_evicts_stale_route_before_batch_put_from_recreate() {
         .expect("writer memory should register");
     wait_for_membership_convergence(&[&dead_store, &writer]);
 
+    let key = "embedded-evict-key";
     let initial_data = b"embedded-evict-initial-data";
     let policy = ReplicationPolicy::new()
         .prefer_local(false)
         .preferred_storage_owner(dead_store.runtime_id().storage_key());
     dead_store
-        .put_with_policy("embedded-evict-key", initial_data, &policy)
+        .put_with_policy(key, initial_data, &policy)
         .expect("initial put should succeed");
     let initial_route = writer
-        .query_route("embedded-evict-key")
+        .query_route(key)
         .expect("initial route lookup should succeed")
         .expect("initial route should exist");
 
@@ -21577,36 +21600,44 @@ fn embedded_wrh_is_exist_evicts_stale_route_before_batch_put_from_recreate() {
     writer
         .register_buffer(replacement.as_ptr() as *mut c_void, replacement.len())
         .expect("replacement source should register");
-    let duplicate = writer
-        .batch_put_from(&[PutFromRequest::new(
-            "embedded-evict-key",
-            replacement.as_ptr().cast(),
-            replacement.len(),
-        )])
-        .expect_err("unreadable stale route must reject duplicate put");
-    assert!(matches!(duplicate, StoreError::Conflict(_)));
+    let requests = [PutFromRequest::new(
+        key,
+        replacement.as_ptr().cast(),
+        replacement.len(),
+    )];
+    assert!(matches!(
+        writer.batch_put_from(&requests),
+        Err(StoreError::Conflict(_))
+    ));
 
-    assert!(
-        !writer
-            .is_exist("embedded-evict-key")
-            .expect("is_exist should succeed"),
-        "is_exist should evict an unreadable embedded WRH route"
-    );
+    assert!(!writer.is_exist(key).expect("is_exist should succeed"));
     mooncake_store_route::update_readable_filter(&namespace, None);
 
+    // A stale membership snapshot must not turn a read miss into permission to overwrite.
+    assert!(writer
+        .is_exist(key)
+        .expect("route should be readable again"));
+    assert!(matches!(
+        writer.batch_put_from(&requests),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        writer.query_route(key).unwrap().as_ref(),
+        Some(&initial_route)
+    );
+    assert_eq!(writer.get(key).unwrap(), initial_data);
+
+    writer
+        .remove(key, true)
+        .expect("explicit remove should succeed");
+    assert!(!writer.is_exist(key).unwrap());
     let recreated = writer
-        .batch_put_from(&[PutFromRequest::new(
-            "embedded-evict-key",
-            replacement.as_ptr().cast(),
-            replacement.len(),
-        )])
-        .expect("batch put should recreate the evicted route");
+        .batch_put_from(&requests)
+        .expect("batch put should recreate the explicitly removed route");
     assert_eq!(recreated.len(), 1);
     assert!(recreated[0].version > initial_route.version);
     assert_eq!(
-        writer
-            .get("embedded-evict-key")
-            .expect("recreated value should be readable"),
+        writer.get(key).expect("recreated value should be readable"),
         replacement
     );
     writer

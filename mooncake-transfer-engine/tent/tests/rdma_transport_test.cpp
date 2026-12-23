@@ -91,6 +91,20 @@ class RdmaTransportTestPeer {
         return status;
     }
 
+    // Lane 0's route memo, opened and closed the way asyncPostSend does
+    // around a posting round of more than one slice.
+    static void beginRouteRound(Workers& workers) {
+        workers.worker_context_[0].route_memo.active = true;
+    }
+    static void endRouteRound(Workers& workers) {
+        auto& memo = workers.worker_context_[0].route_memo;
+        memo.active = false;
+        if (memo.valid) memo.clear();
+    }
+    static bool routeMemoValid(Workers& workers) {
+        return workers.worker_context_[0].route_memo.valid;
+    }
+
     static void bindTopology(RdmaTransport& transport,
                              std::shared_ptr<Topology> topology) {
         transport.local_topology_ = topology;
@@ -762,6 +776,371 @@ TEST_F(RdmaMluSliceMetadataLifetimeTest,
     ASSERT_TRUE(RdmaTransportTestPeer::generatePostPath(*workers_, &next).ok());
     EXPECT_EQ(next.target_dev_id, 1);
     RdmaTransportTestPeer::releaseSliceQuota(*workers_, &next, 0, 0);
+}
+
+// Points `slice` at `length` bytes of `request`, `offset` in on both sides.
+static void setRouteTestSlice(RdmaSlice& slice, RdmaTask& task,
+                              const Request& request, uint64_t offset,
+                              uint64_t length) {
+    slice.task = &task;
+    slice.source_addr = static_cast<char*>(request.source) + offset;
+    slice.target_addr = request.target_offset + offset;
+    slice.length = length;
+}
+
+TEST_F(RdmaSliceMetadataLifetimeTest, RouteMemoServesSlicesOfTheSameBuffers) {
+    RdmaTask task;
+    task.request = request_;
+    const uint64_t half = request_.length / 2;
+    RdmaSlice first;
+    setRouteTestSlice(first, task, request_, 0, half);
+    RdmaSlice second;
+    setRouteTestSlice(second, task, request_, half, half);
+
+    RdmaTransportTestPeer::beginRouteRound(*workers_);
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &first).ok());
+    EXPECT_TRUE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &second).ok());
+    RdmaTransportTestPeer::endRouteRound(*workers_);
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+
+    // The second slice was served from the memo; it must carry what a fresh
+    // resolution of the same buffers gives.
+    for (auto* slice : {&first, &second}) {
+        ASSERT_GE(slice->source_dev_id, 0);
+        ASSERT_GE(slice->target_dev_id, 0);
+        EXPECT_EQ(slice->source_lkey, 101u + slice->source_dev_id);
+        EXPECT_EQ(slice->target_rkey, 201u + slice->target_dev_id);
+        EXPECT_EQ(slice->source_gpu_ordinal, 0);
+        EXPECT_EQ(slice->target_gpu_ordinal, 0);
+        EXPECT_EQ(slice->target_machine_id, "different-machine");
+        EXPECT_NE(slice->rail_monitor, nullptr);
+    }
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &first, 0, 0);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &second, 0, 0);
+}
+
+TEST_F(RdmaSliceMetadataLifetimeTest, RouteMemoIsIdleOutsideARound) {
+    RdmaTask task;
+    task.request = request_;
+    RdmaSlice slice;
+    setRouteTestSlice(slice, task, request_, 0, request_.length);
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &slice).ok());
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &slice, 0, 0);
+}
+
+// With an overlapping local buffer listed first, a range inside it resolves
+// to that buffer; the memo must not hand it the outer buffer's keys.
+TEST_F(RdmaSliceMetadataLifetimeTest, RouteMemoSkipsOverlappingBuffers) {
+    const uint64_t half = request_.length / 2;
+    ASSERT_TRUE(metadata_->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) {
+                        auto& memory =
+                            std::get<MemorySegmentDesc>(segment.detail);
+                        BufferDesc inner = memory.buffers[0];
+                        inner.length = half;
+                        inner.lkey = {111, 112};
+                        memory.buffers.insert(memory.buffers.begin(), inner);
+                        return Status::OK();
+                    })
+                    .ok());
+    RdmaTask task;
+    task.request = request_;
+    RdmaSlice outer;
+    setRouteTestSlice(outer, task, request_, half, half);
+    RdmaSlice inner;
+    setRouteTestSlice(inner, task, request_, 0, half);
+
+    RdmaTransportTestPeer::beginRouteRound(*workers_);
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &outer).ok());
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &inner).ok());
+    RdmaTransportTestPeer::endRouteRound(*workers_);
+
+    EXPECT_EQ(outer.source_lkey, 101u + outer.source_dev_id);
+    EXPECT_EQ(inner.source_lkey, 111u + inner.source_dev_id);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &outer, 0, 0);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &inner, 0, 0);
+}
+
+// A buffer split into regions resolves its location per slice; the memo
+// must stay out of the way.
+TEST_F(RdmaSliceMetadataLifetimeTest, RouteMemoSkipsBuffersWithRegions) {
+    const uint64_t half = request_.length / 2;
+    ASSERT_TRUE(
+        metadata_->segmentManager()
+            .updateLocal([&](SegmentDesc& segment) {
+                auto& buffer =
+                    std::get<MemorySegmentDesc>(segment.detail).buffers[0];
+                buffer.regions = {{half, gpuLocation()},
+                                  {request_.length - half, gpuLocation()}};
+                return Status::OK();
+            })
+            .ok());
+    RdmaTask task;
+    task.request = request_;
+    RdmaSlice first;
+    setRouteTestSlice(first, task, request_, 0, half);
+    RdmaSlice second;
+    setRouteTestSlice(second, task, request_, half, half);
+
+    RdmaTransportTestPeer::beginRouteRound(*workers_);
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &first).ok());
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &second).ok());
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    RdmaTransportTestPeer::endRouteRound(*workers_);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &first, 0, 0);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &second, 0, 0);
+}
+
+// A slice whose buffers the memo cannot serve drops the memo, so a later
+// slice of the earlier buffers is resolved again instead of reusing hints
+// from before that lookup.
+TEST_F(RdmaSliceMetadataLifetimeTest, RouteMemoIsDroppedByAnUncachedLookup) {
+    std::vector<char> other(4096);
+    const uint64_t other_half = other.size() / 2;
+    ASSERT_TRUE(
+        metadata_->segmentManager()
+            .updateLocal([&](SegmentDesc& segment) {
+                auto& memory = std::get<MemorySegmentDesc>(segment.detail);
+                BufferDesc buffer = memory.buffers[0];
+                buffer.addr = reinterpret_cast<uint64_t>(other.data());
+                buffer.length = other.size();
+                buffer.lkey = {121, 122};
+                buffer.regions = {{other_half, gpuLocation()},
+                                  {other.size() - other_half, gpuLocation()}};
+                memory.buffers.push_back(buffer);
+                return Status::OK();
+            })
+            .ok());
+    RdmaTask task;
+    task.request = request_;
+    const uint64_t half = request_.length / 2;
+    RdmaSlice first;
+    setRouteTestSlice(first, task, request_, 0, half);
+    RdmaSlice uncached;
+    uncached.task = &task;
+    uncached.source_addr = other.data();
+    uncached.target_addr = request_.target_offset;
+    uncached.length = other_half;
+    RdmaSlice again;
+    setRouteTestSlice(again, task, request_, half, half);
+
+    RdmaTransportTestPeer::beginRouteRound(*workers_);
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &first).ok());
+    EXPECT_TRUE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &uncached).ok());
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &again).ok());
+    EXPECT_TRUE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    RdmaTransportTestPeer::endRouteRound(*workers_);
+
+    EXPECT_EQ(first.source_lkey, 101u + first.source_dev_id);
+    EXPECT_EQ(uncached.source_lkey, 121u + uncached.source_dev_id);
+    EXPECT_EQ(again.source_lkey, 101u + again.source_dev_id);
+    for (auto* slice : {&first, &uncached, &again})
+        RdmaTransportTestPeer::releaseSliceQuota(*workers_, slice, 0, 0);
+}
+
+// submitTransferTasks() writes only the fields of a new slice that differ
+// from a newly constructed one, so the slab must construct the slice it hands
+// out even when that memory last held a used slice.
+TEST(RdmaSliceSetupTest, ReusedSliceMemoryComesBackConstructed) {
+    auto& storage = RdmaSliceStorage::Get();
+    auto endpoint_owner = std::make_shared<int>(0);
+    RdmaSlice* used = storage.allocate();
+    ASSERT_NE(used, nullptr);
+    used->next = used;
+    used->retry_count = 3;
+    used->last_fallback_idx = 2;
+    used->failed = true;
+    used->charged_dev = 1;
+    used->posted_dev = 1;
+    used->counted_lane = 0;
+    used->owner_worker = 0;
+    // Shares the owner's control block; never dereferenced.
+    used->ep_weak_ptr = std::shared_ptr<RdmaEndPoint>(endpoint_owner, nullptr);
+    storage.deallocate(used);
+
+    // Take what the slab hands out ahead of the returned block until it
+    // comes back.
+    std::vector<RdmaSlice*> held;
+    RdmaSlice* again = nullptr;
+    for (size_t i = 0; i < (size_t{1} << 16); ++i) {
+        RdmaSlice* slice = storage.allocate();
+        if (slice == used) {
+            again = slice;
+            break;
+        }
+        held.push_back(slice);
+    }
+    ASSERT_EQ(again, used);
+    EXPECT_EQ(again->next, nullptr);
+    EXPECT_EQ(again->retry_count, 0);
+    EXPECT_EQ(again->last_fallback_idx, -1);
+    EXPECT_FALSE(again->failed);
+    EXPECT_EQ(again->charged_dev.load(), -1);
+    EXPECT_EQ(again->posted_dev.load(), -1);
+    EXPECT_EQ(again->counted_lane.load(), -1);
+    EXPECT_EQ(again->owner_worker.load(), -1);
+    EXPECT_EQ(again->completions_owed.load(), 0);
+    EXPECT_TRUE(again->ep_weak_ptr.expired());
+    EXPECT_EQ(again->word, TransferStatusEnum::INITIAL);
+    for (auto* slice : held) storage.deallocate(slice);
+    storage.deallocate(again);
+}
+
+class RdmaMultiSliceSubmitTest : public RdmaSliceMetadataLifetimeTest {
+   protected:
+    static constexpr int kSlices = 4;
+    void SetUp() override {
+        buffer_.resize(kSlices * kMetadataLifetimeBlockSize);
+        RdmaSliceMetadataLifetimeTest::SetUp();
+    }
+};
+
+// The batch and each slice hold one reference to the task, all set before
+// the slices reach a worker, and each slice leaves submit as constructed
+// apart from what the request gives it.
+TEST_F(RdmaMultiSliceSubmitTest, TaskHoldsOneReferencePerSliceAndOneForBatch) {
+    ASSERT_TRUE(transport_.submitTransferTasks(batch_, {request_}).ok());
+    auto* sub_batch = static_cast<RdmaSubBatch*>(batch_);
+    ASSERT_EQ(sub_batch->task_list.size(), 1u);
+    RdmaTask* task = sub_batch->task_list[0];
+    ASSERT_EQ(task->num_slices, kSlices);
+    EXPECT_EQ(task->ref_count.load(), 1 + kSlices);
+    EXPECT_EQ(task->status_word, PENDING);
+    // The task keeps the request fields the RDMA path reads later.
+    EXPECT_EQ(task->request.opcode, request_.opcode);
+    EXPECT_EQ(task->request.source, request_.source);
+    EXPECT_EQ(task->request.target_id, request_.target_id);
+    EXPECT_EQ(task->request.target_offset, request_.target_offset);
+    EXPECT_EQ(task->request.length, request_.length);
+    EXPECT_EQ(task->request.priority, request_.priority);
+    EXPECT_EQ(task->request.deadline_ns, request_.deadline_ns);
+    int seen = 0;
+    uint64_t offset = 0;
+    for (auto* first : sub_batch->slice_chain) {
+        for (auto* slice = first; slice; slice = slice->next) {
+            EXPECT_EQ(slice->task, task);
+            EXPECT_EQ(slice->source_addr,
+                      static_cast<char*>(request_.source) + offset);
+            EXPECT_EQ(slice->target_addr, request_.target_offset + offset);
+            EXPECT_EQ(slice->length, kMetadataLifetimeBlockSize);
+            EXPECT_EQ(slice->word, PENDING);
+            EXPECT_EQ(slice->retry_count, 0);
+            EXPECT_EQ(slice->last_fallback_idx, -1);
+            EXPECT_EQ(slice->charged_dev.load(), -1);
+            EXPECT_EQ(slice->posted_dev.load(), -1);
+            EXPECT_TRUE(slice->ep_weak_ptr.expired());
+            offset += slice->length;
+            ++seen;
+        }
+    }
+    EXPECT_EQ(seen, kSlices);
+    ASSERT_EQ(sub_batch->slices.size(), static_cast<size_t>(kSlices));
+    for (int i = 0; i < kSlices; ++i)
+        EXPECT_EQ(sub_batch->slices[i]->source_addr,
+                  static_cast<char*>(request_.source) +
+                      i * kMetadataLifetimeBlockSize);
+}
+
+class RdmaWorkerChoiceTest : public RdmaSliceMetadataLifetimeTest {
+   protected:
+    static constexpr size_t kSmall = 4096;
+    static constexpr size_t kLarge = 256 * 1024;
+
+    void SetUp() override {
+        RdmaSliceMetadataLifetimeTest::SetUp();
+        ASSERT_TRUE(transport_.freeSubBatch(batch_).ok());
+        RdmaTransportTestPeer::params(transport_)->workers.block_size = 1 << 20;
+        useWorkers(2);
+        ASSERT_TRUE(transport_.allocateSubBatch(batch_, 8).ok());
+    }
+
+    void useWorkers(int count) {
+        RdmaTransportTestPeer::destroyWorkerContexts(*workers_);
+        RdmaTransportTestPeer::params(transport_)->workers.num_workers = count;
+        RdmaTransportTestPeer::makeWorkerContexts(*workers_, count, true);
+    }
+
+    int submitAndGetFirstWorker(const std::vector<size_t>& lengths) {
+        std::vector<Request> requests;
+        for (size_t length : lengths) {
+            requests.push_back(request_);
+            requests.back().length = length;
+        }
+        auto* batch = static_cast<RdmaSubBatch*>(batch_);
+        const size_t first_task = batch->task_list.size();
+        EXPECT_TRUE(transport_.submitTransferTasks(batch_, requests).ok());
+        return firstWorkerOf(batch->task_list[first_task]);
+    }
+
+    int firstWorkerOf(const RdmaTask* task) {
+        for (auto* first : static_cast<RdmaSubBatch*>(batch_)->slice_chain)
+            for (auto* slice = first; slice; slice = slice->next)
+                if (slice->task == task &&
+                    slice->source_addr == task->request.source)
+                    return slice->owner_worker.load();
+        return -1;
+    }
+
+    void finishOneSliceOn(int worker) {
+        RdmaTransportTestPeer::addInflight(*workers_, worker, -1);
+    }
+};
+
+TEST_F(RdmaWorkerChoiceTest, LargeSliceReusesAnIdleWorkerAndLeavesABusyOne) {
+    const int first = submitAndGetFirstWorker({kLarge});
+    finishOneSliceOn(first);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), first);
+    EXPECT_NE(submitAndGetFirstWorker({kLarge}), first);
+}
+
+TEST_F(RdmaWorkerChoiceTest, LargeSlicesUseOneWorkerPerSliceInFlight) {
+    useWorkers(6);
+    const int first = submitAndGetFirstWorker({kLarge});
+    const int second = submitAndGetFirstWorker({kLarge});
+    EXPECT_NE(second, first);
+    finishOneSliceOn(first);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), first);
+    finishOneSliceOn(second);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), second);
+}
+
+TEST_F(RdmaWorkerChoiceTest, SmallSlicesStayOnTheCallersWorker) {
+    const int home = submitAndGetFirstWorker({kSmall});
+    EXPECT_EQ(submitAndGetFirstWorker({kSmall}), home);
+    EXPECT_NE(submitAndGetFirstWorker({kLarge}), home);
+    EXPECT_EQ(submitAndGetFirstWorker({kSmall}), home);
+}
+
+TEST_F(RdmaWorkerChoiceTest, SeveralSlicesStartAtTheCallersWorker) {
+    const int home = submitAndGetFirstWorker({kSmall});
+    RdmaTransportTestPeer::params(transport_)->workers.block_size = 128 * 1024;
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), home);
+}
+
+TEST_F(RdmaWorkerChoiceTest, SmallSliceFollowsALargeOneToTheNextWorker) {
+    const int home = submitAndGetFirstWorker({kSmall});
+    finishOneSliceOn(home);
+    RdmaTransportTestPeer::addInflight(*workers_, 1 - home, 1);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge, kSmall}), home);
+    EXPECT_EQ(
+        firstWorkerOf(static_cast<RdmaSubBatch*>(batch_)->task_list.back()),
+        1 - home);
 }
 
 TEST_F(RdmaSliceMetadataLifetimeTest, AffinityRetryRechargesPinnedNic) {
@@ -5788,18 +6167,36 @@ class RdmaSliceOrphanTest : public RdmaWorkersSharedQpTest {
                       slices_.end());
     }
 
-    // A sub-batch holding exactly `slice`, as submitTransferTasks would leave
-    // it, handed to freeSubBatch().
-    void freeBatchHolding(RdmaSlice* slice) {
+    // A sub-batch holding exactly `slice`, handed to freeSubBatch(). Listed,
+    // the slice is also in `slices`, as submitTransferTasks leaves it;
+    // otherwise it is only on a chain.
+    void freeBatchHolding(RdmaSlice* slice, bool listed = false) {
         Transport::SubBatchRef batch = nullptr;
         ASSERT_TRUE(transport_.allocateSubBatch(batch, 1).ok());
         auto* rdma_batch = dynamic_cast<RdmaSubBatch*>(batch);
         ASSERT_NE(rdma_batch, nullptr);
         rdma_batch->slice_chain.push_back(slice);
+        if (listed) rdma_batch->slices.push_back(slice);
         forgetSlice(slice);
         ASSERT_TRUE(transport_.freeSubBatch(batch).ok());
     }
 };
+
+// The same through the slice array that submitTransferTasks() fills.
+TEST_F(RdmaSliceOrphanTest, AListedSliceStillOwedACompletionIsHeldBack) {
+    auto* slice = postSlice(/*lane=*/0, /*enqueue_ts=*/0);
+    ASSERT_EQ(slice->completions_owed.load(), 1);
+
+    freeBatchHolding(slice, /*listed=*/true);
+    EXPECT_EQ(RdmaTransportTestPeer::orphanSliceCount(transport_), 1u);
+    RdmaTransportTestPeer::reapOrphanSlices(transport_);
+    EXPECT_EQ(RdmaTransportTestPeer::orphanSliceCount(transport_), 1u);
+
+    completeWith(slice, IBV_WC_SUCCESS);
+    EXPECT_EQ(slice->completions_owed.load(), 0);
+    RdmaTransportTestPeer::reapOrphanSlices(transport_);
+    EXPECT_EQ(RdmaTransportTestPeer::orphanSliceCount(transport_), 0u);
+}
 
 // A timeout resolves a slice without waiting for its completion, so the batch
 // can read terminal and be freed while a work request is still live. Returning

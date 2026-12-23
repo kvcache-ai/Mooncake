@@ -48,8 +48,8 @@ void SyncTransferExecutor::finalize() {
 
 TransferExecutorBase::ExecuteResult SyncTransferExecutor::execute(
     size_t local_engine_idx, const std::string& target_adxl_engine_name,
-    hixl::TransferOp operation,
-    const std::vector<Transport::Slice*>& slice_list) {
+    hixl::TransferOp operation, std::vector<Transport::Slice*>& slice_list,
+    const std::shared_ptr<TransferMetadata::SegmentDesc>& target_segment_desc) {
     if (local_engine_idx >= adxl_engines_.size()) {
         LOG(ERROR) << "Invalid local_engine_idx: " << local_engine_idx;
         return {.ret = -1, .status = hixl::FAILED, .retryable = false};
@@ -63,7 +63,7 @@ TransferExecutorBase::ExecuteResult SyncTransferExecutor::execute(
         }
     }
 
-    auto op_descs = buildMergedOpDescs(slice_list);
+    auto op_descs = buildMergedOpDescs(slice_list, target_segment_desc);
 
     auto status =
         engine->TransferSync(target_adxl_engine_name.c_str(), operation,
