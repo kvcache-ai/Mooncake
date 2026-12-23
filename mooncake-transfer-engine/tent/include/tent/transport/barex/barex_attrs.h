@@ -42,6 +42,10 @@ struct Peer {
     int nic{};
     uint32_t rkey{};
 
+    bool sameEndpoint(const Peer& other) const {
+        return port == other.port && nic == other.nic && ip == other.ip;
+    }
+
     std::string encode() const {
         return ip + ":" + std::to_string(port) + ":" + std::to_string(nic) +
                ":" + std::to_string(rkey);
