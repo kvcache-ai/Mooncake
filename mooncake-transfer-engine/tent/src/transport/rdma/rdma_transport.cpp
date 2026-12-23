@@ -192,6 +192,7 @@ static Status convertConfToRdmaParams(std::shared_ptr<Config> conf,
     SET_ENDPOINT(max_qp_wr, params->endpoint.max_qp_wr);
     SET_ENDPOINT(signal_interval, params->endpoint.signal_interval);
     SET_ENDPOINT(max_inline_bytes, params->endpoint.max_inline_bytes);
+    SET_ENDPOINT(enable_notifications, params->endpoint.enable_notifications);
     SET_ENDPOINT(pkey_index, params->endpoint.pkey_index);
     SET_ENDPOINT(hop_limit, params->endpoint.hop_limit);
     SET_ENDPOINT(flow_label, params->endpoint.flow_label);
@@ -418,12 +419,14 @@ Status RdmaTransport::install(std::string& local_segment_name,
     workers_->start();
 
     // Start notification worker thread
-    notify_wakeup_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (notify_wakeup_fd_ < 0)
-        PLOG(WARNING) << "eventfd for the notification worker, polling the "
-                         "notification CQs";
-    notify_worker_running_ = true;
-    notify_worker_ = std::thread(&RdmaTransport::notifyWorkerThread, this);
+    if (params_->endpoint.enable_notifications) {
+        notify_wakeup_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (notify_wakeup_fd_ < 0)
+            PLOG(WARNING) << "eventfd for the notification worker, polling the "
+                             "notification CQs";
+        notify_worker_running_ = true;
+        notify_worker_ = std::thread(&RdmaTransport::notifyWorkerThread, this);
+    }
 
     installed_ = true;
     caps.dram_to_dram = true;
@@ -1142,6 +1145,8 @@ Status RdmaTransport::sendNotification(SegmentID target_id,
     // still reach the peer over the control plane, so they are reported with
     // codes TransferEngineImpl::sendNotification() recognizes as "channel
     // unavailable" rather than as a generic internal error.
+    if (!params_->endpoint.enable_notifications)
+        return Status::RdmaError("RDMA notifications are disabled" LOC_MARK);
     Status failure;
     auto endpoint = getEndpoint(target_id, LOCAL_SEGMENT_ID, &failure);
     if (!endpoint) return notifyStatusForEndpointFailure(failure);

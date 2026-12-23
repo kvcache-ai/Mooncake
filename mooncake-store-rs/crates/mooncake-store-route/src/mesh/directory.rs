@@ -334,6 +334,14 @@ impl EmbeddedWrhRouteDirectory {
         error: &StoreError,
         context: &'static str,
     ) {
+        let error = match error {
+            StoreError::RouteCasUnknown(cause)
+                if matches!(cause.as_ref(), StoreError::Transport(_)) =>
+            {
+                cause.as_ref()
+            }
+            _ => error,
+        };
         maybe_mark_authority_suspect(
             &self.namespace,
             self.membership.as_ref(),
@@ -1473,6 +1481,14 @@ impl EmbeddedWrhRouteDirectory {
                                     resolved[index] = Some(Ok(result));
                                     resolved_authorities[index] = Some(authority.clone());
                                 }
+                                Err(error @ StoreError::RouteCasUnknown(_)) => {
+                                    self.maybe_mark_authority_suspect(
+                                        &authority,
+                                        &error,
+                                        "route_batch_cas_outcome_unknown",
+                                    );
+                                    resolved[index] = Some(Err(error));
+                                }
                                 Err(error) => {
                                     self.maybe_mark_authority_suspect(
                                         &authority,
@@ -1488,6 +1504,16 @@ impl EmbeddedWrhRouteDirectory {
                                     last_errors[index] = Some(error);
                                 }
                             }
+                        }
+                    }
+                    Err(error @ StoreError::RouteCasUnknown(_)) => {
+                        self.maybe_mark_authority_suspect(
+                            &authority,
+                            &error,
+                            "route_batch_cas_outcome_unknown",
+                        );
+                        for index in indices {
+                            resolved[index] = Some(Err(error.clone()));
                         }
                     }
                     Err(error) => {
@@ -2363,13 +2389,23 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
                 .enumerate()
                 .filter_map(|(index, result)| result.is_none().then_some(index))
                 .collect::<Vec<_>>();
-            if !retry_indices.is_empty() {
+            'refresh: {
                 debug!(
                     runtime = %observer.runtime,
                     items = retry_indices.len(),
                     "refreshing live-client snapshot before retrying route authority selection"
                 );
-                let refreshed_candidates = self.authority_candidates_force_refresh(observer)?;
+                let refreshed_candidates = match self.authority_candidates_force_refresh(observer) {
+                    Ok(candidates) => candidates,
+                    Err(error) if retry_indices.len() == requests.len() => return Err(error),
+                    Err(error) => {
+                        // Preserve completed and uncertain results from the first attempt.
+                        for index in retry_indices {
+                            attempt.last_errors[index] = Some(error.clone());
+                        }
+                        break 'refresh;
+                    }
+                };
                 let retry_requests = retry_indices
                     .iter()
                     .map(|index| requests[*index].clone())
@@ -2793,6 +2829,7 @@ mod owner_page_contract_tests {
 
     struct CachedOnlyMembership {
         leases: Vec<ClientLease>,
+        suspects: Mutex<Vec<ClientRuntimeId>>,
     }
 
     struct RetainedMembership {
@@ -2854,10 +2891,11 @@ mod owner_page_contract_tests {
 
         fn mark_suspect(
             &self,
-            _runtime: ClientRuntimeId,
+            runtime: ClientRuntimeId,
             _quarantine_until: Instant,
             _observed: Option<&ClientLease>,
         ) {
+            self.suspects.lock().push(runtime);
         }
     }
 
@@ -3469,6 +3507,7 @@ mod owner_page_contract_tests {
                 allocation_references: BTreeMap::new(),
             }),
             Arc::new(CachedOnlyMembership {
+                suspects: Mutex::default(),
                 leases: vec![test_lease("authority-a"), test_lease("authority-b")],
             }),
         );
@@ -3634,6 +3673,163 @@ mod owner_page_contract_tests {
 
         assert_eq!(actual, expected);
         assert!(actual.len() <= 4);
+    }
+
+    #[test]
+    fn unknown_route_cas_is_not_replayed_when_a_sibling_forces_refresh() {
+        use crate::control::{RouteControlRequest, RouteControlResponse};
+
+        #[derive(Default)]
+        struct Transport(Mutex<Vec<ObjectKey>>);
+
+        impl RouteControlTransport for Transport {
+            fn send_route_control(
+                &self,
+                _lease: &ClientLease,
+                request: RouteControlRequest,
+            ) -> Result<RouteControlResponse> {
+                let RouteControlRequest::BatchCompareAndSwap { requests, .. } = request else {
+                    panic!("failed CAS must not be mirrored");
+                };
+                let mut calls = self.0.lock();
+                calls.extend(requests.iter().map(|request| request.key.clone()));
+                if requests.iter().any(|request| request.key.0 == "batch") {
+                    return Err(StoreError::InvalidState("batch".into()).into_route_cas_unknown());
+                }
+                Ok(RouteControlResponse::BatchCompareAndSwap(
+                    requests
+                        .iter()
+                        .map(|request| match request.key.0.as_str() {
+                            "item" => {
+                                Err(StoreError::InvalidState("item".into())
+                                    .into_route_cas_unknown())
+                            }
+                            _ => Err(StoreError::Transport("unreachable".into())),
+                        })
+                        .collect(),
+                ))
+            }
+        }
+
+        let observer = test_lease("cas-observer");
+        let transport = Arc::new(Transport::default());
+        let directory = build_embedded_wrh_route_directory(
+            2,
+            DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            Arc::new(InMemoryMetadataBackend::new()),
+            &observer,
+            transport.clone(),
+            Arc::new(TestMembership {
+                leases: vec![test_lease("cas-a"), test_lease("cas-b")],
+            }),
+        );
+        let requests = ["item", "retry", "batch"].map(|key| RouteCasRequest {
+            key: ObjectKey::new(key),
+            expected: None,
+            next: Some(route(key)),
+        });
+        let results = directory
+            .compare_and_swap_object_routes(&observer, &requests[..2])
+            .unwrap();
+        assert!(matches!(&results[0], Err(StoreError::RouteCasUnknown(_))));
+        assert!(matches!(&results[1], Err(StoreError::Transport(_))));
+        let results = directory
+            .compare_and_swap_object_routes(&observer, &requests[2..])
+            .unwrap();
+        assert!(matches!(&results[0], Err(StoreError::RouteCasUnknown(_))));
+        let calls = transport.0.lock();
+        let count = |key: &str| calls.iter().filter(|call| call.0 == key).count();
+        assert_eq!(count("retry"), 4);
+        assert_eq!(count("item"), 1);
+        assert_eq!(count("batch"), 1);
+        drop(calls);
+
+        let directory = build_embedded_wrh_route_directory(
+            2,
+            DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            Arc::new(InMemoryMetadataBackend::new()),
+            &observer,
+            transport,
+            Arc::new(RetainedMembership {
+                current: vec![test_lease("cas-a"), test_lease("cas-b")],
+                retained: Vec::new(),
+            }),
+        );
+        let results = directory
+            .compare_and_swap_object_routes(&observer, &requests[..2])
+            .unwrap();
+        assert!(matches!(&results[0], Err(StoreError::RouteCasUnknown(_))));
+        assert!(matches!(&results[1], Err(StoreError::Metadata(_))));
+    }
+
+    #[test]
+    fn route_cas_only_failed_readback_marks_the_authority_suspect() {
+        use crate::control::{RouteControlRequest, RouteControlResponse};
+
+        #[derive(Default)]
+        struct Transport(Mutex<Vec<ClientRuntimeId>>);
+
+        impl RouteControlTransport for Transport {
+            fn send_route_control(
+                &self,
+                lease: &ClientLease,
+                request: RouteControlRequest,
+            ) -> Result<RouteControlResponse> {
+                let RouteControlRequest::BatchCompareAndSwap { .. } = request else {
+                    panic!("uncertain CAS must not be mirrored");
+                };
+                let mut calls = self.0.lock();
+                calls.push(lease.runtime.clone());
+                match calls.len() {
+                    1 => Ok(RouteControlResponse::BatchCompareAndSwap(vec![Err(
+                        StoreError::InvalidState("route changed".into()).into_route_cas_unknown(),
+                    )])),
+                    2 => {
+                        Err(StoreError::Transport("readback timed out".into())
+                            .into_route_cas_unknown())
+                    }
+                    3 => Ok(RouteControlResponse::BatchCompareAndSwap(vec![Err(
+                        StoreError::Transport("item readback timed out".into())
+                            .into_route_cas_unknown(),
+                    )])),
+                    _ => panic!("uncertain CAS must not be retried"),
+                }
+            }
+        }
+
+        let observer = test_lease("cas-observer");
+        let transport = Arc::new(Transport::default());
+        let membership = Arc::new(CachedOnlyMembership {
+            leases: vec![test_lease("cas-a"), test_lease("cas-b")],
+            suspects: Mutex::default(),
+        });
+        let directory = build_embedded_wrh_route_directory(
+            2,
+            DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            Arc::new(InMemoryMetadataBackend::new()),
+            &observer,
+            transport.clone(),
+            membership.clone(),
+        );
+        for key in ["changed", "timeout", "item-timeout"] {
+            let results = directory
+                .compare_and_swap_object_routes(
+                    &observer,
+                    &[RouteCasRequest {
+                        key: ObjectKey::new(key),
+                        expected: None,
+                        next: Some(route(key)),
+                    }],
+                )
+                .unwrap();
+            assert!(matches!(&results[0], Err(StoreError::RouteCasUnknown(_))));
+            if key == "changed" {
+                assert!(membership.suspects.lock().is_empty());
+            }
+        }
+        let calls = transport.0.lock();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(&*membership.suspects.lock(), &calls[1..]);
     }
 
     fn mirror_regression_directory(
@@ -5573,6 +5769,7 @@ mod owner_page_contract_tests {
                 ]),
             }),
             Arc::new(CachedOnlyMembership {
+                suspects: Mutex::default(),
                 leases: vec![test_lease("authority-a"), test_lease("authority-b")],
             }),
         );
