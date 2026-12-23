@@ -79,6 +79,62 @@ TransferStatusEnum mapBatchStatus(int32_t query_ret, int32_t batch_result) {
     }
 }
 
+// The native async batch API returns before its private executor submits
+// the copy. Keep that queue here so cancellation can still remove a range.
+// A job owns all its descriptors, even if a canceled sub-batch is freed.
+struct StoreBatch {
+    smem_trans_t handle;
+    int device;
+    std::string url;
+    bool write;
+    std::vector<void*> local, remote;
+    std::vector<size_t> sizes;
+    std::vector<const void*> sources;
+    std::vector<std::shared_ptr<MemFabricStoreCopy>> tasks;
+
+    void run() {
+        auto& dst = write ? remote : local;
+        const auto& src = write ? local : remote;
+        size_t offset = 0;
+        uint32_t count = 0;
+        for (const auto& task : tasks) {
+            auto expected = INITIAL;
+            if (std::chrono::steady_clock::now() >= task->deadline) {
+                task->status.compare_exchange_strong(expected, TIMEOUT);
+            } else if (task->status.compare_exchange_strong(expected,
+                                                            PENDING)) {
+                for (size_t i = offset; i < offset + task->slices; ++i) {
+                    sources[count] = src[i];
+                    dst[count] = dst[i];
+                    sizes[count++] = sizes[i];
+                }
+            }
+            offset += task->slices;
+        }
+        if (!count) return;
+
+        const bool bound = aclrtSetDevice(device) == ACL_ERROR_NONE;
+        const auto ret = bound ? MemFabricUnderApi::SyncBatch(
+                                     handle, url.c_str(), write, sources.data(),
+                                     dst.data(), sizes.data(), count)
+                               : SM_ERROR;
+        // The API cannot fence a failed device operation. Retain the buffer
+        // on ambiguous errors instead of reporting a spurious completion.
+        const bool uncertain = bound && ret != SM_OK && ret != SM_INVALID_PARAM;
+        if (ret != SM_OK)
+            LOG(ERROR) << "MemFabric Store batch failed: peer=" << url
+                       << " write=" << write << " count=" << count
+                       << " ret=" << ret << " completion_unknown=" << uncertain;
+        for (const auto& task : tasks) {
+            if (task->status.load() != PENDING) continue;
+            if (uncertain)
+                task->uncertain.store(true);
+            else
+                task->status.store(mapBatchStatus(SM_OK, ret));
+        }
+    }
+};
+
 }  // namespace
 
 std::atomic<int> MemFabricTransport::g_init_ref_{0};
@@ -226,6 +282,9 @@ Status MemFabricTransport::loadConfig(const std::shared_ptr<Config>& conf) {
         return Status::InvalidArgument(
             "Invalid data_op_type: " + config_.data_op_type_str + LOC_MARK);
     }
+    store_scatter_ =
+        store && (protocol == "device_sdma" || protocol == "device_rdma" ||
+                  protocol == "device_urma");
     LOG(INFO) << "data_op_type=" << config_.data_op_type_str
               << ", store_te_init=" << store;
 
@@ -489,6 +548,14 @@ Status MemFabricTransport::initializeLocked() {
     }
 
     config_.device_id = device_id;
+    if (store_scatter_ && MemFabricUnderApi::HasSyncBatch()) {
+        store_workers_ = std::make_unique<ThreadPool>(2);
+        LOG(INFO) << "MemFabric Store " << config_.data_op_type_str
+                  << ": cancellable batch workers enabled";
+    } else if (store_scatter_) {
+        LOG(WARNING) << "MemFabric Store Scatter unavailable: synchronous "
+                        "batch API missing";
+    }
     LOG(INFO) << "MemFabricTransport initialized: device_id=" << device_id
               << ", url=" << config_.store_url
               << ", dataOpType=" << config_.data_op_type_str;
@@ -591,6 +658,30 @@ Status MemFabricTransport::freeSubBatch(SubBatchRef& batch) {
     return Status::OK();
 }
 
+bool MemFabricTransport::supportsCancellation() const {
+    std::lock_guard<std::mutex> lock(inflight_mu_);
+    return store_workers_ != nullptr;
+}
+
+Status MemFabricTransport::cancelTransferTask(SubBatchRef batch, int task_id) {
+    std::lock_guard<std::mutex> lock(inflight_mu_);
+    if (!store_workers_)
+        return Status::NotImplemented("MemFabric cancellation unavailable");
+    auto* sub = dynamic_cast<MemFabricSubBatch*>(batch);
+    if (!sub || !batches_.count(sub) || task_id < 0 ||
+        static_cast<size_t>(task_id) >= sub->task_list.size())
+        return Status::InvalidArgument("invalid MemFabric task");
+    auto& task = sub->task_list[task_id];
+    if (!task.store_copy)
+        return Status::NotImplemented(
+            "Native MemFabric batch cannot be canceled");
+    // A posted copy may still succeed. Only the worker can publish its
+    // result, so a cancel/poll race cannot release the user's buffer.
+    auto expected = INITIAL;
+    task.store_copy->status.compare_exchange_strong(expected, CANCELED);
+    return Status::OK();
+}
+
 Status MemFabricTransport::submitTransferTasks(
     SubBatchRef batch, const std::vector<Request>& request_list) {
     std::lock_guard<std::mutex> lock(inflight_mu_);
@@ -604,6 +695,9 @@ Status MemFabricTransport::submitTransferTasks(
         return Status::InvalidArgument("invalid sub-batch" LOC_MARK);
     }
 
+    const bool cancellable = mf_batch->require_post_submit_cancellation;
+    if (cancellable && !store_workers_)
+        return Status::NotImplemented("MemFabric cancellation unavailable");
     if (gva_config_.enabled) return submitGvaCopies(mf_batch, request_list);
     if (!handle_)
         return Status::InternalError(
@@ -694,6 +788,44 @@ Status MemFabricTransport::submitTransferTasks(
             }
         }
         const auto batch_size = static_cast<uint32_t>(src_list.size());
+
+        if (cancellable) {
+            try {
+                auto job = std::make_shared<StoreBatch>();
+                job->handle = handle_;
+                job->device = config_.device_id;
+                job->url = dest_url;
+                job->write = is_write;
+                job->local = std::move(src_list);
+                job->remote = std::move(dest_list);
+                job->sizes = std::move(size_list);
+                job->sources.resize(batch_size);
+                job->tasks.reserve(indices.size());
+                const auto deadline =
+                    std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(transfer_timeout_ms_);
+                for (auto idx : indices) {
+                    auto& task = mf_batch->task_list[start + idx];
+                    task.request = request_list[idx];
+                    task.length = task.request.length;
+                    task.store_copy = std::make_shared<MemFabricStoreCopy>();
+                    task.store_copy->slices = slice_counts[idx];
+                    task.store_copy->deadline = deadline;
+                    job->tasks.push_back(task.store_copy);
+                }
+                store_workers_->enqueue([job] { job->run(); });
+                // Count logical copies on this path. Each can be canceled
+                // independently, even when grouped into one native call.
+                inflight_.fetch_add(indices.size());
+                mf_batch->pending_batch_count += indices.size();
+            } catch (...) {
+                LOG(ERROR) << "Cannot enqueue MemFabric Store batch for "
+                           << dest_url;
+                for (auto idx : indices)
+                    mf_batch->task_list[start + idx].status_word = FAILED;
+            }
+            continue;
+        }
 
         smem_trans_batch_params_t params = {};
         params.destUrl = dest_url.c_str();
@@ -863,6 +995,38 @@ Status MemFabricTransport::getTransferStatusLocked(SubBatchRef batch,
         return Status::OK();
     }
 
+    if (task.store_copy) {
+        auto& copy = *task.store_copy;
+        auto outcome = copy.status.load();
+        status = TransferStatus{PENDING, 0};
+        if (outcome == INITIAL || outcome == PENDING) {
+            // Ordinary Store transfers can release a buffer on a poll error.
+            // Report successful polling with PENDING until safe completion.
+            if (copy.uncertain.load()) return Status::OK();
+            if (copy.timed_out ||
+                std::chrono::steady_clock::now() < copy.deadline)
+                return Status::OK();
+            auto expected = INITIAL;
+            if (copy.status.compare_exchange_strong(expected, TIMEOUT)) {
+                outcome = TIMEOUT;
+            } else if (expected == PENDING) {
+                // A deadline cannot revoke a posted device operation.
+                copy.timed_out = true;
+                LOG(WARNING)
+                    << "Draining timed out MemFabric Store task " << task_id;
+                return Status::OK();
+            } else {
+                outcome = expected;
+            }
+        }
+        task.status_word = copy.timed_out ? TIMEOUT : outcome;
+        if (task.status_word == COMPLETED) task.transferred_bytes = task.length;
+        --mf_batch->pending_batch_count;
+        if (inflight_.fetch_sub(1) == 1) inflight_cv_.notify_all();
+        status = TransferStatus{task.status_word, task.transferred_bytes};
+        return Status::OK();
+    }
+
     if (task.gva_completion) {
         task.status_word =
             task.gva_completion->status.load(std::memory_order_acquire);
@@ -916,7 +1080,8 @@ Status MemFabricTransport::getTransferStatusLocked(SubBatchRef batch,
         }
         mf_batch->batch_status_cache[task.batch_id] = batch_status;
         for (auto& t : mf_batch->task_list) {
-            if (!t.gva_completion && t.batch_id == task.batch_id &&
+            if (!t.gva_completion && !t.store_copy &&
+                t.batch_id == task.batch_id &&
                 t.status_word == TransferStatusEnum::PENDING) {
                 t.status_word = batch_status;
                 if (t.status_word == TransferStatusEnum::COMPLETED)
@@ -1115,7 +1280,9 @@ Status MemFabricTransport::uninstall() {
     auto drain = quiesce();
     if (!drain.ok() && gva_pending_->load()) return drain;
     std::lock_guard<std::mutex> lock(inflight_mu_);
+    if (!drain.ok() && store_workers_) return drain;
     // Copy jobs have drained and never take inflight_mu_.
+    store_workers_.reset();
     copy_workers_.clear();
     next_copy_worker_ = 0;
     if (!installed_) return Status::OK();

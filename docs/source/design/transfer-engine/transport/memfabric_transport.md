@@ -97,7 +97,7 @@ By default, enable either Ascend / Ascend Direct (HIXL) or MemFabric.
 | `LD_LIBRARY_PATH` | Yes | — | Directory containing `libmf_smem.so` |
 | `MF_PROTOCOL` | Yes for standalone TE / PD | — | Default transport protocol: `device_sdma` / `device_rdma` / `host_rdma` / `host_urma` / `device_urma` / `device_uboe` |
 | `MF_STORE_PROTOCOL` | No | `MF_PROTOCOL` | Store transport protocol; also controls Store Host memory allocation. Unset or empty values use `MF_PROTOCOL`. |
-| `MF_TRANSFER_TIMEOUT` | No | `10000` | Quiesce polling timeout in milliseconds |
+| `MF_TRANSFER_TIMEOUT` | No | `10000` | Quiesce and release timeout in milliseconds. Also the deadline for cancellable Store scatter copies, including time in the worker queue. |
 | `MC_USE_TENT` | Yes | — | Set to `1` to enable TENT mode |
 | `MC_TENT_CONF` | Yes | — | Path to TENT config JSON file; must include `transports/memfabric/enable: true` |
 | `MC_STORE_USE_HUGEPAGE` | No | — | Set to `1` to enable Store hugepage allocation (recommended when using Store pooling) |
@@ -145,7 +145,37 @@ ctest --test-dir build-memfabric-mock/mooncake-transfer-engine/tent/tests \
 
 ### Completion contract
 
-The adapter requires the four-argument query API with an execution-result output:
+Ordinary Store PUT and GET requests use the native asynchronous
+`smem_trans_batch_copy` and `smem_trans_batch_status_query` APIs. They bypass
+the scatter worker queue and its deadline. The transport cannot cancel a
+native batch after submission.
+
+Only submissions that explicitly require post-submit cancellation use the
+scatter workers. With Store protocol `ascend`, select a device protocol
+supported by the deployment topology through `MF_STORE_PROTOCOL` (or
+`MF_PROTOCOL` if unset).
+
+| Example deployment | Store protocol |
+| --- | --- |
+| A2 with RoCE | `device_rdma` |
+| A3 within an HCCS domain | `device_sdma` |
+| A5 with UB | `device_urma` |
+
+All three require both `smem_trans_batch_read` and `smem_trans_batch_write`
+for scatter. Recent SDKs deprecate these synchronous APIs. If either symbol
+is missing or the selected protocol is outside this list, TENT rejects
+requests that require cancellation. Ordinary PUT and GET remain available.
+Standalone transfer engines and GVA keep their existing behavior.
+
+Two workers group scatter requests by peer and direction. Cancellation
+removes a queued range and all of its slices. Once a worker claims a range,
+the caller must keep polling. A timed-out copy stays pending until the native
+call returns safely. If a device error leaves completion unknown, the caller
+must keep the buffers pinned and may need to restart the affected worker
+process. The timeout does not guarantee a bounded return from Scatter.
+
+For the asynchronous path, the adapter requires the four-argument query API
+with an execution-result output:
 `smem_trans_batch_status_query(handle, batch_id, &result, flags)`.
 
 `SM_NEED_RETRY` means pending. `SM_OK` means the execution result is available

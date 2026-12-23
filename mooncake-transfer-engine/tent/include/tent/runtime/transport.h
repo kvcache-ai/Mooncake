@@ -63,6 +63,9 @@ class Transport {
         std::string qp_pool;
         BatchID progress_batch_id{0};
         std::function<void(BatchID)> notify_progress;
+        // Per submit, like device_mask. A sub-batch can mix ordinary and
+        // cancellable submissions. Capture the policy before returning.
+        bool require_post_submit_cancellation{false};
     };
 
     using SubBatchRef = SubBatch*;

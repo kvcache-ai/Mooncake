@@ -26,6 +26,12 @@ using smemTransRegisterMemFunc = int32_t (*)(smem_trans_t, void*, size_t,
 using smemTransBatchRegisterMemFunc = int32_t (*)(smem_trans_t, void*[],
                                                   size_t[], uint32_t, uint32_t);
 using smemTransDeregisterMemFunc = int32_t (*)(smem_trans_t, void*);
+using smemTransBatchReadFunc = int32_t (*)(smem_trans_t, void*[], const char*,
+                                           const void*[], size_t[], uint32_t,
+                                           uint32_t);
+using smemTransBatchWriteFunc = int32_t (*)(smem_trans_t, const void*[],
+                                            const char*, void*[], size_t[],
+                                            uint32_t, uint32_t);
 using smemTransBatchCopyFunc = int32_t (*)(smem_trans_t,
                                            smem_trans_batch_params_t*,
                                            uint64_t*);
@@ -92,6 +98,17 @@ class MemFabricUnderApi {
         if (pSmemTransDeregisterMem == nullptr) return -1;
         return pSmemTransDeregisterMem(handle, address);
     }
+    static bool HasSyncBatch() {
+        return pSmemTransBatchRead && pSmemTransBatchWrite;
+    }
+    static int32_t SyncBatch(smem_trans_t handle, const char* url, bool write,
+                             const void** src, void** dst, size_t* sizes,
+                             uint32_t count) {
+        return write ? pSmemTransBatchWrite(handle, src, url, dst, sizes, count,
+                                            0)
+                     : pSmemTransBatchRead(handle, dst, url, src, sizes, count,
+                                           0);
+    }
     static inline int32_t SmemTransBatchCopy(smem_trans_t handle,
                                              smem_trans_batch_params_t* param,
                                              uint64_t* batchId) {
@@ -138,6 +155,8 @@ class MemFabricUnderApi {
     static smemTransRegisterMemFunc pSmemTransRegisterMem;
     static smemTransBatchRegisterMemFunc pSmemTransBatchRegisterMem;
     static smemTransDeregisterMemFunc pSmemTransDeregisterMem;
+    static smemTransBatchReadFunc pSmemTransBatchRead;
+    static smemTransBatchWriteFunc pSmemTransBatchWrite;
     static smemTransBatchCopyFunc pSmemTransBatchCopy;
     static smemTransBatchStatusQueryFunc pSmemTransBatchStatusQuery;
     static smemSetLogLevelFunc pSmemSetLogLevel;

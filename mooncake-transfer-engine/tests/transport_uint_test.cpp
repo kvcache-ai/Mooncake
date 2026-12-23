@@ -47,6 +47,7 @@
 #include "transport/transport.h"
 #ifdef USE_TENT
 #include "tent/common/config.h"
+#include "tent/runtime/platform.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/transfer_engine.h"
 #endif
@@ -663,6 +664,62 @@ TEST(TransferEngineTentCompatibilityTest,
     ASSERT_TRUE(callback_code.has_value());
     EXPECT_EQ(*callback_code, Status::Code::kNotImplemented);
     EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
+}
+
+TEST(TransferEngineTentCompatibilityTest,
+     OverlappingScatterReadsPreserveSharedSegment) {
+    ScopedEnvVar use_tent("MC_USE_TENT", "1");
+    ScopedEnvVar force_tcp("MC_FORCE_TCP", nullptr);
+    ScopedEnvVar hostname("MOONCAKE_LOCAL_HOSTNAME", "127.0.0.1");
+    ScopedEnvVar conf(
+        "MC_TENT_CONF",
+        R"({"transports":{"hp_tcp":{"enable":true,"bind_address":"127.0.0.1","advertise_address":"127.0.0.1","port":0},"tcp":{"enable":false},"rdma":{"enable":false},"shm":{"enable":false}}})");
+    std::array<char, 2> source{'a', 'b'};
+    std::array<char, 2> destination{};
+    if (tent::Platform::getLoader().getMemoryType(source.data()) !=
+        tent::MTYPE_CPU) {
+        GTEST_SKIP() << "HP TCP requires a platform that recognizes host DRAM";
+    }
+    TransferEngine target(true);
+    TransferEngine initiator(true);
+    ASSERT_EQ(target.init(P2PHANDSHAKE, ""), 0);
+    ASSERT_EQ(initiator.init(P2PHANDSHAKE, ""), 0);
+    ASSERT_EQ(target.registerLocalMemory(source.data(), source.size()), 0);
+    ASSERT_EQ(
+        initiator.registerLocalMemory(destination.data(), destination.size()),
+        0);
+    const std::string name = "127.0.0.1:" + std::to_string(target.getRpcPort());
+    const auto peer = initiator.openSegment(name);
+    ASSERT_NE(peer, static_cast<Transport::SegmentHandle>(-1));
+
+    const std::array<size_t, 1> offsets{0};
+    const std::array<size_t, 1> lengths{1};
+    auto read = [&](size_t i) {
+        TransferEngine::ScatterTransferRange range{
+            .opcode = TransferRequest::READ,
+            .remote_segment = name,
+            .remote_base_offset = reinterpret_cast<uint64_t>(&source[i]),
+            .remote_size = 1,
+            .local_buffer = &destination[i],
+            .local_capacity = 1,
+            .local_offsets = offsets,
+            .remote_offsets = offsets,
+            .lengths = lengths,
+            .on_fragment_complete = {},
+        };
+        return initiator.submitScatter({range});
+    };
+
+    // Both operations have opened the same peer before either is drained.
+    auto first = read(0);
+    auto second = read(1);
+    EXPECT_TRUE(first.wait().ok());
+    EXPECT_TRUE(second.wait().ok());
+    EXPECT_EQ(destination, source);
+    EXPECT_EQ(initiator.openSegment(name), peer);
+    EXPECT_EQ(initiator.closeSegment(peer), 0);
+    EXPECT_EQ(initiator.unregisterLocalMemory(destination.data()), 0);
+    EXPECT_EQ(target.unregisterLocalMemory(source.data()), 0);
 }
 
 TEST(TransferEngineTentCompatibilityTest, ForceTcpEnvForcesTcpTransport) {

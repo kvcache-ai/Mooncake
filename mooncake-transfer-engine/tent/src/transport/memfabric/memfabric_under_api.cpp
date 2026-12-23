@@ -41,6 +41,8 @@ smemTransRegisterMemFunc MemFabricUnderApi::pSmemTransRegisterMem = nullptr;
 smemTransBatchRegisterMemFunc MemFabricUnderApi::pSmemTransBatchRegisterMem =
     nullptr;
 smemTransDeregisterMemFunc MemFabricUnderApi::pSmemTransDeregisterMem = nullptr;
+smemTransBatchReadFunc MemFabricUnderApi::pSmemTransBatchRead = nullptr;
+smemTransBatchWriteFunc MemFabricUnderApi::pSmemTransBatchWrite = nullptr;
 smemTransBatchCopyFunc MemFabricUnderApi::pSmemTransBatchCopy = nullptr;
 smemTransBatchStatusQueryFunc MemFabricUnderApi::pSmemTransBatchStatusQuery =
     nullptr;
@@ -90,6 +92,12 @@ bool MemFabricUnderApi::LoadLibraryLocked() {
     DL_LOAD_SYM(pSmemTransRegisterMem, "smem_trans_register_mem");
     DL_LOAD_SYM(pSmemTransBatchRegisterMem, "smem_trans_batch_register_mem");
     DL_LOAD_SYM(pSmemTransDeregisterMem, "smem_trans_deregister_mem");
+    // Optional on newer SDKs. The async API owns an opaque queue and
+    // cannot cancel copies that have not reached a worker yet.
+    pSmemTransBatchRead = reinterpret_cast<smemTransBatchReadFunc>(
+        dlsym(gLibHandle, "smem_trans_batch_read"));
+    pSmemTransBatchWrite = reinterpret_cast<smemTransBatchWriteFunc>(
+        dlsym(gLibHandle, "smem_trans_batch_write"));
     DL_LOAD_SYM(pSmemTransBatchCopy, "smem_trans_batch_copy");
     DL_LOAD_SYM(pSmemTransBatchStatusQuery, "smem_trans_batch_status_query");
     DL_LOAD_SYM(pSmemSetLogLevel, "smem_set_log_level");
@@ -157,6 +165,8 @@ void MemFabricUnderApi::ResetSymbols() {
     pSmemTransRegisterMem = nullptr;
     pSmemTransBatchRegisterMem = nullptr;
     pSmemTransDeregisterMem = nullptr;
+    pSmemTransBatchRead = nullptr;
+    pSmemTransBatchWrite = nullptr;
     pSmemTransBatchCopy = nullptr;
     pSmemTransBatchStatusQuery = nullptr;
     pSmemSetLogLevel = nullptr;
