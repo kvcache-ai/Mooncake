@@ -4,7 +4,7 @@ mod table;
 use mooncake_store_core::{ObjectRoute, RouteVersion};
 
 pub use table::{
-    route_has_readable_replicas, LocalRouteTable, ReadableOwners, RouteGaugeSnapshot,
+    route_has_readable_replicas, IndexGrowth, LocalRouteTable, ReadableOwners, RouteGaugeSnapshot,
     DEFAULT_DELETE_MARKER_BUDGET_BYTES,
 };
 
