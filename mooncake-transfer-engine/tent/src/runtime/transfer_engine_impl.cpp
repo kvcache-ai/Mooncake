@@ -1861,6 +1861,17 @@ static bool checkAvailability(const std::shared_ptr<Transport>& xport,
     return false;
 }
 
+// Presence-only check matching NVLinkTransport::resolveNvlinkBufferAttr();
+// malformed non-empty handles are still rejected at relocation time.
+static bool hasRemoteNvlinkExport(const BufferDesc& entry) {
+    auto it = entry.transport_attrs.find(NVLINK);
+    if (it != entry.transport_attrs.end() && !it->second.empty()) {
+        return true;
+    }
+    return !entry.shm_path.empty() &&
+           LocationParser(entry.location).type() == "cuda";
+}
+
 static MemoryType getTypeEnum(const std::string& type) {
     if (type == "cpu" || type == "*") return MTYPE_CPU;
     if (type == "cuda") return MTYPE_CUDA;
@@ -2157,6 +2168,10 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
                     if (type == XPU && request.target_id != LOCAL_SEGMENT_ID &&
                         !xpu_ipc)
                         continue;
+                    if (type == NVLINK &&
+                        request.target_id != LOCAL_SEGMENT_ID &&
+                        !hasRemoteNvlinkExport(*entry))
+                        continue;
                     if (!TransportSelector::isPeerReachable(type, same_machine))
                         continue;
                     const bool staged = host_staging &&
@@ -2225,6 +2240,8 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
         ctx.same_machine = same_machine;
         ctx.local_memory_type = local_mtype;
         ctx.remote_memory_type = remote_mtype;
+        ctx.nvlink_peer_ready =
+            ctx.local_segment || hasRemoteNvlinkExport(*entry);
         ctx.buffer_transports = ipc_mixed ? &mixed_transports
                                 : (host_staging || local_mlu_staging)
                                     ? &staging_transports
