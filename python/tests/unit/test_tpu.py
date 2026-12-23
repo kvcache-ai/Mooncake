@@ -1,5 +1,6 @@
 """Unit tests for mooncake.allocator_tpu with a fake adapter and provider."""
 
+import asyncio
 import os
 from pathlib import Path
 import sys
@@ -65,6 +66,9 @@ class FakeProvider:
 
 class TpuTest(unittest.TestCase):
     def setUp(self):
+        shards_patch = mock.patch.object(tpu, "_live_shards", {})
+        shards_patch.start()
+        self.addCleanup(shards_patch.stop)
         adapter_patch = mock.patch.object(tpu, "_adapter", None)
         adapter_patch.start()
         self.addCleanup(adapter_patch.stop)
@@ -107,6 +111,62 @@ class TpuTest(unittest.TestCase):
         self.assertEqual(self.lib.registered, {})
         with self.assertRaises(ValueError):
             tpu.unregister(shards[0], adapter=self.adapter)
+
+    def test_stale_shard_cannot_unregister_reused_address(self):
+        old = tpu.prepare([[1]], provider=self.provider, adapter=self.adapter)
+        tpu.unregister(old)
+        # mmap can reuse a range even for a buffer of the same size and device.
+        addr = old[0][0].fake_addr
+        self.lib.next_fake_addr = addr
+        new = tpu.prepare([[1]], provider=self.provider, adapter=self.adapter)
+        self.assertEqual(new[0][0].fake_addr, addr)
+
+        with self.assertRaises(ValueError):
+            tpu.unregister(old, adapter=self.adapter)
+        self.assertEqual(self.lib.registered, {addr: 1})
+        self.assertEqual(self.lib.released, [1])
+        tpu.unregister(new)
+        self.assertEqual(self.lib.released, [1, 1])
+
+    def test_interrupted_unregister_can_be_retried(self):
+        shards = tpu.prepare([[1]], provider=self.provider, adapter=self.adapter)
+        with mock.patch.object(
+            self.lib, "mc_tpu_adapter_unregister", side_effect=KeyboardInterrupt
+        ), self.assertRaises(KeyboardInterrupt):
+            tpu.unregister(shards)
+        self.assertEqual(self.lib.released, [])
+        tpu.unregister(shards)
+        self.assertEqual(self.lib.released, [1])
+
+    def test_interrupted_export_rolls_back_previous_shards(self):
+        for error in (KeyboardInterrupt(), asyncio.CancelledError()):
+            with self.subTest(error=type(error).__name__), mock.patch.object(
+                self.provider, "export_shards", side_effect=[[1, 2], error]
+            ):
+                self.lib.released.clear()
+                with self.assertRaises(type(error)) as raised:
+                    tpu.prepare(
+                        [[1, 2], [3]], provider=self.provider, adapter=self.adapter
+                    )
+                self.assertIs(raised.exception, error)
+                self.assertEqual(self.lib.registered, {})
+                self.assertCountEqual(self.lib.released, [1, 2])
+
+    def test_interrupt_after_native_registration_releases_every_handle_once(self):
+        register = self.lib.mc_tpu_adapter_register
+
+        def interrupt_on_return(handle, *args):
+            rc = register(handle, *args)
+            if handle == 2:
+                raise KeyboardInterrupt
+            return rc
+
+        with mock.patch.object(
+            self.lib, "mc_tpu_adapter_register", side_effect=interrupt_on_return
+        ), self.assertRaises(KeyboardInterrupt):
+            tpu.prepare([[1, 2, 3]], provider=self.provider, adapter=self.adapter)
+        self.assertEqual(self.lib.registered, {})
+        self.assertCountEqual(self.lib.released, [1, 2, 3])
 
     def test_unregister_nested(self):
         shards = tpu.prepare(

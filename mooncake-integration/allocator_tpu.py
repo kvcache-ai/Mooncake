@@ -50,7 +50,7 @@ import dataclasses
 import importlib
 import os
 import threading
-from typing import Any, List, Optional, Sequence, Union
+from typing import Any, Iterator, List, Optional, Sequence, Union
 
 # Environment variable TENT's TpuPjrtShim reads to locate the adapter.
 ADAPTER_LIB_ENV = "MC_TPU_PJRT_LIB"
@@ -130,19 +130,48 @@ class TpuAdapter:
         fake_addr = ctypes.c_uint64()
         size = ctypes.c_uint64()
         device = ctypes.c_int()
-        rc = self._lib.mc_tpu_adapter_register(
-            handle, ctypes.byref(fake_addr), ctypes.byref(size), ctypes.byref(device)
-        )
-        if rc != 0:
-            raise RuntimeError(
-                f"Mooncake TPU adapter could not register buffer handle {handle}; "
-                "see stderr for details"
+        try:
+            rc = self._lib.mc_tpu_adapter_register(
+                handle,
+                ctypes.byref(fake_addr),
+                ctypes.byref(size),
+                ctypes.byref(device),
             )
-        return TpuShard(fake_addr.value, size.value, device.value)
+            if rc != 0:
+                raise RuntimeError(
+                    f"Mooncake TPU adapter could not register buffer handle {handle}; "
+                    "see stderr for details"
+                )
+            shard = TpuShard(fake_addr.value, size.value, device.value)
+            with _adapter_lock:
+                _live_shards[shard.fake_addr] = shard
+            return shard
+        except BaseException:
+            # ctypes can deliver an interrupt after the adapter wrote the address
+            # but before prepare() received the shard to include in its rollback.
+            if fake_addr.value:
+                self.unregister(fake_addr.value)
+            raise
 
-    def unregister(self, fake_addr: int) -> None:
-        if self._lib.mc_tpu_adapter_unregister(fake_addr) != 0:
-            raise ValueError(f"unknown TPU fake address {fake_addr:#x}")
+    def unregister(
+        self, fake_addr: int, *, expected: Optional[TpuShard] = None
+    ) -> None:
+        # Claim the registration before releasing the GIL in the native call.
+        # mmap can recycle the address for a shard with identical size and device.
+        claimed = None
+        try:
+            with _adapter_lock:
+                if expected is not None and _live_shards.get(fake_addr) is not expected:
+                    raise ValueError(f"stale or unknown TPU shard at {fake_addr:#x}")
+                claimed = _live_shards.pop(fake_addr, None)
+            if self._lib.mc_tpu_adapter_unregister(fake_addr) != 0:
+                raise ValueError(f"unknown TPU fake address {fake_addr:#x}")
+        except BaseException:
+            if claimed is not None:
+                # Allow retry without replacing a newer registration at this address.
+                with _adapter_lock:
+                    _live_shards.setdefault(fake_addr, claimed)
+            raise
 
     def release_buffer(self, handle: int) -> None:
         self._lib.mc_tpu_adapter_release_buffer(handle)
@@ -150,6 +179,8 @@ class TpuAdapter:
 
 _adapter: Optional[TpuAdapter] = None
 _adapter_lock = threading.Lock()
+# Wrappers for the same shared library use one registry, guarded by _adapter_lock.
+_live_shards: dict[int, TpuShard] = {}
 
 
 def _validate_adapter_path_locked(path: str) -> None:
@@ -235,9 +266,12 @@ def prepare(
 ) -> List[List[TpuShard]]:
     """Allocate a synthetic address for each shard of an existing TPU buffer.
 
-    Call this before creating the TransferEngine. All-or-nothing: if any shard
-    fails, everything registered by this call is unregistered and every
-    exported handle is released before the error is raised.
+    Call this before creating the TransferEngine. Each shard refers to the buffer
+    at export time. If an operation replaces it, unregister and re-export before
+    the next transfer.
+
+    If preparation fails or is cancelled, roll back the registrations and
+    release the exported handles before propagating the error.
 
     Args:
       arrays: Device tensors or arrays, e.g. the per-layer KV cache buffers.
@@ -261,16 +295,16 @@ def prepare(
     adapter.load_provider(provider.library_path())
 
     out: List[List[TpuShard]] = []
-    pending: List[int] = []
+    pending: Iterator[int] = iter(())
     try:
         for array in arrays:
-            pending = [int(h) for h in provider.export_shards(array)]
+            pending = map(int, provider.export_shards(array))
             shards: List[TpuShard] = []
             out.append(shards)
-            while pending:
-                # The adapter owns the handle as soon as it is passed in.
-                shards.append(adapter.register(pending.pop(0)))
-    except Exception:
+            for handle in pending:
+                # Only the unconsumed handles still belong to this call.
+                shards.append(adapter.register(handle))
+    except BaseException:
         for handle in pending:
             adapter.release_buffer(handle)
         unregister(out, adapter=adapter)
@@ -297,12 +331,12 @@ def unregister(
 ) -> None:
     """Unregisters shards from the adapter; unregister them from the engine first.
 
-    Accepts either a flat sequence of ``TpuShard`` or the nested per-array
-    sequence returned by ``prepare()``.
+    Pass the original shards from ``prepare()``, either flat or grouped by array.
+    A stale shard raises ``ValueError`` even if its address has been reused.
     """
     adapter = adapter if adapter is not None else get_adapter()
     for shard in _flatten_shards(shards):
-        adapter.unregister(shard.fake_addr)
+        adapter.unregister(shard.fake_addr, expected=shard)
 
 
 def register_with_engine(engine: Any, shards: Sequence[Sequence[TpuShard]]) -> None:
