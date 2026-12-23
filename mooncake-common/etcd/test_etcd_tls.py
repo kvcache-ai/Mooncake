@@ -245,7 +245,7 @@ def probe():
         thread.join(5)
         assert not thread.is_alive() and keepalive_result == [-2], keepalive_result
         wrapper.call("EtcdStoreRevokeLeaseWrapper", [I64], lease.value)
-        wrapper.call("SnapshotStoreDeleteWrapper", [STR, INT, INT], b"/tls/", 5, 1)
+    wrapper.call("SnapshotStoreDeleteWrapper", [STR, INT, INT], b"/tls/", 5, 1)
     wrapper.lib.EtcdCloseWrapper()
 
 

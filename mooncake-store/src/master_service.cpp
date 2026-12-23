@@ -820,6 +820,11 @@ MasterService::MasterService(const MasterServiceConfig& config)
         throw std::invalid_argument(
             "weight_reconciliation_interval_ms must be positive");
     }
+    if (config.weight_reconciliation_interval_ms >
+        static_cast<uint64_t>(std::chrono::milliseconds::max().count())) {
+        throw std::invalid_argument(
+            "weight_reconciliation_interval_ms is too large");
+    }
     weight_manager_.SetImportIdleTimeoutMs(
         config.weight_import_idle_timeout_ms);
 

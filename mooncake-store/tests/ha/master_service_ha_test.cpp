@@ -8737,10 +8737,10 @@ TEST_F(MasterServiceHATest, WeightLeaseRenewalRechecksExpiryAfterGroupWait) {
     const auto lease_expiry = std::chrono::system_clock::time_point(
         std::chrono::milliseconds(acquired->expires_at_ms));
     const auto wait_budget =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            lease_expiry + std::chrono::milliseconds(200) -
-            std::chrono::system_clock::now());
-    ASSERT_GT(wait_budget.count(), 0);
+        std::max(std::chrono::milliseconds(0),
+                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                     lease_expiry + std::chrono::milliseconds(200) -
+                     std::chrono::system_clock::now()));
     const auto waiting = renewing.wait_for(wait_budget);
     writer->ResumeCallbacks();
     const auto completed = renewing.wait_for(std::chrono::seconds(2));

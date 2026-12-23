@@ -198,10 +198,8 @@ class DummyClientGetBufferTest : public ::testing::Test {
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (std::chrono::steady_clock::now() < deadline) {
-            auto buf = dummy_client_->get_buffer(key);
-            ASSERT_NE(buf, nullptr)
-                << "get_buffer failed while waiting for hot cache key=" << key;
-            if (dummy_client_->is_hot_cache_ptr(buf->ptr())) {
+            if (real_client_->acquire_hot_cache(key).has_value()) {
+                (void)real_client_->release_hot_cache(key);
                 return;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));

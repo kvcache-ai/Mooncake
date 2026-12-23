@@ -2303,7 +2303,8 @@ struct FailoverMeasurement {
 // publishes its address. The watch starts before the signal, and the
 // acquisition is observed before the old process is reaped.
 void MeasureFailover(bool graceful, FailoverMeasurement* out) {
-    constexpr auto kLeaseTtl = std::chrono::seconds(kFastLeaderLeaseTtlSec);
+    constexpr auto kLeaseTtl =
+        std::chrono::seconds(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     const auto ports = FreePortPairs(2);
     ASSERT_EQ(ports.size(), 2u);
     const std::string name = graceful ? "failover-sigterm" : "failover-sigkill";
@@ -2319,7 +2320,7 @@ void MeasureFailover(bool graceful, FailoverMeasurement* out) {
     SupervisorChildProcess leader(
         ports[0].rpc, ports[0].admin, cluster_id, /*enable_oplog=*/false,
         leader_log, /*shutdown_file=*/"", DEFAULT_CLIENT_LIVE_TTL_SEC,
-        DEFAULT_CLIENT_SUSPICION_TTL_SEC, kFastLeaderLeaseTtlSec);
+        DEFAULT_CLIENT_SUSPICION_TTL_SEC, DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(leader.Start());
     const auto old_lease = WaitForWarmingLeaseId(leader, key, 20s);
     ASSERT_TRUE(old_lease.has_value());
@@ -2327,7 +2328,7 @@ void MeasureFailover(bool graceful, FailoverMeasurement* out) {
     SupervisorChildProcess standby(
         ports[1].rpc, ports[1].admin, cluster_id, /*enable_oplog=*/false,
         standby_log, /*shutdown_file=*/"", DEFAULT_CLIENT_LIVE_TTL_SEC,
-        DEFAULT_CLIENT_SUSPICION_TTL_SEC, kFastLeaderLeaseTtlSec);
+        DEFAULT_CLIENT_SUSPICION_TTL_SEC, DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(standby.Start());
     ASSERT_TRUE(WaitForHealthSubstring(
         standby, ports[1].admin,
@@ -2354,8 +2355,7 @@ void MeasureFailover(bool graceful, FailoverMeasurement* out) {
         t_sig = std::chrono::steady_clock::now();
         remaining_s = *remaining;
         margin_ms = 1000 * remaining_s - MillisBetween(t_query, t_sig);
-        constexpr int64_t kRequiredMarginMs =
-            std::min<int64_t>(2500, 1000 * kFastLeaderLeaseTtlSec / 4);
+        constexpr int64_t kRequiredMarginMs = 2500;
         if (margin_ms >= kRequiredMarginMs) {
             ASSERT_TRUE(leader.Signal(graceful ? SIGTERM : SIGKILL));
             signalled = true;
