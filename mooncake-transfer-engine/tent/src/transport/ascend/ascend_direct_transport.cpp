@@ -797,6 +797,11 @@ Status AscendDirectTransport::freeSubBatch(SubBatchRef& batch) {
             }
         }
     }
+    // Sub-batches are pooled, so their destructor need not run on free.
+    for (auto event : hixl_batch->completion_events) {
+        if (event) (void)aclrtDestroyEvent(event);
+    }
+    hixl_batch->completion_events.clear();
     hixl_batch->task_list.clear();
     hixl_batch->remote_names.clear();
     hixl_batch->notify_progress = nullptr;
@@ -1117,6 +1122,7 @@ Status AscendDirectTransport::submitTransferTasks(
         task.start_time_ns = 0;
         task.local_engine_idx = t_prepared_scratch[i].local_engine_idx;
         task.local_copy = false;
+        task.has_completion_events = false;
         task.submission_claimed = false;
         task.mapped_remote_addr = t_prepared_scratch[i].mapped_remote_addr;
         task.remote_buf_addr = t_prepared_scratch[i].remote_buf_addr;
@@ -1186,6 +1192,53 @@ Status AscendDirectTransport::submitTransferTasks(
         if (isLocalRoute(key.first, remote_name)) {
             startLocalCopy(hixl_batch, key.first, key.second.second,
                            std::move(tasks));
+        }
+    }
+    return Status::OK();
+}
+
+Status AscendDirectTransport::validateSubBatchStreamWait(SubBatchRef batch,
+                                                         void* stream) const {
+    auto* sub = dynamic_cast<HixlSubBatch*>(batch);
+    if (!sub || sub->task_list.empty() || !stream) {
+        return Status::InvalidArgument("Invalid Ascend stream wait" LOC_MARK);
+    }
+    aclmdlRICaptureStatus capture{};
+    aclmdlRI model = nullptr;
+    int32_t device = -1;
+    if (aclrtGetDevice(&device) != ACL_ERROR_NONE ||
+        aclmdlRICaptureGetInfo(stream, &capture, &model) != ACL_ERROR_NONE ||
+        capture != ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
+        return Status::InvalidArgument(
+            "Invalid or capturing ACL stream" LOC_MARK);
+    }
+    for (auto& task : sub->task_list) {
+        const auto status = LoadTaskStatus(task);
+        if (status != TransferStatusEnum::PENDING &&
+            status != TransferStatusEnum::COMPLETED) {
+            return Status::InternalError(
+                "Ascend task is not waitable" LOC_MARK);
+        }
+        if (!task.has_completion_events) {
+            if (status == TransferStatusEnum::COMPLETED) continue;
+            return Status::NotImplemented(
+                "Only local ACL copies support stream waits" LOC_MARK);
+        }
+        if (engines_[task.local_engine_idx]->deviceId() != device) {
+            return Status::InvalidArgument("Different Ascend device" LOC_MARK);
+        }
+    }
+    return Status::OK();
+}
+
+Status AscendDirectTransport::waitSubBatchOnStream(SubBatchRef batch,
+                                                   void* stream) {
+    CHECK_STATUS(validateSubBatchStreamWait(batch, stream));
+    auto* sub = static_cast<HixlSubBatch*>(batch);
+    for (auto event : sub->completion_events) {
+        if (aclrtStreamWaitEvent(stream, event) != ACL_ERROR_NONE) {
+            return Status::InternalError(
+                "aclrtStreamWaitEvent failed" LOC_MARK);
         }
     }
     return Status::OK();
@@ -1606,8 +1659,8 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
     }
     // Coalesce contiguous adjacent (remote_addr, local_addr) copies to match
     // Classic LocalCopyEngine::Copy() and cut aclrtMemcpyAsync launches.
-    // Sorting by remote_addr first also keeps SHMEM host VAs pre-sorted for A5
-    // UBDMA.
+    // Sorting by remote_addr also orders SHMEM host virtual addresses for
+    // A5 UBDMA.
     if (op_descs.size() > 1) {
         if (!already_sorted) {
             std::sort(op_descs.begin(), op_descs.end(),
@@ -1708,8 +1761,10 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
 
     void* req = nullptr;
     std::vector<void*> failed_handles;
+    const auto first_event = batch->completion_events.size();
     auto status = local_copies_[local_engine_idx]->submit(
-        write, op_descs, req, failed_handles, uniform_kind);
+        write, op_descs, req, failed_handles, uniform_kind,
+        &batch->completion_events);
     if (!failed_handles.empty()) {
         markGroupHandles(local_engine_idx, failed_handles,
                          TransferStatusEnum::FAILED);
@@ -1767,6 +1822,9 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
                 task->start_time_ns =
                     task->accepted_time_ns > 0 ? task->accepted_time_ns : now;
                 task->local_copy = true;
+                // UBDMA publishes slot counters instead of ACL events.
+                task->has_completion_events =
+                    batch->completion_events.size() > first_event;
                 task->local_engine_idx = local_engine_idx;
             }
             std::atomic_thread_fence(std::memory_order_release);
@@ -2016,8 +2074,15 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
 
     const GroupKey group_key{handle, task.local_engine_idx, task.local_copy};
 
-    if (task.start_time_ns > 0 &&
-        (now - task.start_time_ns) > transfer_timeout_ns_) {
+    // A stream consumer may first poll at retirement, after the deadline.
+    // Check physical completion once before timing out a local copy.
+    const bool expired = task.start_time_ns > 0 &&
+                         now - task.start_time_ns > transfer_timeout_ns_;
+    auto late_status = TransferStatusEnum::PENDING;
+    if (expired && task.has_completion_events) {
+        late_status = local_copies_[task.local_engine_idx]->poll(handle);
+    }
+    if (expired && late_status == TransferStatusEnum::PENDING) {
         t_poll_cache.invalidate(transport_id_, task.local_engine_idx, handle,
                                 task.local_copy);
         if (task.local_copy) {
@@ -2056,7 +2121,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         if (auto* cached =
                 t_poll_cache.find(transport_id_, task.local_engine_idx, handle,
                                   /*local_copy=*/true);
-            cached != nullptr && cached->last_poll_ns != 0 &&
+            !expired && cached != nullptr && cached->last_poll_ns != 0 &&
             now - cached->last_poll_ns < local_cache_ns) {
             status = TransferStatus{LoadTaskStatus(task), LoadTaskBytes(task)};
             return Status::OK();
@@ -2074,7 +2139,8 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
             }
         } else {
             const auto mapped =
-                local_copies_[task.local_engine_idx]->poll(handle);
+                expired ? late_status
+                        : local_copies_[task.local_engine_idx]->poll(handle);
             if (mapped == TransferStatusEnum::COMPLETED ||
                 mapped == TransferStatusEnum::FAILED) {
                 t_poll_cache.invalidate(transport_id_, task.local_engine_idx,

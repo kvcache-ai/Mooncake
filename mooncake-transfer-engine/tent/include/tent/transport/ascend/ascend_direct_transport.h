@@ -66,6 +66,7 @@ struct HixlTask {
     int64_t start_time_ns = 0;
     size_t local_engine_idx = 0;
     bool local_copy = false;
+    bool has_completion_events = false;
     // Set (under req_mutex_) by a transfer worker or by startLocalCopy when the
     // task is claimed for an issued request, and cleared by submitTransferTasks
     // when the task slot is (re)used. While it is set the task is about to be
@@ -87,6 +88,9 @@ struct HixlTask {
 
 struct HixlSubBatch : public Transport::SubBatch {
     std::vector<HixlTask> task_list;
+    // One event per participating ACL stream per submission, owned until
+    // freeSubBatch even if a status poll has already released the copy group.
+    std::vector<aclrtEvent> completion_events;
     // Interned remote HIXL engine names referenced by HixlTask::remote_hixl_idx
     // (index 0 is always empty string).
     std::vector<std::string> remote_names;
@@ -144,6 +148,10 @@ class AscendDirectTransport : public Transport {
 
     Status getTransferStatus(SubBatchRef batch, int task_id,
                              TransferStatus& status) override;
+
+    Status validateSubBatchStreamWait(SubBatchRef batch,
+                                      void* stream) const override;
+    Status waitSubBatchOnStream(SubBatchRef batch, void* stream) override;
 
     Status addMemoryBuffer(BufferDesc& desc,
                            const MemoryOptions& options) override;

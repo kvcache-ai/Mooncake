@@ -61,8 +61,8 @@ class LocalCopyEngine {
     void setTaskRunner(TaskRunner runner, size_t worker_concurrency = 0);
 
     Status submit(bool write, const std::vector<HixlOpDesc>& ops, void*& req,
-                  std::vector<void*>& failed_handles,
-                  bool uniform_kind = false);
+                  std::vector<void*>& failed_handles, bool uniform_kind = false,
+                  std::vector<aclrtEvent>* completion_events = nullptr);
 
     TransferStatusEnum poll(void* req);
     void release(void* req);
