@@ -458,6 +458,7 @@ class TransferEngine {
 
    private:
     struct TentSubBatchAdapter;
+    void initBatchSubmitExecutor();
     Status runParentBatch(size_t count, const SubBatchRequestBuilder& builder,
                           std::chrono::steady_clock::time_point deadline,
                           std::span<uint8_t> states, BatchTransferInfo& info,
