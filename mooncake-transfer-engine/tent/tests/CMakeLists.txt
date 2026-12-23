@@ -413,7 +413,6 @@ if(USE_CUDA)
       PRIVATE
       "-Wl,--wrap=cudaEventRecord"
       "-Wl,--wrap=cudaEventQuery"
-      "-Wl,--wrap=cuDeviceGetAttribute"
       "-Wl,--wrap=dlsym"
       "-Wl,--wrap=cudaMemcpyAsync"
       "-Wl,--wrap=cudaStreamSynchronize")
@@ -807,6 +806,18 @@ target_include_directories(causal_chain_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME causal_chain_test COMMAND causal_chain_test)
 
+# Segmented submit: a large direct-mode submit reaches the transport segment by
+# segment, with the same rejection and task-id behavior as a single submit.
+add_executable(submit_segment_test submit_segment_test.cpp)
+target_link_libraries(submit_segment_test PRIVATE gtest gtest_main
+                                                  tent_link_group)
+if(TARGET asio_shared)
+  target_link_libraries(submit_segment_test PRIVATE asio_shared)
+endif()
+target_include_directories(submit_segment_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME submit_segment_test COMMAND submit_segment_test)
+
 # TPU PJRT shim test: exercises the dlopen'd adapter ABI (device-pointer
 # classification, D2H/H2D copy, device topology) against an in-process mock
 # adapter, so it runs on any Linux host without TPU hardware or a PJRT runtime.
@@ -907,6 +918,55 @@ if(USE_TPU)
   add_test(NAME tent_tpu_adapter_process_test
            COMMAND tent_tpu_adapter_process_test)
   set_tests_properties(tent_tpu_adapter_process_test PROPERTIES TIMEOUT 300)
+
+  add_executable(tent_tpu_engine_test tpu/tpu_engine_test.cpp)
+  add_dependencies(tent_tpu_engine_test mock_tpu_pjrt)
+  target_link_libraries(
+    tent_tpu_engine_test PRIVATE gtest gtest_main tent_link_group
+                                 ${CMAKE_DL_LIBS})
+  target_include_directories(tent_tpu_engine_test
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  target_compile_definitions(
+    tent_tpu_engine_test
+    PRIVATE MOCK_TPU_PJRT_LIB="$<TARGET_FILE:mock_tpu_pjrt>")
+  add_test(NAME tent_tpu_engine_test COMMAND tent_tpu_engine_test)
+  set_tests_properties(tent_tpu_engine_test PROPERTIES TIMEOUT 300)
+
+  add_executable(tent_tpu_staged_route_test tpu/tpu_staged_route_test.cpp)
+  add_dependencies(tent_tpu_staged_route_test mock_tpu_pjrt)
+  target_link_libraries(
+    tent_tpu_staged_route_test PRIVATE gtest gtest_main tent_link_group
+                                       ${CMAKE_DL_LIBS})
+  target_include_directories(tent_tpu_staged_route_test
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  target_compile_definitions(
+    tent_tpu_staged_route_test
+    PRIVATE MOCK_TPU_PJRT_LIB="$<TARGET_FILE:mock_tpu_pjrt>")
+  add_test(NAME tent_tpu_staged_route_test COMMAND tent_tpu_staged_route_test)
+  set_tests_properties(tent_tpu_staged_route_test PROPERTIES TIMEOUT 300)
+endif()
+
+# The TPU peer needs USE_TPU. A USE_TPU build plays both roles; a host-only
+# build runs this only when TENT_TPU_MOCK_PEER names a USE_TPU build of it.
+if(USE_TPU OR TENT_TPU_MOCK_PEER)
+  add_executable(tent_tpu_host_initiator_test tpu/tpu_host_initiator_test.cpp)
+  target_link_libraries(tent_tpu_host_initiator_test
+                        PRIVATE gtest tent_link_group ${CMAKE_DL_LIBS})
+  target_include_directories(tent_tpu_host_initiator_test
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  add_test(NAME tent_tpu_host_initiator_test
+           COMMAND tent_tpu_host_initiator_test)
+  set_tests_properties(tent_tpu_host_initiator_test PROPERTIES TIMEOUT 300)
+  if(USE_TPU)
+    add_dependencies(tent_tpu_host_initiator_test mock_tpu_pjrt)
+    target_compile_definitions(
+      tent_tpu_host_initiator_test
+      PRIVATE MOCK_TPU_PJRT_LIB="$<TARGET_FILE:mock_tpu_pjrt>")
+  else()
+    set_tests_properties(
+      tent_tpu_host_initiator_test
+      PROPERTIES ENVIRONMENT "TENT_TPU_MOCK_PEER=${TENT_TPU_MOCK_PEER}")
+  endif()
 endif()
 
 # XPU SYCL platform test: exercises XpuPlatform (device allocation, pointer
@@ -997,9 +1057,8 @@ if(USE_CUDA
     "-Wl,--wrap=cudaGetDeviceCount"
     "-Wl,--wrap=cudaDeviceCanAccessPeer"
     "-Wl,--wrap=cudaDeviceEnablePeerAccess"
-    "-Wl,--wrap=cuMemRetainAllocationHandle"
-    "-Wl,--wrap=cuMemRelease"
-    "-Wl,--wrap=cuMemGetAddressRange_v2"
+    "-Wl,--wrap=dlopen"
+    "-Wl,--wrap=dlsym"
     "-Wl,--wrap=cudaIpcGetMemHandle"
     "-Wl,--wrap=cudaIpcOpenMemHandle"
     "-Wl,--wrap=cudaIpcCloseMemHandle")
@@ -1057,6 +1116,10 @@ endif()
 target_include_directories(tent_segment_desc_retry_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME tent_segment_desc_retry_test COMMAND tent_segment_desc_retry_test)
+# Dead-peer checks leave the RPC port unbound while waiting for FIN. Another
+# parallel TENT test could claim it and answer the retry.
+set_tests_properties(tent_segment_desc_retry_test PROPERTIES TIMEOUT 60
+                                                             RUN_SERIAL TRUE)
 
 if(USE_MEMFABRIC)
   # Supply the real trans API and mock GVA API before the production archive.
@@ -1074,7 +1137,6 @@ if(USE_MEMFABRIC)
   add_test(NAME tent_memfabric_transport_test
            COMMAND tent_memfabric_transport_test)
 endif()
-set_tests_properties(tent_segment_desc_retry_test PROPERTIES TIMEOUT 60)
 
 # Fabric transport: attribute codec and slicing math, plus end-to-end cases on
 # libfabric's tcp;ofi_rxm provider (no fabric hardware needed). Each e2e case
@@ -1154,3 +1216,7 @@ add_executable(tent_c_status_test c_status_test.cpp status_c_api_smoke.c)
 target_link_libraries(tent_c_status_test PRIVATE tent_shared tent_interface
                                                  gtest gtest_main)
 add_test(NAME tent_c_status_test COMMAND tent_c_status_test)
+
+if(COMMAND mooncake_set_heavy_compile_target)
+  mooncake_set_heavy_compile_target(tent_rdma_transport_test)
+endif()

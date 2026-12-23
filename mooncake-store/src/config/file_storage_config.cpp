@@ -1,5 +1,6 @@
 #include "storage_backend.h"
 
+#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <limits>
@@ -140,6 +141,15 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     config.heartbeat_interval_seconds =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS,
                         config.heartbeat_interval_seconds);
+    const auto busy_poll_interval_ms =
+        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_BUSY_POLL_INTERVAL_MS,
+                        config.heartbeat_busy_poll_interval_ms);
+    if (busy_poll_interval_ms == 0) {
+        LOG(WARNING) << "MOONCAKE_OFFLOAD_BUSY_POLL_INTERVAL_MS must > 0; "
+                        "using default 100";
+    } else {
+        config.heartbeat_busy_poll_interval_ms = busy_poll_interval_ms;
+    }
     config.reclaim_interval_seconds =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_RECLAIM_INTERVAL_SECONDS,
                         config.reclaim_interval_seconds);
@@ -190,6 +200,16 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     const auto use_uring = Environ::ReadOr(
         Variables::MOONCAKE_OFFLOAD_USE_URING, legacy_use_uring);
     config.use_uring = ParseStrictBoolOr(use_uring, false);
+
+    const auto workers = Environ::ReadOr(
+        Variables::MOONCAKE_OFFLOAD_WRITE_WORKERS, std::string{"1"});
+    const auto [end, error] =
+        std::from_chars(workers.data(), workers.data() + workers.size(),
+                        config.offload_write_workers);
+    if (error != std::errc{} || end != workers.data() + workers.size()) {
+        config.offload_write_workers =
+            0;  // Validate() rejects malformed input.
+    }
 
     return config;
 }
@@ -262,6 +282,17 @@ bool FileStorageConfig::Validate() const {
                       "0 < initial_ms <= max_ms";
         return false;
     }
+    if (offload_write_workers < 1 || offload_write_workers > 16) {
+        LOG(ERROR) << "MOONCAKE_OFFLOAD_WRITE_WORKERS must be in [1,16]";
+        return false;
+    }
+    if (offload_write_workers > 1 &&
+        (enable_dfs || storage_backend_type != StorageBackendType::kBucket)) {
+        LOG(ERROR) << "Parallel offload requires local bucket storage with DFS "
+                      "disabled";
+        return false;
+    }
+
     // storage_filepath may be a comma-separated multi-disk list. ValidatePath
     // stats a single path and would reject the raw list string (stat of
     // "/d0,/d1" is ENOENT), so validate each root on its own. Distributed
@@ -307,6 +338,11 @@ bool FileStorageConfig::Validate() const {
     }
     if (heartbeat_interval_seconds <= 0) {
         LOG(ERROR) << "FileStorageConfig: heartbeat_interval_seconds must > 0";
+        return false;
+    }
+    if (heartbeat_busy_poll_interval_ms == 0) {
+        LOG(ERROR)
+            << "FileStorageConfig: heartbeat_busy_poll_interval_ms must > 0";
         return false;
     }
     if (disk_eviction_low_watermark_ratio <= 0.0 ||

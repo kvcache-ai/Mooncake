@@ -13,12 +13,18 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdint>
+#include <cstring>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -57,14 +63,27 @@ struct MockCudaState {
     std::unordered_map<int, uint64_t> last_mapped_by_dev;
     std::set<void*> opened_ptrs;
     std::set<void*> closed_ptrs;
+    size_t vmm_import_calls = 0;
+    size_t vmm_map_calls = 0;
+    size_t vmm_unmap_calls = 0;
+    size_t vmm_free_calls = 0;
+    uint64_t next_vmm_handle = 100;
+    uint64_t next_vmm_mapped_base = 0xA00000000000ULL;
 
     void reset() { *this = MockCudaState{}; }
 };
+
+std::mutex& mockCudaMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
 
 MockCudaState& mockCuda() {
     static MockCudaState state;
     return state;
 }
+
+int cuda_driver_handle;
 
 cudaIpcMemHandle_t makeHandle(uint8_t tag) {
     cudaIpcMemHandle_t handle{};
@@ -79,11 +98,13 @@ cudaIpcMemHandle_t makeHandle(uint8_t tag) {
 extern "C" {
 
 cudaError_t CUDARTAPI __wrap_cudaGetDevice(int* device) {
+    std::lock_guard<std::mutex> lock(mockCudaMutex());
     *device = mockCuda().current_device;
     return cudaSuccess;
 }
 
 cudaError_t CUDARTAPI __wrap_cudaSetDevice(int device) {
+    std::lock_guard<std::mutex> lock(mockCudaMutex());
     if (device < 0 || device >= mockCuda().device_count)
         return cudaErrorInvalidDevice;
     mockCuda().current_device = device;
@@ -91,6 +112,7 @@ cudaError_t CUDARTAPI __wrap_cudaSetDevice(int device) {
 }
 
 cudaError_t CUDARTAPI __wrap_cudaGetDeviceCount(int* count) {
+    std::lock_guard<std::mutex> lock(mockCudaMutex());
     *count = mockCuda().device_count;
     return cudaSuccess;
 }
@@ -107,6 +129,7 @@ cudaError_t CUDARTAPI __wrap_cudaDeviceEnablePeerAccess(int, unsigned int) {
 
 CUresult CUDAAPI __wrap_cuMemRetainAllocationHandle(
     CUmemGenericAllocationHandle* handle, void* addr) {
+    std::lock_guard<std::mutex> lock(mockCudaMutex());
     const uint64_t target = reinterpret_cast<uint64_t>(addr);
     for (const auto& seg : mockCuda().segments) {
         if (!seg.freed && seg.is_vmm && target >= seg.base &&
@@ -119,13 +142,84 @@ CUresult CUDAAPI __wrap_cuMemRetainAllocationHandle(
 }
 
 CUresult CUDAAPI __wrap_cuMemRelease(CUmemGenericAllocationHandle) {
+    std::lock_guard<std::mutex> lock(mockCudaMutex());
     ++mockCuda().release_vmm_calls;
+    return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI __wrap_cuMemImportFromShareableHandle(
+    CUmemGenericAllocationHandle* handle, void*, CUmemAllocationHandleType) {
+    std::lock_guard<std::mutex> lock(mockCudaMutex());
+    auto& state = mockCuda();
+    ++state.vmm_import_calls;
+    if (handle) {
+        *handle =
+            static_cast<CUmemGenericAllocationHandle>(++state.next_vmm_handle);
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI __wrap_cuMemGetAllocationPropertiesFromHandle(
+    CUmemAllocationProp* prop, CUmemGenericAllocationHandle) {
+    if (prop) {
+        *prop = CUmemAllocationProp{};
+        prop->type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop->location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop->location.id = 0;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI __wrap_cuMemGetAllocationGranularity(
+    size_t* granularity, const CUmemAllocationProp*,
+    CUmemAllocationGranularity_flags) {
+    if (granularity) *granularity = 4096;
+    return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI __wrap_cuMemAddressReserve(CUdeviceptr* ptr, size_t size,
+                                            size_t, CUdeviceptr addr,
+                                            unsigned long long) {
+    std::lock_guard<std::mutex> lock(mockCudaMutex());
+    auto& state = mockCuda();
+    if (addr != 0) {
+        *ptr = addr;
+    } else {
+        *ptr = static_cast<CUdeviceptr>(state.next_vmm_mapped_base);
+        state.next_vmm_mapped_base += std::max<size_t>(size, 0x10000000ULL);
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI __wrap_cuMemMap(CUdeviceptr, size_t, size_t,
+                                 CUmemGenericAllocationHandle,
+                                 unsigned long long) {
+    std::lock_guard<std::mutex> lock(mockCudaMutex());
+    ++mockCuda().vmm_map_calls;
+    return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI __wrap_cuMemSetAccess(CUdeviceptr, size_t,
+                                       const CUmemAccessDesc*, size_t) {
+    return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI __wrap_cuMemUnmap(CUdeviceptr, size_t) {
+    std::lock_guard<std::mutex> lock(mockCudaMutex());
+    ++mockCuda().vmm_unmap_calls;
+    return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI __wrap_cuMemAddressFree(CUdeviceptr, size_t) {
+    std::lock_guard<std::mutex> lock(mockCudaMutex());
+    ++mockCuda().vmm_free_calls;
     return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI __wrap_cuMemGetAddressRange_v2(CUdeviceptr* pbase,
                                                 size_t* psize,
                                                 CUdeviceptr dptr) {
+    std::lock_guard<std::mutex> lock(mockCudaMutex());
     auto& state = mockCuda();
     ++state.addr_range_calls;
     const uint64_t target = static_cast<uint64_t>(dptr);
@@ -139,8 +233,46 @@ CUresult CUDAAPI __wrap_cuMemGetAddressRange_v2(CUdeviceptr* pbase,
     return CUDA_ERROR_INVALID_VALUE;
 }
 
+void* __real_dlopen(const char* filename, int flags);
+void* __real_dlsym(void* handle, const char* name);
+
+void* __wrap_dlopen(const char* filename, int flags) {
+    if (filename && std::strcmp(filename, "libcuda.so.1") == 0)
+        return &cuda_driver_handle;
+    return __real_dlopen(filename, flags);
+}
+
+void* __wrap_dlsym(void* handle, const char* name) {
+    if (handle != &cuda_driver_handle) return __real_dlsym(handle, name);
+    if (std::strcmp(name, "cuMemRetainAllocationHandle") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuMemRetainAllocationHandle);
+    if (std::strcmp(name, "cuMemRelease") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuMemRelease);
+    if (std::strcmp(name, "cuMemImportFromShareableHandle") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuMemImportFromShareableHandle);
+    if (std::strcmp(name, "cuMemGetAllocationPropertiesFromHandle") == 0)
+        return reinterpret_cast<void*>(
+            &__wrap_cuMemGetAllocationPropertiesFromHandle);
+    if (std::strcmp(name, "cuMemGetAllocationGranularity") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuMemGetAllocationGranularity);
+    if (std::strcmp(name, "cuMemAddressReserve") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuMemAddressReserve);
+    if (std::strcmp(name, "cuMemMap") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuMemMap);
+    if (std::strcmp(name, "cuMemSetAccess") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuMemSetAccess);
+    if (std::strcmp(name, "cuMemUnmap") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuMemUnmap);
+    if (std::strcmp(name, "cuMemAddressFree") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuMemAddressFree);
+    if (std::strcmp(name, "cuMemGetAddressRange_v2") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuMemGetAddressRange_v2);
+    return nullptr;
+}
+
 cudaError_t CUDARTAPI __wrap_cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle,
                                                  void* dev_ptr) {
+    std::lock_guard<std::mutex> lock(mockCudaMutex());
     auto& state = mockCuda();
     ++state.get_handle_calls;
     state.last_get_handle_ptr = dev_ptr;
@@ -158,6 +290,7 @@ cudaError_t CUDARTAPI __wrap_cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle,
 cudaError_t CUDARTAPI __wrap_cudaIpcOpenMemHandle(void** dev_ptr,
                                                   cudaIpcMemHandle_t,
                                                   unsigned int) {
+    std::lock_guard<std::mutex> lock(mockCudaMutex());
     auto& state = mockCuda();
     ++state.open_handle_calls;
     if (state.next_open_error != cudaSuccess) {
@@ -172,6 +305,7 @@ cudaError_t CUDARTAPI __wrap_cudaIpcOpenMemHandle(void** dev_ptr,
 }
 
 cudaError_t CUDARTAPI __wrap_cudaIpcCloseMemHandle(void* dev_ptr) {
+    std::lock_guard<std::mutex> lock(mockCudaMutex());
     mockCuda().closed_ptrs.insert(dev_ptr);
     return cudaSuccess;
 }
@@ -191,14 +325,14 @@ class NVLinkTransportTestPeer {
 
     static size_t mappingCount(NVLinkTransport& transport,
                                SegmentID target_id) {
-        RWSpinlock::ReadGuard guard(transport.relocate_lock_);
+        std::lock_guard<std::mutex> guard(transport.relocate_lock_);
         auto it = transport.relocate_map_.find(target_id);
         return it == transport.relocate_map_.end() ? 0 : it->second.size();
     }
 
     static size_t deviceMappingCount(NVLinkTransport& transport,
                                      SegmentID target_id) {
-        RWSpinlock::ReadGuard guard(transport.relocate_lock_);
+        std::lock_guard<std::mutex> guard(transport.relocate_lock_);
         auto it = transport.relocate_map_.find(target_id);
         if (it == transport.relocate_map_.end()) return 0;
         size_t total = 0;
@@ -212,6 +346,25 @@ namespace {
 constexpr uint64_t kSeg1Base = 0x700000000000ULL;
 constexpr uint64_t kSeg2Base = 0x710000000000ULL;
 constexpr size_t kSegSize = 2 * 1024 * 1024;
+
+struct StageGate {
+    std::mutex mu;
+    std::condition_variable cv;
+    int stage = 0;
+
+    void set(int s) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stage = s;
+        }
+        cv.notify_all();
+    }
+
+    void wait(int s) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return stage >= s; });
+    }
+};
 
 class NVLinkIpcAttrTest : public ::testing::Test {
    protected:
@@ -262,6 +415,20 @@ class NVLinkIpcAttrTest : public ::testing::Test {
                     {"handle",
                      serializeBinaryData(&handle, sizeof(cudaIpcMemHandle_t))}}
             .dump();
+    }
+
+    Status publishIpc(ControlService& meta, uint64_t addr, uint64_t ipc_base,
+                      size_t ipc_size, uint8_t tag) {
+        auto buf = makeBuffer(addr, 64 * 1024);
+        buf.transport_attrs[TransportType::NVLINK] =
+            makeIpcAttrJson(ipc_base, ipc_size, makeHandle(tag));
+        return publish(meta, {buf});
+    }
+
+    Status publishVmm(const std::string& vmm_handle) {
+        auto buf = makeBuffer(kSeg1Base, kSegSize);
+        buf.transport_attrs[TransportType::NVLINK] = vmm_handle;
+        return publish(*metadata_, {buf});
     }
 
     Status relocate(uint64_t& addr, uint64_t len, int dev = 0,
@@ -572,6 +739,312 @@ TEST_F(NVLinkIpcAttrTest, RemoveRefCountsAfterFreeAndUninstallInvalidates) {
     auto after_reinstall = makeBuffer(kSeg1Base + 4096, 64 * 1024);
     ASSERT_TRUE(transport_.addMemoryBuffer(after_reinstall, opts).ok());
     EXPECT_EQ(mockCuda().get_handle_calls, 3u);
+}
+
+TEST_F(NVLinkIpcAttrTest,
+       SameBaseReallocationAndUnregistrationInvalidateStaleMappings) {
+    ASSERT_TRUE(
+        publishIpc(*metadata_, kSeg1Base + 4096, kSeg1Base, kSegSize, 0xC1)
+            .ok());
+
+    const uint64_t off_v1 = kSeg1Base + 4096 + 128;
+    uint64_t mapped_v1_dev0 = off_v1, hit_v1_dev0 = off_v1;
+    ASSERT_TRUE(relocate(mapped_v1_dev0, 4096, 0).ok());
+    ASSERT_TRUE(relocate(hit_v1_dev0, 4096, 0).ok());
+    EXPECT_EQ(hit_v1_dev0, mapped_v1_dev0);
+    EXPECT_EQ(mockCuda().open_handle_calls, 1u);
+
+    // Worker thread caches v1 on sibling device 1 across generations.
+    StageGate gate;
+    uint64_t mapped_v1_dev1 = 0, mapped_v2_dev1 = 0;
+    Status worker_s1, worker_s2;
+    std::thread worker([&] {
+        mapped_v1_dev1 = off_v1;
+        worker_s1 = relocate(mapped_v1_dev1, 4096, 1);
+        gate.set(1);
+        gate.wait(2);
+        mapped_v2_dev1 = off_v1;
+        worker_s2 = relocate(mapped_v2_dev1, 4096, 1);
+    });
+
+    gate.wait(1);
+    EXPECT_TRUE(worker_s1.ok()) << worker_s1.ToString();
+    EXPECT_NE(mapped_v1_dev1, mapped_v1_dev0);
+    EXPECT_EQ(mockCuda().open_handle_calls, 2u);
+    EXPECT_EQ(mappings(), 1u);
+    EXPECT_EQ(devMappings(), 2u);
+
+    // Same-base reallocation supersedes both dev0 and dev1 mappings of h1.
+    EXPECT_TRUE(
+        publishIpc(*metadata_, kSeg1Base + 4096, kSeg1Base, kSegSize, 0xC2)
+            .ok());
+    uint64_t mapped_v2_dev0 = off_v1;
+    EXPECT_TRUE(relocate(mapped_v2_dev0, 4096, 0).ok());
+    EXPECT_NE(mapped_v2_dev0, mapped_v1_dev0);
+    EXPECT_EQ(mockCuda().open_handle_calls, 3u);
+    EXPECT_EQ(mappings(), 1u);
+    EXPECT_EQ(devMappings(), 1u);
+
+    gate.set(2);
+    worker.join();
+    ASSERT_TRUE(worker_s2.ok()) << worker_s2.ToString();
+    EXPECT_NE(mapped_v2_dev1, mapped_v1_dev1);
+    EXPECT_NE(mapped_v2_dev1, mapped_v2_dev0);
+    EXPECT_EQ(mockCuda().open_handle_calls, 4u);
+    EXPECT_EQ(mappings(), 1u);
+    EXPECT_EQ(devMappings(), 2u);
+
+    // Resized overlapping reallocation at shifted_base retires v2 on all devs.
+    const uint64_t shifted_base = kSeg1Base + 512 * 1024;
+    const uint64_t off_v3 = kSeg1Base + 1024 * 1024 + 256;
+    ASSERT_TRUE(publishIpc(*metadata_, kSeg1Base + 1024 * 1024, shifted_base,
+                           2 * kSegSize, 0xC3)
+                    .ok());
+    uint64_t mapped_v3 = off_v3;
+    ASSERT_TRUE(relocate(mapped_v3, 4096, 0).ok());
+    EXPECT_NE(mapped_v3, mapped_v2_dev0);
+    EXPECT_EQ(mapped_v3,
+              mockCuda().last_mapped_by_dev.at(0) + (off_v3 - shifted_base));
+    EXPECT_EQ(mockCuda().open_handle_calls, 5u);
+    EXPECT_EQ(mappings(), 1u);
+    EXPECT_EQ(devMappings(), 1u);
+
+    // Unregistration removes the active entry while retaining its mapping.
+    ASSERT_TRUE(publish(*metadata_, {}).ok());
+    uint64_t unreg_addr = off_v3;
+    EXPECT_TRUE(relocate(unreg_addr, 4096, 0).IsNeedsRefreshCache());
+
+    const auto opened = mockCuda().opened_ptrs;
+    ASSERT_EQ(opened.size(), 5u);
+    EXPECT_TRUE(mockCuda().closed_ptrs.empty());
+    EXPECT_EQ(mappings(), 0u);
+    ASSERT_TRUE(transport_.uninstall().ok());
+    EXPECT_EQ(mockCuda().closed_ptrs, opened);
+    EXPECT_EQ(mappings(), 0u);
+}
+
+TEST_F(NVLinkIpcAttrTest,
+       RemotePeerReallocationConvergesAcrossStaleThreadCaches) {
+    auto peer_meta = std::make_shared<ControlService>("p2p", "", nullptr);
+    uint16_t peer_port = 0;
+    ASSERT_TRUE(peer_meta->start(peer_port, false, 1).ok());
+    ASSERT_TRUE(
+        publishIpc(*peer_meta, kSeg1Base + 4096, kSeg1Base, kSegSize, 0xD1)
+            .ok());
+
+    SegmentID peer_id = 0;
+    ASSERT_TRUE(
+        metadata_->segmentManager()
+            .openRemote(peer_id, "127.0.0.1:" + std::to_string(peer_port))
+            .ok());
+
+    const uint64_t off = kSeg1Base + 4096 + 64;
+    uint64_t main_v1 = off;
+    ASSERT_TRUE(relocate(main_v1, 4096, 0, peer_id).ok());
+    EXPECT_EQ(mockCuda().open_handle_calls, 1u);
+
+    StageGate gate;
+    uint64_t worker_v1 = 0, worker_v2 = 0;
+    Status worker_s1, worker_s2, worker_s3;
+    std::thread worker([&] {
+        worker_v1 = off;
+        worker_s1 = relocate(worker_v1, 4096, 0, peer_id);
+        gate.set(1);
+        gate.wait(2);
+        worker_v2 = off;
+        worker_s2 = relocate(worker_v2, 4096, 0, peer_id);
+        gate.set(3);
+        gate.wait(4);
+        uint64_t a3 = off;
+        worker_s3 = relocate(a3, 4096, 0, peer_id);
+    });
+
+    gate.wait(1);
+    EXPECT_TRUE(worker_s1.ok()) << worker_s1.ToString();
+    EXPECT_EQ(worker_v1, main_v1);
+    EXPECT_EQ(mockCuda().open_handle_calls, 1u);
+
+    // Only main thread refreshes SegmentManager cache; worker still holds v1.
+    EXPECT_TRUE(
+        publishIpc(*peer_meta, kSeg1Base + 4096, kSeg1Base, kSegSize, 0xD2)
+            .ok());
+    EXPECT_TRUE(metadata_->segmentManager().invalidateRemote(peer_id).ok());
+    uint64_t main_v2 = off;
+    EXPECT_TRUE(relocate(main_v2, 4096, 0, peer_id).ok());
+    EXPECT_NE(main_v2, main_v1);
+    EXPECT_EQ(mockCuda().open_handle_calls, 2u);
+
+    // Worker must discard both its mapping and its cached h1 descriptor.
+    gate.set(2);
+    gate.wait(3);
+    EXPECT_TRUE(worker_s2.ok()) << worker_s2.ToString();
+    EXPECT_EQ(worker_v2, main_v2);
+    EXPECT_EQ(mockCuda().open_handle_calls, 2u);
+
+    EXPECT_TRUE(publish(*peer_meta, {}).ok());
+    EXPECT_TRUE(metadata_->segmentManager().invalidateRemote(peer_id).ok());
+    uint64_t removed = off;
+    EXPECT_TRUE(relocate(removed, 4096, 0, peer_id).IsInvalidEntry());
+    EXPECT_EQ(mappings(peer_id), 0u);
+    gate.set(4);
+    worker.join();
+    EXPECT_TRUE(worker_s3.IsInvalidEntry()) << worker_s3.ToString();
+
+    const auto opened = mockCuda().opened_ptrs;
+    ASSERT_EQ(opened.size(), 2u);
+    ASSERT_TRUE(transport_.uninstall().ok());
+    EXPECT_EQ(mockCuda().closed_ptrs, opened);
+}
+
+TEST_F(NVLinkIpcAttrTest, LegacyPeerRemovesOnlyOneSharedSubrange) {
+    ControlService peer("p2p", "", nullptr);
+    uint16_t port = 0;
+    ASSERT_TRUE(peer.start(port, false, 1).ok());
+    auto first = makeBuffer(kSeg1Base, 4096);
+    auto second = makeBuffer(kSeg1Base + 8192, 4096);
+    first.transport_attrs[NVLINK] = second.transport_attrs[NVLINK] =
+        makeIpcAttrJson(kSeg1Base, kSegSize, makeHandle(42));
+    ASSERT_TRUE(publish(peer, {first, second}).ok());
+    SegmentID id = 0;
+    ASSERT_TRUE(metadata_->segmentManager()
+                    .openRemote(id, "127.0.0.1:" + std::to_string(port))
+                    .ok());
+    uint64_t addr = first.addr;
+    ASSERT_TRUE(relocate(addr, 4096, 0, id).ok());
+    ASSERT_TRUE(publish(peer, {second}).ok());
+    auto status = std::async(std::launch::async, [&] {
+                      uint64_t survivor = second.addr;
+                      return relocate(survivor, 4096, 0, id);
+                  }).get();
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    addr = first.addr;
+    EXPECT_TRUE(relocate(addr, 4096, 0, id).IsInvalidEntry());
+    EXPECT_EQ(mockCuda().open_handle_calls, 1u);
+    EXPECT_TRUE(mockCuda().closed_ptrs.empty());
+}
+
+TEST_F(NVLinkIpcAttrTest, ConcurrentReadersShareOneMappingPerPublication) {
+    constexpr int readers = 6;
+    constexpr int rounds = 32;
+    StageGate start, done[readers];
+    std::vector<std::thread> workers;
+    std::vector<uint64_t> results(readers);
+    for (int i = 0; i < readers; ++i) {
+        workers.emplace_back([&, i] {
+            for (int round = 0; round < rounds; ++round) {
+                start.wait(round + 1);
+                uint64_t addr = kSeg1Base;
+                EXPECT_TRUE(relocate(addr, 4096).ok());
+                results[i] = addr;
+                done[i].set(round + 1);
+            }
+        });
+    }
+    uint64_t previous = 0;
+    for (int round = 0; round < rounds; ++round) {
+        EXPECT_TRUE(
+            publishIpc(*metadata_, kSeg1Base, kSeg1Base, kSegSize, round).ok());
+        start.set(round + 1);
+        for (auto& gate : done) gate.wait(round + 1);
+        for (auto addr : results) EXPECT_EQ(addr, results.front());
+        EXPECT_NE(previous, results.front());
+        previous = results.front();
+        EXPECT_EQ(mockCuda().open_handle_calls, round + 1u);
+    }
+    for (auto& worker : workers) worker.join();
+}
+
+TEST_F(NVLinkIpcAttrTest, StaleRemoteVmmSnapshotCannotReplaceFreshMapping) {
+    ControlService peer("p2p", "", nullptr);
+    uint16_t port = 0;
+    ASSERT_TRUE(peer.start(port, false, 1).ok());
+    SegmentID id = 0;
+    ASSERT_TRUE(metadata_->segmentManager()
+                    .openRemote(id, "127.0.0.1:" + std::to_string(port))
+                    .ok());
+    auto publish_fd = [&](int fd) {
+        auto buf = makeBuffer(kSeg1Base, kSegSize);
+        buf.transport_attrs[NVLINK] =
+            std::to_string(getpid()) + "-" + std::to_string(fd);
+        return publish(peer, {buf});
+    };
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    EXPECT_TRUE(publish_fd(fds[0]).ok());
+    uint64_t stale = kSeg1Base;
+    EXPECT_TRUE(relocate(stale, 4096, 0, id).ok());
+    EXPECT_TRUE(publish_fd(fds[1]).ok());
+    uint64_t fresh = kSeg1Base;
+    auto status = std::async(std::launch::async, [&] {
+                      return relocate(fresh, 4096, 0, id);
+                  }).get();
+    EXPECT_TRUE(status.ok()) << status.ToString();
+    EXPECT_NE(stale, fresh);
+    uint64_t again = kSeg1Base;
+    EXPECT_TRUE(relocate(again, 4096, 0, id).ok());
+    EXPECT_EQ(again, fresh);
+    EXPECT_EQ(mockCuda().vmm_import_calls, 2u);
+    EXPECT_EQ(mockCuda().vmm_unmap_calls, 0u);
+    close(fds[0]);
+    close(fds[1]);
+}
+
+TEST_F(NVLinkIpcAttrTest, VmmReallocationAndUnregistrationUpdateMappings) {
+    struct PipeFds {
+        int fds[2] = {-1, -1};
+        ~PipeFds() {
+            for (int fd : fds) {
+                if (fd >= 0) close(fd);
+            }
+        }
+    } pipe_guard;
+    ASSERT_EQ(pipe(pipe_guard.fds), 0);
+    const std::string h1 =
+        std::to_string(getpid()) + "-" + std::to_string(pipe_guard.fds[0]);
+    const std::string h2 =
+        std::to_string(getpid()) + "-" + std::to_string(pipe_guard.fds[1]);
+
+    ASSERT_TRUE(publishVmm(h1).ok());
+    uint64_t addr1 = kSeg1Base + 128, addr1_hit = kSeg1Base + 128;
+    ASSERT_TRUE(relocate(addr1, 4096, 0).ok());
+    ASSERT_TRUE(relocate(addr1_hit, 4096, 0).ok());
+    EXPECT_EQ(addr1_hit, addr1);
+    EXPECT_EQ(mockCuda().vmm_import_calls, 1u);
+    EXPECT_EQ(mockCuda().vmm_map_calls, 1u);
+    EXPECT_EQ(mockCuda().vmm_unmap_calls, 0u);
+
+    // Replace VMM handle at same base: TL cache must pick up new snapshot.
+    ASSERT_TRUE(publishVmm(h2).ok());
+    uint64_t addr2 = kSeg1Base + 128;
+    ASSERT_TRUE(relocate(addr2, 4096, 0).ok());
+    EXPECT_NE(addr2, addr1);
+    EXPECT_EQ(mockCuda().vmm_import_calls, 2u);
+    EXPECT_EQ(mockCuda().vmm_map_calls, 2u);
+    EXPECT_EQ(mockCuda().vmm_unmap_calls, 0u);
+
+    // Explicit unmapRemoteMemory releases active mapping and bumps generation.
+    ASSERT_TRUE(transport_
+                    .unmapRemoteMemory(LOCAL_SEGMENT_ID,
+                                       reinterpret_cast<void*>(kSeg1Base))
+                    .ok());
+    EXPECT_EQ(mockCuda().vmm_unmap_calls, 1u);
+
+    uint64_t addr3 = kSeg1Base + 128;
+    ASSERT_TRUE(relocate(addr3, 4096, 0).ok());
+    EXPECT_NE(addr3, addr2);
+    EXPECT_EQ(mockCuda().vmm_import_calls, 3u);
+    EXPECT_EQ(mockCuda().vmm_map_calls, 3u);
+
+    // Full unregistration rejects relocation instead of returning stale VMM
+    // ptr.
+    ASSERT_TRUE(publish(*metadata_, {}).ok());
+    uint64_t unreg = kSeg1Base + 128;
+    EXPECT_TRUE(relocate(unreg, 4096, 0).IsNeedsRefreshCache());
+
+    ASSERT_TRUE(transport_.uninstall().ok());
+    EXPECT_EQ(mockCuda().vmm_unmap_calls, mockCuda().vmm_map_calls);
+    EXPECT_EQ(mockCuda().vmm_free_calls, mockCuda().vmm_map_calls);
+    EXPECT_EQ(mockCuda().release_vmm_calls, mockCuda().vmm_import_calls);
 }
 
 }  // namespace

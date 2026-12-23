@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "common/client_buffer_allocation.h"
+#include "timer_scheduler.h"
 #include "client_buffer.h"
 #include "client_service.h"
 #include "config/offload_read_chunk_config.h"
@@ -131,6 +132,11 @@ class RealClient : public PyClient {
 
     int register_buffer(void *buffer, size_t size);
 
+    bool supports_external_buffer_registration() const {
+        return client_ && client_->SupportsExternalBufferRegistration() &&
+               !nof_runtime_.initiator;
+    }
+
     int unregister_buffer(void *buffer);
 
     struct WritableBufferRegion {
@@ -160,6 +166,14 @@ class RealClient : public PyClient {
         const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
         const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
         const QueryResultCache *query_result_cache = nullptr) override;
+
+    // Memory replicas only; submit directly to the caller's registered buffer.
+    std::vector<std::vector<std::vector<int64_t>>> get_into_ranges_direct(
+        const std::vector<void *> &buffers,
+        const std::vector<std::vector<std::string>> &all_keys,
+        const std::vector<std::vector<std::vector<size_t>>> &all_dst_offsets,
+        const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
+        const std::vector<std::vector<std::vector<size_t>>> &all_sizes);
 
     // Read only from the supplied snapshot. Never re-query a key or renew a
     // lease: an expired snapshot fails with LEASE_EXPIRED.
@@ -221,6 +235,10 @@ class RealClient : public PyClient {
     int put_from(const std::string &key, void *buffer, size_t size,
                  const ReplicateConfig &config = ReplicateConfig{});
 
+    // Caller owns registration and keeps the source alive until return.
+    int put_from_direct(const std::string &key, void *buffer, size_t size,
+                        const ReplicateConfig &config = ReplicateConfig{});
+
     /**
      * @brief Put one object directly from a registered data buffer plus a
      * registered metadata buffer
@@ -280,6 +298,16 @@ class RealClient : public PyClient {
         const std::vector<std::vector<void *>> &all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
         const ReplicateConfig &config, bool stage_nonlocal);
+
+    /**
+     * @brief Multi-producer PiecePut entry point (zero-copy registered
+     * buffers).
+     * @see Client::BatchPut(std::span<const PutItem>, const ReplicateConfig&)
+     *      for buffer lifetime, error-isolation, and mode-support contracts.
+     */
+    std::vector<int> batch_put(
+        std::span<const Client::PutItem> items,
+        const ReplicateConfig &config = ReplicateConfig{}) override;
 
     std::vector<int> batch_get_session_start(
         const std::vector<std::string> &keys) override;
@@ -611,6 +639,13 @@ class RealClient : public PyClient {
         const ReplicateConfig &config, int32_t device_id,
         const UUID &client_id);
 
+    std::vector<tl::expected<void, ErrorCode>> batch_put_dummy_helper(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<PieceTarget> &targets, const ReplicateConfig &config,
+        int32_t device_id, const UUID &client_id);
+
     std::vector<tl::expected<void, ErrorCode>>
     batch_put_from_cuda_ipc_dummy_helper(
         const std::vector<CudaIpcWriteRequest> &requests,
@@ -776,7 +811,7 @@ class RealClient : public PyClient {
         const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
         const std::vector<size_t> *buffer_capacities = nullptr,
         const QueryResultCache *query_result_cache = nullptr,
-        bool allow_query_refresh = true);
+        bool allow_query_refresh = true, bool direct_only = false);
 
     std::vector<tl::expected<int64_t, ErrorCode>> batch_get_into_internal(
         const std::vector<std::string> &keys,
@@ -1286,6 +1321,7 @@ class RealClient : public PyClient {
     int64_t ssd_prefetch_cooldown_sec_ = DEFAULT_SSD_PREFETCH_COOLDOWN_SEC;
     int64_t ssd_prefetch_dedup_ttl_sec_ = DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC;
     bool use_hugepage_ = false;
+    bool prefer_direct_io_host_mmap_ = false;
     // NoF runtime (initiator + DMA allocator) created during setup_internal.
     // Both components are additionally owned by client_ /
     // client_buffer_allocator_ (in the PyClient base), so member declaration
@@ -1457,11 +1493,11 @@ class RealClient : public PyClient {
     std::atomic<int64_t> offload_rpc_read_count_{0};
 
     // Dummy Client manage related members
-    void dummy_client_monitor_func();
+    void run_dummy_client_monitor_tick();
     int start_dummy_client_monitor();
     void stop_dummy_client_monitor();
-    std::thread dummy_client_monitor_thread_;
-    std::atomic<bool> dummy_client_monitor_running_{false};
+    TimerScheduler dummy_client_monitor_scheduler_{1};
+    TimerScheduler::TimerPtr dummy_client_monitor_timer_;
     static constexpr uint64_t kDummyClientMonitorSleepMs =
         1000;  // 1000 ms sleep between client monitor checks
    private:
@@ -1498,6 +1534,15 @@ class RealClient : public PyClient {
     tl::expected<void, ErrorCode> ascend_unmap_shm_locked(
         const UUID &client_id);
     bool try_expire_dummy_client(const UUID &client_id);
+
+    // Maps nested dummy SHM addresses under a shared dummy_client_mutex_ lock
+    // and invokes `fn(real_buffers)` while keeping that lock held.
+    template <typename ResultT, typename Fn>
+    std::vector<tl::expected<ResultT, ErrorCode>> WithMappedDummyMultiBuffers(
+        const UUID &client_id, int32_t device_id,
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes, Fn &&fn);
 
    public:
     int64_t view_version_ = 0;

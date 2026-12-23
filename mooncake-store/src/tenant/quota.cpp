@@ -208,12 +208,12 @@ TenantQuotaResult TenantQuotaAccount::BeginWrite() {
         // Sequentially consistent, as is DisableTenantPolicyIfEmpty closing
         // admission and then reading the count: of a racing write and disable,
         // at least one sees the other.
-        writes_in_flight_.fetch_add(1, std::memory_order_seq_cst);
+        writes_started_.fetch_add(1, std::memory_order_seq_cst);
         if (!(charged_state_.load(std::memory_order_seq_cst) &
               kAdmissionClosed)) {
             return {};
         }
-        writes_in_flight_.fetch_sub(1, std::memory_order_release);
+        EndWrite();
 
         const uint64_t sequence_after =
             policy_sequence_.load(std::memory_order_acquire);
@@ -224,10 +224,7 @@ TenantQuotaResult TenantQuotaAccount::BeginWrite() {
 }
 
 void TenantQuotaAccount::EndWrite() {
-    const uint64_t previous =
-        writes_in_flight_.fetch_sub(1, std::memory_order_release);
-    assert(previous != 0);
-    (void)previous;
+    writes_finished_.fetch_add(1, std::memory_order_release);
 }
 
 uint64_t TenantQuotaAccount::ChargedBytes() const {
@@ -306,7 +303,8 @@ TenantQuotaResult TenantQuotaTable::UpsertTenantPolicy(
 }
 
 TenantQuotaResult TenantQuotaTable::DisableTenantPolicyIfEmpty(
-    const TenantId& tenant_id) {
+    const TenantId& tenant_id,
+    std::optional<uint64_t> completed_before_lookup) {
     auto it = accounts_.find(tenant_id);
     if (it == accounts_.end() || !it->second->has_explicit_policy_) {
         return tl::make_unexpected(TenantQuotaError::kTenantNotFound);
@@ -315,8 +313,13 @@ TenantQuotaResult TenantQuotaTable::DisableTenantPolicyIfEmpty(
     auto& account = *it->second;
     account.BeginPolicyUpdate();
     account.SetAdmissionClosed(true);
+    // Close before sampling starts. A racing writer either sees the closed
+    // account or invalidates the earlier observation of an empty namespace.
+    const uint64_t completed = completed_before_lookup
+                                   ? *completed_before_lookup
+                                   : account.CompletedWrites();
     if (account.ChargedBytes() != 0 ||
-        account.writes_in_flight_.load(std::memory_order_seq_cst) != 0) {
+        account.writes_started_.load(std::memory_order_seq_cst) != completed) {
         account.SetAdmissionClosed(false);
         account.EndPolicyUpdate();
         return tl::make_unexpected(TenantQuotaError::kTenantNotEmpty);
