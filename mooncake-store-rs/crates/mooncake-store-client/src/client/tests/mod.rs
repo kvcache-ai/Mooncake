@@ -11222,6 +11222,7 @@ fn batch_get_into_small_scratch_uses_full_window_and_falls_back_on_oversized() {
         .build(test_future_expiry_ms())
         .expect("writer build should succeed");
     let reader = StoreClientBuilder::new(metadata, "reader-get-chunk-size")
+        .request_timeout(Duration::from_millis(250))
         .state(ClientLifecycleState::Active)
         .label("pool", "pool-a")
         .label("storage", "false")
@@ -11284,6 +11285,27 @@ fn batch_get_into_small_scratch_uses_full_window_and_falls_back_on_oversized() {
     assert_eq!(m0, p0);
     assert_eq!(m_big, p_big);
     assert_eq!(m2, p2);
+
+    // Temporary exhaustion must not register each destination as a fallback.
+    let held = reader
+        .state
+        .lock()
+        .memory_ref()
+        .unwrap()
+        .plan_scratch(&[128])
+        .unwrap();
+    let before = reader_transport.submitted_batch_sizes();
+    let error = reader
+        .batch_get_into(&mut [GetRequest::new("g-0", &mut b0)])
+        .unwrap_err();
+    assert!(error.to_string().contains("scratch"));
+    assert_eq!(reader_transport.submitted_batch_sizes(), before);
+    drop(held);
+    b0.fill(0);
+    reader
+        .batch_get_into(&mut [GetRequest::new("g-0", &mut b0)])
+        .unwrap();
+    assert_eq!(b0, p0);
 }
 
 #[test]

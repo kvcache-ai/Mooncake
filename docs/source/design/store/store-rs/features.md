@@ -61,7 +61,7 @@ Main capabilities:
 Remote read behavior:
 
 - when a `batch_get_into` destination range is already registered, the runtime issues direct remote batch reads into that buffer instead of staging through local scratch first
-- unregistered destination buffers still use the existing scratch-window planner and direct single-object fallback path when needed
+- unregistered destinations use the full scratch window when uncontended. With other reservations or waiters, the planner targets half the remaining free bytes per chunk, rounding up to a whole object. If no object fits temporarily, reads wait for a release within the original request deadline. Objects too large for any single scratch region still use direct single-object reads
 - `put_from` and `batch_put_from` now preserve the same registered-buffer zero-copy contract for remote writes: the transport request sources point at the caller-registered buffer ranges instead of a scratch copy
 - non-host-readable registered sources such as CUDA buffers are never exposed as CPU slices; routed writes use the registered transfer source directly, reject local/staged fallback placement, and publish replicas without a CPU payload checksum
 - `batch_put_from` uses the same registered-buffer batch writer in both default local-write mode and explicit routed-write mode when the batch has a shared replication policy
