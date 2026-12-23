@@ -569,9 +569,11 @@ def _tensor_from_device_ptr(
     storage = torch_npu._C._construct_storage_from_data_pointer(
         int(device_ptr), device, int(nbytes)
     )
-    storage._mooncake_segment = holder
     view = torch.empty(0, dtype=dtype, device=device)
     view.set_(storage, 0, shape, _contiguous_strides(shape))
+    # Attach to the wrapped storage so detached views and other derived tensors
+    # keep the segment alive; a raw StorageBase may not allow instance attrs.
+    view.untyped_storage()._mooncake_segment = holder
     view._mooncake_segment = holder
     return view
 
