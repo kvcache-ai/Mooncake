@@ -9833,6 +9833,9 @@ void MasterService::CleanupExpiredDynamicReplicationState() {
         if (!accessor.IsPublished() ||
             !accessor.GetState().dynamic_replication_pending()) {
             dynamic_replication_.UnindexPendingLocked(tenant_id, key);
+            if (accessor.IsPublished()) {
+                accessor.GetState().SetDynamicReplicationPendingIndexed(false);
+            }
             continue;
         }
         auto& state = accessor.GetState();

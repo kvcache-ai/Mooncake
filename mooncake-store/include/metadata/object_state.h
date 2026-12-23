@@ -166,6 +166,28 @@ struct ObjectState {
             ReleaseIdleTasks();
         }
     }
+    bool dynamic_replication_pending_indexed() const noexcept {
+        return tasks_ && tasks_->dynamic_replication_pending_indexed;
+    }
+    void SetDynamicReplicationPendingIndexed(bool indexed) {
+        if (indexed) {
+            EnsureTasks().dynamic_replication_pending_indexed = true;
+        } else if (tasks_) {
+            tasks_->dynamic_replication_pending_indexed = false;
+            ReleaseIdleTasks();
+        }
+    }
+    bool dynamic_replication_lease_indexed() const noexcept {
+        return tasks_ && tasks_->dynamic_replication_lease_indexed;
+    }
+    void SetDynamicReplicationLeaseIndexed(bool indexed) {
+        if (indexed) {
+            EnsureTasks().dynamic_replication_lease_indexed = true;
+        } else if (tasks_) {
+            tasks_->dynamic_replication_lease_indexed = false;
+            ReleaseIdleTasks();
+        }
+    }
 
     // Whether eviction may try to queue this object's offload at `now`.
     bool OffloadRetryDue(std::chrono::system_clock::time_point now) const {
@@ -200,6 +222,11 @@ struct ObjectState {
         // flight.
         HeapOptional<DynamicReplicaPending> dynamic_replication_pending;
         std::chrono::steady_clock::time_point dynamic_replication_cooldown{};
+        // Whether DynamicReplicationController may hold an entry for this key
+        // in its pending_keys_ index or leases_ table, kept across
+        // RegisterCopyStartLocked until ClearPendingLocked / unindex runs.
+        bool dynamic_replication_pending_indexed{false};
+        bool dynamic_replication_lease_indexed{false};
         // A promotion a transient gate turned away, waiting for a retry. It is
         // not work in flight: no task holds anything for it.
         HeapOptional<PromotionCandidate> promotion_candidate;
@@ -232,6 +259,8 @@ struct ObjectState {
             !tasks_->offloading_task && !tasks_->promotion_task &&
             !tasks_->promotion_candidate &&
             !tasks_->dynamic_replication_pending &&
+            !tasks_->dynamic_replication_pending_indexed &&
+            !tasks_->dynamic_replication_lease_indexed &&
             (tasks_->dynamic_replication_cooldown == TimePoint{} ||
              tasks_->dynamic_replication_cooldown <=
                  std::chrono::steady_clock::now())) {

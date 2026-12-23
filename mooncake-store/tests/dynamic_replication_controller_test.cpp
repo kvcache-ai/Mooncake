@@ -176,6 +176,9 @@ TEST(DynamicReplicationControllerTest, ClearDropsPendingCooldownLeaseAndIndex) {
     controller.ClearPendingLocked(kTenant, "key", state);
 
     EXPECT_FALSE(state.dynamic_replication_pending());
+    EXPECT_FALSE(state.dynamic_replication_pending_indexed());
+    EXPECT_FALSE(state.dynamic_replication_lease_indexed());
+    EXPECT_FALSE(state.HasTaskFields());
     EXPECT_TRUE(controller.CheckCooldownLocked(state));
     EXPECT_FALSE(controller.FindLease(kTenant, lease.proposal_id).has_value());
     EXPECT_FALSE(Indexed(controller, "key"));
@@ -317,6 +320,76 @@ TEST(DynamicReplicationControllerTest, UnindexForgetsOnlyThatKey) {
     controller.UnindexPendingLocked(kTenant, "first");
     EXPECT_FALSE(Indexed(controller, "first"));
     EXPECT_TRUE(Indexed(controller, "second"));
+}
+
+TEST(DynamicReplicationControllerTest,
+     ClearAfterPendingConsumedStillDropsLeaseAndIndex) {
+    auto controller = MakeController("enforce");
+    route::ObjectState state;
+    const auto lease = Admit(controller, state, "key", /*version_epoch=*/7);
+
+    // Simulates RegisterCopyStartLocked consuming dynamic_replication_pending
+    // while the lease and pending index entry are still live.
+    state.ClearDynamicReplicaPending();
+    EXPECT_FALSE(state.dynamic_replication_pending());
+    EXPECT_TRUE(state.dynamic_replication_pending_indexed());
+    EXPECT_TRUE(state.dynamic_replication_lease_indexed());
+    EXPECT_TRUE(state.HasTaskFields());
+
+    controller.ClearPendingLocked(kTenant, "key", state);
+    EXPECT_FALSE(controller.FindLease(kTenant, lease.proposal_id).has_value());
+    EXPECT_FALSE(Indexed(controller, "key"));
+    EXPECT_FALSE(state.dynamic_replication_pending_indexed());
+    EXPECT_FALSE(state.dynamic_replication_lease_indexed());
+    EXPECT_FALSE(state.HasTaskFields());
+}
+
+TEST(DynamicReplicationControllerTest,
+     IssueWithoutCommitAndUnindexedClearReleaseIdleState) {
+    auto controller = MakeController("enforce");
+
+    route::ObjectState idle;
+    EXPECT_FALSE(idle.HasTaskFields());
+    controller.ClearPendingLocked(kTenant, "never-indexed", idle);
+    EXPECT_FALSE(idle.HasTaskFields());
+
+    route::ObjectState issued;
+    const auto proposal = MakeProposal("issued-only");
+    (void)controller.IssueLeaseLocked(issued, kTenant, "issued-only", proposal,
+                                      MakePlan(), /*version_epoch=*/1,
+                                      DynamicReplicationController::NowMs());
+    EXPECT_TRUE(issued.dynamic_replication_pending_indexed());
+    EXPECT_FALSE(issued.dynamic_replication_lease_indexed());
+    EXPECT_TRUE(Indexed(controller, "issued-only"));
+
+    controller.ClearPendingLocked(kTenant, "issued-only", issued);
+    EXPECT_FALSE(Indexed(controller, "issued-only"));
+    EXPECT_FALSE(issued.HasTaskFields());
+}
+
+TEST(DynamicReplicationControllerTest,
+     UnindexAfterPendingConsumedKeepsLeaseIndexedUntilClear) {
+    auto controller = MakeController("enforce");
+    route::ObjectState state;
+    const auto lease = Admit(controller, state, "key", /*version_epoch=*/7);
+
+    // Simulates RegisterCopyStartLocked followed by
+    // CleanupExpiredDynamicReplicationState unindexing the consumed pending
+    // key while the copy's lease is still live.
+    state.ClearDynamicReplicaPending();
+    controller.UnindexPendingLocked(kTenant, "key");
+    state.SetDynamicReplicationPendingIndexed(false);
+
+    EXPECT_FALSE(Indexed(controller, "key"));
+    EXPECT_FALSE(state.dynamic_replication_pending_indexed());
+    EXPECT_TRUE(state.dynamic_replication_lease_indexed());
+    EXPECT_TRUE(state.HasTaskFields());
+    ASSERT_TRUE(controller.FindLease(kTenant, lease.proposal_id).has_value());
+
+    controller.ClearPendingLocked(kTenant, "key", state);
+    EXPECT_FALSE(controller.FindLease(kTenant, lease.proposal_id).has_value());
+    EXPECT_FALSE(state.dynamic_replication_lease_indexed());
+    EXPECT_FALSE(state.HasTaskFields());
 }
 
 }  // namespace

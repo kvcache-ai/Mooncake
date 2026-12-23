@@ -533,6 +533,7 @@ ReplicaActionLease DynamicReplicationController::IssueLeaseLocked(
          .version_epoch = lease.version_epoch,
          .expire_at_ms_epoch = lease.expire_at_ms_epoch,
          .task_id = UUID{}});
+    state.SetDynamicReplicationPendingIndexed(true);
     std::lock_guard<std::mutex> lock(pending_mutex_);
     pending_keys_[tenant_id].insert(key);
     return lease;
@@ -547,6 +548,7 @@ void DynamicReplicationController::CommitLeaseLocked(
     state.dynamic_replication_pending()->task_id = lease.task_id;
     state.SetDynamicReplicationCooldown(std::chrono::steady_clock::now() +
                                         kActionCooldown);
+    state.SetDynamicReplicationLeaseIndexed(true);
     std::lock_guard<std::mutex> lock(lease_mutex_);
     leases_[tenant_id].Put(lease.proposal_id, lease);
 }
@@ -573,10 +575,21 @@ bool DynamicReplicationController::HasPendingLocked(const TenantId& tenant_id,
 void DynamicReplicationController::ClearPendingLocked(
     const TenantId& tenant_id, const std::string& key,
     route::ObjectState& state) {
+    if (!state.HasTaskFields()) {
+        return;
+    }
+    const bool erase_leases = state.dynamic_replication_lease_indexed();
+    const bool unindex_pending = state.dynamic_replication_pending_indexed();
     state.SetDynamicReplicationCooldown({});
     state.ClearDynamicReplicaPending();
-    EraseLeasesForObject(tenant_id, key);
-    UnindexPendingLocked(tenant_id, key);
+    if (erase_leases) {
+        EraseLeasesForObject(tenant_id, key);
+        state.SetDynamicReplicationLeaseIndexed(false);
+    }
+    if (unindex_pending) {
+        UnindexPendingLocked(tenant_id, key);
+        state.SetDynamicReplicationPendingIndexed(false);
+    }
 }
 
 tl::expected<void, ErrorCode>
