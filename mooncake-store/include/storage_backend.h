@@ -2103,6 +2103,10 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // any shard mutex (shards_[i].mutex) when both are held.
     mutable Mutex eviction_mutex_;
 
+    // Keys removed from shard maps while their master eviction is undecided.
+    // IsExist still reports them because their records remain readable.
+    std::unordered_set<std::string> evicting_keys_;
+
     // Global FIFO index: insertion sequence number -> key.
     // begin() = oldest key, the default eviction victim.
     // Entries allowed to be stale; lazy-repair at eviction time.

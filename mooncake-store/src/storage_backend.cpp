@@ -1229,13 +1229,9 @@ StorageBackend::EnsureDiskSpace(
     }
 
     const size_t kMaxEvictionAttempts = 1000;
-    size_t max_rotations = 0;
-    {
-        std::shared_lock<std::shared_mutex> lock(file_queue_mutex_);
-        max_rotations = file_write_queue_.size();
-    }
+    constexpr size_t kMaxProtectedEvictionPasses = 8;
     size_t attempts = 0;
-    size_t total_rotated = 0;
+    size_t protected_passes = 0;
 
     while (true) {
         if (CheckDiskSpace(required_size)) {
@@ -1285,11 +1281,12 @@ StorageBackend::EnsureDiskSpace(
             auto authorized = AuthorizeEviction(pending_evictions, pass_keys,
                                                 eviction_handler, &rotated,
                                                 &notification_error);
-            total_rotated += rotated;
+            if (rotated > 0) ++protected_passes;
             if (!authorized) {
                 if (authorized.error() ==
                         ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS &&
-                    rotated > 0 && total_rotated < max_rotations) {
+                    rotated > 0 &&
+                    protected_passes < kMaxProtectedEvictionPasses) {
                     continue;
                 }
                 return tl::make_unexpected(authorized.error());
@@ -1317,7 +1314,7 @@ StorageBackend::EnsureDiskSpace(
         if (CheckDiskSpace(required_size)) {
             return evicted_keys;
         }
-        if (rotated == 0 || total_rotated >= max_rotations) {
+        if (rotated == 0 || protected_passes >= kMaxProtectedEvictionPasses) {
             LOG(ERROR) << "Still insufficient disk space after evicting files.";
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         }
@@ -5596,6 +5593,7 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::Init() {
         // Initialize eviction index
         {
             MutexLocker ev(&eviction_mutex_);
+            evicting_keys_.clear();
             fifo_index_.clear();
             insert_seq_.store(0, std::memory_order_relaxed);
         }
@@ -6448,6 +6446,7 @@ void OffsetAllocatorStorageBackend::EvictToMakeRoom(
             DCHECK_GE(total_size_.load(std::memory_order_relaxed),
                       it->second.total_size);
             DCHECK_GE(total_keys_.load(std::memory_order_relaxed), 1);
+            evicting_keys_.insert(vkey);
             out_pending.objects.emplace_back(vkey, it->second);
             total_size_.fetch_sub(it->second.total_size,
                                   std::memory_order_relaxed);
@@ -6496,6 +6495,7 @@ void OffsetAllocatorStorageBackend::RestorePreparedEviction(
             << "Failed to restore FIFO entry for evicted key: " << key;
         total_size_.fetch_add(restored_size, std::memory_order_relaxed);
         total_keys_.fetch_add(1, std::memory_order_relaxed);
+        evicting_keys_.erase(key);
     }
     pending.objects.clear();
 }
@@ -6520,6 +6520,10 @@ OffsetAllocatorStorageBackend::NotifyAndCommitPreparedEviction(
     if (pending.objects.empty()) return {};
     if (!eviction_handler) {
         RecordEvictionTombstones(pending);
+        MutexLocker ev(&eviction_mutex_);
+        for (const auto& [key, _] : pending.objects) {
+            evicting_keys_.erase(key);
+        }
         pending.objects.clear();
         return {};
     }
@@ -6548,7 +6552,13 @@ OffsetAllocatorStorageBackend::NotifyAndCommitPreparedEviction(
     }
     pending.objects.clear();
     pending.rotated = protected_objects.objects.size();
-    if (!approved.objects.empty()) RecordEvictionTombstones(approved);
+    if (!approved.objects.empty()) {
+        RecordEvictionTombstones(approved);
+        MutexLocker ev(&eviction_mutex_);
+        for (const auto& [key, _] : approved.objects) {
+            evicting_keys_.erase(key);
+        }
+    }
     if (!protected_objects.objects.empty()) {
         RestorePreparedEviction(std::move(protected_objects), true);
     }
@@ -6706,6 +6716,9 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
     // Their allocation handles prevent reuse before notification succeeds.
     PendingEviction pending_eviction;
     std::optional<ErrorCode> stream_error;
+    const size_t max_rotations = static_cast<size_t>(
+        std::max<int64_t>(0, total_keys_.load(std::memory_order_relaxed)));
+    size_t rotated_so_far = 0;
 
     for (const auto& [key, slices] : batch_object) {
         if (slices.empty()) continue;
@@ -6778,10 +6791,6 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
         }
         header.WriteTo(hdr_buf);
 
-        const size_t max_rotations = static_cast<size_t>(
-            std::max<int64_t>(0, total_keys_.load(std::memory_order_relaxed)));
-        size_t rotated_so_far = 0;
-
         // ---- (A) Proactive eviction (watermark-driven) & (B) Notify master
         // BEFORE allocating ----
         // Layer-1 (byte safety): BatchLoad pins extents via shared_ptr,
@@ -6791,7 +6800,7 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
         // Protected victims (active read lease / managed weight group) are
         // rotated behind ordinary FIFO entries so eviction can reach unleased
         // keys behind a protected prefix.
-        if (eviction_on) {
+        if (eviction_on && rotated_so_far < max_rotations) {
             size_t proactive_evicted = 0;
             while (proactive_evicted < cfg_.max_evict_per_offload) {
                 int64_t cur_size = total_size_.load(std::memory_order_relaxed);
@@ -6828,7 +6837,8 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
         auto allocation = allocator_->allocate(record_size);
 
         // ---- (D) Fallback eviction (nullopt retry loop) ----
-        if (!allocation.has_value() && eviction_on) {
+        if (!allocation.has_value() && eviction_on &&
+            rotated_so_far < max_rotations) {
             uint64_t prev_largest =
                 allocator_->get_metrics().largest_free_region_;
             size_t fallback_total_evicted = 0;
@@ -7511,8 +7521,12 @@ tl::expected<bool, ErrorCode> OffsetAllocatorStorageBackend::IsExist(
 
     size_t shard_idx = ShardForKey(key);
     auto& shard = shards_[shard_idx];
-    SharedMutexLocker lock(&shard.mutex, /*shared_mode=*/shared_lock);
-    return shard.map.find(key) != shard.map.end();
+    {
+        SharedMutexLocker lock(&shard.mutex, /*shared_mode=*/shared_lock);
+        if (shard.map.find(key) != shard.map.end()) return true;
+    }
+    MutexLocker ev(&eviction_mutex_);
+    return evicting_keys_.find(key) != evicting_keys_.end();
 }
 
 //-----------------------------------------------------------------------------
