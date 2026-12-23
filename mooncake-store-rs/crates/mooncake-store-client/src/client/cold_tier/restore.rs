@@ -71,13 +71,13 @@ pub(in super::super) fn enqueue_restore_promotion(
     resolved: &ResolvedObject,
     payload: RestorePromotionPayload<'_>,
 ) {
-    if has_readable_hot_replica(&client.storage_owner, &resolved.route) {
-        return;
-    }
     // NoF is readable by every client through its local executor. Promoting a
     // NoF hit to the target owner would add a copy and incorrectly couple reads
     // to ownership.
     if resolved.route.nof_backing.is_some() || resolved.transient_nof_read.is_some() {
+        return;
+    }
+    if !needs_restore_promotion(client, &resolved.route) {
         return;
     }
     let payload = payload.into_arc();
@@ -719,7 +719,7 @@ fn clone_restore_promotion_client(client: &StoreClient) -> StoreClient {
 }
 
 fn execute_restore_promotion(client: &StoreClient, task: &RestorePromotionTask) -> Result<()> {
-    if has_readable_hot_replica(&client.storage_owner, &task.current) {
+    if !needs_restore_promotion(client, &task.current) {
         return Ok(());
     }
     client.ensure_local_memory()?;
@@ -1341,43 +1341,16 @@ fn restore_batch_leaders_from_same_cold_tier(
     Ok(promotion_payloads)
 }
 
-fn has_readable_hot_replica(storage_owner: &StorageOwnerState, route: &ObjectRoute) -> bool {
-    if route.replicas.is_empty() {
-        return false;
-    }
-    let namespace = storage_owner.metadata.route_namespace();
-    let Some(leases) = super::super::shared_live_client_cache(&namespace)
-        .lock()
-        .snapshot()
-    else {
-        // Unknown membership must not trigger another hot copy.
-        return true;
-    };
-    let readable =
-        super::super::shared_suspect_runtime_cache(&namespace).readable_runtimes(&leases);
-    let local_segments = storage_owner
-        .state
-        .lock()
-        .memory_ref()
-        .ok()
-        .map(|memory| memory.all_storage_segment_names())
-        .unwrap_or_default();
-    route.replicas.iter().any(|replica| {
-        StoreClient::replica_is_readable(
-            replica,
-            &storage_owner.runtime,
-            &local_segments,
-            &readable,
-        )
-    })
+fn needs_restore_promotion(client: &StoreClient, route: &ObjectRoute) -> bool {
+    route.replicas.is_empty()
+        || matches!(client.select_readable_replica_with_refresh(route), Ok(None))
 }
 
 fn owner_materialized_cold_backing(
     storage_owner: &StorageOwnerState,
     route: &ObjectRoute,
 ) -> Option<mooncake_store_core::ColdBackingRoute> {
-    owner_readable_cold_backing(storage_owner, route)
-        .filter(|_| !has_readable_hot_replica(storage_owner, route))
+    owner_readable_cold_backing(storage_owner, route).filter(|_| route.replicas.is_empty())
 }
 
 fn owner_readable_cold_backing(
@@ -1612,9 +1585,6 @@ fn promote_materialized_cold_backing(
     // Route CAS update (memcpy_us is 0 since we wrote directly to segment)
     let t_route = std::time::Instant::now();
     let route_result = (|| {
-        if has_readable_hot_replica(storage_owner, route) {
-            return Ok(false);
-        }
         let next = build_owner_restored_route(
             storage_owner,
             route,
@@ -2429,9 +2399,6 @@ pub(in super::super) fn execute_owner_cold_restore_cas_phase(
 ) {
     let t_route = std::time::Instant::now();
     let route_result = (|| -> Result<bool> {
-        if has_readable_hot_replica(storage_owner, &ctx.route) {
-            return Ok(false);
-        }
         let next = build_owner_restored_route(
             storage_owner,
             &ctx.route,
@@ -2801,7 +2768,7 @@ pub(in super::super) fn execute_owner_cold_restore_promote_phase(
         // else: reader already ACKed → drop slot → recycle buffer.
     };
 
-    // Recheck hot recovery before reserving; staging remains pinned until reader ACK.
+    // Mixed routes are promoted by the reader, which owns the hot failure observation.
     if owner_materialized_cold_backing(storage_owner, &staging_ctx.route).is_none() {
         release_staging(staging_slot);
         return;

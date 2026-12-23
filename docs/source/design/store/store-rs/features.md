@@ -172,7 +172,10 @@ owner-routed materialized SSD backing can serve single and batch reads while
 the route retains its hot replica records. If no hot replica is readable, the
 existing restore promotion path attempts to append a DRAM replica, subject to
 its queue and memory limits. Promotion preserves the old records and cold
-backing, rechecks hot availability, and publishes with a versioned CAS. A
+backing, rechecks hot availability using the reader's membership and suspect
+state, and publishes with a versioned CAS. For mixed routes, the reader queues
+promotion after receiving and validating the SSD payload; the SSD owner does
+not need to observe the hot owner's failure. A
 concurrent replica update prevents the stale promotion from replacing it.
 Reader pins and acknowledgements protect and release staging buffers. Reads
 prefer hot copies again after promotion or recovery of the original owner.
