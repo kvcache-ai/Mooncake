@@ -381,11 +381,15 @@ impl StorageOwnerState {
                 .nof_targets
                 .is_physical_target(cold_tier_device_id(&cold_backing))
             {
-                self.apply_cold_tier_usage_delta(
-                    cold_tier_device_id(&cold_backing),
-                    -(cold_backing.length as i64),
-                    0,
-                )?;
+                let device_id = cold_tier_device_id(&cold_backing);
+                let released = -(cold_backing.length as i64);
+                // The owning runtime flushes its own usage. A foreign GC, including
+                // reclaim after that owner has expired, is the only writer left.
+                if cold_backing.owner == self.runtime {
+                    self.record_cold_tier_usage_delta(device_id, released, 0)?;
+                } else {
+                    self.apply_cold_tier_usage_delta(device_id, released, 0)?;
+                }
             }
             result.used_bytes_released = result
                 .used_bytes_released
@@ -660,6 +664,17 @@ impl StorageOwnerState {
         result
     }
 
+    fn cold_tier_devices_for_maintenance(&self) -> Result<Vec<ColdTierDeviceRecord>> {
+        if let Some(devices) = self.cold_tier_devices.devices.lock().snapshot() {
+            return Ok(devices);
+        }
+        super::super::refresh_cold_tier_device_cache(
+            self.metadata.as_ref(),
+            &self.cold_tier_devices.devices,
+            "cold_tier_device_snapshot_maintenance",
+        )
+    }
+
     pub(in super::super) fn free_cold_tier_until_low_watermark_bounded(
         &self,
         max_devices: usize,
@@ -702,10 +717,9 @@ impl StorageOwnerState {
         )?;
         Self::merge_cleanup_result(&mut nof_downline, physical_nof_watermark);
         let nof_result = nof_downline;
-        let devices = self
-            .metadata
-            .as_ref()
-            .list_cold_tier_devices(&mooncake_store_core::ColdTierDeviceFilter::default())?;
+        // Pending usage lives in the cache until membership flush. Metadata still
+        // reports the old totals, so a metadata scan keeps reclaiming.
+        let devices = self.cold_tier_devices_for_maintenance()?;
         let devices = devices
             .into_iter()
             .filter(|device| device.stable_id == self.runtime.stable_id.0)
@@ -917,9 +931,8 @@ impl StorageOwnerState {
             max_victims,
             || {
                 Ok(self
-                    .metadata
-                    .as_ref()
-                    .get_cold_tier_device(device_id)?
+                    .cold_tier_devices
+                    .cached_device(device_id)
                     .map(|device| device.used_bytes.saturating_add(device.reserved_bytes)))
             },
             || self.free_one_cold_tier_backing_lru(device_id, false),
@@ -1006,28 +1019,46 @@ impl StorageOwnerState {
                 continue; // Another GC in progress on this device — skip.
             };
 
-            // Step 1: Mark Materialized cold backings as PendingDelete.
-            let mut marked = 0usize;
+            // Reclaim the clock victims through route_ops. A metadata route list
+            // here would put Redis on the publish path whenever the disks are full.
+            let before = self
+                .cold_tier_devices
+                .cached_device(&device.device_id)
+                .map(|current| current.used_bytes)
+                .unwrap_or(device.used_bytes);
+            let mut reclaimed = 0usize;
             for _ in 0..MAX_INLINE_GC_VICTIMS {
-                if self.free_one_cold_tier_backing_lru(&device.device_id, false)? {
-                    marked += 1;
-                } else {
+                if !self.free_one_cold_tier_backing_lru(&device.device_id, true)? {
                     break;
                 }
+                reclaimed = reclaimed.saturating_add(1);
+                if let Some(current) = self.cold_tier_devices.cached_device(&device.device_id) {
+                    let projected = current
+                        .used_bytes
+                        .saturating_add(current.reserved_bytes)
+                        .saturating_add(needed_length)
+                        .saturating_add(self.cold_tier_devices.watermarks.reserve_bytes);
+                    if current
+                        .capacity_bytes
+                        .is_some_and(|capacity| projected <= capacity)
+                    {
+                        break;
+                    }
+                }
             }
-
-            // Step 2: Garbage-collect PendingDelete backings to free disk space.
-            if marked > 0 {
-                let gc = self.garbage_collect_pending_delete_backings_bounded_for_device(
-                    Some(&device.device_id),
-                    marked,
-                )?;
-                total_freed = total_freed.saturating_add(gc.used_bytes_released);
+            if reclaimed > 0 {
+                let after = self
+                    .cold_tier_devices
+                    .cached_device(&device.device_id)
+                    .map(|current| current.used_bytes)
+                    .unwrap_or(before);
+                let freed_bytes = before.saturating_sub(after).max(1);
+                total_freed = total_freed.saturating_add(freed_bytes);
                 info!(
                     runtime = %self.runtime,
                     device_id = %device.device_id,
-                    marked,
-                    freed_bytes = gc.used_bytes_released,
+                    reclaimed,
+                    freed_bytes,
                     needed_length,
                     "inline_gc_for_offload"
                 );
@@ -1092,7 +1123,7 @@ impl StorageOwnerState {
         if removed_cold_payload
             && cold_backing.state == mooncake_store_core::ColdBackingState::Materialized
         {
-            self.apply_cold_tier_usage_delta(
+            self.record_cold_tier_usage_delta(
                 cold_tier_device_id(cold_backing),
                 -(cold_backing.length as i64),
                 0,
@@ -1119,7 +1150,7 @@ impl StorageOwnerState {
         route_key: &mooncake_store_core::ObjectKey,
         backing: &mooncake_store_core::ColdBackingRoute,
     ) -> Result<bool> {
-        let Some(route) = self.metadata.get_object_route(route_key)? else {
+        let Some(route) = self.route_ops.load_route(route_key)? else {
             return Ok(false);
         };
         Ok(route.state == RouteState::Active
@@ -1179,6 +1210,10 @@ impl StorageOwnerState {
         &self,
         device_id: &str,
     ) -> Result<Option<mooncake_store_core::ColdTierDeviceRecord>> {
+        if let Some(device) = self.cold_tier_devices.cached_device(device_id) {
+            self.ensure_cold_tier_device_owned_by_runtime(&device)?;
+            return Ok(Some(device));
+        }
         let device = self.metadata.as_ref().get_cold_tier_device(device_id)?;
         if let Some(device) = device.as_ref() {
             self.ensure_cold_tier_device_owned_by_runtime(device)?;
@@ -1215,10 +1250,7 @@ impl StorageOwnerState {
         let Some(low_bytes) = low_bytes else {
             return Ok(0);
         };
-        let devices = self
-            .metadata
-            .as_ref()
-            .list_cold_tier_devices(&mooncake_store_core::ColdTierDeviceFilter::default())?;
+        let devices = self.cold_tier_devices_for_maintenance()?;
         let mut restored = 0usize;
         for device in devices
             .into_iter()
@@ -1654,6 +1686,7 @@ impl StorageOwnerState {
     }
 
     pub(crate) fn unregister_cold_tier_devices_on_shutdown(&self) {
+        self.flush_pending_cold_tier_usage();
         let devices = match self.metadata.as_ref().list_cold_tier_devices(
             &mooncake_store_core::ColdTierDeviceFilter {
                 stable_id: Some(self.runtime.stable_id.0.clone()),
