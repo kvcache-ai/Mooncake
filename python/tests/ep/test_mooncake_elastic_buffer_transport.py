@@ -20,6 +20,7 @@ import mooncake.mooncake_ep_buffer as ep_buffer_module
 from mooncake.mooncake_ep_buffer import Buffer as LegacyBuffer
 from mooncake.mooncake_elastic_buffer import (
     ElasticBuffer,
+    RecoveryOption,
     _bootstrap_collective_device,
     _requested_transport,
     _requested_xpu_transport,
@@ -909,3 +910,130 @@ def test_synchronizing_dispatch_handles_concurrent_transition(
                 launch.result(timeout=5)
             if change in ("abort", "recovery"):
                 runtime.query_fault_status.assert_not_called()
+
+
+def _make_plan_buffer(
+    num_scaleout_ranks: int,
+    num_scaleup_ranks: int,
+    members: list[int] | None = None,
+    active_scaleout_mask: int | None = None,
+    active_scaleup_mask: int | None = None,
+) -> ElasticBuffer:
+    buf = ElasticBuffer.__new__(ElasticBuffer)
+    buf._transition_lock = threading.RLock()
+    buf.num_scaleout_ranks = num_scaleout_ranks
+    buf.num_scaleup_ranks = num_scaleup_ranks
+    buf._members = (
+        list(range(num_scaleout_ranks * num_scaleup_ranks))
+        if members is None
+        else list(members)
+    )
+    buf._active_scaleout_mask = (
+        (1 << num_scaleout_ranks) - 1
+        if active_scaleout_mask is None
+        else active_scaleout_mask
+    )
+    buf._active_scaleup_mask = (
+        (1 << num_scaleup_ranks) - 1
+        if active_scaleup_mask is None
+        else active_scaleup_mask
+    )
+    return buf
+
+
+def test_plan_recovery_options_2x8_single_rank_fault() -> None:
+    buf = _make_plan_buffer(2, 8)
+    options = buf.plan_recovery_options(list(range(15)))
+    assert options == [
+        RecoveryOption(
+            policy="rail",
+            active_scaleout_mask=0b11,
+            active_scaleup_mask=0b0111_1111,
+            active_members=(0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14),
+            parked_members=(7,),
+        ),
+        RecoveryOption(
+            policy="node",
+            active_scaleout_mask=0b01,
+            active_scaleup_mask=0b1111_1111,
+            active_members=(0, 1, 2, 3, 4, 5, 6, 7),
+            parked_members=(8, 9, 10, 11, 12, 13, 14),
+        ),
+    ]
+
+
+def test_plan_recovery_options_chained_and_combined_faults() -> None:
+    # Chained fault: rank 15 already isolated via rail 7; now rank 0 fails.
+    degraded = _make_plan_buffer(
+        2, 8, active_scaleout_mask=0b11, active_scaleup_mask=0b0111_1111
+    )
+    chained = degraded.plan_recovery_options([r for r in range(15) if r != 0])
+    assert chained == [
+        RecoveryOption(
+            policy="rail",
+            active_scaleout_mask=0b11,
+            active_scaleup_mask=0b0111_1110,
+            active_members=(1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14),
+            parked_members=(7, 8),
+        ),
+        RecoveryOption(
+            policy="node",
+            active_scaleout_mask=0b10,
+            active_scaleup_mask=0b0111_1111,
+            active_members=(8, 9, 10, 11, 12, 13, 14),
+            parked_members=(1, 2, 3, 4, 5, 6, 7),
+        ),
+    ]
+
+    # Combined fault in 3x8: node 2 fully dead (16..23) + rank 15 dead on node 1.
+    combined = _make_plan_buffer(3, 8).plan_recovery_options(list(range(15)))
+    assert [(o.policy, o.active_scaleout_mask, o.active_scaleup_mask) for o in combined] == [
+        ("rail", 0b011, 0b0111_1111),
+        ("node", 0b001, 0b1111_1111),
+    ]
+    assert combined[0].parked_members == (7,)
+    assert combined[1].parked_members == (8, 9, 10, 11, 12, 13, 14)
+
+
+def test_plan_recovery_options_edge_topologies_and_validation() -> None:
+    # Single node (1x8): only rail option is valid.
+    single_node = _make_plan_buffer(1, 8).plan_recovery_options(list(range(7)))
+    assert [o.policy for o in single_node] == ["rail"]
+    assert single_node[0].active_members == (0, 1, 2, 3, 4, 5, 6)
+    assert single_node[0].parked_members == ()
+
+    # Whole-node fault in 2x8: deduplicates cleanly as "node" policy.
+    whole_node = _make_plan_buffer(2, 8).plan_recovery_options(list(range(8)))
+    assert whole_node == [
+        RecoveryOption(
+            policy="node",
+            active_scaleout_mask=0b01,
+            active_scaleup_mask=0b1111_1111,
+            active_members=(0, 1, 2, 3, 4, 5, 6, 7),
+            parked_members=(),
+        )
+    ]
+
+    # Non-hybrid (4x1): only node option is valid.
+    non_hybrid = _make_plan_buffer(4, 1).plan_recovery_options([0, 1, 2])
+    assert [o.policy for o in non_hybrid] == ["node"]
+    assert non_hybrid[0].active_members == (0, 1, 2)
+    assert non_hybrid[0].parked_members == ()
+
+    # Sparse stable member IDs (2x2): returns member IDs, not logical indices.
+    sparse = _make_plan_buffer(2, 2, members=[2, 5, 8, 11]).plan_recovery_options(
+        [2, 5, 8]
+    )
+    assert sparse == [
+        RecoveryOption("rail", 0b11, 0b01, (2, 8), (5,)),
+        RecoveryOption("node", 0b01, 0b11, (2, 5), (8,)),
+    ]
+
+    # Unrecoverable diagonal fault in 2x2 (ranks 0 and 3 dead): no option left.
+    assert _make_plan_buffer(2, 2).plan_recovery_options([1, 2]) == []
+
+    # Invalid alive_old_members.
+    buf = _make_plan_buffer(2, 2)
+    for invalid in ([], [0, 0], [0, 99]):
+        with pytest.raises(ValueError, match="alive_old_members"):
+            buf.plan_recovery_options(invalid)

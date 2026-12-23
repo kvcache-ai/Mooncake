@@ -410,6 +410,15 @@ class EPHandle:
         self.num_recv_tokens = int(recv_src_metadata.shape[0])
 
 
+@dataclass(frozen=True)
+class RecoveryOption:
+    policy: str
+    active_scaleout_mask: int
+    active_scaleup_mask: int
+    active_members: Tuple[int, ...]
+    parked_members: Tuple[int, ...]
+
+
 @dataclass
 class _PreparedMembership:
     source_id: int
@@ -1057,6 +1066,98 @@ class ElasticBuffer:
                 "recovery_epoch": int(epoch),
                 "state": self._ft_state,
             }
+
+    def plan_recovery_options(
+        self,
+        alive_old_members: Sequence[int],
+    ) -> List[RecoveryOption]:
+        """Return valid in-place recovery options for the surviving members."""
+        alive = sorted(int(rank) for rank in alive_old_members)
+        with self._transition_lock:
+            members = list(self._members)
+            current_scaleout_mask = int(self._active_scaleout_mask)
+            current_scaleup_mask = int(self._active_scaleup_mask)
+            num_scaleup_ranks = self.num_scaleup_ranks
+
+        if (
+            not alive
+            or len(set(alive)) != len(alive)
+            or not set(alive).issubset(members)
+        ):
+            raise ValueError(
+                "alive_old_members must be a unique non-empty subset of old members"
+            )
+        alive_set = set(alive)
+
+        scaleout_has_alive = 0
+        scaleup_has_alive = 0
+        for logical, member in enumerate(members):
+            scaleout_bit = 1 << (logical // num_scaleup_ranks)
+            scaleup_bit = 1 << (logical % num_scaleup_ranks)
+            if not (
+                (current_scaleout_mask & scaleout_bit)
+                and (current_scaleup_mask & scaleup_bit)
+            ):
+                continue
+            if member in alive_set:
+                scaleout_has_alive |= scaleout_bit
+                scaleup_has_alive |= scaleup_bit
+
+        rail_scaleout_mask = current_scaleout_mask & scaleout_has_alive
+        rail_dead_scaleup_mask = 0
+        node_scaleup_mask = current_scaleup_mask & scaleup_has_alive
+        node_dead_scaleout_mask = 0
+        for logical, member in enumerate(members):
+            if member in alive_set:
+                continue
+            scaleout_bit = 1 << (logical // num_scaleup_ranks)
+            scaleup_bit = 1 << (logical % num_scaleup_ranks)
+            if (rail_scaleout_mask & scaleout_bit) and (
+                current_scaleup_mask & scaleup_bit
+            ):
+                rail_dead_scaleup_mask |= scaleup_bit
+            if (current_scaleout_mask & scaleout_bit) and (
+                node_scaleup_mask & scaleup_bit
+            ):
+                node_dead_scaleout_mask |= scaleout_bit
+
+        rail_masks = (rail_scaleout_mask, current_scaleup_mask & ~rail_dead_scaleup_mask)
+        node_masks = (current_scaleout_mask & ~node_dead_scaleout_mask, node_scaleup_mask)
+        if rail_masks == node_masks:
+            if rail_masks[1] == current_scaleup_mask and (
+                rail_masks[0] != current_scaleout_mask or num_scaleup_ranks == 1
+            ):
+                candidates = (("node", *node_masks),)
+            else:
+                candidates = (("rail", *rail_masks),)
+        else:
+            candidates = (
+                ("rail", *rail_masks),
+                ("node", *node_masks),
+            )
+
+        options: List[RecoveryOption] = []
+        for policy, scaleout_mask, scaleup_mask in candidates:
+            if scaleout_mask <= 0 or scaleup_mask <= 0:
+                continue
+            active_members = tuple(
+                member
+                for logical, member in enumerate(members)
+                if (scaleout_mask & (1 << (logical // num_scaleup_ranks)))
+                and (scaleup_mask & (1 << (logical % num_scaleup_ranks)))
+            )
+            active_set = set(active_members)
+            parked_members = tuple(member for member in alive if member not in active_set)
+            options.append(
+                RecoveryOption(
+                    policy=policy,
+                    active_scaleout_mask=scaleout_mask,
+                    active_scaleup_mask=scaleup_mask,
+                    active_members=active_members,
+                    parked_members=parked_members,
+                )
+            )
+        return options
 
     def recover_in_place(
         self,
