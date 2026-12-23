@@ -1076,6 +1076,9 @@ def _replication_kwargs_simple(config) -> dict:
 
 # Size of the TensorMetadata wire-format struct (must match Rust TensorMetadata::WIRE_SIZE).
 TENSOR_METADATA_WIRE_SIZE = 304
+TENSOR_OBJECT_MAGIC = 0x4D4F4F4E
+TENSOR_OBJECT_VERSION = 1
+MAX_TENSOR_DIMS = 8
 
 _DTYPE_MAP = {
     0: "float32",
@@ -1123,23 +1126,43 @@ def _tensor_from_raw_bytes(raw: bytes):
 
     if len(raw) < TENSOR_METADATA_WIRE_SIZE:
         raise ValueError("raw data too short for tensor metadata")
-    magic, version, header_size, dtype_i32, ndim = struct.unpack_from("<IHHII", raw, 0)
-    if magic != 0x4D4F4F4E:
+    magic, version, header_size, dtype_i32, ndim = struct.unpack_from("<IHHii", raw, 0)
+    if magic != TENSOR_OBJECT_MAGIC:
         raise ValueError(f"bad tensor magic: {magic:#x}")
+    if version != TENSOR_OBJECT_VERSION:
+        raise ValueError(f"unsupported tensor version: {version}")
+    if header_size != TENSOR_METADATA_WIRE_SIZE:
+        raise ValueError(f"bad tensor header size: {header_size}")
+    if ndim < 0 or ndim > MAX_TENSOR_DIMS:
+        raise ValueError(f"bad tensor ndim: {ndim}")
     layout_kind, _reserved_flags, data_offset, data_bytes = struct.unpack_from(
         "<IIqq", raw, 16
     )
+    if data_offset < TENSOR_METADATA_WIRE_SIZE:
+        raise ValueError(f"bad tensor data offset: {data_offset}")
+    if data_offset + data_bytes > len(raw):
+        raise ValueError("tensor data range exceeds object size")
     # Read local shape from layout (after header, offset 40 + 64 for global shape)
     local_shape_offset = 40 + 64  # after header(40) + global_shape(64)
     shape = []
     for i in range(ndim):
         dim = struct.unpack_from("<q", raw, local_shape_offset + i * 8)[0]
+        if dim < 0:
+            raise ValueError(f"bad tensor dimension: {dim}")
         shape.append(dim)
 
     dtype_str = _DTYPE_MAP.get(dtype_i32)
     if dtype_str is None:
         raise ValueError(f"unsupported dtype code: {dtype_i32}")
     torch_dtype = getattr(torch, dtype_str)
+    numel = 1
+    for dim in shape:
+        numel *= dim
+    if data_bytes != numel * torch_dtype.itemsize:
+        raise ValueError(
+            f"tensor data size mismatch: data_bytes={data_bytes}, "
+            f"shape={shape}, dtype={dtype_str}"
+        )
     # Single copy via bytearray from memoryview slice (avoids double-copy).
     data = bytearray(memoryview(raw)[data_offset : data_offset + data_bytes])
     tensor = torch.frombuffer(data, dtype=torch_dtype).reshape(shape)

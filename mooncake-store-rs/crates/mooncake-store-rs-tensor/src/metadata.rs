@@ -312,9 +312,9 @@ impl TensorMetadata {
         if self.header.ndim < 0 || self.header.ndim as usize > MAX_TENSOR_DIMS {
             return false;
         }
-        if TensorDtype::from_i32(self.header.dtype).is_none() {
+        let Some(dtype) = TensorDtype::from_i32(self.header.dtype) else {
             return false;
-        }
+        };
         let Ok(data_offset) = usize::try_from(self.header.data_offset) else {
             return false;
         };
@@ -328,6 +328,26 @@ impl TensorMetadata {
                 .checked_add(self.header.data_bytes)
                 .is_none()
         {
+            return false;
+        }
+        let ndim = self.header.ndim as usize;
+        for &dim in &self.layout.local_shape.dims[..ndim] {
+            if dim < 0 {
+                return false;
+            }
+        }
+        let mut numel: u64 = 1;
+        for &dim in &self.layout.local_shape.dims[..ndim] {
+            numel = match numel.checked_mul(dim as u64) {
+                Some(n) => n,
+                None => return false,
+            };
+        }
+        let expected = match numel.checked_mul(dtype.element_size() as u64) {
+            Some(n) => n,
+            None => return false,
+        };
+        if self.header.data_bytes != expected {
             return false;
         }
         if self.layout.axis_count as usize > MAX_LAYOUT_AXES {
@@ -433,5 +453,23 @@ mod tests {
         let s = TensorShape::from_slice(&[2, 3, 4]);
         assert_eq!(s.to_vec(3), vec![2, 3, 4]);
         assert_eq!(s.dims[3..], [0; 5]);
+    }
+
+    #[test]
+    fn test_validate_rejects_negative_dim() {
+        let mut meta = TensorMetadata::build_full(TensorDtype::Float32 as i32, &[2, 3], 24);
+        meta.layout.local_shape.dims[0] = -1;
+        let mut buf = vec![0u8; TensorMetadata::WIRE_SIZE + 24];
+        buf[..TensorMetadata::WIRE_SIZE].copy_from_slice(meta.as_bytes());
+        assert!(TensorMetadata::parse(&buf).is_none());
+    }
+
+    #[test]
+    fn test_validate_rejects_data_bytes_mismatch() {
+        let mut meta = TensorMetadata::build_full(TensorDtype::Float32 as i32, &[2, 3], 24);
+        meta.header.data_bytes = 25;
+        let mut buf = vec![0u8; TensorMetadata::WIRE_SIZE + 25];
+        buf[..TensorMetadata::WIRE_SIZE].copy_from_slice(meta.as_bytes());
+        assert!(TensorMetadata::parse(&buf).is_none());
     }
 }
