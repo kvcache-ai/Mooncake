@@ -1,6 +1,7 @@
 add_subdirectory(tcp)
 add_subdirectory(hp_tcp)
 add_subdirectory(rdma)
+add_subdirectory(barex)
 add_subdirectory(shm)
 add_subdirectory(nvlink)
 add_subdirectory(mnnvl)
@@ -27,6 +28,7 @@ foreach(
   tent_xport_mnnvl
   tent_xport_nvlink
   tent_xport_rdma
+  tent_xport_barex
   tent_xport_shm
   tent_xport_tcp
   tent_xport_hp_tcp

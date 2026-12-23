@@ -11,6 +11,7 @@
 
 #include "tent/transport/barex/barex_attrs.h"
 #include "tent/transport/barex/barex_config.h"
+#include "tent/transport/barex/barex_task.h"
 
 namespace mooncake::tent {
 TEST(BarexAttrs, RoundTrip) {
@@ -18,6 +19,14 @@ TEST(BarexAttrs, RoundTrip) {
     barex::Peer decoded;
     ASSERT_TRUE(decoded.decode(peer.encode()));
     EXPECT_EQ(peer.encode(), decoded.encode());
+}
+
+TEST(BarexAttrs, ChannelIdentityIgnoresKeysButRequiresTheSameEndpoint) {
+    const barex::Peer peer{"192.0.2.1", 42, 1, 10};
+    EXPECT_TRUE(peer.sameEndpoint({"192.0.2.1", 42, 1, 11}));
+    EXPECT_FALSE(peer.sameEndpoint({"192.0.2.2", 42, 1, 10}));
+    EXPECT_FALSE(peer.sameEndpoint({"192.0.2.1", 43, 1, 10}));
+    EXPECT_FALSE(peer.sameEndpoint({"192.0.2.1", 42, 2, 10}));
 }
 
 TEST(BarexAttrs, MalformedMetadata) {
@@ -202,4 +211,121 @@ TEST(BarexConfig, RejectsMalformedEndpointsAndMixedForms) {
     }
 }
 
+TEST(BarexTask, GroupsOnlyCompatibleConsecutiveRequests) {
+    std::array<char, 256> data{};
+    std::array<Request, 8> requests{};
+    for (size_t i = 0; i < requests.size(); ++i) {
+        auto& req = requests[i];
+        req.opcode = Request::WRITE;
+        req.source = data.data() + i * 32;
+        req.target_offset = 4096 + i * 32;
+        req.length = i + 1;
+    }
+    auto count = [&] {
+        return barex::batchPrefix(requests,
+                                  reinterpret_cast<uint64_t>(data.data()),
+                                  data.size(), 4096, data.size());
+    };
+    EXPECT_EQ(count(), 8u);
+    auto& next = requests[3];
+    const auto original = next;
+    auto splits = [&](auto field, auto value) {
+        next.*field = value;
+        EXPECT_EQ(count(), 3u);
+        next = original;
+    };
+    splits(&Request::target_offset, requests[2].target_offset + 1);
+    splits(&Request::target_offset, requests[2].target_offset - 8);
+    splits(&Request::target_id, original.target_id + 1);
+    splits(&Request::opcode, Request::READ);
+    splits(&Request::length, data.size());
+    splits(&Request::producer_event, data.data());
+    splits(&Request::priority, PRIO_LOW);
+    splits(&Request::deadline_ns, 42);
+    for (auto& req : requests) req.opcode = Request::READ;
+    EXPECT_EQ(count(), 8u);
+    next.source = static_cast<char*>(requests[2].source) - 8;
+    EXPECT_EQ(count(), 3u);
+    next.source = requests[2].source;
+    EXPECT_EQ(count(), 3u);
+}
+
+TEST(BarexTask, LimitsBatchTo64RequestsAndBothRegistrations) {
+    std::array<char, 65> data{};
+    std::array<Request, 65> requests{};
+    for (size_t i = 0; i < requests.size(); ++i) {
+        auto& req = requests[i];
+        req.opcode = Request::WRITE;
+        req.source = data.data() + i;
+        req.target_offset = 4096 + i;
+        req.length = 1;
+    }
+    const auto local = reinterpret_cast<uint64_t>(data.data());
+    const auto first64 = std::span(requests).first(64);
+    EXPECT_EQ(barex::batchPrefix(first64, local, 65, 4096, 65), 64u);
+    EXPECT_EQ(barex::batchPrefix(requests, local, 65, 4096, 65), 64u);
+    EXPECT_EQ(barex::batchPrefix(requests, local, 63, 4096, 65), 63u);
+    EXPECT_EQ(barex::batchPrefix(requests, local, 65, 4096, 63), 63u);
+    requests.front().producer_event = data.data();
+    EXPECT_EQ(barex::batchPrefix(requests, local, 65, 4096, 65), 0u);
+}
+
+TEST(BarexTask, PairsOnlyLargeBalancedChains) {
+    std::array<Request, 8> batch{};
+    EXPECT_FALSE(barex::useChannelPair({}));
+    for (auto& req : batch) req.length = 64 * 1024 - 1;
+    EXPECT_FALSE(barex::useChannelPair(batch));
+    for (auto& req : batch) req.length++;
+    EXPECT_TRUE(barex::useChannelPair(batch));
+    for (auto& req : batch) req.length = 4 * 1024 * 1024;
+    EXPECT_TRUE(barex::useChannelPair(batch));
+    EXPECT_FALSE(barex::useChannelPair(std::span(batch).first(7)));
+    batch.back().length--;
+    EXPECT_FALSE(barex::useChannelPair(batch));
+}
+
+TEST(BarexTask, LateCompletionCannotNotifyRetiredEngine) {
+    auto gate = std::make_shared<barex::ProgressGate>();
+    barex::Task task(Request::WRITE, 42, [](BatchID) { FAIL(); }, gate);
+    gate->close();
+    gate.reset();
+    task.finish(false, true);
+    TransferStatus status{};
+    EXPECT_EQ(task.poll(1024, status), barex::Task::Outcome::UncertainWrite);
+}
+
+TEST(BarexTask, PublishesOutcomeBeforeNotifying) {
+    using Outcome = barex::Task::Outcome;
+    auto check = [](Request::OpCode opcode, bool success, bool accepted,
+                    Outcome expected) {
+        SCOPED_TRACE(static_cast<int>(expected));
+        constexpr size_t length = 4096;
+        int notifications = 0;
+        TransferStatus status{FAILED, 123};
+        barex::Task task(
+            opcode, 42,
+            [&](BatchID id) {
+                ++notifications;
+                EXPECT_EQ(id, 42u);
+                EXPECT_EQ(task.poll(length, status), expected);
+            },
+            std::make_shared<barex::ProgressGate>());
+        EXPECT_EQ(task.poll(length, status), Outcome::Pending);
+        EXPECT_EQ(status.s, PENDING);
+        EXPECT_EQ(status.transferred_bytes, 0u);
+        EXPECT_EQ(notifications, 0);
+        task.finish(success, accepted);
+        EXPECT_EQ(notifications, 1);
+        TransferStatus sibling{};
+        EXPECT_EQ(task.poll(17, sibling), expected);
+        EXPECT_EQ(sibling.transferred_bytes, success ? 17u : 0u);
+        EXPECT_EQ(status.s, success ? COMPLETED : FAILED);
+        EXPECT_EQ(status.transferred_bytes, success ? length : 0u);
+    };
+    check(Request::WRITE, false, false, Outcome::Failed);
+    check(Request::WRITE, false, true, Outcome::UncertainWrite);
+    check(Request::READ, false, true, Outcome::Failed);
+    check(Request::READ, true, true, Outcome::Completed);
+    check(Request::WRITE, true, true, Outcome::Completed);
+}
 }  // namespace mooncake::tent
