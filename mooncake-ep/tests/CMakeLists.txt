@@ -6,6 +6,12 @@ target_include_directories(ep_dispatch_slots_test
 target_link_libraries(ep_dispatch_slots_test PRIVATE gtest gtest_main pthread)
 add_test(NAME ep_dispatch_slots_test COMMAND ep_dispatch_slots_test)
 
+add_executable(ep_topk_shadow_test topk_shadow_test.cpp)
+target_include_directories(ep_topk_shadow_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(ep_topk_shadow_test PRIVATE gtest gtest_main pthread)
+add_test(NAME ep_topk_shadow_test COMMAND ep_topk_shadow_test)
+
 # The JIT loads driver symbols at runtime. Keep its mock driver private to this
 # host-only test so a machine with a real driver exercises the same fixture.
 add_library(ep_jit_test_cuda SHARED jit_test_cuda_stubs.cpp)
