@@ -103,7 +103,6 @@ impl From<BatchWaitError> for StoreError {
 
 pub use mooncake_store_transport_core::{StoreTransport, StoreTransportFactory};
 
-const CLASSIC_RDMA_STARTUP_PRETOUCH_THRESHOLD_BYTES: usize = 4 * 1024 * 1024 * 1024;
 const CLASSIC_WILDCARD_LOCATION: &str = "*";
 
 pub(crate) fn registration_chunks(
@@ -198,98 +197,6 @@ fn registration_chunks_for_entries(
         )?);
     }
     Ok(chunks)
-}
-
-fn total_registration_bytes(entries: &[MemoryRegistration]) -> usize {
-    entries
-        .iter()
-        .fold(0usize, |total, entry| total.saturating_add(entry.size))
-}
-
-fn pretouch_registration_entries(entries: &[MemoryRegistration]) -> Result<()> {
-    if entries.is_empty() {
-        return Ok(());
-    }
-    let page_size = system_page_size().max(1);
-    let workers = thread::available_parallelism()
-        .map(|value| value.get())
-        .unwrap_or(1)
-        .clamp(1, 32);
-    if workers == 1 {
-        for entry in entries {
-            pretouch_registration_entry(entry.addr, entry.size, page_size)?;
-        }
-        return Ok(());
-    }
-
-    let stride_pages = entries
-        .iter()
-        .map(|entry| pages_for_registration(entry.size, page_size))
-        .sum::<usize>();
-    if stride_pages <= 1 {
-        for entry in entries {
-            pretouch_registration_entry(entry.addr, entry.size, page_size)?;
-        }
-        return Ok(());
-    }
-
-    let chunk_count = workers.min(entries.len().max(1));
-    let mut buckets = vec![Vec::<(usize, usize)>::new(); chunk_count];
-    for (index, entry) in entries.iter().enumerate() {
-        buckets[index % chunk_count].push((entry.addr as usize, entry.size));
-    }
-
-    thread::scope(|scope| -> Result<()> {
-        let mut handles = Vec::with_capacity(chunk_count);
-        for bucket in buckets.into_iter().filter(|bucket| !bucket.is_empty()) {
-            handles.push(scope.spawn(move || {
-                for (addr, size) in bucket {
-                    pretouch_registration_entry(addr as *mut c_void, size, page_size)?;
-                }
-                Ok::<(), StoreError>(())
-            }));
-        }
-        for handle in handles {
-            handle.join().map_err(|_| {
-                StoreError::Transport("registration pre-touch worker panicked".to_string())
-            })??;
-        }
-        Ok(())
-    })
-}
-
-fn pages_for_registration(size: usize, page_size: usize) -> usize {
-    if size == 0 {
-        return 0;
-    }
-    size.saturating_add(page_size.saturating_sub(1)) / page_size
-}
-
-fn pretouch_registration_entry(addr: *mut c_void, size: usize, page_size: usize) -> Result<()> {
-    if size == 0 {
-        return Ok(());
-    }
-    let base = addr as usize;
-    let mut offset = 0usize;
-    while offset < size {
-        let page_addr = base.checked_add(offset).ok_or_else(|| {
-            StoreError::Transport("registration pre-touch address overflow".to_string())
-        })? as *mut u8;
-        unsafe {
-            let value = std::ptr::read_volatile(page_addr);
-            std::ptr::write_volatile(page_addr, value);
-        }
-        offset = offset.saturating_add(page_size);
-    }
-    let tail_addr = base
-        .checked_add(size.saturating_sub(1))
-        .ok_or_else(|| StoreError::Transport("registration pre-touch tail overflow".to_string()))?
-        as *mut u8;
-    unsafe {
-        let value = std::ptr::read_volatile(tail_addr);
-        std::ptr::write_volatile(tail_addr, value);
-    }
-    Ok(())
 }
 
 const HTTP_TRANSPORT_PATH_OPEN_SEGMENT: &str = "/v1/transport/open-segment";
@@ -667,13 +574,8 @@ impl ClassicTeTransport {
             return Ok(());
         }
         let location = self.registration_location(entries[0].addr, entries[0].size);
-        if matches!(
-            self.config.transport_protocol(),
-            mooncake_store_rs_transport::ClassicTransportProtocol::Rdma
-        ) && total_registration_bytes(entries) >= CLASSIC_RDMA_STARTUP_PRETOUCH_THRESHOLD_BYTES
-        {
-            pretouch_registration_entries(entries)?;
-        }
+        // The classic RDMA transport pre-touches host memory >= 4 GiB itself before
+        // ibv_reg_mr, so faulting every page again here only doubles startup cost.
         let chunks = registration_chunks_for_entries(entries, self.max_registration_bytes)?;
         if let [single] = chunks.as_slice() {
             return engine.register_local_memory(single.0, single.1, &location, true);
