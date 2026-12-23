@@ -43,6 +43,10 @@ class TpuPjrtShim {
     // first use; loading is attempted at most once.
     static TpuPjrtShim &instance();
 
+    // Store may probe host pointers before the framework has prepared any
+    // TPU buffers. Do not consume the one-shot initialization on that path.
+    static bool readyForPointerProbe();
+
     // True when the adapter library was loaded and initialized successfully.
     bool available() const { return available_; }
 

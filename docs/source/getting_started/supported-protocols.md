@@ -579,6 +579,34 @@ planned as a follow-up.
   them on unregister or `TransferEngine` teardown; destroy the `TransferEngine`
   before explicitly shutting down the TPU/PJRT runtime.
 
+**Mooncake Store client:**
+- With the built-in adapter, register TPU buffers with the adapter before
+  starting TENT so it can discover the devices. Earlier CPU-only Store copies
+  do not require TPU buffers to be registered.
+- Set `MC_USE_TENT=1` at runtime and pass a host network protocol (`tcp` or
+  `rdma`) to Store setup. Under TENT, `get_into`, `batch_get_into`,
+  `batch_get_into_multi_buffers`, `put_from`, and `batch_put_from_multi_buffers`
+  accept TPU buffer addresses directly. For `MEMORY` replicas, `get_into` can
+  read more than `local_buffer_size` or target a TPU buffer not registered with
+  the Store. If the local hot cache is enabled but the client cannot stage the
+  full object, TENT reads into the TPU buffer without populating the hot cache.
+- With the classic engine (`MC_USE_TENT=0`), only `get_into` for `MEMORY`,
+  `DISK`, and `DFS` replicas (and partial `LOCAL_DISK` range reads) stages
+  through the client's `local_buffer_size` host buffer before copying to TPU.
+  Full-object `LOCAL_DISK` `get_into`, `batch_get_into*`, and `put_from*`
+  require `MC_USE_TENT=1` (or a same-process replica with `MC_STORE_MEMCPY=1`).
+- Store-side copies (same-process `MC_STORE_MEMCPY=1` workers,
+  `MOONCAKE_STORE_CHECKSUM=1` D2H staging, and duplicate-key batch-read
+  fan-out) route through the TPU adapter; TPU-to-TPU fan-out stages through a
+  4 MiB host bounce buffer. `MC_STORE_MEMCPY` defaults to off under TENT.
+- For TPU buffers larger than `kMaxSliceSize` (16,777,200 bytes), the Store
+  client splits interior slices on 4 KiB-aligned boundaries (16,773,120 bytes)
+  so 32-byte device-offset and 64-byte host-DMA alignments are preserved under
+  `MC_STORE_MEMCPY=1` and `MOONCAKE_STORE_CHECKSUM=1`. Callers must still pass
+  provider-aligned starting offsets (and, for `batch_get_into_multi_buffers`
+  duplicate-key fan-out with differing buffer layouts, aligned slice
+  boundaries).
+
 (intel-xpu-transport)=
 ### Intel XPU Transport (xpu)
 
