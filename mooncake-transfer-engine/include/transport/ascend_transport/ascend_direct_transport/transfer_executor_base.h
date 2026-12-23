@@ -82,29 +82,51 @@ class TransferExecutorBase {
     virtual void finalize() = 0;
     virtual ExecuteResult execute(
         size_t local_engine_idx, const std::string& target_adxl_engine_name,
-        hixl::TransferOp operation,
-        const std::vector<Transport::Slice*>& slice_list) = 0;
+        hixl::TransferOp operation, std::vector<Transport::Slice*>& slice_list,
+        const std::shared_ptr<TransferMetadata::SegmentDesc>&
+            target_segment_desc = nullptr) = 0;
 
     // Runs one group of slices that already share a target engine. Every
     // dispatcher splits by target engine before it queues a group, so this is
     // the single execution entry: a group is looked up and dispatched once,
     // on the worker that runs it.
-    void processGroupedSliceList(
-        const std::vector<Transport::Slice*>& slice_list);
+    void processGroupedSliceList(std::vector<Transport::Slice*> slice_list,
+                                 bool skip_local_copy_check = false);
 
     // Splits slices that share a target segment into one group per target
     // adxl engine. A store process that owns several NPUs publishes them all
     // under one segment, so a dispatcher that stops at the segment would drive
     // those engines one after another from a single thread.
     std::vector<std::vector<Transport::Slice*>> splitByTargetEngine(
-        const std::vector<Transport::Slice*>& slice_list);
+        std::vector<Transport::Slice*> slice_list);
+
+    struct LocalCopyBatch {
+        size_t local_engine_idx = 0;
+        Transport::TransferRequest::OpCode opcode =
+            Transport::TransferRequest::READ;
+        std::vector<Transport::Slice*> slices;
+        std::vector<void*> dest_addrs;
+    };
+
+    // Partitions `slice_list` into merged local-copy batches (one per
+    // (local_engine_idx, opcode, mapped_shm), combining slices across multiple
+    // segments/endpoints so standalone SHMEM submits once instead of splitting
+    // per target engine) and remaining remote slices that still need ADXL.
+    void extractLocalCopyBatches(std::vector<Transport::Slice*>&& slice_list,
+                                 std::vector<LocalCopyBatch>& local_batches,
+                                 std::vector<Transport::Slice*>& remote_slices);
+
+    // Executes one pre-merged LocalCopyBatch directly on LocalCopyEngine.
+    void executeLocalCopyBatch(const LocalCopyBatch& batch);
 
     // Forwards to LocalCopyEngine::SetTaskRunner.
     void setLocalCopyTaskRunner(
-        std::function<void(std::function<void()>)> runner);
+        std::function<void(std::function<void()>)> runner,
+        size_t worker_concurrency = 0);
 
     // Polls pending local-copy groups from the transport's status path.
-    void pollLocalCopies();
+    // Returns true if at least one engine had pending work and was polled.
+    bool pollLocalCopies();
 
     int registerMem(void* addr, size_t length, hixl::MemType mem_type,
                     bool use_buffer_pool, bool remote_accessible,
@@ -142,7 +164,9 @@ class TransferExecutorBase {
         const std::shared_ptr<TransferMetadata::SegmentDesc>& segment_desc,
         uint64_t dest_addr, size_t length, size_t local_engine_idx) const;
     std::vector<hixl::TransferOpDesc> buildMergedOpDescs(
-        const std::vector<Transport::Slice*>& slice_list) const;
+        const std::vector<Transport::Slice*>& slice_list,
+        const std::shared_ptr<TransferMetadata::SegmentDesc>&
+            target_segment_desc = nullptr) const;
     // Fills `dest_addrs` with every slice's destination rebased onto this
     // process's address space, and returns true when all of them resolved.
     // On false the caller must use adxl: a partially translated group cannot
@@ -204,6 +228,8 @@ class TransferExecutorBase {
     // True owns one active-sync slot and must be paired with endSyncTransfer().
     bool beginSyncTransfer();
     void endSyncTransfer();
+    void beginLocalCopyPollTrack();
+    void endLocalCopyPollTrack();
     // Sets the quiesce bit and waits until every slot taken above is released.
     void quiesceSyncTransfers();
     void resumeSyncTransfers();
@@ -217,9 +243,16 @@ class TransferExecutorBase {
     // Polls device-copy groups until none remain. Call only after every
     // Copy() counted in transfer_lifecycle_state_ has returned.
     void drainLocalCopies();
+    void rebuildLocalRangesSnapshotLocked();
     std::map<void*, std::vector<EngineMemHandle>> addr_to_mem_handles_;
     std::unordered_map<void*, uint64_t> addr_to_mem_lengths_;
+    std::shared_ptr<const std::vector<std::pair<uint64_t, uint64_t>>>
+        local_ranges_snapshot_;
     std::map<void*, HostPinHandle> addr_to_host_pins_;
+    // Tracks whether any LocalCopyEngine may have pending async work.
+    // Bit 0: maybe_pending; bits 1..31: active Copy() calls; bits 32..63:
+    // epoch.
+    std::atomic<uint64_t> local_copy_poll_state_{0};
 };
 
 }  // namespace mooncake

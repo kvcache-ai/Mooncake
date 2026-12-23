@@ -11,7 +11,7 @@ Benchmarks evaluating Mooncake's integration with vLLM across different backends
 :maxdepth: 1
 :hidden:
 
-vllm-v1-pd-performance
-vllm-v1-mooncake-store
+PD Disaggregation <vllm-v1-pd-performance>
+Shared KV Cache <vllm-v1-mooncake-store>
 
 :::

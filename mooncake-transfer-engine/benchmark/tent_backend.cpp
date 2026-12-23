@@ -17,6 +17,7 @@
 #include "utils.h"
 #include "split_output.h"
 #include "char_util.h"
+#include "numa_first_touch.h"
 
 #include <atomic>
 #include "tent/common/types.h"
@@ -295,6 +296,10 @@ int TENTBenchRunner::allocateBuffers() {
             void* buf = nullptr;
             CHECK_FAIL(
                 engine_->allocateLocalMemory(&buf, total_buffer_size, options));
+            if (XferBenchConfig::cold_path && device_prefix == "cpu") {
+                CpuAffinityGuard guard(idx);
+                firstTouchPages(buf, total_buffer_size);
+            }
             pinned_buffer_list_.push_back(buf);
             pinned_buffer_seg_type_.push_back(seg_type);
             auto t1 = getCurrentTimeInNano();
@@ -314,9 +319,11 @@ int TENTBenchRunner::allocateBuffers() {
             if (xport_type.empty() && !seg_type_mix_.empty()) {
                 options.type = UNSPEC;
             }
-            // A network-selected MLU allocation also needs its local-copy
-            // transport registered for host staging.
-            if (device_prefix == "mlu") options.type = UNSPEC;
+            // Explicit --xport_type on MLU also enables MluTransport in
+            // loadConfig() for host staging; register with both transports.
+            if (!xport_type.empty() && device_prefix == "mlu") {
+                options.type = UNSPEC;
+            }
             CHECK_FAIL(
                 engine_->registerLocalMemory(buf, total_buffer_size, options));
             auto t2 = getCurrentTimeInNano();
@@ -327,6 +334,8 @@ int TENTBenchRunner::allocateBuffers() {
         }
     }
 
+    recordColdPhaseNs("alloc_us", alloc_ns);
+    recordColdPhaseNs("register_us", reg_ns);
     LOG(INFO) << "Allocated " << total_bytes << " bytes across "
               << pinned_buffer_list_.size() << " buffers (" << seg_types.size()
               << " seg_types) in " << alloc_ns / 1e6 << " ms, registered in "
@@ -348,17 +357,26 @@ int TENTBenchRunner::freeBuffers() {
         return 0;
     }
     auto total_buffer_size = XferBenchConfig::total_buffer_size;
+    uint64_t unregister_ns = 0, free_ns = 0;
     for (size_t i = 0; i < pinned_buffer_list_.size(); ++i) {
+        const uint64_t t0 = getCurrentTimeInNano();
         CHECK_FAIL(engine_->unregisterLocalMemory(pinned_buffer_list_[i],
                                                   total_buffer_size));
+        const uint64_t t1 = getCurrentTimeInNano();
         CHECK_FAIL(engine_->freeLocalMemory(pinned_buffer_list_[i]));
+        unregister_ns += t1 - t0;
+        free_ns += getCurrentTimeInNano() - t1;
     }
+    recordColdPhaseNs("unregister_us", unregister_ns);
+    recordColdPhaseNs("free_us", free_ns);
     pinned_buffer_list_.clear();
     return 0;
 }
 
 TENTBenchRunner::TENTBenchRunner() {
+    const uint64_t init_start_ns = getCurrentTimeInNano();
     engine_ = std::make_unique<TransferEngine>(loadConfig());
+    recordColdPhaseNs("engine_init_us", getCurrentTimeInNano() - init_start_ns);
     transport_hint_ = parseTransportType(XferBenchConfig::tent_transport_hint);
     intent_type_ = getIntentType(XferBenchConfig::tent_intent_type);
     LOG_ASSERT(allocateBuffers() == 0)
@@ -390,6 +408,7 @@ int TENTBenchRunner::startInitiator(int num_threads) {
     target_infos_.clear();
     target_handles_.reserve(names.size());
     target_infos_.reserve(names.size());
+    const uint64_t open_start_ns = getCurrentTimeInNano();
     for (const auto& name : names) {
         SegmentID handle = 0;
         CHECK_FAIL(engine_->openSegment(handle, name));
@@ -403,6 +422,8 @@ int TENTBenchRunner::startInitiator(int num_threads) {
         target_handles_.push_back(handle);
         target_infos_.push_back(std::move(info));
     }
+    recordColdPhaseNs("open_segment_us",
+                      getCurrentTimeInNano() - open_start_ns);
     LOG(INFO) << "Opened " << target_handles_.size() << " target segments";
     startWorkers(num_threads);
     return 0;
@@ -606,15 +627,14 @@ double TENTBenchRunner::runSingleTransfer(
         return finish(-1.0);
     }
     if (overall_status.s == TransferStatusEnum::COMPLETED) {
+        // End the transfer sample before split logging and batch cleanup.
         const uint64_t total_ns = timer.lap_ns(false);
         if (splitOutputEnabled()) {
             logSplitXfer({block_size, batch_size, splitWarmup(), submit_ns,
                           total_ns - submit_ns, polls});
         }
-        auto duration = finish(0.0);
-        (void)duration;
-        return static_cast<double>(parent_timer.lap_ns(false)) /
-               kNanosecondsPerMicrosecond;
+        return finish(static_cast<double>(total_ns) /
+                      kNanosecondsPerMicrosecond);
     }
     if (overall_status.s == TransferStatusEnum::PENDING) {
         return finish(-1.0);  // stopped and abandoned

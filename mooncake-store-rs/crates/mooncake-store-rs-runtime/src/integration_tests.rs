@@ -316,6 +316,23 @@ fn hot_cache_range_reads_use_the_full_scope_with_and_without_query_cache() {
     });
 }
 
+// Remove only the backing object so the next create must invalidate the old
+// cached bytes itself. A dispatcher-level remove would invalidate them early.
+fn remove_backing_preserving_hot_cache(dispatcher: &StoreDispatcher) {
+    let cached = dispatcher.get_value("key".into(), None).unwrap();
+    dispatcher
+        .run(|client| {
+            let object = mooncake_store_client::ObjectRef::new("key")
+                .tenant("tenant")
+                .domain("domain")
+                .object_set("set");
+            client.batch_remove(&[object], true)
+        })
+        .unwrap();
+    assert!(dispatcher.hot_cache_contains_for_test("tenant", "key"));
+    assert_eq!(dispatcher.get_value("key".into(), None).unwrap(), cached);
+}
+
 #[test]
 fn hot_cache_sibling_workers_invalidate_each_other() {
     with_shm_hot_cache(|dispatcher, first, ptr| {
@@ -327,6 +344,8 @@ fn hot_cache_sibling_workers_invalidate_each_other() {
         assert_eq!(first.put("key", b"old", None, None).unwrap(), 0);
         assert_eq!(first.batch_get_into(&items, None).unwrap(), [3]);
         assert_shared_bytes(ptr, b"old");
+        assert_eq!(second.put("key", b"new", None, None).unwrap(), -1);
+        remove_backing_preserving_hot_cache(dispatcher);
         assert_eq!(second.put("key", b"new", None, None).unwrap(), 0);
         assert_eq!(first.batch_get_into(&items, None).unwrap(), [3]);
         assert_shared_bytes(ptr, b"new");
@@ -396,11 +415,12 @@ fn hot_cache_http_evict_all_clears_workers() {
 }
 
 #[test]
-fn hot_cache_scoped_overwrite_and_remove_reach_direct_and_shm_readers() {
+fn hot_cache_scoped_recreate_and_remove_reach_direct_and_shm_readers() {
     with_shm_hot_cache(|dispatcher, dummy, ptr| {
         let read = || dispatcher.get_value("key".into(), None).unwrap();
         assert_eq!(dummy.put("key", b"old", None, None).unwrap(), 0);
         assert_eq!(dummy.get("key", None).unwrap().1, b"old");
+        remove_backing_preserving_hot_cache(dispatcher);
         assert_eq!(dummy.put("key", b"new", None, None).unwrap(), 0);
         assert_eq!(dummy.get("key", None).unwrap().1, b"new");
         assert_eq!(read(), b"new");
@@ -410,11 +430,20 @@ fn hot_cache_scoped_overwrite_and_remove_reach_direct_and_shm_readers() {
         assert!(dispatcher.hot_cache_contains_for_test("tenant", "key"));
         assert_eq!(dummy.get_into("key", ptr, 5, Some("other")).unwrap(), 5);
         assert_shared_bytes(ptr, b"other");
+        remove_backing_preserving_hot_cache(dispatcher);
         assert_eq!(dummy.put_from("key", ptr, 5, None, None).unwrap(), 0);
         assert_eq!(read(), b"other");
         assert_eq!(dummy.get("key", None).unwrap().1, b"other");
 
         let items = [("key".into(), vec![(ptr, 1), (ptr + 1, 2)])];
+        assert_eq!(
+            dummy
+                .batch_put_from_multi_buffers(&items, None, None)
+                .unwrap(),
+            [-1]
+        );
+        assert_eq!(read(), b"other");
+        remove_backing_preserving_hot_cache(dispatcher);
         assert_eq!(
             dummy
                 .batch_put_from_multi_buffers(&items, None, None)
@@ -445,6 +474,7 @@ fn hot_cache_direct_invalidations_reach_both_shm_batch_paths() {
         assert_eq!(dummy.put("key", b"old", None, None).unwrap(), 0);
         assert_eq!(dummy.get_into("key", ptr, 3, None).unwrap(), 3);
         assert_shared_bytes(ptr, b"old");
+        remove_backing_preserving_hot_cache(dispatcher);
         dispatcher
             .run(|client| {
                 client.put_request(

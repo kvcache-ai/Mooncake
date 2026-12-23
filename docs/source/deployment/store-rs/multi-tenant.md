@@ -118,9 +118,9 @@ Use `--keyspace <prefix>` when the deployment keeps multiple environments or ten
 
 If `policy set` shrinks `max_bytes` or `max_objects` below the tenant's current usage, the runtime
 does not require a separate manual quota-repair step before future writes can proceed. The next
-write may evict older objects inside that tenant first. Admission only blocks further positive
-growth on the dimensions that are over limit, so non-growing overwrites and delete-side quota
-accounting stay admissible even while the tenant is temporarily above the new limit.
+write may evict older objects inside that tenant first. Admission blocks new objects on dimensions
+that are over limit, while delete-side quota accounting stays admissible so the tenant can converge
+under the reduced quota.
 
 ## 2. Start runtimes with tenant identity
 
@@ -304,7 +304,6 @@ Current behavior:
 - single-object `put` reserves quota in metadata before allocation/write
 - route publication happens before quota finalization becomes visible as success
 - `remove` refunds quota when the route delete CAS becomes authoritative
-- overwrites are charged on committed byte delta
 - routed `batch_put` reserves quota for every item before storage reservation proceeds and finalizes only after each route CAS is authoritative
 
 This avoids the older best-effort model where concurrent writers could over-admit on stale snapshots.

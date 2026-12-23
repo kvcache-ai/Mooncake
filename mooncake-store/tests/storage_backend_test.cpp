@@ -5326,6 +5326,242 @@ TEST_F(StorageBackendTest, BucketWriteSkipsBusyBucketsAndReleasesReservation) {
     EXPECT_TRUE(ReadsBack(backend, 3));
 }
 
+TEST_F(StorageBackendTest,
+       BucketFifoRotatesProtectedBucketsAcrossWritesAndWatermark) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    auto opts = EvictReadBucketConfig();
+    opts.bucket_size_limit = 16 * 1024;
+    opts.max_total_size = 64 * 1024;
+    BucketStorageBackend backend(config, opts);
+    bool protect = true;
+    std::vector<std::set<std::string>> rounds;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        size_t begin = 0;
+        for (size_t i = 0; i < ends.size(); ++i) {
+            std::set<std::string> bucket_keys(keys.begin() + begin,
+                                              keys.begin() + ends[i]);
+            if (protect && bucket_keys.count(EvictReadKey(0))) {
+                results[i] = tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+            } else if (protect && bucket_keys.count(EvictReadKey(2))) {
+                results[i] = tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+            rounds.push_back(std::move(bucket_keys));
+            begin = ends[i];
+        }
+        return results;
+    });
+    ASSERT_TRUE(backend.Init());
+    for (int b = 0; b < 5; ++b) {
+        ASSERT_TRUE(OffloadEvictReadKeys(backend, {2 * b, 2 * b + 1}, nullptr));
+    }
+    ASSERT_TRUE(rounds.empty());
+
+    // First overflow probes and rotates the two protected multi-key buckets
+    // behind cold buckets {6, 7} and {8, 9}, then evicts {4, 5}.
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {10, 11}, nullptr));
+    EXPECT_EQ(rounds, (std::vector<std::set<std::string>>{
+                          {EvictReadKey(0), EvictReadKey(1)},
+                          {EvictReadKey(2), EvictReadKey(3)},
+                          {EvictReadKey(4), EvictReadKey(5)}}));
+    EXPECT_EQ(LoadError(backend, 4), ErrorCode::INVALID_KEY);
+    EXPECT_EQ(LoadError(backend, 5), ErrorCode::INVALID_KEY);
+
+    // Next write immediately evicts {6, 7} without re-probing rotated buckets.
+    rounds.clear();
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {12, 13}, nullptr));
+    EXPECT_EQ(rounds, (std::vector<std::set<std::string>>{
+                          {EvictReadKey(6), EvictReadKey(7)}}));
+
+    // Proactive watermark eviction likewise starts at {8, 9}.
+    rounds.clear();
+    const double one_bucket_wm =
+        static_cast<double>(backend.GetStoreMetadata()->total_size - 1) /
+        opts.max_total_size;
+    auto wm_evicted =
+        backend.EvictAboveDiskWatermark(one_bucket_wm, one_bucket_wm);
+    ASSERT_TRUE(wm_evicted);
+    EXPECT_EQ(rounds, (std::vector<std::set<std::string>>{
+                          {EvictReadKey(8), EvictReadKey(9)}}));
+
+    // Once protection clears, rotated buckets evict in rotated FIFO order
+    // ahead of buckets {10, 11} and {12, 13} written after them.
+    protect = false;
+    rounds.clear();
+    const auto remaining_bytes = backend.GetStoreMetadata()->total_size;
+    const double rot_high_wm =
+        static_cast<double>(remaining_bytes - 1) / opts.max_total_size;
+    const double rot_low_wm =
+        static_cast<double>(remaining_bytes - 15 * 1024) / opts.max_total_size;
+    auto rotated_evicted =
+        backend.EvictAboveDiskWatermark(rot_high_wm, rot_low_wm);
+    ASSERT_TRUE(rotated_evicted);
+    EXPECT_EQ(rounds, (std::vector<std::set<std::string>>{
+                          {EvictReadKey(0), EvictReadKey(1)},
+                          {EvictReadKey(2), EvictReadKey(3)}}));
+    for (int k : {10, 11, 12, 13}) {
+        EXPECT_TRUE(ReadsBack(backend, k)) << k;
+    }
+}
+
+TEST_F(StorageBackendTest, BucketFifoMultiDiskRecoveryRotatesPerDisk) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path + "/disk0," + data_path + "/disk1";
+    auto opts = EvictReadBucketConfig();
+    opts.max_total_size = 24 * 1024;
+    {
+        BucketStorageBackend writer(config, opts);
+        ASSERT_TRUE(writer.Init());
+        // Round-robin places 0, 2, 4 on disk0 and 1, 3, 5 on disk1.
+        for (int i = 0; i < 6; ++i) {
+            ASSERT_TRUE(OffloadEvictReadKey(writer, i, nullptr)) << i;
+        }
+    }
+
+    BucketStorageBackend backend(config, opts);
+    std::vector<std::string> seen;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        seen.insert(seen.end(), keys.begin(), keys.end());
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        if (!keys.empty() && keys.front() == EvictReadKey(0)) {
+            results[0] = tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+        } else if (!keys.empty() && keys.front() == EvictReadKey(1)) {
+            results[0] =
+                tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        return results;
+    });
+    ASSERT_TRUE(backend.Init());
+
+    // First watermark pass frees 1 bucket per disk: rotates recovered 0 on
+    // disk0 and 1 on disk1, evicting 2 and 3.
+    auto pass1 = backend.EvictAboveDiskWatermark(0.70, 0.55);
+    ASSERT_TRUE(pass1);
+    EXPECT_EQ(seen,
+              (std::vector<std::string>{EvictReadKey(0), EvictReadKey(2),
+                                        EvictReadKey(1), EvictReadKey(3)}));
+    EXPECT_EQ(*pass1,
+              (std::vector<std::string>{EvictReadKey(2), EvictReadKey(3)}));
+
+    // Second watermark pass immediately evicts 4 and 5 without re-probing 0
+    // or 1 on either disk.
+    seen.clear();
+    auto pass2 = backend.EvictAboveDiskWatermark(0.45, 0.30);
+    ASSERT_TRUE(pass2);
+    EXPECT_EQ(seen,
+              (std::vector<std::string>{EvictReadKey(4), EvictReadKey(5)}));
+    EXPECT_EQ(*pass2,
+              (std::vector<std::string>{EvictReadKey(4), EvictReadKey(5)}));
+    EXPECT_TRUE(ReadsBack(backend, 0));
+    EXPECT_TRUE(ReadsBack(backend, 1));
+}
+
+TEST_F(StorageBackendTest,
+       BucketFifoMixedReplyPreservesThrottledAndFailedOrder) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    auto opts = EvictReadBucketConfig();
+    opts.bucket_size_limit = 16 * 1024;
+    opts.max_total_size = 26 * 1024;
+    BucketStorageBackend backend(config, opts);
+    int call = 0;
+    std::vector<std::vector<std::string>> seen_calls;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        seen_calls.push_back(keys);
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        ++call;
+        if (call == 1) {
+            EXPECT_EQ(ends, (std::vector<uint32_t>{1, 2}));
+            results[0] = tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+            results[1] =
+                tl::make_unexpected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        } else if (call == 3) {
+            EXPECT_EQ(ends, (std::vector<uint32_t>{1, 2}));
+            results[0] =
+                tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            results[1] = tl::make_unexpected(ErrorCode::RPC_FAIL);
+        }
+        return results;
+    });
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr));
+    }
+
+    // Call 1 rotates key 0 (OBJECT_HAS_LEASE) while leaving key 1
+    // (TASK_PENDING_LIMIT_EXCEEDED) ahead of key 0; call 2 evicts keys 2 & 3.
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {4, 5}, nullptr));
+    EXPECT_EQ(seen_calls, (std::vector<std::vector<std::string>>{
+                              {EvictReadKey(0), EvictReadKey(1)},
+                              {EvictReadKey(2), EvictReadKey(3)}}));
+
+    // Call 3 must pick unrotated key 1 before rotated key 0; it then rotates
+    // key 1 (UNAVAILABLE_IN_CURRENT_STATUS) and fails key 0 with RPC_FAIL.
+    seen_calls.clear();
+    const double high_wm =
+        static_cast<double>(backend.GetStoreMetadata()->total_size - 1) /
+        opts.max_total_size;
+    const double two_single_wm =
+        static_cast<double>(backend.GetStoreMetadata()->total_size - 8 * 1024) /
+        opts.max_total_size;
+    auto failed = backend.EvictAboveDiskWatermark(high_wm, two_single_wm);
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(failed.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(seen_calls, (std::vector<std::vector<std::string>>{
+                              {EvictReadKey(1), EvictReadKey(0)}}));
+
+    // Call 4 must still find key 0 (RPC_FAIL was not rotated) at FIFO head.
+    seen_calls.clear();
+    auto recovered = backend.EvictAboveDiskWatermark(high_wm, high_wm);
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(*recovered, (std::vector<std::string>{EvictReadKey(0)}));
+    EXPECT_EQ(seen_calls,
+              (std::vector<std::vector<std::string>>{{EvictReadKey(0)}}));
+    EXPECT_TRUE(ReadsBack(backend, 1));
+    EXPECT_TRUE(ReadsBack(backend, 4));
+    EXPECT_TRUE(ReadsBack(backend, 5));
+}
+
+TEST_F(StorageBackendTest,
+       BucketFifoAdvancesPastLongProtectedPrefixAcrossCalls) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    auto opts = EvictReadBucketConfig();
+    opts.max_total_size = 407000;
+    BucketStorageBackend backend(config, opts);
+    std::vector<std::string> seen;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        seen.insert(seen.end(), keys.begin(), keys.end());
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        if (!keys.empty() && keys.front() != EvictReadKey(64)) {
+            results[0] = tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+        }
+        return results;
+    });
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 65; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr)) << i;
+    }
+    ASSERT_TRUE(seen.empty());
+
+    // First write attempt exhausts kMaxPasses (64) rotating 0..63 behind 64.
+    auto first = OffloadEvictReadKey(backend, 65, nullptr);
+    ASSERT_FALSE(first);
+    EXPECT_EQ(first.error(), ErrorCode::NO_AVAILABLE_DISK);
+    EXPECT_EQ(seen.size(), 64u);
+
+    // Retry immediately reaches cold bucket 64 at FIFO head without re-probing
+    // 0..63.
+    seen.clear();
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 65, nullptr));
+    EXPECT_EQ(seen, (std::vector<std::string>{EvictReadKey(64)}));
+    EXPECT_EQ(LoadError(backend, 64), ErrorCode::INVALID_KEY);
+    EXPECT_TRUE(ReadsBack(backend, 0));
+    EXPECT_TRUE(ReadsBack(backend, 65));
+}
+
 TEST_F(StorageBackendTest, BucketWriteAndWatermarkSkipBackpressuredFifoHead) {
     FileStorageConfig config;
     config.storage_filepath = data_path;
@@ -9907,6 +10143,266 @@ TEST_F(StorageBackendTest, StreamWriteLargePayloadsAcrossNativeFormats) {
                   << " incremental_peak_kib=" << scratch_kib << std::endl;
         backend->RemoveAll();
     }
+}
+
+TEST(BucketMultiDiskTest, MultiDiskParallelWriteAndReadMatchesBytes) {
+    namespace fs = std::filesystem;
+    auto pat = (fs::temp_directory_path() / "mc-mdpar-XXXXXX").string();
+    ASSERT_NE(mkdtemp(pat.data()), nullptr);
+    const std::string base = pat;
+    struct DirCleanup {
+        std::string path;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{base};
+    std::vector<std::string> roots = {base + "/d0", base + "/d1", base + "/d2"};
+    for (const auto& r : roots) fs::create_directories(r);
+
+    FileStorageConfig cfg;
+    cfg.storage_filepath = roots[0] + "," + roots[1] + "," + roots[2];
+    cfg.total_keys_limit = 100000;
+    cfg.total_size_limit = 256LL * 1024 * 1024;
+    cfg.use_uring = false;
+    BucketBackendConfig bcfg;
+    bcfg.bucket_size_limit = 64 * 1024;
+    bcfg.bucket_keys_limit = 2;
+    bcfg.max_total_size = 64LL * 1024 * 1024;
+
+    BucketStorageBackend backend(cfg, bcfg);
+    ASSERT_TRUE(backend.Init());
+
+    // Write 30 buckets across 3 disks using parallel RunDiskTasks.
+    constexpr int kBuckets = 30;
+    constexpr size_t kValSize = 16384;
+    std::vector<std::string> keys(kBuckets);
+    std::vector<std::string> vals(kBuckets);
+    std::vector<tl::expected<int64_t, ErrorCode>> write_res(kBuckets);
+    std::vector<std::function<void()>> write_tasks;
+    for (int i = 0; i < kBuckets; ++i) {
+        keys[i] = "md_key_" + std::to_string(i);
+        vals[i].assign(kValSize, static_cast<char>('a' + (i % 26)));
+        write_tasks.emplace_back([&, i]() {
+            std::unordered_map<std::string, std::vector<Slice>> obj;
+            obj[keys[i]] = {Slice{vals[i].data(), vals[i].size()}};
+            write_res[i] = backend.BatchOffload(obj, nullptr);
+        });
+    }
+    backend.RunDiskTasks(std::move(write_tasks));
+    for (int i = 0; i < kBuckets; ++i) {
+        ASSERT_TRUE(write_res[i])
+            << "Parallel multi-disk write failed at " << i;
+    }
+    for (const auto& r : roots) {
+        size_t files = 0;
+        for (const auto& e : fs::directory_iterator(r)) {
+            if (e.path().extension() == ".bucket") ++files;
+        }
+        EXPECT_GT(files, 0u) << "Expected buckets distributed on " << r;
+    }
+
+    // Read all 30 buckets across 3 disks in parallel and verify every byte.
+    std::vector<std::string> read_bufs(kBuckets, std::string(kValSize, '\0'));
+    std::unordered_map<std::string, Slice> load_map;
+    for (int i = 0; i < kBuckets; ++i) {
+        load_map[keys[i]] = Slice{read_bufs[i].data(), read_bufs[i].size()};
+    }
+    ASSERT_TRUE(backend.BatchLoad(load_map));
+    for (int i = 0; i < kBuckets; ++i) {
+        EXPECT_EQ(read_bufs[i], vals[i]) << "Mismatch at key " << i;
+    }
+    backend.RemoveAll();
+}
+
+TEST(BucketMultiDiskTest, MultiDiskParallelReadPropagatesErrorOnMissingBucket) {
+    namespace fs = std::filesystem;
+    auto pat = (fs::temp_directory_path() / "mc-mderr-XXXXXX").string();
+    ASSERT_NE(mkdtemp(pat.data()), nullptr);
+    const std::string base = pat;
+    struct DirCleanup {
+        std::string path;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{base};
+
+    std::vector<std::string> roots = {base + "/d0", base + "/d1", base + "/d2"};
+    for (const auto& r : roots) fs::create_directories(r);
+
+    FileStorageConfig cfg;
+    cfg.storage_filepath = roots[0] + "," + roots[1] + "," + roots[2];
+    cfg.total_keys_limit = 100000;
+    cfg.total_size_limit = 256LL * 1024 * 1024;
+    cfg.use_uring = false;
+    BucketBackendConfig bcfg;
+    bcfg.bucket_size_limit = 64 * 1024;
+    bcfg.bucket_keys_limit = 2;
+    bcfg.max_total_size = 64LL * 1024 * 1024;
+
+    BucketStorageBackend backend(cfg, bcfg);
+    ASSERT_TRUE(backend.Init());
+
+    constexpr int kBuckets = 9;
+    constexpr size_t kValSize = 8192;
+    std::vector<std::string> keys(kBuckets);
+    std::vector<std::string> vals(kBuckets);
+    for (int i = 0; i < kBuckets; ++i) {
+        keys[i] = "err_key_" + std::to_string(i);
+        vals[i].assign(kValSize, static_cast<char>('A' + i));
+        std::unordered_map<std::string, std::vector<Slice>> obj;
+        obj[keys[i]] = {Slice{vals[i].data(), vals[i].size()}};
+        ASSERT_TRUE(backend.BatchOffload(obj, nullptr));
+    }
+
+    // Delete one .bucket file on disk 1 to simulate an I/O failure on one disk.
+    bool deleted = false;
+    for (const auto& e : fs::directory_iterator(roots[1])) {
+        if (e.path().extension() == ".bucket") {
+            fs::remove(e.path());
+            deleted = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(deleted);
+
+    std::vector<std::string> read_bufs(kBuckets, std::string(kValSize, '\0'));
+    std::unordered_map<std::string, Slice> load_map;
+    for (int i = 0; i < kBuckets; ++i) {
+        load_map[keys[i]] = Slice{read_bufs[i].data(), read_bufs[i].size()};
+    }
+    auto res = backend.BatchLoad(load_map);
+    EXPECT_FALSE(res.has_value());
+    backend.RemoveAll();
+}
+
+TEST(BucketMultiDiskTest, RunDiskTasksPropagatesExceptionAndDrainsSiblings) {
+    namespace fs = std::filesystem;
+    auto pat = (fs::temp_directory_path() / "mc-mdexc-XXXXXX").string();
+    ASSERT_NE(mkdtemp(pat.data()), nullptr);
+    const std::string base = pat;
+    struct DirCleanup {
+        std::string path;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{base};
+
+    std::vector<std::string> roots = {base + "/d0", base + "/d1"};
+    for (const auto& r : roots) fs::create_directories(r);
+
+    FileStorageConfig cfg;
+    cfg.storage_filepath = roots[0] + "," + roots[1];
+    cfg.total_keys_limit = 10000;
+    cfg.total_size_limit = 64LL * 1024 * 1024;
+    cfg.use_uring = false;
+    BucketBackendConfig bcfg;
+    bcfg.bucket_size_limit = 64 * 1024;
+    bcfg.bucket_keys_limit = 2;
+    bcfg.max_total_size = 32LL * 1024 * 1024;
+
+    BucketStorageBackend backend(cfg, bcfg);
+    ASSERT_TRUE(backend.Init());
+
+    // Place the throwing task at index 0 and gate sibling disk-write tasks
+    // behind it so futures[0] resolves with an exception while siblings are
+    // still performing real bucket I/O. RunDiskTasks must drain every started
+    // worker before unwinding.
+    struct DrainGate {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool thrower_entered = false;
+        std::atomic<int> completed{0};
+    };
+    auto gate = std::make_shared<DrainGate>();
+    std::vector<std::string> payloads(2, std::string(8192, 'x'));
+    std::vector<std::function<void()>> tasks;
+    tasks.emplace_back([gate]() {
+        {
+            std::lock_guard<std::mutex> lk(gate->mu);
+            gate->thrower_entered = true;
+        }
+        gate->cv.notify_all();
+        throw std::runtime_error("injected disk worker error");
+    });
+    for (int i = 0; i < 2; ++i) {
+        tasks.emplace_back(
+            [gate, &backend, payload = payloads[i], i]() mutable {
+                {
+                    std::unique_lock<std::mutex> lk(gate->mu);
+                    if (!gate->cv.wait_for(lk, std::chrono::seconds(2), [&]() {
+                            return gate->thrower_entered;
+                        })) {
+                        return;
+                    }
+                }
+                std::unordered_map<std::string, std::vector<Slice>> obj;
+                obj["drain_key_" + std::to_string(i)] = {
+                    Slice{payload.data(), payload.size()}};
+                if (backend.BatchOffload(obj, nullptr)) {
+                    gate->completed.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+    }
+
+    EXPECT_THROW(backend.RunDiskTasks(std::move(tasks)), std::runtime_error);
+    EXPECT_EQ(gate->completed.load(), 2);
+    backend.RemoveAll();
+}
+
+TEST(BucketMultiDiskTest, RunDiskTasksExecutesMultiDiskTasksConcurrently) {
+    namespace fs = std::filesystem;
+    auto pat = (fs::temp_directory_path() / "mc-mdconc-XXXXXX").string();
+    ASSERT_NE(mkdtemp(pat.data()), nullptr);
+    const std::string base = pat;
+    struct DirCleanup {
+        std::string path;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{base};
+
+    std::vector<std::string> roots = {base + "/d0", base + "/d1"};
+    for (const auto& r : roots) fs::create_directories(r);
+
+    FileStorageConfig cfg;
+    cfg.storage_filepath = roots[0] + "," + roots[1];
+    cfg.total_keys_limit = 10000;
+    cfg.total_size_limit = 64LL * 1024 * 1024;
+    cfg.use_uring = false;
+    BucketBackendConfig bcfg;
+    bcfg.bucket_size_limit = 64 * 1024;
+    bcfg.bucket_keys_limit = 2;
+    bcfg.max_total_size = 32LL * 1024 * 1024;
+
+    BucketStorageBackend backend(cfg, bcfg);
+    ASSERT_TRUE(backend.Init());
+
+    std::mutex mu;
+    std::condition_variable cv;
+    int arrived = 0;
+    std::atomic<int> saw_both{0};
+    auto barrier_task = [&]() {
+        std::unique_lock<std::mutex> lk(mu);
+        if (++arrived == 2) {
+            cv.notify_all();
+            saw_both.fetch_add(1);
+            return;
+        }
+        if (cv.wait_for(lk, std::chrono::seconds(2),
+                        [&]() { return arrived == 2; })) {
+            saw_both.fetch_add(1);
+        }
+    };
+
+    std::vector<std::function<void()>> tasks;
+    tasks.emplace_back(barrier_task);
+    tasks.emplace_back(barrier_task);
+    backend.RunDiskTasks(std::move(tasks));
+    EXPECT_EQ(saw_both.load(), 2);
 }
 
 }  // namespace mooncake::test
