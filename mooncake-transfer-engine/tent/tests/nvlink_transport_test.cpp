@@ -34,6 +34,7 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 
+#include "cuda_driver.h"
 #include "tent/common/config.h"
 #include "tent/common/utils/string_builder.h"
 #include "tent/runtime/control_plane.h"
@@ -675,6 +676,255 @@ TEST(NVLinkTransportTest, FreeSubBatchWaitsForPendingCudaWork) {
         << "A CUDA stream still using batch resources was released";
     EXPECT_TRUE(succeeded.load(std::memory_order_acquire));
     EXPECT_EQ(batch, nullptr);
+}
+
+TEST(NVLinkTransportTest,
+     CrossDeviceAsyncSubmitPollAndFreePreserveCallerContext) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2)
+        GTEST_SKIP() << "Needs at least 2 CUDA devices";
+
+    struct Cleanup {
+        NVLinkTransport transport;
+        Transport::SubBatchRef batch = nullptr, cpu_batch = nullptr;
+        uint8_t *dev1 = nullptr, *dev0 = nullptr;
+        CUcontext custom = nullptr;
+        ~Cleanup() {
+            if (custom) (void)MOONCAKE_CUDA_SYMBOL(cuCtxDestroy)(custom);
+            (void)cudaSetDevice(0);
+            if (batch) (void)transport.freeSubBatch(batch);
+            if (cpu_batch) (void)transport.freeSubBatch(cpu_batch);
+            if (dev0) (void)cudaFree(dev0);
+            (void)cudaSetDevice(1);
+            if (dev1) (void)cudaFree(dev1);
+            (void)cudaSetDevice(0);
+        }
+    } r;
+
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&r.dev1, 2 * kBufferLength), cudaSuccess);
+    ASSERT_EQ(cudaMemset(r.dev1, 0x5a, kBufferLength), cudaSuccess);
+    ASSERT_EQ(cudaMemset(r.dev1 + kBufferLength, 0, kBufferLength),
+              cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&r.dev0, kBufferLength), cudaSuccess);
+    std::vector<uint8_t> host(kBufferLength, 0x3c);
+
+    auto meta = std::make_shared<ControlService>("p2p", "", nullptr);
+    const auto d1 = reinterpret_cast<uint64_t>(r.dev1);
+    const auto d0 = reinterpret_cast<uint64_t>(r.dev0);
+    const auto h0 = reinterpret_cast<uint64_t>(host.data());
+    ASSERT_TRUE(meta->segmentManager()
+                    .updateLocal([&](SegmentDesc& seg) {
+                        seg.name = "nvlink_xdev";
+                        seg.type = SegmentType::Memory;
+                        std::get<MemorySegmentDesc>(seg.detail).buffers = {
+                            BufferDesc{d1, 2 * kBufferLength, "cuda:1"},
+                            BufferDesc{d0, kBufferLength, "cuda:0"},
+                            BufferDesc{h0, kBufferLength, "cpu:1"},
+                        };
+                        return Status::OK();
+                    })
+                    .ok());
+    std::string name = "nvlink_xdev";
+    ASSERT_TRUE(
+        r.transport.install(name, meta, nullptr, std::make_shared<Config>())
+            .ok());
+
+    CUdevice cu_dev0 = 0;
+    CUcontext cur = nullptr;
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&cu_dev0, 0), CUDA_SUCCESS);
+#if CUDA_VERSION >= 13000
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxCreate)(&r.custom, nullptr, 0, cu_dev0),
+              CUDA_SUCCESS);
+#else
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxCreate)(&r.custom, 0, cu_dev0),
+              CUDA_SUCCESS);
+#endif
+    auto expect_custom = [&] {
+        int dev = -1;
+        EXPECT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&cur), CUDA_SUCCESS);
+        EXPECT_EQ(cur, r.custom);
+        EXPECT_EQ(cudaGetDevice(&dev), cudaSuccess);
+        EXPECT_EQ(dev, 0);
+    };
+
+    ASSERT_TRUE(r.transport.allocateSubBatch(r.batch, 2).ok());
+    const size_t half = kBufferLength / 2;
+    Request r0{Request::WRITE, r.dev1, LOCAL_SEGMENT_ID, d1 + kBufferLength,
+               half};
+    Request r1{Request::WRITE, r.dev1 + half, LOCAL_SEGMENT_ID,
+               d1 + kBufferLength + half, half};
+    ASSERT_TRUE(r.transport.submitTransferTasks(r.batch, {r0, r1}).ok());
+    EXPECT_EQ(static_cast<NVLinkSubBatch*>(r.batch)->stream_device_id, 1);
+    expect_custom();
+    for (int id : {0, 1}) {
+        TransferStatus st{};
+        auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        do {
+            ASSERT_TRUE(r.transport.getTransferStatus(r.batch, id, st).ok());
+        } while (st.s == PENDING &&
+                 std::chrono::steady_clock::now() < deadline);
+        EXPECT_EQ(st.s, COMPLETED);
+        expect_custom();
+    }
+    ASSERT_TRUE(r.transport.freeSubBatch(r.batch).ok());
+    expect_custom();
+    ASSERT_EQ(
+        MOONCAKE_CUDA_SYMBOL(cuCtxDestroy)(std::exchange(r.custom, nullptr)),
+        CUDA_SUCCESS);
+
+    // From GPU 1 primary ctx, "cpu:1" -> "cuda:0" must choose GPU 0, not 1.
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    ASSERT_TRUE(r.transport.allocateSubBatch(r.cpu_batch, 1).ok());
+    Request cpu_req{Request::WRITE, host.data(), LOCAL_SEGMENT_ID, d0,
+                    kBufferLength};
+    ASSERT_TRUE(r.transport.submitTransferTasks(r.cpu_batch, {cpu_req}).ok());
+    EXPECT_EQ(static_cast<NVLinkSubBatch*>(r.cpu_batch)->stream_device_id, 0);
+    ASSERT_TRUE(r.transport.freeSubBatch(r.cpu_batch).ok());
+
+    ASSERT_EQ(cudaMemcpy(host.data(), r.dev1 + kBufferLength, kBufferLength,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    for (uint8_t b : host) EXPECT_EQ(b, 0x5a);
+}
+
+TEST(NVLinkTransportTest, FailureDrainsPendingCudaWorkBeforeReportingFailed) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0)
+        GTEST_SKIP() << "CUDA device is required";
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    struct Cleanup {
+        NVLinkTransport transport;
+        Transport::SubBatchRef batch = nullptr;
+        uint8_t* dev = nullptr;
+        cudaEvent_t orig = nullptr;
+        ~Cleanup() {
+            if (orig) (void)cudaEventDestroy(orig);
+            if (batch) (void)transport.freeSubBatch(batch);
+            if (dev) (void)cudaFree(dev);
+        }
+    } r;
+
+    ASSERT_EQ(cudaMalloc(&r.dev, 2 * kBufferLength), cudaSuccess);
+    auto meta = std::make_shared<ControlService>("p2p", "", nullptr);
+    const auto base = reinterpret_cast<uint64_t>(r.dev);
+    ASSERT_TRUE(installLocalSegmentWithIpcHandle(*meta, {}, "cuda:0", base,
+                                                 2 * kBufferLength)
+                    .ok());
+    std::string name = "nvlink_drain";
+    ASSERT_TRUE(
+        r.transport.install(name, meta, nullptr, std::make_shared<Config>())
+            .ok());
+    ASSERT_TRUE(r.transport.allocateSubBatch(r.batch, 6).ok());
+    auto* nv_batch = static_cast<NVLinkSubBatch*>(r.batch);
+
+    const size_t half = kBufferLength / 2;
+    Request ok0{Request::WRITE, r.dev, LOCAL_SEGMENT_ID, base + kBufferLength,
+                half};
+    Request ok1{Request::WRITE, r.dev + half, LOCAL_SEGMENT_ID,
+                base + kBufferLength + half, half};
+    ASSERT_TRUE(r.transport.submitTransferTasks(r.batch, {ok0, ok1}).ok());
+    TransferStatus st{};
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (r.transport.getTransferStatus(r.batch, 0, st).ok() &&
+           st.s == PENDING && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(st.s, COMPLETED);
+
+    auto run_blocked = [&](auto&& prep, auto&& fn) {
+        struct Gate {
+            std::mutex m;
+            std::condition_variable cv;
+            bool entered = false, release = false;
+            cudaStream_t stream = nullptr;
+            bool launched = false;
+            void unblock() {
+                {
+                    std::lock_guard<std::mutex> lk(m);
+                    release = true;
+                }
+                cv.notify_all();
+            }
+            ~Gate() {
+                if (!launched) return;
+                unblock();
+                (void)cudaStreamSynchronize(stream);
+            }
+        } g;
+        g.stream = nv_batch->async_stream.get();
+        auto cb = [](void* p) {
+            auto& s = *static_cast<Gate*>(p);
+            {
+                std::lock_guard<std::mutex> lk(s.m);
+                s.entered = true;
+            }
+            s.cv.notify_all();
+            std::unique_lock<std::mutex> lk(s.m);
+            s.cv.wait(lk, [&] { return s.release; });
+        };
+        ASSERT_EQ(cudaLaunchHostFunc(g.stream, cb, &g), cudaSuccess);
+        g.launched = true;
+        bool entered = false;
+        {
+            std::unique_lock<std::mutex> lk(g.m);
+            entered = g.cv.wait_for(lk, std::chrono::seconds(5),
+                                    [&] { return g.entered; });
+        }
+        ASSERT_TRUE(entered) << "CUDA host callback did not start";
+        prep();
+        if (::testing::Test::HasFatalFailure()) return;
+        std::atomic<bool> started{false}, done{false};
+        std::thread worker([&] {
+            started.store(true, std::memory_order_release);
+            fn();
+            done.store(true, std::memory_order_release);
+        });
+        while (!started.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const bool premature = done.load(std::memory_order_acquire);
+        g.unblock();
+        worker.join();
+        EXPECT_FALSE(premature)
+            << "Failure became visible before async_stream drained";
+    };
+
+    // 1) Query failure must drain pending work before reporting FAILED.
+    TransferStatus s2{}, s3{};
+    run_blocked(
+        [&] {
+            ASSERT_TRUE(
+                r.transport.submitTransferTasks(r.batch, {ok0, ok1}).ok());
+            ASSERT_EQ(nv_batch->completions.size(), 2u);
+            r.orig = std::exchange(nv_batch->completions[1].event, nullptr);
+        },
+        [&] {
+            ASSERT_TRUE(r.transport.getTransferStatus(r.batch, 2, s2).ok());
+            EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+        });
+    ASSERT_TRUE(r.transport.getTransferStatus(r.batch, 3, s3).ok());
+    EXPECT_EQ(s2.s, FAILED);
+    EXPECT_EQ(s3.s, FAILED);
+
+    // 2) Copy-enqueue failure must also drain before reporting FAILED.
+    Request bad{Request::WRITE, r.dev, LOCAL_SEGMENT_ID, 0, half};
+    run_blocked(
+        [] {},
+        [&] {
+            ASSERT_TRUE(
+                r.transport.submitTransferTasks(r.batch, {ok0, bad}).ok());
+            EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+        });
+    TransferStatus s4{}, s5{};
+    ASSERT_TRUE(r.transport.getTransferStatus(r.batch, 4, s4).ok());
+    ASSERT_TRUE(r.transport.getTransferStatus(r.batch, 5, s5).ok());
+    EXPECT_EQ(s4.s, FAILED);
+    EXPECT_EQ(s5.s, FAILED);
 }
 
 }  // namespace tent
