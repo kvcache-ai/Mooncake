@@ -612,6 +612,7 @@ Status TransferEngineImpl::construct(ConfigResolver& resolver) {
                                                        conf_, bundle, resolver);
             if (!status.ok()) {
                 const bool required =
+                    transport_index == static_cast<size_t>(BAREX) ||
                     (mnnvl_config_.require_fabric &&
                      transport_index == static_cast<size_t>(MNNVL)) ||
                     (hp_tcp_transport_config_.enabled &&
@@ -985,6 +986,8 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
             options.type = MNNVL;  // EGM: host memory NVLink peers can address
         else if (transport_list_[SHM])
             options.type = SHM;
+        else if (transport_list_[BAREX])
+            options.type = BAREX;
         else if (transport_list_[RDMA])
             options.type = RDMA;
         else if (transport_list_[UB])
@@ -998,6 +1001,8 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
     } else {
         if (transport_list_[MNNVL])
             options.type = MNNVL;
+        else if (transport_list_[BAREX])
+            options.type = BAREX;
         else if (transport_list_[RDMA])
             options.type = RDMA;
         else if (transport_list_[UB])
@@ -1037,6 +1042,8 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
         else if (host_location && transport_list_[MNNVL] &&
                  transport_list_[MNNVL]->capabilities().dram_to_dram)
             selected_type = MNNVL;  // EGM: host memory NVLink peers can address
+        else if (transport_list_[BAREX])
+            selected_type = BAREX;
         else if (transport_list_[RDMA])
             selected_type = RDMA;
         else if (transport_list_[UB])
@@ -2606,7 +2613,7 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
                 }
                 return remote_mem.getTransportAttrs(type) != nullptr;
             };
-            for (auto type : {RDMA, FABRIC, TCP, HP_TCP}) {
+            for (auto type : {BAREX, RDMA, FABRIC, TCP, HP_TCP}) {
                 if (transport_list_[type] && local_supports(type) &&
                     peer_supports(type)) {
                     staging_transports.push_back(type);
@@ -2643,6 +2650,26 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
         return result;
     };
 
+    // A peer key alone is insufficient after a local registration fell
+    // back to another transport. Both selection modes must see the same set.
+    std::vector<TransportType> filtered;
+    auto direct_candidates =
+        [&](const BufferDesc& target) -> const std::vector<TransportType>& {
+        const auto& types = target.transports;
+        if (!transport_list_[BAREX] ||
+            std::ranges::find(types, BAREX) == types.end())
+            return types;
+        auto local = metadata_->segmentManager().getLocal();
+        const auto* source = local->findBuffer(
+            reinterpret_cast<uint64_t>(request.source), request.length);
+        if (source && std::ranges::find(source->transports, BAREX) !=
+                          source->transports.end())
+            return types;
+        filtered = types;
+        std::erase(filtered, BAREX);
+        return filtered;
+    };
+
     // Legacy mode: use original logic (before TransportSelector). Strict
     // routes must honor policy authorization even in legacy mode.
     if (!strict_route && transport_selector_ &&
@@ -2672,8 +2699,9 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
                 const auto& candidates = ipc_mixed ? mixed_transports
                                          : (host_staging || local_mlu_staging)
                                              ? staging_transports
-                                             : entry->transports;
+                                             : direct_candidates(*entry);
                 for (auto type : candidates) {
+                    if (type <= UNSPEC || type >= kNumTransportTypes) continue;
                     if (local_mlu_staging) {
                         if (type == MLU) raw.push_back(type);
                         continue;
@@ -2762,7 +2790,7 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
         ctx.buffer_transports = ipc_mixed ? &mixed_transports
                                 : (host_staging || local_mlu_staging)
                                     ? &staging_transports
-                                    : &entry->transports;
+                                    : &direct_candidates(*entry);
         if (strict_route && ctx.local_segment &&
             std::find(entry->transports.begin(), entry->transports.end(),
                       MNNVL) == entry->transports.end()) {
@@ -2770,7 +2798,7 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
             // can copy directly to their process-local addresses. Supply a
             // private fallback candidate without changing published metadata;
             // explicit policy lists still take precedence in the selector.
-            local_copy_transports = entry->transports;
+            local_copy_transports = *ctx.buffer_transports;
             local_copy_transports.push_back(MNNVL);
             ctx.buffer_transports = &local_copy_transports;
         }
@@ -3542,8 +3570,9 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
         (local_mtype != MTYPE_XPU || transport_list_[XPU]) &&
         (local_mtype != MTYPE_MLU || transport_list_[MLU]);
     if (wants_host_staging && has_local_copy_transport &&
-        (transport_list_[RDMA] || transport_list_[FABRIC] ||
-         transport_list_[TCP] || transport_list_[HP_TCP])) {
+        (transport_list_[BAREX] || transport_list_[RDMA] ||
+         transport_list_[FABRIC] || transport_list_[TCP] ||
+         transport_list_[HP_TCP])) {
         std::string local_stage, remote_stage;
         if (isGpuType(local_mtype)) {
             local_stage = topology_->findNearMem(local);
@@ -5519,9 +5548,9 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
     if (task.type == HP_TCP) task_status = {PENDING, 0};
     Status result =
         transport->getTransferStatus(sub_batch, task.sub_task_id, task_status);
-    if (task.type == TCP && task_status.s == FAILED &&
-        result.IsRpcServiceError()) {
-        // Standard TCP reports an uncertain WRITE through this error result.
+    if ((task.type == TCP || task.type == BAREX) &&
+        result.IsRpcServiceError() && task_status.s == FAILED) {
+        // The peer may already have observed this WRITE. Never replay it.
         finishTransportAttempt(task, FAILED, metricsNow());
         task.suppress_failover.store(true, std::memory_order_release);
         return Status::OK();

@@ -249,6 +249,10 @@ void setForceMode(Config& config, ForceMode mode, const std::string& provider,
     set(keys.force_fabric, !tcp, tcp ? linked : source);
     set(keys.transportEnable(TCP), tcp, linked);
     set(keys.transportEnable(RDMA), false, linked);
+    // A forced transport also overrides a malformed BareX section.
+    if (!config.get("transports/barex", json::object()).is_object())
+        config.set("transports/barex", json::object());
+    set(keys.transportEnable(BAREX), false, linked);
     set(keys.transportEnable(HP_TCP), false, linked);
     set(keys.transportEnable(FABRIC), !tcp, linked);
     if (!tcp) {
@@ -415,6 +419,15 @@ void restoreCallerSettings(Config& config, const Config& caller,
     restoreKey(keys.rpc_server_hostname);
     restoreKey(keys.rdma_whitelist);
     restoreKey(keys.rdma_enable_notifications);
+
+    // An explicit choice involving BareX overrides only the transport
+    // switches. Keep endpoint settings from the shared document.
+    const auto& barex = keys.transportEnable(BAREX);
+    const auto enabled = resolver.tryGet(caller, barex);
+    if (enabled && (*enabled || config.get(barex.path, false))) {
+        for (int i = 1; i < kSupportedTransportTypes; ++i)
+            restoreKey(keys.transportEnable(static_cast<TransportType>(i)));
+    }
 
     // Keep integer strings intact for the RPC parser and the shared Config.
     const auto port = resolver.raw(caller, keys.rpc_server_port);

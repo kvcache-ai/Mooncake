@@ -21,6 +21,10 @@
 #include "tent/transport/rdma/rdma_transport.h"
 #endif
 
+#ifdef USE_BAREX
+#include "tent/transport/barex/barex_transport.h"
+#endif
+
 #ifdef USE_UB
 #include "tent/transport/ub/ub_transport.h"
 #endif
@@ -99,6 +103,14 @@ Status TransferEngineImpl::loadTransports(const TransportConfig& config) {
         transport_list_[RDMA] = std::make_shared<RdmaTransport>();
     }
 #endif
+
+    if (config.isEnabled(BAREX)) {
+#ifdef USE_BAREX
+        transport_list_[BAREX] = std::make_shared<BarexTransport>();
+#else
+        return Status::NotImplemented("BareX requires USE_BAREX");
+#endif
+    }
 
 #ifdef USE_UB
     if (config.isEnabled(UB) && topology_->getNicCount(Topology::NIC_UB)) {
