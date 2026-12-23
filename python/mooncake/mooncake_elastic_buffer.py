@@ -1122,8 +1122,14 @@ class ElasticBuffer:
             ):
                 node_dead_scaleout_mask |= scaleout_bit
 
-        rail_masks = (rail_scaleout_mask, current_scaleup_mask & ~rail_dead_scaleup_mask)
-        node_masks = (current_scaleout_mask & ~node_dead_scaleout_mask, node_scaleup_mask)
+        rail_masks = (
+            rail_scaleout_mask,
+            current_scaleup_mask & ~rail_dead_scaleup_mask,
+        )
+        node_masks = (
+            current_scaleout_mask & ~node_dead_scaleout_mask,
+            node_scaleup_mask,
+        )
         if rail_masks == node_masks:
             if rail_masks[1] == current_scaleup_mask and (
                 rail_masks[0] != current_scaleout_mask or num_scaleup_ranks == 1
@@ -1148,7 +1154,9 @@ class ElasticBuffer:
                 and (scaleup_mask & (1 << (logical % num_scaleup_ranks)))
             )
             active_set = set(active_members)
-            parked_members = tuple(member for member in alive if member not in active_set)
+            parked_members = tuple(
+                member for member in alive if member not in active_set
+            )
             options.append(
                 RecoveryOption(
                     policy=policy,

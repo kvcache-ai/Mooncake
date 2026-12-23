@@ -1102,7 +1102,9 @@ def test_plan_recovery_options_chained_and_combined_faults() -> None:
 
     # Combined fault in 3x8: node 2 fully dead (16..23) + rank 15 dead on node 1.
     combined = _make_plan_buffer(3, 8).plan_recovery_options(list(range(15)))
-    assert [(o.policy, o.active_scaleout_mask, o.active_scaleup_mask) for o in combined] == [
+    assert [
+        (o.policy, o.active_scaleout_mask, o.active_scaleup_mask) for o in combined
+    ] == [
         ("rail", 0b011, 0b0111_1111),
         ("node", 0b001, 0b1111_1111),
     ]
