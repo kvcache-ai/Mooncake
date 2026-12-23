@@ -2390,7 +2390,8 @@ RdmaTransport::SegmentID RdmaTransport::getSegmentID(
 }
 
 bool RdmaTransport::notifyEnabled() const {
-    return notify_enabled_.value_or(globalConfig().rdma_notify_enabled);
+    const auto cfg = engineConfig();
+    return cfg->rdma_notify_enabled;
 }
 
 int RdmaTransport::sendNativeNotify(

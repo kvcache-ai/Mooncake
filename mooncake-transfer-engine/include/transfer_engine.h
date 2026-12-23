@@ -29,6 +29,7 @@
 #include "memory_location.h"
 #include "multi_transport.h"
 #include "task_congestion_status.h"
+#include "transfer_engine_config.h"
 #include "transfer_metadata.h"
 #include "transport/transport.h"
 
@@ -81,15 +82,6 @@ enum class PeerLiveness : uint8_t {
     Unreachable = 1,
 };
 
-struct AutoDiscoverConfig {
-    bool enabled = false;
-    // Transport hint, read whether or not auto-discovery is enabled: "efa"
-    // selects EFA, and on an Ascend Direct build the hint decides between
-    // Ascend Direct and the host transports. Written by setAutoDiscover(), or
-    // by the protocol argument of init() when that is not empty.
-    std::string protocol;
-};
-
 class TransferEngine {
    public:
 #ifdef ENABLE_MULTI_PROTOCOL
@@ -112,9 +104,19 @@ class TransferEngine {
     };
 #endif
 
+    // These two take the notification settings of the engine's configuration
+    // from globalConfig() when init() starts; see config().
     TransferEngine(bool auto_discover = false);
 
     TransferEngine(bool auto_discover, const std::vector<std::string>& filter);
+
+    // Takes the settings in `config` instead of those of globalConfig(); later
+    // changes to globalConfig() or to the MC_* variables do not reach them.
+    // MC_TE_FILTERS, which is not one of them, still filters devices when
+    // init() discovers them.
+    // Under MC_USE_TENT only whitelist_filters is used, as with the filter
+    // argument above.
+    explicit TransferEngine(const TransferEngineConfig& config);
 
     TransferEngine(TransferEngine&& other) noexcept;
 
@@ -420,18 +422,28 @@ class TransferEngine {
 
     bool checkOverlap(void* addr, uint64_t length);
 
+    // setAutoDiscover() and setWhitelistFilters() change the configuration
+    // the next init() fixes, a retry after an init() that failed included.
+    // After a successful init() they change nothing the engine uses and do
+    // not show in config().
     void setAutoDiscover(bool auto_discover);
     void setAutoDiscover(const AutoDiscoverConfig& config);
-
-    // Overrides MC_RDMA_NOTIFY_ENABLED for the rdma and rdma_twosided
-    // transports of this engine; without a call they follow the variable.
-    // Must be called before init(); a later call logs an error and changes
-    // nothing. Has no effect with TENT.
-    void setRdmaNotifyEnabled(bool enabled);
 
     void* getBaseAddr();
 
     void setWhitelistFilters(std::vector<std::string>&& filters);
+
+    // The engine's configuration, by value. After a successful init() it is
+    // the one init() fixed and handed to the transports; later setter calls
+    // and changes to globalConfig() do not show up here. Before init(), and
+    // again after an init() that failed, it is the one init() would fix if it
+    // started now: the constructor's config, or for the other constructors
+    // the notification settings globalConfig() has now; auto-discovery and
+    // the whitelist as the setters above left them. A USE_UBSHMEM build
+    // installs the ubshmem transport instead of discovering devices, so
+    // auto_discover.enabled is false there. On TENT (MC_USE_TENT), which does
+    // not use it, only whitelist_filters is filled in.
+    TransferEngineConfig config() const;
 
     int numContexts() const;
 
@@ -471,7 +483,8 @@ class TransferEngine {
     std::once_flag tent_compat_log_once_;
     std::shared_ptr<ShutdownToken> shutdown_token_;
     // Classic callers provide this through TransferEngine(auto_discover,
-    // filter) before init() creates the native TENT engine.
+    // filter) or the whitelist of TransferEngine(const TransferEngineConfig&)
+    // before init() creates the native TENT engine.
     std::vector<std::string> tent_device_filter_;
     std::string metadata_conn_string_;
     bool use_tent_{false};

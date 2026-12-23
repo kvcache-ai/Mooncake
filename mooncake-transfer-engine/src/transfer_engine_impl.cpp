@@ -46,6 +46,19 @@
 
 namespace mooncake {
 
+TransferEngineConfig TransferEngineConfig::FromEnvironment() {
+    const GlobalConfig& global = globalConfig();
+    TransferEngineConfig config;
+    config.rdma_notify_enabled = global.rdma_notify_enabled;
+    config.rdma_notify_recv_count = global.rdma_notify_recv_count;
+    config.rdma_notify_buffer_size = global.rdma_notify_buffer_size;
+    config.rdma_notify_max_pending_sends = global.rdma_notify_max_pending_sends;
+    config.rdma_notify_oob_fallback = global.rdma_notify_oob_fallback;
+    config.rdma_notify_connect_timeout_ms =
+        global.rdma_notify_connect_timeout_ms;
+    return config;
+}
+
 namespace {
 struct RpcSocketGuard {
     explicit RpcSocketGuard(int& fd) : fd(fd) {}
@@ -124,10 +137,105 @@ static std::string loadTopologyJsonFile(const std::string& path) {
     return content;
 }
 
+std::shared_ptr<const TransferEngineConfig> TransferEngineImpl::legacyConfig(
+    bool auto_discover, const std::vector<std::string>& filter) {
+    TransferEngineConfig config;
+    config.auto_discover = {.enabled = auto_discover, .protocol = ""};
+    config.whitelist_filters = filter;
+    return std::make_shared<const TransferEngineConfig>(std::move(config));
+}
+
+TransferEngineConfig TransferEngineImpl::configForInit() const {
+    TransferEngineConfig config = *pending_;
+    if (settings_from_environment_) {
+        TransferEngineConfig env = TransferEngineConfig::FromEnvironment();
+        env.auto_discover = std::move(config.auto_discover);
+        env.whitelist_filters = std::move(config.whitelist_filters);
+        config = std::move(env);
+    }
+#ifdef USE_UBSHMEM
+    // init() installs the ubshmem transport instead of discovering devices.
+    config.auto_discover.enabled = false;
+#endif
+    return config;
+}
+
+namespace {
+
+// The four notification sizes must lie in the ranges TransferEngineConfig
+// defines, the same as for the MC_RDMA_NOTIFY_* environment variables: the
+// RDMA transports narrow the queue depths to uint32_t and size the send
+// buffers from them. Logs the first value outside its range.
+template <typename T>
+bool notifySettingInRange(const char* name, T value, T min_value, T max_value) {
+    if (value >= min_value && value <= max_value) return true;
+    LOG(ERROR) << "TransferEngineConfig::" << name << " = " << value
+               << " is outside the allowed range [" << min_value << ", "
+               << max_value << "]";
+    return false;
+}
+
+int checkNotifySettings(const TransferEngineConfig& config) {
+    using C = TransferEngineConfig;
+    const bool valid =
+        notifySettingInRange(
+            "rdma_notify_recv_count", config.rdma_notify_recv_count,
+            C::kMinRdmaNotifyRecvCount, C::kMaxRdmaNotifyRecvCount) &&
+        notifySettingInRange(
+            "rdma_notify_buffer_size", config.rdma_notify_buffer_size,
+            C::kMinRdmaNotifyBufferSize, C::kMaxRdmaNotifyBufferSize) &&
+        notifySettingInRange("rdma_notify_max_pending_sends",
+                             config.rdma_notify_max_pending_sends,
+                             C::kMinRdmaNotifyMaxPendingSends,
+                             C::kMaxRdmaNotifyMaxPendingSends) &&
+        notifySettingInRange("rdma_notify_connect_timeout_ms",
+                             config.rdma_notify_connect_timeout_ms,
+                             C::kMinRdmaNotifyConnectTimeoutMs,
+                             C::kMaxRdmaNotifyConnectTimeoutMs);
+    return valid ? 0 : ERR_INVALID_ARGUMENT;
+}
+
+}  // namespace
+
 int TransferEngineImpl::init(const std::string& metadata_conn_string,
                              const std::string& local_server_name,
                              const std::string& ip_or_host_name,
                              uint64_t rpc_port) {
+    // Fix the engine's configuration first (#6048): initWithConfig() takes
+    // auto-discovery, the protocol hint and the whitelist from this object,
+    // and the transports get the same one. An engine from a constructor that
+    // takes no TransferEngineConfig reads globalConfig() here only through
+    // TransferEngineConfig::FromEnvironment(), whose fields no code outside
+    // tests changes once globalConfig() is loaded (unlike the device limits
+    // another engine lowers when it opens an RDMA device). If init() fails,
+    // by an exception as well, the configuration is dropped again, so
+    // config() and a retry see what the setters changed in between.
+    // Notification sizes outside the ranges of TransferEngineConfig fail
+    // init() with ERR_INVALID_ARGUMENT before anything is fixed.
+    TransferEngineConfig to_freeze = configForInit();
+    const int invalid = checkNotifySettings(to_freeze);
+    if (invalid != 0) return invalid;
+    frozen_ =
+        std::make_shared<const TransferEngineConfig>(std::move(to_freeze));
+    struct ClearOnFailure {
+        std::shared_ptr<const TransferEngineConfig>& frozen;
+        bool succeeded = false;
+        ~ClearOnFailure() {
+            if (!succeeded) frozen.reset();
+        }
+    } clear_on_failure{frozen_};
+    const int ret =
+        initWithConfig(frozen_, metadata_conn_string, local_server_name,
+                       ip_or_host_name, rpc_port);
+    clear_on_failure.succeeded = ret == 0;
+    return ret;
+}
+
+int TransferEngineImpl::initWithConfig(
+    std::shared_ptr<const TransferEngineConfig> config,
+    const std::string& metadata_conn_string,
+    const std::string& local_server_name, const std::string& ip_or_host_name,
+    uint64_t rpc_port) {
     rpc_meta_entry_conflict_ = false;
     TransferMetadata::RpcMetaDesc desc;
     RpcSocketGuard rpc_socket_guard{desc.sockfd};
@@ -308,8 +416,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         ~TmpFdGuard() { metadata->closeTmpFd(); }
     } tmp_fd_guard{metadata_};
     multi_transports_ =
-        std::make_unique<MultiTransport>(metadata_, local_server_name_);
-    multi_transports_->setRdmaNotifyEnabled(rdma_notify_enabled_);
+        std::make_unique<MultiTransport>(metadata_, local_server_name_, config);
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
     if (ret) {
         rpc_meta_entry_conflict_ = ret == ERR_RPC_META_CONFLICT;
@@ -357,7 +464,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #endif
 
 #if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT)
-    if (shouldInstallAscendTransport(auto_discover_config_.protocol)) {
+    if (shouldInstallAscendTransport(config->auto_discover.protocol)) {
         Transport* ascend_transport =
             multi_transports_->installTransport("ascend", local_topology_);
         if (!ascend_transport) {
@@ -370,7 +477,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
     // The hint asked for a host transport. Discovery installs it below when
     // enabled; with discovery off the caller installs it explicitly, the way
     // Store and the Python binding do.
-    LOG(INFO) << "protocol=" << auto_discover_config_.protocol
+    LOG(INFO) << "protocol=" << config->auto_discover.protocol
               << ", skipping Ascend Direct for the host transports";
 #endif
 
@@ -381,7 +488,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         LOG(ERROR) << "Failed to install UBShmem transport";
         return -1;
     }
-    auto_discover_config_.enabled = false;
+    // Auto-discovery stays off: configForInit() turns it off in this build.
 #endif
 
 #if defined(USE_CXL) && !defined(USE_ASCEND_HETEROGENEOUS)
@@ -395,21 +502,22 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
     }
 #endif
 
-    if (auto_discover_config_.enabled) {
+    if (config->auto_discover.enabled) {
         LOG(INFO) << "Auto-discovering topology...";
         // RDMA discovery drops EFA NICs (they expose SRD only, not the RC QPs
         // the RDMA transport needs), but EFA discovery must keep them.
-        const bool use_efa = autoDiscoverUsesEfa();
+        const bool use_efa = autoDiscoverUsesEfa(config->auto_discover);
         if (getenv("MC_CUSTOM_TOPO_JSON")) {
             auto path = getenv("MC_CUSTOM_TOPO_JSON");
             LOG(INFO) << "Using custom topology from: " << path;
             auto topo_json = loadTopologyJsonFile(path);
             if (!topo_json.empty()) {
-                ret = local_topology_->parse(topo_json, filter_);
-                if (ret == 0 && !filter_.empty() &&
+                ret = local_topology_->parse(topo_json,
+                                             config->whitelist_filters);
+                if (ret == 0 && !config->whitelist_filters.empty() &&
                     local_topology_->getHcaList().empty()) {
                     std::string names;
-                    for (const auto& name : filter_)
+                    for (const auto& name : config->whitelist_filters)
                         names += (names.empty() ? "" : ",") + name;
                     LOG(ERROR) << "No HCA in " << path
                                << " matches device filter [" << names << "]";
@@ -418,10 +526,12 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
             } else {
                 LOG(WARNING) << "Failed to load custom topology from " << path
                              << ", falling back to auto-detect.";
-                local_topology_->discover(filter_, /*exclude_efa=*/!use_efa);
+                local_topology_->discover(config->whitelist_filters,
+                                          /*exclude_efa=*/!use_efa);
             }
         } else {
-            local_topology_->discover(filter_, /*exclude_efa=*/!use_efa);
+            local_topology_->discover(config->whitelist_filters,
+                                      /*exclude_efa=*/!use_efa);
         }
         LOG(INFO) << "Topology discovery complete. Found "
                   << local_topology_->getHcaList().size() << " HCAs.";
@@ -583,7 +693,8 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         if ((local_topology_->getHcaList().size() > 0 &&
              !getenv("MC_FORCE_TCP")) ||
             getenv("MC_FORCE_HCA")) {
-            const std::string transport_type = autoDiscoverTransport();
+            const std::string transport_type =
+                autoDiscoverTransport(config->auto_discover);
             Transport* transport = nullptr;
             if (transport_type == "barex") {
 #ifdef USE_BAREX
@@ -813,7 +924,7 @@ int TransferEngineImpl::sendNotifyByName(
         if (rdma_twosided) {
             int ret = rdma_twosided->sendRdmaNotify(remote_agent, notify_msg);
             if (ret == 0) return 0;
-            if (!globalConfig().rdma_notify_oob_fallback) {
+            if (!rdmaNotifyOobFallback()) {
                 LOG(ERROR) << "sendNotifyByName: RDMA notify failed for "
                            << remote_agent << " ret=" << ret
                            << " (OOB fallback disabled)";
@@ -827,8 +938,7 @@ int TransferEngineImpl::sendNotifyByName(
             // Only unsupported peers/oversized payloads may use OOB. A QP
             // failure must remain visible, and accepted SENDs are never
             // replayed.
-            if (ret != ERR_NOT_IMPLEMENTED ||
-                !globalConfig().rdma_notify_oob_fallback)
+            if (ret != ERR_NOT_IMPLEMENTED || !rdmaNotifyOobFallback())
                 return ret;
         }
     }

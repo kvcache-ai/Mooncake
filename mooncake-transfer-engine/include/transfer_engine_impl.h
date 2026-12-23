@@ -85,7 +85,8 @@ class TransferEngineImpl {
     TransferEngineImpl(bool auto_discover = false)
         : metadata_(nullptr),
           local_topology_(std::make_shared<Topology>()),
-          auto_discover_config_{.enabled = auto_discover, .protocol = ""} {
+          pending_(legacyConfig(auto_discover, {})),
+          settings_from_environment_(true) {
 #ifdef WITH_METRICS
         InitializeMetricsConfig();
         StartMetricsReportingThread();
@@ -96,8 +97,20 @@ class TransferEngineImpl {
                        const std::vector<std::string>& filter)
         : metadata_(nullptr),
           local_topology_(std::make_shared<Topology>()),
-          auto_discover_config_{.enabled = auto_discover, .protocol = ""},
-          filter_(filter) {
+          pending_(legacyConfig(auto_discover, filter)),
+          settings_from_environment_(true) {
+#ifdef WITH_METRICS
+        InitializeMetricsConfig();
+        StartMetricsReportingThread();
+#endif
+    }
+
+    // See TransferEngine(const TransferEngineConfig&).
+    explicit TransferEngineImpl(const TransferEngineConfig& config)
+        : metadata_(nullptr),
+          local_topology_(std::make_shared<Topology>()),
+          pending_(std::make_shared<const TransferEngineConfig>(config)),
+          settings_from_environment_(false) {
 #ifdef WITH_METRICS
         InitializeMetricsConfig();
         StartMetricsReportingThread();
@@ -444,26 +457,28 @@ class TransferEngineImpl {
 #endif
 
     void setAutoDiscover(bool auto_discover) {
-        auto_discover_config_ = {.enabled = auto_discover, .protocol = ""};
+        setAutoDiscover(
+            AutoDiscoverConfig{.enabled = auto_discover, .protocol = ""});
     }
 
     void setAutoDiscover(const AutoDiscoverConfig& config) {
-        auto_discover_config_ = config;
+        updatePending([&](TransferEngineConfig& pending) {
+            pending.auto_discover = config;
+        });
     }
 
-    // See TransferEngine::setRdmaNotifyEnabled().
-    void setRdmaNotifyEnabled(bool enabled) {
-        if (multi_transports_) {
-            LOG(ERROR) << "setRdmaNotifyEnabled() must be called before "
-                          "init(); ignoring it";
-            return;
-        }
-        rdma_notify_enabled_ = enabled;
-    }
-
+    // The notification switches of the configuration the last successful
+    // init() fixed; before init(), and after an init() that failed, of the one
+    // init() would fix. Not through config(), which copies the whole
+    // configuration: sendNotifyByName() reads these.
     bool rdmaNotifyEnabled() const {
-        return rdma_notify_enabled_.value_or(
-            globalConfig().rdma_notify_enabled);
+        return frozen_ ? frozen_->rdma_notify_enabled
+                       : configForInit().rdma_notify_enabled;
+    }
+
+    bool rdmaNotifyOobFallback() const {
+        return frozen_ ? frozen_->rdma_notify_oob_fallback
+                       : configForInit().rdma_notify_oob_fallback;
     }
 
     // Optional transport hint carried by the protocol argument of init(). An
@@ -476,7 +491,9 @@ class TransferEngineImpl {
 #ifndef USE_EFA
         if (protocol == "efa") return;
 #endif
-        auto_discover_config_.protocol = protocol;
+        updatePending([&](TransferEngineConfig& pending) {
+            pending.auto_discover.protocol = protocol;
+        });
     }
 
     void* getBaseAddr() { return multi_transports_->getBaseAddr(); }
@@ -487,7 +504,14 @@ class TransferEngineImpl {
     int freeSharedMemory(void* addr);
 
     void setWhitelistFilters(std::vector<std::string>&& filters) {
-        filter_ = std::move(filters);
+        updatePending([&](TransferEngineConfig& pending) {
+            pending.whitelist_filters = std::move(filters);
+        });
+    }
+
+    // See TransferEngine::config().
+    TransferEngineConfig config() const {
+        return frozen_ ? *frozen_ : configForInit();
     }
 
     int numContexts() const {
@@ -562,11 +586,12 @@ class TransferEngineImpl {
                        std::pair<SegmentID, TransferMetadata::NotifyDesc>>
         notifies_to_send_;
 
-    std::string autoDiscoverTransport() const {
+    std::string autoDiscoverTransport(
+        const AutoDiscoverConfig& auto_discover) const {
         if (use_barex_) {
             return "barex";
         }
-        if (auto_discover_config_.protocol == "efa") {
+        if (auto_discover.protocol == "efa") {
             return "efa";
         }
         if (globalConfig().use_rdma_twosided) {
@@ -578,19 +603,56 @@ class TransferEngineImpl {
     // True when auto-discovery should set up the EFA transport. Only USE_EFA
     // builds can construct it; elsewhere protocol=efa keeps the RDMA-style
     // discovery that excludes EFA NICs.
-    bool autoDiscoverUsesEfa() const {
+    bool autoDiscoverUsesEfa(const AutoDiscoverConfig& auto_discover) const {
 #ifdef USE_EFA
-        return autoDiscoverTransport() == "efa";
+        return autoDiscoverTransport(auto_discover) == "efa";
 #else
+        (void)auto_discover;
         return false;
 #endif
     }
 
-    // Discover topology and install transports automatically when enabled.
-    AutoDiscoverConfig auto_discover_config_;
-    // Set by setRdmaNotifyEnabled(); unset follows MC_RDMA_NOTIFY_ENABLED.
-    std::optional<bool> rdma_notify_enabled_;
-    std::vector<std::string> filter_;
+    // The pending configuration of the two constructors that take no
+    // TransferEngineConfig.
+    static std::shared_ptr<const TransferEngineConfig> legacyConfig(
+        bool auto_discover, const std::vector<std::string>& filter);
+
+    // The configuration init() would fix if it started now; see
+    // TransferEngine::config().
+    TransferEngineConfig configForInit() const;
+
+    // The body of init(), which reads auto-discovery, the protocol hint and
+    // the whitelist from `config` (the frozen configuration) only.
+    int initWithConfig(std::shared_ptr<const TransferEngineConfig> config,
+                       const std::string& metadata_conn_string,
+                       const std::string& local_server_name,
+                       const std::string& ip_or_host_name, uint64_t rpc_port);
+
+    // Replaces pending_ with a copy that `update` changed; the object pending_
+    // pointed to stays as it was.
+    template <typename Update>
+    void updatePending(Update&& update) {
+        auto next = std::make_shared<TransferEngineConfig>(*pending_);
+        update(*next);
+        pending_ = std::move(next);
+    }
+
+    // The engine's configuration as the constructor and the setters left it,
+    // which init() starts from. Never changed in place: a setter swaps in a
+    // changed copy.
+    std::shared_ptr<const TransferEngineConfig> pending_;
+    // What the last successful init() fixed: null before init() and after an
+    // init() that failed. The MultiTransport and every transport hold this
+    // same object. As before, the setters, init(), config() and freeEngine()
+    // of one engine must not run at the same time; after a successful init()
+    // config(), rdmaNotifyEnabled() and rdmaNotifyOobFallback() read only
+    // frozen_, which the setters leave alone.
+    std::shared_ptr<const TransferEngineConfig> frozen_;
+    // Built by one of the two constructors that take no TransferEngineConfig:
+    // the notification settings then come from globalConfig() through
+    // TransferEngineConfig::FromEnvironment(), and only auto-discovery and the
+    // whitelist from pending_.
+    const bool settings_from_environment_;
     bool use_barex_ = false;
 
 #if (defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_MACA)) && \
