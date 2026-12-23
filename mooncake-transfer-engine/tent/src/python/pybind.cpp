@@ -373,37 +373,46 @@ PYBIND11_MODULE(tent, m) {
 
     py::class_<Request>(m, "Request")
         .def(py::init<>())
-        .def(py::init([](Request::OpCode opcode, uint64_t source,
-                         uint64_t target_id, uint64_t target_offset,
-                         size_t length, int priority,
-                         TransportType transport_hint,
-                         std::optional<std::string> policy_name,
-                         uint64_t deadline_ns, IntentType intent_type) {
-                 Request r;
-                 r.opcode = opcode;
-                 r.source = U64ToPtr(source);
-                 r.target_id = target_id;
-                 r.target_offset = target_offset;
-                 r.length = length;
-                 r.priority = priority;
-                 r.transport_hint = transport_hint;
-                 r.policy_name = std::move(policy_name);
-                 r.deadline_ns = deadline_ns;
-                 r.intent_type = intent_type;
-                 return r;
-             }),
-             py::arg("opcode"), py::arg("source"), py::arg("target_id"),
-             py::arg("target_offset"), py::arg("length"),
-             py::arg("priority") = PRIO_HIGH,
-             py::arg("transport_hint") = TransportType::UNSPEC,
-             py::arg("policy_name") = std::nullopt, py::arg("deadline_ns") = 0,
-             py::arg("intent_type") = IntentType::INTENT_UNSPEC)
+        .def(
+            py::init(
+                [](Request::OpCode opcode, uint64_t source, uint64_t target_id,
+                   uint64_t target_offset, size_t length, int priority,
+                   TransportType transport_hint,
+                   std::optional<std::string> policy_name, uint64_t deadline_ns,
+                   IntentType intent_type, uint64_t producer_event) {
+                    Request r;
+                    r.opcode = opcode;
+                    r.source = U64ToPtr(source);
+                    r.target_id = target_id;
+                    r.target_offset = target_offset;
+                    r.length = length;
+                    r.priority = priority;
+                    r.transport_hint = transport_hint;
+                    r.policy_name = std::move(policy_name);
+                    r.deadline_ns = deadline_ns;
+                    r.intent_type = intent_type;
+                    r.producer_event = U64ToPtr(producer_event);
+                    return r;
+                }),
+            py::arg("opcode"), py::arg("source"), py::arg("target_id"),
+            py::arg("target_offset"), py::arg("length"),
+            py::arg("priority") = PRIO_HIGH,
+            py::arg("transport_hint") = TransportType::UNSPEC,
+            py::arg("policy_name") = std::nullopt, py::arg("deadline_ns") = 0,
+            py::arg("intent_type") = IntentType::INTENT_UNSPEC,
+            py::arg("producer_event") = 0)
         .def_property(
             "opcode", [](const Request& r) { return r.opcode; },
             [](Request& r, Request::OpCode op) { r.opcode = op; })
         .def_property(
             "source", [](const Request& r) { return PtrToU64(r.source); },
             [](Request& r, uint64_t addr) { r.source = U64ToPtr(addr); })
+        .def_property(
+            "producer_event",
+            [](const Request& r) { return PtrToU64(r.producer_event); },
+            [](Request& r, uint64_t event_ptr) {
+                r.producer_event = U64ToPtr(event_ptr);
+            })
         .def_readwrite("target_id", &Request::target_id)
         .def_readwrite("target_offset", &Request::target_offset)
         .def_readwrite("length", &Request::length)
@@ -772,6 +781,19 @@ PYBIND11_MODULE(tent, m) {
                 return status_list;
             },
             py::arg("batch_id"), py::arg("timeout_ms") = 0)
+
+        .def(
+            "wait_batch_on_stream",
+            [](TransferEngine& self, BatchID batch_id, uint64_t stream_ptr) {
+                py::gil_scoped_release release;
+                auto s = self.waitBatchOnStream(batch_id, U64ToPtr(stream_ptr));
+                ThrowStatus(s, "wait_batch_on_stream");
+            },
+            "Seal batch_id and enqueue device-side completion waits on "
+            "stream_ptr so subsequent work on that stream executes after all "
+            "submitted tasks complete. Ordering does not free the batch; poll "
+            "or wait on the host and free_transfer_batch separately.",
+            py::arg("batch_id"), py::arg("stream_ptr"))
 
         // ---------------------------------------------------------------------
         // array submit and blocking wait
