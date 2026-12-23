@@ -18,8 +18,8 @@ use mooncake_store_core::{
     ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate, ColdTierPutDeviceResult,
     ColdTierUsageDelta, HandoffPlan, MetadataBackend, ObjectKey, ObjectRoute, Result, RoutePolicy,
     RoutePolicyDomain, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
-    SegmentReservation, StoreError, TenantObjectAccounting, TenantObjectAccountingState,
-    TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
+    StoreError, TenantObjectAccounting, TenantObjectAccountingState, TenantPolicy,
+    TenantPolicyScope, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
     TenantQuotaFinalizeRequest, TenantQuotaReservation, TenantQuotaReservationOutcome,
     TenantQuotaReservationRequest, TenantQuotaReservationState, TenantQuotaState,
 };
@@ -1071,87 +1071,6 @@ impl MetadataBackend for EtcdMetadataBackend {
                     .txn(txn)
                     .await
                     .map_err(etcd_error("etcd update segment state"))?;
-                if txn_response.succeeded() {
-                    return Ok(());
-                }
-            }
-        })
-    }
-
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> Result<SegmentReservation> {
-        let key = self.config.keyspace.segment(owner, segment);
-        self.block_on(async {
-            let mut client = self.client().await?;
-            loop {
-                let response = client
-                    .get(key.clone(), None)
-                    .await
-                    .map_err(etcd_error("etcd get segment"))?;
-                let kv = response
-                    .kvs()
-                    .first()
-                    .ok_or_else(|| StoreError::NotFound(key.clone()))?;
-                let mut state: StoredSegmentState =
-                    serde_json::from_slice(kv.value()).map_err(json_error)?;
-                let reservation = state.reserve(owner, segment, length_bytes)?;
-                let payload = serde_json::to_string(&state).map_err(json_error)?;
-                let txn = Txn::new()
-                    .when([Compare::mod_revision(
-                        key.clone(),
-                        CompareOp::Equal,
-                        kv.mod_revision(),
-                    )])
-                    .and_then([TxnOp::put(key.clone(), payload, None)]);
-                let txn_response = client
-                    .txn(txn)
-                    .await
-                    .map_err(etcd_error("etcd reserve segment"))?;
-                if txn_response.succeeded() {
-                    return Ok(reservation);
-                }
-            }
-        })
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> Result<()> {
-        let key = self.config.keyspace.segment(owner, segment);
-        self.block_on(async {
-            let mut client = self.client().await?;
-            loop {
-                let response = client
-                    .get(key.clone(), None)
-                    .await
-                    .map_err(etcd_error("etcd get segment"))?;
-                let kv = response
-                    .kvs()
-                    .first()
-                    .ok_or_else(|| StoreError::NotFound(key.clone()))?;
-                let mut state: StoredSegmentState =
-                    serde_json::from_slice(kv.value()).map_err(json_error)?;
-                state.release(owner, segment, offset_bytes, length_bytes)?;
-                let payload = serde_json::to_string(&state).map_err(json_error)?;
-                let txn = Txn::new()
-                    .when([Compare::mod_revision(
-                        key.clone(),
-                        CompareOp::Equal,
-                        kv.mod_revision(),
-                    )])
-                    .and_then([TxnOp::put(key.clone(), payload, None)]);
-                let txn_response = client
-                    .txn(txn)
-                    .await
-                    .map_err(etcd_error("etcd release segment"))?;
                 if txn_response.succeeded() {
                     return Ok(());
                 }
@@ -2801,6 +2720,7 @@ mod tests {
 
     fn sample_route(version: u64) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("object-a"),
             namespace: None,
             logical_key: None,
@@ -2879,19 +2799,6 @@ mod tests {
             .expect("segment listing should succeed");
         assert_eq!(listed, vec![segment.clone()]);
 
-        let reservation = backend
-            .reserve_segment(&segment.owner, &segment.segment_name, 13)
-            .expect("segment reservation should succeed");
-        assert_eq!(reservation.offset_bytes, 0);
-        backend
-            .release_segment(
-                &segment.owner,
-                &segment.segment_name,
-                reservation.offset_bytes,
-                reservation.length_bytes,
-            )
-            .expect("segment release should succeed");
-
         backend
             .update_segment_state(
                 &segment.owner,
@@ -2899,10 +2806,11 @@ mod tests {
                 SegmentLifecycleState::Draining,
             )
             .expect("segment state update should succeed");
-        assert!(matches!(
-            backend.reserve_segment(&segment.owner, &segment.segment_name, 8),
-            Err(StoreError::InvalidState(_))
-        ));
+        let draining = backend
+            .get_segment(&segment.owner, &segment.segment_name)
+            .expect("segment lookup should succeed")
+            .expect("segment should still exist");
+        assert_eq!(draining.state, SegmentLifecycleState::Draining);
         backend
             .unpublish_segment(&segment.owner, &segment.segment_name)
             .expect("segment unpublish should succeed");
@@ -2910,10 +2818,6 @@ mod tests {
             .list_segments(Some(&segment.owner))
             .expect("segment listing after delete should succeed")
             .is_empty());
-        assert!(matches!(
-            backend.release_segment(&segment.owner, &segment.segment_name, 0, 1),
-            Err(StoreError::NotFound(_))
-        ));
 
         let route_key = ObjectKey::new("object-a");
         assert!(backend

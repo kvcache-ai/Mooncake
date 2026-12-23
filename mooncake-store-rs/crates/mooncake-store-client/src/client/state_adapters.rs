@@ -3,19 +3,11 @@ struct LocalAuthorityAdapter {
     route_write_gate: SharedRouteWriteGate,
 }
 
-fn lifecycle_accepts_writes(lifecycle_state: &SharedLifecycleState, component: &str) -> Result<()> {
-    let state = decode_lifecycle_state(lifecycle_state.load(Ordering::SeqCst));
-    if state == ClientLifecycleState::Active {
-        return Ok(());
-    }
-    Err(StoreError::InvalidState(format!(
-        "{component} is {state:?}; refusing new writes"
-    )))
-}
+
 
 impl LocalAuthorityAdapter {
     fn ensure_accepting_writes(&self) -> Result<()> {
-        lifecycle_accepts_writes(&self.lifecycle_state, "route authority")
+        self.lifecycle_state.ensure_accepting_writes("route authority")
     }
 
     fn write_guard(&self) -> Result<RouteWritePermit<'_>> {
@@ -136,6 +128,21 @@ impl mooncake_store_route::RouteAuthorityService for LocalAuthorityAdapter {
         }
     }
 
+    fn batch_get_route_presence(
+        &self,
+        namespace: &str,
+        authority: &ClientStableId,
+        keys: &[ObjectKey],
+    ) -> Vec<Result<mooncake_store_route::RouteAuthorityPresence>> {
+        match crate::route_directory::authority_get_presence_many(namespace, authority, keys) {
+            Ok(presence) => presence.into_iter().map(Ok).collect(),
+            Err(error) => keys
+                .iter()
+                .map(|_| Err(StoreError::NotFound(error.to_string())))
+                .collect(),
+        }
+    }
+
     fn batch_contains_routes(
         &self,
         namespace: &str,
@@ -202,7 +209,7 @@ struct LocalAllocatorAdapter {
 
 impl LocalAllocatorAdapter {
     fn ensure_accepting_writes(&self) -> Result<()> {
-        lifecycle_accepts_writes(&self.lifecycle_state, "storage allocator")
+        self.lifecycle_state.ensure_accepting_writes("storage allocator")
     }
 
     fn pending_publish_deadline_ms(&self, length_bytes: u64) -> u64 {
@@ -218,6 +225,7 @@ impl LocalAllocatorAdapter {
         owner: &ClientRuntimeId,
         length_bytes: u64,
         pending_publication: bool,
+        protected_keys: &[ObjectKey],
     ) -> Result<mooncake_store_core::SegmentReservation> {
         let mut last_error = None;
         for _ in 0..=32usize {
@@ -242,12 +250,22 @@ impl LocalAllocatorAdapter {
                 }
                 Err(error) => return Err(error),
             }
+            if !self
+                .allocator
+                .lock()
+                .can_fit_after_eviction(None, length_bytes)
+            {
+                break;
+            }
             if self.storage_owner.has_local_cold_tier_work() {
                 cold_tier::ColdTierHandle::kick_offload_for_allocator_eviction(
                     self.storage_owner.as_ref(),
                 );
             }
-            if !self.storage_owner.evict_one_for_reservation(None)? {
+            if !self
+                .storage_owner
+                .evict_one_for_reservation(None, protected_keys)?
+            {
                 break;
             }
         }
@@ -262,6 +280,7 @@ impl LocalAllocatorAdapter {
         segment_name: &SegmentName,
         length_bytes: u64,
         pending_publication: bool,
+        protected_keys: &[ObjectKey],
     ) -> Result<mooncake_store_core::SegmentReservation> {
         let mut last_error = None;
         for _ in 0..=32usize {
@@ -292,6 +311,13 @@ impl LocalAllocatorAdapter {
                 }
                 Err(error) => return Err(error),
             }
+            if !self
+                .allocator
+                .lock()
+                .can_fit_after_eviction(Some(segment_name), length_bytes)
+            {
+                break;
+            }
             if self.storage_owner.has_local_cold_tier_work() {
                 cold_tier::ColdTierHandle::kick_offload_for_allocator_eviction(
                     self.storage_owner.as_ref(),
@@ -299,7 +325,7 @@ impl LocalAllocatorAdapter {
             }
             if !self
                 .storage_owner
-                .evict_one_for_reservation(Some(segment_name))?
+                .evict_one_for_reservation(Some(segment_name), protected_keys)?
             {
                 break;
             }
@@ -326,7 +352,7 @@ impl AllocatorService for LocalAllocatorAdapter {
             )));
         }
         self.ensure_accepting_writes()?;
-        self.reserve_any_with_eviction(owner, length_bytes, false)
+        self.reserve_any_with_eviction(owner, length_bytes, false, &[])
     }
 
     fn reserve_specific(
@@ -342,7 +368,7 @@ impl AllocatorService for LocalAllocatorAdapter {
             )));
         }
         self.ensure_accepting_writes()?;
-        self.reserve_specific_with_eviction(owner, segment_name, length_bytes, false)
+        self.reserve_specific_with_eviction(owner, segment_name, length_bytes, false, &[])
     }
 
     fn release(
@@ -375,24 +401,7 @@ impl AllocatorService for LocalAllocatorAdapter {
         owner: &ClientRuntimeId,
         length_bytes: &[u64],
     ) -> Vec<Result<mooncake_store_core::SegmentReservation>> {
-        if *owner != self.runtime {
-            return length_bytes
-                .iter()
-                .map(|_| {
-                    Err(StoreError::InvalidState(format!(
-                        "allocator rpc targeted runtime {} on {}",
-                        owner, self.runtime
-                    )))
-                })
-                .collect();
-        }
-        if let Err(error) = self.ensure_accepting_writes() {
-            return length_bytes.iter().map(|_| Err(error.clone())).collect();
-        }
-        length_bytes
-            .iter()
-            .map(|length_bytes| self.reserve_any_with_eviction(owner, *length_bytes, false))
-            .collect()
+        self.batch_reserve_any_for_create(owner, length_bytes, false, &[])
     }
 
     fn batch_reserve_any_with_pending_publication(
@@ -400,6 +409,32 @@ impl AllocatorService for LocalAllocatorAdapter {
         owner: &ClientRuntimeId,
         length_bytes: &[u64],
     ) -> Vec<Result<mooncake_store_core::SegmentReservation>> {
+        self.batch_reserve_any_for_create(owner, length_bytes, true, &[])
+    }
+
+    fn batch_reserve_specific(
+        &self,
+        owner: &ClientRuntimeId,
+        requests: &[ReserveSpecificOp],
+    ) -> Vec<Result<mooncake_store_core::SegmentReservation>> {
+        self.batch_reserve_specific_for_create(owner, requests, false, &[])
+    }
+
+    fn batch_reserve_specific_with_pending_publication(
+        &self,
+        owner: &ClientRuntimeId,
+        requests: &[ReserveSpecificOp],
+    ) -> Vec<Result<mooncake_store_core::SegmentReservation>> {
+        self.batch_reserve_specific_for_create(owner, requests, true, &[])
+    }
+
+    fn batch_reserve_any_for_create(
+        &self,
+        owner: &ClientRuntimeId,
+        length_bytes: &[u64],
+        pending_publication: bool,
+        protected_keys: &[ObjectKey],
+    ) -> Vec<Result<mooncake_store_core::SegmentReservation>> {
         if *owner != self.runtime {
             return length_bytes
                 .iter()
@@ -416,46 +451,23 @@ impl AllocatorService for LocalAllocatorAdapter {
         }
         length_bytes
             .iter()
-            .map(|length_bytes| self.reserve_any_with_eviction(owner, *length_bytes, true))
-            .collect()
-    }
-
-    fn batch_reserve_specific(
-        &self,
-        owner: &ClientRuntimeId,
-        requests: &[ReserveSpecificOp],
-    ) -> Vec<Result<mooncake_store_core::SegmentReservation>> {
-        if *owner != self.runtime {
-            return requests
-                .iter()
-                .map(|_| {
-                    Err(StoreError::InvalidState(format!(
-                        "allocator rpc targeted runtime {} on {}",
-                        owner, self.runtime
-                    )))
-                })
-                .collect();
-        }
-        if let Err(error) = self.ensure_accepting_writes() {
-            return requests.iter().map(|_| Err(error.clone())).collect();
-        }
-        requests
-            .iter()
-            .map(|request| {
-                self.reserve_specific_with_eviction(
+            .map(|length_bytes| {
+                self.reserve_any_with_eviction(
                     owner,
-                    &request.segment_name,
-                    request.length_bytes,
-                    false,
+                    *length_bytes,
+                    pending_publication,
+                    protected_keys,
                 )
             })
             .collect()
     }
 
-    fn batch_reserve_specific_with_pending_publication(
+    fn batch_reserve_specific_for_create(
         &self,
         owner: &ClientRuntimeId,
         requests: &[ReserveSpecificOp],
+        pending_publication: bool,
+        protected_keys: &[ObjectKey],
     ) -> Vec<Result<mooncake_store_core::SegmentReservation>> {
         if *owner != self.runtime {
             return requests
@@ -478,7 +490,8 @@ impl AllocatorService for LocalAllocatorAdapter {
                     owner,
                     &request.segment_name,
                     request.length_bytes,
-                    true,
+                    pending_publication,
+                    protected_keys,
                 )
             })
             .collect()

@@ -20,7 +20,11 @@
 #include <optional>
 #include <thread>
 #include <unordered_map>
+#ifdef USE_CUDA
+#include <cuda_runtime_api.h>
+#endif
 #include "error.h"
+#include "batch_submit.h"
 
 namespace mooncake {
 namespace {
@@ -97,14 +101,17 @@ void detachShutdownToken(std::shared_ptr<ShutdownToken>& token) {
 }  // namespace
 
 TransferEngine::TransferEngine(bool auto_discover)
-    : impl_(std::make_shared<TransferEngineImpl>(auto_discover)) {}
+    : impl_(std::make_shared<TransferEngineImpl>(auto_discover)),
+      batch_submit_executor_(std::make_shared<BatchSubmitExecutor>()) {}
 
 TransferEngine::TransferEngine(bool auto_discover,
                                const std::vector<std::string>& filter)
-    : impl_(std::make_shared<TransferEngineImpl>(auto_discover, filter)) {}
+    : impl_(std::make_shared<TransferEngineImpl>(auto_discover, filter)),
+      batch_submit_executor_(std::make_shared<BatchSubmitExecutor>()) {}
 
 TransferEngine::TransferEngine(TransferEngine&& other) noexcept
     : impl_(std::move(other.impl_)),
+      batch_submit_executor_(std::move(other.batch_submit_executor_)),
       impl_tent_(std::move(other.impl_tent_)),
       metadata_conn_string_(std::move(other.metadata_conn_string_)),
       use_tent_(other.use_tent_) {
@@ -120,6 +127,7 @@ TransferEngine& TransferEngine::operator=(TransferEngine&& other) noexcept {
     if (this == &other) return *this;
     freeEngine();
     impl_ = std::move(other.impl_);
+    batch_submit_executor_ = std::move(other.batch_submit_executor_);
     impl_tent_ = std::move(other.impl_tent_);
     tent_device_filter_ = std::move(other.tent_device_filter_);
     metadata_conn_string_ = std::move(other.metadata_conn_string_);
@@ -155,6 +163,7 @@ int TransferEngine::init(const std::string& metadata_conn_string,
 }
 
 int TransferEngine::freeEngine() {
+    if (batch_submit_executor_) batch_submit_executor_->shutdown();
     metadata_conn_string_.clear();
     detachShutdownToken(shutdown_token_);
     if (impl_) {
@@ -193,6 +202,10 @@ int TransferEngine::closeSegment(SegmentHandle handle) {
 
 int TransferEngine::removeLocalSegment(const std::string& segment_name) {
     return impl_->removeLocalSegment(segment_name);
+}
+
+int TransferEngine::enableMemoryRegistrationReuse() {
+    return impl_->enableMemoryRegistrationReuse();
 }
 
 int TransferEngine::registerLocalMemory(void* addr, size_t length,
@@ -292,6 +305,10 @@ Status TransferEngine::freeBatchID(BatchID batch_id) {
     return impl_->freeBatchID(batch_id);
 }
 
+Status TransferEngine::cancelBatch(BatchID batch_id) {
+    return impl_->cancelBatch(batch_id);
+}
+
 int TransferEngine::getNotifies(
     std::vector<TransferMetadata::NotifyDesc>& notifies) {
     return impl_->getNotifies(notifies);
@@ -331,6 +348,10 @@ Status TransferEngine::getTaskCongestionDetail(
 Status TransferEngine::getBatchTransferStatus(BatchID batch_id,
                                               TransferStatus& status) {
     return impl_->getBatchTransferStatus(batch_id, status);
+}
+
+Status TransferEngine::waitBatchOnStream(BatchID, void*) {
+    return Status::NotImplemented("waitBatchOnStream requires TENT");
 }
 
 int TransferEngine::completionFd() const { return impl_->completionFd(); }
@@ -390,6 +411,10 @@ void TransferEngine::setAutoDiscover(bool auto_discover) {
 
 void TransferEngine::setAutoDiscover(const AutoDiscoverConfig& config) {
     impl_->setAutoDiscover(config);
+}
+
+void TransferEngine::setRdmaNotifyEnabled(bool enabled) {
+    impl_->setRdmaNotifyEnabled(enabled);
 }
 
 void* TransferEngine::getBaseAddr() { return impl_->getBaseAddr(); }
@@ -578,6 +603,7 @@ TransferEngine::TransferEngine(bool auto_discover) {
     }
     if (!use_tent_) {
         impl_ = std::make_shared<TransferEngineImpl>(auto_discover);
+        batch_submit_executor_ = std::make_shared<BatchSubmitExecutor>();
     }
 }
 
@@ -621,15 +647,18 @@ TransferEngine::TransferEngine(bool auto_discover,
         tent_device_filter_ = filter;
     } else {
         impl_ = std::make_shared<TransferEngineImpl>(auto_discover, filter);
+        batch_submit_executor_ = std::make_shared<BatchSubmitExecutor>();
     }
 }
 
 TransferEngine::TransferEngine(TransferEngine&& other) noexcept
     : impl_(std::move(other.impl_)),
+      batch_submit_executor_(std::move(other.batch_submit_executor_)),
       impl_tent_(std::move(other.impl_tent_)),
       tent_compat_transport_(std::move(other.tent_compat_transport_)),
       shutdown_token_(nullptr),
       tent_device_filter_(std::move(other.tent_device_filter_)),
+      tent_rdma_notify_enabled_(other.tent_rdma_notify_enabled_),
       metadata_conn_string_(std::move(other.metadata_conn_string_)),
       use_tent_(other.use_tent_) {
     const bool shutdown_enabled = static_cast<bool>(other.shutdown_token_);
@@ -644,9 +673,11 @@ TransferEngine& TransferEngine::operator=(TransferEngine&& other) noexcept {
     if (this == &other) return *this;
     freeEngine();
     impl_ = std::move(other.impl_);
+    batch_submit_executor_ = std::move(other.batch_submit_executor_);
     impl_tent_ = std::move(other.impl_tent_);
     tent_compat_transport_ = std::move(other.tent_compat_transport_);
     tent_device_filter_ = std::move(other.tent_device_filter_);
+    tent_rdma_notify_enabled_ = other.tent_rdma_notify_enabled_;
     metadata_conn_string_ = std::move(other.metadata_conn_string_);
     use_tent_ = other.use_tent_;
     const bool shutdown_enabled = static_cast<bool>(other.shutdown_token_);
@@ -698,6 +729,10 @@ std::shared_ptr<mooncake::tent::Config> TransferEngine::buildTentConfig(
     }
     if (!tent_device_filter_.empty()) {
         config->set("topology/rdma_whitelist", tent_device_filter_);
+    }
+    if (tent_rdma_notify_enabled_) {
+        config->set("transports/rdma/endpoint/enable_notifications",
+                    *tent_rdma_notify_enabled_);
     }
     return config;
 }
@@ -755,9 +790,8 @@ int TransferEngine::init(const std::string& metadata_conn_string,
         if (globalConfig().ascend_agent_mode) {
             config->set("transports/ascend_direct/agent_mode", true);
         }
-        if (globalConfig().ascend_standalone_single_segment) {
-            config->set("transports/ascend_direct/standalone_single_segment",
-                        true);
+        if (globalConfig().ascend_standalone_pairwise) {
+            config->set("transports/ascend_direct/standalone_pairwise", true);
         }
         if (globalConfig().ascend_store_te_init) {
             config->set("transports/ascend_direct/store_te_init", true);
@@ -778,6 +812,7 @@ int TransferEngine::init(const std::string& metadata_conn_string,
 }
 
 int TransferEngine::freeEngine() {
+    if (batch_submit_executor_) batch_submit_executor_->shutdown();
     metadata_conn_string_.clear();
     detachShutdownToken(shutdown_token_);
     {
@@ -884,6 +919,11 @@ int TransferEngine::removeLocalSegment(const std::string& segment_name) {
         return impl_->removeLocalSegment(segment_name);
 }
 
+int TransferEngine::enableMemoryRegistrationReuse() {
+    if (use_tent_) return ERR_NOT_IMPLEMENTED;
+    return impl_->enableMemoryRegistrationReuse();
+}
+
 int TransferEngine::registerLocalMemory(void* addr, size_t length,
                                         const std::string& location,
                                         bool remote_accessible,
@@ -982,6 +1022,13 @@ Status TransferEngine::freeBatchID(BatchID batch_id) {
     } else {
         return impl_->freeBatchID(batch_id);
     }
+}
+
+Status TransferEngine::cancelBatch(BatchID batch_id) {
+    if (use_tent_)
+        return Status::NotImplemented(
+            "TransferEngine::cancelBatch is not supported with TENT");
+    return impl_->cancelBatch(batch_id);
 }
 
 Status TransferEngine::submitTransfer(
@@ -1168,6 +1215,19 @@ Status TransferEngine::getBatchTransferStatus(BatchID batch_id,
         return impl_->getBatchTransferStatus(batch_id, status);
 }
 
+Status TransferEngine::waitBatchOnStream(BatchID batch_id, void* stream) {
+    if (!use_tent_ || !impl_tent_) {
+        return Status::NotImplemented("waitBatchOnStream requires TENT");
+    }
+    auto status = impl_tent_->waitBatchOnStream(batch_id, stream);
+    if (status.ok()) return Status::OK();
+    if (status.IsInvalidArgument())
+        return Status::InvalidArgument(status.message());
+    if (status.IsNotImplemented())
+        return Status::NotImplemented(status.message());
+    return Status::Context(status.ToString());
+}
+
 int TransferEngine::completionFd() const {
     // TENT batches do not use classic BatchDesc, so the eventfd stays off
     // until that runtime publishes through its own progress path.
@@ -1277,6 +1337,19 @@ void TransferEngine::setAutoDiscover(const AutoDiscoverConfig& config) {
     if (!use_tent_) impl_->setAutoDiscover(config);
 }
 
+void TransferEngine::setRdmaNotifyEnabled(bool enabled) {
+    if (!use_tent_) {
+        impl_->setRdmaNotifyEnabled(enabled);
+        return;
+    }
+    if (impl_tent_) {
+        LOG(ERROR) << "setRdmaNotifyEnabled() must be called before "
+                      "init(); ignoring it";
+        return;
+    }
+    tent_rdma_notify_enabled_ = enabled;
+}
+
 void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {
     if (!use_tent_) {
         impl_->setWhitelistFilters(std::move(filters));
@@ -1380,6 +1453,242 @@ std::string TransferEngine::showLinks(bool json) const {
 #endif
 
 namespace mooncake {
+
+void TransferEngine::releaseFailedRegistrationBuffer(OwnedBuffer buffer) {
+    if (!use_tent_ && impl_)
+        impl_->releaseFailedRegistrationBuffer(std::move(buffer));
+}
+
+bool TransferEngine::isBatchSubmitEligible(size_t count) const {
+#ifdef USE_TENT
+    if (use_tent_)
+        return impl_tent_ && impl_tent_->isBatchSubmitEligible(count);
+#endif
+    return impl_ && batch_submit_executor_ &&
+           batch_submit_executor_->eligible(count);
+}
+
+struct TransferEngine::TESubBatchAdapter {
+    using Executor = BatchSubmitExecutor;
+    TransferEngine& engine;
+    const std::vector<TransferRequest>& requests;
+    BatchID sub_batch_id = INVALID_BATCH_ID;
+    ~TESubBatchAdapter() {
+        if (allocated()) {
+            try {
+                release();
+            } catch (...) {
+                LOG(WARNING) << "Synchronous batch cleanup threw";
+            }
+        }
+    }
+    bool allocated() const {
+        return sub_batch_id != INVALID_BATCH_ID && sub_batch_id != 0;
+    }
+    Executor::Result allocate() {
+        sub_batch_id = engine.allocateBatchID(requests.size());
+        return allocated() ? Executor::Result::OK()
+                           : Executor::Result::Error(
+                                 "Could not allocate synchronous batch");
+    }
+    Executor::Result submit() {
+        auto status = engine.submitTransfer(sub_batch_id, requests);
+        return status.ok() ? Executor::Result::OK()
+                           : Executor::Result::SubmitError(status.ToString());
+    }
+    SubBatchProgress poll() {
+        TransferStatus status{};
+        auto polled = engine.getBatchTransferStatus(sub_batch_id, status);
+        if (!polled.ok()) return {true, false, polled.ToString(), false, true};
+        return {status.s != TransferStatusEnum::WAITING &&
+                    status.s != TransferStatusEnum::PENDING,
+                status.s == TransferStatusEnum::COMPLETED,
+                {},
+                status.s == TransferStatusEnum::FAILED ||
+                    status.s == TransferStatusEnum::TIMEOUT};
+    }
+    SubBatchProgress collect(std::span<uint8_t> output) {
+        bool terminal = true, success = true, retryable = true, failed = false;
+        for (size_t i = 0; i < output.size(); ++i) {
+            TransferStatus status{};
+            auto polled = engine.getTransferStatus(sub_batch_id, i, status);
+            if (!polled.ok())
+                return {true, false, polled.ToString(), false, true};
+            auto state = status.s;
+            output[i] = static_cast<uint8_t>(state);
+            terminal &= state != TransferStatusEnum::WAITING &&
+                        state != TransferStatusEnum::PENDING;
+            // MC_SLICE_TIMEOUT can turn WAITING into TIMEOUT while the
+            // transport still owns the buffers.
+            if (state == TransferStatusEnum::TIMEOUT) {
+                const auto& task =
+                    Transport::toBatchDesc(sub_batch_id).task_list[i];
+                terminal &=
+                    __atomic_load_n(&task.is_finished, __ATOMIC_ACQUIRE);
+            }
+            success &= state == TransferStatusEnum::COMPLETED;
+            failed |= state == TransferStatusEnum::FAILED ||
+                      state == TransferStatusEnum::TIMEOUT;
+            retryable &= state == TransferStatusEnum::COMPLETED ||
+                         state == TransferStatusEnum::FAILED ||
+                         state == TransferStatusEnum::TIMEOUT;
+        }
+        return {terminal, success, {}, failed && retryable};
+    }
+    void complete(std::span<uint8_t> output) {
+        std::fill(output.begin(), output.end(),
+                  static_cast<uint8_t>(TransferStatusEnum::COMPLETED));
+    }
+    void wait(uint64_t) { std::this_thread::yield(); }
+    // Classic TE has no batch cancellation API. Continue polling within the
+    // shared drain deadline and report any transfer still in flight.
+    void cancel() {}
+    Executor::Result release() {
+        const auto id = sub_batch_id;
+        sub_batch_id = INVALID_BATCH_ID;
+        auto status = engine.freeBatchID(id);
+        return status.ok() || status.IsBatchCleanupDeferred()
+                   ? Executor::Result::OK()
+                   : Executor::Result::Error(status.ToString());
+    }
+};
+
+bool TransferEngine::supportsParallelBatchSubmit(SegmentID peer) const {
+#ifdef USE_TENT
+    if (use_tent_)
+        return impl_tent_ && impl_tent_->supportsParallelBatchSubmit(peer);
+#endif
+    return impl_ && impl_->supportsParallelBatchSubmit(peer);
+}
+
+#ifdef USE_TENT
+namespace {
+tent::TransferEngine::SubBatchRequestBuilder tentBatchBuilder(
+    const TransferEngine::SubBatchRequestBuilder& builder) {
+    return [&builder](size_t begin, size_t end) {
+        auto entries = builder(begin, end);
+        std::vector<tent::Request> converted;
+        converted.reserve(entries.size());
+        for (const auto& entry : entries) {
+            if ((entry.opcode != TransferRequest::READ &&
+                 entry.opcode != TransferRequest::WRITE) ||
+                entry.intent_type < 0 ||
+                entry.intent_type >
+                    static_cast<int>(tent::IntentType::STAGING_INTERNAL) ||
+                entry.transport_hint < 0 ||
+                entry.transport_hint >= tent::kSupportedTransportTypes)
+                throw std::invalid_argument(
+                    "Unsupported synchronous batch request");
+            tent::Request request;
+            request.opcode = static_cast<tent::Request::OpCode>(entry.opcode);
+            request.source = entry.source;
+            request.target_id = entry.target_id;
+            request.target_offset = entry.target_offset;
+            request.length = entry.length;
+            request.priority = entry.priority;
+            request.intent_type =
+                static_cast<tent::IntentType>(entry.intent_type);
+            request.transport_hint =
+                static_cast<tent::TransportType>(entry.transport_hint);
+            request.producer_event = entry.producer_event;
+            converted.push_back(std::move(request));
+        }
+        return converted;
+    };
+}
+}  // namespace
+#endif
+
+Status TransferEngine::runParentBatch(
+    size_t count, const SubBatchRequestBuilder& builder,
+    std::chrono::steady_clock::time_point deadline, std::span<uint8_t> states,
+    BatchTransferInfo& info, BatchSubmitExecutor* executor) {
+    using Executor = BatchSubmitExecutor;
+    info = {};
+    if (states.size() != count)
+        return Status::InvalidArgument("Output status count differs");
+    std::fill(states.begin(), states.end(),
+              static_cast<uint8_t>(TransferStatusEnum::CANCELED));
+    if (!count) return Status::OK();
+    const size_t ranges =
+        executor ? std::min(count, executor->config().threads) : 1;
+#ifdef USE_CUDA
+    int device = -1;
+    if (executor && cudaGetDevice(&device) != cudaSuccess) {
+        device = -1;
+        (void)cudaGetLastError();
+    }
+#endif
+    // Keep request storage alive until every accepted range has returned.
+    std::vector<std::vector<TransferRequest>> storage(ranges);
+    auto work = [&](Executor::Range range, Executor::ParentBatch& parent) {
+#ifdef USE_CUDA
+        if (device >= 0 && cudaSetDevice(device) != cudaSuccess)
+            throw std::runtime_error("Could not bind batch CUDA device");
+#endif
+        auto& requests = storage[range.index];
+        requests = builder(range.begin, range.end);
+        if (requests.size() != range.end - range.begin)
+            throw std::invalid_argument("Invalid sub-batch request count");
+        TESubBatchAdapter adapter{*this, requests};
+        return runSubBatch(adapter, parent, range);
+    };
+    Executor::Result result;
+    if (executor) {
+        result = executor->execute(count, deadline, work, states, &info);
+    } else {
+        Executor::ParentBatch parent{1, deadline, states, work};
+        parent.run({0, 0, count});
+        result = parent.summarize(info);
+    }
+    if (info.error_stage == BatchTransferStage::None) return Status::OK();
+    return Status::Context(result.error);
+}
+
+std::optional<Status> TransferEngine::tryParallelBatchTransfer(
+    SegmentID peer, size_t count, const SubBatchRequestBuilder& builder,
+    std::chrono::steady_clock::time_point deadline, std::span<uint8_t> states,
+    BatchTransferInfo* out_info) {
+    BatchTransferInfo ignored;
+    auto& info = out_info ? *out_info : ignored;
+    info = {};
+    if (!isBatchSubmitEligible(count)) return std::nullopt;
+#ifdef USE_TENT
+    if (use_tent_) {
+        auto status = impl_tent_->tryParallelBatchTransfer(
+            peer, count, tentBatchBuilder(builder), deadline, states, &info);
+        if (!status) return std::nullopt;
+        return status->ok() ? Status::OK()
+                            : Status::Context(status->ToString());
+    }
+#endif
+    if (!supportsParallelBatchSubmit(peer)) {
+        VLOG(1) << "Parallel batch admission declined: peer=" << peer
+                << " descriptors=" << count;
+        return std::nullopt;
+    }
+    VLOG(1) << "Parallel batch admitted: peer=" << peer
+            << " descriptors=" << count;
+    return runParentBatch(count, builder, deadline, states, info,
+                          batch_submit_executor_.get());
+}
+
+Status TransferEngine::transferSyncBatch(
+    SegmentID peer, size_t count, const SubBatchRequestBuilder& builder,
+    std::chrono::steady_clock::time_point deadline, std::span<uint8_t> states,
+    BatchTransferInfo* out_info) {
+    BatchTransferInfo ignored;
+    auto& info = out_info ? *out_info : ignored;
+#ifdef USE_TENT
+    if (use_tent_) {
+        auto status = impl_tent_->transferSyncBatch(
+            peer, count, tentBatchBuilder(builder), deadline, states, &info);
+        return status.ok() ? Status::OK() : Status::Context(status.ToString());
+    }
+#endif
+    return runParentBatch(count, builder, deadline, states, info, nullptr);
+}
+
 namespace {
 
 #ifdef USE_TENT

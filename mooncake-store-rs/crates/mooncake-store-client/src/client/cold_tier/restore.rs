@@ -17,15 +17,32 @@ use super::{
     with_disjoint_restore_caller_buffers,
 };
 use std::{
-    sync::{
-        atomic::{AtomicBool, AtomicUsize},
-        Arc,
-    },
+    sync::Arc,
     thread::sleep,
+    time::{Duration, Instant},
 };
 use tracing::{debug, info, warn};
 
 impl StoreClient {
+    /// Wait for configured NoF targets to finish ownership and startup recovery.
+    /// Reads cached health; the existing membership and NoF workers make progress.
+    pub fn wait_for_nof_targets_ready(&self, timeout: Duration) -> Result<()> {
+        let targets = &self.storage_owner.cold_tier_devices.nof_targets;
+        let started = Instant::now();
+        while targets
+            .target_ids()
+            .any(|target| !targets.available_for_io(target))
+        {
+            if started.elapsed() >= timeout {
+                return Err(StoreError::Backpressure(
+                    "NoF target ownership or startup recovery is not ready".to_string(),
+                ));
+            }
+            sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
     /// Evict all DRAM KV cache entries from this storage owner.
     ///
     /// Evict all DRAM KV cache entries from this storage owner.
@@ -35,11 +52,29 @@ impl StoreClient {
     }
 }
 
+/// Report a cold payload miss without letting a stale route outlive the observation.
+///
+/// Only a provider-addressed physical target reconciles here; local devices and logical-object
+/// NoF targets keep their existing miss handling.
+fn missing_cold_payload<T>(
+    storage_owner: &StorageOwnerState,
+    route: &ObjectRoute,
+    cold_backing: &mooncake_store_core::ColdBackingRoute,
+    message: String,
+) -> Result<T> {
+    storage_owner.reconcile_missing_physical_nof_backing(route, cold_backing)?;
+    Err(StoreError::NotFound(message))
+}
+
 pub(in super::super) fn enqueue_restore_promotion(
     client: &StoreClient,
     resolved: &ResolvedObject,
     payload: RestorePromotionPayload<'_>,
 ) {
+    // A cold fallback must preserve the existing hot replica records.
+    if !resolved.route.replicas.is_empty() {
+        return;
+    }
     // NoF is readable by every client through its local executor. Promoting a
     // NoF hit to the target owner would add a copy and incorrectly couple reads
     // to ownership.
@@ -667,8 +702,8 @@ fn clone_restore_promotion_client(client: &StoreClient) -> StoreClient {
         request_timeout_override: client.request_timeout_override,
         lifecycle_state: client.lifecycle_state.clone(),
         route_write_gate: client.route_write_gate.clone(),
-        startup_activation_pending: AtomicBool::new(false),
-        heartbeat_repair_pending: AtomicUsize::new(0),
+        startup_activation: mooncake_store_lifecycle::StartupActivation::new(false),
+        heartbeat_recovery: Default::default(),
         tenant_quota_reservation_counter: client.tenant_quota_reservation_counter.clone(),
         namespace_quota: client.namespace_quota.clone(),
         execution_fairness: client.execution_fairness.clone(),
@@ -773,8 +808,10 @@ fn execute_restore_promotion(client: &StoreClient, task: &RestorePromotionTask) 
     let cas = match cas_result {
         Ok(cas) => cas,
         Err(error) => {
-            client.release_only_legacy_reservations_after_unknown_route_publish(
+            client.handle_route_publish_error(
+                &error,
                 &reservations,
+                None,
                 "restore_promote_route_cas_outcome_unknown",
             );
             return Err(error);
@@ -921,25 +958,29 @@ fn read_cold_backing_once(
     backend_tracker.finish(&backend_result, 0);
     let result = backend_result.and_then(|backend| {
         let read_tracker = OperationTracker::new("cold_restore_backend_read_into_caller");
-        let result = backend
-            .get_object_into(cold_backing, buffer)?
-            .ok_or_else(|| {
-                StoreError::NotFound(format!(
+        let result = match backend.get_object_into(cold_backing, buffer)? {
+            Some(length) => Ok(length),
+            None => missing_cold_payload(
+                client.storage_owner.as_ref(),
+                &resolved.route,
+                cold_backing,
+                format!(
                     "tenant={} key={} cold backing payload is unavailable",
                     resolved.tenant, resolved.key
+                ),
+            ),
+        }
+        .and_then(|length| {
+            (length <= buffer.len()).then_some(length).ok_or_else(|| {
+                StoreError::Allocator(format!(
+                    "buffer too small for tenant={} key={}: need {}, have {}",
+                    resolved.tenant,
+                    resolved.key,
+                    length,
+                    buffer.len()
                 ))
             })
-            .and_then(|length| {
-                (length <= buffer.len()).then_some(length).ok_or_else(|| {
-                    StoreError::Allocator(format!(
-                        "buffer too small for tenant={} key={}: need {}, have {}",
-                        resolved.tenant,
-                        resolved.key,
-                        length,
-                        buffer.len()
-                    ))
-                })
-            });
+        });
         read_tracker.finish(&result, result.as_ref().copied().unwrap_or_default() as u64);
         result
     });
@@ -1195,11 +1236,17 @@ fn restore_batch_leaders_from_same_cold_tier(
                             ))
                         })?
                     })
-                    .and_then(|result| {
-                        result.ok_or_else(|| StoreError::NotFound(format!(
-                            "tenant={} key={} cold backing payload is unavailable",
-                            resolved[index].tenant, resolved[index].key
-                        )))
+                    .and_then(|result| match result {
+                        Some(length) => Ok(length),
+                        None => missing_cold_payload(
+                            client.storage_owner.as_ref(),
+                            &resolved[index].route,
+                            &cold_backing,
+                            format!(
+                                "tenant={} key={} cold backing payload is unavailable",
+                                resolved[index].tenant, resolved[index].key
+                            ),
+                        ),
                     })
                     .and_then(|length| {
                         (length <= buffers[index].len()).then_some(length).ok_or_else(|| {
@@ -1291,10 +1338,15 @@ fn owner_materialized_cold_backing(
     storage_owner: &StorageOwnerState,
     route: &ObjectRoute,
 ) -> Option<mooncake_store_core::ColdBackingRoute> {
+    owner_readable_cold_backing(storage_owner, route).filter(|_| route.replicas.is_empty())
+}
+
+fn owner_readable_cold_backing(
+    storage_owner: &StorageOwnerState,
+    route: &ObjectRoute,
+) -> Option<mooncake_store_core::ColdBackingRoute> {
     super::materialized_cold_backing(route).filter(|cold_backing| {
-        route.state == RouteState::Active
-            && route.replicas.is_empty()
-            && cold_backing.owner == storage_owner.runtime
+        route.state == RouteState::Active && cold_backing.owner == storage_owner.runtime
     })
 }
 
@@ -1458,12 +1510,17 @@ fn promote_materialized_cold_backing(
             "cold_restore_owner_direct_to_segment",
         )?;
         let read_result = backend.get_object_into(&cold_backing, dst)?;
-        let bytes_read = read_result.ok_or_else(|| {
-            StoreError::NotFound(format!(
-                "route {} cold backing payload is unavailable (direct read)",
-                route.key.0
-            ))
-        })?;
+        let Some(bytes_read) = read_result else {
+            return missing_cold_payload(
+                storage_owner,
+                route,
+                &cold_backing,
+                format!(
+                    "route {} cold backing payload is unavailable (direct read)",
+                    route.key.0
+                ),
+            );
+        };
         if bytes_read != cold_backing.length as usize {
             return Err(StoreError::InvalidState(format!(
                 "route {} cold backing length mismatch: expected {} actual {}",
@@ -1550,6 +1607,7 @@ fn promote_materialized_cold_backing(
             release_owner_restore_reservation(storage_owner, route, &reservation, "route_race");
             Ok(None)
         }
+        Err(error @ StoreError::RouteCasUnknown(_)) => Err(error),
         Err(error) => {
             release_owner_restore_reservation(storage_owner, route, &reservation, "error");
             Err(error)
@@ -1638,7 +1696,7 @@ pub(in super::super) fn batch_read_from_cold_staged(
             }
         };
 
-        let cold_backing = match owner_materialized_cold_backing(storage_owner, &route) {
+        let cold_backing = match owner_readable_cold_backing(storage_owner, &route) {
             Some(cb) => cb.clone(),
             None => {
                 storage_owner.sync_route(&route);
@@ -2315,8 +2373,7 @@ pub(in super::super) struct OwnerColdRestoreStagingContext {
 
 /// Phase 2: route CAS update (not on waiter critical path).
 /// On success the route gains a DRAM replica referencing the segment slot.
-/// On failure the reservation is released (safe: RDMA readers have already
-/// completed by the time CAS round-trips finish, ~2-4ms after publish).
+/// A lost CAS reply may leave the route referencing the reserved segment slot.
 pub(in super::super) fn execute_owner_cold_restore_cas_phase(
     storage_owner: &StorageOwnerState,
     ctx: OwnerColdRestoreCasContext,
@@ -2376,6 +2433,14 @@ pub(in super::super) fn execute_owner_cold_restore_cas_phase(
                 runtime = %storage_owner.runtime,
                 route_key = %ctx.route.key.0,
                 "owner cold restore CAS race — reservation released"
+            );
+        }
+        Err(error @ StoreError::RouteCasUnknown(_)) => {
+            warn!(
+                runtime = %storage_owner.runtime,
+                route_key = %ctx.route.key.0,
+                error = %error,
+                "retaining owner cold restore reservation after unknown CAS outcome"
             );
         }
         Err(error) => {
@@ -2462,7 +2527,7 @@ pub(in super::super) fn execute_owner_cold_restore_ssd_phase_staging(
             route_key.0
         )));
     };
-    let Some(cold_backing) = owner_materialized_cold_backing(storage_owner, &route) else {
+    let Some(cold_backing) = owner_readable_cold_backing(storage_owner, &route) else {
         storage_owner.sync_route(&route);
         return Err(StoreError::NotFound(format!(
             "route_key={} cold backing not owned/materialized",
@@ -2557,12 +2622,17 @@ pub(in super::super) fn execute_owner_cold_restore_ssd_phase_staging(
             })?;
         ssd_io_us = t_io.elapsed().as_micros() as u64;
 
-        let bytes_read = read_result.ok_or_else(|| {
-            StoreError::NotFound(format!(
-                "route {} cold backing payload is unavailable (staging_ssd)",
-                route.key.0
-            ))
-        })?;
+        let Some(bytes_read) = read_result else {
+            return missing_cold_payload(
+                storage_owner,
+                &route,
+                &cold_backing,
+                format!(
+                    "route {} cold backing payload is unavailable (staging_ssd)",
+                    route.key.0
+                ),
+            );
+        };
         if bytes_read != cold_backing.length as usize {
             return Err(StoreError::InvalidState(format!(
                 "route {} cold backing length mismatch: expected {} actual {}",
@@ -2685,6 +2755,12 @@ pub(in super::super) fn execute_owner_cold_restore_promote_phase(
         }
         // else: reader already ACKed → drop slot → recycle buffer.
     };
+
+    // Preserve existing hot replicas; staging remains protected until reader ACK.
+    if owner_materialized_cold_backing(storage_owner, &staging_ctx.route).is_none() {
+        release_staging(staging_slot);
+        return;
+    }
 
     // 1. Try fast-path: allocate from free pool (no eviction).
     let reservation = {

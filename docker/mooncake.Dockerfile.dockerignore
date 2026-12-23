@@ -1,0 +1,23 @@
+# Dockerfile-specific rules replace the repository's .dockerignore.
+**/.dockerignore
+**/*.Dockerfile
+
+# The host resolves the pybind11 gitlink. BuildKit fetches that revision.
+**/.git
+/extern/pybind11
+
+# Exclude local build products, test output, and Python caches.
+/build
+/build-*
+/cmake-build-*
+/dist
+/mooncake-wheel/dist
+**/*.egg-info
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+**/*.pyc
+**/*.pyo
+**/*.log
+
+/.cache

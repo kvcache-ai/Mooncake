@@ -14,7 +14,11 @@
 #include <openssl/evp.h>
 #endif
 
+#include <algorithm>
+#include <bit>
 #include <cstddef>
+#include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <string_view>
@@ -28,6 +32,9 @@ namespace {
 
 constexpr size_t kSha256DigestSize = 32;
 constexpr uint64_t kMaxPythonHashSeed = std::numeric_limits<uint32_t>::max();
+constexpr std::string_view kInvalidSeedMessage =
+    "python_hash_seed must be \"random\", \"vllm-none-hash\", or ASCII "
+    "decimal text in 0..4294967295";
 
 // ---------------------------------------------------------------------------
 // Recipe boundary
@@ -41,6 +48,13 @@ constexpr uint64_t kMaxPythonHashSeed = std::numeric_limits<uint32_t>::max();
 // non-empty cache salt after LoRA only on the first block) and never sees
 // value shapes outside the Conductor query contract.
 //
+// The extras slot has two shapes.  Untagged (vLLM < v0.31) holds the bare
+// strings: (lora_name, cache_salt).  Tagged (vLLM >= v0.31,
+// kv_cache_utils.generate_block_hash_extra_keys) holds one tuple per key:
+// (("cache_salt", salt),).  vLLM's tagged LoRA key also carries the adapter
+// path, which Conductor does not know, so LoRA contexts keep the untagged
+// shape and tagged values never carry a LoRA name.
+//
 // Multimodal and prompt-embedding vLLM extra keys are deliberately NOT
 // representable here: the Conductor query API cannot express them, so the
 // codecs reject that shape by construction instead of approximating it.
@@ -51,7 +65,10 @@ struct VllmBlockValues {
     std::span<const int32_t> token_ids;      // exactly one complete block
     const std::string* lora_name;            // nullptr when no LoRA extra key
     const std::string* cache_salt;           // nullptr when no salt extra key
+    bool tagged_extra_keys = false;          // vLLM >= v0.31 tagged-tuple shape
 };
+
+constexpr std::string_view kCacheSaltTag = "cache_salt";
 
 class VllmValueCodec {
    public:
@@ -67,96 +84,143 @@ class VllmValueCodec {
 // Canonical-CBOR codec (sha256_cbor)
 // ---------------------------------------------------------------------------
 
-void AppendTypeAndLength(uint8_t major_type, uint64_t value,
-                         std::vector<uint8_t>* out) {
+uint8_t* WriteCborTypeAndLength(uint8_t* p, uint8_t major_type,
+                                uint64_t value) {
     const uint8_t initial = static_cast<uint8_t>(major_type << 5);
     if (value < 24) {
-        out->push_back(static_cast<uint8_t>(initial | value));
-        return;
+        *p++ = static_cast<uint8_t>(initial | value);
+        return p;
     }
     if (value <= std::numeric_limits<uint8_t>::max()) {
-        out->push_back(static_cast<uint8_t>(initial | 24));
-        out->push_back(static_cast<uint8_t>(value));
-        return;
+        *p++ = static_cast<uint8_t>(initial | 24);
+        *p++ = static_cast<uint8_t>(value);
+        return p;
     }
     if (value <= std::numeric_limits<uint16_t>::max()) {
-        out->push_back(static_cast<uint8_t>(initial | 25));
-        for (int shift = 8; shift >= 0; shift -= 8) {
-            out->push_back(static_cast<uint8_t>(value >> shift));
-        }
-        return;
+        *p++ = static_cast<uint8_t>(initial | 25);
+        *p++ = static_cast<uint8_t>(value >> 8);
+        *p++ = static_cast<uint8_t>(value);
+        return p;
     }
     if (value <= std::numeric_limits<uint32_t>::max()) {
-        out->push_back(static_cast<uint8_t>(initial | 26));
-        for (int shift = 24; shift >= 0; shift -= 8) {
-            out->push_back(static_cast<uint8_t>(value >> shift));
-        }
-        return;
+        *p++ = static_cast<uint8_t>(initial | 26);
+        *p++ = static_cast<uint8_t>(value >> 24);
+        *p++ = static_cast<uint8_t>(value >> 16);
+        *p++ = static_cast<uint8_t>(value >> 8);
+        *p++ = static_cast<uint8_t>(value);
+        return p;
     }
+    *p++ = static_cast<uint8_t>(initial | 27);
+    *p++ = static_cast<uint8_t>(value >> 56);
+    *p++ = static_cast<uint8_t>(value >> 48);
+    *p++ = static_cast<uint8_t>(value >> 40);
+    *p++ = static_cast<uint8_t>(value >> 32);
+    *p++ = static_cast<uint8_t>(value >> 24);
+    *p++ = static_cast<uint8_t>(value >> 16);
+    *p++ = static_cast<uint8_t>(value >> 8);
+    *p++ = static_cast<uint8_t>(value);
+    return p;
+}
 
-    out->push_back(static_cast<uint8_t>(initial | 27));
-    for (int shift = 56; shift >= 0; shift -= 8) {
-        out->push_back(static_cast<uint8_t>(value >> shift));
+uint8_t* WriteCborBytes(uint8_t* p, std::span<const uint8_t> value) {
+    p = WriteCborTypeAndLength(p, 2, static_cast<uint64_t>(value.size()));
+    if (!value.empty()) {
+        std::memcpy(p, value.data(), value.size());
+        p += value.size();
     }
+    return p;
 }
 
-void AppendArrayHeader(size_t size, std::vector<uint8_t>* out) {
-    AppendTypeAndLength(4, static_cast<uint64_t>(size), out);
-}
-
-void AppendBytes(std::span<const uint8_t> value, std::vector<uint8_t>* out) {
-    AppendTypeAndLength(2, static_cast<uint64_t>(value.size()), out);
-    out->insert(out->end(), value.begin(), value.end());
-}
-
-void AppendText(std::string_view value, std::vector<uint8_t>* out) {
-    AppendTypeAndLength(3, static_cast<uint64_t>(value.size()), out);
-    out->insert(out->end(), value.begin(), value.end());
-}
-
-void AppendSignedInteger(int32_t value, std::vector<uint8_t>* out) {
-    if (value >= 0) {
-        AppendTypeAndLength(0, static_cast<uint64_t>(value), out);
-        return;
+uint8_t* WriteCborText(uint8_t* p, std::string_view value) {
+    p = WriteCborTypeAndLength(p, 3, static_cast<uint64_t>(value.size()));
+    if (!value.empty()) {
+        std::memcpy(p, value.data(), value.size());
+        p += value.size();
     }
-    const int64_t signed_value = value;
-    AppendTypeAndLength(1, static_cast<uint64_t>(-1 - signed_value), out);
+    return p;
 }
 
 class CborVllmCodec final : public VllmValueCodec {
    public:
     void EncodeSeed(std::string_view seed,
                     std::vector<uint8_t>* out) const override {
-        out->clear();
-        AppendText(seed, out);
+        out->resize(9 + seed.size());
+        uint8_t* p = WriteCborText(out->data(), seed);
+        out->resize(static_cast<size_t>(p - out->data()));
     }
 
     void EncodeBlock(const VllmBlockValues& values,
                      std::vector<uint8_t>* out) const override {
-        out->clear();
-        AppendArrayHeader(3, out);
-        AppendBytes(values.parent_digest, out);
-
-        AppendArrayHeader(values.token_ids.size(), out);
-        for (const int32_t token : values.token_ids) {
-            AppendSignedInteger(token, out);
-        }
-
         const bool has_lora = values.lora_name != nullptr;
         const bool has_salt = values.cache_salt != nullptr;
-        if (!has_lora && !has_salt) {
-            out->push_back(0xf6U);
-        } else {
-            AppendArrayHeader(
-                static_cast<size_t>(has_lora) + static_cast<size_t>(has_salt),
-                out);
-            if (has_lora) {
-                AppendText(*values.lora_name, out);
-            }
-            if (has_salt) {
-                AppendText(*values.cache_salt, out);
+        size_t extras_max = 1;
+        if (has_lora || has_salt) {
+            if (values.tagged_extra_keys) {
+                extras_max = 2 + (1 + kCacheSaltTag.size()) +
+                             (9 + values.cache_salt->size());
+            } else {
+                extras_max = 1 + (has_lora ? 9 + values.lora_name->size() : 0) +
+                             (has_salt ? 9 + values.cache_salt->size() : 0);
             }
         }
+        // Every signed int32 encodes in at most 5 CBOR bytes.
+        const size_t max_bytes = 1 + (9 + values.parent_digest.size()) +
+                                 (9 + values.token_ids.size() * 5) + extras_max;
+        out->resize(max_bytes);
+        uint8_t* p = out->data();
+        *p++ = static_cast<uint8_t>((4U << 5) | 3U);
+        p = WriteCborBytes(p, values.parent_digest);
+        p = WriteCborTypeAndLength(
+            p, 4, static_cast<uint64_t>(values.token_ids.size()));
+
+        for (const int32_t token : values.token_ids) {
+            uint32_t value;
+            uint8_t base;
+            if (token >= 0) {
+                value = static_cast<uint32_t>(token);
+                base = 0x00U;
+            } else {
+                value = static_cast<uint32_t>(-1 - static_cast<int64_t>(token));
+                base = 0x20U;
+            }
+            if (value < 24U) {
+                *p++ = static_cast<uint8_t>(base | value);
+            } else if (value <= 0xffU) {
+                *p++ = static_cast<uint8_t>(base | 24U);
+                *p++ = static_cast<uint8_t>(value);
+            } else if (value <= 0xffffU) {
+                *p++ = static_cast<uint8_t>(base | 25U);
+                *p++ = static_cast<uint8_t>(value >> 8);
+                *p++ = static_cast<uint8_t>(value);
+            } else {
+                *p++ = static_cast<uint8_t>(base | 26U);
+                *p++ = static_cast<uint8_t>(value >> 24);
+                *p++ = static_cast<uint8_t>(value >> 16);
+                *p++ = static_cast<uint8_t>(value >> 8);
+                *p++ = static_cast<uint8_t>(value);
+            }
+        }
+
+        if (!has_lora && !has_salt) {
+            *p++ = 0xf6U;
+        } else if (values.tagged_extra_keys) {
+            // [["cache_salt", salt]]: cbor2 encodes tuples as arrays.
+            *p++ = static_cast<uint8_t>((4U << 5) | 1U);
+            *p++ = static_cast<uint8_t>((4U << 5) | 2U);
+            p = WriteCborText(p, kCacheSaltTag);
+            p = WriteCborText(p, *values.cache_salt);
+        } else {
+            *p++ = static_cast<uint8_t>((4U << 5) |
+                                        (static_cast<size_t>(has_lora) +
+                                         static_cast<size_t>(has_salt)));
+            if (has_lora) {
+                p = WriteCborText(p, *values.lora_name);
+            }
+            if (has_salt) {
+                p = WriteCborText(p, *values.cache_salt);
+            }
+        }
+        out->resize(static_cast<size_t>(p - out->data()));
     }
 };
 
@@ -325,24 +389,46 @@ void PickleEncodeString(std::string_view value, PickleStream* stream) {
     stream->Write(kPickleMemoize);
 }
 
-void PickleEncodeInt(int32_t value, PickleStream* stream) {
+uint8_t* WritePickleInt(uint8_t* p, int32_t value) {
     if (value >= 0 && value <= 0xff) {
-        stream->Write(kPickleBinint1);
-        stream->Write(static_cast<uint8_t>(value));
-        return;
+        *p++ = kPickleBinint1;
+        *p++ = static_cast<uint8_t>(value);
+        return p;
     }
     if (value >= 0 && value <= 0xffff) {
-        stream->Write(kPickleBinint2);
+        *p++ = kPickleBinint2;
         const uint16_t narrow = static_cast<uint16_t>(value);
-        stream->Write(static_cast<uint8_t>(narrow));
-        stream->Write(static_cast<uint8_t>(narrow >> 8));
-        return;
+        *p++ = static_cast<uint8_t>(narrow);
+        *p++ = static_cast<uint8_t>(narrow >> 8);
+        return p;
     }
-    stream->Write(kPickleBinint);
+    *p++ = kPickleBinint;
     const uint32_t bits = static_cast<uint32_t>(value);
-    for (int shift = 0; shift < 32; shift += 8) {
-        stream->Write(static_cast<uint8_t>(bits >> shift));
+    *p++ = static_cast<uint8_t>(bits);
+    *p++ = static_cast<uint8_t>(bits >> 8);
+    *p++ = static_cast<uint8_t>(bits >> 16);
+    *p++ = static_cast<uint8_t>(bits >> 24);
+    return p;
+}
+
+uint8_t PickleTupleOpcode(size_t arity) {
+    switch (arity) {
+        case 1:
+            return kPickleTuple1;
+        case 2:
+            return kPickleTuple2;
+        case 3:
+            return kPickleTuple3;
+        default:
+            return kPickleTuple;
     }
+}
+
+void PickleEncodeInt(int32_t value, PickleStream* stream) {
+    uint8_t buf[5];
+    uint8_t* end = WritePickleInt(buf, value);
+    stream->Write(
+        std::span<const uint8_t>(buf, static_cast<size_t>(end - buf)));
 }
 
 // Encodes the token tuple: per-element save checkpoints, the CPython tuple
@@ -360,31 +446,33 @@ void PickleEncodeTokenTuple(std::span<const int32_t> tokens,
         stream->Checkpoint();
         PickleEncodeInt(token, stream);
     }
-    switch (tokens.size()) {
-        case 1:
-            stream->Write(kPickleTuple1);
-            break;
-        case 2:
-            stream->Write(kPickleTuple2);
-            break;
-        case 3:
-            stream->Write(kPickleTuple3);
-            break;
-        default:
-            stream->Write(kPickleTuple);
-            break;
-    }
+    stream->Write(PickleTupleOpcode(tokens.size()));
     stream->Write(kPickleMemoize);
 }
 
 // Encodes the extras slot: Python None when there are no extra keys,
-// otherwise the (LoRA, salt) string tuple in vLLM's ordering.  The caller
-// must have executed the save-entry checkpoint for this value already.
+// otherwise the (LoRA, salt) string tuple in vLLM's ordering, or for tagged
+// values the ((tag, salt),) tuple of tuples.  The caller must have executed
+// the save-entry checkpoint for this value already.
 void PickleEncodeExtras(const VllmBlockValues& values, PickleStream* stream) {
     const bool has_lora = values.lora_name != nullptr;
     const bool has_salt = values.cache_salt != nullptr;
     if (!has_lora && !has_salt) {
         stream->Write(kPickleNone);
+        return;
+    }
+    if (values.tagged_extra_keys) {
+        // Outer 1-tuple holding the inner ("cache_salt", salt) 2-tuple; each
+        // nested save() starts with a frame checkpoint.
+        stream->Checkpoint();  // save(("cache_salt", salt))
+        stream->Checkpoint();  // save("cache_salt")
+        PickleEncodeString(kCacheSaltTag, stream);
+        stream->Checkpoint();  // save(salt)
+        PickleEncodeString(*values.cache_salt, stream);
+        stream->Write(kPickleTuple2);
+        stream->Write(kPickleMemoize);
+        stream->Write(kPickleTuple1);
+        stream->Write(kPickleMemoize);
         return;
     }
     if (has_lora) {
@@ -397,6 +485,27 @@ void PickleEncodeExtras(const VllmBlockValues& values, PickleStream* stream) {
     }
     stream->Write(has_lora && has_salt ? kPickleTuple2 : kPickleTuple1);
     stream->Write(kPickleMemoize);
+}
+
+uint8_t* WritePickleShortOrMidString(uint8_t* p, std::string_view value) {
+    const size_t len = value.size();
+    if (len <= 0xffU) {
+        *p++ = kPickleShortBinunicode;
+        *p++ = static_cast<uint8_t>(len);
+    } else {
+        *p++ = kPickleBinunicode;
+        const uint32_t len32 = static_cast<uint32_t>(len);
+        *p++ = static_cast<uint8_t>(len32);
+        *p++ = static_cast<uint8_t>(len32 >> 8);
+        *p++ = static_cast<uint8_t>(len32 >> 16);
+        *p++ = static_cast<uint8_t>(len32 >> 24);
+    }
+    if (len > 0) {
+        std::memcpy(p, value.data(), len);
+        p += len;
+    }
+    *p++ = kPickleMemoize;
+    return p;
 }
 
 class PickleVllmCodec final : public VllmValueCodec {
@@ -415,6 +524,103 @@ class PickleVllmCodec final : public VllmValueCodec {
 
     void EncodeBlock(const VllmBlockValues& values,
                      std::vector<uint8_t>* out) const override {
+        const bool has_lora = values.lora_name != nullptr;
+        const bool has_salt = values.cache_salt != nullptr;
+        const size_t lora_len = has_lora ? values.lora_name->size() : 0;
+        const size_t salt_len = has_salt ? values.cache_salt->size() : 0;
+
+        // Fast single-frame path: when the worst-case frame body stays strictly
+        // below CPython's 64 KiB frame target and no string triggers
+        // WriteLargePayload, protocol-5 emits exactly one FRAME header followed
+        // by the payload. Writing directly into `out` eliminates all per-block
+        // PickleStream allocations and double copies.
+        const bool small_fields = values.parent_digest.size() <= 0xffU &&
+                                  lora_len < kPickleFrameTarget &&
+                                  salt_len < kPickleFrameTarget &&
+                                  values.token_ids.size() <= 12000;
+        if (small_fields) {
+            size_t extras_max = 1;
+            if (has_lora || has_salt) {
+                if (values.tagged_extra_keys) {
+                    extras_max =
+                        (3 + kCacheSaltTag.size()) + (6 + salt_len) + 4;
+                } else {
+                    extras_max = (has_lora ? 6 + lora_len : 0) +
+                                 (has_salt ? 6 + salt_len : 0) + 2;
+                }
+            }
+            const size_t max_frame = (3 + values.parent_digest.size()) +
+                                     (3 + values.token_ids.size() * 5) +
+                                     extras_max + 3;
+            if (max_frame < kPickleFrameTarget) {
+                out->resize(11 + max_frame);
+                uint8_t* const base = out->data();
+                base[0] = kPickleProto;
+                base[1] = kPickleProtocol5;
+                base[2] = kPickleFrame;
+                uint8_t* p = base + 11;
+
+                // Parent bytes (<= 255 bytes -> SHORT_BINBYTES + MEMOIZE).
+                *p++ = kPickleShortBinbytes;
+                *p++ = static_cast<uint8_t>(values.parent_digest.size());
+                if (!values.parent_digest.empty()) {
+                    std::memcpy(p, values.parent_digest.data(),
+                                values.parent_digest.size());
+                    p += values.parent_digest.size();
+                }
+                *p++ = kPickleMemoize;
+
+                // Token tuple.
+                const auto tokens = values.token_ids;
+                if (tokens.empty()) {
+                    *p++ = kPickleEmptyTuple;
+                } else {
+                    if (tokens.size() > 3) {
+                        *p++ = kPickleMark;
+                    }
+                    for (const int32_t token : tokens) {
+                        p = WritePickleInt(p, token);
+                    }
+                    *p++ = PickleTupleOpcode(tokens.size());
+                    *p++ = kPickleMemoize;
+                }
+
+                // Extras slot.
+                if (!has_lora && !has_salt) {
+                    *p++ = kPickleNone;
+                } else if (values.tagged_extra_keys) {
+                    p = WritePickleShortOrMidString(p, kCacheSaltTag);
+                    p = WritePickleShortOrMidString(p, *values.cache_salt);
+                    *p++ = kPickleTuple2;
+                    *p++ = kPickleMemoize;
+                    *p++ = kPickleTuple1;
+                    *p++ = kPickleMemoize;
+                } else {
+                    if (has_lora) {
+                        p = WritePickleShortOrMidString(p, *values.lora_name);
+                    }
+                    if (has_salt) {
+                        p = WritePickleShortOrMidString(p, *values.cache_salt);
+                    }
+                    *p++ = has_lora && has_salt ? kPickleTuple2 : kPickleTuple1;
+                    *p++ = kPickleMemoize;
+                }
+
+                // Outer (parent, tokens, extras) tuple + STOP.
+                *p++ = kPickleTuple3;
+                *p++ = kPickleMemoize;
+                *p++ = kPickleStop;
+
+                const uint64_t frame_len =
+                    static_cast<uint64_t>(p - (base + 11));
+                for (int i = 0; i < 8; ++i) {
+                    base[3 + i] = static_cast<uint8_t>(frame_len >> (i * 8));
+                }
+                out->resize(static_cast<size_t>(p - base));
+                return;
+            }
+        }
+
         PickleStream stream;
         stream.WriteRaw(kPickleProto);
         stream.WriteRaw(kPickleProtocol5);
@@ -517,6 +723,21 @@ std::string Sha256(std::span<const uint8_t> input,
     return "";
 }
 
+std::string Sha256TwoPart(std::span<const uint8_t> part1,
+                          std::span<const uint8_t> part2,
+                          std::array<uint8_t, kSha256DigestSize>* digest) {
+    SHA256_CTX context;
+    if (SHA256_Init(&context) != 1 ||
+        (!part1.empty() &&
+         SHA256_Update(&context, part1.data(), part1.size()) != 1) ||
+        (!part2.empty() &&
+         SHA256_Update(&context, part2.data(), part2.size()) != 1) ||
+        SHA256_Final(digest->data(), &context) != 1) {
+        return "OpenSSL SHA-256 computation failed";
+    }
+    return "";
+}
+
 #else  // EVP backend: no-deprecated builds and FIPS-forced configurations.
 
 std::string Sha256(std::span<const uint8_t> input,
@@ -544,6 +765,27 @@ std::string Sha256Reuse(EVP_MD_CTX* context, std::span<const uint8_t> input,
     if (EVP_MD_CTX_reset(context) != 1 ||
         EVP_DigestInit_ex(context, EVP_sha256(), nullptr) != 1 ||
         EVP_DigestUpdate(context, input.data(), input.size()) != 1) {
+        return "OpenSSL EVP SHA-256 initialization failed";
+    }
+
+    unsigned int digest_size = 0;
+    if (EVP_DigestFinal_ex(context, digest->data(), &digest_size) != 1 ||
+        digest_size != digest->size()) {
+        return "OpenSSL EVP SHA-256 finalization failed";
+    }
+    return "";
+}
+
+std::string Sha256TwoPartReuse(EVP_MD_CTX* context,
+                               std::span<const uint8_t> part1,
+                               std::span<const uint8_t> part2,
+                               std::array<uint8_t, kSha256DigestSize>* digest) {
+    if (EVP_MD_CTX_reset(context) != 1 ||
+        EVP_DigestInit_ex(context, EVP_sha256(), nullptr) != 1 ||
+        (!part1.empty() &&
+         EVP_DigestUpdate(context, part1.data(), part1.size()) != 1) ||
+        (!part2.empty() &&
+         EVP_DigestUpdate(context, part2.data(), part2.size()) != 1)) {
         return "OpenSSL EVP SHA-256 initialization failed";
     }
 
@@ -607,12 +849,13 @@ std::string ValidatePythonHashSeed(std::string_view seed) {
     if (!IsValidUtf8(seed)) {
         return "python_hash_seed must contain valid UTF-8";
     }
-    if (seed == "random") {
+    // vLLM v0.29+ hashes with "vllm-none-hash" when PYTHONHASHSEED is unset
+    // (kv_cache_utils.DEFAULT_NONE_HASH_SEED). Matched exactly, like "random".
+    if (seed == "random" || seed == "vllm-none-hash") {
         return "";
     }
     if (seed.empty()) {
-        return "python_hash_seed must be \"random\" or ASCII decimal text in "
-               "0..4294967295";
+        return std::string(kInvalidSeedMessage);
     }
 
     // Accepts only bare ASCII decimal digits: the default options reject a
@@ -622,8 +865,7 @@ std::string ValidatePythonHashSeed(std::string_view seed) {
     // error.
     const auto value = TryParseInteger<uint64_t>(seed);
     if (!value.has_value()) {
-        return "python_hash_seed must be \"random\" or ASCII decimal text in "
-               "0..4294967295";
+        return std::string(kInvalidSeedMessage);
     }
     if (*value > kMaxPythonHashSeed) {
         return "python_hash_seed must be in range 0..4294967295";
@@ -685,23 +927,51 @@ ProjectedPrefix ProjectDigest(
 // cached, so prefix-index walks that stall early never hash the tail.
 class VllmV1HashChain final : public HashChain {
    public:
-    VllmV1HashChain(const VllmValueCodec* codec,
+    VllmV1HashChain(const VllmValueCodec* codec, bool tagged_extra_keys,
                     std::array<uint8_t, kSha256DigestSize> root_digest,
                     const ContextKey& context,
                     std::span<const int32_t> token_ids,
                     std::optional<std::string> cache_salt)
         : codec_(codec),
+          // LoRA contexts keep the untagged shape (see VllmBlockValues).
+          tagged_extra_keys_(tagged_extra_keys && context.lora_name.empty()),
           parent_(std::move(root_digest)),
           lora_name_(context.lora_name),
           cache_salt_(std::move(cache_salt)),
           token_ids_(token_ids),
           block_size_(static_cast<size_t>(context.block_size)),
           block_count_(token_ids.size() / block_size_) {
-        computed_.reserve(block_count_);
-        // Reused across blocks: every codec clears the buffer at the start of
-        // EncodeBlock, so reserving worst-case capacity once keeps the whole
-        // chain on a single allocation instead of one per block.
-        encoded_.reserve(64 + block_size_ * 9);
+        // Reused across blocks: every codec overwrites the buffer at the start
+        // of EncodeBlock, so reserving once keeps the chain on a single buffer.
+        encoded_.reserve(64 + block_size_ * 6);
+    }
+
+    // Computes all blocks directly into `out` without duplicating into the
+    // lazy deque cache.
+    std::string ComputeAll(std::vector<HashBlock>* out) {
+        if (!sticky_error_.empty()) {
+            return sticky_error_;
+        }
+        if (block_count_ == 0) {
+            return "";
+        }
+#if !CONDUCTOR_HAS_LOWLEVEL_SHA256
+        if (!EnsureEvp()) {
+            return sticky_error_;
+        }
+#endif
+        out->reserve(block_count_);
+        std::string error;
+        for (size_t block_index = 0; block_index < block_count_;
+             ++block_index) {
+            HashBlock block;
+            if (!ComputeBlock(block_index, &block, &error)) {
+                out->clear();
+                return error;
+            }
+            out->push_back(std::move(block));
+        }
+        return "";
     }
 
     // Validates inputs eagerly (same contract as Compute). Returns an empty
@@ -748,42 +1018,49 @@ class VllmV1HashChain final : public HashChain {
         }
 #endif
         while (computed_.size() <= index) {
-            const size_t block_index = computed_.size();
-            const bool has_lora = !lora_name_.empty();
-            const bool has_salt = block_index == 0 && cache_salt_.has_value() &&
-                                  !cache_salt_->empty();
-            const VllmBlockValues values{
-                .parent_digest = parent_,
-                .token_ids =
-                    token_ids_.subspan(block_index * block_size_, block_size_),
-                .lora_name = has_lora ? &lora_name_ : nullptr,
-                .cache_salt = has_salt ? &*cache_salt_ : nullptr,
-            };
-
-            codec_->EncodeBlock(values, &encoded_);
-
             HashBlock block;
-#if CONDUCTOR_HAS_LOWLEVEL_SHA256
-            std::string hash_error = Sha256(encoded_, &block.digest);
-#else
-            std::string hash_error =
-                Sha256Reuse(evp_.get(), encoded_, &block.digest);
-#endif
-            if (!hash_error.empty()) {
-                sticky_error_ = std::move(hash_error);
-                if (error != nullptr) {
-                    *error = sticky_error_;
-                }
+            if (!ComputeBlock(computed_.size(), &block, error)) {
                 return nullptr;
             }
-            block.projected = ProjectDigest(block.digest);
-            parent_ = block.digest;
             computed_.push_back(std::move(block));
         }
         return &computed_[index];
     }
 
    private:
+    bool ComputeBlock(size_t block_index, HashBlock* out, std::string* error) {
+        const bool has_lora = !lora_name_.empty();
+        const bool has_salt = block_index == 0 && cache_salt_.has_value() &&
+                              !cache_salt_->empty();
+        const VllmBlockValues values{
+            .parent_digest = parent_,
+            .token_ids =
+                token_ids_.subspan(block_index * block_size_, block_size_),
+            .lora_name = has_lora ? &lora_name_ : nullptr,
+            .cache_salt = has_salt ? &*cache_salt_ : nullptr,
+            .tagged_extra_keys = tagged_extra_keys_,
+        };
+
+        codec_->EncodeBlock(values, &encoded_);
+
+#if CONDUCTOR_HAS_LOWLEVEL_SHA256
+        std::string hash_error = Sha256(encoded_, &out->digest);
+#else
+        std::string hash_error =
+            Sha256Reuse(evp_.get(), encoded_, &out->digest);
+#endif
+        if (!hash_error.empty()) {
+            sticky_error_ = std::move(hash_error);
+            if (error != nullptr) {
+                *error = sticky_error_;
+            }
+            return false;
+        }
+        out->projected = ProjectDigest(out->digest);
+        parent_ = out->digest;
+        return true;
+    }
+
 #if !CONDUCTOR_HAS_LOWLEVEL_SHA256
     bool EnsureEvp() {
         if (evp_) {
@@ -801,13 +1078,16 @@ class VllmV1HashChain final : public HashChain {
 #endif
 
     const VllmValueCodec* codec_;
+    bool tagged_extra_keys_;
     std::array<uint8_t, kSha256DigestSize> parent_;
     std::string lora_name_;
     std::optional<std::string> cache_salt_;
     std::span<const int32_t> token_ids_;
     size_t block_size_;
     size_t block_count_;
-    std::vector<HashBlock> computed_;
+    // std::deque allocates lazily in fixed chunks and preserves pointer
+    // stability for every HashBlock* returned by At() across subsequent calls.
+    std::deque<HashBlock> computed_;
     std::vector<uint8_t> encoded_;
 #if !CONDUCTOR_HAS_LOWLEVEL_SHA256
     EvpContext evp_{nullptr, EVP_MD_CTX_free};
@@ -817,9 +1097,11 @@ class VllmV1HashChain final : public HashChain {
 
 class VllmV1HashStrategy final : public HashStrategy {
    public:
-    VllmV1HashStrategy(const VllmValueCodec* codec,
+    VllmV1HashStrategy(const VllmValueCodec* codec, bool tagged_extra_keys,
                        std::array<uint8_t, kSha256DigestSize> root_digest)
-        : codec_(codec), root_digest_(std::move(root_digest)) {}
+        : codec_(codec),
+          tagged_extra_keys_(tagged_extra_keys),
+          root_digest_(std::move(root_digest)) {}
 
     std::string Compute(const ContextKey& context,
                         std::span<const int32_t> token_ids,
@@ -830,24 +1112,14 @@ class VllmV1HashStrategy final : public HashStrategy {
         }
         out->clear();
 
-        std::string error;
-        auto chain =
-            CreateChain(context, token_ids, std::move(cache_salt), &error);
-        if (!chain) {
-            return error;
+        if (std::string validation_error =
+                VllmV1HashChain::ValidateInputs(context, cache_salt);
+            !validation_error.empty()) {
+            return validation_error;
         }
-        std::vector<HashBlock> computed;
-        computed.reserve(chain->BlockCount());
-        for (size_t index = 0; index < chain->BlockCount(); ++index) {
-            const HashBlock* block = chain->At(index, &error);
-            if (block == nullptr) {
-                return error;
-            }
-            computed.push_back(*block);
-        }
-
-        *out = std::move(computed);
-        return "";
+        VllmV1HashChain chain(codec_, tagged_extra_keys_, root_digest_, context,
+                              token_ids, std::move(cache_salt));
+        return chain.ComputeAll(out);
     }
 
     std::unique_ptr<HashChain> CreateChain(
@@ -863,11 +1135,13 @@ class VllmV1HashStrategy final : public HashStrategy {
             return nullptr;
         }
         return std::make_unique<VllmV1HashChain>(
-            codec_, root_digest_, context, token_ids, std::move(cache_salt));
+            codec_, tagged_extra_keys_, root_digest_, context, token_ids,
+            std::move(cache_salt));
     }
 
    private:
     const VllmValueCodec* codec_;
+    bool tagged_extra_keys_;
     std::array<uint8_t, kSha256DigestSize> root_digest_;
 };
 
@@ -880,11 +1154,34 @@ ProjectedPrefix ProjectSglangDigest(
     return ProjectedPrefix{value};
 }
 
+std::string SglangNamespaceSeed(std::string_view tag,
+                                const std::optional<std::string>& key,
+                                const std::optional<std::string>& salt,
+                                std::optional<std::array<uint8_t, 32>>* seed) {
+    seed->reset();
+    if (!key && !salt) return "";
+    std::vector<uint8_t> input(tag.begin(), tag.end());
+    for (const auto* part : {&key, &salt}) {
+        input.push_back(part->has_value() ? 1 : 0);
+        if (!*part) continue;
+        const uint64_t size = part->value().size();
+        for (unsigned shift = 0; shift < 64; shift += 8)
+            input.push_back(static_cast<uint8_t>(size >> shift));
+        input.insert(input.end(), part->value().begin(), part->value().end());
+    }
+    std::array<uint8_t, 32> digest;
+    if (auto error = Sha256(input, &digest); !error.empty()) return error;
+    *seed = digest;
+    return "";
+}
+
 class SglangHashChain final : public HashChain {
    public:
-    SglangHashChain(const ContextKey& context,
-                    std::span<const int32_t> token_ids,
-                    std::optional<std::string> cache_salt, bool bigram)
+    SglangHashChain(
+        const ContextKey& context, std::span<const int32_t> token_ids,
+        std::optional<std::string> cache_salt, bool bigram,
+        std::optional<std::array<uint8_t, 32>> initial_parent = std::nullopt,
+        std::optional<std::array<uint8_t, 32>> event_seed = std::nullopt)
         : token_ids_(token_ids),
           block_size_(static_cast<size_t>(context.block_size)),
           block_count_(
@@ -895,10 +1192,12 @@ class SglangHashChain final : public HashChain {
                      : token_ids.size() / block_size_ +
                            (token_ids.size() % block_size_ != 0)),
           bigram_(bigram),
-          cache_salt_(std::move(cache_salt)) {
-        computed_.reserve(block_count_);
-        encoded_.reserve(block_size_ * sizeof(uint32_t) * (bigram ? 2 : 1));
-        if (cache_salt_.has_value()) {
+          cache_salt_(std::move(cache_salt)),
+          event_seed_(std::move(event_seed)) {
+        if (initial_parent) {
+            parent_ = *initial_parent;
+            has_parent_ = true;
+        } else if (cache_salt_.has_value()) {
             std::vector<uint8_t> root_input;
             constexpr std::string_view kSaltPrefix("sglang-cache-salt-v1\0",
                                                    21);
@@ -937,6 +1236,32 @@ class SglangHashChain final : public HashChain {
     size_t BlockCount() const override { return block_count_; }
     size_t ComputedCount() const override { return computed_.size(); }
 
+    std::string ComputeAll(std::vector<HashBlock>* out) {
+        if (!sticky_error_.empty()) {
+            return sticky_error_;
+        }
+        if (block_count_ == 0) {
+            return "";
+        }
+#if !CONDUCTOR_HAS_LOWLEVEL_SHA256
+        if (!EnsureEvp()) {
+            return sticky_error_;
+        }
+#endif
+        out->reserve(block_count_);
+        std::string error;
+        for (size_t block_index = 0; block_index < block_count_;
+             ++block_index) {
+            HashBlock block;
+            if (!ComputeBlock(block_index, &block, &error)) {
+                out->clear();
+                return error;
+            }
+            out->push_back(std::move(block));
+        }
+        return "";
+    }
+
     const HashBlock* At(size_t index, std::string* error) override {
         if (index >= block_count_) {
             if (error != nullptr) *error = "hash chain index out of range";
@@ -946,21 +1271,79 @@ class SglangHashChain final : public HashChain {
             if (error != nullptr) *error = sticky_error_;
             return nullptr;
         }
+#if !CONDUCTOR_HAS_LOWLEVEL_SHA256
+        if (!EnsureEvp()) {
+            if (error != nullptr) *error = sticky_error_;
+            return nullptr;
+        }
+#endif
         while (computed_.size() <= index) {
-            const size_t block_index = computed_.size();
-            const size_t logical_length =
-                bigram_ ? token_ids_.size() - 1 : token_ids_.size();
-            const size_t block_begin = block_index * block_size_;
-            const size_t block_end =
-                std::min(block_begin + block_size_, logical_length);
-            // Size once, then write little-endian bytes directly instead of
-            // updating the vectors for each byte of every token.
-            encoded_.resize((block_end - block_begin) * (bigram_ ? 8 : 4));
-            uint8_t* output = encoded_.data();
+            HashBlock hashed;
+            if (!ComputeBlock(computed_.size(), &hashed, error)) {
+                return nullptr;
+            }
+            computed_.push_back(std::move(hashed));
+        }
+        return &computed_[index];
+    }
+
+   private:
+    bool ComputeBlock(size_t block_index, HashBlock* out, std::string* error) {
+        const size_t logical_length =
+            bigram_ ? token_ids_.size() - 1 : token_ids_.size();
+        const size_t block_begin = block_index * block_size_;
+        const size_t block_end =
+            std::min(block_begin + block_size_, logical_length);
+        const size_t count = block_end - block_begin;
+        std::string hash_error;
+        if constexpr (std::endian::native == std::endian::little) {
+            if (!bigram_) {
+                const std::span<const uint8_t> parent_part =
+                    has_parent_ ? std::span<const uint8_t>(parent_)
+                                : std::span<const uint8_t>{};
+                const std::span<const uint8_t> token_part(
+                    reinterpret_cast<const uint8_t*>(token_ids_.data() +
+                                                     block_begin),
+                    count * sizeof(int32_t));
+#if CONDUCTOR_HAS_LOWLEVEL_SHA256
+                hash_error =
+                    Sha256TwoPart(parent_part, token_part, &out->digest);
+#else
+                hash_error = Sha256TwoPartReuse(evp_.get(), parent_part,
+                                                token_part, &out->digest);
+#endif
+            } else {
+                const size_t parent_size = has_parent_ ? parent_.size() : 0;
+                encoded_.resize(parent_size + count * 8);
+                if (has_parent_) {
+                    std::memcpy(encoded_.data(), parent_.data(), parent_size);
+                }
+                uint8_t* output = encoded_.data() + parent_size;
+                for (size_t token_index = block_begin; token_index < block_end;
+                     ++token_index) {
+                    const uint32_t pair[2] = {
+                        static_cast<uint32_t>(token_ids_[token_index]),
+                        static_cast<uint32_t>(token_ids_[token_index + 1])};
+                    std::memcpy(output, pair, sizeof(pair));
+                    output += sizeof(pair);
+                }
+#if CONDUCTOR_HAS_LOWLEVEL_SHA256
+                hash_error = Sha256(encoded_, &out->digest);
+#else
+                hash_error = Sha256Reuse(evp_.get(), encoded_, &out->digest);
+#endif
+            }
+        } else {
+            const size_t parent_size = has_parent_ ? parent_.size() : 0;
+            encoded_.resize(parent_size + count * (bigram_ ? 8 : 4));
+            if (has_parent_) {
+                std::copy(parent_.begin(), parent_.end(), encoded_.begin());
+            }
+            uint8_t* output = encoded_.data() + parent_size;
             for (size_t token_index = block_begin; token_index < block_end;
                  ++token_index) {
-                const int32_t token = token_ids_[token_index];
-                const uint32_t value = static_cast<uint32_t>(token);
+                const uint32_t value =
+                    static_cast<uint32_t>(token_ids_[token_index]);
                 *output++ = static_cast<uint8_t>(value);
                 *output++ = static_cast<uint8_t>(value >> 8);
                 *output++ = static_cast<uint8_t>(value >> 16);
@@ -974,44 +1357,83 @@ class SglangHashChain final : public HashChain {
                     *output++ = static_cast<uint8_t>(next_value >> 24);
                 }
             }
-            std::vector<uint8_t> input;
-            input.reserve((has_parent_ ? parent_.size() : 0) + encoded_.size());
-            if (has_parent_) {
-                input.insert(input.end(), parent_.begin(), parent_.end());
-            }
-            input.insert(input.end(), encoded_.begin(), encoded_.end());
-
-            HashBlock hashed;
-            if (std::string hash_error = Sha256(input, &hashed.digest);
-                !hash_error.empty()) {
-                sticky_error_ = std::move(hash_error);
-                if (error != nullptr) *error = sticky_error_;
-                return nullptr;
-            }
-            hashed.projected = ProjectSglangDigest(hashed.digest);
-            parent_ = hashed.digest;
-            has_parent_ = true;
-            computed_.push_back(std::move(hashed));
+#if CONDUCTOR_HAS_LOWLEVEL_SHA256
+            hash_error = Sha256(encoded_, &out->digest);
+#else
+            hash_error = Sha256Reuse(evp_.get(), encoded_, &out->digest);
+#endif
         }
-        return &computed_[index];
+        if (!hash_error.empty()) {
+            sticky_error_ = std::move(hash_error);
+            if (error != nullptr) *error = sticky_error_;
+            return false;
+        }
+        out->projected = ProjectSglangDigest(out->digest);
+        parent_ = out->digest;
+        has_parent_ = true;
+        if (event_seed_) {
+            // Event namespacing transforms the exported hash only. The
+            // next block must still chain from the unmodified digest.
+            std::array<uint8_t, 40> namespaced;
+            std::copy(event_seed_->begin(), event_seed_->end(),
+                      namespaced.begin());
+            for (size_t byte = 0; byte < sizeof(uint64_t); ++byte)
+                namespaced[32 + byte] = static_cast<uint8_t>(
+                    out->projected.value >> (56 - byte * 8));
+#if CONDUCTOR_HAS_LOWLEVEL_SHA256
+            auto ns_error = Sha256(namespaced, &out->digest);
+#else
+            auto ns_error = Sha256Reuse(evp_.get(), namespaced, &out->digest);
+#endif
+            if (!ns_error.empty()) {
+                sticky_error_ = std::move(ns_error);
+                if (error != nullptr) *error = sticky_error_;
+                return false;
+            }
+            out->projected = ProjectSglangDigest(out->digest);
+        }
+        return true;
     }
 
-   private:
+#if !CONDUCTOR_HAS_LOWLEVEL_SHA256
+    bool EnsureEvp() {
+        if (evp_) {
+            return true;
+        }
+        evp_ = EvpContext(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+        if (!evp_) {
+            sticky_error_ = "OpenSSL EVP MD context allocation failed";
+            return false;
+        }
+        return true;
+    }
+
+    using EvpContext = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+#endif
+
     std::span<const int32_t> token_ids_;
     size_t block_size_;
     size_t block_count_;
     bool bigram_;
     std::optional<std::string> cache_salt_;
+    std::optional<std::array<uint8_t, 32>> event_seed_;
     std::array<uint8_t, kSha256DigestSize> parent_{};
     bool has_parent_ = false;
-    std::vector<HashBlock> computed_;
+    // std::deque allocates lazily in fixed chunks and preserves pointer
+    // stability for every HashBlock* returned by At() across subsequent calls.
+    std::deque<HashBlock> computed_;
     std::vector<uint8_t> encoded_;
+#if !CONDUCTOR_HAS_LOWLEVEL_SHA256
+    EvpContext evp_{nullptr, EVP_MD_CTX_free};
+#endif
     std::string sticky_error_;
 };
 
 class SglangHashStrategy final : public HashStrategy {
    public:
-    explicit SglangHashStrategy(bool bigram) : bigram_(bigram) {}
+    SglangHashStrategy(bool bigram, HashDomain domain,
+                       std::optional<std::string> extra_key)
+        : bigram_(bigram), domain_(domain), extra_key_(std::move(extra_key)) {}
 
     std::string Compute(const ContextKey& context,
                         std::span<const int32_t> token_ids,
@@ -1020,16 +1442,11 @@ class SglangHashStrategy final : public HashStrategy {
         if (out == nullptr) return "hash output must not be null";
         out->clear();
         std::string error;
-        auto chain =
+        auto base_chain =
             CreateChain(context, token_ids, std::move(cache_salt), &error);
-        if (!chain) return error;
-        out->reserve(chain->BlockCount());
-        for (size_t index = 0; index < chain->BlockCount(); ++index) {
-            const auto* block = chain->At(index, &error);
-            if (block == nullptr) return error;
-            out->push_back(*block);
-        }
-        return "";
+        if (!base_chain) return error;
+        auto* chain = static_cast<SglangHashChain*>(base_chain.get());
+        return chain->ComputeAll(out);
     }
 
     std::unique_ptr<HashChain> CreateChain(
@@ -1042,12 +1459,39 @@ class SglangHashStrategy final : public HashStrategy {
             if (error != nullptr) *error = std::move(validation);
             return nullptr;
         }
-        return std::make_unique<SglangHashChain>(
-            context, token_ids, std::move(cache_salt), bigram_);
+        std::optional<std::array<uint8_t, 32>> root, event_seed;
+        if (domain_ == HashDomain::kSglangStorage) {
+            if (auto hash_error = SglangNamespaceSeed(
+                    "sglang-cache-namespace-v1", extra_key_, cache_salt, &root);
+                !hash_error.empty()) {
+                if (error != nullptr) *error = std::move(hash_error);
+                return nullptr;
+            }
+            cache_salt.reset();
+        } else if (domain_ != HashDomain::kRaw) {
+            const auto event_key =
+                domain_ == HashDomain::kSglangEvent && context.lora_name.empty()
+                    ? std::optional<std::string>{}
+                    : extra_key_;
+            if (auto hash_error = SglangNamespaceSeed(
+                    "sglang-kv-event-namespace-v1", event_key,
+                    domain_ == HashDomain::kSglangDynamo ? cache_salt
+                                                         : std::nullopt,
+                    &event_seed);
+                !hash_error.empty()) {
+                if (error != nullptr) *error = std::move(hash_error);
+                return nullptr;
+            }
+        }
+        return std::make_unique<SglangHashChain>(context, token_ids,
+                                                 std::move(cache_salt), bigram_,
+                                                 root, event_seed);
     }
 
    private:
     bool bigram_ = false;
+    HashDomain domain_;
+    std::optional<std::string> extra_key_;
 };
 
 }  // namespace
@@ -1127,8 +1571,9 @@ std::string ValidateHashProfile(const HashProfile& profile) {
     return "";
 }
 
-std::unique_ptr<HashStrategy> CreateHashStrategy(const HashProfile& profile,
-                                                 std::string* error) {
+std::unique_ptr<HashStrategy> CreateHashStrategy(
+    const HashProfile& profile, std::string* error, HashDomain domain,
+    std::optional<std::string> extra_key, VllmExtraKeyFormat extra_key_format) {
     const std::string validation_error =
         ValidateResolvedHashProfileShape(profile);
     if (error != nullptr) {
@@ -1137,9 +1582,27 @@ std::unique_ptr<HashStrategy> CreateHashStrategy(const HashProfile& profile,
     if (!validation_error.empty()) {
         return nullptr;
     }
+    if (domain != HashDomain::kRaw && domain != HashDomain::kSglangStorage &&
+        domain != HashDomain::kSglangEvent &&
+        domain != HashDomain::kSglangDynamo) {
+        if (error != nullptr) *error = "unsupported hash domain";
+        return nullptr;
+    }
+    if (domain != HashDomain::kRaw) {
+        if (profile.strategy != "sglang" &&
+            profile.strategy != "sglang_bigram") {
+            if (error != nullptr)
+                *error = "SGLang domain requires SGLang strategy";
+            return nullptr;
+        }
+        if (extra_key && !IsValidUtf8(*extra_key)) {
+            if (error != nullptr) *error = "extra_key must contain valid UTF-8";
+            return nullptr;
+        }
+    }
     if (profile.strategy == "sglang" || profile.strategy == "sglang_bigram") {
-        return std::make_unique<SglangHashStrategy>(profile.strategy ==
-                                                    "sglang_bigram");
+        return std::make_unique<SglangHashStrategy>(
+            profile.strategy == "sglang_bigram", domain, std::move(extra_key));
     }
     const VllmValueCodec* codec = CodecForAlgorithm(profile.algorithm);
     if (codec == nullptr) {
@@ -1149,7 +1612,15 @@ std::unique_ptr<HashStrategy> CreateHashStrategy(const HashProfile& profile,
         return nullptr;
     }
     return std::make_unique<VllmV1HashStrategy>(
-        codec, DecodeRootDigest(profile.root_digest));
+        codec, extra_key_format == VllmExtraKeyFormat::kTagged,
+        DecodeRootDigest(profile.root_digest));
+}
+
+bool DependsOnExtraKeyFormat(const HashProfile& profile,
+                             const ContextKey& context,
+                             const std::optional<std::string>& cache_salt) {
+    return profile.strategy == "vllm_v1" && context.lora_name.empty() &&
+           cache_salt.has_value() && !cache_salt->empty();
 }
 
 std::string DigestToHex(const std::array<uint8_t, 32>& digest) {

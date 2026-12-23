@@ -60,12 +60,6 @@ bool stream_is_capturing(cudaStream_t stream) {
     return status != cudaStreamCaptureStatusNone;
 }
 
-constexpr int kTopkShadowMaxTokens = 1024;
-constexpr int kTopkShadowMaxTopk = 32;
-constexpr int kTopkShadowSlots = kEpDispatchSlots;
-constexpr size_t kTopkShadowBytes = static_cast<size_t>(kTopkShadowMaxTokens) *
-                                    kTopkShadowMaxTopk * sizeof(int64_t);
-
 int validate_rank(int rank, int num_ranks) {
     if (num_ranks <= 0 || num_ranks > MAX_QP_COUNT || rank < 0 ||
         rank >= num_ranks) {
@@ -79,18 +73,6 @@ int64_t validate_buffer_size(int64_t num_ep_buffer_bytes) {
         throw std::invalid_argument("EP buffer size must be positive");
     }
     return num_ep_buffer_bytes;
-}
-
-int64_t* topk_shadow(void* workspace, int shadow_slot, int capacity_experts) {
-    const size_t workspace_bytes = static_cast<size_t>(NUM_WORKSPACE_BYTES);
-    const size_t counter_bytes =
-        2 * static_cast<size_t>(capacity_experts) * sizeof(int);
-    const size_t shadow_pool_bytes =
-        static_cast<size_t>(kTopkShadowSlots) * kTopkShadowBytes;
-    EP_HOST_ASSERT(shadow_pool_bytes <= workspace_bytes &&
-                   counter_bytes <= workspace_bytes - shadow_pool_bytes);
-    auto* base = reinterpret_cast<uint8_t*>(workspace) + counter_bytes;
-    return reinterpret_cast<int64_t*>(base + shadow_slot * kTopkShadowBytes);
 }
 
 }  // namespace
@@ -778,11 +760,6 @@ MooncakeEpBuffer::dispatch(
     int current_buffer_idx = buffer_idx;
     auto buffer = layout.buffers[current_buffer_idx];
     auto next_buffer = layout.buffers[buffer_idx ^= 1];
-    int shadow_slot;
-    {
-        std::lock_guard<std::mutex> lock(buffer_mutex);
-        shadow_slot = dispatch_slots.take(packed_recv_src_info_ptr);
-    }
 
     // Wait previous tasks to be finished
     // NOTES: the hook mode will always use the default stream, whose native
@@ -818,14 +795,6 @@ MooncakeEpBuffer::dispatch(
                        "TMA requires the number of tokens to be multiple of 4");
         EP_HOST_ASSERT(packed_recv_x_scales != nullptr);
     }
-    EP_HOST_ASSERT(num_topk <= kTopkShadowMaxTopk);
-    if (num_tokens > 0) {
-        CUDA_CHECK(cudaMemcpyAsync(
-            topk_shadow(workspace, shadow_slot, capacity_experts), topk_idx,
-            static_cast<size_t>(num_tokens) * num_topk * sizeof(int64_t),
-            cudaMemcpyDeviceToDevice, launch_stream));
-    }
-
     int64_t timeout_ticks =
         timeout_us == -1 ? -1
                          : (int64_t)clock_rate_khz * (int64_t)timeout_us / 1000;
@@ -950,14 +919,6 @@ MooncakeEpBuffer::combine(uint64_t x_ptr, uint64_t topk_idx_ptr,
              ? 2 * static_cast<size_t>(capacity_ranks) * sizeof(int32_t)
              : 0);
     EP_HOST_ASSERT(required_bytes <= static_cast<size_t>(num_ep_buffer_bytes));
-    int shadow_slot;
-    {
-        std::lock_guard<std::mutex> lock(buffer_mutex);
-        shadow_slot = dispatch_slots.find(src_info_ptr);
-    }
-    EP_HOST_ASSERT(shadow_slot >= 0 &&
-                   "the combine handle must come from one of the last "
-                   "kEpDispatchSlots dispatches on this buffer");
     int current_buffer_idx = buffer_idx;
     auto buffer = layout.buffers[current_buffer_idx];
     auto next_buffer = layout.buffers[buffer_idx ^= 1];
@@ -988,14 +949,12 @@ MooncakeEpBuffer::combine(uint64_t x_ptr, uint64_t topk_idx_ptr,
 
     // Kernel launch
     auto launcher = [=](int phases) {
-        auto* kernel_topk_idx =
-            topk_shadow(workspace, shadow_slot, capacity_experts);
         mooncake::combine(
             combined_x, active_ranks, gdr_buffer,
             buffer.rdma_send_signal_buffer, buffer.rdma_recv_signal_buffer,
             buffer.rdma_send_data_buffer, buffer.rdma_recv_data_buffer,
             raddrs_ptr, rkeys_ptr, qp_devctxs_ptr, nvlink_avail, ipc_ptrs, x,
-            kernel_topk_idx, topk_weights, src_info, layout_range,
+            topk_idx, topk_weights, src_info, layout_range,
             next_buffer.rdma_recv_signal_buffer, num_combined_tokens, hidden,
             num_max_dispatch_tokens_per_rank, num_topk, num_experts, rank,
             num_ranks, qp_num_ranks, workspace, launch_stream, timeout_ticks,

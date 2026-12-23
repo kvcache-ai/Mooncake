@@ -16,6 +16,11 @@ eviction_ratio: 0.1
 # usage-ratio eviction; allocation-failure-triggered eviction remains enabled.
 eviction_high_watermark_ratio: 1.0
 
+# Per-kind KV cache eviction. Empty keeps every kind on NORMAL.
+# Kinds: UNSPECIFIED, FULL, SWA, DSA, INDEXER, MLA, MAMBA, LINEAR.
+# Controls: NORMAL, DEFER, PROTECT.
+# kv_cache_kind_evict: "MAMBA=PROTECT,INDEXER=DEFER,SWA=DEFER"
+
 # Per-tenant eviction watermark, as a fraction of each tenant's OWN effective
 # quota. Defaults to 0.9 in code, mirroring eviction_high_watermark_ratio; set
 # 0.0 to disable the pass and keep the historical behaviour.
@@ -60,6 +65,8 @@ enable_oplog_snapshot: false
 snapshot_chunk_object_count: 1000000
 # Batch standby base polling/retry delay in milliseconds
 oplog_poll_interval_ms: 1000
+# Maximum durable batch records fetched by one standby poll
+oplog_standby_max_batches_per_poll: 256
 # Maximum consecutive retryable batch-standby failure window in seconds
 batch_oplog_retry_timeout_sec: 180
 
