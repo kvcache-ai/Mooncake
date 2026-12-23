@@ -979,6 +979,51 @@ TEST_F(MasterServiceSSDTest, UnmountGateForOneClientDoesNotBlockOtherClients) {
     EXPECT_TRUE(notify_a.get().has_value());
 }
 
+TEST_F(MasterServiceSSDTest, ExpiredColdPutReusesFullSsdReservationOnce) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.put_start_discard_timeout_sec = 0;
+    MasterService service(config);
+    const UUID owner{1, 1};
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "owner"));
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 400));
+    const std::vector<WeightAffinityMappingEntry> layout{
+        {"key", 400, "key"}, {"other", 400, "other"}};
+    auto importing = service.BeginWeightImport({
+        .identity = {"default", "test", "model", "rev", 1},
+        .payload_group_id = {},
+        .expected_payload_count = 2,
+        .expected_logical_bytes = 800,
+        .policy = WeightStoragePolicy{.preferred_residency =
+                                          WeightResidencyState::COLD},
+        .affinity_summary = {.affinity_count = 2,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(importing);
+    auto put = [&](const std::string& key) {
+        ReplicateConfig request;
+        request.data_type = ObjectDataType::WEIGHT;
+        request.group_ids =
+            std::vector<std::string>{importing->manifest.payload_group_id};
+        request.residency_affinity_ids = std::vector<std::string>{key};
+        return service.PutStart(owner, key, TenantId::Default(), 400, request);
+    };
+    auto first = put("key");
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->size(), 1u);
+    // No PutEnd. The second PutStart must reuse the entire expired charge.
+    auto retry = put("key");
+    ASSERT_TRUE(retry) << static_cast<int>(retry.error());
+    ASSERT_EQ(retry->size(), 1u);
+    EXPECT_NE(first->front().id, retry->front().id);
+    // Destroying the old collector must not refund the replacement.
+    auto other = put("other");
+    ASSERT_FALSE(other);
+    EXPECT_EQ(other.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+}
+
 TEST_F(MasterServiceSSDTest, ColdPutRechecksEndpointAfterMountChange) {
     auto service = CreateSsdAwareOffloadService();
     const UUID first{1, 1}, blocker{1, 2}, owner{1, 3};

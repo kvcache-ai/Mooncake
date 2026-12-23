@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -222,6 +223,44 @@ class EvictorTest : public ::testing::Test {
     FakeReclaimer reclaimer_;
     RecordingObserver observer_;
 };
+
+TEST_F(EvictorTest, ObserverFailureUnlocksBeforeFreeingDetachedBuffer) {
+    struct Probe : metadata::NamespaceObserver, eviction::EvictionObserver {
+        void OnApplied(const eviction::ObjectView&,
+                       const eviction::Effect&) override {
+            throw std::runtime_error("injected observer failure");
+        }
+        void OnWriteRelease(const TenantId&,
+                            const route::WriteGuard&) override {
+            ++releases;
+            EXPECT_EQ(allocator->size(), 128u);
+        }
+        std::shared_ptr<OffsetBufferAllocator> allocator;
+        int releases = 0;
+    } probe;
+    probe.allocator = allocator_;
+    metadata::NamespaceTable namespaces([&](const TenantId& tenant) {
+        return std::make_unique<metadata::Namespace>(tenant, nullptr, nullptr,
+                                                     nullptr, &probe);
+    });
+    auto& ns = namespaces.GetOrCreate(TenantId("a"));
+    {
+        auto guard = ns.objects.WriteKey("key");
+        std::vector<Replica> replicas;
+        replicas.emplace_back(allocator_->allocate(128),
+                              ReplicaStatus::COMPLETE);
+        (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
+                            std::move(replicas), std::nullopt, false,
+                            ObjectDataType::UNKNOWN);
+        SetDeadline(guard.metadata(), Clock::now() - seconds(20));
+    }
+    const auto before = probe.releases;
+    eviction::Evictor evictor(namespaces, policy_, reclaimer_, {&probe});
+    const ObjectGoal goal{.target_ratio = 1, .min_ratio = 1};
+    EXPECT_THROW(evictor.Run(Scope::All(), goal), std::runtime_error);
+    EXPECT_GT(probe.releases, before);
+    EXPECT_EQ(allocator_->size(), 0u);
+}
 
 // Each namespace gives up its own share first, however much older another
 // namespace's objects are.

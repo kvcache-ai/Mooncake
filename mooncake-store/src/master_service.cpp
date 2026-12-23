@@ -2043,10 +2043,10 @@ void MasterService::EvictManagedWeightMembersToCold(
         if (!effect) {
             break;
         }
+        detached = std::move(effect->detached);
         if (effect->needs_teardown) {
             reclaimer.TearDown(*ns, *hold, release);
         }
-        detached = std::move(effect->detached);
     }
 }
 
@@ -7580,6 +7580,8 @@ MasterService::BatchEvictLocalDiskBuckets(
         keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
 
         std::shared_lock state_lock(master_state_mutex_);
+        // Storage detached from any victim must outlive every bucket guard.
+        std::vector<DeferredRelease> releases;
         std::deque<MetadataAccessorRW> victims;
         for (const auto& [tenant, key] : keys) {
             auto* ns = namespaces_.Lookup(tenant);
@@ -7615,16 +7617,16 @@ MasterService::BatchEvictLocalDiskBuckets(
             return JournalLocalDiskBucketEviction(victims, target,
                                                   std::move(removed_ids));
         }
-        // A bucket holds several slots. Release storage only after the last
-        // victim has unlocked, including invalid survivors torn down here.
-        std::vector<DeferredRelease> releases;
         releases.reserve(victims.size());
         for (auto& victim : victims) {
+            struct SaveRelease {
+                std::vector<DeferredRelease>& out;
+                DeferredRelease& release;
+                ~SaveRelease() { out.emplace_back(std::move(release)); }
+            } save_release{releases, victim.Release()};
             EraseReplicasWithCacheTotalAccounting(victim, target);
             if (!victim.Get().IsValid()) victim.Erase();
-            releases.emplace_back(std::move(victim.Release()));
         }
-        victims.clear();
         return {};
     };
 

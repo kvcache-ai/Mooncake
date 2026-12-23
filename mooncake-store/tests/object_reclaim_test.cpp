@@ -273,7 +273,7 @@ TEST_F(ObjectReclaimTest, MovingCollectorPreservesLedgerAndSweepBatch) {
     const UUID client{11, 22};
     ASSERT_EQ(local.RegisterClient(client, "endpoint"), ErrorCode::OK);
     ASSERT_TRUE(local.ReportCapacity(client, 1024));
-    ASSERT_TRUE(local.TryReserveColdWrite(client, 512));
+    ASSERT_TRUE(local.TryReserveColdWrite(client, 768));
     DiscardedReplicaQueue queue;
     DiscardedReplicaQueue::Batch batch;
     const DiscardedReplicaQueue::TimePoint now{};
@@ -290,16 +290,47 @@ TEST_F(ObjectReclaimTest, MovingCollectorPreservesLedgerAndSweepBatch) {
             first.DelayExpired({nullptr, &local}, hold.key(), make_group(),
                                queue, now, &batch);
             first.Delay({}, hold.key(), make_group(), queue, now + 1s);
+            EXPECT_EQ(local.GetUsage(client)->used_bytes, 256);
             moved.emplace(std::move(first));
         }
         EXPECT_TRUE(batch.empty());
-        EXPECT_EQ(local.GetUsage(client)->used_bytes, 512);
+        EXPECT_EQ(local.GetUsage(client)->used_bytes, 256);
+        moved->Add({}, "other", make_group());
+        EXPECT_EQ(local.GetUsage(client)->used_bytes, 0);
     }
     EXPECT_EQ(local.GetUsage(client)->used_bytes, 0);
     ASSERT_EQ(batch.size(), 2u);
     queue.Push(std::move(batch));
     queue.DrainAll();
     EXPECT_EQ(local.GetUsage(client)->used_bytes, 0);
+}
+
+TEST_F(ObjectReclaimTest, LocalReleaseAllowsImmediateReuseWithoutDoubleRefund) {
+    LocalSsdManager local;
+    const UUID owner{11, 22};
+    ASSERT_EQ(local.RegisterClient(owner, "endpoint"), ErrorCode::OK);
+    ASSERT_TRUE(local.ReportCapacity(owner, 512));
+    ASSERT_TRUE(local.TryReserveColdWrite(owner, 512));
+    DiscardedReplicaQueue queue;
+    auto group = [&] {
+        std::vector<Replica> replicas;
+        replicas.emplace_back(owner, 256, "endpoint", ReplicaStatus::COMPLETE);
+        return replicas;
+    };
+    {
+        DeferredRelease release;
+        release.Add({nullptr, &local}, "key", group());
+        ASSERT_EQ(local.GetUsage(owner)->used_bytes, 256);
+        ASSERT_TRUE(local.TryReserveColdWrite(owner, 256));
+        EXPECT_EQ(local.GetUsage(owner)->used_bytes, 512);
+        release.Delay({}, "other", group(), queue,
+                      DiscardedReplicaQueue::TimePoint{});
+        ASSERT_EQ(local.GetUsage(owner)->used_bytes, 256);
+        ASSERT_TRUE(local.TryReserveColdWrite(owner, 256));
+        EXPECT_EQ(local.GetUsage(owner)->used_bytes, 512);
+    }
+    queue.DrainAll();
+    EXPECT_EQ(local.GetUsage(owner)->used_bytes, 512);
 }
 
 class DfsReleaseTest : public ObjectReclaimTest,
@@ -403,6 +434,39 @@ TEST_P(DfsReleaseTest, ExpiryFreesExactExtentOnceAndPreservesDeadline) {
     EXPECT_EQ(duplicate.error().code, bucket ? ErrorCode::OBJECT_ALREADY_EXISTS
                                              : ErrorCode::NO_AVAILABLE_HANDLE);
     manager.FreeReplicas("key", replacement);
+}
+
+TEST_P(DfsReleaseTest, MovedCollectorFreesEachExpiredKey) {
+    DiscardedReplicaQueue queue;
+    constexpr size_t size = 16384;  // Two reservations fill the shard.
+    const std::vector<std::string> keys{"first", "second"};
+    {
+        DeferredRelease release;
+        for (const auto& key : keys) {
+            auto hold = ns.objects.WriteKey(key);
+            auto descriptor = manager.Allocate(key, size);
+            ASSERT_TRUE(descriptor);
+            std::vector<Replica> replicas;
+            replicas.emplace_back(*descriptor, ReplicaStatus::PROCESSING);
+            release.DelayExpired({&manager, nullptr}, key, std::move(replicas),
+                                 queue, DiscardedReplicaQueue::TimePoint{});
+        }
+        DeferredRelease moved(std::move(release));
+    }
+    // Both reservations must be reusable even before the grace queue drains.
+    std::vector<std::vector<Replica>> replacements(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        auto descriptor = manager.Allocate(keys[i], size);
+        ASSERT_TRUE(descriptor) << keys[i];
+        replacements[i].emplace_back(*descriptor, ReplicaStatus::PROCESSING);
+    }
+    queue.DrainAll();
+    for (const auto& key : keys) {
+        EXPECT_FALSE(manager.Allocate(key, size));
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        manager.FreeReplicas(keys[i], replacements[i]);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(Allocators, DfsReleaseTest,

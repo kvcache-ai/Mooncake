@@ -17,22 +17,27 @@ struct ReleaseTarget {
     LocalSsdManager* local = nullptr;
 };
 
-// One key per collector. Declare it before the write guard. Managers and
-// any destination batch must outlive the collector. Only in-memory DFS
-// bookkeeping that serializes same-key reuse may run under the key lock.
+// Declare before the write guards. All groups share the same managers and
+// destination queue/batch, which must outlive the collector. Only in-memory
+// reservation accounting (DFS and local SSD usage) runs under the key lock.
 class DeferredRelease {
    public:
     DeferredRelease() = default;
     DeferredRelease(DeferredRelease&& other) noexcept;
     DeferredRelease(const DeferredRelease&) = delete;
     DeferredRelease& operator=(const DeferredRelease&) = delete;
-    ~DeferredRelease();
+    ~DeferredRelease() {
+        if (!expired_shards_.empty() || !delayed_.empty()) {
+            Flush();
+        }
+    }
 
     void Add(ReleaseTarget target, const std::string& key,
              std::vector<Replica> replicas);
 
     // A replacement can immediately allocate this key again. Retire its
-    // old DFS reservation before that allocation, even with a grace period.
+    // old DFS and local SSD reservations before that allocation, even with a
+    // grace period.
     void Delay(ReleaseTarget target, const std::string& key,
                std::vector<Replica> replicas, DiscardedReplicaQueue& queue,
                DiscardedReplicaQueue::TimePoint deadline,
@@ -53,17 +58,20 @@ class DeferredRelease {
 
    private:
     void Bind(ReleaseTarget target);
-    void Stage(DiscardedReplicaQueue::Batch& groups,
-               std::vector<Replica> replicas, DiscardedReplicaQueue& queue,
+    void Stage(std::vector<Replica> replicas, DiscardedReplicaQueue& queue,
                DiscardedReplicaQueue::TimePoint deadline,
                DiscardedReplicaQueue::Batch* batch);
     void ReleaseLocal(const std::vector<Replica>& replicas) const;
+    void Flush();
 
     ReleaseTarget target_;
-    // Shards await one exact free. Other entries already gave back their
-    // reservation.
-    std::string dfs_key_;
-    DiscardedReplicaQueue::Batch expired_shards_;
+    // Each shard free needs the key that owns the exact extent. Splicing
+    // delayed_ on a collector move preserves the group iterators.
+    struct ExpiredShard {
+        std::string key;
+        DiscardedReplicaQueue::Batch::iterator group;
+    };
+    std::vector<ExpiredShard> expired_shards_;
     std::vector<Replica> immediate_;
     std::shared_ptr<std::vector<Replica>> source_;
     DiscardedReplicaQueue::Batch delayed_;

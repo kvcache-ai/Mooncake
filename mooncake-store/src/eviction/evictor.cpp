@@ -250,37 +250,30 @@ class Evictor::Pass {
     // Reclaims the object `hold` holds, met on the walk in `entry` or, with
     // no entry, in the fallback, and frees what that took once the lock is
     // let go.
-    void Evict(std::optional<route::WriteGuard> hold, const Entry* entry) {
-        if (!hold) {
+    void Evict(std::optional<route::WriteGuard> incoming, const Entry* entry) {
+        if (!incoming) {
             return;
         }
-        // Freed as this returns, after the lock is let go.
-        DeferredRelease release;
-        const std::vector<Replica> detached =
-            EvictLocked(*hold, entry, release);
-        hold.reset();
-    }
-
-    // Reclaims the object `hold` holds if it qualifies, tears it down if that
-    // left it nothing valid, and returns the replicas it took.
-    std::vector<Replica> EvictLocked(const route::WriteGuard& hold,
-                                     const Entry* entry,
-                                     DeferredRelease& release) {
+        // Both owners must outlive the guard even if an observer or teardown
+        // unwinds after Apply detached replicas.
+        std::optional<DeferredRelease> release;
+        tl::expected<Effect, ErrorCode> effect;
+        auto hold = std::move(*incoming);
         ++report_.visited;
         // Outside the cursor's selected rank range or no longer the same
         // entry: releasing the lock refiles the current publication.
         if (entry != nullptr && !cursor_.StillAt(hold, *entry)) {
             Skip(hold, SkipReason::kMoved);
-            return {};
+            return;
         }
         auto plan = Judge(hold, /*fallback=*/entry == nullptr);
         if (!plan) {
-            return {};
+            return;
         }
-        auto effect = evictor_.reclaimer_.Apply(ns_, hold, *plan, report_);
+        effect = evictor_.reclaimer_.Apply(ns_, hold, *plan, report_);
         if (!effect) {
             report_.stopped = true;
-            return {};
+            return;
         }
         report_.Add(*effect);
         // One that also released memory is in evicted_objects already.
@@ -295,9 +288,8 @@ class Evictor::Pass {
             }
         }
         if (effect->needs_teardown) {
-            evictor_.reclaimer_.TearDown(ns_, hold, release);
+            evictor_.reclaimer_.TearDown(ns_, hold, release.emplace());
         }
-        return std::move(effect->detached);
     }
 
     // The plan for the object `hold` holds, or why it is skipped. An object
