@@ -61,6 +61,7 @@ const static std::string GPU_PREFIX = "maca:";
 
 #define CU_MEMORYTYPE_HOST mcMemoryTypeHost
 #define CU_MEMORYTYPE_DEVICE mcMemoryTypeDevice
+#define CU_MEMORYTYPE_UNIFIED mcMemoryTypeUnified
 #define CU_POINTER_ATTRIBUTE_MEMORY_TYPE mcPointerAttributeMemoryType
 #define CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL mcPointerAttributeDevice
 #define CU_POINTER_ATTRIBUTE_RANGE_START_ADDR mcPointerAttributeRangeStartAddr
@@ -136,6 +137,7 @@ static inline CUresult cuGetErrorString(CUresult error, const char **err_str) {
 #define cudaMemsetAsync mcMemsetAsync
 #define cudaMemoryTypeDevice mcMemoryTypeDevice
 #define cudaMemoryTypeHost mcMemoryTypeHost
+#define cudaMemoryTypeUnified mcMemoryTypeUnified
 #define cudaMemoryTypeUnregistered mcMemoryTypeUnregistered
 #define cudaPointerAttributes mcPointerAttribute_t
 #define cudaPointerGetAttributes mcPointerGetAttributes

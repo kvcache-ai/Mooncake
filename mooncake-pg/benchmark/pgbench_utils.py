@@ -240,7 +240,14 @@ def humanize_number(value: int) -> str:
     return f"{val:.0f}{suffixes[idx]}"
 
 
-def format_header(report_cputime: bool, report_timestamps: bool) -> str:
+def format_header(
+    report_cputime: bool, report_timestamps: bool, report_percentiles: bool = False
+) -> str:
+    percentile_labels = percentile_units = ""
+    if report_percentiles:
+        labels = ("oop_p50", "oop_p95", "in_place_p50", "in_place_p95")
+        percentile_labels = "".join(f"  {label:>12s}" for label in labels)
+        percentile_units = "".join(f"  {'(us)':>12s}" for _ in labels)
     ts_lbl = "timestamp" if report_timestamps else ""
     ts_pad = 19 if report_timestamps else 0
     ts_fmt = "%Y-%m-%d %H:%M:%S" if report_timestamps else ""
@@ -251,10 +258,10 @@ def format_header(report_cputime: bool, report_timestamps: bool) -> str:
         f"# {'':10s}  {'':12s}  {'':8s}  {'':6s}  {'':6s}           out-of-place                       in-place          "
     )
     lines.append(
-        f"# {'size':10s}  {'count':12s}  {'type':8s}  {'redop':6s}  {'root':6s}  {time_label:>7s}  {'algbw':6s}  {'busbw':6s}  {'#wrong':6s}  {time_label:>7s}  {'algbw':6s}  {'busbw':6s}  {'#wrong':6s} {ts_lbl:>{ts_pad}s}"
+        f"# {'size':10s}  {'count':12s}  {'type':8s}  {'redop':6s}  {'root':6s}  {time_label:>7s}  {'algbw':6s}  {'busbw':6s}  {'#wrong':6s}  {time_label:>7s}  {'algbw':6s}  {'busbw':6s}  {'#wrong':6s}{percentile_labels} {ts_lbl:>{ts_pad}s}"
     )
     lines.append(
-        f"# {'(B)':10s}  {'(elements)':12s}  {'':8s}  {'':6s}  {'':6s}  {'(us)':>7s}  {'(GB/s)':6s}  {'(GB/s)':6s}  {'':6s}  {'(us)':>7s}  {'(GB/s)':6s}  {'(GB/s)':6s}  {'':6s} {ts_fmt:>{ts_pad}s}"
+        f"# {'(B)':10s}  {'(elements)':12s}  {'':8s}  {'':6s}  {'':6s}  {'(us)':>7s}  {'(GB/s)':6s}  {'(GB/s)':6s}  {'':6s}  {'(us)':>7s}  {'(GB/s)':6s}  {'(GB/s)':6s}  {'':6s}{percentile_units} {ts_fmt:>{ts_pad}s}"
     )
     return "\n".join(lines)
 
@@ -268,6 +275,7 @@ def format_result_line(
     oop: Optional[Tuple[float, float, float, int]],
     inp: Optional[Tuple[float, float, float, int]],
     report_timestamps: bool,
+    percentiles: Optional[Tuple[float, float, float, float]] = None,
 ) -> str:
     size_str = humanize_number(size_bytes)
     count_str = humanize_number(count)
@@ -287,6 +295,8 @@ def format_result_line(
 
     line += _body(oop)
     line += _body(inp)
+    if percentiles is not None:
+        line += "".join(f"  {value:12.2f}" for value in percentiles)
 
     if report_timestamps:
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")

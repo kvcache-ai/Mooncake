@@ -2,10 +2,8 @@ use crate::buffer_pool;
 
 #[path = "tensor.rs"]
 mod tensor;
-#[path = "tensor_parallel.rs"]
-mod tensor_parallel;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::slice;
@@ -19,14 +17,15 @@ use mooncake_store_client::{
     MultiBufferPutRequest, ObjectRef, OperationTracker, PutFromRequest, PutRequest,
     ReadQueryResultCache, ReplicationPolicy, RouteControlMode,
 };
+use mooncake_store_core::hugepage::PageMode;
 use mooncake_store_core::{
-    ClientLifecycleState, NamespaceScope, ObjectRoute, SegmentAnnouncement, SegmentName, StoreError,
+    ClientLifecycleState, NamespaceScope, ObjectKey, ObjectRoute, SegmentAnnouncement, SegmentName,
+    StoreError,
 };
 use mooncake_store_rs_runtime::{
-    allocate_shared_region, allocate_shared_region_with_options, finalize_real_dispatcher_setup,
-    free_shared_region, CompatNamespaceScope, CompatObjectScope, CompatRuntimeArgs,
-    CompatSetupArgs, CompatTimeoutConfig, DummySession, StoreDispatcher,
-    DEFAULT_COMPAT_WORKER_SCOPE,
+    allocate_shared_region_with_mode, finalize_real_dispatcher_setup, free_shared_region,
+    CompatNamespaceScope, CompatObjectScope, CompatRuntimeArgs, CompatSetupArgs,
+    CompatTimeoutConfig, DummySession, StoreDispatcher, DEFAULT_COMPAT_WORKER_SCOPE,
 };
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -99,6 +98,7 @@ struct PyMooncakeDistributedStore {
 struct PyMooncakeHostMemAllocator {
     use_hugepage: Option<bool>,
     hugepage_size: Option<usize>,
+    madv_hugepage: Option<bool>,
 }
 
 #[pymethods]
@@ -149,12 +149,13 @@ impl PyMooncakeDistributedStore {
         expires_at_ms = None,
         use_hugepage = None,
         hugepage_size = None,
+        madv_hugepage = None,
         eviction_high_watermark_percent = None,
         eviction_low_watermark_percent = None,
         max_pending_publications = None,
         max_pending_publication_bytes = None,
         route_control = "embedded_wrh"
-    ), text_signature = "(local_hostname, transport_metadata_url, global_segment_size, local_buffer_size, protocol='tcp', rdma_devices='', metadata_url='', *, stable_id=None, initial_state='active', tenant='default', domain=None, object_set=None, labels=None, routed_writes=False, replica_count=1, route_topk=2, keyspace=None, worker_scope=None, transport_rpc_port=None, transport_backend=None, local_segment_name=None, expires_at_ms=None, use_hugepage=None, hugepage_size=None, eviction_high_watermark_percent=None, eviction_low_watermark_percent=None, max_pending_publications=None, max_pending_publication_bytes=None, route_control='embedded_wrh')")]
+    ), text_signature = "(local_hostname, transport_metadata_url, global_segment_size, local_buffer_size, protocol='tcp', rdma_devices='', metadata_url='', *, stable_id=None, initial_state='active', tenant='default', domain=None, object_set=None, labels=None, routed_writes=False, replica_count=1, route_topk=2, keyspace=None, worker_scope=None, transport_rpc_port=None, transport_backend=None, local_segment_name=None, expires_at_ms=None, use_hugepage=None, hugepage_size=None, madv_hugepage=None, eviction_high_watermark_percent=None, eviction_low_watermark_percent=None, max_pending_publications=None, max_pending_publication_bytes=None, route_control='embedded_wrh')")]
     #[allow(clippy::too_many_arguments)]
     fn setup(
         &mut self,
@@ -182,6 +183,7 @@ impl PyMooncakeDistributedStore {
         expires_at_ms: Option<u64>,
         use_hugepage: Option<bool>,
         hugepage_size: Option<usize>,
+        madv_hugepage: Option<bool>,
         eviction_high_watermark_percent: Option<u8>,
         eviction_low_watermark_percent: Option<u8>,
         max_pending_publications: Option<usize>,
@@ -192,6 +194,9 @@ impl PyMooncakeDistributedStore {
         let route_control = parse_route_control_arg(route_control)?;
         let worker_scope = resolve_real_worker_scope(keyspace.as_deref(), worker_scope.as_deref());
         let compat_scope = keyspace.clone().unwrap_or_else(|| "default".to_string());
+        let (nof_targets, nof_replica_count) =
+            run_without_gil(crate::nof::targets_from_env).map_err(store_error_to_py)?;
+        let has_nof_targets = !nof_targets.is_empty();
         let runtime = CompatRuntimeArgs {
             setup: CompatSetupArgs {
                 local_hostname: local_hostname.to_string(),
@@ -219,6 +224,7 @@ impl PyMooncakeDistributedStore {
                 expires_at_ms,
                 use_hugepage,
                 hugepage_size_bytes: hugepage_size,
+                madv_hugepage,
                 timeouts: None,
                 cold_tier_targets: None,
             },
@@ -226,7 +232,7 @@ impl PyMooncakeDistributedStore {
             initial_state,
             route_control,
         }
-        .build()
+        .build_with_nof_targets(nof_targets, nof_replica_count)
         .map_err(store_error_to_py)?;
         let stable_id = runtime.stable_id.clone();
         let lease_ttl_ms = runtime.lease_ttl_ms;
@@ -241,6 +247,16 @@ impl PyMooncakeDistributedStore {
         .map_err(store_error_to_py)?;
         finalize_real_dispatcher_setup(&dispatcher, initial_state, lease_ttl_ms)
             .map_err(store_error_to_py)?;
+        if has_nof_targets && initial_state == ClientLifecycleState::Active {
+            let timeout = dispatcher.startup_timeout();
+            let result = run_without_gil(|| {
+                dispatcher.run(move |client| client.wait_for_nof_targets_ready(timeout))
+            });
+            if let Err(error) = result {
+                allow_threads_ungil(move || StoreBackend::Real(dispatcher).close());
+                return Err(store_error_to_py(error));
+            }
+        }
         self.replace_backend(StoreBackend::Real(dispatcher));
         Ok(0)
     }
@@ -266,6 +282,114 @@ impl PyMooncakeDistributedStore {
         if let Some(backend) = self.backend.take() {
             allow_threads_ungil(move || backend.close());
         }
+    }
+
+    #[pyo3(signature = (key, value, *, tenant=None, replica_count=None, preferred_segment=None, preferred_segments=None, preferred_storage_owner=None, preferred_storage_owners=None, prefer_local=true, prefer_alloc_in_same_node=false, with_soft_pin=false, group_ids=None, data_type="weight"))]
+    #[allow(clippy::too_many_arguments)]
+    fn _snapshot_put(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        tenant: Option<&str>,
+        replica_count: Option<usize>,
+        preferred_segment: Option<String>,
+        preferred_segments: Option<Vec<String>>,
+        preferred_storage_owner: Option<String>,
+        preferred_storage_owners: Option<Vec<String>>,
+        prefer_local: bool,
+        prefer_alloc_in_same_node: bool,
+        with_soft_pin: bool,
+        group_ids: Option<Vec<String>>,
+        data_type: &str,
+    ) -> PyResult<i32> {
+        let storage_policy = mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: true,
+            group_ids: group_ids.unwrap_or_default(),
+            data_type: data_type.to_string(),
+        };
+        let policy = Some(
+            replication_policy(
+                replica_count,
+                preferred_segment,
+                preferred_segments,
+                preferred_storage_owner,
+                preferred_storage_owners,
+                prefer_local,
+                prefer_alloc_in_same_node,
+                with_soft_pin,
+            )
+            .unwrap_or_default()
+            .storage_policy(storage_policy),
+        );
+        self.put_with_policy(key, value, tenant, policy)
+    }
+
+    #[pyo3(signature = (items, *, tenant=None, replica_count=None, preferred_segment=None, preferred_segments=None, preferred_storage_owner=None, preferred_storage_owners=None, prefer_local=true, prefer_alloc_in_same_node=false, with_soft_pin=false, group_ids=None, data_type="weight"))]
+    #[allow(clippy::too_many_arguments)]
+    fn _snapshot_batch_put_from(
+        &self,
+        py: Python<'_>,
+        items: Vec<(String, usize, usize)>,
+        tenant: Option<&str>,
+        replica_count: Option<usize>,
+        preferred_segment: Option<String>,
+        preferred_segments: Option<Vec<String>>,
+        preferred_storage_owner: Option<String>,
+        preferred_storage_owners: Option<Vec<String>>,
+        prefer_local: bool,
+        prefer_alloc_in_same_node: bool,
+        with_soft_pin: bool,
+        group_ids: Option<Vec<String>>,
+        data_type: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let group_ids = group_ids.unwrap_or_default();
+        if group_ids.len() != items.len() || group_ids.iter().any(String::is_empty) {
+            return Err(PyValueError::new_err(
+                "snapshot groups must match the write items",
+            ));
+        }
+        let policy = replication_policy(
+            replica_count,
+            preferred_segment,
+            preferred_segments,
+            preferred_storage_owner,
+            preferred_storage_owners,
+            prefer_local,
+            prefer_alloc_in_same_node,
+            with_soft_pin,
+        )
+        .unwrap_or_default();
+        let count = items.len();
+        let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (index, (item, group)) in items.into_iter().zip(group_ids).enumerate() {
+            groups.entry(group).or_default().push((index, item));
+        }
+        let mut statuses = vec![-1; count];
+        for (group, members) in groups {
+            let storage_policy = mooncake_store_core::ObjectStoragePolicy {
+                with_hard_pin: true,
+                group_ids: vec![group],
+                data_type: data_type.to_string(),
+            };
+            let indices = members.iter().map(|(index, _)| *index).collect::<Vec<_>>();
+            let items = members.into_iter().map(|(_, item)| item).collect();
+            let result = self.batch_put_from_with_policy(
+                py,
+                items,
+                tenant,
+                Some(policy.clone().storage_policy(storage_policy)),
+            )?;
+            let results: Vec<i32> = result.bind(py).extract()?;
+            if results.len() != indices.len() {
+                return Err(PyRuntimeError::new_err(
+                    "snapshot write status count differs",
+                ));
+            }
+            for (index, status) in indices.into_iter().zip(results) {
+                statuses[index] = status;
+            }
+        }
+        Ok(PyList::new(py, statuses)?.into_any().unbind())
     }
 
     #[pyo3(signature = (
@@ -307,37 +431,7 @@ impl PyMooncakeDistributedStore {
             prefer_alloc_in_same_node,
             with_soft_pin,
         );
-        match self.backend_ref()? {
-            StoreBackend::Dummy(dummy) => {
-                run_without_gil(move || dummy.put(key, &value, tenant, policy.as_ref()))
-                    .map_err(store_error_to_py)
-            }
-            StoreBackend::Real(dispatcher) => {
-                let key = key.to_string();
-                let tenant = tenant.map(str::to_string);
-                let cache_key = key.clone();
-                let cache_tenant = tenant.clone();
-                let scope = dispatcher.object_scope(tenant);
-                run_without_gil(move || {
-                    dispatcher.run(move |client| {
-                        let mut request = PutRequest::new(&key, &value).tenant(scope.tenant());
-                        if scope.domain() != mooncake_store_core::DEFAULT_DOMAIN {
-                            request = request.domain(scope.domain());
-                        }
-                        if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
-                            request = request.object_set(scope.object_set());
-                        }
-                        if let Some(policy) = policy {
-                            request = request.replication(policy);
-                        }
-                        client.put_request(&request).map(|_| ())
-                    })
-                })
-                .map_err(store_error_to_py)?;
-                dispatcher.invalidate_key(cache_key, cache_tenant);
-                Ok(0)
-            }
-        }
+        self.put_with_policy(key, value, tenant, policy)
     }
 
     #[pyo3(signature = (key, *, tenant = None))]
@@ -367,13 +461,22 @@ impl PyMooncakeDistributedStore {
     }
 
     #[pyo3(signature = (key, *, tenant = None))]
-    fn is_exist(&self, key: &str, tenant: Option<&str>) -> PyResult<bool> {
+    fn is_exist(&self, key: &str, tenant: Option<&str>) -> PyResult<i32> {
         match self.backend_ref()? {
             StoreBackend::Dummy(dummy) => {
                 let key = key.to_string();
                 let results = run_without_gil(move || dummy.batch_is_exist(&[key], tenant))
                     .map_err(store_error_to_py)?;
-                Ok(results.first().copied().unwrap_or_default() == 1)
+                match results.as_slice() {
+                    [status] if *status <= 1 => Ok(*status),
+                    [status] => Err(PyRuntimeError::new_err(format!(
+                        "dummy batch_is_exist returned invalid status {status}"
+                    ))),
+                    _ => Err(PyRuntimeError::new_err(format!(
+                        "dummy batch_is_exist returned {} statuses for single key",
+                        results.len()
+                    ))),
+                }
             }
             StoreBackend::Real(dispatcher) => {
                 let key = key.to_string();
@@ -388,12 +491,23 @@ impl PyMooncakeDistributedStore {
                         if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
                             object = object.object_set(scope.object_set());
                         }
-                        client
-                            .batch_is_exist(&[object])
-                            .map(|items| items.first().copied().unwrap_or(false))
+                        let items = client.batch_is_exist(&[object])?;
+                        match items.as_slice() {
+                            [exists] => Ok(i32::from(*exists)),
+                            _ => Err(StoreError::InvalidState(format!(
+                                "batch_is_exist returned {} statuses for single key",
+                                items.len()
+                            ))),
+                        }
                     })
                 })
-                .map_err(store_error_to_py)
+                .or_else(|error| {
+                    if should_soft_miss_error(&error) {
+                        Ok(soft_miss_status(&error) as i32)
+                    } else {
+                        Err(store_error_to_py(error))
+                    }
+                })
             }
         }
     }
@@ -425,9 +539,15 @@ impl PyMooncakeDistributedStore {
                                 object
                             })
                             .collect::<Vec<_>>();
-                        client
-                            .batch_is_exist(&objects)
-                            .map(|items| items.into_iter().map(i32::from).collect())
+                        let items = client.batch_is_exist(&objects)?;
+                        if items.len() != objects.len() {
+                            return Err(StoreError::InvalidState(format!(
+                                "batch_is_exist returned {} statuses for {} keys",
+                                items.len(),
+                                objects.len()
+                            )));
+                        }
+                        Ok(items.into_iter().map(i32::from).collect())
                     })
                 })
                 .or_else(|error| {
@@ -724,7 +844,7 @@ impl PyMooncakeDistributedStore {
         prefer_local: bool,
         prefer_alloc_in_same_node: bool,
         with_soft_pin: bool,
-    ) -> PyResult<i32> {
+    ) -> PyResult<Vec<i32>> {
         let policy = replication_policy(
             replica_count,
             preferred_segment,
@@ -737,13 +857,9 @@ impl PyMooncakeDistributedStore {
         );
         match self.backend_ref()? {
             StoreBackend::Dummy(dummy) => run_without_gil(move || {
-                for (key, value) in &items {
-                    let status = dummy.put(key, value, tenant, policy.as_ref())?;
-                    if status != 0 {
-                        return Ok(status);
-                    }
-                }
-                Ok(0)
+                Ok(dummy_batch_statuses(&items, |key, value| {
+                    dummy.put(key, value, tenant, policy.as_ref())
+                }))
             })
             .map_err(store_error_to_py),
             StoreBackend::Real(dispatcher) => {
@@ -751,7 +867,7 @@ impl PyMooncakeDistributedStore {
                 let cache_keys = items.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
                 let cache_tenant = tenant.clone();
                 let scope = dispatcher.object_scope(tenant);
-                run_without_gil(move || {
+                let statuses = run_without_gil(move || {
                     dispatcher.run(move |client| {
                         let requests = items
                             .iter()
@@ -770,12 +886,21 @@ impl PyMooncakeDistributedStore {
                                 request
                             })
                             .collect::<Vec<_>>();
-                        client.batch_put(&requests).map(|_| ())
+                        Ok(client
+                            .batch_put_statuses(&requests)
+                            .into_iter()
+                            .map(|status| if status.is_ok() { 0 } else { -1 })
+                            .collect::<Vec<_>>())
                     })
                 })
                 .map_err(store_error_to_py)?;
-                dispatcher.invalidate_keys(cache_keys, cache_tenant);
-                Ok(0)
+                let successful_keys = cache_keys
+                    .into_iter()
+                    .zip(statuses.iter().copied())
+                    .filter_map(|(key, status)| (status == 0).then_some(key))
+                    .collect::<Vec<_>>();
+                dispatcher.invalidate_keys(successful_keys, cache_tenant);
+                Ok(statuses)
             }
         }
     }
@@ -818,39 +943,7 @@ impl PyMooncakeDistributedStore {
             prefer_alloc_in_same_node,
             with_soft_pin,
         );
-        match self.backend_ref()? {
-            StoreBackend::Dummy(dummy) => {
-                let statuses =
-                    run_without_gil(move || dummy.batch_put_from(&items, tenant, policy.as_ref()))
-                        .map_err(store_error_to_py)?;
-                Ok(PyList::new(py, statuses)?.into_any().unbind())
-            }
-            StoreBackend::Real(dispatcher) => {
-                for (_, buffer_ptr, _) in &items {
-                    let _ = pointer_from_usize(*buffer_ptr)?;
-                }
-                let tenant = tenant.map(str::to_string);
-                let cache_keys = items
-                    .iter()
-                    .map(|(key, _, _)| key.clone())
-                    .collect::<Vec<_>>();
-                let cache_tenant = tenant.clone();
-                let scope = dispatcher.object_scope(tenant);
-                let statuses = run_without_gil(move || {
-                    execute_real_batch_put_from(dispatcher, items, scope, policy)
-                })
-                .map_err(store_error_to_py)?;
-                let successful_keys = cache_keys
-                    .into_iter()
-                    .zip(statuses.iter())
-                    .filter_map(|(key, status)| (*status == 0).then_some(key))
-                    .collect::<Vec<_>>();
-                if !successful_keys.is_empty() {
-                    dispatcher.invalidate_keys(successful_keys, cache_tenant);
-                }
-                Ok(PyList::new(py, statuses)?.into_any().unbind())
-            }
-        }
+        self.batch_put_from_with_policy(py, items, tenant, policy)
     }
 
     #[pyo3(signature = (
@@ -937,7 +1030,7 @@ impl PyMooncakeDistributedStore {
         prefer_local: bool,
         prefer_alloc_in_same_node: bool,
         with_soft_pin: bool,
-    ) -> PyResult<i32> {
+    ) -> PyResult<Vec<i32>> {
         let policy = replication_policy(
             replica_count,
             preferred_segment,
@@ -950,18 +1043,9 @@ impl PyMooncakeDistributedStore {
         );
         match self.backend_ref()? {
             StoreBackend::Dummy(dummy) => run_without_gil(move || {
-                for (key, buffers) in &items {
-                    let total = buffers.iter().map(Vec::len).sum();
-                    let mut payload = Vec::with_capacity(total);
-                    for buffer in buffers {
-                        payload.extend_from_slice(buffer);
-                    }
-                    let status = dummy.put(key, &payload, tenant, policy.as_ref())?;
-                    if status != 0 {
-                        return Ok(status);
-                    }
-                }
-                Ok(0)
+                Ok(dummy_batch_statuses(&items, |key, buffers| {
+                    dummy.put(key, &buffers.concat(), tenant, policy.as_ref())
+                }))
             })
             .map_err(store_error_to_py),
             StoreBackend::Real(dispatcher) => {
@@ -969,7 +1053,7 @@ impl PyMooncakeDistributedStore {
                 let cache_keys = items.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
                 let cache_tenant = tenant.clone();
                 let scope = dispatcher.object_scope(tenant);
-                run_without_gil(move || {
+                let statuses = run_without_gil(move || {
                     dispatcher.run(move |client| {
                         let borrowed = items
                             .iter()
@@ -983,28 +1067,20 @@ impl PyMooncakeDistributedStore {
                         let requests = items
                             .iter()
                             .zip(borrowed.iter())
-                            .map(|((key, _), slices)| {
-                                let mut request =
-                                    MultiBufferPutRequest::new(key, slices.as_slice())
-                                        .tenant(scope.tenant());
-                                if scope.domain() != mooncake_store_core::DEFAULT_DOMAIN {
-                                    request = request.domain(scope.domain());
-                                }
-                                if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
-                                    request = request.object_set(scope.object_set());
-                                }
-                                if let Some(policy) = policy.clone() {
-                                    request = request.replication(policy);
-                                }
-                                request
+                            .map(|((key, _), buffers)| {
+                                scoped_multi_put(key, buffers, &scope, policy.clone())
                             })
                             .collect::<Vec<_>>();
-                        client.batch_put_from_multi_buffers(&requests).map(|_| ())
+                        Ok(client.batch_put_from_multi_buffers_statuses(&requests))
                     })
                 })
                 .map_err(store_error_to_py)?;
-                dispatcher.invalidate_keys(cache_keys, cache_tenant);
-                Ok(0)
+                Ok(finish_multi_put(
+                    dispatcher,
+                    cache_keys,
+                    cache_tenant,
+                    statuses,
+                ))
             }
         }
     }
@@ -1093,13 +1169,12 @@ impl PyMooncakeDistributedStore {
                         let _ = pointer_from_usize(*buffer_ptr)?;
                     }
                 }
-                let key_count = keys.len();
                 let tenant = tenant.map(str::to_string);
                 let cache_keys = keys.clone();
                 let cache_tenant = tenant.clone();
                 let scope = dispatcher.object_scope(tenant);
-                run_without_gil(move || {
-                    dispatcher.run(move |client| {
+                let statuses = run_without_gil(move || {
+                    dispatcher.run_borrowed(move |client| {
                         let borrowed = all_buffer_ptrs
                             .iter()
                             .zip(all_sizes.iter())
@@ -1117,27 +1192,19 @@ impl PyMooncakeDistributedStore {
                             .iter()
                             .zip(borrowed.iter())
                             .map(|(key, buffers)| {
-                                let mut request =
-                                    MultiBufferPutRequest::new(key, buffers.as_slice())
-                                        .tenant(scope.tenant());
-                                if scope.domain() != mooncake_store_core::DEFAULT_DOMAIN {
-                                    request = request.domain(scope.domain());
-                                }
-                                if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
-                                    request = request.object_set(scope.object_set());
-                                }
-                                if let Some(policy) = policy.clone() {
-                                    request = request.replication(policy);
-                                }
-                                request
+                                scoped_multi_put(key, buffers, &scope, policy.clone())
                             })
                             .collect::<Vec<_>>();
-                        client.batch_put_from_multi_buffers(&requests).map(|_| ())
+                        Ok(client.batch_put_from_multi_buffers_statuses(&requests))
                     })
                 })
                 .map_err(store_error_to_py)?;
-                dispatcher.invalidate_keys(cache_keys, cache_tenant);
-                Ok(vec![0; key_count])
+                Ok(finish_multi_put(
+                    dispatcher,
+                    cache_keys,
+                    cache_tenant,
+                    statuses,
+                ))
             }
         }
     }
@@ -1191,7 +1258,7 @@ impl PyMooncakeDistributedStore {
                 let cache_keys = keys.clone();
                 let cache_tenant = tenant.clone();
                 let scope = dispatcher.object_scope(tenant);
-                run_without_gil(move || {
+                let result = run_without_gil(move || {
                     dispatcher.run(move |client| {
                         let objects = keys
                             .iter()
@@ -1209,9 +1276,10 @@ impl PyMooncakeDistributedStore {
                             .collect::<Vec<_>>();
                         client.batch_remove(&objects, force).map(|_| ())
                     })
-                })
-                .map_err(store_error_to_py)?;
+                });
+                // The client removes keys in order and can fail after deleting a prefix.
                 dispatcher.invalidate_keys(cache_keys, cache_tenant);
+                result.map_err(store_error_to_py)?;
                 Ok(vec![0; key_count])
             }
         }
@@ -1422,6 +1490,24 @@ impl PyMooncakeDistributedStore {
             .collect()
     }
 
+    /// Evict this runtime's hot replicas using the existing diagnostic drain.
+    /// Callers must check completion and dropped_without_cold before treating
+    /// this as a successful cold-tier handoff.
+    fn debug_evict_all(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let dispatcher = self.real_dispatcher()?;
+        let result =
+            run_without_gil(move || dispatcher.debug_evict_all()).map_err(store_error_to_py)?;
+        let dict = PyDict::new(py);
+        dict.set_item("completed", result.completed)?;
+        dict.set_item("remaining_hot_replicas", result.remaining_hot_replicas)?;
+        dict.set_item("dropped_without_cold", result.dropped_without_cold)?;
+        dict.set_item("timed_out", result.timed_out)?;
+        dict.set_item("stopped_reason", result.stopped_reason)?;
+        dict.set_item("evicted", result.evicted)?;
+        dict.set_item("last_error", result.last_error)?;
+        Ok(dict.into_any().unbind())
+    }
+
     #[pyo3(signature = (key, *, tenant = None))]
     fn query_route(
         &self,
@@ -1553,22 +1639,10 @@ fn metrics_server_address() -> Option<String> {
 
 #[pymodule]
 fn _store_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("NOF_ENABLED", cfg!(feature = "nof-spdk"))?;
     module.add_class::<PyMooncakeDistributedStore>()?;
     module.add_class::<PyMooncakeHostMemAllocator>()?;
     module.add_class::<tensor::TensorReadResult>()?;
-    module.add_class::<tensor_parallel::PyParallelAxis>()?;
-    module.add_class::<tensor_parallel::PyTensorParallelism>()?;
-    module.add_class::<tensor_parallel::PyReadTarget>()?;
-    module.add_function(wrap_pyfunction!(tensor_parallel::axis_dp, module)?)?;
-    module.add_function(wrap_pyfunction!(tensor_parallel::axis_tp, module)?)?;
-    module.add_function(wrap_pyfunction!(tensor_parallel::axis_ep, module)?)?;
-    module.add_function(wrap_pyfunction!(tensor_parallel::axis_pp, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        tensor_parallel::read_mode_as_stored,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(tensor_parallel::read_mode_shard, module)?)?;
-    module.add_function(wrap_pyfunction!(tensor_parallel::read_mode_full, module)?)?;
     buffer_pool::register_module(module)?;
     module.add_function(wrap_pyfunction!(init_tracing, module)?)?;
     module.add_function(wrap_pyfunction!(metrics_text, module)?)?;
@@ -1579,6 +1653,88 @@ fn _store_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 impl PyMooncakeDistributedStore {
+    fn put_with_policy(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        tenant: Option<&str>,
+        policy: Option<ReplicationPolicy>,
+    ) -> PyResult<i32> {
+        match self.backend_ref()? {
+            StoreBackend::Dummy(dummy) => {
+                run_without_gil(move || dummy.put(key, &value, tenant, policy.as_ref()))
+                    .map_err(store_error_to_py)
+            }
+            StoreBackend::Real(dispatcher) => {
+                let key = key.to_string();
+                let tenant = tenant.map(str::to_string);
+                let cache_key = key.clone();
+                let cache_tenant = tenant.clone();
+                let scope = dispatcher.object_scope(tenant);
+                run_without_gil(move || {
+                    dispatcher.run(move |client| {
+                        let mut request = PutRequest::new(&key, &value).tenant(scope.tenant());
+                        if scope.domain() != mooncake_store_core::DEFAULT_DOMAIN {
+                            request = request.domain(scope.domain());
+                        }
+                        if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
+                            request = request.object_set(scope.object_set());
+                        }
+                        if let Some(policy) = policy {
+                            request = request.replication(policy);
+                        }
+                        client.put_request(&request).map(|_| ())
+                    })
+                })
+                .map_err(store_error_to_py)?;
+                dispatcher.invalidate_key(cache_key, cache_tenant);
+                Ok(0)
+            }
+        }
+    }
+
+    fn batch_put_from_with_policy(
+        &self,
+        py: Python<'_>,
+        items: Vec<(String, usize, usize)>,
+        tenant: Option<&str>,
+        policy: Option<ReplicationPolicy>,
+    ) -> PyResult<Py<PyAny>> {
+        match self.backend_ref()? {
+            StoreBackend::Dummy(dummy) => {
+                let statuses =
+                    run_without_gil(move || dummy.batch_put_from(&items, tenant, policy.as_ref()))
+                        .map_err(store_error_to_py)?;
+                Ok(PyList::new(py, statuses)?.into_any().unbind())
+            }
+            StoreBackend::Real(dispatcher) => {
+                for (_, buffer_ptr, _) in &items {
+                    let _ = pointer_from_usize(*buffer_ptr)?;
+                }
+                let tenant = tenant.map(str::to_string);
+                let cache_keys = items
+                    .iter()
+                    .map(|(key, _, _)| key.clone())
+                    .collect::<Vec<_>>();
+                let cache_tenant = tenant.clone();
+                let scope = dispatcher.object_scope(tenant);
+                let statuses = run_without_gil(move || {
+                    execute_real_batch_put_from(dispatcher, items, scope, policy)
+                })
+                .map_err(store_error_to_py)?;
+                let successful_keys = cache_keys
+                    .into_iter()
+                    .zip(statuses.iter())
+                    .filter_map(|(key, status)| (*status == 0).then_some(key))
+                    .collect::<Vec<_>>();
+                if !successful_keys.is_empty() {
+                    dispatcher.invalidate_keys(successful_keys, cache_tenant);
+                }
+                Ok(PyList::new(py, statuses)?.into_any().unbind())
+            }
+        }
+    }
+
     fn replace_backend(&mut self, backend: StoreBackend) {
         if let Some(previous) = self.backend.replace(backend) {
             allow_threads_ungil(move || previous.close());
@@ -1589,75 +1745,6 @@ impl PyMooncakeDistributedStore {
         self.backend
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("store is not set up"))
-    }
-
-    pub(crate) fn get_bytes_internal(&self, key: &str, tenant: Option<&str>) -> PyResult<Vec<u8>> {
-        match self.backend_ref()? {
-            StoreBackend::Dummy(dummy) => {
-                let (status, value) =
-                    run_without_gil(move || dummy.get(key, tenant)).map_err(store_error_to_py)?;
-                if status != 0 {
-                    return Err(PyKeyError::new_err(format!(
-                        "get_bytes_internal failed for key={key}"
-                    )));
-                }
-                Ok(value)
-            }
-            StoreBackend::Real(dispatcher) => run_without_gil(move || {
-                dispatcher.get_value(key.to_string(), tenant.map(str::to_string))
-            })
-            .map_err(store_error_to_py),
-        }
-    }
-
-    pub(crate) fn get_into_buffer_internal(
-        &self,
-        key: &str,
-        buffer_ptr: usize,
-        size: usize,
-        tenant: Option<&str>,
-    ) -> PyResult<usize> {
-        match self.backend_ref()? {
-            StoreBackend::Dummy(dummy) => {
-                let result = run_without_gil(move || dummy.get_into(key, buffer_ptr, size, tenant))
-                    .map_err(store_error_to_py)?;
-                if result < 0 {
-                    return Err(PyKeyError::new_err(format!(
-                        "get_into_buffer_internal failed for key={key}"
-                    )));
-                }
-                Ok(result as usize)
-            }
-            StoreBackend::Real(dispatcher) => run_without_gil(move || {
-                dispatcher.get_into_buffer(
-                    key.to_string(),
-                    tenant.map(str::to_string),
-                    buffer_ptr,
-                    size,
-                )
-            })
-            .map_err(store_error_to_py),
-        }
-    }
-
-    pub(crate) fn batch_query_read_cache_internal(
-        &self,
-        keys: &[String],
-        tenant: Option<&str>,
-    ) -> PyResult<Option<ReadQueryResultCache>> {
-        if keys.is_empty() {
-            return Ok(Some(ReadQueryResultCache::default()));
-        }
-        match self.backend_ref()? {
-            StoreBackend::Real(dispatcher) => run_without_gil({
-                let keys = keys.to_vec();
-                let tenant = tenant.map(str::to_string);
-                move || dispatcher.batch_query_read_cache(keys, tenant)
-            })
-            .map(Some)
-            .map_err(store_error_to_py),
-            StoreBackend::Dummy(_) => Ok(None),
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1740,21 +1827,23 @@ impl PyMooncakeDistributedStore {
 #[pymethods]
 impl PyMooncakeHostMemAllocator {
     #[new]
-    #[pyo3(signature = (use_hugepage = None, hugepage_size = None))]
-    fn new(use_hugepage: Option<bool>, hugepage_size: Option<usize>) -> Self {
+    #[pyo3(signature = (use_hugepage = None, hugepage_size = None, *, madv_hugepage = None))]
+    fn new(
+        use_hugepage: Option<bool>,
+        hugepage_size: Option<usize>,
+        madv_hugepage: Option<bool>,
+    ) -> Self {
         Self {
             use_hugepage,
             hugepage_size,
+            madv_hugepage,
         }
     }
 
     fn alloc(&self, size: usize) -> PyResult<usize> {
-        let result = if self.use_hugepage.is_none() && self.hugepage_size.is_none() {
-            allocate_shared_region(size)
-        } else {
-            allocate_shared_region_with_options(size, self.use_hugepage, self.hugepage_size)
-        };
-        result.map_err(store_error_to_py)
+        PageMode::resolve(self.use_hugepage, self.hugepage_size, self.madv_hugepage)
+            .and_then(|page_mode| allocate_shared_region_with_mode(size, page_mode))
+            .map_err(store_error_to_py)
     }
 
     fn free(&self, ptr: usize) -> PyResult<i32> {
@@ -1794,6 +1883,14 @@ fn route_to_py(py: Python<'_>, route: &ObjectRoute) -> PyResult<Py<PyAny>> {
         replicas.append(entry)?;
     }
     dict.set_item("replicas", replicas)?;
+    if let Some(backing) = route.nof_backing.as_ref() {
+        let nof = PyDict::new(py);
+        nof.set_item("state", format!("{:?}", backing.state))?;
+        nof.set_item("replica_count", backing.all_targets().count())?;
+        dict.set_item("nof_backing", nof)?;
+    } else {
+        dict.set_item("nof_backing", py.None())?;
+    }
     Ok(dict.into_any().unbind())
 }
 
@@ -1850,6 +1947,45 @@ pub(crate) fn pointer_from_usize(pointer: usize) -> PyResult<*mut c_void> {
     Ok(pointer as *mut c_void)
 }
 
+fn scoped_multi_put<'a>(
+    key: &'a str,
+    buffers: &'a [&'a [u8]],
+    scope: &'a CompatObjectScope,
+    policy: Option<ReplicationPolicy>,
+) -> MultiBufferPutRequest<'a> {
+    let mut request = MultiBufferPutRequest::new(key, buffers).tenant(scope.tenant());
+    if scope.domain() != mooncake_store_core::DEFAULT_DOMAIN {
+        request = request.domain(scope.domain());
+    }
+    if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
+        request = request.object_set(scope.object_set());
+    }
+    if let Some(policy) = policy {
+        request = request.replication(policy);
+    }
+    request
+}
+
+fn finish_multi_put(
+    dispatcher: &StoreDispatcher,
+    keys: Vec<String>,
+    tenant: Option<String>,
+    results: Vec<Result<ObjectRoute, StoreError>>,
+) -> Vec<i32> {
+    let mut statuses = Vec::with_capacity(keys.len());
+    let mut successful_keys = Vec::with_capacity(keys.len());
+    for (key, result) in keys.into_iter().zip(results) {
+        if result.is_ok() {
+            successful_keys.push(key);
+            statuses.push(0);
+        } else {
+            statuses.push(-1);
+        }
+    }
+    dispatcher.invalidate_keys(successful_keys, tenant);
+    statuses
+}
+
 fn batch_put_from_fanout_width(item_count: usize) -> usize {
     if item_count <= 1 {
         return 1;
@@ -1874,11 +2010,46 @@ fn batch_put_from_fanout_ranges(item_count: usize, width: usize) -> Vec<Range<us
         .collect()
 }
 
+fn dummy_batch_statuses<T>(
+    items: &[(String, T)],
+    mut write: impl FnMut(&str, &T) -> Result<i32, StoreError>,
+) -> Vec<i32> {
+    let mut seen = HashSet::with_capacity(items.len());
+    items
+        .iter()
+        .map(|(key, value)| {
+            if !seen.insert(key) {
+                return -1;
+            }
+            write(key, value).unwrap_or(-1)
+        })
+        .collect()
+}
+
+// Every item in a Python call shares this namespace. Filter before
+// fanout so duplicate keys cannot race on different workers.
+fn unique_batch_indices(
+    items: &[(String, usize, usize)],
+    namespace: &NamespaceScope,
+) -> (Vec<usize>, Vec<ObjectKey>) {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut indices = Vec::with_capacity(items.len());
+    let mut protected = Vec::with_capacity(items.len());
+    for (index, (key, _, _)) in items.iter().enumerate() {
+        if seen.insert(key) {
+            indices.push(index);
+            protected.push(ObjectKey::from_scope(namespace, key));
+        }
+    }
+    (indices, protected)
+}
+
 fn execute_real_batch_put_from_shard(
     dispatcher: &StoreDispatcher,
     items: Vec<(String, usize, usize)>,
     scope: CompatObjectScope,
     policy: Option<ReplicationPolicy>,
+    protected_keys: Option<std::sync::Arc<[ObjectKey]>>,
 ) -> Result<Vec<i32>, StoreError> {
     let item_count = items.len();
     dispatcher.run(move |client| {
@@ -1905,7 +2076,9 @@ fn execute_real_batch_put_from_shard(
             })
             .collect::<Vec<_>>();
         let batch_started = Instant::now();
-        let results = client.batch_put_from_statuses(&requests);
+        let results = client.batch_put_from_statuses_with_protection(
+            &requests, protected_keys.as_deref().unwrap_or_default(),
+        );
         let elapsed_ms = batch_started.elapsed().as_millis();
         let mut failed = 0usize;
         let statuses = items
@@ -1962,54 +2135,44 @@ fn execute_real_batch_put_from(
         .attribute_u64("mooncake.item_count", item_count as u64)
         .attribute_u64("mooncake.fanout_width", fanout_width as u64);
     if fanout_width <= 1 {
-        let result = execute_real_batch_put_from_shard(dispatcher, items, scope, policy);
+        let result = execute_real_batch_put_from_shard(dispatcher, items, scope, policy, None);
         tracker.finish(
             &result,
             result.as_ref().map(|items| items.len()).unwrap_or(0) as u64,
         );
         return result;
     }
-    let result = (|| {
-        let ranges = batch_put_from_fanout_ranges(item_count, fanout_width);
-        let mut statuses = vec![-1; item_count];
-        let results = thread::scope(|thread_scope| {
-            let mut handles = Vec::with_capacity(ranges.len());
-            for range in ranges {
-                let shard_items = items[range.clone()].to_vec();
-                let shard_scope = scope.clone();
-                let shard_policy = policy.clone();
-                handles.push((
-                    range.start,
-                    thread_scope.spawn(move || {
-                        execute_real_batch_put_from_shard(
-                            dispatcher,
-                            shard_items,
-                            shard_scope,
-                            shard_policy,
-                        )
-                    }),
-                ));
-            }
-            handles
-                .into_iter()
-                .map(|(start, handle)| {
-                    handle.join().map(|result| (start, result)).map_err(|_| {
-                        StoreError::Transport("batch_put_from fanout worker panicked".to_string())
-                    })
-                })
-                .collect::<Result<Vec<_>, StoreError>>()
-        })?;
-        for (start, shard_result) in results {
-            let shard_statuses = shard_result?;
-            let end = start + shard_statuses.len();
-            statuses[start..end].copy_from_slice(&shard_statuses);
+    let namespace = NamespaceScope::new(scope.tenant(), scope.domain(), scope.object_set());
+    let (indices, keys) = unique_batch_indices(&items, &namespace);
+    let protected: std::sync::Arc<[ObjectKey]> = keys.into();
+    let mut statuses = vec![-1; item_count];
+    thread::scope(|threads| {
+        let mut handles = Vec::new();
+        for range in batch_put_from_fanout_ranges(indices.len(), fanout_width) {
+            let positions = &indices[range];
+            let shard = positions.iter().map(|&i| items[i].clone()).collect();
+            let scope = scope.clone();
+            let policy = policy.clone();
+            let protected = protected.clone();
+            let handle = threads.spawn(move || {
+                execute_real_batch_put_from_shard(dispatcher, shard, scope, policy, Some(protected))
+            });
+            handles.push((positions, handle));
         }
-        Ok(statuses)
-    })();
-    tracker.finish(
-        &result,
-        result.as_ref().map(|items| items.len()).unwrap_or(0) as u64,
-    );
+        for (positions, handle) in handles {
+            match handle.join() {
+                Ok(Ok(results)) => {
+                    for (&index, status) in positions.iter().zip(results) {
+                        statuses[index] = status;
+                    }
+                }
+                Ok(Err(error)) => tracing::warn!(%error, "batch_put_from shard failed"),
+                Err(_) => tracing::warn!("batch_put_from fanout worker panicked"),
+            }
+        }
+    });
+    let result = Ok(statuses);
+    tracker.finish(&result, item_count as u64);
     result
 }
 
@@ -2115,8 +2278,9 @@ mod tests {
     use mooncake_store_client::MooncakeCompatibilityFacade;
     use mooncake_store_core::{
         ClientEpoch, ClientLifecycleState, ClientRuntimeId, CompatibilityDescriptor,
-        MetadataBackend, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier, RouteState,
-        RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+        MetadataBackend, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier,
+        RouteState, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
+        StoreError,
     };
     use mooncake_store_rs_metadata::InMemoryMetadataBackend;
     use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
@@ -2124,11 +2288,11 @@ mod tests {
     use pyo3::{prepare_freethreaded_python, Python};
 
     use super::{
-        _store_rs, batch_put_from_fanout_ranges, batch_put_from_fanout_width, init_tracing,
-        metrics_server_address, metrics_text, parse_initial_state_arg, pointer_from_usize,
-        replication_policy, route_to_py, segment_to_py, start_metrics_server, stop_metrics_server,
-        store_error_to_py, PyMooncakeDistributedStore, PyMooncakeHostMemAllocator, StoreBackend,
-        BATCH_PUT_FROM_FANOUT_ENV,
+        _store_rs, batch_put_from_fanout_ranges, batch_put_from_fanout_width, dummy_batch_statuses,
+        init_tracing, metrics_server_address, metrics_text, parse_initial_state_arg,
+        pointer_from_usize, replication_policy, route_to_py, segment_to_py, start_metrics_server,
+        stop_metrics_server, store_error_to_py, unique_batch_indices, PyMooncakeDistributedStore,
+        PyMooncakeHostMemAllocator, StoreBackend, BATCH_PUT_FROM_FANOUT_ENV,
     };
     use mooncake_store_rs_runtime::test_support::{
         bind_addr, build_client, build_client_with_metadata,
@@ -2146,6 +2310,69 @@ mod tests {
             "default",
             Arc::new(InMemoryMetadataBackend::new()),
         )
+    }
+
+    #[test]
+    fn snapshot_batch_preserves_per_key_groups_and_status_order() {
+        prepare_freethreaded_python();
+        let store = build_real_store("py-snapshot-groups");
+        let source_a = b"a";
+        let source_b = b"bb";
+        store
+            .register_buffer(source_a.as_ptr() as usize, source_a.len())
+            .unwrap();
+        store
+            .register_buffer(source_b.as_ptr() as usize, source_b.len())
+            .unwrap();
+        Python::with_gil(|py| {
+            let result = store
+                ._snapshot_batch_put_from(
+                    py,
+                    vec![
+                        (
+                            "snapshot-a".to_string(),
+                            source_a.as_ptr() as usize,
+                            source_a.len(),
+                        ),
+                        (
+                            "snapshot-b".to_string(),
+                            source_b.as_ptr() as usize,
+                            source_b.len(),
+                        ),
+                    ],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                    false,
+                    Some(vec!["group-z".to_string(), "group-a".to_string()]),
+                    "weight",
+                )
+                .unwrap();
+            assert_eq!(result.bind(py).extract::<Vec<i32>>().unwrap(), vec![0, 0]);
+        });
+        let dispatcher = store.real_dispatcher().unwrap();
+        for (key, group) in [("snapshot-a", "group-z"), ("snapshot-b", "group-a")] {
+            let scope = dispatcher.object_scope(None);
+            let scope = mooncake_store_core::NamespaceScope::with_defaults(
+                Some(scope.tenant()),
+                Some(scope.domain()),
+                Some(scope.object_set()),
+            );
+            let key = key.to_string();
+            let route = dispatcher
+                .run(move |client| client.query_route_in_scope(&scope, &key))
+                .unwrap()
+                .unwrap();
+            let policy = route.storage_policy.unwrap();
+            assert!(policy.with_hard_pin);
+            assert_eq!(policy.group_ids, vec![group.to_string()]);
+            assert_eq!(policy.data_type, "weight");
+        }
     }
 
     fn build_real_store_with_dispatcher_scope_and_metadata(
@@ -2279,7 +2506,7 @@ mod tests {
             sleep(Duration::from_millis(25));
         }
 
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let write_ptr = allocator
             .alloc(64)
             .expect("first legacy write buffer should allocate");
@@ -2452,7 +2679,7 @@ mod tests {
             sleep(Duration::from_millis(25));
         }
 
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let write_ptr = allocator
             .alloc(64)
             .expect("dummy write buffer should allocate");
@@ -2545,6 +2772,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn batch_put_from_fanout_deduplicates_scoped_keys_and_keeps_first_index() {
+        let items = vec![
+            ("same".to_string(), 10, 1),
+            ("same".to_string(), 20, 1),
+            ("other".to_string(), 30, 3),
+            ("same".to_string(), 40, 1),
+        ];
+        let scope = NamespaceScope::new("tenant-a", "domain-a", "set-a");
+        let (indices, protected) = unique_batch_indices(&items, &scope);
+        assert_eq!(indices, [0, 2]);
+        assert_eq!(
+            protected,
+            [
+                ObjectKey::from_scope(&scope, "same"),
+                ObjectKey::from_scope(&scope, "other"),
+            ]
+        );
+    }
+
+    #[test]
+    fn dummy_batch_statuses_continue_after_rpc_error_and_duplicate() {
+        let items = vec![
+            ("first".to_string(), 1u8),
+            ("error".to_string(), 2u8),
+            ("error".to_string(), 3u8),
+            ("last".to_string(), 4u8),
+        ];
+        let mut calls = Vec::new();
+        let statuses = dummy_batch_statuses(&items, |key, value| {
+            calls.push(*value);
+            if key == "error" {
+                return Err(StoreError::Transport("injected RPC error".to_string()));
+            }
+            Ok(0)
+        });
+        assert_eq!(statuses, [0, -1, -1, 0]);
+        assert_eq!(calls, [1, 2, 4]);
+    }
+
     fn sample_segment() -> SegmentAnnouncement {
         SegmentAnnouncement {
             owner: ClientRuntimeId::new("owner", ClientEpoch(2)),
@@ -2563,6 +2830,7 @@ mod tests {
     fn sample_route() -> ObjectRoute {
         ObjectRoute {
             key: ObjectKey::new("key-z"),
+            storage_policy: None,
             namespace: None,
             logical_key: None,
             canonical_key: None,
@@ -2703,7 +2971,7 @@ mod tests {
         stop_metrics_server().expect("metrics server should stop");
         assert!(metrics_server_address().is_none());
 
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let ptr = allocator
             .alloc(128)
             .expect("allocator should return shared memory");
@@ -2793,9 +3061,18 @@ mod tests {
             );
         });
 
-        assert!(store_a
-            .is_exist("same-key", None)
-            .expect("is_exist should use default object_set"));
+        assert_eq!(
+            store_a
+                .is_exist("same-key", None)
+                .expect("is_exist should use default object_set"),
+            1
+        );
+        assert_eq!(
+            store_a
+                .is_exist("missing-key", None)
+                .expect("is_exist should report missing key as 0"),
+            0
+        );
         assert_eq!(
             store_a
                 .batch_is_exist(vec!["same-key".to_string()], None)
@@ -2868,23 +3145,48 @@ mod tests {
                 false,
             )
             .expect("put should succeed");
-        store
-            .batch_put(
-                vec![
-                    ("beta".to_string(), b"two".to_vec()),
-                    ("gamma".to_string(), b"three".to_vec()),
-                ],
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                true,
-                false,
-                false,
-            )
-            .expect("batch_put should succeed");
+        assert_eq!(
+            store
+                .batch_put(
+                    vec![
+                        ("beta".to_string(), b"two".to_vec()),
+                        ("gamma".to_string(), b"three".to_vec()),
+                    ],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                    false,
+                )
+                .expect("batch_put should succeed"),
+            vec![0, 0]
+        );
+
+        assert_eq!(
+            store
+                .batch_put(
+                    vec![
+                        ("batch-duplicate".to_string(), b"first".to_vec()),
+                        ("batch-duplicate".to_string(), b"second".to_vec()),
+                        ("batch-independent".to_string(), b"third".to_vec()),
+                    ],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                    false,
+                )
+                .expect("duplicate batch_put should return per-key statuses"),
+            vec![0, -1, 0]
+        );
 
         Python::with_gil(|py| {
             assert_eq!(
@@ -2903,11 +3205,27 @@ mod tests {
                 .batch_get_buffer(py, vec!["gamma".to_string()], None)
                 .expect("batch_get_buffer should delegate to batch_get");
             assert_eq!(mirrored[0].bind(py).as_bytes(), b"three");
+            assert_eq!(
+                store
+                    .get(py, "batch-duplicate", None)
+                    .expect("first duplicate payload should remain")
+                    .as_bytes(),
+                b"first"
+            );
         });
 
-        assert!(store
-            .is_exist("alpha", None)
-            .expect("is_exist should succeed"));
+        assert_eq!(
+            store
+                .is_exist("alpha", None)
+                .expect("is_exist should succeed"),
+            1
+        );
+        assert_eq!(
+            store
+                .is_exist("missing", None)
+                .expect("is_exist should return 0 for missing key"),
+            0
+        );
         assert_eq!(
             store
                 .batch_is_exist(vec!["alpha".to_string(), "missing".to_string()], None)
@@ -3316,7 +3634,7 @@ mod tests {
     }
 
     #[test]
-    fn real_batch_put_from_treats_existing_cache_key_conflict_as_success() {
+    fn real_batch_put_from_reports_existing_cache_key_conflict() {
         init_python();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let release = Arc::new(AtomicBool::new(false));
@@ -3419,8 +3737,13 @@ mod tests {
 
         let statuses_a = thread_a.join().expect("store-a thread should join");
         let statuses_b = thread_b.join().expect("store-b thread should join");
-        assert_eq!(statuses_a, vec![0]);
-        assert_eq!(statuses_b, vec![0]);
+        let successes = statuses_a
+            .iter()
+            .chain(statuses_b.iter())
+            .filter(|status| **status == 0)
+            .count();
+        assert_eq!(successes, 1);
+        assert!(statuses_a[0] == -1 || statuses_b[0] == -1);
     }
 
     #[test]
@@ -3466,7 +3789,7 @@ mod tests {
                             false,
                         )
                         .expect("batch_put_from_multi_buffers should succeed"),
-                    0
+                    vec![0]
                 );
             });
         });
@@ -3618,23 +3941,26 @@ mod tests {
                 )
                 .expect("dummy put should succeed");
         }
-        store
-            .batch_put(
-                vec![
-                    ("beta".to_string(), b"two".to_vec()),
-                    ("gamma".to_string(), b"three".to_vec()),
-                ],
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                true,
-                false,
-                false,
-            )
-            .expect("dummy batch_put should succeed");
+        assert_eq!(
+            store
+                .batch_put(
+                    vec![
+                        ("beta".to_string(), b"two".to_vec()),
+                        ("gamma".to_string(), b"three".to_vec()),
+                    ],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                    false,
+                )
+                .expect("dummy batch_put should succeed"),
+            vec![0, 0]
+        );
 
         Python::with_gil(|py| {
             assert_eq!(
@@ -3656,9 +3982,18 @@ mod tests {
             assert_eq!(batch[2].bind(py).as_bytes(), b"four");
             assert!(store.query_route(py, "alpha", None).is_err());
         });
-        assert!(store
-            .is_exist("alpha", None)
-            .expect("dummy is_exist should succeed"));
+        assert_eq!(
+            store
+                .is_exist("alpha", None)
+                .expect("dummy is_exist should succeed"),
+            1
+        );
+        assert_eq!(
+            store
+                .is_exist("missing", None)
+                .expect("dummy is_exist should return 0 for missing key"),
+            0
+        );
         assert_eq!(
             store
                 .batch_is_exist(vec!["alpha".to_string(), "missing".to_string()], None)
@@ -3672,7 +4007,7 @@ mod tests {
             5
         );
 
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let write_ptr = allocator
             .alloc(64)
             .expect("dummy write buffer should allocate");
@@ -3744,8 +4079,40 @@ mod tests {
             )
             .expect("dummy raw multi-buffer put should succeed");
         assert_eq!(raw_statuses, vec![0]);
+        let raw_mixed_statuses = store
+            .batch_put_from_multi_buffers_raw(
+                vec![
+                    "raw-new-a".to_string(),
+                    "raw-multi".to_string(),
+                    "raw-new-b".to_string(),
+                ],
+                vec![
+                    vec![write_ptr, write_ptr + 2],
+                    vec![write_ptr, write_ptr + 2],
+                    vec![write_ptr, write_ptr + 2],
+                ],
+                vec![vec![2, 3], vec![2, 3], vec![2, 3]],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+                false,
+            )
+            .expect("dummy mixed raw multi-buffer put should return statuses");
+        assert_eq!(raw_mixed_statuses, vec![0, -1, 0]);
+        let raw_preserved = store
+            .get_into("raw-multi", read_ptr, 64, None)
+            .expect("dummy raw multi-buffer conflict should preserve the value");
+        assert_eq!(raw_preserved, 5);
+        unsafe {
+            assert_eq!(&slice::from_raw_parts(read_ptr as *const u8, 5), b"hello");
+        }
 
-        store
+        let statuses = store
             .batch_put_from_multi_buffers(
                 vec![(
                     "vec-multi".to_string(),
@@ -3762,6 +4129,33 @@ mod tests {
                 false,
             )
             .expect("dummy vec multi-buffer put should succeed");
+        assert_eq!(statuses, vec![0]);
+        let mixed_statuses = store
+            .batch_put_from_multi_buffers(
+                vec![
+                    ("vec-new-a".to_string(), vec![b"new".to_vec()]),
+                    ("vec-multi".to_string(), vec![b"replacement".to_vec()]),
+                    ("vec-new-b".to_string(), vec![b"new".to_vec()]),
+                ],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+                false,
+            )
+            .expect("dummy mixed multi-buffer put should return statuses");
+        assert_eq!(mixed_statuses, vec![0, -1, 0]);
+        let preserved = store
+            .get_into("vec-multi", read_ptr, 64, None)
+            .expect("dummy mixed multi-buffer conflict should preserve the value");
+        assert_eq!(preserved, 6);
+        unsafe {
+            assert_eq!(&slice::from_raw_parts(read_ptr as *const u8, 6), b"abcdef");
+        }
 
         let lengths = store
             .batch_get_into(vec![("from-batch".to_string(), read_ptr, 64)], None)
@@ -3808,6 +4202,33 @@ mod tests {
             .free(read_ptr)
             .expect("dummy read buffer should free");
         server.shutdown().expect("dummy server should stop");
+    }
+
+    #[test]
+    fn real_hot_cache_invalidates_on_partial_batch_remove_and_debug_eviction() {
+        let _guard = env_test_lock().lock();
+        let _cache_size = EnvVarGuard::set("MC_STORE_LOCAL_HOT_CACHE_SIZE", "4096");
+        let _block_size = EnvVarGuard::set("MC_STORE_LOCAL_HOT_BLOCK_SIZE", "1024");
+        let _use_shm = EnvVarGuard::unset("MC_STORE_LOCAL_HOT_CACHE_USE_SHM");
+        init_python();
+        let mut store = build_real_store("py-cache-invalidation");
+        let dispatcher = store.real_dispatcher().unwrap();
+        for key in ["first", "second"] {
+            dispatcher
+                .run(move |client| client.put(key, b"old"))
+                .unwrap();
+            assert_eq!(dispatcher.get_value(key.into(), None).unwrap(), b"old");
+            assert!(dispatcher.hot_cache_contains_for_test("default", key));
+        }
+        assert!(store
+            .batch_remove(vec!["first".into(), "missing".into()], false, None)
+            .is_err());
+        assert!(!dispatcher.hot_cache_contains_for_test("default", "first"));
+        assert!(dispatcher.get_value("first".into(), None).is_err());
+        assert!(dispatcher.hot_cache_contains_for_test("default", "second"));
+        Python::with_gil(|py| store.debug_evict_all(py)).unwrap();
+        assert!(!dispatcher.hot_cache_contains_for_test("default", "second"));
+        store.close();
     }
 
     #[test]
@@ -3902,7 +4323,7 @@ mod tests {
             )
             .expect("put key2 should succeed");
 
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let buf0 = allocator.alloc(32).expect("alloc buf0");
         let buf1 = allocator.alloc(32).expect("alloc buf1");
         store.register_buffer(buf0, 32).expect("register buf0");
@@ -3982,7 +4403,7 @@ mod tests {
             )
             .expect("put should succeed");
 
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let buf0 = allocator.alloc(32).expect("alloc buf0");
         store.register_buffer(buf0, 32).expect("register buf0");
 
@@ -4088,7 +4509,7 @@ mod tests {
         }
 
         // Allocate and register one buffer per Rollouter rank
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let mut buffer_ptrs: Vec<usize> = Vec::new();
         for _ in 0..ROLLOUTER_TP {
             let buf = allocator.alloc(RANK_SIZE).expect("alloc buffer");
@@ -4199,7 +4620,7 @@ mod tests {
         }
 
         // Allocate and register one buffer per Rollouter rank
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let mut buffer_ptrs: Vec<usize> = Vec::new();
         for _ in 0..ROLLOUTER_TP {
             let buf = allocator.alloc(RANK_SIZE).expect("alloc buffer");
@@ -4355,5 +4776,233 @@ mod tests {
 
         store_a.close();
         store_b.close();
+    }
+
+    struct ReleaseGuard(Arc<AtomicBool>);
+
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn real_is_exist_distinguishes_present_missing_and_timeout_failure() {
+        init_python();
+        let uninitialized = PyMooncakeDistributedStore::new();
+        assert!(uninitialized.is_exist("alpha", None).is_err());
+
+        let block_route_lookup = Arc::new(AtomicBool::new(false));
+        let fail_route_lookup = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let metadata: Arc<dyn MetadataBackend> = Arc::new(
+            BlockingHealthMetadata::new_with_route_lookup(
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                block_route_lookup.clone(),
+                Arc::new(AtomicBool::new(false)),
+                release.clone(),
+                entered_tx,
+            )
+            .with_fail_route_lookup(fail_route_lookup.clone()),
+        );
+        let client = build_client_with_metadata("py-real-is-exist-contract", metadata);
+        let dispatcher = StoreDispatcher::spawn_with_timeouts(
+            client,
+            "dispatcher-py-real-is-exist-contract",
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+        )
+        .expect("dispatcher should spawn");
+        dispatcher
+            .register_local_memory()
+            .expect("local memory should register");
+        let mut store = PyMooncakeDistributedStore::new();
+        store.replace_backend(StoreBackend::Real(dispatcher));
+
+        assert_eq!(
+            store
+                .is_exist("alpha", None)
+                .expect("missing key should return 0"),
+            0
+        );
+        store
+            .put(
+                "alpha",
+                b"payload".to_vec(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+                false,
+            )
+            .expect("put should succeed");
+        assert_eq!(
+            store
+                .is_exist("alpha", None)
+                .expect("present key should return 1"),
+            1
+        );
+
+        // Immediate metadata failure returns negative status (-3) rather than missing (0).
+        fail_route_lookup.store(true, Ordering::SeqCst);
+        let metadata_err_status = store
+            .is_exist("alpha", None)
+            .expect("soft-fail metadata error should return negative status");
+        assert_eq!(metadata_err_status, -3);
+        assert_eq!(
+            store
+                .batch_is_exist(vec!["alpha".to_string()], None)
+                .expect("batch_is_exist metadata error should return negative status"),
+            vec![-3]
+        );
+        fail_route_lookup.store(false, Ordering::SeqCst);
+
+        // Dispatcher timeout returns negative status (-4) rather than missing (0).
+        // Declare guard after `store` so it drops before the Tokio runtime shuts down.
+        let _release_guard = ReleaseGuard(release.clone());
+        block_route_lookup.store(true, Ordering::SeqCst);
+        let timeout_status = store
+            .is_exist("alpha", None)
+            .expect("soft-fail timeout should return negative status");
+        assert_eq!(timeout_status, -4);
+        assert_eq!(
+            store
+                .batch_is_exist(vec!["alpha".to_string()], None)
+                .expect("batch_is_exist timeout should return negative status"),
+            vec![-4]
+        );
+        let _ = entered_rx.recv_timeout(Duration::from_secs(1));
+        release.store(true, Ordering::SeqCst);
+        block_route_lookup.store(false, Ordering::SeqCst);
+
+        assert_eq!(
+            store
+                .remove("alpha", true, None)
+                .expect("remove should succeed"),
+            0
+        );
+        assert_eq!(
+            store
+                .is_exist("alpha", None)
+                .expect("deleted key should return 0"),
+            0
+        );
+
+        store.close();
+        assert!(store.is_exist("alpha", None).is_err());
+    }
+
+    #[test]
+    fn dummy_is_exist_preserves_daemon_error_and_rpc_failure() {
+        let _guard = env_test_lock().lock();
+        init_python();
+        let block_route_lookup = Arc::new(AtomicBool::new(false));
+        let fail_route_lookup = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let metadata: Arc<dyn MetadataBackend> = Arc::new(
+            BlockingHealthMetadata::new_with_route_lookup(
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                block_route_lookup.clone(),
+                Arc::new(AtomicBool::new(false)),
+                release.clone(),
+                entered_tx,
+            )
+            .with_fail_route_lookup(fail_route_lookup.clone()),
+        );
+        let client = build_client_with_metadata("py-dummy-is-exist-contract", metadata);
+        let dispatcher = Arc::new(
+            StoreDispatcher::spawn_with_timeouts(
+                client,
+                "dispatcher-py-dummy-is-exist-contract",
+                Duration::from_millis(50),
+                Duration::from_secs(5),
+            )
+            .expect("dummy dispatcher should spawn"),
+        );
+        dispatcher
+            .register_local_memory()
+            .expect("dummy local memory should register");
+        let worker_scope = "dummy-worker-is-exist-contract".to_string();
+        let server = start_dummy_store_server(dispatcher, &bind_addr(), &worker_scope)
+            .expect("dummy server should start");
+        let mut store = PyMooncakeDistributedStore::new();
+        store
+            .setup_dummy(0, 0, server.address(), None, Some(worker_scope))
+            .expect("dummy store should connect");
+        for _ in 0..40 {
+            if store.health_check().expect("health check should succeed") == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(25));
+        }
+
+        assert_eq!(
+            store
+                .is_exist("alpha", None)
+                .expect("missing dummy key should return 0"),
+            0
+        );
+        store
+            .put(
+                "alpha",
+                b"payload".to_vec(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+                false,
+            )
+            .expect("dummy put should succeed");
+        assert_eq!(
+            store
+                .is_exist("alpha", None)
+                .expect("present dummy key should return 1"),
+            1
+        );
+
+        // Immediate metadata error inside execute_batch_is_exist causes the daemon
+        // to return [-1]; dummy is_exist must preserve -1 instead of folding it to 0.
+        fail_route_lookup.store(true, Ordering::SeqCst);
+        let daemon_error_status = store
+            .is_exist("alpha", None)
+            .expect("daemon backend failure should return negative status");
+        assert_eq!(daemon_error_status, -1);
+        assert_eq!(
+            store
+                .batch_is_exist(vec!["alpha".to_string()], None)
+                .expect("dummy batch_is_exist should preserve daemon -1"),
+            vec![-1]
+        );
+        fail_route_lookup.store(false, Ordering::SeqCst);
+
+        // Dispatcher timeout surfaces as a gRPC DeadlineExceeded -> Err on native dummy.
+        // Declare guard after `server` and `store` so it unblocks the worker before teardown.
+        let _release_guard = ReleaseGuard(release.clone());
+        block_route_lookup.store(true, Ordering::SeqCst);
+        assert!(store.is_exist("alpha", None).is_err());
+        assert!(store
+            .batch_is_exist(vec!["alpha".to_string()], None)
+            .is_err());
+        let _ = entered_rx.recv_timeout(Duration::from_secs(1));
+        release.store(true, Ordering::SeqCst);
+        block_route_lookup.store(false, Ordering::SeqCst);
+
+        server.shutdown().expect("dummy server should stop");
+        assert!(store.is_exist("alpha", None).is_err());
+        store.close();
     }
 }

@@ -4,6 +4,7 @@
 #include "transfer_engine_impl.h"
 #include "batch_submit.h"
 #include <gtest/gtest.h>
+#include <array>
 #include <atomic>
 #include <barrier>
 #include <future>
@@ -80,6 +81,20 @@ class MultiTransportBatchTestPeer {
 namespace {
 using Executor = BatchSubmitExecutor;
 using namespace std::chrono_literals;
+
+// Tests specify relative budgets for readability; production receives one
+// absolute deadline and an explicit output span.
+template <class Engine, class Builder, class Duration>
+auto parallel(Engine& engine, uint64_t peer, size_t count,
+              const Builder& builder, Duration timeout,
+              BatchTransferInfo* info = nullptr,
+              std::vector<uint8_t>* output = nullptr) {
+    std::vector<uint8_t> local;
+    auto& states = output ? *output : local;
+    states.resize(count);
+    return engine.tryParallelBatchTransfer(
+        peer, count, builder, Executor::Clock::now() + timeout, states, info);
+}
 
 // Signals a gate on the first call and again from the destructor. Declared
 // after the std::async future so a failing assertion opens the gate before
@@ -169,6 +184,8 @@ TEST(BatchSubmit, DetectsOverlapBeforeAnySubBatchCanPublish) {
         std::vector<uintptr_t>{UINTPTR_MAX - 1}, std::vector<size_t>{4}));
     EXPECT_FALSE(independentTransferDestinations(std::vector<uintptr_t>{32},
                                                  std::vector<size_t>{0}));
+    EXPECT_FALSE(independentTransferDestinations(
+        std::vector<uint32_t>{UINT32_MAX - 1}, std::vector<uint64_t>{4}));
 }
 
 TEST(BatchSubmit, ShutdownStopsAdmissionAndWaitsForActiveCallbacks) {
@@ -181,7 +198,7 @@ TEST(BatchSubmit, ShutdownStopsAdmissionAndWaitsForActiveCallbacks) {
             return executor.execute(
                 1, Executor::Clock::now() + 10s, [&](auto, const auto& stop) {
                     started.set_value();
-                    while (!stop.requested()) std::this_thread::yield();
+                    while (!stop.submissionStopped()) std::this_thread::yield();
                     ++returned;
                     return native_failure ? Executor::Result::TransferError(
                                                 "native failure")
@@ -217,8 +234,12 @@ struct FakeAcceptedBatch {
     Executor::Result submission = Executor::Result::OK();
     SubBatchProgress progress{true, true, {}};
     bool throw_poll = false;
-    std::function<void()> on_submit, on_poll;
-    Executor::Result allocate() { return allocation; }
+    bool owns_handle = false, canceled = false;
+    std::function<void()> on_submit, on_poll, on_release;
+    Executor::Result allocate() {
+        owns_handle = allocation.ok();
+        return allocation;
+    }
     Executor::Result submit() {
         ++submitted;
         if (on_submit) on_submit();
@@ -230,8 +251,26 @@ struct FakeAcceptedBatch {
         if (throw_poll) throw std::runtime_error("poll failure");
         return progress;
     }
+    bool allocated() const { return owns_handle; }
+    SubBatchProgress collect(std::span<uint8_t> output) {
+        output[0] =
+            static_cast<uint8_t>(canceled           ? Transport::CANCELED
+                                 : progress.success ? Transport::COMPLETED
+                                                    : Transport::FAILED);
+        return progress;
+    }
+    void complete(std::span<uint8_t> output) {
+        output[0] = Transport::COMPLETED;
+    }
+    void wait(uint64_t) { std::this_thread::yield(); }
+    void cancel() {
+        canceled = true;
+        progress = {true, false, {}, false};
+    }
     Executor::Result release() {
         ++freed;
+        if (on_release) on_release();
+        owns_handle = false;
         return Executor::Result::OK();
     }
 };
@@ -246,25 +285,25 @@ TEST(BatchSubmit, SubBatchReleasesOnlyAllocatedHandlesOnSuccessAndErrors) {
           std::pair{"terminal failure", Failure::Terminal},
           std::pair{"accepted sibling stop", Failure::SiblingStop}}) {
         SCOPED_TRACE(name);
-        std::atomic<bool> stopped{false};
+        std::array<uint8_t, 1> output{};
+        Executor::ParentBatch parent{
+            1, Executor::Clock::now() + 1s, output, {}};
         FakeAcceptedBatch batch;
         if (failure == Failure::Allocate)
             batch.allocation = Executor::Result::Error("allocation failed");
         if (failure == Failure::Submit)
             batch.submission = Executor::Result::SubmitError("submit failed");
         if (failure == Failure::SiblingStop)
-            batch.on_submit = [&] { stopped.store(true); };
+            batch.on_submit = [&] { parent.stopSubmissions(); };
         batch.throw_poll = failure == Failure::Poll;
         batch.progress.success = failure != Failure::Terminal;
-        auto result = runSubBatch(
-            batch,
-            Executor::Cancellation{stopped, Executor::Clock::now() + 1s});
+        auto result = runSubBatch(batch, parent, {0, 0, 1});
         EXPECT_EQ(result.ok(),
                   failure == Failure::None || failure == Failure::SiblingStop);
         EXPECT_EQ(batch.submitted, failure == Failure::Allocate ? 0 : 1);
-        EXPECT_EQ(
-            batch.polls,
-            failure == Failure::Allocate || failure == Failure::Submit ? 0 : 1);
+        EXPECT_EQ(batch.polls, failure == Failure::Allocate ? 0
+                               : failure == Failure::Poll   ? 2
+                                                            : 1);
         EXPECT_EQ(batch.freed, failure == Failure::Allocate ? 0 : 1);
         EXPECT_EQ(result.submit_failed, failure == Failure::Submit);
     }
@@ -277,16 +316,16 @@ TEST(BatchSubmit, SubBatchReleasesOnDeadlineAndShutdownAtEachStage) {
              {Stage::BeforeSubmit, Stage::AfterSubmit, Stage::PendingPoll}) {
             SCOPED_TRACE(shutdown_requested);
             SCOPED_TRACE(static_cast<int>(stage));
-            std::atomic<bool> stopped{false}, shutdown{false};
-            Executor::Cancellation cancellation{
-                stopped, Executor::Clock::now() + 1h, &shutdown};
+            std::array<uint8_t, 1> output{};
+            Executor::ParentBatch parent{
+                1, Executor::Clock::now() + 1h, output, {}};
             FakeAcceptedBatch batch;
             batch.progress = {false, false, {}};
             auto cancel = [&] {
                 if (shutdown_requested)
-                    shutdown.store(true);
+                    parent.shutdown.store(true);
                 else
-                    cancellation.deadline = Executor::Clock::now();
+                    parent.deadline = Executor::Clock::now();
             };
             if (stage == Stage::BeforeSubmit)
                 cancel();
@@ -294,13 +333,121 @@ TEST(BatchSubmit, SubBatchReleasesOnDeadlineAndShutdownAtEachStage) {
                 batch.on_submit = cancel;
             else
                 batch.on_poll = cancel;
-            auto result = runSubBatch(batch, cancellation);
+            auto result = runSubBatch(batch, parent, {0, 0, 1});
             EXPECT_TRUE(result.isCanceled());
             EXPECT_EQ(batch.submitted, stage == Stage::BeforeSubmit ? 0 : 1);
-            EXPECT_EQ(batch.polls, stage == Stage::PendingPoll ? 1 : 0);
+            EXPECT_EQ(batch.polls, stage == Stage::BeforeSubmit  ? 0
+                                   : stage == Stage::PendingPoll ? 2
+                                                                 : 1);
             EXPECT_EQ(batch.freed, 1);
         }
+        // Only expiry before observing completion should fail the attempt.
+        for (bool late : {false, true}) {
+            std::array<uint8_t, 1> output{};
+            Executor::ParentBatch parent{
+                1, Executor::Clock::now() + 1h, output, {}};
+            FakeAcceptedBatch batch;
+            auto expire = [&] {
+                if (shutdown_requested)
+                    parent.shutdown.store(true);
+                else
+                    parent.deadline = Executor::Clock::now();
+            };
+            (late ? batch.on_poll : batch.on_release) = expire;
+            parent.sub_batches[0].result =
+                runSubBatch(batch, parent, {0, 0, 1});
+            BatchTransferInfo info;
+            EXPECT_EQ(parent.summarize(info).ok(), !late);
+            EXPECT_EQ(output[0], Transport::COMPLETED);
+            EXPECT_FALSE(info.retryable);
+        }
     }
+
+    // A blocking submit can return after the original deadline plus 600 ms.
+    std::array<uint8_t, 1> output{};
+    Executor::ParentBatch parent{1, Executor::Clock::now() + 1h, output, {}};
+    FakeAcceptedBatch batch;
+    batch.on_submit = [&] { parent.deadline = Executor::Clock::now() - 1s; };
+    const auto before = Executor::Clock::now();
+    EXPECT_TRUE(runSubBatch(batch, parent, {0, 0, 1}).isCanceled());
+    const auto until = parent.drain_deadline;
+    EXPECT_GE(until, before + 600ms);
+    EXPECT_EQ(parent.beginDrain(), until);
+}
+
+TEST(BatchSubmit, NativeFailureStopsQueuedWorkBeforeReleaseFinishes) {
+    Executor executor({3, 1, 4});
+    std::promise<void> occupied, unblock, freeing, finish_free, active,
+        finish_active;
+    auto release_worker = unblock.get_future().share();
+    auto release_free = finish_free.get_future().share();
+    auto release_active = finish_active.get_future().share();
+    auto blocker = std::async(std::launch::async, [&] {
+        return executor.execute(1, Executor::Clock::now() + 10s,
+                                [&](auto, const auto&) {
+                                    occupied.set_value();
+                                    release_worker.wait();
+                                    return Executor::Result::OK();
+                                });
+    });
+    SignalOnce release_blocker(unblock);
+    ASSERT_EQ(occupied.get_future().wait_for(2s), std::future_status::ready);
+    std::array<FakeAcceptedBatch, 3> adapters;
+    std::array<uint8_t, 3> states{Transport::CANCELED, Transport::CANCELED,
+                                  Transport::CANCELED};
+    std::barrier submitted(2);
+    std::atomic<int> submissions{0};
+    const auto deadline = Executor::Clock::now() + 10s;
+    BatchTransferInfo info;
+    adapters[0].progress = {true, false, {}, true};
+    adapters[0].on_release = [&] {
+        freeing.set_value();
+        release_free.wait();
+    };
+    auto parent = std::async(std::launch::async, [&] {
+        return executor.execute(
+            3, deadline,
+            [&](auto range, auto& batch) {
+                auto& adapter = adapters[range.index];
+                adapter.on_submit = [&] {
+                    ++submissions;
+                    if (range.index < 2) submitted.arrive_and_wait();
+                };
+                if (range.index == 1)
+                    adapter.on_poll = [&] {
+                        while (!batch.submissionStopped() &&
+                               Executor::Clock::now() < deadline)
+                            std::this_thread::yield();
+                        active.set_value();
+                        release_active.wait();
+                    };
+                return runSubBatch(adapter, batch, range);
+            },
+            states, &info);
+    });
+    SignalOnce release_cleanup(finish_free), release_sibling(finish_active);
+    ASSERT_EQ(freeing.get_future().wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(active.get_future().wait_for(2s), std::future_status::ready);
+    release_blocker.signal();
+    EXPECT_TRUE(blocker.get().ok());
+    // The marker is behind the unsubmitted range in the same FIFO.
+    EXPECT_TRUE(
+        executor
+            .execute(1, deadline,
+                     [](auto, const auto&) { return Executor::Result::OK(); })
+            .ok());
+    EXPECT_EQ(submissions.load(), 2);
+    EXPECT_FALSE(adapters[1].canceled);
+    EXPECT_EQ(parent.wait_for(0s), std::future_status::timeout);
+    release_sibling.signal();
+    release_cleanup.signal();
+    EXPECT_TRUE(parent.get().retryable);
+    EXPECT_EQ(info.error_stage, BatchTransferStage::None);
+    EXPECT_TRUE(info.retryable);
+    EXPECT_TRUE(info.all_drained);
+    EXPECT_EQ(states,
+              (std::array<uint8_t, 3>{Transport::FAILED, Transport::COMPLETED,
+                                      Transport::CANCELED}));
 }
 
 TEST(BatchSubmit, FailureJoinsAcceptedSiblingWithoutExpiringIt) {
@@ -315,7 +462,8 @@ TEST(BatchSubmit, FailureJoinsAcceptedSiblingWithoutExpiringIt) {
                 both_running.arrive_and_wait();
                 if (range.index == 0)
                     throw std::runtime_error("first sub-batch failed");
-                while (!cancellation.requested()) std::this_thread::yield();
+                while (!cancellation.submissionStopped())
+                    std::this_thread::yield();
                 cancel_seen.set_value();
                 EXPECT_FALSE(cancellation.expired());
                 release.wait();  // A callback still owns parent input.
@@ -328,7 +476,8 @@ TEST(BatchSubmit, FailureJoinsAcceptedSiblingWithoutExpiringIt) {
         << "sibling did not observe cancellation";
     EXPECT_EQ(parent.wait_for(0s), std::future_status::timeout);
     release_sibling_gate.signal();
-    EXPECT_EQ(parent.get().error, "first sub-batch failed");
+    EXPECT_NE(parent.get().error.find("first sub-batch failed"),
+              std::string::npos);
     EXPECT_TRUE(
         executor
             .execute(1, Executor::Clock::now() + 1s,
@@ -453,10 +602,10 @@ TEST(BatchSubmit, TimeoutJoinsStartedCallbacksAndPreservesErrors) {
             return executor.execute(
                 1, Executor::Clock::now() + 1s, [&](auto, const auto& stop) {
                     const auto until = stop.deadline + 2s;
-                    while (!stop.stopped.load() &&
+                    while (!stop.stop_submissions.load() &&
                            Executor::Clock::now() < until)
                         std::this_thread::yield();
-                    timeout_seen.set_value(stop.stopped.load());
+                    timeout_seen.set_value(stop.stop_submissions.load());
                     wait.wait();
                     return fail ? Executor::Result::TransferError(
                                       "late native failure")
@@ -490,8 +639,8 @@ void expectIndependentSubmission(Engine& engine, uint64_t peer, Builder build,
         if (++submits == 1) submitted.set_value();
     };
     auto parent = std::async(std::launch::async, [&] {
-        return engine.tryParallelBatchTransfer(
-            peer, 2,
+        return parallel(
+            engine, peer, 2,
             [&](auto begin, auto end) {
                 if (begin == 0) proceed.wait();
                 return build(begin, end);
@@ -523,23 +672,33 @@ void expectFailureInfoMatchesLegacy(TransferEngine& engine, uint64_t peer,
     const auto legacy_submits = probe.submits.load() - before;
     before = probe.submits.load();
     const auto observed = probe.observed.size();
-    TransferEngine::ParallelBatchTransferFailureInfo failure{true, true};
-    auto result = engine.tryParallelBatchTransfer(peer, 1, build, 5s, &failure);
+    BatchTransferInfo info;
+    info.submit_failed = info.retryable = true;
+    std::vector<uint8_t> states;
+    auto result = parallel(engine, peer, 1, build, 5s, &info, &states);
     EXPECT_EQ(result.has_value(), probe.supported.load());
     if (!result) {
         EXPECT_EQ(probe.submits.load(), before);
-        EXPECT_FALSE(failure.submit_failed);
-        EXPECT_FALSE(failure.retryable);
+        EXPECT_FALSE(info.submit_failed);
+        EXPECT_FALSE(info.retryable);
         return;
     }
-    EXPECT_EQ(result->ok(), submitted.ok() && status.s == Transport::COMPLETED);
-    using State = decltype(probe.terminal.load());
-    EXPECT_EQ(result->ok(), submitted.ok() && !probe.fail_submit &&
-                                probe.terminal.load() == State::COMPLETED);
-    EXPECT_EQ(failure.submit_failed, !submitted.ok());
-    EXPECT_EQ(failure.retryable,
+    EXPECT_EQ(result->ok(), submitted.ok());
+    if (submitted.ok()) {
+        ASSERT_EQ(states.size(), 1);
+        using State = decltype(probe.terminal.load());
+        EXPECT_EQ(states[0], static_cast<uint8_t>(probe.fail_submit
+                                                      ? State::FAILED
+                                                      : probe.terminal.load()));
+    }
+    // A rejected explicit hint publishes no public tasks to confirm.
+    EXPECT_EQ(info.all_drained, submitted.ok() || probe.fail_submit);
+    EXPECT_EQ(info.submit_failed, !submitted.ok());
+    EXPECT_EQ(info.retryable,
               submitted.ok() && (status.s == Transport::FAILED ||
                                  status.s == Transport::TIMEOUT));
+    EXPECT_EQ(info.allCompleted(states, Transport::COMPLETED),
+              submitted.ok() && status.s == Transport::COMPLETED);
     EXPECT_EQ(probe.submits.load() - before, legacy_submits);
     if (probe.fail_submit) {
         EXPECT_EQ(probe.observed.size(), observed);
@@ -756,9 +915,12 @@ TEST_F(ClassicBatchSubmit, ArbitraryTransportNameAndRequestFieldsArePreserved) {
     unrelated->supported.store(false);
     MultiTransportBatchTestPeer::install(*multi, "other", unrelated);
     ASSERT_TRUE(engine.supportsParallelBatchSubmit(1));
-    auto result = engine.tryParallelBatchTransfer(1, 5, requests, 10s);
+    BatchTransferInfo info;
+    std::vector<uint8_t> states;
+    auto result = parallel(engine, 1, 5, requests, 10s, &info, &states);
     ASSERT_TRUE(result.has_value());
     ASSERT_TRUE(result->ok()) << result->ToString();
+    ASSERT_TRUE(info.allCompleted(states, Transport::COMPLETED));
     EXPECT_EQ(transport->submits.load(), 2);
     ASSERT_EQ(transport->observed.size(), 5u);
     for (const auto& request : transport->observed) {
@@ -784,6 +946,27 @@ TEST_F(ClassicBatchSubmit, FailureInfoMatchesLegacyAndResets) {
         transport->fail_submit = submit_error;
         transport->supported.store(supported);
         expectFailureInfoMatchesLegacy(engine, 1, requests, *transport);
+    }
+
+    // A slice timeout can clear on collect or on the next batch poll.
+    transport->supported.store(true);
+    for (auto [timeouts, final_state] : {std::pair{2, State::FAILED},
+                                         {1, State::COMPLETED},
+                                         {2, State::COMPLETED}}) {
+        int polls = 0;
+        transport->poll_status = [&] {
+            return ++polls <= timeouts ? State::TIMEOUT : final_state;
+        };
+        BatchTransferInfo info;
+        std::vector<uint8_t> states;
+        auto result = parallel(engine, 1, 1, requests, 5s, &info, &states);
+        ASSERT_TRUE(result && result->ok());
+        EXPECT_EQ(states[0], final_state);
+        EXPECT_TRUE(info.all_drained);
+        EXPECT_EQ(info.retryable, final_state == State::FAILED);
+        EXPECT_EQ(info.stop_reason, final_state == State::FAILED
+                                        ? BatchTransferStop::TransferFailure
+                                        : BatchTransferStop::None);
     }
 }
 
@@ -813,8 +996,8 @@ TEST_F(ClassicBatchSubmit,
         published.set_value(id);
     };
     auto parent = std::async(std::launch::async, [&] {
-        return engine.tryParallelBatchTransfer(
-            1, 2,
+        return parallel(
+            engine, 1, 2,
             [&](size_t begin, size_t end) {
                 if (begin != 0) resume.wait();
                 return requests(begin, end);
@@ -893,14 +1076,24 @@ class TentBatchSubmitProbe : public tt::Transport {
     std::atomic<tt::TransferStatusEnum> terminal{tt::COMPLETED};
     std::atomic<int> submits{0}, releases{0};
     bool fail_submit = false;
+    bool cancel_supported = false;
+    bool cancel_finishes = true;
+    std::atomic<int> cancels{0};
     std::atomic<bool> fail_poll_api{false};
     std::function<tt::TransferStatusEnum(int)> task_status;
     std::function<void()> on_submit;
+    std::function<tt::TransferStatusEnum(const tt::Request&)> on_poll;
     std::mutex mutex;
     std::vector<tt::Request> observed;
     const tt::Request* last_descriptor = nullptr;
     bool supportsParallelBatchSubmit() const override {
         return supported.load();
+    }
+    bool supportsCancellation() const override { return cancel_supported; }
+    tt::Status cancelTransferTask(SubBatchRef, int) override {
+        ++cancels;
+        if (cancel_finishes) terminal.store(tt::CANCELED);
+        return tt::Status::OK();
     }
     tt::Status allocateSubBatch(SubBatchRef& batch, size_t) override {
         batch = new ProbeSubBatch;
@@ -933,9 +1126,10 @@ class TentBatchSubmitProbe : public tt::Transport {
         if (fail_poll_api.exchange(false))
             return tt::Status::InvalidArgument(
                 "Injected native poll API error");
-        status.s = task_status ? task_status(id) : terminal.load();
-        status.transferred_bytes =
-            static_cast<ProbeSubBatch*>(batch)->requests.at(id).length;
+        const auto& request =
+            static_cast<ProbeSubBatch*>(batch)->requests.at(id);
+        status.s = task_status ? task_status(id) : on_poll ? on_poll(request) : terminal.load();
+        status.transferred_bytes = request.length;
         return tt::Status::OK();
     }
     tt::Status addMemoryBuffer(tt::BufferDesc& desc,
@@ -1065,15 +1259,18 @@ TEST_F(TentBatchSubmit, PreparedBatchRepostsAfterPollErrorAndDrain) {
 TEST_F(TentBatchSubmit, FacadePreservesFieldsThroughNativeBatch) {
     TransferEngine facade(false);
     TransferEngineImplTestPeer::facade(facade, engine);
-    auto result = facade.tryParallelBatchTransfer(
-        LOCAL_SEGMENT_ID, 4,
+    BatchTransferInfo info;
+    std::vector<uint8_t> states;
+    auto result = parallel(
+        facade, LOCAL_SEGMENT_ID, 4,
         [&](auto begin, auto end) {
             return requests<TransferRequest>(begin, end, tt::TCP,
                                              TransferRequest::READ);
         },
-        10s);
+        10s, &info, &states);
     ASSERT_TRUE(result.has_value());
     ASSERT_TRUE(result->ok()) << result->ToString();
+    ASSERT_TRUE(info.allCompleted(states, Transport::COMPLETED));
     EXPECT_EQ(transport->submits.load(), 2);
     EXPECT_EQ(transport->releases.load(), 2);
     size_t total = 0;
@@ -1092,7 +1289,8 @@ TEST_F(TentBatchSubmit, AdmissionRespectsLocalityAndMemoryCapabilities) {
     tt::SegmentID peer_id = 0;
     auto peer = remote(peer_id);
     auto& impl = TransferEngineImplTestPeer::impl(*engine);
-    for (auto type : {tt::NVLINK, tt::SHM, tt::TPU, tt::MNNVL, tt::IOURING}) {
+    for (auto type :
+         {tt::NVLINK, tt::SHM, tt::TPU, tt::XPU, tt::MNNVL, tt::IOURING}) {
         SCOPED_TRACE(type);
         const bool file_only = type == tt::IOURING;
         const bool admitted = type != tt::MNNVL;
@@ -1104,8 +1302,8 @@ TEST_F(TentBatchSubmit, AdmissionRespectsLocalityAndMemoryCapabilities) {
         EXPECT_EQ(engine->supportsParallelBatchSubmit(target), admitted);
         const auto submits = transport->submits.load();
         std::atomic<int> builds{0};
-        auto result = engine->tryParallelBatchTransfer(
-            target, 2,
+        auto result = parallel(
+            *engine, target, 2,
             [&](auto begin, auto end) {
                 ++builds;
                 auto entries = requests(begin, end);
@@ -1158,27 +1356,27 @@ TEST_F(TentBatchSubmit, FacadeFailureInfoMatchesLegacyAndResets) {
             },
             *transport);
     }
-    tt::TransferEngine::ParallelBatchTransferFailureInfo failure{true, true};
-    EXPECT_FALSE(engine->tryParallelBatchTransfer(
-        LOCAL_SEGMENT_ID, 1,
-        [&](auto begin, auto end) { return requests(begin, end); }, 5s,
-        &failure));
-    EXPECT_FALSE(failure.submit_failed);
-    EXPECT_FALSE(failure.retryable);
+    BatchTransferInfo info;
+    info.submit_failed = info.retryable = true;
+    EXPECT_FALSE(parallel(
+        *engine, LOCAL_SEGMENT_ID, 1,
+        [&](auto begin, auto end) { return requests(begin, end); }, 5s, &info));
+    EXPECT_FALSE(info.submit_failed);
+    EXPECT_FALSE(info.retryable);
 }
 
 TEST_F(TentBatchSubmit,
        PollApiErrorUsesOrdinaryFreeWithoutRetryOrResubmission) {
     transport->fail_poll_api.store(true);
-    tt::TransferEngine::ParallelBatchTransferFailureInfo failure{true, true};
-    auto result = engine->tryParallelBatchTransfer(
-        LOCAL_SEGMENT_ID, 1,
-        [&](auto begin, auto end) { return requests(begin, end); }, 5s,
-        &failure);
+    BatchTransferInfo info;
+    info.submit_failed = info.retryable = true;
+    auto result = parallel(
+        *engine, LOCAL_SEGMENT_ID, 1,
+        [&](auto begin, auto end) { return requests(begin, end); }, 5s, &info);
     ASSERT_TRUE(result.has_value());
     EXPECT_FALSE(result->ok());
-    EXPECT_FALSE(failure.submit_failed);
-    EXPECT_FALSE(failure.retryable);
+    EXPECT_FALSE(info.submit_failed);
+    EXPECT_FALSE(info.retryable);
     EXPECT_EQ(transport->submits.load(), 1);
     EXPECT_EQ(transport->releases.load(), 1);
 }
@@ -1186,8 +1384,8 @@ TEST_F(TentBatchSubmit,
 TEST_F(TentBatchSubmit, FacadeRejectsUnsupportedProducerEvent) {
     TransferEngine facade(false);
     TransferEngineImplTestPeer::facade(facade, engine);
-    auto result = facade.tryParallelBatchTransfer(
-        LOCAL_SEGMENT_ID, 1,
+    auto result = parallel(
+        facade, LOCAL_SEGMENT_ID, 1,
         [&](auto begin, auto end) {
             auto entries = requests<TransferRequest>(begin, end, tt::TCP);
             for (auto& entry : entries)
@@ -1200,6 +1398,125 @@ TEST_F(TentBatchSubmit, FacadeRejectsUnsupportedProducerEvent) {
     EXPECT_EQ(transport->submits.load(), 0);
     EXPECT_TRUE(transport->observed.empty());
 }
+
+class TentArrayTransfer : public TentBatchSubmit {
+   protected:
+    tt::SegmentID peer_id = 0;
+    std::shared_ptr<tt::TransferEngine> peer;
+
+    void SetUp() override {
+        TentBatchSubmit::SetUp();
+        peer = remote(peer_id);
+        ASSERT_NE(peer_id, 0u);
+    }
+    void TearDown() override {
+        transport->on_submit = {};
+        transport->on_poll = {};
+        transport->terminal.store(tt::COMPLETED);
+        if (engine) {
+            EXPECT_TRUE(engine->closeSegment(peer_id).ok());
+        }
+        EXPECT_TRUE(peer->unregisterLocalMemory(bytes.data()).ok());
+        if (engine) TentBatchSubmit::TearDown();
+    }
+    tt::Status transfer(std::span<uint8_t> states,
+                        tt::Request::OpCode opcode = tt::Request::WRITE,
+                        uint64_t timeout_ms = 5000, size_t stride = 16) {
+        std::vector<uint64_t> source(states.size()), destination(states.size());
+        std::vector<uint64_t> lengths(states.size(), 8);
+        for (size_t i = 0; i < states.size(); ++i) {
+            source[i] = reinterpret_cast<uintptr_t>(bytes.data() + i * stride);
+            destination[i] = source[i];
+        }
+        return engine->transferSyncArrays(source, destination, lengths, peer_id,
+                                          opcode, states, timeout_ms);
+    }
+};
+
+TEST_F(TentArrayTransfer, NonDivisibleReadWriteKeepOrderAndRequestFields) {
+    for (size_t threads : {0u, 4u}) {
+        TransferEngineImplTestPeer::configure(*engine, threads);
+        transport->on_submit = [caller = std::this_thread::get_id(), threads] {
+            EXPECT_EQ(std::this_thread::get_id() == caller, threads == 0);
+        };
+        for (auto opcode : {tt::Request::WRITE, tt::Request::READ}) {
+            std::vector<uint8_t> states(5, 255);
+            const auto before = transport->submits.load();
+            transport->observed.clear();
+            auto result = transfer(states, opcode);
+            ASSERT_TRUE(result.ok()) << result.ToString();
+            EXPECT_EQ(states, std::vector<uint8_t>(5, tt::COMPLETED));
+            EXPECT_EQ(transport->submits.load() - before, threads ? 4 : 1);
+            ASSERT_EQ(transport->observed.size(), 5u);
+            for (const auto& request : transport->observed) {
+                EXPECT_EQ(request.opcode, opcode);
+                EXPECT_EQ(request.target_id, peer_id);
+                EXPECT_EQ(request.length, 8u);
+                EXPECT_EQ(request.target_offset,
+                          reinterpret_cast<uintptr_t>(request.source));
+            }
+        }
+    }
+}
+
+TEST_F(TentArrayTransfer,
+       SubmitConsumesParentBudgetInOrdinaryAndParallelPaths) {
+    for (size_t threads : {0u, 4u}) {
+        TransferEngineImplTestPeer::configure(*engine, threads);
+        transport->terminal.store(tt::PENDING);
+        transport->cancel_supported = true;
+        const auto canceled_before = transport->cancels.load();
+        transport->on_poll = [&](const tt::Request&) {
+            return transport->cancels.load() > canceled_before ? tt::CANCELED
+                                                               : tt::COMPLETED;
+        };
+        std::promise<void> submitted, release;
+        auto entered = submitted.get_future();
+        auto proceed = release.get_future().share();
+        transport->on_submit = [&] {
+            submitted.set_value();
+            proceed.wait();
+        };
+        std::vector<uint8_t> states(1, 255);
+        auto parent = std::async(std::launch::async, [&] {
+            return transfer(states, tt::Request::WRITE, 50);
+        });
+        SignalOnce gate(release);
+        ASSERT_EQ(entered.wait_for(2s), std::future_status::ready);
+        // The submit cannot be preempted, but its time consumes the budget.
+        EXPECT_EQ(parent.wait_for(100ms), std::future_status::timeout);
+        gate.signal();
+        auto result = parent.get();
+        EXPECT_TRUE(result.ok()) << result.ToString();
+        EXPECT_EQ(states, std::vector<uint8_t>(1, tt::CANCELED));
+        EXPECT_EQ(transport->cancels.load() - canceled_before, 1);
+        transport->on_submit = {};
+        transport->on_poll = {};
+    }
+}
+
+TEST_F(TentArrayTransfer, UnsettledRangesWarnAndReleaseOnEngineDestruction) {
+    transport->terminal.store(tt::PENDING);
+    transport->cancel_supported = true;
+    transport->cancel_finishes = false;
+    std::vector<uint8_t> states(5, 255);
+    const auto start = Executor::Clock::now();
+    auto result = transfer(states, tt::Request::WRITE, 200, 8);
+    const auto elapsed = Executor::Clock::now() - start;
+    EXPECT_FALSE(result.ok());
+    EXPECT_NE(result.ToString().find("may still access src and dst"),
+              std::string::npos);
+    EXPECT_EQ(transport->submits.load(), 2);
+    ASSERT_EQ(transport->observed.size(), 2u);  // One merged owner per range.
+    EXPECT_EQ(transport->cancels.load(), 2);
+    EXPECT_LT(elapsed, 1200ms);
+    EXPECT_EQ(transport->releases.load(), 0);
+    transport->terminal.store(tt::COMPLETED);
+    EXPECT_TRUE(engine->closeSegment(peer_id).ok());
+    engine.reset();
+    EXPECT_EQ(transport->releases.load(), transport->submits.load());
+}
+
 #endif
 }  // namespace
 }  // namespace mooncake

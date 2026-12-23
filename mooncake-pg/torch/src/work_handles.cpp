@@ -3,6 +3,7 @@
 #include <pg_utils.h>
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/core/StreamGuard.h>
 #ifdef MOONCAKE_EP_USE_MUSA
 #include <ATen/musa/MUSAGraphsUtils.muh>
 #else
@@ -54,6 +55,20 @@ std::function<void()> makePostCompletionOnce(
 template <typename... Resources>
 std::any makeTrackedResources(Resources&&... resources) {
     return std::any(std::make_tuple(std::forward<Resources>(resources)...));
+}
+
+at::cuda::CUDAStream currentStreamForEvent(
+    const std::shared_ptr<c10::Event>& event) {
+    if (event && event->device_index() >= 0) {
+        return at::cuda::getCurrentCUDAStream(event->device_index());
+    }
+    return at::cuda::getCurrentCUDAStream();
+}
+
+bool isStreamCapturing(const at::cuda::CUDAStream& stream) {
+    c10::StreamGuard guard(stream.unwrap());
+    return at::cuda::currentStreamCaptureStatus() !=
+           c10::cuda::CaptureStatus::None;
 }
 
 }  // namespace
@@ -176,7 +191,7 @@ MooncakeWorkCpu::MooncakeWorkCpu(c10d::OpType opType,
       post_completion_(makePostCompletionOnce(std::move(postCompletion))) {}
 
 MooncakeWorkCpu::~MooncakeWorkCpu() {
-    if (!tracker_) return;
+    if (!tracker_ || released_.load(std::memory_order_acquire)) return;
     auto completion = std::move(completion_);
     auto post_completion = std::move(post_completion_);
     tracker_->retire(makeTrackedResources(std::move(failed_ranks_hint_),
@@ -189,17 +204,31 @@ MooncakeWorkCpu::~MooncakeWorkCpu() {
                      });
 }
 
+void MooncakeWorkCpu::releaseCompleted() {
+    std::vector<at::Tensor> to_release;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (released_.load(std::memory_order_relaxed)) return;
+        if (post_completion_) post_completion_();
+        to_release.swap(keep_alive_);
+        post_completion_ = {};
+        released_.store(true, std::memory_order_release);
+    }
+}
+
 bool MooncakeWorkCpu::isCompleted() {
-    const bool completed = queryCompletion(completion_.get());
-    if (completed && post_completion_) post_completion_();
-    return completed;
+    if (released_.load(std::memory_order_acquire)) return true;
+    if (!queryCompletion(completion_.get())) return false;
+    releaseCompleted();
+    return true;
 }
 
 bool MooncakeWorkCpu::wait(std::chrono::milliseconds) {
+    if (released_.load(std::memory_order_acquire)) return true;
     // Preserve the existing CPU Work behavior: its timeout argument is
     // ignored and wait blocks until the operation completes.
     if (!waitCompletion(completion_.get(), -1)) return false;
-    if (post_completion_) post_completion_();
+    releaseCompleted();
     return true;
 }
 
@@ -238,6 +267,22 @@ MooncakeWorkCuda::~MooncakeWorkCuda() {
         return;
     }
 
+    if (keep_alive_released_.load(std::memory_order_acquire) &&
+        !tracker_->hasActiveCapture()) {
+        bool completed = false;
+        try {
+            const auto current_stream = currentStreamForEvent(event_);
+            if (!isStreamCapturing(current_stream)) {
+                completed = event_->query();
+            }
+        } catch (...) {
+            completed = false;
+        }
+        if (completed) {
+            return;
+        }
+    }
+
     auto event = std::move(event_);
     tracker_->retire(makeTrackedResources(std::move(failed_ranks_hint_),
                                           std::move(keep_alive_)),
@@ -255,8 +300,28 @@ bool MooncakeWorkCuda::wait(std::chrono::milliseconds) {
     //    until the operation is completed. In the case of CUDA collectives,
     //    will block the currently active CUDA stream until the operation
     //    is completed (but will not block the CPU)."
-    auto current_stream = at::cuda::getCurrentCUDAStream();
+    auto current_stream = currentStreamForEvent(event_);
     event_->block(current_stream);
+    if (!is_captured_ &&
+        !keep_alive_released_.load(std::memory_order_acquire) &&
+        !isStreamCapturing(current_stream)) {
+        std::vector<at::Tensor> to_release;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!keep_alive_.empty()) {
+                const auto stream_device = current_stream.device();
+                const auto unwrapped_stream = current_stream.unwrap();
+                for (auto& tensor : keep_alive_) {
+                    if (tensor.defined() && tensor.device() == stream_device &&
+                        tensor.has_storage() && tensor.data_ptr() != nullptr) {
+                        tensor.record_stream(unwrapped_stream);
+                    }
+                }
+                to_release.swap(keep_alive_);
+            }
+            keep_alive_released_.store(true, std::memory_order_release);
+        }
+    }
     return true;
 }
 
@@ -285,12 +350,11 @@ bool MooncakeWorkCuda::getLocalSuccess() const {
 bool MooncakeBarrierWorkCuda::wait(std::chrono::milliseconds timeout) {
     // Skip host-side synchronization during CUDA graph capture.
     // cudaEventSynchronize is not permitted while a stream is capturing.
-    if (at::cuda::currentStreamCaptureStatus() !=
-        c10::cuda::CaptureStatus::None) {
+    auto current_stream = currentStreamForEvent(event_);
+    if (isStreamCapturing(current_stream)) {
         // We still need stream-level synchronization so that subsequent
         // operations on the capture stream are ordered after the barrier
         // task on the enqueue stream.
-        auto current_stream = at::cuda::getCurrentCUDAStream();
         event_->block(current_stream);
         return true;
     }
@@ -319,7 +383,7 @@ MooncakeP2PWork::MooncakeP2PWork(c10d::OpType opType,
       post_completion_(makePostCompletionOnce(std::move(postCompletion))) {}
 
 MooncakeP2PWork::~MooncakeP2PWork() {
-    if (!tracker_) return;
+    if (!tracker_ || released_.load(std::memory_order_acquire)) return;
     auto completion = std::move(completion_);
     auto failed_ranks_hint = failed_ranks_hint_;
     auto post_completion = std::move(post_completion_);
@@ -337,29 +401,42 @@ MooncakeP2PWork::~MooncakeP2PWork() {
         });
 }
 
-bool MooncakeP2PWork::isCompleted() {
-    const bool completed = queryCompletion(completion_.get());
-    if (completed && failed_ranks_hint_.isLocalSuccess() && post_completion_) {
-        post_completion_();
+void MooncakeP2PWork::releaseCompleted() {
+    std::vector<at::Tensor> to_release;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (released_.load(std::memory_order_relaxed)) return;
+        if (failed_ranks_hint_.isLocalSuccess() && post_completion_) {
+            post_completion_();
+        }
+        to_release.swap(keep_alive_);
+        post_completion_ = {};
+        released_.store(true, std::memory_order_release);
     }
-    return completed;
+}
+
+bool MooncakeP2PWork::isCompleted() {
+    if (released_.load(std::memory_order_acquire)) return true;
+    if (!queryCompletion(completion_.get())) return false;
+    releaseCompleted();
+    return true;
 }
 
 bool MooncakeP2PWork::isSuccess() const {
-    return queryCompletion(completion_.get()) &&
+    return (released_.load(std::memory_order_acquire) ||
+            queryCompletion(completion_.get())) &&
            failed_ranks_hint_.isLocalSuccess();
 }
 
 bool MooncakeP2PWork::wait(std::chrono::milliseconds timeout) {
+    if (released_.load(std::memory_order_acquire)) return true;
     const int64_t timeout_us =
         timeout.count() > 0
             ? std::chrono::duration_cast<std::chrono::microseconds>(timeout)
                   .count()
             : -1;
     if (!waitCompletion(completion_.get(), timeout_us)) return false;
-    if (failed_ranks_hint_.isLocalSuccess() && post_completion_) {
-        post_completion_();
-    }
+    releaseCompleted();
     return true;
 }
 

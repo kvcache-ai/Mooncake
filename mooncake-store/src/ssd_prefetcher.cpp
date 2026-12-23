@@ -102,6 +102,7 @@ void RegisterAndPromote(Client& client, FileStorage& file_storage,
                 ErrorCode::PROMOTION_ALREADY_EXISTS) {
                 VLOG(1) << "SSD prefetch: RegisterPrefetchTask failed for key="
                         << keys[i] << ", error=" << register_result.error();
+                file_storage.RecordPrefetchFailure();
                 if (throttle) {
                     throttle->markFailed(
                         ScopeTenantKey(own_tenant, tenant_id, keys[i]));
@@ -250,6 +251,9 @@ void SsdPrefetcher::TriggerPrefetch(const std::vector<std::string>& keys,
                     VLOG(1)
                         << "SSD prefetch: metadata query failed for key="
                         << chunk[i] << ", error=" << batch_results[i].error();
+                    if (file_storage) {
+                        file_storage->RecordPrefetchFailure();
+                    }
                     throttle->markFailed(chunk[i]);
                     continue;
                 }
@@ -275,6 +279,11 @@ void SsdPrefetcher::TriggerPrefetch(const std::vector<std::string>& keys,
                         local_keys.push_back(chunk[i]);
                         local_sizes.push_back(*local_size);
                     } else {
+                        LOG_EVERY_N(WARNING, 100)
+                            << "SSD prefetch: local object missing or empty "
+                               "for key="
+                            << chunk[i];
+                        file_storage->RecordPrefetchFailure();
                         throttle->markFailed(chunk[i]);
                     }
                 } else if (!route->holder_endpoint.empty()) {
@@ -368,8 +377,10 @@ void SsdPrefetcher::RunLocalPrefetch(const std::vector<std::string>& keys,
             auto local_size =
                 file_storage->LookupLocalObjectSize(key, tenant_id);
             if (!local_size || *local_size <= 0) {
-                VLOG(1) << "SSD prefetch: skip remote key=" << key
-                        << " (not in local object map)";
+                LOG_EVERY_N(WARNING, 100)
+                    << "SSD prefetch: delegated key=" << key
+                    << " missing in local object map";
+                file_storage->RecordPrefetchFailure();
                 throttle->markFailed(
                     ScopeTenantKey(own_tenant, tenant_id, key));
                 continue;
