@@ -42,6 +42,8 @@ struct Capabilities {
     bool gpu_to_gpu = false;
     bool dram_to_file = false;
     bool gpu_to_file = false;
+    // A published chunk can make a staged WRITE unsafe to replay.
+    bool suppress_staged_write_replay = false;
 };
 
 class Transport {

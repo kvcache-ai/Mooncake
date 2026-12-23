@@ -803,7 +803,8 @@ TEST(LocalMemoryLifecycle, StagePoolSelectsAllocatorFromLocalTransports) {
 }
 
 TEST(LocalMemoryLifecycle, GenericPlatformAllocationsKeepUnspecifiedType) {
-    for (TransportType allocator_type : {RDMA, UB, FABRIC, TCP, HP_TCP}) {
+    for (TransportType allocator_type :
+         {RDMA, BAREX, UB, FABRIC, TCP, HP_TCP}) {
         SCOPED_TRACE(transportTypeName(allocator_type));
         auto config = makeConfig();
         for (const char* name : {"ub", "fabric", "hp_tcp", "xpu", "mpcomm"}) {

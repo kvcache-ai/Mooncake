@@ -451,6 +451,60 @@ TEST(TransportTypeTest, WireValuesRemainStableWithXpuAppended) {
     EXPECT_EQ(static_cast<int>(kNumTransportTypes), 20);
 }
 
+class BarexSelection : public testing::Test {
+   protected:
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    std::vector<TransportType> advertised{TCP};
+    SelectionContext ctx{};
+    BarexSelection() {
+        for (auto type : {BAREX, TCP}) {
+            auto transport = std::make_shared<FakeTransport>(type);
+            transport->setDramToDram(true);
+            transports[type] = transport;
+        }
+        ctx.segment_type = SegmentType::Memory;
+        ctx.local_memory_type = ctx.remote_memory_type = MTYPE_CPU;
+        ctx.buffer_transports = &advertised;
+    }
+};
+
+TEST_F(BarexSelection, ExplicitPolicyNeedsBarexRegistration) {
+    auto conf = std::make_shared<Config>();
+    ASSERT_TRUE(conf->load(R"({"policy":[{"name":"network",
+        "segment_type":"memory","transports":["barex","tcp"]}]})")
+                    .ok());
+    TransportSelector selector(conf);
+    for (bool local : {false, true}) {
+        ctx.local_segment = local;
+        advertised = {TCP};
+        EXPECT_EQ(selector.select(ctx, transports).transport, TCP);
+        EXPECT_EQ(selector.select(ctx, transports, 0, BAREX).transport, UNSPEC);
+        advertised.push_back(BAREX);
+        EXPECT_EQ(selector.select(ctx, transports).transport, BAREX);
+    }
+}
+
+TEST(TransportSelectorTest, ForcedNetworkDisablesBarex) {
+    Config config;
+    config.set("transports/barex/enable", true);
+    ConfigHelper::forceTcp(config);
+    EXPECT_FALSE(config.get("transports/barex/enable", true));
+    config.set("transports/barex/enable", true);
+    ConfigHelper::forceFabric(config, "efa");
+    EXPECT_FALSE(config.get("transports/barex/enable", true));
+}
+
+TEST_F(BarexSelection, BarexHostStagingRequiresPeerRegistration) {
+    TransportSelector selector(std::make_shared<Config>());
+    transports[TCP].reset();
+    advertised = {BAREX};
+    ctx.host_staging = true;
+    EXPECT_EQ(selector.select(ctx, transports).transport, BAREX);
+    advertised = {TCP};
+    EXPECT_EQ(selector.select(ctx, transports).transport, UNSPEC);
+}
+
 // MPComm is appended after UB, so it takes wire value 12. The same integer is
 // exposed through the C API macros and the Python binding, which makes it a
 // compatibility contract rather than an implementation detail. pybind.cpp

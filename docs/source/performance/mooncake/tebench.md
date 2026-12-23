@@ -173,6 +173,28 @@ fallocate -l 1G /mnt/nvme/tebench.dat
 To check the data, run once with `--op_type=write_seed` and then with
 `--op_type=read_verify` (Section 5.4).
 
+### 3.6 BareX with TENT
+
+On each host, point `MC_TENT_CONF` at its [BareX configuration](../../design/tent/overview.md#tent-barex)
+and set `ACCL_USE_NICS` to the comma-separated device names. Start the target first.
+
+```bash
+./tebench --backend=tent --xport_type=barex --tent_transport_hint=barex \
+  --metadata_type=p2p --seg_type=DRAM --local_numa_id=0 --total_buffer_size=2097152
+# On the initiator, set TARGET to the segment name printed by the target.
+./tebench --backend=tent --xport_type=barex --tent_transport_hint=barex \
+  --metadata_type=p2p --seg_type=DRAM --local_numa_id=0 --total_buffer_size=2097152 \
+  --target_seg_name="$TARGET" --start_block_size=2048 --max_block_size=65536 \
+  --start_batch_size=1 --max_batch_size=1 --start_num_threads=1 --max_num_threads=1 \
+  --duration=2 --warmup_ms=0 --request_interval_us=50000 --check_consistency=true
+```
+
+Throughput includes pacing and verification. Skipping unpaced warmup can include connection setup in the first transfer.
+For one GPU, replace the DRAM and NUMA flags with `--seg_type=VRAM --local_gpu_id=0` on both hosts.
+For multiple endpoints, use one target segment, matching GPU counts and one worker per visible GPU. Set
+`ACCL_ENABLE_MULTI_GPU=1` and replace the DRAM and NUMA flags with `--seg_type=VRAM --local_gpu_id=-1 --target_gpu_id=0`
+on both hosts. Read `aggregate_throughput_gbps` in decimal GB/s from `--result_output_jsonl`.
+
 ## 4. Output Metrics
 
 Each output row corresponds to one benchmark configuration.
@@ -625,7 +647,7 @@ Worker thread `i` uses local buffer `i % local_buffers` and target buffer
 **Transport (TENT only)**
 
 * `--xport_type` : selects the benchmark transport, such as `tcp`, `hp_tcp`,
-  `rdma`, `shm`, or `nvlink`, and disables the other selectable transports.
+  `rdma`, `barex`, `shm`, or `nvlink`, and disables the other selectable transports.
   MLU VRAM runs also enable the local-copy transport needed for host staging.
   Empty means no transport
   is explicitly enabled or disabled by tebench — the engine reads the
@@ -634,6 +656,8 @@ Worker thread `i` uses local buffer `i % local_buffers` and target buffer
   Classic `--backend=classic --xport_type=shm` also uses this flag: DRAM
   buffers come from POSIX shm and are `mbind`'d onto the same NUMA node as
   `numa_alloc_onnode` before registering `cpu:<node>`.
+* `--tent_transport_hint` defaults to `unspec` for automatic routing. A hint such as `barex`
+  requires an available transport and compatible registrations on both peers.
 * `--tent_intent_type` : attach a standard transfer intent to every request,
   such as `foreground_get`, `background_prefetch`, or `checkpoint`. This is
   useful for validating intent-specific transport and QoS policy selection.

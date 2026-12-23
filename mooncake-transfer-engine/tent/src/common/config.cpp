@@ -46,6 +46,43 @@ void collectConfigPaths(const json& node, const std::string& prefix,
     }
 }
 
+// Override only explicit transport switches. Retain endpoint settings,
+// including a flat subtree such as "transports/hp_tcp".
+Status restoreTransportSelection(const Config& caller, Config& config) {
+    auto sections = config.get("transports", json::object());
+    if (!sections.is_object())
+        return Status::InvalidArgument("transports must be an object" LOC_MARK);
+    for (int i = 1; i < kSupportedTransportTypes; ++i) {
+        const auto type = static_cast<TransportType>(i);
+        const std::string name =
+            type == AscendDirect ? "ascend_direct" : transportTypeName(type);
+        const auto path = "transports/" + name;
+        auto enabled = caller.get(path + "/enable", json{});
+        if (type == HP_TCP) {
+            auto hp = caller.get(path, json{});
+            if (!hp.contains("enable")) continue;
+            enabled = hp["enable"];
+        } else if (!enabled.is_boolean()) {
+            continue;
+        }
+        auto& section = sections[name];
+        if (section.is_null()) section = config.get(path, json::object());
+        if (!section.is_object())
+            return Status::InvalidArgument(path +
+                                           " must be an object" LOC_MARK);
+        section["enable"] = enabled;
+    }
+    config.set("transports", sections);
+    return Status::OK();
+}
+
+void disableBarex(Config& config) {
+    // A forced transport must also work with a non-object BareX section.
+    if (!config.get("transports/barex", json::object()).is_object())
+        config.set("transports/barex", json::object());
+    config.set("transports/barex/enable", false);
+}
+
 }  // namespace
 
 Status Config::load(const std::string& content) {
@@ -221,6 +258,7 @@ void ConfigHelper::forceTcp(Config& config) {
     config.set("transports/force_fabric", false);
     config.set("transports/tcp/enable", true);
     config.set("transports/rdma/enable", false);
+    disableBarex(config);
     config.set("transports/hp_tcp/enable", false);
     config.set("transports/fabric/enable", false);
 }
@@ -231,6 +269,7 @@ void ConfigHelper::forceFabric(Config& config, const std::string& provider) {
     config.set("transports/force_fabric", true);
     config.set("transports/tcp/enable", false);
     config.set("transports/rdma/enable", false);
+    disableBarex(config);
     config.set("transports/hp_tcp/enable", false);
     config.set("transports/shm/enable", false);
     config.set("transports/fabric/enable", true);
@@ -241,6 +280,9 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     const char* conf_str = std::getenv("MC_TENT_CONF");
     Status status = Status::OK();
     if (conf_str && *conf_str != '\0') {
+        const auto caller = config.contains("transports/barex/enable")
+                                ? config.freeze()
+                                : nullptr;
         std::string conf(conf_str);
         bool is_file = false;
         try {
@@ -265,6 +307,10 @@ Status ConfigHelper::loadFromEnv(Config& config) {
                     << "Failed to parse MC_TENT_CONF: " << status.ToString();
             }
         }
+        if (status.ok() && caller &&
+            (caller->get("transports/barex/enable", false) ||
+             config.get("transports/barex/enable", false)))
+            CHECK_STATUS(restoreTransportSelection(*caller, config));
     }
 
     // Legacy keys for backward compatibility (MC_* env vars)

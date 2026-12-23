@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "tent_backend.h"
+#include "tent/common/config.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/runtime/transport.h"
 
@@ -79,6 +80,8 @@ class TENTConfigTest : public testing::Test {
     void SetUp() override {
         if (const char* env = std::getenv("MC_TENT_CONF")) saved_env_ = env;
         unsetenv("MC_TENT_CONF");
+        if (const char* tcp = std::getenv("MC_FORCE_TCP")) saved_tcp_ = tcp;
+        unsetenv("MC_FORCE_TCP");
         saved_transport_ = XferBenchConfig::xport_type;
         saved_segment_ = XferBenchConfig::seg_type;
         saved_mix_ = XferBenchConfig::seg_type_mix;
@@ -98,10 +101,21 @@ class TENTConfigTest : public testing::Test {
         XferBenchConfig::backend = saved_backend_;
         XferBenchConfig::local_numa_id = saved_numa_;
         XferBenchConfig::total_buffer_size = saved_buffer_size_;
+        if (saved_tcp_)
+            setenv("MC_FORCE_TCP", saved_tcp_->c_str(), 1);
+        else
+            unsetenv("MC_FORCE_TCP");
         if (saved_env_)
             setenv("MC_TENT_CONF", saved_env_->c_str(), 1);
         else
             unsetenv("MC_TENT_CONF");
+    }
+
+    static auto withDefaults(const std::string& transport) {
+        XferBenchConfig::xport_type = transport;
+        auto config = loadConfig();
+        EXPECT_TRUE(ConfigHelper().loadFromEnv(*config).ok());
+        return config;
     }
 
     static int usableNumaNode() {
@@ -116,6 +130,7 @@ class TENTConfigTest : public testing::Test {
     }
 
     std::string saved_transport_, saved_segment_, saved_mix_, saved_backend_;
+    std::optional<std::string> saved_tcp_;
     std::optional<std::string> saved_env_;
     int saved_numa_ = -1;
     size_t saved_buffer_size_ = 0;
@@ -159,6 +174,70 @@ TEST_F(TENTConfigTest, AutomaticSelectionLeavesTransportsUnset) {
     EXPECT_FALSE(config->contains("transports/mlu/enable"));
     EXPECT_FALSE(config->contains("transports/tcp/enable"));
     EXPECT_FALSE(config->contains("transports/hp_tcp/enable"));
+    EXPECT_FALSE(config->contains("transports/barex/enable"));
+}
+
+TEST_F(TENTConfigTest, BarexIsAnExclusiveTransportChoice) {
+    XferBenchConfig::xport_type = "barex";
+    auto config = loadConfig();
+    EXPECT_TRUE(config->get("transports/barex/enable", false));
+    EXPECT_FALSE(config->get("transports/rdma/enable", true));
+    EXPECT_FALSE(config->get("transports/tcp/enable", true));
+
+    XferBenchConfig::xport_type = "rdma";
+    EXPECT_FALSE(loadConfig()->get("transports/barex/enable", true));
+}
+
+TEST_F(TENTConfigTest, ExplicitTransportSelectionSurvivesSharedDefaults) {
+    setenv("MC_TENT_CONF", R"({
+        "transports": {
+            "barex": {"enable": false, "nic": "dev_01"},
+            "tcp": {"enable": true},
+            "rdma": {"enable": true},
+            "shm": {"enable": true}
+        },
+        "transports/hp_tcp": {"enable": true, "port": 42000}
+    })",
+           1);
+    auto config = withDefaults("barex");
+    EXPECT_TRUE(config->get("transports/barex/enable", false));
+    EXPECT_EQ(config->get("transports/barex/nic", ""), "dev_01");
+    EXPECT_EQ(config->get("transports/hp_tcp/port", 0), 42000);
+    for (const auto* name : {"tcp", "rdma", "shm", "hp_tcp", "fabric"}) {
+        SCOPED_TRACE(name);
+        EXPECT_FALSE(
+            config->get(std::string("transports/") + name + "/enable", true));
+    }
+
+    setenv("MC_FORCE_TCP", "1", 1);
+    auto forced_config = withDefaults("barex");
+    EXPECT_TRUE(forced_config->get("transports/tcp/enable", false));
+    EXPECT_FALSE(forced_config->get("transports/barex/enable", true));
+}
+
+TEST_F(TENTConfigTest, OnlyExplicitSelectionOverridesSharedBarex) {
+    setenv("MC_TENT_CONF", R"({
+        "transports": {"barex": {"enable": true}, "rdma": {"enable": false}}
+    })",
+           1);
+    auto automatic = withDefaults("");
+    EXPECT_TRUE(automatic->get("transports/barex/enable", false));
+    EXPECT_FALSE(automatic->get("transports/rdma/enable", true));
+
+    auto explicit_rdma = withDefaults("rdma");
+    EXPECT_FALSE(explicit_rdma->get("transports/barex/enable", true));
+    EXPECT_TRUE(explicit_rdma->get("transports/rdma/enable", false));
+}
+
+TEST_F(TENTConfigTest, SharedConfigStillWinsWithoutBarex) {
+    setenv("MC_TENT_CONF", R"({
+        "transports": {"tcp": {"enable": false}, "rdma": {"enable": true}}
+    })",
+           1);
+    auto config = withDefaults("tcp");
+    EXPECT_FALSE(config->get("transports/tcp/enable", true));
+    EXPECT_TRUE(config->get("transports/rdma/enable", false));
+    EXPECT_FALSE(config->contains("transports/barex/enable"));
 }
 
 TEST_F(TENTConfigTest, NumaFlagDefaultsToAllNodes) {

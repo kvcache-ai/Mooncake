@@ -101,6 +101,68 @@ Transport Selection <transport-selector>
 High-Performance TCP <hp-tcp>
 :::
 
+## TENT BareX
+
+BareX is disabled by default. Install the BareX SDK headers and `libaccl_barex` with the same C++ ABI as Mooncake.
+Build with `-DUSE_TENT=ON -DUSE_BAREX=ON` and use matching BareX implementations on both peers.
+Save a JSON file on each host using its local IPv4 address, device name and distinct RPC and BareX ports.
+
+```json
+{
+  "metadata_type": "p2p", "metadata_servers": "P2PHANDSHAKE",
+  "rpc_server_hostname": "192.0.2.10", "rpc_server_port": 5001,
+  "transports": {
+    "barex": {"enable": true, "ip": "192.0.2.10", "nic": "example0", "port": 5000}
+  }
+}
+```
+
+For multiple endpoints, replace `nic` and `port` with an `endpoints` array of entries such as
+`{"nic":"example0","port":5000,"gpus":[0,1]}`. Each needs a unique device, a unique port and a nonempty list
+of visible CUDA ordinals. Assign each GPU at most once. Unlisted GPUs cannot register. Host memory uses the first endpoint.
+
+If the caller enables BareX or disables it when `MC_TENT_CONF` enables it, the caller's explicit transport switches
+take precedence over the file, which still supplies endpoint settings. Otherwise the file keeps its usual precedence.
+Forced transports such as `MC_FORCE_TCP` take priority in either case.
+
+**Enabling BareX changes automatic allocation** for `allocateLocalMemory` callers that leave the transport unspecified.
+Both overloads prefer BareX over RDMA, UB, Fabric, TCP and HP-TCP. For host memory, the CPU or wildcard location
+overload prefers SHM, while `MemoryOptions::type = UNSPEC` prefers BareX over SHM. MNNVL and global address rules
+still apply. Specify `RDMA` or `SHM` explicitly where supported, or disable BareX to restore the previous order.
+
+Generic platform allocations preserve `UNSPEC` for registration. For direct transfers, **register both buffers**
+with `MemoryOptions::type = BAREX` and `kGlobalReadWrite`, then set `Request::transport_hint = BAREX`.
+Use `cudaMalloc` for GPU memory. BareX rejects CUDA VMM allocations. For staged transfers, the peer advertises
+BareX support on its segment and the registered host buffer supplies the remote key.
+
+BareX registers regions of up to **64 MiB** and splits requests at local and remote region boundaries.
+A single span uses `ReadSingle` or `WriteSingle`. Even with `merge_requests=false`, BareX can batch up to 64
+consecutive requests with the same operation, registrations, priority and deadline. Destinations must be ordered
+and disjoint. Each request retains its byte count. When exactly two GPUs share an endpoint, a batch of at least
+512 KiB can use both channels if it contains an even number of equal-sized requests with one span each.
+
+For **busy polling** on supported SDKs, set `ACCL_EVENT_POLL_MODE=busy` before initialization. This uses CPU even
+when idle. TENT leaves the SDK setting unchanged. Application polling is independent. While `waitTransfer` backs
+off for pending work, applications can poll `getTransferStatus` directly with a deadline.
+
+**Drain both peers before unregistering.** If rollback or deregistration fails, keep the allocation alive and retry
+unregistration with the original base and size. BareX withdraws unusable keys and retries only outstanding regions.
+TENT blocks overlapping registrations and frees after partial cleanup. A busy response alone preserves an intact
+registration. TENT suppresses replay when a WRITE outcome is uncertain. Check the peer before retrying a failed
+WRITE, including a staged transfer whose earlier chunks may already have arrived.
+
+For a **two-host smoke test**, enable `-DBUILD_UNIT_TESTS=ON` and build `tent_barex_smoke` explicitly.
+Use each host's local JSON file. For GPU memory, build with `-DUSE_CUDA=ON` and append `cuda:0` on both hosts.
+
+```text
+tent_barex_smoke server CONFIG_PATH DONE_PATH [cuda:0]
+tent_barex_smoke client CONFIG_PATH SERVER_IP:RPC_PORT [cuda:0]
+```
+
+Start the server with an unused `DONE_PATH` and pass its `READY` address to the client. The client writes 4096 bytes
+in eight requests, clears its buffer and verifies the readback. After the client succeeds, create `DONE_PATH`
+on the server within 90 seconds of `READY` to trigger server verification.
+
 ## TENT Quality of Service
 
 :::{toctree}
