@@ -153,6 +153,7 @@ endif()
 add_subdirectory(master_service)
 
 add_store_test(master_service_test master_service_test.cpp)
+add_store_test(object_store_test object_store_test.cpp)
 add_store_test(piece_put_validation_test piece_put_validation_test.cpp)
 add_store_test(piece_put_master_test piece_put_master_test.cpp)
 add_store_test(piece_put_integration_test piece_put_integration_test.cpp)

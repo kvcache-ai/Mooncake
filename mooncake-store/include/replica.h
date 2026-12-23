@@ -751,6 +751,10 @@ class Replica {
         return status_ == ReplicaStatus::COMPLETE;
     }
 
+    [[nodiscard]] static bool Readable(const Replica& r) {
+        return r.is_completed() && r.is_available();
+    }
+
     [[nodiscard]] static bool fn_is_completed(const Replica& replica) {
         return replica.is_completed();
     }
@@ -845,6 +849,12 @@ class Replica {
         return false;  // DiskReplicaData does not have handles
     }
 
+    // Return the old allocation to the writer for release after unlock.
+    void SwapBinding(Replica& replacement) {
+        std::get<MemoryReplicaData>(data_).buffer.swap(
+            std::get<MemoryReplicaData>(replacement.data_).buffer);
+    }
+
     bool replace_memory_buffer(std::unique_ptr<AllocatedBuffer> buffer) {
         if (!buffer || !is_memory_replica()) {
             return false;
@@ -929,6 +939,15 @@ class Replica {
         }
     }
 
+    [[nodiscard]] bool on_segment(std::string_view name) const {
+        if (const auto* m = std::get_if<MemoryReplicaData>(&data_))
+            return m->buffer && m->buffer->isAllocatorValid() &&
+                   m->buffer->getSegmentName() == name;
+        if (const auto* n = std::get_if<NoFReplicaData>(&data_))
+            return n->buffer && n->buffer->isAllocatorValid() &&
+                   n->buffer->getSegmentName() == name;
+        return false;
+    }
     [[nodiscard]] std::vector<std::optional<std::string>> get_segment_names()
         const;
 
@@ -967,6 +986,11 @@ class Replica {
         } else {
             LOG(ERROR) << "Cannot cancel_remove from status: " << status_;
         }
+    }
+
+    bool OwnsPin(const ReplicaPin& pin) const noexcept {
+        return pin.Active() &&
+               pin.state_ == pin_state_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] ReplicaPin Pin() {
