@@ -35,9 +35,10 @@ pub struct ConductorClient {
     handle: ffi::mooncake_conductor_t,
 }
 
-// The C++ client serializes every call on an internal mutex, so the handle can
-// be shared across threads. Drop takes exclusive ownership, so destroy never
-// races another call (the only threading restriction of the C ABI).
+// The C++ client is thread-safe (backed by a bounded internal connection pool),
+// so the handle can be shared across threads. Drop takes exclusive ownership,
+// so destroy never races another call (the only threading restriction of the C
+// ABI).
 unsafe impl Send for ConductorClient {}
 unsafe impl Sync for ConductorClient {}
 

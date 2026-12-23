@@ -240,21 +240,25 @@ class PyConductorClient {
    public:
     int setup(const std::string& addr, int64_t connect_timeout_ms,
               int64_t request_timeout_ms) {
-        initialized_ = false;
+        py::gil_scoped_release release;
         auto result =
             client_.Setup({addr, connect_timeout_ms, request_timeout_ms});
-        initialized_ = result.has_value();
         return result ? 0 : static_cast<int>(result.error());
     }
     int close() {
+        py::gil_scoped_release release;
         client_.Close();
-        initialized_ = false;
         return 0;
     }
     int health_check() {
         // Same codes as store: 0 healthy / 1 uninitialized / 2 unreachable.
-        if (!initialized_) return 1;
-        return client_.HealthCheck() ? 0 : 2;
+        py::gil_scoped_release release;
+        auto result = client_.ListServices();
+        if (result) return 0;
+        return result.error() ==
+                       mooncake::conductor::ErrorCode::CONDUCTOR_UNAVAILABLE
+                   ? 1
+                   : 2;
     }
     py::dict query(const std::string& model_name, const std::string& lora_name,
                    int64_t block_size, const std::string& tenant_id,
@@ -414,7 +418,6 @@ class PyConductorClient {
 
    private:
     mooncake::conductor::ConductorClient client_;
-    bool initialized_ = false;
 };
 
 PYBIND11_MODULE(_conductor, m) {
